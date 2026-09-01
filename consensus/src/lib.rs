@@ -130,6 +130,9 @@ stability_scope!(BETA {
         fn max_encode_size(cfg: &Self::Cfg) -> usize;
     }
 });
+stability_scope!(ALPHA {
+    pub mod multimmit;
+});
 stability_scope!(ALPHA, cfg(any(test, feature = "mocks")) {
     pub mod twins;
 });
