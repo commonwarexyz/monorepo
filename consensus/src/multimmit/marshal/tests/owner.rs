@@ -6,12 +6,13 @@ use crate::{
     multimmit::{
         actors::util::Completion,
         marshal::{
-            Bridge, Error, Key, Limits, Mailbox, OutputIndex,
+            Bridge, Error, Key, Limits, Mailbox,
             input::{Delivered, Feed, Message},
             wire,
         },
         types::genesis_history,
     },
+    types::OutputIndex,
 };
 use commonware_actor::Feedback;
 use commonware_codec::EncodeSize as _;

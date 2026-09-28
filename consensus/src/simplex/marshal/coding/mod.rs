@@ -79,11 +79,11 @@ mod tests {
     use crate::{
         Automaton, Block, CertifiableAutomaton, CertifiableBlock, Handoff, Heightable, Relay,
         Reporter,
+        ancestry::BlockProvider,
         simplex::{
             Plan,
             marshal::{
                 Identifier,
-                ancestry::BlockProvider,
                 coding::{
                     Coding, Marshaled, MarshaledConfig, shards,
                     types::{
@@ -881,7 +881,7 @@ mod tests {
                 let shards =
                     start_shard_mailbox(context.child("shards"), participants, provider.clone())
                         .await;
-                let application = WalkingVerifyingApp::default();
+                let application = WalkingVerifyingApp::<CodingB, S>::default();
                 let mut marshaled = Marshaled::new(
                     context.child("marshaled"),
                     MarshaledConfig {
@@ -1763,6 +1763,11 @@ mod tests {
     #[test_traced("WARN")]
     fn test_coding_get_finalization_by_height() {
         harness::get_finalization_by_height::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_finalization_floors() {
+        harness::finalization_floors::<CodingHarness>();
     }
 
     #[test_traced("WARN")]
@@ -4792,7 +4797,7 @@ mod tests {
             assert_eq!(cached.commitment(), parent.commitment());
             let shards =
                 start_shard_mailbox(context.child("shards"), participants, provider.clone()).await;
-            let application = WalkingVerifyingApp::default();
+            let application = WalkingVerifyingApp::<CodingB, S>::default();
             let mut marshaled = Marshaled::new(
                 context.child("marshaled"),
                 MarshaledConfig {
@@ -4954,7 +4959,7 @@ mod tests {
                 provider.clone(),
             )
             .await;
-            let application = WalkingVerifyingApp::default();
+            let application = WalkingVerifyingApp::<CodingB, S>::default();
             let mut marshaled = Marshaled::new(
                 context.child("marshaled"),
                 MarshaledConfig {
@@ -5609,7 +5614,7 @@ mod tests {
             )
             .await;
             let cfg = MarshaledConfig {
-                application: WalkingVerifyingApp::default(),
+                application: WalkingVerifyingApp::<CodingB, S>::default(),
                 marshal,
                 shards,
                 scheme_provider: provider,
