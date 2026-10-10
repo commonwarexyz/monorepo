@@ -15,6 +15,7 @@
 //! - [`order`]: the proven positions and the exact block of each.
 //! - [`feed`]: proofs from consensus and peers, the order's target, and record walks.
 //! - [`deliver`]: fetching, dispatch, acknowledgements and the progress record.
+//! - [`finals`]: final blocks reported ahead of their ordered delivery.
 //! - [`custody`]: staged and subscribed blocks, lookups and certificates.
 //! - [`floor`]: floors and pruning.
 //! - [`serve`]: answering peers.
@@ -23,6 +24,7 @@ mod custody;
 mod deliver;
 mod ends;
 mod feed;
+mod finals;
 mod floor;
 mod hot;
 pub(super) mod order;
@@ -65,6 +67,7 @@ use commonware_utils::{
     channel::{mpsc, oneshot},
     futures::Pool,
 };
+use finals::Finals;
 use futures::FutureExt as _;
 use order::{Boundary, Order, Target};
 use std::{
@@ -245,6 +248,10 @@ where
     ends: ends::Ends<H::Digest>,
 
     delivery: DeliveryWindow<H::Digest>,
+    /// Final blocks to report ahead of their ordered delivery.
+    finals: Finals<H::Digest>,
+    /// Whether a final tip, a held block or delivery changed since the reports last advanced.
+    finals_dirty: bool,
 
     /// Custody tokens waiting for their blocks to become durable.
     custody: Waiters<H::Digest, ()>,
@@ -380,6 +387,16 @@ where
             order,
             target: None,
             ends: ends::Ends::new(ordinal),
+            finals: Finals::new(
+                limits.final_lookahead,
+                &state
+                    .ack
+                    .emitted
+                    .iter()
+                    .map(BlockRef::height)
+                    .collect::<Vec<_>>(),
+            ),
+            finals_dirty: false,
             delivery: DeliveryWindow::new(state.ack),
             custody: HashMap::new(),
             subscribers: HashMap::new(),
@@ -500,6 +517,7 @@ where
         self.drive_feed()?;
         self.drive_order()?;
         self.drive_dispatch()?;
+        self.drive_finals()?;
         self.drive_acquire();
         self.reassert();
         self.drive_walk();
@@ -795,6 +813,7 @@ where
         }
         self.hot.insert(block);
         self.metrics.hot_bytes.set(self.hot.bytes as i64);
+        self.finals_dirty = true;
     }
 
     /// Queues a block for `stream` and holds its body in memory.

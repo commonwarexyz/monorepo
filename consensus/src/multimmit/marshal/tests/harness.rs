@@ -110,6 +110,8 @@ struct ApplicationState {
     pending: VecDeque<(OutputIndex, Exact)>,
     boundaries: Vec<Closed>,
     held: VecDeque<Exact>,
+    /// Final blocks reported ahead of delivery, with the outputs delivered before each report.
+    finals: Vec<(usize, Arc<TestBlock>)>,
 }
 
 /// Records every update and acknowledges it at once or when the test says so. Boundaries are
@@ -129,6 +131,7 @@ impl Application {
                 pending: VecDeque::new(),
                 boundaries: Vec::new(),
                 held: VecDeque::new(),
+                finals: Vec::new(),
             })),
             auto: Arc::new(Mutex::new(auto)),
             hold: Arc::new(Mutex::new(false)),
@@ -156,6 +159,12 @@ impl Application {
 
     pub(super) fn delivered(&self) -> Vec<Delivered> {
         self.state.lock().delivered.clone()
+    }
+
+    /// Returns the final blocks reported ahead of delivery, each with the number of outputs
+    /// delivered before it.
+    pub(super) fn finals(&self) -> Vec<(usize, Arc<TestBlock>)> {
+        self.state.lock().finals.clone()
     }
 
     pub(super) fn set_auto(&self, auto: bool) {
@@ -186,6 +195,7 @@ impl Application {
         let mut state = self.state.lock();
         state.delivered.clear();
         state.boundaries.clear();
+        state.finals.clear();
     }
 }
 
@@ -218,6 +228,17 @@ impl Reporter for Application {
                     drop(state);
                     acknowledgement.acknowledge();
                 }
+                return Feedback::Ok;
+            }
+            Update::Final(block) => {
+                assert_eq!(
+                    block.digest(),
+                    block.inner().reference().digest(),
+                    "final blocks carry their own digest"
+                );
+                let mut state = self.state.lock();
+                let delivered = state.delivered.len();
+                state.finals.push((delivered, block.into()));
                 return Feedback::Ok;
             }
         };
@@ -509,6 +530,19 @@ impl Script {
         let mut reporter = mailbox.clone();
         assert_eq!(
             reporter.report(certified.proven(self.codec(), vec![Arc::clone(&certified.history)])),
+            Feedback::Ok
+        );
+    }
+
+    /// Reports view `view`'s finality to `mailbox` as direct finality, without a proof.
+    pub(super) fn finalize(&self, mailbox: &TestMailbox, view: usize) {
+        let Activity::Proven { fact, .. } = self.views[view].proven(self.codec(), Vec::new())
+        else {
+            unreachable!("a certified view proves its finality");
+        };
+        let mut reporter = mailbox.clone();
+        assert_eq!(
+            reporter.report(Activity::LeaderFinalized { fact }),
             Feedback::Ok
         );
     }

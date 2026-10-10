@@ -62,6 +62,7 @@ impl Reporter for OrderedReporter {
                 acknowledgement.acknowledge();
                 return Feedback::Ok;
             }
+            Update::Final(_) => return Feedback::Ok,
         };
         let header = block.inner().header();
         let ordered = OrderedBlock {
