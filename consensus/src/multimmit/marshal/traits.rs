@@ -5,7 +5,7 @@
 
 use super::{Error, Floor, Mailbox, Update};
 use crate::{
-    marshal::{Delivery, Finalized, Floors, Ledger},
+    marshal::{Delivery, Finalized, Floors, Ledger, Reported},
     multimmit::{
         scheme::Scheme,
         types::{Body, TransactionBlock},
@@ -22,22 +22,23 @@ impl<B: crate::Block> Delivery for Update<B> {
     type Block = B;
     type Acknowledgement = Exact;
 
-    fn finalized(self) -> Option<Finalized<B>> {
+    fn reported(self) -> Reported<B> {
         match self {
             Self::Block {
                 index,
                 block,
                 acknowledgement,
-            } => Some(Finalized {
+            } => Reported::Finalized(Finalized {
                 index,
                 block,
                 acknowledgement,
             }),
+            Self::Final(block) => Reported::Final(block),
             Self::Boundary {
                 acknowledgement, ..
             } => {
                 acknowledgement.acknowledge();
-                None
+                Reported::Advisory
             }
         }
     }
