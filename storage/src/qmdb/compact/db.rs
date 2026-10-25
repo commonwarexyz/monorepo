@@ -528,6 +528,9 @@ where
         if open.tip_state == TipState::Uncommitted {
             open.journal = open.journal.commit().await?;
             open.tip_state = TipState::Committed;
+        } else {
+            // A committed tip skips the journal, whose commit would report a failed deletion.
+            open.journal.check_removals()?;
         }
         self.storage = Storage::Open(open);
         Ok(self)
@@ -553,7 +556,8 @@ where
     ///
     /// Bounded initialization and compact sync can only use witnesses that survive. The current
     /// commit's witness always survives. A pending compact-sync import is journaled first. The
-    /// prune is made durable before this method returns.
+    /// current state is durable when this method returns. Storage may delete the dropped
+    /// witnesses later, so a reopen after a crash can still find them.
     #[tracing::instrument(
         name = "qmdb.compact.db.prune",
         level = "info",
