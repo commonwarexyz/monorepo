@@ -8,6 +8,7 @@ use crate::{
 use commonware_codec::CodecShared;
 use commonware_macros::boxed;
 use commonware_runtime::{
+    Removal,
     buffer::paged::CacheRef,
     telemetry::metrics::{Gauge, GaugeExt as _},
 };
@@ -89,9 +90,10 @@ type Snapshot<E, V> = Arc<variable::Reader<'static, E, V>>;
 ///
 /// On restart, `ack_floor` is set to the start of the oldest section still on disk. Committed
 /// items survive unless their section was removed, so acknowledged items in the oldest section
-/// are delivered again. The journal may also recover a prefix of later appends, even if the
-/// writer never called commit. The reader delivers those items too. Applications must handle
-/// duplicates (idempotent processing).
+/// are delivered again, as are pruned items whose sections were released but not yet deleted.
+/// The journal may also recover a prefix of later appends, even if the writer never called
+/// commit. The reader delivers those items too. Applications must handle duplicates (idempotent
+/// processing).
 ///
 /// Storage-mutating functions consume the queue and return it only on success: an error (or a
 /// dropped future) destroys the handle. The reader then delivers every published item and returns
@@ -236,7 +238,10 @@ impl<E: Context, V: CodecShared> Queue<E, V> {
     }
 
     /// Durably persist the queue, guaranteeing the current state will survive a crash, and that
-    /// no recovery will be needed on startup.
+    /// no recovery will be needed on startup. The exception is a prune's deletion, including this
+    /// call's, that is still pending at a crash. Reopening then delivers the items of every
+    /// released section still in storage again, and repairs offsets blobs it finds behind the
+    /// data blobs.
     ///
     /// This also prunes items below the reader's ack floor and publishes the result to the reader.
     pub async fn sync(mut self) -> Result<Self, Error> {
@@ -249,6 +254,17 @@ impl<E: Context, V: CodecShared> Queue<E, V> {
 
         // Publish a view with the retained bounds.
         self.publish().await
+    }
+
+    /// A [Removal] that completes once every blob released by an earlier [Self::sync] is deleted.
+    pub fn removals(&self) -> Removal {
+        self.journal.removals()
+    }
+
+    /// Wait until every blob released by an earlier [Self::sync] is deleted, surfacing a deletion
+    /// failure.
+    pub async fn wait_for_removals(&self) -> Result<(), Error> {
+        Ok(self.journal.wait_for_removals().await?)
     }
 
     /// Returns the total number of items that have been appended.
@@ -423,9 +439,9 @@ mod tests {
         Metrics as _, Runner, Spawner, Supervisor as _,
         buffer::paged::CacheRef,
         deterministic,
-        mocks::{DelayedSyncContext, PendingSyncs},
+        mocks::{DeferredRemoveContext, DelayedSyncContext, PendingSyncs},
     };
-    use commonware_utils::{NZU16, NZU64, NZUsize};
+    use commonware_utils::{NZU16, NZU64, NZUsize, probability};
     use std::num::NonZeroU16;
 
     const PAGE_SIZE: NonZeroU16 = NZU16!(1024);
@@ -1048,6 +1064,61 @@ mod tests {
 
                 assert!(reader.try_recv().await.unwrap().is_none());
             }
+        });
+    }
+
+    #[test_traced]
+    fn test_sync_reports_failed_removal() {
+        // A deletion that fails after a sync released a section surfaces from both removal
+        // accessors, and the section left in storage is delivered again after a reopen.
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let (context, removes) = DeferredRemoveContext::new(context);
+            let cfg = test_config("test_sync_failed_removal");
+            let (mut queue, mut reader) =
+                Queue::<_, Vec<u8>>::init(context.child("first"), cfg.clone())
+                    .await
+                    .unwrap();
+
+            // Enqueue items across multiple sections (items_per_section = 10)
+            for i in 0..25u8 {
+                (queue, _) = queue.enqueue(&vec![i]).await.unwrap();
+            }
+
+            // Ack items 0-14 to advance floor past section 0
+            for i in 0..15 {
+                reader.ack(i).unwrap();
+            }
+
+            // Sync releases section 0 and returns with its deletion pending.
+            let queue = queue.sync().await.unwrap();
+            assert_eq!(queue.journal.bounds().start, 15);
+            let removal = queue.removals();
+            assert!(removal.peek().is_none());
+
+            // Fail the deletion.
+            context.inner.storage_fault_config().write().remove_rate = Some(probability!(1.0));
+            removes.release(&context.inner).await;
+            *context.inner.storage_fault_config().write() = deterministic::FaultConfig::default();
+            assert!(removal.await.is_err());
+            assert!(matches!(
+                queue.wait_for_removals().await,
+                Err(Error::Journal(crate::journal::Error::Removal(_)))
+            ));
+            drop((queue, reader));
+
+            // Section 0 is still in storage, so every item is delivered again.
+            let (queue, mut reader) = Queue::<_, Vec<u8>>::init(context.inner.child("second"), cfg)
+                .await
+                .unwrap();
+            assert_eq!(queue.journal.bounds().start, 0);
+            assert_eq!(reader.ack_floor(), 0);
+            for i in 0..25 {
+                let (p, item) = reader.try_recv().await.unwrap().unwrap();
+                assert_eq!(p, i);
+                assert_eq!(item, vec![i as u8]);
+            }
+            assert!(reader.try_recv().await.unwrap().is_none());
         });
     }
 

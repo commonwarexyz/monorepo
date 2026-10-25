@@ -6,6 +6,7 @@
 //! complex construction that prescribes some meaning to items in the log.
 
 use commonware_codec::{CodecFixedShared, Copying, DecodeExt as _};
+use commonware_runtime::Removal;
 use commonware_utils::Cached;
 use thiserror::Error;
 
@@ -18,11 +19,20 @@ pub mod segmented;
 #[cfg(all(test, feature = "arbitrary"))]
 mod conformance;
 
+/// The `removal` for a deletion to wait on, or `None` when there is none or it already
+/// succeeded.
+pub(crate) fn pending_after(removal: Option<Removal>) -> Option<Removal> {
+    removal.filter(|removal| !matches!(removal.peek(), Some(Ok(()))))
+}
+
 /// Errors that can occur when interacting with `Journal`.
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("runtime error: {0}")]
     Runtime(#[from] commonware_runtime::Error),
+    /// Deleting storage released by an earlier prune failed.
+    #[error("removal of pruned storage failed: {0}")]
+    Removal(commonware_runtime::Error),
     #[error("codec error: {0}")]
     Codec(#[from] commonware_codec::Error),
     #[error("metadata error: {0}")]

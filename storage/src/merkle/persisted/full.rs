@@ -33,7 +33,7 @@ use crate::{
 use commonware_codec::{Copying, DecodeExt};
 use commonware_cryptography::Digest;
 use commonware_parallel::Strategy;
-use commonware_runtime::{Handle, buffer::paged::CacheRef};
+use commonware_runtime::{Handle, Removal, buffer::paged::CacheRef};
 use commonware_utils::{futures::try_join_all, range::NonEmptyRange, sequence::prefixed_u64::U64};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -712,6 +712,9 @@ impl<F: Family, E: Context, D: Digest, S: Strategy> Merkle<F, E, D, S> {
     pub async fn sync(mut self) -> Result<Self, Error<F>> {
         self = self.flush_internal().await?;
 
+        // A clean journal is not synced below, so observe a failed node blob deletion here.
+        self.journal.check_removals()?;
+
         // Observe pending sync failures and persist nodes from this or earlier flushes.
         if self.journal_dirty {
             self.journal = self.journal.sync().await?;
@@ -789,6 +792,12 @@ impl<F: Family, E: Context, D: Digest, S: Strategy> Merkle<F, E, D, S> {
     /// This implementation ensures that no failure can leave the structure in an unrecoverable
     /// state, requiring it sync the structure to write any potential unsynced updates.
     ///
+    /// Deletion of the released node blobs may continue after this returns, on the terms of
+    /// [Mutable::prune](crate::journal::contiguous::Mutable::prune). A deletion failure surfaces
+    /// from [Self::removals] and [Self::wait_for_removals], and from a later [Self::sync],
+    /// [Self::start_sync], [Self::prune], or [Self::destroy]. Of those, only the [Removal] from
+    /// [Self::removals], [Self::wait_for_removals], and [Self::destroy] wait for the deletion.
+    ///
     /// Returns [Error::LocationOverflow] if `loc` exceeds [Family::MAX_LEAVES].
     /// Returns [Error::LeafOutOfBounds] if `loc` exceeds the current leaf count.
     pub async fn prune(mut self, loc: Location<F>) -> Result<Self, Error<F>> {
@@ -797,6 +806,8 @@ impl<F: Family, E: Context, D: Digest, S: Strategy> Merkle<F, E, D, S> {
             return Err(Error::LeafOutOfBounds(loc));
         }
         if pos <= self.pruned_to_pos {
+            // Nothing below reaches the journal, so observe a failed node blob deletion here.
+            self.journal.check_removals()?;
             return Ok(self);
         }
 
@@ -813,6 +824,18 @@ impl<F: Family, E: Context, D: Digest, S: Strategy> Merkle<F, E, D, S> {
         self.pruned_to_pos = pos;
 
         Ok(self)
+    }
+
+    /// A [Removal] that completes once every node blob released by an earlier [Self::prune] is
+    /// deleted.
+    pub fn removals(&self) -> Removal {
+        self.journal.removals()
+    }
+
+    /// Wait until every node blob released by an earlier [Self::prune] is deleted, surfacing a
+    /// deletion failure.
+    pub async fn wait_for_removals(&self) -> Result<(), Error<F>> {
+        Ok(self.journal.wait_for_removals().await?)
     }
 
     /// Compute the root of the structure using `inactive_peaks` and the bagging carried by `hasher`.
@@ -845,7 +868,9 @@ impl<F: Family, E: Context, D: Digest, S: Strategy> Merkle<F, E, D, S> {
     /// An interrupted destroy leaves a store that reopens as the tree a crash would recover or
     /// empty, and that a retried destroy empties.
     pub async fn destroy(self) -> Result<(), Error<F>> {
-        // A failed node journal sync must surface before the metadata is removed.
+        // A failed node blob deletion or node journal sync must surface before the metadata is
+        // removed, so the store reopens as it was.
+        self.wait_for_removals().await?;
         let merkle = self.wait_for_sync().await?;
 
         // Remove the metadata first. A node journal that outlives an interruption reopens whole
@@ -1642,6 +1667,127 @@ mod tests {
     fn test_full_prune_out_of_bounds_returns_error_mmb() {
         let executor = deterministic::Runner::default();
         executor.start(full_prune_out_of_bounds_returns_error_inner::<mmb::Family>);
+    }
+
+    /// A failed node blob deletion is reported by the next sync, or by the next prune when
+    /// `prune` is set, even though neither has anything to write.
+    async fn failed_node_deletion_surfaces_inner<F: Family>(
+        context: deterministic::Context,
+        prune: bool,
+    ) {
+        let hasher = Standard::<Sha256>::new(ForwardFold);
+        let mut merkle = Merkle::<F, _, Digest, Sequential>::init(
+            context.child("first"),
+            &hasher,
+            test_config(),
+        )
+        .await
+        .unwrap();
+        let mut batch = merkle.new_batch();
+        for i in 0..100 {
+            batch = batch.add(&hasher, &test_digest(i));
+        }
+        let batch = batch.merkleize(merkle.mem(), &hasher);
+        merkle = merkle.apply_batch(&batch).unwrap();
+
+        // The prune releases node blobs, and storage refuses to delete them. The prune still
+        // succeeds, since the failure belongs to the deletion.
+        context.storage_fault_config().write().remove_rate = Some(probability!(1.0));
+        merkle = merkle.prune(Location::new(60)).await.unwrap();
+        *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+        assert!(merkle.removals().await.is_err());
+        assert!(matches!(
+            merkle.wait_for_removals().await,
+            Err(Error::Journal(crate::journal::Error::Removal(_)))
+        ));
+
+        // Every node is synced and the boundary is already at 60, so neither call writes.
+        let result = if prune {
+            merkle.prune(Location::new(60)).await
+        } else {
+            merkle.sync().await
+        };
+        assert!(
+            matches!(
+                result,
+                Err(Error::Journal(crate::journal::Error::Removal(_)))
+            ),
+            "prune: {prune}"
+        );
+    }
+
+    /// A destroy that reports a failed node blob deletion removes nothing, so the tree reopens
+    /// with its root and its pruning boundary.
+    async fn destroy_reports_failed_node_deletion_inner<F: Family>(
+        context: deterministic::Context,
+    ) {
+        let hasher = Standard::<Sha256>::new(ForwardFold);
+        let mut merkle = Merkle::<F, _, Digest, Sequential>::init(
+            context.child("first"),
+            &hasher,
+            test_config(),
+        )
+        .await
+        .unwrap();
+        let mut batch = merkle.new_batch();
+        for i in 0..100 {
+            batch = batch.add(&hasher, &test_digest(i));
+        }
+        let batch = batch.merkleize(merkle.mem(), &hasher);
+        merkle = merkle.apply_batch(&batch).unwrap();
+
+        // Storage refuses to delete the node blobs the prune releases.
+        context.storage_fault_config().write().remove_rate = Some(probability!(1.0));
+        merkle = merkle.prune(Location::new(60)).await.unwrap();
+        *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+        let root = merkle.root(&hasher, 0).unwrap();
+
+        // The destroy reports the failure before it removes the metadata holding the pins.
+        assert!(matches!(
+            merkle.destroy().await,
+            Err(Error::Journal(crate::journal::Error::Removal(_)))
+        ));
+        let merkle = Merkle::<F, _, Digest, Sequential>::init(
+            context.child("second"),
+            &hasher,
+            test_config(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(merkle.bounds(), Location::new(60)..Location::new(100));
+        assert_eq!(merkle.root(&hasher, 0).unwrap(), root);
+    }
+
+    #[test_traced]
+    fn test_full_destroy_reports_failed_node_deletion_mmr() {
+        let executor = deterministic::Runner::default();
+        executor.start(destroy_reports_failed_node_deletion_inner::<mmr::Family>);
+    }
+
+    #[test_traced]
+    fn test_full_destroy_reports_failed_node_deletion_mmb() {
+        let executor = deterministic::Runner::default();
+        executor.start(destroy_reports_failed_node_deletion_inner::<mmb::Family>);
+    }
+
+    #[test_traced]
+    fn test_full_sync_and_prune_report_failed_node_deletion_mmr() {
+        for prune in [false, true] {
+            let executor = deterministic::Runner::default();
+            executor.start(|context| {
+                failed_node_deletion_surfaces_inner::<mmr::Family>(context, prune)
+            });
+        }
+    }
+
+    #[test_traced]
+    fn test_full_sync_and_prune_report_failed_node_deletion_mmb() {
+        for prune in [false, true] {
+            let executor = deterministic::Runner::default();
+            executor.start(|context| {
+                failed_node_deletion_surfaces_inner::<mmb::Family>(context, prune)
+            });
+        }
     }
 
     async fn full_initialization_bounds_preserve_state_inner<F: Family>(
