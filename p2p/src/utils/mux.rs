@@ -35,7 +35,7 @@ use commonware_cryptography::PublicKey;
 use commonware_macros::select_loop;
 use commonware_runtime::{
     ContextCell, Handle, IoBuf, IoBufs, Metrics, Spawner, spawn_cell,
-    telemetry::metrics::{CounterFamily, EncodeStruct, MetricsExt as _},
+    telemetry::metrics::{CounterFamily, EncodeLabelSet, EncodeLabelValue, MetricsExt as _},
 };
 use commonware_utils::channel::{
     fallible::FallibleExt,
@@ -80,13 +80,22 @@ type Routes<P> = HashMap<Channel, mpsc::Sender<Message<P>>>;
 /// A backup channel response with the [Channel] that wasn't registered and the [Message] received.
 type BackupResponse<P> = (Channel, Message<P>);
 
-/// Label for received messages dropped while demuxing into subchannels.
-#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeStruct)]
-struct DemuxDrop<P: PublicKey> {
-    /// Peer the message was received from.
-    peer: P,
-    /// Subchannel the message was destined for.
-    subchannel: Channel,
+/// Why a received message was dropped while demuxing.
+///
+/// Labels are deliberately bounded: the subchannel is read from the wire, so labeling by it would
+/// let any peer create unbounded metric series.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, EncodeLabelValue)]
+enum DropReason {
+    /// The destination subchannel's mailbox was full.
+    Full,
+    /// The destination subchannel was not registered and no backup channel accepted it.
+    Unrouted,
+}
+
+/// Label for messages dropped while demuxing.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct Dropped {
+    reason: DropReason,
 }
 
 /// A multiplexer of p2p channels into subchannels.
@@ -97,7 +106,7 @@ pub struct Muxer<E: Spawner, S: Sender, R: Receiver> {
     control_rx: mpsc::UnboundedReceiver<Control<R::PublicKey>>,
     routes: Routes<R::PublicKey>,
     backup: Option<mpsc::Sender<BackupResponse<R::PublicKey>>>,
-    dropped: CounterFamily<DemuxDrop<R::PublicKey>>,
+    dropped: CounterFamily<Dropped>,
 }
 
 impl<E: Spawner + Metrics, S: Sender, R: Receiver<PublicKey = S::PublicKey>> Muxer<E, S, R> {
@@ -187,21 +196,21 @@ impl<E: Spawner + Metrics, S: Sender, R: Receiver<PublicKey = S::PublicKey>> Mux
                 // Get the route for the subchannel.
                 let Some(sender) = self.routes.get_mut(&subchannel) else {
                     // Attempt to use the backup channel if available.
-                    let delivered = match &mut self.backup {
-                        Some(backup) => match backup.try_send((subchannel, (pk.clone(), bytes))) {
-                            Ok(()) => true,
-                            Err(e) => {
+                    let delivered = self.backup.as_mut().is_some_and(|backup| {
+                        backup
+                            .try_send((subchannel, (pk, bytes)))
+                            .inspect_err(|e| {
                                 debug!(?subchannel, ?e, "failed to send message to backup channel");
-                                false
-                            }
-                        },
-                        None => false,
-                    };
+                            })
+                            .is_ok()
+                    });
+
+                    // Drops the message if the subchannel is not found or the backup
+                    // channel was not used.
                     if !delivered {
                         self.dropped
-                            .get_or_create(&DemuxDrop {
-                                peer: pk,
-                                subchannel,
+                            .get_or_create(&Dropped {
+                                reason: DropReason::Unrouted,
                             })
                             .inc();
                     }
@@ -210,7 +219,7 @@ impl<E: Spawner + Metrics, S: Sender, R: Receiver<PublicKey = S::PublicKey>> Mux
 
                 // Send the message to the subchannel using non-blocking try_send
                 // to avoid head-of-line blocking when one subchannel is slow.
-                if let Err(e) = sender.try_send((pk.clone(), bytes)) {
+                if let Err(e) = sender.try_send((pk, bytes)) {
                     // Check if the channel is disconnected (receiver dropped)
                     if matches!(e, TrySendError::Closed(_)) {
                         // Remove the route for the subchannel.
@@ -219,9 +228,8 @@ impl<E: Spawner + Metrics, S: Sender, R: Receiver<PublicKey = S::PublicKey>> Mux
                     } else {
                         // Channel is full, drop the message
                         self.dropped
-                            .get_or_create(&DemuxDrop {
-                                peer: pk,
-                                subchannel,
+                            .get_or_create(&Dropped {
+                                reason: DropReason::Full,
                             })
                             .inc();
                         debug!(?subchannel, "subchannel full, dropping message");
@@ -924,6 +932,88 @@ mod tests {
                     _ = context.sleep(Duration::from_millis(10)) => {},
                 }
             }
+        });
+    }
+
+    /// Returns the `mux_dropped_total` count for `reason`, if the series exists.
+    fn dropped(metrics: &str, reason: &str) -> Option<u64> {
+        let prefix = format!("mux_dropped_total{{reason=\"{reason}\"}} ");
+        metrics
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .and_then(|value| value.parse().ok())
+    }
+
+    #[test]
+    fn test_dropped_metric_counts_full_subchannel() {
+        // Messages beyond a subchannel's capacity are counted as dropped (full).
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let (tx, receiver) = mpsc::unbounded_channel();
+            let receiver = MockReceiver {
+                receiver,
+                capacity: NZUsize!(CAPACITY),
+            };
+            let (sender, _) = inert_channel([pk(0)]);
+            let (mux, mut handle) = Muxer::new(context.child("mux"), sender, receiver);
+            mux.start();
+            let (_, mut rx) = handle.register(99).await.unwrap();
+
+            // Queue twice the capacity; only CAPACITY messages fit.
+            for i in 0..CAPACITY * 2 {
+                let mut frame = UInt(99u64).encode().to_vec();
+                frame.push(i as u8);
+                tx.send((pk(1), IoBuf::from(frame))).unwrap();
+            }
+            expect_n_messages(&mut rx, CAPACITY).await;
+
+            let metrics = context.encode();
+            assert_eq!(dropped(&metrics, "Full"), Some(CAPACITY as u64));
+            assert_eq!(dropped(&metrics, "Unrouted"), None);
+        });
+    }
+
+    #[test]
+    fn test_dropped_metric_counts_unrouted_without_backup() {
+        // Messages for an unregistered subchannel with no backup are counted as dropped (unrouted).
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let mut oracle = start_network(context.child("network"));
+
+            let (pk1, mut handle1) = create_peer(&context, &mut oracle, 0).await;
+            let (pk2, _handle2) = create_peer(&context, &mut oracle, 1).await;
+            link_bidirectional(&mut oracle, pk1.clone(), pk2.clone()).await;
+
+            let (tx, _) = handle1.register(1).await.unwrap();
+            send_burst(&mut [tx], CAPACITY);
+            context.sleep(Duration::from_secs(1)).await;
+
+            let metrics = context.encode();
+            assert_eq!(dropped(&metrics, "Unrouted"), Some(CAPACITY as u64));
+            assert_eq!(dropped(&metrics, "Full"), None);
+        });
+    }
+
+    #[test]
+    fn test_dropped_metric_ignores_backup_delivery() {
+        // Messages for an unregistered subchannel accepted by the backup are not dropped.
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let mut oracle = start_network(context.child("network"));
+
+            let (pk1, mut handle1) = create_peer(&context, &mut oracle, 0).await;
+            let (pk2, _handle2, _backup, _) =
+                create_peer_with_backup_and_global_sender(&context, &mut oracle, 1).await;
+            link_bidirectional(&mut oracle, pk1.clone(), pk2.clone()).await;
+
+            // The backup holds CAPACITY messages, so none are dropped.
+            let (tx, _) = handle1.register(1).await.unwrap();
+            send_burst(&mut [tx], CAPACITY);
+            context.sleep(Duration::from_secs(1)).await;
+
+            let metrics = context.encode();
+            assert_eq!(dropped(&metrics, "Unrouted"), None);
+            assert_eq!(dropped(&metrics, "Full"), None);
         });
     }
 
