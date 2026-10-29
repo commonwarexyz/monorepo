@@ -94,10 +94,10 @@ where
     /// `None` selects the latest retained state.
     ///
     /// After a bounded initialization past a prune, or a sync of a range that starts above the
-    /// floor, the selected commit's inactivity floor can be below the retained start. A read of a
+    /// floor, the selected commit's inactivity floor can be below `bounds().start`. A read of a
     /// location between the two that no batch chain holds then returns
-    /// [`crate::journal::Error::ItemPruned`], while a database that retains the location answers
-    /// it. Databases at the same commitment therefore answer reads alike only when each retains
+    /// [`crate::journal::Error::ItemPruned`], while a database that can read the location answers
+    /// it. Databases at the same commitment therefore answer reads alike only when each can read
     /// every operation from its floor onward.
     #[boxed]
     pub async fn init(
@@ -147,7 +147,7 @@ where
 
     /// Get the value at location `loc` in the database.
     ///
-    /// Every database at the same commitment that retains its operations from the inactivity
+    /// Every database at the same commitment that can read its operations from the inactivity
     /// floor onward answers alike, however far it has pruned.
     ///
     /// # Errors
@@ -156,7 +156,8 @@ where
     /// - Returns [`Error::BelowInactivityFloor`] if `loc` is below the inactivity floor.
     /// - Returns [`Error::Journal`] with [`crate::journal::Error::ItemPruned`] if `loc` is at or
     ///   above the inactivity floor and below `self.bounds().start`. Only a database recovered or
-    ///   synced with its floor below its retained start has such locations (see [`Self::init`]).
+    ///   synced with its floor below `self.bounds().start` has such locations (see
+    ///   [`Self::init`]).
     pub async fn get(&self, loc: Location<F>) -> Result<Option<V::Value>, Error<F>> {
         let _timer = self.metrics.get_timer();
         self.metrics.get_calls.inc();
@@ -207,7 +208,7 @@ where
         self.inactivity_floor_loc
     }
 
-    /// Return the retained operation range `[start, end)`.
+    /// Return the readable operation range `[start, end)`.
     pub fn bounds(&self) -> std::ops::Range<Location<F>> {
         let bounds = self.journal.bounds();
         Location::new(bounds.start)..Location::new(bounds.end)
@@ -219,6 +220,7 @@ where
         self.metrics.update(
             bounds.end,
             bounds.start,
+            *self.journal.retained_start(),
             *self.inactivity_floor_loc,
             bounds.end - 1,
         );
@@ -227,7 +229,7 @@ where
     /// Return the inactivity floor declared by the last committed batch, which is the upper bound
     /// on [`Self::prune`]'s `loc`.
     ///
-    /// This logical boundary may precede the retained start in [`Self::bounds`].
+    /// This logical boundary may precede the start of [`Self::bounds`].
     pub const fn sync_boundary(&self) -> Location<F> {
         self.inactivity_floor_loc
     }
@@ -290,7 +292,7 @@ where
     ///   with [`crate::merkle::Error::ElementPruned`] if a required operation or Merkle node has
     ///   been pruned.
     /// - Returns [`Error::NotCommitBoundary`] if `historical_size` is zero or its last operation
-    ///   is retained and is not a commit.
+    ///   is readable and is not a commit.
     #[allow(clippy::type_complexity)]
     #[tracing::instrument(
         name = "qmdb.keyless.db.historical_proof",
@@ -330,7 +332,9 @@ where
     /// Pruning leaves [`Self::get`] and [`Self::get_many`] results unchanged. Proofs by location
     /// still require the requested operations and Merkle nodes to be retained.
     ///
-    /// The retained start in [`Self::bounds`] can remain below `prune_loc`.
+    /// Afterwards [`Self::bounds`] starts at `prune_loc`, unless it already started higher. The
+    /// log may retain operations below `prune_loc` for blob alignment, and a reopened database
+    /// may start at the oldest of them.
     ///
     /// `prune` requires no prior commit. After a crash, the database remains recoverable;
     /// uncommitted operations are not guaranteed to survive.
