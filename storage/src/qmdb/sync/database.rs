@@ -268,7 +268,7 @@ mod tests {
     use commonware_cryptography::{Sha256, sha256::Digest};
     use commonware_parallel::Sequential;
     use commonware_runtime::{
-        Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
+        Metrics as _, Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
     };
     use commonware_utils::{
         NZU16, NZU64, NZUsize, channel::ring, non_empty_range, range::NonEmptyRange, sequence::U64,
@@ -394,6 +394,45 @@ mod tests {
                 .unwrap();
             assert_eq!(db.bounds(), Location::new(30)..Location::new(51));
             assert_eq!(db.root(), root);
+        });
+    }
+
+    /// A sync that reuses local operations releases the blobs below its start, and the gauges
+    /// of the database it returns count what the log still stores.
+    #[test]
+    fn sync_updates_gauges_after_releasing_local_blobs() {
+        deterministic::Runner::default().start(|context| async move {
+            let config = keyless_config("");
+            let values: Vec<u64> = (0..49).collect();
+            let db = keyless_db(context.child("create"), config.clone(), 30, &[&values]).await;
+            let root = db.root();
+            drop(db);
+            let db = sync::sync::<KeylessDb, _>(Config {
+                context: context.child("local"),
+                source: FailSource::<MmrFamily, Op, Digest>::new(),
+                target: Target {
+                    root,
+                    range: non_empty_range!(Location::new(30), Location::new(51)),
+                },
+                max_outstanding_requests: NZUsize!(1),
+                fetch_batch_size: NZU64!(10),
+                apply_batch_size: NZU64!(10),
+                db_config: config.clone(),
+                update_rx: None,
+                finish_rx: None,
+                reached_target_tx: None,
+            })
+            .await
+            .unwrap();
+            assert_eq!(db.bounds(), Location::new(30)..Location::new(51));
+
+            // The log keeps the blob holding location 30, which starts at 28.
+            let metrics = context.encode();
+            assert!(
+                metrics.contains("\nlocal_pruning_boundary 30\n"),
+                "{metrics}"
+            );
+            assert!(metrics.contains("\nlocal_retained 23\n"), "{metrics}");
         });
     }
 
@@ -847,14 +886,15 @@ mod tests {
                 .await
                 .unwrap();
             let (log, boundary) = log.prune(Location::new(30)).await.unwrap();
-            assert_eq!(boundary, Location::new(28));
+            assert_eq!(boundary, Location::new(30));
+            assert_eq!(log.frontier.boundary().0, Location::new(28));
             let root = log.root(0).unwrap();
             let expected = log.pinned_nodes_at(Location::new(30)).await.unwrap();
             drop(log.sync().await.unwrap());
 
-            // A sync journal pruned to 30 still holds operations from boundary 28, so replay
-            // rebuilds the target root and its pins. A sync journal pruned to 35 lacks them.
-            for (start, pins) in [(30, Some(expected)), (35, None)] {
+            // A sync journal that reads from boundary 28 replays its operations to rebuild the
+            // target root and its pins. A sync journal pruned to 30 or to 35 no longer reads them.
+            for (start, prune, pins) in [(30, 28, Some(expected)), (30, 30, None), (35, 35, None)] {
                 let target = Target {
                     root,
                     range: non_empty_range!(Location::new(start), Location::new(50)),
@@ -866,7 +906,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                let (journal, _) = journal.prune(start).await.unwrap();
+                let (journal, _) = journal.prune(prune).await.unwrap();
                 let local = local_pinned_nodes::<MmrFamily, _, Sha256, _>(
                     context.child("local_pins"),
                     &merkle_config(),
@@ -875,7 +915,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                assert_eq!(local, pins, "target start {start}");
+                assert_eq!(local, pins, "target start {start} pruned to {prune}");
                 drop(journal);
             }
         });
