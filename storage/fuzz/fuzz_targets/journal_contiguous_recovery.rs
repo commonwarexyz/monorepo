@@ -65,7 +65,8 @@
 //! `u64` is almost always out of range. `Read` and `Replay` run twice (`Read` skips the clamped
 //! pass on an empty journal): once with the value clamped into the live range, which must take the
 //! success path, and once with the raw value, which exercises the validation path (`ItemPruned`
-//! below the start, `ItemOutOfRange` past the end). `ReopenAtMost` runs once, usually clamped,
+//! below the start, `ItemOutOfRange` past the end). `ReopenAtMost` runs once, usually clamped into
+//! the retained range, which starts below the live range after a prune inside a section, and
 //! occasionally raw.
 
 use arbitrary::{Arbitrary, Unstructured};
@@ -255,6 +256,12 @@ impl Params {
 ///   either the latest append `values[pos]` or an alternate in `candidates[pos]`,
 /// - the recovered size is in `[durable_len, max_size]`,
 /// - the recovered pruning boundary is in `[durable_prune, max_prune]`.
+///
+/// A prune raises the live boundary that `bounds()` reports to the requested position, capped at
+/// the size, even when it removes no section. Only section removals persist, so recovery
+/// restarts at the first retained section, or at an `init_at_size` origin the checkpoint records
+/// inside it. The model pins its pruning bounds to that durable floor. In-cycle reads check
+/// against the live bounds.
 #[derive(Clone, Default)]
 struct Expected {
     /// Guaranteed-durable prefix length. It is also the minimum recovered size.
@@ -300,20 +307,8 @@ impl Expected {
         self.candidates.entry(size_before).or_default().push(item);
     }
 
-    /// Sync pins size, content, and pruning boundary exactly.
-    fn synced(&mut self, bounds: Range<u64>) {
-        self.durable_len = bounds.end;
-        self.max_size = bounds.end;
-        self.durable_prune = bounds.start;
-        self.max_prune = bounds.start;
-
-        // The barrier makes prior truncations durable and every recorded value exact, so no
-        // alternate values remain admissible.
-        self.candidates.clear();
-    }
-
-    /// A completed data barrier (commit, or the sync inside a successful prune) pins size and
-    /// content but not the pruning boundary.
+    /// A completed data barrier pins size and content. The pruning bounds move only through
+    /// [Self::pruned] and [Self::prune_failed].
     fn committed(&mut self, size: u64) {
         self.durable_len = size;
         self.max_size = size;
@@ -345,11 +340,12 @@ impl Expected {
         self.max_size = self.max_size.max(prev_size);
     }
 
-    /// Successful prune durably deletes whole sections, so recovery can never reopen below
-    /// `boundary`. Pin it exactly. (The boundary only moves forward.)
-    fn pruned(&mut self, boundary: u64) {
-        self.durable_prune = boundary;
-        self.max_prune = boundary;
+    /// A successful prune that removed sections durably deletes every section below `floor`, the
+    /// start of the section holding the new boundary, so recovery reopens exactly there. The floor
+    /// only moves forward.
+    fn pruned(&mut self, floor: u64) {
+        self.durable_prune = floor;
+        self.max_prune = floor;
     }
 
     /// Failed prune may have deleted sections (oldest-first) up to `ceiling`, but not certain.
@@ -702,6 +698,11 @@ async fn assert_matches_expected<J: FuzzJournal>(journal: &J, expected: &Expecte
     }
 }
 
+/// The first position of the section holding `pos`.
+const fn section_floor(pos: u64, items_per_section: u64) -> u64 {
+    pos / items_per_section * items_per_section
+}
+
 /// Read the recovered journal back into an `Expected` pinned to exactly that state.
 async fn to_expected<J: FuzzJournal>(journal: &J) -> Expected {
     let bounds = journal.bounds();
@@ -868,7 +869,7 @@ async fn run_ops<J: FuzzJournal>(
 
             JournalOperation::Sync => match journal.sync().await {
                 Ok(journal) => {
-                    expected.synced(journal.bounds());
+                    expected.committed(journal.bounds().end);
                     journal
                 }
                 Err(err) => {
@@ -934,57 +935,58 @@ async fn run_ops<J: FuzzJournal>(
 
             JournalOperation::ReopenAtMost { size } => {
                 let bounds = journal.bounds();
-                if bounds.is_empty() {
-                    journal
-                } else {
-                    // Usually clamp to a valid retained target. Occasionally pass the raw value to
-                    // exercise the validation paths.
-                    let use_raw_target = *size % 8 == 0;
-                    let target = if use_raw_target {
-                        *size
-                    } else {
-                        bounds.start + (*size % (bounds.end - bounds.start + 1))
-                    };
 
-                    // Establish the pre-cap durable image and release its owner before recovery.
-                    let synced = match journal.sync().await {
-                        Ok(journal) => journal,
-                        Err(_) => return,
-                    };
-                    expected.committed(bounds.end);
-                    drop(synced);
-                    match J::init_at_most(ctx.child("capped"), cfg.clone(), target).await {
-                        Ok(journal) => {
-                            assert_eq!(
-                                journal.bounds().end,
-                                target.min(bounds.end),
-                                "bounded initialization landed off its cap"
-                            );
-                            expected.reopened(journal.bounds().end);
-                            journal
-                        }
-                        // Any error ends the cycle. Validation errors reject before
-                        // mutating and are only possible for a raw target, so seeing one for
-                        // a clamped target is a bug. Any other error
-                        // may have interrupted the truncation and lost data above `target`,
-                        // so lower durable_len conservatively.
-                        Err(e @ Error::ItemPruned(_)) => {
-                            assert!(
-                                use_raw_target,
-                                "initialize at clamped retained target {target} (bounds [{}, {})) \
-                                 returned {e:?}",
-                                bounds.start, bounds.end
-                            );
-                            return;
-                        }
-                        Err(err) => {
-                            assert!(
-                                !matches!(err, Error::Corruption(_)),
-                                "initialization reported corruption mid-cycle: {err:?}"
-                            );
-                            expected.initialization_failed(target.min(bounds.end), bounds.end);
-                            return;
-                        }
+                // A reopen starts at the oldest retained position, which a prune inside a section
+                // leaves below the live boundary. Within a cycle the model's pruning floor is
+                // exactly that position.
+                let retained_start = expected.durable_prune;
+
+                // Usually clamp to a valid retained target, which may sit below the live
+                // boundary. Occasionally pass the raw value to exercise the validation paths.
+                let use_raw_target = *size % 8 == 0;
+                let target = if use_raw_target {
+                    *size
+                } else {
+                    retained_start + (*size % (bounds.end - retained_start + 1))
+                };
+
+                // Establish the pre-cap durable image and release its owner before recovery.
+                let synced = match journal.sync().await {
+                    Ok(journal) => journal,
+                    Err(_) => return,
+                };
+                expected.committed(bounds.end);
+                drop(synced);
+                match J::init_at_most(ctx.child("capped"), cfg.clone(), target).await {
+                    Ok(journal) => {
+                        assert_eq!(
+                            journal.bounds(),
+                            retained_start..target.min(bounds.end),
+                            "bounded initialization landed off its retained start or cap"
+                        );
+                        expected.reopened(journal.bounds().end);
+                        journal
+                    }
+                    // Any error ends the cycle. Validation errors reject before mutating, and
+                    // only a target below the retained start is invalid, so seeing one for any
+                    // other target is a bug. Any other error may have interrupted the truncation
+                    // and lost data above `target`, so lower durable_len conservatively.
+                    Err(e @ Error::ItemPruned(_)) => {
+                        assert!(
+                            target < retained_start,
+                            "initialize at retained target {target} (retained [{retained_start}, \
+                             {})) returned {e:?}",
+                            bounds.end
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        assert!(
+                            !matches!(err, Error::Corruption(_)),
+                            "initialization reported corruption mid-cycle: {err:?}"
+                        );
+                        expected.initialization_failed(target.min(bounds.end), bounds.end);
+                        return;
                     }
                 }
             }
@@ -1004,26 +1006,32 @@ async fn run_ops<J: FuzzJournal>(
                 *faults.write() = params.fault_config();
                 match result {
                     Ok((journal, pruned)) => {
-                        // The boundary only moves forward, and the returned bool's contract
-                        // (true iff items were pruned) must match the observed move.
+                        // The live boundary moves to the requested position capped at the size,
+                        // never backward, whether or not a section was removed.
                         let new_boundary = journal.bounds().start;
-                        assert!(
-                            new_boundary >= boundary,
-                            "prune moved boundary backward {boundary} -> {new_boundary}"
-                        );
+                        let want = boundary.max((*min_pos).min(size));
                         assert_eq!(
-                            pruned,
-                            new_boundary != boundary,
+                            new_boundary, want,
+                            "prune to {min_pos} moved boundary {boundary} -> {new_boundary}"
+                        );
+
+                        // The returned bool reports removed sections. A prune removes sections
+                        // exactly when the new boundary's section starts past the old one's.
+                        let floor = section_floor(new_boundary, params.items_per_section);
+                        let removed = floor > section_floor(boundary, params.items_per_section);
+                        assert_eq!(
+                            pruned, removed,
                             "prune returned {pruned} with boundary {boundary} -> {new_boundary}"
                         );
 
-                        // A completed prune syncs and awaits all buffered data before removing
-                        // any blob, so it pins the pre-prune size and content like a commit. A
-                        // no-op prune performs no sync and leaves the durable bounds unchanged.
+                        // A prune that removes sections syncs and awaits all buffered data first,
+                        // so it pins the pre-prune size and content like a commit, and the durable
+                        // floor moves to the new boundary's section. A prune that removes nothing
+                        // performs no sync and leaves the durable bounds unchanged.
                         if pruned {
                             expected.committed(size);
+                            expected.pruned(floor);
                         }
-                        expected.pruned(new_boundary);
                         journal
                     }
                     Err(err) => {
@@ -1032,15 +1040,13 @@ async fn run_ops<J: FuzzJournal>(
                             "prune reported corruption mid-cycle: {err:?}"
                         );
 
-                        // A failed prune advances the boundary at most to the section floor.
-                        // Removals run oldest-first, so a remove fault can strand the boundary
-                        // at any blob boundary up to it (or leave it unmoved when the failure
-                        // preceded every removal). The instance is consumed, so the cycle ends
-                        // here as a crash with the boundary anywhere in that range.
-                        let capped = (*min_pos).min(size);
-                        let section_floor =
-                            capped / params.items_per_section * params.items_per_section;
-                        expected.prune_failed(section_floor);
+                        // A failed prune advances the recovered boundary at most to the section
+                        // floor. Removals run oldest-first, so a remove fault can strand the
+                        // boundary at any blob boundary up to it (or leave it unmoved when the
+                        // failure preceded every removal). The instance is consumed, so the cycle
+                        // ends here as a crash with the boundary anywhere in that range.
+                        let ceiling = section_floor((*min_pos).min(size), params.items_per_section);
+                        expected.prune_failed(ceiling);
                         return;
                     }
                 }
@@ -1336,7 +1342,7 @@ where
         assert_eq!(pos, size);
         expected.appended(sentinel.clone());
         let journal = journal.sync().await.expect("final sync");
-        expected.synced(journal.bounds());
+        expected.committed(journal.bounds().end);
         drop(journal);
 
         // Reopen and confirm the synced sentinel survived the restart.
@@ -1504,6 +1510,131 @@ mod tests {
                 retention_rate: probability!(0.5),
                 mode: deterministic::PartialWriteMode::Prefix,
             },
+        );
+    }
+
+    /// A bounded reopen accepts every cap from the oldest retained position, including caps below
+    /// the live boundary and caps chosen while no position is readable, and rejects a cap below
+    /// the oldest retained position without changing the journal.
+    fn regression_bounded_reopen_below_boundary<J: FuzzJournal + Send + 'static>(
+        partition: &'static str,
+    ) where
+        J::Config: Send,
+    {
+        let params = Params {
+            items_per_section: 4,
+            ..regression_params(deterministic::WriteConfig {
+                failure_rate: probability!(0.0),
+                retention_rate: probability!(0.0),
+                mode: deterministic::PartialWriteMode::Prefix,
+            })
+        };
+        let appends: Vec<_> = (0u8..6)
+            .map(|value| JournalOperation::Append {
+                value: [value; ITEM_SIZE],
+            })
+            .collect();
+
+        // Pruning to 3 removes no section, so positions 0 through 2 are retained but unreadable.
+        // The clamped cap is 2, below the live boundary.
+        let mut ops = appends.clone();
+        ops.extend([
+            JournalOperation::Prune { min_pos: 3 },
+            JournalOperation::ReopenAtMost { size: 2 },
+            JournalOperation::Read { pos: 1 },
+        ]);
+        let expected = assert_recovery::<J>(partition, params, ops);
+        assert_eq!((expected.durable_prune, expected.max_prune), (0, 0));
+        assert_eq!((expected.durable_len, expected.max_size), (2, 2));
+
+        // Pruning to 6 removes the first section and leaves no position readable, while positions
+        // 4 and 5 are retained. The clamped cap is 5.
+        let mut ops = appends.clone();
+        ops.extend([
+            JournalOperation::Prune { min_pos: 6 },
+            JournalOperation::ReopenAtMost { size: 1 },
+            JournalOperation::Read { pos: 4 },
+        ]);
+        let expected = assert_recovery::<J>(partition, params, ops);
+        assert_eq!((expected.durable_prune, expected.max_prune), (4, 4));
+        assert_eq!((expected.durable_len, expected.max_size), (5, 5));
+
+        // The raw cap 0 is below the oldest retained position 4. The rejection ends the cycle
+        // before the append and leaves both retained positions in place.
+        let mut ops = appends;
+        ops.extend([
+            JournalOperation::Prune { min_pos: 6 },
+            JournalOperation::ReopenAtMost { size: 0 },
+            JournalOperation::Append {
+                value: [6; ITEM_SIZE],
+            },
+        ]);
+        let expected = assert_recovery::<J>(partition, params, ops);
+        assert_eq!((expected.durable_prune, expected.max_prune), (4, 4));
+        assert_eq!((expected.durable_len, expected.max_size), (6, 6));
+    }
+
+    #[test]
+    fn fixed_bounded_reopen_below_boundary() {
+        regression_bounded_reopen_below_boundary::<FixedJournal<deterministic::Context, Item>>(
+            "fixed_bounded_reopen_below_boundary",
+        );
+    }
+
+    #[test]
+    fn variable_bounded_reopen_below_boundary() {
+        regression_bounded_reopen_below_boundary::<VariableJournal<deterministic::Context, Item>>(
+            "variable_bounded_reopen_below_boundary",
+        );
+    }
+
+    /// A prune inside the oldest section raises the live boundary without removing a section, so
+    /// recovery restores the section start. A later prune past the section removes it and moves
+    /// the recovered boundary to the next section.
+    fn regression_prune_within_section<J: FuzzJournal + Send + 'static>(partition: &'static str)
+    where
+        J::Config: Send,
+    {
+        let params = Params {
+            items_per_section: 4,
+            ..regression_params(deterministic::WriteConfig {
+                failure_rate: probability!(0.0),
+                retention_rate: probability!(0.0),
+                mode: deterministic::PartialWriteMode::Prefix,
+            })
+        };
+        let mut ops: Vec<_> = (0u8..6)
+            .map(|value| JournalOperation::Append {
+                value: [value; ITEM_SIZE],
+            })
+            .collect();
+        ops.extend([
+            JournalOperation::Prune { min_pos: 1 },
+            JournalOperation::Sync,
+            JournalOperation::Read { pos: 0 },
+        ]);
+        let expected = assert_recovery::<J>(partition, params, ops.clone());
+        assert_eq!((expected.durable_prune, expected.max_prune), (0, 0));
+
+        ops.extend([
+            JournalOperation::Prune { min_pos: 5 },
+            JournalOperation::Sync,
+        ]);
+        let expected = assert_recovery::<J>(partition, params, ops);
+        assert_eq!((expected.durable_prune, expected.max_prune), (4, 4));
+    }
+
+    #[test]
+    fn fixed_prune_within_section() {
+        regression_prune_within_section::<FixedJournal<deterministic::Context, Item>>(
+            "fixed_prune_within_section",
+        );
+    }
+
+    #[test]
+    fn variable_prune_within_section() {
+        regression_prune_within_section::<VariableJournal<deterministic::Context, Item>>(
+            "variable_prune_within_section",
         );
     }
 
