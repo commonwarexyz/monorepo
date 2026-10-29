@@ -303,8 +303,10 @@ fn fuzz(input: FuzzInput) {
 
                 FuzzOperation::PageCache { data, offset } => {
                     // Use a second blob to compete for space in the shared page cache. Its pages
-                    // can evict pages cached by the writer in `append_buffer`. Dropping the second
-                    // writer retires its pages for later reclamation.
+                    // can evict pages cached by the writer in `append_buffer`. After checking the
+                    // bytes it reads back, prune the second blob at the offset and read it from its
+                    // start, so pruned pages stay out of the cache when the read fetches them.
+                    // Dropping the second writer retires its pages for later reclamation.
                     if let Some(ref cache) = cache_ref {
                         let Ok((blob, size)) =
                             context.open("test_partition", b"page_cache_blob").await
@@ -322,6 +324,7 @@ fn fuzz(input: FuzzInput) {
                         let Ok(writer) = writer.sync().await else {
                             return;
                         };
+                        let bound = u64::from(offset);
                         let offset = usize::from(offset) % data.len().max(1);
                         let len = (data.len() - offset).min(MAX_SIZE);
                         let read = writer
@@ -329,6 +332,9 @@ fn fuzz(input: FuzzInput) {
                             .await
                             .unwrap();
                         assert_eq!(read.coalesce().as_ref(), &data[offset..offset + len]);
+                        writer.prune(bound);
+                        let len = writer.size().min(Widen::widen(MAX_SIZE)) as usize;
+                        let _ = writer.read_at(0, len).await;
                     }
                 }
 
