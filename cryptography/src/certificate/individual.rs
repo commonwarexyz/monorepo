@@ -9,8 +9,11 @@
 pub mod mocks;
 
 use crate::{
-    Signature, Signer, Verifier as _,
-    certificate::{AssemblyError, Attestation, Namespace, Scheme, Signers, Subject, Verification},
+    Digest, Signature, Signer, Verifier as _,
+    certificate::{
+        Aggregator, AssemblyError, Attestation, Item, Namespace, Scheme, Signers, Subject,
+        Verification, list_signatures, listed_codec_config, max_listed_size, stage_listed,
+    },
 };
 #[cfg(not(feature = "std"))]
 use alloc::{collections::BTreeSet, vec::Vec};
@@ -275,6 +278,65 @@ impl<P: crate::PublicKey, K: Signer, N: Namespace> Generic<P, K, N> {
     /// Only use this when decoding data from trusted local storage, not adversarial inputs.
     pub const fn certificate_codec_config_unbounded() -> <Certificate<K::Signature> as Read>::Cfg {
         u32::MAX as usize
+    }
+
+    /// Lists the signatures of attestations over any subjects, in input order.
+    pub fn aggregate<'a, S, I>(
+        &self,
+        attestations: NonEmpty<I>,
+    ) -> Result<Vec<Lazy<K::Signature>>, AssemblyError>
+    where
+        S: Scheme<Signature = K::Signature>,
+        I: Iterator<Item = &'a Attestation<S>>,
+    {
+        list_signatures(self.participants.len(), attestations)
+    }
+
+    /// Verifies attestations and aggregates over any subjects one signature at a time, and returns
+    /// one verdict per item.
+    ///
+    /// Listed signatures equal to their term's known attestation are not verified again.
+    pub fn verify_aggregates<'a, S, R, D>(
+        &self,
+        _rng: &mut R,
+        items: &[Item<'_, 'a, S, D>],
+    ) -> Vec<bool>
+    where
+        S: Aggregator<Signature = K::Signature, Aggregate = Vec<Lazy<K::Signature>>>,
+        S::Subject<'a, D>: Subject<Namespace = N>,
+        R: CryptoRng,
+        D: Digest,
+    {
+        items
+            .iter()
+            .map(|item| {
+                stage_listed(
+                    self.participants.len(),
+                    item,
+                    |signer, subject, signature| {
+                        self.participants
+                            .value(signer.into())
+                            .is_some_and(|public_key| {
+                                public_key.verify(
+                                    subject.namespace(&self.namespace),
+                                    &subject.message(),
+                                    signature,
+                                )
+                            })
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// Returns the maximum encoded size of an aggregate over at most `terms` terms.
+    pub fn max_aggregate_size(terms: u32) -> usize {
+        max_listed_size(terms, <K::Signature as FixedSize>::SIZE)
+    }
+
+    /// Returns the configuration that decodes an aggregate over at most `terms` terms.
+    pub fn aggregate_codec_config(terms: u32) -> <Vec<Lazy<K::Signature>> as Read>::Cfg {
+        listed_codec_config(terms)
     }
 }
 
