@@ -53,6 +53,52 @@ macro_rules! impl_certificate_secp256r1 {
             $faults,
             $crate::secp256r1::standard::PrivateKey
         );
+
+        impl<P: $crate::PublicKey> $crate::certificate::Aggregator for Scheme<P> {
+            type Aggregate =
+                Vec<commonware_codec::types::lazy::Lazy<$crate::secp256r1::standard::Signature>>;
+
+            fn aggregate<'a, I>(
+                &self,
+                attestations: commonware_utils::iter::NonEmpty<I>,
+            ) -> Result<Self::Aggregate, $crate::certificate::AssemblyError>
+            where
+                I: Iterator<Item = &'a $crate::certificate::Attestation<Self>>,
+            {
+                self.generic.aggregate::<Self, _>(attestations)
+            }
+
+            fn verify_aggregates<R, D>(
+                &self,
+                rng: &mut R,
+                items: &[$crate::certificate::Item<'_, '_, Self, D>],
+                _strategy: &impl commonware_parallel::Strategy,
+            ) -> Vec<bool>
+            where
+                R: rand_core::CryptoRng,
+                D: $crate::Digest,
+            {
+                self.generic.verify_aggregates(rng, items)
+            }
+
+            fn max_aggregate_size(terms: u32) -> usize {
+                $crate::certificate::individual::Generic::<
+                    P,
+                    $crate::secp256r1::standard::PrivateKey,
+                    $namespace,
+                >::max_aggregate_size(terms)
+            }
+
+            fn aggregate_codec_config(
+                terms: u32,
+            ) -> <Self::Aggregate as commonware_codec::Read>::Cfg {
+                $crate::certificate::individual::Generic::<
+                    P,
+                    $crate::secp256r1::standard::PrivateKey,
+                    $namespace,
+                >::aggregate_codec_config(terms)
+            }
+        }
     };
 }
 
@@ -62,6 +108,57 @@ mod tests {
         impl_certificate_secp256r1,
         crate::secp256r1::standard::PrivateKey
     );
+
+    use crate::certificate::{
+        Aggregator as _, Term,
+        aggregator_tests::{Suite, malformed},
+    };
+
+    fn indexed_subject(index: usize) -> TestSubject {
+        TestSubject {
+            message: Bytes::from(format!("subject {index}")),
+        }
+    }
+
+    #[test]
+    fn test_aggregator_suite() {
+        let (schemes, verifier) = setup_signers(&mut test_rng(), 5);
+        Suite {
+            schemes: &schemes,
+            verifier: &verifier,
+            subject: indexed_subject,
+            unique: false,
+        }
+        .run();
+    }
+
+    /// A malformed listed signature fails its aggregate, whether or not its term is known.
+    #[test]
+    fn test_aggregate_rejects_malformed_listed_signature() {
+        let mut rng = test_rng();
+        let (schemes, verifier) = setup_signers(&mut rng, 4);
+        let attestations: Vec<_> = schemes
+            .iter()
+            .enumerate()
+            .map(|(i, scheme)| scheme.sign::<Sha256Digest>(indexed_subject(i)).unwrap())
+            .collect();
+        let mut terms: Vec<Term<'_, TestScheme, Sha256Digest>> = attestations
+            .iter()
+            .enumerate()
+            .map(|(i, attestation)| Term {
+                signer: attestation.signer,
+                subject: indexed_subject(i),
+                known: None,
+            })
+            .collect();
+        let mut aggregate = verifier.aggregate(non_empty![@&attestations]).unwrap();
+        assert!(verifier.verify_aggregate(&mut rng, &terms, &aggregate, &Sequential));
+
+        aggregate[1] = malformed::<TestScheme>();
+        assert!(!verifier.verify_aggregate(&mut rng, &terms, &aggregate, &Sequential));
+        terms[1].known = Some(&attestations[1]);
+        assert!(!verifier.verify_aggregate(&mut rng, &terms, &aggregate, &Sequential));
+    }
 
     #[cfg(feature = "arbitrary")]
     mod conformance {
