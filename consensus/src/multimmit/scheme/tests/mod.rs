@@ -69,9 +69,7 @@ use commonware_cryptography::{
 };
 use commonware_cryptography_fn_dsa::FnDsa512;
 use commonware_parallel::{Rayon, Sequential};
-use commonware_utils::{
-    Faults as _, N5f1, NZUsize, Participant, TestRng, faults::N5f1Nullification, test_rng,
-};
+use commonware_utils::{Faults as _, N5f1, NZUsize, Participant, TestRng, test_rng};
 use fixture::{
     Fixture, NAMESPACE, PARTICIPANTS, SEED, assert_expanded_artifacts, corrupt_tail, malformed,
     other_verifier,
