@@ -111,6 +111,51 @@ pub(crate) type TestManager = SimManager<TestPublicKey, deterministic::Context>;
 pub(crate) type TestMailbox = orchestrator::Mailbox<TestBlock>;
 pub(crate) type TestMarshalMailbox = MarshalMailbox<TestScheme, TestMarshalVariant>;
 
+/// Pairs a test block with its digest.
+pub(crate) fn ready(block: impl Into<Arc<TestBlock>>) -> Digested<TestBlock> {
+    let block = block.into();
+    let digest = block.digest();
+    Digested::precomputed(block, digest)
+}
+
+/// Returns a branch ending at the highest of `blocks`, with each block's digest and its parent's
+/// resident. The branch owns a copy of each body and each acquisition returns a fresh copy, so
+/// it shares no body with its caller.
+pub(crate) fn blocks(
+    blocks: impl IntoIterator<Item = Digested<TestBlock>>,
+) -> marshal::blocks::Blocks<TestBlock> {
+    let mut digests = BTreeMap::new();
+    let mut bodies = BTreeMap::new();
+    for block in blocks {
+        if let Some(height) = block.height().previous() {
+            digests.insert(height, block.parent());
+        }
+        digests.insert(block.height(), block.digest());
+        bodies.insert(block.height(), block.inner().clone());
+    }
+    let tip = bodies
+        .last_key_value()
+        .map_or(Height::zero(), |(height, _)| *height);
+    let bodies = Arc::new(bodies);
+    marshal::blocks::Blocks::new(
+        tip,
+        NZUsize!(8),
+        move |height| digests.get(&height).copied(),
+        move |height| {
+            let block = bodies.get(&height).cloned();
+            async move { block.map(ready) }
+        },
+    )
+}
+
+/// Pairs `parent` with a branch that ends at it and holds no other block.
+pub(crate) fn ancestry(parent: Digested<TestBlock>) -> marshal::blocks::Ancestry<TestBlock> {
+    marshal::blocks::Ancestry {
+        blocks: blocks([parent.clone()]),
+        parent,
+    }
+}
+
 #[derive(Clone, Copy, Debug, thiserror::Error)]
 #[error("peer set unavailable")]
 pub(crate) struct TrackFailed;
