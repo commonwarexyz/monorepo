@@ -7,15 +7,17 @@
 //! [`ValidatorCommand::Observe`].
 
 use super::{
-    capability::{Capabilities, Capability, ChainCommand, ObservedBlock, ValidatorCommand},
+    capability::{
+        Capabilities, Capability, ChainCommand, ObservedBlock, ValidatorAnchor, ValidatorCommand,
+    },
     da::{DaChoice, DaState},
-    durability::SignRequest,
+    durability::{OrdinaryCarry, SignRequest},
     producer::ProducerState,
     signing::{ReservationBook, ReservationError},
     verification::Observation,
 };
 use crate::{
-    Epochable as _,
+    Epochable as _, History,
     multimmit::{
         config::{EpochState, Profile, ProposalPolicy, Role},
         scheme::Scheme,
@@ -27,7 +29,47 @@ use crate::{
     types::{Epoch, Height, Participant, View},
 };
 use commonware_cryptography::{Digest, Hasher};
-use std::{ops::Bound, sync::Arc};
+use std::{collections::BTreeMap, ops::Bound, sync::Arc};
+
+/// Walk to the epoch genesis or join an exact branch at the plane's retired height.
+pub(super) fn parent_history<D: Digest>(
+    mut block: BlockRef<D>,
+    anchor: BlockRef<D>,
+    prefixes: Option<&BTreeMap<BlockRef<D>, History<D>>>,
+    previous: impl Fn(BlockRef<D>) -> Option<BlockRef<D>>,
+) -> History<D> {
+    // Leave the last block for the prefix lookup.
+    let mut commitments = Vec::new();
+    while block.height() > anchor.height() {
+        let Some(parent) = previous(block) else {
+            break;
+        };
+        commitments.push(block.digest());
+        block = parent;
+    }
+
+    // A certificate fixes the voting anchor. A pending validation can still
+    // reach a different block at the same height.
+    //
+    //     G +-- L1 (certified)
+    //       +-- R1 -- R2 -- R3 (pending)
+    let anchored = if let Some(prefix) = prefixes.and_then(|branches| branches.get(&block)) {
+        if commitments.is_empty() {
+            return prefix.clone();
+        }
+        commitments.extend(prefix.commitments().iter().rev().copied());
+        prefix.is_anchored()
+    } else {
+        commitments.push(block.digest());
+        prefixes.is_none() && block == anchor
+    };
+    commitments.reverse();
+    if anchored {
+        History::anchored(commitments)
+    } else {
+        History::suffix(commitments)
+    }
+}
 
 /// The greatest known, DA-certified, and locally DA-voted heights on one chain.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -257,11 +299,28 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
         forwards
     }
 
+    /// Capture the links a plane will lose when it settles this height.
+    pub(super) fn validator_anchor<H: Hasher<Digest = D>>(
+        &self,
+        block: BlockRef<D>,
+        carry: &OrdinaryCarry<S, D>,
+    ) -> ValidatorAnchor<D> {
+        let da = &self.da.chains[block.chain().index()];
+        let mut prefixes = BTreeMap::new();
+        for tip in std::iter::once(block).chain(da.branches_at(block.height())) {
+            prefixes
+                .entry(tip)
+                .or_insert_with(|| self.parent_history::<H>(tip, carry));
+        }
+        ValidatorAnchor { block, prefixes }
+    }
+
     /// Prunes chain work made obsolete by a durably recorded DA certificate.
     pub(crate) fn compact_certified<H: Hasher<Digest = D>>(
         &mut self,
         certificate: &DaCertificate<S, D>,
         retired: Height,
+        carry: &OrdinaryCarry<S, D>,
     ) -> Result<(), ChainError> {
         let block = certificate.block_ref::<H>();
         let applied = self
@@ -274,8 +333,10 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
             return Err(ChainError::Context);
         }
 
+        // Retirement drops observed parent links, including headers still awaiting validation.
         let window = self.pipeline_window(block.chain());
         self.da.install_certificate(block, certificate.clone())?;
+        let anchor = self.validator_anchor::<H>(block, carry);
         self.da.retire(block, retired, window);
         if let Some(producer) = self
             .producer
@@ -295,7 +356,7 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
         // tracks this durable retirement.
         self.capabilities.push(Capability::Validator(
             block.chain(),
-            ValidatorCommand::AnchorAdvanced(block),
+            ValidatorCommand::AnchorAdvanced(anchor),
         ));
         self.emit_validator_chosen(block.chain());
         Ok(())

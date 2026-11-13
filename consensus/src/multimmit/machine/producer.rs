@@ -9,11 +9,12 @@
 
 use super::{
     capability::{AppJob, Capability, TimerCommand},
-    chain::{ChainError, ChainState},
-    durability::SignRequest,
+    chain::{ChainError, ChainState, parent_history},
+    durability::{OrdinaryCarry, SignRequest},
     job::{Generation, IdSequence, Issued, SequenceId},
 };
 use crate::{
+    History,
     multimmit::{
         scheme::Scheme,
         types::{BlockRef, CertificateId, ChainId, Context, TransactionBlockHeader},
@@ -343,6 +344,45 @@ impl<D: Digest> ProducerState<D> {
 }
 
 impl<S: Scheme, D: Digest> ChainState<S, D> {
+    /// Snapshot the producer branch for a build, a custody check or a recovered payload.
+    pub(super) fn parent_history<H: Hasher<Digest = D>>(
+        &self,
+        parent: BlockRef<D>,
+        carry: &OrdinaryCarry<S, D>,
+    ) -> History<D> {
+        let chain = parent.chain();
+        let da = &self.da.chains[chain.index()];
+        parent_history(parent, self.da.genesis[chain.index()], None, |block| {
+            if let Some(previous) = da.parent_of(block) {
+                return Some(previous);
+            }
+
+            // A prepared parent may still be awaiting custody. The queue begins
+            // immediately above the last produced header.
+            let producer = self.producer.as_ref().filter(|p| p.chain == chain)?;
+            let height = block.height();
+            let header = if height > producer.produced.height() {
+                let index = height.get() - producer.produced.height().get() - 1;
+                &producer.prepared.get(usize::try_from(index).ok()?)?.header
+            } else {
+                // Certification can retire a producer header before the ordered
+                // floor releases it from this epoch's carry ledger.
+                producer
+                    .headers
+                    .get(&height)
+                    .or_else(|| carry.produced_at(height).map(|entry| entry.header()))
+                    .or_else(|| {
+                        self.imported
+                            .as_ref()?
+                            .produced
+                            .get(&(chain, height))
+                            .map(|(header, _)| header)
+                    })?
+            };
+            (header.block_ref::<H>() == block).then(|| header.parent_ref())
+        })
+    }
+
     /// Returns the own chain's production state, if this node produces. `finalized` is the
     /// highest final block height finality reported, by chain index.
     pub(crate) fn producer_status<H: Hasher<Digest = D>>(

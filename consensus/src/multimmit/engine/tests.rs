@@ -605,6 +605,7 @@ async fn produce_one_block(
     link_all(&oracle, &committee.identities).await;
     let application = MockApplication::new();
     application.permit_builds(1);
+    let log = application.log();
     let mut engine = Box::pin(launch(
         context,
         &oracle,
@@ -632,6 +633,14 @@ async fn produce_one_block(
             && inspection.pending_barrier().is_none()
             && inspection.verification_jobs().is_empty()
         {
+            // The build and its custody check select the same genesis header.
+            let log = log.lock();
+            let parent = log.builds[0].0.parent();
+            for history in [&log.first_proposal, &log.first_verification] {
+                let history = history.as_ref().expect("application must receive history");
+                assert!(history.is_anchored());
+                assert_eq!(history.commitments().as_ref(), &[parent]);
+            }
             return inspection;
         }
     }
@@ -804,8 +813,17 @@ fn recovery_verification_precedes_actor_construction_and_dependent_effects() {
                 panic!("the recovered engine must not start before checking application custody");
             },
         }
-        assert_eq!(application_log.lock().verifications, requirements);
-        assert_eq!(application_log.lock().proposed, 0);
+        {
+            let log = application_log.lock();
+            assert_eq!(log.verifications, requirements);
+            assert_eq!(log.proposed, 0);
+            let history = log.first_verification.as_ref().unwrap();
+            assert!(history.is_anchored());
+            assert_eq!(
+                history.commitments().as_ref(),
+                &[requirements[0].0.parent()]
+            );
+        }
         select! {
             _ = &mut starting => {
                 panic!("the recovered engine must not cross the pending application custody fence");

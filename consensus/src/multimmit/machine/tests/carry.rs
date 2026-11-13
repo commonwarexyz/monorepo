@@ -724,6 +724,33 @@ fn exhausted_carry_probes_a_recent_vqc_exit_and_resumes_on_its_lqc() {
 }
 
 #[test]
+fn recovery_history_uses_retired_producer_headers() {
+    // The certificate retires both earlier blocks from the live producer.
+    let profile = finite_profile(Role::Validator(Participant::new(0)), 10, true, Some(3));
+    let genesis = profile.protocol().genesis().tips()[0];
+    let (mut machine, _) = start_profile(profile.clone());
+    let [one, two, three] = produce_run(&mut machine, [b"one", b"two", b"three"], false);
+    let restored = TestMachine::restore(profile, machine.checkpoint_cut().unwrap()).unwrap();
+
+    // Only the third payload needs custody, but its history reaches genesis through
+    // the retained certificate and the first header in the carry ledger.
+    let requirements = restored.recovered_payloads();
+    assert_eq!(requirements.len(), 1);
+    let (context, body) = requirements[0];
+    assert_eq!(context.header(body), *three.header());
+    let history = restored.parent_history(context.header(body).parent_ref());
+    assert_eq!(
+        history.commitments().as_ref(),
+        &[
+            genesis.digest(),
+            one.header().digest::<Sha256>(),
+            two.header().digest::<Sha256>(),
+        ]
+    );
+    assert!(history.is_anchored());
+}
+
+#[test]
 fn full_carry_horizon_pauses_only_ordinary_data_until_finality() {
     let profile = finite_profile(Role::Validator(Participant::new(0)), 10, true, Some(2));
     let epoch = profile.protocol().epoch();

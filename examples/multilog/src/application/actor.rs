@@ -407,7 +407,7 @@ mod tests {
     use commonware_actor::Feedback;
     use commonware_broadcast::buffered;
     use commonware_consensus::{
-        Automaton as _, Epochable as _, Relay as _, Reporter as _,
+        Automaton as _, Epochable as _, History, Relay as _, Reporter as _,
         multimmit::{
             Artifact,
             marshal::{self, LqcVerifier, OutputIndex, Update},
@@ -583,8 +583,7 @@ mod tests {
         async fn propose_in(&mut self, context: Context<Sha256Digest>) -> BlockRef<Sha256Digest> {
             let body = self
                 .mailbox
-                .propose(context)
-                .await
+                .propose(context, History::suffix([context.parent()]))
                 .await
                 .expect("proposal must be answered");
             reference(context, body)
@@ -683,8 +682,7 @@ mod tests {
             let block_context = harness.context(0);
             let body = harness
                 .mailbox
-                .propose(block_context)
-                .await
+                .propose(block_context, History::anchored([block_context.parent()]))
                 .await
                 .expect("proposal must be answered");
             let reference = reference(block_context, body);
@@ -700,7 +698,14 @@ mod tests {
             // Every verification subscribes to marshal's durable copy. Waits on this node's own
             // blocks are not recorded.
             for _ in 0..2 {
-                let verdict = harness.mailbox.verify(block_context, body).await.await;
+                let verdict = harness
+                    .mailbox
+                    .verify(
+                        block_context,
+                        body,
+                        History::anchored([block_context.parent()]),
+                    )
+                    .await;
                 assert_eq!(verdict, Ok(true));
             }
             assert_eq!(metric(&context, "application_verify_body_wait_count"), 0);
@@ -725,7 +730,11 @@ mod tests {
                 Body::junk(11, block_context, BODY_SIZE),
             ));
             let body = block.header().body_digest();
-            let mut verdict = harness.mailbox.verify(block_context, body).await;
+            let mut verdict = harness.mailbox.verify(
+                block_context,
+                body,
+                History::anchored([block_context.parent()]),
+            );
             select! {
                 _ = &mut verdict => panic!("verification must wait for the block"),
                 _ = context.sleep(Duration::from_secs(1)) => {},
@@ -747,12 +756,12 @@ mod tests {
 
             // A verification of a block that never arrives fills marshal's subscription table.
             let remote = harness.context(1);
-            let first = harness.mailbox.verify(remote, Sha256::hash(&[b"missing"])).await;
+            let first = harness.mailbox.verify(remote, Sha256::hash(&[b"missing"]), History::anchored([remote.parent()]));
             context.sleep(Duration::from_millis(10)).await;
 
             // A second verification stays pending while the table is busy.
             let block = Arc::new(Block::from_context(remote, Body::junk(11, remote, BODY_SIZE)));
-            let mut verdict = harness.mailbox.verify(remote, block.header().body_digest()).await;
+            let mut verdict = harness.mailbox.verify(remote, block.header().body_digest(), History::anchored([remote.parent()]));
             select! {
                 _ = &mut verdict => panic!("a busy subscriber table must leave verification pending"),
                 _ = context.sleep(Duration::from_millis(50)) => {},
@@ -776,7 +785,11 @@ mod tests {
             };
             let mut harness = Harness::new(&context, production).await;
             let first = harness.context(0);
-            let body = harness.mailbox.propose(first).await.await.unwrap();
+            let body = harness
+                .mailbox
+                .propose(first, History::anchored([first.parent()]))
+                .await
+                .unwrap();
             let next = Context::new(
                 first.epoch(),
                 first.chain(),
@@ -786,10 +799,20 @@ mod tests {
             .unwrap();
 
             // Dropping the request cancels the next build while it waits out the interval.
-            drop(harness.mailbox.propose(next).await);
+            drop(
+                harness
+                    .mailbox
+                    .propose(next, History::anchored([first.parent(), next.parent()])),
+            );
             context.sleep(Duration::from_secs(120)).await;
             assert_eq!(metric(&context, "application_proposal_started_total"), 1);
-            assert!(harness.mailbox.propose(next).await.await.is_ok());
+            assert!(
+                harness
+                    .mailbox
+                    .propose(next, History::anchored([first.parent(), next.parent()]))
+                    .await
+                    .is_ok()
+            );
             assert_eq!(metric(&context, "application_proposal_started_total"), 2);
         });
     }
@@ -807,7 +830,10 @@ mod tests {
                 ..saturated()
             };
             let mut harness = Harness::new(&context, production).await;
-            let mut proposal = harness.mailbox.propose(harness.context(0)).await;
+            let mut proposal = harness.mailbox.propose(
+                harness.context(0),
+                History::anchored([harness.context(0).parent()]),
+            );
             select! {
                 _ = &mut proposal => panic!("an exhausted schedule must not answer"),
                 _ = context.sleep(Duration::from_secs(10)) => {},
@@ -821,7 +847,11 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             let mut harness = Harness::new(&context, saturated()).await;
             let block_context = harness.context(0);
-            let body = harness.mailbox.propose(block_context).await.await.unwrap();
+            let body = harness
+                .mailbox
+                .propose(block_context, History::anchored([block_context.parent()]))
+                .await
+                .unwrap();
             let block = harness
                 .marshal
                 .get_block(reference(block_context, body))

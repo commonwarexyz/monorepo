@@ -141,6 +141,38 @@ impl<S: Scheme, D: Digest> PerChainDa<S, D> {
         }
     }
 
+    /// Pending descendants can follow any observed header at the retiring height.
+    /// A recovered choice can also supply a link without an observed envelope.
+    pub(super) fn branches_at(&self, height: Height) -> impl Iterator<Item = BlockRef<D>> + '_ {
+        self.ancestry
+            .get(&height)
+            .into_iter()
+            .flat_map(|links| links.keys().copied())
+            .chain(self.local_da_votes.get(&height).map(DaChoice::block_ref))
+    }
+
+    /// Recovery restores choices and certified tips without rebuilding every observed link.
+    pub(super) fn parent_of(&self, block: BlockRef<D>) -> Option<BlockRef<D>> {
+        let height = block.height();
+        if let Some(parent) = self
+            .ancestry
+            .get(&height)
+            .and_then(|links| links.get(&block))
+        {
+            return Some(*parent);
+        }
+        if let Some(choice) = self.local_da_votes.get(&height)
+            && choice.block_ref() == block
+        {
+            return Some(choice.header().parent_ref());
+        }
+        let certified = self
+            .certified
+            .get(&height)
+            .filter(|entry| entry.block == block)?;
+        Some(certified.certificate.as_ref()?.header().parent_ref())
+    }
+
     /// Returns whether `header` directly extends `voted_tip`.
     fn extends_tip(&self, header: &TransactionBlockHeader<D>) -> bool {
         header.chain() == self.voted_tip.chain()

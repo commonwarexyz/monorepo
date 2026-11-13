@@ -51,8 +51,8 @@
 //! - You are willing to perform full application verification before casting a notarize vote.
 
 use crate::{
-    Application, Automaton, Block, CertifiableAutomaton, Epochable, Handoff, Heightable, Relay,
-    Reporter,
+    Application, Automaton, Block, CertifiableAutomaton, Epochable, Handoff, Heightable, History,
+    Relay, Reporter,
     simplex::{
         Plan,
         marshal::{
@@ -257,6 +257,7 @@ where
     fn checks(
         &self,
         consensus_context: Context<B::Digest, N>,
+        _history: History<B::Digest>,
     ) -> impl Future<Output = Resolved<B::Digest, Digested<B>, impl Ancestry<B>>> + Send + 'static
     {
         let context = self.context.clone();
@@ -335,13 +336,13 @@ where
     /// handle is awaited only at certification so it overlaps consensus voting. The digest does
     /// not imply durability on its own. [`CertifiableAutomaton::certify`] awaits the registered
     /// certification gate before the finalize vote.
-    #[allow(clippy::async_yields_async)]
     #[tracing::instrument(name = "marshal.inline.propose", level = "info", skip_all, fields(round = %consensus_context.round))]
-    async fn propose(
+    fn propose(
         &mut self,
         consensus_context: Context<Self::Digest, N>,
+        history: History<Self::Digest>,
     ) -> oneshot::Receiver<Self::Digest> {
-        let checks = self.checks(consensus_context.clone());
+        let checks = self.checks(consensus_context.clone(), history);
         let span = info_span!(
             "marshal.inline.propose.task",
             round = %consensus_context.round
@@ -379,12 +380,12 @@ where
     /// durable sync is deferred (it runs concurrently with consensus voting) and its
     /// completion is registered in `gates` for [`Self::certify`] to await before
     /// the finalize vote.
-    #[allow(clippy::async_yields_async)]
     #[tracing::instrument(name = "marshal.inline.verify", level = "info", skip_all, fields(round = %context.round, digest = %digest))]
-    async fn verify(
+    fn verify(
         &mut self,
         context: Context<Self::Digest, N>,
         digest: Self::Digest,
+        history: History<Self::Digest>,
     ) -> oneshot::Receiver<bool> {
         let round = context.round;
 
@@ -522,6 +523,7 @@ where
                         &marshal,
                         &mut tx,
                         ancestor_fetch_duration,
+                        history,
                     )
                     .await;
                     if let Some(valid) = valid {
@@ -554,13 +556,13 @@ where
     /// Runs the same checks as [`Self::propose`], in the same order, and hands the application the
     /// fetched ancestry. When the checks find the epoch boundary block, the marshal re-proposes it
     /// without the application and answers [`Handoff::Stage`].
-    #[allow(clippy::async_yields_async)]
     #[tracing::instrument(name = "marshal.inline.prepare", level = "info", skip_all, fields(round = %consensus_context.round))]
-    async fn prepare(
+    fn prepare(
         &mut self,
         consensus_context: Context<Self::Digest, N>,
+        history: History<Self::Digest>,
     ) -> oneshot::Receiver<Handoff<Self::Digest>> {
-        let checks = self.checks(consensus_context.clone());
+        let checks = self.checks(consensus_context.clone(), history);
         let span = info_span!(
             "marshal.inline.prepare.task",
             round = %consensus_context.round
@@ -586,9 +588,13 @@ where
         )
     }
 
-    #[allow(clippy::async_yields_async)]
     #[tracing::instrument(name = "marshal.inline.certify", level = "info", skip_all, fields(round = %round, digest = %digest))]
-    async fn certify(&mut self, round: Round, digest: Self::Digest) -> oneshot::Receiver<bool> {
+    fn certify(
+        &mut self,
+        round: Round,
+        digest: Self::Digest,
+        _history: History<Self::Digest>,
+    ) -> oneshot::Receiver<bool> {
         // `prepare`, `propose`, and `verify` register an in-flight certification gate whose
         // result resolves once the block's sync handle completes. Awaiting it here is the
         // durability barrier for the finalize vote, and it lets the sync overlap consensus voting
@@ -733,7 +739,7 @@ where
 mod tests {
     use super::Inline;
     use crate::{
-        Application, Automaton, Block, CertifiableAutomaton, Relay,
+        Application, Automaton, Block, CertifiableAutomaton, History, Relay,
         simplex::{
             marshal::{
                 application::gates::Gates,
@@ -848,14 +854,18 @@ mod tests {
             assert!(marshal.verified(round, ready(block)).await);
 
             // Complete verify first so the block is already available locally.
-            let verify_rx = inline.verify(verify_context, digest).await;
+            let verify_rx = inline.verify(
+                verify_context.clone(),
+                digest,
+                History::anchored([verify_context.parent.1]),
+            );
             assert!(
                 verify_rx.await.unwrap(),
                 "verify should complete successfully before certify"
             );
 
             // Certify should return immediately instead of waiting on marshal.
-            let certify_rx = inline.certify(round, digest).await;
+            let certify_rx = inline.certify(round, digest, History::suffix([]));
 
             select! {
                 result = certify_rx => {
@@ -930,7 +940,7 @@ mod tests {
             assert!(marshal.verified(round, ready(block)).await);
 
             // Certify should still resolve by waiting on marshal block availability directly.
-            let certify_rx = inline.certify(round, digest).await;
+            let certify_rx = inline.certify(round, digest, History::suffix([]));
 
             select! {
                 result = certify_rx => {
@@ -1006,7 +1016,11 @@ mod tests {
                 parent: (View::new(boundary_height.get()), boundary_digest),
             };
 
-            let verify_rx = inline.verify(reproposal_context, boundary_digest).await;
+            let verify_rx = inline.verify(
+                reproposal_context.clone(),
+                boundary_digest,
+                History::anchored([reproposal_context.parent.1]),
+            );
             assert!(
                 verify_rx.await.unwrap(),
                 "verify should accept a valid boundary re-proposal"
@@ -1016,7 +1030,11 @@ mod tests {
             drop(marshal);
             context.sleep(Duration::from_millis(1)).await;
 
-            let certify_rx = inline.certify(reproposal_round, boundary_digest).await;
+            let certify_rx = inline.certify(
+                reproposal_round,
+                boundary_digest,
+                History::suffix([]),
+            );
             select! {
                 result = certify_rx => {
                     assert!(
@@ -1095,7 +1113,11 @@ mod tests {
                 leader: me,
                 parent: (View::new(2), digest),
             };
-            let verify_rx = inline.verify(reproposal_context, digest).await;
+            let verify_rx = inline.verify(
+                reproposal_context.clone(),
+                digest,
+                History::anchored([reproposal_context.parent.1]),
+            );
             assert!(
                 !verify_rx.await.expect("verify result missing"),
                 "a non-boundary re-proposal must be rejected"
@@ -1103,7 +1125,7 @@ mod tests {
 
             // The header-scoped rejection must not become the certification
             // verdict for the notarized digest.
-            let certify_rx = inline.certify(round, digest).await;
+            let certify_rx = inline.certify(round, digest, History::suffix([]));
             select! {
                 result = certify_rx => {
                     assert!(
@@ -1201,10 +1223,13 @@ mod tests {
                 "buffer broadcast for child should be accepted"
             );
 
-            let verify_rx = inline.verify(child_ctx, child_digest).await;
+            let verify_rx = inline.verify(
+                child_ctx.clone(),
+                child_digest,
+                History::anchored([child_ctx.parent.1]),
+            );
             let certify_result = inline
-                .certify(child_round, child_digest)
-                .await
+                .certify(child_round, child_digest, History::suffix([]))
                 .await
                 .expect("certify result missing");
             assert!(certify_result, "certify should succeed");
@@ -1300,8 +1325,7 @@ mod tests {
             );
 
             let digest = inline
-                .propose(ctx)
-                .await
+                .propose(ctx.clone(), History::anchored([ctx.parent.1]))
                 .await
                 .expect("propose must return a digest");
             assert_eq!(
@@ -1312,8 +1336,7 @@ mod tests {
             // The leader certifies its own proposal, which awaits the deferred sync handle.
             assert!(
                 inline
-                    .certify(round, child_digest)
-                    .await
+                    .certify(round, child_digest, History::suffix([]))
                     .await
                     .expect("certify result missing"),
                 "certify must succeed for the leader's own proposal"
@@ -1392,7 +1415,11 @@ mod tests {
                 B::new::<Sha256>(block_context.clone(), genesis.digest(), Height::new(1), 100);
             let digest = block.digest();
 
-            let verify_rx = inline.verify(block_context, digest).await;
+            let verify_rx = inline.verify(
+                block_context.clone(),
+                digest,
+                History::anchored([block_context.parent.1]),
+            );
             drop(verify_rx);
 
             // Give the verify task a chance to observe the dropped receiver while its
@@ -1400,7 +1427,7 @@ mod tests {
             context.sleep(Duration::from_millis(10)).await;
 
             assert!(marshal.verified(round, ready(block)).await);
-            let certify_rx = inline.certify(round, digest).await;
+            let certify_rx = inline.certify(round, digest, History::suffix([]));
             select! {
                 result = certify_rx => {
                     assert!(
@@ -1485,7 +1512,11 @@ mod tests {
                 "buffer broadcast for child should be accepted"
             );
 
-            let verify_rx = inline.verify(child_ctx, child_digest).await;
+            let verify_rx = inline.verify(
+                child_ctx.clone(),
+                child_digest,
+                History::anchored([child_ctx.parent.1]),
+            );
 
             // Application verification is now blocked. The store request runs concurrently
             // with it, so the block is locally queryable even though the notarize vote has
@@ -1505,7 +1536,8 @@ mod tests {
                 verify_rx.await.expect("verify result missing"),
                 "inline verify should pass once verification is released"
             );
-            let certify_rx = inline.certify(child_round, child_digest).await;
+            let certify_rx =
+                inline.certify(child_round, child_digest, History::suffix([]));
             select! {
                 result = certify_rx => {
                     assert!(
@@ -1616,14 +1648,18 @@ mod tests {
                 leader,
                 parent: (View::new(1), certified_digest),
             };
-            let verify_rx = inline.verify(equivocating_ctx, digest).await;
+            let verify_rx = inline.verify(
+                equivocating_ctx.clone(),
+                digest,
+                History::anchored([equivocating_ctx.parent.1]),
+            );
             assert!(
                 !verify_rx.await.expect("verify result missing"),
                 "the equivocating proposal must not be notarized"
             );
 
             // The honest notarization for the same `(round, digest)` arrives.
-            let certify_rx = inline.certify(round, digest).await;
+            let certify_rx = inline.certify(round, digest, History::suffix([]));
             select! {
                 result = certify_rx => {
                     assert!(

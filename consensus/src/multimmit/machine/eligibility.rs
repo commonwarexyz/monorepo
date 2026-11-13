@@ -6,12 +6,15 @@
 //! between the plane and the machine.
 
 use super::{
+    capability::ValidatorAnchor,
+    chain::parent_history,
     da::DaChoice,
     input::DaVotesOffer,
     job::{Generation, IdSequence, Issued, SequenceId},
     verification::Observation,
 };
 use crate::{
+    History,
     multimmit::{
         scheme::Scheme,
         types::{ArtifactId, BlockRef, ChainId, SignedTransactionBlock, TransactionBlockHeader},
@@ -155,7 +158,7 @@ pub(crate) struct ChainEligibility<S: Scheme, D: Digest> {
     validation_ids: IdSequence<ValidationId>,
     /// The greatest DA-certified block on this chain, as the machine last reported it. The eligible
     /// run extends from here and every retained block sits strictly above it.
-    anchor: BlockRef<D>,
+    anchor: ValidatorAnchor<D>,
     /// A read-copy of the machine's durable DA choices above the anchor, synced by the machine.
     ///
     /// The machine remains the only minter. This copy lets eligibility skip the already-voted
@@ -186,7 +189,7 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
         pipeline_depth: u64,
         validation_items_limit: usize,
         validation_bytes_limit: usize,
-        anchor: BlockRef<D>,
+        anchor: ValidatorAnchor<D>,
         generation: Generation,
     ) -> Self {
         Self {
@@ -199,9 +202,9 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
             validation_items: 0,
             validation_bytes: 0,
             validation_ids: IdSequence::new(),
+            chosen_run: anchor.block.height(),
             anchor,
             chosen: BTreeMap::new(),
-            chosen_run: anchor.height(),
             generation,
         }
     }
@@ -226,7 +229,7 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
         custodied: bool,
     ) {
         let header = block.header();
-        if header.chain() != self.chain || header.height() <= self.anchor.height() {
+        if header.chain() != self.chain || header.height() <= self.anchor.block.height() {
             return;
         }
         let block_ref = header.block_ref::<H>();
@@ -304,13 +307,35 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
         Some(ValidationJob::new(Issued::new(id, self.generation), block))
     }
 
+    /// Snapshot the exact branch selected by the header, including pending parents.
+    pub(crate) fn parent_history(&self, parent: BlockRef<D>) -> History<D> {
+        parent_history(
+            parent,
+            self.anchor.block,
+            Some(&self.anchor.prefixes),
+            |block| {
+                let height = block.height();
+                if let Some(choice) = self.chosen.get(&height)
+                    && choice.block_ref() == block
+                {
+                    return Some(choice.header().parent_ref());
+                }
+                self.blocks
+                    .get(&height)?
+                    .iter()
+                    .find(|record| record.block_ref == block)
+                    .map(|record| record.block.header().parent_ref())
+            },
+        )
+    }
+
     /// Returns whether the parent of `header` is certified at the anchor or pending or valid here.
     fn parent_available(&self, header: &TransactionBlockHeader<D>) -> bool {
         let Some(parent_height) = header.height().get().checked_sub(1).map(Height::new) else {
             return false;
         };
-        if parent_height == self.anchor.height() {
-            return header.parent() == self.anchor.digest();
+        if parent_height == self.anchor.block.height() {
+            return header.parent() == self.anchor.block.digest();
         }
         self.blocks.get(&parent_height).is_some_and(|records| {
             records.iter().any(|record| {
@@ -354,15 +379,16 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
     /// Retained blocks always sit strictly above the anchor, so a parent lookup needs only the
     /// anchor and the retained set. In-flight validations for settled blocks are released, and
     /// their later completions are dropped as stale. Returns the released validations.
-    pub(crate) fn advance_anchor(&mut self, anchor: BlockRef<D>) -> Vec<ValidationId> {
-        if anchor.height() <= self.anchor.height() {
+    pub(crate) fn advance_anchor(&mut self, anchor: ValidatorAnchor<D>) -> Vec<ValidationId> {
+        let height = anchor.block.height();
+        if height <= self.anchor.block.height() {
             return Vec::new();
         }
         self.anchor = anchor;
         let settled: Vec<ValidationId> = self
             .validations
             .iter()
-            .filter(|(_, record)| record.height <= anchor.height())
+            .filter(|(_, record)| record.height <= height)
             .map(|(id, _)| *id)
             .collect();
         for id in &settled {
@@ -373,9 +399,9 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
             self.validation_items -= 1;
             self.validation_bytes -= record.bytes;
         }
-        self.blocks.retain(|height, _| *height > anchor.height());
-        self.chosen.retain(|height, _| *height > anchor.height());
-        self.chosen_run = self.chosen_run.max(anchor.height());
+        self.blocks.retain(|h, _| *h > height);
+        self.chosen.retain(|h, _| *h > height);
+        self.chosen_run = self.chosen_run.max(height);
         settled
     }
 
@@ -387,12 +413,12 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
         self.chosen.clear();
         for choice in choices {
             if choice.header().chain() == self.chain
-                && choice.header().height() > self.anchor.height()
+                && choice.header().height() > self.anchor.block.height()
             {
                 self.chosen.insert(choice.header().height(), choice);
             }
         }
-        self.chosen_run = self.anchor.height();
+        self.chosen_run = self.anchor.block.height();
         self.chase_chosen_run();
     }
 
@@ -407,7 +433,7 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
     }
 
     /// Rebinds the plane to a new process generation and certified anchor, dropping volatile state.
-    pub(crate) fn reconfigure(&mut self, generation: Generation, anchor: BlockRef<D>) {
+    pub(crate) fn reconfigure(&mut self, generation: Generation, anchor: ValidatorAnchor<D>) {
         self.generation = generation;
         self.anchor = anchor;
         self.blocks.clear();
@@ -415,7 +441,7 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
         self.validation_items = 0;
         self.validation_bytes = 0;
         self.chosen.clear();
-        self.chosen_run = anchor.height();
+        self.chosen_run = self.anchor.block.height();
     }
 
     /// Returns the contiguous eligible DA-vote run, up to `cap` blocks.
@@ -424,7 +450,7 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
     /// fully DA-voted and validated, and extends with consecutive valid children while they stay
     /// within `pipeline_depth` of the anchor.
     fn eligible_records(&self, cap: usize) -> impl Iterator<Item = &BlockRecord<S, D>> + Clone {
-        let scanned = self.anchor.height().max(self.chosen_run);
+        let scanned = self.anchor.block.height().max(self.chosen_run);
         let first = (cap != 0)
             .then(|| {
                 self.blocks
@@ -480,14 +506,14 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
             generation: self.generation(),
             chain: self.chain,
             candidates,
-            ready_through: previous.last().unwrap_or(&self.anchor).height(),
+            ready_through: previous.last().unwrap_or(&self.anchor.block).height(),
         })
     }
 
     /// Returns the eligible run, up to `cap` blocks, and how far it reaches.
     #[cfg(any(test, feature = "mocks"))]
     pub(crate) fn eligible_run(&self, cap: usize) -> EligibleRun<S, D> {
-        let mut ready_through = self.anchor.height();
+        let mut ready_through = self.anchor.block.height();
         let run = self
             .eligible_records(cap)
             .map(|record| {
@@ -500,7 +526,10 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
 
     /// Returns whether `height` sits within `pipeline_depth` of the certified anchor.
     const fn within_pipeline(&self, height: Height) -> bool {
-        height.get().saturating_sub(self.anchor.height().get()) <= self.pipeline_depth
+        height
+            .get()
+            .saturating_sub(self.anchor.block.height().get())
+            <= self.pipeline_depth
     }
 
     /// Returns the first valid block among one height's `records` that extends `parent`.
@@ -513,8 +542,8 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
     /// Returns the parent digest a candidate at `height` must extend when the voted prefix from the
     /// anchor is contiguous and validated, or `None` when it is not.
     fn voted_prefix_parent(&self, height: Height) -> Option<D> {
-        let mut parent = self.anchor;
-        let mut next = self.anchor.height().get().checked_add(1)?;
+        let mut parent = self.anchor.block;
+        let mut next = self.anchor.block.height().get().checked_add(1)?;
         while next < height.get() {
             let choice = self.chosen.get(&Height::new(next))?;
             if choice.header().parent() != parent.digest() || !self.has_valid_block(choice.header())
@@ -559,7 +588,7 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
     pub(crate) fn snapshot_for_test(&self) -> EligibilitySnapshot<D> {
         EligibilitySnapshot {
             generation: self.generation,
-            anchor: self.anchor,
+            anchor: self.anchor.block,
             blocks: self
                 .blocks
                 .iter()
@@ -578,7 +607,7 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
     /// Forces the DA-choice cursor down to the anchor, so a test can compare the indexed eligible
     /// run against the full scan the cursor optimizes.
     pub(crate) const fn reset_chosen_run_for_test(&mut self) {
-        self.chosen_run = self.anchor.height();
+        self.chosen_run = self.anchor.block.height();
     }
 
     /// Asserts the plane's invariants: retained blocks and the DA-choice read-copy stay above the
@@ -588,23 +617,23 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
         assert!(
             self.blocks
                 .keys()
-                .all(|height| *height > self.anchor.height()),
+                .all(|height| *height > self.anchor.block.height()),
             "retained blocks must stay above the certified anchor"
         );
         assert!(
             self.chosen
                 .keys()
-                .all(|height| *height > self.anchor.height()),
+                .all(|height| *height > self.anchor.block.height()),
             "the DA-choice read-copy must stay above the certified anchor"
         );
         assert!(
-            self.chosen_run >= self.anchor.height(),
+            self.chosen_run >= self.anchor.block.height(),
             "the DA-choice cursor must not fall below the anchor"
         );
         assert!(
             self.chosen_run
                 .get()
-                .saturating_sub(self.anchor.height().get())
+                .saturating_sub(self.anchor.block.height().get())
                 <= self.pipeline_depth
                 || self.chosen.is_empty(),
             "the voted run must stay within the pipeline window of the anchor"
@@ -640,11 +669,15 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
 mod tests {
     use super::{
         ArtifactId, BlockValidity, ChainEligibility, DaChoice, Generation, Observation,
-        ValidationCompletion, ValidationJob,
+        ValidationCompletion, ValidationJob, ValidatorAnchor,
     };
     use crate::{
         multimmit::{
-            machine::testing::fixtures::CountingHasher,
+            machine::{
+                capability::{Capability, ValidatorCommand},
+                chain::ChainState,
+                testing::fixtures::{CountingHasher, Harness, unsigned_da_certificate},
+            },
             mocks::{FnDsa, keys},
             types::{
                 Attestation, BlockRef, ChainId, SignedTransactionBlock, TransactionBlockHeader,
@@ -717,7 +750,7 @@ mod tests {
             PIPELINE,
             ITEMS,
             BYTES,
-            anchor,
+            ValidatorAnchor::from_tip(anchor, anchor),
             Generation::new(0),
         )
     }
@@ -783,6 +816,137 @@ mod tests {
     }
 
     #[test]
+    fn validation_history_keeps_a_choice_on_the_other_branch() {
+        // The validator chose R1 before the producer certified its sibling.
+        //
+        //     G +-- L1 (certificate)
+        //       +-- R1 (choice) -- R2 -- R3 -- R4
+        let profile = Harness::validator(5).participants(6).profile();
+        let mut chain = ChainState::new(&profile);
+        let genesis = profile.protocol().genesis().tips()[0];
+        let right = run(genesis, 4, "right");
+        let left = run(genesis, 1, "left").pop().unwrap();
+        let mut plane = ChainEligibility::new(
+            genesis.chain(),
+            chain.pipeline_window(genesis.chain()),
+            2,
+            BYTES,
+            ValidatorAnchor::from_tip(genesis, genesis),
+            Generation::new(0),
+        );
+        observe(&mut plane, 0, &right[0], false);
+        let first = plane.ready_validation().unwrap();
+        complete(&mut plane, &first, BlockValidity::Valid);
+        chain
+            .da
+            .reconcile_choices::<Sha256>([right[0].clone()])
+            .unwrap();
+        plane.note_chosen(chain.da.chosen_choices(genesis.chain()));
+
+        // R2 and R3 occupy both slots when the certificate retires R1.
+        for (index, header) in right.iter().enumerate().skip(1) {
+            observe(&mut plane, index as u32, header, false);
+        }
+        let second = plane.ready_validation().unwrap();
+        let third = plane.ready_validation().unwrap();
+        assert_eq!(third.block_arc().header(), &right[2]);
+        assert!(plane.ready_validation().is_none());
+        chain
+            .compact_certified::<Sha256>(
+                &unsigned_da_certificate(left),
+                right[0].height(),
+                &Default::default(),
+            )
+            .unwrap();
+        for command in chain.take_capabilities() {
+            match command {
+                Capability::Validator(_, ValidatorCommand::AnchorAdvanced(anchor)) => {
+                    assert!(plane.advance_anchor(anchor).is_empty());
+                }
+                Capability::Validator(_, ValidatorCommand::Chosen(choices)) => {
+                    plane.note_chosen(choices);
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        // R4 can use the exact links through R1 without making R2 eligible to vote.
+        complete(&mut plane, &second, BlockValidity::Valid);
+        let fourth = plane.ready_validation().unwrap();
+        assert_eq!(fourth.block_arc().header(), &right[3]);
+        assert!(plane.eligible_run(2).run.is_empty());
+        let history = plane.parent_history(fourth.block_arc().header().parent_ref());
+        assert_eq!(
+            history.commitments().as_ref(),
+            &[
+                genesis.digest(),
+                right[0].digest::<Sha256>(),
+                right[1].digest::<Sha256>(),
+                right[2].digest::<Sha256>(),
+            ]
+        );
+        assert!(history.is_anchored());
+    }
+
+    #[test]
+    fn validation_history_follows_pending_headers_across_forks() {
+        // Two different first blocks have children with the same opaque body.
+        let genesis = anchor(0);
+        let left = header(0, 1, genesis.digest(), b"left");
+        let right = header(0, 1, genesis.digest(), b"right");
+        let child = header(0, 2, right.digest::<Sha256>(), b"body");
+        let sibling = header(0, 2, left.digest::<Sha256>(), b"body");
+        let tip = header(0, 3, child.digest::<Sha256>(), b"body");
+        let mut plane = eligibility(genesis);
+        for (order, block) in [&left, &right, &sibling, &child, &tip]
+            .into_iter()
+            .enumerate()
+        {
+            observe(&mut plane, order as u32, block, false);
+        }
+
+        // The first four validations are still pending when the tip becomes ready.
+        for _ in 0..4 {
+            plane.ready_validation().unwrap();
+        }
+        let job = plane.ready_validation().unwrap();
+        assert_eq!(job.block_arc().header(), &tip);
+        let parent = tip.parent_ref();
+        let history = plane.parent_history(parent);
+        let expected = [
+            genesis.digest(),
+            right.digest::<Sha256>(),
+            child.digest::<Sha256>(),
+        ];
+        assert_eq!(history.commitments().as_ref(), &expected);
+        assert!(history.is_anchored());
+
+        // The certificate extends only its own branch through the retired height.
+        let certified = left.block_ref::<Sha256>();
+        let prefix = crate::History::anchored([genesis.digest(), certified.digest()]);
+        plane.advance_anchor(ValidatorAnchor {
+            block: certified,
+            prefixes: [(certified, prefix)].into(),
+        });
+        let joined = plane.parent_history(sibling.block_ref::<Sha256>());
+        assert!(joined.is_anchored());
+        assert_eq!(
+            joined.commitments().as_ref(),
+            &[
+                genesis.digest(),
+                left.digest::<Sha256>(),
+                sibling.digest::<Sha256>()
+            ]
+        );
+
+        // The competing branch stops at the gap and its earlier snapshot stays intact.
+        let suffix = plane.parent_history(parent);
+        assert_eq!(suffix.commitments().as_ref(), &expected[1..]);
+        assert!(!suffix.is_anchored());
+        assert_eq!(history.commitments().as_ref(), &expected);
+    }
+
+    #[test]
     fn concluded_validation_is_single_shot_across_envelopes() {
         for verdict in [BlockValidity::Invalid, BlockValidity::Unavailable] {
             let a = anchor(1);
@@ -807,7 +971,7 @@ mod tests {
             v.assert_invariants();
 
             // A new generation drops the record, so the header can be validated again.
-            v.reconfigure(Generation::new(1), a);
+            v.reconfigure(Generation::new(1), ValidatorAnchor::from_tip(a, a));
             observe(&mut v, 4, &header, false);
             assert!(v.ready_validation().is_some());
         }
@@ -912,7 +1076,7 @@ mod tests {
             PIPELINE,
             1,
             BYTES,
-            a,
+            ValidatorAnchor::from_tip(a, a),
             Generation::new(0),
         );
         let headers = run(a, 2, "saturated");
@@ -1001,7 +1165,10 @@ mod tests {
                     if chosen > anchor_height {
                         let target = chosen.min(observed as u64);
                         if target > anchor_height {
-                            v.advance_anchor(headers[target as usize - 1].block_ref::<Sha256>());
+                            v.advance_anchor(ValidatorAnchor::from_tip(
+                                headers[target as usize - 1].block_ref::<Sha256>(),
+                                a,
+                            ));
                             anchor_height = target;
                         }
                     }
@@ -1079,7 +1246,10 @@ mod tests {
         v.note_chosen(vec![choice(&headers[0]), choice(&headers[1])]);
         v.assert_invariants();
 
-        let settled = v.advance_anchor(headers[1].block_ref::<Sha256>());
+        let settled = v.advance_anchor(ValidatorAnchor::from_tip(
+            headers[1].block_ref::<Sha256>(),
+            a,
+        ));
         assert!(
             settled.is_empty(),
             "the settled prefix must have no validation in flight"

@@ -24,12 +24,13 @@ use super::{
 #[cfg(test)]
 use crate::multimmit::machine::durability::OrdinaryCarry;
 use crate::{
-    Epochable as _,
+    Epochable as _, History,
     multimmit::{
         config::{Profile, Role},
         machine::{
             accountability::AccountabilityState,
             artifact::Dependency,
+            capability::ValidatorAnchor,
             chain::ChainState,
             da::DaChoice,
             durability::{
@@ -365,6 +366,12 @@ pub(crate) struct Machine<H: Hasher, S: Scheme> {
 }
 
 impl<H: Hasher, S: Scheme> Machine<H, S> {
+    /// Returns the retained header commitments through this request's exact parent.
+    pub(crate) fn parent_history(&self, parent: BlockRef<H::Digest>) -> History<H::Digest> {
+        self.chain
+            .parent_history::<H>(parent, &self.durable.state.carry)
+    }
+
     /// Returns application payloads that must be reverified before recovered authority is released.
     pub(crate) fn recovered_payloads(&self) -> Vec<(Context<H::Digest>, H::Digest)> {
         self.chain.recovered_payloads()
@@ -1041,6 +1048,12 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     /// Returns one producer chain's certified anchor, for re-seeding its chain plane.
     pub(crate) fn certified_anchor(&self, chain: ChainId) -> BlockRef<H::Digest> {
         self.chain.da.certified_anchor(chain)
+    }
+
+    /// Rebuild the plane's exact prefixes from recovered headers at its certified tip.
+    pub(crate) fn validator_anchor(&self, chain: ChainId) -> ValidatorAnchor<H::Digest> {
+        self.chain
+            .validator_anchor::<H>(self.certified_anchor(chain), &self.durable.state.carry)
     }
 
     /// Returns one producer chain's durable DA choices, for re-seeding its chain plane.

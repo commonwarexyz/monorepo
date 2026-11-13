@@ -24,7 +24,7 @@ use super::{
     JournalConfig, JournalError, SafetyJournal, SnapshotError, SnapshotStore, journal::SuffixReplay,
 };
 use crate::{
-    Automaton, Epochable as _,
+    Automaton, Epochable as _, History,
     multimmit::{
         config::{Error as ConfigError, Profile},
         machine::{
@@ -245,12 +245,15 @@ where
     .await?;
 
     // A fresh machine depends on no recovered payload, so the fence passes trivially.
-    verify_recovered_payloads(
-        automaton,
-        recovered.core.machine().recovered_payloads(),
-        inflight_application,
-    )
-    .await?;
+    let machine = recovered.core.machine();
+    let requirements = machine
+        .recovered_payloads()
+        .into_iter()
+        .map(|(context, commitment)| {
+            let parent = context.header(commitment).parent_ref();
+            (context, commitment, machine.parent_history(parent))
+        });
+    verify_recovered_payloads(automaton, requirements, inflight_application).await?;
     recovered.compact(checkpoint_interval).await
 }
 
@@ -526,7 +529,7 @@ where
 )]
 async fn verify_recovered_payloads<A, D>(
     automaton: &A,
-    requirements: Vec<(Context<D>, D)>,
+    requirements: impl ExactSizeIterator<Item = (Context<D>, D, History<D>)>,
     max_inflight: NonZeroUsize,
 ) -> Result<(), OpenError>
 where
@@ -534,10 +537,10 @@ where
     A: Automaton<Context = Context<D>, Digest = D>,
 {
     stream::iter(requirements)
-        .map(|(context, commitment)| {
+        .map(|(context, commitment, history)| {
             let mut automaton = automaton.clone();
             async move {
-                let verdict = automaton.verify(context, commitment).await;
+                let verdict = automaton.verify(context, commitment, history);
                 if matches!(verdict.await, Ok(true)) {
                     Ok(())
                 } else {
@@ -774,7 +777,7 @@ mod tests {
         DeterministicRunner::timed(Duration::from_secs(1)).start(|context| async move {
             // An empty set verifies without any application call.
             let application = MockApplication::new();
-            verify_recovered_payloads(&application, Vec::new(), NZUsize!(2))
+            verify_recovered_payloads(&application, std::iter::empty(), NZUsize!(2))
                 .await
                 .unwrap();
             let log = application.log();
@@ -790,9 +793,13 @@ mod tests {
                 Sha256::hash(&[b"parent"]),
             )
             .unwrap();
-            let requirements = (0u8..3)
-                .map(|index| (payload_context, Sha256::hash(&[&[index]])))
-                .collect();
+            let requirements = (0u8..3).map(move |index| {
+                (
+                    payload_context,
+                    Sha256::hash(&[&[index]]),
+                    History::anchored([payload_context.parent()]),
+                )
+            });
             let check = context
                 .child("bounded_recovery_verification")
                 .spawn(move |_| async move {
@@ -828,7 +835,11 @@ mod tests {
                 let application = MockApplication::builder().verify_result(result).build();
                 let failure = verify_recovered_payloads(
                     &application,
-                    vec![(payload_context, commitment)],
+                    std::iter::once((
+                        payload_context,
+                        commitment,
+                        History::anchored([payload_context.parent()]),
+                    )),
                     NZUsize!(8),
                 )
                 .await
@@ -845,10 +856,15 @@ mod tests {
                     .spawn(move |_| async move {
                         verify_recovered_payloads(
                             &application,
-                            vec![
-                                (payload_context, commitment),
-                                (payload_context, Sha256::hash(&[b"other payload"])),
-                            ],
+                            [commitment, Sha256::hash(&[b"other payload"])]
+                                .into_iter()
+                                .map(|body| {
+                                    (
+                                        payload_context,
+                                        body,
+                                        History::anchored([payload_context.parent()]),
+                                    )
+                                }),
                             NZUsize!(2),
                         )
                         .await

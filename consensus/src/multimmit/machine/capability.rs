@@ -1,6 +1,7 @@
 //! Capabilities the machine issues to the attached runtime.
 
 use crate::{
+    History,
     multimmit::{
         machine::{
             da::DaChoice,
@@ -17,7 +18,7 @@ use crate::{
     types::{Height, Participant, View},
 };
 use commonware_cryptography::Digest;
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 /// Immutable work the machine issues, grouped by the runtime piece that executes it.
 #[derive(Clone, Debug)]
@@ -110,13 +111,39 @@ pub(crate) struct ObservedBlock<S: Scheme, D: Digest> {
     pub(crate) custodied: bool,
 }
 
+/// The certified tip and the known branches through its height.
+///
+/// Only `block` affects eligibility. A validation above it may still be
+/// following a pending descendant of a competing block.
+#[derive(Clone, Debug)]
+pub(crate) struct ValidatorAnchor<D: Digest> {
+    pub(crate) block: BlockRef<D>,
+    pub(crate) prefixes: BTreeMap<BlockRef<D>, History<D>>,
+}
+
+#[cfg(any(test, feature = "mocks"))]
+impl<D: Digest> ValidatorAnchor<D> {
+    /// A fixture with only the supplied tip has no links below it.
+    pub(crate) fn from_tip(block: BlockRef<D>, genesis: BlockRef<D>) -> Self {
+        let history = if block == genesis {
+            History::anchored([block.digest()])
+        } else {
+            History::suffix([block.digest()])
+        };
+        Self {
+            block,
+            prefixes: BTreeMap::from([(block, history)]),
+        }
+    }
+}
+
 /// A command for the chain plane of one producer chain.
 #[derive(Clone, Debug)]
 pub(crate) enum ValidatorCommand<S: Scheme, D: Digest> {
     /// Route an authenticated block to the plane.
     Observe(ObservedBlock<S, D>),
     /// The chain's certified anchor advanced to this block, so blocks at or below it are settled.
-    AnchorAdvanced(BlockRef<D>),
+    AnchorAdvanced(ValidatorAnchor<D>),
     /// Replace the plane's read-copy of the machine's durable DA choices above the anchor.
     Chosen(Vec<DaChoice<D>>),
 }

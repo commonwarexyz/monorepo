@@ -975,6 +975,7 @@ fn da_certificate_cancels_all_obsolete_pipelined_validations() {
         first_validation.wait_started().await;
         second_validation.wait_started().await;
         assert_eq!(application_log.lock().verifications.len(), 2);
+        application_log.lock().first_verification = None;
 
         // Certifying the second block cancels both obsolete validations and starts the third.
         let certificate = da_certificate(&node.committee, &second_header);
@@ -988,6 +989,18 @@ fn da_certificate_cancels_all_obsolete_pipelined_validations() {
         third_validation.wait_started().await;
         first_validation.wait_cancelled().await;
         second_validation.wait_cancelled().await;
+
+        // The voter observed both exact parent links before retiring the validations.
+        let history = application_log.lock().first_verification.clone().unwrap();
+        assert_eq!(
+            history.commitments().as_ref(),
+            &[
+                first_header.parent(),
+                first_header.digest::<Sha256>(),
+                second_header.digest::<Sha256>()
+            ]
+        );
+        assert!(history.is_anchored());
         third_validation.release();
 
         // The surviving block receives a DA vote.

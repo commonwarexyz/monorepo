@@ -54,6 +54,10 @@
 //!   DA vote. The [specification comparison](docs::properties#deviations-from-the-specification)
 //!   explains how this affects receipts.
 //!
+//! - Both calls receive a [history](crate::History) of consecutive header digests on the
+//!   context's producer chain, ending at its parent. The payload argument and proposal result
+//!   identify the body. A history is anchored only when it reaches this chain's epoch genesis.
+//!
 //! - [`Relay`](crate::Relay) receives the digest of the complete header. [`marshal::Relay`] uses
 //!   it to broadcast the corresponding block.
 //!

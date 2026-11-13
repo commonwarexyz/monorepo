@@ -94,8 +94,22 @@ fn prepared_builds_pipeline_and_authorize_only_the_custodied_prefix() {
         first_custody.header().block_ref::<Sha256>()
     );
 
+    // The prepared parent is already selected before its custody completes.
+    let history = machine.parent_history(second_build.parent());
+    assert!(history.is_anchored());
+    assert_eq!(
+        history.commitments().as_ref(),
+        &[
+            first_build.parent().digest(),
+            second_build.parent().digest()
+        ],
+    );
+
     let second_prepared = prepare_block(&mut machine, &second_build, digest(b"block two"));
     let second_custody = second_prepared.custody_job();
+    let custody_history = machine.parent_history(second_custody.header().parent_ref());
+    assert_eq!(custody_history.commitments(), history.commitments());
+    assert!(custody_history.is_anchored());
     assert!(second_prepared.capabilities().iter().all(|capability| {
         !durable_effect(capability)
             .and_then(EffectExt::sign_one)
@@ -929,7 +943,7 @@ fn recovered_payloads_are_the_exact_local_producer_and_da_union() {
     .unwrap();
     let observed = observe(
         &mut machine,
-        Artifact::DaCertificate(symbolic_da_certificate(certified, 2)),
+        Artifact::DaCertificate(symbolic_da_certificate(certified.clone(), 2)),
     );
     let verified = machine.verify(&observed, true, Until::CursorAdvance);
     machine.persist(&verified.persist_job(), Until::CursorAdvance);
@@ -940,6 +954,17 @@ fn recovered_payloads_are_the_exact_local_producer_and_da_union() {
         machine.live_snapshot_for_test(),
     )
     .unwrap();
+
+    // The certificate supplies a link without adding a custody obligation.
+    for header in [&local, &remote, &certified] {
+        let tip = header.block_ref::<Sha256>();
+        let history = restored.parent_history(tip);
+        assert!(history.is_anchored());
+        assert_eq!(
+            history.commitments().as_ref(),
+            &[header.parent(), tip.digest()]
+        );
+    }
     assert_eq!(
         restored.recovered_payloads(),
         vec![

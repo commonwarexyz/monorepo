@@ -82,6 +82,7 @@ fn da_choices_below_a_newer_certificate_still_endorse_proposed_positions() {
         .compact_certified::<Sha256>(
             &symbolic_da_certificate(headers[2].clone(), 0),
             Height::new(3),
+            &Default::default(),
         )
         .unwrap();
     let depth = protocol.codec_config().pipeline_depth();

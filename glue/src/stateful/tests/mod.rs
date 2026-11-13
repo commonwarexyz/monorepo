@@ -27,7 +27,7 @@ use crate::{
 };
 use commonware_actor::Feedback;
 use commonware_consensus::{
-    Application as _, CertifiableAutomaton as _, Reporter,
+    Application as _, CertifiableAutomaton as _, History, Reporter,
     simplex::{
         elector::RoundRobin,
         marshal::{
@@ -1390,6 +1390,7 @@ async fn build_multi_chain(
 fn out_of_order_certifications_complete_on_qmdb() {
     deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
         let (genesis, blocks) = build_chain(&context, 6).await;
+        let ancestor_commitments = blocks.iter().map(|block| block.parent).collect::<Vec<_>>();
         let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
         let mut signing_context = context.child("signing");
         let fixture = scheme_mocks::fixture(
@@ -1494,7 +1495,11 @@ fn out_of_order_certifications_complete_on_qmdb() {
         let mut certifications = Vec::with_capacity(blocks.len());
         for index in [5, 1, 4, 0, 3, 2] {
             let block = &blocks[index];
-            certifications.push(deferred.certify(block.context.round, block.digest()).await);
+            certifications.push(deferred.certify(
+                block.context.round,
+                block.digest(),
+                History::anchored(&ancestor_commitments[..=index]),
+            ));
         }
 
         for result in futures::future::join_all(certifications).await {
@@ -1516,6 +1521,7 @@ fn finalizations_and_certifications_complete_during_proposal_parent_lookup_on_qm
     // finalization or certification waiting for the proposal would never complete.
     deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
         let (genesis, blocks) = build_chain(&context, 6).await;
+        let ancestor_commitments = blocks.iter().map(|block| block.parent).collect::<Vec<_>>();
         let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
         let mut signing_context = context.child("signing");
         let fixture = scheme_mocks::fixture(
@@ -1669,7 +1675,11 @@ fn finalizations_and_certifications_complete_during_proposal_parent_lookup_on_qm
         let mut certifications = Vec::with_capacity(blocks.len());
         for index in [5, 1, 4, 0, 3, 2] {
             let block = &blocks[index];
-            certifications.push(deferred.certify(block.context.round, block.digest()).await);
+            certifications.push(deferred.certify(
+                block.context.round,
+                block.digest(),
+                History::anchored(&ancestor_commitments[..=index]),
+            ));
         }
         for result in futures::future::join_all(certifications).await {
             assert!(result.expect("certification result missing"));
@@ -1889,6 +1899,7 @@ fn stable_leader_finalizations_outpace_slow_qmdb_sync() {
 fn overlapping_finalizations_complete_on_multi_qmdb() {
     deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
         let (genesis, blocks) = build_multi_chain(&context, 6).await;
+        let ancestor_commitments = blocks.iter().map(|block| block.parent).collect::<Vec<_>>();
         let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
         let mut signing_context = context.child("signing");
         let fixture = scheme_mocks::fixture(
@@ -2001,8 +2012,12 @@ fn overlapping_finalizations_complete_on_multi_qmdb() {
 
         // Cache the batches that will be finalized so the held descendant
         // verification does not own their replay.
-        for block in &blocks[..3] {
-            let certification = deferred.certify(block.context.round, block.digest()).await;
+        for (index, block) in blocks[..3].iter().enumerate() {
+            let certification = deferred.certify(
+                block.context.round,
+                block.digest(),
+                History::anchored(&ancestor_commitments[..=index]),
+            );
             assert!(
                 certification
                     .await
@@ -2040,7 +2055,11 @@ fn overlapping_finalizations_complete_on_multi_qmdb() {
             let block = &blocks[index];
             certifications.push((
                 index,
-                deferred.certify(block.context.round, block.digest()).await,
+                deferred.certify(
+                    block.context.round,
+                    block.digest(),
+                    History::anchored(&ancestor_commitments[..=index]),
+                ),
             ));
         }
 
@@ -2561,6 +2580,7 @@ fn build_on_losing_branch_goes_stale_on_qmdb(#[case] step: BuildStep) {
 fn build_completes_across_parent_finalization_on_qmdb() {
     deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
         let (genesis, blocks) = build_chain(&context, 3).await;
+        let ancestor_commitments = blocks.iter().map(|block| block.parent).collect::<Vec<_>>();
         let build = BuildGates::default();
         let application = GatedSingleApp {
             inner: App::new(genesis.clone()),
@@ -2594,8 +2614,12 @@ fn build_completes_across_parent_finalization_on_qmdb() {
         );
 
         // Cache the states of the first two blocks. The build forks from the second.
-        for block in &blocks[..2] {
-            let certification = deferred.certify(block.context.round, block.digest()).await;
+        for (index, block) in blocks[..2].iter().enumerate() {
+            let certification = deferred.certify(
+                block.context.round,
+                block.digest(),
+                History::anchored(&ancestor_commitments[..=index]),
+            );
             assert!(
                 certification
                     .await
@@ -2684,6 +2708,7 @@ fn gated_multi_app(genesis: MultiBlock) -> GatedMultiApp {
 fn build_on_losing_branch_goes_stale_on_multi_qmdb(#[case] step: BuildStep) {
     deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
         let (genesis, blocks) = build_multi_chain(&context, 2).await;
+        let ancestor_commitments = blocks.iter().map(|block| block.parent).collect::<Vec<_>>();
         let application = gated_multi_app(genesis.clone());
         let build = application.build.clone();
         let (marshal_actor, marshal, stateful_actor, stateful_mailbox, _guards) = start_qmdb_node!(
@@ -2714,8 +2739,12 @@ fn build_on_losing_branch_goes_stale_on_multi_qmdb(#[case] step: BuildStep) {
         );
 
         // Cache both blocks' states. The build forks from the first.
-        for block in &blocks {
-            let certification = deferred.certify(block.context.round, block.digest()).await;
+        for (index, block) in blocks.iter().enumerate() {
+            let certification = deferred.certify(
+                block.context.round,
+                block.digest(),
+                History::anchored(&ancestor_commitments[..=index]),
+            );
             assert!(
                 certification
                     .await
@@ -2774,6 +2803,7 @@ fn build_on_losing_branch_goes_stale_on_multi_qmdb(#[case] step: BuildStep) {
 fn build_merkleized_before_losing_is_refused_by_the_cache_on_multi_qmdb() {
     deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
         let (genesis, blocks) = build_multi_chain(&context, 3).await;
+        let ancestor_commitments = blocks.iter().map(|block| block.parent).collect::<Vec<_>>();
         let application = gated_multi_app(genesis.clone());
         let build = application.build.clone();
         let (marshal_actor, marshal, stateful_actor, stateful_mailbox, _guards) = start_qmdb_node!(
@@ -2804,8 +2834,12 @@ fn build_merkleized_before_losing_is_refused_by_the_cache_on_multi_qmdb() {
         );
 
         // Cache every block's state. The build forks from the first.
-        for block in &blocks {
-            let certification = deferred.certify(block.context.round, block.digest()).await;
+        for (index, block) in blocks.iter().enumerate() {
+            let certification = deferred.certify(
+                block.context.round,
+                block.digest(),
+                History::anchored(&ancestor_commitments[..=index]),
+            );
             assert!(
                 certification
                     .await
@@ -2873,6 +2907,7 @@ fn build_merkleized_before_losing_is_refused_by_the_cache_on_multi_qmdb() {
 fn build_completes_across_parent_finalization_on_multi_qmdb() {
     deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
         let (genesis, blocks) = build_multi_chain(&context, 4).await;
+        let ancestor_commitments = blocks.iter().map(|block| block.parent).collect::<Vec<_>>();
         let application = gated_multi_app(genesis.clone());
         let build = application.build.clone();
         let (marshal_actor, marshal, stateful_actor, stateful_mailbox, _guards) = start_qmdb_node!(
@@ -2903,8 +2938,12 @@ fn build_completes_across_parent_finalization_on_multi_qmdb() {
         );
 
         // Cache the states of the first three blocks. The build forks from the third.
-        for block in &blocks[..3] {
-            let certification = deferred.certify(block.context.round, block.digest()).await;
+        for (index, block) in blocks[..3].iter().enumerate() {
+            let certification = deferred.certify(
+                block.context.round,
+                block.digest(),
+                History::anchored(&ancestor_commitments[..=index]),
+            );
             assert!(
                 certification
                     .await
@@ -3016,9 +3055,11 @@ fn apply_waits_for_a_read_guard_held_by_a_build_on_multi_qmdb(#[case] parent_fin
         );
 
         // Cache the first block's state.
-        let certification = deferred
-            .certify(blocks[0].context.round, blocks[0].digest())
-            .await;
+        let certification = deferred.certify(
+            blocks[0].context.round,
+            blocks[0].digest(),
+            History::anchored([blocks[0].parent]),
+        );
         assert!(
             certification
                 .await
@@ -3120,6 +3161,7 @@ fn apply_waits_for_a_read_guard_held_by_a_build_on_multi_qmdb(#[case] parent_fin
 fn build_completes_across_prune_on_multi_qmdb() {
     deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
         let (genesis, blocks) = build_multi_chain(&context, 5).await;
+        let ancestor_commitments = blocks.iter().map(|block| block.parent).collect::<Vec<_>>();
         let application = gated_multi_app(genesis.clone());
         let build = application.build.clone();
         let (marshal_actor, marshal, stateful_actor, stateful_mailbox, _guards) = start_qmdb_node!(
@@ -3156,8 +3198,12 @@ fn build_completes_across_prune_on_multi_qmdb() {
         );
 
         // Cache the states of the first four blocks. The build forks from the fourth.
-        for block in &blocks[..4] {
-            let certification = deferred.certify(block.context.round, block.digest()).await;
+        for (index, block) in blocks[..4].iter().enumerate() {
+            let certification = deferred.certify(
+                block.context.round,
+                block.digest(),
+                History::anchored(&ancestor_commitments[..=index]),
+            );
             assert!(
                 certification
                     .await
@@ -3223,6 +3269,7 @@ fn build_completes_across_prune_on_multi_qmdb() {
 fn pruning_waits_for_held_reader_on_real_qmdbs() {
     deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
         let (genesis, blocks) = build_multi_chain(&context, 5).await;
+        let ancestor_commitments = blocks.iter().map(|block| block.parent).collect::<Vec<_>>();
         let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
         let mut signing_context = context.child("signing");
         let fixture = scheme_mocks::fixture(
@@ -3341,8 +3388,12 @@ fn pruning_waits_for_held_reader_on_real_qmdbs() {
 
         // Keep the first four batches available so the verification of block 5 executes
         // only block 5.
-        for block in &blocks[..4] {
-            let certification = deferred.certify(block.context.round, block.digest()).await;
+        for (index, block) in blocks[..4].iter().enumerate() {
+            let certification = deferred.certify(
+                block.context.round,
+                block.digest(),
+                History::anchored(&ancestor_commitments[..=index]),
+            );
             assert!(
                 certification
                     .await
@@ -3380,7 +3431,11 @@ fn pruning_waits_for_held_reader_on_real_qmdbs() {
         );
 
         let block = &blocks[4];
-        let mut certification = deferred.certify(block.context.round, block.digest()).await;
+        let mut certification = deferred.certify(
+            block.context.round,
+            block.digest(),
+            History::anchored(&ancestor_commitments[..=4]),
+        );
         first_started
             .await
             .expect("verification should start before pruning");

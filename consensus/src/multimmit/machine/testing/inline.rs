@@ -1,7 +1,7 @@
 //! An always-valid chain plane for deterministic machine tests.
 
 use super::super::{
-    capability::ValidatorCommand,
+    capability::{ValidatorAnchor, ValidatorCommand},
     eligibility::{BlockValidity, ChainEligibility, ValidationCompletion},
     input::DaVotesOffer,
     job::Generation,
@@ -48,7 +48,10 @@ impl InlineChain {
                 u64::from(window),
                 items,
                 bytes,
-                anchor,
+                ValidatorAnchor::from_tip(
+                    anchor,
+                    profile.protocol().genesis().tips()[chain.index()],
+                ),
                 generation,
             ),
         }

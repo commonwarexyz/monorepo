@@ -1,5 +1,5 @@
 use crate::{
-    Application, Block, Epochable, Heightable,
+    Application, Block, Epochable, Heightable, History,
     simplex::{
         marshal::{
             ancestry::{AncestorStream, has_contiguous_height},
@@ -218,6 +218,7 @@ pub(super) async fn run_app_verify<E, S, A, B, T, N>(
     marshal: &Mailbox<S, Standard<B>, N>,
     tx: &mut oneshot::Sender<T>,
     ancestor_fetch_duration: Timed,
+    _history: History<B::Digest>,
 ) -> Option<bool>
 where
     E: Supervisor + Clock,

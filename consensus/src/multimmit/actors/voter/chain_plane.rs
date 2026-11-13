@@ -31,7 +31,7 @@ use crate::{
     multimmit::{
         machine::{
             BlockValidity, ChainEligibility, DaChoice, Generation, ObservedBlock,
-            ValidationCompletion, ValidationId, ValidatorCommand,
+            ValidationCompletion, ValidationId, ValidatorAnchor, ValidatorCommand,
         },
         scheme::Scheme,
         types::{BlockRef, ChainId, Context},
@@ -73,10 +73,9 @@ enum ChainPlaneCommand<S: Scheme, D: Digest> {
 }
 
 /// The process generation and certified anchor a plane restarts from.
-#[derive(Clone, Copy)]
 struct Reconfiguration<D: Digest> {
     generation: Generation,
-    anchor: BlockRef<D>,
+    anchor: ValidatorAnchor<D>,
 }
 
 impl<S: Scheme, D: Digest> Policy for ChainPlaneCommand<S, D> {
@@ -126,11 +125,11 @@ pub(crate) struct PlaneOverflow<S: Scheme, D: Digest> {
     /// The latest queued reconfiguration.
     reconfiguration: Option<Reconfiguration<D>>,
     /// The highest anchor queued before the queued choices, or with no choices queued.
-    anchor: Option<BlockRef<D>>,
+    anchor: Option<ValidatorAnchor<D>>,
     /// The latest queued choices.
     choices: Option<Vec<DaChoice<D>>>,
     /// The highest anchor queued after the queued choices.
-    anchor_after_choices: Option<BlockRef<D>>,
+    anchor_after_choices: Option<ValidatorAnchor<D>>,
     /// Observed blocks above every queued anchor, in arrival order.
     observed: VecDeque<ObservedBlock<S, D>>,
 }
@@ -156,11 +155,11 @@ impl<S: Scheme, D: Digest> PlaneOverflow<S, D> {
                 self.reconfiguration = Some(reconfiguration);
             }
             ChainPlaneCommand::Validator(ValidatorCommand::AnchorAdvanced(anchor)) => {
-                if self.settles(anchor.height()) {
+                if self.settles(anchor.block.height()) {
                     return;
                 }
                 self.observed
-                    .retain(|observed| observed.block.header().height() > anchor.height());
+                    .retain(|observed| observed.block.header().height() > anchor.block.height());
                 if self.choices.is_some() {
                     self.anchor_after_choices = Some(anchor);
                 } else {
@@ -187,14 +186,13 @@ impl<S: Scheme, D: Digest> PlaneOverflow<S, D> {
     /// any observed block.
     fn settles(&self, height: Height) -> bool {
         [
-            self.reconfiguration
-                .map(|reconfiguration| reconfiguration.anchor),
-            self.anchor,
-            self.anchor_after_choices,
+            self.reconfiguration.as_ref().map(|r| &r.anchor),
+            self.anchor.as_ref(),
+            self.anchor_after_choices.as_ref(),
         ]
         .into_iter()
         .flatten()
-        .any(|anchor| height <= anchor.height())
+        .any(|anchor| height <= anchor.block.height())
     }
 
     /// Removes the next command in delivery order.
@@ -319,7 +317,11 @@ impl<S: Scheme, D: Digest> Mailbox<S, D> {
     }
 
     /// Moves the plane to process generation `generation` with certified anchor `anchor`.
-    pub(crate) fn reconfigure(&mut self, generation: Generation, anchor: BlockRef<D>) -> Feedback {
+    pub(crate) fn reconfigure(
+        &mut self,
+        generation: Generation,
+        anchor: ValidatorAnchor<D>,
+    ) -> Feedback {
         self.send(ChainPlaneCommand::Reconfigure(Reconfiguration {
             generation,
             anchor,
@@ -353,10 +355,10 @@ impl SentAnchor {
                 return ChainPlaneCommand::Settled;
             }
             ChainPlaneCommand::Validator(ValidatorCommand::AnchorAdvanced(anchor)) => {
-                self.0 = self.0.max(anchor.height());
+                self.0 = self.0.max(anchor.block.height());
             }
             ChainPlaneCommand::Reconfigure(reconfiguration) => {
-                self.0 = reconfiguration.anchor.height();
+                self.0 = reconfiguration.anchor.block.height();
             }
             _ => {}
         }
@@ -415,7 +417,11 @@ where
     ///
     /// The plane lives until the runtime stops or the voter drops the mailbox, and later
     /// generations reconfigure it.
-    pub(crate) fn start(self, generation: Generation, anchor: BlockRef<H::Digest>) -> Handle<()> {
+    pub(crate) fn start(
+        self,
+        generation: Generation,
+        anchor: ValidatorAnchor<H::Digest>,
+    ) -> Handle<()> {
         let mut running = self.into_running(generation, anchor);
         spawn_cell!(running.context, running.run())
     }
@@ -423,7 +429,7 @@ where
     fn into_running(
         self,
         generation: Generation,
-        anchor: BlockRef<H::Digest>,
+        anchor: ValidatorAnchor<H::Digest>,
     ) -> Running<E, H, A, S> {
         let Self {
             context,
@@ -544,10 +550,11 @@ where
             let header = job.block_arc().header();
             let context = header.context();
             let commitment = header.body_digest();
+            let history = self.eligibility.parent_history(header.parent_ref());
             let mut automaton = self.config.automaton.clone();
             let started_at = self.context.current();
             let aborter = verifies.push(async move {
-                let receiver = automaton.verify(context, commitment).await;
+                let receiver = automaton.verify(context, commitment, history);
                 let validity = match receiver.await {
                     Ok(true) => BlockValidity::Valid,
                     Ok(false) => BlockValidity::Invalid,
@@ -664,8 +671,12 @@ mod tests {
         BlockRef::new(CHAIN, Height::new(height), digest(height, 0))
     }
 
+    fn snapshot(height: u64) -> ValidatorAnchor<Sha256Digest> {
+        ValidatorAnchor::from_tip(anchor_at(height), anchor_at(0))
+    }
+
     fn anchor(height: u64) -> Command {
-        ChainPlaneCommand::Validator(ValidatorCommand::AnchorAdvanced(anchor_at(height)))
+        ChainPlaneCommand::Validator(ValidatorCommand::AnchorAdvanced(snapshot(height)))
     }
 
     fn chosen(heights: impl IntoIterator<Item = u64>) -> Command {
@@ -684,7 +695,7 @@ mod tests {
     fn reconfigure(generation: u64, height: u64) -> Command {
         ChainPlaneCommand::Reconfigure(Reconfiguration {
             generation: Generation::new(generation),
-            anchor: anchor_at(height),
+            anchor: snapshot(height),
         })
     }
 
@@ -717,7 +728,7 @@ mod tests {
             PIPELINE,
             64,
             1 << 20,
-            anchor_at(0),
+            snapshot(0),
             Generation::new(0),
         )
     }
@@ -737,10 +748,10 @@ mod tests {
         overflow.drain(|command| {
             delivered.push(match command {
                 ChainPlaneCommand::Reconfigure(reconfiguration) => {
-                    Delivered::Reconfigure(reconfiguration.anchor.height().get())
+                    Delivered::Reconfigure(reconfiguration.anchor.block.height().get())
                 }
                 ChainPlaneCommand::Validator(ValidatorCommand::AnchorAdvanced(anchor)) => {
-                    Delivered::Anchor(anchor.height().get())
+                    Delivered::Anchor(anchor.block.height().get())
                 }
                 ChainPlaneCommand::Validator(ValidatorCommand::Chosen(choices)) => {
                     Delivered::Chosen(
@@ -1012,7 +1023,7 @@ mod tests {
                     mailbox_size: capacity,
                 },
             );
-            let mut plane = actor.into_running(Generation::new(1), anchor_at(0));
+            let mut plane = actor.into_running(Generation::new(1), snapshot(0));
             let mut verifies = AbortablePool::default();
             let mut cancels = BTreeMap::new();
 
@@ -1041,7 +1052,11 @@ mod tests {
             plane.dispatch(&mut verifies, &mut cancels);
             assert!(verifies.is_empty());
             assert!(cancels.is_empty());
-            assert_eq!(log.lock().verifications.len(), 1);
+            let log = log.lock();
+            assert_eq!(log.verifications.len(), 1);
+            let history = log.first_verification.as_ref().unwrap();
+            assert_eq!(history.commitments().as_ref(), &[anchor_at(16).digest()]);
+            assert!(!history.is_anchored());
         });
     }
 }

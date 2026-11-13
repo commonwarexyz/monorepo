@@ -563,7 +563,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             self.queue_publication(id, successor, vec![artifact_id])?;
         }
         self.chain
-            .compact_certified::<H>(certificate, block.height())
+            .compact_certified::<H>(certificate, block.height(), &self.durable.state.carry)
             .map_err(|_| reject(TransitionReason::ChainState))?;
         let mut candidates = Vec::new();
         self.store

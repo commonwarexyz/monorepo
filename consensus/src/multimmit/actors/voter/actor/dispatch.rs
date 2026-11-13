@@ -281,11 +281,16 @@ where
                 // at a time, so reserving it before spawning keeps local production bounded
                 // without waiting.
                 let permit = self.tasks.reserve_units(TaskClass::LocalBuild, 1)?;
-                self.app.build(&self.context, permit, &job, root);
+                let history = self.machine.machine().parent_history(job.parent());
+                self.app.build(&self.context, permit, &job, history, root);
             }
             AppJob::Custody(job) => {
                 let permit = self.tasks.reserve_units(TaskClass::LocalCustody, 1)?;
-                self.app.custody(&self.context, permit, &job, root);
+                let history = self
+                    .machine
+                    .machine()
+                    .parent_history(job.header().parent_ref());
+                self.app.custody(&self.context, permit, &job, history, root);
             }
             AppJob::CancelCustody(cancellation) => self.cancel_custody(cancellation)?,
         }

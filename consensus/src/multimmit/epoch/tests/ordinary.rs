@@ -5,6 +5,7 @@ use crate::multimmit::{
 };
 use commonware_codec::{DecodeExt as _, RangeCfg};
 use commonware_cryptography::{Digestible as _, Signer as _, ed25519};
+use commonware_macros::select;
 use commonware_p2p::{Receiver as _, Recipients, Sender as _};
 use commonware_runtime::Spawner as _;
 use commonware_utils::sync::AsyncMutex;
@@ -329,12 +330,13 @@ fn isolated_ordinary_producer_resumes_its_sealed_tail() {
                 None
             };
             let producer = producer.clone();
-            new.app(i).log().lock().validate = Some(Arc::new(move |ctx, payload| {
+            let validation = context.child("validate");
+            new.app(i).log().lock().validate = Some(Arc::new(move |ctx, payload, mut response| {
                 let archive = Arc::clone(&archive);
                 let channel = channel.clone();
                 let producer = producer.clone();
                 let local = local.clone();
-                Box::pin(async move {
+                let check = async move {
                     let header = ctx.header(payload);
                     let (body, envelope) = if let Some(original) = local {
                         (MockBody(42), original)
@@ -354,7 +356,13 @@ fn isolated_ordinary_producer_resumes_its_sealed_tail() {
                         && archive
                             .verify_carried(&header, envelope, &mut test_rng(), &Sequential)
                             .is_ok()
-                })
+                };
+                validation.child("carried").spawn(move |_| async move {
+                    select! {
+                        () = response.closed() => {},
+                        valid = check => { let _ = response.send(valid); },
+                    }
+                });
             }));
             let mut spec = LaunchSpec::new(i).reporter(events.clone());
             if let Some(seal) = seal {
