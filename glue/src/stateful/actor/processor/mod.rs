@@ -104,10 +104,6 @@ struct ReplayPath<B: Block> {
     /// Parent of the next block to process.
     parent: Digested<B>,
 
-    /// Round of the block the path leads to. Every request for the path's ancestry carries it
-    /// as its bound.
-    bound: Round,
-
     /// Recovery timer and path depth, recorded once the path is exhausted.
     measurement: Option<(Timer, usize)>,
 }
@@ -740,12 +736,9 @@ where
             let batches = A::Databases::new_batches(&self.execution.readers).await?;
 
             // The finalized block must reproduce its committed state.
-            let ancestry = self.execution.ancestry(
-                context,
-                provider.clone(),
-                [block.clone()],
-                block_context.round(),
-            );
+            let ancestry = self
+                .execution
+                .ancestry(context, provider.clone(), [block.clone()]);
             match self
                 .app
                 .process(
@@ -910,14 +903,12 @@ where
     }
 
     /// Returns the ancestry the application reads while processing the newest of `blocks`:
-    /// `blocks` themselves, then earlier ancestors fetched from `provider` on demand. `bound` is
-    /// the round that ends the need for those ancestors.
+    /// `blocks` themselves, then earlier ancestors fetched from `provider` on demand.
     fn ancestry<P, I>(
         &self,
         context: &E,
         provider: P,
         blocks: I,
-        bound: Round,
     ) -> impl Ancestry<A::Block> + use<E, A, P, I>
     where
         P: BlockProvider<Block = A::Block> + Clone,
@@ -927,7 +918,6 @@ where
             Arc::new(context.child("ancestry")),
             provider,
             blocks,
-            Some(bound),
             self.metrics.ancestor_fetch_duration.clone(),
         )
     }
@@ -1372,9 +1362,6 @@ where
     /// or the target itself is older. The caller can decide from the held blocks.
     /// An unavailable parent leaves a verification pending and returns
     /// [`PrepareBatchesError::Incomplete`] for a proposal.
-    ///
-    /// Each parent is requested under `target`'s round. Once marshal's processed round floor
-    /// covers that round, every ancestor of `target` is processed or can never be finalized.
     async fn prepare_replay<P>(
         &self,
         context: &E,
@@ -1387,7 +1374,6 @@ where
     {
         let timer = self.metrics.rebuild_pending_duration.timer(context);
         let target_digest = target.digest();
-        let bound = target.context().round();
 
         // An older target has no forkable state.
         if target.height() < self.branch_anchor().height {
@@ -1397,12 +1383,13 @@ where
         // A body can name a different parent than its consensus context.
         // Until validation, the lowest height need not have the earliest round.
         // Keep the request and every held step in the check as the walk descends.
-        let mut earliest = verification_round.map_or(bound, |round| round.min(bound));
+        let target_round = target.context().round();
+        let mut earliest = verification_round.map_or(target_round, |round| round.min(target_round));
         let mut replay_path = Vec::new();
         let mut cursor = target;
         loop {
             let cursor_height = cursor.height();
-            let fetch = async { provider.subscribe_parent(&cursor, Some(bound)).await };
+            let fetch = async { provider.subscribe_parent(&cursor).await };
             let parent = match self
                 .acquire_parent(&cursor, earliest, fetch, verification_round.is_some())
                 .await
@@ -1426,7 +1413,7 @@ where
                 return Err(PrepareBatchesError::Invalid);
             }
 
-            // Keep the original subscription bound as the cursor moves.
+            // Include each newly discovered parent in the stale branch check.
             earliest = earliest.min(parent.context().round());
             replay_path.push(cursor);
             cursor = parent;
@@ -1436,7 +1423,6 @@ where
         Ok(ReplayPath {
             blocks: replay_path,
             parent: cursor,
-            bound,
             measurement: Some((timer, depth)),
         })
     }
@@ -1467,7 +1453,6 @@ where
             context,
             provider.clone(),
             [block, parent],
-            path.bound,
         )))
     }
 
@@ -2045,8 +2030,6 @@ mod tests {
     struct MapProvider {
         blocks: Arc<Mutex<BTreeMap<Digest, Block>>>,
         fetches: Arc<AtomicUsize>,
-        /// The bound of each parent request, in order.
-        bounds: Arc<Mutex<Vec<Option<Round>>>>,
     }
 
     impl MapProvider {
@@ -2062,10 +2045,6 @@ mod tests {
         fn fetches(&self) -> usize {
             self.fetches.load(Ordering::SeqCst)
         }
-
-        fn bounds(&self) -> Vec<Option<Round>> {
-            self.bounds.lock().clone()
-        }
     }
 
     impl BlockProvider for MapProvider {
@@ -2074,9 +2053,7 @@ mod tests {
         fn subscribe_parent(
             &self,
             block: &Digested<Self::Block>,
-            bound: Option<Round>,
         ) -> impl Future<Output = Option<Digested<Self::Block>>> + Send + 'static {
-            self.bounds.lock().push(bound);
             let provider = self.clone();
             let parent = block.parent();
             async move { provider.fetch_by_digest(parent).map(digested) }
@@ -2107,7 +2084,6 @@ mod tests {
         fn subscribe_parent(
             &self,
             block: &Digested<Self::Block>,
-            _bound: Option<Round>,
         ) -> impl Future<Output = Option<Digested<Self::Block>>> + Send + 'static {
             let provider = self.clone();
             let child = block.digest();
@@ -2142,7 +2118,6 @@ mod tests {
         fn subscribe_parent(
             &self,
             block: &Digested<Self::Block>,
-            bound: Option<Round>,
         ) -> impl Future<Output = Option<Digested<Self::Block>>> + Send + 'static {
             let gate = (block.digest() == self.child)
                 .then(|| self.gate.lock().take())
@@ -2151,7 +2126,7 @@ mod tests {
                     let _ = started.send(());
                     gate
                 });
-            let parent = self.inner.subscribe_parent(block, bound);
+            let parent = self.inner.subscribe_parent(block);
             async move {
                 if let Some(gate) = gate {
                     let _ = gate.await;
@@ -3269,43 +3244,6 @@ mod tests {
     }
 
     #[test]
-    fn execution_rebuild_pending_bounds_parent_requests_by_round() {
-        deterministic::Runner::default().start(|context| async move {
-            let mut harness = Harness::new(context).await;
-            let genesis = Block::genesis();
-            let block1 = harness.stage_pending_child(&genesis, View::new(1)).await;
-            assert!(harness.finalize(block1.clone()).await);
-
-            let block2 = harness.stage_pending_child(&block1, View::new(2)).await;
-            let block3 = harness.stage_pending_child(&block2, View::new(3)).await;
-            harness.processor.clear_pending();
-            harness.provider.insert(block2.clone());
-            harness.provider.insert(block3.clone());
-            let requested_before = harness.provider.bounds().len();
-
-            let result = harness
-                .processor
-                .rebuild_pending(
-                    harness.context_cell.as_present(),
-                    &harness.provider,
-                    digested(block3.clone()),
-                )
-                .await;
-            assert_eq!(result, Ok(()), "rebuild must succeed");
-
-            // The walk requests the parents of block3 and block2. Both serve block3, so both carry
-            // its round.
-            let bounds = harness.provider.bounds().split_off(requested_before);
-            let bound = Some(Round::new(Epoch::zero(), View::new(3)));
-            assert!(bounds.len() >= 2, "the walk must request both parents");
-            assert!(
-                bounds.iter().all(|requested| *requested == bound),
-                "every parent request must carry the requested block's round: {bounds:?}"
-            );
-        });
-    }
-
-    #[test]
     fn execution_process_ancestry_survives_recovery_and_finalization() {
         deterministic::Runner::timed(std::time::Duration::from_secs(5)).start(
             |context| async move {
@@ -3317,8 +3255,6 @@ mod tests {
                 assert!(harness.finalize(block2.clone()).await);
                 let block3 = harness.stage_pending_child(&block2, View::new(3)).await;
                 harness.processor.clear_pending();
-                let bound = Some(block3.context.round);
-                let requested_before = harness.provider.bounds().len();
 
                 // Recovery processes block3 as a candidate, and its ancestry reaches past the
                 // parent to an earlier ancestor.
@@ -3338,11 +3274,6 @@ mod tests {
                 let expected = [block3.digest(), block2.digest(), block1.digest()];
                 assert_eq!(*observations.lock(), [(Finality::Candidate, expected)]);
                 assert!(harness.processor.pending_contains(&block3.digest()));
-                let recovery_requests = harness.provider.bounds().len() - requested_before;
-                assert!(
-                    recovery_requests >= 2,
-                    "recovery must request block3's parent and an earlier ancestor"
-                );
 
                 // The cached state answers a later request without processing block3 again.
                 assert_eq!(
@@ -3369,18 +3300,6 @@ mod tests {
                 );
                 assert_eq!(harness.counter_value().await, Some(3));
                 assert_eq!(harness.view_at_height(Height::new(3)).await, Some(3));
-
-                // The recovery and the finalization read past block3 for block3 alone, so every
-                // parent they requested carries block3's round.
-                let bounds = harness.provider.bounds().split_off(requested_before);
-                assert!(
-                    bounds.len() > recovery_requests,
-                    "finalization must request block3's ancestors"
-                );
-                assert!(
-                    bounds.iter().all(|requested| *requested == bound),
-                    "every parent request must carry block3's round: {bounds:?}"
-                );
             },
         );
     }

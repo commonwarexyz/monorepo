@@ -413,8 +413,8 @@ pub(super) fn prepared<T>(read: Result<T, impl StorageError>) -> Result<T, Inter
     read.map_err(|err| read_error("prepared peer read failed", err))
 }
 
-/// An interrupted read ends the reader loop. Any other read error panics with its cause.
-fn read_error(operation: &str, error: impl StorageError) -> Interrupted {
+/// Stop on shutdown. Panic with the cause of any other read failure.
+pub(super) fn read_error(operation: &str, error: impl StorageError) -> Interrupted {
     if error.is_closed_or_aborted() {
         return Interrupted;
     }
@@ -454,7 +454,7 @@ mod tests {
         simplex::{
             marshal::{
                 Identifier, Start,
-                core::{CommitmentFallback, DigestFallback, Mailbox, Processed},
+                core::{Mailbox, Processed},
                 mocks::{
                     application::Application,
                     harness::{
@@ -1581,8 +1581,8 @@ mod tests {
         Info,
         Block,
         Finalization,
-        SubscribeByDigest,
-        SubscribeByCommitment,
+        Subscribe,
+        Acquire,
     }
 
     /// Cancelling the actor must close both store views before waking callers with queued or
@@ -1592,8 +1592,8 @@ mod tests {
     #[case::info(HeldRequest::Info)]
     #[case::block(HeldRequest::Block)]
     #[case::finalization(HeldRequest::Finalization)]
-    #[case::subscribe_by_digest(HeldRequest::SubscribeByDigest)]
-    #[case::subscribe_by_commitment(HeldRequest::SubscribeByCommitment)]
+    #[case::subscribe(HeldRequest::Subscribe)]
+    #[case::acquire(HeldRequest::Acquire)]
     fn cancelling_a_held_request_closes_views_before_reply(#[case] held: HeldRequest) {
         runner().start(|mut context| async move {
             // Store block one. Block two is stored nowhere, so a request for it reads the
@@ -1625,13 +1625,12 @@ mod tests {
                     HeldRequest::Finalization => {
                         Box::pin(async move { mailbox.get_finalization(two).await.is_none() })
                     }
-                    HeldRequest::SubscribeByDigest => {
-                        let block = mailbox.subscribe_by_digest(digest, DigestFallback::Wait);
+                    HeldRequest::Subscribe => {
+                        let block = mailbox.subscribe(digest);
                         Box::pin(async move { block.await.is_err() })
                     }
-                    HeldRequest::SubscribeByCommitment => {
-                        let block =
-                            mailbox.subscribe_by_commitment(digest, CommitmentFallback::Wait);
+                    HeldRequest::Acquire => {
+                        let block = mailbox.acquire(digest);
                         Box::pin(async move { block.await.is_err() })
                     }
                 }
@@ -1710,9 +1709,7 @@ mod tests {
 
             // Subscribe to block two and let the actor register the subscription.
             let (probe, waker) = views_at_wake(&run);
-            let mut subscription = run
-                .mailbox()
-                .subscribe_by_digest(H::digest(&run.chain[1].0), DigestFallback::Wait);
+            let mut subscription = run.mailbox().subscribe(H::digest(&run.chain[1].0));
             let _ = run.mailbox().get_processed().await;
             assert!(
                 Pin::new(&mut subscription)

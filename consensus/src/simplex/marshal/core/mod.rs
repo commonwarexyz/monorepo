@@ -56,11 +56,11 @@ mod staged;
 mod stream;
 
 mod mailbox;
+pub use mailbox::Mailbox;
 #[cfg(test)]
 pub(crate) use mailbox::Message;
-pub use mailbox::{CommitmentFallback, DigestFallback, Mailbox};
 mod reader;
 
 mod subscriptions;
 mod variant;
-pub use variant::{Buffer, CheckPayload, ExpectedCommitment, Variant};
+pub use variant::{Buffer, ExpectedCommitment, Variant};

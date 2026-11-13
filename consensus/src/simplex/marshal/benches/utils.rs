@@ -241,10 +241,6 @@ impl Buffer<Variant> for Buffered {
         self.find_by_digest(commitment).await
     }
 
-    fn subscribe_by_digest(&self, _: Digest) -> Option<oneshot::Receiver<Digested<Block>>> {
-        None
-    }
-
     fn subscribe_by_commitment(&self, _: Digest) -> Option<oneshot::Receiver<Digested<Block>>> {
         None
     }

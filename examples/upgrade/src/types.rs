@@ -110,11 +110,11 @@ pub type FnDsa = FnDsaScheme<PublicKey>;
 ///
 /// type StandardMarshal = Mailbox<before::Verifier, Standard<Block>, PublicKey>;
 /// type CodingMarshal = Mailbox<after::Verifier, CodingVariant>;
-/// # use commonware_consensus::simplex::{marshal::core::CheckPayload, scheme::CertificateVerifier};
+/// # use commonware_consensus::simplex::{marshal::core::Variant, scheme::CertificateVerifier};
 /// # fn check<S, V>(_: &Mailbox<S, V, PublicKey>)
 /// # where
 /// #     S: CertificateVerifier<V::Commitment>,
-/// #     V: CheckPayload<S>,
+/// #     V: Variant,
 /// # {}
 /// # fn main() {
 /// #     let _: fn(&StandardMarshal) = check;

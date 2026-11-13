@@ -2,31 +2,22 @@ use crate::{
     CertifiableBlock, Heightable,
     simplex::{
         marshal::{
-            ancestry::{AncestorStream, BlockProvider},
+            ancestry::BlockProvider,
             coding::{
                 shards,
-                types::{
-                    CodedBlock, Shard, StoredCodedBlock, coding_config_for_participants,
-                    try_coding_config_for_participants,
-                },
+                types::{CodedBlock, Shard, StoredCodedBlock, try_coding_config_for_participants},
             },
-            core::{
-                Buffer, CheckPayload, CommitmentFallback, ExpectedCommitment, Mailbox, Variant,
-            },
+            core::{Buffer, ExpectedCommitment, Mailbox, Variant},
         },
         types::Context,
     },
-    types::{Epoch, Round, coding::Commitment},
+    types::{Round, coding::Commitment},
 };
 use commonware_codec::{Codec, Decode as _, Error as CodecError, Input, Read};
 use commonware_coding::{Config as CodingConfig, Scheme as CodingScheme};
-use commonware_cryptography::{
-    Committable, Digested, Digestible, Hasher,
-    certificate::{Provider, Roster, Scoped, Verifier},
-};
+use commonware_cryptography::{Committable, Digested, Digestible, Hasher, certificate::Verifier};
 use commonware_p2p::Recipients;
 use commonware_parallel::Strategy;
-use commonware_runtime::{Clock, telemetry::metrics::histogram::Timed};
 use commonware_utils::{Array, channel::oneshot};
 use std::{future::Future, sync::Arc};
 
@@ -130,9 +121,9 @@ where
 
     fn from_application_block(
         block: Digested<Self::ApplicationBlock>,
-        payload: Self::Commitment,
+        commitment: Self::Commitment,
     ) -> Self::Block {
-        Arc::new(CodedBlock::precomputed(block, payload))
+        Arc::new(CodedBlock::precomputed(block, commitment))
     }
 
     fn max_backfill_block_size(application: usize) -> usize {
@@ -164,34 +155,6 @@ where
     }
 }
 
-/// The payload of a coding certificate names its coding configuration, which must be the one
-/// of the committee size. The check reads the participants, so the verifier is a [Roster].
-impl<B, C, H, N, S> CheckPayload<S> for Coding<B, C, H, N>
-where
-    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, N>> + Codec,
-    C: CodingScheme,
-    H: Hasher,
-    N: Array,
-    S: Roster,
-{
-    type PayloadConfig = CodingConfig;
-
-    fn payload_config(
-        provider: &impl Provider<Scope = Epoch, Verifier = S>,
-        epoch: Epoch,
-    ) -> Option<(Scoped<S>, Self::PayloadConfig)> {
-        let roster = provider.verifier(epoch)?;
-        let n_participants = u16::try_from(roster.participants().len())
-            .expect("roster must have at most 2^16-1 participants");
-        let config = coding_config_for_participants(n_participants);
-        Some((Scoped::full(roster), config))
-    }
-
-    fn check_payload(config: Self::PayloadConfig, payload: Self::Commitment) -> bool {
-        payload.config() == config
-    }
-}
-
 impl<B, C, H, N> Buffer<Coding<B, C, H, N>> for shards::Mailbox<B, C, H>
 where
     B: CertifiableBlock<Context = Context<Commitment<B, C, H>, N>> + Codec,
@@ -213,13 +176,6 @@ where
         commitment: Commitment<B, C, H>,
     ) -> Option<Arc<CodedBlock<B, C, H>>> {
         self.get(commitment).await
-    }
-
-    fn subscribe_by_digest(
-        &self,
-        digest: <CodedBlock<B, C, H> as Digestible>::Digest,
-    ) -> Option<oneshot::Receiver<Arc<CodedBlock<B, C, H>>>> {
-        Some(self.subscribe_by_digest(digest))
     }
 
     fn subscribe_by_commitment(
@@ -248,47 +204,12 @@ where
     fn subscribe_parent(
         &self,
         block: &Digested<Self::Block>,
-        _bound: Option<Round>,
     ) -> impl Future<Output = Option<Digested<Self::Block>>> + Send + 'static {
-        // The provider bounds the request by the parent round in the block's consensus context,
-        // because the commitment binds that context and voters compare it with their own. The
-        // height by itself is not a safe bound, because a validator can vote for a coded block
-        // before it holds the block, and so before it has checked the height against the
-        // parent. The caller's bound is never earlier than the parent round, so it adds nothing
-        // and is ignored.
-        let receiver = block.height().previous().map(|parent_height| {
-            let context = block.context();
-            self.subscribe_by_commitment(
-                context.parent.1,
-                CommitmentFallback::FetchByCommitment {
-                    height: parent_height,
-                    round: Some(Round::new(context.round.epoch(), context.parent.0)),
-                },
-            )
-        });
+        let receiver = block
+            .height()
+            .previous()
+            .map(|_| self.acquire(block.context().parent.1));
         async move { receiver?.await.ok().map(|block| block.inner_digested()) }
-    }
-}
-
-impl<S, B, C, H, N> Mailbox<S, Coding<B, C, H, N>, N>
-where
-    S: Verifier,
-    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, N>> + Codec,
-    C: CodingScheme,
-    H: Hasher,
-    N: Array,
-{
-    /// Returns a stream over the ancestry of `initial` (see [`AncestorStream::new`]).
-    ///
-    /// The stream passes no bound because the coding provider bounds each parent request by the
-    /// parent round in the child's consensus context.
-    pub(super) fn unbounded_ancestry<E: Clock>(
-        &self,
-        clock: Arc<E>,
-        initial: impl IntoIterator<Item = Digested<B>>,
-        fetch_duration: Timed,
-    ) -> AncestorStream<Self, E> {
-        AncestorStream::new(clock, self.clone(), initial, None, fetch_duration)
     }
 }
 

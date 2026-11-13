@@ -13,7 +13,7 @@ use crate::{
         marshal::{
             ancestry::Ancestry,
             application::gates::Gates,
-            core::{CommitmentFallback, Mailbox, Variant},
+            core::{Mailbox, Variant},
         },
         types::Context,
     },
@@ -44,13 +44,13 @@ pub(crate) enum Resolved<D, S, A, M = ()> {
 /// Returns the block `commitment` identifies, for a proposal to build on.
 ///
 /// If `gates` still holds the matching block from this node's last lock-in, the proposal
-/// can build on it without waiting for marshal. Otherwise, request it from marshal under
-/// `fallback`. Returns `None` when marshal can no longer deliver the block.
+/// can build on it without waiting for marshal. Otherwise, ask marshal to fetch it from
+/// peers when `fetch` is set or wait for local delivery.
 pub(crate) async fn parent<S, V, N>(
     gates: &Gates<V::Commitment, V::Block>,
     marshal: &Mailbox<S, V, N>,
     commitment: V::Commitment,
-    fallback: CommitmentFallback,
+    fetch: bool,
 ) -> Option<V::Block>
 where
     S: Verifier,
@@ -60,10 +60,13 @@ where
     if let Some(parent) = gates.latest(commitment) {
         return Some(parent);
     }
-    marshal
-        .subscribe_by_commitment(commitment, fallback)
-        .await
-        .ok()
+    if fetch {
+        marshal.acquire(commitment)
+    } else {
+        marshal.subscribe(commitment)
+    }
+    .await
+    .ok()
 }
 
 /// Answers a prepare request for `consensus_context` from a task spawned from `context` and

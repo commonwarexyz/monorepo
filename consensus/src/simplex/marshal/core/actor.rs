@@ -1,16 +1,16 @@
 use super::{
-    Buffer, CheckPayload, ExpectedCommitment, Variant,
+    Buffer, ExpectedCommitment, Variant,
     acks::{PendingAck, PendingAcks},
     cache,
     certified::Certified,
     delivery::PendingVerification,
     durability::{self, DispatchGate, Interrupted, SyncPool, observe, written},
     floor::{Cutoff, Floor, Processed, State as FloorState, closed_epoch, retained_from},
-    mailbox::{CommitmentFallback, Mailbox, Message},
+    mailbox::{Mailbox, Message},
     reader::{self, Reader},
     staged::Staged,
     stream::Stream,
-    subscriptions::{Key as SubscriptionKey, KeyFor as SubscriptionKeyFor, Subscriptions},
+    subscriptions::Subscriptions,
     variant::NoBuffer,
 };
 use crate::{
@@ -22,7 +22,7 @@ use crate::{
             store::{Blocks, Certificates},
         },
         scheme::CertificateVerifier,
-        types::{Finalization, Notarization, verify_certificates},
+        types::{Finalization, Subject, verify_certificates},
     },
     types::{Epoch, Epocher, Height, Round, ViewDelta},
 };
@@ -62,10 +62,11 @@ use futures::{
 use rand::rngs::StdRng;
 use rand_core::{CryptoRng, SeedableRng as _};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
     iter,
     num::NonZeroUsize,
+    task::Poll,
 };
 use tracing::{Instrument as _, Span, debug, info_span, warn};
 
@@ -202,7 +203,7 @@ where
 impl<E, V, P, FC, FB, ES, T, A, N> Actor<E, V, P, FC, FB, ES, T, A, N>
 where
     E: CryptoRng + Spawner + Metrics + Clock + Storage,
-    V: CheckPayload<P::Verifier>,
+    V: Variant,
     P: Provider<
             Scope = Epoch,
             Verifier: CertificateVerifier<V::Commitment, Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
@@ -554,7 +555,7 @@ where
             .start();
 
         // Create a local pool for waiter futures.
-        let mut waiters = AbortablePool::<Result<V::Block, SubscriptionKeyFor<V>>>::default();
+        let mut waiters = AbortablePool::<Result<V::Block, V::Commitment>>::default();
 
         // Anchor all startup work under a single root span. Tip recovery, floor
         // installation, gap repair, and the initial dispatch all run before any
@@ -619,7 +620,8 @@ where
                 );
 
                 // Remove any dropped subscribers. If all subscribers dropped, abort the waiter.
-                self.block_subscriptions.retain_open();
+                let released = self.block_subscriptions.retain_open();
+                Self::cancel_subscription_requests(&mut resolver, released);
                 self.floor_waiters.retain(|waiter| !waiter.is_closed());
 
                 // An empty pool must stay pending until more work arrives.
@@ -646,30 +648,18 @@ where
                 break;
             },
 
-            // Handle waiter completions before acknowledgements and incoming messages.
+            // Ingest blocks that buffer subscriptions deliver. A closed buffer subscription ends
+            // the callers that only wait for its commitment. Callers that fetch it keep waiting
+            // for their peer request.
             Ok(completion) = waiters.next_completed() else continue => match completion {
                 Ok(block) => {
                     (self, _) = self
                         .ingest(block, &mut buffer, &mut application, &mut resolver)
                         .await?;
                 }
-                Err(key) => {
-                    // A closed buffer subscription marks the key as permanently unavailable.
-                    match key {
-                        SubscriptionKey::Digest(digest) => {
-                            debug!(
-                                ?digest,
-                                "buffer subscription closed, canceling local subscribers"
-                            );
-                        }
-                        SubscriptionKey::Commitment(commitment) => {
-                            debug!(
-                                ?commitment,
-                                "buffer subscription closed, canceling local subscribers"
-                            );
-                        }
-                    }
-                    self.block_subscriptions.remove(&key);
+                Err(commitment) => {
+                    debug!(?commitment, "buffer subscription closed, ending local waits");
+                    self.block_subscriptions.close_waiting(&commitment);
                 }
             },
             // Handle application acknowledgements (drain all ready acks, sync once)
@@ -785,6 +775,14 @@ where
                     )
                     .await?;
             },
+            // Closing a receiver can be the only event left. Wake the next cleanup pass.
+            () = future::poll_fn(|cx| {
+                if self.block_subscriptions.any_closed(cx) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }) => {},
         }
         Ok(())
     }
@@ -924,7 +922,7 @@ where
         mut self: Box<Self>,
         message: Message<P::Verifier, V, N>,
         resolver: &mut R,
-        waiters: &mut AbortablePool<'_, Result<V::Block, SubscriptionKeyFor<V>>>,
+        waiters: &mut AbortablePool<'_, Result<V::Block, V::Commitment>>,
         buffer: &mut Buf,
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
     ) -> Result<Box<Self>, Interrupted>
@@ -1136,7 +1134,13 @@ where
                     self = self.sync_stream().await?;
                     let stored;
                     (self, stored) = self
-                        .store_finalization(height, &block, Some(finalization), application)
+                        .store_finalization(
+                            height,
+                            &block,
+                            Some(finalization),
+                            application,
+                            resolver,
+                        )
                         .await?;
                     if stored {
                         self.staged.insert(height, block);
@@ -1159,12 +1163,10 @@ where
                     // The finalization carries a round and commitment, but not a
                     // height. Keep the request round-bound until the block is decoded.
                     debug!(?round, ?commitment, "finalized block missing");
-                    self.floor
-                        .fetch_if_permitted(
-                            resolver,
-                            Request::finalized_by_round(commitment, round),
-                        )
-                        .ignore();
+                    self.floor.fetch_if_permitted(
+                        resolver,
+                        Request::finalized_by_round(commitment, round),
+                    );
                 }
             }
             Message::GetBlock {
@@ -1239,38 +1241,19 @@ where
                 height, targets, ..
             } => {
                 // Skip if the finalizations archive already holds this height.
-                if self.has_finalization_by_height(height).await {
+                if self.has_finalization_by_height(height) {
                     return Ok(self);
                 }
-
-                self.floor
-                    .fetch_targeted_if_permitted(resolver, Request::finalized(height), targets)
-                    .ignore();
-            }
-            Message::SubscribeByDigest {
-                span,
-                digest,
-                fallback,
-                response,
-            } => {
-                let mut actor = self;
-                let block = actor.find_block_by_digest(buffer, digest).await;
-                actor.handle_subscribe(
-                    span,
-                    fallback.into(),
-                    SubscriptionKey::Digest(digest),
-                    block,
-                    response,
+                self.floor.fetch_targeted_if_permitted(
                     resolver,
-                    waiters,
-                    buffer,
+                    Request::finalized(height),
+                    targets,
                 );
-                return Ok(actor);
             }
-            Message::SubscribeByCommitment {
+            Message::Acquire {
                 span,
                 commitment,
-                fallback,
+                fetch,
                 response,
             } => {
                 let mut actor = self;
@@ -1287,33 +1270,13 @@ where
                             .is_some_and(|floor| floor.proposal.payload == commitment)
                     })
                     .cloned();
-                actor.handle_subscribe(
-                    span,
-                    fallback,
-                    SubscriptionKey::Commitment(commitment),
-                    block,
-                    response,
-                    resolver,
-                    waiters,
-                    buffer,
+                actor.handle_acquire(
+                    span, commitment, fetch, block, response, resolver, waiters, buffer,
                 );
                 if let Some(block) = anchor {
                     (actor, _) = actor.ingest(block, buffer, application, resolver).await?;
                 }
                 return Ok(actor);
-            }
-            Message::HintNotarized {
-                round, commitment, ..
-            } => {
-                if self
-                    .find_block_by_commitment(buffer, commitment)
-                    .await
-                    .is_none()
-                {
-                    self.floor
-                        .fetch_if_permitted(resolver, Request::notarized(round))
-                        .ignore();
-                }
             }
             Message::SetFloor {
                 finalization,
@@ -1401,6 +1364,7 @@ where
                                 response,
                             },
                             &mut delivers,
+                            syncs,
                             buffer,
                             application,
                             resolver,
@@ -1550,106 +1514,57 @@ where
         })
     }
 
-    /// Answer a subscription from the local lookup or register it for a later block.
+    /// Cancels the [`Annotation::Subscription`] requests for `commitments` once their owners
+    /// are answered or gone.
+    fn cancel_subscription_requests(
+        resolver: &mut impl Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
+        commitments: Vec<V::Commitment>,
+    ) {
+        if commitments.is_empty() {
+            return;
+        }
+        let commitments: BTreeSet<_> = commitments.into_iter().collect();
+        resolver.retain(move |key, retention| {
+            *retention != Annotation::Subscription
+                || !matches!(key, Key::Block(commitment) if commitments.contains(commitment))
+        });
+    }
+
+    /// Answers a local caller with the block for `commitment` or registers it until delivery.
     ///
-    /// The caller keeps `response` across the lookup so cancellation drops the stores first.
+    /// A caller with `fetch` set owns the peer request for the commitment.
     #[allow(clippy::too_many_arguments)]
-    fn handle_subscribe<Buf: Buffer<V>>(
+    fn handle_acquire<Buf: Buffer<V>>(
         &mut self,
         span: Span,
-        fallback: CommitmentFallback,
-        key: SubscriptionKeyFor<V>,
+        commitment: V::Commitment,
+        fetch: bool,
         block: Option<V::Block>,
         response: oneshot::Sender<V::Block>,
         resolver: &mut impl Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
-        waiters: &mut AbortablePool<'_, Result<V::Block, SubscriptionKeyFor<V>>>,
+        waiters: &mut AbortablePool<'_, Result<V::Block, V::Commitment>>,
         buffer: &mut Buf,
     ) {
-        let digest = match key {
-            SubscriptionKey::Digest(digest) => digest,
-            SubscriptionKey::Commitment(commitment) => V::commitment_to_inner(commitment),
-        };
-
         if let Some(block) = block {
             // An ancestor may be certified through a descendant without its own local notification.
             // Its digest binds the parent commitment, so extend certification evidence here.
-            if let Some(parent) = block.height().previous()
-                && match key {
-                    SubscriptionKey::Commitment(commitment) => {
-                        self.certified.contains(block.height(), &commitment)
-                    }
-                    SubscriptionKey::Digest(digest) => self
-                        .certified
-                        .contains_matching(block.height(), |commitment| {
-                            V::commitment_to_inner(*commitment) == digest
-                        }),
-                }
+            if self.certified.contains(block.height(), &commitment)
+                && let Some(parent) = block.height().previous()
             {
                 self.certified.insert(parent, V::parent_commitment(&block));
+            }
+            if self.satisfy_demand(&block) {
+                Self::cancel_subscription_requests(resolver, vec![commitment]);
             }
             response.send_lossy(block);
             return;
         }
 
-        // Resolver admission controls remote acquisition. Every caller remains
-        // registered for later local availability.
-        //
-        // Round-based fetching is for notarized proposal lookups whose height is
-        // not known before the request. Commitment-based fetching is for callers
-        // that read the block's height from the block above it. That height bounds
-        // the request only once the block above has been checked against its own
-        // parent. A round the caller supplies bounds it regardless.
-        match fallback {
-            CommitmentFallback::FetchByRound { round } => {
-                // Fetch the notarized proposal for this round. The response
-                // must include a certificate so the commitment is tied to the
-                // certified round context. The decoded block is heightable, but
-                // that height is not known soon enough to key, coalesce, or prune
-                // the in-flight resolver request.
-                self.floor
-                    .fetch_if_permitted(resolver, Request::notarized(round))
-                    .ignore();
-                debug!(?round, ?digest, "notarized block unavailable");
-            }
-            CommitmentFallback::FetchByCommitment { height, round } => {
-                let commitment = match key {
-                    SubscriptionKey::Commitment(commitment) => commitment,
-                    SubscriptionKey::Digest(_) => {
-                        unreachable!("digest subscriptions cannot request commitment fallback")
-                    }
-                };
-
-                // Ancestry may be only notarized, so skipping commitment recomputation
-                // requires certification evidence. That evidence also fixes the block's
-                // height, so only a request without it needs the round as a bound.
-                let request = if self.certified.contains(height, &commitment) {
-                    Request::certified(commitment, height)
-                } else {
-                    Request::untrusted(commitment, height, round)
-                };
-                self.floor.fetch_if_permitted(resolver, request).ignore();
-                debug!(
-                    %height,
-                    ?round,
-                    ?commitment,
-                    ?digest,
-                    "certified ancestry block unavailable"
-                );
-            }
-            CommitmentFallback::Wait => {}
-        }
-
-        // Register subscriber.
-        match key {
-            SubscriptionKey::Digest(digest) => {
-                debug!(?fallback, ?digest, "registering subscriber");
-            }
-            SubscriptionKey::Commitment(commitment) => {
-                debug!(?fallback, ?commitment, ?digest, "registering subscriber");
-            }
+        if fetch && !self.block_subscriptions.fetching(&commitment) {
+            resolver.fetch(Request::subscription(commitment));
         }
         self.block_subscriptions
-            .insert(span, key, response, waiters, buffer);
+            .insert(span, commitment, fetch, response, waiters, buffer);
     }
 
     /// Release height lookups and report the durable floor when no request remains.
@@ -1674,7 +1589,7 @@ where
         request_count: u64,
         resolver: &mut R,
         buffer: &mut Buf,
-        waiters: &mut AbortablePool<'_, Result<V::Block, SubscriptionKeyFor<V>>>,
+        waiters: &mut AbortablePool<'_, Result<V::Block, V::Commitment>>,
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
     ) -> Result<Box<Self>, Interrupted>
     where
@@ -1741,9 +1656,9 @@ where
         self.pending_acks.clear();
 
         // The pending floor holds the waiter, which is released when the floor is
-        // replaced, applied, or superseded. Reporting a closed subscription as an
-        // error would cancel every caller subscription on the anchor, so the waiter
-        // stays pending instead. The fetch below is issued either way.
+        // replaced, applied, or superseded. Reporting a closed subscription would end
+        // the callers that only wait for the anchor, so the waiter stays pending
+        // instead. The fetch below is issued either way.
         let aborter = buffer
             .subscribe_by_commitment(commitment)
             .map(|rx| waiters.push(rx.or_else(|_| future::pending())));
@@ -1751,8 +1666,7 @@ where
 
         debug!(?round, ?commitment, "starting fetch for floor block");
         self.floor
-            .fetch_if_permitted(resolver, Request::finalized_by_round(commitment, round))
-            .ignore();
+            .fetch_if_permitted(resolver, Request::finalized_by_round(commitment, round));
         Ok(self)
     }
 
@@ -1841,8 +1755,14 @@ where
         Ok(self)
     }
 
-    /// Notifies subscribers of a validated block and applies it to any
-    /// pending floor transition.
+    fn satisfy_demand(&mut self, block: &V::Block) -> bool {
+        let commitment = V::commitment(block);
+        let fetching = self.block_subscriptions.fetching(&commitment);
+        self.block_subscriptions.notify(block);
+        fetching
+    }
+
+    /// Notifies subscribers of a validated block and applies any pending floor transition.
     ///
     /// Subscribers can receive a block before it is durable. [`Self::try_dispatch_blocks`] delivers
     /// blocks in height order after their finalized writes are durable.
@@ -1855,7 +1775,9 @@ where
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
         resolver: &mut impl Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
     ) -> Result<(Box<Self>, bool), Interrupted> {
-        self.block_subscriptions.notify(&block);
+        if self.satisfy_demand(&block) {
+            Self::cancel_subscription_requests(resolver, vec![V::commitment(&block)]);
+        }
 
         let Some((finalization, request_count)) = self.floor.take_matching(V::commitment(&block))
         else {
@@ -1954,9 +1876,7 @@ where
         // Keep the processed block so the application can restart from it.
         self = self.prune_after_floor(dispatch_floor).await;
 
-        // Keep caller-owned block subscriptions alive across the floor update. Resolver pruning
-        // stops obsolete network work, but later local ingress can still satisfy these waiters,
-        // and callers do not retry a closed subscription.
+        // Resume gap repair and dispatch above the new floor.
         let repaired;
         (self, repaired) = self.try_repair_gaps(buffer, resolver, application).await?;
         if repaired {
@@ -1965,14 +1885,16 @@ where
         Ok(self.try_dispatch_blocks(application).await)
     }
 
-    /// Handle a deliver message from the resolver. Block delivers are handled
-    /// immediately. Finalized/Notarized delivers are parsed and structurally
-    /// validated, then collected into `delivers` for batch certificate verification.
-    /// A notarized delivery's block is decoded only after its certificate verifies.
+    /// Admits a resolver delivery.
+    ///
+    /// A finalized-height response is checked against the request and queued for batch
+    /// certificate verification. An exact body is decoded and handed to its waiters, and it is
+    /// stored only when local evidence backs its commitment.
     async fn handle_deliver<Buf: Buffer<V>>(
         mut self: Box<Self>,
         message: ResolverDelivery<V>,
         delivers: &mut Vec<PendingVerification<P::Verifier, V>>,
+        syncs: &mut SyncPool,
         buffer: &mut Buf,
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
         resolver: &mut impl Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
@@ -1982,23 +1904,23 @@ where
             mut value,
             response,
         } = message;
-        let Delivery {
-            key, subscribers, ..
-        } = delivery;
-        match key {
+        match delivery.key {
             Key::Block(commitment) => {
-                // Local annotations determine commitment checks and block storage
-                let annotations = subscribers
-                    .map_into(|(annotation, _)| annotation)
-                    .into_vec();
-
-                // Any `Certified` or `Finalized` subscriber authenticates the shared commitment
-                let expected = if annotations.iter().any(|annotation| {
-                    matches!(
-                        annotation,
-                        Annotation::Certified { .. } | Annotation::Finalized(_)
-                    )
-                }) {
+                // Finality evidence (a cached finalization or a request issued from finality
+                // evidence) or certification evidence for the commitment lets decoding trust it.
+                // Without such evidence, decoding recomputes the commitment.
+                let digest = V::commitment_to_inner(commitment);
+                let finalization = self
+                    .cache
+                    .get_finalization_for(digest)
+                    .await
+                    .filter(|certificate| certificate.proposal.payload == commitment);
+                let finalized = delivery
+                    .subscribers
+                    .iter()
+                    .any(|(annotation, _)| annotation.finalized());
+                let certified = self.certified.contains_commitment(&commitment);
+                let expected = if finalization.is_some() || finalized || certified {
                     ExpectedCommitment::Trusted(commitment)
                 } else {
                     ExpectedCommitment::Untrusted(commitment)
@@ -2010,6 +1932,14 @@ where
                     response.send_lossy(Outcome::Invalid);
                     return Ok(self);
                 };
+
+                // A certified block's digest binds its parent commitment, so certification extends
+                // to the parent.
+                let height = block.height();
+                if certified && let Some(parent) = height.previous() {
+                    self.certified.insert(parent, V::parent_commitment(&block));
+                }
+
                 response.send_lossy(Outcome::Resolved(Resolution::Complete));
 
                 // This block may match the pending floor request. Whether it
@@ -2023,44 +1953,27 @@ where
                     return Ok(self);
                 }
 
-                let height = block.height();
-                let digest = block.digest();
-
-                // A certified block's parent link was checked by the validators
-                // that certified it, so the walk keeps trusting as it descends.
-                if annotations
-                    .iter()
-                    .any(|annotation| matches!(annotation, Annotation::Certified { .. }))
-                    && let Some(parent) = height.previous()
-                {
-                    self.certified.insert(parent, V::parent_commitment(&block));
-                }
-
-                // Round-bound proposal-parent fetches are `Key::Notarized`
-                // deliveries and are handled below. In this block-keyed path,
-                // `Finalized` means the block belongs in the finalized chain.
-                let finalization = self.cache.get_finalization_for(digest).await;
-                if let Some(finalization) = &finalization {
+                // Witness the round and sync the round floor before archiving the block.
+                if let Some(certificate) = &finalization {
                     self = self
-                        .witness_round(height, finalization.round(), buffer, application, resolver)
+                        .witness_round(height, certificate.round(), buffer, application, resolver)
                         .await?;
                     self = self.sync_stream().await?;
                 }
+
+                // Store the block under the strongest local evidence for its commitment: finality
+                // (a cached finalization, a request issued from finality evidence, or the
+                // finalized archives), certification above the processed height, or a held
+                // notarization that names it. Otherwise it is not stored.
                 if finalization.is_some()
-                    || annotations
-                        .iter()
-                        .any(|annotation| matches!(annotation, Annotation::Finalized(_)))
+                    || finalized
+                    || self.finalized_commitment(height).await == Some(commitment)
                 {
                     (self, _) = self
-                        .store_finalization(height, &block, finalization, application)
+                        .store_finalization(height, &block, finalization, application, resolver)
                         .await?;
-                } else if annotations.iter().any(|annotation| {
-                    matches!(
-                        annotation,
-                        Annotation::Certified { height: bound }
-                        | Annotation::Untrusted { height: bound, .. } if height <= *bound
-                    )
-                }) && height > self.floor.processed_height()
+                } else if certified
+                    && height > self.floor.processed_height()
                     && let Some(bounds) = self.epocher.containing(height)
                 {
                     let sync;
@@ -2071,8 +1984,22 @@ where
                     if let Some(sync) = sync {
                         observe(None, (sync, "certified block"), None).await?;
                     }
+                } else if let Some(notarization) = self
+                    .cache
+                    .get_notarization_for(digest)
+                    .await?
+                    .filter(|notarization| notarization.proposal.payload == commitment)
+                {
+                    // The sync covers a matching verified write or the new notarized write.
+                    let round = notarization.round();
+                    let receipt;
+                    (self, receipt) = self.persist_notarized(round, &block).await?;
+                    syncs.push(
+                        observe(Some(round), receipt, None)
+                            .map_ok(|()| None)
+                            .boxed(),
+                    );
                 }
-                debug!(?digest, %height, "received block");
             }
             Key::Finalized { height } => {
                 // Without an epoch for the height or a scope for that epoch, the response cannot
@@ -2125,54 +2052,17 @@ where
                     response.send_lossy(Outcome::Invalid);
                     return Ok(self);
                 }
-                delivers.push(PendingVerification::Finalized {
+                delivers.push(PendingVerification {
                     scoped,
                     finalization,
                     block,
                     response,
                 });
             }
-            Key::Notarized { round } => {
-                // Standard can use a verify-only scope. Coding also needs the
-                // epoch's roster. If the required state is missing, the key is
-                // retired without crediting or blaming its source.
-                let Some((scoped, payload_config)) =
-                    V::payload_config(&self.provider, round.epoch())
-                else {
-                    debug!(
-                        ?round,
-                        floor = %self.floor.processed_height(),
-                        "ignoring stale delivery"
-                    );
-                    response.send_lossy(Outcome::Ignored);
-                    return Ok(self);
-                };
-                let certificate_codec_config = scoped.certificate_codec_config();
-                let Ok(notarization) =
-                    Notarization::read_cfg(&mut value, &certificate_codec_config)
-                else {
-                    response.send_lossy(Outcome::Invalid);
-                    return Ok(self);
-                };
-
-                // The resolver key binds this response to `round`; a certificate for any other
-                // round is a bad response even if it decodes correctly.
-                if notarization.round() != round {
-                    response.send_lossy(Outcome::Invalid);
-                    return Ok(self);
-                }
-
-                // The payload must be valid under the epoch's verifier.
-                if !V::check_payload(payload_config, notarization.proposal.payload) {
-                    response.send_lossy(Outcome::Invalid);
-                    return Ok(self);
-                }
-                delivers.push(PendingVerification::Notarized {
-                    scoped,
-                    notarization,
-                    block: value,
-                    response,
-                });
+            Key::Notarized { .. } => {
+                // Marshal requests only finalized heights and exact bodies, so it needs nothing
+                // from this response and does not judge its source.
+                response.send_lossy(Outcome::Ignored);
             }
         }
         Ok(self)
@@ -2187,7 +2077,7 @@ where
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
         resolver: &mut impl Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
     ) -> Result<Box<Self>, Interrupted> {
-        delivers.retain(|item| !item.response_closed());
+        delivers.retain(|item| !item.response.is_closed());
         if delivers.is_empty() {
             return Ok(self);
         }
@@ -2195,11 +2085,10 @@ where
         // Group indices by epoch.
         let mut by_epoch: BTreeMap<Epoch, Vec<usize>> = BTreeMap::new();
         for (i, item) in delivers.iter().enumerate() {
-            let epoch = match item {
-                PendingVerification::Notarized { notarization, .. } => notarization.epoch(),
-                PendingVerification::Finalized { finalization, .. } => finalization.epoch(),
-            };
-            by_epoch.entry(epoch).or_default().push(i);
+            by_epoch
+                .entry(item.finalization.epoch())
+                .or_default()
+                .push(i);
         }
 
         // Verify each epoch group under the scope captured at admission, so a
@@ -2214,9 +2103,19 @@ where
             let mut rng = StdRng::from_rng(self.context.as_mut());
             let outcome = strategy
                 .try_spawn(indices.len(), move |strategy| {
-                    let group: Vec<_> =
-                        indices.iter().map(|&i| delivers[i].certificate()).collect();
-                    let scoped = delivers[indices[0]].scoped();
+                    let group: Vec<_> = indices
+                        .iter()
+                        .map(|&i| {
+                            let proof = &delivers[i].finalization;
+                            (
+                                Subject::Finalize {
+                                    proposal: &proof.proposal,
+                                },
+                                &proof.certificate,
+                            )
+                        })
+                        .collect();
+                    let scoped = &delivers[indices[0]].scoped;
                     let results = verify_certificates(&mut rng, scoped, &group, &strategy);
                     let valid = results.iter().all(|valid| *valid);
                     for (index, result) in indices.into_iter().zip(results) {
@@ -2233,126 +2132,41 @@ where
         }
 
         // Process each verified item, rejecting unverified ones.
-        for (index, item) in delivers.drain(..).enumerate() {
+        for (index, item) in delivers.into_iter().enumerate() {
+            let PendingVerification {
+                finalization,
+                block,
+                response,
+                ..
+            } = item;
             if !verified[index] {
-                match item {
-                    PendingVerification::Finalized { response, .. }
-                    | PendingVerification::Notarized { response, .. } => {
-                        response.send_lossy(Outcome::Invalid);
-                    }
-                }
+                response.send_lossy(Outcome::Invalid);
                 continue;
             }
-            match item {
-                PendingVerification::Finalized {
-                    finalization,
-                    block,
-                    response,
-                    ..
-                } => {
-                    // Valid finalization received.
-                    response.send_lossy(Outcome::Resolved(Resolution::Complete));
-                    let block = V::from_application_block(block, finalization.proposal.payload);
-                    let round = finalization.round();
-                    let height = block.height();
-                    debug!(?round, %height, "received finalization");
+            response.send_lossy(Outcome::Resolved(Resolution::Complete));
+            let block = V::from_application_block(block, finalization.proposal.payload);
+            let round = finalization.round();
+            let height = block.height();
+            debug!(?round, %height, "received finalization");
 
-                    // The floor-anchor path fully handles this finalization
-                    // and moves the lower bound past it.
-                    let anchored;
-                    (self, anchored) = self
-                        .ingest(block.clone(), buffer, application, resolver)
-                        .await?;
-                    if anchored {
-                        continue;
-                    }
-
-                    self = self
-                        .witness_round(height, round, buffer, application, resolver)
-                        .await?;
-                    self = self.sync_stream().await?;
-                    (self, _) = self
-                        .store_finalization(height, &block, Some(finalization), application)
-                        .await?;
-                }
-                PendingVerification::Notarized {
-                    notarization,
-                    block,
-                    response,
-                    ..
-                } => {
-                    // Notarization alone does not prove the commitment encodes the block,
-                    // so decoding must recompute it.
-                    let commitment = notarization.proposal.payload;
-                    let Ok(block) = V::decode_block(
-                        block,
-                        &self.block_codec_config,
-                        ExpectedCommitment::Untrusted(commitment),
-                        &self.strategy,
-                    )
-                    .await
-                    else {
-                        response.send_lossy(Outcome::Invalid);
-                        continue;
-                    };
-
-                    // Valid notarization received.
-                    response.send_lossy(Outcome::Resolved(Resolution::Complete));
-                    let round = notarization.round();
-                    let digest = V::commitment_to_inner(commitment);
-                    debug!(?round, ?digest, "received notarization");
-
-                    // Verification can store the block while the reply is in flight.
-                    // Repair needs both the block and its notarization to be durable.
-                    let height = block.height();
-                    let block_sync;
-                    (self, block_sync) = self.persist_notarized(round, &block).await?;
-                    let notarization_sync;
-                    (self.cache, notarization_sync) = self
-                        .cache
-                        .put_notarization(round, digest, &notarization)
-                        .await?;
-                    observe(
-                        Some(round),
-                        block_sync,
-                        Some((notarization_sync, "notarization")),
-                    )
-                    .await?;
-
-                    // A notarized delivery can carry the pending floor block
-                    // after the finalization is cached.
-                    let anchored;
-                    (self, anchored) = self
-                        .ingest(block.clone(), buffer, application, resolver)
-                        .await?;
-                    if anchored {
-                        continue;
-                    }
-
-                    // If there exists a finalization certificate for this block, we
-                    // should finalize it. This could finalize the block faster when
-                    // a notarization then a finalization are received via consensus
-                    // and we resolve the notarization request before the block request.
-                    if let Some(finalization) = self.cache.get_finalization_for(digest).await {
-                        self = self
-                            .witness_round(
-                                height,
-                                finalization.round(),
-                                buffer,
-                                application,
-                                resolver,
-                            )
-                            .await?;
-                        self = self.sync_stream().await?;
-
-                        // SAFETY: `digest` identifies a unique `commitment`, so this
-                        // cached finalization payload must match `V::commitment(&block)`.
-                        (self, _) = self
-                            .store_finalization(height, &block, Some(finalization), application)
-                            .await?;
-                    }
-                }
+            // If this block anchors the pending floor, `ingest` handles it, so skip ordinary
+            // processing.
+            let anchored;
+            (self, anchored) = self
+                .ingest(block.clone(), buffer, application, resolver)
+                .await?;
+            if anchored {
+                continue;
             }
+
+            // Witness the round and sync the round floor before archiving the block.
+            self = self
+                .witness_round(height, round, buffer, application, resolver)
+                .await?;
+            self = self.sync_stream().await?;
+            (self, _) = self
+                .store_finalization(height, &block, Some(finalization), application, resolver)
+                .await?;
         }
         Ok(self)
     }
@@ -2362,6 +2176,18 @@ where
         let epoch = self.epocher.containing(height)?.epoch();
         let scoped = self.provider.scoped(epoch)?;
         Some((epoch, scoped))
+    }
+
+    /// Returns the commitment finalized at `height` from its finalization or the parent link of the
+    /// stored block above it.
+    async fn finalized_commitment(&self, height: Height) -> Option<V::Commitment> {
+        if let Some(finalization) = self.get_finalization_by_height(height).await {
+            return Some(finalization.proposal.payload);
+        }
+        let next = Height::new(height.get().checked_add(1)?);
+        self.get_finalized_block(next)
+            .await
+            .map(|stored| V::stored_parent_commitment(&stored))
     }
 
     /// Attempt to dispatch the next finalized block to the application if ready.
@@ -2646,6 +2472,15 @@ where
         self.finalized_blocks.next_gap(height).0.is_some()
     }
 
+    /// Check whether a finalization exists in the archive at `height` without
+    /// fetching it. Stored ranges answer this from memory.
+    fn has_finalization_by_height(&self, height: Height) -> bool {
+        self.finalizations_by_height
+            .ranges_from(height)
+            .next()
+            .is_some_and(|(start, _)| start <= height)
+    }
+
     /// Get a finalization from the archive by height.
     async fn get_finalization_by_height(
         &self,
@@ -2658,15 +2493,6 @@ where
         {
             Ok(finalization) => finalization,
             Err(e) => panic!("failed to get finalization: {e}"),
-        }
-    }
-
-    /// Check whether a finalization exists in the archive at `height` without
-    /// fetching it.
-    async fn has_finalization_by_height(&self, height: Height) -> bool {
-        match self.finalizations_by_height.has(height).await {
-            Ok(has) => has,
-            Err(e) => panic!("failed to check finalization: {e}"),
         }
     }
 
@@ -2688,8 +2514,8 @@ where
             .filter(|proof| proof.proposal.payload == V::commitment(&block))
     }
 
-    /// Get finalized block information from either the finalization archive or
-    /// the finalized-block archive.
+    /// Returns the height and digest of the finalized block at `height`, from its finalization
+    /// or its stored block.
     async fn get_info_by_height(
         &self,
         height: Height,
@@ -2737,6 +2563,7 @@ where
         block: &V::Block,
         finalization: Option<Finalization<P::Verifier, V::Commitment>>,
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
+        resolver: &mut impl Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
     ) -> Result<(Box<Self>, bool), Interrupted> {
         let digest = block.digest();
         if height <= self.floor.processed_height() {
@@ -2744,7 +2571,7 @@ where
             // finalization replayed after restart or reported again adds no archive read here.
             let kept = if let Some(finalization) = finalization
                 && self.has_finalized_block(height)
-                && !self.has_finalization_by_height(height).await
+                && !self.has_finalization_by_height(height)
             {
                 Some(finalization)
             } else {
@@ -2796,6 +2623,13 @@ where
                 written(result, "finalization")
             }
         )?;
+
+        let commitment = V::commitment(block);
+        let fetching = self.block_subscriptions.fetching(&commitment);
+        self.block_subscriptions.notify(block);
+        if fetching {
+            Self::cancel_subscription_requests(resolver, vec![commitment]);
+        }
 
         // The writes above are buffered and readable before they are durable, so hold dispatch at
         // or above the block until a sync covers them. A finalization that raises the tip also
@@ -2894,8 +2728,7 @@ where
 
     /// Looks for a block anywhere in local storage using only the digest.
     ///
-    /// This is used when we only have a digest (during gap repair following
-    /// parent links).
+    /// Prefetched bodies are keyed by commitment and are not searched.
     async fn find_block_by_digest<Buf: Buffer<V>>(
         &self,
         buffer: &Buf,
@@ -2969,17 +2802,21 @@ where
                     // If found, persist the block.
                     let stored;
                     (self, stored) = self
-                        .store_finalization(last_finalized, &block, Some(finalization), application)
+                        .store_finalization(
+                            last_finalized,
+                            &block,
+                            Some(finalization),
+                            application,
+                            resolver,
+                        )
                         .await?;
                     wrote |= stored;
                 } else {
                     // Request the missing block.
-                    self.floor
-                        .fetch_if_permitted(
-                            resolver,
-                            Request::finalized_by_height(commitment, last_finalized),
-                        )
-                        .ignore();
+                    self.floor.fetch_if_permitted(
+                        resolver,
+                        Request::finalized_by_height(commitment, last_finalized),
+                    );
                 }
             }
         }
@@ -3018,7 +2855,7 @@ where
                     let next = (block.height(), block.parent(), V::parent_commitment(&block));
                     let stored;
                     (self, stored) = self
-                        .store_finalization(next.0, &block, finalization, application)
+                        .store_finalization(next.0, &block, finalization, application, resolver)
                         .await?;
                     wrote |= stored;
                     debug!(height = %next.0, "repaired block");
@@ -3032,12 +2869,10 @@ where
                     let parent_height = height
                         .previous()
                         .expect("cursor above gap start has a parent");
-                    self.floor
-                        .fetch_if_permitted(
-                            resolver,
-                            Request::finalized_by_height(parent_commitment, parent_height),
-                        )
-                        .ignore();
+                    self.floor.fetch_if_permitted(
+                        resolver,
+                        Request::finalized_by_height(parent_commitment, parent_height),
+                    );
                     break 'cache_repair;
                 }
             }
@@ -3048,12 +2883,11 @@ where
         // closest to the application's processed height if finalizations
         // for the requests' heights exist. If not, we rely on the recursive
         // digest fetches above.
-        let missing_items = self
+        let missing = self
             .finalized_blocks
             .missing_items(start, self.max_repair.get());
         self.floor
-            .fetch_finalizations_if_permitted(resolver, missing_items)
-            .ignore();
+            .fetch_finalizations_if_permitted(resolver, missing);
         Ok((self, wrote))
     }
 

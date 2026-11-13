@@ -7,16 +7,13 @@ use crate::{
     Block, Heightable,
     simplex::marshal::{
         ancestry::BlockProvider,
-        core::{Buffer, CheckPayload, CommitmentFallback, ExpectedCommitment, Mailbox, Variant},
+        core::{Buffer, ExpectedCommitment, Mailbox, Variant},
     },
-    types::{Epoch, Round},
+    types::Round,
 };
 use commonware_broadcast::{Broadcaster as _, buffered};
 use commonware_codec::{Codec, Error as CodecError, Input, Read};
-use commonware_cryptography::{
-    Digested, Digestible,
-    certificate::{Provider, Scoped, Verifier},
-};
+use commonware_cryptography::{Digested, Digestible, certificate::Verifier};
 use commonware_p2p::Recipients;
 use commonware_parallel::Strategy;
 use commonware_utils::{Array, channel::oneshot};
@@ -94,9 +91,13 @@ where
 
     fn from_application_block(
         block: Digested<Self::ApplicationBlock>,
-        payload: Self::Commitment,
+        commitment: Self::Commitment,
     ) -> Self::Block {
-        assert_eq!(block.digest(), payload, "payload does not commit to block");
+        assert_eq!(
+            block.digest(),
+            commitment,
+            "commitment must commit to the block"
+        );
         block
     }
 
@@ -107,25 +108,6 @@ where
     fn max_buffer_payload_size(_participants: u32, application: usize) -> usize {
         // The buffered broadcast sends each block whole.
         application
-    }
-}
-
-/// A standard payload is a block digest. Checking it needs no committee information.
-impl<B, S: Verifier> CheckPayload<S> for Standard<B>
-where
-    B: Block + Codec,
-{
-    type PayloadConfig = ();
-
-    fn payload_config(
-        provider: &impl Provider<Scope = Epoch, Verifier = S>,
-        epoch: Epoch,
-    ) -> Option<(Scoped<S>, Self::PayloadConfig)> {
-        Some((provider.scoped(epoch)?, ()))
-    }
-
-    fn check_payload(_config: Self::PayloadConfig, _payload: Self::Commitment) -> bool {
-        true
     }
 }
 
@@ -144,15 +126,11 @@ where
         self.find_by_digest(commitment).await
     }
 
-    fn subscribe_by_digest(&self, digest: B::Digest) -> Option<oneshot::Receiver<Digested<B>>> {
-        Some(self.subscribe(digest))
-    }
-
     fn subscribe_by_commitment(
         &self,
         commitment: B::Digest,
     ) -> Option<oneshot::Receiver<Digested<B>>> {
-        self.subscribe_by_digest(commitment)
+        Some(self.subscribe(commitment))
     }
 
     fn send(&self, _round: Round, block: Digested<B>, recipients: Recipients<N>) {
@@ -171,19 +149,11 @@ where
     fn subscribe_parent(
         &self,
         block: &Digested<Self::Block>,
-        bound: Option<Round>,
     ) -> impl Future<Output = Option<Digested<Self::Block>>> + Send + 'static {
-        // A standard block isn't required to carry a consensus context, so the provider reads no
-        // parent round from it. The caller's bound is the only round that can retire the request.
-        let receiver = block.height().previous().map(|parent_height| {
-            self.subscribe_by_commitment(
-                block.parent(),
-                CommitmentFallback::FetchByCommitment {
-                    height: parent_height,
-                    round: bound,
-                },
-            )
-        });
+        let receiver = block
+            .height()
+            .previous()
+            .map(|_| self.acquire(block.parent()));
         async move { receiver?.await.ok() }
     }
 }
