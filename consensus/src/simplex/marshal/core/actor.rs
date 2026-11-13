@@ -7,6 +7,7 @@ use super::{
     durability::{self, DispatchGate, Interrupted, SyncPool, observe, written},
     floor::{Cutoff, Floor, Processed, State as FloorState, closed_epoch, retained_from},
     mailbox::{Mailbox, Message},
+    prefetch::Prefetches,
     reader::{self, Reader},
     staged::Staged,
     stream::Stream,
@@ -56,7 +57,7 @@ use commonware_utils::{
 };
 use futures::{
     FutureExt as _, StreamExt as _, TryFutureExt as _,
-    future::{self, join, join_all},
+    future::{self, Either, join, join_all, pending, ready},
     try_join,
 };
 use rand::rngs::StdRng;
@@ -160,7 +161,8 @@ where
     epocher: ES,
     // Minimum number of views to retain temporary data after the application processes a block
     view_retention: ViewDelta,
-    // Maximum number of missing finalized heights fetched from peers at a time
+    // Bounds speculative body capacity, prefetch dispatches per turn, resolver messages per
+    // batch, and finalized heights requested per repair pass
     max_repair: NonZeroUsize,
     // Codec configuration for block type
     block_codec_config: <V::ApplicationBlock as Read>::Cfg,
@@ -182,6 +184,8 @@ where
     tip: Height,
     // Outstanding subscriptions for blocks
     block_subscriptions: Subscriptions<V>,
+    // Speculative demand from range leases, sharing one bound on active fetches and ready bodies
+    prefetch: Prefetches<V>,
     // Local waiters for finalized blocks by height, served independently of application
     // acknowledgements
     finalized_subscriptions: FinalizedSubscriptions<V>,
@@ -426,6 +430,7 @@ where
                 pending_acks: PendingAcks::new(config.max_pending_acks.get()),
                 tip: Height::zero(),
                 block_subscriptions: Subscriptions::new(),
+                prefetch: Prefetches::new(config.max_repair.get()),
                 finalized_subscriptions: FinalizedSubscriptions::new(),
                 certified: Certified::new(),
                 dispatch_gate: DispatchGate::default(),
@@ -623,8 +628,11 @@ where
                     "stream must be synced before the actor handles its next event"
                 );
 
-                // Remove any dropped subscribers. If all subscribers dropped, abort the waiter.
-                let released = self.block_subscriptions.retain_open();
+                // Remove callers, prefetch leases, and finalized waiters whose receivers closed,
+                // and cancel the requests that only closed callers or leases owned. Removing the
+                // last caller for a commitment also aborts its buffer waiter.
+                let mut released = self.block_subscriptions.retain_open();
+                released.extend(self.prefetch.retain_open());
                 Self::cancel_subscription_requests(&mut resolver, released);
                 self.finalized_subscriptions.retain_open();
                 self.floor_waiters.retain(|waiter| !waiter.is_closed());
@@ -633,6 +641,13 @@ where
                 let next_sync = OptionFuture::from(
                     (!syncs.is_empty()).then(|| syncs.select_next_some()),
                 );
+
+                // Arm the prefetch branch only while queued demand has a free slot.
+                let prefetch_ready = if self.prefetch.can_dispatch() {
+                    Either::Left(ready(()))
+                } else {
+                    Either::Right(pending::<()>())
+                };
             },
             on_stopped => {
                 debug!("context shutdown, stopping marshal");
@@ -763,8 +778,7 @@ where
                     )
                     .await?;
             },
-            // Handle peer requests last (batched up to max_repair). Any peer can send them, so
-            // they wait until no other arm is ready.
+            // Any peer can send requests, so handle them after deliveries and local work.
             Some(message) = resolver_rx.requests.recv() else {
                 debug!("handler closed, shutting down");
                 break;
@@ -782,12 +796,16 @@ where
             },
             // Closing a receiver can be the only event left. Wake the next cleanup pass.
             () = future::poll_fn(|cx| {
-                if self.block_subscriptions.any_closed(cx) {
+                if self.block_subscriptions.any_closed(cx) || self.prefetch.any_closed(cx) {
                     Poll::Ready(())
                 } else {
                     Poll::Pending
                 }
             }) => {},
+            // Start speculative fetches only after every other ready event.
+            () = prefetch_ready => {
+                self = self.dispatch_prefetch(&mut buffer, &mut application, &mut resolver).await?;
+            },
         }
         Ok(())
     }
@@ -1055,6 +1073,7 @@ where
                     }
                 });
                 ack.send_lossy(handle);
+                self.release_stored_prefetch(V::commitment(&block)).await;
             }
             Message::Certification { notarization, .. } => {
                 // Certification also authenticates the parent commitment
@@ -1109,6 +1128,7 @@ where
                             writes.notarized |= !verifying;
                         }
                     }
+                    self.release_stored_prefetch(commitment).await;
                 } else {
                     // A notarization alone is insufficient to fetch a missing block.
                     debug!(?round, "notarized block unavailable locally");
@@ -1259,6 +1279,19 @@ where
                 }
                 return Ok(actor);
             }
+            Message::Prefetch {
+                commitments,
+                range,
+                lease,
+                ..
+            } => {
+                // Lease the selected commitments, except any that a fetching caller already owns.
+                let subscriptions = &self.block_subscriptions;
+                self.prefetch
+                    .lease(commitments, range, lease, |commitment| {
+                        subscriptions.fetching(commitment)
+                    });
+            }
             Message::HintFinalized {
                 height, targets, ..
             } => {
@@ -1296,7 +1329,9 @@ where
                     span, commitment, fetch, block, response, resolver, waiters, buffer,
                 );
                 if let Some(block) = anchor {
-                    (actor, _) = actor.ingest(block, buffer, application, resolver).await?;
+                    (actor, _) = actor
+                        .apply_pending_floor(block, buffer, application, resolver)
+                        .await?;
                 }
                 return Ok(actor);
             }
@@ -1538,6 +1573,10 @@ where
 
     /// Cancels the [`Annotation::Subscription`] requests for `commitments` once their owners
     /// are answered or gone.
+    ///
+    /// Fetching callers and speculative demand never own the same commitment, because an acquire
+    /// takes over speculative demand and a prefetch lease skips commitments a caller is fetching.
+    /// Canceling one owner's request therefore never strands the other.
     fn cancel_subscription_requests(
         resolver: &mut impl Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
         commitments: Vec<V::Commitment>,
@@ -1550,6 +1589,47 @@ where
             *retention != Annotation::Subscription
                 || !matches!(key, Key::Block(commitment) if commitments.contains(commitment))
         });
+    }
+
+    /// Starts speculative fetches for queued demand while capacity allows.
+    async fn dispatch_prefetch<Buf: Buffer<V>>(
+        mut self: Box<Self>,
+        buffer: &mut Buf,
+        application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
+        resolver: &mut impl Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
+    ) -> Result<Box<Self>, Interrupted> {
+        // Bound the dispatches of one turn, so queued demand cannot starve other events.
+        for _ in 0..self.max_repair.get() {
+            let Some(commitment) = self.prefetch.next() else {
+                break;
+            };
+            let digest = V::commitment_to_inner(commitment);
+
+            // A body already in storage releases its slot. Storage is checked by digest, because a
+            // digest identifies the commitment of every body consensus accepts (see
+            // `Variant::commitment_to_inner`). A range acquires each body by its exact commitment,
+            // so a body stored under another commitment forgoes only the speculative fetch. A body
+            // found only in the buffer stays in its reserved slot, because the buffer may evict it.
+            // No fetch starts. The body also answers the callers that wait for the commitment, and
+            // there is no request to cancel. Any other body is requested from peers.
+            if self.cache.has_block(digest).await?
+                || self
+                    .finalized_blocks
+                    .has(&digest)
+                    .await
+                    .map_err(|err| reader::read_error("failed to check finalized block", err))?
+            {
+                self.prefetch.retire(commitment);
+            } else if let Some(block) = buffer.find_by_commitment(commitment).await {
+                self.satisfy_demand(&block, false);
+                (self, _) = self
+                    .apply_pending_floor(block, buffer, application, resolver)
+                    .await?;
+            } else {
+                resolver.fetch(Request::subscription(commitment));
+            }
+        }
+        Ok(self)
     }
 
     /// Answers a local caller with the block for `commitment` or registers it until delivery.
@@ -1567,23 +1647,32 @@ where
         waiters: &mut AbortablePool<'_, Result<V::Block, V::Commitment>>,
         buffer: &mut Buf,
     ) {
+        // A locally available block answers at once. A certified block's digest binds its parent
+        // commitment, so certification extends to the parent. The block also answers earlier
+        // callers. A fetching caller retires the speculative demand, and any other caller leaves
+        // the body in the slot that demand reserved. A subscription request still outstanding
+        // for the block is canceled.
         if let Some(block) = block {
-            // An ancestor may be certified through a descendant without its own local notification.
-            // Its digest binds the parent commitment, so extend certification evidence here.
             if self.certified.contains(block.height(), &commitment)
                 && let Some(parent) = block.height().previous()
             {
                 self.certified.insert(parent, V::parent_commitment(&block));
             }
-            if self.satisfy_demand(&block) {
+            if self.satisfy_demand(&block, fetch) {
                 Self::cancel_subscription_requests(resolver, vec![commitment]);
             }
             response.send_lossy(block);
             return;
         }
 
-        if fetch && !self.block_subscriptions.fetching(&commitment) {
-            resolver.fetch(Request::subscription(commitment));
+        // A fetching caller retires speculative demand and takes over the request that an active
+        // speculative fetch already issued. A caller that waits without fetching leaves
+        // speculative demand and any existing request to their owners.
+        if fetch {
+            let active = self.prefetch.retire(commitment);
+            if !active && !self.block_subscriptions.fetching(&commitment) {
+                resolver.fetch(Request::subscription(commitment));
+            }
         }
         self.block_subscriptions
             .insert(span, commitment, fetch, response, waiters, buffer);
@@ -1774,17 +1863,47 @@ where
         let handle;
         (self.cache, handle) = self.cache.put_verified(round, digest, &block).await?;
         ack.send_lossy(handle);
+        self.release_stored_prefetch(V::commitment(&block)).await;
         Ok(self)
     }
 
-    fn satisfy_demand(&mut self, block: &V::Block) -> bool {
+    /// Releases a completed speculative body only when storage can serve its full commitment.
+    async fn release_stored_prefetch(&mut self, commitment: V::Commitment) {
+        if self.prefetch.get_ready(&commitment).is_some()
+            && self
+                .find_block_in_storage_by_commitment(commitment)
+                .await
+                .is_some()
+        {
+            self.prefetch.retire(commitment);
+        }
+    }
+
+    /// Hands a validated block to its direct callers and speculative demand.
+    ///
+    /// With `retire` set, the speculative demand ends, because storage serves the block or a
+    /// fetching caller takes it. Otherwise the body fills the slot that speculative demand
+    /// reserved, and demand without a slot ends.
+    ///
+    /// Returns true when a resolver request for the block may still be outstanding, because a
+    /// fetching caller was waiting or speculative demand was still fetching it. Queued and
+    /// completed speculative demand own no request.
+    fn satisfy_demand(&mut self, block: &V::Block, retire: bool) -> bool {
         let commitment = V::commitment(block);
         let fetching = self.block_subscriptions.fetching(&commitment);
         self.block_subscriptions.notify(block);
-        fetching
+        let active = if retire {
+            self.prefetch.retire(commitment)
+        } else {
+            self.prefetch.complete(block)
+        };
+        fetching || active
     }
 
     /// Notifies subscribers of a validated block and applies any pending floor transition.
+    ///
+    /// Cancels the block's [`Annotation::Subscription`] requests when a fetching caller or an
+    /// active speculative fetch was waiting for it.
     ///
     /// Subscribers can receive a block before it is durable. [`Self::try_dispatch_blocks`] delivers
     /// blocks in height order after their finalized writes are durable.
@@ -1797,10 +1916,21 @@ where
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
         resolver: &mut impl Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
     ) -> Result<(Box<Self>, bool), Interrupted> {
-        if self.satisfy_demand(&block) {
+        if self.satisfy_demand(&block, false) {
             Self::cancel_subscription_requests(resolver, vec![V::commitment(&block)]);
         }
+        self.apply_pending_floor(block, buffer, application, resolver)
+            .await
+    }
 
+    /// A local lookup can find the anchor without a buffer notification or peer delivery.
+    async fn apply_pending_floor<Buf: Buffer<V>>(
+        mut self: Box<Self>,
+        block: V::Block,
+        buffer: &mut Buf,
+        application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
+        resolver: &mut impl Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
+    ) -> Result<(Box<Self>, bool), Interrupted> {
         let Some((finalization, request_count)) = self.floor.take_matching(V::commitment(&block))
         else {
             return Ok((self, false));
@@ -1869,6 +1999,8 @@ where
                 .map(|result| written(result, "floor finalization")),
         )?;
         self = self.sync_finalized().await?;
+        // The durable anchor retires its speculative demand and answers waiters at its height.
+        self.prefetch.retire(V::commitment(&block));
         self.finalized_subscriptions.notify(&block);
         self.advance_tip(round, height, digest, application);
 
@@ -1967,11 +2099,12 @@ where
                     self.certified.insert(parent, V::parent_commitment(&block));
                 }
 
+                // Send the verdict before the handoff. The handoff cancels the block's subscription
+                // request when a fetching caller or an active speculative fetch was waiting for it,
+                // and the resolver keeps the source feedback of a canceled delivery only if its
+                // verdict was already sent. A block that anchors the pending floor transition is
+                // consumed by that transition and is not stored as an ordinary delivery.
                 response.send_lossy(Outcome::Resolved(Resolution::Complete));
-
-                // This block may match the pending floor request. Whether it
-                // installs or is rejected as the floor anchor, do not also
-                // process it as an ordinary block delivery.
                 let anchored;
                 (self, anchored) = self
                     .ingest(block.clone(), buffer, application, resolver)
@@ -2011,6 +2144,9 @@ where
                     if let Some(sync) = sync {
                         observe(None, (sync, "certified block"), None).await?;
                     }
+                    // The cache drops a certified write for an epoch above its persisted ceiling,
+                    // so the slot is released only when storage serves the body.
+                    self.release_stored_prefetch(commitment).await;
                 } else if let Some(notarization) = self
                     .cache
                     .get_notarization_for(digest)
@@ -2026,6 +2162,7 @@ where
                             .map_ok(|()| None)
                             .boxed(),
                     );
+                    self.prefetch.retire(commitment);
                 }
             }
             Key::Finalized { height } => {
@@ -2651,11 +2788,11 @@ where
             }
         )?;
 
-        let commitment = V::commitment(block);
-        let fetching = self.block_subscriptions.fetching(&commitment);
-        self.block_subscriptions.notify(block);
-        if fetching {
-            Self::cancel_subscription_requests(resolver, vec![commitment]);
+        // An archived block answers the callers waiting for its commitment and the waiters at
+        // its height, and retires its speculative demand. Any request a fetching caller or an
+        // active speculative fetch still holds for it is canceled.
+        if self.satisfy_demand(block, true) {
+            Self::cancel_subscription_requests(resolver, vec![V::commitment(block)]);
         }
         self.finalized_subscriptions.notify(block);
 
@@ -2768,15 +2905,16 @@ where
         self.find_block_in_storage(digest).await
     }
 
-    /// Looks for a block anywhere in local storage using the full commitment.
-    ///
-    /// This is used when we have a full commitment (from notarizations/finalizations).
-    /// Having the full commitment may enable additional retrieval mechanisms.
+    /// Looks for the block with exactly `commitment` among prefetched bodies, the buffer, and
+    /// storage.
     async fn find_block_by_commitment<Buf: Buffer<V>>(
         &self,
         buffer: &Buf,
         commitment: V::Commitment,
     ) -> Option<V::Block> {
+        if let Some(block) = self.prefetch.get_ready(&commitment) {
+            return Some(block.clone());
+        }
         if let Some(block) = buffer.find_by_commitment(commitment).await {
             return Some(block);
         }

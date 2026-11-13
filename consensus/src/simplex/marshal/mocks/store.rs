@@ -82,6 +82,10 @@ impl<T: Blocks> Blocks for Recording<T> {
         Ok((self, handle))
     }
 
+    async fn has(&self, digest: &<Self::Block as Digestible>::Digest) -> Result<bool, Self::Error> {
+        self.inner.has(digest).await
+    }
+
     async fn get(
         &self,
         id: Identifier<'_, <Self::Block as Digestible>::Digest>,
@@ -241,6 +245,10 @@ impl<T: Blocks> Blocks for PacedStore<T> {
         ))
     }
 
+    async fn has(&self, digest: &<Self::Block as Digestible>::Digest) -> Result<bool, Self::Error> {
+        self.inner.has(digest).await
+    }
+
     async fn get(
         &self,
         id: Identifier<'_, <Self::Block as Digestible>::Digest>,
@@ -384,9 +392,9 @@ pub(crate) struct Controls {
     pub(crate) read: Gate,
     /// Holds the actor's block lookup before it reaches the archive.
     pub(crate) block_lookup: Gate,
-    /// Fails the next reader `get`.
+    /// Fails the next reader lookup or block presence check.
     pub(crate) fail_read: Arc<AtomicBool>,
-    /// Interrupts the next reader `get` as if the storage worker closed.
+    /// Interrupts the next reader lookup or block presence check.
     pub(crate) close_read: Arc<AtomicBool>,
     /// Counts the reader `get` calls.
     pub(crate) reads: Arc<AtomicUsize>,
@@ -415,7 +423,7 @@ impl<T> Held<T> {
     }
 }
 
-/// The error of a [`HeldReader`] read.
+/// A store error or an injected read failure.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ReadError<E> {
     #[error("injected read failure")]
@@ -423,7 +431,7 @@ pub(crate) enum ReadError<E> {
     #[error("reader closed")]
     Closed,
     #[error(transparent)]
-    Store(E),
+    Store(#[from] E),
 }
 
 impl<E: StorageError> StorageError for ReadError<E> {
@@ -447,13 +455,15 @@ impl<R> HeldReader<R> {
         controls.readers.fetch_add(1, Ordering::AcqRel);
         Self { inner, controls }
     }
+}
 
+impl Controls {
     /// Takes the injected failure, if one is armed.
     fn fail<E>(&self) -> Result<(), ReadError<E>> {
-        if self.controls.fail_read.swap(false, Ordering::AcqRel) {
+        if self.fail_read.swap(false, Ordering::AcqRel) {
             return Err(ReadError::Injected);
         }
-        if self.controls.close_read.swap(false, Ordering::AcqRel) {
+        if self.close_read.swap(false, Ordering::AcqRel) {
             return Err(ReadError::Closed);
         }
         Ok(())
@@ -477,7 +487,7 @@ impl<R: CertificateReader> CertificateReader for HeldReader<R> {
     ) -> Result<Option<Finalization<Self::Verifier, Self::Commitment>>, Self::Error> {
         self.controls.reads.fetch_add(1, Ordering::AcqRel);
         self.controls.read.pass().await;
-        self.fail()?;
+        self.controls.fail()?;
         self.inner.get(height).await.map_err(ReadError::Store)
     }
 }
@@ -489,7 +499,7 @@ impl<R: BlockReader> BlockReader for HeldReader<R> {
     async fn get(&self, height: Height) -> Result<Option<Self::Block>, Self::Error> {
         self.controls.reads.fetch_add(1, Ordering::AcqRel);
         self.controls.read.pass().await;
-        self.fail()?;
+        self.controls.fail()?;
         self.inner.get(height).await.map_err(ReadError::Store)
     }
 }
@@ -497,7 +507,7 @@ impl<R: BlockReader> BlockReader for HeldReader<R> {
 impl<T: Blocks> Blocks for Held<T> {
     type Block = T::Block;
     type Reader = HeldReader<T::Reader>;
-    type Error = T::Error;
+    type Error = ReadError<T::Error>;
 
     fn reader(&self) -> Self::Reader {
         HeldReader::new(self.inner.reader(), self.controls.clone())
@@ -525,12 +535,17 @@ impl<T: Blocks> Blocks for Held<T> {
         Ok((self, handle))
     }
 
+    async fn has(&self, digest: &<Self::Block as Digestible>::Digest) -> Result<bool, Self::Error> {
+        self.controls.fail()?;
+        self.inner.has(digest).await.map_err(ReadError::Store)
+    }
+
     async fn get(
         &self,
         id: Identifier<'_, <Self::Block as Digestible>::Digest>,
     ) -> Result<Option<Self::Block>, Self::Error> {
         self.controls.block_lookup.pass().await;
-        self.inner.get(id).await
+        self.inner.get(id).await.map_err(ReadError::Store)
     }
 
     async fn prune(mut self, min: Height) -> Result<Self, Self::Error> {

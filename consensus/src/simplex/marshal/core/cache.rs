@@ -956,6 +956,23 @@ where
         })
     }
 
+    /// Checks for a cached digest without reading a body or verifying the full commitment.
+    pub(crate) async fn has_block(
+        &self,
+        digest: <V::Block as Digestible>::Digest,
+    ) -> Result<bool, Interrupted> {
+        for archive in self.block_archives() {
+            if archive
+                .has(Identifier::Key(&digest))
+                .await
+                .map_err(|err| read_error("failed to check cached block", err))?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Looks for a block in the verified, notarized, or certified archives that matches `predicate`.
     ///
     /// Each candidate is restored from `digest`, the key it was stored under.

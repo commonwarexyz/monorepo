@@ -1168,6 +1168,37 @@ mod tests {
         });
     }
 
+    #[rstest::rstest]
+    #[case::closed(false)]
+    #[should_panic(expected = "failed to check finalized block: injected read failure")]
+    #[case::failed(true)]
+    fn interrupted_prefetch_presence_check(#[case] fail: bool) {
+        runner().start(|mut context| async move {
+            // Only the speculative lookup can consume the injected error.
+            let run = Run::<1>::start(
+                &mut context,
+                "prefetch-read",
+                0,
+                Application::default(),
+                |_, _, _, _| {},
+            )
+            .await;
+            run.processed(0).await;
+            if fail {
+                run.blocks.fail_read.store(true, Ordering::Release);
+            } else {
+                run.blocks.close_read.store(true, Ordering::Release);
+            }
+
+            // A closed worker stops Marshal and releases the lease.
+            let digest = H::digest(&run.chain[0].0);
+            let lease = run.mailbox().prefetch(Arc::from([digest]), 0..1);
+            run.marshal.handle.await.unwrap();
+            assert!(lease.await.is_err());
+            assert!(!run.blocks.close_read.load(Ordering::Acquire));
+        });
+    }
+
     #[derive(Clone, Copy, Debug)]
     enum Prepared {
         Cached,

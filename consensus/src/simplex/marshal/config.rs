@@ -138,11 +138,11 @@ where
     /// block bound this configuration reports.
     pub block_codec_config: AB::Cfg,
 
-    /// Maximum number of missing finalized heights fetched from peers at a time.
+    /// Maximum combined number of speculative fetches and prefetched bodies.
     ///
-    /// Repair fetches the lowest missing heights above the processed height and moves up as they
-    /// fill, so a larger value fills a gap with more parallel requests. Blocks requested by
-    /// commitment, hints, and subscriptions are not counted.
+    /// Also bounds the finalized heights requested in one forward gap-repair pass and the
+    /// number of resolver messages handled in one batch. Direct acquisitions are not limited by
+    /// the shared capacity. Dropping the last receiver wakes Marshal to cancel its request.
     ///
     /// It is also the most deliveries marshal handles between two passes over its mailbox. A
     /// delivered certified block can wait for its own flush, so such a batch can hold
