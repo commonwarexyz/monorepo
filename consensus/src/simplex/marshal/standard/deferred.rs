@@ -96,7 +96,6 @@ use crate::{
     simplex::{
         Plan,
         marshal::{
-            ancestry::{AncestorStream, Ancestry},
             application::{
                 build::{self, Resolved},
                 gates::{self, GateOutcome, Gates},
@@ -196,7 +195,6 @@ where
 
     build_duration: Timed,
     proposal_parent_fetch_duration: Timed,
-    ancestor_fetch_duration: Timed,
 }
 
 impl<E, S, A, B, ES, N> Clone for Deferred<E, S, A, B, ES, N>
@@ -216,7 +214,6 @@ where
             gates: self.gates.clone(),
             build_duration: self.build_duration.clone(),
             proposal_parent_fetch_duration: self.proposal_parent_fetch_duration.clone(),
-            ancestor_fetch_duration: self.ancestor_fetch_duration.clone(),
         }
     }
 }
@@ -249,12 +246,6 @@ where
             Buckets::LOCAL,
         );
         let proposal_parent_fetch_duration = Timed::new(parent_fetch_histogram);
-        let ancestor_fetch_histogram = context.histogram(
-            "ancestor_fetch_duration",
-            "Histogram of time taken to fetch a block via the ancestry stream, in seconds",
-            Buckets::LOCAL,
-        );
-        let ancestor_fetch_duration = Timed::new(ancestor_fetch_histogram);
 
         Self {
             context: Arc::new(context),
@@ -265,7 +256,6 @@ where
 
             build_duration,
             proposal_parent_fetch_duration,
-            ancestor_fetch_duration,
         }
     }
 
@@ -293,7 +283,6 @@ where
         let marshal = self.marshal.clone();
         let mut application = self.application.clone();
         let (mut tx, rx) = oneshot::channel();
-        let ancestor_fetch_duration = self.ancestor_fetch_duration.clone();
         let runtime_context = self
             .context
             .child("deferred_verify")
@@ -335,7 +324,6 @@ where
                         &mut application,
                         &marshal,
                         &mut tx,
-                        ancestor_fetch_duration,
                         history,
                     )
                     .await
@@ -494,15 +482,13 @@ where
     fn checks(
         &self,
         consensus_context: Context<B::Digest, N>,
-        _history: History<B::Digest>,
-    ) -> impl Future<Output = Resolved<B::Digest, Digested<B>, impl Ancestry<B>>> + Send + 'static
-    {
+        history: History<B::Digest>,
+    ) -> impl Future<Output = Resolved<B::Digest, Digested<B>, B>> + Send + 'static {
         let context = self.context.clone();
         let marshal = self.marshal.clone();
         let gates = self.gates.clone();
         let epocher = self.epocher.clone();
         let proposal_parent_fetch_duration = self.proposal_parent_fetch_duration.clone();
-        let ancestor_fetch_duration = self.ancestor_fetch_duration.clone();
         let build_duration = self.build_duration.clone();
         async move {
             // The parent for any consensus context is in the same epoch: the
@@ -532,9 +518,11 @@ where
                 return Resolved::Reuse(parent.digest(), parent);
             }
 
-            let ancestor_stream =
-                AncestorStream::new(context.clone(), marshal, [parent], ancestor_fetch_duration);
-            Resolved::Build(ancestor_stream, build_duration.timer(&*context), ())
+            Resolved::Build(
+                marshal.ancestry(parent, history),
+                build_duration.timer(&*context),
+                (),
+            )
         }
     }
 }

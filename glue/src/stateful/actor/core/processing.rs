@@ -13,10 +13,7 @@ use crate::stateful::{
 use commonware_actor::mailbox as actor_mailbox;
 use commonware_consensus::{
     Heightable,
-    simplex::marshal::{
-        ancestry::BlockProvider,
-        core::{Mailbox as MarshalMailbox, Variant},
-    },
+    simplex::marshal::core::{Mailbox as MarshalMailbox, Variant},
     types::Height,
 };
 use commonware_macros::{boxed, select, select_loop};
@@ -169,7 +166,6 @@ where
     A: Application<E>,
     V: Variant<ApplicationBlock = A::Block>,
     N: Array,
-    MarshalMailbox<A::Verifier, V, N>: BlockProvider<Block = A::Block>,
     T: Strategy,
 {
     assert!(
@@ -220,7 +216,6 @@ where
     A: Application<E>,
     V: Variant<ApplicationBlock = A::Block>,
     N: Array,
-    MarshalMailbox<A::Verifier, V, N>: BlockProvider<Block = A::Block>,
     T: Strategy,
 {
     /// Serves requests until the mailbox closes or the actor stops.
@@ -330,10 +325,13 @@ where
                 debug!("mailbox closed, stopping processing");
                 break;
             } => match step {
-                Step::Message(Message::Propose(request, ancestry)) => {
+                Step::Message(Message::Propose(request, owner)) => {
                     // The proposal recovers its parent and builds as a request of its own. The
                     // loop does not wait for it.
-                    verifications.acquire(Request::Recover(request), ancestry);
+                    if let Some(owner) = owner.upgrade() {
+                        let ancestry = owner.lock().take().expect("a build must be admitted only once");
+                        verifications.acquire(Request::Recover(request), None, ancestry);
+                    }
                 }
                 Step::Message(Message::Verify(request)) => {
                     verifications.verify(request);
@@ -357,7 +355,7 @@ where
                         let finalize = verifications
                             .drive(self.processor.finalize(
                                 &self.context,
-                                &self.marshal,
+                                |tip| self.marshal.finalized_blocks(tip),
                                 &block,
                                 durability.barrier.is_none(),
                             ))
@@ -446,7 +444,7 @@ mod tests {
         simplex::{
             marshal::{
                 Update,
-                ancestry::{self, Ancestry, BoxedAncestry},
+                blocks::{Ancestry, Blocks},
                 core::{Mailbox as MarshalMailbox, Processed},
                 standard::Deferred,
             },
@@ -455,7 +453,9 @@ mod tests {
         },
         types::{FixedEpocher, Height},
     };
-    use commonware_cryptography::{Digested, Digestible as _, ed25519};
+    use commonware_cryptography::{
+        Digested, Digestible as _, certificate::mocks::Fixture, ed25519,
+    };
     use commonware_macros::select;
     use commonware_parallel::{Sequential, Strategy};
     use commonware_runtime::{
@@ -470,7 +470,7 @@ mod tests {
         channel::oneshot,
         sync::Mutex,
     };
-    use futures::{FutureExt as _, Stream, StreamExt as _, poll};
+    use futures::{FutureExt as _, StreamExt as _, poll};
     use rand_core::CryptoRng;
     use std::{
         collections::{BTreeMap, VecDeque},
@@ -480,10 +480,201 @@ mod tests {
             Arc,
             atomic::{AtomicBool, AtomicUsize, Ordering},
         },
-        task::{Context, Poll, Waker},
+        task::{Context, Poll},
         time::Duration,
     };
     use tracing::Span;
+
+    /// Returns the selected branch through `tip`, owning `bodies` so every acquisition of one
+    /// of them succeeds. A read at any other height stays pending.
+    fn branch(
+        tip: Height,
+        bodies: impl IntoIterator<Item = Digested<TestBlock>>,
+    ) -> Blocks<TestBlock> {
+        let bodies = Arc::new(
+            bodies
+                .into_iter()
+                .filter(|block| block.height() <= tip)
+                .map(|block| (block.height(), block))
+                .collect::<BTreeMap<_, _>>(),
+        );
+        let digests = bodies.clone();
+        Blocks::new(
+            tip,
+            NZUsize!(8),
+            move |height| digests.get(&height).map(|block| block.digest()),
+            move |height| {
+                let block = bodies.get(&height).cloned();
+                async move {
+                    match block {
+                        Some(block) => Some(block),
+                        None => std::future::pending().await,
+                    }
+                }
+            },
+        )
+    }
+
+    /// Pairs the parent of parent-first `ancestry` with the selected branch ending at it.
+    fn parent_branch(
+        ancestry: impl IntoIterator<Item = Digested<TestBlock>>,
+    ) -> Ancestry<TestBlock> {
+        let mut ancestry = ancestry.into_iter();
+        let parent = ancestry.next().expect("request must name a parent");
+        let blocks = branch(
+            parent.height(),
+            std::iter::once(parent.clone()).chain(ancestry),
+        );
+        Ancestry { parent, blocks }
+    }
+
+    /// Verifies the first block of candidate-first `ancestry` on the second, with the second and
+    /// every later block as the parent's selected history.
+    fn verify_with<'a, A, I>(
+        mailbox: &'a mut Mailbox<deterministic::Context, A>,
+        context: (deterministic::Context, A::Context),
+        ancestry: I,
+    ) -> impl Future<Output = bool> + Send + use<'a, A, I>
+    where
+        A: Application<deterministic::Context, Block = TestBlock>,
+        I: IntoIterator<Item = Digested<TestBlock>>,
+    {
+        let mut ancestry = ancestry.into_iter();
+        let block = ancestry.next().expect("verification must name its block");
+        mailbox.verify(context, block, parent_branch(ancestry))
+    }
+
+    /// Tracks the first acquisition and the first drop on cancellation or finalization.
+    struct AcquisitionSignals {
+        acquired: Option<oneshot::Sender<()>>,
+        parked: Option<oneshot::Sender<()>>,
+    }
+
+    /// One acquisition that never completes and reports when it is dropped.
+    struct PendingFetch(Arc<Mutex<AcquisitionSignals>>);
+
+    impl Future for PendingFetch {
+        type Output = Option<Digested<TestBlock>>;
+
+        fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
+            Poll::Pending
+        }
+    }
+
+    impl Drop for PendingFetch {
+        fn drop(&mut self) {
+            if let Some(parked) = self.0.lock().parked.take() {
+                let _ = parked.send(());
+            }
+        }
+    }
+
+    /// A verification whose recovery acquires missing history that never arrives, and the
+    /// signals of those acquisitions.
+    struct Parked {
+        request: PendingRequest,
+        acquired: oneshot::Receiver<()>,
+        parked: oneshot::Receiver<()>,
+    }
+
+    impl Parked {
+        /// Builds a verification far above every test block without sending it. It is sent when
+        /// first polled.
+        fn verification<A>(
+            mailbox: &Mailbox<deterministic::Context, A>,
+            context: deterministic::Context,
+        ) -> Self
+        where
+            A: Application<
+                    deterministic::Context,
+                    Block = TestBlock,
+                    Context = <TestApp as Application<deterministic::Context>>::Context,
+                >,
+        {
+            let parent = TestBlock::child(&TestBlock::new(98, 0xf2), 0xf1);
+            let block = TestBlock::child(&parent, 0xf0);
+            Self::verification_of(mailbox, context, block, parent)
+        }
+
+        /// Builds the verification of `block` on `parent` without sending it. It is sent when
+        /// first polled.
+        fn verification_of<A>(
+            mailbox: &Mailbox<deterministic::Context, A>,
+            context: deterministic::Context,
+            block: TestBlock,
+            parent: TestBlock,
+        ) -> Self
+        where
+            A: Application<
+                    deterministic::Context,
+                    Block = TestBlock,
+                    Context = <TestApp as Application<deterministic::Context>>::Context,
+                >,
+        {
+            let (acquired, acquired_receiver) = oneshot::channel();
+            let (parked, parked_receiver) = oneshot::channel();
+            let signals = Arc::new(Mutex::new(AcquisitionSignals {
+                acquired: Some(acquired),
+                parked: Some(parked),
+            }));
+            let blocks = Blocks::new(
+                parent.height(),
+                NZUsize!(1),
+                |_| None,
+                move |_| {
+                    if let Some(acquired) = signals.lock().acquired.take() {
+                        let _ = acquired.send(());
+                    }
+                    PendingFetch(signals.clone())
+                },
+            );
+            let mut mailbox = mailbox.clone();
+            let request = Box::pin(async move {
+                mailbox
+                    .verify(
+                        (context, block.context()),
+                        digested(block),
+                        Ancestry {
+                            parent: digested(parent),
+                            blocks,
+                        },
+                    )
+                    .await
+            });
+            Self {
+                request,
+                acquired: acquired_receiver,
+                parked: parked_receiver,
+            }
+        }
+    }
+
+    /// Returns a block far above every test block, its parent, and selected history ending at the
+    /// parent whose acquisitions either never complete or return unavailable. `acquisitions`
+    /// counts each acquisition started, one per recovery attempt.
+    fn pending_history(
+        acquisitions: Arc<AtomicUsize>,
+        terminal: bool,
+    ) -> (Digested<TestBlock>, Digested<TestBlock>, Blocks<TestBlock>) {
+        let parent = TestBlock::child(&TestBlock::new(98, 0xf2), 0xf1);
+        let block = TestBlock::child(&parent, 0xf0);
+        let blocks = Blocks::new(
+            parent.height(),
+            NZUsize!(1),
+            |_| None,
+            move |_| {
+                acquisitions.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if terminal {
+                        None
+                    } else {
+                        futures::future::pending().await
+                    }
+                }
+            },
+        );
+        (digested(block), digested(parent), blocks)
+    }
 
     struct ApplicationGate {
         started: oneshot::Sender<()>,
@@ -543,7 +734,7 @@ mod tests {
         async fn prepare(
             &mut self,
             _context: (deterministic::Context, Self::Context),
-            _ancestry: impl Ancestry<Self::Block>,
+            _ancestry: Ancestry<Self::Block>,
             _batches: TestUnmerkleized,
             _input: Input<Self::Input, Self::Provider>,
         ) -> Result<Handoff<Proposed<Self, deterministic::Context>>, ExecutionError> {
@@ -554,7 +745,7 @@ mod tests {
         async fn propose(
             &mut self,
             _context: (deterministic::Context, Self::Context),
-            _ancestry: impl Ancestry<Self::Block>,
+            _ancestry: Ancestry<Self::Block>,
             _batches: TestUnmerkleized,
             _input: Input<Self::Input, Self::Provider>,
         ) -> Result<Option<Proposed<Self, deterministic::Context>>, ExecutionError> {
@@ -565,13 +756,11 @@ mod tests {
         async fn process(
             &mut self,
             context: (deterministic::Context, Self::Context),
-            mut ancestry: impl Ancestry<Self::Block>,
+            _block: Digested<Self::Block>,
+            _blocks: Blocks<Self::Block>,
             _batches: TestUnmerkleized,
             finality: Finality,
         ) -> Result<Option<TestMerkleized>, ExecutionError> {
-            if ancestry.next().await.is_none() {
-                return Ok(None);
-            }
             if finality == Finality::Finalized {
                 return Ok(Some(TestMerkleized));
             }
@@ -632,7 +821,7 @@ mod tests {
         async fn propose(
             &mut self,
             _context: (deterministic::Context, Self::Context),
-            _ancestry: impl Ancestry<Self::Block>,
+            _ancestry: Ancestry<Self::Block>,
             _batches: TestUnmerkleized,
             _input: Input<Self::Input, Self::Provider>,
         ) -> Result<Option<Proposed<Self, deterministic::Context>>, ExecutionError> {
@@ -642,13 +831,11 @@ mod tests {
         async fn process(
             &mut self,
             _context: (deterministic::Context, Self::Context),
-            mut ancestry: impl Ancestry<Self::Block>,
+            block: Digested<Self::Block>,
+            _blocks: Blocks<Self::Block>,
             _batches: TestUnmerkleized,
             _finality: Finality,
         ) -> Result<Option<TestMerkleized>, ExecutionError> {
-            let Some(block) = ancestry.next().await else {
-                return Ok(None);
-            };
             if block.height() != self.gate_height {
                 return Ok(Some(TestMerkleized));
             }
@@ -684,8 +871,18 @@ mod tests {
     /// Gates taken, in order, by `process` calls for blocks at each height.
     type ProcessGates = Arc<Mutex<BTreeMap<Height, VecDeque<ApplicationGate>>>>;
 
+    struct HistoryRead {
+        /// Height of the block whose processing reads.
+        block: Height,
+        /// Height of the selected block read from the processed block's history.
+        height: Height,
+        /// Receives the digest of the selected block read. Dropped if the read is unavailable.
+        digest: oneshot::Sender<<TestBlock as commonware_cryptography::Digestible>::Digest>,
+    }
+
     #[derive(Clone)]
     struct ReplayGatedApp {
+        history_read: Arc<Mutex<Option<HistoryRead>>>,
         instances: Arc<()>,
         gates: ProcessGates,
         proposal_gate: Arc<Mutex<Option<ApplicationGate>>>,
@@ -704,6 +901,7 @@ mod tests {
         fn new(gate_height: Height, gates: impl IntoIterator<Item = ApplicationGate>) -> Self {
             Self {
                 instances: Arc::default(),
+                history_read: Arc::default(),
                 gates: Arc::default(),
                 proposal_gate: Arc::default(),
                 build_context: Arc::default(),
@@ -748,7 +946,7 @@ mod tests {
         async fn prepare(
             &mut self,
             context: (deterministic::Context, Self::Context),
-            ancestry: impl Ancestry<Self::Block>,
+            ancestry: Ancestry<Self::Block>,
             batches: TestUnmerkleized,
             input: Input<Self::Input, Self::Provider>,
         ) -> Result<Handoff<Proposed<Self, deterministic::Context>>, ExecutionError> {
@@ -761,7 +959,7 @@ mod tests {
         async fn propose(
             &mut self,
             context: (deterministic::Context, Self::Context),
-            ancestry: impl Ancestry<Self::Block>,
+            ancestry: Ancestry<Self::Block>,
             _batches: TestUnmerkleized,
             _input: Input<Self::Input, Self::Provider>,
         ) -> Result<Option<Proposed<Self, deterministic::Context>>, ExecutionError> {
@@ -771,10 +969,7 @@ mod tests {
                 let _ = gate.started.send(());
                 let _ = (&mut gate.release).await;
             }
-            let mut ancestry = Box::pin(ancestry);
-            let Some(parent) = ancestry.next().await else {
-                return Ok(None);
-            };
+            let parent = ancestry.parent;
             Ok(Some(Proposed {
                 block: TestBlock::child(parent.inner(), 9),
                 merkleized: TestMerkleized,
@@ -784,13 +979,11 @@ mod tests {
         async fn process(
             &mut self,
             _context: (deterministic::Context, Self::Context),
-            mut ancestry: impl Ancestry<Self::Block>,
+            block: Digested<Self::Block>,
+            blocks: Blocks<Self::Block>,
             _batches: TestUnmerkleized,
             finality: Finality,
         ) -> Result<Option<TestMerkleized>, ExecutionError> {
-            let Some(block) = ancestry.next().await else {
-                return Ok(None);
-            };
             self.process_calls.record(block.height());
             if finality == Finality::Finalized {
                 self.finalized_calls.record(block.height());
@@ -803,6 +996,26 @@ mod tests {
             if let Some(mut gate) = gate {
                 let _ = gate.started.send(());
                 let _ = (&mut gate.release).await;
+            }
+            let read = self
+                .history_read
+                .lock()
+                .take_if(|read| read.block == block.height());
+            if let Some(read) = read {
+                match blocks.range(read.height..=read.height).next().await {
+                    Some(Ok(selected)) => {
+                        let _ = read.digest.send(selected.digest());
+                    }
+
+                    // Unavailable history is not a verdict, so processing keeps waiting.
+                    Some(Err(
+                        commonware_consensus::simplex::marshal::blocks::Error::Unavailable,
+                    )) => {
+                        drop(read);
+                        return std::future::pending().await;
+                    }
+                    _ => return Ok(None),
+                }
             }
             Ok((self.unexecutable != Some(block.height())).then_some(TestMerkleized))
         }
@@ -1116,7 +1329,8 @@ mod tests {
                     first_mailbox
                         .verify(
                             (task_context, consensus_context),
-                            ancestry::from_iter([digested(first_block), digested(first_genesis)]),
+                            digested(first_block),
+                            parent_branch([digested(first_genesis)]),
                         )
                         .await
                 }
@@ -1132,7 +1346,8 @@ mod tests {
                     mailbox
                         .verify(
                             (task_context, consensus_context),
-                            ancestry::from_iter([digested(second_block), digested(genesis)]),
+                            digested(second_block),
+                            parent_branch([digested(genesis)]),
                         )
                         .await
                 }
@@ -1179,7 +1394,8 @@ mod tests {
                 .with_attribute("shard", 4);
             let mut verify = Box::pin(mailbox.verify(
                 (request_context, block_context),
-                ancestry::from_iter([digested(block), digested(genesis)]),
+                digested(block),
+                parent_branch([digested(genesis)]),
             ));
             assert!(poll!(&mut verify).is_pending());
             started.await.expect("verification should start");
@@ -1220,9 +1436,10 @@ mod tests {
             let genesis = TestBlock::new(0, 0);
             let block = TestBlock::child(&genesis, 1);
             let block_context = block.context();
-            let mut verify = Box::pin(mailbox.verify(
+            let mut verify = Box::pin(verify_with(
+                &mut mailbox,
                 (context.child("caller"), block_context),
-                ancestry::from_iter([digested(block), digested(genesis)]),
+                [digested(block), digested(genesis)],
             ));
             assert!(poll!(&mut verify).is_pending());
             started.await.expect("application task should start");
@@ -1234,17 +1451,15 @@ mod tests {
 
             // A verification whose blocks never arrive is still acquiring them once the actor has
             // answered a later database subscription. Its caller's cancellation drops that
-            // acquisition along with the ancestry it holds.
+            // acquisition along with the history it holds.
             let subscriber = mailbox.clone();
-            let pending = TestBlock::new(2, 2);
-            let (unavailable, gate, mut released) = GatedAncestry::new([]);
-            let mut acquiring = Box::pin(
-                mailbox.verify((context.child("acquiring"), pending.context()), unavailable),
-            );
+            let Parked {
+                request: mut acquiring,
+                parked: released,
+                ..
+            } = Parked::verification(&mailbox, context.child("acquiring"));
             assert!(poll!(&mut acquiring).is_pending());
-            processing_fence(&subscriber).await;
-            assert!(!gate.lock().wakers.is_empty());
-            assert!(poll!(&mut released).is_pending());
+            drop(subscriber.subscribe_databases().await);
             drop(acquiring);
             released
                 .await
@@ -1273,17 +1488,18 @@ mod tests {
             // its blocks.
             let genesis = TestBlock::new(0, 0);
             let block1 = TestBlock::child(&genesis, 1);
-            let mut incomplete = Box::pin(mailbox.verify(
-                (context.child("empty"), block1.context()),
-                ancestry::from_iter([]),
-            ));
+            let Parked {
+                request: mut incomplete,
+                ..
+            } = Parked::verification(&mailbox, context.child("empty"));
             assert!(poll!(&mut incomplete).is_pending());
             processing_fence(&subscriber).await;
             drop(incomplete);
 
             let mut first = Box::pin(mailbox.verify(
                 (context.child("first"), block1.context()),
-                ancestry::from_iter([digested(block1.clone()), digested(genesis)]),
+                digested(block1.clone()),
+                parent_branch([digested(genesis)]),
             ));
             assert!(poll!(&mut first).is_pending());
             first_started
@@ -1295,17 +1511,18 @@ mod tests {
             assert!(first.await);
 
             let block2 = TestBlock::child(&block1, 2);
-            let mut incomplete = Box::pin(mailbox.verify(
-                (context.child("missing_parent"), block2.context()),
-                ancestry::from_iter([digested(block2.clone())]),
-            ));
+            let Parked {
+                request: mut incomplete,
+                ..
+            } = Parked::verification(&mailbox, context.child("missing_parent"));
             assert!(poll!(&mut incomplete).is_pending());
             processing_fence(&subscriber).await;
             drop(incomplete);
 
             let mut second = Box::pin(mailbox.verify(
                 (context.child("second"), block2.context()),
-                ancestry::from_iter([digested(block2), digested(block1)]),
+                digested(block2),
+                parent_branch([digested(block1)]),
             ));
             assert!(poll!(&mut second).is_pending());
             second_started
@@ -1336,7 +1553,8 @@ mod tests {
             let block = TestBlock::child(&genesis, 1);
             let mut verify = Box::pin(mailbox.verify(
                 (context.child("verify"), block.context()),
-                ancestry::from_iter([digested(block), digested(genesis)]),
+                digested(block),
+                parent_branch([digested(genesis)]),
             ));
             assert!(poll!(&mut verify).is_pending());
             started.await.expect("verification should start");
@@ -1364,7 +1582,8 @@ mod tests {
                 mailbox
                     .verify(
                         (context.child("verify_child"), child.context()),
-                        ancestry::from_iter([digested(child.clone()), digested(parent.clone())]),
+                        digested(child.clone()),
+                        parent_branch([digested(parent.clone())]),
                     )
                     .await
             );
@@ -1377,10 +1596,8 @@ mod tests {
                     mailbox
                         .verify(
                             (context.child(label), parent.context()),
-                            ancestry::from_iter([
-                                digested(parent.clone()),
-                                digested(genesis.clone())
-                            ]),
+                            digested(parent.clone()),
+                            parent_branch([digested(genesis.clone())]),
                         )
                         .await
                 );
@@ -1495,7 +1712,8 @@ mod tests {
             let mut verifier = mailbox.clone();
             let mut verify = Box::pin(verifier.verify(
                 (context.child("verify_child"), child.context()),
-                ancestry::from_iter([digested(child), digested(parent.clone())]),
+                digested(child),
+                parent_branch([digested(parent.clone())]),
             ));
             assert!(poll!(&mut verify).is_pending());
             apply_started.await.expect("parent replay should start");
@@ -1508,7 +1726,7 @@ mod tests {
                     context.child("propose"),
                     TestBlock::child(&parent, 3).context(),
                 ),
-                ancestry::from_iter([digested(parent.clone()), digested(genesis)]),
+                parent_branch([digested(parent.clone()), digested(genesis)]),
                 (),
             ));
             assert!(poll!(&mut proposal).is_pending());
@@ -1551,7 +1769,7 @@ mod tests {
                     context.child("propose"),
                     TestBlock::child(&parent, 3).context(),
                 ),
-                ancestry::from_iter([digested(parent.clone()), digested(genesis)]),
+                parent_branch([digested(parent.clone()), digested(genesis)]),
                 (),
             ));
             assert!(poll!(&mut proposal).is_pending());
@@ -1562,7 +1780,8 @@ mod tests {
             let mut verifier = mailbox.clone();
             let mut verify = Box::pin(verifier.verify(
                 (context.child("verify_child"), child.context()),
-                ancestry::from_iter([digested(child), digested(parent.clone())]),
+                digested(child),
+                parent_branch([digested(parent.clone())]),
             ));
             assert!(poll!(&mut verify).is_pending());
             await_marshal_replies(&mailbox, &marshal).await;
@@ -1613,20 +1832,23 @@ mod tests {
         };
         let runtime = context.child(label);
         let build_context = TestBlock::child(block.inner(), 0xff).context();
-        let ancestry = ancestry::from_iter(blocks);
         let mut mailbox = mailbox.clone();
         Box::pin(async move {
             match request {
-                Managed::Verify => mailbox.verify((runtime, block.context()), ancestry).await,
-                Managed::Prepare => match mailbox
-                    .prepare((runtime, build_context), ancestry, ())
-                    .await
-                {
-                    Handoff::Vote(built) => built.parent() == block.digest(),
-                    _ => false,
-                },
+                Managed::Verify => {
+                    verify_with(&mut mailbox, (runtime, block.context()), blocks).await
+                }
+                Managed::Prepare => {
+                    match mailbox
+                        .prepare((runtime, build_context), parent_branch(blocks), ())
+                        .await
+                    {
+                        Handoff::Vote(built) => built.parent() == block.digest(),
+                        _ => false,
+                    }
+                }
                 Managed::Propose => mailbox
-                    .propose((runtime, build_context), ancestry, ())
+                    .propose((runtime, build_context), parent_branch(blocks), ())
                     .await
                     .is_some_and(|built| built.parent() == block.digest()),
             }
@@ -1650,11 +1872,10 @@ mod tests {
         let mut verifier = mailbox.clone();
         let verify_context = (context.child("verify"), block.context());
         let verify_blocks = blocks.clone();
-        let mut verify: PendingRequest = Box::pin(async move {
-            verifier
-                .verify(verify_context, ancestry::from_iter(verify_blocks))
-                .await
-        });
+        let mut verify: PendingRequest =
+            Box::pin(
+                async move { verify_with(&mut verifier, verify_context, verify_blocks).await },
+            );
         let mut proposer = mailbox.clone();
         let prepare_context = (
             context.child("prepare"),
@@ -1662,7 +1883,7 @@ mod tests {
         );
         let mut prepare: PendingPrepare = Box::pin(async move {
             proposer
-                .prepare(prepare_context, ancestry::from_iter(blocks), ())
+                .prepare(prepare_context, parent_branch(blocks), ())
                 .await
         });
         if verify_first {
@@ -1867,18 +2088,20 @@ mod tests {
             // The first verification's processing is held, and the second joins it. The actor has
             // received the second once it answers a later database subscription.
             let mut first_verifier = mailbox.clone();
-            let mut first = Box::pin(first_verifier.verify(
+            let mut first = Box::pin(verify_with(
+                &mut first_verifier,
                 (context.child("first"), block.context()),
-                ancestry::from_iter(blocks.clone()),
+                blocks.clone(),
             ));
             assert!(poll!(&mut first).is_pending());
             started
                 .await
                 .expect("first verification must process the block");
             let mut second_verifier = mailbox.clone();
-            let mut second = Box::pin(second_verifier.verify(
+            let mut second = Box::pin(verify_with(
+                &mut second_verifier,
                 (context.child("second"), block.context()),
-                ancestry::from_iter(blocks),
+                blocks,
             ));
             assert!(poll!(&mut second).is_pending());
             processing_fence(&mailbox).await;
@@ -1915,7 +2138,7 @@ mod tests {
                 let mut verifier = mailbox.clone();
                 let request = (context.child(name), block.context());
                 let blocks = [digested(block.clone()), digested(genesis.clone())];
-                async move { verifier.verify(request, ancestry::from_iter(blocks)).await }
+                async move { verify_with(&mut verifier, request, blocks).await }
                     .boxed()
                     .shared()
             };
@@ -1983,7 +2206,8 @@ mod tests {
             let mut verifier = mailbox.clone();
             let mut verify = Box::pin(verifier.verify(
                 (context.child("verify"), block.context()),
-                ancestry::from_iter([digested(block.clone()), digested(genesis)]),
+                digested(block.clone()),
+                parent_branch([digested(genesis)]),
             ));
             assert!(poll!(&mut verify).is_pending());
             candidate_started
@@ -2039,7 +2263,8 @@ mod tests {
             let mut verifier = mailbox.clone();
             let mut verify = Box::pin(verifier.verify(
                 (context.child("verify"), child.context()),
-                ancestry::from_iter([digested(child.clone()), digested(block.clone())]),
+                digested(child.clone()),
+                parent_branch([digested(block.clone())]),
             ));
             assert!(poll!(&mut verify).is_pending());
             block_started
@@ -2154,7 +2379,7 @@ mod tests {
                 parent = child;
             }
 
-            // Recovery fetches the immediate parent from marshal. The gate proves
+            // Recovery uses the cached parent. The gate proves
             // that this request already reached execution on the complete cached path.
             assert!(
                 marshal
@@ -2203,7 +2428,8 @@ mod tests {
             let mut verifier = mailbox.clone();
             let mut verify = Box::pin(verifier.verify(
                 (context.child("verify"), block.context()),
-                ancestry::from_iter([digested(block), digested(genesis)]),
+                digested(block),
+                parent_branch([digested(genesis)]),
             ));
             assert!(poll!(&mut verify).is_pending());
             forking
@@ -2257,7 +2483,8 @@ mod tests {
                 first_verifier
                     .verify(
                         (context.child("verify_first"), first.context()),
-                        ancestry::from_iter([digested(first.clone()), digested(genesis)]),
+                        digested(first.clone()),
+                        parent_branch([digested(genesis)]),
                     )
                     .await
             );
@@ -2269,7 +2496,8 @@ mod tests {
             let mut losing_verifier = mailbox.clone();
             let mut verify_losing = Box::pin(losing_verifier.verify(
                 (context.child("verify_losing"), block.context()),
-                ancestry::from_iter([digested(block), digested(parent)]),
+                digested(block),
+                parent_branch([digested(parent)]),
             ));
             assert!(poll!(&mut verify_losing).is_pending());
             started.await.expect("child processing must start");
@@ -2388,7 +2616,8 @@ mod tests {
                 mailbox
                     .verify(
                         (context.child("verify_built"), built.context()),
-                        ancestry::from_iter([digested(built.clone()), digested(parent)]),
+                        digested(built.clone()),
+                        parent_branch([digested(parent)]),
                     )
                     .await
             );
@@ -2470,7 +2699,8 @@ mod tests {
                 !mailbox
                     .verify(
                         (context.child("verify_child"), child.context()),
-                        ancestry::from_iter([digested(child.clone()), digested(parent.clone())]),
+                        digested(child.clone()),
+                        parent_branch([digested(parent.clone())]),
                     )
                     .await
             );
@@ -2505,7 +2735,8 @@ mod tests {
                 !mailbox
                     .verify(
                         (context.child("verify"), conflicting.context()),
-                        ancestry::from_iter([digested(conflicting), digested(genesis)]),
+                        digested(conflicting),
+                        parent_branch([digested(genesis)]),
                     )
                     .await,
                 "conflicting block at the processed height must be rejected",
@@ -2536,7 +2767,8 @@ mod tests {
             let consensus_context = block.context();
             let mut verify = Box::pin(verifier.verify(
                 (context.child("verify"), consensus_context),
-                ancestry::from_iter([digested(block), digested(verify_genesis)]),
+                digested(block),
+                parent_branch([digested(verify_genesis)]),
             ));
             let subscriber = mailbox.clone();
             assert!(poll!(&mut verify).is_pending());
@@ -2545,7 +2777,7 @@ mod tests {
             let proposal_context = TestBlock::child(&genesis, 2).context();
             let mut proposal = Box::pin(mailbox.propose(
                 (context.child("propose"), proposal_context),
-                ancestry::from_iter([digested(genesis)]),
+                parent_branch([digested(genesis)]),
                 (),
             ));
             assert!(poll!(&mut proposal).is_pending());
@@ -2589,7 +2821,8 @@ mod tests {
             let mut caller = mailbox.clone();
             let mut verify = Box::pin(caller.verify(
                 (context.child("first"), first.context()),
-                ancestry::from_iter([digested(first), digested(genesis.clone())]),
+                digested(first),
+                parent_branch([digested(genesis.clone())]),
             ));
             assert!(poll!(&mut verify).is_pending());
             entered.await.unwrap();
@@ -2599,7 +2832,8 @@ mod tests {
             let valid = mailbox
                 .verify(
                     (context.child("second"), second.context()),
-                    ancestry::from_iter([digested(second), digested(genesis)]),
+                    digested(second),
+                    parent_branch([digested(genesis)]),
                 )
                 .await;
             assert!(!valid);
@@ -2675,17 +2909,15 @@ mod tests {
             let block = TestBlock::child(&genesis, 1);
             let request = (context.child("request"), block.context());
             if build {
-                let mut proposal = Box::pin(mailbox.propose(
-                    request,
-                    ancestry::from_iter([digested(genesis)]),
-                    (),
-                ));
+                let mut proposal =
+                    Box::pin(mailbox.propose(request, parent_branch([digested(genesis)]), ()));
                 assert!(poll!(&mut proposal).is_pending());
                 processing.run().await;
             } else {
                 let mut verification = Box::pin(mailbox.verify(
                     request,
-                    ancestry::from_iter([digested(block), digested(genesis)]),
+                    digested(block),
+                    parent_branch([digested(genesis)]),
                 ));
                 assert!(poll!(&mut verification).is_pending());
                 processing.run().await;
@@ -2745,7 +2977,7 @@ mod tests {
                     context.child("propose"),
                     TestBlock::child(&genesis, 2).context(),
                 ),
-                ancestry::from_iter([digested(genesis.clone())]),
+                parent_branch([digested(genesis.clone())]),
                 (),
             ));
             assert!(poll!(&mut proposal).is_pending());
@@ -2757,7 +2989,8 @@ mod tests {
                 verifier
                     .verify(
                         (context.child("verify"), block.context()),
-                        ancestry::from_iter([digested(block), digested(genesis)]),
+                        digested(block),
+                        parent_branch([digested(genesis)]),
                     )
                     .await
             );
@@ -2818,7 +3051,13 @@ mod tests {
             // proves the actor has not drained the backlog, even if some jobs
             // have yet to receive their first poll.
             let queued: Vec<_> = (0..BACKLOG)
-                .map(|_| mailbox.enqueue_verification(Span::none(), ancestry::from_iter([])))
+                .map(|_| {
+                    mailbox.enqueue_verification(
+                        Span::none(),
+                        digested(TestBlock::child(&block, 3)),
+                        fixtures::ancestry(digested(block.clone())),
+                    )
+                })
                 .collect();
             let tail = queued.last().unwrap().0.clone();
             assert!(tail.lock().is_some());
@@ -2862,7 +3101,7 @@ mod tests {
             let mut proposer = mailbox.clone();
             let mut proposal = Box::pin(proposer.propose(
                 (context.child("propose"), proposal_context),
-                ancestry::from_iter([digested(genesis.clone())]),
+                parent_branch([digested(genesis.clone())]),
                 (),
             ));
             assert!(poll!(&mut proposal).is_pending());
@@ -2872,7 +3111,8 @@ mod tests {
             let consensus_context = block.context();
             let mut verify = Box::pin(mailbox.verify(
                 (context.child("verify"), consensus_context),
-                ancestry::from_iter([digested(block), digested(genesis)]),
+                digested(block),
+                parent_branch([digested(genesis)]),
             ));
             assert!(poll!(&mut verify).is_pending());
             verify_started
@@ -2937,7 +3177,7 @@ mod tests {
                     context.child("propose"),
                     TestBlock::child(&genesis, 1).context(),
                 ),
-                ancestry::from_iter([digested(genesis)]),
+                parent_branch([digested(genesis)]),
                 (),
             ));
             assert!(poll!(&mut proposal).is_pending());
@@ -3032,7 +3272,7 @@ mod tests {
             let parent = digested(genesis.clone());
             let proposal = context.child("proposer").spawn(move |_| async move {
                 proposer
-                    .propose(proposal_context, ancestry::from_iter([parent]), ())
+                    .propose(proposal_context, parent_branch([parent]), ())
                     .await
             });
             started.await.expect("the build must start");
@@ -3088,7 +3328,7 @@ mod tests {
                     context.child("propose"),
                     TestBlock::child(&genesis, 1).context(),
                 ),
-                ancestry::from_iter([digested(genesis)]),
+                parent_branch([digested(genesis)]),
                 (),
             ));
             assert!(poll!(&mut proposal).is_pending());
@@ -3175,7 +3415,7 @@ mod tests {
             let mut proposer = mailbox.clone();
             let mut proposal = Box::pin(proposer.propose(
                 (context.child("propose"), two.context()),
-                ancestry::from_iter([digested(one)]),
+                parent_branch([digested(one)]),
                 (),
             ));
             assert!(poll!(&mut proposal).is_pending());
@@ -3265,16 +3505,17 @@ mod tests {
                 release = control.next_flush() => release,
                 _ = &mut actor => panic!("flush must start before the actor exits"),
             };
-            let mut verifier = mailbox.clone();
-            let (unavailable, gate, _) = GatedAncestry::new([digested(two.clone())]);
-            let mut waiting =
-                Box::pin(verifier.verify((context.child("verify"), two.context()), unavailable));
+            let Parked {
+                request: mut waiting,
+                mut acquired,
+                ..
+            } = Parked::verification(&mailbox, context.child("verify"));
             assert!(poll!(&mut waiting).is_pending());
 
             // Let the build settle before interrupting either storage call.
             let mut proposal = Box::pin(mailbox.propose(
                 (context.child("propose"), two.context()),
-                ancestry::from_iter([digested(one)]),
+                parent_branch([digested(one)]),
                 (),
             ));
             assert!(poll!(&mut proposal).is_pending());
@@ -3283,7 +3524,7 @@ mod tests {
                 _ = &mut actor => panic!("build must start before the actor exits"),
             }
             assert_eq!(application_tasks(&context), (1, 0));
-            assert!(!gate.lock().wakers.is_empty());
+            assert!(matches!(poll!(&mut acquired), Poll::Ready(Ok(()))));
             assert!(poll!(&mut receipt).is_pending());
             if prefetch {
                 interrupt.send(Err(RuntimeError::Closed)).unwrap();
@@ -3357,7 +3598,8 @@ mod tests {
                 mailbox
                     .verify(
                         (context.child("verify_built"), built.context()),
-                        ancestry::from_iter([digested(built.clone()), digested(genesis)]),
+                        digested(built.clone()),
+                        parent_branch([digested(genesis)]),
                     )
                     .await
             );
@@ -3467,7 +3709,8 @@ mod tests {
                 !mailbox
                     .verify(
                         (context.child("verify_child"), child.context()),
-                        ancestry::from_iter([digested(child.clone()), digested(built)]),
+                        digested(child.clone()),
+                        parent_branch([digested(built)]),
                     )
                     .await
             );
@@ -3526,7 +3769,8 @@ mod tests {
                 mailbox
                     .verify(
                         (context.child("verify_built"), built.context()),
-                        ancestry::from_iter([digested(built.clone()), digested(parent)]),
+                        digested(built.clone()),
+                        parent_branch([digested(parent)]),
                     )
                     .await
             );
@@ -3569,11 +3813,8 @@ mod tests {
                 mailbox
                     .verify(
                         (context.child("verify_child"), child.context()),
-                        ancestry::from_iter([
-                            digested(child.clone()),
-                            digested(built.clone()),
-                            digested(genesis),
-                        ]),
+                        digested(child.clone()),
+                        parent_branch([digested(built.clone()), digested(genesis),]),
                     )
                     .await
             );
@@ -3638,26 +3879,33 @@ mod tests {
             let actor = spawn_cell!(processing.context, processing.run());
             let mailbox = Mailbox::new(sender);
 
-            // The parent's own parent is neither cached nor held by marshal, so the proposal
-            // waits on marshal for it, even after marshal has answered later requests, while
-            // database subscriptions received after the proposal resolve.
             let genesis = TestBlock::new(0, 0);
             let outgoing = TestBlock::child(&genesis, 1);
             let parent = TestBlock::child(&outgoing, 2);
+
+            // The selected history names the parent's own parent, so marshal must acquire it.
+            let blocks = marshal.mailbox.blocks_with_parent(
+                parent.height(),
+                parent.digest(),
+                History::anchored([outgoing.digest(), parent.digest()]),
+            );
             let mut proposer = mailbox.clone();
             let mut proposal = Box::pin(proposer.propose(
                 (
                     context.child("propose"),
                     TestBlock::child(&parent, 3).context(),
                 ),
-                ancestry::from_iter([digested(parent)]),
+                Ancestry {
+                    parent: digested(parent),
+                    blocks,
+                },
                 (),
             ));
             assert!(poll!(&mut proposal).is_pending());
             await_marshal_replies(&mailbox, &marshal.mailbox).await;
             assert!(poll!(&mut proposal).is_pending());
 
-            // Ending the ancestor subscription declines the proposal.
+            // Ending the acquisition declines the proposal.
             marshal.abort().await;
             assert!(proposal.await.is_none(), "incomplete ancestry must decline");
             actor.abort();
@@ -3738,7 +3986,8 @@ mod tests {
             let mut verifier = mailbox.clone();
             let mut verify_outgoing = Box::pin(verifier.verify(
                 (context.child("outgoing"), outgoing.context()),
-                ancestry::from_iter([digested(outgoing.clone()), digested(genesis.clone())]),
+                digested(outgoing.clone()),
+                parent_branch([digested(genesis.clone())]),
             ));
             assert!(poll!(&mut verify_outgoing).is_pending());
             outgoing_started
@@ -3817,7 +4066,7 @@ mod tests {
                     context.child("propose"),
                     TestBlock::child(&genesis, 4).context(),
                 ),
-                ancestry::from_iter([digested(genesis.clone())]),
+                parent_branch([digested(genesis.clone())]),
                 (),
             ));
             assert!(poll!(&mut proposal).is_pending());
@@ -3929,7 +4178,8 @@ mod tests {
             let mut winner_verifier = mailbox.clone();
             let mut verify_winner = Box::pin(winner_verifier.verify(
                 (context.child("verify_winner"), winner.context()),
-                ancestry::from_iter([digested(winner.clone()), digested(genesis)]),
+                digested(winner.clone()),
+                parent_branch([digested(genesis)]),
             ));
             assert!(poll!(&mut verify_winner).is_pending());
             winner_started
@@ -3938,13 +4188,15 @@ mod tests {
             let mut child_verifier = mailbox.clone();
             let mut verify_child = Box::pin(child_verifier.verify(
                 (context.child("verify_child"), child.context()),
-                ancestry::from_iter([digested(child), digested(winner.clone())]),
+                digested(child),
+                parent_branch([digested(winner.clone())]),
             ));
             assert!(poll!(&mut verify_child).is_pending());
             let mut losing_verifier = mailbox.clone();
             let mut verify_losing = Box::pin(losing_verifier.verify(
                 (context.child("verify_losing"), losing_child.context()),
-                ancestry::from_iter([digested(losing_child), digested(losing)]),
+                digested(losing_child),
+                parent_branch([digested(losing)]),
             ));
             assert!(poll!(&mut verify_losing).is_pending());
             losing_started
@@ -4005,7 +4257,8 @@ mod tests {
             let parent_context = parent.context();
             let mut verify_parent = Box::pin(parent_verifier.verify(
                 (context.child("verify_parent"), parent_context),
-                ancestry::from_iter([digested(parent.clone()), digested(parent_genesis)]),
+                digested(parent.clone()),
+                parent_branch([digested(parent_genesis)]),
             ));
             assert!(poll!(&mut verify_parent).is_pending());
             parent_started
@@ -4020,7 +4273,8 @@ mod tests {
             let mut child_verifier = mailbox.clone();
             let mut verify_child = Box::pin(child_verifier.verify(
                 (context.child("verify_child"), child_context),
-                ancestry::from_iter([digested(child), digested(parent.clone())]),
+                digested(child),
+                parent_branch([digested(parent.clone())]),
             ));
             assert!(poll!(&mut verify_child).is_pending());
             child_started
@@ -4063,7 +4317,8 @@ mod tests {
             let fork_context = losing_parent.context();
             let mut verify_fork = Box::pin(fork_verifier.verify(
                 (context.child("verify_fork"), fork_context),
-                ancestry::from_iter([digested(losing_parent.clone()), digested(fork_genesis)]),
+                digested(losing_parent.clone()),
+                parent_branch([digested(fork_genesis)]),
             ));
             assert!(poll!(&mut verify_fork).is_pending());
             fork_started.await.expect("fork verification should start");
@@ -4076,7 +4331,8 @@ mod tests {
             let mut child_verifier = mailbox.clone();
             let mut verify_child = Box::pin(child_verifier.verify(
                 (context.child("verify_child"), child_context),
-                ancestry::from_iter([digested(losing_child), digested(losing_parent)]),
+                digested(losing_child),
+                parent_branch([digested(losing_parent)]),
             ));
             assert!(poll!(&mut verify_child).is_pending());
             child_started
@@ -4129,7 +4385,8 @@ mod tests {
             let mut parent_verifier = mailbox.clone();
             let mut verify_parent = Box::pin(parent_verifier.verify(
                 (context.child("verify_parent"), losing_parent.context()),
-                ancestry::from_iter([digested(losing_parent.clone()), digested(genesis.clone())]),
+                digested(losing_parent.clone()),
+                parent_branch([digested(genesis.clone())]),
             ));
             assert!(poll!(&mut verify_parent).is_pending());
             parent_started
@@ -4143,7 +4400,8 @@ mod tests {
             let mut child_verifier = mailbox.clone();
             let mut verify_child = Box::pin(child_verifier.verify(
                 (context.child("verify_child"), losing_child.context()),
-                ancestry::from_iter([digested(losing_child.clone()), digested(losing_parent)]),
+                digested(losing_child.clone()),
+                parent_branch([digested(losing_parent)]),
             ));
             assert!(poll!(&mut verify_child).is_pending());
             child_started
@@ -4160,7 +4418,8 @@ mod tests {
                     context.child("verify_grandchild"),
                     losing_grandchild.context(),
                 ),
-                ancestry::from_iter([digested(losing_grandchild), digested(losing_child.clone())]),
+                digested(losing_grandchild),
+                parent_branch([digested(losing_child.clone())]),
             ));
             assert!(poll!(&mut verify_grandchild).is_pending());
             grandchild_started
@@ -4235,7 +4494,8 @@ mod tests {
             let mut verifier = mailbox.clone();
             let mut verify_child = Box::pin(verifier.verify(
                 (context.child("verify_child"), child.context()),
-                ancestry::from_iter([digested(child), digested(finalized.clone())]),
+                digested(child),
+                parent_branch([digested(finalized.clone())]),
             ));
             assert!(poll!(&mut verify_child).is_pending());
             verify_started
@@ -4366,7 +4626,8 @@ mod tests {
                     mailbox
                         .verify(
                             (task_context, consensus_context),
-                            ancestry::from_iter([digested(block), digested(genesis)]),
+                            digested(block),
+                            parent_branch([digested(genesis)]),
                         )
                         .await
                 }
@@ -4428,12 +4689,14 @@ mod tests {
             let mut first_verifier = mailbox.clone();
             let mut first = Box::pin(first_verifier.verify(
                 (context.child("first_verify"), consensus_context.clone()),
-                ancestry::from_iter([digested(first_child), digested(parent.clone())]),
+                digested(first_child),
+                parent_branch([digested(parent.clone())]),
             ));
             let mut second_verifier = mailbox.clone();
             let mut second = Box::pin(second_verifier.verify(
                 (context.child("second_verify"), consensus_context),
-                ancestry::from_iter([digested(second_child), digested(parent.clone())]),
+                digested(second_child),
+                parent_branch([digested(parent.clone())]),
             ));
             assert!(poll!(&mut first).is_pending());
             assert!(poll!(&mut second).is_pending());
@@ -4529,7 +4792,11 @@ mod tests {
                 &context,
                 &mailbox,
                 request,
-                vec![digested(child.clone()), digested(second.clone())],
+                vec![
+                    digested(child.clone()),
+                    digested(second.clone()),
+                    digested(first.clone()),
+                ],
             );
             assert!(poll!(&mut descendant).is_pending());
             replay_started
@@ -4541,7 +4808,8 @@ mod tests {
             let mut first_verifier = mailbox.clone();
             let mut verify_first = Box::pin(first_verifier.verify(
                 (context.child("verify_first"), first.context()),
-                ancestry::from_iter([digested(first.clone()), digested(genesis)]),
+                digested(first.clone()),
+                parent_branch([digested(genesis)]),
             ));
             assert!(poll!(&mut verify_first).is_pending());
             processing_fence(&mailbox).await;
@@ -4630,7 +4898,8 @@ mod tests {
             let mut verifier = mailbox.clone();
             let mut verify = Box::pin(verifier.verify(
                 (context.child("verify"), consensus_context),
-                ancestry::from_iter([digested(block3), digested(block2)]),
+                digested(block3),
+                parent_branch([digested(block2)]),
             ));
             assert!(poll!(&mut verify).is_pending());
             verify_started
@@ -4939,7 +5208,8 @@ mod tests {
             let mut verifier = mailbox.clone();
             let mut verify_child = Box::pin(verifier.verify(
                 (context.child("verify_child"), child.context()),
-                ancestry::from_iter([digested(child), digested(tip.clone())]),
+                digested(child),
+                parent_branch([digested(tip.clone())]),
             ));
             assert!(poll!(&mut verify_child).is_pending());
             verify_started
@@ -5179,7 +5449,8 @@ mod tests {
             let mut verifier = mailbox.clone();
             let mut verify = Box::pin(verifier.verify(
                 (context.child("verify"), consensus_context),
-                ancestry::from_iter([digested(block3), digested(block2)]),
+                digested(block3),
+                parent_branch([digested(block2)]),
             ));
             assert!(poll!(&mut verify).is_pending());
             verify_started
@@ -5235,7 +5506,8 @@ mod tests {
             let mut verifier = mailbox.clone();
             let verify = verifier.verify(
                 (context.child("verify"), block3.context()),
-                ancestry::from_iter([digested(block3), digested(block2)]),
+                digested(block3),
+                parent_branch([digested(block2)]),
             );
             futures::pin_mut!(verify);
             assert!(poll!(&mut verify).is_pending());
@@ -5571,7 +5843,8 @@ mod tests {
             let queued = Arc::downgrade(&third.inner_shared());
             let mut verify = Box::pin(mailbox.verify(
                 (context.child("verify"), third.context()),
-                ancestry::from_iter([third, digested(second)]),
+                third,
+                parent_branch([digested(second)]),
             ));
             assert!(poll!(&mut verify).is_pending());
             assert!(queued.upgrade().is_some());
@@ -5663,7 +5936,7 @@ mod tests {
                     context.child("propose"),
                     TestBlock::child(&genesis, 2).context(),
                 ),
-                ancestry::from_iter([digested(genesis.clone())]),
+                parent_branch([digested(genesis.clone())]),
                 (),
             ));
             assert!(poll!(&mut proposal).is_pending());
@@ -5713,7 +5986,7 @@ mod tests {
                     context.child("propose"),
                     TestBlock::child(&genesis, 1).context(),
                 ),
-                ancestry::from_iter([digested(genesis)]),
+                parent_branch([digested(genesis)]),
                 (),
             ));
             assert!(poll!(&mut proposal).is_pending());
@@ -5869,50 +6142,45 @@ mod tests {
         });
     }
 
-    /// A verification whose block or parent never arrives keeps acquiring across a finalization
-    /// without delaying it.
+    /// A verification whose selected history never arrives stays pending across a finalization
+    /// without delaying it, and the finalization restarts its acquisition.
     #[rstest::rstest]
-    #[case::block(false)]
-    #[case::parent(true)]
-    fn unavailable_ancestry_does_not_block_finalization(#[case] block_available: bool) {
-        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+    #[case::never_resolves(false)]
+    #[case::terminal(true)]
+    fn unavailable_history_does_not_block_finalization(#[case] terminal: bool) {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(move |context| async move {
             let (mut mailbox, control, _subscriber, marshal, actor) =
-                spawn_processing(&context, "unavailable-ancestry", None).await;
+                spawn_processing(&context, "unavailable-history", None).await;
             let parent = TestBlock::child(&TestBlock::new(0, 0), 1);
-            let child = TestBlock::child(&parent, 2);
 
-            // The ancestry never yields the block, or yields it but never its parent.
-            let (unavailable, gate, mut released) = GatedAncestry::new([]);
-            let ancestry = if block_available {
-                BoxedAncestry::new(ancestry::with_prefix(
-                    [digested(child.clone())],
-                    unavailable,
-                ))
-            } else {
-                BoxedAncestry::new(unavailable)
-            };
+            // The verification's history never yields the missing blocks below its parent.
+            let clones = Arc::new(AtomicUsize::new(0));
+            let (block, unavailable_parent, blocks) = pending_history(clones.clone(), terminal);
             let mut verifier = mailbox.clone();
-            let mut verification =
-                Box::pin(verifier.verify((context.child("verify"), child.context()), ancestry));
+            let mut verification = Box::pin(verifier.verify(
+                (context.child("verify"), block.context()),
+                block,
+                Ancestry {
+                    parent: unavailable_parent,
+                    blocks,
+                },
+            ));
             assert!(poll!(&mut verification).is_pending());
-            processing_fence(&mailbox).await;
-            assert!(!gate.lock().wakers.is_empty());
-            assert_eq!(
-                Arc::strong_count(&gate),
-                2,
-                "only the test and one cursor must hold the gate"
-            );
 
-            // Finalization completes while the acquisition keeps running untouched.
+            // Acquisition starts, and the verification abstains by staying pending even when the
+            // history is terminally unavailable.
+            processing_fence(&mailbox).await;
+            let acquisitions = clones.load(Ordering::SeqCst);
+            assert!(acquisitions > 0);
+            assert!(poll!(&mut verification).is_pending());
+
+            // The new anchor restarts acquisition without waiting for the missing history.
             let (acknowledgement, receipt) = Exact::handle();
             let _ = mailbox.report(Update::Block(digested(parent), acknowledgement));
             control.next_flush().await.send(Ok(())).unwrap();
             receipt.await.expect("available finalization must complete");
             assert!(poll!(&mut verification).is_pending());
-            assert!(
-                poll!(&mut released).is_pending(),
-                "acquisition must survive finalization"
-            );
+            assert!(clones.load(Ordering::SeqCst) > acquisitions);
 
             drop(verification);
             drop(verifier);
@@ -5929,104 +6197,32 @@ mod tests {
             let (mut mailbox, _control, _subscriber, _marshal, actor) =
                 spawn_processing(&context, "tip-redelivery-acquiring", None).await;
 
-            // Start a verification whose ancestry never yields its block.
-            let (unavailable, gate, mut released) = GatedAncestry::new([]);
-            let block = TestBlock::child(&TestBlock::new(0, 0), 1);
+            // Start a verification whose selected history never yields its missing blocks.
+            let clones = Arc::new(AtomicUsize::new(0));
+            let (block, parent, blocks) = pending_history(clones.clone(), false);
             let mut verifier = mailbox.clone();
-            let mut verify =
-                Box::pin(verifier.verify((context.child("verify"), block.context()), unavailable));
+            let mut verify = Box::pin(verifier.verify(
+                (context.child("verify"), block.context()),
+                block,
+                Ancestry { parent, blocks },
+            ));
             assert!(poll!(&mut verify).is_pending());
             processing_fence(&mailbox).await;
-            assert!(!gate.lock().wakers.is_empty());
+            let attempts = clones.load(Ordering::SeqCst);
 
             // Observe the redelivery before checking that acquisition was left running.
             let (ack, waiter) = Exact::handle();
             mailbox.report(Update::Block(digested(TestBlock::new(0, 0)), ack));
             waiter.await.expect("redelivered tip must be acknowledged");
             processing_fence(&mailbox).await;
-            assert!(
-                poll!(&mut released).is_pending(),
-                "acquisition must survive tip redelivery",
+            assert_eq!(
+                clones.load(Ordering::SeqCst),
+                attempts,
+                "tip redelivery must not restart an acquiring verification",
             );
             assert!(poll!(&mut verify).is_pending());
             actor.abort();
         });
-    }
-
-    /// Blocks become available when the gate opens. Dropping the first
-    /// cursor signals that an acquisition ended.
-    #[derive(Default)]
-    struct AncestryGate {
-        open: bool,
-        wakers: Vec<Waker>,
-        dropped: Option<oneshot::Sender<()>>,
-    }
-
-    impl AncestryGate {
-        /// Makes the blocks available and wakes every acquisition waiting for them.
-        fn open(gate: &Mutex<Self>) {
-            let wakers = {
-                let mut gate = gate.lock();
-                gate.open = true;
-                std::mem::take(&mut gate.wakers)
-            };
-            for waker in wakers {
-                waker.wake();
-            }
-        }
-    }
-
-    /// A cursor that can withhold its blocks and signal its first drop.
-    #[derive(Clone)]
-    struct GatedAncestry {
-        blocks: VecDeque<Digested<TestBlock>>,
-        gate: Arc<Mutex<AncestryGate>>,
-    }
-
-    impl GatedAncestry {
-        /// Returns the ancestry, its gate, and the signal that an acquisition of it was dropped.
-        fn new(
-            blocks: impl IntoIterator<Item = Digested<TestBlock>>,
-        ) -> (Self, Arc<Mutex<AncestryGate>>, oneshot::Receiver<()>) {
-            let (dropped, dropped_receiver) = oneshot::channel();
-            let gate = Arc::new(Mutex::new(AncestryGate {
-                dropped: Some(dropped),
-                ..AncestryGate::default()
-            }));
-            let ancestry = Self {
-                blocks: blocks.into_iter().collect(),
-                gate: gate.clone(),
-            };
-            (ancestry, gate, dropped_receiver)
-        }
-    }
-
-    impl Drop for GatedAncestry {
-        fn drop(&mut self) {
-            if let Some(dropped) = self.gate.lock().dropped.take() {
-                let _ = dropped.send(());
-            }
-        }
-    }
-
-    impl Stream for GatedAncestry {
-        type Item = Digested<TestBlock>;
-
-        fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            let this = self.get_mut();
-            let mut gate = this.gate.lock();
-            if !gate.open {
-                gate.wakers.push(cx.waker().clone());
-                return Poll::Pending;
-            }
-            Poll::Ready(this.blocks.pop_front())
-        }
-    }
-
-    impl Ancestry<TestBlock> for GatedAncestry {
-        fn peek(&self) -> Option<&Digested<TestBlock>> {
-            self.gate.lock().open.then(|| self.blocks.front()).flatten()
-        }
     }
 
     /// A request admitted before an earlier caller's cancellation keeps their shared processing.
@@ -6034,8 +6230,10 @@ mod tests {
     fn admitted_verification_keeps_processing_alive() {
         deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
             let genesis = TestBlock::new(0, 0);
-            let block = TestBlock::child(&genesis, 1);
-            let height = block.height();
+            let shared = TestBlock::child(&genesis, 1);
+            let parent = TestBlock::child(&shared, 2);
+            let block = TestBlock::child(&parent, 3);
+            let height = shared.height();
             let (process_gate, process_started, process_release) = application_gate();
             let (repeat_gate, mut repeat_started, _repeat_release) = application_gate();
             let app = ReplayGatedApp::new(height, [process_gate, repeat_gate]);
@@ -6044,30 +6242,37 @@ mod tests {
                 spawn_replay_gated_processing(&context, "admitted-verification", &genesis, app)
                     .await;
 
+            // The gate holds the first verification's processing of the shared block.
             let mut first_mailbox = mailbox.clone();
-            let mut first = Box::pin(first_mailbox.verify(
-                (context.child("first"), block.context()),
-                ancestry::from_iter([digested(block.clone()), digested(genesis.clone())]),
+            let mut first = Box::pin(verify_with(
+                &mut first_mailbox,
+                (context.child("first"), shared.context()),
+                [digested(shared.clone()), digested(genesis)],
             ));
             assert!(poll!(&mut first).is_pending());
             process_started.await.expect("first processing must start");
 
-            let (ancestry, ancestry_gate, _dropped) =
-                GatedAncestry::new([digested(block.clone()), digested(genesis)]);
+            // The second verification recovers its parent's state through the shared block, and
+            // it is still acquiring that block's body.
+            let (blocks, release, acquiring) = gated_blocks(parent.height(), digested(shared));
             let mut second_mailbox = mailbox.clone();
-            let mut second = Box::pin(
-                second_mailbox.verify((context.child("second"), block.context()), ancestry),
-            );
+            let mut second = Box::pin(second_mailbox.verify(
+                (context.child("second"), block.context()),
+                digested(block),
+                Ancestry {
+                    parent: digested(parent),
+                    blocks,
+                },
+            ));
             assert!(poll!(&mut second).is_pending());
+            acquiring.await.expect("second acquisition must start");
             processing_fence(&mailbox).await;
-            assert!(
-                !ancestry_gate.lock().wakers.is_empty(),
-                "second acquisition must have registered its wakeup",
-            );
 
             // Both wakeups enter the actor's ready queue in this order before it can poll.
             // Acquisition admits the second step, then cancellation removes the first holder.
-            AncestryGate::open(&ancestry_gate);
+            release
+                .send(())
+                .expect("second acquisition must still be waiting");
             drop(first);
             processing_fence(&mailbox).await;
 
@@ -6087,15 +6292,44 @@ mod tests {
         });
     }
 
+    fn gated_blocks(
+        tip: Height,
+        body: Digested<TestBlock>,
+    ) -> (
+        Blocks<TestBlock>,
+        oneshot::Sender<()>,
+        oneshot::Receiver<()>,
+    ) {
+        let (release, gate) = oneshot::channel();
+        let gate = futures::FutureExt::shared(gate);
+        let (acquired, acquiring) = oneshot::channel();
+        let acquired = Mutex::new(Some(acquired));
+        let blocks = Blocks::new(
+            tip,
+            NZUsize!(1),
+            |_| None,
+            move |height| {
+                if let Some(acquired) = acquired.lock().take() {
+                    let _ = acquired.send(());
+                }
+                let gate = gate.clone();
+                let body = (height == body.height()).then(|| body.clone());
+                async move {
+                    gate.await.ok()?;
+                    body
+                }
+            },
+        );
+        (blocks, release, acquiring)
+    }
+
     /// While one caller waits for a body, another proves the step. The next
     /// finalization either retains that result or rules it out.
     #[rstest::rstest]
-    #[case::verify(Managed::Verify, false)]
-    #[case::replay_for_verification(Managed::Verify, true)]
-    #[case::replay_for_proposal(Managed::Propose, true)]
+    #[case::replay_for_verification(Managed::Verify)]
+    #[case::replay_for_proposal(Managed::Propose)]
     fn finalization_decides_a_step_proved_by_another_caller(
         #[case] kind: Managed,
-        #[case] replay: bool,
         #[values(true, false)] retained: bool,
     ) {
         deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
@@ -6109,14 +6343,8 @@ mod tests {
             let (mut mailbox, marshal, guards, actor) =
                 spawn_replay_gated_processing(&context, "retained-verdict", &genesis, app).await;
 
-            // The direct verification lacks block 2 in its ancestry. The replay
-            // requests need the same block from marshal, which holds only genesis.
-            //
-            //     0 -> 1 -> 2 -> 3 -> 4
-            //      \        ^    ^
-            //       1'  missing  held
-            //
-            // Finalize 1 to retain the path, or 1' to discard it.
+            // The request holds block 3 and waits on block 2. Another caller supplies
+            // the entire path and processes block 3 before finalization selects a fork.
             let verify = |block: &TestBlock, parent: &TestBlock| {
                 send_managed(
                     &context,
@@ -6126,7 +6354,7 @@ mod tests {
                 )
             };
             assert!(verify(&one, &genesis).await);
-            let blocks = if replay && matches!(kind, Managed::Verify) {
+            let blocks = if matches!(kind, Managed::Verify) {
                 vec![digested(four), digested(three.clone())]
             } else {
                 vec![digested(three.clone())]
@@ -6200,7 +6428,7 @@ mod tests {
                 spawn_replay_gated_processing(&context, "losing-parent", &genesis, app).await;
             let verify = |blocks| send_managed(&context, &mailbox, Managed::Verify, blocks);
             assert!(verify(vec![digested(one.clone()), digested(genesis)]).await);
-            let mut child = verify(vec![digested(three)]);
+            let mut child = verify(vec![digested(TestBlock::child(&three, 5)), digested(three)]);
             assert!(poll!(&mut child).is_pending());
             processing_fence(&mailbox).await;
             let mut parent = verify(vec![digested(two), digested(one)]);
@@ -6289,7 +6517,12 @@ mod tests {
             } else {
                 vec![digested(three.clone())]
             };
-            let mut request = send_managed(&context, &mailbox, Managed::Verify, blocks);
+            let kind = if replay {
+                Managed::Verify
+            } else {
+                Managed::Propose
+            };
+            let mut request = send_managed(&context, &mailbox, kind, blocks);
             assert!(poll!(&mut request).is_pending());
             await_marshal_replies(&mailbox, &marshal).await;
             assert!(poll!(&mut request).is_pending());
@@ -6310,56 +6543,95 @@ mod tests {
         });
     }
 
-    /// Another caller can finish verification while the applied parent is still in its hook.
-    #[test]
-    fn finalization_rechecks_a_verdict_cached_during_the_hook() {
+    /// Another caller can cache the candidate or its missing ancestor during the hook.
+    #[rstest::rstest]
+    #[case::candidate(true)]
+    #[case::missing_ancestor(false)]
+    fn finalization_rechecks_a_verdict_cached_during_the_hook(#[case] candidate: bool) {
         deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
             let genesis = TestBlock::new(0, 0);
-            let parent = TestBlock::child(&genesis, 1);
-            let block = TestBlock::child(&parent, 2);
+            let winner = TestBlock::child(&genesis, 1);
+            let missing = TestBlock::child(&winner, 2);
+            let parent = TestBlock::child(&missing, 3);
+            let block = TestBlock::child(&parent, 4);
             let (gate, started, release) = application_gate();
             let (hook, entered, finish) = application_gate();
             let app = ReplayGatedApp {
                 finalized_gate: Arc::new(Mutex::new(Some(hook))),
-                ..ReplayGatedApp::new(block.height(), [gate])
+                ..ReplayGatedApp::new(missing.height(), [gate])
             };
             let calls = app.process_calls.clone();
             let (mut mailbox, _, guards, actor) =
                 spawn_replay_gated_processing(&context, "hook-verdict", &genesis, app).await;
 
-            // The first caller cannot fetch the parent. The second starts processing.
+            // An unrelated request is still missing history after the parent seals.
+            let reads = Arc::new(AtomicUsize::new(0));
+            let (other, ancestor, blocks) = pending_history(reads.clone(), false);
+            let mut verifier = mailbox.clone();
+            let mut reading = std::pin::pin!(verifier.verify(
+                (context.child("reading"), other.context()),
+                other,
+                Ancestry {
+                    parent: ancestor,
+                    blocks
+                },
+            ));
+            assert!(poll!(&mut reading).is_pending());
+
+            // Only the second caller supplies the missing ancestor.
+            //
+            //     winner -> missing -> parent -> block
+            //        1         2          3        4
             let verify = |blocks| send_managed(&context, &mailbox, Managed::Verify, blocks);
-            assert!(verify(vec![digested(parent.clone()), digested(genesis)]).await);
-            let mut first = verify(vec![digested(block.clone())]);
+            assert!(verify(vec![digested(winner.clone()), digested(genesis)]).await);
+            let mut first = verify(vec![digested(block.clone()), digested(parent.clone())]);
             assert!(poll!(&mut first).is_pending());
             processing_fence(&mailbox).await;
-            let mut second = verify(vec![digested(block.clone()), digested(parent.clone())]);
+            let mut second = verify(if candidate {
+                vec![
+                    digested(block.clone()),
+                    digested(parent),
+                    digested(missing.clone()),
+                    digested(winner.clone()),
+                ]
+            } else {
+                vec![digested(missing.clone()), digested(winner.clone())]
+            });
             assert!(poll!(&mut second).is_pending());
             started.await.unwrap();
 
-            // Complete the child after the parent seals and before finalization returns.
+            // The second caller fills the cache while the winner's hook is running.
             let (acknowledgement, receipt) = Exact::handle();
-            let _ = mailbox.report(Update::Block(digested(parent), acknowledgement));
+            let _ = mailbox.report(Update::Block(digested(winner), acknowledgement));
             entered.await.unwrap();
             release.send(()).unwrap();
             assert!(second.await);
+            assert!(poll!(&mut first).is_pending());
+            let after_seal = reads.load(Ordering::SeqCst);
+            assert!(after_seal > 0);
+
+            // The hook wakes the request that can reuse the new state.
+            // The unrelated read keeps its place.
             finish.send(()).unwrap();
             receipt.await.unwrap();
-            processing_fence(&mailbox).await;
-            assert_eq!(poll!(&mut first), Poll::Ready(true));
+            assert!(first.await);
+            assert_eq!(calls.at(missing.height()), 1);
             assert_eq!(calls.at(block.height()), 1);
+            assert_eq!(reads.load(Ordering::SeqCst), after_seal);
+            assert!(poll!(&mut reading).is_pending());
             actor.abort();
             drop(guards);
         });
     }
 
     /// A delayed request keeps its block through a fetch and between replay steps.
-    /// A fresh cursor need not supply it again.
+    /// Finalization can overtake a request before the next acquisition.
     #[rstest::rstest]
-    #[case::waiting_for_parent(1, false, false)]
+    #[case::before_candidate(1, false, false)]
     #[case::waiting_for_grandparent(3, false, false)]
     #[case::before_requested_step(2, true, false)]
     #[case::before_intermediate_step(3, true, false)]
+    #[case::before_fetch_above_new_anchor(5, true, false)]
     #[case::proposal_on_old_parent(2, true, true)]
     #[case::proposal_at_anchor(3, true, true)]
     fn delayed_replay_keeps_the_requested_block(
@@ -6426,17 +6698,30 @@ mod tests {
             let (sender, mut receiver) = actor_mailbox::new(context.child("mailbox"), NZUsize!(1));
             let mut mailbox = Mailbox::new(sender);
 
-            // The first block is the proposal parent or the block to verify.
-            let parent = &chain[height - 1];
-            let block = if canonical {
-                chain[height].clone()
-            } else {
-                TestBlock::child(parent, 7)
-            };
-            let input = std::iter::once(digested(block.clone()))
-                .chain((!propose && height > 1).then(|| digested(parent.clone())));
-            let (ancestry, gate, _) = GatedAncestry::new(input);
-            AncestryGate::open(&gate);
+            // A competing branch diverges at the requested height or at the
+            // last finalization if both the candidate and its parent stay ahead.
+            let mut selected = chain.to_vec();
+            if !canonical {
+                selected.truncate(height.min(3));
+            }
+            while selected.len() <= height {
+                let next = TestBlock::child(selected.last().unwrap(), 6 + selected.len() as u8);
+                selected.push(next);
+            }
+            let block = selected[height].clone();
+            let tip = if propose { height } else { height - 1 };
+            let parent = digested(selected[tip].clone());
+            let history = History::anchored(
+                selected[..=tip]
+                    .iter()
+                    .map(|b| b.digest())
+                    .collect::<Vec<_>>(),
+            );
+            let blocks =
+                marshal
+                    .mailbox
+                    .blocks_with_parent(parent.height(), parent.digest(), history);
+            let ancestry = Ancestry { parent, blocks };
             let mut request = std::pin::pin!(async {
                 let runtime = context.child("request");
                 if propose {
@@ -6446,29 +6731,38 @@ mod tests {
                         .await
                         .is_some()
                 } else {
-                    mailbox.verify((runtime, block.context()), ancestry).await
+                    mailbox
+                        .verify(
+                            (runtime, block.context()),
+                            digested(block.clone()),
+                            ancestry,
+                        )
+                        .await
                 }
             });
             assert!(poll!(&mut request).is_pending());
             match receiver.recv().await {
                 Some(Message::Verify(verify)) => verifications.verify(verify),
-                Some(Message::Propose(proposal, ancestry)) => {
-                    verifications.acquire(Request::Recover(proposal), ancestry);
+                Some(Message::Propose(proposal, owner)) => {
+                    let ancestry = owner.upgrade().unwrap().lock().take().unwrap();
+                    verifications.acquire(Request::Recover(proposal), None, ancestry);
                 }
                 _ => panic!("request must be speculative"),
             }
             if start_replay {
                 verifications.complete_next().await;
-            } else {
-                verifications.complete_ready();
             }
-            gate.lock().open = false;
 
             // All three finalizations can finish before the request next runs.
             // If it started processing block one, that finalization joins its work.
             for block in &chain[1..] {
                 let applied = processor
-                    .finalize(&context, &marshal.mailbox, &digested(block.clone()), true)
+                    .finalize(
+                        &context,
+                        |tip| marshal.mailbox.finalized_blocks(tip),
+                        &digested(block.clone()),
+                        true,
+                    )
                     .await
                     .unwrap();
                 assert!(applied.barrier.unwrap().durable().await);
@@ -6476,10 +6770,6 @@ mod tests {
 
             // A verification can use history. A build needs a current parent.
             verifications.complete_ready();
-            assert!(
-                gate.lock().wakers.is_empty(),
-                "the request must fetch its first block only once"
-            );
             let expected = canonical && (!propose || height == 3);
             assert_eq!(verifications.drive(request).await, expected);
             marshal.abort().await;
@@ -6492,7 +6782,7 @@ mod tests {
     #[case::canonical(true, true)]
     #[case::competing(true, false)]
     #[case::losing_parent(false, false)]
-    fn finalization_answers_verification_waiting_on_parent(
+    fn verification_compares_held_parent_with_finalized_state(
         #[case] same_parent: bool,
         #[case] canonical: bool,
     ) {
@@ -6514,19 +6804,9 @@ mod tests {
             )
             .await;
 
-            // Only the first acquisition can fetch the block. Its parent never arrives.
-            let (ancestry, gate, _) = GatedAncestry::new([digested(block.clone())]);
-            AncestryGate::open(&gate);
-            let mut verifier = mailbox.clone();
-            let mut verification =
-                Box::pin(verifier.verify((context.child("verify"), block.context()), ancestry));
-            assert!(poll!(&mut verification).is_pending());
-            processing_fence(&mailbox).await;
-            gate.lock().open = false;
-
             // Stop at the first height that decides this request.
             let chain = if same_parent {
-                vec![parent, finalized]
+                vec![parent.clone(), finalized]
             } else {
                 vec![TestBlock::child(&genesis, 4)]
             };
@@ -6535,8 +6815,14 @@ mod tests {
                 let _ = mailbox.report(Update::Block(digested(finalized), acknowledgement));
                 receipt.await.expect("finalized block must be acknowledged");
             }
-            processing_fence(&mailbox).await;
-            assert_eq!(poll!(&mut verification), Poll::Ready(canonical));
+            let verified = mailbox
+                .verify(
+                    (context.child("verify"), block.context()),
+                    digested(block),
+                    fixtures::ancestry(digested(parent)),
+                )
+                .await;
+            assert_eq!(verified, canonical);
             actor.abort();
             drop(guards);
         });
@@ -6583,7 +6869,8 @@ mod tests {
             let mut verifier = mailbox.clone();
             let mut verification = Box::pin(verifier.verify(
                 (context.child("verify"), block.context()),
-                ancestry::from_iter([digested(block.clone()), digested(parent)]),
+                digested(block.clone()),
+                parent_branch([digested(parent)]),
             ));
             assert!(poll!(&mut verification).is_pending());
             await_marshal_replies(&mailbox, &marshal).await;
@@ -6639,22 +6926,19 @@ mod tests {
             started
                 .await
                 .expect("losing request must execute its block");
-            let (unavailable, gate, _) =
-                GatedAncestry::new([digested(winner.clone()), digested(genesis)]);
             let mut verifier = mailbox.clone();
-            let mut verification =
-                Box::pin(verifier.verify((context.child("winner"), winner.context()), unavailable));
-            assert!(poll!(&mut verification).is_pending());
+            let verification = verifier.verify(
+                (context.child("winner"), winner.context()),
+                digested(winner.clone()),
+                fixtures::ancestry(digested(genesis)),
+            );
 
-            // The winner finalizes while the losing execution is held and its verification still
-            // waits for the block.
             let (acknowledgement, receipt) = Exact::handle();
             let _ = mailbox.report(Update::Block(digested(winner), acknowledgement));
             receipt.await.expect("winner must be acknowledged");
 
             // The block then arrives, and the acquisition finds the winner applied and verifies
             // it without processing it as a candidate. The losing execution goes stale.
-            AncestryGate::open(&gate);
             assert!(verification.await);
             release.send(()).unwrap();
             assert!(!losing_request.await);
@@ -6682,46 +6966,39 @@ mod tests {
                 ..ReplayGatedApp::new(retained.height(), [gate])
             };
             let process_calls = app.process_calls.clone();
-            let (mut mailbox, marshal, guards, actor) =
+            let (mut mailbox, _, guards, actor) =
                 spawn_replay_gated_processing(&context, "stale-round-next-step", &genesis, app)
                     .await;
 
-            // The finalized block is cached through its verification, and marshal serves the
-            // other blocks to the handoff's recovery walk.
+            // Cache the first block before it finalizes.
             let mut verifier = mailbox.clone();
             assert!(
                 verifier
                     .verify(
                         (context.child("verify_finalized"), finalized.context()),
-                        ancestry::from_iter([
-                            digested(finalized.clone()),
-                            digested(genesis.clone())
-                        ]),
+                        digested(finalized.clone()),
+                        parent_branch([digested(genesis.clone())]),
                     )
                     .await
             );
-            assert!(
-                marshal
-                    .verified(finalized.context().round, digested(finalized.clone()))
-                    .await
-            );
-            assert!(
-                marshal
-                    .verified(retained.context().round, digested(retained.clone()))
-                    .await
-            );
 
-            // The gate holds the recovery's processing of the retained block.
+            // The selected branch identifies the cached state at height 1.
+            // Hold replay at height 2 before it can reach the stale round.
             let mut prepare = send_managed(
                 &context,
                 &mailbox,
                 Managed::Prepare,
-                vec![digested(stale.clone()), digested(retained.clone())],
+                vec![
+                    digested(stale.clone()),
+                    digested(retained.clone()),
+                    digested(finalized.clone()),
+                ],
             );
             assert!(poll!(&mut prepare).is_pending());
             started
                 .await
                 .expect("recovery must process the retained block");
+            assert_eq!(process_calls.at(finalized.height()), 1);
 
             // Finalization lets that processing continue. Its hook stays open, so the processing
             // finishes and selects the stale block while the finalization is still active.
@@ -6742,6 +7019,841 @@ mod tests {
             assert_eq!(process_calls.at(stale.height()), 0);
             actor.abort();
             drop(guards);
+        });
+    }
+
+    #[test]
+    fn unlinked_parent_rejects_child() {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            // Two blocks extend genesis in distinct views, and the parent extends the second.
+            let genesis = TestBlock::new(0, 0);
+            let selected = TestBlock::child(&genesis, 1);
+            let named = TestBlock::child(&genesis, 2).with_view(2);
+            let parent = TestBlock::child(&named, 3).with_view(3);
+            let child = TestBlock::child(&parent, 4).with_view(4);
+            let app = ReplayGatedApp::new(parent.height(), []);
+            let process_calls = app.process_calls.clone();
+            let (mut mailbox, _, guards, actor) =
+                spawn_replay_gated_processing(&context, "unlinked-parent", &genesis, app).await;
+
+            // Both blocks above genesis are cached through their own verifications.
+            for (label, block) in [("verify_selected", &selected), ("verify_named", &named)] {
+                assert!(
+                    verify_with(
+                        &mut mailbox,
+                        (context.child(label), block.context()),
+                        [digested(block.clone()), digested(genesis.clone())]
+                    )
+                    .await
+                );
+            }
+            assert_eq!(process_calls.at(selected.height()), 2);
+
+            // The child's history selects one cached block below the parent, and the parent
+            // names the other.
+            assert!(
+                !verify_with(
+                    &mut mailbox,
+                    (context.child("verify_child"), child.context()),
+                    [
+                        digested(child.clone()),
+                        digested(parent.clone()),
+                        digested(selected)
+                    ]
+                )
+                .await
+            );
+            assert_eq!(process_calls.at(parent.height()), 0);
+            assert_eq!(process_calls.at(child.height()), 0);
+            actor.abort();
+            drop(guards);
+        });
+    }
+
+    #[test]
+    fn missing_canonical_block_leaves_verification_pending() {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            let mut signing = context.child("signing");
+            let scheme =
+                scheme_mocks::fixture(&mut signing, b"missing-canonical", 1).schemes[0].clone();
+            let marshal = fixtures::marshal_fixture(
+                context.child("marshal"),
+                "missing-canonical",
+                scheme,
+                None,
+                NZUsize!(1),
+                true,
+            )
+            .await;
+            let app = GatedApp {
+                process_gates: Arc::default(),
+                proposal_gate: Arc::default(),
+                process_valid: true,
+                observed_contexts: Arc::default(),
+            };
+            let processor = Processor::new(
+                app,
+                test_databases(),
+                anchor(0, 0),
+                StatefulMetrics::new(&context),
+                None,
+                Publisher::new(&context).0,
+            );
+            let (sender, receiver) = actor_mailbox::new(context.child("mailbox"), NZUsize!(8));
+            let mut processing = Processing {
+                context: ContextCell::new(context.child("processing")),
+                mailbox: receiver,
+                provider: (),
+                strategy: Sequential,
+                marshal: marshal.mailbox.clone(),
+                processor,
+                deferred_verifications: Vec::new(),
+            };
+            let actor = spawn_cell!(processing.context, processing.run());
+            let mut mailbox = Mailbox::new(sender);
+
+            // Apply two finalized blocks that marshal does not store, so the branch anchor is
+            // at height 2.
+            let genesis = TestBlock::new(0, 0);
+            let block1 = TestBlock::child(&genesis, 1);
+            let block2 = TestBlock::child(&block1, 1);
+            for block in [block1, block2] {
+                let (acknowledgement, waiter) = Exact::handle();
+                let _ = mailbox.report(Update::Block(digested(block), acknowledgement));
+                waiter.await.expect("finalized block must be acknowledged");
+            }
+
+            // A different block at height 1 stays pending after marshal reports it has no
+            // canonical block there.
+            let conflicting = TestBlock::child(&genesis, 2);
+            let mut verify = Box::pin(verify_with(
+                &mut mailbox,
+                (context.child("verify"), conflicting.context()),
+                [digested(conflicting), digested(genesis)],
+            ));
+            assert!(poll!(&mut verify).is_pending());
+            context.sleep(Duration::from_secs(1)).await;
+            assert!(poll!(&mut verify).is_pending());
+
+            drop(verify);
+            actor.abort();
+            let _ = actor.await;
+            marshal.abort().await;
+        });
+    }
+
+    #[test]
+    fn acquisition_restarts_after_finalization() {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            let genesis = TestBlock::new(0, 0);
+            let missing = TestBlock::child(&genesis, 1);
+            let parent = TestBlock::child(&missing, 2);
+            let block = TestBlock::child(&parent, 3);
+            let app = ReplayGatedApp::new(Height::zero(), []);
+            let process_calls = app.process_calls.clone();
+            let finalized_calls = app.finalized_calls.clone();
+            let (mut mailbox, _, guards, actor) =
+                spawn_replay_gated_processing(&context, "acquisition-restart", &genesis, app).await;
+
+            // Recovering the parent's state needs the block below it. That block never arrives.
+            let Parked {
+                request: mut verification,
+                acquired,
+                parked,
+            } = Parked::verification_of(&mailbox, context.child("verify"), block, parent);
+            assert!(poll!(&mut verification).is_pending());
+            acquired
+                .await
+                .expect("verification must start acquiring the missing block");
+
+            // Finalizing the missing block makes the pending acquisition unnecessary.
+            let (acknowledgement, receipt) = Exact::handle();
+            let _ = mailbox.report(Update::Block(digested(missing), acknowledgement));
+            parked
+                .await
+                .expect("finalization must release the obsolete acquisition");
+            receipt.await.expect("finalized block must be acknowledged");
+
+            // The restarted acquisition starts above the applied block, so it needs no body and
+            // processes the parent and the block once each.
+            assert!(verification.await);
+            assert_eq!(finalized_calls.at(Height::new(1)), 1);
+            for height in 1..=3 {
+                assert_eq!(process_calls.at(Height::new(height)), 1);
+            }
+            actor.abort();
+            drop(guards);
+        });
+    }
+
+    type TestDigest = <TestBlock as commonware_cryptography::Digestible>::Digest;
+
+    /// A processing actor over a real marshal. Its application can hold one block's processing
+    /// at a gate and then read one selected block from that processing's history.
+    struct HeldRead {
+        fixture: Fixture<TestScheme>,
+        mailbox: Mailbox<deterministic::Context, ReplayGatedApp>,
+        marshal: fixtures::MarshalFixture,
+        actor: Handle<()>,
+        process_calls: ProcessCalls,
+        finalized_calls: ProcessCalls,
+    }
+
+    /// The held processing's release and the digest it reads once released.
+    struct Held {
+        release: oneshot::Sender<()>,
+        read: oneshot::Receiver<TestDigest>,
+    }
+
+    impl Held {
+        /// Releases the held processing and returns the digest it read.
+        async fn read(self) -> TestDigest {
+            self.release
+                .send(())
+                .expect("a joined request must keep the held processing");
+            self.read
+                .await
+                .expect("held processing must read below its history")
+        }
+    }
+
+    impl HeldRead {
+        /// Starts the actor as [`Self::with_app`] does. Returns a receiver that fires once
+        /// `gated`'s processing reaches the gate, after which the processing reads the selected
+        /// block at `read`.
+        async fn start(
+            context: &deterministic::Context,
+            prefix: &str,
+            gated: &TestBlock,
+            read: Height,
+            verified: &[&TestBlock],
+        ) -> (Self, oneshot::Receiver<()>, Held) {
+            let (gate, started, release) = application_gate();
+            let (digest, read_digest) = oneshot::channel();
+            let app = ReplayGatedApp::new(gated.height(), [gate]);
+            *app.history_read.lock() = Some(HistoryRead {
+                block: gated.height(),
+                height: read,
+                digest,
+            });
+            let harness = Self::with_app(context, prefix, app, verified).await;
+            let held = Held {
+                release,
+                read: read_digest,
+            };
+            (harness, started, held)
+        }
+
+        /// Starts the actor at the genesis anchor over `app`, with `verified` stored in
+        /// marshal.
+        async fn with_app(
+            context: &deterministic::Context,
+            prefix: &str,
+            app: ReplayGatedApp,
+            verified: &[&TestBlock],
+        ) -> Self {
+            let mut signing = context.child("signing");
+            let fixture =
+                scheme_mocks::fixture(&mut signing, b"_COMMONWARE_GLUE_PROCESSING_HELD_READ", 1);
+            let process_calls = app.process_calls.clone();
+            let finalized_calls = app.finalized_calls.clone();
+
+            // Marshal archives finalized blocks and delivers them to the actor.
+            let (sender, receiver) = actor_mailbox::new(context.child("mailbox"), NZUsize!(8));
+            let mailbox = Mailbox::<_, ReplayGatedApp>::new(sender);
+            let marshal = fixtures::marshal_fixture_with_reporter(
+                context.child("marshal"),
+                prefix,
+                fixture.schemes[0].clone(),
+                NZUsize!(1),
+                mailbox.clone(),
+            )
+            .await;
+            let mut processing = Processing {
+                context: ContextCell::new(context.child("processing")),
+                mailbox: receiver,
+                provider: (),
+                strategy: Sequential,
+                marshal: marshal.mailbox.clone(),
+                processor: Processor::new(
+                    app,
+                    test_databases(),
+                    anchor(0, 0),
+                    StatefulMetrics::new(context),
+                    None,
+                    Publisher::new(context).0,
+                ),
+                deferred_verifications: Vec::new(),
+            };
+            let actor = spawn_cell!(processing.context, processing.run());
+            let ingress = marshal.mailbox.clone();
+            for block in verified {
+                assert!(
+                    ingress
+                        .verified(block.context().round, digested((*block).clone()))
+                        .await
+                );
+            }
+            Self {
+                fixture,
+                mailbox,
+                marshal,
+                actor,
+                process_calls,
+                finalized_calls,
+            }
+        }
+
+        /// Builds a verification of `block` on `parent` with selected `history`. It is
+        /// sent when first polled.
+        fn verification(
+            &self,
+            context: deterministic::Context,
+            block: &TestBlock,
+            parent: &TestBlock,
+            history: History<TestDigest>,
+        ) -> PendingRequest {
+            // The marshal adapters build the selected branch the same way, bound to the
+            // validated parent.
+            let blocks = (self.marshal.mailbox).blocks_with_parent(
+                parent.height(),
+                parent.digest(),
+                history,
+            );
+            let request = (context, block.context());
+            let (block, parent) = (digested(block.clone()), digested(parent.clone()));
+            let mut mailbox = self.mailbox.clone();
+            Box::pin(async move {
+                mailbox
+                    .verify(request, block, Ancestry { parent, blocks })
+                    .await
+            })
+        }
+
+        /// Reports `block`'s finalization to marshal.
+        fn report(&self, block: &TestBlock) {
+            let mut ingress = self.marshal.mailbox.clone();
+            ingress.report(Activity::Finalization(fixtures::finalization(
+                &self.fixture,
+                block.height().get(),
+                block.digest(),
+            )));
+        }
+
+        /// Waits until marshal has processed through `height`.
+        async fn processed(&self, context: &deterministic::Context, height: Height) {
+            while self.marshal.mailbox.get_processed().await != Some(Processed::Block(height)) {
+                context.sleep(Duration::from_millis(1)).await;
+            }
+        }
+
+        /// Wait for the covering proof to reach marshal while the shared block is held.
+        async fn cover(&self, covering: &TestBlock, processed: Height) {
+            self.report(covering);
+            while self
+                .marshal
+                .mailbox
+                .get_finalization(covering.height())
+                .await
+                .is_none()
+            {
+                reschedule().await;
+            }
+            assert_eq!(
+                self.marshal.mailbox.get_processed().await,
+                Some(Processed::Block(processed))
+            );
+        }
+
+        async fn stop(self) {
+            self.actor.abort();
+            let _ = self.actor.await;
+            self.marshal.abort().await;
+        }
+    }
+
+    /// The finalization that covers the block while its processing is held.
+    #[derive(Clone, Copy, Debug)]
+    enum Covering {
+        /// The block itself finalizes.
+        Block,
+        /// The block's child finalizes, so the block finalizes without its own certificate. A
+        /// grandchild's recovery owns the processing, since consensus cancels the child's own
+        /// requests once it finalizes.
+        Descendant,
+    }
+
+    /// A descendant keeps a block's shared processing alive after the block's own verification is
+    /// dropped. Once a finalization covers the block, that processing reads below its suffix
+    /// history. The read finds the validated parent finalized and comes from finalized storage, so
+    /// the finalization waiting for the processing is acknowledged and the descendant verifies.
+    #[rstest::rstest]
+    #[case::block(Covering::Block)]
+    #[case::descendant(Covering::Descendant)]
+    fn shared_processing_of_a_covered_block_reads_below_its_history(#[case] covering: Covering) {
+        // The runner budget is only a hang guard. Processing that cannot read below its history
+        // would hold the finalization forever.
+        deterministic::Runner::timed(Duration::from_secs(10)).start(move |context| async move {
+            let genesis = TestBlock::new(0, 0);
+            let grandparent = TestBlock::child(&genesis, 1);
+            let parent = TestBlock::child(&grandparent, 2);
+            let block = TestBlock::child(&parent, 3);
+            let child = TestBlock::child(&block, 4);
+            let grandchild = TestBlock::child(&child, 5);
+
+            // The block's processing is held by the gate, then reads the grandparent from the
+            // block's selected history.
+            let (harness, started, held) = HeldRead::start(
+                &context,
+                "covered-history",
+                &block,
+                grandparent.height(),
+                &[&grandparent, &parent, &block, &child],
+            )
+            .await;
+
+            // The grandparent and parent are cached through their verifications.
+            assert!(
+                harness
+                    .verification(
+                        context.child("verify_grandparent"),
+                        &grandparent,
+                        &genesis,
+                        History::anchored([genesis.digest()]),
+                    )
+                    .await
+            );
+            assert!(
+                harness
+                    .verification(
+                        context.child("verify_parent"),
+                        &parent,
+                        &grandparent,
+                        History::anchored([genesis.digest(), grandparent.digest()]),
+                    )
+                    .await
+            );
+
+            // The block's selected history holds only its parent.
+            let history = History::suffix([parent.digest()]);
+            let mut verify_block =
+                harness.verification(context.child("verify_block"), &block, &parent, history);
+            assert!(poll!(&mut verify_block).is_pending());
+            started.await.expect("block processing must start");
+
+            // A descendant above the covering finalization stays live, and its recovery joins the
+            // block's processing.
+            let (owner, owner_parent) = match covering {
+                Covering::Block => (&child, &block),
+                Covering::Descendant => (&grandchild, &child),
+            };
+            let mut selected = vec![
+                genesis.digest(),
+                grandparent.digest(),
+                parent.digest(),
+                block.digest(),
+            ];
+            if matches!(covering, Covering::Descendant) {
+                selected.push(child.digest());
+            }
+            let mut verify_owner = harness.verification(
+                context.child("verify_owner"),
+                owner,
+                owner_parent,
+                History::anchored(selected),
+            );
+            assert!(poll!(&mut verify_owner).is_pending());
+            await_marshal_replies(&harness.mailbox, &harness.marshal.mailbox).await;
+
+            // Dropping the block's own verification leaves the processing to the descendant.
+            drop(verify_block);
+            processing_fence(&harness.mailbox).await;
+            assert!(
+                !held.release.is_closed(),
+                "the descendant's recovery must keep the block's processing"
+            );
+
+            // Finalize the grandparent and the parent through marshal, then cover the block.
+            harness.report(&grandparent);
+            harness.report(&parent);
+            harness.processed(&context, parent.height()).await;
+            let covered = match covering {
+                Covering::Block => &block,
+                Covering::Descendant => &child,
+            };
+            harness.cover(covered, parent.height()).await;
+
+            // The delayed processing reads below the parent.
+            assert_eq!(held.read().await, grandparent.digest());
+
+            // The finalization reuses the processing, and the descendant verifies on the block.
+            harness.processed(&context, covered.height()).await;
+            assert!(verify_owner.await);
+            assert_eq!(harness.process_calls.at(block.height()), 1);
+            assert_eq!(harness.finalized_calls.at(block.height()), 0);
+            match covering {
+                Covering::Block => assert_eq!(harness.process_calls.at(child.height()), 1),
+                Covering::Descendant => {
+                    // The child's finalization may reuse the grandchild's recovery of it or
+                    // process it once.
+                    assert_eq!(
+                        harness.process_calls.at(child.height())
+                            + harness.finalized_calls.at(child.height()),
+                        1
+                    );
+                    assert_eq!(harness.process_calls.at(grandchild.height()), 1);
+                }
+            }
+
+            harness.stop().await;
+        });
+    }
+
+    /// A request on a branch that later loses starts a shared processing. After the winning
+    /// sibling finalizes, that processing reads below the request's history. The history's lowest
+    /// commitment is a canonical ancestor and the read starts from it, so the winning
+    /// finalization is acknowledged and the request that joined the processing verifies.
+    #[test]
+    fn shared_processing_started_on_a_losing_branch_reads_below_its_history() {
+        // The runner budget is only a hang guard. A read that could not start from the history's
+        // lowest commitment would hold the finalization forever.
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+            // A canonical chain through `shared` forks into a losing and a winning branch. The
+            // siblings are proposed in distinct views, so each view has one notarization.
+            let genesis = TestBlock::new(0, 0);
+            let applied = TestBlock::child(&genesis, 1);
+            let shared = TestBlock::child(&applied, 2);
+            let losing = TestBlock::child(&shared, 3).with_view(3);
+            let stale = TestBlock::child(&losing, 5).with_view(4);
+            let winning = TestBlock::child(&shared, 4).with_view(5);
+            let live = TestBlock::child(&winning, 6).with_view(6);
+
+            // The shared block's processing is held by the gate, then reads the applied block
+            // below it.
+            let (harness, started, held) = HeldRead::start(
+                &context,
+                "losing-history",
+                &shared,
+                applied.height(),
+                &[&applied, &shared, &losing, &winning, &live],
+            )
+            .await;
+
+            // Finalizing the applied block leaves no cached state above the branch anchor.
+            harness.report(&applied);
+            harness.processed(&context, applied.height()).await;
+
+            // The stale request selects the losing tip. Its history is a suffix holding the
+            // shared block and the losing tip. Recovering the losing tip starts the shared
+            // block's processing above the branch anchor.
+            let history = History::suffix([shared.digest(), losing.digest()]);
+            let mut verify_stale =
+                harness.verification(context.child("verify_stale"), &stale, &losing, history);
+            assert!(poll!(&mut verify_stale).is_pending());
+            started.await.expect("shared processing must start");
+
+            // The live request selects the winning sibling and joins the shared processing.
+            let mut verify_live = harness.verification(
+                context.child("verify_live"),
+                &live,
+                &winning,
+                History::anchored([applied.digest(), shared.digest(), winning.digest()]),
+            );
+            assert!(poll!(&mut verify_live).is_pending());
+            await_marshal_replies(&harness.mailbox, &harness.marshal.mailbox).await;
+
+            // Dropping the stale request leaves the shared processing to the live request.
+            drop(verify_stale);
+            processing_fence(&harness.mailbox).await;
+            assert!(
+                !held.release.is_closed(),
+                "the live request must keep the shared processing"
+            );
+
+            // The winning sibling's finalization covers the shared block while it is held.
+            harness.cover(&winning, applied.height()).await;
+
+            // The shared processing reads below the stale request's history.
+            assert_eq!(held.read().await, applied.digest());
+
+            // The finalization reuses the processing, and the live request verifies.
+            harness.processed(&context, winning.height()).await;
+            assert!(verify_live.await);
+            assert_eq!(harness.process_calls.at(shared.height()), 1);
+            assert_eq!(harness.finalized_calls.at(shared.height()), 0);
+            assert_eq!(
+                harness.process_calls.at(winning.height())
+                    + harness.finalized_calls.at(winning.height()),
+                1
+            );
+
+            harness.stop().await;
+        });
+    }
+
+    /// A child of a block that loses to a competing finalization is being processed when the
+    /// winner finalizes. Its processing then reads below its parent through a suffix history.
+    /// The read finds the winner finalized at the parent's height. That is a verdict, so the
+    /// processing rejects the child. The request answers `false`, and the winner is applied and
+    /// acknowledged without a later finalization.
+    #[test]
+    fn competing_finalization_rejects_request_reading_below_its_losing_parent() {
+        // The runner budget detects a finalization waiting on the losing branch.
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+            // The losing and the winning block are siblings, and the child extends the losing
+            // block in a later view.
+            let genesis = TestBlock::new(0, 0);
+            let losing = TestBlock::child(&genesis, 1);
+            let winning = TestBlock::child(&genesis, 2);
+            let child = TestBlock::child(&losing, 3);
+
+            // The child's processing is held by the gate, then reads the block below its parent.
+            let (harness, started, held) = HeldRead::start(
+                &context,
+                "losing-child-history",
+                &child,
+                genesis.height(),
+                &[&winning],
+            )
+            .await;
+
+            // The child's selected history holds only its parent. Recovering the parent's state
+            // processes the losing block, and the child's processing then reaches the gate.
+            let history = History::suffix([losing.digest()]);
+            let mut verify_child =
+                harness.verification(context.child("verify_child"), &child, &losing, history);
+            assert!(poll!(&mut verify_child).is_pending());
+            started.await.expect("child processing must start");
+
+            // The winner is acknowledged while the child's processing is still held.
+            harness.report(&winning);
+            harness.processed(&context, winning.height()).await;
+
+            // The released processing reads below the losing block and finds the winner finalized
+            // at its height. It yields no block and rejects the child.
+            held.release
+                .send(())
+                .expect("the request must keep the held processing");
+            assert!(!verify_child.await);
+            assert!(held.read.await.is_err());
+
+            // The application executes the child and reconstructs the winner once each.
+            assert_eq!(harness.process_calls.at(child.height()), 1);
+            assert_eq!(harness.finalized_calls.at(winning.height()), 1);
+
+            harness.stop().await;
+        });
+    }
+
+    /// Builds `count` successive blocks above `genesis`.
+    fn successors(genesis: &TestBlock, count: u8) -> Vec<TestBlock> {
+        let mut chain = Vec::new();
+        let mut parent = genesis.clone();
+        for byte in 1..=count {
+            parent = TestBlock::child(&parent, byte);
+            chain.push(parent.clone());
+        }
+        chain
+    }
+
+    /// A verification whose history is a suffix recovers every block between the applied state
+    /// and its parent by following parent links, although none of them is finalized, and
+    /// processes each once from the applied state up.
+    #[test]
+    fn suffix_history_recovers_forward_from_the_applied_state() {
+        // The runner budget is only a hang guard. Recovery that waited for an ancestor to
+        // finalize would never finish.
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+            // Marshal stores every block below the verified one and finalizes none of them.
+            let genesis = TestBlock::new(0, 0);
+            let chain = successors(&genesis, 5);
+            let (parent, block) = (&chain[3], &chain[4]);
+            let stored: Vec<_> = chain[..4].iter().collect();
+            let app = ReplayGatedApp::new(Height::zero(), []);
+            let harness = HeldRead::with_app(&context, "suffix-recovery", app, &stored).await;
+
+            // The verification supplies a suffix holding only the parent.
+            let history = History::suffix([parent.digest()]);
+            assert!(
+                harness
+                    .verification(context.child("verify"), block, parent, history)
+                    .await
+            );
+
+            // Every block is processed once, and marshal finalized nothing.
+            for block in &chain {
+                assert_eq!(harness.process_calls.at(block.height()), 1);
+            }
+            assert_eq!(
+                harness.marshal.mailbox.get_processed().await,
+                Some(Processed::Block(Height::zero()))
+            );
+            harness.stop().await;
+        });
+    }
+
+    /// With a cached state below a suffix, recovery discovers digests only down to that state
+    /// and processes the blocks above it. Marshal holds no body at or below the cached state,
+    /// so a search that read further down would never finish.
+    #[test]
+    fn suffix_history_recovers_from_the_nearest_cached_state() {
+        // The runner budget is only a hang guard for that search.
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+            // Marshal stores only the two blocks above the ones that become cached.
+            let genesis = TestBlock::new(0, 0);
+            let chain = successors(&genesis, 5);
+            let (parent, block) = (&chain[3], &chain[4]);
+            let app = ReplayGatedApp::new(Height::zero(), []);
+            let stored = [&chain[2], &chain[3]];
+            let harness = HeldRead::with_app(&context, "cached-recovery", app, &stored).await;
+
+            // The two lowest blocks are cached through their own verifications.
+            let (first, second) = (&chain[0], &chain[1]);
+            let history = History::anchored([genesis.digest()]);
+            assert!(
+                harness
+                    .verification(context.child("verify_first"), first, &genesis, history)
+                    .await
+            );
+            let history = History::anchored([genesis.digest(), first.digest()]);
+            assert!(
+                harness
+                    .verification(context.child("verify_second"), second, first, history)
+                    .await
+            );
+
+            // Recovery through a suffix holding the parent processes only the blocks above the
+            // cached ones, so every block is processed once.
+            let history = History::suffix([parent.digest()]);
+            assert!(
+                harness
+                    .verification(context.child("verify"), block, parent, history)
+                    .await
+            );
+            for block in &chain {
+                assert_eq!(harness.process_calls.at(block.height()), 1);
+            }
+            harness.stop().await;
+        });
+    }
+
+    /// A verification stays pending when the search for a cached ancestor needs a digest that
+    /// its history cannot supply.
+    #[test]
+    fn unavailable_history_leaves_the_cached_state_search_pending() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+            let genesis = TestBlock::new(0, 0);
+            let chain = successors(&genesis, 5);
+            let (parent, block) = (&chain[3], &chain[4]);
+            let app = ReplayGatedApp::new(Height::zero(), []);
+            let harness = HeldRead::with_app(&context, "unavailable-search", app, &[]).await;
+
+            // One cached state makes recovery search the branch for the nearest cached ancestor.
+            let first = &chain[0];
+            let history = History::anchored([genesis.digest()]);
+            assert!(
+                harness
+                    .verification(context.child("verify_first"), first, &genesis, history)
+                    .await
+            );
+
+            // A history that ends at another commitment selects no height, so the digest two
+            // heights below the parent is unavailable. That is not a verdict on the block.
+            let history = History::suffix([block.digest()]);
+            let mut verify = harness.verification(context.child("verify"), block, parent, history);
+            assert!(poll!(&mut verify).is_pending());
+            await_marshal_replies(&harness.mailbox, &harness.marshal.mailbox).await;
+            assert!(
+                poll!(&mut verify).is_pending(),
+                "unavailable history must leave the verification pending"
+            );
+
+            drop(verify);
+            harness.stop().await;
+        });
+    }
+
+    /// A walk below a suffix follows the parent links that its bodies name, and a range checks
+    /// each body against those links only. When the lowest missing block names a cached block
+    /// in place of the applied state that recovery starts from, the verification is rejected
+    /// before that block is processed.
+    #[test]
+    fn suffix_history_off_the_applied_state_is_rejected() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+            // The ancestor declares the first height above genesis and names the cached block
+            // at that height. Marshal stores the ancestor and the parent that extends it.
+            let genesis = TestBlock::new(0, 0);
+            let cached = TestBlock::child(&genesis, 1);
+            let ancestor = TestBlock::child(&cached, 2).with_height(1);
+            let parent = TestBlock::child(&ancestor, 3).with_view(3);
+            let block = TestBlock::child(&parent, 4).with_view(4);
+            let app = ReplayGatedApp::new(Height::zero(), []);
+            let stored = [&ancestor, &parent];
+            let harness = HeldRead::with_app(&context, "off-state-recovery", app, &stored).await;
+
+            // The cached block is processed through its own verification.
+            let history = History::anchored([genesis.digest()]);
+            assert!(
+                harness
+                    .verification(context.child("verify_cached"), &cached, &genesis, history)
+                    .await
+            );
+
+            // Recovery starts above genesis and reads the ancestor through the walk. The walk
+            // takes the cached block's digest as the one selected below the ancestor.
+            let history = History::suffix([parent.digest()]);
+            assert!(
+                !harness
+                    .verification(context.child("verify"), &block, &parent, history)
+                    .await
+            );
+
+            // Only the cached block was processed.
+            assert_eq!(harness.process_calls.at(cached.height()), 1);
+            assert_eq!(harness.process_calls.at(parent.height()), 0);
+            assert_eq!(harness.process_calls.at(block.height()), 0);
+            harness.stop().await;
+        });
+    }
+
+    /// A walk below a suffix reads each body at the height its position gives it. A body that
+    /// declares another height makes the selected history invalid, so a verification whose
+    /// search for a cached ancestor reaches that body is rejected.
+    #[test]
+    fn off_height_history_rejects_the_cached_state_search() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+            // The parent declares a height two above the block it names. Marshal stores both.
+            let genesis = TestBlock::new(0, 0);
+            let first = TestBlock::child(&genesis, 1);
+            let named = TestBlock::child(&genesis, 2).with_view(2);
+            let parent = TestBlock::child(&named, 3).with_view(3).with_height(3);
+            let block = TestBlock::child(&parent, 4);
+            let app = ReplayGatedApp::new(Height::zero(), []);
+            let stored = [&named, &parent];
+            let harness = HeldRead::with_app(&context, "off-height-search", app, &stored).await;
+
+            // One cached state makes recovery search the branch for the nearest cached ancestor.
+            let history = History::anchored([genesis.digest()]);
+            assert!(
+                harness
+                    .verification(context.child("verify_first"), &first, &genesis, history)
+                    .await
+            );
+
+            // The search needs the digest two heights below the parent. The walk toward it
+            // reads the named block one height below the parent, where it does not sit.
+            let history = History::suffix([parent.digest()]);
+            assert!(
+                !harness
+                    .verification(context.child("verify"), &block, &parent, history)
+                    .await
+            );
+
+            // Only the cached block was processed.
+            assert_eq!(harness.process_calls.at(first.height()), 1);
+            assert_eq!(harness.process_calls.at(parent.height()), 0);
+            assert_eq!(harness.process_calls.at(block.height()), 0);
+            harness.stop().await;
         });
     }
 }

@@ -28,7 +28,7 @@ use commonware_consensus::{
         elector::RoundRobin,
         marshal::{
             self,
-            ancestry::Ancestry,
+            blocks::{Ancestry, Blocks},
             core::Actor as MarshalActor,
             resolver::p2p as marshal_resolver,
             standard::{Deferred, Standard},
@@ -39,7 +39,7 @@ use commonware_consensus::{
     types::{Epoch, Epocher as _, FixedEpocher, Height, Round, View, ViewDelta},
 };
 use commonware_cryptography::{
-    Digest as _, Digestible, Hasher, Sha256, Signer as _,
+    Digest as _, Digested, Digestible, Hasher, Sha256, Signer as _,
     certificate::{ConstantProvider, Provider, ScopeCfg, mocks::Fixture},
     ed25519, sha256,
 };
@@ -60,7 +60,6 @@ use commonware_storage::{
     translator::TwoCap,
 };
 use commonware_utils::{NZDuration, NZU64, NZUsize, range::NonEmptyRange, sync::Mutex, test_rng};
-use futures::StreamExt;
 use std::{marker::PhantomData, sync::Arc, time::Duration};
 
 mod epochs;
@@ -267,14 +266,11 @@ where
     async fn propose(
         &mut self,
         context: (E, Self::Context),
-        ancestry: impl Ancestry<Self::Block>,
+        ancestry: Ancestry<Self::Block>,
         batches: <Self::Databases as DatabaseSet<E>>::Unmerkleized,
         _input: Input<Self::Input, Self::Provider>,
     ) -> Result<Option<Proposed<Self, E>>, ExecutionError> {
-        let mut ancestry = Box::pin(ancestry);
-        let Some(parent) = ancestry.next().await else {
-            return Ok(None);
-        };
+        let parent = ancestry.parent;
         let height = Height::new(parent.height().get() + 1);
         let merkleized = App::execute(height, batches).await?;
         let block = Block {
@@ -290,13 +286,11 @@ where
     async fn process(
         &mut self,
         _context: (E, Self::Context),
-        ancestry: impl Ancestry<Self::Block>,
+        block: Digested<Self::Block>,
+        _blocks: Blocks<Self::Block>,
         batches: <Self::Databases as DatabaseSet<E>>::Unmerkleized,
         _finality: Finality,
     ) -> Result<Option<<Self::Databases as DatabaseSet<E>>::Merkleized>, ExecutionError> {
-        let Some(block) = ancestry.peek() else {
-            return Ok(None);
-        };
         let height = block.height();
         Ok(Some(App::execute(height, batches).await?))
     }

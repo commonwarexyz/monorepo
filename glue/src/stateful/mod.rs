@@ -108,11 +108,15 @@
 //!
 //! # Lazy Recovery
 //!
-//! When a parent has no pending or applied state, [`Stateful`] walks its ancestry through a
-//! [`BlockProvider`](commonware_consensus::simplex::marshal::ancestry::BlockProvider) to the nearest known
-//! state, then processes the missing blocks forward with [`Application::process`] as
+//! When a parent has no pending or applied state, [`Stateful`] searches the commitments of the
+//! selected branch for the nearest cached state and recovers from there, or from the applied
+//! state when it finds none. The search also stops where the branch supplies no commitment
+//! because the history below is finalized, and recovery then starts from the applied state. It
+//! reads the blocks above its start in forward order, including any whose state is already
+//! cached, and processes those without a cached state with [`Application::process`] as
 //! [`Finality::Candidate`] blocks. Each recovered state is retained once its processing
-//! completes, even if the request is later cancelled, and it answers the block's own verification.
+//! completes, even if the request is later canceled, and it answers the block's own
+//! verification.
 //!
 //! Recovery processes one block at a time. If finalization overtakes replay, the request checks its
 //! path against the new anchor. A conflict rules the branch out. Verification can compare older
@@ -150,10 +154,14 @@
 
 use commonware_codec::Read;
 use commonware_consensus::{
-    CertifiableBlock, Epochable, Handoff, Viewable, simplex::marshal::ancestry::Ancestry,
+    CertifiableBlock, Epochable, Handoff, Viewable,
+    simplex::marshal::blocks::{Ancestry, Blocks},
     types::Epoch,
 };
-use commonware_cryptography::certificate::{ScopeCfg, Verifier};
+use commonware_cryptography::{
+    Digested,
+    certificate::{ScopeCfg, Verifier},
+};
 use commonware_storage::{Error as _, merkle::Family, qmdb};
 use commonware_utils::BoxedError;
 use db::DatabaseSet;
@@ -336,7 +344,7 @@ pub trait Application<E>: Clone + Send + 'static {
     fn prepare(
         &mut self,
         _context: (E, Self::Context),
-        _ancestry: impl Ancestry<Self::Block>,
+        _ancestry: Ancestry<Self::Block>,
         _batches: <Self::Databases as DatabaseSet<E>>::Unmerkleized,
         _input: Input<Self::Input, Self::Provider>,
     ) -> impl Future<Output = Result<Handoff<Proposed<Self, E>>, ExecutionError>> + Send {
@@ -349,7 +357,7 @@ pub trait Application<E>: Clone + Send + 'static {
     /// [`ExecutionError::Stale`] or [`ExecutionError::Invalid`] also declines (see
     /// [`ExecutionError`] for the other errors).
     ///
-    /// The returned block must name the first block of `ancestry` as its parent and carry the
+    /// The returned block must name `ancestry.parent` as its parent and carry the
     /// round of `context`, and the merkleized state must match
     /// [`sync_targets`](Self::sync_targets) for the block. Applications using [`qmdb::current`]
     /// must also ensure the block commits to the merkleized batch's canonical root, because the
@@ -378,7 +386,7 @@ pub trait Application<E>: Clone + Send + 'static {
     fn propose(
         &mut self,
         context: (E, Self::Context),
-        ancestry: impl Ancestry<Self::Block>,
+        ancestry: Ancestry<Self::Block>,
         batches: <Self::Databases as DatabaseSet<E>>::Unmerkleized,
         input: Input<Self::Input, Self::Provider>,
     ) -> impl Future<Output = Result<Option<Proposed<Self, E>>, ExecutionError>> + Send;
@@ -392,8 +400,17 @@ pub trait Application<E>: Clone + Send + 'static {
     /// Later verifications can use its cached result while it remains on the branch.
     ///
     /// `context` pairs the block's consensus context with a runtime context owned by [`Stateful`].
-    /// `ancestry` starts with the block and fetches ancestors on demand. [`Ancestry::peek`] returns
-    /// the block without fetching its parent.
+    /// `blocks` is the branch ending at the block's parent (`blocks.tip().next() ==
+    /// block.height()`) and excludes `block`. For a [`Finality::Candidate`], it is the
+    /// consensus-selected branch, and for a [`Finality::Finalized`] block it is canonical finalized
+    /// history. Read the parent as the range `blocks.tip()..=blocks.tip()`. A range acquires blocks
+    /// only when polled.
+    ///
+    /// A range can fail with a [`blocks::Error`](commonware_consensus::simplex::marshal::blocks::Error).
+    /// `Unavailable` means the history could not be acquired and is not a verdict, so keep the
+    /// call pending. `InvalidParent`, `InvalidHeight`, and `InvalidDigest` are verdicts. The
+    /// supplied history is inconsistent or, for `InvalidDigest`, conflicts with a finalized
+    /// block, so a candidate is invalid under it.
     ///
     /// For a [`Finality::Candidate`], check every rule a vote depends on: signatures, the
     /// context, the ancestry, and the parent's state. Return [`None`] only for permanent
@@ -431,7 +448,8 @@ pub trait Application<E>: Clone + Send + 'static {
     fn process(
         &mut self,
         context: (E, Self::Context),
-        ancestry: impl Ancestry<Self::Block>,
+        block: Digested<Self::Block>,
+        blocks: Blocks<Self::Block>,
         batches: <Self::Databases as DatabaseSet<E>>::Unmerkleized,
         finality: Finality,
     ) -> impl Future<

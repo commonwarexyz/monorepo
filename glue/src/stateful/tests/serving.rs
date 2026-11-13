@@ -40,7 +40,7 @@ use commonware_consensus::{
         elector::RoundRobin,
         marshal::{
             self,
-            ancestry::Ancestry,
+            blocks::{Ancestry, Blocks},
             core::Actor as MarshalActor,
             resolver::p2p as marshal_resolver,
             standard::{Deferred, Standard},
@@ -51,7 +51,7 @@ use commonware_consensus::{
     types::{Epoch, FixedEpocher, Height, ViewDelta},
 };
 use commonware_cryptography::{
-    Digestible, Hasher, Sha256,
+    Digested, Digestible, Hasher, Sha256,
     certificate::{ConstantProvider, mocks::Fixture},
     ed25519, sha256,
 };
@@ -79,7 +79,6 @@ use commonware_utils::{
     NZDuration, NZU64, NZUsize, channel::ring, non_empty_range, range::NonEmptyRange, sync::Mutex,
     test_rng,
 };
-use futures::StreamExt;
 use std::{
     future::Future,
     pin::Pin,
@@ -482,14 +481,11 @@ impl<L: Layout> Application<Ctx> for ServingApp<L> {
     async fn propose(
         &mut self,
         context: (Ctx, Self::Context),
-        ancestry: impl Ancestry<Self::Block>,
+        ancestry: Ancestry<Self::Block>,
         batches: <Self::Databases as DatabaseSet<Ctx>>::Unmerkleized,
         _input: Input<Self::Input, Self::Provider>,
     ) -> Result<Option<Proposed<Self, Ctx>>, ExecutionError> {
-        let mut ancestry = Box::pin(ancestry);
-        let Some(parent) = ancestry.next().await else {
-            return Ok(None);
-        };
+        let parent = ancestry.parent;
         let height = parent.height().next();
         let merkleized = L::execute(height, batches).await?;
         let (root_a, range_a, root_b, range_b) = L::header(&merkleized);
@@ -508,13 +504,11 @@ impl<L: Layout> Application<Ctx> for ServingApp<L> {
     async fn process(
         &mut self,
         _context: (Ctx, Self::Context),
-        ancestry: impl Ancestry<Self::Block>,
+        block: Digested<Self::Block>,
+        _blocks: Blocks<Self::Block>,
         batches: <Self::Databases as DatabaseSet<Ctx>>::Unmerkleized,
         _finality: Finality,
     ) -> Result<Option<<Self::Databases as DatabaseSet<Ctx>>::Merkleized>, ExecutionError> {
-        let Some(block) = ancestry.peek() else {
-            return Ok(None);
-        };
         let block = block.inner();
         let header = (
             block.root_a,

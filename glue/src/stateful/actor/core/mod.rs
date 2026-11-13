@@ -17,10 +17,7 @@ use crate::stateful::{
 };
 use commonware_actor::mailbox::{self as actor_mailbox};
 use commonware_consensus::simplex::{
-    marshal::{
-        ancestry::BlockProvider,
-        core::{Floor, Mailbox as MarshalMailbox, Variant},
-    },
+    marshal::core::{Floor, Mailbox as MarshalMailbox, Variant},
     types::Finalization,
 };
 use commonware_cryptography::certificate::Roster;
@@ -202,7 +199,6 @@ where
     A::Databases: StateSyncSet<E, R>,
     V: Variant<ApplicationBlock = A::Block>,
     R: Send + 'static,
-    MarshalMailbox<A::Verifier, V, N>: BlockProvider<Block = A::Block>,
     T: Strategy,
     N: Array,
 {
@@ -383,10 +379,7 @@ mod tests {
     };
     use commonware_consensus::{
         Application as _, CertifiableBlock as _, Handoff, Reporter as _,
-        simplex::{
-            marshal::{Update, ancestry},
-            mocks::scheme as scheme_mocks,
-        },
+        simplex::{marshal::Update, mocks::scheme as scheme_mocks},
     };
     use commonware_cryptography::{Digestible as _, sha256::Digest as Sha256Digest};
     use commonware_macros::select;
@@ -478,7 +471,7 @@ mod tests {
                 mailbox
                     .prepare(
                         (context.child("wait"), child.context()),
-                        ancestry::from_iter([digested(genesis)]),
+                        fixtures::ancestry(digested(genesis)),
                         (),
                     )
                     .await
@@ -503,7 +496,7 @@ mod tests {
                 let prepared = mailbox
                     .prepare(
                         (context.child("build"), child.context()),
-                        ancestry::from_iter([digested(genesis)]),
+                        fixtures::ancestry(digested(genesis)),
                         (),
                     )
                     .await;
@@ -621,7 +614,7 @@ mod tests {
             select! {
                 result = mailbox.propose(
                     (context.child("proposal"), TestBlock::new(1, 1).context()),
-                    ancestry::from_iter([]),
+                    fixtures::ancestry(digested(TestBlock::new(0, 0))),
                     (),
                 ) => {
                     assert!(result.is_none());
@@ -696,21 +689,24 @@ mod tests {
             let mut first_mailbox = mailbox.clone();
             let mut first = Box::pin(first_mailbox.verify(
                 (context.child("verify_first"), owners[0].context()),
-                ancestry::from_iter([owners[0].clone()]),
+                owners[0].clone(),
+                fixtures::ancestry(digested(TestBlock::new(1, 1))),
             ));
             assert!(poll!(&mut first).is_pending());
 
             let mut second_mailbox = mailbox.clone();
             let mut second = Box::pin(second_mailbox.verify(
                 (context.child("verify_second"), owners[1].context()),
-                ancestry::from_iter([owners[1].clone()]),
+                owners[1].clone(),
+                fixtures::ancestry(digested(TestBlock::new(2, 2))),
             ));
             assert!(poll!(&mut second).is_pending());
 
             let mut third_mailbox = mailbox.clone();
             let mut third = Box::pin(third_mailbox.verify(
                 (context.child("verify_third"), owners[2].context()),
-                ancestry::from_iter([owners[2].clone()]),
+                owners[2].clone(),
+                fixtures::ancestry(digested(TestBlock::new(3, 3))),
             ));
             assert!(poll!(&mut third).is_pending());
 

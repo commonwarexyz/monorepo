@@ -5,7 +5,7 @@
 //! both standard and coding variants.
 
 use crate::{
-    Block, CertifiableBlock, Epochable, Handoff, Heightable, simplex::marshal::ancestry::Ancestry,
+    Block, CertifiableBlock, Epochable, Handoff, Heightable, simplex::marshal::blocks::Ancestry,
     types::Height,
 };
 use commonware_cryptography::{Digested, Digestible};
@@ -123,7 +123,7 @@ where
     async fn prepare(
         &mut self,
         context: (deterministic::Context, Self::Context),
-        ancestry: impl Ancestry<Self::Block>,
+        ancestry: Ancestry<Self::Block>,
         input: Self::Input,
     ) -> Handoff<Digested<Self::Block>> {
         if self.handoff.is_wait() {
@@ -138,7 +138,7 @@ where
     async fn propose(
         &mut self,
         (_, context): (deterministic::Context, Self::Context),
-        ancestry: impl Ancestry<Self::Block>,
+        ancestry: Ancestry<Self::Block>,
         _input: Self::Input,
     ) -> Option<Digested<Self::Block>> {
         let gate = self.proposal_gate.lock().take();
@@ -148,8 +148,8 @@ where
             gate.started.send_lossy(());
             pending::<()>().await;
         }
-        let block = match (self.build, ancestry.peek()) {
-            (Some(build), Some(parent)) => Some(build(context, parent.inner())),
+        let block = match self.build {
+            Some(build) => Some(build(context, ancestry.parent.inner())),
             _ => self.propose_result.clone(),
         };
         match block {
@@ -161,11 +161,10 @@ where
     async fn verify(
         &mut self,
         _context: (deterministic::Context, Self::Context),
-        ancestry: impl Ancestry<Self::Block>,
+        block: Digested<Self::Block>,
+        _ancestry: Ancestry<Self::Block>,
     ) -> bool {
-        if let (Some(reject), Some(block)) = (self.reject, ancestry.peek())
-            && reject(block.inner())
-        {
+        if self.reject.is_some_and(|reject| reject(block.inner())) {
             return false;
         }
         self.verify_result
@@ -214,7 +213,7 @@ where
     async fn propose(
         &mut self,
         _context: (deterministic::Context, Self::Context),
-        _ancestry: impl Ancestry<Self::Block>,
+        _ancestry: Ancestry<Self::Block>,
         _input: Self::Input,
     ) -> Option<Digested<Self::Block>> {
         None
@@ -223,7 +222,8 @@ where
     async fn verify(
         &mut self,
         _context: (deterministic::Context, Self::Context),
-        _ancestry: impl Ancestry<Self::Block>,
+        _block: Digested<Self::Block>,
+        _ancestry: Ancestry<Self::Block>,
     ) -> bool {
         if let Some(started) = self.started.lock().take() {
             started.send_lossy(());
@@ -304,7 +304,7 @@ where
     async fn propose(
         &mut self,
         _context: (deterministic::Context, Self::Context),
-        _ancestry: impl Ancestry<Self::Block>,
+        _ancestry: Ancestry<Self::Block>,
         _input: Self::Input,
     ) -> Option<Digested<Self::Block>> {
         None
@@ -313,13 +313,11 @@ where
     async fn verify(
         &mut self,
         _context: (deterministic::Context, Self::Context),
-        ancestry: impl Ancestry<Self::Block>,
+        block: Digested<Self::Block>,
+        _ancestry: Ancestry<Self::Block>,
     ) -> bool {
-        // Record that verification of the block at the head of the ancestry has started.
-        let digest = ancestry
-            .peek()
-            .expect("ancestry must start at the block under verification")
-            .digest();
+        // Record that verification of the block has started.
+        let digest = block.digest();
         self.observed.lock().push(Verification::Started(digest));
 
         // Never resolve. The guard records the cancellation of this digest when it is dropped,
@@ -332,11 +330,13 @@ where
     }
 }
 
-/// A mock application that reads the ancestry it is given block by block. It accepts a block
-/// only if that ancestry reaches the height-zero block, and it never builds one.
+/// A mock application that reads the branch it is given from the height-zero block through the
+/// parent, in increasing height order. It accepts a block only if that read reaches the block's
+/// parent, and it never builds one.
 #[derive(Clone)]
 pub struct WalkingVerifyingApp<B: Digestible, S> {
-    /// The digest of each block the application and its clones have read, in order.
+    /// The digest of each block the application and its clones have read, in order. A verified
+    /// block follows the branch it was verified on.
     pub blocks: Arc<Mutex<Vec<B::Digest>>>,
     _phantom: PhantomData<S>,
 }
@@ -351,15 +351,19 @@ impl<B: Digestible, S> Default for WalkingVerifyingApp<B, S> {
 }
 
 impl<B: Block, S> WalkingVerifyingApp<B, S> {
-    /// Reads `ancestry` until it ends and returns whether it reached the height-zero block.
-    async fn walk(&self, mut ancestry: impl Ancestry<B>) -> bool {
-        while let Some(block) = ancestry.next().await {
+    /// Reads the branch from the height-zero block through `ancestry.parent` and returns whether
+    /// the read reached the parent.
+    async fn walk(&self, Ancestry { parent, blocks }: Ancestry<B>) -> bool {
+        let mut range = blocks.range(Height::zero()..=parent.height());
+        let mut last = None;
+        while let Some(block) = range.next().await {
+            let Ok(block) = block else {
+                return false;
+            };
             self.blocks.lock().push(block.digest());
-            if block.height() == Height::zero() {
-                return true;
-            }
+            last = Some(block.digest());
         }
-        false
+        last == Some(parent.digest())
     }
 }
 
@@ -377,7 +381,7 @@ where
     async fn propose(
         &mut self,
         _context: (deterministic::Context, Self::Context),
-        ancestry: impl Ancestry<Self::Block>,
+        ancestry: Ancestry<Self::Block>,
         _input: Self::Input,
     ) -> Option<Digested<Self::Block>> {
         self.walk(ancestry).await;
@@ -387,8 +391,14 @@ where
     async fn verify(
         &mut self,
         _context: (deterministic::Context, Self::Context),
-        ancestry: impl Ancestry<Self::Block>,
+        block: Digested<Self::Block>,
+        ancestry: Ancestry<Self::Block>,
     ) -> bool {
-        self.walk(ancestry).await
+        let parent = ancestry.parent.digest();
+        if !self.walk(ancestry).await {
+            return false;
+        }
+        self.blocks.lock().push(block.digest());
+        block.parent() == parent
     }
 }

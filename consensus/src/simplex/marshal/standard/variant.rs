@@ -4,16 +4,13 @@
 //! receives the full block directly from the proposer or via gossip.
 
 use crate::{
-    Block, Heightable,
-    simplex::marshal::{
-        ancestry::BlockProvider,
-        core::{Buffer, ExpectedCommitment, Mailbox, Variant},
-    },
+    Block,
+    simplex::marshal::core::{Buffer, ExpectedCommitment, Variant},
     types::Round,
 };
 use commonware_broadcast::{Broadcaster as _, buffered};
 use commonware_codec::{Codec, Error as CodecError, Input, Read};
-use commonware_cryptography::{Digested, Digestible, certificate::Verifier};
+use commonware_cryptography::{Digested, Digestible};
 use commonware_p2p::Recipients;
 use commonware_parallel::Strategy;
 use commonware_utils::{Array, channel::oneshot};
@@ -135,26 +132,6 @@ where
 
     fn send(&self, _round: Round, block: Digested<B>, recipients: Recipients<N>) {
         self.broadcast(recipients, block);
-    }
-}
-
-impl<S, B, N> BlockProvider for Mailbox<S, Standard<B>, N>
-where
-    S: Verifier,
-    N: Array,
-    B: Block + Codec,
-{
-    type Block = B;
-
-    fn subscribe_parent(
-        &self,
-        block: &Digested<Self::Block>,
-    ) -> impl Future<Output = Option<Digested<Self::Block>>> + Send + 'static {
-        let receiver = block
-            .height()
-            .previous()
-            .map(|_| self.acquire(block.parent()));
-        async move { receiver?.await.ok() }
     }
 }
 

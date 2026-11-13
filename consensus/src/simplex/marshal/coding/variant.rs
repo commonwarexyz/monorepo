@@ -1,13 +1,12 @@
 use crate::{
-    CertifiableBlock, Heightable,
+    CertifiableBlock,
     simplex::{
         marshal::{
-            ancestry::BlockProvider,
             coding::{
                 shards,
                 types::{CodedBlock, Shard, StoredCodedBlock, try_coding_config_for_participants},
             },
-            core::{Buffer, ExpectedCommitment, Mailbox, Variant},
+            core::{Buffer, ExpectedCommitment, Variant},
         },
         types::Context,
     },
@@ -15,7 +14,7 @@ use crate::{
 };
 use commonware_codec::{Codec, Decode as _, Error as CodecError, Input, Read};
 use commonware_coding::{Config as CodingConfig, Scheme as CodingScheme};
-use commonware_cryptography::{Committable, Digested, Digestible, Hasher, certificate::Verifier};
+use commonware_cryptography::{Committable, Digested, Digestible, Hasher};
 use commonware_p2p::Recipients;
 use commonware_parallel::Strategy;
 use commonware_utils::{Array, channel::oneshot};
@@ -188,28 +187,6 @@ where
     fn send(&self, round: Round, block: Arc<CodedBlock<B, C, H>>, _recipients: Recipients<N>) {
         // Targeted forwarding is not supported by the coding variant.
         self.disperse_shared(round, block);
-    }
-}
-
-impl<S, B, C, H, N> BlockProvider for Mailbox<S, Coding<B, C, H, N>, N>
-where
-    S: Verifier,
-    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, N>> + Codec,
-    C: CodingScheme,
-    H: Hasher,
-    N: Array,
-{
-    type Block = B;
-
-    fn subscribe_parent(
-        &self,
-        block: &Digested<Self::Block>,
-    ) -> impl Future<Output = Option<Digested<Self::Block>>> + Send + 'static {
-        let receiver = block
-            .height()
-            .previous()
-            .map(|_| self.acquire(block.context().parent.1));
-        async move { receiver?.await.ok().map(|block| block.inner_digested()) }
     }
 }
 
