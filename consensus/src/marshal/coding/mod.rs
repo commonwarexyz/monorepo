@@ -4469,6 +4469,184 @@ mod tests {
         })
     }
 
+    /// A write that storage deduplicates against another commitment's body with the same digest
+    /// leaves the ready prefetched body in its slot.
+    #[test_traced("WARN")]
+    fn test_coding_prefetch_retains_ready_body_after_mismatched_storage() {
+        const PARTITION: &str = "prefetch-ready-mismatched-storage";
+        deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+            let Fixture {
+                participants,
+                schemes,
+                ..
+            } = bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+
+            // A single repair slot makes any release of A's prefetch slot visible as a fetch for
+            // the queued commitment.
+            let mut config = test_config(PARTITION, ConstantProvider::new(schemes[0].clone()));
+            config.max_repair = NZUsize!(1);
+            let (finalizations, blocks) =
+                immutable_finalized_stores(&context, PARTITION, &config).await;
+            let (actor, mailbox, _) =
+                core::Actor::init(context.child("actor"), finalizations, blocks, config).await;
+            let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
+            let buffer = RecordingCodingBuffer::default();
+            let _actor = actor.start(
+                Application::<CodingB>::default(),
+                buffer.clone(),
+                (resolver_rx, resolver.clone()),
+            );
+
+            // A and B encode one block under two configurations, so they share a digest but not
+            // a commitment.
+            let (candidate_context, candidate_a) = missing_candidate(participants[0].clone());
+            let config_a = candidate_a.config();
+            let config_b = CodingConfig {
+                minimum_shards: config_a.minimum_shards.checked_add(1).unwrap(),
+                extra_shards: NZU16!(config_a.extra_shards.get() - 1),
+            };
+            let candidate_b: TestCodedBlock = encode_block(
+                make_coding_block(
+                    candidate_context.clone(),
+                    genesis_block().digest(),
+                    Height::new(1),
+                    100,
+                ),
+                config_b,
+            );
+            let commitment_a = candidate_a.commitment();
+            let commitment_b = candidate_b.commitment();
+            let digest = candidate_a.digest();
+            assert_eq!(digest, candidate_b.digest());
+            assert_ne!(commitment_a, commitment_b);
+            let missing = coding_chain(participants[0].clone(), 2)[1].1.commitment();
+            assert_ne!(missing, commitment_a);
+
+            // Only the ready slot retains A after prefetch consumes the transient buffer entry.
+            buffer.insert_transient(candidate_a.clone());
+            let _lease = mailbox.prefetch(Arc::from([commitment_a, missing]), 0..2);
+            while buffer.contains(commitment_a) {
+                reschedule().await;
+            }
+            let _ = mailbox.get_processed().await;
+            assert!(resolver.fetches().is_empty());
+
+            // B occupies the digest at this round. Persisting A deduplicates against B,
+            // so a successful durable handle does not establish exact availability of A.
+            assert!(mailbox.verified(candidate_context.round, candidate_b).await);
+            assert!(mailbox.verified(candidate_context.round, candidate_a).await);
+            assert_eq!(
+                mailbox.get_block(&digest).await.unwrap().commitment(),
+                commitment_b,
+                "the deduplicated write must leave B in storage"
+            );
+            context.sleep(Duration::from_millis(10)).await;
+            assert!(
+                resolver.fetches().is_empty(),
+                "mismatched storage must not release A's only slot for queued demand"
+            );
+
+            // Acquiring A takes the ready body without a peer fetch.
+            let acquired = mailbox.acquire(commitment_a);
+            let _ = mailbox.get_processed().await;
+            assert!(
+                !resolver
+                    .fetches()
+                    .iter()
+                    .any(|fetch| fetch.key == handler::Key::Block(commitment_a)),
+                "acquire must use Ready A without fetching it from peers"
+            );
+            select! {
+                result = acquired => {
+                    assert_eq!(result.expect("acquire must resolve").commitment(), commitment_a);
+                },
+                _ = context.sleep(Duration::from_secs(1)) => {
+                    panic!("acquire must find Ready A promptly");
+                },
+            }
+        });
+    }
+
+    /// A certified delivery whose cache write is dropped keeps the prefetched body in its slot,
+    /// because storage cannot serve it. A later acquire needs no second request.
+    #[test_traced("WARN")]
+    fn test_coding_prefetch_retains_ready_body_after_dropped_certified_write() {
+        let runner = deterministic::Runner::timed(Duration::from_secs(30));
+        runner.start(|mut context| async move {
+            let Fixture {
+                participants,
+                schemes,
+                ..
+            } = bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let (mut mailbox, resolver, _actor_handle) = start_coding_actor_with_recording(
+                context.child("validator"),
+                "prefetch-dropped-certified-write",
+                ConstantProvider::new(schemes[0].clone()),
+                RecordingCodingBuffer::default(),
+            )
+            .await;
+
+            // Consensus is in epoch 0. A block and its child sit at heights that map to epoch 64,
+            // which is above the epochs the cache has opened.
+            let block = |round: Round, parent: (u64, TestCommitment), height| -> TestCodedBlock {
+                encode_block(
+                    make_coding_block(
+                        CodingCtx {
+                            round,
+                            leader: participants[1].clone(),
+                            parent: (View::new(parent.0), parent.1),
+                        },
+                        parent.1.block(),
+                        Height::new(height),
+                        height,
+                    ),
+                    coding_config_for_participants(NUM_VALIDATORS as u16),
+                )
+            };
+            let height = BLOCKS_PER_EPOCH.get() * 64;
+            let genesis = genesis_coding_commitment(&genesis_block());
+            let parent_round = Round::new(Epoch::zero(), View::new(1));
+            let parent = block(parent_round, (0, genesis), height);
+            let round = Round::new(Epoch::zero(), View::new(2));
+            let child = block(round, (1, parent.commitment()), height + 1);
+
+            // The validator holds the child and records it as certified. Certification extends to
+            // the parent the child names.
+            assert!(mailbox.verified(round, child.clone()).await);
+            mailbox.report(Activity::Certification(CodingHarness::make_notarization(
+                Proposal::new(round, parent_round.view(), child.commitment()),
+                &schemes,
+                QUORUM,
+            )));
+
+            // A lease on the parent fetches it speculatively, and a peer serves it.
+            let _lease = mailbox.prefetch(Arc::from([parent.commitment()]), 0..1);
+            while resolver.fetches().is_empty() {
+                reschedule().await;
+            }
+            let fetch = resolver.fetches().remove(0);
+            assert_eq!(fetch.key, handler::Key::Block(parent.commitment()));
+            assert!(resolver.deliver(fetch, parent.encode()).await);
+
+            // The certified write was dropped, so storage does not hold the parent.
+            assert!(mailbox.get_block(&parent.digest()).await.is_none());
+            assert_eq!(opened_cache_epochs(&context, "validator_actor_cache"), [0]);
+
+            // An acquire takes the body from its slot without another request.
+            let acquired = mailbox.acquire(parent.commitment());
+            select! {
+                result = acquired => {
+                    let block = result.expect("acquire must resolve");
+                    assert_eq!(block.commitment(), parent.commitment());
+                },
+                _ = context.sleep(Duration::from_secs(1)) => {
+                    panic!("a dropped certified write must keep the prefetched body");
+                },
+            }
+            assert_eq!(resolver.fetches().len(), 1);
+        });
+    }
+
     #[test_traced("WARN")]
     fn test_coding_finalized_block_delivery_skips_recoding() {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
