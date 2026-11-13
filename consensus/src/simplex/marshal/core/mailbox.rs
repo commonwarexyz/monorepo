@@ -105,6 +105,15 @@ pub(crate) enum Message<S: Verifier, V: Variant, N: Array> {
         /// A channel to send the retrieved block.
         response: oneshot::Sender<V::Block>,
     },
+    /// A request to wait for a finalized block at a height.
+    AwaitFinalized {
+        /// The span carried with this request.
+        span: Span,
+        /// The height of the finalized block.
+        height: Height,
+        /// A channel to send the finalized block.
+        response: oneshot::Sender<V::Block>,
+    },
     /// A request to retrieve the verified block previously persisted for `round`.
     GetVerified {
         /// The span carried with this request.
@@ -240,6 +249,7 @@ impl<S: Verifier, V: Variant, N: Array> Message<S, V, N> {
             | Self::GetFinalization { span, .. }
             | Self::GetVerified { span, .. }
             | Self::Acquire { span, .. }
+            | Self::AwaitFinalized { span, .. }
             | Self::Forward { span, .. }
             | Self::Proposed { span, .. }
             | Self::Prepared { span, .. }
@@ -272,6 +282,7 @@ impl<S: Verifier, V: Variant, N: Array> Message<S, V, N> {
             } => "get_anchor_and_successor",
             Self::Acquire { fetch: true, .. } => "acquire",
             Self::Acquire { fetch: false, .. } => "subscribe",
+            Self::AwaitFinalized { .. } => "await_finalized",
             Self::HintFinalized { .. } => "hint_finalized",
             Self::GetVerified { .. } => "get_verified",
             Self::Forward { .. } => "forward",
@@ -314,6 +325,7 @@ impl<S: Verifier, V: Variant, N: Array> Message<S, V, N> {
             // Callers take a missing floor or anchor reply to mean that marshal stopped
             Self::GetFloor { .. } | Self::GetAnchor { .. } => false,
             Self::Acquire { .. }
+            | Self::AwaitFinalized { .. }
             | Self::GetVerified { .. }
             | Self::Forward { .. }
             | Self::Prepared { .. }
@@ -334,7 +346,9 @@ impl<S: Verifier, V: Variant, N: Array> Message<S, V, N> {
             Self::GetFinalization { response, .. } => response.is_closed(),
             Self::GetFloor { response, .. } => response.is_closed(),
             Self::GetAnchor { response, .. } => response.is_closed(),
-            Self::Acquire { response, .. } => response.is_closed(),
+            Self::Acquire { response, .. } | Self::AwaitFinalized { response, .. } => {
+                response.is_closed()
+            }
             Self::HintFinalized { .. }
             | Self::Forward { .. }
             | Self::Proposed { .. }
@@ -693,6 +707,7 @@ pub struct Mailbox<S: Verifier, V: Variant, N: Array = <S as Roster>::Name> {
     sender: Sender<Message<S, V, N>>,
     reader: Sender<reader::Message<S, V>>,
     max_pending_acks: usize,
+    pub(in crate::simplex::marshal) max_repair: NonZeroUsize,
 }
 
 impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
@@ -701,11 +716,13 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
         sender: Sender<Message<S, V, N>>,
         reader: Sender<reader::Message<S, V>>,
         max_pending_acks: NonZeroUsize,
+        max_repair: NonZeroUsize,
     ) -> Self {
         Self {
             sender,
             reader,
             max_pending_acks: max_pending_acks.get(),
+            max_repair,
         }
     }
 
@@ -951,6 +968,24 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
             span: info_span!("marshal.mailbox.subscribe", commitment = %commitment),
             commitment,
             fetch: false,
+            response,
+        });
+        receiver
+    }
+
+    /// Wait for the finalized block at `height` to become available locally.
+    ///
+    /// This does not initiate a network request. Drop the receiver to cancel the wait. The
+    /// receiver closes without delivery if marshal shuts down, if a floor update skips the
+    /// height, or if the height is at or below the processed height and not stored.
+    pub(in crate::simplex::marshal) fn finalized(
+        &self,
+        height: Height,
+    ) -> oneshot::Receiver<V::Block> {
+        let (response, receiver) = oneshot::channel();
+        let _ = self.sender.enqueue(Message::AwaitFinalized {
+            span: info_span!("marshal.mailbox.finalized", height = height.traced()),
+            height,
             response,
         });
         receiver
@@ -1954,5 +1989,53 @@ mod tests {
             Err(TryRecvError::Empty)
         ));
         assert!(matches!(last_receiver.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    /// Overflowed finalized-body waits survive a coalesced prune, including one below the prune
+    /// height, and drain after it unanswered, so the actor decides whether to answer or drop them.
+    /// A wait whose caller canceled is dropped.
+    #[test]
+    fn finalized_body_waits_preserve_actor_prune_decisions() {
+        // Queue waits at and below the prune height, one of them canceled.
+        let mut overflow = pending();
+        let (older_response, mut older_receiver) = oneshot::channel();
+        let (closed_response, closed_receiver) = oneshot::channel();
+        let (current_response, mut current_receiver) = oneshot::channel();
+        for (height, response) in [
+            (4, older_response),
+            (5, closed_response),
+            (5, current_response),
+        ] {
+            <TestMessage as Policy>::handle(
+                &mut overflow,
+                TestMessage::AwaitFinalized {
+                    span: Span::none(),
+                    height: Height::new(height),
+                    response,
+                },
+            );
+        }
+        drop(closed_receiver);
+        <TestMessage as Policy>::handle(&mut overflow, prune(5));
+
+        // Both open waits stay unanswered and drain after the prune. The canceled one is gone.
+        assert!(matches!(
+            older_receiver.try_recv(),
+            Err(TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            current_receiver.try_recv(),
+            Err(TryRecvError::Empty)
+        ));
+        let drained = drain(&mut overflow);
+        assert_eq!(drained.len(), 3);
+        assert!(matches!(
+            drained[1],
+            TestMessage::AwaitFinalized { height, .. } if height == Height::new(4)
+        ));
+        assert!(matches!(
+            drained[2],
+            TestMessage::AwaitFinalized { height, .. } if height == Height::new(5)
+        ));
     }
 }

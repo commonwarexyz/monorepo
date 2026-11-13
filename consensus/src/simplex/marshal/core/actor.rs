@@ -10,7 +10,7 @@ use super::{
     reader::{self, Reader},
     staged::Staged,
     stream::Stream,
-    subscriptions::Subscriptions,
+    subscriptions::{Finalized as FinalizedSubscriptions, Subscriptions},
     variant::NoBuffer,
 };
 use crate::{
@@ -182,6 +182,9 @@ where
     tip: Height,
     // Outstanding subscriptions for blocks
     block_subscriptions: Subscriptions<V>,
+    // Local waiters for finalized blocks by height, served independently of application
+    // acknowledgements
+    finalized_subscriptions: FinalizedSubscriptions<V>,
     // Commitments known certified above the finalized tip
     certified: Certified<V::Commitment>,
     // Defers application dispatch of finalized-archive writes until a sync
@@ -423,6 +426,7 @@ where
                 pending_acks: PendingAcks::new(config.max_pending_acks.get()),
                 tip: Height::zero(),
                 block_subscriptions: Subscriptions::new(),
+                finalized_subscriptions: FinalizedSubscriptions::new(),
                 certified: Certified::new(),
                 dispatch_gate: DispatchGate::default(),
                 staged: Staged::new(config.max_pending_acks.get().saturating_mul(2)),
@@ -432,7 +436,7 @@ where
                 finalized_height,
                 processed_height,
             },
-            Mailbox::new(sender, reader, config.max_pending_acks),
+            Mailbox::new(sender, reader, config.max_pending_acks, config.max_repair),
             floor,
         )
     }
@@ -622,6 +626,7 @@ where
                 // Remove any dropped subscribers. If all subscribers dropped, abort the waiter.
                 let released = self.block_subscriptions.retain_open();
                 Self::cancel_subscription_requests(&mut resolver, released);
+                self.finalized_subscriptions.retain_open();
                 self.floor_waiters.retain(|waiter| !waiter.is_closed());
 
                 // An empty pool must stay pending until more work arrives.
@@ -1237,6 +1242,23 @@ where
                 response.send_lossy(anchor);
                 return Ok(actor);
             }
+            Message::AwaitFinalized {
+                span,
+                height,
+                response,
+            } => {
+                let mut actor = self;
+
+                // A stored finalized block answers at once. A missing height above the processed
+                // height waits for finalization. A missing height at or below it is not awaited,
+                // so its response closes.
+                if let Some(stored) = actor.get_finalized_block(height).await {
+                    response.send_lossy(V::restore_across(stored, &actor.strategy).await);
+                } else if height > actor.floor.processed_height() {
+                    actor.finalized_subscriptions.insert(span, height, response);
+                }
+                return Ok(actor);
+            }
             Message::HintFinalized {
                 height, targets, ..
             } => {
@@ -1837,7 +1859,7 @@ where
 
         let digest = block.digest();
         let round = finalization.round();
-        let stored: V::StoredBlock = block.into();
+        let stored: V::StoredBlock = block.clone().into();
         (self.finalized_blocks, self.finalizations_by_height) = try_join!(
             self.finalized_blocks
                 .put(digest, &stored)
@@ -1847,6 +1869,7 @@ where
                 .map(|result| written(result, "floor finalization")),
         )?;
         self = self.sync_finalized().await?;
+        self.finalized_subscriptions.notify(&block);
         self.advance_tip(round, height, digest, application);
 
         // The anchor is durable, but the application still needs to process it.
@@ -1875,6 +1898,10 @@ where
 
         // Keep the processed block so the application can restart from it.
         self = self.prune_after_floor(dispatch_floor).await;
+
+        // Heights below the anchor are skipped and may never be stored, so their waiters are
+        // dropped.
+        self.finalized_subscriptions.prune(height);
 
         // Resume gap repair and dispatch above the new floor.
         let repaired;
@@ -2630,6 +2657,7 @@ where
         if fetching {
             Self::cancel_subscription_requests(resolver, vec![commitment]);
         }
+        self.finalized_subscriptions.notify(block);
 
         // The writes above are buffered and readable before they are durable, so hold dispatch at
         // or above the block until a sync covers them. A finalization that raises the tip also
