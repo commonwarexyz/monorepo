@@ -236,6 +236,7 @@ pub use limits::max_payload_size;
 
 pub mod ancestry;
 pub(crate) mod application;
+pub mod blocks;
 pub mod coding;
 pub mod core;
 pub mod resolver;
