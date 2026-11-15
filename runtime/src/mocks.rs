@@ -1271,6 +1271,160 @@ impl<E: crate::Storage> crate::Storage for DeferredRemoveContext<E> {
     }
 }
 
+/// Opens parked by a [DeferredOpenContext] until a test releases or fails them.
+#[cfg(any(test, feature = "test-utils"))]
+#[derive(Clone, Default)]
+pub struct DeferredOpens {
+    state: Arc<Mutex<DeferredOpensState>>,
+}
+
+/// State shared by all clones of a [DeferredOpens].
+#[cfg(any(test, feature = "test-utils"))]
+#[derive(Default)]
+struct DeferredOpensState {
+    /// Runs once inside the poll that parks the next open (see [DeferredOpens::after_park]).
+    after_park: Option<Box<dyn FnOnce() + Send>>,
+    /// Partitions whose later opens park.
+    deferred: Vec<String>,
+    /// The partition of each parked open and the sender resuming it, oldest first.
+    parked: Vec<(String, oneshot::Sender<Result<(), Error>>)>,
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl DeferredOpens {
+    /// Run `hook` once, inside the poll that parks the next open: after the open has registered
+    /// its waker and before that poll returns pending. A test uses it to act while another
+    /// future is still polling the open.
+    pub fn after_park(&self, hook: impl FnOnce() + Send + 'static) {
+        self.state.lock().after_park = Some(Box::new(hook));
+    }
+
+    /// Park every later open in `partition` before it reaches the wrapped context.
+    pub fn defer(&self, partition: &str) {
+        self.state.lock().deferred.push(partition.into());
+    }
+
+    /// Send later opens in `partition` straight to the wrapped context. Opens already parked
+    /// stay parked.
+    pub fn resume(&self, partition: &str) {
+        self.state.lock().deferred.retain(|name| name != partition);
+    }
+
+    /// Return the number of opens parked in `partition` whose futures are still alive.
+    pub fn parked(&self, partition: &str) -> usize {
+        let state = self.state.lock();
+        state
+            .parked
+            .iter()
+            .filter(|(name, resume)| name == partition && !resume.is_closed())
+            .count()
+    }
+
+    /// Let every open parked in `partition` continue to the wrapped context. Each continues the
+    /// next time it is polled.
+    pub fn release(&self, partition: &str) {
+        self.complete(partition, || Ok(()));
+    }
+
+    /// Fail every open parked in `partition` with an injected I/O error, without reaching the
+    /// wrapped context.
+    pub fn fail(&self, partition: &str) {
+        self.complete(partition, || {
+            Err(Error::Io(
+                std::io::Error::other("injected open failure").into(),
+            ))
+        });
+    }
+
+    /// Resolve every open parked in `partition` with `result`.
+    fn complete(&self, partition: &str, result: impl Fn() -> Result<(), Error>) {
+        // Resume the opens with the state unlocked, since waking one can run code that parks
+        // or releases another.
+        let resumed: Vec<_> = self
+            .state
+            .lock()
+            .parked
+            .extract_if(.., |(name, _)| name == partition)
+            .collect();
+        for (_, resume) in resumed {
+            resume.send_lossy(result());
+        }
+    }
+
+    /// Wait until this open may reach the wrapped context.
+    async fn admit(&self, partition: &str) -> Result<(), Error> {
+        let parked = {
+            let mut state = self.state.lock();
+            if !state.deferred.iter().any(|name| name == partition) {
+                return Ok(());
+            }
+            let (sender, receiver) = oneshot::channel();
+            state.parked.push((partition.into(), sender));
+            receiver
+        };
+        let mut parked = std::pin::pin!(parked);
+        poll_fn(|cx| {
+            let result = parked.as_mut().poll(cx);
+            if result.is_pending() {
+                let hook = self.state.lock().after_park.take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            result
+        })
+        .await
+        .map_err(|_| Error::Closed)?
+    }
+}
+
+/// Context wrapper that parks opens in the partitions its [DeferredOpens] defers, simulating a
+/// blob creation still in flight. A parked open has not reached the wrapped context, so its blob
+/// does not exist until the open is released and polled again.
+#[cfg(any(test, feature = "test-utils"))]
+#[derive(Clone)]
+pub struct DeferredOpenContext<E> {
+    /// Wrapped context.
+    pub inner: E,
+    /// Parked opens shared by this context and its children.
+    pub opens: DeferredOpens,
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl<E> DeferredOpenContext<E> {
+    /// Wrap `inner` and return both the context and its parked opens.
+    pub fn new(inner: E) -> (Self, DeferredOpens) {
+        let opens = DeferredOpens::default();
+        (
+            Self {
+                inner,
+                opens: opens.clone(),
+            },
+            opens,
+        )
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+forward_context!(DeferredOpenContext, opens);
+
+#[cfg(any(test, feature = "test-utils"))]
+impl<E: crate::Storage> crate::Storage for DeferredOpenContext<E> {
+    type Blob = E::Blob;
+
+    async fn open_versioned(
+        &self,
+        partition: &str,
+        name: &[u8],
+        versions: std::ops::RangeInclusive<BlobVersion>,
+    ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
+        self.opens.admit(partition).await?;
+        self.inner.open_versioned(partition, name, versions).await
+    }
+
+    forward_remove_and_scan!();
+}
+
 /// Blob wrapper that parks each started sync and supports one-shot blocking sync tracking.
 ///
 /// A started sync keeps the wrapped blob, and with it the logical open, alive until its handle
