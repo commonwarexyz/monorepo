@@ -125,11 +125,16 @@ pub trait DbAny: BatchableDb<Key: Key, Value: CodecShared + Clone> + Send + Sync
     /// Prune historical operations prior to `prune_loc`.
     ///
     /// Afterwards [`Self::bounds`] starts at `prune_loc`, unless it already started higher. A
-    /// reopened database may start below `prune_loc`.
+    /// reopened database may start below `prune_loc`. Deletion of the released storage may
+    /// continue after this call returns (see [Self::wait_for_removals]).
     fn prune(
         self,
         prune_loc: Location<Self::Family>,
     ) -> impl Future<Output = Result<Self, Error<Self::Family>>> + Send;
+
+    /// Wait until the storage released by every earlier prune is deleted, surfacing a deletion
+    /// failure.
+    fn wait_for_removals(&self) -> impl Future<Output = Result<(), Error<Self::Family>>> + Send;
 
     /// Begin durably persisting the database.
     ///
@@ -145,7 +150,8 @@ pub trait DbAny: BatchableDb<Key: Key, Value: CodecShared + Clone> + Send + Sync
     /// For a stronger guarantee that eliminates potential recovery, use [Self::sync] instead.
     fn commit(self) -> impl Future<Output = Result<Self, Error<Self::Family>>> + Send;
 
-    /// Durably persist the database so the operation journal needs no recovery on startup.
+    /// Durably persist the database so the operation journal needs no recovery on startup,
+    /// except for storage an earlier prune released whose deletion a crash interrupts.
     ///
     /// This provides a stronger guarantee than [Self::commit] but may be slower.
     fn sync(self) -> impl Future<Output = Result<Self, Error<Self::Family>>> + Send;
