@@ -8,9 +8,10 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
     use commonware_formatting::hex;
     use commonware_utils::Widen;
     use std::{
-        fs::File,
+        fs::{self, File, OpenOptions},
         io::{self, Read as _, Seek as _, SeekFrom, Write as _},
         ops::RangeInclusive,
+        os::unix::fs::{MetadataExt as _, OpenOptionsExt as _},
         path::Path,
     };
 
@@ -22,7 +23,7 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
     cfg_if! {
         if #[cfg(target_os = "linux")] {
             use once_cell::sync::OnceCell;
-            use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt as _};
+            use std::os::fd::AsRawFd;
 
             /// Return the `O_DIRECT` descriptor memoized in `direct` for `file`, opening it on
             /// first use.
@@ -85,6 +86,38 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
                 e.into(),
             )
         })?;
+        sync_open_dir(&dir, path)
+    }
+
+    /// Open the directory of `partition` at `path` for the sync that makes the removal of its
+    /// blob `name` durable. A missing partition, or a `path` that is not a directory, holds no
+    /// such blob. The open fails at once rather than waiting when `path` names a FIFO.
+    ///
+    /// A removal opens the directory before it unlinks the blob, so the descriptor it may keep
+    /// for the unlinked blob (see [unlink]) is never the one its directory sync needed.
+    pub(crate) fn open_partition_dir(
+        path: &Path,
+        partition: &str,
+        name: &[u8],
+    ) -> Result<File, Error> {
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY)
+            .open(path)
+            .map_err(|e| match e.kind() {
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {
+                    Error::BlobMissing(partition.into(), hex(name))
+                }
+                _ => Error::BlobOpenFailed(
+                    path.to_string_lossy().to_string(),
+                    "directory".to_string(),
+                    e.into(),
+                ),
+            })
+    }
+
+    /// Syncs the open directory `dir` at `path` (see [sync_dir]).
+    pub(crate) fn sync_open_dir(dir: &File, path: &Path) -> Result<(), Error> {
         dir.sync_all().map_err(|e| {
             Error::BlobSyncFailed(
                 path.to_string_lossy().to_string(),
@@ -92,6 +125,32 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
                 e.into(),
             )
         })
+    }
+
+    /// Unlink the file at `path`, returning it open when the unlink left it with no name.
+    ///
+    /// A file system frees an unlinked file's blocks once nothing holds the file open, which can
+    /// take time that grows with the file's size. Holding the file open across the unlink defers
+    /// that work to a later close, the returned descriptor's or that of another handle still
+    /// open, so the caller chooses where its own close runs. Closing the descriptor makes nothing
+    /// durable and cannot fail the removal.
+    ///
+    /// Returns `None` when the file cannot be opened, in which case the unlink may free its
+    /// blocks itself. The open neither follows a symbolic link nor waits on a FIFO, so a symbolic
+    /// link is unlinked itself and returns `None`.
+    /// Also returns `None` when the file still has a name after the unlink, as with a second
+    /// hard link or on a file system that unlinks an open file by renaming it. That file is
+    /// closed before returning, so a renamed entry leaves the directory ahead of the caller's
+    /// directory sync.
+    pub(crate) fn unlink(path: &Path) -> io::Result<Option<File>> {
+        // A read-only open of a FIFO would otherwise wait for a writer.
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(path)
+            .ok();
+        fs::remove_file(path)?;
+        Ok(file.filter(|file| file.metadata().is_ok_and(|metadata| metadata.nlink() == 0)))
     }
 
     /// Reads a blob's leading bytes and resolves its header (see [header::resolve]).

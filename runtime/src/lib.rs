@@ -728,7 +728,8 @@ stability_scope!(BETA {
     ///
     /// Dropping an operation's future does not guarantee cancellation: the
     /// operation may still complete, and later operations may observe its
-    /// effect.
+    /// effect. Leaving the future of an open, a scan, or a removal unpolled
+    /// must not hold up the directory operations ordered behind it.
     ///
     /// Runtimes must ensure that no operation issued by a previous run against
     /// the same storage is still in flight when a new run begins.
