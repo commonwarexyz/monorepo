@@ -40,8 +40,9 @@
 //!   and byte offset.
 //!
 //! - `Writable` owns the files: the contiguous sealed blobs plus the one writable tail. When the
-//!   tail fills, it is sealed and an fsync of it begins. `Writable` tracks that in-flight sync,
-//!   and its tail writer tracks any started sync of the new tail.
+//!   tail fills, it is sealed and an fsync of it begins. `Writable` tracks that in-flight sync
+//!   and the creation of the next tail, and its tail writer tracks any started sync of the new
+//!   tail.
 //!
 //! - `Checkpoint` owns the durable recovery hints (mid-blob origin of the oldest blob, recovery
 //!   watermark, staged clear target) consulted before trusting blob state on startup.
@@ -69,13 +70,23 @@
 //!   and truncates newer blobs.
 //! - The newest blob may be short, since it is the normal append frontier. Recovery includes
 //!   its items.
+//! - The newest blob may be full, since a rollover creates the next blob after it seals the full
+//!   one. Recovery creates the empty tail that follows it.
 //!
 //! # Durability invariant
 //!
 //! When an append fills the tail blob, the journal rolls over: it seals the full blob, starts an
-//! fsync of it, and opens the next blob as the new tail. Each rollover first waits for the
-//! previous rollover's fsync, so only the tail and its predecessor (the blob sealed by the last
-//! rollover) can ever hold non-durable data. Every older blob is fully durable.
+//! fsync of it, and leaves the next blob, the new tail, to be created later. Each rollover first
+//! waits for the previous rollover's fsync, so only the tail and its predecessor (the blob sealed
+//! by the last rollover) can ever hold non-durable data. Every older blob is fully durable.
+//!
+//! Creating a blob durably syncs its directory, so an append that ends exactly where a blob fills
+//! does not create the next one, and reads, snapshots, and starting a sync do not need it. An
+//! append that continues past that point creates the next blob in the same call. A pending
+//! creation starts when a caller waits for durability, through `sync`, `commit`, or the handle
+//! from `start_sync`, and that wait ends only once the blob exists or its creation has failed.
+//! The next operation that needs the blob (an append, a prune that releases blobs, a reset, or a
+//! destroy) creates it if nothing has yet, waits for it, and returns a failure to create it.
 //!
 //! A crash while one of those fsyncs is in flight can persist the blob's pages out of order, so
 //! an earlier page may be lost while later pages, including a valid last page, survive. Sizing a
@@ -160,7 +171,7 @@ use crate::{
 use bytes::Bytes;
 use commonware_codec::{CodecFixedShared, Copying, DecodeExt as _, ReadExt as _, Viewing};
 use commonware_runtime::{
-    Blob as RBlob, Buf, Handle, IoBuf, ReadOptions, Removal,
+    Blob as RBlob, Buf, Error as RError, Handle, IoBuf, ReadOptions, Removal,
     buffer::paged::{CacheRef, Recovery as PagedRecovery, Sealed},
 };
 use commonware_utils::{Cached, Widen, futures::try_join_all};
@@ -1262,6 +1273,15 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
         Ok((self, handle))
     }
 
+    /// Return a handle that completes with `sync` once the creation of a tail that a rollover
+    /// left pending has also finished. See [Writable::drive_tail].
+    pub(super) fn drive_tail(
+        &self,
+        sync: impl Future<Output = Result<(), RError>> + Send + 'static,
+    ) -> Handle<()> {
+        self.blobs.drive_tail(sync)
+    }
+
     /// See [Journal::start_sync].
     pub(crate) async fn start_sync(self: Box<Self>) -> Result<(Box<Self>, Handle<()>), Error> {
         self.metrics.start_sync_calls.inc();
@@ -1272,7 +1292,9 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
         let (journal, watermark) = journal.start_watermark_sync(size).await?;
 
         // Completion requires the data and any watermark advance this call started to be durable.
-        let handle = Handle::from_future(async move {
+        // Only this handle drives a pending tail creation, so the barrier's own polls of the data
+        // sync cannot start it inside this call.
+        let handle = journal.drive_tail(async move {
             data.await?;
             watermark.await
         });
@@ -1286,7 +1308,7 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
         let size = self.retained.end;
         let (blobs, handle) = self.blobs.start_sync().await?;
         self.blobs = blobs;
-        handle.await?;
+        self.drive_tail(handle).await?;
         self.barrier.mark_durable(size);
         Ok(self)
     }
@@ -1300,7 +1322,7 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
         let size = self.retained.end;
         let (blobs, handle) = self.blobs.start_sync().await?;
         self.blobs = blobs;
-        handle.await?;
+        self.drive_tail(handle).await?;
         self.barrier.mark_durable(size);
 
         // Publish the durable prefix as the recovery watermark. A mid-blob boundary hint locates
@@ -1591,8 +1613,8 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
         self.blobs.wait_for_removals().await
     }
 
-    /// Wait for every started sync of the data and the checkpoint to complete, surfacing a
-    /// failure without changing storage.
+    /// Wait for every started sync of the data and the checkpoint and for the tail's creation,
+    /// surfacing a failure before anything else changes storage.
     pub(super) async fn wait_for_sync(mut self) -> Result<Self, Error> {
         self.blobs = self.blobs.wait_for_sync().await?;
         self.checkpoint.wait_for_sync().await?;
@@ -1611,10 +1633,10 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(), Error>>,
     {
-        // A failed deletion surfaces before anything else, so a destroy reporting it leaves the
-        // journal to reopen as it was. A failed checkpoint sync must surface before any data is
-        // removed, since the surviving checkpoint would otherwise acknowledge items the removed
-        // blobs no longer back.
+        // A failed deletion surfaces before anything else, including the creation of a pending
+        // tail, so a destroy reporting it leaves the journal to reopen as it was. A failed
+        // checkpoint sync must surface before any data is removed, since the surviving checkpoint
+        // would otherwise acknowledge items the removed blobs no longer back.
         self.blobs.wait_for_removals().await?;
         let mut journal = self.wait_for_sync().await?;
 
@@ -1775,7 +1797,8 @@ impl<E: Context, A: CodecFixedShared> Journal<E, A> {
         Ok(self)
     }
 
-    /// Wait for every started sync to complete, surfacing a failure without changing storage.
+    /// Wait for every started sync and for the pending creation of the next blob, which can create
+    /// it. A failure surfaces before anything else changes storage.
     pub(crate) async fn wait_for_sync(self) -> Result<Self, Error> {
         Ok(Self(Box::new(self.0.wait_for_sync().await?)))
     }
@@ -1783,8 +1806,10 @@ impl<E: Context, A: CodecFixedShared> Journal<E, A> {
     /// Durably persists the current state of the structure.
     ///
     /// Does not advance the recovery watermark, so reopen may replay entries above it. Use
-    /// `sync()` to advance the watermark and to ensure that a crash after this call needs no
-    /// recovery, except for storage an earlier prune released whose deletion the crash interrupts.
+    /// `sync()` to advance the watermark so that a reopen after a crash replays no entry.
+    ///
+    /// After an append fills a blob, this also waits for the next blob's creation and does not
+    /// report its failure. The next operation that needs that blob, such as an append, returns it.
     pub async fn commit(mut self) -> Result<Self, Error> {
         self.0 = self.0.commit().await?;
         Ok(self)
@@ -1801,13 +1826,19 @@ impl<E: Context, A: CodecFixedShared> Journal<E, A> {
     /// starts a new one, so it can start and complete its data sync while an earlier call's
     /// watermark sync is pending. It does not wait for a pending rollover fsync: the returned
     /// handle joins it, so an earlier call's handle may still be pending when this call returns.
-    /// Reads proceed while the returned handle is pending, and appends proceed while they fit in
-    /// the write buffer.
+    /// Reads proceed while the returned handle is pending. Appends proceed while they fit in the
+    /// write buffer, except that the first append after a blob fills waits for the next blob's
+    /// creation.
     ///
     /// The handle covers this call's data sync and only a watermark sync this call starts. If an
     /// earlier call already staged the watermark this call selects, this call starts no watermark
     /// sync, and its handle can resolve before that watermark is durable. The data it covers is
     /// still durable. Only the bound on startup recovery lags.
+    ///
+    /// After an append fills a blob, polling the returned handle also creates the next blob, so
+    /// that a later append does not wait. The handle completes, and reports a failed sync, only
+    /// once that creation has finished, and it does not report a failed creation. A caller that
+    /// never polls the handle leaves the creation to the next operation that needs that blob.
     ///
     /// Flush errors are returned directly. Dropping the handle does not cancel the sync or lose its
     /// failure: a later operation reports it, no later than the next [Self::sync].
@@ -1817,11 +1848,14 @@ impl<E: Context, A: CodecFixedShared> Journal<E, A> {
         Ok((self, handle))
     }
 
-    /// Durably persist the current state of the structure, ensuring no recovery is required in the
-    /// event of a crash following this call, except for storage an earlier prune released whose
-    /// deletion the crash interrupts (see [Self::prune]).
+    /// Durably persist the current state of the structure, so that a reopen after a crash
+    /// following this call replays no entry.
     ///
     /// Advances the recovery watermark to the current size.
+    ///
+    /// After an append fills a blob, this also waits for the next blob's creation and does not
+    /// report its failure. The next operation that needs that blob, such as an append, returns it,
+    /// and a reopen creates the blob.
     pub async fn sync(mut self) -> Result<Self, Error> {
         self.0 = self.0.sync().await?;
         Ok(self)
@@ -2506,7 +2540,7 @@ impl<E: crate::Context, A: CodecFixedShared> Inner<E, A> {
         Some(self.blobs.oldest_blob_index())
     }
 
-    /// Test helper: Get the newest blob from the blob store.
+    /// Test helper: Get the index of the tail blob. A rollover may not have created that blob yet.
     pub(crate) fn test_newest_blob(&self) -> Option<u64> {
         Some(self.blobs.tail_blob_index())
     }
@@ -3472,23 +3506,22 @@ mod tests {
                 .unwrap(),
             );
 
-            // Filling the first blob seals it and starts its sync. The next start_sync syncs
-            // the fresh tail.
+            // Filling the first blob seals it and starts its sync. Its successor is still being
+            // created, so the next start_sync has no tail to sync.
             (journal, _) = journal.append_many(Many::Flat(&[1, 2, 3])).await.unwrap();
             let (mut journal, h1) = journal.start_sync().await.unwrap();
 
-            // Fail the sealed blob's sync and let the tail sync land.
+            // Fail the sealed blob's sync, the only one pending.
             next_pending_sync(&pending)
                 .release
                 .send(Err(RuntimeError::Io(
                     std::io::Error::other("injected sync failure").into(),
                 )))
                 .unwrap();
-            release_pending_syncs(&pending);
             assert!(h1.await.is_err());
 
-            // The failed sync proves nothing. The next call succeeds because the tail sync
-            // landed, but it must not advance the watermark past the lost blob.
+            // The failed sync proves nothing. The next call succeeds because it does not wait for
+            // the sealed blob's sync, but it must not advance the watermark past the lost blob.
             assert_eq!(journal.barrier.boundary(), 0);
             let (mut journal, h2) = journal.start_sync().await.unwrap();
             assert_eq!(journal.recovery_watermark(), 0);
@@ -3852,7 +3885,8 @@ mod tests {
         Predecessor,
     }
 
-    /// A failed sync nobody observed prevents data blob creation and removal.
+    /// A failed sync nobody observed surfaces before the journal seals or removes a data blob. The
+    /// successor of a sealed blob is created whether or not that blob's own sync succeeded.
     #[rstest::rstest]
     #[test_traced]
     fn test_fixed_dropped_failed_start_sync_blocks_blob_changes(
@@ -3877,26 +3911,29 @@ mod tests {
 
             // Fail a sync without observing it: either the tail's started sync, whose handle is
             // dropped, or the sync started by the rollover that seals the first blob.
-            let blobs = match failed {
+            match failed {
                 FailedSync::Tail => {
                     (journal, _) = journal.append(&0).await.unwrap();
                     fail_syncs(probability!(1.0));
                     let handle;
                     (journal, handle) = journal.start_sync().await.unwrap();
                     drop(handle);
-                    1
                 }
                 FailedSync::Predecessor => {
                     (journal, _) = journal.append_many(Many::Flat(&[0, 1])).await.unwrap();
                     fail_syncs(probability!(1.0));
                     (journal, _) = journal.append(&2).await.unwrap();
-                    2
                 }
-            };
+            }
             fail_syncs(probability!(0.0));
 
-            // The failure must surface before the operation changes the data blob namespace.
-            // Clearing may persist its checkpoint intent before reaching this boundary.
+            // The failure must surface before the operation seals or removes a data blob.
+            // Clearing may persist its checkpoint intent before reaching this boundary. An append
+            // after a rollover first creates the sealed blob's successor.
+            let blobs = match (&failed, &boundary) {
+                (FailedSync::Predecessor, Boundary::Rollover) => 2,
+                _ => 1,
+            };
             let size = journal.size();
             let result = match boundary {
                 Boundary::Rollover => journal
