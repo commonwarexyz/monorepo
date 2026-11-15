@@ -76,6 +76,8 @@ stability_scope!(BETA {
     pub mod utils;
     pub use utils::*;
 
+    pub use storage::Removal;
+
     pub mod telemetry;
 
     /// Runtime-owned layout of a [`Blob`].
@@ -799,20 +801,27 @@ stability_scope!(BETA {
         ///
         /// If no `name` is provided, the entire partition is removed.
         ///
-        /// An Ok result indicates the blob is durably removed.
+        /// An Ok result indicates the blob is durably removed. It does not indicate that the
+        /// blob's physical resources have been reclaimed (see Reclamation below).
         ///
         /// # Read-after-remove
         ///
         /// Removal unlinks the blob's name but does not invalidate previously opened handles:
         /// they remain fully readable until dropped, whether the blob was removed by name or by
-        /// removing its entire partition. This includes bytes written but never synced. Physical
-        /// resources are reclaimed once the last handle is dropped.
+        /// removing its entire partition. This includes bytes written but never synced.
         ///
         /// Re-opening a removed blob's name creates a new, independent blob; handles opened
         /// before the removal continue to observe the removed blob's contents.
         ///
         /// Mutating a removed blob (e.g. via [`Blob::write_at`], [`Blob::resize`], or
         /// [`Blob::sync`]) is unspecified: implementations may succeed or return an error.
+        ///
+        /// # Reclamation
+        ///
+        /// A removed blob keeps its physical resources at least until its last handle is
+        /// dropped. An implementation may finish reclaiming them after the removal has
+        /// returned, so a successful removal does not mean the blob's space is available
+        /// again.
         fn remove(
             &self,
             partition: &str,
@@ -822,6 +831,89 @@ stability_scope!(BETA {
         /// Return all blobs in a given partition.
         fn scan(&self, partition: &str)
         -> impl Future<Output = Result<Vec<Vec<u8>>, Error>> + Send;
+
+        /// Submit a batch removing each `(partition, name)` blob in order, returning once it is
+        /// queued with a [Removal] that completes once every blob is removed or one removal has
+        /// failed.
+        ///
+        /// Each removal is durable before the next begins, so a crash leaves a prefix of
+        /// `removals` removed. A failure stops the batch, and the [Removal] reports it. A
+        /// [Removal] that reports success means every removal of the batch is durable, so an
+        /// implementation over a file system must not complete it on unlink alone. The removals
+        /// run whether or not the [Removal] is polled, and dropping it does not cancel them.
+        ///
+        /// As with [Self::remove], the [Removal] may complete before the blobs' physical
+        /// resources are reclaimed.
+        ///
+        /// The `(partition, name)` pairs of a batch must be distinct. A repeated pair normally
+        /// fails the batch with [Error::BlobMissing] at its second removal, but if the blob is
+        /// created again in between, that removal deletes the new blob. An empty batch names no
+        /// partition and
+        /// removes nothing. It completes with `after`'s result, so it acts as a barrier for that
+        /// lineage.
+        ///
+        /// A batch naming an invalid partition (see Partition Names) fails at submission. Its
+        /// [Removal] reports [Error::PartitionNameInvalid] without waiting for `after`, and no
+        /// blob of the batch is removed.
+        ///
+        /// # Ordering
+        ///
+        /// Directory operations on one partition submitted through one storage instance
+        /// ([Self::open_versioned], [Self::scan], [Self::remove], and [Self::start_remove_many])
+        /// execute in submission order. A batch naming several partitions is ordered in each of
+        /// them, and operations on different partitions are ordered only through `after`. An
+        /// implementation may order more strictly.
+        ///
+        /// This method submits its batch before it returns, so an operation whose call begins
+        /// after the return observes the whole batch in every partition it names. Other operations
+        /// are submitted when they begin waiting for their turn, which may be later than their
+        /// first poll, so across tasks only an operation started after another call has returned
+        /// is ordered after it. An implementation may submit a batch's removals one at a time, as
+        /// the default does, so an operation overlapping a pending call may observe part of the
+        /// batch.
+        ///
+        /// # Shutdown
+        ///
+        /// A batch still waiting for its turn when the runtime shuts down may be abandoned, leaving
+        /// its blobs in place as a crash would. A batch whose call has returned its [Removal] and
+        /// that has started completes before shutdown finishes. A call dropped before it returns,
+        /// such as one in a task aborted at shutdown, may leave a prefix of its batch removed and
+        /// the rest in place. A process that needs the removals before it exits awaits the
+        /// [Removal].
+        ///
+        /// # Lineage
+        ///
+        /// When `after` is given, the batch waits for it before removing anything, removes nothing
+        /// unless it completed successfully, and otherwise fails with its error. `after` may come
+        /// from batches submitted through this or another storage instance, but the batches it
+        /// covers must not depend on this one. While `after` is pending, this batch waits, and
+        /// later directory operations through this instance may wait behind it.
+        ///
+        /// The default implementation checks every partition name, waits for `after`, then
+        /// removes each blob with [Self::remove] before returning a finished [Removal].
+        #[allow(clippy::async_yields_async)]
+        fn start_remove_many(
+            &self,
+            removals: Vec<(String, Vec<u8>)>,
+            after: Option<Removal>,
+        ) -> impl Future<Output = Removal> + Send {
+            async move {
+                if let Err(error) = crate::storage::validate_removals(&removals) {
+                    return Removal::ready(Err(error));
+                }
+                let result = async {
+                    if let Some(after) = after {
+                        after.await?;
+                    }
+                    for (partition, name) in removals {
+                        self.remove(&partition, Some(&name)).await?;
+                    }
+                    Ok(())
+                }
+                .await;
+                Removal::ready(result)
+            }
+        }
     }
 
     /// Options that alter one [`Blob::read_at`], [`Blob::read_at_buf`], or [`Blob::read_many`]
@@ -1794,13 +1886,15 @@ mod tests {
         });
     }
 
+    /// `counts_batches` is set for runtimes whose context forwards
+    /// [Storage::start_remove_many] to storage that counts removal batches.
     #[rstest]
-    #[case::deterministic(deterministic::Runner::default())]
-    #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
-    fn test_storage_operations<R: Runner>(#[case] runner: R)
+    #[case::deterministic(deterministic::Runner::default(), false)]
+    #[case::tokio(tokio::Runner::default(), true)]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default(), true))]
+    fn test_storage_operations<R: Runner>(#[case] runner: R, #[case] counts_batches: bool)
     where
-        R::Context: Storage,
+        R::Context: Storage + Metrics,
     {
         runner.start(|context| async move {
             let partition = "test_partition";
@@ -1869,6 +1963,34 @@ mod tests {
                 .await
                 .expect("Failed to scan partition");
             assert!(!blobs.contains(&name.to_vec()));
+
+            // Remove a batch of blobs and keep the one it does not name
+            for name in [b"blob_a", b"blob_b", b"blob_c"] {
+                drop(
+                    context
+                        .open(partition, name)
+                        .await
+                        .expect("Failed to open blob"),
+                );
+            }
+            let batch = vec![
+                (partition.to_string(), b"blob_a".to_vec()),
+                (partition.to_string(), b"blob_c".to_vec()),
+            ];
+            context
+                .start_remove_many(batch, None)
+                .await
+                .await
+                .expect("Failed to remove batch");
+            let blobs = context
+                .scan(partition)
+                .await
+                .expect("Failed to scan partition");
+            assert_eq!(blobs, vec![b"blob_b".to_vec()]);
+            if counts_batches {
+                let encoded = context.encode();
+                assert!(encoded.contains("removals_completed_total 1"), "{encoded}");
+            }
 
             // Remove the partition
             context
