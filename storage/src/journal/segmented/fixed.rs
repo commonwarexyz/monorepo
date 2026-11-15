@@ -26,7 +26,7 @@ use super::manager::{
 use crate::journal::{Error, decode_sync};
 use commonware_codec::{CodecFixed, CodecFixedShared, Copying, DecodeExt as _, ReadExt as _};
 use commonware_runtime::{
-    Blob, Error as RError, Handle, Metrics, ReadOptions, Storage,
+    Blob, Error as RError, Handle, Metrics, ReadOptions, Removal, Storage,
     buffer::paged::{CacheRef, Replay as BlobReplay, Writer},
 };
 use commonware_utils::NZUsize;
@@ -396,6 +396,16 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Inner<E, A> {
         Ok((self, pruned))
     }
 
+    /// See [Journal::release].
+    async fn release(
+        mut self: Box<Self>,
+        min: u64,
+    ) -> Result<(Box<Self>, Vec<(String, Vec<u8>)>), Error> {
+        let (manager, removals) = self.manager.release(min).await?;
+        self.manager = manager;
+        Ok((self, removals))
+    }
+
     /// See [Journal::pruned].
     const fn pruned(&self, section: u64) -> bool {
         self.manager.pruned(section)
@@ -594,6 +604,11 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Journal<E, A> {
     /// nothing: [Recovery::finish] durably truncates `section` to `size` bytes and removes every
     /// later section without opening it. Every blob name in the partition must still decode as a
     /// section number, including those of later sections.
+    ///
+    /// A prune can return before storage deletes the sections it released (see [Self::prune]),
+    /// and a released section that a crash leaves in storage may not pass this validation. A
+    /// checkpoint taken after a prune must therefore be published only once [Self::removals] has
+    /// reported success for it.
     pub async fn preflight_restore(
         context: E,
         cfg: Config,
@@ -680,11 +695,50 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Journal<E, A> {
         Ok(self)
     }
 
-    /// Prune all sections less than `min`. Returns true if any were pruned.
+    /// Prune all sections less than `min`. Returns true if any were pruned. Deletion of the
+    /// pruned sections may continue after this call returns, on the terms of
+    /// [Mutable::prune](crate::journal::contiguous::Mutable::prune). A deletion failure
+    /// surfaces from [Self::removals] and from the next prune, [Self::sync], [Self::start_sync],
+    /// [Self::sync_all], [Self::clear], or [Self::destroy].
     pub async fn prune(mut self, min: u64) -> Result<(Self, bool), Error> {
         let (inner, pruned) = self.0.prune(min).await?;
         self.0 = inner;
         Ok((self, pruned))
+    }
+
+    /// A [Removal] that completes once every section released by an earlier prune is deleted.
+    pub fn removals(&self) -> Removal {
+        self.0.manager.removals()
+    }
+
+    /// Wait until every section released by an earlier prune is deleted, surfacing a deletion
+    /// failure.
+    pub async fn wait_for_removals(&self) -> Result<(), Error> {
+        self.0.manager.wait_for_removals().await
+    }
+
+    /// Prune like [Self::prune], returning the released sections' deletions for a caller that
+    /// submits them together with another journal's.
+    pub(crate) async fn release(
+        mut self,
+        min: u64,
+    ) -> Result<(Self, Vec<(String, Vec<u8>)>), Error> {
+        let (inner, removals) = self.0.release(min).await?;
+        self.0 = inner;
+        Ok((self, removals))
+    }
+
+    /// Submit deletions to storage, recording their completion.
+    pub(crate) async fn submit_removals(
+        &mut self,
+        removals: Vec<(String, Vec<u8>)>,
+    ) -> Result<(), Error> {
+        self.0.manager.submit_removals(removals).await
+    }
+
+    /// Return the failure of a submitted deletion that already finished, without waiting.
+    pub(crate) fn check_removals(&self) -> Result<(), Error> {
+        self.0.manager.check_removals()
     }
 
     /// Returns true when `section` is below the prune floor.
@@ -1117,7 +1171,7 @@ mod tests {
         journal::{
             SYNC_READ_STACK_SIZE,
             segmented::manager::tests::{
-                BoundedOpen, FaultedContext, check_interrupted_bounded_open,
+                BoundedOpen, FaultedContext, check_interrupted_bounded_open, stored_sections,
             },
         },
         utils::codec::View,
@@ -2169,6 +2223,29 @@ mod tests {
             assert_eq!(item, test_digest(3));
 
             journal.destroy().await.expect("failed to destroy");
+        });
+    }
+
+    /// A prune deletes the sections it releases once its removals complete.
+    #[test_traced]
+    fn test_segmented_fixed_prune_deletes_released_sections() {
+        deterministic::Runner::default().start(|context| async move {
+            let cfg = test_cfg();
+            let mut journal = init_journal(context.child("storage"), cfg.clone())
+                .await
+                .expect("failed to init");
+            for section in 1u64..=4 {
+                (journal, _) = journal
+                    .append(section, &test_digest(section))
+                    .await
+                    .expect("failed to append");
+            }
+            let journal = journal.sync_all().await.expect("failed to sync");
+
+            let (journal, pruned) = journal.prune(3).await.expect("failed to prune");
+            assert!(pruned);
+            journal.removals().await.expect("failed to delete");
+            assert_eq!(stored_sections(&context, &cfg.partition).await, vec![3, 4]);
         });
     }
 

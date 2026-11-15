@@ -48,7 +48,7 @@ use commonware_runtime::buffer::Snapshot;
     commonware_macros::stability(ALPHA)
 )]
 use commonware_runtime::{Blob, ReadOptions, Storage};
-use commonware_runtime::{BufMut, Error as RError, Handle};
+use commonware_runtime::{BufMut, Error as RError, Handle, Removal};
 use std::{collections::BTreeMap, num::NonZeroUsize};
 #[commonware_macros::stability(ALPHA)]
 use std::{iter, ops::Range, sync::Arc};
@@ -475,6 +475,16 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
         Ok((self, pruned))
     }
 
+    /// See [Glob::release].
+    async fn release(
+        mut self: Box<Self>,
+        min: u64,
+    ) -> Result<(Box<Self>, Vec<(String, Vec<u8>)>), Error> {
+        let (manager, removals) = self.manager.release(min).await?;
+        self.manager = manager;
+        Ok((self, removals))
+    }
+
     /// See [Glob::pruned].
     const fn pruned(&self, section: u64) -> bool {
         self.manager.pruned(section)
@@ -630,11 +640,36 @@ impl<E: Context, V: CodecShared> Glob<E, V> {
         self.0.size(section)
     }
 
-    /// Prune sections before min.
+    /// Prune sections before min. Deletion of the pruned sections may continue after this call
+    /// returns, on the terms of [Mutable::prune](crate::journal::contiguous::Mutable::prune).
+    /// A deletion failure surfaces from [Self::removals] and from the next prune, [Self::sync],
+    /// [Self::start_sync], [Self::sync_all], [Self::remove_section], or [Self::destroy].
     pub async fn prune(mut self, min: u64) -> Result<(Self, bool), Error> {
         let (inner, pruned) = self.0.prune(min).await?;
         self.0 = inner;
         Ok((self, pruned))
+    }
+
+    /// A [Removal] that completes once every section released by an earlier prune is deleted.
+    pub fn removals(&self) -> Removal {
+        self.0.manager.removals()
+    }
+
+    /// Wait until every section released by an earlier prune is deleted, surfacing a deletion
+    /// failure.
+    pub async fn wait_for_removals(&self) -> Result<(), Error> {
+        self.0.manager.wait_for_removals().await
+    }
+
+    /// Prune like [Self::prune], returning the released sections' deletions for a caller that
+    /// submits them together with another journal's.
+    pub(crate) async fn release(
+        mut self,
+        min: u64,
+    ) -> Result<(Self, Vec<(String, Vec<u8>)>), Error> {
+        let (inner, removals) = self.0.release(min).await?;
+        self.0 = inner;
+        Ok((self, removals))
     }
 
     /// Returns true when `section` is below the prune floor.
@@ -777,6 +812,7 @@ pub async fn corrupt_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::journal::segmented::manager::tests::stored_sections;
     use commonware_codec::Encode as _;
     use commonware_macros::test_traced;
     use commonware_runtime::{
@@ -1629,6 +1665,29 @@ mod tests {
             assert_eq!(glob.sections().collect::<Vec<_>>(), [3, 4, 5]);
 
             glob.destroy().await.expect("Failed to destroy");
+        });
+    }
+
+    /// A prune deletes the sections it releases once its removals complete.
+    #[test_traced]
+    fn test_glob_prune_deletes_released_sections() {
+        deterministic::Runner::default().start(|context| async move {
+            let cfg = test_cfg();
+            let mut glob: Glob<_, u64> = init_glob(context.child("storage"), cfg.clone())
+                .await
+                .expect("Failed to init glob");
+            for section in 1..=4 {
+                (glob, _, _) = glob
+                    .append(section, &section)
+                    .await
+                    .expect("Failed to append");
+            }
+            let glob = glob.sync_all().await.expect("Failed to sync");
+
+            let (glob, pruned) = glob.prune(3).await.expect("Failed to prune");
+            assert!(pruned);
+            glob.removals().await.expect("Failed to delete");
+            assert_eq!(stored_sections(&context, &cfg.partition).await, vec![3, 4]);
         });
     }
 
