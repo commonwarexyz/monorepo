@@ -98,6 +98,12 @@
 //! restart, a `put` below a previously pruned `section` is stored and readable until a later
 //! `prune` covers it.
 //!
+//! Deletion of pruned sections may continue after `prune` returns. Once [Archive::removals]
+//! completes successfully the sections are durably removed, and the runtime may reclaim their
+//! space later. A restart after a crash or a shutdown that leaves the deletion
+//! unfinished indexes the remaining pruned sections again, so their entries are readable until a
+//! later `prune` covers them.
+//!
 //! ## Index Cleanup
 //!
 //! Pruning a `section` drops its in-memory state and removes its records' handles from the key
@@ -237,14 +243,14 @@ mod tests {
         Blob as _, Error as RError, Metrics as _, ReadOptions, Runner, Spawner as _, Storage as _,
         Supervisor as _, WriteOptions, deterministic,
         mocks::{
-            DelayedSyncContext, MutationFaultContext, MutationFaults, PendingSyncs,
-            drive_pending_syncs, fail_pending_syncs, release_next_pending_syncs,
+            DeferredRemoveContext, DelayedSyncContext, MutationFaultContext, MutationFaults,
+            PendingSyncs, drive_pending_syncs, fail_pending_syncs, release_next_pending_syncs,
             release_pending_syncs,
         },
         telemetry::metrics::has_metric_value,
     };
     use commonware_utils::{
-        NZU16, NZU64, NZUsize,
+        NZU16, NZU64, NZUsize, probability,
         sequence::{FixedBytes, U64},
     };
     use rand::RngExt as _;
@@ -2090,6 +2096,70 @@ mod tests {
             assert_eq!(archive.get(Identifier::Index(0)).await.unwrap(), Some(10));
             assert_eq!(archive.get(Identifier::Index(1)).await.unwrap(), Some(20));
             assert_eq!(archive.get(Identifier::Index(2)).await.unwrap(), Some(30));
+        });
+    }
+
+    /// A prune that changes nothing still reports an earlier deletion failure.
+    #[test_traced]
+    fn test_noop_prune_reports_failed_removal() {
+        deterministic::Runner::default().start(|context| async move {
+            let cfg = test_config("noop-failure", NZU64!(2), FourCap);
+            let mut archive = Archive::init(context.child("archive"), cfg).await.unwrap();
+            for i in 0..8u64 {
+                archive = archive
+                    .put(i, test_key(&format!("k{i}")), &(i as i32))
+                    .await
+                    .unwrap();
+            }
+            let archive = archive.sync().await.unwrap();
+            context.storage_fault_config().write().remove_rate = Some(probability!(1.0));
+            let archive = archive.prune(4).await.unwrap();
+            *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+            assert!(archive.removals().await.is_err());
+            assert!(matches!(
+                archive.prune(4).await,
+                Err(Error::Journal(JournalError::Removal(_)))
+            ));
+        });
+    }
+
+    /// After a prune that changes nothing, the archive's removals complete once earlier prunes'
+    /// deletions do.
+    #[test_traced]
+    fn test_noop_prune_removals_cover_earlier_removals() {
+        deterministic::Runner::default().start(|context| async move {
+            let (context, removes) = DeferredRemoveContext::new(context);
+            let cfg = test_config("noop-drive", NZU64!(2), FourCap);
+            let mut archive = Archive::init(context.child("archive"), cfg.clone())
+                .await
+                .unwrap();
+            for i in 0..8u64 {
+                archive = archive
+                    .put(i, test_key(&format!("k{i}")), &(i as i32))
+                    .await
+                    .unwrap();
+            }
+            let archive = archive.sync().await.unwrap();
+            let before = context
+                .inner
+                .scan(&cfg.value_partition)
+                .await
+                .unwrap()
+                .len();
+            let archive = archive.prune(4).await.unwrap();
+            let archive = archive.prune(4).await.unwrap();
+            let mut noop = Box::pin(archive.removals());
+            assert!(futures::FutureExt::now_or_never(noop.as_mut()).is_none());
+            removes.release(&context.inner).await;
+            noop.await.unwrap();
+            let after = context
+                .inner
+                .scan(&cfg.value_partition)
+                .await
+                .unwrap()
+                .len();
+            assert_eq!(after, before - 2);
+            archive.destroy().await.unwrap();
         });
     }
 
