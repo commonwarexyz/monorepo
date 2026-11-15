@@ -28,7 +28,7 @@ use commonware_cryptography::{Digest, DigestOf, Hasher};
 use commonware_macros::boxed;
 use commonware_parallel::Strategy;
 use commonware_runtime::{
-    Handle,
+    Handle, Removal,
     telemetry::metrics::{
         Counter, Gauge, GaugeExt as _, MetricsExt as _,
         histogram::{ScopedTimer, Timed},
@@ -614,6 +614,9 @@ where
     /// uncommitted operations are not guaranteed to survive. A reopened database may start at the
     /// oldest operation the log still stores, below `prune_loc`.
     ///
+    /// Deletion of the released storage may continue after this call returns (see
+    /// [`Self::wait_for_removals`]).
+    ///
     /// `prune_loc` must be at most [`Self::sync_boundary`]: the ops log's lower bound must not
     /// advance past the point where the grafting overlay has been pruned. The bitmap and grafted
     /// tree advance to `prune_loc` rounded down to a chunk boundary and never move backwards.
@@ -667,6 +670,19 @@ where
         self.any.update_metrics();
         self.update_metrics();
         Ok(self)
+    }
+
+    /// A [Removal] that completes once the storage released by every earlier prune is deleted.
+    /// Deletion may continue after a prune returns. Opening the database resumes a deletion that
+    /// a crash or a shutdown interrupted, and the [Removal] covers it as well.
+    pub fn removals(&self) -> Removal {
+        self.any.removals()
+    }
+
+    /// Wait until the storage released by every earlier prune is deleted, surfacing a deletion
+    /// failure.
+    pub async fn wait_for_removals(&self) -> Result<(), Error<F>> {
+        self.any.wait_for_removals().await
     }
 
     /// Sync the metadata to disk.
@@ -1314,7 +1330,7 @@ mod tests {
     use commonware_parallel::Sequential;
     use commonware_runtime::{
         Error as RuntimeError, Runner as _, Storage as _, Supervisor as _, deterministic,
-        mocks::{MutationFaultContext, MutationFaults},
+        mocks::{DeferredRemoveContext, MutationFaultContext, MutationFaults},
         reschedule,
     };
     use commonware_utils::{NZU64, bitmap::Prunable as PrunableBitMap, probability};
@@ -1484,6 +1500,17 @@ mod tests {
     type MmrDb = fixed::Db<
         mmr::Family,
         deterministic::Context,
+        sha256::Digest,
+        sha256::Digest,
+        Sha256,
+        OneCap,
+        32,
+        commonware_parallel::Sequential,
+    >;
+    /// [MmrDb] over storage whose deletions park until a test releases them.
+    type DeferredMmrDb = fixed::Db<
+        mmr::Family,
+        DeferredRemoveContext<deterministic::Context>,
         sha256::Digest,
         sha256::Digest,
         Sha256,
@@ -2108,6 +2135,43 @@ mod tests {
         }
         db.assert_exact().await;
         db.destroy().await.unwrap();
+    }
+
+    /// A destroy waiting on a deletion that fails reports it before removing anything, so the
+    /// database reopens as it was.
+    #[test_traced]
+    fn test_destroy_reports_pending_removal_failure() {
+        deterministic::Runner::default().start(|ctx| async move {
+            let partition = "destroy-pending-failure";
+            let (context, removes) = DeferredRemoveContext::new(ctx.child("deferred"));
+            let db = DeferredMmrDb::init(context, fixed_config::<OneCap>(partition), None)
+                .await
+                .unwrap();
+            let db = populate_fixed_db::<mmr::Family, _>(db, 0, 512).await;
+            let db = populate_fixed_db::<mmr::Family, _>(db, 0, 512).await;
+            let boundary = db.sync_boundary();
+            let db = db.prune(boundary).await.unwrap();
+            assert!(!removes.is_empty());
+            let root = db.root();
+            let destroy = db.destroy();
+            futures::pin_mut!(destroy);
+            assert!(futures::poll!(&mut destroy).is_pending());
+
+            // Fail the deletion once the destroy waits on it.
+            ctx.storage_fault_config().write().remove_rate = Some(probability!(1.0));
+            removes.release(&ctx).await;
+            *ctx.storage_fault_config().write() = deterministic::FaultConfig::default();
+            assert!(matches!(
+                destroy.await,
+                Err(Error::Journal(crate::journal::Error::Removal(_)))
+            ));
+
+            let db = MmrDb::init(ctx.child("reopen"), fixed_config::<OneCap>(partition), None)
+                .await
+                .unwrap();
+            assert_eq!(db.root(), root);
+            db.destroy().await.unwrap();
+        });
     }
 
     /// A proportional rewrite of every key leaves its prune recoverable when dropped between the

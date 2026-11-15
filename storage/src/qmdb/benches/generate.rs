@@ -40,8 +40,8 @@ fn store_cases() -> &'static [(u64, u64)] {
     }
 }
 
-/// Benchmark a populated database: generate data, prune, sync. Returns elapsed time (excluding
-/// destroy).
+/// Benchmark a populated database: generate data, prune, sync, and wait for the pruned storage to
+/// be deleted. Returns elapsed time (excluding destroy).
 #[boxed]
 async fn bench_db<F: Family, C: DbAny<Family = F, Key = Digest>>(
     db: C,
@@ -66,6 +66,7 @@ async fn bench_db<F: Family, C: DbAny<Family = F, Key = Digest>>(
     let boundary = db.sync_boundary();
     let db = db.prune(boundary).await.unwrap();
     let db = db.sync().await.unwrap();
+    db.wait_for_removals().await.unwrap();
     let elapsed = start.elapsed();
     db.destroy().await.unwrap();
     elapsed
@@ -172,6 +173,7 @@ fn bench_store_generate(c: &mut Criterion) {
                         let floor = db.inactivity_floor();
                         let db = db.prune(floor).await.unwrap();
                         let db = db.sync().await.unwrap();
+                        db.wait_for_removals().await.unwrap();
                         total += start.elapsed();
                         db.destroy().await.unwrap();
                     }

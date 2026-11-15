@@ -278,8 +278,8 @@ fn generate(
         return;
     }
 
-    /// Time the build itself (updates + prune + sync). Opening the empty db is done by the
-    /// caller and is cheap.
+    /// Time the build itself (updates + prune + sync + deleting the pruned storage). Opening the
+    /// empty db is done by the caller and is cheap.
     #[commonware_macros::boxed]
     async fn populate<M: DbAny<Family = Mmr, Key = Digest, Value = Digest>>(
         db: M,
@@ -302,7 +302,8 @@ fn generate(
         .await;
         let boundary = db.sync_boundary();
         let db = db.prune(boundary).await.unwrap();
-        let _db = db.sync().await.unwrap();
+        let db = db.sync().await.unwrap();
+        db.wait_for_removals().await.unwrap();
         start.elapsed()
     }
 
