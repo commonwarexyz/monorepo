@@ -5744,9 +5744,9 @@ mod tests {
             let journal_cfg = journal_cfg.clone();
             let outcome = deterministic::Runner::default().start(|context| async move {
                 context.storage_fault_config().write().reorder_rate = if reorder {
-                    commonware_utils::probability!(0.75)
+                    probability!(0.75)
                 } else {
-                    commonware_utils::probability!(0.0)
+                    probability!(0.0)
                 };
 
                 // Record the digest of empty storage. A completed destroy must restore it.
