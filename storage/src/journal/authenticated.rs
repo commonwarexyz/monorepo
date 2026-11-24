@@ -5148,10 +5148,12 @@ mod tests {
                 assert_eq!(item.encode(), expected[position]);
             }
         }
+        assert!(snapshot.try_read_sync(*size - 1).is_some());
         assert!(snapshot.try_read_sync(*size).is_none());
 
-        // Historical proofs at or below the frozen size match the capture-time proof, while
-        // anything above is rejected.
+        // After the live journal is destroyed, historical proofs at or below the frozen size
+        // match the capture-time proof, while anything above is rejected.
+        journal.destroy().await.unwrap();
         let (historical, historical_ops) = snapshot
             .historical_proof(size, Location::new(5), NZU64!(5), 0)
             .await
@@ -5177,8 +5179,6 @@ mod tests {
                 .await,
             Err(Error::Merkle(merkle::Error::RangeOutOfBounds(_)))
         ));
-
-        journal.destroy().await.unwrap();
     }
 
     #[test_traced("INFO")]

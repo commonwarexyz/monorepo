@@ -658,7 +658,7 @@ pub(crate) mod tests {
         qmdb::any::ordered::fixed::test as ordered_fixed,
         translator::{OneCap, TwoCap},
     };
-    use commonware_codec::{Copying, Decode as _, DecodeExt as _, Encode as _};
+    use commonware_codec::{Copying, Decode as _, DecodeExt as _, Encode};
     use commonware_cryptography::{Sha256, sha256::Digest as ShaDigest};
     use commonware_parallel::Rayon;
     use commonware_runtime::{Runner as _, Spawner as _, Supervisor as _, deterministic};
@@ -679,6 +679,76 @@ pub(crate) mod tests {
     }
 
     fn assert_serves<S: Source>() {}
+
+    /// Requests at the commits of size `earlier` and `latest`, which a snapshot captured at
+    /// `latest` must serve as its database did at capture.
+    pub(crate) fn snapshot_requests<F: Family>(
+        earlier: Location<F>,
+        latest: Location<F>,
+    ) -> Vec<Request<F>> {
+        let start = Location::new(1);
+        [earlier, latest]
+            .into_iter()
+            .flat_map(|size| {
+                [
+                    Request::Operations {
+                        size,
+                        start,
+                        max_ops: NZU64!(4),
+                    },
+                    Request::Boundary { size, start },
+                ]
+            })
+            .collect()
+    }
+
+    /// Serve each of `requests` from `source`, returning the encoded responses.
+    pub(crate) async fn serve_encoded<S: Source<Op: Encode>>(
+        source: &S,
+        requests: &[Request<S::Family>],
+    ) -> Vec<bytes::Bytes> {
+        let mut responses = Vec::new();
+        for request in requests {
+            let (response, _) = source.serve(*request).await.unwrap();
+            responses.push(response.encode());
+        }
+        responses
+    }
+
+    /// Check that `snapshot`, captured at the commit of size `latest`, serves `expected` for
+    /// `requests`, refuses a larger size, and refuses `latest - 1`, which must not be a commit
+    /// boundary.
+    pub(crate) async fn assert_snapshot_serves<F: Family, S>(
+        snapshot: &S,
+        requests: &[Request<F>],
+        expected: &[bytes::Bytes],
+        latest: Location<F>,
+    ) where
+        S: Source<Family = F, Op: Encode, Error = qmdb::Error<F>>,
+    {
+        assert_eq!(serve_encoded(snapshot, requests).await, expected);
+        let start = Location::new(1);
+        assert!(matches!(
+            snapshot
+                .serve(Request::Boundary {
+                    size: latest + 1,
+                    start
+                })
+                .await,
+            Err(qmdb::Error::Merkle(crate::merkle::Error::RangeOutOfBounds(
+                _
+            )))
+        ));
+        assert!(matches!(
+            snapshot
+                .serve(Request::Boundary {
+                    size: latest - 1,
+                    start
+                })
+                .await,
+            Err(qmdb::Error::NotCommitBoundary(_))
+        ));
+    }
 
     /// A source that offers a fixed response sequence for one request.
     #[derive(Clone)]
