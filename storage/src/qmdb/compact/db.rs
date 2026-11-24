@@ -584,17 +584,7 @@ where
         journal.destroy().await?;
         Ok(())
     }
-}
 
-#[commonware_macros::stability(ALPHA)]
-impl<F, E, O, H, S> Db<F, E, O, H, S>
-where
-    F: Family,
-    E: Context,
-    O: Operation<F>,
-    H: Hasher,
-    S: Strategy,
-{
     /// Capture an owned immutable [`Snapshot`] of the db's latest applied state, which may not be
     /// durable yet.
     ///
@@ -604,6 +594,7 @@ where
     /// # Errors
     ///
     /// Returns an error if the capture fails, which consumes the db.
+    #[commonware_macros::stability(ALPHA)]
     pub async fn snapshot(mut self) -> Result<(Self, Snapshot<F, E, O, H, S>), Error<F>> {
         let journal = match self.storage {
             Storage::Open(mut open) => {
