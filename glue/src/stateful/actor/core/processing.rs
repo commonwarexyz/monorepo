@@ -3474,10 +3474,10 @@ mod tests {
         });
     }
 
-    /// A verification three blocks deep on a losing fork never votes `true` after the winner
-    /// applies. Without the fork's ancestors it abstains.
+    /// A verification three blocks deep on a losing fork votes `false` after the winner applies,
+    /// once its walk reaches the fork's block one above the winner.
     #[test]
-    fn finalization_abstains_on_deep_incompatible_verification() {
+    fn finalization_rejects_deep_incompatible_verification() {
         deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
             let (parent_gate, parent_started, parent_release) = application_gate();
             let (child_gate, child_started, child_release) = application_gate();
@@ -3547,14 +3547,15 @@ mod tests {
             let _ = mailbox.report(Update::Block(digested(winner), acknowledgement));
             waiter.await.expect("winning block should be acknowledged");
 
-            // The released processing is stale, and the verification starts over. Its new
-            // acquisition needs the losing parent, which this marshal cannot serve, so it never
-            // votes `true` and abstains until its caller drops it.
+            // The released processing is stale, and the verification starts over. Its new walk
+            // reaches the losing child, one above the winner, whose parent is not the winner, so
+            // it fails without asking marshal for the losing parent.
             assert!(!grandchild_release.is_closed());
             grandchild_release.send(()).unwrap();
-            context.sleep(Duration::from_millis(10)).await;
-            assert!(poll!(&mut verify_grandchild).is_pending());
-            drop(verify_grandchild);
+            assert!(
+                !verify_grandchild.await,
+                "verification on a finalized-away fork must fail",
+            );
             actor.abort();
         });
     }

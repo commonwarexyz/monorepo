@@ -1100,11 +1100,12 @@ where
     /// Collects the missing blocks between `target` and cached or applied state without forking
     /// database batches.
     ///
-    /// Returns [`PrepareBatchesError::Invalid`] if the walk reaches the anchor height without
-    /// meeting the branch anchor, or if `provider` returns a block that is not the parent at the
-    /// preceding height. Returns [`PrepareBatchesError::Incomplete`] if `provider` stops before
-    /// delivering a parent. Returns [`PrepareBatchesError::Stale`] if a finalization moves the
-    /// branch anchor during the walk, since a block the walk passed may have become the anchor.
+    /// Returns [`PrepareBatchesError::Invalid`] if the walk reaches a block one above the anchor
+    /// whose parent is not the anchor, or a block at or below the anchor height, or if `provider`
+    /// returns a block that is not the parent at the preceding height. Returns
+    /// [`PrepareBatchesError::Incomplete`] if `provider` stops before delivering a parent. Returns
+    /// [`PrepareBatchesError::Stale`] if a finalization moves the branch anchor during the walk,
+    /// since a block the walk passed may have become the anchor.
     ///
     /// Each parent is requested under `target`'s round. Once marshal's processed round floor
     /// covers that round, every ancestor of `target` is processed or can never be finalized.
@@ -1153,6 +1154,18 @@ where
                     branch_height = anchor.height.get(),
                     branch_anchor = ?anchor.digest,
                     "ancestry reached stale state at or below anchor height"
+                );
+                return Err(PrepareBatchesError::Invalid);
+            }
+
+            // The anchor is finalized, so a block one above it descends from a losing fork unless
+            // the anchor is its parent.
+            if cursor_height.previous() == Some(anchor.height) && cursor.parent() != anchor.digest {
+                debug!(
+                    ?target_digest,
+                    cursor = ?cursor.digest(),
+                    branch_anchor = ?anchor.digest,
+                    "ancestry leaves the branch just above the anchor"
                 );
                 return Err(PrepareBatchesError::Invalid);
             }
