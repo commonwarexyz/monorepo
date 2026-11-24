@@ -369,13 +369,12 @@ where
             return;
         }
         let _ = self.metrics.sync_done.try_set(1);
-        if let Some(prune) = pending_prune {
-            if until_stopped(context, processor.prune(prune, &self.marshal))
+        if let Some(prune) = pending_prune
+            && until_stopped(context, processor.prune(prune, &self.marshal))
                 .await
                 .is_none()
-            {
-                return;
-            }
+        {
+            return;
         }
 
         for subscriber in self.database_subscribers.drain(..) {
