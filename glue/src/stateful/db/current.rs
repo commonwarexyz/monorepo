@@ -282,7 +282,7 @@ where
     E: Context,
     K: Key,
     V: ValueEncoding,
-    C: Mutable<Item = Operation<F, unordered::Update<K, V>>> + Snapshottable<Reader: 'static>,
+    C: Mutable<Item = Operation<F, unordered::Update<K, V>>> + Snapshottable,
     I: UnorderedIndex<Value = Location<F>> + 'static,
     H: Hasher,
     S: Strategy,
@@ -325,7 +325,7 @@ where
     E: Context,
     K: Key,
     V: ValueEncoding,
-    C: Mutable<Item = Operation<F, ordered::Update<K, V>>> + Snapshottable<Reader: 'static>,
+    C: Mutable<Item = Operation<F, ordered::Update<K, V>>> + Snapshottable,
     I: OrderedIndex<Value = Location<F>> + 'static,
     H: Hasher,
     S: Strategy,
@@ -404,7 +404,7 @@ mod tests {
         batch: D::Merkleized,
     ) -> D {
         let db = D::apply(db, batch).await.unwrap();
-        let (db, _snapshot, sync) = D::finalize(db).await.unwrap();
+        let (db, sync) = D::finalize(db).await.unwrap();
         sync.await.expect("database sync failed");
         db
     }

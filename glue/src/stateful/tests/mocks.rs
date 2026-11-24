@@ -234,20 +234,19 @@ impl<E: Send> ManagedDb<E> for TestDb {
         Ok(self)
     }
 
-    async fn finalize(self) -> Result<(Self, Self::Snapshot, Handle<()>), Self::Error> {
-        let snapshot = self.finalized;
+    async fn finalize(self) -> Result<(Self, Handle<()>), Self::Error> {
         if let Some(control) = &self.control {
             let (release, released) = oneshot::channel();
             control.flushes.lock().push(release);
             control.progress.wake();
-            return Ok((self, snapshot, Handle::from_receiver(released)));
+            return Ok((self, Handle::from_receiver(released)));
         }
         let handle = self
             .sync
             .lock()
             .take()
             .unwrap_or_else(|| Handle::ready(Ok(())));
-        Ok((self, snapshot, handle))
+        Ok((self, handle))
     }
 
     async fn prune(self, target: &Self::SyncTarget) -> Result<Self, Self::Error> {

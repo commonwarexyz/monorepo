@@ -277,7 +277,7 @@ where
     E: Context,
     K: Key,
     V: ValueEncoding,
-    C: Mutable<Item = Operation<F, unordered::Update<K, V>>> + Snapshottable<Reader: 'static>,
+    C: Mutable<Item = Operation<F, unordered::Update<K, V>>> + Snapshottable,
     I: UnorderedIndex<Value = Location<F>> + 'static,
     H: Hasher,
     S: Strategy,
@@ -320,7 +320,7 @@ where
     E: Context,
     K: Key,
     V: ValueEncoding,
-    C: Mutable<Item = Operation<F, ordered::Update<K, V>>> + Snapshottable<Reader: 'static>,
+    C: Mutable<Item = Operation<F, ordered::Update<K, V>>> + Snapshottable,
     I: OrderedIndex<Value = Location<F>> + 'static,
     H: Hasher,
     S: Strategy,
@@ -446,10 +446,9 @@ mod tests {
             let database = <UnorderedFixedDb as ManagedDb<_>>::apply(database, winner)
                 .await
                 .unwrap();
-            let (database, _snapshot, sync) =
-                <UnorderedFixedDb as ManagedDb<_>>::finalize(database)
-                    .await
-                    .unwrap();
+            let (database, sync) = <UnorderedFixedDb as ManagedDb<_>>::finalize(database)
+                .await
+                .unwrap();
             slot.put(database);
             sync.await.expect("database sync failed");
 
@@ -494,10 +493,9 @@ mod tests {
                 let database = <UnorderedFixedDb as ManagedDb<_>>::apply(database, merkleized)
                     .await
                     .unwrap();
-                let (database, _snapshot, sync) =
-                    <UnorderedFixedDb as ManagedDb<_>>::finalize(database)
-                        .await
-                        .unwrap();
+                let (database, sync) = <UnorderedFixedDb as ManagedDb<_>>::finalize(database)
+                    .await
+                    .unwrap();
                 slot.put(database);
                 sync.await.expect("database sync failed");
             }
@@ -607,7 +605,7 @@ mod tests {
             }
 
             let (slot, database) = db.write().await;
-            let (database, _snapshot, sync) = <DelayedFixedDb as ManagedDb<_>>::finalize(database)
+            let (database, sync) = <DelayedFixedDb as ManagedDb<_>>::finalize(database)
                 .await
                 .unwrap();
             slot.put(database);

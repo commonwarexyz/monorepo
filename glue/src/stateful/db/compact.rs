@@ -1,13 +1,10 @@
-//! [`Qmdb`] implementation for QMDB [`compact`](commonware_storage::qmdb::compact) databases.
+//! [`Qmdb`] implementation for QMDB [`compact`] databases.
 //!
 //! Compact databases retain only the current Merkle peaks. Batches support merkleization but no
 //! historical reads. Keyless batches add operations with `append` and immutable batches with
 //! `set` (see the `keyless` and `immutable` modules).
 
-use crate::stateful::db::{
-    CompactTips,
-    qmdb::{Qmdb, Unmerkleized},
-};
+use crate::stateful::db::qmdb::{Qmdb, Unmerkleized};
 use commonware_cryptography::Hasher;
 use commonware_parallel::Strategy;
 use commonware_runtime::Handle;
@@ -16,7 +13,7 @@ use commonware_storage::{
     merkle::{Family, Location},
     qmdb::{
         Error,
-        compact::{Db, MerkleizedBatch, Operation, UnmerkleizedBatch},
+        compact::{self, Db, MerkleizedBatch, Operation, UnmerkleizedBatch},
         sync,
     },
 };
@@ -58,9 +55,7 @@ where
 {
     type Batch = UnmerkleizedBatch<F, H, O, S>;
     type MerkleizedBatch = MerkleizedBatch<F, H::Digest, O, S>;
-    type Snapshot = CompactTips<F, O, H::Digest>;
-
-    const CHEAP_SNAPSHOT: bool = true;
+    type Snapshot = Arc<compact::Snapshot<F, E, O, H, S>>;
 
     fn new_batch(&self) -> Self::Batch {
         self.new_batch()
@@ -83,12 +78,8 @@ where
     }
 
     async fn snapshot(self) -> Result<(Self, Self::Snapshot), Error<F>> {
-        let snapshot = CompactTips::new(Self::snapshot(&self));
-        Ok((self, snapshot))
-    }
-
-    fn merge_snapshot(served: &Self::Snapshot, fresh: Self::Snapshot) -> Self::Snapshot {
-        CompactTips::merge(served, fresh)
+        let (db, snapshot) = self.snapshot().await?;
+        Ok((db, Arc::new(snapshot)))
     }
 }
 
@@ -648,10 +639,9 @@ mod tests {
                 let database = <AdapterDb<O> as ManagedDb<_>>::apply(database, merkleized)
                     .await
                     .unwrap();
-                let (database, _snapshot, sync) =
-                    <AdapterDb<O> as ManagedDb<_>>::finalize(database)
-                        .await
-                        .unwrap();
+                let (database, sync) = <AdapterDb<O> as ManagedDb<_>>::finalize(database)
+                    .await
+                    .unwrap();
                 slot.put(database);
                 sync.await.expect("database sync failed");
             }
@@ -706,7 +696,7 @@ mod tests {
             let database = <AdapterDb<O> as ManagedDb<_>>::apply(database, second)
                 .await
                 .unwrap();
-            let (database, _snapshot, sync) = <AdapterDb<O> as ManagedDb<_>>::finalize(database)
+            let (database, sync) = <AdapterDb<O> as ManagedDb<_>>::finalize(database)
                 .await
                 .unwrap();
             sync.await.expect("database sync failed");

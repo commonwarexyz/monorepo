@@ -125,10 +125,8 @@ mod keyless;
 pub mod p2p;
 pub mod qmdb;
 mod snapshot;
-mod tips;
 
 pub use snapshot::{Publisher, Subscriber};
-pub use tips::{CompactTips, RETAINED_TIPS};
 
 /// A database shared across tasks.
 ///
@@ -370,15 +368,6 @@ pub trait ManagedDb<E>: Send + Sync + Sized {
     /// Owned immutable snapshot of applied state.
     type Snapshot: Clone + Send + Sync + 'static;
 
-    /// Whether [`Self::snapshot`] is cheap enough to capture after every applied batch.
-    ///
-    /// Such a database's published snapshot is refreshed for every finalized block, including
-    /// while a [`Self::finalize`] is still persisting, so its capture must not wait on that
-    /// persistence. Other databases publish when a barrier starts (see
-    /// [`DatabaseSet::CHEAP_SNAPSHOT`]). Set it for databases that can serve only the exact state
-    /// a snapshot captured, such as compact ones.
-    const CHEAP_SNAPSHOT: bool = false;
-
     /// Opens the database at `expected`, or at its latest checkpoint when `expected` is `None`.
     ///
     /// State beyond the selected checkpoint must be durably discarded before this returns.
@@ -413,16 +402,12 @@ pub trait ManagedDb<E>: Send + Sync + Sized {
         batch: Self::Merkleized,
     ) -> impl Future<Output = Result<Self, Self::Error>> + Send;
 
-    /// Captures a snapshot of every checkpoint applied before this call and starts persisting
-    /// them.
+    /// Starts persisting every checkpoint applied before this call.
     ///
-    /// The snapshot reflects the applied state immediately, ahead of durability. The returned
-    /// handle resolves once that state is durable. Batches applied while it is pending are not
-    /// covered and need a later finalization. Callers must await the handle before finalizing
-    /// again.
-    fn finalize(
-        self,
-    ) -> impl Future<Output = Result<(Self, Self::Snapshot, Handle<()>), Self::Error>> + Send;
+    /// The returned handle resolves once that state is durable. Batches applied while it is
+    /// pending are not covered and need a later finalization. Callers must await the handle before
+    /// finalizing again.
+    fn finalize(self) -> impl Future<Output = Result<(Self, Handle<()>), Self::Error>> + Send;
 
     /// Captures a snapshot of the current applied state.
     ///
@@ -430,15 +415,6 @@ pub trait ManagedDb<E>: Send + Sync + Sized {
     /// including state that may not yet be durable. It may wait for the persistence a pending
     /// [`Self::finalize`] started.
     fn snapshot(self) -> impl Future<Output = Result<(Self, Self::Snapshot), Self::Error>> + Send;
-
-    /// Returns the snapshot to serve next, given the one `served` now and a `fresh` capture of a
-    /// later (or the same) state.
-    ///
-    /// The default serves `fresh` alone. A database that serves only exact captured states can
-    /// keep serving recent ones (see [`CompactTips`]).
-    fn merge_snapshot(_served: &Self::Snapshot, fresh: Self::Snapshot) -> Self::Snapshot {
-        fresh
-    }
 
     /// Prunes the database to a previously finalized sync target.
     ///
@@ -552,20 +528,6 @@ pub trait DatabaseSet<E>: Clone + Send + Sync + 'static {
     /// Cloning must preserve the same sealed branch state and should be cheap.
     type Merkleized: Clone + Send + Sync;
 
-    /// Whether [`Self::snapshot`] is cheap enough to capture after every applied batch.
-    ///
-    /// Holds only if every member's [`ManagedDb::CHEAP_SNAPSHOT`] does. Such a set publishes every
-    /// finalized block. Otherwise members that snapshot at real cost publish only when a barrier
-    /// starts, so their served state can trail the applied tip by up to one active barrier.
-    const CHEAP_SNAPSHOT: bool;
-
-    /// Whether any member's [`ManagedDb::CHEAP_SNAPSHOT`] holds.
-    ///
-    /// A set with cheap and costly members refreshes the cheap members' published snapshots for
-    /// every finalized block (see [`Self::refresh_cheap`]), since a compact database can only
-    /// serve the exact states it published. Must hold whenever [`Self::CHEAP_SNAPSHOT`] does.
-    const ANY_CHEAP_SNAPSHOT: bool;
-
     /// Read-only handles for observing the applied database state.
     ///
     /// Implementations must not expose mutation capabilities through this
@@ -646,21 +608,6 @@ pub trait DatabaseSet<E>: Clone + Send + Sync + 'static {
     ///
     /// See [Mutation Safety](DatabaseSet#mutation-safety) for cancellation requirements.
     fn snapshot(&self) -> impl Future<Output = Self::Snapshots> + Send;
-
-    /// Captures a snapshot of every member whose [`ManagedDb::CHEAP_SNAPSHOT`] holds, and takes
-    /// every other member's snapshot from `served`.
-    ///
-    /// Members of the result may reflect different applied heights.
-    ///
-    /// See [Mutation Safety](DatabaseSet#mutation-safety) for cancellation requirements.
-    fn refresh_cheap(
-        &self,
-        served: &Self::Snapshots,
-    ) -> impl Future<Output = Self::Snapshots> + Send;
-
-    /// Returns the snapshots to serve next, merging each member's `fresh` capture into the one
-    /// `served` now (see [`ManagedDb::merge_snapshot`]).
-    fn merge_snapshots(served: &Self::Snapshots, fresh: Self::Snapshots) -> Self::Snapshots;
 
     /// Prunes each database to its target in `targets`.
     ///
@@ -868,9 +815,6 @@ impl<E: Send + Sync, T: ManagedDb<E> + 'static> DatabaseSet<E> for Shared<T> {
     type Config = T::Config;
     type SyncTargets = T::SyncTarget;
 
-    const CHEAP_SNAPSHOT: bool = T::CHEAP_SNAPSHOT;
-    const ANY_CHEAP_SNAPSHOT: bool = T::CHEAP_SNAPSHOT;
-
     async fn init(context: E, config: Self::Config, expected: Option<Self::SyncTargets>) -> Self {
         let db = T::init(context, config, expected)
             .await
@@ -915,18 +859,6 @@ impl<E: Send + Sync, T: ManagedDb<E> + 'static> DatabaseSet<E> for Shared<T> {
 
     async fn snapshot(&self) -> Self::Snapshots {
         snapshot_shared::<E, T>(self, None).await
-    }
-
-    async fn refresh_cheap(&self, served: &Self::Snapshots) -> Self::Snapshots {
-        if T::CHEAP_SNAPSHOT {
-            snapshot_shared::<E, T>(self, None).await
-        } else {
-            served.clone()
-        }
-    }
-
-    fn merge_snapshots(served: &Self::Snapshots, fresh: Self::Snapshots) -> Self::Snapshots {
-        T::merge_snapshot(served, fresh)
     }
 
     async fn prune(&self, target: &Self::SyncTargets) {
@@ -1102,9 +1034,6 @@ macro_rules! impl_database_set {
             type Config = ($($T::Config,)+);
             type SyncTargets = ($($T::SyncTarget,)+);
 
-            const CHEAP_SNAPSHOT: bool = $($T::CHEAP_SNAPSHOT)&&+;
-            const ANY_CHEAP_SNAPSHOT: bool = $($T::CHEAP_SNAPSHOT)||+;
-
             async fn init(
                 context: E,
                 config: Self::Config,
@@ -1186,23 +1115,6 @@ macro_rules! impl_database_set {
                     &self.$idx,
                     Some($idx),
                 ),)+)
-            }
-
-            async fn refresh_cheap(&self, served: &Self::Snapshots) -> Self::Snapshots {
-                join!($(async {
-                    if $T::CHEAP_SNAPSHOT {
-                        snapshot_shared::<E, $T>(&self.$idx, Some($idx)).await
-                    } else {
-                        served.$idx.clone()
-                    }
-                },)+)
-            }
-
-            fn merge_snapshots(
-                served: &Self::Snapshots,
-                fresh: Self::Snapshots,
-            ) -> Self::Snapshots {
-                ($($T::merge_snapshot(&served.$idx, fresh.$idx),)+)
             }
 
             async fn prune(
@@ -1891,11 +1803,22 @@ async fn apply_shared<E, T: ManagedDb<E>>(
     slot.put(apply(database, batch, index).await);
 }
 
+#[tracing::instrument(name = "stateful.db.snapshot", level = "info", skip_all, fields(index = index))]
+async fn snapshot<E, T: ManagedDb<E>>(database: T, index: Option<usize>) -> (T, T::Snapshot) {
+    match database.snapshot().await {
+        Ok(result) => result,
+        Err(err) => {
+            let index = index.map_or(String::new(), |i| format!("index {i}, "));
+            panic!(
+                "database snapshot capture failed ({index}type {}): {err:?}",
+                core::any::type_name::<T>(),
+            );
+        }
+    }
+}
+
 #[tracing::instrument(name = "stateful.db.finalize", level = "info", skip_all, fields(index = index))]
-async fn finalize<E, T: ManagedDb<E>>(
-    database: T,
-    index: Option<usize>,
-) -> (T, T::Snapshot, Handle<()>) {
+async fn finalize<E, T: ManagedDb<E>>(database: T, index: Option<usize>) -> (T, Handle<()>) {
     match database.finalize().await {
         Ok(result) => result,
         Err(err) => {
@@ -1908,33 +1831,28 @@ async fn finalize<E, T: ManagedDb<E>>(
     }
 }
 
-/// Starts persisting one database and returns the handle that resolves once it is durable.
+/// Captures one database's applied state and starts persisting it, returning the snapshot and the
+/// handle that resolves once that state is durable.
 async fn finalize_shared<E, T: ManagedDb<E>>(
     shared: &Shared<T>,
     index: Option<usize>,
 ) -> (T::Snapshot, Handle<()>) {
     let (slot, database) = shared.write().await;
-    let (database, snapshot, handle) = finalize(database, index).await;
+    // Capture before starting the sync: no sync is outstanding at a durability boundary, so the
+    // capture does not wait for one.
+    let (database, snapshot) = snapshot(database, index).await;
+    let (database, handle) = finalize(database, index).await;
     slot.put(database);
     (snapshot, handle)
 }
 
-#[tracing::instrument(name = "stateful.db.snapshot", level = "info", skip_all, fields(index = index))]
+/// Captures one database's applied state.
 async fn snapshot_shared<E, T: ManagedDb<E>>(
     shared: &Shared<T>,
     index: Option<usize>,
 ) -> T::Snapshot {
     let (slot, database) = shared.write().await;
-    let (database, snapshot) = match database.snapshot().await {
-        Ok(result) => result,
-        Err(err) => {
-            let index = index.map_or(String::new(), |i| format!("index {i}, "));
-            panic!(
-                "database snapshot capture failed ({index}type {}): {err:?}",
-                core::any::type_name::<T>(),
-            );
-        }
-    };
+    let (database, snapshot) = snapshot(database, index).await;
     slot.put(database);
     snapshot
 }
@@ -2314,7 +2232,7 @@ mod tests {
                 .expect("empty batch must merkleize");
             let (slot, database) = db.write().await;
             let database = T::apply(database, batch).await.unwrap();
-            let (database, _snapshot, sync) = T::finalize(database).await.unwrap();
+            let (database, sync) = T::finalize(database).await.unwrap();
             slot.put(database);
             sync.await.expect("empty batch database sync failed");
         }
@@ -2436,8 +2354,19 @@ mod tests {
                 Ok(self)
             }
 
-            async fn finalize(self) -> Result<(Self, Self::Snapshot, Handle<()>), Self::Error> {
-                Ok((self, (), Handle::ready(Ok(()))))
+            async fn finalize(self) -> Result<(Self, Handle<()>), Self::Error> {
+                Ok((self, Handle::ready(Ok(()))))
+            }
+        };
+    }
+
+    /// Implements [`ManagedDb::snapshot`] for a mock with nothing to serve.
+    macro_rules! unit_snapshot {
+        () => {
+            type Snapshot = ();
+
+            async fn snapshot(self) -> Result<(Self, Self::Snapshot), Self::Error> {
+                Ok((self, ()))
             }
         };
     }
@@ -2460,11 +2389,7 @@ mod tests {
         type Error = Infallible;
         type Config = ();
         type SyncTarget = ();
-        type Snapshot = ();
-
-        async fn snapshot(self) -> Result<(Self, Self::Snapshot), Self::Error> {
-            Ok((self, ()))
-        }
+        unit_snapshot!();
 
         fn initial_sync_target() -> Self::SyncTarget {}
 
@@ -2487,133 +2412,6 @@ mod tests {
         ready_apply!();
 
         fn sync_target(&self) -> Self::SyncTarget {}
-    }
-
-    /// A [`TestDb`] whose snapshots are cheap.
-    struct CheapSnapshotDb;
-
-    impl<E: Send> ManagedDb<E> for CheapSnapshotDb {
-        type Unmerkleized = TestUnmerkleized;
-        type Merkleized = TestMerkleized;
-        type Error = Infallible;
-        type Config = ();
-        type SyncTarget = ();
-        type Snapshot = ();
-
-        const CHEAP_SNAPSHOT: bool = true;
-
-        async fn snapshot(self) -> Result<(Self, Self::Snapshot), Self::Error> {
-            Ok((self, ()))
-        }
-
-        fn initial_sync_target() -> Self::SyncTarget {}
-
-        async fn init(
-            _context: E,
-            _config: Self::Config,
-            _expected: Option<Self::SyncTarget>,
-        ) -> Result<Self, InitError<Self::Error, Self::SyncTarget>> {
-            Ok(Self)
-        }
-
-        fn new_batch(_database: BatchContext<'_, Self>) -> Self::Unmerkleized {
-            TestUnmerkleized
-        }
-
-        fn matches_sync_target(_batch: &Self::Merkleized, _target: &Self::SyncTarget) -> bool {
-            true
-        }
-
-        ready_apply!();
-
-        fn sync_target(&self) -> Self::SyncTarget {}
-    }
-
-    /// A set's snapshots are cheap only if every member's are, and partly cheap if any member's
-    /// are.
-    #[test]
-    fn cheap_snapshot_requires_every_member() {
-        type Ctx = deterministic::Context;
-        type Mixed = (Shared<CheapSnapshotDb>, Shared<TestDb>);
-        const {
-            assert!(<Shared<CheapSnapshotDb> as DatabaseSet<Ctx>>::CHEAP_SNAPSHOT);
-            assert!(!<Shared<TestDb> as DatabaseSet<Ctx>>::CHEAP_SNAPSHOT);
-            assert!(
-                <(Shared<CheapSnapshotDb>, Shared<CheapSnapshotDb>) as DatabaseSet<Ctx>>::CHEAP_SNAPSHOT
-            );
-            assert!(!<Mixed as DatabaseSet<Ctx>>::CHEAP_SNAPSHOT);
-            assert!(<Mixed as DatabaseSet<Ctx>>::ANY_CHEAP_SNAPSHOT);
-            assert!(!<(Shared<TestDb>, Shared<TestDb>) as DatabaseSet<Ctx>>::ANY_CHEAP_SNAPSHOT);
-        }
-    }
-
-    /// Counts its snapshot captures, and snapshots cheaply if `CHEAP`.
-    struct CaptureCountingDb<const CHEAP: bool> {
-        captures: u64,
-    }
-
-    impl<E: Send, const CHEAP: bool> ManagedDb<E> for CaptureCountingDb<CHEAP> {
-        type Unmerkleized = TestUnmerkleized;
-        type Merkleized = TestMerkleized;
-        type Error = Infallible;
-        type Config = ();
-        type SyncTarget = ();
-        type Snapshot = u64;
-
-        const CHEAP_SNAPSHOT: bool = CHEAP;
-
-        async fn snapshot(mut self) -> Result<(Self, Self::Snapshot), Self::Error> {
-            self.captures += 1;
-            let captures = self.captures;
-            Ok((self, captures))
-        }
-
-        fn initial_sync_target() -> Self::SyncTarget {}
-
-        async fn init(
-            _context: E,
-            _config: Self::Config,
-            _expected: Option<Self::SyncTarget>,
-        ) -> Result<Self, InitError<Self::Error, Self::SyncTarget>> {
-            Ok(Self { captures: 0 })
-        }
-
-        fn new_batch(_database: BatchContext<'_, Self>) -> Self::Unmerkleized {
-            TestUnmerkleized
-        }
-
-        fn matches_sync_target(_batch: &Self::Merkleized, _target: &Self::SyncTarget) -> bool {
-            true
-        }
-
-        async fn apply(self, _batch: Self::Merkleized) -> Result<Self, Self::Error> {
-            Ok(self)
-        }
-
-        async fn finalize(self) -> Result<(Self, Self::Snapshot, Handle<()>), Self::Error> {
-            let (db, snapshot) = <Self as ManagedDb<E>>::snapshot(self).await?;
-            Ok((db, snapshot, Handle::ready(Ok(()))))
-        }
-
-        fn sync_target(&self) -> Self::SyncTarget {}
-    }
-
-    /// Refreshing a mixed set captures only its cheap members and keeps the served snapshots of
-    /// the others.
-    #[test]
-    fn refresh_cheap_captures_only_cheap_members() {
-        type Set = (
-            Shared<CaptureCountingDb<true>>,
-            Shared<CaptureCountingDb<false>>,
-        );
-        type Ctx = deterministic::Context;
-        deterministic::Runner::default().start(|context| async move {
-            let set = <Set as DatabaseSet<Ctx>>::init(context, ((), ()), None).await;
-            let refresh = |set| <Set as DatabaseSet<Ctx>>::refresh_cheap(set, &(10, 20));
-            assert_eq!(refresh(&set).await, (1, 20));
-            assert_eq!(refresh(&set).await, (2, 20));
-            assert_eq!(<Set as DatabaseSet<Ctx>>::snapshot(&set).await, (3, 1));
-        });
     }
 
     impl<E: Send> ManagedDb<E> for InitializationDb {
@@ -2622,11 +2420,7 @@ mod tests {
         type Error = Infallible;
         type Config = u64;
         type SyncTarget = u64;
-        type Snapshot = ();
-
-        async fn snapshot(self) -> Result<(Self, Self::Snapshot), Self::Error> {
-            Ok((self, ()))
-        }
+        unit_snapshot!();
 
         fn initial_sync_target() -> Self::SyncTarget {
             0
@@ -2668,11 +2462,7 @@ mod tests {
         type Error = Infallible;
         type Config = Arc<AtomicUsize>;
         type SyncTarget = ();
-        type Snapshot = ();
-
-        async fn snapshot(self) -> Result<(Self, Self::Snapshot), Self::Error> {
-            Ok((self, ()))
-        }
+        unit_snapshot!();
 
         fn initial_sync_target() -> Self::SyncTarget {}
 
@@ -2774,11 +2564,7 @@ mod tests {
         type Error = TestApplyError;
         type Config = ();
         type SyncTarget = ();
-        type Snapshot = ();
-
-        async fn snapshot(self) -> Result<(Self, Self::Snapshot), Self::Error> {
-            Ok((self, ()))
-        }
+        unit_snapshot!();
 
         fn initial_sync_target() -> Self::SyncTarget {}
 
@@ -2802,8 +2588,8 @@ mod tests {
             Err(TestApplyError)
         }
 
-        async fn finalize(self) -> Result<(Self, Self::Snapshot, Handle<()>), Self::Error> {
-            Ok((self, (), Handle::ready(Ok(()))))
+        async fn finalize(self) -> Result<(Self, Handle<()>), Self::Error> {
+            Ok((self, Handle::ready(Ok(()))))
         }
 
         fn sync_target(&self) -> Self::SyncTarget {}
@@ -2818,11 +2604,7 @@ mod tests {
         type Error = &'static str;
         type Config = (Arc<AtomicU64>, bool);
         type SyncTarget = u64;
-        type Snapshot = ();
-
-        async fn snapshot(self) -> Result<(Self, Self::Snapshot), Self::Error> {
-            Ok((self, ()))
-        }
+        unit_snapshot!();
 
         fn initial_sync_target() -> u64 {
             0
@@ -2935,11 +2717,7 @@ mod tests {
         type Error = Infallible;
         type Config = ();
         type SyncTarget = ();
-        type Snapshot = ();
-
-        async fn snapshot(self) -> Result<(Self, Self::Snapshot), Self::Error> {
-            Ok((self, ()))
-        }
+        unit_snapshot!();
 
         fn initial_sync_target() -> Self::SyncTarget {}
 
@@ -2969,8 +2747,8 @@ mod tests {
             Ok(self)
         }
 
-        async fn finalize(self) -> Result<(Self, Self::Snapshot, Handle<()>), Self::Error> {
-            Ok((self, (), Handle::ready(Ok(()))))
+        async fn finalize(self) -> Result<(Self, Handle<()>), Self::Error> {
+            Ok((self, Handle::ready(Ok(()))))
         }
 
         fn sync_target(&self) -> Self::SyncTarget {}
@@ -2982,11 +2760,7 @@ mod tests {
         type Error = Infallible;
         type Config = ();
         type SyncTarget = u64;
-        type Snapshot = ();
-
-        async fn snapshot(self) -> Result<(Self, Self::Snapshot), Self::Error> {
-            Ok((self, ()))
-        }
+        unit_snapshot!();
 
         fn initial_sync_target() -> Self::SyncTarget {
             unreachable!("SlowSyncDb is only constructed through state sync in tests")
@@ -3021,11 +2795,7 @@ mod tests {
         type Error = Infallible;
         type Config = ();
         type SyncTarget = u64;
-        type Snapshot = ();
-
-        async fn snapshot(self) -> Result<(Self, Self::Snapshot), Self::Error> {
-            Ok((self, ()))
-        }
+        unit_snapshot!();
 
         fn initial_sync_target() -> Self::SyncTarget {
             unreachable!(
@@ -3064,11 +2834,7 @@ mod tests {
         type Error = Infallible;
         type Config = ();
         type SyncTarget = u64;
-        type Snapshot = ();
-
-        async fn snapshot(self) -> Result<(Self, Self::Snapshot), Self::Error> {
-            Ok((self, ()))
-        }
+        unit_snapshot!();
 
         fn initial_sync_target() -> Self::SyncTarget {
             unreachable!("FastSyncDb is only constructed through state sync in tests")
@@ -3103,11 +2869,7 @@ mod tests {
         type Error = Infallible;
         type Config = ();
         type SyncTarget = u64;
-        type Snapshot = ();
-
-        async fn snapshot(self) -> Result<(Self, Self::Snapshot), Self::Error> {
-            Ok((self, ()))
-        }
+        unit_snapshot!();
 
         fn initial_sync_target() -> Self::SyncTarget {
             unreachable!("FailingStateSyncDb is only constructed through state sync in tests")
@@ -3142,11 +2904,7 @@ mod tests {
         type Error = Infallible;
         type Config = ();
         type SyncTarget = u64;
-        type Snapshot = ();
-
-        async fn snapshot(self) -> Result<(Self, Self::Snapshot), Self::Error> {
-            Ok((self, ()))
-        }
+        unit_snapshot!();
 
         fn initial_sync_target() -> Self::SyncTarget {
             unreachable!("MismatchedTargetSyncDb is only constructed through state sync in tests")
@@ -3181,11 +2939,7 @@ mod tests {
         type Error = Infallible;
         type Config = ();
         type SyncTarget = u64;
-        type Snapshot = ();
-
-        async fn snapshot(self) -> Result<(Self, Self::Snapshot), Self::Error> {
-            Ok((self, ()))
-        }
+        unit_snapshot!();
 
         fn initial_sync_target() -> Self::SyncTarget {
             unreachable!("ImmediateStateSyncDb is only constructed through state sync in tests")
@@ -3220,11 +2974,7 @@ mod tests {
         type Error = Infallible;
         type Config = ();
         type SyncTarget = u64;
-        type Snapshot = ();
-
-        async fn snapshot(self) -> Result<(Self, Self::Snapshot), Self::Error> {
-            Ok((self, ()))
-        }
+        unit_snapshot!();
 
         fn initial_sync_target() -> Self::SyncTarget {
             unreachable!("FinishClosedSyncDb is only constructed through state sync in tests")
@@ -3259,11 +3009,7 @@ mod tests {
         type Error = Infallible;
         type Config = ();
         type SyncTarget = u64;
-        type Snapshot = ();
-
-        async fn snapshot(self) -> Result<(Self, Self::Snapshot), Self::Error> {
-            Ok((self, ()))
-        }
+        unit_snapshot!();
 
         fn initial_sync_target() -> Self::SyncTarget {
             unreachable!("ObservedSlowSyncDb is only constructed through state sync in tests")
@@ -3298,11 +3044,7 @@ mod tests {
         type Error = Infallible;
         type Config = ();
         type SyncTarget = u64;
-        type Snapshot = ();
-
-        async fn snapshot(self) -> Result<(Self, Self::Snapshot), Self::Error> {
-            Ok((self, ()))
-        }
+        unit_snapshot!();
 
         fn initial_sync_target() -> Self::SyncTarget {
             unreachable!("ObservedFastSyncDb is only constructed through state sync in tests")
@@ -3337,11 +3079,7 @@ mod tests {
         type Error = Infallible;
         type Config = ();
         type SyncTarget = u64;
-        type Snapshot = ();
-
-        async fn snapshot(self) -> Result<(Self, Self::Snapshot), Self::Error> {
-            Ok((self, ()))
-        }
+        unit_snapshot!();
 
         fn initial_sync_target() -> Self::SyncTarget {
             unreachable!(
@@ -3490,11 +3228,7 @@ mod tests {
         type Error = Infallible;
         type Config = ();
         type SyncTarget = u64;
-        type Snapshot = ();
-
-        async fn snapshot(self) -> Result<(Self, Self::Snapshot), Self::Error> {
-            Ok((self, ()))
-        }
+        unit_snapshot!();
 
         fn initial_sync_target() -> Self::SyncTarget {
             unreachable!("StaleReachedSyncDb is only constructed through state sync in tests")
@@ -5129,11 +4863,7 @@ mod tests {
         type Error = Infallible;
         type Config = ();
         type SyncTarget = u64;
-        type Snapshot = ();
-
-        async fn snapshot(self) -> Result<(Self, Self::Snapshot), Self::Error> {
-            Ok((self, ()))
-        }
+        unit_snapshot!();
 
         fn initial_sync_target() -> Self::SyncTarget {
             unreachable!("LaggingReportSyncDb is only constructed through state sync in tests")

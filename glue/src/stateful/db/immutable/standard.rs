@@ -122,7 +122,7 @@ where
     E: Context,
     K: Key,
     V: ValueEncoding,
-    C: Mutable<Item = Operation<F, K, V>> + Snapshottable<Reader: 'static>,
+    C: Mutable<Item = Operation<F, K, V>> + Snapshottable,
     H: Hasher,
     T: Translator,
     S: Strategy,

@@ -145,7 +145,7 @@ where
     F: Family,
     E: Context,
     V: ValueEncoding,
-    C: Mutable<Item = Operation<F, V>> + Snapshottable<Reader: 'static>,
+    C: Mutable<Item = Operation<F, V>> + Snapshottable,
     H: Hasher,
     S: Strategy,
     Operation<F, V>: EncodeShared,
@@ -333,8 +333,7 @@ mod tests {
                 let database = <FixedDb as ManagedDb<_>>::apply(database, merkleized)
                     .await
                     .unwrap();
-                let (database, _snapshot, sync) =
-                    <FixedDb as ManagedDb<_>>::finalize(database).await.unwrap();
+                let (database, sync) = <FixedDb as ManagedDb<_>>::finalize(database).await.unwrap();
                 slot.put(database);
                 sync.await.expect("database sync failed");
             }
