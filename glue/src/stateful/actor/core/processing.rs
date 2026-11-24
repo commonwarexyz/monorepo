@@ -487,26 +487,6 @@ where
                     if until_stopped(self.context.as_present(), pruned).await.is_none() {
                         return;
                     }
-                    // The published snapshots predate this prune and pin the pruned storage, so
-                    // capture and publish afresh right away. Starting the successor barrier now
-                    // does both.
-                    if durability.needs_barrier() {
-                        if !start_barrier(
-                            self.context.as_present(),
-                            &mut durability,
-                            &mut verifications,
-                            &mut actions,
-                            &mut self.processor,
-                        ).await {
-                            return;
-                        }
-                    } else {
-                        let published = verifications
-                            .drive(self.processor.publish_snapshot(), &mut actions);
-                        if until_stopped(self.context.as_present(), published).await.is_none() {
-                            return;
-                        }
-                    }
                 }
                 Step::Barrier(completion) => {
                     if !durability.complete(completion, self.context.stopped().now_or_never().is_some()) {
@@ -528,7 +508,7 @@ mod tests {
             metrics::Metrics as StatefulMetrics,
             processor::{Processor, Pruning},
         },
-        db::{DatabaseSet, Publisher, Reader, Single, Subscriber},
+        db::{DatabaseSet, Publisher, Reader, Single, SnapshotsOf, Subscriber},
         tests::{
             fixtures,
             mocks::{
@@ -1038,7 +1018,7 @@ mod tests {
     ) -> (
         Mailbox<deterministic::Context, GatedApp>,
         FlushControl,
-        Subscriber<u64>,
+        Subscriber<SnapshotsOf<TestDatabases, deterministic::Context>>,
         Box<dyn std::any::Any>,
         Handle<()>,
     ) {
@@ -1054,7 +1034,7 @@ mod tests {
     ) -> (
         Mailbox<deterministic::Context, GatedApp>,
         FlushControl,
-        Subscriber<u64>,
+        Subscriber<SnapshotsOf<TestDatabases, deterministic::Context>>,
         Box<dyn std::any::Any>,
         Handle<()>,
     ) {
@@ -4726,23 +4706,21 @@ mod tests {
             control.pruned_at_least(1).await;
             assert_eq!(control.pruned.lock().clone(), vec![1]);
 
-            // The prune publishes fresh snapshots right away. Block 2 is not yet durable, so
-            // the successor sync starts at once and its capture is that publication: startup,
-            // block 1's sync, then block 2's successor sync, with no separate capture.
+            // The prune publishes fresh snapshots right away, after startup and block 1's sync.
             while publications(&context) < 3 {
                 context.sleep(Duration::from_millis(10)).await;
             }
             assert_eq!(
                 subscriber.latest(),
-                Some(2),
-                "the fresh snapshots must serve block 2's state"
+                Some((2, Some(1))),
+                "the fresh snapshots must serve block 2's pruned state"
             );
 
-            // The successor sync covers block 2's dirty suffix.
+            // Block 2 is not yet durable, so the successor sync starts next and publishes too.
             let release = control.next_flush().await;
             let _ = release.send(Ok(()));
             waiter2.await.expect("block 2 acknowledgement");
-            assert_eq!(publications(&context), 3);
+            assert_eq!(publications(&context), 4);
         });
     }
 
@@ -4793,7 +4771,7 @@ mod tests {
             while publications(&context) < 4 {
                 context.sleep(Duration::from_millis(10)).await;
             }
-            assert_eq!(subscriber.latest(), Some(2));
+            assert_eq!(subscriber.latest(), Some((2, Some(1))));
         });
     }
 
@@ -4820,7 +4798,7 @@ mod tests {
             // Block 1's snapshots already published while its flush is parked.
             assert_eq!(
                 subscriber.latest(),
-                Some(1),
+                Some((1, None)),
                 "snapshots must serve before their flush completes",
             );
             assert!(poll!(&mut waiter1).is_pending());
@@ -4834,7 +4812,7 @@ mod tests {
             let release = control.next_flush().await;
             assert_eq!(
                 subscriber.latest(),
-                Some(2),
+                Some((2, None)),
                 "the successor sync must publish block 2's snapshots at start",
             );
             let _ = release.send(Ok(()));

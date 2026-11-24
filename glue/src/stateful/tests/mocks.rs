@@ -178,7 +178,10 @@ impl FlushControl {
 pub(crate) struct TestDb {
     sync: Mutex<Option<Handle<()>>>,
     control: Option<FlushControl>,
-    finalized: u64,
+    /// Batches applied so far.
+    applied: u64,
+    /// Target of the latest prune, if any.
+    pruned: Option<u64>,
 }
 
 impl TestDb {
@@ -186,7 +189,8 @@ impl TestDb {
         Self {
             sync: Mutex::new(Some(handle)),
             control: None,
-            finalized: 0,
+            applied: 0,
+            pruned: None,
         }
     }
 
@@ -194,7 +198,8 @@ impl TestDb {
         Self {
             sync: Mutex::new(None),
             control: Some(control),
-            finalized: 0,
+            applied: 0,
+            pruned: None,
         }
     }
 
@@ -217,11 +222,12 @@ impl<E: Send> ManagedDb<E> for TestDb {
     type Error = Infallible;
     type Config = ();
     type SyncTarget = u64;
-    type Snapshot = u64;
+    /// The batches applied and the latest prune target at capture.
+    type Snapshot = (u64, Option<u64>);
 
     async fn snapshot(self) -> Result<(Self, Self::Snapshot), Self::Error> {
         CallGate::pass(&SNAPSHOT_GATE).await;
-        let snapshot = self.finalized;
+        let snapshot = (self.applied, self.pruned);
         Ok((self, snapshot))
     }
 
@@ -247,7 +253,7 @@ impl<E: Send> ManagedDb<E> for TestDb {
     }
 
     async fn apply(mut self, _batch: Self::Merkleized) -> Result<Self, Self::Error> {
-        self.finalized += 1;
+        self.applied += 1;
         if let Some(control) = &self.control {
             control.applied.fetch_add(1, Ordering::Relaxed);
             control.progress.wake();
@@ -270,7 +276,7 @@ impl<E: Send> ManagedDb<E> for TestDb {
         Ok((self, handle))
     }
 
-    async fn prune(self, target: &Self::SyncTarget) -> Result<Self, Self::Error> {
+    async fn prune(mut self, target: &Self::SyncTarget) -> Result<Self, Self::Error> {
         if let Some(control) = &self.control {
             let gate = control.prune_gate.lock().take();
             if let Some(mut gate) = gate {
@@ -280,6 +286,7 @@ impl<E: Send> ManagedDb<E> for TestDb {
             control.pruned.lock().push(*target);
             control.progress.wake();
         }
+        self.pruned = Some(*target);
         Ok(self)
     }
 

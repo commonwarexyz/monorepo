@@ -417,7 +417,8 @@ where
         self.databases.take().expect(DATABASES_LOST)
     }
 
-    /// Prunes the databases and marshal to `prune`'s targets (see [`Prune::run`]).
+    /// Prunes the databases and marshal to `prune`'s targets (see [`Prune::run`]), then publishes
+    /// fresh snapshots, since the served ones pin the pruned storage.
     #[boxed]
     pub(super) async fn prune<S, V>(
         &mut self,
@@ -429,6 +430,7 @@ where
     {
         let databases = self.take_databases();
         self.databases = Some(prune.run(databases, marshal).await);
+        self.publish_snapshot().await;
     }
 
     /// Returns the current branch anchor.

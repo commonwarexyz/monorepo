@@ -376,15 +376,6 @@ where
             {
                 return;
             }
-            // The published snapshots were captured before this prune. Republish
-            // so serving stops pinning the pruned state. Every handoff barrier
-            // was awaited above, so the republished state is already durable.
-            if until_stopped(context, processor.publish_snapshot())
-                .await
-                .is_none()
-            {
-                return;
-            }
         }
 
         for subscriber in self.database_subscribers.drain(..) {

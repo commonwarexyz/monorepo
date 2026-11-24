@@ -526,7 +526,7 @@ mod tests {
 
             // No block is ever reported, so the recovered state alone must
             // publish and begin serving.
-            while snapshot_subscriber.latest() != Some(0) {
+            while snapshot_subscriber.latest() != Some((0, None)) {
                 context.sleep(Duration::from_millis(1)).await;
             }
 
