@@ -797,17 +797,14 @@ where
     /// It serves the ops-tree proofs state sync needs. Grafted proofs require the live bitmap,
     /// which keeps no history, so those remain live-only.
     ///
-    /// Capture writes buffered data and keeps the log's blobs open while the snapshot is alive, as
-    /// [`Snapshottable::snapshot`](crate::journal::contiguous::Snapshottable::snapshot) describes.
-    /// The in-memory Merkle state is shared with the database rather than copied.
-    ///
-    /// Serving from the snapshot returns [`crate::merkle::Error::ElementPruned`] for a boundary
-    /// below the Merkle structure's pruning boundary, which a sync can leave above the log's
-    /// first retained operation.
+    /// Capture behaves as
+    /// [`authenticated::Journal::snapshot`](crate::journal::authenticated::Journal::snapshot)
+    /// describes.
     ///
     /// # Errors
     ///
     /// Returns an error if the capture fails, which consumes the database.
+    #[boxed]
     pub async fn snapshot(
         mut self,
     ) -> Result<

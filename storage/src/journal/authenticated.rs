@@ -1376,8 +1376,10 @@ where
 {
     /// Capture an owned immutable [Snapshot] of the journal and its Merkle structure.
     ///
-    /// The snapshot shares the in-memory Merkle state rather than copying it, and keeps the
-    /// journal's blobs open while it is alive, as [`Snapshottable`](crate::journal::contiguous::Snapshottable) describes.
+    /// Capture writes to the journal's blobs and keeps them open, as
+    /// [`Snapshottable::snapshot`](crate::journal::contiguous::Snapshottable::snapshot) describes.
+    /// The snapshot shares most of the in-memory Merkle state with the journal rather than
+    /// copying it.
     ///
     /// # Errors
     ///
@@ -1400,6 +1402,10 @@ where
 /// The snapshot reflects the journal's size at capture, including applied operations that are
 /// not yet durable. It proves and reads exactly what the journal did at capture while the journal
 /// keeps appending and pruning.
+///
+/// A long-lived snapshot holds what the journal has since released: resident Merkle segments the
+/// journal trimmed, which the journal's `resident_bytes` metric no longer counts, and the storage
+/// of blobs it pruned.
 #[commonware_macros::stability(ALPHA)]
 pub struct Snapshot<F, R, H, S>
 where
