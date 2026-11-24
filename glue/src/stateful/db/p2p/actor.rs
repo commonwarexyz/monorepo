@@ -70,9 +70,10 @@ where
 
     /// Longest a peer's request may be served for. A serve holds a published snapshot, and so
     /// the storage it pins, until it finishes, so this bounds how long a slow serve can pin it.
-    /// A request not served in time gets an error response. Keep it at or below the requesters'
-    /// [`Self::fetch_timeout`], since a longer serve pins the snapshot for an answer nobody awaits.
-    pub serve_timeout: Duration,
+    /// A request not served in time gets an error response. Keep it below [`Self::fetch_timeout`]
+    /// (which peers should share), since a longer serve pins the snapshot for an answer nobody
+    /// awaits.
+    pub serve_timeout: NonZeroDuration,
 
     /// Whether fetch requests are sent with network priority.
     pub priority_requests: bool,
@@ -341,7 +342,7 @@ where
             return;
         };
         let serve_requests = self.metrics.serve_requests.clone();
-        let deadline = self.context.sleep(self.config.serve_timeout);
+        let deadline = self.context.sleep(self.config.serve_timeout.get());
 
         self.serves.push(async move {
             // The deadline bounds how long the serve pins its snapshot: the resolver drops a
@@ -571,7 +572,7 @@ mod tests {
             fetch_timeout: NZDuration!(Duration::from_millis(10)),
             fetch_retry_delay: Duration::from_millis(10),
             max_serve_ops: NZU64!(16),
-            serve_timeout: Duration::from_secs(10),
+            serve_timeout: NZDuration!(Duration::from_secs(10)),
             priority_requests: false,
             priority_responses: false,
         }
@@ -733,7 +734,7 @@ mod tests {
                     fetch_timeout: NZDuration!(Duration::from_secs(5)),
                     fetch_retry_delay: Duration::from_millis(10),
                     max_serve_ops: NZU64!(16),
-                    serve_timeout: Duration::from_secs(5),
+                    serve_timeout: NZDuration!(Duration::from_secs(5)),
                     priority_requests: false,
                     priority_responses: false,
                 },
@@ -1039,7 +1040,7 @@ mod tests {
             let (mut publisher, subscriber) = Publisher::new(&publication_context);
             publisher.publish(Height::zero(), source.clone());
             let mut config = test_config();
-            config.serve_timeout = Duration::from_secs(1);
+            config.serve_timeout = NZDuration!(Duration::from_secs(1));
             let (mut actor, _mailbox) = Actor::new(context.child("actor"), config, subscriber);
             let request = test_request_at(Location::new(1));
 
@@ -1986,7 +1987,7 @@ mod tests {
                         fetch_timeout: NZDuration!(Duration::from_secs(2)),
                         fetch_retry_delay: Duration::from_millis(50),
                         max_serve_ops: NZU64!(16),
-                        serve_timeout: Duration::from_secs(2),
+                        serve_timeout: NZDuration!(Duration::from_secs(2)),
                         priority_requests: false,
                         priority_responses: false,
                     },
@@ -2012,7 +2013,7 @@ mod tests {
                     fetch_timeout: NZDuration!(Duration::from_secs(2)),
                     fetch_retry_delay: Duration::from_millis(50),
                     max_serve_ops: NZU64!(16),
-                    serve_timeout: Duration::from_secs(2),
+                    serve_timeout: NZDuration!(Duration::from_secs(2)),
                     priority_requests: false,
                     priority_responses: false,
                 },
