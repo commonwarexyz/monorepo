@@ -164,7 +164,7 @@ impl Durability {
     }
 }
 
-/// Starts a barrier covering all applied state.
+/// Publishes snapshots of all applied state and starts a barrier covering it.
 ///
 /// Speculative work keeps running while the barrier waits for database access. Returns `false` if
 /// the actor stops before the barrier starts. Panics unless [`Durability::needs_barrier`] holds.

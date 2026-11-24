@@ -257,9 +257,6 @@ mod tests {
         type Config = u64;
         type SyncTargets = u64;
 
-        const CHEAP_SNAPSHOT: bool = false;
-        const ANY_CHEAP_SNAPSHOT: bool = false;
-
         async fn init(
             _context: deterministic::Context,
             config: Self::Config,
@@ -302,12 +299,6 @@ mod tests {
         async fn snapshot(self) -> (Self, Self::Snapshots) {
             (self, ())
         }
-
-        async fn refresh_cheap(self, _served: &Self::Snapshots) -> (Self, Self::Snapshots) {
-            (self, ())
-        }
-
-        fn merge_snapshots(_served: &Self::Snapshots, _fresh: Self::Snapshots) -> Self::Snapshots {}
 
         async fn prune(self, _targets: &Self::SyncTargets) -> Self {
             unreachable!("WedgeSet only serves the syncer harness")

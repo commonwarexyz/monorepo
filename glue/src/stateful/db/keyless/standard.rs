@@ -145,7 +145,7 @@ where
     F: Family,
     E: Context,
     V: ValueEncoding,
-    C: Mutable<Item = Operation<F, V>> + Snapshottable<Reader: 'static>,
+    C: Mutable<Item = Operation<F, V>> + Snapshottable,
     H: Hasher,
     S: Strategy,
     Operation<F, V>: EncodeShared,
@@ -183,7 +183,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stateful::db::{ManagedDb, Merkleized as MerkleizedTrait, StateSyncDb, split};
+    use crate::stateful::{
+        db::{ManagedDb, Merkleized as MerkleizedTrait, StateSyncDb, split},
+        tests::mocks::{apply_batch, apply_durably},
+    };
     use commonware_cryptography::Sha256;
     use commonware_parallel::Sequential;
     use commonware_runtime::{
@@ -277,14 +280,7 @@ mod tests {
             let first = crate::stateful::db::Unmerkleized::merkleize(first)
                 .await
                 .unwrap();
-            let (writer, ()) = writer
-                .mutate(|database| async move {
-                    let database = <FixedDb as ManagedDb<_>>::apply(database, first)
-                        .await
-                        .unwrap();
-                    (database, ())
-                })
-                .await;
+            let writer = apply_batch(writer, first).await;
 
             let next = ManagedDb::new_batch(reader.clone())
                 .await
@@ -293,15 +289,11 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(next.bounds().inactivity_floor, mmr::Location::new(1));
-            let (_writer, ()) = writer
-                .mutate(|database| async move {
-                    let database = <FixedDb as ManagedDb<_>>::apply(database, next)
-                        .await
-                        .unwrap();
-                    assert_eq!(database.inactivity_floor(), mmr::Location::new(1));
-                    (database, ())
-                })
-                .await;
+            let _writer = apply_batch(writer, next).await;
+            assert_eq!(
+                reader.read().await.inactivity_floor(),
+                mmr::Location::new(1)
+            );
         });
     }
 
@@ -331,17 +323,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            let (_writer, sync) = writer
-                .mutate(|database| async move {
-                    let database = <FixedDb as ManagedDb<_>>::apply(database, merkleized)
-                        .await
-                        .unwrap();
-                    let (database, _snapshot, sync) =
-                        <FixedDb as ManagedDb<_>>::finalize(database).await.unwrap();
-                    (database, sync)
-                })
-                .await;
-            sync.await.expect("database sync failed");
+            let _writer = apply_durably(writer, merkleized).await;
 
             let guard = reader.read().await;
             assert_eq!(

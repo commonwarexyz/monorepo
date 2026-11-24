@@ -1,9 +1,9 @@
 //! Late-joiner state sync of a compact member while barriers span several blocks.
 //!
-//! A compact member serves only the tips it published, so its served state must follow every
-//! finalized block even while a barrier is in flight. These tests slow every barrier, run a mixed
-//! set (full + compact) and an all-compact set under the same barrier delay and acknowledgement
-//! window, and check what each node serves and whether a late joiner converges.
+//! Servers serve the snapshots they publish when a barrier starts, so their served state can trail
+//! the finalized tip by a barrier. These tests slow every barrier, run a mixed set (full +
+//! compact) and an all-compact set under the same barrier delay and acknowledgement window, and
+//! check whether a late joiner converges.
 
 use super::{
     NUM_VALIDATORS,
@@ -24,8 +24,8 @@ use crate::{
         Application, Config as StatefulConfig, ExecutionError, Finality, Input, Proposed,
         PruneConfig, Stateful as StatefulActor, SyncPlan,
         db::{
-            Anchor, Barrier, DatabaseSet, Merkleized as _, Single, SnapshotsOf, StateSyncSet,
-            Subscriber, SyncEngineConfig, TipUpdate, Unmerkleized as _, p2p as qmdb_resolver,
+            Anchor, Barrier, DatabaseSet, Merkleized as _, Single, StateSyncSet, SyncEngineConfig,
+            TipUpdate, Unmerkleized as _, p2p as qmdb_resolver,
         },
         probe::{self, Config as ProbeConfig, Probe},
     },
@@ -104,15 +104,6 @@ fn now_ms(clock: &impl Clock) -> u64 {
 pub(super) struct Events {
     /// Latest finalized height per node.
     height: BTreeMap<usize, u64>,
-    /// Compact member size after each finalized height (identical on every node).
-    compact_size: BTreeMap<u64, u64>,
-    /// Served-state checks made at a finalized hook.
-    served_checks: usize,
-    /// Of those, the checks the joiner made (in its state-sync handoff and after it).
-    joiner_checks: usize,
-    /// Checks whose served compact size lagged the previous block: (node, height, served,
-    /// expected).
-    served_lags: Vec<(usize, u64, u64, u64)>,
     /// Joiner fetch starts: (member, requested size).
     requests: Vec<(usize, u64)>,
     /// Members of the joiner's answered fetches.
@@ -164,9 +155,6 @@ pub(super) trait Layout: Clone + Send + Sync + 'static {
     fn header(merkleized: &<Self::Set as DatabaseSet<Ctx>>::Merkleized) -> Header;
 
     fn targets(block: &Block) -> <Self::Set as DatabaseSet<Ctx>>::SyncTargets;
-
-    /// The size the compact member (DB-B) of `snapshots` serves at its latest tip.
-    fn served_compact_size(snapshots: &<Self::Set as DatabaseSet<Ctx>>::Snapshots) -> u64;
 }
 
 type Header = (
@@ -223,10 +211,6 @@ impl Layout for Mixed {
             },
             compact_target(block.root_b, &block.range_b),
         )
-    }
-
-    fn served_compact_size(snapshots: &<Self::Set as DatabaseSet<Ctx>>::Snapshots) -> u64 {
-        *snapshots.1.latest().size()
     }
 }
 
@@ -314,10 +298,6 @@ impl Layout for AllCompact {
             compact_target(block.root_b, &block.range_b),
         )
     }
-
-    fn served_compact_size(snapshots: &<Self::Set as DatabaseSet<Ctx>>::Snapshots) -> u64 {
-        *snapshots.1.latest().size()
-    }
 }
 
 /// A layout's set with slowed barriers.
@@ -330,8 +310,6 @@ pub(super) struct SlowSet<L: Layout> {
 impl<L: Layout> DatabaseSet<Ctx> for SlowSet<L> {
     type Unmerkleized = <L::Set as DatabaseSet<Ctx>>::Unmerkleized;
     type Merkleized = <L::Set as DatabaseSet<Ctx>>::Merkleized;
-    const CHEAP_SNAPSHOT: bool = <L::Set as DatabaseSet<Ctx>>::CHEAP_SNAPSHOT;
-    const ANY_CHEAP_SNAPSHOT: bool = <L::Set as DatabaseSet<Ctx>>::ANY_CHEAP_SNAPSHOT;
     type Readers = <L::Set as DatabaseSet<Ctx>>::Readers;
     type Snapshots = <L::Set as DatabaseSet<Ctx>>::Snapshots;
     type Config = (<L::Set as DatabaseSet<Ctx>>::Config, Slow);
@@ -394,16 +372,6 @@ impl<L: Layout> DatabaseSet<Ctx> for SlowSet<L> {
         let (inner, snapshots) = self.inner.snapshot().await;
         self.inner = inner;
         (self, snapshots)
-    }
-
-    async fn refresh_cheap(mut self, served: &Self::Snapshots) -> (Self, Self::Snapshots) {
-        let (inner, snapshots) = self.inner.refresh_cheap(served).await;
-        self.inner = inner;
-        (self, snapshots)
-    }
-
-    fn merge_snapshots(served: &Self::Snapshots, fresh: Self::Snapshots) -> Self::Snapshots {
-        L::Set::merge_snapshots(served, fresh)
     }
 
     async fn prune(mut self, targets: &Self::SyncTargets) -> Self {
@@ -476,14 +444,13 @@ impl<R: QmdbSource> QmdbSource for Recorded<R> {
     }
 }
 
-/// Writes every finalized height to the log, and checks at each finalized hook that the node
-/// serves the compact state of the previous block.
+/// Writes every finalized height to the log.
 #[derive(Clone)]
 pub(super) struct ServingApp<L: Layout> {
     genesis: Block,
     node: usize,
     log: Log,
-    served: Subscriber<SnapshotsOf<SlowSet<L>, Ctx>>,
+    _layout: std::marker::PhantomData<L>,
 }
 
 impl<L: Layout> Application<Ctx> for ServingApp<L> {
@@ -555,7 +522,6 @@ impl<L: Layout> Application<Ctx> for ServingApp<L> {
     ) {
         let height = block.height().get();
         let mut events = self.log.0.lock();
-        events.compact_size.insert(height, *block.range_b.end());
         let latest = events.height.entry(self.node).or_insert(0);
         *latest = (*latest).max(height);
     }
@@ -563,29 +529,10 @@ impl<L: Layout> Application<Ctx> for ServingApp<L> {
     async fn finalized(
         &mut self,
         _context: (Ctx, Self::Context),
-        block: &Self::Block,
+        _block: &Self::Block,
         _captured: Self::Captured,
         _readers: <Self::Databases as DatabaseSet<Ctx>>::Readers,
     ) {
-        // Every block before this one was published before this block applied.
-        let Some(snapshots) = self.served.latest() else {
-            return;
-        };
-        let served = L::served_compact_size(&snapshots);
-        let height = block.height().get();
-        let mut events = self.log.0.lock();
-        let Some(expected) = events.compact_size.get(&(height - 1)).copied() else {
-            return;
-        };
-        events.served_checks += 1;
-        if self.node == JOINER {
-            events.joiner_checks += 1;
-        }
-        if served != expected {
-            events
-                .served_lags
-                .push((self.node, height, served, expected));
-        }
     }
 
     fn sync_targets(block: &Self::Block) -> <Self::Databases as DatabaseSet<Ctx>>::SyncTargets {
@@ -812,7 +759,7 @@ macro_rules! serving_engine {
                     fetch_timeout: NZDuration!(Duration::from_secs(2)),
                     fetch_retry_delay: Duration::from_millis(100),
                     max_serve_ops: SYNC_BATCH_SIZE,
-                    serve_timeout: Duration::from_secs(2),
+                    serve_timeout: NZDuration!(Duration::from_secs(2)),
                     priority_requests: false,
                     priority_responses: false,
                 };
@@ -848,7 +795,7 @@ macro_rules! serving_engine {
                             genesis: genesis_block.clone(),
                             node: index,
                             log: self.log.clone(),
-                            served: snapshot_subscriber.clone(),
+                            _layout: std::marker::PhantomData,
                         },
                         db_config,
                         provider: (),
@@ -902,8 +849,8 @@ macro_rules! serving_engine {
                         elector: RoundRobin::<Sha256>::default(),
                         blocker: oracle.control(public_key.clone()),
                         automaton: deferred.clone(),
-                        relay: deferred,
-                        reporter: marshal_mailbox.clone(),
+                        relay: deferred.clone(),
+                        reporter: deferred,
                         strategy: Sequential,
                         partition: format!("{partition_prefix}-simplex"),
                         mailbox_size: NZUsize!(100),
@@ -921,7 +868,7 @@ macro_rules! serving_engine {
                             budget: simplex::SkipBudget::Participants,
                         },
                         fetch_timeout: NZDuration!(Duration::from_secs(2)),
-                        fetch_retry_delay: Duration::from_millis(100),
+                        fetch_retry_delay: Duration::from_secs(2),
                         forward: ForwardPolicy::Disabled,
                         track_historical_votes: false,
                     },
@@ -996,12 +943,6 @@ struct Outcome {
     compact_targets: usize,
     /// Answered fetches per member.
     served: [usize; 2],
-    /// Served-state checks made at finalized hooks.
-    served_checks: usize,
-    /// Of those, the checks the joiner made.
-    joiner_checks: usize,
-    /// Checks whose served compact size lagged the previous block.
-    served_lags: Vec<(usize, u64, u64, u64)>,
 }
 
 fn summarize(log: &Log) -> Outcome {
@@ -1020,9 +961,6 @@ fn summarize(log: &Log) -> Outcome {
         synced: events.synced,
         compact_targets: compact_targets.len(),
         served,
-        served_checks: events.served_checks,
-        joiner_checks: events.joiner_checks,
-        served_lags: events.served_lags.clone(),
     }
 }
 
@@ -1053,38 +991,6 @@ where
         .run()
         .unwrap();
     summarize(&log)
-}
-
-/// Every node serves each finalized block's compact state before the next block applies, for a
-/// mixed set as for an all-compact one, even while barriers span several blocks.
-///
-/// A compact member serves only the tips it published. A mixed set that published only when a
-/// barrier starts would leave its compact member behind for the whole barrier. Checks cover
-/// servers and a joiner's state-sync handoff alike, so the joiner must converge: a 250 ms barrier
-/// with a window of 8 spans several blocks while servers still keep pace (see
-/// [`late_joiner_converges`]).
-#[test_group("slow")]
-#[test]
-fn cheap_members_serve_every_finalized_block() {
-    let delay = Duration::from_millis(250);
-    let mut joiner_checks = 0;
-    for seed in [3u64, 4] {
-        for (layout, outcome) in [
-            ("all-compact", run::<AllCompact>(delay, 8, seed, BOUND)),
-            ("mixed", run::<Mixed>(delay, 8, seed, BOUND)),
-        ] {
-            assert!(
-                outcome.served_checks > 0,
-                "{layout} made no checks (seed {seed})"
-            );
-            assert!(
-                outcome.served_lags.is_empty(),
-                "{layout} served a stale compact state (seed {seed}): {outcome:?}"
-            );
-            joiner_checks += outcome.joiner_checks;
-        }
-    }
-    assert!(joiner_checks > 0, "no joiner reached its handoff");
 }
 
 /// Blocks servers may finalize past a joiner's sync start before it must have converged.

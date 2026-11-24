@@ -277,7 +277,7 @@ where
     E: Context,
     K: Key,
     V: ValueEncoding,
-    C: Mutable<Item = Operation<F, unordered::Update<K, V>>> + Snapshottable<Reader: 'static>,
+    C: Mutable<Item = Operation<F, unordered::Update<K, V>>> + Snapshottable,
     I: UnorderedIndex<Value = Location<F>> + 'static,
     H: Hasher,
     S: Strategy,
@@ -320,7 +320,7 @@ where
     E: Context,
     K: Key,
     V: ValueEncoding,
-    C: Mutable<Item = Operation<F, ordered::Update<K, V>>> + Snapshottable<Reader: 'static>,
+    C: Mutable<Item = Operation<F, ordered::Update<K, V>>> + Snapshottable,
     I: OrderedIndex<Value = Location<F>> + 'static,
     H: Hasher,
     S: Strategy,
@@ -359,7 +359,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stateful::db::{ManagedDb, split};
+    use crate::stateful::{
+        db::{ManagedDb, split},
+        tests::mocks::{apply_batch, apply_durably},
+    };
     use commonware_cryptography::{Sha256, sha256::Digest};
     use commonware_parallel::Sequential;
     use commonware_runtime::{
@@ -444,19 +447,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            let (_writer, sync) = writer
-                .mutate(|database| async move {
-                    let database = <UnorderedFixedDb as ManagedDb<_>>::apply(database, winner)
-                        .await
-                        .unwrap();
-                    let (database, _snapshot, sync) =
-                        <UnorderedFixedDb as ManagedDb<_>>::finalize(database)
-                            .await
-                            .unwrap();
-                    (database, sync)
-                })
-                .await;
-            sync.await.expect("database sync failed");
+            let _writer = apply_durably(writer, winner).await;
 
             // `winner` is a sibling built on the same state, so applying it moves the database to
             // a state outside `pre_finalization`'s chain and reads through `pre_finalization`
@@ -494,19 +485,7 @@ mod tests {
             let merkleized = crate::stateful::db::Unmerkleized::merkleize(seed)
                 .await
                 .unwrap();
-            let (_writer, sync) = writer
-                .mutate(|database| async move {
-                    let database = <UnorderedFixedDb as ManagedDb<_>>::apply(database, merkleized)
-                        .await
-                        .unwrap();
-                    let (database, _snapshot, sync) =
-                        <UnorderedFixedDb as ManagedDb<_>>::finalize(database)
-                            .await
-                            .unwrap();
-                    (database, sync)
-                })
-                .await;
-            sync.await.expect("database sync failed");
+            let _writer = apply_durably(writer, merkleized).await;
 
             // Read set: key(1) updated, key(2) deleted, key(999) missing -> created.
             let keys = [key(1), key(2), key(999)];
@@ -604,14 +583,7 @@ mod tests {
                 .unwrap();
 
             let starts = pending.starts();
-            let (writer, ()) = writer
-                .mutate(|database| async move {
-                    let database = <DelayedFixedDb as ManagedDb<_>>::apply(database, merkleized)
-                        .await
-                        .unwrap();
-                    (database, ())
-                })
-                .await;
+            let writer = apply_batch(writer, merkleized).await;
 
             assert_eq!(pending.starts(), starts, "apply must not start durability");
             {
@@ -621,10 +593,9 @@ mod tests {
 
             let (_writer, sync) = writer
                 .mutate(|database| async move {
-                    let (database, _snapshot, sync) =
-                        <DelayedFixedDb as ManagedDb<_>>::finalize(database)
-                            .await
-                            .unwrap();
+                    let (database, sync) = <DelayedFixedDb as ManagedDb<_>>::finalize(database)
+                        .await
+                        .unwrap();
                     (database, sync)
                 })
                 .await;

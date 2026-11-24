@@ -122,7 +122,7 @@ where
     E: Context,
     K: Key,
     V: ValueEncoding,
-    C: Mutable<Item = Operation<F, K, V>> + Snapshottable<Reader: 'static>,
+    C: Mutable<Item = Operation<F, K, V>> + Snapshottable,
     H: Hasher,
     T: Translator,
     S: Strategy,
@@ -161,7 +161,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stateful::db::{ManagedDb, Merkleized as MerkleizedTrait, split};
+    use crate::stateful::{
+        db::{ManagedDb, Merkleized as MerkleizedTrait, split},
+        tests::mocks::apply_batch,
+    };
     use commonware_cryptography::{Sha256, sha256::Digest};
     use commonware_parallel::Sequential;
     use commonware_runtime::{
@@ -243,14 +246,7 @@ mod tests {
             let first = crate::stateful::db::Unmerkleized::merkleize(first)
                 .await
                 .unwrap();
-            let (writer, ()) = writer
-                .mutate(|database| async move {
-                    let database = <FixedDb as ManagedDb<_>>::apply(database, first)
-                        .await
-                        .unwrap();
-                    (database, ())
-                })
-                .await;
+            let writer = apply_batch(writer, first).await;
 
             let next = ManagedDb::new_batch(reader.clone())
                 .await
@@ -259,15 +255,11 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(next.bounds().inactivity_floor, mmr::Location::new(1));
-            let (_writer, ()) = writer
-                .mutate(|database| async move {
-                    let database = <FixedDb as ManagedDb<_>>::apply(database, next)
-                        .await
-                        .unwrap();
-                    assert_eq!(database.inactivity_floor(), mmr::Location::new(1));
-                    (database, ())
-                })
-                .await;
+            let _writer = apply_batch(writer, next).await;
+            assert_eq!(
+                reader.read().await.inactivity_floor(),
+                mmr::Location::new(1)
+            );
         });
     }
 }

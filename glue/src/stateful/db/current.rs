@@ -282,7 +282,7 @@ where
     E: Context,
     K: Key,
     V: ValueEncoding,
-    C: Mutable<Item = Operation<F, unordered::Update<K, V>>> + Snapshottable<Reader: 'static>,
+    C: Mutable<Item = Operation<F, unordered::Update<K, V>>> + Snapshottable,
     I: UnorderedIndex<Value = Location<F>> + 'static,
     H: Hasher,
     S: Strategy,
@@ -325,7 +325,7 @@ where
     E: Context,
     K: Key,
     V: ValueEncoding,
-    C: Mutable<Item = Operation<F, ordered::Update<K, V>>> + Snapshottable<Reader: 'static>,
+    C: Mutable<Item = Operation<F, ordered::Update<K, V>>> + Snapshottable,
     I: OrderedIndex<Value = Location<F>> + 'static,
     H: Hasher,
     S: Strategy,
@@ -364,12 +364,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stateful::db::{
-        DatabaseSet, InitError, ManagedDb, Reader, Single, StateSyncDb, Unmerkleized, Writer, split,
+    use crate::stateful::{
+        db::{DatabaseSet, InitError, ManagedDb, Reader, Single, StateSyncDb, Unmerkleized, split},
+        tests::mocks::apply_durably,
     };
     use commonware_codec::FixedSize;
     use commonware_cryptography::{Sha256, sha256::Digest};
-    use commonware_macros::boxed;
     use commonware_parallel::Sequential;
     use commonware_runtime::{
         Runner as _, Supervisor as _,
@@ -399,22 +399,6 @@ mod tests {
     use commonware_utils::{NZU16, NZU64, NZUsize, non_empty_range, probability};
     use rstest::rstest;
     use std::num::{NonZeroU16, NonZeroUsize};
-
-    #[boxed]
-    async fn apply_and_finalize<D: ManagedDb<deterministic::Context>>(
-        writer: Writer<D>,
-        batch: D::Merkleized,
-    ) -> Writer<D> {
-        let (writer, sync) = writer
-            .mutate(|db| async move {
-                let db = D::apply(db, batch).await.unwrap();
-                let (db, _snapshot, sync) = D::finalize(db).await.unwrap();
-                (db, sync)
-            })
-            .await;
-        sync.await.expect("database sync failed");
-        writer
-    }
 
     type FixedDb = fixed::Db<
         mmr::Family,
@@ -563,7 +547,7 @@ mod tests {
                 .unwrap();
             let expected_root = merkleized.root();
 
-            let _writer = apply_and_finalize::<OrderedFixedDb>(writer, merkleized).await;
+            let _writer = apply_durably(writer, merkleized).await;
 
             let guard = reader.read().await;
             assert_eq!(guard.root(), expected_root);
@@ -600,7 +584,7 @@ mod tests {
             let merkleized = crate::stateful::db::Unmerkleized::merkleize(seed)
                 .await
                 .unwrap();
-            let _writer = apply_and_finalize::<OrderedFixedDb>(writer, merkleized).await;
+            let _writer = apply_durably(writer, merkleized).await;
 
             // Read set: key(1) updated, key(2) deleted, key(999) missing -> created.
             let keys = [key(1), key(2), key(999)];
@@ -683,7 +667,7 @@ mod tests {
                 .unwrap();
             let expected_root = merkleized.root();
 
-            let _writer = apply_and_finalize::<OrderedVariableDb>(writer, merkleized).await;
+            let _writer = apply_durably(writer, merkleized).await;
 
             let guard = reader.read().await;
             assert_eq!(guard.root(), expected_root);
@@ -773,7 +757,7 @@ mod tests {
             let merkleized1 = crate::stateful::db::Unmerkleized::merkleize(batch1)
                 .await
                 .unwrap();
-            writer = apply_and_finalize::<OrderedFixedDb>(writer, merkleized1).await;
+            writer = apply_durably(writer, merkleized1).await;
             let target_after_first = {
                 let guard = reader.read().await;
                 <OrderedFixedDb as ManagedDb<_>>::sync_target(&guard)
@@ -789,7 +773,7 @@ mod tests {
             let merkleized2 = crate::stateful::db::Unmerkleized::merkleize(batch2)
                 .await
                 .unwrap();
-            let writer = apply_and_finalize::<OrderedFixedDb>(writer, merkleized2).await;
+            let writer = apply_durably(writer, merkleized2).await;
 
             // Reopen at the first checkpoint and verify the complete recovered target.
             drop((writer, reader));
@@ -965,7 +949,7 @@ mod tests {
                 let mut targets = Vec::new();
                 for (id, count) in [(1, 1), (2, writes + 1)] {
                     let merkleized = batch(&reader, id, count).await;
-                    writer = apply_and_finalize::<FixedDb>(writer, merkleized).await;
+                    writer = apply_durably(writer, merkleized).await;
                     let guard = reader.read().await;
                     targets.push(<FixedDb as ManagedDb<_>>::sync_target(&guard));
                 }

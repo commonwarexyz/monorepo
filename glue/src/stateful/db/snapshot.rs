@@ -1,20 +1,13 @@
 //! Serving the latest published database snapshots.
 //!
 //! [`Publisher::new`] creates a [`Publisher`] and a [`Subscriber`] over a shared
-//! cell containing the latest published snapshots. Snapshots are captured and
-//! published when a barrier starts over applied state, or after every finalized
-//! block when the set's snapshots are cheap (see
-//! [`DatabaseSet::CHEAP_SNAPSHOT`](super::DatabaseSet::CHEAP_SNAPSHOT)). A set with
-//! both cheap and costly members refreshes only its cheap members after every
-//! finalized block, so its members can serve different heights. Served state may
-//! therefore run ahead of disk. That is safe because peers verify
+//! cell containing the latest published snapshots. The actor captures every
+//! database at one applied height and publishes the set at startup, after a
+//! state-sync handoff, when a barrier starts, and after a prune. Served state
+//! may therefore run ahead of disk. That is safe because peers verify
 //! everything they fetch against a finalized root, and finalized state survives
 //! any local crash by replay. Every publish site labels at the latest applied
 //! height, so publication stays monotone (asserted in [`Publisher::publish`]).
-//!
-//! Each publication is merged into the set served before it (see
-//! [`DatabaseSet::merge_snapshots`](super::DatabaseSet::merge_snapshots)), which lets a
-//! compact member keep serving its recent tips.
 //!
 //! A prune leaves the served snapshots pinning the pruned storage, so the prune
 //! path captures and publishes fresh snapshots right after pruning.
@@ -44,10 +37,7 @@ struct Cell<S> {
 struct Metrics {
     /// Height at which every member was last published.
     height: Registered<Gauge>,
-    /// Height at which cheap members were last captured, by a refresh or a full publication.
-    /// Tracks `height` for sets without a refresh.
-    refreshed: Registered<Gauge>,
-    /// Publications and refreshes since startup.
+    /// Publications since startup.
     published: Registered<Counter>,
 }
 
@@ -59,18 +49,11 @@ impl Metrics {
             Gauge::default(),
         );
         height.set(-1);
-        let refreshed = context.register(
-            "refreshed_height",
-            "Height the cheap members of a mixed set serve (last refresh or full publication), or -1",
-            Gauge::default(),
-        );
-        refreshed.set(-1);
         Self {
             height,
-            refreshed,
             published: context.register(
                 "publications",
-                "Publications and refreshes since startup",
+                "Publications since startup",
                 Counter::default(),
             ),
         }
@@ -86,13 +69,6 @@ pub struct Publisher<S> {
     cell: Arc<Cell<S>>,
     /// Height of the latest published snapshots.
     last_published: Option<Height>,
-    /// Merges a publication into the set served before it.
-    merge: fn(&S, S) -> S,
-}
-
-/// Serves each publication alone.
-const fn serve_fresh<S>(_served: &S, fresh: S) -> S {
-    fresh
 }
 
 impl<S> Publisher<S> {
@@ -106,7 +82,6 @@ impl<S> Publisher<S> {
             Self {
                 cell: cell.clone(),
                 last_published: None,
-                merge: serve_fresh,
             },
             Subscriber {
                 cell,
@@ -115,50 +90,18 @@ impl<S> Publisher<S> {
         )
     }
 
-    /// Merge every publication into the set served before it with `merge`.
-    pub(crate) fn with_merge(mut self, merge: fn(&S, S) -> S) -> Self {
-        self.merge = merge;
-        self
-    }
-
-    /// Serve `snapshots`, every member taken at `height`, merged into the served set (see
-    /// [`Self::with_merge`]).
+    /// Serve `snapshots`, every member taken at `height`.
     pub(crate) fn publish(&mut self, height: Height, snapshots: S) {
-        self.replace(height, snapshots);
-        let _ = self.cell.metrics.height.try_set(height.get());
-        let _ = self.cell.metrics.refreshed.try_set(height.get());
-    }
-
-    /// Serve `snapshots`, merged into the served set, whose cheap members were taken at `height`
-    /// and whose other members come from an earlier publication (see
-    /// [`DatabaseSet::refresh_cheap`](super::DatabaseSet::refresh_cheap)).
-    pub(crate) fn refresh(&mut self, height: Height, snapshots: S) {
-        self.replace(height, snapshots);
-        let _ = self.cell.metrics.refreshed.try_set(height.get());
-    }
-
-    /// The served set, or `None` before the first publish.
-    pub(crate) fn served(&self) -> Option<Arc<S>> {
-        match &*self.cell.state.lock() {
-            State::Published(snapshots) => Some(snapshots.clone()),
-            State::Empty | State::Closed => None,
-        }
-    }
-
-    fn replace(&mut self, height: Height, snapshots: S) {
         assert!(
             self.last_published.is_none_or(|last| height >= last),
             "published height must not regress"
         );
         self.last_published = Some(height);
-        let snapshots = match self.served() {
-            Some(served) => (self.merge)(&served, snapshots),
-            None => snapshots,
-        };
         let replaced = replace(
             &mut *self.cell.state.lock(),
             State::Published(Arc::new(snapshots)),
         );
+        let _ = self.cell.metrics.height.try_set(height.get());
         self.cell.metrics.published.inc();
 
         // Releasing the last reference to a snapshot can close storage handles, so do it
@@ -173,7 +116,6 @@ impl<S> Drop for Publisher<S> {
         // the cell so reads decline instead.
         let replaced = replace(&mut *self.cell.state.lock(), State::Closed);
         self.cell.metrics.height.set(-1);
-        self.cell.metrics.refreshed.set(-1);
         drop(replaced);
     }
 }
@@ -207,8 +149,7 @@ impl<S> Subscriber<S> {
 
 impl<S, M> Subscriber<S, M> {
     /// The latest published snapshots, or `None` before the first publish or
-    /// after the publisher drops. The members of a set with cheap and costly
-    /// members may reflect different heights.
+    /// after the publisher drops.
     ///
     /// A held snapshot keeps the storage it was captured from, even across later prunes, so drop
     /// it once the read is done.
@@ -270,42 +211,13 @@ mod tests {
         });
     }
 
-    /// A refresh replaces the served set without moving the full publication height.
     #[test]
-    fn refresh_serves_new_cheap_members() {
+    #[should_panic(expected = "published height must not regress")]
+    fn publish_rejects_a_lower_height() {
         deterministic::Runner::default().start(|context| async move {
-            let (mut publisher, subscriber) = Publisher::<(u32, u32)>::new(&context);
-            let cheap = subscriber.view(|set| &set.0);
-            let costly = subscriber.view(|set| &set.1);
-            assert!(publisher.served().is_none());
-
-            publisher.publish(Height::new(1), (1, 10));
-            publisher.refresh(Height::new(2), (2, 10));
-            assert_eq!(publisher.served().as_deref(), Some(&(2, 10)));
-            assert_eq!((cheap.latest(), costly.latest()), (Some(2), Some(10)));
-            assert_eq!(published_height(&context), 1);
-            assert_eq!(gauge(&context, "refreshed_height"), 2);
-
-            drop(publisher);
-            assert!(cheap.latest().is_none());
-            assert_eq!(gauge(&context, "refreshed_height"), -1);
-        });
-    }
-
-    /// Publications and refreshes merge into the served set.
-    #[test]
-    fn publications_merge_into_the_served_set() {
-        deterministic::Runner::default().start(|context| async move {
-            let (publisher, subscriber) = Publisher::<Vec<u32>>::new(&context);
-            let mut publisher = publisher.with_merge(|served, fresh| {
-                let mut merged = served.clone();
-                merged.extend(fresh);
-                merged
-            });
-            publisher.publish(Height::new(1), vec![1]);
-            publisher.refresh(Height::new(2), vec![2]);
-            publisher.publish(Height::new(3), vec![3]);
-            assert_eq!(subscriber.latest(), Some(vec![1, 2, 3]));
+            let (mut publisher, _subscriber) = Publisher::<u32>::new(&context);
+            publisher.publish(Height::new(2), 1);
+            publisher.publish(Height::new(1), 2);
         });
     }
 

@@ -380,12 +380,6 @@ where
         publisher: Publisher<SnapshotsOf<A::Databases, E>>,
         strategy: T,
     ) -> Self {
-        const {
-            assert!(
-                !A::Databases::CHEAP_SNAPSHOT || A::Databases::ANY_CHEAP_SNAPSHOT,
-                "CHEAP_SNAPSHOT requires ANY_CHEAP_SNAPSHOT"
-            );
-        }
         Self {
             app,
             execution: Execution {
@@ -399,7 +393,7 @@ where
             },
             databases: Some(databases),
             pruning,
-            publisher: publisher.with_merge(A::Databases::merge_snapshots),
+            publisher,
             strategy,
         }
     }
@@ -462,19 +456,6 @@ where
         self.publisher
             .publish(self.execution.branch_anchor().height, snapshots);
         barrier
-    }
-
-    /// Refresh a mixed set's cheap members at `height`, retaining its other served snapshots.
-    /// Does nothing before the first publish.
-    async fn refresh_snapshot(&mut self, height: Height) {
-        let Some(served) = self.publisher.served() else {
-            return;
-        };
-        let (databases, snapshots) = self.take_databases().refresh_cheap(&served).await;
-        self.databases = Some(databases);
-        // Drop our reference before replacement releases the old served set.
-        drop(served);
-        self.publisher.refresh(height, snapshots);
     }
 
     #[cfg(test)]
@@ -691,10 +672,10 @@ where
     /// [`PrepareBatchesError::Stale`] at its next batch read once `block` is applied, and its
     /// requests start over against the new branch anchor.
     ///
-    /// Publishes snapshots and returns the prune that became due, if any. If `start_barrier` is
-    /// set, it also returns a barrier covering `block` and every earlier applied block. The branch anchor advances once
-    /// `block`'s merkleized state is ready, and that state remains cached through the
-    /// application's `finalized` hook.
+    /// Returns the prune that became due, if any. If `start_barrier` is set, it also publishes
+    /// snapshots of the applied state and returns a barrier covering `block` and every earlier
+    /// applied block. The branch anchor advances once `block`'s merkleized state is ready, and that
+    /// state remains cached through the application's `finalized` hook.
     ///
     /// Panics if `block` does not have the next height and the branch anchor as its parent, or if
     /// an uncached block fails to process or match its commitments.
@@ -806,16 +787,12 @@ where
             )
             .await;
         let databases = self.take_databases().apply(batch).await;
-        let (databases, snapshots, barrier) = if start_barrier {
-            let (databases, snapshots, barrier) = databases.finalize().await;
-            (databases, Some(snapshots), Some(barrier))
-        } else if A::Databases::CHEAP_SNAPSHOT {
-            let (databases, snapshots) = databases.snapshot().await;
-            (databases, Some(snapshots), None)
-        } else {
-            (databases, None, None)
-        };
         self.databases = Some(databases);
+        let barrier = if start_barrier {
+            Some(self.start_sync().await)
+        } else {
+            None
+        };
         self.app
             .finalized(
                 (context.child("finalized"), block.context()),
@@ -824,14 +801,6 @@ where
                 self.execution.readers.clone(),
             )
             .await;
-
-        // Publish only after the hook completes. Compact members must serve every applied block,
-        // including blocks applied while a barrier is pending.
-        if let Some(snapshots) = snapshots {
-            self.publisher.publish(height, snapshots);
-        } else if A::Databases::ANY_CHEAP_SNAPSHOT {
-            self.refresh_snapshot(height).await;
-        }
 
         let prune = self
             .pruning

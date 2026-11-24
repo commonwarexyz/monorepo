@@ -12,7 +12,7 @@ use commonware_consensus::{
 use commonware_cryptography::{
     Digest as _, Digested, Digestible, Signer as _, ed25519, sha256::Digest as Sha256Digest,
 };
-use commonware_runtime::{BufMut, Error as RuntimeError, Handle, deterministic};
+use commonware_runtime::{BufMut, Error as RuntimeError, Handle};
 use commonware_utils::{channel::oneshot, sync::Mutex};
 use futures::task::AtomicWaker;
 use std::{
@@ -255,20 +255,19 @@ impl<E: Send> ManagedDb<E> for TestDb {
         Ok(self)
     }
 
-    async fn finalize(self) -> Result<(Self, Self::Snapshot, Handle<()>), Self::Error> {
-        let snapshot = self.finalized;
+    async fn finalize(self) -> Result<(Self, Handle<()>), Self::Error> {
         if let Some(control) = &self.control {
             let (release, released) = oneshot::channel();
             control.flushes.lock().push(release);
             control.progress.wake();
-            return Ok((self, snapshot, Handle::from_receiver(released)));
+            return Ok((self, Handle::from_receiver(released)));
         }
         let handle = self
             .sync
             .lock()
             .take()
             .unwrap_or_else(|| Handle::ready(Ok(())));
-        Ok((self, snapshot, handle))
+        Ok((self, handle))
     }
 
     async fn prune(self, target: &Self::SyncTarget) -> Result<Self, Self::Error> {
@@ -523,23 +522,39 @@ pub(crate) fn test_databases() -> TestDatabases {
     Single::from(TestDb::default())
 }
 
-/// Applies and finalizes `batch` through the cell, returning the snapshot and flush handle.
-pub(crate) async fn apply_and_finalize<D: ManagedDb<deterministic::Context>>(
+/// Applies `batch` through the cell.
+pub(crate) async fn apply_batch<E, D: ManagedDb<E>>(
     writer: Writer<D>,
     batch: D::Merkleized,
-) -> (Writer<D>, D::Snapshot, Handle<()>) {
-    let (writer, (snapshot, handle)) = writer
+) -> Writer<D> {
+    let (writer, ()) = writer
         .mutate(|db| async move {
             let db = D::apply(db, batch)
                 .await
                 .unwrap_or_else(|err| panic!("apply failed: {err:?}"));
-            let (db, snapshot, handle) = D::finalize(db)
-                .await
-                .unwrap_or_else(|err| panic!("finalize failed: {err:?}"));
-            (db, (snapshot, handle))
+            (db, ())
         })
         .await;
-    (writer, snapshot, handle)
+    writer
+}
+
+/// Applies `batch` through the cell and waits until it is durable.
+pub(crate) async fn apply_durably<E, D: ManagedDb<E>>(
+    writer: Writer<D>,
+    batch: D::Merkleized,
+) -> Writer<D> {
+    let (writer, sync) = writer
+        .mutate(|db| async move {
+            let db = D::apply(db, batch)
+                .await
+                .unwrap_or_else(|err| panic!("apply failed: {err:?}"));
+            D::finalize(db)
+                .await
+                .unwrap_or_else(|err| panic!("finalize failed: {err:?}"))
+        })
+        .await;
+    sync.await.expect("database sync failed");
+    writer
 }
 
 /// Pairs a test block with its digest.

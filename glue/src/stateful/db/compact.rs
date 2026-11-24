@@ -1,13 +1,10 @@
-//! [`Qmdb`] implementation for QMDB [`compact`](commonware_storage::qmdb::compact) databases.
+//! [`Qmdb`] implementation for QMDB [`compact`] databases.
 //!
 //! Compact databases retain only the current Merkle peaks. Batches support merkleization but no
 //! historical reads. Keyless batches add operations with `append` and immutable batches with
 //! `set` (see the `keyless` and `immutable` modules).
 
-use crate::stateful::db::{
-    CompactTips,
-    qmdb::{Qmdb, Unmerkleized},
-};
+use crate::stateful::db::qmdb::{Qmdb, Unmerkleized};
 use commonware_cryptography::Hasher;
 use commonware_parallel::Strategy;
 use commonware_runtime::Handle;
@@ -16,7 +13,7 @@ use commonware_storage::{
     merkle::{Family, Location},
     qmdb::{
         Error,
-        compact::{Db, MerkleizedBatch, Operation, UnmerkleizedBatch},
+        compact::{self, Db, MerkleizedBatch, Operation, UnmerkleizedBatch},
         sync,
     },
 };
@@ -58,9 +55,7 @@ where
 {
     type Batch = UnmerkleizedBatch<F, H, O, S>;
     type MerkleizedBatch = MerkleizedBatch<F, H::Digest, O, S>;
-    type Snapshot = CompactTips<F, O, H::Digest>;
-
-    const CHEAP_SNAPSHOT: bool = true;
+    type Snapshot = Arc<compact::Snapshot<F, E, O, H, S>>;
 
     fn new_batch(&self) -> Self::Batch {
         self.new_batch()
@@ -83,21 +78,20 @@ where
     }
 
     async fn snapshot(self) -> Result<(Self, Self::Snapshot), Error<F>> {
-        let snapshot = CompactTips::new(Self::snapshot(&self));
-        Ok((self, snapshot))
-    }
-
-    fn merge_snapshot(served: &Self::Snapshot, fresh: Self::Snapshot) -> Self::Snapshot {
-        CompactTips::merge(served, fresh)
+        let (db, snapshot) = self.snapshot().await?;
+        Ok((db, Arc::new(snapshot)))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stateful::db::{
-        DatabaseSet, InitError, ManagedDb, Merkleized as MerkleizedTrait, Single, StateSyncDb,
-        SyncEngineConfig, Unmerkleized as UnmerkleizedTrait, split,
+    use crate::stateful::{
+        db::{
+            DatabaseSet, InitError, ManagedDb, Merkleized as MerkleizedTrait, Single, StateSyncDb,
+            SyncEngineConfig, Unmerkleized as UnmerkleizedTrait, split,
+        },
+        tests::mocks::{apply_batch, apply_durably},
     };
     use commonware_cryptography::{Sha256, sha256::Digest};
     use commonware_macros::select;
@@ -643,19 +637,7 @@ mod tests {
             let merkleized = UnmerkleizedTrait::merkleize(batch).await.unwrap();
             let expected_root = merkleized.root();
 
-            let (_writer, sync) = writer
-                .mutate(|database| async move {
-                    let database = <AdapterDb<O> as ManagedDb<_>>::apply(database, merkleized)
-                        .await
-                        .unwrap();
-                    let (database, _snapshot, sync) =
-                        <AdapterDb<O> as ManagedDb<_>>::finalize(database)
-                            .await
-                            .unwrap();
-                    (database, sync)
-                })
-                .await;
-            sync.await.expect("database sync failed");
+            let _writer = apply_durably(writer, merkleized).await;
 
             let guard = reader.read().await;
             assert_eq!(guard.root(), expected_root);
@@ -694,31 +676,12 @@ mod tests {
                 root: first.root(),
                 range: non_empty_range!(first.bounds().tip.size - 1, first.bounds().tip.size),
             };
-            let (writer, ()) = writer
-                .mutate(|database| async move {
-                    let database = <AdapterDb<O> as ManagedDb<_>>::apply(database, first)
-                        .await
-                        .unwrap();
-                    (database, ())
-                })
-                .await;
+            let writer = apply_batch(writer, first).await;
 
             let second = mutate_managed::<O>(ManagedDb::new_batch(reader.clone()).await, 2)
                 .with_metadata(O::commit_metadata(2));
             let second = UnmerkleizedTrait::merkleize(second).await.unwrap();
-            let (writer, ()) = writer
-                .mutate(|database| async move {
-                    let database = <AdapterDb<O> as ManagedDb<_>>::apply(database, second)
-                        .await
-                        .unwrap();
-                    let (database, _snapshot, sync) =
-                        <AdapterDb<O> as ManagedDb<_>>::finalize(database)
-                            .await
-                            .unwrap();
-                    sync.await.expect("database sync failed");
-                    (database, ())
-                })
-                .await;
+            let writer = apply_durably(writer, second).await;
             drop((writer, reader));
 
             let database = <AdapterDb<O> as ManagedDb<_>>::init(
@@ -1098,27 +1061,13 @@ mod tests {
             let first = mutate_managed::<O>(ManagedDb::new_batch(reader.clone()).await, 7)
                 .with_inactivity_floor(Location::new(1));
             let first = UnmerkleizedTrait::merkleize(first).await.unwrap();
-            let (writer, ()) = writer
-                .mutate(|database| async move {
-                    let database = <AdapterDb<O> as ManagedDb<_>>::apply(database, first)
-                        .await
-                        .unwrap();
-                    (database, ())
-                })
-                .await;
+            let writer = apply_batch(writer, first).await;
 
             let next = mutate_managed::<O>(ManagedDb::new_batch(reader.clone()).await, 9);
             let next = UnmerkleizedTrait::merkleize(next).await.unwrap();
             assert_eq!(next.bounds().inactivity_floor, Location::new(1));
-            let (writer, ()) = writer
-                .mutate(|database| async move {
-                    let database = <AdapterDb<O> as ManagedDb<_>>::apply(database, next)
-                        .await
-                        .unwrap();
-                    assert_eq!(database.inactivity_floor(), Location::new(1));
-                    (database, ())
-                })
-                .await;
+            let writer = apply_batch(writer, next).await;
+            assert_eq!(reader.read().await.inactivity_floor(), Location::new(1));
             drop(writer);
         });
     }

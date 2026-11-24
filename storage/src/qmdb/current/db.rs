@@ -797,17 +797,14 @@ where
     /// It serves the ops-tree proofs state sync needs. Grafted proofs require the live bitmap,
     /// which keeps no history, so those remain live-only.
     ///
-    /// Capture writes buffered data and keeps the log's blobs open while the snapshot is alive, as
-    /// [`Snapshottable::snapshot`](crate::journal::contiguous::Snapshottable::snapshot) describes.
-    /// The in-memory Merkle state is shared with the database rather than copied.
-    ///
-    /// Serving from the snapshot returns [`crate::merkle::Error::ElementPruned`] for a boundary
-    /// below the Merkle structure's pruning boundary, which a sync can leave above the log's
-    /// first retained operation.
+    /// Capture behaves as
+    /// [`authenticated::Journal::snapshot`](crate::journal::authenticated::Journal::snapshot)
+    /// describes.
     ///
     /// # Errors
     ///
     /// Returns an error if the capture fails, which consumes the database.
+    #[boxed]
     pub async fn snapshot(
         mut self,
     ) -> Result<
@@ -1268,7 +1265,6 @@ mod tests {
         journal::contiguous::{fixed::Config as FConfig, variable::Config as VConfig},
         merkle::{Bagging::ForwardFold, hasher::Standard as StandardHasher, mmb, mmr},
         qmdb::{
-            ProofExt as _,
             any::{
                 test::{Choice, Inspect as _, Script, test_any_db_start_sync_recovery},
                 traits::{DbAny, UnmerkleizedBatch as _},
@@ -1279,10 +1275,11 @@ mod tests {
                 unordered::{fixed, variable},
             },
             floor::Hold,
+            sync::source::tests::{assert_snapshot_serves, serve_encoded, snapshot_requests},
         },
         translator::{OneCap, TwoCap},
     };
-    use commonware_codec::{Encode as _, FixedSize as _};
+    use commonware_codec::FixedSize as _;
     use commonware_cryptography::{Crc32, Sha256, crc32, sha256};
     use commonware_macros::test_traced;
     use commonware_parallel::Sequential;
@@ -1668,47 +1665,30 @@ mod tests {
         });
     }
 
-    /// A snapshot's ops proofs stay byte-stable and verifiable against the captured ops root
-    /// while the live database updates keys (flipping activity bits and raising the floor),
-    /// commits, and prunes past it.
+    /// A snapshot serves what the operations log served at capture while the database updates
+    /// the captured keys, flipping their activity bits and raising the floor past a bitmap chunk,
+    /// and prunes past them.
     #[test_traced]
-    fn test_snapshot_ops_proofs_stable_across_live_updates() {
+    fn test_snapshot_serves_like_live_log() {
         let executor = deterministic::Runner::default();
         executor.start(|ctx| async move {
             let db = MmrDb::init(
                 ctx.child("storage"),
-                fixed_config::<OneCap>("proof-snapshot-churn"),
+                fixed_config::<OneCap>("snapshot-churn"),
                 None,
             )
             .await
             .unwrap();
-            let mut db = populate_fixed_db::<mmr::Family, _>(db, 0, 20).await;
-            let canonical_root = db.root();
-            let ops_root = db.ops_root();
-            let op_count = db.bounds().end;
+            let db = populate_fixed_db::<mmr::Family, _>(db, 0, 10).await;
+            let earlier = db.bounds().end;
+            let db = populate_fixed_db::<mmr::Family, _>(db, 10, 10).await;
+            let latest = db.bounds().end;
+            let requests = snapshot_requests(earlier, latest);
+            let expected = serve_encoded(&db.any, &requests).await;
+            let (mut db, snapshot) = db.snapshot().await.unwrap();
 
-            let snapshot;
-            (db, snapshot) = db.snapshot().await.unwrap();
-            assert_eq!(snapshot.size(), op_count);
-
-            let (proof, ops) = snapshot
-                .historical_proof(
-                    op_count,
-                    Location::new(0),
-                    NZU64!(100),
-                    crate::qmdb::inactive_peaks_at(&snapshot, op_count)
-                        .await
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert!(proof.verify::<Sha256, _>(Location::new(0), &ops, &ops_root));
-
-            // Update the same keys so the live bitmap retroactively flips the captured
-            // operations' activity bits, the floor rises past a bitmap chunk, and pruning
-            // discards every captured operation. The snapshot must not observe any of it.
             let mut rounds = 0;
-            while db.sync_boundary() <= op_count {
+            while db.sync_boundary() <= latest {
                 rounds += 1;
                 assert!(
                     rounds <= 64,
@@ -1718,33 +1698,8 @@ mod tests {
             }
             let boundary = db.sync_boundary();
             db = db.prune(boundary).await.unwrap();
-            assert!(db.bounds().start >= op_count);
-            assert_ne!(db.root(), canonical_root);
-            assert_ne!(db.ops_root(), ops_root);
-
-            let (proof2, ops2) = snapshot
-                .historical_proof(
-                    op_count,
-                    Location::new(0),
-                    NZU64!(100),
-                    crate::qmdb::inactive_peaks_at(&snapshot, op_count)
-                        .await
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(proof.encode(), proof2.encode());
-            assert!(proof2.verify::<Sha256, _>(Location::new(0), &ops2, &ops_root));
-
-            // Anything above the frozen size is rejected.
-            assert!(matches!(
-                snapshot
-                    .historical_proof(op_count + 1, Location::new(0), NZU64!(1), 0)
-                    .await,
-                Err(crate::journal::authenticated::Error::Merkle(
-                    crate::merkle::Error::RangeOutOfBounds(_)
-                ))
-            ));
+            assert!(db.bounds().start >= latest);
+            assert_snapshot_serves(&snapshot, &requests, &expected, latest).await;
 
             db.destroy().await.unwrap();
         });

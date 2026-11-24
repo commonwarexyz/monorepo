@@ -377,13 +377,13 @@ pub trait Mutable: Contiguous + Sized {
 #[commonware_macros::stability(ALPHA)]
 pub trait Snapshottable: Contiguous + Sized {
     /// The owned reader type produced by [Self::snapshot], with bounds frozen at capture.
-    type Reader: Contiguous<Item = Self::Item>;
+    type Reader: Contiguous<Item = Self::Item> + 'static;
 
     /// Capture an owned snapshot reader over the current journal. Bounds freeze at capture,
     /// and the reader stays readable across appends and prunes.
     ///
-    /// Capture writes buffered items to the tail blob without making them durable, first waiting
-    /// for any in-flight sync of that blob when there are buffered items to write.
+    /// Capture writes any buffered full pages to the tail blob, first waiting for an in-flight
+    /// sync of that blob, and copies the partial page into the reader. Neither is made durable.
     ///
     /// The snapshot keeps the journal's blobs open. While it is alive, an initialization that
     /// reopens one of those blobs fails with `BlobAlreadyOpen`, though a blob removed since the
