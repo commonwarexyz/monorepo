@@ -365,7 +365,10 @@ where
 mod tests {
     use super::*;
     use crate::stateful::{
-        db::{DatabaseSet, InitError, ManagedDb, Reader, Single, StateSyncDb, Unmerkleized, split},
+        db::{
+            DatabaseSet, InitError, ManagedDb, Reader, Single, StateSyncDb, Unmerkleized,
+            cell::tests::split,
+        },
         tests::mocks::apply_durably,
     };
     use commonware_codec::FixedSize;

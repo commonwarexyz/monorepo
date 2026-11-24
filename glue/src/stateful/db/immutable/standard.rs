@@ -162,7 +162,7 @@ where
 mod tests {
     use super::*;
     use crate::stateful::{
-        db::{ManagedDb, Merkleized as MerkleizedTrait, split},
+        db::{ManagedDb, Merkleized as MerkleizedTrait, cell::tests::split},
         tests::mocks::apply_batch,
     };
     use commonware_cryptography::{Sha256, sha256::Digest};

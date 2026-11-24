@@ -24,7 +24,7 @@
 //!
 //! # Read access and mutation
 //!
-//! Each database is split ([`split`]) into the set's sole [`Writer`] and
+//! Each database sits in a cell with the set's sole [`Writer`] and
 //! cloneable [`Reader`]s. Batches hold a reader and take a [`ReadGuard`] per
 //! storage call. A batch handed to [`ManagedDb::apply`] must not read
 //! through its own reader, because that call holds the write side.
@@ -133,7 +133,7 @@ pub mod p2p;
 pub mod qmdb;
 mod snapshot;
 
-pub use cell::{ReadGuard, Reader, Writer, split};
+pub use cell::{ReadGuard, Reader, Writer};
 pub use snapshot::{Publisher, Subscriber};
 
 /// Mutable batch state before merkleization.
@@ -442,17 +442,8 @@ pub trait DatabaseSet<E>: Send + Sync + Sized + 'static {
     fn prune(self, targets: &Self::SyncTargets) -> impl Future<Output = Self> + Send;
 }
 
-/// The unmerkleized batches of a [`DatabaseSet`].
-pub type UnmerkleizedOf<D, E> = <D as DatabaseSet<E>>::Unmerkleized;
-
-/// The merkleized batches of a [`DatabaseSet`].
-pub type MerkleizedOf<D, E> = <D as DatabaseSet<E>>::Merkleized;
-
 /// The snapshot set a [`DatabaseSet`] captures for publication.
 pub type SnapshotsOf<D, E> = <D as DatabaseSet<E>>::Snapshots;
-
-/// The sync targets of a [`DatabaseSet`].
-pub type SyncTargetsOf<D, E> = <D as DatabaseSet<E>>::SyncTargets;
 
 /// The readers of a [`DatabaseSet`].
 pub type ReadersOf<D, E> = <D as DatabaseSet<E>>::Readers;
@@ -1732,7 +1723,7 @@ mod tests {
     use super::{
         Anchor, Barrier, CoordinatorAction, CoordinatorState, DatabaseSet, InitError, ManagedDb,
         ReachedEvent, Reader, Single, StateSyncDb, StateSyncSet, SyncEngineConfig, TipUpdate,
-        dispatch_queued_tips, drain_generation_updates, mailbox, split,
+        cell::tests::split, dispatch_queued_tips, drain_generation_updates, mailbox,
     };
     use crate::stateful::tests::mocks::{TestMerkleized, TestUnmerkleized, anchor as mock_anchor};
     use commonware_cryptography::sha256;

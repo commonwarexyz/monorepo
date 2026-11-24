@@ -52,13 +52,6 @@ impl<T> Cell<T> {
     }
 }
 
-/// Split `db` into its unique [`Writer`] and a cloneable [`Reader`].
-pub fn split<T>(db: T) -> (Writer<T>, Reader<T>) {
-    let writer = Writer::new("database_cell", db);
-    let reader = writer.reader();
-    (writer, reader)
-}
-
 /// The unique handle that mutates the database behind a cell.
 ///
 /// Not [`Clone`], so at most one exists. Dropping it closes the cell, and
@@ -155,12 +148,19 @@ impl<T> Deref for ReadGuard<'_, T> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use commonware_runtime::{Clock, Runner as _, Spawner as _, Supervisor as _, deterministic};
     use commonware_utils::channel::oneshot;
     use futures::FutureExt as _;
     use std::{sync::atomic::AtomicUsize, time::Duration};
+
+    /// Split `db` into its unique [`Writer`] and a cloneable [`Reader`].
+    pub(crate) fn split<T>(db: T) -> (Writer<T>, Reader<T>) {
+        let writer = Writer::new("database_cell", db);
+        let reader = writer.reader();
+        (writer, reader)
+    }
 
     /// A waiting mutation cannot be starved by a stream of overlapping reads,
     /// and no read ever observes taken-out state.
@@ -299,6 +299,47 @@ mod tests {
 
             drop(reader);
             assert_eq!(drops.load(Ordering::SeqCst), 0);
+            drop(second);
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    /// Dropping a mutation still queued behind a read guard closes the cell without taking the
+    /// database, frees the lock once the guard drops, and parks later reads.
+    #[test]
+    fn queued_mutation_dropped_closes_cell() {
+        deterministic::Runner::default().start(|_context| async move {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let (writer, reader) = split(DropCounter(drops.clone()));
+            let second = reader.clone();
+            let guard = reader.read().await;
+
+            let mut mutation = Box::pin(writer.mutate(|db| async move { (db, ()) }));
+            assert!(
+                mutation.as_mut().now_or_never().is_none(),
+                "the mutation queues behind the guard"
+            );
+            drop(mutation);
+            drop(guard);
+            assert!(
+                second.0.state.try_write().is_some(),
+                "the dropped mutation must not hold the lock"
+            );
+            {
+                let read = second.read();
+                futures::pin_mut!(read);
+                assert!(
+                    read.as_mut().now_or_never().is_none(),
+                    "a read after the writer drops must park, not serve frozen state",
+                );
+            }
+
+            drop(reader);
+            assert_eq!(
+                drops.load(Ordering::SeqCst),
+                0,
+                "the database stays in the cell"
+            );
             drop(second);
             assert_eq!(drops.load(Ordering::SeqCst), 1);
         });

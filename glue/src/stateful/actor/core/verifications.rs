@@ -93,29 +93,14 @@ where
 /// The outcome of an acquisition or execution phase.
 type PhaseResult<B> = Result<Prepared<B>, PrepareBatchesError>;
 
-/// The current phase of a [`Work`].
-enum Phase<E, A>
-where
-    A: Application<E>,
-{
-    /// Acquiring the request's blocks.
-    Acquiring {
-        future: BoxFuture<'static, PhaseResult<A::Block>>,
-    },
-    /// Running one execution step.
-    Executing {
-        future: BoxFuture<'static, PhaseResult<A::Block>>,
-    },
-}
-
-/// A request and its current phase. The request outlives each phase's future, so a stale request
-/// can start a new acquisition.
+/// A request and its current phase: acquiring its blocks or running one execution step. The
+/// request outlives each phase's future, so a stale request can start a new acquisition.
 struct Work<E, A>
 where
     A: Application<E>,
 {
     request: Option<Request<E, A>>,
-    phase: Phase<E, A>,
+    phase: BoxFuture<'static, PhaseResult<A::Block>>,
 }
 
 // Polling pins only the boxed phase futures, so the request and phase metadata may move.
@@ -150,11 +135,7 @@ impl<E, A: Application<E>> Future for Work<E, A> {
             });
         }
 
-        let result = match &mut work.phase {
-            Phase::Acquiring { future } | Phase::Executing { future } => {
-                ready!(future.as_mut().poll(cx))
-            }
-        };
+        let result = ready!(work.phase.as_mut().poll(cx));
         Poll::Ready(Completion {
             request: work.request.take().unwrap(),
             result: Some(result),
@@ -237,7 +218,7 @@ where
         };
         self.jobs.push(Work {
             request: Some(request),
-            phase: Phase::Acquiring { future },
+            phase: future,
         });
     }
 
@@ -323,11 +304,9 @@ where
                 .process(self.context.child("process"), ancestry);
             self.jobs.push(Work {
                 request: Some(request),
-                phase: Phase::Executing {
-                    future: async move { processing.await.map(|()| prepared) }
-                        .instrument(span)
-                        .boxed(),
-                },
+                phase: async move { processing.await.map(|()| prepared) }
+                    .instrument(span)
+                    .boxed(),
             });
             return;
         }

@@ -360,7 +360,7 @@ where
 mod tests {
     use super::*;
     use crate::stateful::{
-        db::{ManagedDb, split},
+        db::{ManagedDb, cell::tests::split},
         tests::mocks::{apply_batch, apply_durably},
     };
     use commonware_cryptography::{Sha256, sha256::Digest};

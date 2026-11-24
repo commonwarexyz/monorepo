@@ -89,7 +89,7 @@ mod tests {
     use crate::stateful::{
         db::{
             DatabaseSet, InitError, ManagedDb, Merkleized as MerkleizedTrait, Single, StateSyncDb,
-            SyncEngineConfig, Unmerkleized as UnmerkleizedTrait, split,
+            SyncEngineConfig, Unmerkleized as UnmerkleizedTrait, cell::tests::split,
         },
         tests::mocks::{apply_batch, apply_durably},
     };
