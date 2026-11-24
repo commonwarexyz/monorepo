@@ -975,7 +975,6 @@ where
                 .dedicated()
                 .spawn(move |_| async move {
                     let mut merkle = merkle;
-                    merkle.reserve(end);
                     while let Some(chunk) = rx.recv().await {
                         merkle = merkle.apply_chunk(&hasher, chunk).await?;
                     }
@@ -1377,8 +1376,10 @@ where
 {
     /// Capture an owned immutable [Snapshot] of the journal and its Merkle structure.
     ///
-    /// The snapshot shares the in-memory Merkle state rather than copying it, and keeps the
-    /// journal's blobs open while it is alive, as [`Snapshottable`](crate::journal::contiguous::Snapshottable) describes.
+    /// Capture writes to the journal's blobs and keeps them open, as
+    /// [`Snapshottable::snapshot`](crate::journal::contiguous::Snapshottable::snapshot) describes.
+    /// The snapshot shares most of the in-memory Merkle state with the journal rather than
+    /// copying it.
     ///
     /// # Errors
     ///
@@ -1401,6 +1402,10 @@ where
 /// The snapshot reflects the journal's size at capture, including applied operations that are
 /// not yet durable. It proves and reads exactly what the journal did at capture while the journal
 /// keeps appending and pruning.
+///
+/// A long-lived snapshot holds what the journal has since released: resident Merkle segments the
+/// journal trimmed, which the journal's `resident_bytes` metric no longer counts, and the storage
+/// of blobs it pruned.
 #[commonware_macros::stability(ALPHA)]
 pub struct Snapshot<F, R, H, S>
 where
@@ -5143,10 +5148,12 @@ mod tests {
                 assert_eq!(item.encode(), expected[position]);
             }
         }
+        assert!(snapshot.try_read_sync(*size - 1).is_some());
         assert!(snapshot.try_read_sync(*size).is_none());
 
-        // Historical proofs at or below the frozen size match the capture-time proof, while
-        // anything above is rejected.
+        // After the live journal is destroyed, historical proofs at or below the frozen size
+        // match the capture-time proof, while anything above is rejected.
+        journal.destroy().await.unwrap();
         let (historical, historical_ops) = snapshot
             .historical_proof(size, Location::new(5), NZU64!(5), 0)
             .await
@@ -5172,8 +5179,6 @@ mod tests {
                 .await,
             Err(Error::Merkle(merkle::Error::RangeOutOfBounds(_)))
         ));
-
-        journal.destroy().await.unwrap();
     }
 
     #[test_traced("INFO")]
