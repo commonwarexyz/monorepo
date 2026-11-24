@@ -532,6 +532,46 @@ macro_rules! impl_locked_source {
 impl_locked_source!(AsyncRwLock);
 impl_locked_source!(TracedAsyncRwLock);
 
+/// The body of [Source::serve] for [authenticated::Journal] and [authenticated::Snapshot], which
+/// prove and read through inherent methods of the same names.
+macro_rules! serve_log {
+    ($log:expr, $request:ident) => {{
+        // Reject before the floor lookup so the error carries the requested size and the
+        // floor read never touches out-of-range locations.
+        if $request.size() > $log.size() {
+            return Err(crate::merkle::Error::RangeOutOfBounds($request.size()).into());
+        }
+        let inactive_peaks = qmdb::inactive_peaks_at::<F, _>($log, $request.size()).await?;
+        let response = match $request {
+            Request::Operations {
+                size,
+                start,
+                max_ops,
+            } => {
+                let (proof, operations) = $log
+                    .historical_proof(size, start, max_ops, inactive_peaks)
+                    .await?;
+                Response::Operations { proof, operations }
+            }
+            Request::Boundary { size, start } => {
+                let (proof, mut operations) = $log
+                    .historical_proof(size, start, NonZeroU64::MIN, inactive_peaks)
+                    .await?;
+                let op = operations
+                    .pop()
+                    .ok_or(crate::merkle::Error::RangeOutOfBounds(start))?;
+                let pinned_nodes = $log.pinned_nodes_at(start).await?;
+                Response::Boundary {
+                    proof,
+                    op,
+                    pinned_nodes,
+                }
+            }
+        };
+        Ok((response, None))
+    }};
+}
+
 impl<F, E, C, H, S> Source for authenticated::Journal<F, E, C, H, S>
 where
     F: Family,
@@ -556,39 +596,7 @@ where
         ),
     )]
     async fn serve(&self, request: Request<F>) -> source::Result<Self> {
-        // Reject before the floor lookup so the error carries the requested size and the
-        // floor read never touches out-of-range locations.
-        if request.size() > self.size() {
-            return Err(crate::merkle::Error::RangeOutOfBounds(request.size()).into());
-        }
-        let inactive_peaks = qmdb::inactive_peaks_at::<F, _>(self, request.size()).await?;
-        let response = match request {
-            Request::Operations {
-                size,
-                start,
-                max_ops,
-            } => {
-                let (proof, operations) = self
-                    .historical_proof(size, start, max_ops, inactive_peaks)
-                    .await?;
-                Response::Operations { proof, operations }
-            }
-            Request::Boundary { size, start } => {
-                let (proof, mut operations) = self
-                    .historical_proof(size, start, NonZeroU64::MIN, inactive_peaks)
-                    .await?;
-                let op = operations
-                    .pop()
-                    .ok_or(crate::merkle::Error::RangeOutOfBounds(start))?;
-                let pinned_nodes = self.pinned_nodes_at(start).await?;
-                Response::Boundary {
-                    proof,
-                    op,
-                    pinned_nodes,
-                }
-            }
-        };
-        Ok((response, None))
+        serve_log!(self, request)
     }
 }
 
@@ -617,39 +625,7 @@ where
         ),
     )]
     async fn serve(&self, request: Request<F>) -> source::Result<Self> {
-        // Reject before the floor lookup so the error carries the requested size and the
-        // floor read never touches out-of-range locations.
-        if request.size() > self.size() {
-            return Err(crate::merkle::Error::RangeOutOfBounds(request.size()).into());
-        }
-        let inactive_peaks = qmdb::inactive_peaks_at::<F, _>(self, request.size()).await?;
-        let response = match request {
-            Request::Operations {
-                size,
-                start,
-                max_ops,
-            } => {
-                let (proof, operations) = self
-                    .historical_proof(size, start, max_ops, inactive_peaks)
-                    .await?;
-                Response::Operations { proof, operations }
-            }
-            Request::Boundary { size, start } => {
-                let (proof, mut operations) = self
-                    .historical_proof(size, start, NonZeroU64::MIN, inactive_peaks)
-                    .await?;
-                let op = operations
-                    .pop()
-                    .ok_or(crate::merkle::Error::RangeOutOfBounds(start))?;
-                let pinned_nodes = self.pinned_nodes_at(start).await?;
-                Response::Boundary {
-                    proof,
-                    op,
-                    pinned_nodes,
-                }
-            }
-        };
-        Ok((response, None))
+        serve_log!(self, request)
     }
 }
 
