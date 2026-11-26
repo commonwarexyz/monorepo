@@ -154,8 +154,8 @@ enum Enter {
 impl Driver {
     /// Create a ring on its permanent owner thread after configuration validation.
     ///
-    /// Fails if the thread already registers 16 rings, which only deeply
-    /// nested runtimes reach.
+    /// Fails if the thread's ring table, which other io_uring users on the
+    /// thread share, already holds 16 rings.
     ///
     /// Uses the CQ sizing and overflow policy described by [`RingConfig::size`].
     /// Request deadlines are measured from `now`.

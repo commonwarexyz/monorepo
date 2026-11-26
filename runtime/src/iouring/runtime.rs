@@ -1697,7 +1697,7 @@ impl Worker {
         let local = Local::new(shared.clone(), role, &parker).map_err(|error| {
             catch_unwind(AssertUnwindSafe(|| {
                 panic!(
-                    "failed to create native io_uring worker (the runtime requires Linux 7.0 or newer): {error}"
+                    "failed to create native io_uring worker: {error} (the runtime requires Linux 7.0 or newer)"
                 )
             }))
             .expect_err("a startup error must panic")

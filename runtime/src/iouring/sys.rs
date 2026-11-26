@@ -436,7 +436,7 @@ impl SqueueEntry {
     }
 
     /// Encode a read of up to `len` bytes at `offset` of `fd` into `buf`, with
-    /// `RWF_*` flags. Lengths above [`MAX_LEN`] read [`MAX_LEN`] bytes.
+    /// `RWF_*` flags. Lengths above [`MAX_LEN`] read at most [`MAX_LEN`] bytes.
     #[inline]
     pub fn read(fd: RawFd, buf: *mut u8, len: usize, offset: u64, rw_flags: i32) -> Self {
         let mut sqe = Self::zeroed(Self::READ, fd);
@@ -448,7 +448,8 @@ impl SqueueEntry {
     }
 
     /// Encode a write of up to `len` bytes from `buf` at `offset` of `fd`,
-    /// with `RWF_*` flags. Lengths above [`MAX_LEN`] write [`MAX_LEN`] bytes.
+    /// with `RWF_*` flags. Lengths above [`MAX_LEN`] write at most [`MAX_LEN`]
+    /// bytes.
     #[inline]
     pub fn write(fd: RawFd, buf: *const u8, len: usize, offset: u64, rw_flags: i32) -> Self {
         let mut sqe = Self::zeroed(Self::WRITE, fd);
@@ -1127,9 +1128,10 @@ impl IoUring {
     ///
     /// The kernel rounds the SQ size up to a power of two and sizes the CQ at
     /// twice that. Every enter names the ring by its registered slot. A
-    /// thread's table holds 16 rings, so a seventeenth ring live on one
-    /// thread, as only deeply nested runtimes create, fails with
-    /// [`io::ErrorKind::ResourceBusy`].
+    /// thread's table holds 16 rings and is shared with every other io_uring
+    /// user on that thread, so setup fails with
+    /// [`io::ErrorKind::ResourceBusy`] when 16 rings are already registered
+    /// there.
     pub fn new(entries: u32) -> io::Result<Self> {
         let mut params = Parameters {
             flags: IORING_SETUP_SINGLE_ISSUER
@@ -1248,12 +1250,13 @@ impl IoUring {
     }
 
     /// Submit every staged SQE, then wait until at least one completion is
-    /// posted, for at most `timeout` when given, which then fails with
-    /// `ETIME`.
+    /// posted, for at most `timeout` when given.
     ///
     /// The wait counts as iowait only when `iowait` is set. Returns the
     /// number of SQEs the kernel consumed. If that falls short of the staged
-    /// count, the kernel returns without waiting. `timeout` saturates at
+    /// count, the kernel returns without waiting. A wait that times out fails
+    /// with `ETIME` only when the enter submitted no SQE. Otherwise the enter
+    /// returns the count, so `Ok` does not mean a completion was posted. `timeout` saturates at
     /// `i64::MAX` seconds, and the kernel adds it to the current time without
     /// an overflow check, so callers bound it well below about 292 years.
     #[inline]
@@ -1565,20 +1568,20 @@ pub mod tests {
     /// Register `ring`'s descriptor again at the slot it names, after
     /// [`release_slot`].
     fn restore_slot(ring: &IoUring) {
-        let update = RsrcUpdate {
+        let mut update = RsrcUpdate {
             offset: ring.slot,
             resv: 0,
             data: u64::from(ring.as_raw_fd().cast_unsigned()),
         };
 
-        // SAFETY: `update` is one `io_uring_rsrc_update`, which the kernel
-        // reads during the call.
+        // SAFETY: `update` is one writable `io_uring_rsrc_update`, which the
+        // kernel reads and writes the slot back to during the call.
         let result = unsafe {
             libc::syscall(
                 libc::SYS_io_uring_register,
                 c_long::from(ring.as_raw_fd()),
                 IORING_REGISTER_RING_FDS,
-                &raw const update,
+                &raw mut update,
                 1 as c_long,
             )
         };
@@ -2019,6 +2022,20 @@ pub mod tests {
         ring.word(params.sq_off.ring_mask)
             .store(2, Ordering::Relaxed);
         check(params);
+
+        // The same for the CQ, with the SQ words restored so only the CQ's
+        // check can reject the layout.
+        let mut params = fake_params();
+        ring.word(params.sq_off.ring_entries)
+            .store(SQ_ENTRIES, Ordering::Relaxed);
+        ring.word(params.sq_off.ring_mask)
+            .store(SQ_ENTRIES - 1, Ordering::Relaxed);
+        params.cq_entries = 3;
+        ring.word(params.cq_off.ring_entries)
+            .store(3, Ordering::Relaxed);
+        ring.word(params.cq_off.ring_mask)
+            .store(2, Ordering::Relaxed);
+        check(params);
     }
 
     /// A setup the kernel rejects returns its error.
@@ -2056,9 +2073,13 @@ pub mod tests {
         assert!(!mapped());
     }
 
-    /// A failed mapping unmaps the mappings made before it.
+    /// A failed mapping unmaps the mappings made before it and leaves no slot
+    /// registered.
     #[test]
     fn test_failed_setup_unmaps_its_mappings() {
+        // The lowest free slot, which the kernel gives the next ring.
+        let slot = IoUring::new(8).unwrap().slot();
+
         fail_map(IORING_OFF_SQ_RING);
         let error = IoUring::new(8).err().unwrap();
         assert_eq!(error.raw_os_error(), Some(libc::ENOMEM));
@@ -2070,9 +2091,23 @@ pub mod tests {
         assert_eq!(LIVE_MAPPINGS.get(), 0);
 
         let ring = IoUring::new(8).unwrap();
+        assert_eq!(ring.slot(), slot, "a failed setup left a slot registered");
         assert_eq!(LIVE_MAPPINGS.get(), 2);
         drop(ring);
         assert_eq!(LIVE_MAPPINGS.get(), 0);
+    }
+
+    /// A timeout converts field by field and saturates at `i64::MAX` seconds.
+    #[test]
+    fn test_timespec_saturates() {
+        let ts = timespec(Duration::new(3, 999_999_999));
+        assert_eq!((ts.tv_sec, ts.tv_nsec), (3, 999_999_999));
+        let ts = timespec(Duration::new(i64::MAX as u64, 1));
+        assert_eq!((ts.tv_sec, ts.tv_nsec), (i64::MAX, 1));
+        let ts = timespec(Duration::new(i64::MAX as u64 + 1, 7));
+        assert_eq!((ts.tv_sec, ts.tv_nsec), (i64::MAX, 7));
+        let ts = timespec(Duration::MAX);
+        assert_eq!((ts.tv_sec, ts.tv_nsec), (i64::MAX, 999_999_999));
     }
 
     /// A real ring submits through its registered slot, and its CQ yields each
@@ -2218,11 +2253,15 @@ pub mod tests {
     #[test]
     fn test_seventeenth_ring_on_a_thread_fails() {
         let mut rings: Vec<_> = (0..16).map(|_| IoUring::new(1).unwrap()).collect();
+        assert_eq!(LIVE_MAPPINGS.get(), 32);
         let error = IoUring::new(1)
             .err()
             .expect("a seventeenth ring registered");
         assert_eq!(error.kind(), io::ErrorKind::ResourceBusy);
         assert!(error.to_string().contains("16 io_uring rings"), "{error}");
+
+        // The failed ring unmapped both of its mappings.
+        assert_eq!(LIVE_MAPPINGS.get(), 32);
 
         let freed = rings.remove(5);
         let slot = freed.slot();
