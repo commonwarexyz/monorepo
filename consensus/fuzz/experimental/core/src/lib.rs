@@ -17,6 +17,7 @@ pub use twins_network::{resolver_view as twins_resolver_view, within_mask as twi
 pub mod continuation;
 pub mod types;
 pub mod utils;
+pub mod yielding_sync;
 use crate::{
     disrupter::Disrupter,
     simplex_audit::{ActivityRecorder, RecordingAutomaton, RecordingReporter},
@@ -24,17 +25,18 @@ use crate::{
         AnyScope, FutureScope, HeaderScope, SmallScope, SplitHeader, Strategy, StrategyChoice,
     },
     utils::{Action, Partition, SetPartition, apply_partition, link_peers, register},
+    yielding_sync::YieldingSyncContext,
 };
 use arbitrary::Arbitrary;
 use commonware_actor::Feedback;
 use commonware_consensus::{
     CertifiableAutomaton, Handoff, IndexSubscription, Monitor, Relay as ConsensusRelay, Reporter,
-    Reporters,
+    Reporters, Viewable,
     simplex::{
         Engine, Floor, ForwardPolicy, Plan, SkipBudget, SkipPolicy, config,
         elector::Config as ElectorConfig,
         mocks::{application, relay, reporter, twins},
-        types::{Activity, Context as SimplexContext},
+        types::{Activity, Artifact, Context as SimplexContext},
     },
     types::{Delta, Epoch, TermLength, View, ViewDelta},
 };
@@ -44,8 +46,9 @@ use commonware_cryptography::{
 use commonware_p2p::simulated::{Config as NetworkConfig, Link, Network, Oracle};
 use commonware_parallel::Sequential;
 use commonware_runtime::{
-    Clock, Handle, Spawner, Supervisor as _, buffer::paged::CacheRef, deterministic,
+    Clock, Handle, ReadOptions, Spawner, Supervisor as _, buffer::paged::CacheRef, deterministic,
 };
+use commonware_storage::journal::segmented::variable::{Config as JConfig, Journal};
 use commonware_utils::{FuzzRng, NZDuration, NZU16, NZU32, NZUsize, channel::mpsc, probability};
 #[cfg(any(feature = "mocks", test))]
 pub use simplex::{
@@ -53,7 +56,7 @@ pub use simplex::{
     SimplexCertificateMockCustomRoundRobin,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fmt,
     num::{NonZeroU16, NonZeroUsize},
     panic,
@@ -1197,12 +1200,76 @@ where
         forward: forwarding,
         track_historical_votes,
     };
-    let engine = Engine::new(context.child("engine"), engine_cfg);
+    let engine = Engine::new(
+        YieldingSyncContext::new(context.child("engine"), yielding_sync::turns()),
+        engine_cfg,
+    );
     engine.start(
         (vote_sender, vote_receiver),
         (certificate_sender, certificate_receiver),
         (resolver_sender, resolver_receiver),
     )
+}
+
+/// Own votes a voter journal holds as durable content.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JournaledVotes {
+    /// Lowest view of any artifact in the journal; `None` when the journal is empty.
+    pub floor: Option<View>,
+    /// `(view, proposal payload)` of every notarize vote in the journal.
+    pub notarizes: BTreeSet<(View, Sha256Digest)>,
+    /// View of every nullify vote in the journal.
+    pub nullifies: BTreeSet<View>,
+    /// `(view, proposal payload)` of every finalize vote in the journal.
+    pub finalizes: BTreeSet<(View, Sha256Digest)>,
+}
+
+/// Reads the durable content of the voter journal in `partition`, opened as
+/// [`start_validator_engine`] configures it, and returns the votes it holds
+/// (any signer). The journal is opened on `context` with the attribute
+/// `read = read`, so each read of a run needs its own `read` value. Panics if
+/// the journal cannot be opened or replayed. Call it only while no engine has
+/// the partition open.
+pub async fn journaled_votes<P: simplex::Simplex>(
+    context: deterministic::Context,
+    scheme: &P::Scheme,
+    partition: &str,
+    read: u64,
+) -> JournaledVotes {
+    let mut replay = Journal::<_, Artifact<P::Scheme, Sha256Digest>>::init(
+        context.with_attribute("read", read),
+        JConfig {
+            partition: partition.to_string(),
+            compression: None,
+            codec_config: scheme.certificate_codec_config(),
+            page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
+            write_buffer: NZUsize!(1024 * 1024),
+            replay_buffer: NZUsize!(1024 * 1024),
+        },
+        ReadOptions::DONT_CACHE,
+    )
+    .await
+    .expect("unable to open the voter journal");
+    let mut votes = JournaledVotes::default();
+    while let Some(item) = replay.next().await {
+        let (_, _, _, artifact) = item.expect("unable to replay the voter journal");
+        let view = artifact.view();
+        votes.floor = Some(votes.floor.map_or(view, |floor| floor.min(view)));
+        match artifact {
+            Artifact::Notarize(vote) => {
+                votes.notarizes.insert((view, vote.proposal.payload));
+            }
+            Artifact::Nullify(_) => {
+                votes.nullifies.insert(view);
+            }
+            Artifact::Finalize(vote) => {
+                votes.finalizes.insert((view, vote.proposal.payload));
+            }
+            _ => {}
+        }
+    }
+    drop(replay);
+    votes
 }
 
 /// A reporter family the managed-validator builder can instantiate: how a

@@ -43,9 +43,11 @@ use commonware_consensus::{
 };
 use commonware_consensus_fuzz_core::{
     CertifyChoice, ManagedValidator, N4F0C4, PublicKeyOf, bounds, build_validator_with_reporter,
+    journaled_votes,
     simplex::Simplex,
     simplex_audit::{RecordingReporter, summaries},
     utils::Partition,
+    yielding_sync,
 };
 use commonware_cryptography::{PublicKey, sha256::Digest as Sha256Digest};
 use commonware_p2p::simulated::{Error as SimError, Link, Oracle};
@@ -209,6 +211,21 @@ pub(crate) async fn restart_durable<P: Simplex>(
     downtime: Duration,
 ) {
     lifecycle::abort_tasks(mv).await;
+    if yielding_sync::turns() > 0 {
+        let journaled = journaled_votes::<P>(
+            context
+                .child("durability")
+                .with_attribute("public_key", mv.validator()),
+            mv.scheme(),
+            mv.partition(),
+            // Every durable restart ends in `adopt`, which bumps the generation, so
+            // the pair (`public_key`, generation) names one read per run and depends
+            // only on the run itself.
+            u64::from(mv.generation()),
+        )
+        .await;
+        invariants::check_reported_votes_durable(mv.validator(), mv.reporter().inner(), &journaled);
+    }
     if !downtime.is_zero() {
         context.sleep(downtime).await;
     }
@@ -421,15 +438,20 @@ async fn paced_enact<P: Simplex>(
 /// cross-input state of any kind, so replaying a saved input reproduces the
 /// run exactly.
 pub(crate) fn run<P: Simplex>(input: commonware_consensus_fuzz_core::FuzzInput) {
+    let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
     let steps = CHAOS_EPISODE_STEPS.max(input.required_containers as usize);
     run_with::<P>(input, steps);
 }
 
-/// [`run`] with an explicit hard step cap. Production derives the cap from
+/// [`run`] with an explicit hard step cap, returning the runtime's auditor
+/// state at the end of the episode. Production derives the cap from
 /// `required_containers`; the ignored integration tests pass a short count so a
 /// full deterministic episode finishes in seconds while exercising the same
 /// code paths.
-fn run_with<P: Simplex>(mut input: commonware_consensus_fuzz_core::FuzzInput, steps: usize) {
+fn run_with<P: Simplex>(
+    mut input: commonware_consensus_fuzz_core::FuzzInput,
+    steps: usize,
+) -> String {
     // Four honest validators, fully connected at setup, every node certifying:
     // the schedule owns every fault, and certify slack is mandatory because a
     // sampled non-certifier plus one killed node would be a guaranteed stall.
@@ -672,7 +694,8 @@ fn run_with<P: Simplex>(mut input: commonware_consensus_fuzz_core::FuzzInput, st
             input.optimistic_views,
             input.handoff,
         );
-    });
+        context.auditor().state()
+    })
 }
 
 #[cfg(test)]
@@ -739,6 +762,38 @@ mod tests {
             first, second,
             "replaying identical bytes must reproduce the schedule"
         );
+    }
+
+    /// With suspended syncs (the mode of the fuzz entry), the durability reads of
+    /// one episode must not depend on earlier episodes in the process: the same
+    /// inputs give the same auditor state as a standalone run and as a second pass.
+    #[test]
+    #[ignore]
+    fn auditor_state_replays_with_sync_suspension() {
+        let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
+        let input = |seed| {
+            let mut input = chaos_input(seed);
+            input.required_containers = 30;
+            input
+        };
+        let alone = run_with::<SimplexCertificateMock>(input(11), 30);
+        let first: Vec<_> = [7u64, 21, 42, 11]
+            .into_iter()
+            .map(|seed| run_with::<SimplexCertificateMock>(input(seed), 30))
+            .collect();
+        let second: Vec<_> = [7u64, 21, 42, 11]
+            .into_iter()
+            .map(|seed| run_with::<SimplexCertificateMock>(input(seed), 30))
+            .collect();
+        assert_eq!(
+            first, second,
+            "a second pass must replay every auditor state"
+        );
+        assert_eq!(
+            first[3], alone,
+            "earlier episodes must not change a later episode's auditor state"
+        );
+        let _ = log::take();
     }
 
     /// The certificate-mock backend runs the full oracle (shared invariant

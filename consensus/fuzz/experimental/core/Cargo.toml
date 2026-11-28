@@ -34,8 +34,10 @@ commonware-p2p = { workspace = true, features = ["mocks"] }
 commonware-parallel.workspace = true
 commonware-resolver.workspace = true
 commonware-runtime = { workspace = true, features = ["test-utils"] }
+commonware-storage.workspace = true
 commonware-utils = { workspace = true, features = ["arbitrary"] }
 futures.workspace = true
+governor.workspace = true
 rand.workspace = true
 rand_core.workspace = true
 rand_distr.workspace = true

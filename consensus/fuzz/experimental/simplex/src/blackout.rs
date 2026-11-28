@@ -50,6 +50,7 @@ use commonware_consensus_fuzz_core::{
     state_bounds,
     strategy::StrategyChoice,
     utils::Partition,
+    yielding_sync,
 };
 use commonware_cryptography::sha256::Digest as Sha256Digest;
 use commonware_p2p::simulated::{Link, Oracle};
@@ -233,7 +234,16 @@ pub enum Plant {
     ConflictingFinalization {
         validator: usize,
     },
+    /// Right before `validator` is restarted in the first blackout, its reporter gets
+    /// an own nullify at a view the run cannot reach.
+    UndurableVote {
+        validator: usize,
+    },
 }
+
+/// Views above the highest view a reporter holds a vote for, at which
+/// [`Plant::UndurableVote`] puts its nullify.
+const PLANTED_VIEW_GAP: u64 = 1_000;
 
 /// One step of a run, for tests that check the script's order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -341,6 +351,7 @@ pub fn all_nullified(cut: &[CutValue]) -> bool {
 
 /// The fuzz entry.
 pub fn fuzz(input: FuzzInput) {
+    let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
     run(input);
 }
 
@@ -663,6 +674,28 @@ fn run_inner(input: FuzzInput, plant: Plant, observe: bool) -> (Report, Vec<Obse
                             context_ref.sleep(offset).await;
                         }
                         let started = context_ref.current();
+                        if index == 0
+                            && let Plant::UndurableVote { validator } = plant
+                            && validator == i
+                        {
+                            let reporter = mv.reporter();
+                            let reporter = reporter.inner();
+                            let highest = [
+                                reporter.notarizes.lock().keys().max().copied(),
+                                reporter.nullifies.lock().keys().max().copied(),
+                                reporter.finalizes.lock().keys().max().copied(),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .max()
+                            .map_or(0, |view| view.get());
+                            reporter
+                                .nullifies
+                                .lock()
+                                .entry(View::new(highest + PLANTED_VIEW_GAP))
+                                .or_default()
+                                .insert(participants_ref[validator].clone());
+                        }
                         restart_durable::<P>(
                             &mut mv,
                             context_ref,
