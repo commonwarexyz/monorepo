@@ -301,8 +301,12 @@ pub async fn historical_range_proof<F: Family, H: Hasher<F>, S: Storage<F, Diges
     let positions = plan.positions();
     let blueprint = Blueprint::from_plan(plan, inactive_peaks, hasher.root_bagging())?;
     let digests = merkle.get_nodes(&positions).await?;
-    let fetched: AHashMap<_, _> = positions.into_iter().zip(digests).collect();
-    blueprint.build_proof(hasher, inactive_peaks, |pos| fetched.get(&pos).copied())
+
+    // `positions` ascends strictly, and slot `i` of `digests` holds the node at `positions[i]`.
+    blueprint.build_proof(hasher, inactive_peaks, |pos| {
+        let index = positions.binary_search(&pos).ok()?;
+        digests.get(index).copied()
+    })
 }
 
 /// Return an inclusion proof for the elements at the specified strictly ascending locations. This
