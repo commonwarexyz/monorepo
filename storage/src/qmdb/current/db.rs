@@ -1102,21 +1102,28 @@ pub(super) async fn read_graft_inputs<F: merkle::Graftable, D: Digest, const N: 
     chunks: impl IntoIterator<Item = (usize, [u8; N])>,
 ) -> Result<Vec<(usize, D, [u8; N])>, Error<F>> {
     // Each graftable chunk has a single h=G ancestor at the deterministic
-    // `subtree_root_position(chunk_idx << G, G)`.
-    let chunks: Vec<(usize, [u8; N])> = chunks.into_iter().collect();
-    let positions: Vec<Position<F>> = chunks
+    // `subtree_root_position(chunk_idx << G, G)`. Its digest is filled in once read.
+    let mut inputs: Vec<(usize, D, [u8; N])> = chunks
+        .into_iter()
+        .map(|(chunk_idx, chunk)| (chunk_idx, D::EMPTY, chunk))
+        .collect();
+    let positions: Vec<Position<F>> = inputs
         .iter()
-        .map(|&(chunk_idx, _)| graft_root_position::<F, N>(chunk_idx))
+        .map(|&(chunk_idx, ..)| graft_root_position::<F, N>(chunk_idx))
         .collect();
 
     // Chunk indices ascend and subtree roots ascend with their leaf ranges, satisfying
     // `get_nodes`'s ordering requirement.
     let nodes = ops_tree.get_nodes(&positions).await?;
-    Ok(chunks
-        .into_iter()
-        .zip(nodes)
-        .map(|((chunk_idx, chunk), digest)| (chunk_idx, digest, chunk))
-        .collect())
+    assert_eq!(
+        nodes.len(),
+        inputs.len(),
+        "get_nodes returns one node per position"
+    );
+    for (input, digest) in inputs.iter_mut().zip(nodes) {
+        input.1 = digest;
+    }
+    Ok(inputs)
 }
 
 /// Build a grafted [Mem] from scratch using bitmap chunks and the ops tree, and return it with
