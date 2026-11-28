@@ -1025,7 +1025,7 @@ pub(super) fn compute_ops_root_witness<
 /// and the witness.
 pub(super) async fn rebuild_grafted_tree<F, H, S, const N: usize>(
     bitmap: &impl bitmap::Readable<N>,
-    pinned_nodes: &[H::Digest],
+    pinned_nodes: Vec<H::Digest>,
     ops_tree: &(impl MerkleStorage<F, Digest = H::Digest> + Readable<Family = F, Digest = H::Digest>),
     inactivity_floor: Location<F>,
     strategy: &S,
@@ -1141,7 +1141,7 @@ pub(super) async fn build_grafted_tree<
     const N: usize,
 >(
     bitmap: &impl bitmap::Readable<N>,
-    pinned_nodes: &[H::Digest],
+    pinned_nodes: Vec<H::Digest>,
     ops_tree: &impl MerkleStorage<F, Digest = H::Digest>,
     ops_leaves: Location<F>,
     strategy: &S,
@@ -1173,7 +1173,7 @@ pub(super) async fn build_grafted_tree<
     // Build the base grafted tree: either from pruned components or empty.
     let mut grafted_tree = if pruned_chunks > 0 {
         let grafted_pruning_boundary = Location::<F>::new(pruned_chunks as u64);
-        Mem::from_components(Vec::new(), grafted_pruning_boundary, pinned_nodes.to_vec())
+        Mem::from_components(Vec::new(), grafted_pruning_boundary, pinned_nodes)
             .map_err(|_| Error::<F>::DataCorrupted("grafted tree rebuild failed"))?
     } else {
         Mem::new()
