@@ -283,7 +283,7 @@ where
 /// Returns whether `staged` holds an update resolved at `target`, advancing `cursor` past updates
 /// resolved below it. Successive calls must use non-decreasing `target`s.
 fn contains_staged<F: Family, U: update::Update>(
-    staged: &StagedUpdates<F, U>,
+    staged: &[StagedUpdate<F, U>],
     cursor: &mut usize,
     target: &Location<F>,
 ) -> bool {
@@ -842,8 +842,8 @@ where
         value_at,
     );
 
-    let unresolved = pending.into_iter().filter(|(i, _)| !resolved[*i]).collect();
-    (results, unresolved)
+    pending.retain(|(i, _)| !resolved[*i]);
+    (results, pending)
 }
 
 /// k-way sorted merge over diff slices in priority order. On equal keys, the lowest-indexed
