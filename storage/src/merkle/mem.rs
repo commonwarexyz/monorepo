@@ -89,13 +89,11 @@ impl<F: Family, D: Digest> Mem<F, D> {
             return Err(Error::InvalidSize(*size));
         }
 
-        let expected_pinned_positions: Vec<_> = F::nodes_to_pin(config.pruning_boundary).collect();
-        if config.pinned_nodes.len() != expected_pinned_positions.len() {
+        if config.pinned_nodes.len() != F::nodes_to_pin(config.pruning_boundary).count() {
             return Err(Error::InvalidPinnedNodes);
         }
 
-        let pinned_nodes = expected_pinned_positions
-            .into_iter()
+        let pinned_nodes = F::nodes_to_pin(config.pruning_boundary)
             .zip(config.pinned_nodes)
             .collect();
         let nodes = VecDeque::from(config.nodes);
