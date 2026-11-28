@@ -245,10 +245,9 @@ where
         let floor = self.floor(&*db);
 
         let mut results: Vec<Option<V::Value>> = Vec::with_capacity(keys.len());
-        let mut db_indices = Vec::new();
         let mut db_keys = Vec::new();
 
-        for (i, key) in keys.iter().enumerate() {
+        for key in keys {
             let key = key.borrow();
             // Check local mutations.
             if let Some(value) = self.mutations.get(key) {
@@ -267,15 +266,17 @@ where
             }
 
             // Need DB fallthrough.
-            db_indices.push(i);
             db_keys.push(key);
             results.push(None);
         }
 
         if !db_keys.is_empty() {
             let db_results = db.get_many_from(&db_keys, floor).await?;
-            for (slot, value) in zip_eq(db_indices, db_results) {
-                results[slot] = value;
+
+            // Only the keys left for the database have no result yet.
+            let unresolved = results.iter_mut().filter(|slot| slot.is_none());
+            for (slot, value) in zip_eq(unresolved, db_results) {
+                *slot = value;
             }
         }
 
@@ -588,10 +589,9 @@ where
         let floor = self.bounds.inactivity_floor;
 
         let mut results: Vec<Option<V::Value>> = Vec::with_capacity(keys.len());
-        let mut db_indices = Vec::new();
         let mut db_keys = Vec::new();
 
-        for (i, key) in keys.iter().enumerate() {
+        for key in keys {
             let key = key.borrow();
             if let Some(loc) = self
                 .read_diffs(db.bounds().end)
@@ -602,15 +602,17 @@ where
             }
 
             // Need DB fallthrough.
-            db_indices.push(i);
             db_keys.push(key);
             results.push(None);
         }
 
         if !db_keys.is_empty() {
             let db_results = db.get_many_from(&db_keys, floor).await?;
-            for (slot, value) in zip_eq(db_indices, db_results) {
-                results[slot] = value;
+
+            // Only the keys left for the database have no result yet.
+            let unresolved = results.iter_mut().filter(|slot| slot.is_none());
+            for (slot, value) in zip_eq(unresolved, db_results) {
+                *slot = value;
             }
         }
 
