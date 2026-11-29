@@ -361,7 +361,7 @@ enum Op {
 }
 
 #[derive(Debug)]
-struct FuzzInput {
+pub struct FuzzInput {
     ops: Vec<Op>,
     entropy: Entropy,
 }
@@ -2410,7 +2410,7 @@ fn chunks_of(bufs: &IoBufs) -> Vec<Vec<u8>> {
         .collect()
 }
 
-fn fuzz(input: FuzzInput) {
+pub fn fuzz(input: FuzzInput) {
     let cfg = deterministic::Config::new().with_rng(FuzzRng::from(input.entropy));
     let ops = input.ops;
     deterministic::Runner::new(cfg).start(|_context| async move {
