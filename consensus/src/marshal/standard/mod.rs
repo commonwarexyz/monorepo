@@ -1085,6 +1085,23 @@ mod tests {
         harness::restart_delivers_cached_block_below_uncached_block::<DeferredHarness>();
     }
 
+    #[rstest]
+    // Blocks one to eight arrive before the lost block, so their finalizations are cached.
+    #[case::lower_blocks_first(true)]
+    // The lost block arrives first, so no finalization below it is cached.
+    #[case::lost_block_first(false)]
+    #[test_traced("WARN")]
+    fn test_standard_restart_restores_delivered_finalization_below_lost_block(
+        #[case] lower_blocks_first: bool,
+    ) {
+        harness::restart_restores_delivered_finalization_below_lost_block::<InlineHarness>(
+            lower_blocks_first,
+        );
+        harness::restart_restores_delivered_finalization_below_lost_block::<DeferredHarness>(
+            lower_blocks_first,
+        );
+    }
+
     #[test_traced("WARN")]
     fn test_standard_restart_holds_block_below_lost_finalized_block() {
         harness::restart_holds_block_below_lost_finalized_block::<InlineHarness>();
