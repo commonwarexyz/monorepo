@@ -218,13 +218,12 @@ impl<F: Family, D: Digest> ProofStore<F, D> {
         let leaves = Location::try_from(self.size)?;
         let node_positions = multi_proof_positions(leaves, locations)?;
 
-        let peak_map: AHashMap<Position<F>, D> = peaks.iter().copied().collect();
-
         let mut digests = Vec::with_capacity(node_positions.len());
         for &pos in &node_positions {
             if let Some(d) = self.digests.get(&pos) {
                 digests.push(*d);
-            } else if let Some(d) = peak_map.get(&pos) {
+            } else if let Some((_, d)) = peaks.iter().rfind(|(p, _)| *p == pos) {
+                // A position supplied more than once takes its last digest.
                 digests.push(*d);
             } else if self.suffix_peaks.contains(&pos) {
                 // The digest exists in the source structure but was folded into the synthetic
