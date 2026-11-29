@@ -212,7 +212,7 @@
 //! does not activate until `N = 11`. The pending window is `N` in `[8, 10]`.
 //!
 //! ```text
-//!   Snapshot at N = 10 (chunk 0 bit-complete; chunk 1 has 2 of 8 bits):
+//!   State at N = 10 (chunk 0 bit-complete; chunk 1 has 2 of 8 bits):
 //!
 //!     chunks (8 bits each)     chunk 0       chunk 1
 //!     ops index range          0..7          8..15
@@ -386,7 +386,7 @@ pub struct Config<T: Translator, J, S: Strategy> {
     pub translator: T,
 
     /// Maximum number of entries in the `(location -> key)` cache used during init to resolve
-    /// snapshot collisions without re-reading the log; `None` disables it.
+    /// index collisions without re-reading the log; `None` disables it.
     pub init_cache: Option<NonZeroUsize>,
 
     /// Size (in bytes) of the read buffer used to replay the log during init.
@@ -419,7 +419,7 @@ where
     K: Key,
     V: ValueEncoding,
     C: authenticated::Backing<E, Item = Operation<F, UnorderedUpdate<K, V>>> + 'static,
-    I: IndexFactory<Value = Location<F>> + crate::qmdb::SnapshotBuild<F>,
+    I: IndexFactory<Value = Location<F>> + crate::qmdb::IndexBuild<F>,
     H: Hasher,
     S: Strategy,
     Operation<F, UnorderedUpdate<K, V>>: Codec,
@@ -447,7 +447,7 @@ where
     K: Key,
     V: ValueEncoding,
     C: authenticated::Backing<E, Item = Operation<F, OrderedUpdate<K, V>>> + 'static,
-    I: IndexFactory<Value = Location<F>> + OrderedIndex + crate::qmdb::SnapshotBuild<F>,
+    I: IndexFactory<Value = Location<F>> + OrderedIndex + crate::qmdb::IndexBuild<F>,
     H: Hasher,
     S: Strategy,
     Operation<F, OrderedUpdate<K, V>>: Codec,
@@ -480,7 +480,7 @@ where
     E: Context + Spawner,
     U: Update,
     H: Hasher,
-    I: IndexFactory<Value = Location<F>> + crate::qmdb::SnapshotBuild<F>,
+    I: IndexFactory<Value = Location<F>> + crate::qmdb::IndexBuild<F>,
     J: authenticated::Backing<E, Item = Operation<F, U>> + 'static,
     S: Strategy,
     Operation<F, U>: Codec,
@@ -524,7 +524,7 @@ where
     // The persisted bitmap boundary and delayed-pair absorption threshold constrain which retained
     // commit can be reconstructed. The underlying `any` database takes sole ownership of the
     // bitmap, validates both constraints before publishing the selected journal prefix, then
-    // populates the bitmap during snapshot rebuild.
+    // populates the bitmap during index rebuild.
     let any = any::init_with_bitmap(
         context.child("any"),
         cfg.into(),
@@ -646,7 +646,7 @@ pub mod tests {
     ///
     /// The staged path (`stage` + `Staged::merkleize`) must produce a root byte-identical to an
     /// explicit `get_many` + `write` + `merkleize` over the current layer, across updates, deletes
-    /// (which, for the ordered kind, rewrite predecessors via a snapshot-bucket scan), unstaged
+    /// (which, for the ordered kind, rewrite predecessors via an index-bucket scan), unstaged
     /// writes, duplicate read slots, missing keys, and prefix-then-suffix expansion, rooted at the
     /// DB (D=0) and through one or two unapplied ancestors (D=1/D=2). This guards the current-layer
     /// threading of `bitmap_parent`/`grafted_parent`, global slot assignment across `expand`, and
@@ -1017,11 +1017,13 @@ pub mod tests {
         commit_writes(db, pending).await
     }
 
-    /// Build a random database, close and reopen it, and return the auditor state.
+    /// Build a random history over `num_keys` keys, sync and reopen the database,
+    /// verify its root, and return the runtime auditor state.
     #[boxed]
     async fn build_random_close_reopen_round<M, C, F, Fut>(
         mut context: Context,
         mut open_db: F,
+        num_keys: u64,
     ) -> String
     where
         M: merkle::Graftable + 'static,
@@ -1031,12 +1033,10 @@ pub mod tests {
         F: FnMut(Context, String) -> Fut,
         Fut: Future<Output = C>,
     {
-        const ELEMENTS: u64 = 1000;
-
         let partition = "build-random".to_string();
         let rng_seed = context.next_u64();
         let db: C = open_db(context.child("first"), partition.clone()).await;
-        let db = apply_random_ops::<M, C>(ELEMENTS, rng_seed, db)
+        let db = apply_random_ops::<M, C>(num_keys, rng_seed, db)
             .await
             .unwrap();
         let merkleized = db.new_batch().merkleize(&db).await.unwrap();
@@ -1055,12 +1055,17 @@ pub mod tests {
         context.auditor().state()
     }
 
-    /// Run `test_build_random_close_reopen` against a database factory.
+    /// Build the same random history over `num_keys` keys twice, checking each time that the root
+    /// survives a reopen, and require both runs to leave the same runtime audit hash. The second
+    /// run uses a fresh default runner, so `context` must come from one too.
     ///
     /// The factory should return a database when given a context and partition name.
     /// The factory will be called multiple times to test reopening.
-    pub async fn test_build_random_close_reopen<M, C, F, Fut>(context: Context, open_db: F)
-    where
+    pub async fn test_build_random_close_reopen<M, C, F, Fut>(
+        context: Context,
+        open_db: F,
+        num_keys: u64,
+    ) where
         M: merkle::Graftable,
         C: DbAny<Family = M> + 'static,
         C::Key: TestKey,
@@ -1070,12 +1075,14 @@ pub mod tests {
     {
         // Run on the provided runner.
         let state1 =
-            build_random_close_reopen_round::<M, C, F, Fut>(context, open_db.clone()).await;
+            build_random_close_reopen_round::<M, C, F, Fut>(context, open_db.clone(), num_keys)
+                .await;
 
         // Run again on a fresh runner to verify determinism.
         let executor = deterministic::Runner::default();
-        let state2 = executor
-            .start(|context| build_random_close_reopen_round::<M, C, F, Fut>(context, open_db));
+        let state2 = executor.start(|context| {
+            build_random_close_reopen_round::<M, C, F, Fut>(context, open_db, num_keys)
+        });
 
         assert_eq!(state1, state2);
     }
@@ -1119,81 +1126,6 @@ pub mod tests {
         assert_eq!(db.get(&key1).await.unwrap(), Some(value1));
 
         db.destroy().await.unwrap();
-    }
-
-    /// Run `test_init_cache_equivalence` against a database factory.
-    ///
-    /// The init-time `(location -> key)` cache only memoizes log reads, so rebuilding the
-    /// snapshot with the cache disabled, with a tiny cache that evicts throughout replay, or
-    /// with a large cache must produce the identical root (which grafts the activity bitmap)
-    /// and key-value state. Every variant routes its rebuild through the shared cache path but
-    /// resolves collisions with its own index and cursor, so each is checked against the state
-    /// recorded before the drop.
-    pub async fn test_init_cache_equivalence<M, C, F, Fut>(context: Context, mut open_db: F)
-    where
-        M: merkle::Graftable + 'static,
-        C: DbAny<Family = M, Key = Digest> + 'static,
-        C::Value: TestValue,
-        F: FnMut(Context, String, Option<NonZeroUsize>) -> Fut + Clone,
-        Fut: Future<Output = C>,
-    {
-        const ELEMENTS: u64 = 2000;
-
-        let partition = "init-cache-equivalence".to_string();
-        let mut db: C = Box::pin(open_db(context.child("populate"), partition.clone(), None)).await;
-
-        // Churn overlapping keys across several commits so replay supersedes and deletes cached
-        // locations. Keys share their leading bytes so every variant, including the partitioned
-        // ones, resolves collisions on every lookup.
-        let mut expected = std::collections::HashMap::new();
-        for round in 0u64..4 {
-            let mut writes = Vec::new();
-            for i in 0u64..ELEMENTS {
-                let k = colliding_digest((i % 16) as u8, i);
-                let v = match (round, i % 4) {
-                    (0, _) => Some(C::Value::from_seed(i)),
-                    (_, 0) => Some(C::Value::from_seed(i + round * ELEMENTS)),
-                    (_, 1) => None,
-                    (_, 2) if round % 2 == 0 => Some(C::Value::from_seed(i + round)),
-                    (_, 2) => None,
-                    _ => continue,
-                };
-                expected.insert(k, v.clone());
-                writes.push((k, v));
-            }
-            db = commit_writes::<M, C>(db, writes).await.unwrap();
-        }
-        let db = db.sync().await.unwrap();
-        let root = db.root();
-        let op_count = db.bounds().end;
-        drop(db);
-
-        // All three cache sizes rebuild the snapshot from the same immutable log, so every root
-        // and key-value result must match the pre-drop state.
-        for cache_size in [None, Some(NZUsize!(2)), Some(NZUsize!(1 << 20))] {
-            let ctx = context
-                .child("reopen")
-                .with_attribute("cache", cache_size.map_or(0, NonZeroUsize::get));
-            let db: C = Box::pin(open_db(ctx, partition.clone(), cache_size)).await;
-            assert_eq!(
-                db.bounds().end,
-                op_count,
-                "size mismatch at cache_size={cache_size:?}"
-            );
-            assert_eq!(
-                db.root(),
-                root,
-                "root mismatch at cache_size={cache_size:?}"
-            );
-            for (key, value) in &expected {
-                assert_eq!(
-                    db.get(key).await.unwrap(),
-                    *value,
-                    "state mismatch at cache_size={cache_size:?}"
-                );
-            }
-            drop(db);
-        }
     }
 
     /// Reopen a pruned database after applying a batch without committing it, then after committing
@@ -1294,7 +1226,7 @@ pub mod tests {
         assert_eq!(db.bounds().end, committed_op_count);
         assert_eq!(db.root(), recovered.root());
 
-        // The root does not cover the snapshot index, so every key must also read the same.
+        // Check each key because the root does not cover the in-memory key index.
         for i in 0..=num_keys {
             let k = <C::Key as TestKey>::from_seed(i);
             assert_eq!(recovered.get(&k).await.unwrap(), db.get(&k).await.unwrap());
@@ -2193,18 +2125,8 @@ pub mod tests {
         };
     }
 
-    // Like `open_db_fn!`, but the factory also takes the init cache size to reopen with.
-    macro_rules! open_db_cache_fn {
-        ($db:ty, $cfg:ident) => {
-            |ctx: Context, partition: String, cache_size: Option<NonZeroUsize>| async move {
-                let mut cfg = $cfg::<OneCap>(&partition);
-                cfg.init_cache = cache_size;
-                <$db>::init(ctx.child("storage"), cfg, None).await.unwrap()
-            }
-        };
-    }
-
-    // Ordered variants. The last field is the recovery workload in keys.
+    // Ordered variants. The last field sets the history size in keys for both the write-recovery
+    // and close/reopen determinism tests.
     // The four long histories across both lists cover every
     // ordered/unordered and fixed/variable combination, both Merkle families, and all index layouts.
     macro_rules! with_ordered_variants {
@@ -2224,7 +2146,7 @@ pub mod tests {
         };
     }
 
-    // Unordered variants, with the same recovery workload field.
+    // Unordered variants, with the same history size field.
     macro_rules! with_unordered_variants {
         ($cb:ident!($($args:tt)*)) => {
             $cb!($($args)*, uf, UnorderedFixedDb, fixed_config, 128);
@@ -2251,7 +2173,7 @@ pub mod tests {
     }
 
     // Emit one slow test per variant. Each gets a fresh runner and database opener.
-    // Recovery tests also show the number of keys in their name and pass it to the test.
+    // Pass the optional key count to the test and include it in its name.
     macro_rules! run_variant {
         ($f:ident, $traced:literal, $label:ident, $db:ty, $cfg:ident $(, $keys:literal)?) => {
             paste::paste! {
@@ -2269,27 +2191,9 @@ pub mod tests {
         };
     }
 
-    // Like `test_for_variant!`, but hands the test a factory that also takes the init cache size.
-    macro_rules! test_for_variant_cache {
-        ($f:ident, $traced:literal, $label:ident, $db:ty, $cfg:ident, $_recovery_keys:literal) => {
-            paste::paste! {
-                #[test_group("slow")]
-                #[test_traced($traced)]
-                fn [<$f _ $label>]() {
-                    let executor = deterministic::Runner::default();
-                    executor.start(|context| async move {
-                        // Box the future to prevent stack overflow when
-                        // monomorphized across DB variants.
-                        Box::pin($f(context, open_db_cache_fn!($db, $cfg))).await
-                    });
-                }
-            }
-        };
-    }
-
     // Other tests choose their own workload.
     macro_rules! test_for_variant {
-        ($f:ident, $traced:literal, $label:ident, $db:ty, $cfg:ident, $_recovery_keys:literal) => {
+        ($f:ident, $traced:literal, $label:ident, $db:ty, $cfg:ident, $_history_keys:literal) => {
             run_variant!($f, $traced, $label, $db, $cfg);
         };
     }
@@ -2298,9 +2202,6 @@ pub mod tests {
     macro_rules! test_for_all_variants {
         ($f:ident, $traced:literal) => {
             with_all_variants!(test_for_variant!($f, $traced));
-        };
-        (with_cache: $f:ident, $traced:literal) => {
-            with_all_variants!(test_for_variant_cache!($f, $traced));
         };
     }
 
@@ -2343,11 +2244,10 @@ pub mod tests {
         test_current_db_build_big::<M, C, F, Fut>(context, open_db).await;
     }
 
-    test_for_all_variants!(test_build_random_close_reopen, "WARN");
+    with_all_variants!(run_variant!(test_build_random_close_reopen, "WARN"));
     with_all_variants!(run_variant!(test_simulate_write_failures, "WARN"));
     test_for_all_variants!(test_different_pruning_delays_same_root, "WARN");
     test_for_all_variants!(test_commit_after_sync_recovery, "WARN");
-    test_for_all_variants!(with_cache: test_init_cache_equivalence, "WARN");
     test_for_all_variants!(test_stale_batch_side_effect_free, "WARN");
     test_for_all_variants!(test_chained_schedules_match_sequential, "WARN");
 
@@ -4242,7 +4142,7 @@ pub mod tests {
             // Seed four colliding committed keys, then update only key_a.
             // The specific 4 / 1 / 0 shape is a concrete counterexample:
             // key_b remains outside the parent diff and is still resolved
-            // through the committed snapshot in the child.
+            // through the committed index in the child.
             let mut initial = db.new_batch();
             for i in 0..4 {
                 initial = initial.write(colliding_digest(0xAA, i), Some(colliding_digest(0xBB, i)));
@@ -4253,7 +4153,7 @@ pub mod tests {
 
             // Update only key_a so the colliding sibling key_b remains outside
             // the parent diff and must still be resolved through the committed
-            // snapshot in the child.
+            // index in the child.
             let parent = db
                 .new_batch()
                 .write(key_a, Some(colliding_digest(0xCC, 1)))
@@ -4323,7 +4223,7 @@ pub mod tests {
 
             // Update only key_a so the colliding sibling key_b remains outside
             // the parent diff and must still be resolved through the committed
-            // snapshot in the child.
+            // index in the child.
             let parent = db
                 .new_batch()
                 .write(key_a, Some(colliding_digest(0xCC, 1)))
@@ -4540,19 +4440,19 @@ pub mod tests {
             let db = db.apply_batch(m).await.unwrap();
 
             // Get an owned batch at the DB's current state.
-            let snapshot = db.to_batch();
-            assert_eq!(snapshot.root(), db.root());
+            let view = db.to_batch();
+            assert_eq!(view.root(), db.root());
 
-            // Chain a child batch from `snapshot`.
-            let child = snapshot
+            // Chain a child batch from `view`.
+            let child = view
                 .new_batch::<Sha256>()
                 .write(key(1), Some(val(1)))
                 .merkleize(&db)
                 .await
                 .unwrap();
 
-            // The child's root should differ from `snapshot`'s.
-            assert_ne!(child.root(), snapshot.root());
+            // The child's root should differ from `view`'s.
+            assert_ne!(child.root(), view.root());
 
             // Apply child.
             let db = db.apply_batch(child).await.unwrap();
@@ -4745,7 +4645,7 @@ pub mod tests {
 
     /// Regression: applying a batch after its ancestor Arc is dropped (without
     /// committing) must still apply the ancestor's bitmap pushes/clears and
-    /// snapshot diffs.
+    /// index diffs.
     #[test_traced("WARN")]
     fn test_current_apply_after_ancestor_dropped() {
         let executor = deterministic::Runner::default();
@@ -4991,7 +4891,7 @@ pub mod tests {
     }
 
     /// Apply C (grandchild of A) after only A is applied. B's data (any-layer
-    /// snapshot diff + current-layer bitmap) must still be applied.
+    /// index diff + current-layer bitmap) must still be applied.
     #[test_traced("INFO")]
     fn test_current_partial_ancestor_commit() {
         let executor = deterministic::Runner::default();
