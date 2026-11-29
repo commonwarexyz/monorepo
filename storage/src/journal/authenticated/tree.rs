@@ -370,11 +370,18 @@ impl<F: Family, H: Hasher<F>> ChunkHasher<F, H> {
         }
         let (start, height, min_height) = (self.chunk.start, self.height, self.min_height);
 
-        // The tree's peaks at the subtree's end that lie in it below `min_height`.
+        // The tree's peaks at the subtree's end that lie in it below `min_height`. A tree has at
+        // most `MAX_PINNED_NODES` peaks.
         let end = F::location_to_position(Location::new(self.chunk.end));
-        let low_peaks: Vec<_> = F::peaks(end)
-            .filter(|&(pos, h)| h < min_height && *F::leftmost_leaf(pos, h) >= start)
-            .collect();
+        let mut low_peaks = [(Position::<F>::default(), 0); merkle::MAX_PINNED_NODES];
+        let mut count = 0;
+        for peak in
+            F::peaks(end).filter(|&(pos, h)| h < min_height && *F::leftmost_leaf(pos, h) >= start)
+        {
+            low_peaks[count] = peak;
+            count += 1;
+        }
+        let low_peaks = &low_peaks[..count];
 
         // Hash each height in place from the one below, keeping the rows from `min_height` up and
         // the low peaks.
