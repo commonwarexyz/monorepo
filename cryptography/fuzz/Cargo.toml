@@ -38,6 +38,12 @@ sha3.workspace = true
 x25519-dalek.workspace = true
 zeroize.workspace = true
 
+[dev-dependencies]
+serde_json.workspace = true
+
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dev-dependencies]
+aws-lc-rs.workspace = true
+
 [[bin]]
 name = "bls12381_decode"
 path = "fuzz_targets/bls12381_decode.rs"

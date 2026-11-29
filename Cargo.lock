@@ -2212,6 +2212,7 @@ name = "commonware-cryptography-fuzz"
 version = "2026.11.0"
 dependencies = [
  "arbitrary",
+ "aws-lc-rs",
  "blake3",
  "blst",
  "bytes",
@@ -2228,6 +2229,7 @@ dependencies = [
  "p256 0.14.0",
  "rand 0.10.2",
  "rand_core 0.10.1",
+ "serde_json",
  "sha2 0.11.0",
  "sha3",
  "x25519-dalek",
