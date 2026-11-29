@@ -1788,6 +1788,18 @@ where
                         continue;
                     }
 
+                    // Cache a finalization above the current tip before its block is written, so
+                    // [`Self::restore_finalization`] can store it again if a stop leaves the block
+                    // durable without it. The tip can include a buffered higher write. A
+                    // finalization at or below it is not cached, even while that write is still
+                    // syncing, so filling a gap below the tip adds no cache sync.
+                    if height > self.tip {
+                        self.cache = self
+                            .cache
+                            .put_finalization(round, block.digest(), &finalization)
+                            .await;
+                    }
+
                     self = self
                         .witness_round(height, round, buffer, application, resolver)
                         .await;
@@ -2549,9 +2561,14 @@ where
     /// cache before its block is written. Storing it again covers its block and every stored
     /// block below it.
     ///
-    /// A finalization delivered by the resolver is not cached. Marshal does not request one for
-    /// such a block, so the block waits until its height is hinted again with
-    /// [`Mailbox::hint_finalized`] or a finalization at or above its height is stored.
+    /// A finalization delivered by the resolver is cached before its block is written only when
+    /// it is above the tip at that time, and the tip includes buffered writes. The walk restores
+    /// only a finalization whose block is stored. A stored block can therefore remain above every
+    /// restored finalization, for example when marshal did not write the block, or after a stop
+    /// that keeps the block and loses the higher block whose finalization covered it. Marshal
+    /// does not request a finalization for such a block. The block waits until a hint for its
+    /// height with [`Mailbox::hint_finalized`] is answered or a finalization at or above its
+    /// height is stored.
     async fn restore_finalization(
         mut self: Box<Self>,
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,

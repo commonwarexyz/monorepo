@@ -204,6 +204,35 @@
 //!  f finalization of H    B block H
 //! ```
 //!
+//! The resolver delivers a finalization together with its block, after a
+//! [hint](core::Mailbox::hint_finalized) or while marshal fills a gap. If that finalization is
+//! above marshal's current tip, marshal syncs it into its cache in the same way before it writes
+//! the block. The tip is the highest finalization in [`store::Certificates`], counting writes
+//! that are still buffered. A finalization at or below the tip skips the cache. In the next
+//! figure a hinted height H is next for delivery and raises the tip, and no other height is
+//! written before the stop.
+//!
+//! ```text
+//!                                 marshal waits    both syncs in flight
+//!                                 |<-------->|     |<------>|
+//!  peer, after a hint     f, B ---.
+//!  cache                          w==========#-----.
+//!  store::Blocks                                   w========#
+//!  store::Certificates                             w================#
+//!  application                                                        > Update::Block(H)
+//!
+//!  a stop in              <------- i --------|----- ii -----|- iii -|--- iv --->
+//!  is sure to leave
+//!    in the cache                                   f           f        f
+//!    in Blocks                                                  B        B
+//!    in Certificates                                                     f
+//!
+//!  marks as in the first figure
+//! ```
+//!
+//! If neither store retains H after a stop in span i or ii, startup does not restart the hinted
+//! fetch. The finalization can still be in the cache.
+//!
 //! Marshal delivers a block only when [`store::Certificates`] durably holds a finalization at or
 //! above the block's height, so acknowledging a delivered block never moves the
 //! [processed height](core::Processed) above the highest stored finalization. Every stored block
@@ -211,18 +240,21 @@
 //! has none of its own. The block at height zero is delivered without one. The rule applies to
 //! every block [`store::Blocks`] serves, including a block that marshal did not write.
 //!
-//! The two syncs run concurrently, so a process that stops between them (span 3) can leave one
-//! store holding a height that the other lacks. The figure draws [`store::Blocks`] finishing
+//! The two syncs run concurrently, so a process that stops between them (span 3 or iii) can leave
+//! one store holding a height that the other lacks. The figures draw [`store::Blocks`] finishing
 //! first. A restart can then find either of two states:
 //!
 //! - A finalization without its block. Marshal tries to recover the block from local data or
 //!   peers, and it does not deliver that height until it has the block.
 //! - A block above every stored finalization. Marshal does not deliver it until a finalization
-//!   at or above its height is durable. A finalization that consensus reported is cached before
-//!   its block is written, so at startup marshal restores the cached finalization of the highest
-//!   such block that has one. A finalization delivered by the resolver is not cached, and marshal
-//!   does not request one. Its block waits until its height is hinted again with
-//!   [`core::Mailbox::hint_finalized`] or a finalization at or above its height is stored.
+//!   at or above its height is durable. In both figures marshal syncs the finalization into its
+//!   cache before it writes the block, so at startup marshal restores the cached finalization of
+//!   the highest such block that has one. That finalization also covers the stored blocks below
+//!   it. A block above the restored finalization can remain, for example when marshal did not
+//!   write the block, or after a stop that keeps the block and loses the higher block whose
+//!   finalization covered it. Marshal does not request a finalization for such a block. The block
+//!   waits until a hint for its height with [`core::Mailbox::hint_finalized`] is answered or a
+//!   finalization at or above its height is stored.
 //!
 //! After a restart that follows an interrupted sync:
 //!

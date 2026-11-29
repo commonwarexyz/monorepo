@@ -1274,13 +1274,20 @@ mod tests {
         });
     }
 
-    /// How a finalization reaches marshal.
+    /// How a block and its finalization reach marshal.
     #[derive(Clone, Copy)]
     enum Origin {
-        /// Consensus reports it, so marshal caches it before it writes the block.
+        /// Consensus reports the finalization, so marshal caches it before it writes the block.
         Reported,
-        /// The resolver delivers it with its block after a hint, so marshal does not cache it.
+        /// The resolver delivers the finalization with its block after a hint. Marshal caches it
+        /// before it writes the block if it is above the tip at that time.
         Delivered,
+        /// The block is in the block archive with no finalization before marshal starts. The
+        /// resolver then delivers the finalization with the block after a hint.
+        Held,
+        /// Marshal verifies the block and never receives its finalization. Gap repair stores the
+        /// block without one under the next finalization reported above it.
+        Repaired,
         /// Neither consensus nor the resolver delivers this block or its finalization.
         Missing,
     }
@@ -1345,9 +1352,9 @@ mod tests {
         })
     }
 
-    /// Builds a block and finalization for each entry of `origins`, delivering only the reported
-    /// and hinted entries. The block archive syncs while the certificate archive stays pending.
-    /// A crash preserves the delivered blocks and loses their archived finalizations.
+    /// Builds a block and finalization for each entry of `origins` and hands each one to marshal
+    /// on the path its origin names. The block archive syncs while the certificate archive stays
+    /// pending. A crash preserves the stored blocks and loses their archived finalizations.
     async fn interrupt_finalized_sync<const N: usize>(
         mut context: deterministic::Context,
         partition_prefix: &str,
@@ -1366,9 +1373,25 @@ mod tests {
         let provider = ConstantProvider::new(schemes[0].clone());
         let peer = participants[1].clone();
 
-        // Marshal runs on a certificate archive whose syncs never complete.
-        let (certificates, blocks) =
+        // A held block is in the block archive before marshal starts.
+        let chain = consecutive_finalizations(&schemes);
+        let (certificates, mut blocks) =
             prunable_finalized_stores::<Arc<B>>(&context, partition_prefix).await;
+        for (origin, (block, _)) in origins.iter().zip(&chain) {
+            if matches!(origin, Origin::Held) {
+                blocks = blocks
+                    .put(
+                        block.height().get(),
+                        block.digest(),
+                        &Arc::new(block.clone()),
+                    )
+                    .await
+                    .expect("held block must be stored");
+            }
+        }
+        let blocks = blocks.sync().await.expect("held blocks must sync");
+
+        // Marshal runs on a certificate archive whose syncs never complete.
         let (actor, mut mailbox, _) = Actor::<_, Standard<B>, _, _, _, _, _>::init(
             context.child("actor"),
             WithheldSync::new(certificates),
@@ -1389,10 +1412,16 @@ mod tests {
 
         // Each block reaches marshal on the path its origin names, and a missing one never reaches
         // it.
-        let chain = consecutive_finalizations(&schemes);
         for (origin, finalized @ (block, finalization)) in origins.into_iter().zip(&chain) {
             match origin {
                 Origin::Missing => {}
+                Origin::Repaired => {
+                    assert!(
+                        mailbox
+                            .verified(finalization.round(), ready(block.clone()))
+                            .await
+                    );
+                }
                 Origin::Reported => {
                     assert!(
                         mailbox
@@ -1401,7 +1430,7 @@ mod tests {
                     );
                     StandardHarness::report_finalization(&mut mailbox, finalization.clone()).await;
                 }
-                Origin::Delivered => {
+                Origin::Delivered | Origin::Held => {
                     hint_and_deliver_finalization(
                         &context,
                         &mailbox,
@@ -1452,6 +1481,33 @@ mod tests {
             "every finalization must be lost in the crash"
         );
         (certificates, blocks)
+    }
+
+    /// Stores `block` straight into the block archive with no finalization and nothing cached, as
+    /// a block that marshal did not write. No other handle to the archive may be open.
+    async fn seed_uncached_block(
+        context: &deterministic::Context,
+        partition_prefix: &str,
+        block: &B,
+    ) {
+        let (_, blocks) = prunable_finalized_stores::<Arc<B>>(context, partition_prefix).await;
+        let blocks = blocks
+            .put(
+                block.height().get(),
+                block.digest(),
+                &Arc::new(block.clone()),
+            )
+            .await
+            .expect("seeded block must be stored")
+            .sync()
+            .await
+            .expect("seeded block must sync");
+        assert!(
+            blocks
+                .has(ArchiveID::Index(block.height().get()))
+                .await
+                .expect("block lookup must succeed")
+        );
     }
 
     /// Starts marshal after an interrupted sync with an application that acknowledges blocks
@@ -1560,41 +1616,37 @@ mod tests {
     }
 
     /// A crash between the two finalized-archive syncs leaves a block durable without its
-    /// finalization. When the resolver delivered that finalization, no local copy survives.
-    /// Restart holds the block without requesting anything, and delivers it once its height is
-    /// hinted again and the finalization is stored.
+    /// finalization. When the resolver delivered that finalization after a hint, restart stores it
+    /// again from the cache before it delivers the block. The hint is not repeated and marshal
+    /// requests nothing.
     #[test_traced("WARN")]
-    fn test_standard_restart_holds_block_until_delivered_finalization_is_stored() {
-        // The resolver delivers block one with its finalization after a hint, so marshal does not
-        // cache the finalization. The crash keeps the block and loses its finalization.
+    fn test_standard_restart_restores_delivered_finalization_after_interrupted_sync() {
+        // The resolver delivers block one with its finalization after a hint. The crash keeps the
+        // block and loses its finalization by height.
         const PREFIX: &str = "interrupted-sync-delivered";
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
-        let ((provider, peer, chain), checkpoint) = runner.start_and_recover(|context| {
+        let ((provider, _, chain), checkpoint) = runner.start_and_recover(|context| {
             interrupt_finalized_sync(context, PREFIX, [Origin::Delivered])
         });
         deterministic::Runner::from(checkpoint).start(move |context| async move {
-            // Restart holds the block and requests nothing.
+            // Restart delivers the block under the finalization it restored from the cache. Nothing
+            // hints the height again, and marshal asks no peer for anything.
             let (mailbox, resolver, application, _handle) =
                 restart_after_interrupted_sync(&context, PREFIX, provider, &chain, NZUsize!(1))
                     .await;
-            assert_next_block_is_held(&context, &resolver, &application).await;
-
-            // Hint the height again and answer the fetch. The block is delivered once its
-            // finalization is stored.
-            hint_and_deliver_finalization(&context, &mailbox, &resolver, peer, &chain[0]).await;
             assert_processed_block_is_covered(&context, &mailbox, &application, &chain[0]).await;
+            assert!(resolver.fetches().is_empty() && resolver.targeted_is_empty());
         });
     }
 
     /// A crash can leave blocks durable without their finalizations. Restart restores the highest
     /// cached finalization and can deliver all blocks through that height before any are
-    /// acknowledged. The next block waits until the resolver delivers its finalization again.
+    /// acknowledged. The next block waits until the resolver delivers its finalization.
     #[test_traced("WARN")]
     fn test_standard_restart_dispatches_through_highest_cached_finalization() {
-        // The resolver delivers the finalizations of blocks one and four with their blocks, and
-        // consensus reports the finalizations of blocks two and three. The crash keeps all four
-        // blocks and no finalization by height, and only blocks two and three have a cached
-        // finalization.
+        // Gap repair stores block one without a finalization, and consensus reports the
+        // finalizations of blocks two and three. The crash keeps the three blocks and no
+        // finalization by height, and only blocks two and three have a cached finalization.
         const PREFIX: &str = "interrupted-sync-mixed";
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
         let ((provider, peer, chain), checkpoint) = runner.start_and_recover(|context| {
@@ -1602,10 +1654,10 @@ mod tests {
                 context,
                 PREFIX,
                 [
-                    Origin::Delivered,
+                    Origin::Repaired,
                     Origin::Reported,
                     Origin::Reported,
-                    Origin::Delivered,
+                    Origin::Missing,
                 ],
             )
         });
@@ -1614,6 +1666,10 @@ mod tests {
         // crash again afterwards.
         let (_, checkpoint) =
             deterministic::Runner::from(checkpoint).start_and_recover(move |context| async move {
+                // Block four is stored above them with no finalization and nothing cached, as a
+                // block that marshal did not write.
+                seed_uncached_block(&context.child("seed"), PREFIX, &chain[3].0).await;
+
                 // Startup restores the finalization of block three, the highest cached one, and
                 // dispatches blocks one through three before any acknowledgement.
                 let (mailbox, resolver, application, _handle) =
@@ -1648,7 +1704,7 @@ mod tests {
                 // nothing for it.
                 assert_next_block_is_held(&context, &resolver, &application).await;
 
-                // Hint block four again and answer the fetch. Its finalization becomes durable and
+                // Hint block four and answer the fetch. Its finalization becomes durable and
                 // releases the block.
                 hint_and_deliver_finalization(&context, &mailbox, &resolver, peer, &chain[3]).await;
                 assert_processed_block_is_covered(&context, &mailbox, &application, &chain[3])
@@ -1656,17 +1712,168 @@ mod tests {
             });
 
         // The second crash shows which finalizations became durable by height. They are the
-        // restored one at height three and the redelivered one at height four. The cached
-        // finalization of block two was not copied.
+        // restored one at height three and the delivered one at height four. Block one has none,
+        // and the cached finalization of block two was not copied.
         deterministic::Runner::from(checkpoint).start(|context| async move {
             let (certificates, _) = prunable_finalized_stores::<Arc<B>>(&context, PREFIX).await;
             for height in 1..=4 {
                 assert_eq!(
                     certificates.has(ArchiveID::Index(height)).await.unwrap(),
                     height >= 3,
-                    "only the highest cached finalization and the redelivered one must be archived"
+                    "only the highest cached finalization and the delivered one must be archived"
                 );
             }
+        });
+    }
+
+    /// Restart restores the cached finalization of a block that sits below a block with none. It
+    /// delivers the lower block without any new input and holds the block above it without
+    /// requesting anything.
+    ///
+    /// Marshal can reach this state by its own writes. The resolver delivers heights one, three
+    /// and two in that order, so the finalizations of one and three are above the tip and are
+    /// cached, and the finalization of two is not. A stop then keeps blocks one and two and loses
+    /// block three and every finalization by height.
+    #[test_traced("WARN")]
+    fn test_standard_restart_delivers_cached_block_below_uncached_block() {
+        // Consensus reports block one. The crash keeps the block and loses its finalization by
+        // height. That finalization is still in the cache.
+        const PREFIX: &str = "interrupted-sync-uncached-above";
+        let runner = deterministic::Runner::timed(Duration::from_secs(30));
+        let ((provider, _, chain), checkpoint) = runner.start_and_recover(|context| {
+            interrupt_finalized_sync(
+                context,
+                PREFIX,
+                [Origin::Reported, Origin::Missing, Origin::Missing],
+            )
+        });
+        deterministic::Runner::from(checkpoint).start(move |context| async move {
+            // Block two is stored with no finalization and nothing cached. Block three is not
+            // stored, and its finalization is in the cache.
+            let [one, two, (three, third)] = chain;
+            seed_uncached_block(&context.child("seed"), PREFIX, &two.0).await;
+            drop(
+                init_seed_cache(context.child("cache"), PREFIX)
+                    .await
+                    .put_finalization(third.round(), three.digest(), &third)
+                    .await,
+            );
+
+            // Restart on those stores. Startup passes block two, restores the finalization of
+            // block one and delivers block one.
+            let stored = [one, two];
+            let (mailbox, resolver, application, _handle) =
+                restart_after_interrupted_sync(&context, PREFIX, provider, &stored, NZUsize!(1))
+                    .await;
+            assert!(mailbox.get_block(three.height()).await.is_none());
+            assert_processed_block_is_covered(&context, &mailbox, &application, &stored[0]).await;
+
+            // Block two has no finalization at or above it. It waits, and marshal requests
+            // nothing for it.
+            assert_next_block_is_held(&context, &resolver, &application).await;
+            assert_eq!(mailbox.get_finalization(stored[1].0.height()).await, None);
+        });
+    }
+
+    /// A stop can leave a block stored below a block that was lost, with the cached finalization
+    /// of the lost block and no finalization by height. Restart holds the stored block. The
+    /// cached finalization releases nothing and triggers no request, and an answered hint for the
+    /// held height releases the block.
+    ///
+    /// Marshal can reach this state by its own writes. The resolver's answers for heights two and
+    /// one arrive in that order, so the finalization of two is above the tip and is cached, and
+    /// the finalization of one is not. A stop then keeps block one, whose section of the block
+    /// archive synced, and loses block two and both finalizations by height.
+    ///
+    /// ```text
+    ///                          1      2
+    ///                       +------+------+
+    ///  store::Blocks        |  B   |      |  block 2 was lost in the stop
+    ///                       +------+------+
+    ///  cache                |      |  f   |  the finalization of block 1 was not cached
+    ///                       +------+------+
+    ///  store::Certificates  |      |      |
+    ///                       +------+------+
+    ///  held                 |<---->|         until a hint for height 1 is answered or a
+    ///                                        finalization at or above it is stored
+    /// ```
+    #[test_traced("WARN")]
+    fn test_standard_restart_holds_block_below_lost_finalized_block() {
+        const PREFIX: &str = "held-below-lost-block";
+        deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+            // Seed block one with no finalization, and the finalization of block two in the
+            // cache. Block two is not stored, and no finalization is stored by height.
+            let Fixture {
+                schemes,
+                participants,
+                ..
+            } = bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let [one, (two, second)] = consecutive_finalizations(&schemes);
+            seed_uncached_block(&context.child("seed"), PREFIX, &one.0).await;
+            drop(
+                init_seed_cache(context.child("cache"), PREFIX)
+                    .await
+                    .put_finalization(second.round(), two.digest(), &second)
+                    .await,
+            );
+            let (certificates, blocks) =
+                prunable_finalized_stores::<Arc<B>>(&context, PREFIX).await;
+            assert!(!blocks.has(ArchiveID::Index(2)).await.unwrap());
+            assert_eq!(certificates.last_index(), None);
+
+            // Start marshal on those stores. The resolver records requests without answering
+            // them, and the application acknowledges a block only when the test asks.
+            let (actor, mailbox, _) = Actor::<_, Standard<B>, _, _, _, _, _>::init(
+                context.child("actor"),
+                certificates,
+                blocks,
+                test_config(
+                    PREFIX,
+                    ConstantProvider::new(schemes[0].clone()),
+                    NZUsize!(1),
+                ),
+            )
+            .await;
+            let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
+            let application = Application::<B>::manual_ack();
+            let _handle =
+                actor.start_unbuffered(application.clone(), (resolver_rx, resolver.clone()));
+            assert_eq!(application.acknowledged().await, Height::zero());
+
+            // Block one is held. The cached finalization of block two does not release it, and
+            // marshal requests neither block two nor a finalization.
+            assert_next_block_is_held(&context, &resolver, &application).await;
+            assert_eq!(mailbox.get_info(Identifier::Latest).await, None);
+            assert_eq!(mailbox.get_finalization(one.0.height()).await, None);
+
+            // Hint block one and answer the fetch. Its finalization becomes durable and releases
+            // the block.
+            let peer = participants[1].clone();
+            hint_and_deliver_finalization(&context, &mailbox, &resolver, peer, &one).await;
+            assert_processed_block_is_covered(&context, &mailbox, &application, &one).await;
+        });
+    }
+
+    /// A held block that an answered hint releases stays covered across another crash. Marshal
+    /// caches the delivered finalization although the block is already stored, so after a crash
+    /// that loses the finalization by height, restart delivers the block with no further hint.
+    #[test_traced("WARN")]
+    fn test_standard_restart_restores_finalization_delivered_for_held_block() {
+        // Block one is stored with no finalization before marshal starts. The resolver delivers
+        // its finalization with the block after a hint. The crash keeps the block and loses the
+        // finalization by height.
+        const PREFIX: &str = "interrupted-sync-held";
+        let runner = deterministic::Runner::timed(Duration::from_secs(30));
+        let ((provider, _, chain), checkpoint) = runner
+            .start_and_recover(|context| interrupt_finalized_sync(context, PREFIX, [Origin::Held]));
+        deterministic::Runner::from(checkpoint).start(move |context| async move {
+            // Restart delivers the block under the finalization it restored from the cache. Nothing
+            // hints the height again, and marshal asks no peer for anything.
+            let (mailbox, resolver, application, _handle) =
+                restart_after_interrupted_sync(&context, PREFIX, provider, &chain, NZUsize!(1))
+                    .await;
+            assert_processed_block_is_covered(&context, &mailbox, &application, &chain[0]).await;
+            assert!(resolver.fetches().is_empty() && resolver.targeted_is_empty());
         });
     }
 
@@ -1802,21 +2009,24 @@ mod tests {
     /// It delivers the covered block and requests only missing blocks.
     #[test_traced("WARN")]
     fn test_standard_restart_delivers_covered_block_below_gap() {
-        // Consensus reports block one, block two never arrives, and the resolver delivers block
-        // three. The crash keeps blocks one and three with no finalization by height and a gap
-        // between them. The finalization of block one is still in the cache.
+        // Consensus reports block one, and blocks two and three never reach marshal. The crash
+        // keeps block one with no finalization by height. The finalization of block one is still
+        // in the cache.
         const PREFIX: &str = "interrupted-sync-gap";
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
         let ((provider, _, chain), checkpoint) = runner.start_and_recover(|context| {
             interrupt_finalized_sync(
                 context,
                 PREFIX,
-                [Origin::Reported, Origin::Missing, Origin::Delivered],
+                [Origin::Reported, Origin::Missing, Origin::Missing],
             )
         });
         deterministic::Runner::from(checkpoint).start(move |context| async move {
-            // Restart on the two stored blocks. Block two is missing.
+            // Block three is stored above a gap with no finalization and nothing cached, as a
+            // block that marshal did not write. Restart on the two stored blocks. Block two is
+            // missing.
             let [one, (two, _), three] = chain;
+            seed_uncached_block(&context.child("seed"), PREFIX, &three.0).await;
             let stored = [one, three];
             let (mailbox, resolver, application, _handle) =
                 restart_after_interrupted_sync(&context, PREFIX, provider, &stored, NZUsize!(1))
@@ -1906,21 +2116,24 @@ mod tests {
     /// The floor block is the first block delivered even if an older finalization was restored.
     #[test_traced("WARN")]
     fn test_standard_restart_restores_finalization_below_gap_before_floor() {
-        // Consensus reports block one, block two never arrives, and the resolver delivers block
-        // three. The crash keeps blocks one and three with no finalization by height. The
-        // finalization of block one is still in the cache.
+        // Consensus reports block one, and blocks two and three never reach marshal. The crash
+        // keeps block one with no finalization by height. The finalization of block one is still
+        // in the cache.
         const PREFIX: &str = "interrupted-sync-gap-with-floor";
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
         let ((provider, _, chain), checkpoint) = runner.start_and_recover(|context| {
             interrupt_finalized_sync(
                 context,
                 PREFIX,
-                [Origin::Reported, Origin::Missing, Origin::Delivered],
+                [Origin::Reported, Origin::Missing, Origin::Missing],
             )
         });
         deterministic::Runner::from(checkpoint).start(move |context| async move {
-            // Reopen the stores. Block two is missing from the block archive.
+            // Block three is stored above a gap with no finalization and nothing cached, as a
+            // block that marshal did not write. Reopen the stores. Block two is missing from the
+            // block archive.
             let [one, two, three] = chain;
+            seed_uncached_block(&context.child("seed"), PREFIX, &three.0).await;
             let (certificates, blocks) =
                 reopen_interrupted_sync(&context, PREFIX, &[one.clone(), three]).await;
             assert!(!blocks.has(ArchiveID::Index(2)).await.unwrap());
@@ -7530,6 +7743,248 @@ mod tests {
             )
             .await;
             assert!(wrote_block());
+        });
+    }
+
+    /// A block that the resolver delivers with a finalization above the tip cannot reach the
+    /// finalized archive while that finalization is still syncing in the cache.
+    #[test_traced("WARN")]
+    fn test_standard_delivered_finalization_sync_precedes_block_write() {
+        const PREFIX: &str = "delivered-finalization-sync";
+        deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+            // Create the validator set and one finalized block. The block archive records the puts
+            // and gets it receives.
+            let Fixture {
+                schemes,
+                participants,
+                ..
+            } = bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let [finalized] = consecutive_finalizations(&schemes);
+            let (certificates, blocks) =
+                prunable_finalized_stores::<Arc<B>>(&context, PREFIX).await;
+            let blocks = Recording::new(blocks, |block| Arc::as_ptr(block).addr());
+            let operations = blocks.ops();
+
+            // Start marshal on a context whose syncs can be held. Only the storage that marshal
+            // opens itself, its cache and its metadata, goes through that context. The two
+            // finalized stores above sync freely.
+            let pending = PendingSyncs::default();
+            pending.unblock();
+            let (actor, mailbox, _) = Actor::<_, Standard<B>, _, _, _, _, _>::init(
+                DelayedSyncContext {
+                    inner: context.child("actor"),
+                    pending: pending.clone(),
+                },
+                certificates,
+                blocks,
+                test_config(
+                    PREFIX,
+                    ConstantProvider::new(schemes[0].clone()),
+                    NZUsize!(1),
+                ),
+            )
+            .await;
+            let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
+            let application = Application::<B>::manual_ack();
+            let _handle =
+                actor.start_unbuffered(application.clone(), (resolver_rx, resolver.clone()));
+            assert_eq!(application.acknowledged().await, Height::zero());
+
+            // Wait until marshal has recorded the acknowledgement of genesis, so the sync held
+            // below is not the one that persists it.
+            assert_eq!(
+                mailbox.get_processed().await,
+                Some(Processed::Block(Height::zero()))
+            );
+
+            // Hold the next sync, then hint the height and answer the fetch with the block and its
+            // finalization. Marshal starts syncing the finalization into its cache and must wait
+            // there before it writes the block.
+            pending.arm();
+            let sync = next_pending_sync(&pending);
+            let peer = participants[1].clone();
+            hint_and_deliver_finalization(&context, &mailbox, &resolver, peer, &finalized).await;
+            select! {
+                entered = sync.blocked => {
+                    entered.expect("delivered finalization must wait for its cache sync");
+                },
+                _ = application.acknowledged() => {
+                    panic!("block must not be delivered while the cache sync is pending");
+                },
+                _ = context.sleep(Duration::from_secs(5)) => panic!("the cache sync must begin"),
+            }
+
+            // Give marshal a second to run. While that sync is held, the block has not reached the
+            // block archive.
+            let (block, _) = &finalized;
+            let wrote_block = || {
+                operations
+                    .lock()
+                    .iter()
+                    .any(|op| matches!(op, Op::Put(height, _) if *height == block.height()))
+            };
+            context.sleep(Duration::from_secs(1)).await;
+            assert!(
+                !wrote_block(),
+                "block must not be written while the cache sync is pending"
+            );
+
+            // Releasing the sync lets marshal write the block and deliver it.
+            sync.release
+                .send(Ok(()))
+                .expect("the cache sync must still be waiting");
+            assert_processed_block_is_covered(&context, &mailbox, &application, &finalized).await;
+            assert!(wrote_block());
+        });
+    }
+
+    /// A finalization that the resolver delivers at or below the tip is not cached, so filling a
+    /// gap below a stored finalization adds no cache sync.
+    #[test_traced("WARN")]
+    fn test_standard_delivered_finalization_at_or_below_tip_skips_cache() {
+        const PREFIX: &str = "delivered-finalization-below-tip";
+        deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+            // Create the validator set and two chained blocks with their finalizations, and start
+            // marshal with a resolver that records requests without answering them.
+            let Fixture { schemes, .. } =
+                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let [(one, first), (two, second)] = consecutive_finalizations(&schemes);
+            let (certificates, blocks) =
+                prunable_finalized_stores::<Arc<B>>(&context, PREFIX).await;
+            let (actor, mut mailbox, _) = Actor::<_, Standard<B>, _, _, _, _, _>::init(
+                context.child("actor"),
+                certificates,
+                blocks,
+                test_config(
+                    PREFIX,
+                    ConstantProvider::new(schemes[0].clone()),
+                    NZUsize!(1),
+                ),
+            )
+            .await;
+            let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
+            let application = Application::<B>::default();
+            let _handle =
+                actor.start_unbuffered(application.clone(), (resolver_rx, resolver.clone()));
+
+            // Consensus reports the finalization of block two, which becomes the tip. Block one is
+            // missing, so gap repair requests the finalization at its height.
+            assert!(mailbox.verified(second.round(), ready(two.clone())).await);
+            StandardHarness::report_finalization(&mut mailbox, second).await;
+            let key = handler::Key::Finalized {
+                height: one.height(),
+            };
+            wait_until(&context, Duration::from_secs(5), "gap repair fetch", || {
+                resolver.fetches().iter().any(|fetch| fetch.key == key)
+            })
+            .await;
+            assert_eq!(
+                mailbox.get_info(Identifier::Latest).await,
+                Some((two.height(), two.digest()))
+            );
+
+            // Record the sync counts of the cached finalizations. The report above synced them
+            // once.
+            let cache_syncs = |metrics: String| -> Vec<String> {
+                metrics
+                    .lines()
+                    .filter(|line| {
+                        !line.starts_with('#')
+                            && line.contains("cache_finalizations")
+                            && line.contains("_syncs")
+                    })
+                    .map(str::to_owned)
+                    .collect()
+            };
+            let before = cache_syncs(context.encode());
+            assert!(
+                !before.is_empty(),
+                "sync metrics must cover the cached finalizations"
+            );
+
+            // A peer delivers block two with a finalization from a later view, which is exactly at
+            // the tip. Marshal accepts it, and the cache does not sync.
+            let height = two.height();
+            let later = StandardHarness::make_finalization(
+                Proposal::new(
+                    Round::new(Epoch::zero(), View::new(3)),
+                    View::new(1),
+                    two.digest(),
+                ),
+                &schemes,
+                QUORUM,
+            );
+            let (response, response_rx) = oneshot::channel();
+            assert!(
+                resolver
+                    .enqueue(handler::Message::Deliver {
+                        delivery: Delivery {
+                            key: handler::Key::Finalized { height },
+                            subscribers: NonEmptyVec::new((
+                                handler::Annotation::Finalized(handler::Finalized::ByHeight {
+                                    height
+                                }),
+                                tracing::Span::none()
+                            )),
+                        },
+                        value: (later, two.clone()).encode(),
+                        response,
+                    })
+                    .accepted()
+            );
+            assert_eq!(
+                response_rx.await.unwrap(),
+                Outcome::Resolved(Resolution::Complete)
+            );
+            assert_eq!(
+                mailbox.get_info(Identifier::Latest).await,
+                Some((height, two.digest()))
+            );
+            assert_eq!(
+                cache_syncs(context.encode()),
+                before,
+                "a finalization at the tip must not sync the cache"
+            );
+
+            // Answer the request with block one and its finalization, and wait until both blocks
+            // are processed.
+            let fetch = resolver
+                .fetches()
+                .into_iter()
+                .find(|fetch| fetch.key == key)
+                .expect("marshal must request the missing finalization");
+            let (response, response_rx) = oneshot::channel();
+            assert!(
+                resolver
+                    .enqueue(handler::Message::Deliver {
+                        delivery: Delivery {
+                            key: fetch.key,
+                            subscribers: NonEmptyVec::new((
+                                fetch.subscriber,
+                                tracing::Span::none()
+                            )),
+                        },
+                        value: (first.clone(), one.clone()).encode(),
+                        response,
+                    })
+                    .accepted()
+            );
+            assert_eq!(
+                response_rx.await.unwrap(),
+                Outcome::Resolved(Resolution::Complete)
+            );
+            wait_until(&context, Duration::from_secs(5), "blocks processed", || {
+                parse_processed_height(&context.encode()) == Some(two.height().get())
+            })
+            .await;
+
+            // The delivered finalization is stored by height, and the cache did not sync again.
+            assert_eq!(mailbox.get_finalization(one.height()).await, Some(first));
+            assert_eq!(
+                cache_syncs(context.encode()),
+                before,
+                "a finalization at or below the tip must not sync the cache"
+            );
         });
     }
 
