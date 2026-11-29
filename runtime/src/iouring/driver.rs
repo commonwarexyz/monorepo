@@ -903,6 +903,7 @@ pub mod tests {
         storage::{hold::Hold, iouring::Shared},
     };
     use commonware_utils::{TestRng, channel::oneshot};
+    use io_uring::opcode::Nop;
     use rand::RngExt as _;
     use std::{
         cell::Cell,
@@ -1214,19 +1215,13 @@ pub mod tests {
             self.service_at(Instant::now(), false);
         }
 
-        /// Stage a control SQE that uses no operation slot, which fills a
-        /// one-slot SQ. It is a cancellation aimed at the cancel token, which
-        /// no operation carries, so once submitted it fails with ENOENT.
+        /// Fill the one-slot SQ with a control SQE that uses no operation slot.
         fn fill_with_control(&mut self) {
-            let cancel = AsyncCancel::new(CANCEL_USER_DATA)
-                .build()
-                .flags(SqeFlags::SKIP_SUCCESS)
-                .user_data(CANCEL_USER_DATA);
+            let nop = Nop::new().build().user_data(CANCEL_USER_DATA);
 
-            // SAFETY: AsyncCancel carries only a user_data identity, so it
-            // references no memory that the kernel could access.
+            // SAFETY: Nop references no memory that the kernel could access.
             unsafe {
-                self.driver.ring.submission().push(&cancel).unwrap();
+                self.driver.ring.submission().push(&nop).unwrap();
             }
         }
 
@@ -3355,11 +3350,13 @@ pub mod tests {
         let mut harness = Harness::new(4);
         let (directory, file) = make_file("iowait");
 
-        // Return whether an unbounded park passed NO_IOWAIT. A control SQE
-        // the park submits posts its failure and ends the wait, so the check
-        // depends on no deadline.
+        // Return whether an unbounded park passed NO_IOWAIT. A NOP the park
+        // submits ends its wait, so the check depends on no deadline.
         let no_iowait = |harness: &mut Harness| {
-            harness.fill_with_control();
+            let nop = Nop::new().build().user_data(CANCEL_USER_DATA);
+
+            // SAFETY: A NOP references no memory.
+            unsafe { harness.driver.ring.submission().push(&nop).unwrap() };
             assert!(harness.park(0, None).unwrap());
 
             LAST_WAIT.take().unwrap().contains(EnterFlags::NO_IOWAIT)

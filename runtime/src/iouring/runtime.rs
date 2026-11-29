@@ -1967,15 +1967,15 @@ impl Worker {
                 break;
             }
 
+            let deadline = local.next_deadline();
+
             // Parking only enters the kernel and invokes no user callbacks.
             // Keeping the driver in Local preserves the cleanup owner on unwind.
-            // No deadline bounds the wait. Closure cancelled every request
-            // that has one and closed the timers, and admission stays closed.
             let parked = local
                 .driver
                 .as_mut()
                 .unwrap()
-                .park(&self.parker, seen, None);
+                .park(&self.parker, seen, deadline);
             drop(local);
             parked.expect("io_uring shutdown wait failed");
         }

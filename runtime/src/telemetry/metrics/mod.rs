@@ -345,8 +345,8 @@ pub fn metric_sum(metrics: &str, name: &str, labels: &[(&str, &str)]) -> f64 {
 ///
 /// # Panics
 ///
-/// Panics if `percentile` is above 100, if a bucket's bound or count is not a number, or if two
-/// series have different bucket bounds.
+/// Panics if `percentile` is above 100, if a bucket's bound is not a number or its count is not
+/// an integer, or if two series have different bucket bounds.
 #[cfg(any(test, feature = "test-utils"))]
 #[must_use]
 pub fn histogram_percentile(metrics: &str, name: &str, percentile: u64) -> Option<(f64, u64)> {

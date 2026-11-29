@@ -1345,9 +1345,8 @@ where
     /// Notifies subscribers of a validated block and applies it to any
     /// pending floor transition.
     ///
-    /// A notification does not imply that the block is persisted, and marshal
-    /// may never persist it. A subscriber can therefore hold a block that marshal
-    /// never durably stores, with or without an unclean shutdown.
+    /// A subscriber can hold a block that marshal never durably stores, with
+    /// or without an unclean shutdown.
     ///
     /// Subscriptions make no durability promise. [`Self::try_dispatch_blocks`]
     /// provides durable height-ordered delivery and only sends a block once

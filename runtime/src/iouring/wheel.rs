@@ -51,10 +51,11 @@ use std::time::{Duration, Instant};
 /// a storm of simultaneous deadlines keeps its worker from polling tasks for
 /// about one budget of wakes or cancellations at a time, and one pass takes
 /// at most one budget from a backlog. A pool worker's pass over its own sleeps
-/// fires no more of them than its run queue has room for, while its refiles
-/// keep the full budget (see [`Wheel::expire_capped`]). A worker's service
-/// runs one pass over its sleeps and one over its request deadlines, and a
-/// pool worker runs one more over each stalled peer's sleeps that it expires.
+/// fires at most as many of them as its run queue has room for, or one if the
+/// queue is full, while its refiles keep the full budget (see
+/// [`Wheel::expire_capped`]). A worker's service runs one pass over its sleeps
+/// and one over its request deadlines, and a pool worker runs one more over
+/// each stalled peer's sleeps that it expires.
 /// A request that its driver finds due at admission, registration or staging
 /// times out there without consuming the budget.
 pub const BUDGET: u32 = 256;
