@@ -774,6 +774,7 @@ impl<S: Scheme, V: Variant> Mailbox<S, V> {
     ///
     /// This is fire-and-forget. A valid response enters the normal finalization flow, and a
     /// hint at or below the processed height is ignored.
+    /// Hints are not persisted. If the height is still needed after a restart, hint it again.
     ///
     /// The height must be covered by both the epocher and the provider. If the
     /// epocher cannot map the height to an epoch, or the provider cannot verify
