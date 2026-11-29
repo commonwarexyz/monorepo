@@ -53,6 +53,7 @@ use super::{
         FaultyConfig, NodeRole, SelectedBlockBuilderApp,
     },
     block_disrupter::{self, HeightOffset, MarshalBroadcastFault},
+    cache_pressure::empty_slot,
     coding_disrupter::{self, CodingFaults, ExtendedPoison, LeaderLog, PoisonRecords},
     coding_stack::{
         self, CodingB, CodingCtx, CommitmentOf, DigestLookups, SHARD_RECORDS, coding_genesis,
@@ -100,6 +101,7 @@ use commonware_consensus_fuzz_core::{
     network::{ActivityKind, CertificatePoison, CertificatePoisonReceiver},
     simplex::Simplex,
     start_disrupter_with_epoch,
+    strategy::StrategyChoice,
     utils::{Partition, SetPartition, apply_partition},
 };
 use commonware_cryptography::{
@@ -386,10 +388,29 @@ pub fn fuzz_marshal_standard_disrupter<P: Simplex>(input: MarshalDisrupterInput)
 /// safety only. Liveness: as above. App: from fuzz input. Instantiate with a
 /// `P` whose elector pins the byzantine index to view 1 (see
 /// `SimplexCertificateMockByzantineFirstLeader`).
-pub fn fuzz_marshal_standard_block_dissemination<P: Simplex>(input: MarshalDisrupterInput) {
-    let mut mode_rng = FuzzRng::new(input.raw_bytes.clone());
-    let fault = MarshalBroadcastFault::sample(&mut mode_rng);
+///
+/// An input whose `strategy` is `AnyScope` (every input too short to reach that
+/// draw) runs `MarshalBroadcastFault::LateEvict` under the always-accepting
+/// application and a zero height offset; every other input runs a sampled mode.
+pub fn fuzz_marshal_standard_block_dissemination<P: Simplex>(mut input: MarshalDisrupterInput) {
+    let fault = dissemination_fault(&input);
+    if fault == MarshalBroadcastFault::LateEvict {
+        input.height_offset = HeightOffset::Zero;
+        input.application = ApplicationChoice::AlwaysAccept;
+    }
     let _ = run_standard_disrupter::<P>(input, None, Some(fault), None);
+}
+
+/// The mode [fuzz_marshal_standard_block_dissemination] runs for `input`:
+/// `LateEvict` exactly when its `strategy` is `AnyScope`, else the mode sampled
+/// from its raw bytes.
+fn dissemination_fault(input: &MarshalDisrupterInput) -> MarshalBroadcastFault {
+    if matches!(input.strategy, StrategyChoice::AnyScope) {
+        MarshalBroadcastFault::LateEvict
+    } else {
+        let mut mode_rng = FuzzRng::new(input.raw_bytes.clone());
+        MarshalBroadcastFault::sample(&mut mode_rng)
+    }
 }
 
 /// The cluster of [`fuzz_marshal_standard_disrupter`] with one honest node's
@@ -533,6 +554,11 @@ pub(super) fn run_standard_disrupter<P: Simplex>(
         // Spawned marshal actors run until the root future completes; their
         // handles detach on drop (they do not abort), so we don't retain them.
         let mut honest_apps: HonestApps<P> = Vec::new();
+        // The victim's buffer handle under `LateEvict`, filled once its validator
+        // exists; the byzantine leader reads it when its attack wakes.
+        let pressure_slot = empty_slot::<P>();
+        let victim_idx = participants.len() - 1;
+        debug_assert_ne!(victim_idx, BYZANTINE_IDX);
 
         for (idx, validator) in participants.iter().enumerate() {
             let scheme = schemes[idx].clone();
@@ -578,6 +604,7 @@ pub(super) fn run_standard_disrupter<P: Simplex>(
                         View::new(1),
                         fault,
                         input.height_offset,
+                        pressure_slot.clone(),
                     )
                     .await;
                 } else {
@@ -644,6 +671,12 @@ pub(super) fn run_standard_disrupter<P: Simplex>(
             .await;
             if let Some(tap) = tap {
                 tap.set_reads(Arc::new(StandardReads::<P>::new(node.mailbox.clone())));
+            }
+            if broadcast_fault == Some(MarshalBroadcastFault::LateEvict)
+                && runner.is_none()
+                && idx == victim_idx
+            {
+                *pressure_slot.lock() = Some(node.pressure.clone());
             }
             honest_apps.push((idx, node.application.clone()));
 
@@ -1045,6 +1078,16 @@ pub(crate) mod seams {
         StallPanic,
         /// The end-of-run block checks are about to run.
         CheckAllBlocks,
+        /// A victim's buffer adapter answered the `lookup`th lookup of the planned
+        /// block: `found` when the answer is a block, `acted` when the leader's
+        /// messages were delivered in this lookup, `still` when the engine holds the
+        /// block after the lookup (`found` when `acted` is false).
+        PressureLookup {
+            lookup: u64,
+            found: bool,
+            acted: bool,
+            still: bool,
+        },
     }
 
     thread_local! {
@@ -1069,7 +1112,7 @@ pub(crate) mod seams {
         TRACE.with(|trace| std::mem::take(&mut *trace.borrow_mut()))
     }
 
-    pub(super) fn push(event: Event) {
+    pub(crate) fn push(event: Event) {
         TRACE.with(|trace| trace.borrow_mut().push(event));
     }
 
@@ -1665,6 +1708,11 @@ mod tests {
                         required_containers: 1,
                         term_length,
                         degraded_network: true,
+                        // A non-`AnyScope` strategy keeps the seed's sampled mode.
+                        strategy: StrategyChoice::SmallScope {
+                            fault_rounds: 1,
+                            fault_rounds_bound: 1,
+                        },
                         ..smoke_input(vec![], 1)
                     });
                 });
@@ -1706,6 +1754,11 @@ mod tests {
                     application: ApplicationChoice::Faulty,
                     handoff: Handoff::Vote(()),
                     degraded_network: true,
+                    // A non-`AnyScope` strategy keeps the seed's sampled mode.
+                    strategy: StrategyChoice::SmallScope {
+                        fault_rounds: 1,
+                        fault_rounds_bound: 1,
+                    },
                     ..smoke_input(vec![], 2)
                 });
             });
@@ -1747,6 +1800,11 @@ mod tests {
                         term_length: TermLength::new(NZU32!(term)),
                         height_offset,
                         degraded_network: true,
+                        // A non-`AnyScope` strategy keeps the seed's sampled mode.
+                        strategy: StrategyChoice::SmallScope {
+                            fault_rounds: 1,
+                            fault_rounds_bound: 1,
+                        },
                         ..smoke_input(vec![], 2)
                     });
                 });
@@ -1812,6 +1870,98 @@ mod tests {
                 });
             }
         });
+    }
+
+    /// The victim's lookups of the planned block, from a run's seam trace.
+    fn pressure_lookups(trace: &[seams::Event]) -> Vec<(u64, bool, bool, bool)> {
+        trace
+            .iter()
+            .filter_map(|event| match event {
+                seams::Event::PressureLookup {
+                    lookup,
+                    found,
+                    acted,
+                    still,
+                } => Some((*lookup, *found, *acted, *still)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The empty input runs `LateEvict` (its `strategy` is `AnyScope`); on the fixed
+    /// code the delivery at lookup 2 leaves the block found there, gone from the
+    /// cache, and the run still makes progress.
+    #[test]
+    fn late_evict_empty_input_acts_at_second_lookup() {
+        use arbitrary::Arbitrary as _;
+        let input = MarshalDisrupterInput::arbitrary(&mut arbitrary::Unstructured::new(&[]))
+            .expect("the empty input decodes");
+        assert!(matches!(input.strategy, StrategyChoice::AnyScope));
+        assert_eq!(
+            dissemination_fault(&input),
+            MarshalBroadcastFault::LateEvict
+        );
+        seams::reset();
+        fuzz_marshal_standard_block_dissemination::<SimplexCertificateMockByzantineFirstLeader>(
+            input,
+        );
+        let trace = seams::take_trace();
+        let lookups = pressure_lookups(&trace);
+        assert!(lookups.len() >= 3, "lookups: {lookups:?}");
+        assert_eq!(lookups[0], (1, false, false, false));
+        assert_eq!(lookups[1], (2, true, true, false));
+        assert_eq!(
+            (lookups[2].0, lookups[2].1, lookups[2].2),
+            (3, false, false)
+        );
+        assert_eq!(
+            lookups.iter().filter(|(_, _, acted, _)| *acted).count(),
+            1,
+            "one delivery per run"
+        );
+        assert!(!trace.contains(&seams::Event::StallPanic));
+    }
+
+    /// `sample` never returns `LateEvict`: every tape of 0 to 3 bytes.
+    #[test]
+    fn sample_never_returns_late_evict() {
+        let sample = |bytes: Vec<u8>| MarshalBroadcastFault::sample(&mut FuzzRng::new(bytes));
+        assert_ne!(sample(Vec::new()), MarshalBroadcastFault::LateEvict);
+        for len in 1..=3u32 {
+            for value in 0..(1u32 << (8 * len)) {
+                let bytes = value.to_le_bytes()[..len as usize].to_vec();
+                assert_ne!(sample(bytes), MarshalBroadcastFault::LateEvict);
+            }
+        }
+    }
+
+    /// The entry runs `LateEvict` exactly when `strategy` is `AnyScope`, and the
+    /// sampled mode otherwise.
+    #[test]
+    fn dissemination_fault_is_late_evict_exactly_for_any_scope() {
+        use arbitrary::Arbitrary as _;
+        let mut rng = FuzzRng::new(b"dissemination_fault".to_vec());
+        let (mut any_scope, mut other) = (0, 0);
+        for len in 0..2_000usize {
+            let bytes: Vec<u8> = (0..len % 97).map(|_| rng.random()).collect();
+            let Ok(input) =
+                MarshalDisrupterInput::arbitrary(&mut arbitrary::Unstructured::new(&bytes))
+            else {
+                continue;
+            };
+            let fault = dissemination_fault(&input);
+            if matches!(input.strategy, StrategyChoice::AnyScope) {
+                any_scope += 1;
+                assert_eq!(fault, MarshalBroadcastFault::LateEvict);
+            } else {
+                other += 1;
+                assert_eq!(
+                    fault,
+                    MarshalBroadcastFault::sample(&mut FuzzRng::new(input.raw_bytes.clone()))
+                );
+            }
+        }
+        assert!(any_scope > 0 && other > 0, "{any_scope} {other}");
     }
 }
 

@@ -633,6 +633,7 @@ pub(super) async fn release_standard<P: Simplex>(
                     fault,
                     input.height_offset,
                     true,
+                    super::cache_pressure::empty_slot(),
                 );
                 registry.register(index, Role::Disrupter, handle);
                 attacked = Some(flag);

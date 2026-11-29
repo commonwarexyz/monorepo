@@ -30,7 +30,8 @@
 
 use super::{
     BLOCKS_PER_EPOCH,
-    twins::{B, Ctx, PublicKeyOf, SchemeOf},
+    cache_pressure::{Plan, PressureSlot},
+    twins::{B, Ctx, PublicKeyOf, SchemeOf, stack::DEQUE_SIZE},
 };
 use arbitrary::Arbitrary;
 use commonware_broadcast::{Broadcaster as _, buffered::Mailbox};
@@ -80,6 +81,12 @@ const DISSEMINATE_DELAY: Duration = Duration::from_millis(250);
 /// one-second leader timeout.
 const PARENT_TIMEOUT: Duration = Duration::from_millis(250);
 
+/// How long after the other honest replicas the victim of
+/// [MarshalBroadcastFault::LateEvict] gets the leader's notarize vote: between one
+/// and two link latencies, so the vote reaches it after the two early votes'
+/// notarize votes and before their notarization.
+const LATE_ANNOUNCE: Duration = Duration::from_millis(150);
+
 /// How the byzantine leader disseminates the block it is pinned to propose.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum MarshalBroadcastFault {
@@ -92,6 +99,13 @@ pub(crate) enum MarshalBroadcastFault {
     /// Deliver two conflicting blocks to disjoint honest replica sets, each with
     /// its own matching proposal.
     Equivocate,
+    /// Deliver the block (and proposal) to every honest replica but the last (the
+    /// victim), announce it to the victim [LATE_ANNOUNCE] later, and deliver the
+    /// block to the victim's block cache at its second lookup of that block,
+    /// followed by [DEQUE_SIZE] other blocks of the leader (see
+    /// `cache_pressure`). Never sampled; on the live chain it acts as
+    /// [Self::Partition].
+    LateEvict,
 }
 
 impl MarshalBroadcastFault {
@@ -221,6 +235,7 @@ pub(crate) async fn start<P: Simplex>(
     attack_view: View,
     fault: MarshalBroadcastFault,
     height_offset: HeightOffset,
+    pressure: PressureSlot<P>,
 ) {
     let broadcast = oracle
         .control(byzantine.clone())
@@ -244,6 +259,7 @@ pub(crate) async fn start<P: Simplex>(
         fault,
         height_offset,
         false,
+        pressure,
     ));
 }
 
@@ -252,7 +268,10 @@ pub(crate) async fn start<P: Simplex>(
 /// `height_offset` forges. Returns the gossip
 /// engine's task; `marker` is set when that task first polls its receiver. The engine
 /// stops once the dissemination is done, or there is none, unless `linger` keeps it
-/// running, sending nothing more, for the rest of the run.
+/// running, sending nothing more, for the rest of the run. Under
+/// [MarshalBroadcastFault::LateEvict] a genesis attack publishes its plan to the
+/// [Pressure](super::cache_pressure::Pressure) `pressure` holds when it wakes (none
+/// when the slot is empty) and the engine runs for the rest of the run.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start_with<P: Simplex>(
     context: deterministic::Context,
@@ -270,6 +289,7 @@ pub(crate) fn start_with<P: Simplex>(
     fault: MarshalBroadcastFault,
     height_offset: HeightOffset,
     linger: bool,
+    pressure: PressureSlot<P>,
 ) -> Handle<()> {
     let mut vote_sender = Counting::new(vote_sender, ANNOUNCE_ACTOR);
     let (engine, mailbox) = commonware_broadcast::buffered::Engine::new(
@@ -308,9 +328,29 @@ pub(crate) fn start_with<P: Simplex>(
                 Attack::Genesis { view, genesis } => {
                     context.sleep(DISSEMINATE_DELAY).await;
                     let round = Round::new(Epoch::zero(), view);
-                    Some((round, (View::zero(), genesis), Height::new(view.get())))
+                    let target = (round, (View::zero(), genesis), Height::new(view.get()));
+                    if fault == MarshalBroadcastFault::LateEvict {
+                        late_evict::<P>(
+                            &context,
+                            &scheme,
+                            byzantine.clone(),
+                            &honest,
+                            &mut vote_sender,
+                            &mailbox,
+                            target,
+                            &pressure,
+                        )
+                        .await;
+                        // The engine runs while its mailbox lives.
+                        std::future::pending::<()>().await;
+                    }
+                    Some(target)
                 }
                 Attack::Live(live) => live.target(&context, &mailbox).await,
+            };
+            let fault = match fault {
+                MarshalBroadcastFault::LateEvict => MarshalBroadcastFault::Partition,
+                fault => fault,
             };
             if let Some(target) = target {
                 disseminate::<P>(
@@ -330,6 +370,57 @@ pub(crate) fn start_with<P: Simplex>(
             }
         });
     gossip
+}
+
+/// The genesis attack of [MarshalBroadcastFault::LateEvict] on `target`, at the
+/// target's own height: publishes the plan to the victim's handle in `pressure`
+/// (when there is one), delivers the block and its notarize vote to every honest
+/// replica but the victim, and sends the vote to the victim [LATE_ANNOUNCE] later.
+#[allow(clippy::too_many_arguments)]
+async fn late_evict<P: Simplex>(
+    context: &deterministic::Context,
+    scheme: &SchemeOf<P>,
+    byzantine: PublicKeyOf<P>,
+    honest: &[PublicKeyOf<P>],
+    vote_sender: &mut Counting<Sender<PublicKeyOf<P>, deterministic::Context>>,
+    mailbox: &Mailbox<PublicKeyOf<P>, B<P>>,
+    (round, (parent_view, parent), height): Target,
+    pressure: &PressureSlot<P>,
+) {
+    let Some((victim, early)) = honest.split_last() else {
+        return;
+    };
+    let build = |timestamp: u64| -> B<P> {
+        let block_context = Ctx::<P> {
+            round,
+            leader: byzantine.clone(),
+            parent: (parent_view, parent),
+        };
+        B::<P>::new::<Sha256>(block_context, parent, height, timestamp)
+    };
+    let block = build(0);
+    let others: Vec<B<P>> = (0..DEQUE_SIZE as u64).map(|i| build(5_000 + i)).collect();
+    let victim_pressure = pressure.lock().clone();
+    if let Some(victim_pressure) = victim_pressure {
+        victim_pressure.publish(Plan {
+            leader: byzantine.clone(),
+            digest: block.digest(),
+            block: block.encode().into(),
+            others: others
+                .iter()
+                .map(|other| (other.digest(), other.encode().into()))
+                .collect(),
+        });
+    }
+    mailbox.broadcast(Recipients::Some(early.to_vec()), ready(block.clone()));
+    let proposal = Proposal::new(round, parent_view, block.digest());
+    let Some(vote) = Notarize::sign(scheme, proposal) else {
+        return;
+    };
+    let message = Vote::<SchemeOf<P>, Sha256Digest>::Notarize(vote).encode();
+    let _ = vote_sender.send(Recipients::Some(early.to_vec()), message.clone(), true);
+    context.sleep(LATE_ANNOUNCE).await;
+    let _ = vote_sender.send(Recipients::One(victim.clone()), message, true);
 }
 
 /// Disseminates the block `target` describes, as `byzantine` to the `honest`
@@ -403,6 +494,9 @@ fn disseminate<P: Simplex>(
                 forged();
                 announce(vote_sender, &block_b, Recipients::Some(rest.to_vec()));
             }
+        }
+        MarshalBroadcastFault::LateEvict => {
+            unreachable!("the attack task handles LateEvict before disseminating")
         }
     }
 }

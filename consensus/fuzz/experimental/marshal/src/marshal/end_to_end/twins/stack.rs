@@ -8,6 +8,7 @@ use super::{
             AlwaysAcceptBlockBuilderApp, ApplicationChoice, BlockContextRegistry, DeliveryReporter,
             FaultyConfig, NodeRole, SelectedBlockBuilderApp,
         },
+        cache_pressure::{Pressure, PressureBuffer},
         invariants::Liveness,
     },
     B, Ctx, PublicKeyOf, SchemeOf,
@@ -59,6 +60,9 @@ use commonware_utils::{NZDuration, NZU64, NZUsize, channel::oneshot};
 use std::{fmt, num::NonZeroUsize, sync::Arc, time::Duration};
 
 pub const DEFAULT_MAX_PENDING_ACKS: NonZeroUsize = NZUsize!(64);
+/// Digests each peer's deque of an honest replica's buffered engine holds; a block
+/// stays cached while some peer's deque holds it.
+pub(crate) const DEQUE_SIZE: usize = 10;
 pub(crate) const POLL: Duration = Duration::from_millis(50);
 /// Marshal Twins' budget includes its scripted prefix and slower links.
 const MARSHAL_TWINS_LIVENESS_WINDOW: Duration = Duration::from_secs(360);
@@ -361,6 +365,9 @@ pub struct Validator<P: Simplex> {
     pub application: Application<B<P>>,
     actor: Option<MarshalActor<P>>,
     pub buffer: buffered::Mailbox<PublicKeyOf<P>, B<P>>,
+    /// Delivery plan of this replica's block buffer; it has no plan unless a
+    /// block-dissemination leader publishes one.
+    pub(crate) pressure: Pressure<P>,
     resolver: Option<MarshalResolver<P>>,
 }
 
@@ -374,7 +381,11 @@ impl<P: Simplex> Validator<P> {
             .resolver
             .take()
             .expect("marshal resolver must be installed before actor startup");
-        actor.start(reporter, self.buffer.clone(), resolver);
+        actor.start(
+            reporter,
+            PressureBuffer::new(self.buffer.clone(), self.pressure.clone()),
+            resolver,
+        );
     }
 
     /// Removes the installed resolver so a caller can wrap it (for example in an
@@ -563,7 +574,7 @@ pub(crate) async fn setup_validator_tapped<P: Simplex>(
         buffered::Config {
             public_key: validator.clone(),
             mailbox_size: config.mailbox_size,
-            deque_size: 10,
+            deque_size: DEQUE_SIZE,
             priority: false,
             codec_config: (),
             peer_provider: oracle.manager(),
@@ -572,14 +583,13 @@ pub(crate) async fn setup_validator_tapped<P: Simplex>(
         },
     );
     let (broadcast_sender, broadcast_receiver) = control.register(2, TEST_QUOTA).await.unwrap();
-    broadcast_engine.start((
-        broadcast_sender,
-        WedgeReceiver::<SchemeOf<P>, Sha256Digest, B<P>, _>::new(
+    let (pressure, broadcast_receiver) =
+        Pressure::<P>::new(WedgeReceiver::<SchemeOf<P>, Sha256Digest, B<P>, _>::new(
             marshal_gate(tap, broadcast_receiver, MarshalChannel::Broadcast),
             wedge,
             WedgeChannel::MarshalBroadcast,
-        ),
-    ));
+        ));
+    broadcast_engine.start((broadcast_sender, broadcast_receiver));
 
     let finalizations_by_height = immutable::Archive::init(
         context.child("finalizations_by_height"),
@@ -666,6 +676,7 @@ pub(crate) async fn setup_validator_tapped<P: Simplex>(
         application,
         actor: Some(actor),
         buffer,
+        pressure,
         resolver: Some(resolver),
     }
 }
