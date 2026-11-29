@@ -96,7 +96,9 @@ fn decoded_embedded(records: PoisonRecords) -> BTreeSet<commonware_cryptography:
                 AnswerKind::PoisonedBlock => {
                     Some(CodingB::<SimplexCertificateMock>::read_cfg(&mut value, &()).unwrap())
                 }
-                AnswerKind::PoisonedNotarization | AnswerKind::OtherRound => {
+                AnswerKind::PoisonedNotarization
+                | AnswerKind::OtherRound
+                | AnswerKind::UnverifiedNotarization => {
                     let _ = Notarization::<
                         SchemeOf<SimplexCertificateMock>,
                         CommitmentOf<SimplexCertificateMock>,
@@ -107,7 +109,10 @@ fn decoded_embedded(records: PoisonRecords) -> BTreeSet<commonware_cryptography:
                     let _ = CodingConfig::read_cfg(&mut value, &()).unwrap();
                     Some(block)
                 }
-                AnswerKind::OtherEpoch | AnswerKind::OtherHeight | AnswerKind::OtherDigest => {
+                AnswerKind::OtherEpoch
+                | AnswerKind::OtherHeight
+                | AnswerKind::OtherDigest
+                | AnswerKind::UnverifiedFinalization => {
                     let _ = Finalization::<
                         SchemeOf<SimplexCertificateMock>,
                         CommitmentOf<SimplexCertificateMock>,

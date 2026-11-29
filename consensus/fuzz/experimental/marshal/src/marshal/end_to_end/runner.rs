@@ -55,7 +55,7 @@ use super::{
     block_disrupter::{self, HeightOffset, MarshalBroadcastFault},
     coding_disrupter::{self, CodingFaults, ExtendedPoison, PoisonRecords},
     coding_stack::{
-        CodingB, CodingCtx, CommitmentOf, DigestLookups, coding_genesis, coding_marshaled,
+        self, CodingB, CodingCtx, CommitmentOf, DigestLookups, coding_genesis, coding_marshaled,
         sample_shards_mailbox_size, setup_validator_coding_recorded,
         start_engine_coding_with_networks,
     },
@@ -1138,6 +1138,7 @@ where
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
 {
     coding_disrupter::reset_records();
+    coding_stack::reset_encode_ledger();
     let mut extended = if poison && hook.is_none() {
         ExtendedPoison::select(&input.raw_bytes)
     } else {

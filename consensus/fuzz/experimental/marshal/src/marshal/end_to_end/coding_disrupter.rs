@@ -14,7 +14,10 @@
 
 use super::{
     app::BuildableBlock as _,
-    coding_stack::{CodingB, CodingCoded, CodingCtx, CodingVariant, CommitmentOf, max_block_size},
+    coding_stack::{
+        CodingB, CodingCoded, CodingCtx, CodingSchemeOf, CodingVariant, CommitmentOf,
+        forbid_encode, max_block_size,
+    },
     twins::{PublicKeyOf, SchemeOf},
 };
 use commonware_codec::{Decode as _, DecodeExt as _, Encode as _, FixedSize as _, Write as _};
@@ -79,8 +82,13 @@ pub(crate) const MAX_HINT_AHEAD: u64 = 3;
 /// samplers.
 pub(crate) const EXTENDED_POISON_MASK: u8 = 0xA5;
 
+/// Every n-th notarized answer of a run without the extended mode, and every
+/// n-th finalized answer of an extended run, carries a certificate that does
+/// not verify.
+pub(crate) const UNVERIFIED_EVERY: u64 = 4;
+
 /// Shard wire type of the coding stack.
-type ShardOf<P> = Shard<CodingB<P>, ReedSolomon<Sha256>, Sha256>;
+type ShardOf<P> = Shard<CodingB<P>, CodingSchemeOf, Sha256>;
 
 /// A marshal channel registered for the Byzantine identity.
 pub(crate) type MarshalNetwork<P> = (
@@ -453,6 +461,88 @@ where
     Some((encoded, digest))
 }
 
+/// A notarization for `round` whose certificate signs another payload, plus the
+/// bytes of a coded block that matches the payload it carries. Also returns the
+/// SHA-256 digest of those block bytes.
+///
+/// The notarization decodes under the honest codec config and its payload uses
+/// the honest coding config, but its certificate does not verify. Returns
+/// `None` when the fixture keys cannot form a quorum certificate.
+pub(crate) fn unverified_notarization<P: Simplex>(
+    schemes: &[SchemeOf<P>],
+    leader: &PublicKeyOf<P>,
+    round: Round,
+) -> Option<(Vec<u8>, Sha256Digest)>
+where
+    SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
+{
+    let n = u16::try_from(schemes[0].participants().len()).expect("participant count fits");
+    let config = coding_config_for_participants(n);
+    let claimed = Sha256::hash(&[
+        b"coding-poison-unverified",
+        round.view().get().to_be_bytes().as_slice(),
+    ]);
+    let signed =
+        CommitmentOf::<P>::from((claimed, Sha256Digest::EMPTY, Sha256Digest::EMPTY, config));
+    let (block, _) = poisoned_block::<P>(leader, signed, BackfillPoison::ForgedDigest);
+    let (root, _) =
+        <ReedSolomon<Sha256> as CodingScheme>::encode(&config, block.as_slice(), &Sequential)
+            .expect("encoding a block-sized blob succeeds");
+    let carried = CommitmentOf::<P>::from((claimed, root, Sha256Digest::EMPTY, config));
+    let parent_view = View::new(round.view().get().saturating_sub(1));
+    let mut notarization =
+        forged_notarization::<P>(schemes, Proposal::new(round, parent_view, signed))?;
+    notarization.proposal = Proposal::new(round, parent_view, carried);
+    let digest = Sha256::hash(&[block.as_slice()]);
+    let mut encoded = notarization.encode().to_vec();
+    encoded.extend(block);
+    Some((encoded, digest))
+}
+
+/// A finalization for `height` whose certificate signs another payload, then the
+/// block its payload names. Also returns the digest of the bytes a node would
+/// erasure-code for that block (the block, then the coding config) and the
+/// digest of the block.
+///
+/// The bytes decode as a finalization for the epoch that contains `height`,
+/// then as a block at `height` whose digest is the payload's block digest; the
+/// certificate does not verify. Returns `None` when `height` has no epoch or
+/// the fixture keys cannot form a quorum certificate.
+pub(crate) fn unverified_finalization<P: Simplex>(
+    schemes: &[SchemeOf<P>],
+    leader: &PublicKeyOf<P>,
+    epocher: &FixedEpocher,
+    height: Height,
+) -> Option<(Vec<u8>, Sha256Digest, Sha256Digest)>
+where
+    SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
+{
+    let n = u16::try_from(schemes[0].participants().len()).expect("participant count fits");
+    let config = coding_config_for_participants(n);
+    let epoch = epocher.containing(height)?.epoch();
+    let round = Round::new(epoch, View::new(height.get()));
+    let block = embedded_block::<P>(leader, round, height, config);
+    let mut coded = Vec::new();
+    block.write(&mut coded);
+    config.write(&mut coded);
+    let (root, _) =
+        <ReedSolomon<Sha256> as CodingScheme>::encode(&config, coded.as_slice(), &Sequential)
+            .expect("encoding a block-sized blob succeeds");
+    let signed = CommitmentOf::<P>::from((
+        block.digest(),
+        Sha256Digest::EMPTY,
+        Sha256Digest::EMPTY,
+        config,
+    ));
+    let carried = CommitmentOf::<P>::from((block.digest(), root, Sha256Digest::EMPTY, config));
+    let parent = View::new(round.view().get().saturating_sub(1));
+    let mut finalization = forged_finalization::<P>(schemes, Proposal::new(round, parent, signed))?;
+    finalization.proposal = Proposal::new(round, parent, carried);
+    let mut encoded = finalization.encode().to_vec();
+    block.write(&mut encoded);
+    Some((encoded, Sha256::hash(&[coded.as_slice()]), block.digest()))
+}
+
 /// A quorum notarization of `proposal`, signed with the fixture keys.
 fn forged_notarization<P: Simplex>(
     schemes: &[SchemeOf<P>],
@@ -511,6 +601,12 @@ pub(crate) enum AnswerKind {
     OtherHeight,
     /// A forged finalization, then a block at the height with another digest.
     OtherDigest,
+    /// A notarization whose certificate does not verify, then a coded block
+    /// that matches its payload.
+    UnverifiedNotarization,
+    /// A finalization whose certificate does not verify, then the block its
+    /// payload names.
+    UnverifiedFinalization,
 }
 
 impl AnswerKind {
@@ -542,6 +638,8 @@ impl AnswerKind {
             Self::UndecodableBlock => "coding_backfill_poison_undecodable_block",
             Self::OtherHeight => "coding_backfill_poison_other_height",
             Self::OtherDigest => "coding_backfill_poison_other_digest",
+            Self::UnverifiedNotarization => "coding_backfill_poison_unverified_notarization",
+            Self::UnverifiedFinalization => "coding_backfill_poison_unverified_finalization",
         })
     }
 }
@@ -969,11 +1067,13 @@ async fn poison_backfill<P: Simplex>(
 ) where
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
 {
+    let mut notarized_answers = 0u64;
+    let mut finalized_answers = 0u64;
     while let Ok((peer, bytes)) = receiver.recv().await {
         let Ok(request) = ResolverMessage::<Key<CommitmentOf<P>>>::decode(bytes) else {
             continue;
         };
-        let Some(answer) = answer_request::<P>(
+        let Some(mut answer) = answer_request::<P>(
             &schemes,
             &leader,
             &mut rng,
@@ -982,6 +1082,39 @@ async fn poison_backfill<P: Simplex>(
         ) else {
             continue;
         };
+        // Every n-th notarized answer of a run without the extended mode carries a
+        // certificate that does not verify.
+        if extended.is_none()
+            && answer.kind == AnswerKind::PoisonedNotarization
+            && let Requested::Notarized(round) = answer.requested
+        {
+            notarized_answers += 1;
+            if notarized_answers.is_multiple_of(UNVERIFIED_EVERY)
+                && let Some((bytes, digest)) =
+                    unverified_notarization::<P>(&schemes, &leader, round)
+            {
+                forbid_encode(digest);
+                answer.kind = AnswerKind::UnverifiedNotarization;
+                answer.bytes = bytes;
+                answer.embedded = None;
+            }
+        }
+        // Every n-th finalized answer of an extended run carries a certificate that
+        // does not verify.
+        if let Some(extended) = extended.as_ref()
+            && let Requested::Finalized(height) = answer.requested
+        {
+            finalized_answers += 1;
+            if finalized_answers.is_multiple_of(UNVERIFIED_EVERY)
+                && let Some((bytes, coded, block)) =
+                    unverified_finalization::<P>(&schemes, &leader, &extended.epocher, height)
+            {
+                forbid_encode(coded);
+                answer.kind = AnswerKind::UnverifiedFinalization;
+                answer.bytes = bytes;
+                answer.embedded = Some(block);
+            }
+        }
         let response = ResolverMessage::<Key<CommitmentOf<P>>> {
             id: request.id,
             payload: ResolverPayload::Response(answer.bytes.clone().into()),
@@ -1321,8 +1454,16 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::input::MarshalDisrupterInput, *};
+    use commonware_codec::Read as _;
+    use commonware_consensus::{
+        Heightable as _,
+        marshal::core::{ExpectedCommitment, Variant as _},
+        simplex::types::{Finalization, Notarization, Subject},
+    };
     use commonware_consensus_fuzz_core::SimplexCertificateMock;
+    use commonware_cryptography::certificate::Verifier as _;
+    use commonware_runtime::Runner as _;
 
     type TestCommitment = CommitmentOf<SimplexCertificateMock>;
 
@@ -1387,5 +1528,137 @@ mod tests {
             let message = panic.downcast_ref::<String>().expect("formatted panic");
             assert!(message.starts_with("RF-7 violated"), "{message}");
         }
+    }
+
+    const NUM_VALIDATORS: u32 = 4;
+
+    #[test]
+    fn unverified_notarization_decodes_and_is_erasure_coded_but_its_certificate_does_not_verify() {
+        deterministic::Runner::default().start(|mut context| async move {
+            let (participants, schemes) = SimplexCertificateMock::setup(
+                &mut context,
+                commonware_consensus_fuzz_core::NAMESPACE,
+                NUM_VALIDATORS,
+            );
+            let leader = participants[BYZANTINE_IDX].clone();
+            let round = Round::new(Epoch::zero(), View::new(3));
+            let (bytes, digest) =
+                unverified_notarization::<SimplexCertificateMock>(&schemes, &leader, round)
+                    .unwrap();
+            let mut value = bytes::Bytes::from(bytes);
+            let notarization =
+                Notarization::<SchemeOf<SimplexCertificateMock>, TestCommitment>::read_cfg(
+                    &mut value,
+                    &(),
+                )
+                .unwrap();
+            assert_eq!(notarization.round(), round);
+            let payload = notarization.proposal.payload;
+            assert!(CodingVariant::<SimplexCertificateMock>::check_payload(
+                &schemes[0],
+                payload
+            ));
+            assert!(!schemes[0].verify_certificate(
+                &mut context,
+                Subject::Notarize {
+                    proposal: &notarization.proposal
+                },
+                &notarization.certificate,
+                &Sequential,
+            ));
+            assert_eq!(Sha256::hash(&[value.as_ref()]), digest);
+            // An untrusted decode erasure-codes the bytes before it compares the
+            // commitment. The carried context digest is empty, so the comparison
+            // then fails.
+            super::super::coding_stack::reset_encode_ledger();
+            let block = CodingVariant::<SimplexCertificateMock>::decode_block(
+                value,
+                &(),
+                ExpectedCommitment::Untrusted(payload),
+                &Sequential,
+            )
+            .await;
+            assert_eq!(super::super::coding_stack::encode_count(), 1);
+            assert!(
+                matches!(
+                    block,
+                    Err(commonware_codec::Error::Invalid(
+                        "CodedBlock",
+                        "commitment mismatch"
+                    ))
+                ),
+                "{:?}",
+                block.err()
+            );
+        });
+    }
+
+    #[test]
+    fn unverified_finalization_decodes_but_its_certificate_does_not_verify() {
+        deterministic::Runner::default().start(|mut context| async move {
+            let (participants, schemes) = SimplexCertificateMock::setup(
+                &mut context,
+                commonware_consensus_fuzz_core::NAMESPACE,
+                NUM_VALIDATORS,
+            );
+            let leader = participants[BYZANTINE_IDX].clone();
+            let epocher = FixedEpocher::new(BLOCKS_PER_EPOCH);
+            let height = Height::new(2);
+            let (bytes, coded, digest) = unverified_finalization::<SimplexCertificateMock>(
+                &schemes, &leader, &epocher, height,
+            )
+            .unwrap();
+            let mut value = bytes::Bytes::from(bytes);
+            let finalization =
+                Finalization::<SchemeOf<SimplexCertificateMock>, TestCommitment>::read_cfg(
+                    &mut value,
+                    &(),
+                )
+                .unwrap();
+            assert_eq!(
+                finalization.proposal.round.epoch(),
+                epocher.containing(height).unwrap().epoch()
+            );
+            assert!(!schemes[0].verify_certificate(
+                &mut context,
+                Subject::Finalize {
+                    proposal: &finalization.proposal
+                },
+                &finalization.certificate,
+                &Sequential,
+            ));
+            let block_bytes = value.clone();
+            let block = CodingB::<SimplexCertificateMock>::read_cfg(&mut value, &()).unwrap();
+            assert_eq!(value.len(), 0);
+            assert_eq!(block.height(), height);
+            assert_eq!(block.digest(), digest);
+            assert_eq!(finalization.proposal.payload.block(), digest);
+            let config = finalization.proposal.payload.config();
+            let mut coded_bytes = block_bytes.to_vec();
+            config.write(&mut coded_bytes);
+            assert_eq!(Sha256::hash(&[coded_bytes.as_slice()]), coded);
+        });
+    }
+
+    #[test]
+    fn empty_poison_input_sends_one_unverified_finalization_as_the_fourth_answer() {
+        let unstructured = arbitrary::Unstructured::new(&[]);
+        let mut input =
+            <MarshalDisrupterInput as arbitrary::Arbitrary>::arbitrary_take_rest(unstructured)
+                .unwrap();
+        super::super::runner::force_poison(&mut input);
+        byzantine::reset();
+        let run = super::super::runner::run_coding_disrupter_observed::<SimplexCertificateMock>(
+            input, true, None,
+        );
+        let unverified: Vec<_> = run
+            .records
+            .answers
+            .iter()
+            .enumerate()
+            .filter(|(_, answer)| answer.kind == AnswerKind::UnverifiedFinalization)
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(unverified, vec![3], "{:?}", run.records.answers);
     }
 }

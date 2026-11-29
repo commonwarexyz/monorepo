@@ -64,7 +64,10 @@ use commonware_runtime::{
 use commonware_storage::archive::immutable;
 use commonware_utils::{FuzzRng, NZDuration, NZU64, NZUsize, SystemTimeExt as _};
 use rand::RngExt as _;
-use std::{fmt, future::Future, num::NonZeroUsize, sync::Arc, time::Duration};
+use std::{
+    cell::RefCell, collections::BTreeSet, fmt, future::Future, marker::PhantomData,
+    num::NonZeroUsize, sync::Arc, time::Duration,
+};
 
 /// Largest encoded block the shard engines accept: the bound of [`CodingB`] under its codec
 /// configuration, from which the engines derive the shard decode bound.
@@ -85,9 +88,118 @@ pub(crate) fn sample_shards_mailbox_size(rng: &mut FuzzRng) -> NonZeroUsize {
     }
 }
 
+/// The coding scheme of every honest coding stack: Reed-Solomon, with every
+/// `encode` call observed.
+pub type CodingSchemeOf = ObservedCoding<ReedSolomon<Sha256>>;
+
+/// A coding scheme that forwards to `C` and checks every `encode` against the
+/// run's [`forbid_encode`] set.
+///
+/// Every method returns what `C` returns for the same arguments. `encode`
+/// additionally counts the call and panics with a message that starts with
+/// `CC-1 violated:` when the SHA-256 digest of its input bytes was forbidden
+/// on this thread since the last [`reset_encode_ledger`].
+#[derive(Debug, Clone)]
+pub struct ObservedCoding<C>(PhantomData<fn() -> C>);
+
+/// The encode ledger of one run.
+#[derive(Default)]
+struct EncodeLedger {
+    /// Digests of bytes no honest node may erasure-code in this run.
+    forbidden: BTreeSet<Sha256Digest>,
+    /// `encode` calls seen since the last reset.
+    encodes: u64,
+}
+
+thread_local! {
+    // The deterministic runtime runs a run's tasks on the thread that started
+    // it, and every honest stack encodes with `Sequential`.
+    static ENCODE_LEDGER: RefCell<EncodeLedger> = RefCell::new(EncodeLedger::default());
+}
+
+/// Clears the encode ledger of the previous run on this thread: no digest is
+/// forbidden and the encode count is 0.
+pub(crate) fn reset_encode_ledger() {
+    ENCODE_LEDGER.with(|ledger| *ledger.borrow_mut() = EncodeLedger::default());
+}
+
+/// Records that no honest node may erasure-code bytes with this digest, until
+/// the next [`reset_encode_ledger`] on this thread.
+pub(crate) fn forbid_encode(digest: Sha256Digest) {
+    ENCODE_LEDGER.with(|ledger| ledger.borrow_mut().forbidden.insert(digest));
+}
+
+/// `encode` calls of [`ObservedCoding`] seen on this thread since the last
+/// [`reset_encode_ledger`].
+#[cfg(test)]
+pub(crate) fn encode_count() -> u64 {
+    ENCODE_LEDGER.with(|ledger| ledger.borrow().encodes)
+}
+
+impl<C: commonware_coding::Scheme> commonware_coding::Scheme for ObservedCoding<C> {
+    type Commitment = C::Commitment;
+    type Shard = C::Shard;
+    type CheckedShard = C::CheckedShard;
+    type Error = C::Error;
+
+    fn max_shard_size(config: &commonware_coding::Config, data: usize) -> usize {
+        C::max_shard_size(config, data)
+    }
+
+    fn encode(
+        config: &commonware_coding::Config,
+        mut data: impl bytes::Buf,
+        strategy: &impl commonware_parallel::Strategy,
+    ) -> Result<(Self::Commitment, Vec<Self::Shard>), Self::Error> {
+        let len = bytes::Buf::remaining(&data);
+        let bytes = bytes::Buf::copy_to_bytes(&mut data, len);
+        let digest = Sha256::hash(&[bytes.as_ref()]);
+        ENCODE_LEDGER.with(|ledger| {
+            let mut ledger = ledger.borrow_mut();
+            ledger.encodes += 1;
+            // CC-1: no honest node erasure-codes the block bytes of an answer
+            // whose certificate does not verify.
+            assert!(
+                !ledger.forbidden.contains(&digest),
+                "CC-1 violated: an honest node erasure-coded block bytes {digest} ({len} bytes) of \
+                 an answer whose certificate does not verify"
+            );
+        });
+        C::encode(config, bytes, strategy)
+    }
+
+    fn check(
+        config: &commonware_coding::Config,
+        commitment: &Self::Commitment,
+        index: u16,
+        shard: &Self::Shard,
+        strategy: &impl commonware_parallel::Strategy,
+    ) -> Result<Self::CheckedShard, Self::Error> {
+        C::check(config, commitment, index, shard, strategy)
+    }
+
+    fn check_many(
+        config: &commonware_coding::Config,
+        commitment: &Self::Commitment,
+        shards: &[(u16, &Self::Shard)],
+        strategy: &impl commonware_parallel::Strategy,
+    ) -> Vec<Result<Self::CheckedShard, Self::Error>> {
+        C::check_many(config, commitment, shards, strategy)
+    }
+
+    fn decode<'a>(
+        config: &commonware_coding::Config,
+        commitment: &Self::Commitment,
+        shards: impl Iterator<Item = &'a Self::CheckedShard>,
+        strategy: &impl commonware_parallel::Strategy,
+    ) -> Result<Vec<u8>, Self::Error> {
+        C::decode(config, commitment, shards, strategy)
+    }
+}
+
 /// Consensus payload for the coding variant: a commitment over the block, its
 /// coding root, and its context.
-pub type CommitmentOf<P> = Commitment<CodingB<P>, ReedSolomon<Sha256>, Sha256>;
+pub type CommitmentOf<P> = Commitment<CodingB<P>, CodingSchemeOf, Sha256>;
 
 /// Consensus context for the coding variant: the payload is a [`CommitmentOf`].
 pub type CodingCtx<P> = SimplexContext<CommitmentOf<P>, PublicKeyOf<P>>;
@@ -180,20 +292,20 @@ impl<P: Simplex> BoundedBlock for CodingB<P> {
 }
 
 /// Marshal variant for the coding stack.
-pub(crate) type CodingVariant<P> = Coding<CodingB<P>, ReedSolomon<Sha256>, Sha256, PublicKeyOf<P>>;
+pub(crate) type CodingVariant<P> = Coding<CodingB<P>, CodingSchemeOf, Sha256, PublicKeyOf<P>>;
 
 /// Erasure-coded block the marshal actor stores; the raw [`CodingB`] is what
 /// marshal delivers to the application sink.
-pub(crate) type CodingCoded<P> = CodedBlock<CodingB<P>, ReedSolomon<Sha256>, Sha256>;
+pub(crate) type CodingCoded<P> = CodedBlock<CodingB<P>, CodingSchemeOf, Sha256>;
 
 /// Shard dissemination mailbox handed to the marshal actor and the engine.
-pub(crate) type ShardsMailbox<P> = shards::Mailbox<CodingB<P>, ReedSolomon<Sha256>, Sha256>;
+pub(crate) type ShardsMailbox<P> = shards::Mailbox<CodingB<P>, CodingSchemeOf, Sha256>;
 
 pub(crate) type CodingMarshaled<P, A> = Marshaled<
     deterministic::Context,
     A,
     CodingB<P>,
-    ReedSolomon<Sha256>,
+    CodingSchemeOf,
     Sha256,
     ConstantProvider<SchemeOf<P>, Epoch>,
     Sequential,
@@ -909,4 +1021,50 @@ pub(crate) fn coding_genesis<P: Simplex>(leader: PublicKeyOf<P>) -> CodingCoded<
         GENESIS_CODING_CONFIG,
     ));
     CodedBlock::precomputed(ready(inner), commitment)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonware_coding::Scheme as _;
+    use commonware_consensus::marshal::coding::types::coding_config_for_participants;
+
+    fn blob() -> Vec<u8> {
+        (0..=255u8).cycle().take(777).collect()
+    }
+
+    #[test]
+    fn observed_coding_matches_reed_solomon_and_counts() {
+        reset_encode_ledger();
+        let config = coding_config_for_participants(4);
+        let data = blob();
+        let before = encode_count();
+        let (observed_commitment, observed_shards) =
+            CodingSchemeOf::encode(&config, data.as_slice(), &Sequential).unwrap();
+        assert_eq!(encode_count(), before + 1);
+        let (commitment, shards) =
+            ReedSolomon::<Sha256>::encode(&config, data.as_slice(), &Sequential).unwrap();
+        assert_eq!(encode_count(), before + 1);
+        assert_eq!(observed_commitment, commitment);
+        assert_eq!(observed_shards, shards);
+    }
+
+    #[test]
+    fn observed_coding_panics_on_forbidden_bytes_until_reset() {
+        reset_encode_ledger();
+        let config = coding_config_for_participants(4);
+        let data = blob();
+        forbid_encode(Sha256::hash(&[data.as_slice()]));
+        let panic = std::panic::catch_unwind(|| {
+            let _ = CodingSchemeOf::encode(&config, data.as_slice(), &Sequential);
+        })
+        .expect_err("encoding forbidden bytes must panic");
+        let message = panic.downcast_ref::<String>().expect("formatted panic");
+        assert!(message.starts_with("CC-1 violated:"), "{message}");
+
+        reset_encode_ledger();
+        assert_eq!(encode_count(), 0);
+        assert!(CodingSchemeOf::encode(&config, data.as_slice(), &Sequential).is_ok());
+        assert_eq!(encode_count(), 1);
+    }
 }
