@@ -96,12 +96,12 @@ pub(crate) fn sample_shards_mailbox_size(rng: &mut FuzzRng) -> NonZeroUsize {
 pub type CodingSchemeOf = ObservedCoding<ReedSolomon<Sha256>>;
 
 /// A coding scheme that forwards to `C` and checks every `encode` against the
-/// run's [`forbid_encode`] set.
+/// run's `forbid_encode` set.
 ///
 /// Every method returns what `C` returns for the same arguments. `encode`
 /// additionally counts the call and panics with a message that starts with
 /// `CC-1 violated:` when the SHA-256 digest of its input bytes was forbidden
-/// on this thread since the last [`reset_encode_ledger`].
+/// on this thread since the last `reset_encode_ledger`.
 #[derive(Debug, Clone)]
 pub struct ObservedCoding<C>(PhantomData<fn() -> C>);
 
