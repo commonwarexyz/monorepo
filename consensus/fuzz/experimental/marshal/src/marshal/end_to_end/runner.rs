@@ -54,7 +54,7 @@ use super::{
     },
     block_disrupter::{self, HeightOffset, MarshalBroadcastFault},
     cache_pressure::empty_slot,
-    coding_disrupter::{self, CodingFaults, ExtendedPoison, LeaderLog, PoisonRecords},
+    coding_disrupter::{self, CodingFaults, ExtendedPoison, LeaderLog, PoisonRecords, ShardBurst},
     coding_stack::{
         self, CodingB, CodingCtx, CommitmentOf, DigestLookups, SHARD_RECORDS, coding_genesis,
         coding_marshaled, sample_shards_mailbox_size, setup_validator_coding_recorded,
@@ -1181,6 +1181,7 @@ where
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
 {
     coding_disrupter::reset_records();
+    coding_disrupter::reset_burst_stats();
     coding_stack::reset_encode_ledger();
     let mut extended = if poison && hook.is_none() {
         ExtendedPoison::select(&input.raw_bytes)
@@ -1309,6 +1310,7 @@ where
                     rng,
                     forged_height: input.height_offset != HeightOffset::Zero,
                     log: leader_log.clone(),
+                    burst: ShardBurst::select(&input.raw_bytes),
                 };
                 drop(coding_disrupter::start::<P>(
                     validator_ctx.child("disrupter"),
@@ -1479,6 +1481,12 @@ where
         // A metrics read is an auditor event, so the cache checks run after the
         // last read of the run's state.
         let state = context.auditor().state();
+        let (bursts, accepted) = coding_disrupter::burst_stats();
+        if cfg!(debug_assertions) {
+            eprintln!("shard bursts: {bursts} sent, {accepted} messages accepted");
+        }
+        // RD-1: no honest shard engine dropped a decoded shard at a full mailbox.
+        coding_disrupter::check_no_dropped_shards(&context.encode());
         let end = context.current().epoch();
 
         // RB-1: every honest shard engine keeps its reconstructed-block cache

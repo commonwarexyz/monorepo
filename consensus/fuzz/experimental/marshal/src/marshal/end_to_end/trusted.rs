@@ -701,6 +701,7 @@ pub(super) async fn release_coding<P>(
                         rng,
                         forged_height: false,
                         log: Default::default(),
+                        burst: None,
                     },
                     release.base,
                     Some(registry.marker(index, Role::Disrupter)),

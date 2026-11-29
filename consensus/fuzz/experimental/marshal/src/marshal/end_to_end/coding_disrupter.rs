@@ -20,6 +20,7 @@ use super::{
     },
     twins::{PublicKeyOf, SchemeOf},
 };
+use bytes::Bytes;
 use commonware_codec::{Decode as _, DecodeExt as _, Encode as _, FixedSize as _, Write as _};
 use commonware_coding::{Config as CodingConfig, ReedSolomon, Scheme as CodingScheme};
 use commonware_consensus::{
@@ -29,7 +30,7 @@ use commonware_consensus::{
         core::Mailbox,
         mocks::{
             block::encode_block,
-            harness::{BLOCKS_PER_EPOCH, GENESIS_CODING_CONFIG, QUORUM},
+            harness::{BLOCKS_PER_EPOCH, GENESIS_CODING_CONFIG, QUORUM, TEST_QUOTA},
         },
         resolver::handler::Key,
     },
@@ -60,7 +61,7 @@ use commonware_utils::{FuzzRng, SystemTimeExt as _, non_empty, sync::Mutex, vec:
 use rand::RngExt as _;
 use rand_core::Rng as _;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, HashSet},
     sync::Arc,
     time::Duration,
@@ -111,6 +112,8 @@ pub(crate) struct CodingFaults<P: Simplex> {
     pub(crate) forged_height: bool,
     /// Where the voting task records its forged proposals and the finalize votes it receives.
     pub(crate) log: Arc<Mutex<LeaderLog<P>>>,
+    /// The quota burst of stale shards, sent only when `shards` is set.
+    pub(crate) burst: Option<ShardBurst>,
 }
 
 impl<P: Simplex> CodingFaults<P> {
@@ -121,8 +124,122 @@ impl<P: Simplex> CodingFaults<P> {
             rng: FuzzRng::new(Vec::new()),
             forged_height: false,
             log: Arc::new(Mutex::new(LeaderLog::default())),
+            burst: None,
         }
     }
+}
+
+/// Messages in one quota burst of a channel registered with `TEST_QUOTA`.
+pub(crate) fn quota_burst() -> u32 {
+    TEST_QUOTA.burst_size().get()
+}
+
+/// A quota burst of stale shards the Byzantine identity sends when a view gathers notarize votes.
+///
+/// A stale shard decodes under a commitment no node proposed, so an honest engine can
+/// only buffer it. The burst stays within the quota of the Byzantine identity's shard
+/// channel: it fills the honest decoded mailboxes as far as a quota-compliant peer can.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ShardBurst {
+    /// The burst is sent when this many notarize votes of one view were received: 1, 2 or 3.
+    pub(crate) votes: u8,
+    /// Wait between that vote and the burst, in milliseconds: 0 to 3.
+    pub(crate) delay_ms: u8,
+    /// Messages sent to each peer: [`quota_burst`] or a sixteenth of it.
+    pub(crate) size: u32,
+}
+
+impl ShardBurst {
+    /// The burst of a run, a pure function of the input's `raw_bytes` that takes no draw.
+    ///
+    /// Empty `raw_bytes` give `votes: 1`, `delay_ms: 0` and a full burst. Otherwise the
+    /// last byte `b` decides: `b & 3 == 3` gives no burst; else `votes = 1 + (b & 3)`,
+    /// `delay_ms = (b >> 2) & 3`, and `size` is a full burst when bit 4 of `b` is clear
+    /// and a sixteenth of it when the bit is set.
+    pub(crate) fn select(raw_bytes: &[u8]) -> Option<Self> {
+        let burst = quota_burst();
+        let Some(&b) = raw_bytes.last() else {
+            return Some(Self {
+                votes: 1,
+                delay_ms: 0,
+                size: burst,
+            });
+        };
+        if b & 3 == 3 {
+            return None;
+        }
+        Some(Self {
+            votes: 1 + (b & 3),
+            delay_ms: (b >> 2) & 3,
+            size: if (b >> 4) & 1 == 0 { burst } else { burst / 16 },
+        })
+    }
+}
+
+thread_local! {
+    /// `(bursts sent, messages the network accepted for them)` of the current run.
+    static BURSTS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+}
+
+/// Clears the burst counters of the previous run on this thread.
+pub(crate) fn reset_burst_stats() {
+    BURSTS.with(|bursts| bursts.set((0, 0)));
+}
+
+/// `(bursts sent, messages the network accepted for them)` of the current or last
+/// run on this thread.
+pub(crate) fn burst_stats() -> (u64, u64) {
+    BURSTS.with(Cell::get)
+}
+
+/// Suffix of the name of the metric that counts decoded shards by status.
+const SHARD_DECODE_METRIC: &str = "shard_ingress_decode_total";
+
+/// RD-1: no honest shard ingress dropped a decoded shard at a full mailbox.
+///
+/// `metrics` is the text of `Metrics::encode`. Sums the values of every sample whose
+/// metric name ends with `shard_ingress_decode_total` and whose labels hold
+/// `status="Dropped"`.
+///
+/// # Panics
+///
+/// Panics with `RD-1 violated` when the sum is above 0, or when a `Dropped` sample
+/// has a value that is not an integer. Panics with `RD-1 blind` when no sample of
+/// that metric exists, of any status, since a renamed metric would hide every drop.
+pub(crate) fn check_no_dropped_shards(metrics: &str) {
+    let mut found = false;
+    let mut dropped = Vec::new();
+    for line in metrics.lines() {
+        let line = line.trim();
+        if line.starts_with('#') {
+            continue;
+        }
+        let name = line.split(['{', ' ']).next().unwrap_or_default();
+        if !name.ends_with(SHARD_DECODE_METRIC) {
+            continue;
+        }
+        found = true;
+        if line.contains("status=\"Dropped\"") {
+            dropped.push(line);
+        }
+    }
+    assert!(
+        found,
+        "RD-1 blind: no metric named *{SHARD_DECODE_METRIC} in the run's metrics"
+    );
+    let mut sum = 0u64;
+    for line in &dropped {
+        let value = line.rsplit(' ').next().and_then(|v| v.parse::<u64>().ok());
+        let Some(value) = value else {
+            panic!("RD-1 violated: unreadable drop count in {line}");
+        };
+        sum = sum.saturating_add(value);
+    }
+    assert!(
+        sum == 0,
+        "RD-1 violated: {sum} decoded shard(s) dropped at a full mailbox\n{}",
+        dropped.join("\n")
+    );
 }
 
 /// What the voting task saw and did, for the cache checks of a run.
@@ -351,6 +468,7 @@ async fn disrupt_shards<P: Simplex>(
     mut sender: impl Sender<PublicKey = PublicKeyOf<P>>,
     mut receiver: simulated::Receiver<PublicKeyOf<P>>,
     mut rng: FuzzRng,
+    stale: Option<Arc<Mutex<Option<Bytes>>>>,
 ) where
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
 {
@@ -367,6 +485,11 @@ async fn disrupt_shards<P: Simplex>(
         let known = seen.entry(commitment).or_default();
         if !known.contains(&inner) {
             known.push(inner.clone());
+        }
+        // The newest stale shard, for the burst of the voting task.
+        if let Some(stale) = &stale {
+            *stale.lock() =
+                Some(Shard::new(unknown_commitment::<P>(&commitment), me, inner.clone()).encode());
         }
         let Some(fault) = ShardFault::sample(&mut rng) else {
             continue;
@@ -1399,6 +1522,7 @@ where
         mut rng,
         forged_height,
         log,
+        burst,
     } = faults;
     let seed = CommitmentOf::<P>::from((
         Sha256::hash(&[b"coding-disrupter-seed-block"]),
@@ -1427,13 +1551,25 @@ where
     // disrupter: half of the runs with a shard channel propose faulty blocks on
     // the views the identity leads instead of the unreconstructable seed.
     let mut leader_faults = None;
+    let mut burst_plan = None;
     if let Some(((shard_sender, shard_receiver), leads)) = shards {
         let shard_sender = Counting::new(shard_sender, SHARDS_ACTOR);
         let shard_rng = FuzzRng::new(rng.next_u64().to_le_bytes().to_vec());
         let gossip_sender = shard_sender.clone();
         let gossip_scheme = scheme.clone();
+        let stale = burst.map(|burst| {
+            let stale = Arc::new(Mutex::new(None));
+            burst_plan = Some((burst, shard_sender.clone(), stale.clone(), BTreeMap::new()));
+            stale
+        });
         context.child("shard_disrupter").spawn(move |_| {
-            disrupt_shards::<P>(gossip_scheme, gossip_sender, shard_receiver, shard_rng)
+            disrupt_shards::<P>(
+                gossip_scheme,
+                gossip_sender,
+                shard_receiver,
+                shard_rng,
+                stale,
+            )
         });
         if rng.random_range(0..2u8) == 1 || forged_height {
             leader_faults = Some((shard_sender, leads));
@@ -1443,7 +1579,7 @@ where
     let (vote_sender, vote_receiver) = vote_network;
     let mut vote_receiver = MarkedReceiver::new(vote_receiver, marker);
     let mut vote_sender = Counting::new(vote_sender, ACTOR);
-    context.spawn(move |_| async move {
+    context.spawn(move |task_context| async move {
         let mut emitted = HashSet::new();
         let mut proposed = HashSet::new();
         for view in proactive_views {
@@ -1464,6 +1600,33 @@ where
             let Ok(vote) = Vote::<SchemeOf<P>, CommitmentOf<P>>::decode(message) else {
                 continue;
             };
+            // At most one quota burst of stale shards for each view, when the view's
+            // notarize votes reach the burst's count.
+            if let Some((burst, burst_sender, stale, counts)) = burst_plan.as_mut()
+                && let Vote::Notarize(notarize) = &vote
+            {
+                let count: &mut u8 = counts.entry(notarize.view()).or_default();
+                *count = count.saturating_add(1);
+                let bytes = stale.lock().clone();
+                if *count == burst.votes
+                    && let Some(bytes) = bytes
+                {
+                    if burst.delay_ms > 0 {
+                        task_context
+                            .sleep(Duration::from_millis(burst.delay_ms.into()))
+                            .await;
+                    }
+                    let mut accepted = 0u64;
+                    for _ in 0..burst.size {
+                        let sent = burst_sender.send(Recipients::All, bytes.clone(), true);
+                        accepted += sent.len() as u64;
+                    }
+                    BURSTS.with(|bursts| {
+                        let (sent, total) = bursts.get();
+                        bursts.set((sent + 1, total + accepted));
+                    });
+                }
+            }
             if let Vote::Finalize(finalize) = &vote {
                 log.lock().finalized.push((
                     finalize.view(),
@@ -1786,5 +1949,112 @@ mod tests {
         .unwrap();
         byzantine::reset();
         super::super::runner::fuzz_marshal_coding_disrupter::<SimplexCertificateMock>(input);
+    }
+
+    #[test]
+    fn shard_burst_is_a_function_of_the_last_tape_byte() {
+        let full = quota_burst();
+        assert_eq!(full, 1_024);
+        assert_eq!(
+            ShardBurst::select(&[]),
+            Some(ShardBurst {
+                votes: 1,
+                delay_ms: 0,
+                size: full,
+            })
+        );
+        for b in 0..=255u8 {
+            let expected = (b & 3 != 3).then(|| ShardBurst {
+                votes: 1 + (b & 3),
+                delay_ms: (b >> 2) & 3,
+                size: if (b >> 4) & 1 == 0 { full } else { full / 16 },
+            });
+            assert_eq!(ShardBurst::select(&[b]), expected, "byte {b}");
+            for x in [0u8, 3, 0x10, 0xff] {
+                assert_eq!(ShardBurst::select(&[x, b]), expected, "bytes {x} {b}");
+            }
+        }
+    }
+
+    fn rd1_panic(metrics: &str) -> String {
+        let panic = std::panic::catch_unwind(|| check_no_dropped_shards(metrics))
+            .expect_err("RD-1 must fail");
+        panic
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_string()))
+            .expect("panic message")
+    }
+
+    #[test]
+    fn rd1_reads_dropped_shards_from_the_metrics_text() {
+        let success = "validator_marshal_shards_shard_ingress_decode_total{public_key=\"k\",status=\"Success\"} 7";
+        let dropped = "validator_marshal_shards_shard_ingress_decode_total{public_key=\"k\",status=\"Dropped\"} 1";
+        let help =
+            "# HELP validator_marshal_shards_shard_ingress_decode_total Inbound decode outcomes.";
+        check_no_dropped_shards(&format!("{help}\n{success}\n"));
+        check_no_dropped_shards(&format!(
+            "{success}\nvalidator_marshal_shards_shard_ingress_decode_total{{public_key=\"k\",status=\"Dropped\"}} 0\n"
+        ));
+        let message = rd1_panic(&format!("{success}\n{dropped}\n"));
+        assert!(
+            message.starts_with("RD-1 violated: 1 decoded shard(s) dropped at a full mailbox"),
+            "{message}"
+        );
+        assert!(message.contains(dropped), "{message}");
+        let message = rd1_panic(&format!("{dropped}\n{dropped}\n"));
+        assert!(message.starts_with("RD-1 violated: 2 decoded"), "{message}");
+        let message =
+            rd1_panic("validator_marshal_shards_shard_ingress_decode_total{status=\"Dropped\"} x");
+        assert!(
+            message.starts_with("RD-1 violated: unreadable"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn rd1_fails_when_the_metric_is_missing() {
+        for metrics in [
+            "",
+            "# HELP validator_marshal_shards_shard_ingress_decode_total Inbound decode outcomes.\n",
+            "validator_marshal_shards_shard_ingress_decoded_total{status=\"Dropped\"} 3\n",
+        ] {
+            let message = rd1_panic(metrics);
+            assert!(message.starts_with("RD-1 blind"), "{message}");
+        }
+    }
+
+    /// Diagnostic: replays every file of `SHARD_BURST_REPLAY_DIR` through the
+    /// coding disrupter and prints how many runs sent a burst the network accepted.
+    #[test]
+    #[ignore]
+    fn shard_burst_replay_counts() {
+        let Some(dir) = std::env::var_os("SHARD_BURST_REPLAY_DIR") else {
+            return;
+        };
+        let mut paths: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        paths.sort();
+        let (mut runs, mut armed, mut bursts, mut accepted) = (0u64, 0u64, 0u64, 0u64);
+        for path in paths {
+            let bytes = std::fs::read(&path).unwrap();
+            let Ok(input) = <MarshalDisrupterInput as arbitrary::Arbitrary>::arbitrary_take_rest(
+                arbitrary::Unstructured::new(&bytes),
+            ) else {
+                continue;
+            };
+            byzantine::reset();
+            super::super::runner::fuzz_marshal_coding_disrupter::<SimplexCertificateMock>(input);
+            let (sent, total) = burst_stats();
+            runs += 1;
+            armed += u64::from(total > 0);
+            bursts += sent;
+            accepted += total;
+        }
+        println!(
+            "SHARD-BURST runs={runs} runs_with_accepted_burst={armed} bursts={bursts} accepted={accepted}"
+        );
     }
 }
