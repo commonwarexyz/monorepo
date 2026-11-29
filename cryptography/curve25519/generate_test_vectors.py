@@ -60,7 +60,7 @@ WYCHEPROOF_X25519 = Source(
 )
 
 OUTPUT = Path(__file__).resolve().parent / "src" / "test" / "vectors.rs"
-ZIP215_OUTPUT = Path(__file__).resolve().parent / "src" / "signing" / "zip215.rs"
+ZIP215_OUTPUT = Path(__file__).resolve().parents[1] / "src" / "ed25519" / "zip215.rs"
 HEX_LINE = re.compile(r"[0-9a-f]+")
 ZIP215_SPEC_URL = "https://zips.z.cash/zip-0215"
 
@@ -539,7 +539,7 @@ def render_zip215(zip215_points: list[str]) -> str:
         "",
         "/// Every small-order point, in its canonical encoding and every non-canonical one that",
         "/// ZIP215 accepts.",
-        f"pub(crate) const ZIP215_POINTS: [[u8; 32]; {len(zip215_points)}] = [",
+        f"pub const ZIP215_POINTS: [[u8; 32]; {len(zip215_points)}] = [",
     ]
     for point in zip215_points:
         lines.append(f"    {hex_expr(point, '    ')},")

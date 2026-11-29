@@ -356,11 +356,10 @@ impl arbitrary::Arbitrary<'_> for Signature {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Signer as _, Verifier as _};
+    use crate::{Signer as _, Verifier as _, ed25519::ZIP215_POINTS};
     #[cfg(not(feature = "std"))]
     use alloc::vec::Vec;
     use commonware_codec::{Copying, DecodeExt, Encode};
-    use commonware_formatting::hex;
     use commonware_math::algebra::Random;
     use commonware_parallel::{Sequential, mocks::explore};
     use commonware_utils::test_rng;
@@ -893,26 +892,6 @@ mod tests {
             messages[index][0] ^= 1;
         }
     }
-
-    /// Every low-order point in each encoding ZIP215 accepts: the eight canonical encodings
-    /// and their six non-canonical aliases, sourced from the
-    /// [ZIP215 test vectors](https://gist.githubusercontent.com/hdevalence/93ed42d17ecab8e42138b213812c8cc7/raw/83851a92916d3289b73aaa9ec64b988aae678eb2/gistfile1.txt).
-    const ZIP215_POINTS: [[u8; PUBLIC_KEY_LENGTH]; 14] = [
-        hex!("0x0100000000000000000000000000000000000000000000000000000000000000"),
-        hex!("0xc7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"),
-        hex!("0x0000000000000000000000000000000000000000000000000000000000000080"),
-        hex!("0x26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05"),
-        hex!("0xecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
-        hex!("0x26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85"),
-        hex!("0x0000000000000000000000000000000000000000000000000000000000000000"),
-        hex!("0xc7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa"),
-        hex!("0x0100000000000000000000000000000000000000000000000000000000000080"),
-        hex!("0xecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
-        hex!("0xedffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
-        hex!("0xedffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
-        hex!("0xeeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
-        hex!("0xeeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
-    ];
 
     /// ZIP215 accepts the signature `(R, 0)` under the key `A` for every pairing of low-order
     /// encodings: with `s = 0` both sides of the cofactored verification equation vanish for

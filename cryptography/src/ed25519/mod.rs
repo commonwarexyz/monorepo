@@ -31,5 +31,9 @@
 pub mod certificate;
 pub(in crate::ed25519) mod core;
 mod scheme;
+#[cfg(any(test, feature = "test-utils"))]
+mod zip215;
 
 pub use scheme::{PrivateKey, PublicKey, Signature};
+#[cfg(any(test, feature = "test-utils"))]
+pub use zip215::ZIP215_POINTS;
