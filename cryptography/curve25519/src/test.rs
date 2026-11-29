@@ -823,7 +823,7 @@ mod tests {
     };
     use crate::{key_exchange::SecretKey, signing::SigningKey};
     use commonware_codec::{Copying, DecodeExt as _};
-    use commonware_cryptography::{BatchEntry, BatchVerifier as _};
+    use commonware_cryptography::{BatchEntry, BatchVerifier};
     use commonware_parallel::{Sequential, Strategy, mocks::explore};
     use commonware_utils::test_rng;
 
@@ -931,13 +931,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn zip215_verification_vectors() {
+    /// Checks that `K` accepts the ZIP215 test vectors, one at a time and as a batch.
+    fn zip215_verification_vectors<K: BatchVerifier>() {
         const NAMESPACE: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_CURVE25519_ZIP215_VECTORS";
         const MESSAGE: &[u8] = b"Zcash";
 
-        fn verify(vectors: &[(VerifyingKey, Signature)], strategy: &impl Strategy) -> bool {
-            VerifyingKey::verify_batch(
+        fn verify<K: BatchVerifier>(
+            vectors: &[(K, K::Signature)],
+            strategy: &impl Strategy,
+        ) -> bool {
+            K::verify_batch(
                 &mut test_rng(),
                 vectors,
                 |_, (verifying_key, signature)| BatchEntry {
@@ -957,10 +960,10 @@ mod tests {
         // satisfies the cofactored verification equation for every message.
         for public_key_bytes in ZIP215_POINTS {
             for r_bytes in ZIP215_POINTS {
-                let verifying_key = VerifyingKey::decode(Copying(&public_key_bytes)).unwrap();
+                let verifying_key = K::decode(Copying(&public_key_bytes)).unwrap();
                 let mut signature_bytes = [0u8; 64];
                 signature_bytes[..32].copy_from_slice(&r_bytes);
-                let signature = Signature::decode(Copying(&signature_bytes)).unwrap();
+                let signature = K::Signature::decode(Copying(&signature_bytes)).unwrap();
 
                 assert!(
                     verifying_key.verify(NAMESPACE, MESSAGE, &signature),
@@ -971,5 +974,15 @@ mod tests {
             }
         }
         assert!(explore(|strategy| verify(&vectors, strategy)));
+    }
+
+    #[test]
+    fn zip215_verification_vectors_curve25519() {
+        zip215_verification_vectors::<VerifyingKey>();
+    }
+
+    #[test]
+    fn zip215_verification_vectors_in_tree() {
+        zip215_verification_vectors::<commonware_cryptography::ed25519::PublicKey>();
     }
 }
