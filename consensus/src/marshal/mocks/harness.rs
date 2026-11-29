@@ -6776,7 +6776,8 @@ pub fn restart_dispatches_through_highest_cached_finalization<H: TestHarness>() 
         deterministic::Runner::from(checkpoint).start_and_recover(move |context| async move {
             // Block four is stored above them with no finalization and nothing cached, as a
             // block that marshal did not write.
-            seed_uncached_block::<H>(&context.child("seed"), PREFIX, &chain[3].0).await;
+            let seed = context.child("seed");
+            seed_uncached_block::<H>(&seed, PREFIX, &chain[3].0).await;
 
             // Startup restores the finalization of block three, the highest cached one, and
             // dispatches blocks one through three before any acknowledgement.
@@ -6854,7 +6855,8 @@ pub fn restart_delivers_cached_block_below_uncached_block<H: TestHarness>() {
         // Block two is stored with no finalization and nothing cached. Block three is not
         // stored, and its finalization is in the cache.
         let [one, two, three] = chain;
-        seed_uncached_block::<H>(&context.child("seed"), PREFIX, &two.0).await;
+        let seed = context.child("seed");
+        seed_uncached_block::<H>(&seed, PREFIX, &two.0).await;
         seed_cached_finalization::<H>(context.child("cache"), PREFIX, &three).await;
         assert_cached_finalization::<H>(context.child("reopened_cache"), PREFIX, &three).await;
 
@@ -6924,7 +6926,8 @@ pub fn restart_holds_block_below_lost_finalized_block<H: TestHarness>() {
             ..
         } = bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
         let [one, two] = finalized_chain::<H, 2>(&schemes);
-        seed_uncached_block::<H>(&context.child("seed"), PREFIX, &one.0).await;
+        let seed = context.child("seed");
+        seed_uncached_block::<H>(&seed, PREFIX, &one.0).await;
         seed_cached_finalization::<H>(context.child("cache"), PREFIX, &two).await;
         assert_cached_finalization::<H>(context.child("reopened_cache"), PREFIX, &two).await;
         let (certificates, blocks) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
@@ -7029,13 +7032,8 @@ pub fn restart_keeps_processed_height_above_archived_tip<H: TestHarness>() {
         // Seed a store whose processed height is above its highest stored finalization. Blocks
         // one and two are stored and processed, only block one has a finalization by height,
         // and the finalization of block two is in the cache.
-        seed_stores::<H, Immutable>(
-            &context.child("archives"),
-            PREFIX,
-            &[&one.0, &two.0],
-            &[&one],
-        )
-        .await;
+        let archives = context.child("archives");
+        seed_stores::<H, Immutable>(&archives, PREFIX, &[&one.0, &two.0], &[&one]).await;
         seed_processed_height(
             context.child("metadata"),
             PREFIX,
@@ -7124,7 +7122,8 @@ pub fn restart_delivers_covered_block_below_gap<H: TestHarness>() {
         // block that marshal did not write. Restart on the two stored blocks. Block two is
         // missing.
         let [one, (two, _), three] = chain;
-        seed_uncached_block::<H>(&context.child("seed"), PREFIX, &three.0).await;
+        let seed = context.child("seed");
+        seed_uncached_block::<H>(&seed, PREFIX, &three.0).await;
         let stored = [one, three];
         let (marshal, application) = restart_after_interrupted_sync::<H, Prunable>(
             &context,
@@ -7184,13 +7183,8 @@ pub fn restart_skips_empty_heights_above_tip<H: TestHarness>() {
             NUM_VALIDATORS as u16,
         );
         let digest = H::digest(&distant);
-        seed_stores::<H, Immutable>(
-            &context.child("archives"),
-            PREFIX,
-            &[&genesis, &distant],
-            &[],
-        )
-        .await;
+        let archives = context.child("archives");
+        seed_stores::<H, Immutable>(&archives, PREFIX, &[&genesis, &distant], &[]).await;
 
         // Start marshal with no finalization that could cover the distant block.
         let restart = context.child("restart");
@@ -7253,7 +7247,8 @@ pub fn restart_restores_finalization_below_gap_before_floor<H: TestHarness>() {
         // block that marshal did not write. Reopen the stores. Block two is missing from the
         // block archive.
         let [one, two, three] = chain;
-        seed_uncached_block::<H>(&context.child("seed"), PREFIX, &three.0).await;
+        let seed = context.child("seed");
+        seed_uncached_block::<H>(&seed, PREFIX, &three.0).await;
         let (certificates, blocks) =
             reopen_interrupted_sync::<H, Prunable>(&context, PREFIX, &[one.clone(), three]).await;
         assert!(!has_block(&blocks, H::height(&two.0)).await);
@@ -7340,8 +7335,9 @@ pub fn restart_surfaces_block_without_finalization<H: TestHarness>() {
         // finalization. block_two is a block without a corresponding
         // finalization row.
         let partition_prefix = format!("validator-{recovering_validator}");
+        let storage = context.child("storage");
         seed_stores::<H, Immutable>(
-            &context.child("storage"),
+            &storage,
             &partition_prefix,
             &[block_one, block_two],
             &[&one],
@@ -7516,8 +7512,8 @@ pub fn repaired_block_waits_for_durability_at_or_below_tip<H: TestHarness>(repai
 
         // Seed blocks one and three and the finalization of the tip, all durable. Block two is
         // missing from the block archive, and its finalization is in the cache.
-        seed_stores::<H, Prunable>(&context.child("seed"), PREFIX, &[&one.0, &three.0], &[tip])
-            .await;
+        let seed = context.child("seed");
+        seed_stores::<H, Prunable>(&seed, PREFIX, &[&one.0, &three.0], &[tip]).await;
         seed_cached_finalization::<H>(context.child("cache"), PREFIX, &two).await;
 
         // Start marshal on stores whose syncs take one pace. It dispatches block one. Block two
