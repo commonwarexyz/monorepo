@@ -53,10 +53,10 @@ use super::{
         FaultyConfig, NodeRole, SelectedBlockBuilderApp,
     },
     block_disrupter::{self, HeightOffset, MarshalBroadcastFault},
-    coding_disrupter::{self, CodingFaults, ExtendedPoison, PoisonRecords},
+    coding_disrupter::{self, CodingFaults, ExtendedPoison, LeaderLog, PoisonRecords},
     coding_stack::{
-        self, CodingB, CodingCtx, CommitmentOf, DigestLookups, coding_genesis, coding_marshaled,
-        sample_shards_mailbox_size, setup_validator_coding_recorded,
+        self, CodingB, CodingCtx, CommitmentOf, DigestLookups, SHARD_RECORDS, coding_genesis,
+        coding_marshaled, sample_shards_mailbox_size, setup_validator_coding_recorded,
         start_engine_coding_with_networks,
     },
     input::{MAX_ANCESTRY_DEPTH, MAX_TWINS_ROUNDS, MarshalDisrupterInput},
@@ -109,7 +109,7 @@ use commonware_cryptography::{
 };
 use commonware_p2p::{CheckedSender, LimitedSender, Recipients, simulated::Link};
 use commonware_resolver::p2p::mocks::{Message as ResolverMessage, Payload as ResolverPayload};
-use commonware_runtime::{Clock, IoBufs, Runner, Supervisor as _, deterministic};
+use commonware_runtime::{Clock, IoBufs, Metrics as _, Runner, Supervisor as _, deterministic};
 use commonware_utils::{
     FuzzRng, NZUsize, SystemTimeExt as _, probability, sequence::U64, sync::Mutex,
 };
@@ -1212,6 +1212,8 @@ where
             CertificationAgreementInvariant::coding(stack_label.clone(), input.term_length);
 
         let mut honest_apps: Vec<(usize, Application<CodingB<P>>)> = Vec::new();
+        let mut honest_shards = Vec::new();
+        let leader_log = Arc::new(Mutex::new(LeaderLog::<P>::default()));
 
         for (idx, validator) in participants.iter().enumerate() {
             let scheme = schemes[idx].clone();
@@ -1262,6 +1264,8 @@ where
                         Box::new(byzantine_led::<P>(&scheme, input.term_length)),
                     )),
                     rng,
+                    forged_height: input.height_offset != HeightOffset::Zero,
+                    log: leader_log.clone(),
                 };
                 drop(coding_disrupter::start::<P>(
                     validator_ctx.child("disrupter"),
@@ -1314,6 +1318,7 @@ where
                 tap.set_reads(Arc::new(CodingReads::<P>::new(node.mailbox.clone())));
             }
             honest_apps.push((idx, node.application.clone()));
+            honest_shards.push((idx, node.shards.clone()));
 
             let application = DigestLookups::<P, _>::new(
                 AlwaysAcceptBlockBuilderApp::<CodingCtx<P>, SchemeOf<P>, CodingB<P>>::new(
@@ -1428,9 +1433,60 @@ where
                 }
             }
         }
+        // A metrics read is an auditor event, so the cache checks run after the
+        // last read of the run's state.
+        let state = context.auditor().state();
+        let end = context.current().epoch();
+
+        // RB-1: every honest shard engine keeps its reconstructed-block cache
+        // within the record window.
+        let metrics = context.encode();
+        let gauges: Vec<u64> = metrics
+            .lines()
+            .filter(|line| {
+                !line.starts_with('#') && line.contains("reconstructed_blocks_cache_count")
+            })
+            .filter_map(|line| line.rsplit(' ').next()?.parse::<f64>().ok())
+            .map(|value| value as u64)
+            .collect();
+        assert_eq!(
+            gauges.len(),
+            honest_shards.len(),
+            "RB-1: expected {} cache gauges, found {}",
+            honest_shards.len(),
+            gauges.len()
+        );
+        coding_disrupter::check_cache_bound(&gauges, SHARD_RECORDS.get());
+
+        // RB-2: a node that still caches a forged block still caches every
+        // block it finalize-voted at a later view. The finalized commitments are
+        // queried before the forged ones.
+        let (forged, finalized) = {
+            let log = leader_log.lock();
+            (log.forged.clone(), log.finalized.clone())
+        };
+        for (idx, shards) in &honest_shards {
+            let mut voted: Vec<(View, CommitmentOf<P>)> = finalized
+                .iter()
+                .filter(|(_, signer, _)| usize::try_from(signer.get()).is_ok_and(|s| s == *idx))
+                .map(|(view, _, commitment)| (*view, *commitment))
+                .collect();
+            voted.sort();
+            voted.dedup();
+            let mut later = Vec::with_capacity(voted.len());
+            for (view, commitment) in voted {
+                later.push((view, shards.get(commitment).await.is_some()));
+            }
+            let mut forged_cached = Vec::with_capacity(forged.len());
+            for (view, commitment) in &forged {
+                forged_cached.push((*view, shards.get(*commitment).await.is_some()));
+            }
+            coding_disrupter::check_eviction_order(*idx, &forged_cached, &later);
+        }
+
         CodingRun {
-            state: context.auditor().state(),
-            end: context.current().epoch(),
+            state,
+            end,
             delivered: honest_apps
                 .iter()
                 .map(|(idx, app)| (*idx, app.delivered()))

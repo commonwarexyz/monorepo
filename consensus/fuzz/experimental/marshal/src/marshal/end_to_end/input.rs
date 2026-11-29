@@ -85,9 +85,15 @@ pub struct MarshalDisrupterInput {
     pub forwarding: ForwardPolicy,
 }
 
+/// Values of the partition draw that select a forged run: a connected, lossless
+/// run to the last height of the epoch whose Byzantine leader forges block heights.
+const FORGED_RUN_BAND: std::ops::RangeInclusive<u8> = 40..=49;
+
 impl Arbitrary<'_> for MarshalDisrupterInput {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        let partition = match u.int_in_range(0..=99)? {
+        let partition_draw: u8 = u.int_in_range(0..=99)?;
+        let forged_run = FORGED_RUN_BAND.contains(&partition_draw);
+        let partition = match partition_draw {
             0..=49 => Partition::Connected,
             _ => Partition::Static(SetPartition::n4(u.int_in_range(1..=14)?)),
         };
@@ -128,6 +134,11 @@ impl Arbitrary<'_> for MarshalDisrupterInput {
 
         let remaining = u.len().min(commonware_consensus_fuzz_core::MAX_RAW_BYTES);
         let raw_bytes = u.bytes(remaining)?.to_vec();
+        let (required_containers, height_offset, degraded_network) = if forged_run {
+            (MAX_REQUIRED, HeightOffset::Two, false)
+        } else {
+            (required_containers, height_offset, degraded_network)
+        };
 
         Ok(Self {
             raw_bytes,
@@ -378,5 +389,28 @@ impl Arbitrary<'_> for MarshalTwinsInput {
             fault_table,
             fault_scope,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forged_run_band_sets_its_fields_for_exactly_its_bytes() {
+        for byte in 0..=u8::MAX {
+            let input =
+                MarshalDisrupterInput::arbitrary(&mut arbitrary::Unstructured::new(&[byte]))
+                    .unwrap();
+            let forged = input.required_containers == MAX_REQUIRED
+                && input.height_offset == HeightOffset::Two
+                && !input.degraded_network
+                && input.partition == Partition::Connected;
+            assert_eq!(
+                forged,
+                FORGED_RUN_BAND.contains(&(byte % 100)),
+                "byte {byte}"
+            );
+        }
     }
 }

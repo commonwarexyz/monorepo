@@ -37,7 +37,9 @@ use commonware_consensus::{
         scheme::Scheme as SimplexScheme,
         types::{Finalization, Finalize, Notarization, Notarize, Nullify, Proposal, Vote},
     },
-    types::{Epoch, Epocher as _, FixedEpocher, Height, Round, View},
+    types::{
+        Attributable as _, Epoch, Epocher as _, FixedEpocher, Height, Participant, Round, View,
+    },
 };
 use commonware_consensus_fuzz_core::{
     BYZANTINE_IDX,
@@ -105,6 +107,10 @@ pub(crate) struct CodingFaults<P: Simplex> {
     pub(crate) shards: Option<(MarshalNetwork<P>, Leads)>,
     /// Samples every fault decision.
     pub(crate) rng: FuzzRng,
+    /// Propose a forged-height block on every view the identity leads.
+    pub(crate) forged_height: bool,
+    /// Where the voting task records its forged proposals and the finalize votes it receives.
+    pub(crate) log: Arc<Mutex<LeaderLog<P>>>,
 }
 
 impl<P: Simplex> CodingFaults<P> {
@@ -113,9 +119,31 @@ impl<P: Simplex> CodingFaults<P> {
         Self {
             shards: None,
             rng: FuzzRng::new(Vec::new()),
+            forged_height: false,
+            log: Arc::new(Mutex::new(LeaderLog::default())),
         }
     }
 }
+
+/// What the voting task saw and did, for the cache checks of a run.
+pub(crate) struct LeaderLog<P: Simplex> {
+    /// `(view, commitment)` of every forged-height proposal sent.
+    pub(crate) forged: Vec<(View, CommitmentOf<P>)>,
+    /// `(view, signer, commitment)` of every finalize vote received.
+    pub(crate) finalized: Vec<(View, Participant, CommitmentOf<P>)>,
+}
+
+impl<P: Simplex> Default for LeaderLog<P> {
+    fn default() -> Self {
+        Self {
+            forged: Vec::new(),
+            finalized: Vec::new(),
+        }
+    }
+}
+
+/// Inner height of a forged-height block: above every height a chain can reach.
+const FORGED_HEIGHT: Height = Height::new(u64::MAX);
 
 /// Coded block served for a block backfill request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,14 +212,23 @@ enum LeaderFault {
     DigestMismatch,
     /// The coded bytes end in a coding config other than the commitment's.
     ConfigMismatch,
+    /// An honestly coded block, under its own commitment, whose inner height is forged.
+    ForgedHeight,
 }
 
 impl LeaderFault {
-    fn sample(rng: &mut FuzzRng) -> Option<Self> {
-        match rng.random_range(0..3u8) {
+    /// Draws a fault from the tape. With `forged_height` the draw is still
+    /// taken, so the tape stays aligned, and every fault is [`Self::ForgedHeight`].
+    fn sample(rng: &mut FuzzRng, forged_height: bool) -> Option<Self> {
+        let sampled = match rng.random_range(0..3u8) {
             0 => None,
             1 => Some(Self::DigestMismatch),
             _ => Some(Self::ConfigMismatch),
+        };
+        if forged_height {
+            Some(Self::ForgedHeight)
+        } else {
+            sampled
         }
     }
 }
@@ -938,6 +975,36 @@ pub(crate) fn check_not_embedded(node: usize, digest: Sha256Digest) {
     });
 }
 
+/// RB-1. Panics with a message that starts with `RB-1 violated:` when a gauge
+/// in `gauges` is above the record window `window`.
+pub(crate) fn check_cache_bound(gauges: &[u64], window: usize) {
+    for gauge in gauges {
+        assert!(
+            usize::try_from(*gauge).is_ok_and(|gauge| gauge <= window),
+            "RB-1 violated: a shard engine holds {gauge} reconstructed blocks, above its record \
+             window {window}"
+        );
+    }
+}
+
+/// RB-2. `later` holds, for one node, `(view, cached)` of every commitment the node
+/// finalize-voted; `forged` holds `(view, cached)` of every forged proposal.
+///
+/// Panics with a message that starts with `RB-2 violated:` when the node caches
+/// a forged block of view `r` but no longer caches a commitment it finalize-voted
+/// at a view above `r`. Pairs at or below `r`, and forged blocks the node does
+/// not cache, are not judged.
+pub(crate) fn check_eviction_order(node: usize, forged: &[(View, bool)], later: &[(View, bool)]) {
+    for (r, _) in forged.iter().filter(|(_, cached)| *cached) {
+        if let Some((v, _)) = later.iter().find(|(v, cached)| v > r && !cached) {
+            panic!(
+                "RB-2 violated: a shard engine still caches the forged block of view {r} after \
+                 it evicted the block it finalized at view {v} (node {node})"
+            );
+        }
+    }
+}
+
 /// RF-8: no honest node is the blocked peer of a `(blocker, blocked)` pair.
 pub(crate) fn check_no_honest_blocked<K: PartialEq + std::fmt::Display>(
     blocked: &[(K, K)],
@@ -1282,6 +1349,18 @@ where
                 .collect();
             (commitment, shards)
         }
+        LeaderFault::ForgedHeight => {
+            let forged = CodingB::<P>::build(
+                inner.context(),
+                parent.1.block(),
+                FORGED_HEIGHT,
+                height.get(),
+            );
+            let coded: CodingCoded<P> = encode_block(forged, config);
+            let commitment = coded.commitment();
+            let shards = (0..n).filter_map(|index| coded.shard(index)).collect();
+            (commitment, shards)
+        }
     }
 }
 
@@ -1315,7 +1394,12 @@ pub(crate) fn start<P: Simplex>(
 where
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
 {
-    let CodingFaults { shards, mut rng } = faults;
+    let CodingFaults {
+        shards,
+        mut rng,
+        forged_height,
+        log,
+    } = faults;
     let seed = CommitmentOf::<P>::from((
         Sha256::hash(&[b"coding-disrupter-seed-block"]),
         Sha256::hash(&[b"coding-disrupter-seed-root"]),
@@ -1351,7 +1435,7 @@ where
         context.child("shard_disrupter").spawn(move |_| {
             disrupt_shards::<P>(gossip_scheme, gossip_sender, shard_receiver, shard_rng)
         });
-        if rng.random_range(0..2u8) == 1 {
+        if rng.random_range(0..2u8) == 1 || forged_height {
             leader_faults = Some((shard_sender, leads));
         }
     }
@@ -1380,6 +1464,13 @@ where
             let Ok(vote) = Vote::<SchemeOf<P>, CommitmentOf<P>>::decode(message) else {
                 continue;
             };
+            if let Vote::Finalize(finalize) = &vote {
+                log.lock().finalized.push((
+                    finalize.view(),
+                    finalize.signer(),
+                    finalize.proposal.payload,
+                ));
+            }
             // A finalize vote for the previous view means honest nodes are
             // entering the next one with that view's commitment as parent.
             if let Some((shard_sender, leads)) = leader_faults.as_mut()
@@ -1389,9 +1480,12 @@ where
                 let view = View::new(parent_view.get() + 1);
                 if leads(view) && proposed.insert(view) {
                     let parent = (parent_view, finalize.proposal.payload);
-                    if let Some(fault) = LeaderFault::sample(&mut rng) {
+                    if let Some(fault) = LeaderFault::sample(&mut rng, forged_height) {
                         let (commitment, shards) =
                             leader_fault_shards::<P>(&scheme, fault, view, parent);
+                        if matches!(fault, LeaderFault::ForgedHeight) {
+                            log.lock().forged.push((view, commitment));
+                        }
                         for (peer, shard) in scheme.participants().iter().zip(shards) {
                             let _ = shard_sender.send(
                                 Recipients::One(peer.clone()),
@@ -1660,5 +1754,37 @@ mod tests {
             .map(|(index, _)| index)
             .collect();
         assert_eq!(unverified, vec![3], "{:?}", run.records.answers);
+    }
+
+    #[test]
+    fn cache_bound_panics_above_the_window() {
+        check_cache_bound(&[16, 16, 16], 16);
+        let panic = std::panic::catch_unwind(|| check_cache_bound(&[16, 16, 17], 16))
+            .expect_err("a gauge above the window must panic");
+        let message = panic.downcast_ref::<String>().expect("formatted panic");
+        assert!(message.starts_with("RB-1 violated"), "{message}");
+    }
+
+    #[test]
+    fn eviction_order_judges_only_cached_forged_blocks_and_later_views() {
+        let panic = std::panic::catch_unwind(|| {
+            check_eviction_order(1, &[(View::new(4), true)], &[(View::new(5), false)])
+        })
+        .expect_err("a later finalized block evicted before a cached forged one must panic");
+        let message = panic.downcast_ref::<String>().expect("formatted panic");
+        assert!(message.starts_with("RB-2 violated"), "{message}");
+        check_eviction_order(1, &[(View::new(4), true)], &[(View::new(5), true)]);
+        check_eviction_order(1, &[(View::new(4), false)], &[(View::new(5), false)]);
+        check_eviction_order(1, &[(View::new(4), true)], &[(View::new(3), false)]);
+    }
+
+    #[test]
+    fn forged_run_input_passes_the_coding_disrupter() {
+        let input = <MarshalDisrupterInput as arbitrary::Arbitrary>::arbitrary_take_rest(
+            arbitrary::Unstructured::new(&[0x28]),
+        )
+        .unwrap();
+        byzantine::reset();
+        super::super::runner::fuzz_marshal_coding_disrupter::<SimplexCertificateMock>(input);
     }
 }

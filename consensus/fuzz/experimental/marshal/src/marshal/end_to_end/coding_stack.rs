@@ -78,6 +78,9 @@ pub(crate) fn max_block_size<P: Simplex>() -> usize {
 /// Largest shard mailbox the harnesses sample.
 const MAX_SHARDS_MAILBOX_SIZE: usize = 16;
 
+/// Commitment records every honest shard engine of the coding stack retains.
+pub(crate) const SHARD_RECORDS: NonZeroUsize = NZUsize!(16);
+
 /// Samples a shard mailbox size. Half of the runs take a size of one or two,
 /// which overflows under normal load: the only way into the overflow policy.
 pub(crate) fn sample_shards_mailbox_size(rng: &mut FuzzRng) -> NonZeroUsize {
@@ -495,7 +498,7 @@ where
         strategy: Sequential,
         mailbox_size: shards_mailbox_size,
         peer_buffer_size: NZUsize!(64),
-        records: NZUsize!(16),
+        records: SHARD_RECORDS,
         peer_provider: oracle.manager(),
     };
     let (shard_engine, shard_mailbox) = shards::Engine::new(context.child("shards"), shard_config);

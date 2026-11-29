@@ -698,6 +698,8 @@ pub(super) async fn release_coding<P>(
                     CodingFaults {
                         shards: Some((shards, leads)),
                         rng,
+                        forged_height: false,
+                        log: Default::default(),
                     },
                     release.base,
                     Some(registry.marker(index, Role::Disrupter)),
