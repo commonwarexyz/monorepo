@@ -83,9 +83,6 @@ impl<F: Family, D: Digest> ProofStore<F, D> {
             .map_err(|_| Error::InvalidProof)?;
         let num_fold_peaks = bp.fold_prefix.len();
         let fold_acc = proof_digests.fold_prefix.copied();
-        let suffix_peaks = bp
-            .suffix_peaks()
-            .map_or_else(Vec::new, |peaks| peaks.to_vec());
         let suffix_acc = proof_digests.suffix_acc.copied();
 
         Ok(Self {
@@ -93,7 +90,7 @@ impl<F: Family, D: Digest> ProofStore<F, D> {
             digests: map,
             fold_acc,
             num_fold_peaks,
-            suffix_peaks,
+            suffix_peaks: bp.into_suffix_peaks(),
             suffix_acc,
             inactive_peaks: proof.inactive_peaks,
             bagging,

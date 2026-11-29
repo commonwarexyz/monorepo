@@ -1159,6 +1159,13 @@ impl<F: Family> Blueprint<F> {
         (!self.suffix_peaks.is_empty()).then_some(&self.suffix_peaks)
     }
 
+    /// Consume the blueprint and return the active after-peaks that are collapsed into a
+    /// backward-folded suffix accumulator. The list is empty when there is no such accumulator.
+    #[cfg(feature = "std")]
+    pub(crate) fn into_suffix_peaks(self) -> Vec<Position<F>> {
+        self.suffix_peaks
+    }
+
     /// Split a proof's digest vector according to this blueprint's range-proof layout, in the
     /// order [Self::build_proof] emits it.
     pub(crate) fn split_proof_digests<'a, D>(
