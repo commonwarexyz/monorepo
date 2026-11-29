@@ -35,6 +35,7 @@ rand = { workspace = true, features = ["std_rng"] }
 rand_core.workspace = true
 sha2.workspace = true
 sha3.workspace = true
+x25519-dalek.workspace = true
 zeroize.workspace = true
 
 [[bin]]

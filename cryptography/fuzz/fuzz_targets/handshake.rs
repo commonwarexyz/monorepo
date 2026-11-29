@@ -2,23 +2,44 @@
 
 use arbitrary::Arbitrary;
 use bytes::Bytes;
-use commonware_codec::{Copying, Encode, Read};
+use commonware_codec::{Copying, DecodeExt, Encode, Read, Write as _};
 use commonware_cryptography::{
     Signer,
     ed25519::{PrivateKey, Signature as Ed25519Signature},
     handshake::sake::{
-        Ack, Context, Syn, SynAck, Version, dial_end, dial_start, listen_end, listen_start,
+        Ack, Context, Error, Syn, SynAck, Version, dial_end, dial_start, listen_end, listen_start,
     },
+    secp256r1::standard,
+    transcript::{self, Transcript},
 };
-use commonware_utils::FuzzRng;
+use commonware_math::algebra::Random;
+use commonware_utils::{FuzzRng, union_unique};
 use libfuzzer_sys::fuzz_target;
+use p256::{
+    AffinePoint, FieldBytes, ProjectivePoint, Scalar,
+    elliptic_curve::{ops::Reduce, sec1::ToSec1Point as _},
+};
+use sha2::{Digest, Sha256};
 use std::ops::Range;
 
 const MAX_FRAME_BYTES: usize = 4096;
 const MAX_TWEAK_BYTES: usize = 128;
 const PRIVATE_KEY_SIZE: usize = 32;
+const CHOSEN_KEY_CASE: u8 = 7;
+const MAX_CHOSEN_KEY_SEED_BYTES: usize = 64;
+const NAMESPACE: &[u8] = b"handshake_fuzz";
+const SAKE_V1_NAMESPACE: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_SAKE";
+const SAKE_V1_MODES: [u8; 1] = [1];
+const CONFIRMATION_D2L: &[u8] = b"confirmation_d2l";
+const CHOSEN_KEY_TIME: u64 = 0;
 
-#[derive(Debug, Arbitrary)]
+/// Input of the handshake target.
+///
+/// `case_selector` equal to `CHOSEN_KEY_CASE` runs the chosen secp256r1 key attack against a
+/// SAKE V1 listener; any other value runs the operation `case_selector % 7`. An input that ends
+/// before `case_selector` selects the chosen-key case. `chosen_key_seed` holds at most
+/// `MAX_CHOSEN_KEY_SEED_BYTES` bytes and seeds the attack's keys.
+#[derive(Debug)]
 pub struct FuzzInput {
     syn_frame: Vec<u8>,
     synack_frame: Vec<u8>,
@@ -35,6 +56,52 @@ pub struct FuzzInput {
     tamper_ack: bool,
     version: Version,
     case_selector: u8,
+    chosen_key_seed: Vec<u8>,
+}
+
+impl<'a> Arbitrary<'a> for FuzzInput {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+        let syn_frame = u.arbitrary()?;
+        let synack_frame = u.arbitrary()?;
+        let ack_frame = u.arbitrary()?;
+        let dial_key_bytes = u.arbitrary()?;
+        let listen_key_bytes = u.arbitrary()?;
+        let dial_random_bytes = u.arbitrary()?;
+        let listen_random_bytes = u.arbitrary()?;
+        let range_start = u.arbitrary()?;
+        let range_len = u.arbitrary()?;
+        let time_offset = u.arbitrary()?;
+        let out_of_range = u.arbitrary()?;
+        let tamper_synack = u.arbitrary()?;
+        let tamper_ack = u.arbitrary()?;
+        let version = u.arbitrary()?;
+        let case_selector = if u.is_empty() {
+            CHOSEN_KEY_CASE
+        } else {
+            u.arbitrary()?
+        };
+        let seed_len =
+            u.int_in_range(0..=MAX_CHOSEN_KEY_SEED_BYTES.min(u.len().saturating_sub(1)))?;
+        let chosen_key_seed = u.bytes(seed_len)?.to_vec();
+        Ok(Self {
+            syn_frame,
+            synack_frame,
+            ack_frame,
+            dial_key_bytes,
+            listen_key_bytes,
+            dial_random_bytes,
+            listen_random_bytes,
+            range_start,
+            range_len,
+            time_offset,
+            out_of_range,
+            tamper_synack,
+            tamper_ack,
+            version,
+            case_selector,
+            chosen_key_seed,
+        })
+    }
 }
 
 fn clamp_vec(mut data: Vec<u8>, max: usize) -> Vec<u8> {
@@ -311,16 +378,111 @@ fn fuzz_listen_with_random_ack(input: &FuzzInput) {
     let _ = listen_end(listen_state, ack_msg);
 }
 
+// A dialer without the private key of its claimed identity builds that identity from the Syn
+// digest: with `r = x(L) mod n` and `s = 1`, `Q = r^-1 (L - zG)` verifies `(r, 1)` when the
+// signed transcript omits `Q`. The admitted claim `Q` models a bouncer that accepts it.
+fn chosen_secp256r1_key(input: &FuzzInput) {
+    let mut key_rng = FuzzRng::new(input.chosen_key_seed.clone());
+    let listener = standard::PrivateKey::random(&mut key_rng);
+    let listener_key = listener.public_key();
+    let mut ephemeral_rng = FuzzRng::new(input.chosen_key_seed.clone());
+    let ephemeral = x25519_dalek::EphemeralSecret::random_from_rng(&mut ephemeral_rng);
+    let ephemeral_bytes = *x25519_dalek::PublicKey::from(&ephemeral).as_bytes();
+
+    let mut transcript =
+        Transcript::new(NAMESPACE, transcript::Version::V1).fork(SAKE_V1_NAMESPACE);
+    transcript
+        .commit(SAKE_V1_MODES.as_slice())
+        .commit(CHOSEN_KEY_TIME.encode())
+        .commit(listener_key.encode())
+        .commit(ephemeral_bytes.as_slice());
+    let summary = transcript.summarize();
+
+    let hash: [u8; 32] = Sha256::digest(union_unique(b"", summary.as_ref())).into();
+    let z = <Scalar as Reduce<FieldBytes>>::reduce(&FieldBytes::from(hash));
+    let listener_point = p256::PublicKey::from_sec1_bytes(listener_key.as_ref())
+        .expect("listener key must be a valid point")
+        .to_projective();
+    let uncompressed = listener_point.to_sec1_point(false);
+    let listener_x: [u8; 32] = uncompressed.as_bytes()[1..33]
+        .try_into()
+        .expect("uncompressed point must hold a 32-byte x coordinate");
+    let r = <Scalar as Reduce<FieldBytes>>::reduce(&FieldBytes::from(listener_x));
+    let Some(r_inv) = Option::<Scalar>::from(r.invert()) else {
+        return;
+    };
+    let q: AffinePoint = ((listener_point - ProjectivePoint::GENERATOR * z) * r_inv).into();
+    let Ok(claimed_key) = standard::PublicKey::decode(Copying(q.to_sec1_point(true).as_bytes()))
+    else {
+        return;
+    };
+    let Ok(raw_signature) = p256::ecdsa::Signature::from_scalars(r, Scalar::ONE) else {
+        return;
+    };
+    let signature =
+        standard::Signature::try_from(raw_signature).expect("s = 1 must be a low-s signature");
+
+    let mut encoded = Vec::new();
+    CHOSEN_KEY_TIME.write(&mut encoded);
+    ephemeral_bytes.write(&mut encoded);
+    signature.write(&mut encoded);
+    let syn = Syn::<standard::Signature>::decode(Copying(encoded.as_slice()))
+        .expect("forged Syn must decode");
+
+    let mut listen_rng = FuzzRng::new(input.chosen_key_seed.clone());
+    let listen_ctx = Context::new(
+        NAMESPACE,
+        CHOSEN_KEY_TIME,
+        CHOSEN_KEY_TIME..CHOSEN_KEY_TIME + 1,
+        listener,
+        claimed_key.clone(),
+        Version::V1,
+    );
+    let (listen_state, synack) = match listen_start(&mut listen_rng, listen_ctx, syn) {
+        Err(Error::InvalidSignature) => {
+            fuzz_handshake(input);
+            return;
+        }
+        Err(error) => panic!("unexpected Syn rejection: {error}"),
+        Ok(success) => success,
+    };
+
+    let synack = synack.encode();
+    let listener_time = u64::from_be_bytes(
+        synack[0..8]
+            .try_into()
+            .expect("SynAck must start with the listener time"),
+    );
+    let listener_epk: [u8; 32] = synack[8..40]
+        .try_into()
+        .expect("SynAck must hold the listener ephemeral key");
+    transcript
+        .commit(claimed_key.encode())
+        .commit(listener_time.encode())
+        .commit(listener_epk.as_slice());
+    let shared = ephemeral.diffie_hellman(&x25519_dalek::PublicKey::from(listener_epk));
+    transcript.commit(shared.as_bytes().as_slice());
+    let confirmation = transcript.fork(CONFIRMATION_D2L).summarize();
+    let ack = Ack::decode(Copying(confirmation.as_ref())).expect("confirmation must decode");
+    assert!(
+        listen_end(listen_state, ack).is_err(),
+        "chosen secp256r1 identity completed authentication without its private key"
+    );
+}
+
 fn fuzz(input: FuzzInput) {
-    match input.case_selector % 7 {
-        0 => read_syn(&input.syn_frame),
-        1 => read_synack(&input.synack_frame),
-        2 => read_ack(&input.ack_frame),
-        3 => fuzz_handshake(&input),
-        4 => fuzz_listen_with_random_syn(&input),
-        5 => fuzz_dial_with_random_synack(&input),
-        6 => fuzz_listen_with_random_ack(&input),
-        _ => unreachable!(),
+    match input.case_selector {
+        CHOSEN_KEY_CASE => chosen_secp256r1_key(&input),
+        selector => match selector % 7 {
+            0 => read_syn(&input.syn_frame),
+            1 => read_synack(&input.synack_frame),
+            2 => read_ack(&input.ack_frame),
+            3 => fuzz_handshake(&input),
+            4 => fuzz_listen_with_random_syn(&input),
+            5 => fuzz_dial_with_random_synack(&input),
+            6 => fuzz_listen_with_random_ack(&input),
+            _ => unreachable!(),
+        },
     }
 }
 

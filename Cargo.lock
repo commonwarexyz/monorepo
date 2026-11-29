@@ -2230,6 +2230,7 @@ dependencies = [
  "rand_core 0.10.1",
  "sha2 0.11.0",
  "sha3",
+ "x25519-dalek",
  "zeroize",
 ]
 
