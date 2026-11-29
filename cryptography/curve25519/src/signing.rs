@@ -25,8 +25,6 @@
 //! [ZIP215]: https://zips.z.cash/zip-0215
 
 mod core;
-#[cfg(any(test, feature = "arbitrary"))]
-mod zip215;
 
 use self::core::Scalar;
 use crate::curve::{G, GAffine};
@@ -41,6 +39,8 @@ use bytes::BufMut;
 use commonware_codec::{Buf, FixedSize, Read, Write, util::at_least_items};
 #[cfg(feature = "arbitrary")]
 use commonware_codec::{Copying, DecodeExt as _};
+#[cfg(any(test, feature = "arbitrary"))]
+pub(crate) use commonware_cryptography::ed25519::ZIP215_POINTS;
 use commonware_cryptography::{BatchEntry, BatchVerifier, Signer, Verifier};
 use commonware_formatting::Hex;
 use commonware_math::algebra::Random;
@@ -52,8 +52,6 @@ use sha2::{
     digest::{FixedOutput, Update},
 };
 use zeroize::{ZeroizeOnDrop, Zeroizing};
-#[cfg(any(test, feature = "arbitrary"))]
-pub(crate) use zip215::ZIP215_POINTS;
 
 /// An Ed25519 signing key.
 ///

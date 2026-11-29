@@ -6,7 +6,7 @@
 
 /// Every small-order point, in its canonical encoding and every non-canonical one that
 /// ZIP215 accepts.
-pub(crate) const ZIP215_POINTS: [[u8; 32]; 14] = [
+pub const ZIP215_POINTS: [[u8; 32]; 14] = [
     commonware_formatting::hex!(
         "0x0100000000000000000000000000000000000000000000000000000000000000"
     ),
