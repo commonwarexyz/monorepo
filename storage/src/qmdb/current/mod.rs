@@ -2342,6 +2342,14 @@ pub mod tests {
             assert_eq!(db_a.root(), db_b.root());
             assert_eq!(db_a.ops_root(), db_b.ops_root());
 
+            // A merkleized parent carries a bitmap overlay and a grafted batch built on A's state.
+            let parent = db_a
+                .new_batch()
+                .write(key(3), Some(val(303)))
+                .merkleize(&db_a)
+                .await
+                .unwrap();
+            let child = parent.new_batch::<Sha256>().write(key(4), Some(val(304)));
             let pending = db_a.new_batch().write(key(2), Some(val(302)));
             let staged_keys = [key(2)];
             let (staged, _) = db_a.new_batch().stage(&staged_keys, &db_a).await.unwrap();
@@ -2356,7 +2364,7 @@ pub mod tests {
             let db_a = db_a.apply_batch(sibling).await.unwrap();
             assert_ne!(db_a.root(), db_b.root());
 
-            // Merkleization must read B's bitmap, including chunks changed only by A's sibling.
+            // Each batch created on A merkleizes against B as if B had created it.
             let expected = db_b
                 .new_batch()
                 .write(key(2), Some(val(302)))
@@ -2372,9 +2380,26 @@ pub mod tests {
                 assert_eq!(actual.root(), expected.root());
                 assert_eq!(actual.ops_root(), expected.ops_root());
             }
+            let parent_b = db_b
+                .new_batch()
+                .write(key(3), Some(val(303)))
+                .merkleize(&db_b)
+                .await
+                .unwrap();
+            assert_eq!(parent.root(), parent_b.root());
+            let expected = parent_b
+                .new_batch::<Sha256>()
+                .write(key(4), Some(val(304)))
+                .merkleize(&db_b)
+                .await
+                .unwrap();
+            let child = child.merkleize(&db_b).await.unwrap();
+            assert_eq!(child.root(), expected.root());
+            assert_eq!(child.ops_root(), expected.ops_root());
 
-            // Reopening recomputes the root from persisted operations and bitmap state.
-            let db_b = db_b.apply_batch(staged).await.unwrap();
+            // Applying the child also applies its parent. Reopening recomputes the root from
+            // persisted operations and bitmap state.
+            let db_b = db_b.apply_batch(child).await.unwrap();
             let db_b = db_b.commit().await.unwrap();
             drop(db_b);
             let reopened = TestDb::<F>::init(context.child("reopen"), config_b, None)
@@ -2383,7 +2408,9 @@ pub mod tests {
             assert_eq!(reopened.root(), expected.root());
             assert_eq!(reopened.ops_root(), expected.ops_root());
             assert_eq!(reopened.get(&key(1)).await.unwrap(), Some(val(1)));
-            assert_eq!(reopened.get(&key(2)).await.unwrap(), Some(val(302)));
+            assert_eq!(reopened.get(&key(2)).await.unwrap(), Some(val(2)));
+            assert_eq!(reopened.get(&key(3)).await.unwrap(), Some(val(303)));
+            assert_eq!(reopened.get(&key(4)).await.unwrap(), Some(val(304)));
             reopened.destroy().await.unwrap();
             db_a.destroy().await.unwrap();
         });
@@ -2429,6 +2456,14 @@ pub mod tests {
             assert_eq!(db_a.root(), db_b.root());
             assert_eq!(db_a.ops_root(), db_b.ops_root());
 
+            // A merkleized parent carries a bitmap overlay and a grafted batch built on A's state.
+            let parent = db_a
+                .new_batch()
+                .write(key(3), Some(val(303)))
+                .merkleize(&db_a)
+                .await
+                .unwrap();
+            let child = parent.new_batch::<Sha256>().write(key(4), Some(val(304)));
             let pending = db_a.new_batch().write(key(2), Some(val(302)));
             let staged_keys = [key(2)];
             let (staged, _) = db_a.new_batch().stage(&staged_keys, &db_a).await.unwrap();
@@ -2443,7 +2478,7 @@ pub mod tests {
             let db_a = db_a.apply_batch(sibling).await.unwrap();
             assert_ne!(db_a.root(), db_b.root());
 
-            // Merkleization must read B's bitmap, including chunks changed only by A's sibling.
+            // Each batch created on A merkleizes against B as if B had created it.
             let expected = db_b
                 .new_batch()
                 .write(key(2), Some(val(302)))
@@ -2459,9 +2494,26 @@ pub mod tests {
                 assert_eq!(actual.root(), expected.root());
                 assert_eq!(actual.ops_root(), expected.ops_root());
             }
+            let parent_b = db_b
+                .new_batch()
+                .write(key(3), Some(val(303)))
+                .merkleize(&db_b)
+                .await
+                .unwrap();
+            assert_eq!(parent.root(), parent_b.root());
+            let expected = parent_b
+                .new_batch::<Sha256>()
+                .write(key(4), Some(val(304)))
+                .merkleize(&db_b)
+                .await
+                .unwrap();
+            let child = child.merkleize(&db_b).await.unwrap();
+            assert_eq!(child.root(), expected.root());
+            assert_eq!(child.ops_root(), expected.ops_root());
 
-            // Reopening recomputes the root from persisted operations and bitmap state.
-            let db_b = db_b.apply_batch(staged).await.unwrap();
+            // Applying the child also applies its parent. Reopening recomputes the root from
+            // persisted operations and bitmap state.
+            let db_b = db_b.apply_batch(child).await.unwrap();
             let db_b = db_b.commit().await.unwrap();
             drop(db_b);
             let reopened = TestDb::<F>::init(context.child("reopen"), config_b, None)
@@ -2470,7 +2522,9 @@ pub mod tests {
             assert_eq!(reopened.root(), expected.root());
             assert_eq!(reopened.ops_root(), expected.ops_root());
             assert_eq!(reopened.get(&key(1)).await.unwrap(), Some(val(1)));
-            assert_eq!(reopened.get(&key(2)).await.unwrap(), Some(val(302)));
+            assert_eq!(reopened.get(&key(2)).await.unwrap(), Some(val(2)));
+            assert_eq!(reopened.get(&key(3)).await.unwrap(), Some(val(303)));
+            assert_eq!(reopened.get(&key(4)).await.unwrap(), Some(val(304)));
             reopened.destroy().await.unwrap();
             db_a.destroy().await.unwrap();
         });

@@ -975,7 +975,7 @@ where
 /// A batch's speculative bitmap overlays, oldest first. Read through [`BitmapView`].
 pub(crate) type Overlays<const N: usize> = Vec<Arc<ChunkOverlay<N>>>;
 
-/// A batch's bitmap: `overlays` read over `committed`, the DB's bitmap they were built on. A
+/// A batch's bitmap, read as `overlays` over `committed`, the DB's bitmap they were built on. A
 /// chunk comes from the newest overlay that materialized it, else from the DB's bitmap.
 ///
 /// The view performs no validity check of its own. Its consumers run behind the batch-chain gate
