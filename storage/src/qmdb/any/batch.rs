@@ -6525,10 +6525,23 @@ pub(crate) mod tests {
         }
     }
 
+    /// What happens to the oldest batch of the chain before the leaf is merkleized.
+    #[derive(Clone, Copy)]
+    enum Oldest {
+        /// It stays unapplied and held.
+        Pending,
+        /// It is applied and kept only as a detached clone.
+        Detached,
+        /// It is applied and still held.
+        Applied,
+    }
+
     /// Reads through a batch take each value from the update its diff entry names. They stay
     /// exact in a chain rooted at a batch from `to_batch`, which retains one more diff than
-    /// operation chunks, and in a chain past a detached clone, which retains one more chunk than
-    /// diffs. The ordered variant adds the entries of rewritten predecessors.
+    /// operation chunks, in a chain past a detached clone, which retains one more chunk than
+    /// diffs, and in a chain whose applied oldest batch is still held, whose diff reads consult
+    /// because the batch is still reachable. The ordered variant adds the entries of rewritten
+    /// predecessors.
     async fn retained_updates_serve_reads<P>(context: deterministic::Context, mut policy: P)
     where
         P: Policy<mmr::Family, sha256::Digest, sha256::Digest>,
@@ -6538,10 +6551,10 @@ pub(crate) mod tests {
         let keys: Vec<_> = (0..14).map(key).collect();
 
         // Each batch's writes, as a key and whether the write is a put. Later batches rewrite keys
-        // of earlier ones, delete a key an earlier batch created and recreate one it deleted. The
-        // last batch is the leaf the reads go through.
+        // of earlier ones, delete a key an earlier batch created and recreate one it deleted. Only
+        // the oldest batch writes key 13. The last batch is the leaf the reads go through.
         let batches: [&[(u8, bool)]; 6] = [
-            &[(0, true), (1, true), (2, false), (10, true)],
+            &[(0, true), (1, true), (2, false), (10, true), (13, true)],
             &[(0, true), (11, true)],
             &[],
             &[(10, false), (2, true), (3, true)],
@@ -6549,11 +6562,13 @@ pub(crate) mod tests {
             &[(0, true), (12, true), (4, false)],
         ];
 
-        for (name, view, detach_oldest) in [
-            ("direct", false, false),
-            ("direct_detached", false, true),
-            ("view", true, false),
-            ("view_detached", true, true),
+        for (name, view, oldest) in [
+            ("direct", false, Oldest::Pending),
+            ("direct_detached", false, Oldest::Detached),
+            ("direct_applied", false, Oldest::Applied),
+            ("view", true, Oldest::Pending),
+            ("view_detached", true, Oldest::Detached),
+            ("view_applied", true, Oldest::Applied),
         ] {
             let config = fixed_db_config::<OneCap>(name);
             let mut db = AnyOrdered::init(context.child(name), config, None)
@@ -6575,13 +6590,23 @@ pub(crate) mod tests {
             }
             let mut detached = None;
             for (n, writes) in (1u8..).zip(batches) {
-                // Before the leaf, apply the oldest batch and keep only a detached clone. The
-                // clone keeps the oldest batch's operations reachable while the link to the batch
-                // itself fails, so the leaf records only the younger ancestors.
-                if detach_oldest && usize::from(n) == batches.len() {
-                    let oldest = held.remove(usize::from(view));
-                    db = db.apply_batch(Arc::clone(&oldest)).await.unwrap();
-                    detached = Some(Arc::new((*oldest).clone()));
+                // Before the leaf, apply the oldest batch. A detached clone keeps the oldest
+                // batch's operations reachable while the link to the batch itself fails, so the
+                // leaf records only the younger ancestors. A batch that stays held keeps its link,
+                // so the leaf records it although the database already holds its writes.
+                if usize::from(n) == batches.len() {
+                    match oldest {
+                        Oldest::Pending => {}
+                        Oldest::Detached => {
+                            let first = held.remove(usize::from(view));
+                            db = db.apply_batch(Arc::clone(&first)).await.unwrap();
+                            detached = Some(Arc::new((*first).clone()));
+                        }
+                        Oldest::Applied => {
+                            let first = Arc::clone(&held[usize::from(view)]);
+                            db = db.apply_batch(first).await.unwrap();
+                        }
+                    }
                 }
                 let batch = held
                     .last()
@@ -6603,10 +6628,10 @@ pub(crate) mod tests {
             let diffs = leaf.ancestor_diffs.len();
             let chunks = leaf.journal_batch.ancestor_items.len();
             assert_eq!(diffs, leaf.bounds.ancestors.len());
-            match (view, detach_oldest) {
-                (false, false) => assert_eq!(chunks, diffs),
-                (true, false) => assert_eq!(chunks + 1, diffs),
-                (_, true) => assert_eq!(chunks, diffs + 1),
+            match (view, oldest) {
+                (false, Oldest::Pending | Oldest::Applied) => assert_eq!(chunks, diffs),
+                (true, Oldest::Pending | Oldest::Applied) => assert_eq!(chunks + 1, diffs),
+                (_, Oldest::Detached) => assert_eq!(chunks, diffs + 1),
             }
 
             // Reads stay exact with every handle held, after the held handles are dropped, and
@@ -6620,6 +6645,12 @@ pub(crate) mod tests {
                 }
                 for batch in held.iter().chain(&detached).chain([&leaf]) {
                     assert_entries_name_their_updates(batch);
+                }
+
+                // While the handles are held, reads consult every retained diff, including an
+                // applied oldest batch's.
+                if phase == 0 {
+                    assert_eq!(leaf.read_diffs(db.bounds().end).count(), diffs + 1);
                 }
                 let child = leaf.new_batch::<Sha256>();
                 for (k, v) in keys.iter().zip(&expected) {
