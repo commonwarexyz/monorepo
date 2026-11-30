@@ -16,18 +16,19 @@ pub mod proposal_switch;
 #[cfg(any(feature = "mocks", test))]
 pub mod scripted_peers;
 pub mod state_cov;
+pub mod storage_copy;
 mod trusted;
 pub mod twin_config;
 use commonware_codec::{Decode, DecodeExt};
 use commonware_consensus::{
     Handoff, IndexSubscription, Monitor, Viewable,
     simplex::{
-        Engine, Floor, ForwardPolicy, config,
+        Engine, Floor, ForwardPolicy, SkipBudget, SkipPolicy, config,
         elector::Config as ElectorConfig,
         mocks::{application, reporter, twins},
         types::{Certificate, Vote},
     },
-    types::{Epoch, TermLength, View, ViewDelta},
+    types::{Delta, Epoch, TermLength, View, ViewDelta},
 };
 pub use commonware_consensus_fuzz_core::FuzzInput;
 use commonware_consensus_fuzz_core::{
@@ -62,7 +63,7 @@ use commonware_runtime::{
     telemetry::traces::collector::{CollectingLayer, TraceStorage},
 };
 use commonware_utils::{
-    FuzzRng, NZUsize, SystemTimeExt as _, probability, sequence::U64, sync::Once,
+    FuzzRng, NZDuration, NZUsize, SystemTimeExt as _, probability, sequence::U64, sync::Once,
 };
 use futures::future::join_all;
 use std::{
@@ -1402,6 +1403,9 @@ struct MockTwinsBackend<P: simplex::Simplex> {
     plan: Option<twin_config::ConfigPlan>,
     /// Whether the secondary half also gets the plan's term step.
     terms: bool,
+    /// The storage-copy composition of the copied identity; `None` runs the
+    /// ordinary campaign.
+    copy: Option<storage_copy::Setup<P>>,
     _marker: std::marker::PhantomData<fn() -> P>,
 }
 
@@ -1440,6 +1444,7 @@ impl<P: simplex::Simplex> MockTwinsBackend<P> {
             whole_run: Vec::new(),
             plan,
             terms: false,
+            copy: None,
             _marker: std::marker::PhantomData,
         }
     }
@@ -1581,6 +1586,122 @@ impl<P: simplex::Simplex> MockTwinsBackend<P> {
         let _ = idx;
         reporter
     }
+
+    /// Builds a storage-copy engine half of the copied identity: its reporter and
+    /// application now, and an [`storage_copy::Instance`] that starts a production
+    /// engine on `partition` with the configuration of `spawn_twin_engine`, again
+    /// after each stop.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn copy_engine<VS, VR, CS, CR, RS, RR>(
+        &self,
+        context: deterministic::Context,
+        state: &MockTwinsState<P>,
+        oracle: &Oracle<PublicKeyOf<P>, deterministic::Context>,
+        participants: &Arc<[PublicKeyOf<P>]>,
+        scheme: P::Scheme,
+        validator: PublicKeyOf<P>,
+        topology: &TwinsTopology<P, ()>,
+        partition: String,
+        relay_tag: u64,
+        vote: (VS, VR),
+        certificate: (CS, CR),
+        resolver: (RS, RR),
+    ) -> (
+        ActivityRecorder<deterministic::Context, P::Scheme, TwinsElector<P>, Sha256Digest>,
+        Box<dyn storage_copy::Instance>,
+    )
+    where
+        VS: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
+        VR: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+        CS: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
+        CR: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+        RS: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
+        RR: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+    {
+        let reporter_cfg = reporter::Config {
+            participants: participants
+                .as_ref()
+                .try_into()
+                .expect("public keys are unique"),
+            scheme: scheme.clone(),
+            elector: topology.elector.clone(),
+        };
+        let reporter =
+            ActivityRecorder::new(context.child("reporter"), validator.clone(), reporter_cfg);
+        let app_cfg = block_relay::Config::<_> {
+            relay: state.relay.clone(),
+            me: validator.clone(),
+            propose_latency: (10.0, 5.0),
+            verify_latency: (10.0, 5.0),
+            certify_latency: (10.0, 5.0),
+            should_certify: application::Certifier::Always,
+        };
+        let (mut actor, application) = block_relay::Application::new_with_relay_tag(
+            context.child("application"),
+            app_cfg,
+            relay_tag,
+        );
+        actor.set_handoff(self.input.handoff);
+        actor.start();
+        let (leader_timeout, certification_timeout) = match self.plan {
+            Some(plan) if relay_tag == block_relay::RELAY_TAG_TWIN_SECONDARY => {
+                (plan.leader_timeout, plan.certification_timeout)
+            }
+            _ => (Duration::from_secs(1), Duration::from_millis(1_500)),
+        };
+        let oracle = oracle.clone();
+        let elector = topology.elector.clone();
+        let mailbox_size = self.input.mailbox_size;
+        let forward = self.input.forwarding;
+        let engine_reporter = reporter.clone();
+        let start = move |context: deterministic::Context,
+                          partition: String,
+                          vote: (VS, storage_copy::Leased<VR>),
+                          certificate: (CS, storage_copy::Leased<CR>),
+                          resolver: (RS, storage_copy::Leased<RR>)| {
+            let engine = Engine::new(
+                context,
+                config::Config {
+                    blocker: oracle.control(validator.clone()),
+                    scheme: scheme.clone(),
+                    elector: elector.clone(),
+                    automaton: application.clone(),
+                    relay: application.clone(),
+                    reporter: engine_reporter.clone(),
+                    partition,
+                    mailbox_size,
+                    epoch: Epoch::new(EPOCH),
+                    floor: Floor::Genesis(application::genesis::<Sha256>(Epoch::new(EPOCH))),
+                    leader_timeout,
+                    certification_timeout,
+                    timeout_retry: Duration::from_secs(10),
+                    fetch_timeout: NZDuration!(Duration::from_secs(1)),
+                    fetch_retry_delay: Duration::from_millis(100),
+                    view_retention: Delta::new(10),
+                    skip: SkipPolicy::Enabled {
+                        timeout: Duration::from_secs(11),
+                        budget: SkipBudget::Participants,
+                    },
+                    replay_buffer: NZUsize!(1024 * 1024),
+                    write_buffer: NZUsize!(1024 * 1024),
+                    page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
+                    strategy: Sequential,
+                    forward,
+                    track_historical_votes: false,
+                },
+            );
+            engine.start(vote, certificate, resolver)
+        };
+        let instance = storage_copy::Engine {
+            context,
+            partition,
+            vote: (vote.0, storage_copy::slot(vote.1)),
+            certificate: (certificate.0, storage_copy::slot(certificate.1)),
+            resolver: (resolver.0, storage_copy::slot(resolver.1)),
+            start,
+        };
+        (reporter, Box::new(instance))
+    }
 }
 
 impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
@@ -1654,8 +1775,14 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
             None => rand::RngExt::random_range(rng, 0..cases.len()),
         };
         let case = cases.into_iter().nth(case_idx)?;
+        let scenario = match &self.copy {
+            Some(copy) => {
+                storage_copy::scenario(copy.kind, &copy.plan, _participants.len(), &case.scenario)
+            }
+            None => case.scenario,
+        };
         Some(TwinsCase {
-            scenario: case.scenario,
+            scenario,
             compromised: case.compromised,
             data: (),
         })
@@ -1727,6 +1854,34 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
             impl commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
         ),
     ) {
+        if self.copy.is_some() {
+            let (reporter, mut instance) = self.copy_engine(
+                context,
+                state,
+                oracle,
+                participants,
+                scheme,
+                validator.clone(),
+                topology,
+                format!("twin_{idx}_primary"),
+                block_relay::RELAY_TAG_TWIN_PRIMARY,
+                vote,
+                certificate,
+                resolver,
+            );
+            let handle = instance.start(0);
+            if let Some(copy) = &mut self.copy {
+                copy.first_started(
+                    idx,
+                    validator,
+                    reporter.recording().clone(),
+                    instance,
+                    handle,
+                );
+            }
+            state.reporters.push(TwinsReporter::Activities(reporter));
+            return;
+        }
         let reporter = self.spawn_twin_engine(
             context,
             state,
@@ -1796,6 +1951,28 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
             matches!(self.role, TwinsRole::Campaign),
             "mock secondary engine is only used by TwinsCampaign"
         );
+        if self.copy.is_some() {
+            let events = context.child("storage_copy");
+            let (reporter, instance) = self.copy_engine(
+                context,
+                state,
+                oracle,
+                participants,
+                scheme,
+                validator,
+                topology,
+                format!("twin_{idx}_secondary"),
+                block_relay::RELAY_TAG_TWIN_SECONDARY,
+                vote,
+                certificate,
+                resolver,
+            );
+            if let Some(copy) = &mut self.copy {
+                copy.spawn_events(events, reporter.recording().clone(), instance, idx);
+            }
+            state.reporters.push(TwinsReporter::Activities(reporter));
+            return;
+        }
         let reporter = self.spawn_twin_engine(
             context,
             state,
@@ -1967,6 +2144,9 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
             }
             None => spawn(),
         };
+        if let Some(copy) = &self.copy {
+            copy.honest_started(reporter.activities());
+        }
         state.reporters.push(reporter);
     }
 
@@ -2061,6 +2241,10 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
         if !config.is_valid() {
             return;
         }
+        let byzantine = match &self.copy {
+            Some(copy) => copy.end(&topology.compromised),
+            None => topology.compromised.clone(),
+        };
         if let Some(log) = &self.hb_log {
             let summary = log.summary();
             let mut tokens = summary.tokens();
@@ -2096,7 +2280,7 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
             handoff: self.input.handoff,
         });
         invariants::check_recorded_vote_invariants_with_byzantine(
-            &topology.compromised,
+            &byzantine,
             topology.elector.clone(),
             Epoch::new(EPOCH),
             topology.term_length,
@@ -2169,6 +2353,7 @@ fn run_twins<P: simplex::Simplex>(
         hook,
         plan,
         false,
+        None,
     )
 }
 
@@ -2188,11 +2373,38 @@ fn run_twins_planned<P: simplex::Simplex>(
         None,
         Some(plan),
         terms,
+        None,
     )
 }
 
-/// [`run_twins`] whose secondary half also gets the plan's term step when
-/// `terms` is set.
+/// [`run_twins`] with a storage-copy composition of the copied identity; `None`
+/// runs the ordinary driver.
+#[allow(clippy::too_many_arguments)]
+fn run_twins_with_copy<P: simplex::Simplex>(
+    input: FuzzInput,
+    role: TwinsRole,
+    state_coverage: bool,
+    happens_before: bool,
+    record_audit: bool,
+    hook: Option<continuation::Hook<P>>,
+    plan: Option<twin_config::ConfigPlan>,
+    copy: Option<storage_copy::Setup<P>>,
+) -> Option<happens_before::Summary> {
+    run_twins_full::<P>(
+        input,
+        role,
+        state_coverage,
+        happens_before,
+        record_audit,
+        hook,
+        plan,
+        false,
+        copy,
+    )
+}
+
+/// [`run_twins_with_copy`] whose secondary half also gets the plan's term step
+/// when `terms` is set.
 #[allow(clippy::too_many_arguments)]
 fn run_twins_full<P: simplex::Simplex>(
     mut input: FuzzInput,
@@ -2203,6 +2415,7 @@ fn run_twins_full<P: simplex::Simplex>(
     hook: Option<continuation::Hook<P>>,
     plan: Option<twin_config::ConfigPlan>,
     terms: bool,
+    copy: Option<storage_copy::Setup<P>>,
 ) -> Option<happens_before::Summary> {
     if state_coverage || happens_before {
         state_cov::reset();
@@ -2226,7 +2439,9 @@ fn run_twins_full<P: simplex::Simplex>(
     let prefix_views = twins_prefix_views(
         input.required_containers,
         P::effective_term_length(input.term_length),
-    );
+    ) + copy.as_ref().map_or(0, |_| {
+        storage_copy::COPY_VIEWS[7] + 5 * P::effective_term_length(input.term_length).get()
+    });
     let mut cfg =
         bounded_fuzz_runtime_config(&input.raw_bytes, input.required_containers, prefix_views);
     if terms {
@@ -2258,6 +2473,7 @@ fn run_twins_full<P: simplex::Simplex>(
                 plan,
             );
             backend.terms = terms;
+            backend.copy = copy;
             run_twins_with_backend_and_hook::<P, _>(
                 &mut context,
                 &mut backend,

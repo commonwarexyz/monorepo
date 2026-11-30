@@ -106,6 +106,22 @@ bench = false
 required-features = ["twins"]
 
 [[bin]]
+name = "exp_simplex_cert_mock_twins_midcopy"
+path = "fuzz_targets/exp_simplex_cert_mock_twins_midcopy.rs"
+test = false
+doc = false
+bench = false
+required-features = ["twins"]
+
+[[bin]]
+name = "exp_simplex_cert_mock_stale_restart"
+path = "fuzz_targets/exp_simplex_cert_mock_stale_restart.rs"
+test = false
+doc = false
+bench = false
+required-features = ["base"]
+
+[[bin]]
 name = "exp_simplex_cert_mock_audit_notarize_omission"
 path = "fuzz_targets/exp_simplex_cert_mock_audit_notarize_omission.rs"
 test = false
