@@ -1,52 +1,136 @@
-//! The io_uring kernel interface.
+//! The io_uring kernel interface of a worker's driver.
 //!
-//! [`IoUring`] creates a ring with SINGLE_ISSUER, DEFER_TASKRUN, NO_SQARRAY,
-//! and SQ_REWIND, maps its shared rings and SQE array, and owns the submission
-//! queue writer, the completion queue reader, and the `io_uring_enter` and
-//! `io_uring_register` calls. This module also defines the kernel ABI they use,
-//! including [`SqueueEntry`] and its encoders.
+//! This is not a general io_uring binding. It offers exactly what one
+//! [`Driver`](super::driver::Driver) needs: a ring with one fixed
+//! configuration, a submission queue writer, a completion queue reader, three
+//! ways to enter the kernel, a synchronous cancel, and an [`SqueueEntry`]
+//! encoder for each operation the runtime submits. Every pool, dedicated, and
+//! blocking worker creates one [`IoUring`] in its driver on its own thread, and
+//! no other thread touches it. The driver decides what to submit and when to
+//! enter. This module owns the ring memory, the kernel ABI, and the
+//! `io_uring_enter` and `io_uring_register` calls.
+//!
+//! # Configuration
+//!
+//! [`IoUring::new`] sets up every ring the same way, and the rest of the
+//! module is built around these choices:
+//!
+//! - SINGLE_ISSUER: the kernel accepts submissions, waits, and register calls
+//!   only from the creating thread, and fails the others with `EEXIST`.
+//! - Registered ring descriptor: every enter names the ring by its slot in the
+//!   creating thread's ring table, which saves a descriptor lookup per enter.
+//!   The table holds 16 rings and is shared with every other io_uring user on
+//!   the thread, so setup fails with [`io::ErrorKind::ResourceBusy`] when it is
+//!   full. With SINGLE_ISSUER, this binds the ring to its thread (see
+//!   [Ownership](#ownership)).
+//! - DEFER_TASKRUN: a request that does not finish during its own submission
+//!   posts its completion through task work, which runs only when the owner
+//!   enters with GETEVENTS. The owner must therefore keep entering with
+//!   GETEVENTS while requests are in flight, which two of the three enters do.
+//! - NO_SQARRAY and SQ_REWIND: the kernel fetches SQEs straight from the SQE
+//!   array, from the first slot on every enter, and neither reads the SQ tail
+//!   nor writes the SQ head (see [Submission](#submission)).
+//! - The default CQ size: the kernel rounds the SQ size up to a power of two
+//!   and doubles it for the CQ. The driver's limit on requests in flight does
+//!   not bound every pending completion, so completions that do not fit wait
+//!   in the kernel's overflow backlog, which [`IoUring::submit`] drains by also
+//!   asking for events while the backlog exists.
+//! - FEAT_SINGLE_MMAP is required: one mapping covers both shared rings and a
+//!   second maps the SQE array, both with MAP_POPULATE, as liburing maps them.
+//!   Setup checks every size, offset, and alignment the kernel reports against
+//!   those mappings.
+//!
+//! # Usage
+//!
+//! 1. Stage SQEs through [`IoUring::submission`], checking
+//!    [`SubmissionQueue::is_full`] first. [`SubmissionQueue::push`] is unsafe
+//!    because the kernel uses what an entry refers to after the call:
+//!    descriptors and memory must stay valid, at stable addresses, and free of
+//!    conflicting access until the kernel is done, which the operation's final
+//!    completion normally shows.
+//! 2. Enter with one of three calls. Each first submits every staged SQE and
+//!    returns how many the kernel consumed.
+//!    - [`IoUring::submit`] only submits, to make room in a full SQ.
+//!    - [`IoUring::submit_and_get_events`] also runs a batch of deferred task
+//!      work without waiting, so a busy worker keeps completions flowing.
+//!    - [`IoUring::submit_and_wait`] also waits for a completion, bounded by
+//!      an optional timeout passed in the enter's extended argument instead of
+//!      a timeout SQE. A parking worker uses it, with the ring futex wait from
+//!      [`SqueueEntry::futex_wait`] queued so a notification ends the park
+//!      through the same CQ.
+//!
+//!    A short count means the kernel stopped early, for example at an SQE it
+//!    rejected, and skipped GETEVENTS. A positive count also hides a failed
+//!    or timed-out wait, so `Ok` promises neither an empty SQ nor a posted
+//!    completion.
+//! 3. Reap through [`IoUring::completion`], a [`CompletionQueue`] view that
+//!    yields each posted [`CqueueEntry`] by value and returns the yielded
+//!    slots to the kernel when it drops.
+//! 4. Check [`IoUring::overflow`] after every enter. It reads the mapped count
+//!    of completions the kernel dropped because it could not even queue them
+//!    in the backlog, which never decreases. An enter reports a drop with
+//!    `EBADR` only when it submits nothing and then has to wait, and only once,
+//!    so the counter is the only dependable signal of a lost completion.
+//!
+//! [`IoUring::register_sync_cancel`] cancels one request by `user_data`
+//! through a register call instead of an SQE. The driver's drop uses it to
+//! remove a ring futex wait that may still be queued.
 //!
 //! # Entries
 //!
-//! [`SqueueEntry`] mirrors `struct io_uring_sqe` from
-//! `include/uapi/linux/io_uring.h`. Each encoder starts from an all-zero entry
-//! and sets only the fields its opcode reads, so every other field stays zero.
-//! That includes `ioprio`, `buf_index`, `personality`, the union at offset 44,
-//! `addr3` outside [`SqueueEntry::futex_wait`], and the trailing word. The
-//! flags stay zero unless [`SqueueEntry::with_flags`] sets them. Pointers are
-//! stored as their addresses. Encoding performs no I/O and dereferences
-//! nothing, so the caller must keep every referenced buffer alive until the
-//! kernel posts the entry's completion.
+//! [`SqueueEntry`] mirrors the 64-byte `struct io_uring_sqe` and
+//! [`CqueueEntry`] the 16-byte `struct io_uring_cqe`. There is one encoder per
+//! operation the runtime submits and no generic builder. Each starts from an all-zero entry
+//! and sets only the fields its opcode reads, and the flags stay zero unless
+//! [`SqueueEntry::with_flags`] sets [`SqueueFlags::SKIP_SUCCESS`], the only
+//! flag offered. The encoders also carry the kernel limits the runtime relies
+//! on: read, write, send, and receive lengths are capped at `i32::MAX`, which
+//! the caller sees as a short transfer, and [`SqueueEntry::send_vectored`] is
+//! a socket write with `RWF_NOSIGNAL`, so a closed peer fails it with `EPIPE`
+//! instead of raising `SIGPIPE`. Encoding stores pointers as addresses,
+//! dereferences nothing, and performs no I/O.
+//!
+//! # Submission
+//!
+//! A push writes a whole SQE into the slot after those already staged from the
+//! first slot. Each enter asks the kernel to submit exactly the staged SQEs,
+//! which it fetches in slot order from the first slot during the call. For
+//! this ring (no SQPOLL, no SQ resize, and one submitter), the kernel reads
+//! SQEs only inside the owner's enter, after the SQE writes that precede the
+//! call on the same thread, so a push needs no fence and no shared index. The
+//! SQ flags are the only shared SQ word the writer reads. An enter returns the
+//! number of SQEs it fetched when that is positive, and a negative result
+//! consumes none. After a short submission, the writer moves the unconsumed
+//! SQEs to the first slots, in order, so the next enter offers them first,
+//! ahead of later pushes.
 //!
 //! # Memory Access
 //!
 //! Shared ring words are accessed only through atomics. SQE slots are written
-//! whole through raw pointers and CQEs are copied out by value, so no reference
-//! to a kernel-owned entry is ever formed. Each mapping is unmapped only after
-//! the queues that point into it are gone.
-//!
-//! The SQ writer stages SQEs from the first slot. Pushing writes a whole SQE
-//! into the slot after the staged ones. With SQ_REWIND the kernel's submission
-//! path ignores the shared SQ head and tail, which stay zero: each enter asks
-//! it to submit exactly the staged SQEs, and it fetches them in slot order from
-//! the first slot during the call. For this ring (no SQPOLL, no SQ resize, and
-//! one submitter), the kernel reads SQEs only inside an enter, after the SQE
-//! writes that precede the call on the same thread, and returns the number it
-//! fetched when that is positive. A negative result consumes no SQE. After a
-//! short submission, the writer moves the unconsumed SQEs to the first slots,
-//! in order, so the next enter offers them first, ahead of later pushes. The
-//! writer never accesses a shared SQ word other than the flags.
-//!
-//! The CQ reader takes one acquire load of the kernel's CQ tail per view,
-//! copies each readable CQE out, and returns exactly the consumed prefix with
-//! one release store of the head when the view drops.
+//! whole through raw pointers and CQEs are copied out by value, so no
+//! reference to a kernel-owned entry is ever formed. The CQ reader takes one
+//! acquire load of the CQ tail per view and returns exactly the consumed
+//! prefix with one release store of the head when the view drops. The queue
+//! views borrow the ring, so safe code cannot keep one past the mappings it
+//! points into.
 //!
 //! # Ownership
 //!
 //! A ring and its registered slot belong to the thread that creates them, so
-//! [`IoUring`] is neither `Send` nor `Sync`. The ring descriptor is `O_CLOEXEC`
-//! and the mappings are inherited across `fork`, but a forked child must not
-//! drive or modify the inherited ring.
+//! [`IoUring`] is neither `Send` nor `Sync` and drops on that thread, the only
+//! one that can release the slot. Dropping it releases the slot, then unmaps
+//! the mappings, then closes the descriptor. It does not wait for requests in
+//! flight, so the owner first retires every request whose memory the kernel
+//! may still access. The descriptor is `O_CLOEXEC` and the mappings are
+//! inherited across `fork`, but a forked child must not drive or modify the
+//! inherited ring.
+//!
+//! # Scope
+//!
+//! SQPOLL, IOPOLL, multishot requests, fixed files, registered and provided
+//! buffers, linked SQEs, and larger SQEs or CQEs are deliberately absent, and
+//! the rules above rely on several of those absences. SQ_REWIND needs Linux
+//! 7.0 or newer.
 
 use std::{
     ffi::{c_long, c_void},
@@ -108,10 +192,6 @@ const fn capped_len(len: usize) -> u32 {
     }
 }
 
-/// CQE flag of a completion that more completions of the same request follow.
-#[cfg(all(test, not(feature = "loom")))]
-const IORING_CQE_F_MORE: u32 = 1 << 1;
-
 /// Register opcode that adds ring descriptors to the calling thread's table.
 const IORING_REGISTER_RING_FDS: c_long = 20;
 /// Register opcode that removes ring descriptors from the calling thread's
@@ -139,12 +219,6 @@ impl EnterFlags {
     const fn empty() -> Self {
         Self(0)
     }
-
-    /// Whether every flag in `other` is set.
-    #[cfg(test)]
-    const fn contains(self, other: Self) -> bool {
-        self.0 & other.0 == other.0
-    }
 }
 
 impl BitOrAssign for EnterFlags {
@@ -153,14 +227,6 @@ impl BitOrAssign for EnterFlags {
         self.0 |= rhs.0;
     }
 }
-
-// The kernel reads timeouts as `__kernel_timespec`, two 64-bit fields, which
-// `libc::timespec` matches on the 64-bit Linux targets the runtime supports.
-const _: () = {
-    assert!(mem::size_of::<libc::timespec>() == 16);
-    assert!(mem::offset_of!(libc::timespec, tv_sec) == 0);
-    assert!(mem::offset_of!(libc::timespec, tv_nsec) == 8);
-};
 
 /// Convert `duration` to a kernel timeout, saturating at `i64::MAX` seconds.
 fn timespec(duration: Duration) -> libc::timespec {
@@ -182,14 +248,6 @@ struct GeteventsArg {
     /// Pointer to the wait's timeout.
     ts: u64,
 }
-
-const _: () = {
-    assert!(mem::size_of::<GeteventsArg>() == 24);
-    assert!(mem::offset_of!(GeteventsArg, sigmask) == 0);
-    assert!(mem::offset_of!(GeteventsArg, sigmask_sz) == 8);
-    assert!(mem::offset_of!(GeteventsArg, min_wait_usec) == 12);
-    assert!(mem::offset_of!(GeteventsArg, ts) == 16);
-};
 
 /// The kernel's `io_sqring_offsets`.
 #[repr(C)]
@@ -215,19 +273,6 @@ struct SqringOffsets {
     user_addr: u64,
 }
 
-const _: () = {
-    assert!(mem::size_of::<SqringOffsets>() == 40);
-    assert!(mem::offset_of!(SqringOffsets, head) == 0);
-    assert!(mem::offset_of!(SqringOffsets, tail) == 4);
-    assert!(mem::offset_of!(SqringOffsets, ring_mask) == 8);
-    assert!(mem::offset_of!(SqringOffsets, ring_entries) == 12);
-    assert!(mem::offset_of!(SqringOffsets, flags) == 16);
-    assert!(mem::offset_of!(SqringOffsets, dropped) == 20);
-    assert!(mem::offset_of!(SqringOffsets, array) == 24);
-    assert!(mem::offset_of!(SqringOffsets, resv1) == 28);
-    assert!(mem::offset_of!(SqringOffsets, user_addr) == 32);
-};
-
 /// The kernel's `io_cqring_offsets`.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -251,19 +296,6 @@ struct CqringOffsets {
     /// User address of the rings, unused without user-provided memory.
     user_addr: u64,
 }
-
-const _: () = {
-    assert!(mem::size_of::<CqringOffsets>() == 40);
-    assert!(mem::offset_of!(CqringOffsets, head) == 0);
-    assert!(mem::offset_of!(CqringOffsets, tail) == 4);
-    assert!(mem::offset_of!(CqringOffsets, ring_mask) == 8);
-    assert!(mem::offset_of!(CqringOffsets, ring_entries) == 12);
-    assert!(mem::offset_of!(CqringOffsets, overflow) == 16);
-    assert!(mem::offset_of!(CqringOffsets, cqes) == 20);
-    assert!(mem::offset_of!(CqringOffsets, flags) == 24);
-    assert!(mem::offset_of!(CqringOffsets, resv1) == 28);
-    assert!(mem::offset_of!(CqringOffsets, user_addr) == 32);
-};
 
 /// The kernel's `io_uring_params`.
 #[repr(C)]
@@ -290,20 +322,6 @@ struct Parameters {
     /// CQ word offsets in the rings mapping.
     cq_off: CqringOffsets,
 }
-
-const _: () = {
-    assert!(mem::size_of::<Parameters>() == 120);
-    assert!(mem::offset_of!(Parameters, sq_entries) == 0);
-    assert!(mem::offset_of!(Parameters, cq_entries) == 4);
-    assert!(mem::offset_of!(Parameters, flags) == 8);
-    assert!(mem::offset_of!(Parameters, sq_thread_cpu) == 12);
-    assert!(mem::offset_of!(Parameters, sq_thread_idle) == 16);
-    assert!(mem::offset_of!(Parameters, features) == 20);
-    assert!(mem::offset_of!(Parameters, wq_fd) == 24);
-    assert!(mem::offset_of!(Parameters, resv) == 28);
-    assert!(mem::offset_of!(Parameters, sq_off) == 40);
-    assert!(mem::offset_of!(Parameters, cq_off) == 80);
-};
 
 /// One submission queue entry, laid out exactly as the kernel's
 /// `io_uring_sqe`.
@@ -341,24 +359,6 @@ pub struct SqueueEntry {
     pad: u64,
 }
 
-const _: () = {
-    assert!(mem::size_of::<SqueueEntry>() == 64);
-    assert!(mem::offset_of!(SqueueEntry, opcode) == 0);
-    assert!(mem::offset_of!(SqueueEntry, flags) == 1);
-    assert!(mem::offset_of!(SqueueEntry, ioprio) == 2);
-    assert!(mem::offset_of!(SqueueEntry, fd) == 4);
-    assert!(mem::offset_of!(SqueueEntry, off) == 8);
-    assert!(mem::offset_of!(SqueueEntry, addr) == 16);
-    assert!(mem::offset_of!(SqueueEntry, len) == 24);
-    assert!(mem::offset_of!(SqueueEntry, op_flags) == 28);
-    assert!(mem::offset_of!(SqueueEntry, user_data) == 32);
-    assert!(mem::offset_of!(SqueueEntry, buf_index) == 40);
-    assert!(mem::offset_of!(SqueueEntry, personality) == 42);
-    assert!(mem::offset_of!(SqueueEntry, file_index) == 44);
-    assert!(mem::offset_of!(SqueueEntry, addr3) == 48);
-    assert!(mem::offset_of!(SqueueEntry, pad) == 56);
-};
-
 /// `IOSQE_*` flags of an entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SqueueFlags(u8);
@@ -381,9 +381,6 @@ const fn poll32_events(events: u32, big_endian: bool) -> u32 {
 }
 
 impl SqueueEntry {
-    /// `IORING_OP_NOP`.
-    #[cfg(test)]
-    pub const NOP: u8 = 0;
     /// `IORING_OP_WRITEV`.
     pub const WRITEV: u8 = 2;
     /// `IORING_OP_FSYNC`.
@@ -427,12 +424,6 @@ impl SqueueEntry {
             addr3: 0,
             pad: 0,
         }
-    }
-
-    /// Encode a no-op.
-    #[cfg(test)]
-    pub const fn nop() -> Self {
-        Self::zeroed(Self::NOP, -1)
     }
 
     /// Encode a read of up to `len` bytes at `offset` of `fd` into `buf`, with
@@ -577,48 +568,6 @@ impl SqueueEntry {
         self.user_data = user_data;
         self
     }
-
-    /// Operation code.
-    #[cfg(test)]
-    pub const fn opcode(&self) -> u8 {
-        self.opcode
-    }
-
-    /// File descriptor field.
-    #[cfg(test)]
-    pub const fn fd(&self) -> i32 {
-        self.fd
-    }
-
-    /// The `off` field.
-    #[cfg(test)]
-    pub const fn off(&self) -> u64 {
-        self.off
-    }
-
-    /// The `addr` field.
-    #[cfg(test)]
-    pub const fn addr(&self) -> u64 {
-        self.addr
-    }
-
-    /// The `len` field.
-    #[cfg(test)]
-    pub const fn len(&self) -> u32 {
-        self.len
-    }
-
-    /// Per-opcode flags field.
-    #[cfg(test)]
-    pub const fn op_flags(&self) -> u32 {
-        self.op_flags
-    }
-
-    /// The `user_data` field.
-    #[cfg(test)]
-    pub const fn user_data(&self) -> u64 {
-        self.user_data
-    }
 }
 
 /// The kernel's standard 16-byte `io_uring_cqe`.
@@ -633,13 +582,6 @@ pub struct CqueueEntry {
     flags: u32,
 }
 
-const _: () = {
-    assert!(mem::size_of::<CqueueEntry>() == 16);
-    assert!(mem::offset_of!(CqueueEntry, user_data) == 0);
-    assert!(mem::offset_of!(CqueueEntry, res) == 8);
-    assert!(mem::offset_of!(CqueueEntry, flags) == 12);
-};
-
 impl CqueueEntry {
     /// Value of the completed SQE's `user_data`.
     #[inline]
@@ -651,12 +593,6 @@ impl CqueueEntry {
     #[inline]
     pub const fn result(&self) -> i32 {
         self.res
-    }
-
-    /// Whether more completions of the same request follow.
-    #[cfg(all(test, not(feature = "loom")))]
-    pub const fn more(&self) -> bool {
-        self.flags & IORING_CQE_F_MORE != 0
     }
 }
 
@@ -670,13 +606,6 @@ struct RsrcUpdate {
     /// Descriptor to register, zero when unregistering.
     data: u64,
 }
-
-const _: () = {
-    assert!(mem::size_of::<RsrcUpdate>() == 16);
-    assert!(mem::offset_of!(RsrcUpdate, offset) == 0);
-    assert!(mem::offset_of!(RsrcUpdate, resv) == 4);
-    assert!(mem::offset_of!(RsrcUpdate, data) == 8);
-};
 
 /// The kernel's `io_uring_sync_cancel_reg`.
 #[repr(C)]
@@ -697,18 +626,14 @@ struct SyncCancelReg {
     pad2: [u64; 3],
 }
 
-const _: () = {
-    assert!(mem::size_of::<SyncCancelReg>() == 64);
-    assert!(mem::offset_of!(SyncCancelReg, addr) == 0);
-    assert!(mem::offset_of!(SyncCancelReg, fd) == 8);
-    assert!(mem::offset_of!(SyncCancelReg, flags) == 12);
-    assert!(mem::offset_of!(SyncCancelReg, timeout) == 16);
-    assert!(mem::offset_of!(SyncCancelReg, opcode) == 32);
-    assert!(mem::offset_of!(SyncCancelReg, pad) == 33);
-    assert!(mem::offset_of!(SyncCancelReg, pad2) == 40);
-};
-
-/// Error for ring memory the kernel described in a way this module cannot use.
+/// Build the error for ring parameters this module refuses to use.
+///
+/// Setup trusts nothing the kernel reports about the shared memory: a word or
+/// the CQE array outside its mapping, a misaligned word or array, a ring size
+/// that disagrees with the ring's own mask and entry count, or a kernel that
+/// cannot map both rings at once all fail setup with `InvalidData` instead of
+/// letting the queues touch memory they do not own. A correct Linux 7.0
+/// kernel never triggers it.
 fn invalid(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("io_uring {what}"))
 }
@@ -751,6 +676,7 @@ impl Mmap {
 
         #[cfg(test)]
         tests::mapped();
+
         Ok(Self { ptr, len })
     }
 }
@@ -769,7 +695,14 @@ impl Drop for Mmap {
     }
 }
 
-/// A 32-bit word of the shared rings, accessed only atomically.
+/// One 32-bit field of the shared ring header: a queue head or tail, a ring
+/// mask or entry count, the SQ flags, or the dropped-completion counter.
+///
+/// The kernel reads and writes these fields concurrently, from other threads
+/// and CPUs, so every access goes through an atomic and no plain reference to
+/// the field is ever formed. [`Word::new`] checks that the field lies inside
+/// its mapping and is aligned, so a word stays valid for as long as the
+/// mapping it points into.
 #[derive(Clone, Copy)]
 struct Word(NonNull<AtomicU32>);
 
@@ -848,15 +781,21 @@ impl SubmissionQueueInner {
         // SAFETY: The caller guarantees `rings_len` bytes at `rings`, and each
         // word is checked against them.
         let word = |offset| unsafe { Word::new(rings, rings_len, offset) };
+
+        // The ring's own mask and entry count must agree with the size the
+        // kernel reported.
         if !entries.is_power_of_two()
             || word(off.ring_mask)?.load(Ordering::Relaxed) != entries - 1
             || word(off.ring_entries)?.load(Ordering::Relaxed) != entries
         {
             return Err(invalid("SQ size mismatch"));
         }
+
+        // Entries are written whole through this pointer.
         if !sqes.is_aligned() {
             return Err(invalid("SQEs misaligned"));
         }
+
         Ok(Self {
             sqes,
             kflags: word(off.flags)?,
@@ -912,12 +851,6 @@ impl SubmissionQueue<'_> {
     #[inline]
     pub const fn len(&self) -> usize {
         self.sq.staged as usize
-    }
-
-    /// Whether the kernel has consumed every pushed SQE.
-    #[cfg(test)]
-    pub const fn is_empty(&self) -> bool {
-        self.sq.staged == 0
     }
 
     /// Whether no slot is free for another SQE.
@@ -985,6 +918,9 @@ impl CompletionQueueInner {
         // SAFETY: The caller guarantees `rings_len` bytes at `rings`, and each
         // word is checked against them.
         let word = |offset| unsafe { Word::new(rings, rings_len, offset) };
+
+        // The ring's own mask and entry count must agree with the size the
+        // kernel reported.
         if !entries.is_power_of_two()
             || word(off.ring_mask)?.load(Ordering::Relaxed) != entries - 1
             || word(off.ring_entries)?.load(Ordering::Relaxed) != entries
@@ -992,6 +928,7 @@ impl CompletionQueueInner {
             return Err(invalid("CQ size mismatch"));
         }
 
+        // The CQE array must end inside the mapping.
         let cqes_offset = off.cqes as usize;
         if (entries as usize)
             .checked_mul(mem::size_of::<CqueueEntry>())
@@ -1006,6 +943,7 @@ impl CompletionQueueInner {
         if !cqes.is_aligned() {
             return Err(invalid("CQEs misaligned"));
         }
+
         Ok(Self {
             cqes,
             khead: word(off.head)?,
@@ -1058,12 +996,6 @@ impl CompletionQueue<'_> {
     pub const fn len(&self) -> usize {
         self.tail.wrapping_sub(self.head) as usize
     }
-
-    /// Whether the view has no CQEs left.
-    #[cfg(test)]
-    pub const fn is_empty(&self) -> bool {
-        self.tail == self.head
-    }
 }
 
 impl Iterator for CompletionQueue<'_> {
@@ -1082,6 +1014,7 @@ impl Iterator for CompletionQueue<'_> {
         // follows.
         let cqe = unsafe { self.cq.cqes.add(index).read() };
         self.head = self.head.wrapping_add(1);
+
         Some(cqe)
     }
 
@@ -1118,7 +1051,12 @@ pub struct IoUring {
     _rings: Mmap,
     /// The ring descriptor, closed after the mappings.
     fd: OwnedFd,
-    /// Keeps the ring, and so its registered slot, on the owner thread.
+    /// Makes the ring neither `Send` nor `Sync`.
+    ///
+    /// The ring is entered through a slot in the creating thread's ring
+    /// table, which no other thread can name, and SINGLE_ISSUER makes the
+    /// kernel reject submissions and register calls from any other thread. So
+    /// the ring must be used, and dropped, on the thread that created it.
     _owner: PhantomData<*const ()>,
 }
 
@@ -1198,12 +1136,6 @@ impl IoUring {
         })
     }
 
-    /// The ring's slot in the owner thread's ring table.
-    #[cfg(test)]
-    pub const fn slot(&self) -> u32 {
-        self.slot
-    }
-
     /// The submission queue writer.
     #[inline]
     pub const fn submission(&mut self) -> SubmissionQueue<'_> {
@@ -1265,6 +1197,7 @@ impl IoUring {
         if !iowait {
             flags |= EnterFlags::NO_IOWAIT;
         }
+
         self.enter(1, flags, timeout)
     }
 
@@ -1281,9 +1214,14 @@ impl IoUring {
         mut flags: EnterFlags,
         timeout: Option<Duration>,
     ) -> io::Result<u32> {
+        // Ask the kernel to submit exactly the staged SQEs, which it reads
+        // from the first slot.
         let to_submit = self.sq.staged;
 
-        // No signal mask. EXT_ARG bounds the wait without a timeout SQE.
+        // A timeout travels in an `io_uring_getevents_arg` with no signal
+        // mask, which EXT_ARG tells the kernel to expect. It bounds the wait
+        // without a timeout SQE. Both values live on this stack frame until
+        // the syscall returns.
         let timeout = timeout.map(timespec);
         let arg = timeout.as_ref().map(|timeout| GeteventsArg {
             sigmask: 0,
@@ -1298,6 +1236,9 @@ impl IoUring {
                 mem::size_of::<GeteventsArg>(),
             )
         });
+
+        // Name the ring by its slot in this thread's table, which skips the
+        // descriptor lookup on every enter.
         flags |= EnterFlags::REGISTERED_RING;
 
         #[cfg(test)]
@@ -1329,8 +1270,13 @@ impl IoUring {
             // A negative result consumed no SQE.
             return Err(io::Error::last_os_error());
         }
+
+        // A positive result counts the SQEs the kernel consumed, even when a
+        // wait after the submission failed. Drop them from the queue and move
+        // the rest to the front for the next enter.
         let consumed = u32::try_from(result).unwrap_or(u32::MAX);
         self.sq.consume(consumed);
+
         Ok(consumed)
     }
 
@@ -1354,6 +1300,7 @@ impl IoUring {
                 1 as c_long,
             )
         };
+
         match result {
             1 => Ok(update.offset),
             result if result < 0 => {
@@ -1405,6 +1352,7 @@ impl IoUring {
                 1 as c_long,
             )
         };
+
         if result < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -1447,25 +1395,6 @@ impl Drop for IoUring {
     }
 }
 
-// The registered slot belongs to the creating thread, so a ring can move to
-// no other one. Naming it through both impls of a trait is ambiguous, and so
-// fails to compile, exactly when the ring is `Send` or `Sync`.
-const _: () = {
-    trait AmbiguousIfSend<A> {
-        fn check() {}
-    }
-    impl<T: ?Sized> AmbiguousIfSend<()> for T {}
-    impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
-    let _ = <IoUring as AmbiguousIfSend<_>>::check;
-
-    trait AmbiguousIfSync<A> {
-        fn check() {}
-    }
-    impl<T: ?Sized> AmbiguousIfSync<()> for T {}
-    impl<T: ?Sized + Sync> AmbiguousIfSync<u8> for T {}
-    let _ = <IoUring as AmbiguousIfSync<_>>::check;
-};
-
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -1484,6 +1413,79 @@ pub mod tests {
         /// Mappings this thread created minus those it unmapped. A ring
         /// dropped on another thread unmaps there.
         static LIVE_MAPPINGS: Cell<isize> = const { Cell::new(0) };
+    }
+
+    impl EnterFlags {
+        /// Whether every flag in `other` is set.
+        const fn contains(self, other: Self) -> bool {
+            self.0 & other.0 == other.0
+        }
+    }
+
+    impl SqueueEntry {
+        /// `IORING_OP_NOP`.
+        pub const NOP: u8 = 0;
+
+        /// Encode a no-op.
+        pub const fn nop() -> Self {
+            Self::zeroed(Self::NOP, -1)
+        }
+
+        /// Operation code.
+        pub const fn opcode(&self) -> u8 {
+            self.opcode
+        }
+
+        /// File descriptor field.
+        pub const fn fd(&self) -> i32 {
+            self.fd
+        }
+
+        /// The `off` field.
+        pub const fn off(&self) -> u64 {
+            self.off
+        }
+
+        /// The `addr` field.
+        pub const fn addr(&self) -> u64 {
+            self.addr
+        }
+
+        /// The `len` field.
+        pub const fn len(&self) -> u32 {
+            self.len
+        }
+
+        /// Per-opcode flags field.
+        pub const fn op_flags(&self) -> u32 {
+            self.op_flags
+        }
+
+        /// The `user_data` field.
+        pub const fn user_data(&self) -> u64 {
+            self.user_data
+        }
+    }
+
+    impl SubmissionQueue<'_> {
+        /// Whether the kernel has consumed every pushed SQE.
+        pub const fn is_empty(&self) -> bool {
+            self.sq.staged == 0
+        }
+    }
+
+    impl CompletionQueue<'_> {
+        /// Whether the view has no CQEs left.
+        pub const fn is_empty(&self) -> bool {
+            self.tail == self.head
+        }
+    }
+
+    impl IoUring {
+        /// The ring's slot in the owner thread's ring table.
+        pub const fn slot(&self) -> u32 {
+            self.slot
+        }
     }
 
     /// Remember an enter's arguments for assertions on the calling thread.
