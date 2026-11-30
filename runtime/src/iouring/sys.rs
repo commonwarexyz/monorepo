@@ -114,10 +114,11 @@
 //! Shared ring words are accessed only through atomics. SQE slots are written
 //! whole through raw pointers and CQEs are copied out by value, so no
 //! reference to a kernel-owned entry is ever formed. The CQ reader takes one
-//! acquire load of the CQ tail per view. If the view consumed any CQEs, it
-//! returns exactly their slots with one release store of the head when it
-//! drops. The queue views borrow the ring, so safe code cannot keep one past
-//! the mappings it points into.
+//! acquire load of the CQ tail per view and consumes each CQE as it yields
+//! it. If any CQEs were consumed since the head was last returned to the
+//! kernel, the view returns exactly their slots with one release store of
+//! the head when it drops. The queue views borrow the ring, so safe code
+//! cannot keep one past the mappings it points into.
 //!
 //! # Ownership
 //!
@@ -839,7 +840,7 @@ impl SubmissionQueueInner {
     fn consume(&mut self, consumed: u32) {
         assert!(
             consumed <= self.staged,
-            "kernel consumed {consumed} of {} SQEs",
+            "the kernel must consume at most the {} staged SQEs, not {consumed}",
             self.staged
         );
         let rest = self.staged - consumed;
@@ -899,7 +900,10 @@ impl SubmissionQueue<'_> {
         let sq = &mut *self.sq;
 
         // The bound also shows the increment below cannot overflow.
-        assert!(sq.staged < sq.entries, "submission queue is full");
+        assert!(
+            sq.staged < sq.entries,
+            "the submission queue must have a free slot"
+        );
 
         // SAFETY: The slot after the staged SQEs is below the slot count. The
         // kernel reads SQEs only during an enter, so it is not in use.
@@ -922,6 +926,9 @@ struct CompletionQueueInner {
     mask: u32,
     /// Count of CQEs consumed.
     head: u32,
+    /// The head last stored for the kernel, which lags `head` until a view
+    /// drops.
+    published: u32,
 }
 
 impl CompletionQueueInner {
@@ -973,6 +980,7 @@ impl CompletionQueueInner {
             koverflow: word(off.overflow)?,
             mask: entries - 1,
             head: 0,
+            published: 0,
         })
     }
 
@@ -982,11 +990,7 @@ impl CompletionQueueInner {
         // The acquire load orders the kernel's writes of every CQE before the
         // tail ahead of reading them.
         let tail = self.ktail.load(Ordering::Acquire);
-        CompletionQueue {
-            head: self.head,
-            tail,
-            cq: self,
-        }
+        CompletionQueue { tail, cq: self }
     }
 
     /// Number of completions the kernel dropped because it could not hold
@@ -1001,13 +1005,12 @@ impl CompletionQueueInner {
 
 /// A view of the CQEs posted when it was created.
 ///
-/// Iterating copies each CQE out. Dropping the view returns the slots of the
-/// CQEs it yielded to the kernel.
+/// Iterating copies each CQE out and consumes it, so no later view yields it
+/// again, even if this one is leaked. Dropping the view returns the slots of
+/// every CQE consumed since the head was last returned to the kernel.
 pub struct CompletionQueue<'a> {
     /// Reader state, borrowed for the view's lifetime.
     cq: &'a mut CompletionQueueInner,
-    /// Count of the next CQE to yield.
-    head: u32,
     /// Count past the last CQE posted when the view was created.
     tail: u32,
 }
@@ -1016,7 +1019,7 @@ impl CompletionQueue<'_> {
     /// Number of CQEs left in the view.
     #[inline]
     pub const fn len(&self) -> usize {
-        self.tail.wrapping_sub(self.head) as usize
+        self.tail.wrapping_sub(self.cq.head) as usize
     }
 }
 
@@ -1025,17 +1028,17 @@ impl Iterator for CompletionQueue<'_> {
 
     #[inline]
     fn next(&mut self) -> Option<CqueueEntry> {
-        if self.head == self.tail {
+        let cq = &mut *self.cq;
+        if cq.head == self.tail {
             return None;
         }
-        let index = (self.head & self.cq.mask) as usize;
+        let index = (cq.head & cq.mask) as usize;
 
         // SAFETY: `index` is below the slot count. The acquire load of the
         // tail ordered the kernel's write of this CQE before this read, and
-        // the kernel does not reuse the slot until the head store that
-        // follows.
-        let cqe = unsafe { self.cq.cqes.add(index).read() };
-        self.head = self.head.wrapping_add(1);
+        // the kernel does not reuse the slot until a later head store.
+        let cqe = unsafe { cq.cqes.add(index).read() };
+        cq.head = cq.head.wrapping_add(1);
 
         Some(cqe)
     }
@@ -1049,11 +1052,12 @@ impl Iterator for CompletionQueue<'_> {
 impl Drop for CompletionQueue<'_> {
     #[inline]
     fn drop(&mut self) {
-        if self.head != self.cq.head {
+        let cq = &mut *self.cq;
+        if cq.head != cq.published {
             // The release store orders every CQE read before it ahead of the
             // kernel's reuse of the slot.
-            self.cq.khead.store(self.head, Ordering::Release);
-            self.cq.head = self.head;
+            cq.khead.store(cq.head, Ordering::Release);
+            cq.published = cq.head;
         }
     }
 }
@@ -1365,6 +1369,12 @@ impl IoUring {
     /// `user_data` can still be cancelled, for example because it completed, a
     /// wake already claimed it, or its SQE is still only staged, and with
     /// `EINTR` when a signal interrupts the wait for a running target.
+    ///
+    /// The call waits without a timeout until the target can no longer run,
+    /// so it suits targets the kernel removes without running them, such as a
+    /// queued ring futex wait. A target already running, for example on an
+    /// io-wq worker, keeps the call waiting until it finishes, which a
+    /// blocking operation may never do.
     pub fn register_sync_cancel(&self, user_data: u64) -> io::Result<()> {
         let cancel = SyncCancelReg {
             addr: user_data,
@@ -1504,7 +1514,7 @@ pub mod tests {
     impl CompletionQueue<'_> {
         /// Whether the view has no CQEs left.
         pub const fn is_empty(&self) -> bool {
-            self.tail == self.head
+            self.tail == self.cq.head
         }
     }
 
@@ -1567,6 +1577,27 @@ pub mod tests {
     /// kernel that dropped that many completions does.
     pub fn set_overflow(ring: &mut IoUring, count: u32) {
         ring.cq.koverflow.store(count, Ordering::Relaxed);
+    }
+
+    /// The shared SQ head and tail of `ring`.
+    fn sq_cursors(ring: &IoUring) -> (u32, u32) {
+        // Every ring reports the same SQ word offsets, so a scratch setup
+        // gives this ring's.
+        let mut params = Parameters::default();
+        // SAFETY: `params` is a writable `io_uring_params`, which the kernel
+        // reads and fills during the call.
+        let fd = unsafe { libc::syscall(libc::SYS_io_uring_setup, 1 as c_long, &raw mut params) };
+        assert!(fd >= 0, "{}", io::Error::last_os_error());
+        // SAFETY: The kernel returned a new descriptor that nothing else owns.
+        drop(unsafe { OwnedFd::from_raw_fd(fd as RawFd) });
+
+        // SAFETY: The rings mapping spans `len` bytes for as long as `ring`
+        // is borrowed.
+        let word = |offset| unsafe { Word::new(ring._rings.ptr, ring._rings.len, offset) };
+        (
+            word(params.sq_off.head).unwrap().load(Ordering::Relaxed),
+            word(params.sq_off.tail).unwrap().load(Ordering::Relaxed),
+        )
     }
 
     /// Fail the next mapping at `offset` on this thread.
@@ -1652,7 +1683,7 @@ pub mod tests {
                 .store(start, Ordering::Relaxed);
             self.word(params.cq_off.tail)
                 .store(start, Ordering::Relaxed);
-            cq.head = start;
+            (cq.head, cq.published) = (start, start);
         }
 
         /// Fetch `count` SQEs from the first slot, as the kernel does on a
@@ -1830,7 +1861,7 @@ pub mod tests {
     /// slot.
     #[commonware_macros::test_group("miri")]
     #[test]
-    #[should_panic(expected = "submission queue is full")]
+    #[should_panic(expected = "the submission queue must have a free slot")]
     fn test_sq_push_rejects_a_full_queue() {
         let mut fake = FakeRing::new();
         push(&mut fake.sq, 0..=u64::from(SQ_ENTRIES));
@@ -1840,16 +1871,17 @@ pub mod tests {
     /// before the writer can reuse a staged slot.
     #[commonware_macros::test_group("miri")]
     #[test]
-    #[should_panic(expected = "kernel consumed 2 of 1 SQEs")]
+    #[should_panic(expected = "must consume at most the 1 staged SQEs, not 2")]
     fn test_sq_rejects_overconsumption() {
         let mut fake = FakeRing::new();
         push(&mut fake.sq, [1]);
         fake.sq.consume(2);
     }
 
-    /// A view yields the CQEs posted before it was created and returns
-    /// exactly the slots it yielded, and the reader reports the kernel's count
-    /// of dropped completions.
+    /// A view yields the CQEs posted before it was created, no later view
+    /// yields them again, and the slots of every consumed CQE return to the
+    /// kernel when a view drops, also after a leaked view. The reader reports
+    /// the kernel's count of dropped completions.
     #[commonware_macros::test_group("miri")]
     #[test]
     fn test_cq_returns_the_consumed_prefix() {
@@ -1883,6 +1915,27 @@ pub mod tests {
         assert_eq!(rest, [(4, 0), (5, -libc::EAGAIN)]);
         assert_eq!(ring.cq_head(), 2);
         assert!(cq.completion().is_empty());
+
+        // A leaked view still consumes what it yielded, and the next view
+        // returns those slots along with its own.
+        for user_data in 6..=8 {
+            ring.post(user_data, 0);
+        }
+        let mut view = cq.completion();
+        assert_eq!(view.next().map(|cqe| cqe.user_data()), Some(6));
+        mem::forget(view);
+        assert_eq!(ring.cq_head(), 2);
+        let rest: Vec<_> = cq.completion().map(|cqe| cqe.user_data()).collect();
+        assert_eq!(rest, [7, 8]);
+        assert_eq!(ring.cq_head(), 5);
+
+        // A view that yields nothing still returns a leaked view's slots.
+        ring.post(9, 0);
+        let mut view = cq.completion();
+        view.next();
+        mem::forget(view);
+        drop(cq.completion());
+        assert_eq!(ring.cq_head(), 6);
 
         // The overflow counter reports what the kernel dropped, read from the
         // word the layout names.
@@ -2084,6 +2137,10 @@ pub mod tests {
             let consumed = rejected + 1;
             assert_eq!(ring.submit().unwrap(), consumed);
             assert_eq!(ring.submission().len(), 4 - consumed as usize);
+
+            // With SQ_REWIND, neither the kernel nor the writer moved the
+            // shared SQ head or tail.
+            assert_eq!(sq_cursors(&ring), (0, 0));
             let mut completed: Vec<_> = ring
                 .completion()
                 .map(|cqe| (cqe.user_data(), cqe.result()))
@@ -2098,12 +2155,74 @@ pub mod tests {
             unsafe { ring.submission().push(&nop(5)) };
             assert_eq!(ring.submit().unwrap(), 5 - consumed);
             assert!(ring.submission().is_empty());
+            assert_eq!(sq_cursors(&ring), (0, 0));
 
             // Each of them completes once.
             let mut completed: Vec<_> = ring.completion().map(|cqe| cqe.user_data()).collect();
             completed.sort_unstable();
             assert_eq!(completed, (u64::from(consumed) + 1..=5).collect::<Vec<_>>());
         }
+    }
+
+    /// A vectored send to a socket whose peer has closed fails with `EPIPE`
+    /// and raises no `SIGPIPE`.
+    #[test]
+    fn test_send_vectored_to_a_closed_peer_raises_no_sigpipe() {
+        // Block SIGPIPE on this thread, which submits the send, so the kernel
+        // queues a raised SIGPIPE here instead of discarding it as ignored.
+        let mut set = mem::MaybeUninit::<libc::sigset_t>::uninit();
+        let mut old = mem::MaybeUninit::<libc::sigset_t>::uninit();
+        // SAFETY: Both pointers refer to signal sets owned by this frame.
+        let set = unsafe {
+            assert_eq!(libc::sigemptyset(set.as_mut_ptr()), 0);
+            assert_eq!(libc::sigaddset(set.as_mut_ptr(), libc::SIGPIPE), 0);
+            assert_eq!(
+                libc::pthread_sigmask(libc::SIG_BLOCK, set.as_ptr(), old.as_mut_ptr()),
+                0
+            );
+            set.assume_init()
+        };
+
+        // Close the peer, then send two buffers to it.
+        let (left, right) = std::os::unix::net::UnixStream::pair().unwrap();
+        drop(right);
+        let (first, second) = (*b"abc", *b"de");
+        let iovecs = [
+            libc::iovec {
+                iov_base: first.as_ptr().cast_mut().cast(),
+                iov_len: first.len(),
+            },
+            libc::iovec {
+                iov_base: second.as_ptr().cast_mut().cast(),
+                iov_len: second.len(),
+            },
+        ];
+        let mut ring = IoUring::new(4).unwrap();
+        let send = SqueueEntry::send_vectored(left.as_raw_fd(), iovecs.as_ptr(), 2);
+        // SAFETY: The socket, the iovecs, and the buffers outlive the wait for
+        // the send's completion below.
+        unsafe { ring.submission().push(&send.with_user_data(1)) };
+        assert_eq!(ring.submit_and_wait(None, true).unwrap(), 1);
+        let results: Vec<_> = ring.completion().map(|cqe| cqe.result()).collect();
+
+        // Take a pending SIGPIPE, if any, before restoring the mask, so a
+        // failure cannot kill the test process.
+        let timeout = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `set` and `timeout` are valid, the null info pointer is
+        // allowed, and `old` was filled by the first `pthread_sigmask`.
+        let raised = unsafe {
+            let raised = libc::sigtimedwait(&raw const set, ptr::null_mut(), &raw const timeout);
+            libc::pthread_sigmask(libc::SIG_SETMASK, old.as_ptr(), ptr::null_mut());
+            raised == libc::SIGPIPE
+        };
+
+        // The kernel accepted the flag and ran the write, which found the
+        // peer gone without raising SIGPIPE.
+        assert_eq!(results, [-libc::EPIPE]);
+        assert!(!raised, "the send raised SIGPIPE");
     }
 
     /// A wait that times out after a positive submission reports the

@@ -1599,11 +1599,20 @@ mod tests {
         let mut request = Request::Send(make_send_request());
         assert!(request.on_cqe(ACTIVE, -libc::EAGAIN).is_none());
 
-        // Vectored progress crosses a chunk boundary before completing.
+        // A vectored send is encoded as a socket write that cannot raise
+        // SIGPIPE.
         let mut send = make_send_request();
         let mut bufs = IoBufs::from(IoBuf::from(b"abc"));
         bufs.append(IoBuf::from(b"de"));
         send.write = bufs.into();
+        let sqe = send.build_sqe();
+        let expected = SqueueEntry::send_vectored(sqe.fd(), std::ptr::null(), 0);
+        assert_eq!(
+            (sqe.opcode(), sqe.op_flags()),
+            (expected.opcode(), expected.op_flags())
+        );
+
+        // Vectored progress crosses a chunk boundary before completing.
         let mut request = Request::Send(send);
         assert!(request.on_cqe(ACTIVE, 3).is_none());
         assert!(matches!(
