@@ -70,8 +70,17 @@
 //! until the call returns. Wide work runs on any worker and is offered first to the group homed in
 //! the caller's domain.
 //!
-//! A caller outside any `ThreadPool` may be restricted to the group's home domain for the call,
-//! within its current mask. It requests its original mask back on return or unwind.
+//! A caller whose domain has no home, or is unknown, is offered the group it last used on the same
+//! strategy. Wide work is offered there first, and Local work goes there when no group has fewer
+//! calls and jobs in flight. Its next call then reuses the cache that group's workers filled for
+//! it.
+//!
+//! A caller outside any `ThreadPool` may be restricted to a home domain, within its current mask,
+//! and requests its original mask back on return or unwind. A Local call restricts a caller
+//! outside its group's home to that home. A Wide call restricts its caller to the home of the group
+//! it offers the work to first, even when the caller already runs there, because the worker that
+//! finishes the work wakes the caller, and a wake-up from another domain could otherwise move it
+//! there.
 //!
 //! # Spawned jobs
 //!
@@ -122,7 +131,7 @@
 //! A pool's workers keep the mask of the thread that creates the pool, and its groups are sized
 //! from that mask. To share a host between pools, create each pool from a thread pinned to the
 //! CPUs meant for it. A pool created from inside a job or a strategy call gets only the CPUs that
-//! thread was kept to. On a homed worker, or during a call that moved its caller, that is one
+//! thread was kept to. On a homed worker, or during a call that restricted its caller, that is one
 //! domain, and on a floating worker it is the CPUs outside the homes.
 
 use crate::ThreadPool;
@@ -629,8 +638,20 @@ impl Group {
     }
 }
 
+/// The next identity for a [`Groups`], which keys the per-thread record in [`LAST_GROUP`].
+static NEXT_GROUPS_ID: AtomicU64 = AtomicU64::new(0);
+
+std::thread_local! {
+    /// The [`Groups`] the calling thread last placed work on from outside its pool, and the group
+    /// it used.
+    static LAST_GROUP: std::cell::Cell<Option<(u64, usize)>> = const { std::cell::Cell::new(None) };
+}
+
 /// The groups a strategy splits the workers of its pool into.
 pub(crate) struct Groups {
+    /// Distinguishes these groups from those of other strategies in [`LAST_GROUP`].
+    id: u64,
+
     /// The strategy's pool.
     pool: ThreadPool,
 
@@ -773,6 +794,7 @@ impl Groups {
             .map(|&width| Group::new(width, full))
             .collect();
         Self {
+            id: NEXT_GROUPS_ID.fetch_add(1, Ordering::Relaxed),
             pool,
             groups,
             ticks: AtomicU64::new(1),
@@ -1051,9 +1073,9 @@ impl Groups {
     }
 
     /// Claims every group for a call that may run on any of them. The lease names the group homed
-    /// in the calling thread's domain, or the first group, so the caller can offer its work there
-    /// first. Any worker may take the call's work. A tracked lease counts it on every group until
-    /// the call finishes.
+    /// in the calling thread's domain, or else the group the thread last used on these groups, or
+    /// else the first group, so the caller can offer its work there first. Any worker may take the
+    /// call's work. A tracked lease counts it on every group until the call finishes.
     pub(crate) fn wide(self: &Arc<Self>) -> Lease {
         let domain = self.current_domain();
         if !self.must_track(|| domain) {
@@ -1069,7 +1091,8 @@ impl Groups {
         for group in &self.groups {
             group.state.lock().claim(tick, submitter);
         }
-        Lease::tracked(self, submitter, home.unwrap_or(0), true)
+        let near = home.or_else(|| self.last_used()).unwrap_or(0);
+        Lease::tracked(self, submitter, near, true)
     }
 
     /// Claims an existing placement's group without changing its home.
@@ -1084,20 +1107,42 @@ impl Groups {
     }
 
     /// Claims a group for a caller without a usable home, preferring groups that can take Local
-    /// work, then fewer calls and jobs in flight to limit contention, then the least recent claim.
-    /// Recency steers fallback work away from groups whose callers were recently active.
+    /// work, then fewer calls and jobs in flight to limit contention, then the group the calling
+    /// thread last used on these groups, then the least recent claim. The last group keeps a
+    /// caller on the cache its earlier work filled, and recency otherwise steers fallback work away
+    /// from groups whose callers were recently active.
     pub(crate) fn least_loaded(self: &Arc<Self>) -> Lease {
         if self.groups.len() == 1 {
             return self.lease(0);
         }
+        let last = self.last_used();
         let index = (0..self.groups.len())
             .min_by_key(|&index| {
                 let group = &self.groups[index];
                 let state = group.state.lock();
-                (!group.placeable(), state.in_flight(), state.last_used)
+                (
+                    !group.placeable(),
+                    state.in_flight(),
+                    last != Some(index),
+                    state.last_used,
+                )
             })
             .expect("a strategy must have at least one group");
         self.lease(index)
+    }
+
+    /// Records `group` as the group the calling thread last used on these groups. A thread keeps
+    /// one record, for the groups it used most recently.
+    pub(crate) fn remember(&self, group: usize) {
+        LAST_GROUP.with(|cell| cell.set(Some((self.id, group))));
+    }
+
+    /// The group the calling thread last used on these groups, if it has used them since it last
+    /// used other groups.
+    fn last_used(&self) -> Option<usize> {
+        LAST_GROUP
+            .with(std::cell::Cell::get)
+            .and_then(|(id, group)| (id == self.id).then_some(group))
     }
 
     /// Whether a claim must be tracked. A claim is tracked when the strategy has several groups or
@@ -1106,23 +1151,30 @@ impl Groups {
         self.groups.len() > 1 || domain().is_some()
     }
 
-    /// Requests placement in the home domain of `group`, within the caller's current mask. A
-    /// successful change returns a guard that requests the original mask on drop. Workers of any
-    /// `ThreadPool` and callers already in the home domain keep their masks.
+    /// [`Self::hold`] for a caller outside the home domain of `group`. A caller already in that
+    /// domain keeps its mask.
+    pub(crate) fn nudge(&self, group: usize) -> Option<Restore> {
+        let home = *self.groups[group].home.get()?;
+        if self.current_domain() == Some(home) {
+            return None;
+        }
+        self.hold(group)
+    }
+
+    /// Requests placement in the home domain of `group`, within the caller's current mask, also
+    /// when the caller already runs there. A successful change returns a guard that requests the
+    /// original mask on drop. Workers of any `ThreadPool` keep their masks.
     ///
     /// Threads created by the caller while the guard is held inherit its current mask and may
     /// remain restricted after the guard drops. The restored mask is written explicitly, so the
     /// caller keeps the limits described under Platform limits in the [module docs](self).
     #[cfg(all(target_os = "linux", not(miri)))]
-    pub(crate) fn nudge(&self, group: usize) -> Option<Restore> {
+    pub(crate) fn hold(&self, group: usize) -> Option<Restore> {
         if crate::rayon::current_thread_index().is_some() {
             return None;
         }
         let (topology, _) = self.affinity.as_ref()?;
         let home = *self.groups[group].home.get()?;
-        if self.current_domain() == Some(home) {
-            return None;
-        }
         let original = thread_affinity()?;
         let (mask, count) = topology.domains[usize::from(home)].within(&original);
         if count == 0 || !set_thread_affinity(&mask) {
@@ -1131,9 +1183,9 @@ impl Groups {
         Some(Restore(original))
     }
 
-    /// Never moves the caller where no topology exists.
+    /// Never restricts the caller where no topology exists.
     #[cfg(not(all(target_os = "linux", not(miri))))]
-    pub(crate) const fn nudge(&self, group: usize) -> Option<Restore> {
+    pub(crate) const fn hold(&self, group: usize) -> Option<Restore> {
         let _ = group;
         None
     }
@@ -1488,6 +1540,64 @@ mod tests {
                 .all(|g| g.state.lock().in_flight() == 0)
         );
         Groups::fake_domain(None);
+    }
+
+    /// A caller whose domain has no home offers Wide work first to the group it last used on these
+    /// groups. A record left on other groups does not count, and a home in the caller's domain
+    /// still comes first.
+    #[test]
+    fn wide_offers_homeless_caller_its_last_group() {
+        let groups = synthetic(&[2, 2]);
+
+        // Home group 0 in domain 0 and group 1 in domain 1.
+        Groups::fake_domain(Some(0));
+        drop(groups.local().unwrap());
+        Groups::fake_domain(Some(1));
+        drop(groups.local().unwrap());
+
+        // From a domain without a home, the work goes first to the first group until the caller
+        // has used these groups.
+        Groups::fake_domain(Some(2));
+        let other = synthetic(&[2, 2]);
+        other.remember(1);
+        assert_eq!(
+            groups.wide().group(),
+            0,
+            "a record of other groups must not count"
+        );
+        groups.remember(1);
+        assert_eq!(groups.wide().group(), 1);
+
+        // The home in the caller's domain outranks the record.
+        Groups::fake_domain(Some(0));
+        assert_eq!(groups.wide().group(), 0);
+        Groups::fake_domain(None);
+    }
+
+    /// Among the groups with the fewest calls and jobs in flight, a caller without a usable home
+    /// takes the group it last used on these groups ahead of the least recently claimed one. A
+    /// busier last group, or a record of other groups, leaves the choice to load and recency.
+    #[test]
+    fn least_loaded_prefers_last_group_among_least_loaded() {
+        let groups = synthetic(&[2, 2]);
+        Groups::fake_domain(None);
+
+        // Without a record the tie goes to the first group, which is now the more recent.
+        assert_eq!(groups.least_loaded().group(), 0);
+
+        // The record outranks recency.
+        groups.remember(0);
+        assert_eq!(groups.least_loaded().group(), 0);
+
+        // A call in flight on the last group sends the next caller to the idle one.
+        let busy = groups.lease(0);
+        assert_eq!(groups.least_loaded().group(), 1);
+        drop(busy);
+
+        // A record of other groups leaves the choice to recency, which now favors group 0.
+        let other = synthetic(&[2, 2]);
+        other.remember(1);
+        assert_eq!(groups.least_loaded().group(), 0);
     }
 
     /// A root prefers waking its submitter's home group while it has only that submitter's
@@ -2431,6 +2541,67 @@ mod tests {
             assert!(!moved);
             assert_eq!(before, after);
             drop(lease);
+        }
+
+        /// A hold restricts a caller even when it already runs in the group's home domain, and
+        /// dropping it restores the caller's mask.
+        #[test]
+        fn hold_restricts_caller_already_home() {
+            let Some((groups, lease, _, b)) = homed() else {
+                return;
+            };
+            let original = allowed_cpus();
+            Groups::fake_domain(groups.affinity.unwrap().0.domain_of(b[0]));
+            assert!(groups.nudge(lease.group()).is_none());
+            let hold = groups.hold(lease.group());
+            Groups::fake_domain(None);
+            assert!(hold.is_some());
+            assert_eq!(allowed_cpus(), b);
+            drop(hold);
+            assert_eq!(allowed_cpus(), original);
+            drop(lease);
+        }
+
+        /// A strategy call from outside the pool that runs on the whole pool waits in the home of
+        /// the group it offers the work to first, also from inside that home, and gets its mask
+        /// back when the call returns.
+        #[test]
+        fn wide_call_holds_caller_in_home() {
+            let Some((topology, a, b)) = split_topology() else {
+                return;
+            };
+            let groups = Arc::new(
+                Groups::build_in(
+                    Some(topology),
+                    ThreadPoolBuilder::new(NZUsize!(2 * a.len())),
+                )
+                .unwrap(),
+            );
+
+            // Home a group in each domain.
+            for cpu in [a[0], b[0]] {
+                Groups::fake_domain(topology.domain_of(cpu));
+                drop(groups.local().expect("each domain must take a home"));
+            }
+
+            // A call site's first join runs on the whole pool. One closure records the caller's
+            // CPUs from a worker.
+            let strategy = crate::Rayon::with_groups(Arc::clone(&groups));
+            let caller = std::fs::read_link("/proc/thread-self").expect("thread-self must resolve");
+            let original = allowed_cpus();
+            Groups::fake_domain(topology.domain_of(b[0]));
+            let (during, placement) = strategy.join(
+                || cpus_of(&caller),
+                || strategy.groups.pool().current_placement(),
+            );
+            Groups::fake_domain(None);
+
+            assert!(
+                matches!(placement, Some(crate::rayon::Placement::Wide { .. })),
+                "a call site's first join must run on the whole pool"
+            );
+            assert_eq!(during, b);
+            assert_eq!(allowed_cpus(), original);
         }
 
         /// The CPUs the thread at `task`, a `/proc/thread-self` target, may use.

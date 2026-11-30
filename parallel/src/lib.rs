@@ -1721,7 +1721,7 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
             // Resolve where the body runs, holding a lease on the groups it uses until the body
             // returns.
             let mut lease = None;
-            let mut nudge = None;
+            let mut restore = None;
             let placement = match own {
                 Some(placement) => placement,
                 None if body == Body::Caller || plan.execution == policy::RunExecution::Serial => {
@@ -1730,18 +1730,23 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                 None => {
                     // A Local body first tries to use or establish a home in the caller's domain,
                     // then falls back to the least loaded full-width group. Only a strategy with
-                    // several groups places a body on the whole pool.
+                    // several groups places a body on the whole pool. The caller waits in the
+                    // home of the group its work goes to, and its next call without a home starts
+                    // from that group.
                     if plan.placement == policy::Placement::Local {
                         let local = self
                             .groups
                             .local()
                             .unwrap_or_else(|| self.groups.least_loaded());
-                        nudge = self.groups.nudge(local.group());
+                        restore = self.groups.nudge(local.group());
+                        self.groups.remember(local.group());
                         let placement = rayon::Placement::Local(local.group());
                         lease = Some(local);
                         placement
                     } else {
                         let wide = self.groups.wide();
+                        restore = self.groups.hold(wide.group());
+                        self.groups.remember(wide.group());
                         let placement = rayon::Placement::Wide { near: wide.group() };
                         lease = Some(wide);
                         placement
@@ -1754,7 +1759,7 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
             let start = plan.measure.then(Instant::now);
             let (result, busy) = {
                 // The guard requests the caller's original mask when the body returns or unwinds.
-                let _nudge = nudge;
+                let _restore = restore;
                 match plan.execution {
                     policy::RunExecution::Parallel if plan.measure => {
                         let (result, busy) =
@@ -1936,6 +1941,7 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                         None => {
                             let (lease, admitted) = self.groups.root();
                             let group = lease.group();
+                            self.groups.remember(group);
                             let wide = rayon::Placement::Wide { near: group };
                             if admitted
                                 && self.groups.groups().len() > 1
