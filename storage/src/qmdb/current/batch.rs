@@ -450,8 +450,8 @@ where
     /// # Errors
     ///
     /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain, an unapplied
-    /// ancestor was dropped, or `db` was reopened at a state older than one an earlier merkleize
-    /// in this batch's chain ran against.
+    /// ancestor was dropped, or `db` is at a state older than one an earlier merkleize in this
+    /// batch's chain ran against.
     ///
     /// # Panics
     ///
@@ -537,8 +537,8 @@ where
     /// # Errors
     ///
     /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain, an unapplied
-    /// ancestor was dropped, or `db` was reopened at a state older than one an earlier merkleize
-    /// in this batch's chain ran against.
+    /// ancestor was dropped, or `db` is at a state older than one an earlier merkleize in this
+    /// batch's chain ran against.
     ///
     /// # Panics
     ///
@@ -611,8 +611,8 @@ where
     /// # Errors
     ///
     /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain, an unapplied
-    /// ancestor was dropped, or `db` was reopened at a state older than one an earlier merkleize
-    /// in this batch's chain ran against.
+    /// ancestor was dropped, or `db` is at a state older than one an earlier merkleize in this
+    /// batch's chain ran against.
     pub async fn merkleize<E, C, I>(
         self,
         db: &super::db::Db<F, E, C, I, H, update::Unordered<K, V>, N, S>,
@@ -674,8 +674,8 @@ where
     /// # Errors
     ///
     /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain, an unapplied
-    /// ancestor was dropped, or `db` was reopened at a state older than one an earlier merkleize
-    /// in this batch's chain ran against.
+    /// ancestor was dropped, or `db` is at a state older than one an earlier merkleize in this
+    /// batch's chain ran against.
     pub async fn merkleize<E, C, I>(
         self,
         db: &super::db::Db<F, E, C, I, H, update::Ordered<K, V>, N, S>,
@@ -997,8 +997,9 @@ impl<'a, const N: usize> BitmapView<'a, N> {
     }
 
     /// Drop the overlays `apply_batch` has already applied to the DB's bitmap. Returns `None` when
-    /// the oldest remaining overlay was not built on the DB's bitmap. A bounded reopen at an
-    /// ancestor state removed an applied overlay from under it, so reads would mix two bitmaps.
+    /// the oldest remaining overlay was not built on the DB's bitmap, because the DB is at a state
+    /// older than the one an earlier merkleize trimmed against (for example after a bounded reopen
+    /// at an ancestor). Reads would then mix two bitmaps.
     fn trim_committed(mut self) -> Option<Self> {
         let committed = self.committed.len();
         self.overlays.retain(|overlay| overlay.len > committed);
