@@ -2453,10 +2453,8 @@ impl<E: Context, V: CodecShared> Journal<E, V> {
     /// Capture an owned snapshot ([`Reader`]) over the current journal. Bounds are frozen at
     /// creation, and the snapshot stays readable across concurrent appends and prunes.
     ///
-    /// Capture writes buffered items to the tail blob without making them durable, first waiting
-    /// for any in-flight sync of that blob when there are buffered items to write. While the
-    /// snapshot is alive it keeps the journal's blobs open, so reopening one of them fails with
-    /// `BlobAlreadyOpen`.
+    /// Capture writes to the journal's blobs and keeps them open, as
+    /// [`Snapshottable::snapshot`](super::Snapshottable::snapshot) describes.
     ///
     /// # Errors
     ///
@@ -2608,7 +2606,7 @@ impl<E: Context, V: CodecShared> Mutable for Journal<E, V> {
 }
 
 #[commonware_macros::stability(ALPHA)]
-impl<E: Context, V: CodecShared> super::Snapshottable for Journal<E, V> {
+impl<E: Context, V: CodecShared + 'static> super::Snapshottable for Journal<E, V> {
     type Reader = Reader<'static, E, V>;
 
     async fn snapshot(self) -> Result<(Self, Self::Reader), Error> {
