@@ -66,6 +66,7 @@ where
                 C::HAPPENS_BEFORE,
                 false,
                 Some(hook),
+                None,
             );
         }
         Mode::TwinsCampaign => {
@@ -76,6 +77,7 @@ where
                 C::HAPPENS_BEFORE,
                 false,
                 Some(hook),
+                None,
             );
         }
         _ => run::<P>(input, C::STATE, C::HAPPENS_BEFORE, Some(hook)),
@@ -151,7 +153,7 @@ where
     let hook = Hook::plan(Box::new(prefix), observer.clone(), &mut input, true);
     let raw_bytes = input.raw_bytes.clone();
     let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-        let _ = run_twins::<P>(input, role, false, false, true, Some(hook));
+        let _ = run_twins::<P>(input, role, false, false, true, Some(hook), None);
     }));
     finish(result, raw_bytes, observer.as_ref());
 }
@@ -887,7 +889,7 @@ mod tests {
             let state = deterministic::Runner::new(cfg).start(|mut context| async move {
                 let entropy = input.raw_bytes.clone();
                 let mut backend = MockTwinsBackend::<SimplexCertificateMock>::new(
-                    input, role, false, false, None, None,
+                    input, role, false, false, None, None, None,
                 );
                 run_twins_with_backend::<SimplexCertificateMock, _>(
                     &mut context,
@@ -1359,7 +1361,7 @@ mod tests {
         deterministic::Runner::new(cfg).start(|mut context| async move {
             let entropy = input.raw_bytes.clone();
             let mut backend = MockTwinsBackend::<SimplexCertificateMock>::new(
-                input, role, false, false, None, None,
+                input, role, false, false, None, None, None,
             );
             run_twins_with_backend_and_hook::<SimplexCertificateMock, _>(
                 &mut context,
