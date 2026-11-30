@@ -564,7 +564,7 @@ impl<B: RBlob> PrefetchFrames<B> {
         let end = if next.is_multiple_of(self.items_per_blob) || next == self.size {
             blob_size
         } else {
-            debug_assert_eq!(self.lookups[idx + 1], next);
+            assert_eq!(self.lookups[idx + 1], next);
             offsets[idx + 1]?
         };
         Some((start, end.checked_sub(start)?))
