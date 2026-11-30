@@ -71,9 +71,9 @@
 //! the caller's domain.
 //!
 //! A caller whose domain has no home, or is unknown, is offered the group it last used on the same
-//! strategy. Wide work is offered there first, and Local work goes there when no group has fewer
-//! calls and jobs in flight. Its next call then reuses the cache that group's workers filled for
-//! it.
+//! strategy. Wide work is offered there first, and Local work and the jobs it spawns go there when
+//! no group has fewer calls and jobs in flight. Its next call then reuses the cache that group's
+//! workers filled for it. Each call and spawn from outside the pool records the group it used.
 //!
 //! A caller outside any `ThreadPool` may be restricted to a home domain, within its current mask,
 //! and requests its original mask back on return or unwind. A Local call restricts a caller
@@ -86,8 +86,9 @@
 //!
 //! A job spawned from outside the pool enters the shared Wide queue, so any idle worker can start
 //! it. It prefers waking the group homed in its submitter's domain unless another thread, including
-//! a worker, holds a lease there. Jobs submitted by the pool's own workers inherit their current
-//! placement.
+//! a worker, holds a lease there. When it can neither use nor establish a home there, it takes the
+//! least loaded group, and among equally loaded groups the one its submitter last used. Jobs
+//! submitted by the pool's own workers inherit their current placement.
 //!
 //! In a pool with several groups, each group admits at most one such job per worker to learn
 //! whether its descendants run on the starting worker's group or on the whole pool. Excess jobs,
