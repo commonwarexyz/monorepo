@@ -751,27 +751,40 @@ macro_rules! serving_engine {
                 let (snapshot_publisher, snapshot_subscriber) = crate::stateful::db::Publisher::<
                     crate::stateful::db::SnapshotsOf<SlowSet<$layout>, Ctx>,
                 >::new(&publication_context);
-                let resolver_config = || qmdb_resolver::Config {
-                    peer_provider: oracle.manager(),
-                    blocker: oracle.control(public_key.clone()),
-                    mailbox_size: NZUsize!(100),
-                    me: Some(public_key.clone()),
-                    fetch_timeout: NZDuration!(Duration::from_secs(2)),
-                    fetch_retry_delay: Duration::from_millis(100),
-                    max_serve_ops: SYNC_BATCH_SIZE,
-                    serve_timeout: NZDuration!(Duration::from_secs(2)),
-                    priority_requests: false,
-                    priority_responses: false,
-                };
+                // One resolver per member, each typed by the snapshot it serves.
                 let (qmdb_actor_a, qmdb_mailbox_a) = qmdb_resolver::Actor::new(
                     context.child("qmdb_resolver_a"),
-                    resolver_config(),
+                    qmdb_resolver::Config {
+                        peer_provider: oracle.manager(),
+                        blocker: oracle.control(public_key.clone()),
+                        operation_codec_config: (),
+                        mailbox_size: NZUsize!(100),
+                        me: Some(public_key.clone()),
+                        fetch_timeout: NZDuration!(Duration::from_secs(2)),
+                        fetch_retry_delay: Duration::from_millis(100),
+                        max_serve_ops: SYNC_BATCH_SIZE,
+                        serve_timeout: NZDuration!(Duration::from_secs(2)),
+                        priority_requests: false,
+                        priority_responses: false,
+                    },
                     snapshot_subscriber.view(|snapshots| &snapshots.0),
                 );
                 qmdb_actor_a.start(qmdb_a_network);
                 let (qmdb_actor_b, qmdb_mailbox_b) = qmdb_resolver::Actor::new(
                     context.child("qmdb_resolver_b"),
-                    resolver_config(),
+                    qmdb_resolver::Config {
+                        peer_provider: oracle.manager(),
+                        blocker: oracle.control(public_key.clone()),
+                        operation_codec_config: (),
+                        mailbox_size: NZUsize!(100),
+                        me: Some(public_key.clone()),
+                        fetch_timeout: NZDuration!(Duration::from_secs(2)),
+                        fetch_retry_delay: Duration::from_millis(100),
+                        max_serve_ops: SYNC_BATCH_SIZE,
+                        serve_timeout: NZDuration!(Duration::from_secs(2)),
+                        priority_requests: false,
+                        priority_responses: false,
+                    },
                     snapshot_subscriber.view(|snapshots| &snapshots.1),
                 );
                 qmdb_actor_b.start(qmdb_b_network);
