@@ -2283,6 +2283,32 @@ pub mod tests {
         assert_eq!(completed, [1, 2]);
     }
 
+    /// A ring is neither `Send` nor `Sync`, so it stays on the thread whose
+    /// ring table names it.
+    #[test]
+    fn test_ring_stays_on_its_thread() {
+        /// Resolving the check is ambiguous exactly when the type is `Send`,
+        /// since both implementations then match.
+        trait AmbiguousIfSend<A> {
+            fn check() {}
+        }
+        impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+        struct SendMarker;
+        impl<T: ?Sized + Send> AmbiguousIfSend<SendMarker> for T {}
+
+        /// Resolving the check is ambiguous exactly when the type is `Sync`.
+        trait AmbiguousIfSync<A> {
+            fn check() {}
+        }
+        impl<T: ?Sized> AmbiguousIfSync<()> for T {}
+        struct SyncMarker;
+        impl<T: ?Sized + Sync> AmbiguousIfSync<SyncMarker> for T {}
+
+        // These resolve only because the ring is neither Send nor Sync.
+        let _ = <IoUring as AmbiguousIfSend<_>>::check;
+        let _ = <IoUring as AmbiguousIfSync<_>>::check;
+    }
+
     /// A thread registers at most sixteen rings, so a seventeenth fails to
     /// set up. A dropped ring frees only its own slot, which the next ring
     /// takes, and the others keep entering through theirs.
