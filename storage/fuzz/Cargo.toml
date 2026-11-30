@@ -377,3 +377,17 @@ path = "fuzz_targets/qmdb_current_recovery.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "qmdb_any_staged_batch"
+path = "fuzz_targets/qmdb_any_staged_batch.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "qmdb_current_staged_batch"
+path = "fuzz_targets/qmdb_current_staged_batch.rs"
+test = false
+doc = false
+bench = false
