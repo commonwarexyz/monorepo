@@ -143,9 +143,12 @@ pub struct Config<T: Translator, J, S: Strategy> {
 pub(super) mod tests {
     use super::*;
     use crate::{
-        journal::contiguous::Mutable,
+        journal::contiguous::{Mutable, Snapshottable},
         merkle::{Family, Location},
-        qmdb::{Error, ProofExt as _},
+        qmdb::{
+            Error, ProofExt as _,
+            sync::source::tests::{assert_snapshot_serves, serve_encoded, snapshot_requests},
+        },
         translator::TwoCap,
     };
     use commonware_codec::EncodeShared;
@@ -156,7 +159,7 @@ pub(super) mod tests {
     use commonware_macros::boxed;
     use commonware_runtime::{Supervisor as _, deterministic};
     use commonware_utils::NZU64;
-    use core::{future::Future, pin::Pin};
+    use core::{future::Future, ops::Range, pin::Pin};
     use std::sync::Arc;
 
     const ITEMS_PER_SECTION: u64 = 5;
@@ -868,6 +871,46 @@ pub(super) mod tests {
         db.destroy().await.unwrap();
     }
 
+    /// A snapshot serves what the database served at capture while the database raises its
+    /// inactivity floor past the captured operations and prunes past them.
+    #[boxed]
+    pub(crate) async fn run_snapshot<F: Family, V, C>(
+        context: deterministic::Context,
+        open_db: impl Fn(
+            deterministic::Context,
+        ) -> Pin<Box<dyn Future<Output = TestDb<F, V, C>> + Send>>,
+    ) where
+        V: ValueEncoding<Value = Digest>,
+        C: Mutable<Item = Operation<F, Digest, V>> + Snapshottable<Item = Operation<F, Digest, V>>,
+        C::Item: EncodeShared,
+    {
+        let set = async |db: TestDb<F, V, C>, keys: Range<u8>, floor: Location<F>| {
+            let mut batch = db.new_batch().with_inactivity_floor(floor);
+            for i in keys {
+                batch = batch.set(Sha256::fill(i), Sha256::fill(i.wrapping_add(100)));
+            }
+            let merkleized = batch.merkleize(&db).await.unwrap();
+            db.apply_batch(merkleized).await.unwrap()
+        };
+        let db = open_db(context.child("first")).await;
+        let floor = db.inactivity_floor();
+        let db = set(db, 0..10, floor).await;
+        let earlier = db.bounds().end;
+        let db = set(db, 10..20, floor).await;
+        let latest = db.bounds().end;
+        let requests = snapshot_requests(earlier, latest);
+        let expected = serve_encoded(&db, &requests).await;
+        let (db, snapshot) = db.snapshot().await.unwrap();
+
+        let db = set(db, 20..40, latest).await;
+        let db = db.commit().await.unwrap();
+        let boundary = db.sync_boundary();
+        let db = db.prune(boundary).await.unwrap();
+        assert!(db.bounds().start > Location::new(4));
+        assert_snapshot_serves(&snapshot, &requests, &expected, latest).await;
+
+        db.destroy().await.unwrap();
+    }
     #[boxed]
     pub(crate) async fn run_prune<F: Family, V, C>(
         context: deterministic::Context,
