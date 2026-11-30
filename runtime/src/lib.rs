@@ -518,8 +518,16 @@ stability_scope!(BETA {
     /// It is necessary to mock time to provide deterministic execution
     /// of arbitrary tasks.
     pub trait Clock: Send + Sync + 'static {
-        /// Returns the current time.
+        /// Returns the current wall time.
         fn current(&self) -> SystemTime;
+
+        /// Returns the time since a fixed origin shared by this runtime's contexts.
+        /// This value never decreases. Wall clock adjustments do not affect it.
+        fn monotonic(&self) -> Duration;
+
+        /// Sleep until [Self::monotonic] reaches `deadline`.
+        /// If the runtime cannot represent the wake time, the future stays pending.
+        fn sleep_until_monotonic(&self, deadline: Duration) -> impl Future<Output = ()> + Send + 'static + use<Self>;
 
         /// Sleep for the given duration.
         fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send + 'static + use<Self>;

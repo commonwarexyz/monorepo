@@ -515,6 +515,17 @@ macro_rules! forward_context {
                 self.inner.current()
             }
 
+            fn monotonic(&self) -> std::time::Duration {
+                self.inner.monotonic()
+            }
+
+            fn sleep_until_monotonic(
+                &self,
+                deadline: std::time::Duration,
+            ) -> impl Future<Output = ()> + Send + 'static + use<E> {
+                self.inner.sleep_until_monotonic(deadline)
+            }
+
             fn sleep(
                 &self,
                 duration: std::time::Duration,

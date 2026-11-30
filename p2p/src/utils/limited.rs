@@ -85,18 +85,18 @@ impl<P: PublicKey, E: Clock> State<P, E> {
     /// Returns the unique `recipients` that are not currently rate-limited, without charging
     /// them.
     ///
-    /// If _all_ recipients are rate-limited, returns the earliest instant at which all recipients
-    /// will be available.
+    /// If _all_ recipients are rate-limited, returns an estimated wall time when all recipients
+    /// can be retried.
     fn available(&mut self, recipients: Recipients<P>) -> Result<Recipients<P>, SystemTime> {
         let (allowed, max_retry) = match recipients {
             Recipients::One(peer) => {
                 self.rate_limit.check_key_available(&peer)?;
                 return Ok(Recipients::One(peer));
             }
-            Recipients::Some(peers) => filter_rate_limited(peers.iter(), &mut self.rate_limit),
+            Recipients::Some(peers) => filter_rate_limited(peers.iter(), &self.rate_limit),
             Recipients::All => {
                 self.refresh_known_peers();
-                filter_rate_limited(self.known_peers.iter(), &mut self.rate_limit)
+                filter_rate_limited(self.known_peers.iter(), &self.rate_limit)
             }
         };
         match max_retry {
@@ -105,8 +105,13 @@ impl<P: PublicKey, E: Clock> State<P, E> {
         }
     }
 
+    fn reservable(&self, peer: &P) -> bool {
+        !self.in_flight.contains(peer) && self.rate_limit.check_key_available(peer).is_ok()
+    }
+
     /// Reserves the unique `recipients` that are neither rate-limited nor reserved by another
     /// send, appending each to `reserved` as soon as it is marked.
+    /// Reserve space before inserting a mark so recording it cannot allocate.
     /// For [`Recipients::Some`], the caller provides space for the full list.
     ///
     /// Returns whether the reservation should be submitted: `false` if recipients were requested
@@ -116,7 +121,7 @@ impl<P: PublicKey, E: Clock> State<P, E> {
         // skipped, so the reservation set also removes duplicates
         let empty_request = match recipients {
             Recipients::One(peer) => {
-                if reservable(&mut self.rate_limit, &self.in_flight, &peer) {
+                if self.reservable(&peer) {
                     reserved.reserve_exact(1);
                     self.in_flight.insert(peer.clone());
                     reserved.push(peer);
@@ -126,7 +131,7 @@ impl<P: PublicKey, E: Clock> State<P, E> {
             Recipients::Some(peers) => {
                 let empty = peers.is_empty();
                 for peer in peers {
-                    if reservable(&mut self.rate_limit, &self.in_flight, &peer) {
+                    if self.reservable(&peer) {
                         self.in_flight.insert(peer.clone());
                         reserved.push(peer);
                     }
@@ -137,7 +142,7 @@ impl<P: PublicKey, E: Clock> State<P, E> {
                 self.refresh_known_peers();
                 reserved.reserve_exact(self.known_peers.len());
                 for peer in &self.known_peers {
-                    if reservable(&mut self.rate_limit, &self.in_flight, peer) {
+                    if self.reservable(peer) {
                         let owned = peer.clone();
                         self.in_flight.insert(peer.clone());
                         reserved.push(owned);
@@ -179,18 +184,6 @@ impl<P: PublicKey, E: Clock> State<P, E> {
         self.rate_limit.retain_recent();
         self.prune_at = cmp::max(MIN_PRUNE_AT, self.rate_limit.len().saturating_mul(2));
     }
-}
-
-/// Returns whether `peer` is neither reserved nor rate-limited.
-///
-/// Callers mark a reservable peer and record it in spare capacity of the reservation's list
-/// without any fallible step in between, so every mark is owned as soon as it exists.
-fn reservable<P: PublicKey, E: Clock>(
-    rate_limit: &mut KeyedRateLimiter<P, E>,
-    in_flight: &HashSet<P>,
-    peer: &P,
-) -> bool {
-    !in_flight.contains(peer) && rate_limit.check_key_available(peer).is_ok()
 }
 
 /// Reservations held by one send, released without charge unless committed.
@@ -281,7 +274,7 @@ where
     ///
     /// Returns a [`CheckedSender`] with only the unique recipients that are not
     /// currently rate-limited. If _all_ recipients are rate-limited, returns
-    /// the earliest instant at which all recipients will be available.
+    /// an estimated wall time when all recipients can be retried.
     ///
     /// No quota is charged until the returned [`CheckedSender`] sends.
     pub fn check(
@@ -301,7 +294,7 @@ where
 /// the latest retry time among those that don't.
 fn filter_rate_limited<'a, K, C>(
     peers: impl Iterator<Item = &'a K>,
-    rate_limit: &mut KeyedRateLimiter<K, C>,
+    rate_limit: &KeyedRateLimiter<K, C>,
 ) -> (Vec<K>, Option<SystemTime>)
 where
     K: PublicKey,
@@ -1190,6 +1183,10 @@ mod tests {
 
     impl commonware_runtime::Clock for FaultyClock {
         fn current(&self) -> SystemTime {
+            SystemTime::UNIX_EPOCH
+        }
+
+        fn monotonic(&self) -> Duration {
             let fault = {
                 let mut countdown = self.countdown.lock();
                 let remaining = countdown.map(|remaining| remaining - 1);
@@ -1197,7 +1194,14 @@ mod tests {
                 remaining == Some(0)
             };
             assert!(!fault, "clock read failed");
-            SystemTime::UNIX_EPOCH
+            Duration::ZERO
+        }
+
+        fn sleep_until_monotonic(
+            &self,
+            _: Duration,
+        ) -> impl Future<Output = ()> + Send + 'static + use<> {
+            std::future::pending()
         }
 
         fn sleep(&self, _: Duration) -> impl Future<Output = ()> + Send + 'static + use<> {

@@ -1404,6 +1404,28 @@ impl Clock for Context {
             waker: None,
         }
     }
+
+    fn monotonic(&self) -> Duration {
+        self.current()
+            .duration_since(UNIX_EPOCH)
+            .expect("executor time precedes the unix epoch")
+    }
+
+    fn sleep_until_monotonic(
+        &self,
+        deadline: Duration,
+    ) -> impl Future<Output = ()> + Send + 'static + use<> {
+        // A deadline past the representable range never arrives.
+        let sleeper = UNIX_EPOCH
+            .checked_add(deadline)
+            .map(|time| self.sleep_until(time));
+        async move {
+            match sleeper {
+                Some(sleeper) => sleeper.await,
+                None => futures::future::pending().await,
+            }
+        }
+    }
 }
 
 /// A future that resolves when a given target time is reached.
@@ -2585,6 +2607,39 @@ mod tests {
         executor.start(move |context| async move {
             // Check that the time matches the custom start time
             assert_eq!(context.current(), start_time);
+        });
+    }
+
+    #[test]
+    fn test_monotonic_follows_virtual_time() {
+        let start = Duration::from_secs(100);
+        let cfg = Config::default().with_start_time(UNIX_EPOCH + start);
+        let executor = deterministic::Runner::new(cfg);
+        executor.start(move |context| async move {
+            assert_eq!(context.monotonic(), start);
+
+            // A relative sleep advances the monotonic reading by its duration
+            context.sleep(Duration::from_secs(5)).await;
+            assert_eq!(context.monotonic(), start + Duration::from_secs(5));
+
+            // An absolute deadline in the past completes without moving time
+            context.sleep_until_monotonic(start).await;
+            assert_eq!(context.monotonic(), start + Duration::from_secs(5));
+
+            // A future deadline completes exactly at the deadline
+            context
+                .sleep_until_monotonic(start + Duration::from_secs(9))
+                .await;
+            assert_eq!(context.monotonic(), start + Duration::from_secs(9));
+
+            // A deadline that cannot be represented stays pending
+            let unreachable = context.sleep_until_monotonic(Duration::MAX);
+            assert!(
+                context
+                    .timeout(Duration::from_secs(1), unreachable)
+                    .await
+                    .is_err()
+            );
         });
     }
 

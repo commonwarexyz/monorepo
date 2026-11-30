@@ -137,8 +137,8 @@ stability_scope!(BETA {
         /// # Returns
         ///
         /// A [`CheckedSender`] containing only the recipients that are not
-        /// currently rate-limited, or an error with the earliest instant at which
-        /// all recipients will be available if all are rate-limited.
+        /// currently rate-limited. If all are rate-limited, the error gives an
+        /// estimated wall time when all can be retried.
         fn check(
             &mut self,
             recipients: Recipients<Self::PublicKey>,

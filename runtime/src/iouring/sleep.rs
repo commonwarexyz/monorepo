@@ -1057,7 +1057,11 @@ impl Sleep {
             return Self { state: State::Done };
         }
 
-        let created = Instant::now();
+        Self::after(Instant::now(), duration)
+    }
+
+    /// Establishes a deadline relative to `created`, capping the duration at [`MAX_TIMEOUT`].
+    pub(super) fn after(created: Instant, duration: Duration) -> Self {
         let duration = duration.min(MAX_TIMEOUT);
 
         // Only a sleep of at least [`UNCHECKED_SLEEP`] keeps its creation

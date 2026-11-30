@@ -27,6 +27,13 @@ pub use cell::Cell as ContextCell;
 
 pub(crate) mod supervision;
 
+/// Common origin for monotonic readings in the native runtimes.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn monotonic_origin() -> std::time::Instant {
+    static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *ORIGIN.get_or_init(std::time::Instant::now)
+}
+
 /// The execution mode of a task.
 #[derive(Copy, Clone, Debug)]
 pub enum Execution {

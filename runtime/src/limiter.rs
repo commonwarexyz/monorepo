@@ -4,9 +4,9 @@
 //! In a [KeyedRateLimiter], each new key gets its own allowance of that size.
 //! The allowance refills by one cell every [Quota::replenish_interval], up to the burst size.
 //!
-//! The limiter counts only forward steps between [Clock::current] reads. After a backward
-//! step, refill resumes from the new reading. If the clock moves back and forth, the same
-//! time span can refill quota more than once. The available allowance never exceeds the burst size.
+//! The limiter measures refill with [Clock::monotonic], so a change to [Clock::current]
+//! does not change the allowance. A rejected check adds its wait to [Clock::current] to
+//! estimate a retry time.
 
 use crate::Clock;
 use commonware_utils::{DurationExt as _, SystemTimeExt as _, time::NANOS_PER_SEC};
@@ -89,43 +89,25 @@ impl Quota {
     }
 }
 
-/// Clock state and quota parameters for [RateLimiter] and [KeyedRateLimiter].
+/// Clock and quota parameters for [RateLimiter] and [KeyedRateLimiter].
 struct Gcra<C: Clock> {
     clock: C,
     /// Nanoseconds to replenish one cell.
     interval: u128,
     /// Nanoseconds to replenish a full burst.
     capacity: u128,
-    /// Last [Clock::current] read.
-    last: SystemTime,
-    /// Nanoseconds accumulated over forward steps between reads.
-    elapsed: u128,
 }
 
 impl<C: Clock> Gcra<C> {
-    fn new(quota: Quota, clock: C) -> Self {
+    const fn new(quota: Quota, clock: C) -> Self {
         let interval = quota.interval.as_nanos();
-        let last = clock.current();
         Self {
             clock,
             interval,
             // The interval is below 2^64 * 10^9 nanoseconds and the burst is below 2^32.
             // Their product fits in u128.
             capacity: interval * quota.burst.get() as u128,
-            last,
-            elapsed: 0,
         }
-    }
-
-    /// Samples the clock and returns elapsed nanoseconds since creation.
-    /// A backward step adds nothing.
-    fn now(&mut self) -> u128 {
-        let current = self.clock.current();
-        if let Ok(step) = current.duration_since(self.last) {
-            self.elapsed = self.elapsed.saturating_add(step.as_nanos());
-        }
-        self.last = current;
-        self.elapsed
     }
 
     /// Returns the next theoretical arrival time if the quota allows one cell at `now`.
@@ -139,54 +121,61 @@ impl<C: Clock> Gcra<C> {
         Err(Duration::from_nanos_saturating(next - allowed))
     }
 
-    /// Converts a wait from the last clock read to a retry time, saturating at the clock limit.
+    /// Adds a wait to [Clock::current] to estimate a retry time.
+    /// Returns the greatest representable time if the sum is not representable.
     fn not_until(&self, wait: Duration) -> SystemTime {
-        self.last.saturating_add_ext(wait)
+        self.clock.current().saturating_add_ext(wait)
     }
 }
 
 /// A rate limiter with one shared allowance.
 pub struct RateLimiter<C: Clock> {
     gcra: Gcra<C>,
-    /// Theoretical arrival time (TAT), in elapsed nanoseconds since creation.
+    /// Theoretical arrival time (TAT), in nanoseconds of [Clock::monotonic].
     tat: u128,
 }
 
 impl<C: Clock> RateLimiter<C> {
     /// Creates a limiter that can admit [Quota::burst_size] cells immediately.
-    pub fn new(quota: Quota, clock: C) -> Self {
+    pub const fn new(quota: Quota, clock: C) -> Self {
         Self {
             gcra: Gcra::new(quota, clock),
             tat: 0,
         }
     }
 
-    /// Admits and charges one cell, or returns the earliest time one can be admitted.
+    /// Admits and charges one cell at the current [Clock::monotonic] reading.
+    /// Otherwise, returns that reading and the time to wait.
+    fn admit(&mut self) -> Result<(), (Duration, Duration)> {
+        let now = self.gcra.clock.monotonic();
+        match self.gcra.admit(self.tat, now.as_nanos()) {
+            Ok(next) => {
+                self.tat = next;
+                Ok(())
+            }
+            Err(wait) => Err((now, wait)),
+        }
+    }
+
+    /// Admits and charges one cell, or returns an estimated retry time.
     ///
-    /// A rejected check charges nothing. The retry time saturates at the clock limit.
+    /// A rejected check charges nothing. The retry time is [Clock::current] plus the wait.
+    /// It is an estimate because the wall clock can change. If the sum is not representable,
+    /// the retry time is the greatest representable time.
     pub fn check(&mut self) -> Result<(), SystemTime> {
-        let now = self.gcra.now();
-        self.tat = self
-            .gcra
-            .admit(self.tat, now)
-            .map_err(|wait| self.gcra.not_until(wait))?;
-        Ok(())
+        self.admit().map_err(|(_, wait)| self.gcra.not_until(wait))
     }
 
     /// Waits until one cell can be admitted and charges it.
     ///
-    /// A backward clock step between checking admission and registering the sleep can delay
-    /// the wake. The limiter checks the quota again after waking.
-    ///
-    /// If no cell is available at the clock limit, this future stays pending.
-    /// To check again after a clock correction, drop the future and call this method again.
+    /// The wait uses [Clock::monotonic], so a change to [Clock::current] does not move it.
+    /// If the wake time is not representable, this future stays pending.
     pub async fn until_ready(&mut self) {
-        while let Err(deadline) = self.check() {
-            // At the clock limit, no later wake time exists.
-            if deadline == self.gcra.last {
+        while let Err((now, wait)) = self.admit() {
+            let Some(deadline) = now.checked_add(wait) else {
                 return pending().await;
-            }
-            self.gcra.clock.sleep_until(deadline).await;
+            };
+            self.gcra.clock.sleep_until_monotonic(deadline).await;
         }
     }
 }
@@ -198,7 +187,7 @@ impl<C: Clock> RateLimiter<C> {
 /// has fully refilled.
 pub struct KeyedRateLimiter<K, C: Clock> {
     gcra: Gcra<C>,
-    /// Theoretical arrival time for each tracked key.
+    /// Theoretical arrival time for each tracked key, in nanoseconds of [Clock::monotonic].
     /// A key without an entry has its full allowance.
     tats: HashMap<K, u128>,
 }
@@ -212,12 +201,14 @@ impl<K: Hash + Eq + Clone, C: Clock> KeyedRateLimiter<K, C> {
         }
     }
 
-    /// Admits and charges one cell for `key`, or returns the earliest time one can be admitted.
+    /// Admits and charges one cell for `key`, or returns an estimated retry time.
     ///
-    /// A rejected check charges nothing. The retry time saturates at the clock limit.
+    /// A rejected check charges nothing. The retry time is [Clock::current] plus the wait.
+    /// It is an estimate because the wall clock can change. If the sum is not representable,
+    /// the retry time is the greatest representable time.
     pub fn check_key(&mut self, key: &K) -> Result<(), SystemTime> {
-        let now = self.gcra.now();
         let gcra = &self.gcra;
+        let now = gcra.clock.monotonic().as_nanos();
         match self.tats.get_mut(key) {
             Some(tat) => *tat = gcra.admit(*tat, now).map_err(|wait| gcra.not_until(wait))?,
             None => {
@@ -230,9 +221,8 @@ impl<K: Hash + Eq + Clone, C: Clock> KeyedRateLimiter<K, C> {
     }
 
     /// Returns what [KeyedRateLimiter::check_key] would return for `key` now, without charging.
-    /// Records the clock reading so the next check measures elapsed time from this one.
-    pub fn check_key_available(&mut self, key: &K) -> Result<(), SystemTime> {
-        let now = self.gcra.now();
+    pub fn check_key_available(&self, key: &K) -> Result<(), SystemTime> {
+        let now = self.gcra.clock.monotonic().as_nanos();
         let tat = self.tats.get(key).copied().unwrap_or(0);
         match self.gcra.admit(tat, now) {
             Ok(_) => Ok(()),
@@ -243,7 +233,7 @@ impl<K: Hash + Eq + Clone, C: Clock> KeyedRateLimiter<K, C> {
     /// Removes keys whose allowance has fully refilled.
     /// Shrinks the table if it has excess capacity.
     pub fn retain_recent(&mut self) {
-        let now = self.gcra.now();
+        let now = self.gcra.clock.monotonic().as_nanos();
         self.tats.retain(|_, tat| *tat > now);
         let len = self.tats.len();
         if self.tats.capacity() > 4 * len.max(4) {
@@ -275,66 +265,86 @@ mod tests {
         task::{Context, Waker},
     };
 
-    /// A clock with a configurable delay between reading the time and registering a sleep.
+    /// A clock whose wall time and monotonic time move independently.
+    ///
+    /// A sleep completes at once and moves both times to the deadline.
     #[derive(Clone)]
     struct ManualClock {
-        time: Arc<Mutex<SystemTime>>,
+        wall: Arc<Mutex<SystemTime>>,
+        monotonic: Arc<Mutex<Duration>>,
+        /// Time that passes between reading the clock and registering a sleep.
         registration_delay: Duration,
     }
 
     impl ManualClock {
-        fn new(time: SystemTime) -> Self {
+        fn new(wall: SystemTime) -> Self {
+            Self::with_monotonic(wall, Duration::ZERO)
+        }
+
+        fn with_monotonic(wall: SystemTime, monotonic: Duration) -> Self {
             Self {
-                time: Arc::new(Mutex::new(time)),
+                wall: Arc::new(Mutex::new(wall)),
+                monotonic: Arc::new(Mutex::new(monotonic)),
                 registration_delay: Duration::ZERO,
             }
         }
 
-        fn set(&self, time: SystemTime) {
-            *self.time.lock() = time;
+        /// Moves the wall time without moving the monotonic time.
+        fn set_wall(&self, wall: SystemTime) {
+            *self.wall.lock() = wall;
         }
 
+        /// Advances both times. The wall time saturates at the clock limit.
         fn advance(&self, step: Duration) {
-            let mut time = self.time.lock();
-            *time += step;
-        }
-
-        fn rewind(&self, step: Duration) {
-            let mut time = self.time.lock();
-            *time -= step;
+            let mut wall = self.wall.lock();
+            *wall = wall.saturating_add_ext(step);
+            *self.monotonic.lock() += step;
         }
     }
 
     impl Clock for ManualClock {
         fn current(&self) -> SystemTime {
-            *self.time.lock()
+            *self.wall.lock()
         }
 
-        fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send + 'static + use<> {
-            assert!(
-                !duration.is_zero(),
-                "a rejected admission must not request a zero sleep"
-            );
-            self.advance(self.registration_delay);
-            self.advance(duration);
-            ready(())
+        fn monotonic(&self) -> Duration {
+            *self.monotonic.lock()
         }
 
-        fn sleep_until(
+        fn sleep(&self, _: Duration) -> impl Future<Output = ()> + Send + 'static + use<> {
+            unreachable_sleep()
+        }
+
+        fn sleep_until(&self, _: SystemTime) -> impl Future<Output = ()> + Send + 'static + use<> {
+            unreachable_sleep()
+        }
+
+        fn sleep_until_monotonic(
             &self,
-            deadline: SystemTime,
+            deadline: Duration,
         ) -> impl Future<Output = ()> + Send + 'static + use<> {
             self.advance(self.registration_delay);
+            let now = self.monotonic();
             assert!(
-                deadline > self.current(),
+                deadline > now,
                 "a rejected admission must sleep until a future deadline"
             );
-            self.set(deadline);
+            self.advance(deadline - now);
             ready(())
         }
     }
 
+    fn unreachable_sleep() -> std::future::Ready<()> {
+        panic!("the limiter must sleep until a monotonic deadline")
+    }
+
     const START: SystemTime = SystemTime::UNIX_EPOCH;
+
+    fn poll_once(future: impl Future<Output = ()>) -> bool {
+        pin!(future)
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_ready()
+    }
 
     #[test]
     fn test_quota_constructors() {
@@ -402,27 +412,37 @@ mod tests {
     }
 
     #[test]
-    fn test_backward_step_counts_as_zero_elapsed() {
-        let clock = ManualClock::new(START + Duration::from_secs(1_000));
+    fn test_wall_clock_steps_do_not_change_refill() {
+        let wall = START + Duration::from_secs(1_000);
+        let clock = ManualClock::new(wall);
         let mut limiter = RateLimiter::new(Quota::per_second(NZU32!(10)), clock.clone());
         for _ in 0..10 {
             limiter.check().unwrap();
         }
-        limiter.check().unwrap_err();
+        let wait = Duration::from_millis(100);
+        assert_eq!(limiter.check(), Err(wall + wait));
 
-        // A backward step adds no quota. Refill resumes from the new clock reading.
-        clock.rewind(Duration::from_secs(60));
-        let stepped = START + Duration::from_secs(940);
-        assert_eq!(limiter.check(), Err(stepped + Duration::from_millis(100)));
-        clock.advance(Duration::from_millis(100));
+        // A wall clock that moves back and forth refills nothing.
+        // The retry time follows the wall clock, but the wait does not change.
+        let back = wall - Duration::from_secs(60);
+        let forward = wall + Duration::from_secs(3_600);
+        for _ in 0..100 {
+            clock.set_wall(back);
+            assert_eq!(limiter.check(), Err(back + wait));
+            clock.set_wall(forward);
+            assert_eq!(limiter.check(), Err(forward + wait));
+        }
+
+        // The same rule applies if the wall clock moves back before the limiter was created.
+        clock.set_wall(START);
+        assert_eq!(limiter.check(), Err(START + wait));
+
+        // Refill follows the monotonic time.
+        clock.advance(wait - Duration::from_nanos(1));
+        limiter.check().unwrap_err();
+        clock.advance(Duration::from_nanos(1));
         limiter.check().unwrap();
         limiter.check().unwrap_err();
-
-        // The same rule applies if the clock moves back before the limiter was created.
-        clock.set(START);
-        assert_eq!(limiter.check(), Err(START + Duration::from_millis(100)));
-        clock.advance(Duration::from_millis(100));
-        limiter.check().unwrap();
     }
 
     #[test]
@@ -480,6 +500,20 @@ mod tests {
     }
 
     #[test]
+    fn test_limiter_created_at_late_monotonic_time_has_one_burst() {
+        let clock = ManualClock::with_monotonic(START, Duration::from_secs(3_600));
+        let mut limiter = RateLimiter::new(Quota::per_second(NZU32!(2)), clock.clone());
+        limiter.check().unwrap();
+        limiter.check().unwrap();
+        assert_eq!(limiter.check(), Err(START + Duration::from_millis(500)));
+
+        let mut keyed = KeyedRateLimiter::new(Quota::per_second(NZU32!(2)), clock);
+        keyed.check_key(&0u8).unwrap();
+        keyed.check_key(&0).unwrap();
+        assert_eq!(keyed.check_key(&0), Err(START + Duration::from_millis(500)));
+    }
+
+    #[test]
     fn test_keyed_independent_keys() {
         let clock = ManualClock::new(START);
         let mut limiter = KeyedRateLimiter::new(Quota::per_second(NZU32!(2)), clock);
@@ -502,13 +536,25 @@ mod tests {
     fn test_keyed_available_does_not_charge() {
         let clock = ManualClock::new(START);
         let mut limiter = KeyedRateLimiter::new(Quota::per_second(NZU32!(1)), clock.clone());
-        limiter.check_key_available(&1u32).unwrap();
-        limiter.check_key_available(&1).unwrap();
+        {
+            // The check needs only shared access.
+            let shared = &limiter;
+            shared.check_key_available(&1u32).unwrap();
+            shared.check_key_available(&1).unwrap();
+        }
         assert!(limiter.is_empty());
         limiter.check_key(&1).unwrap();
         let earliest = START + Duration::from_secs(1);
         assert_eq!(limiter.check_key_available(&1), Err(earliest));
         assert_eq!(limiter.check_key(&1), Err(earliest));
+
+        // A wall clock step moves the retry time, but not the wait.
+        let stepped = START + Duration::from_secs(60);
+        clock.set_wall(stepped);
+        assert_eq!(
+            limiter.check_key_available(&1),
+            Err(stepped + Duration::from_secs(1))
+        );
         clock.advance(Duration::from_secs(1));
         limiter.check_key_available(&1).unwrap();
         limiter.check_key(&1).unwrap();
@@ -524,7 +570,9 @@ mod tests {
         limiter.check_key(&2).unwrap();
 
         // Key 1 fully refills at 500 ms and key 2 at 1250 ms.
+        // A wall clock step does not remove a key early.
         clock.advance(Duration::from_millis(249));
+        clock.set_wall(START + Duration::from_secs(3_600));
         limiter.retain_recent();
         assert_eq!(limiter.len(), 2);
         clock.advance(Duration::from_millis(1));
@@ -593,52 +641,59 @@ mod tests {
     }
 
     #[test]
-    fn test_until_ready_registers_at_sampled_deadline() {
+    fn test_until_ready_ignores_wall_clock() {
+        // The wall clock is at its limit, so every retry time saturates.
         let ceiling = SystemTime::limit();
+        let clock = ManualClock::new(ceiling);
+        let mut limiter = RateLimiter::new(Quota::per_second(NZU32!(1)), clock.clone());
+        limiter.check().unwrap();
+        assert_eq!(limiter.check(), Err(ceiling));
+
+        // The wait still ends after one interval of monotonic time.
+        assert!(poll_once(limiter.until_ready()));
+        assert_eq!(clock.monotonic(), Duration::from_secs(1));
+
+        // A wall clock step before the wait does not change the deadline.
+        clock.set_wall(START);
+        assert!(poll_once(limiter.until_ready()));
+        assert_eq!(clock.monotonic(), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn test_until_ready_registers_at_sampled_deadline() {
         let period = Duration::from_nanos(5);
         let clock = ManualClock {
             registration_delay: Duration::from_nanos(1),
-            ..ManualClock::new(ceiling - period)
+            ..ManualClock::with_monotonic(START, Duration::MAX - period)
         };
         let mut limiter = RateLimiter::new(Quota::with_period(period).unwrap(), clock.clone());
         limiter.check().unwrap();
 
-        let mut wait = pin!(limiter.until_ready());
-        assert!(
-            wait.as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_ready()
-        );
-        assert_eq!(clock.current(), ceiling);
+        // The deadline is the greatest monotonic time. A deadline computed after the
+        // registration delay would not be representable.
+        assert!(poll_once(limiter.until_ready()));
+        assert_eq!(clock.monotonic(), Duration::MAX);
     }
 
     #[test]
-    fn test_until_ready_parks_at_clock_limit_without_charge() {
-        let ceiling = SystemTime::limit();
+    fn test_until_ready_parks_at_monotonic_limit_without_charge() {
         let period = Duration::from_nanos(5);
-        let clock = ManualClock::new(ceiling - Duration::from_nanos(3));
+        let start = Duration::MAX - Duration::from_nanos(3);
+        let clock = ManualClock::with_monotonic(START, start);
         let mut limiter = RateLimiter::new(Quota::with_period(period).unwrap(), clock.clone());
         limiter.check().unwrap();
-        assert_eq!(limiter.check(), Err(ceiling));
+        assert_eq!(limiter.check(), Err(START + period));
 
-        // The test clock advances to the deadline on the first poll. It will panic if the
-        // limiter tries to sleep again at the same deadline.
-        {
-            let mut wait = pin!(limiter.until_ready());
-            assert!(
-                wait.as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop()))
-                    .is_pending()
-            );
-            assert_eq!(clock.current(), ceiling);
-        }
+        // The wake time is not representable. The test clock panics on any sleep that
+        // does not end later than the current time.
+        assert!(!poll_once(limiter.until_ready()));
+        assert_eq!(clock.monotonic(), start);
 
         // Dropping the pending wait leaves only the original charge in place.
-        assert_eq!(limiter.check(), Err(ceiling));
-        clock.rewind(Duration::from_nanos(2));
+        assert_eq!(limiter.check(), Err(START + period));
+        clock.advance(Duration::from_nanos(3));
+        assert_eq!(clock.monotonic(), Duration::MAX);
         limiter.check().unwrap_err();
-        clock.set(ceiling);
-        limiter.check().unwrap();
-        assert_eq!(limiter.check(), Err(ceiling));
+        assert!(!poll_once(limiter.until_ready()));
     }
 }

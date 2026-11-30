@@ -946,6 +946,35 @@ impl Clock for Context {
         SystemTime::now()
     }
 
+    fn monotonic(&self) -> Duration {
+        utils::monotonic_origin().elapsed()
+    }
+
+    fn sleep_until_monotonic(
+        &self,
+        deadline: Duration,
+    ) -> impl Future<Output = ()> + Send + 'static + use<> {
+        let deadline = utils::monotonic_origin().checked_add(deadline);
+        async move {
+            let Some(deadline) = deadline else {
+                return std::future::pending().await;
+            };
+            loop {
+                let now = Instant::now();
+                let remaining = deadline.saturating_duration_since(now);
+                if remaining.is_zero() {
+                    return;
+                }
+
+                // Each registration is capped at MAX_TIMEOUT. Recheck long sleeps.
+                Sleep::after(now, remaining).await;
+                if remaining <= MAX_TIMEOUT {
+                    return;
+                }
+            }
+        }
+    }
+
     fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send + 'static + use<> {
         Sleep::new(duration)
     }

@@ -28,7 +28,7 @@ use rand_core::{Rng, TryCryptoRng, TryRng};
 use std::{
     convert::Infallible,
     env,
-    future::{Future, poll_fn},
+    future::{Future, pending, poll_fn},
     net::{IpAddr, SocketAddr},
     num::NonZeroUsize,
     ops::RangeInclusive,
@@ -37,7 +37,7 @@ use std::{
     pin::pin,
     sync::Arc,
     task::Poll,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::{
     runtime::{Builder, Handle as RuntimeHandle},
@@ -705,6 +705,37 @@ impl crate::Metrics for Context {
 impl Clock for Context {
     fn current(&self) -> SystemTime {
         SystemTime::now()
+    }
+
+    fn monotonic(&self) -> Duration {
+        utils::monotonic_origin().elapsed()
+    }
+
+    fn sleep_until_monotonic(
+        &self,
+        deadline: Duration,
+    ) -> impl Future<Output = ()> + Send + 'static + use<> {
+        let deadline = utils::monotonic_origin().checked_add(deadline);
+        async move {
+            let Some(deadline) = deadline else {
+                return pending().await;
+            };
+            // Keep each registration well within Tokio's timer range.
+            const MAX_SLEEP: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+            loop {
+                let now = Instant::now();
+                let remaining = deadline.saturating_duration_since(now);
+                if remaining.is_zero() {
+                    return;
+                }
+                let wake = now + remaining.min(MAX_SLEEP);
+                // Tokio rounds deadlines up to millisecond ticks.
+                if wake.checked_add(Duration::from_nanos(999_999)).is_none() {
+                    return pending().await;
+                }
+                tokio::time::sleep_until(wake.into()).await;
+            }
+        }
     }
 
     fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send + 'static + use<> {
