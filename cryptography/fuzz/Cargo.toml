@@ -157,6 +157,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "bls12381_dkg_golden_decode"
+path = "fuzz_targets/bls12381_dkg_golden_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "bls12381_dkg_golden"
 path = "fuzz_targets/bls12381_dkg_golden.rs"
 test = false
