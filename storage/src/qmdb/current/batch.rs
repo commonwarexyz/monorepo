@@ -52,8 +52,8 @@ pub(crate) struct ChunkOverlay<const N: usize> {
 }
 
 /// Parent-bitmap dimensions captured once per overlay. `chunk_mut` needs them on every newly
-/// materialized chunk, so they are read once instead of per touched chunk. `len` also records
-/// the length of the DB's bitmap the overlay was built on (see `BitmapView::trim_committed`).
+/// materialized chunk, so they are read once instead of per touched chunk. `len` is also the
+/// size of the state the overlay was built on (see `BitmapView::trim_committed`).
 #[derive(Clone, Copy, Debug, Default)]
 struct Dimensions {
     len: u64,
@@ -450,7 +450,8 @@ where
     /// # Errors
     ///
     /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain, an unapplied
-    /// ancestor was dropped, or `db`'s bitmap does not meet the oldest retained overlay's boundary.
+    /// ancestor was dropped, or `db` was reopened at a state older than one an earlier merkleize
+    /// in this batch's chain ran against.
     ///
     /// # Panics
     ///
@@ -536,7 +537,8 @@ where
     /// # Errors
     ///
     /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain, an unapplied
-    /// ancestor was dropped, or `db`'s bitmap does not meet the oldest retained overlay's boundary.
+    /// ancestor was dropped, or `db` was reopened at a state older than one an earlier merkleize
+    /// in this batch's chain ran against.
     ///
     /// # Panics
     ///
@@ -609,7 +611,8 @@ where
     /// # Errors
     ///
     /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain, an unapplied
-    /// ancestor was dropped, or `db`'s bitmap does not meet the oldest retained overlay's boundary.
+    /// ancestor was dropped, or `db` was reopened at a state older than one an earlier merkleize
+    /// in this batch's chain ran against.
     pub async fn merkleize<E, C, I>(
         self,
         db: &super::db::Db<F, E, C, I, H, update::Unordered<K, V>, N, S>,
@@ -671,7 +674,8 @@ where
     /// # Errors
     ///
     /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain, an unapplied
-    /// ancestor was dropped, or `db`'s bitmap does not meet the oldest retained overlay's boundary.
+    /// ancestor was dropped, or `db` was reopened at a state older than one an earlier merkleize
+    /// in this batch's chain ran against.
     pub async fn merkleize<E, C, I>(
         self,
         db: &super::db::Db<F, E, C, I, H, update::Ordered<K, V>, N, S>,
@@ -1881,11 +1885,9 @@ mod tests {
         view.overlays.iter().map(|overlay| overlay.len).collect()
     }
 
-    /// No overlays: nothing to drop. Real-world trigger: merkleizing a child of a batch whose
-    /// overlays were previously trimmed away (e.g., immediately after an apply absorbed
-    /// everything).
+    /// No overlays: nothing to drop. Real-world trigger: merkleizing a batch from `Db::new_batch`.
     #[test]
-    fn trim_committed_already_base() {
+    fn trim_committed_no_overlays() {
         let committed = make_bitmap(&[true; 64]);
         let result = make_view(&committed, &[]).trim_committed().unwrap();
         assert!(result.overlays.is_empty());
