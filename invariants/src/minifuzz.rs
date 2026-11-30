@@ -174,6 +174,8 @@ struct Sampler {
     /// case has finished its sample. A case reads zeros past the end of its sample, so finishing
     /// one reveals nothing about how much it wanted.
     enough: usize,
+    /// What the last case read.
+    last: Vec<u8>,
 }
 
 impl Sampler {
@@ -185,13 +187,16 @@ impl Sampler {
             count: branch.index.into(),
             full: branch.index == 0,
             enough: branch.len as usize,
+            last: Vec::new(),
         }
     }
 
     /// Records how much of the last sample its case left unread.
     fn set_remaining(&mut self, remaining: usize) {
+        let used = self.buf.len() - remaining;
+        self.last.clear();
+        self.last.extend_from_slice(&self.buf[..used]);
         if remaining > 0 {
-            let used = self.buf.len() - remaining;
             self.enough = self.enough.max(used + 1);
         }
         self.full = remaining == 0 && self.enough > 0;
@@ -318,6 +323,10 @@ impl Sampler {
                 1 => self.strategy_copy_portion(),
                 2 => self.strategy_clear_non_prefix(),
                 _ => self.strategy_arithmetic_non_prefix(),
+            }
+            // A sample that starts with all that the last case read would repeat that case.
+            while !self.last.is_empty() && self.buf.starts_with(&self.last) {
+                self.strategy_modify_prefix();
             }
         }
 
