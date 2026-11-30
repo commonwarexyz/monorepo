@@ -1194,6 +1194,13 @@ impl IoUring {
         self.cq.overflow()
     }
 
+    /// Whether the kernel holds completions that did not fit the CQ, which
+    /// a GETEVENTS enter moves into the space that reaping frees.
+    #[inline]
+    pub fn has_overflow_backlog(&self) -> bool {
+        self.sq.cq_overflow()
+    }
+
     /// Submit every staged SQE.
     ///
     /// While the kernel holds an overflow backlog, the enter also passes

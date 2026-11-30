@@ -61,9 +61,16 @@
 //! overdue. No peer expires a dedicated worker's sleeps, and while every other
 //! pool worker is parked, none expires a pool worker's either.
 //!
-//! Each worker limits in-flight I/O according to [`RingConfig::size`]. A receive
-//! can occupy the last slot while a send needed to satisfy it waits to be
-//! submitted. Use deadlines or cancellation to break such dependencies.
+//! # I/O in Flight
+//!
+//! Workers never refuse I/O or limit how much network I/O is in flight. Every
+//! network request reaches the kernel and waits there, as a socket waits in
+//! epoll, so a receive waiting on its peer cannot hold back the send that
+//! answers it. Each worker keeps at most [`Config::with_storage_queue_depth`]
+//! storage requests in flight, and further ones wait on the worker in order.
+//! [`RingConfig::size`] only bounds how many requests one submission passes to
+//! the kernel. Completions that do not fit in the completion queue wait in the
+//! kernel, and a completion the kernel drops fails its worker.
 //!
 //! # Shutdown
 //!

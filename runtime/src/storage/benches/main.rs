@@ -76,5 +76,8 @@ fn run_iouring(cfg: &Config) -> Result<Report> {
     if let Some(global_queue_interval) = cfg.global_queue_interval {
         runtime_cfg = runtime_cfg.with_global_queue_interval(global_queue_interval);
     }
+    if let Some(depth) = cfg.storage_queue_depth {
+        runtime_cfg = runtime_cfg.with_storage_queue_depth(depth);
+    }
     iouring::Runner::new(runtime_cfg).start(|context| run_benchmark(cfg, context))
 }

@@ -105,10 +105,11 @@
 //! services I/O and timers, and applies a bounded batch of mailbox messages.
 //! Deferred callbacks run between these phases. A turn observes its worker's
 //! word after the polls and before it checks any source of work. While the
-//! latest service pass left due sleeps or request deadlines behind, a pool
-//! worker ends its batch once it has polled for [`BACKLOG_SLICE`] and its run
-//! queue has room. A pool worker's service also expires the due timers of a
-//! peer stalled in a long poll (see [`super::sleep`]).
+//! latest service pass left due sleeps, request deadlines, or cancellations
+//! behind, a pool worker ends its batch once it has polled for
+//! [`BACKLOG_SLICE`] and its run queue has room. A pool worker's service also
+//! expires the due timers of a peer stalled in a long poll (see
+//! [`super::sleep`]).
 //!
 //! A pool worker takes a share of the global queue every
 //! [`Config::with_global_queue_interval`] takes and whenever its own run queue
@@ -292,17 +293,19 @@ type BoxedTask = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// dedicated workers.
 #[derive(Clone, Debug)]
 pub struct RingConfig {
-    /// SQ size and maximum outstanding operation SQEs, rounded up to a power of two.
+    /// SQ size, rounded up to a power of two.
     ///
     /// Must be nonzero and round to at most 32,768. Defaults to 128. The runtime
     /// chooses 1024 for its production default and 128 when built for tests.
     ///
-    /// The CQ uses the kernel default of twice the rounded SQ size. Failed
-    /// cancellation and ring wait CQEs also use that space, and a failed
-    /// cancellation's CQE can outlive its request. The operation limit therefore
-    /// does not bound all pending CQEs. The runtime relies on the kernel's CQ
-    /// overflow backlog (`IORING_FEAT_NODROP`), drained by subsequent
-    /// completion-service enters.
+    /// This bounds the SQEs one submission passes to the kernel, not the
+    /// operations in flight. Network operations in flight are unbounded, like
+    /// the tasks that await them, and storage operations follow
+    /// [`Config::with_storage_queue_depth`]. The CQ has twice as many entries as
+    /// the SQ. Completions beyond its capacity use the kernel overflow backlog.
+    /// Each overflow entry is a small kernel allocation charged to the memory
+    /// cgroup. If allocation fails, the dropped completion fails the worker.
+    /// Cleanup aborts only if kernel-visible resources cannot be retired.
     pub size: u32,
 }
 
@@ -327,6 +330,8 @@ pub struct Config {
     global_queue_interval: u32,
     /// Per-worker io_uring ring capacity.
     ring_config: RingConfig,
+    /// Storage operations each worker keeps in flight, defaulting to 1024.
+    storage_queue_depth: u32,
     /// Idle spinning policy, shared by all workers.
     idle_spinner: SpinnerConfig,
     /// Stack size for pool, dedicated worker, and Rayon threads.
@@ -362,6 +367,7 @@ impl Config {
             worker_threads: 2,
             global_queue_interval: 31,
             ring_config,
+            storage_queue_depth: 1024,
             idle_spinner: SpinnerConfig::default(),
             thread_stack_size: utils::thread::system_thread_stack_size(),
             catch_panics: false,
@@ -400,6 +406,21 @@ impl Config {
     /// Set io_uring ring capacity. See [`RingConfig`].
     pub const fn with_ring_config(mut self, config: RingConfig) -> Self {
         self.ring_config = config;
+        self
+    }
+
+    /// Set how many storage operations (reads, writes, syncs, and resizes)
+    /// each worker keeps in flight. Defaults to 1024.
+    ///
+    /// Must be nonzero. Further storage operations wait in their worker, in
+    /// order, until one in flight completes, while network operations keep
+    /// reaching the kernel. Set this near the storage device's queue depth.
+    /// Requests beyond the depth a device accepts make the kernel retry them on
+    /// its own worker threads at extra CPU cost, and many devices reach full
+    /// throughput at a lower depth. Each worker applies the limit on its own,
+    /// so busy workers together can keep more operations in flight.
+    pub const fn with_storage_queue_depth(mut self, depth: u32) -> Self {
+        self.storage_queue_depth = depth;
         self
     }
 
@@ -515,6 +536,11 @@ impl Config {
         &self.ring_config
     }
 
+    /// Return how many storage operations each worker keeps in flight.
+    pub const fn storage_queue_depth(&self) -> u32 {
+        self.storage_queue_depth
+    }
+
     /// Return per-worker idle spinning configuration.
     pub const fn idle_spinner(&self) -> &SpinnerConfig {
         &self.idle_spinner
@@ -583,6 +609,10 @@ impl Config {
             .checked_next_power_of_two()
             .expect("ring size overflow");
         assert!(self.ring_config.size <= 32_768, "ring size exceeds 32768");
+        assert!(
+            self.storage_queue_depth != 0,
+            "storage queue depth must be nonzero"
+        );
         assert!(
             self.idle_spinner.budget_us <= self.idle_spinner.max_budget_us,
             "spinner budget_us ({}) must not exceed max_budget_us ({})",
@@ -1197,7 +1227,12 @@ impl Local {
             ),
         };
         let now = Instant::now();
-        let driver = Driver::new(&shared.cfg.ring_config, parker.unparker(), now)?;
+        let driver = Driver::new(
+            &shared.cfg.ring_config,
+            shared.cfg.storage_queue_depth as usize,
+            parker.unparker(),
+            now,
+        )?;
 
         // Only this worker pushes and pops, while the pool keeps the shared
         // end for thieves.
@@ -1614,7 +1649,8 @@ pub struct Worker {
     /// can fire as a result.
     rescue_at: Instant,
     /// Whether the latest service pass left due sleeps or request deadlines
-    /// behind because its expiry ran out of budget or of fires. While set, the
+    /// behind because its expiry ran out of budget or of fires, or left
+    /// cancellations queued because its flushes ran out. While set, the
     /// next polling batch also ends once it has polled for [`BACKLOG_SLICE`]
     /// and the run queue has room, so the remaining due timers get their next
     /// budgeted pass without waiting for a full batch of long polls. A pool
@@ -2106,12 +2142,12 @@ impl Worker {
 
         // A pass that ran out of budget leaves its bound at or before this
         // time, and a pass that reached every due deadline leaves it later.
+        let driver = driver.as_ref().unwrap();
         self.backlog = *timers_next <= nanos
             || driver
-                .as_ref()
-                .unwrap()
                 .next_deadline()
-                .is_some_and(|deadline| deadline <= *now);
+                .is_some_and(|deadline| deadline <= *now)
+            || driver.has_pending_cancels();
 
         // A peer stalled in a long poll cannot serve its own timers. A closing
         // worker runs no more tasks, so it leaves them to the others.

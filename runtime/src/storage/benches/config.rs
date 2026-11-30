@@ -193,10 +193,16 @@ pub struct Config {
     #[arg(long, value_parser = value_parser!(usize))]
     worker_threads: Option<usize>,
 
-    /// io_uring ring capacity, rounded up to a power of two. Defaults to 1024.
+    /// io_uring SQ size, which bounds one submission, rounded up to a power of two. Defaults to
+    /// 1024.
     /// Requires `--backend iouring`.
     #[arg(long, value_parser = value_parser!(u32).range(1..=32768))]
     pub ring_size: Option<u32>,
+
+    /// Storage operations each io_uring worker keeps in flight. Defaults to the runtime's own
+    /// setting. Requires `--backend iouring`.
+    #[arg(long, value_parser = value_parser!(u32).range(1..))]
+    pub storage_queue_depth: Option<u32>,
 
     /// Poll interval at which a busy worker looks at the global queue first.
     /// Defaults to the runtime's own setting.
@@ -289,6 +295,9 @@ impl Config {
         }
         if self.backend != Backend::Iouring && self.ring_size.is_some() {
             return Err("--ring-size requires --backend iouring".into());
+        }
+        if self.backend != Backend::Iouring && self.storage_queue_depth.is_some() {
+            return Err("--storage-queue-depth requires --backend iouring".into());
         }
         if self.global_queue_interval == Some(0) {
             return Err("--global-queue-interval must be greater than zero".into());

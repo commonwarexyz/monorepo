@@ -2179,7 +2179,9 @@ mod tests {
             .unwrap();
 
         iouring::Runner::new(
-            iouring::Config::default().with_ring_config(iouring::RingConfig { size: 1 }),
+            iouring::Config::default()
+                .with_ring_config(iouring::RingConfig { size: 1 })
+                .with_storage_queue_depth(1),
         )
         .start(|_| async {
             // With a ring of one, each resize waits for the one before it to complete.
@@ -2313,7 +2315,9 @@ mod tests {
     #[test]
     fn test_queued_write_and_start_sync_finish_through_shutdown() {
         let (blob, handle, directory) = iouring::Runner::new(
-            iouring::Config::default().with_ring_config(iouring::RingConfig { size: 1 }),
+            iouring::Config::default()
+                .with_ring_config(iouring::RingConfig { size: 1 })
+                .with_storage_queue_depth(1),
         )
         .start(|_| async {
             let (storage, directory) = create_test_storage();

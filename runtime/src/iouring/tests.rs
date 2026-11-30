@@ -4,7 +4,10 @@
 
 use super::{
     super::{
-        driver::tests::{fail_after_completion, make_file, on_service_while_acquiring},
+        driver::{
+            MAX_FLUSHES,
+            tests::{fail_after_completion, in_flight, make_file, on_service_while_acquiring},
+        },
         idle::tests::{WakePoint, on_wake_point},
         operation::{Operation, start_sync},
         park::{Unparker, tests::waiting},
@@ -1169,6 +1172,7 @@ fn test_config_validation_before_startup() {
     let mut defaults = Config::default();
     assert_eq!(defaults.worker_threads(), 2);
     assert_eq!(defaults.global_queue_interval(), 31);
+    assert_eq!(defaults.storage_queue_depth(), 1024);
     defaults.validate();
 
     let mut rounded = config().with_ring_config(RingConfig { size: 3 });
@@ -1201,10 +1205,11 @@ fn test_config_validation_before_startup() {
     });
     let invalid_workers = [0, MAX_WORKERS + 1].map(|workers| config().with_worker_threads(workers));
     let invalid_interval = config().with_global_queue_interval(0);
+    let invalid_depth = config().with_storage_queue_depth(0);
 
     for invalid in invalid_timeouts
         .into_iter()
-        .chain([invalid_spinner, invalid_interval])
+        .chain([invalid_spinner, invalid_interval, invalid_depth])
         .chain(invalid_workers)
     {
         let directory = invalid.storage_directory().clone();
@@ -4055,7 +4060,8 @@ fn test_remote_task_panic_respects_policy() {
 fn test_shutdown_drains_queued_writes_on_every_ring() {
     let cfg = config()
         .with_worker_threads(2)
-        .with_ring_config(RingConfig { size: 1 });
+        .with_ring_config(RingConfig { size: 1 })
+        .with_storage_queue_depth(1);
     Runner::new(cfg.clone()).start(|context| async move {
         for actor in 0_u8..4 {
             let write = {
@@ -4696,7 +4702,9 @@ fn test_expiry_backlog_keeps_pace_with_long_polls() {
 /// outlasts the backlog slice. Each expiry pass times out one budget of
 /// requests. With a full batch between passes, each further budget would wait
 /// for about [`BATCH_SIZE`] of the long polls. The slice holds the whole storm to
-/// a few.
+/// a few. Queued requests time out without the kernel. In-flight ones retire
+/// through their cancelled operations' CQEs, which a busy turn reaps up to a
+/// budget of.
 #[test]
 fn test_deadline_backlog_keeps_pace_with_long_polls() {
     /// Requests in the storm, three budgets.
@@ -4706,79 +4714,118 @@ fn test_deadline_backlog_keeps_pace_with_long_polls() {
     /// must have registered, with ample room for a slow host.
     const LEAD: Duration = Duration::from_millis(200);
 
-    // The ring holds one request in flight, the first, which has no deadline,
-    // so the storm's requests stay queued and time out without the kernel.
-    let cfg = config().with_ring_config(RingConfig { size: 1 });
-    Runner::new(cfg).start(|context| async move {
-        // A task that requeues itself after polling for twice the slice.
-        let polls = Arc::new(AtomicUsize::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
-        let spinner = context.child("spinner").spawn({
-            let polls = polls.clone();
-            let stop = stop.clone();
-            move |_| async move {
-                while !stop.load(Ordering::Relaxed) {
-                    let began = Instant::now();
+    /// Receives without a deadline registered ahead of the storm. A pass
+    /// stages at most [`MAX_FLUSHES`] requests through the one-entry SQ.
+    const FILLERS: usize = 4 * BUDGET as usize;
 
-                    while began.elapsed() < 2 * BACKLOG_SLICE {
-                        std::hint::spin_loop();
+    /// Most passes before the deadline: one per full batch of long polls,
+    /// and one more at each end.
+    const PASSES: usize =
+        LEAD.as_micros() as usize / (BATCH_SIZE * 2 * BACKLOG_SLICE.as_micros() as usize) + 2;
+
+    // Those passes stage at most half of the fillers.
+    const _: () = assert!(2 * PASSES * MAX_FLUSHES <= FILLERS);
+
+    // Run the storm with its requests `queued` behind a one-entry SQ, or in
+    // flight on a ring of `size`.
+    let storm = |queued: bool, size: u32| {
+        // With `queued`, the fillers keep the storm's requests queued behind the
+        // one-entry SQ, so they time out without the kernel. Otherwise every
+        // request reaches the kernel, and each timeout needs a cancellation.
+        let (cfg, fillers) = if queued {
+            (config().with_ring_config(RingConfig { size: 1 }), FILLERS)
+        } else {
+            (config().with_ring_config(RingConfig { size }), 0)
+        };
+        Runner::new(cfg).start(move |context| async move {
+            // A task that requeues itself after polling for twice the slice.
+            let polls = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let spinner = context.child("spinner").spawn({
+                let polls = polls.clone();
+                let stop = stop.clone();
+                move |_| async move {
+                    while !stop.load(Ordering::Relaxed) {
+                        let began = Instant::now();
+
+                        while began.elapsed() < 2 * BACKLOG_SLICE {
+                            std::hint::spin_loop();
+                        }
+
+                        polls.fetch_add(1, Ordering::Relaxed);
+                        reschedule().await;
+                    }
+                }
+            });
+
+            // Receives on a socket that never has data, registered in one poll
+            // on the only worker, all but the fillers at one deadline.
+            let (socket, _peer) = UnixStream::pair().unwrap();
+            let fd: Arc<OwnedFd> = Arc::new(socket.into());
+            let receive = move |deadline| {
+                Operation::register(Request::Recv(RecvRequest {
+                    fd: fd.clone(),
+                    buf: IoBufMut::zeroed(1),
+                    offset: 0,
+                    len: 1,
+                    exact: true,
+                    deadline,
+                }))
+            };
+
+            let storm = context.child("storm").spawn({
+                let polls = polls.clone();
+                move |_| async move {
+                    let _fillers: Vec<_> = (0..fillers).map(|_| receive(None)).collect();
+                    let deadline = Instant::now() + LEAD;
+                    let requests: Vec<_> = (0..REQUESTS).map(|_| receive(Some(deadline))).collect();
+
+                    // Without fillers, every request reaches the kernel before the
+                    // deadline, so each timeout needs a cancellation.
+                    if !queued {
+                        let in_flight = || {
+                            let local = Local::current().unwrap();
+                            let local = local.borrow();
+                            in_flight(local.driver.as_ref().unwrap())
+                        };
+                        while in_flight() < REQUESTS {
+                            assert!(Instant::now() < deadline, "the storm missed its deadline");
+                            reschedule().await;
+                        }
                     }
 
-                    polls.fetch_add(1, Ordering::Relaxed);
-                    reschedule().await;
+                    // Report the long polls counted when the first request timed
+                    // out and when the last one did.
+                    let mut first = None;
+
+                    for request in requests {
+                        assert!(matches!(
+                            request.await,
+                            Ok(RequestOutput::Recv(Err((_, Error::Timeout))))
+                        ));
+                        first.get_or_insert(polls.load(Ordering::Relaxed));
+                    }
+
+                    (first.unwrap(), polls.load(Ordering::Relaxed))
                 }
-            }
+            });
+
+            let (first, last) = storm.await.unwrap();
+            stop.store(true, Ordering::Relaxed);
+            spinner.await.unwrap();
+
+            // Every pass after the first followed a slice, not a full batch.
+            assert!(
+                last - first < BATCH_SIZE,
+                "the storm (queued: {queued}) spanned {} long polls",
+                last - first
+            );
         });
-
-        // Receives on a socket that never has data, registered in one poll
-        // on the only worker, all but the first at one deadline.
-        let (socket, _peer) = UnixStream::pair().unwrap();
-        let fd: Arc<OwnedFd> = Arc::new(socket.into());
-        let receive = move |deadline| {
-            Operation::register(Request::Recv(RecvRequest {
-                fd: fd.clone(),
-                buf: IoBufMut::zeroed(1),
-                offset: 0,
-                len: 1,
-                exact: true,
-                deadline,
-            }))
-        };
-
-        let storm = context.child("storm").spawn({
-            let polls = polls.clone();
-            move |_| async move {
-                let _in_flight = receive(None);
-                let deadline = Instant::now() + LEAD;
-                let requests: Vec<_> = (0..REQUESTS).map(|_| receive(Some(deadline))).collect();
-
-                // Report the long polls counted when the first request timed
-                // out and when the last one did.
-                let mut first = None;
-
-                for request in requests {
-                    assert!(matches!(
-                        request.await,
-                        Ok(RequestOutput::Recv(Err((_, Error::Timeout))))
-                    ));
-                    first.get_or_insert(polls.load(Ordering::Relaxed));
-                }
-
-                (first.unwrap(), polls.load(Ordering::Relaxed))
-            }
-        });
-
-        let (first, last) = storm.await.unwrap();
-        stop.store(true, Ordering::Relaxed);
-        spinner.await.unwrap();
-
-        // Every pass after the first followed a slice, not a full batch.
-        assert!(
-            last - first < BATCH_SIZE,
-            "the storm spanned {} long polls",
-            last - first
-        );
-    });
+    };
+    storm(true, 1);
+    for size in [8, 16, 128] {
+        storm(false, size);
+    }
 }
 
 /// A task that completes on a worker other than the one that spawned it
