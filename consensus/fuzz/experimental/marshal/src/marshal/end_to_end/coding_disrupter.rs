@@ -1111,7 +1111,8 @@ pub(crate) fn check_cache_bound(gauges: &[u64], window: usize) {
 }
 
 /// RB-2. `later` holds, for one node, `(view, cached)` of every commitment the node
-/// finalize-voted; `forged` holds `(view, cached)` of every forged proposal.
+/// finalize-voted while its shard engine held the block; `forged` holds
+/// `(view, cached)` of every forged proposal.
 ///
 /// Panics with a message that starts with `RB-2 violated:` when the node caches
 /// a forged block of view `r` but no longer caches a commitment it finalize-voted
@@ -1949,6 +1950,31 @@ mod tests {
         .unwrap();
         byzantine::reset();
         super::super::runner::fuzz_marshal_coding_disrupter::<SimplexCertificateMock>(input);
+    }
+
+    /// Forged-height runs in which a node certifies a block that marshal fetched
+    /// by round, so its shard engine keeps the commitment's record without ever
+    /// holding the block, while it still caches an older forged block. The first
+    /// input caches the forged block of view 15 and never holds the view-19 block
+    /// at node 1; the second does the same with the view-17 block at node 2.
+    #[test]
+    fn eviction_order_ignores_blocks_the_shard_engine_never_held() {
+        let inputs: [[u8; 12]; 2] = [
+            [
+                0x00, 0xdc, 0xa4, 0x01, 0x00, 0xfc, 0xdc, 0xad, 0xa4, 0x01, 0x00, 0xfc,
+            ],
+            [
+                0x00, 0xdc, 0x08, 0x01, 0x00, 0xfc, 0xdc, 0xad, 0xa4, 0x01, 0x00, 0xfc,
+            ],
+        ];
+        for bytes in inputs {
+            let input = <MarshalDisrupterInput as arbitrary::Arbitrary>::arbitrary_take_rest(
+                arbitrary::Unstructured::new(&bytes),
+            )
+            .unwrap();
+            byzantine::reset();
+            super::super::runner::fuzz_marshal_coding_disrupter::<SimplexCertificateMock>(input);
+        }
     }
 
     #[test]

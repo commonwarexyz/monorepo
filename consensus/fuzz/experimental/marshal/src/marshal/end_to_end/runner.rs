@@ -111,7 +111,9 @@ use commonware_cryptography::{
 };
 use commonware_p2p::{CheckedSender, LimitedSender, Recipients, simulated::Link};
 use commonware_resolver::p2p::mocks::{Message as ResolverMessage, Payload as ResolverPayload};
-use commonware_runtime::{Clock, IoBufs, Metrics as _, Runner, Supervisor as _, deterministic};
+use commonware_runtime::{
+    Clock, IoBufs, Metrics as _, Runner, Spawner as _, Supervisor as _, deterministic,
+};
 use commonware_utils::{
     FuzzRng, NZUsize, SystemTimeExt as _, probability, sequence::U64, sync::Mutex,
 };
@@ -1423,6 +1425,42 @@ where
             ));
         }
 
+        // RB-2 judges only blocks a node's shard engine held. A node can also
+        // certify with a block marshal fetched by round, which never enters its
+        // shard engine, so in a forged-height run a probe asks the voter's engine
+        // for the block as soon as its finalize vote is logged. A poison run
+        // never forges heights and starts no probe.
+        let held = Arc::new(Mutex::new(Vec::<(usize, View, CommitmentOf<P>)>::new()));
+        if !poison && input.height_offset != HeightOffset::Zero {
+            let shards = honest_shards.clone();
+            let log = leader_log.clone();
+            let held = held.clone();
+            context
+                .child("held_blocks")
+                .spawn(move |context| async move {
+                    let mut seen = 0;
+                    loop {
+                        let votes = {
+                            let log = log.lock();
+                            let votes = log.finalized[seen..].to_vec();
+                            seen = log.finalized.len();
+                            votes
+                        };
+                        for (view, signer, commitment) in votes {
+                            let Some((idx, engine)) = shards.iter().find(|(idx, _)| {
+                                usize::try_from(signer.get()).is_ok_and(|s| s == *idx)
+                            }) else {
+                                continue;
+                            };
+                            if engine.get(commitment).await.is_some() {
+                                held.lock().push((*idx, view, commitment));
+                            }
+                        }
+                        context.sleep(POLL).await;
+                    }
+                });
+        }
+
         if let Some(runner) = runner.as_mut() {
             // A continuation checks safety only and never waits for progress.
             let actor = if poison {
@@ -1510,17 +1548,20 @@ where
         coding_disrupter::check_cache_bound(&gauges, SHARD_RECORDS.get());
 
         // RB-2: a node that still caches a forged block still caches every
-        // block it finalize-voted at a later view. The finalized commitments are
-        // queried before the forged ones.
+        // block it finalize-voted at a later view and its shard engine held
+        // when the vote was logged. The finalized commitments are queried
+        // before the forged ones.
         let (forged, finalized) = {
             let log = leader_log.lock();
             (log.forged.clone(), log.finalized.clone())
         };
+        let held = held.lock().clone();
         for (idx, shards) in &honest_shards {
             let mut voted: Vec<(View, CommitmentOf<P>)> = finalized
                 .iter()
                 .filter(|(_, signer, _)| usize::try_from(signer.get()).is_ok_and(|s| s == *idx))
                 .map(|(view, _, commitment)| (*view, *commitment))
+                .filter(|(view, commitment)| held.contains(&(*idx, *view, *commitment)))
                 .collect();
             voted.sort();
             voted.dedup();

@@ -122,6 +122,13 @@ fn ordinary_marshal_runs_are_unchanged() {
     force_poison(&mut poisoned);
     let (state, _) = run_coding_disrupter::<SimplexCertificateMock>(poisoned, true, None);
     runs.push(("coding block poison", state, "1609869d"));
+    // A poison run never forges heights, so a nonzero height offset leaves it
+    // unchanged.
+    let mut poisoned = disrupter_input(vec![16], 4, Partition::Connected, StrategyChoice::AnyScope);
+    poisoned.height_offset = HeightOffset::Two;
+    force_poison(&mut poisoned);
+    let (state, _) = run_coding_disrupter::<SimplexCertificateMock>(poisoned, true, None);
+    runs.push(("coding block poison, nonzero height", state, "1609869d"));
 
     let (floor, state, _) = run_standard_twins(twins_input(vec![0, 0b11_0000], 2), None);
     assert_eq!(floor, None);
