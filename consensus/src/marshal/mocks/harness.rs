@@ -7337,6 +7337,80 @@ pub fn restart_delivers_covered_block_below_gap<H: TestHarness>() {
     });
 }
 
+/// Restart restores the cached finalization of the highest stored block even if a gap separates
+/// that block from a lower one whose finalization is also cached. It delivers the lower block
+/// under the restored finalization and requests only the missing block.
+pub fn restart_restores_cached_finalization_above_gap<H: TestHarness>() {
+    // Consensus reports blocks one and three, and block two never reaches marshal. The crash
+    // keeps both blocks with no finalization by height. Both finalizations are still in the
+    // cache.
+    const PREFIX: &str = "interrupted-sync-cached-above-gap";
+    let runner = deterministic::Runner::timed(Duration::from_secs(30));
+    let ((provider, _, chain), checkpoint) = runner.start_and_recover(|context| {
+        interrupt_finalized_sync::<H, Prunable, 3>(
+            context,
+            PREFIX,
+            [Origin::Reported, Origin::Missing, Origin::Reported],
+        )
+    });
+    deterministic::Runner::from(checkpoint).start(move |context| async move {
+        // Restart on the two stored blocks. Block two is missing.
+        let [one, (two, _), three] = chain;
+        let stored = [one, three];
+        let (marshal, application) = restart_after_interrupted_sync::<H, Prunable>(
+            &context,
+            PREFIX,
+            provider,
+            &stored,
+            NZUsize!(1),
+        )
+        .await;
+        assert!(marshal.mailbox.get_block(H::height(&two)).await.is_none());
+
+        // Startup visits the stored blocks from the top, so it reaches block three before it
+        // crosses the gap and restores that finalization, not the one cached for block one.
+        let (block, finalization) = &stored[1];
+        let tip = Some((H::height(block), H::digest(block)));
+        assert_eq!(
+            marshal.mailbox.get_info(Identifier::Latest).await,
+            tip,
+            "startup must restore the highest cached finalization"
+        );
+        assert_eq!(application.tip(), tip);
+        assert_eq!(
+            marshal
+                .mailbox
+                .get_finalization(H::height(block))
+                .await
+                .as_ref(),
+            Some(finalization)
+        );
+
+        // The restored finalization covers block one, which is delivered. Block three waits
+        // for block two.
+        let height = H::height(&stored[0].0);
+        assert_block_is_delivered(&context, &application, height).await;
+        while marshal.mailbox.get_processed().await != Some(Processed::Block(height)) {
+            context.sleep(Duration::from_millis(10)).await;
+        }
+        assert!(application.pending_ack_heights().is_empty());
+
+        // Gap repair requests block two by its commitment, and every fetch is for block two or
+        // the finalization at its height. Marshal sends no targeted request.
+        let block_two = handler::Key::Block(H::commitment(&two));
+        let fetches = marshal.resolver.fetches();
+        assert!(fetches.iter().any(|fetch| fetch.key == block_two));
+        assert!(fetches.iter().all(|fetch| {
+            fetch.key == block_two
+                || fetch.key
+                    == handler::Key::Finalized {
+                        height: H::height(&two),
+                    }
+        }));
+        assert!(marshal.resolver.targeted_is_empty());
+    });
+}
+
 /// Restart can open an archive with a distant block and no finalization. The gap does not
 /// prevent it from answering requests, and the distant block stays held.
 pub fn restart_skips_empty_heights_above_tip<H: TestHarness>() {
