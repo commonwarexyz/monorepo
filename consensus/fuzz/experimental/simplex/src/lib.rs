@@ -13,6 +13,8 @@ pub mod invariants;
 pub(crate) mod mallory;
 #[cfg(any(feature = "mocks", test))]
 pub mod proposal_switch;
+#[cfg(any(feature = "mocks", test))]
+pub mod scripted_peers;
 pub mod state_cov;
 mod trusted;
 use commonware_codec::{Decode, DecodeExt};
