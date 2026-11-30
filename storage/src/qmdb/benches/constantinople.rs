@@ -281,7 +281,7 @@ fn report(db: &str, args: &Args, mut times_ms: Vec<f64>) {
     );
 }
 
-// One macro body for both db types: their batch APIs match but share no trait, and a bench does
+// One macro body for all db types: their batch APIs match but share no trait, and a bench does
 // not warrant inventing one.
 macro_rules! run_pipeline {
     ($db:ident, $args:ident, $label:literal, $merkleized:ty) => {{
@@ -456,7 +456,6 @@ fn main() {
 
     Runner::new(RConfig::default()).start(|ctx| async move {
         let pc = CacheRef::new(PAGE_SIZE, page_cache);
-        let pc_var = pc.clone();
         let merkle_config = MerkleConfig {
             partition: "constantinople-merkle-metadata".into(),
             replay_buffer: REPLAY_BUFFER,
@@ -466,6 +465,15 @@ fn main() {
         let journal_config = FConfig {
             partition: "constantinople-log".into(),
             items_per_blob: ITEMS_PER_BLOB,
+            page_cache: pc.clone(),
+            write_buffer: WRITE_BUFFER,
+            replay_buffer: REPLAY_BUFFER,
+        };
+        let var_journal_config = VConfig {
+            partition: "constantinople-var-log".into(),
+            items_per_section: ITEMS_PER_BLOB,
+            compression: None,
+            codec_config: ((), ()),
             page_cache: pc,
             write_buffer: WRITE_BUFFER,
             replay_buffer: REPLAY_BUFFER,
@@ -512,15 +520,7 @@ fn main() {
             "current::ordered::variable::mmb" => {
                 let cfg = CurrentOrderedVarConfig {
                     merkle: merkle_config,
-                    log: VConfig {
-                        partition: "constantinople-var-log".into(),
-                        items_per_section: ITEMS_PER_BLOB,
-                        compression: None,
-                        codec_config: ((), ()),
-                        page_cache: pc_var,
-                        write_buffer: WRITE_BUFFER,
-                        replay_buffer: REPLAY_BUFFER,
-                    },
+                    log: var_journal_config,
                     grafted_metadata_partition: "constantinople-grafted-metadata".into(),
                     translator: EightCap,
                     init_cache: Some(NZUsize!(1 << 18)),
@@ -554,15 +554,7 @@ fn main() {
             "any::unordered::variable::mmb" => {
                 let cfg = AnyVarConfig {
                     merkle: merkle_config,
-                    log: VConfig {
-                        partition: "constantinople-var-log".into(),
-                        items_per_section: ITEMS_PER_BLOB,
-                        compression: None,
-                        codec_config: ((), ()),
-                        page_cache: pc_var,
-                        write_buffer: WRITE_BUFFER,
-                        replay_buffer: REPLAY_BUFFER,
-                    },
+                    log: var_journal_config,
                     translator: EightCap,
                     init_cache: Some(NZUsize!(1 << 18)),
                     init_buffer: NZUsize!(1 << 21),
