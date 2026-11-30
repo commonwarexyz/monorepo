@@ -37,3 +37,10 @@ path = "fuzz_targets/curve25519_types.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "curve25519_large_batch"
+path = "fuzz_targets/curve25519_large_batch.rs"
+test = false
+doc = false
+bench = false
