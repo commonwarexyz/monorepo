@@ -133,6 +133,19 @@ impl Branch {
         rng.set_stream(self.index.into());
         rng
     }
+
+    /// A stream that all the branches of a seed share.
+    fn shared_rng(self) -> ChaCha8Rng {
+        let mut rng = ChaCha8Rng::seed_from_u64(self.seed);
+        rng.set_stream(u64::MAX);
+        rng
+    }
+
+    /// The number of samples that the branches before this one draw.
+    const fn start(self) -> u64 {
+        let index = self.index as u64;
+        index * (index + 1) / 2
+    }
 }
 
 impl std::fmt::Display for Branch {
@@ -155,8 +168,14 @@ const DIVISOR: usize = 1000;
 const ADD_BYTES_COEFFS: [Saturating<usize>; 3] =
     [Saturating(100), Saturating(1000), Saturating(8000)];
 const MODIFY_PREFIX_NUMERATOR: usize = 100;
-const MODIFY_PREFIX_MIN_BYTES: usize = 8;
 const COPY_PORTION_NUMERATOR: usize = 50;
+
+/// The words that open a sample, where a test makes its first choices, such as which operation
+/// to run. Each steps by its own irrational fraction of its range from one sample to the next,
+/// the golden ratio and the square root of three, which covers the choices evenly where random
+/// words would leave some out for a long time.
+const HEAD_STEPS: [u32; 2] = [0x9E37_79B9, 0xBB67_AE85];
+const HEAD_BYTES: usize = 4 * HEAD_STEPS.len();
 
 const STRATEGY_WEIGHTS: [u32; 4] = [200, 20, 10, 50];
 
@@ -176,11 +195,20 @@ struct Sampler {
     enough: usize,
     /// What the last case read.
     last: Vec<u8>,
+    /// The words that open the next sample.
+    head: [u32; 2],
 }
 
 impl Sampler {
     fn new_with_buf(branch: Branch, mut buf: Vec<u8>) -> Self {
         buf.clear();
+        // The head carries on from where the branch before this one left it.
+        let mut shared = branch.shared_rng();
+        let head = HEAD_STEPS.map(|step| {
+            shared
+                .next_u32()
+                .wrapping_add(step.wrapping_mul(branch.start() as u32))
+        });
         Self {
             rng: branch.rng(),
             buf,
@@ -188,6 +216,17 @@ impl Sampler {
             full: branch.index == 0,
             enough: branch.len as usize,
             last: Vec::new(),
+            head,
+        }
+    }
+
+    /// Opens the sample with the head, and steps the head.
+    fn write_head(&mut self) {
+        for (bytes, word) in self.buf.chunks_mut(4).zip(self.head) {
+            bytes.copy_from_slice(&word.to_le_bytes()[..bytes.len()]);
+        }
+        for (word, step) in self.head.iter_mut().zip(HEAD_STEPS) {
+            *word = word.wrapping_add(step);
         }
     }
 
@@ -231,14 +270,10 @@ impl Sampler {
     }
 
     fn strategy_modify_prefix(&mut self) {
-        if self.buf.is_empty() {
-            return;
+        let prefix_len = self.buf.len() * MODIFY_PREFIX_NUMERATOR / DIVISOR;
+        if prefix_len > HEAD_BYTES {
+            self.rng.fill_bytes(&mut self.buf[HEAD_BYTES..prefix_len]);
         }
-        let max_by_proportion = self.buf.len() * MODIFY_PREFIX_NUMERATOR / DIVISOR;
-        let prefix_len = max_by_proportion
-            .max(MODIFY_PREFIX_MIN_BYTES)
-            .min(self.buf.len());
-        self.rng.fill_bytes(&mut self.buf[..prefix_len]);
     }
 
     fn strategy_copy_portion(&mut self) {
@@ -254,7 +289,7 @@ impl Sampler {
     }
 
     fn strategy_clear_non_prefix(&mut self) {
-        let prefix_len = MODIFY_PREFIX_MIN_BYTES.min(self.buf.len());
+        let prefix_len = HEAD_BYTES.min(self.buf.len());
         if prefix_len >= self.buf.len() {
             return;
         }
@@ -264,7 +299,7 @@ impl Sampler {
     }
 
     fn strategy_arithmetic_non_prefix(&mut self) {
-        let prefix_len = MODIFY_PREFIX_MIN_BYTES.min(self.buf.len());
+        let prefix_len = HEAD_BYTES.min(self.buf.len());
         if prefix_len >= self.buf.len() {
             return;
         }
@@ -317,6 +352,7 @@ impl Sampler {
         };
         let fresh = self.buf.is_empty();
         self.resize(len);
+        self.write_head();
         if !fresh {
             match self.pick_strategy() {
                 0 => self.strategy_modify_prefix(),
@@ -326,7 +362,7 @@ impl Sampler {
             }
             // A sample that starts with all that the last case read would repeat that case.
             while !self.last.is_empty() && self.buf.starts_with(&self.last) {
-                self.strategy_modify_prefix();
+                self.write_head();
             }
         }
 
@@ -482,10 +518,11 @@ pub fn test(s: impl FnMut(&mut arbitrary::Unstructured<'_>) -> Result<(), arbitr
 
 #[cfg(test)]
 mod tests {
-    use arbitrary::Unstructured;
+    use arbitrary::{Arbitrary, Unstructured};
     use rstest::rstest;
     use std::{
-        collections::VecDeque,
+        collections::{HashSet, VecDeque},
+        hash::Hash,
         panic::{AssertUnwindSafe, catch_unwind},
     };
 
@@ -586,6 +623,48 @@ mod tests {
             found >= SEEDS * 3 / 4,
             "found with {found} of {SEEDS} seeds"
         );
+    }
+
+    /// The operations of a plan, chosen alone or behind another choice, all have to be run.
+    ///
+    /// Random data takes about `n ln n` cases to have made each of `n` choices, and many more
+    /// with one seed or another: what is measured is how evenly the first choices that a test
+    /// makes are covered.
+    #[test]
+    fn covers_choices() {
+        #[derive(Arbitrary, PartialEq, Eq, Hash)]
+        enum Operation {
+            A,
+            B,
+            C,
+            D,
+            E,
+            F,
+            G,
+        }
+        #[derive(Arbitrary, PartialEq, Eq, Hash)]
+        enum Plan {
+            A(Operation),
+            B(Operation),
+            C(Operation),
+            D(Operation),
+            E(Operation),
+        }
+        fn seen<T: for<'a> Arbitrary<'a> + Eq + Hash>(seed: u64, limit: u64) -> usize {
+            let mut seen = HashSet::new();
+            super::Builder::default()
+                .with_search_limit(limit)
+                .with_seed(seed)
+                .test(|u| {
+                    seen.insert(u.arbitrary::<T>()?);
+                    Ok(())
+                });
+            seen.len()
+        }
+        for seed in 0..SEEDS {
+            assert_eq!(seen::<Operation>(seed, 3 * 7), 7);
+            assert_eq!(seen::<Plan>(seed, 4 * 35), 35);
+        }
     }
 
     #[test]
