@@ -163,8 +163,8 @@ const GATHER_PREFETCH_DISTANCE: usize = 16;
 
 /// What happened to a key in this batch.
 ///
-/// An active entry holds no value. Every batch that retains the diff also retains the update at
-/// `loc` (see [`MerkleizedBatch::update_at`]), and a read takes the value from there.
+/// A read takes an active entry's value from the update at its `loc`, which every batch that
+/// retains the diff also retains (see [`MerkleizedBatch::update_at`]).
 #[derive(Clone, Copy)]
 pub(crate) enum DiffEntry<F: Family> {
     /// Key was updated (existing) or created (new).
@@ -745,8 +745,8 @@ fn resolve_pending_from_diffs<'a, K, F: Family, V, S: Strategy>(
 /// per-slot results and the slots that still need database reads.
 ///
 /// `value_at` is invoked with each slot an active diff entry resolves and returns the value of the
-/// update the entry names (see [`resolve_pending_from_diffs`]). Slots resolved by `local` do not
-/// report.
+/// update the entry names (see [`resolve_pending_from_diffs`]). It is not invoked for a slot that
+/// `local` resolves.
 fn resolve_reads<'a, K, F: Family, V, S: Strategy>(
     keys: &'a [impl Borrow<K>],
     local: impl Fn(&K) -> Option<Option<V>>,
@@ -756,7 +756,7 @@ fn resolve_reads<'a, K, F: Family, V, S: Strategy>(
 ) -> UncommittedReadResolution<'a, K, V>
 where
     K: Ord + Sync,
-    V: Clone + Send + Sync,
+    V: Clone,
 {
     let mut results = vec![None; keys.len()];
     let mut resolved = vec![false; keys.len()];
@@ -1524,6 +1524,21 @@ where
                 inactivity_floor: floor,
             },
         });
+
+        // Reads take each retained diff entry's value from the operation chunks the journal batch
+        // collected when it was merkleized above (see [`MerkleizedBatch::update_at`]). The
+        // ancestors whose diffs this batch retains stayed alive in `self.ancestors` across that
+        // collection, so the chunks reach back at least to the oldest of them.
+        if let Some(oldest) = self.ancestors.last() {
+            let (base, _) = batch
+                .chunks()
+                .last()
+                .expect("a batch retains its own operations");
+            assert!(
+                base <= *oldest.bounds.base.size,
+                "retained diffs must have retained operations"
+            );
+        }
         Ok(batch)
     }
 }
@@ -2301,14 +2316,14 @@ where
             keys,
             db.strategy(),
             db.bounds().end,
-            |slot, loc, update| resolutions[slot] = Some((loc, U::cached(|| update))),
+            |slot, loc, update| resolutions[slot] = Some((loc, U::cached(update))),
         );
         Self::fill_committed_reads(
             unresolved,
             db,
             &mut results,
             |data, loc| {
-                let payload = U::cached(|| &data);
+                let payload = U::cached(&data);
                 (data.into_value(), loc, payload)
             },
             |slot, (value, loc, payload)| {
@@ -3486,6 +3501,7 @@ pub(crate) mod tests {
     use rand::RngExt as _;
     use std::{
         cell::Cell,
+        fmt::Debug,
         sync::atomic::{AtomicUsize, Ordering as AtomicOrdering},
     };
 
@@ -3599,7 +3615,7 @@ pub(crate) mod tests {
     }
 
     /// A walk over an unapplied ancestor's operations clones only the active update it decides,
-    /// once, at the decision. Its diff entry holds no value.
+    /// once, at the decision.
     #[test]
     fn policy_clones_only_decided_ancestor_update() {
         deterministic::Runner::default().start(|context| async move {
@@ -3612,8 +3628,8 @@ pub(crate) mod tests {
             let (first_value, second_value) = (CountedValue::new(0), CountedValue::new(1));
             let counts = [first_value.1.clone(), second_value.1.clone()];
 
-            // An unapplied parent writes both keys and holds the floor. Writing moves each value
-            // into its operation without cloning it.
+            // An unapplied parent writes both keys and holds the floor. Merkleizing moves each
+            // written value into its update operation, so nothing is cloned.
             let parent = db
                 .new_batch()
                 .write(first, Some(first_value))
@@ -3731,11 +3747,13 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
-        // The parent's writes cloned nothing. The child rewrites the first colliding key, and the
-        // policy evicts every active update, the rewrite among them.
+        // Merkleizing the parent cloned none of its values.
         for count in &counts {
             assert_eq!(count.load(AtomicOrdering::Relaxed), 0);
         }
+
+        // The child rewrites the first colliding key, and the policy evicts every active update,
+        // the rewrite among them.
         let written = CountedValue::new(20);
         let written_count = written.1.clone();
         let mut policy = Evict::default();
@@ -6478,7 +6496,7 @@ pub(crate) mod tests {
 
             // Staging and expansion also read the retained diffs and operations. Merkleizing
             // returns `StaleBatch` until the dropped ancestors are applied, because it reaches
-            // the ancestors through their handles.
+            // ancestors through weak links, which fail once their handles are dropped.
             let (staged, values) = child.stage(&keys, &db).await.unwrap();
             assert_eq!(values, expected);
             let (staged, _, values) = staged.expand(&keys, &db).await.unwrap();
@@ -6507,21 +6525,125 @@ pub(crate) mod tests {
         });
     }
 
-    /// Assert that every active entry of every diff `batch` retains names an update of its own key
-    /// among the operations `batch` retains.
-    fn assert_entries_name_their_updates<F, D, U, S>(batch: &MerkleizedBatch<F, D, U, S>)
-    where
+    /// Holds the floor and drops the handles it owns when merkleization asks for its limits. By
+    /// then the batch has collected its ancestors, and it has yet to merkleize its journal batch.
+    struct ReleaseAtLimits<T>(Cell<Vec<T>>);
+
+    impl<F: Family, K, V, T> Policy<F, K, V> for ReleaseAtLimits<T> {
+        fn evicts(&self) -> bool {
+            false
+        }
+
+        fn limits(&self, _: usize) -> Limits {
+            drop(self.0.take());
+            Limits {
+                entries: 0,
+                skips: 0,
+            }
+        }
+
+        /// Not called with zero `entries`.
+        fn decide<'a>(&mut self, entry: Entry<'a, F, K, V>) -> Decision<'a, V> {
+            entry.stop()
+        }
+    }
+
+    /// A batch retains the operations of every ancestor whose diff it retains, even when the last
+    /// other handles to those ancestors are dropped while it is merkleized.
+    #[test]
+    fn ancestors_dropped_during_merkleize_keep_their_operations() {
+        deterministic::Runner::default().start(|context| async move {
+            let config = fixed_db_config::<OneCap>("dropped-during-merkleize");
+            let db = AnyUnordered::init(context, config, None).await.unwrap();
+            let key = |i: u8| Sha256::hash(&[&[b'k', i]]);
+            let value = |i: u8| Sha256::hash(&[&[b'v', i]]);
+
+            // A three-level unapplied chain and its child. Each batch writes its own key.
+            let a = db
+                .new_batch()
+                .write(key(0), Some(value(0)))
+                .merkleize_with(&db, &mut Hold)
+                .await
+                .unwrap();
+            let b = a
+                .new_batch::<Sha256>()
+                .write(key(1), Some(value(1)))
+                .merkleize_with(&db, &mut Hold)
+                .await
+                .unwrap();
+            let c = b
+                .new_batch::<Sha256>()
+                .write(key(2), Some(value(2)))
+                .merkleize_with(&db, &mut Hold)
+                .await
+                .unwrap();
+            let child = c.new_batch::<Sha256>().write(key(3), Some(value(3)));
+            let chain = [&a, &b, &c].map(Arc::downgrade);
+
+            // The policy owns the only handles to the chain and drops them during merkleization.
+            let mut policy = ReleaseAtLimits(Cell::new(vec![a, b, c]));
+            let leaf = child.merkleize_with(&db, &mut policy).await.unwrap();
+            assert!(chain.iter().all(|batch| batch.upgrade().is_none()));
+
+            // The leaf retains all three diffs and the operations their entries name.
+            assert_eq!(leaf.ancestor_diffs.len(), 3);
+            assert_eq!(leaf.journal_batch.ancestor_items.len(), 3);
+            let keys: Vec<_> = (0..4).map(key).collect();
+            let expected: Vec<_> = (0..4).map(|i| Some(value(i))).collect();
+            assert_eq!(leaf.get_many(&keys, &db).await.unwrap(), expected);
+            let (_, values) = leaf.new_batch::<Sha256>().stage(&keys, &db).await.unwrap();
+            assert_eq!(values, expected);
+
+            // Applying the leaf applies the dropped ancestors from the operations it retains.
+            let db = db.apply_batch(leaf).await.unwrap();
+            assert_eq!(db.get_many(&keys).await.unwrap(), expected);
+            db.destroy().await.unwrap();
+        });
+    }
+
+    /// For every active entry of every diff `batch` retains, assert that the update the entry
+    /// names has the entry's key and the value that key had after the diff's own batch. `states`
+    /// maps each batch's tip to the keys and values after it.
+    fn assert_entries_name_their_updates<F, D, U, S>(
+        batch: &MerkleizedBatch<F, D, U, S>,
+        states: &BTreeMap<Location<F>, BTreeMap<U::Key, U::Value>>,
+    ) where
         F: Family,
         D: Digest,
-        U: update::Update,
+        U: update::Update<Value: PartialEq + Debug>,
         S: Strategy,
     {
-        for diff in iter::once(&batch.diff).chain(&batch.ancestor_diffs) {
+        let diffs = iter::once(&batch.diff).chain(&batch.ancestor_diffs);
+        let tips = iter::once(&batch.bounds.tip).chain(&batch.bounds.ancestors);
+        for (diff, tip) in diffs.zip(tips) {
+            let state = &states[&tip.size];
             for (key, entry) in diff.iter() {
                 if let Some(loc) = entry.loc() {
-                    assert_eq!(batch.update_at(loc).key(), key, "wrong update at {loc}");
+                    let update = batch.update_at(loc);
+                    assert_eq!(update.key(), key, "wrong update at {loc}");
+                    assert_eq!(Some(update.value()), state.get(key), "wrong value at {loc}");
                 }
             }
+        }
+    }
+
+    /// Assert that `batch` returns the next and the previous `live` key of each of `keys`.
+    async fn assert_neighbors(
+        batch: &MerkleizedBatch<
+            mmr::Family,
+            sha256::Digest,
+            update::Ordered<sha256::Digest, FixedEncoding<sha256::Digest>>,
+            Sequential,
+        >,
+        db: &AnyOrdered,
+        live: &BTreeMap<sha256::Digest, sha256::Digest>,
+        keys: &[sha256::Digest],
+    ) {
+        for key in keys {
+            let next = live.keys().find(|candidate| *candidate > key).copied();
+            let prev = live.keys().rfind(|candidate| *candidate < key).copied();
+            assert_eq!(batch.get_next_key(key, db).await.unwrap(), next);
+            assert_eq!(batch.get_prev_key(key, db).await.unwrap(), prev);
         }
     }
 
@@ -6537,154 +6659,198 @@ pub(crate) mod tests {
     }
 
     /// Reads through a batch take each value from the update its diff entry names. They stay
-    /// exact in a chain rooted at a batch from `to_batch`, which retains one more diff than
-    /// operation chunks, in a chain past a detached clone, which retains one more chunk than
-    /// diffs, and in a chain whose applied oldest batch is still held, whose diff reads consult
-    /// because the batch is still reachable. The ordered variant adds the entries of rewritten
-    /// predecessors.
-    async fn retained_updates_serve_reads<P>(context: deterministic::Context, mut policy: P)
-    where
-        P: Policy<mmr::Family, sha256::Digest, sha256::Digest>,
-    {
-        let key = |i: u8| Sha256::hash(&[&[b'k', i]]);
-        let value = |batch: u8, i: u8| Sha256::hash(&[&[b'v', batch, i]]);
-        let keys: Vec<_> = (0..14).map(key).collect();
-
-        // Each batch's writes, as a key and whether the write is a put. Later batches rewrite keys
-        // of earlier ones, delete a key an earlier batch created and recreate one it deleted. Only
-        // the oldest batch writes key 13. The last batch is the leaf the reads go through.
-        let batches: [&[(u8, bool)]; 6] = [
-            &[(0, true), (1, true), (2, false), (10, true), (13, true)],
-            &[(0, true), (11, true)],
-            &[],
-            &[(10, false), (2, true), (3, true)],
-            &[(1, true)],
-            &[(0, true), (12, true), (4, false)],
-        ];
-
-        for (name, view, oldest) in [
-            ("direct", false, Oldest::Pending),
-            ("direct_detached", false, Oldest::Detached),
-            ("direct_applied", false, Oldest::Applied),
-            ("view", true, Oldest::Pending),
-            ("view_detached", true, Oldest::Detached),
-            ("view_applied", true, Oldest::Applied),
-        ] {
-            let config = fixed_db_config::<OneCap>(name);
-            let mut db = AnyOrdered::init(context.child(name), config, None)
-                .await
-                .unwrap();
-
-            // Seed the database with keys the chain rewrites, deletes and never writes.
-            let mut live = BTreeMap::new();
-            let seed = (0..8).fold(db.new_batch(), |batch, i| {
-                live.insert(key(i), value(0, i));
-                batch.write(key(i), Some(value(0, i)))
-            });
-            let seed = seed.merkleize_with(&db, &mut policy).await.unwrap();
-            db = db.apply_batch(seed).await.unwrap();
-
-            let mut held = Vec::new();
-            if view {
-                held.push(db.to_batch());
-            }
-            let mut detached = None;
-            for (n, writes) in (1u8..).zip(batches) {
-                // Before the leaf, apply the oldest batch. A detached clone keeps the oldest
-                // batch's operations reachable while the link to the batch itself fails, so the
-                // leaf records only the younger ancestors. A batch that stays held keeps its link,
-                // so the leaf records it although the database already holds its writes.
-                if usize::from(n) == batches.len() {
-                    match oldest {
-                        Oldest::Pending => {}
-                        Oldest::Detached => {
-                            let first = held.remove(usize::from(view));
-                            db = db.apply_batch(Arc::clone(&first)).await.unwrap();
-                            detached = Some(Arc::new((*first).clone()));
-                        }
-                        Oldest::Applied => {
-                            let first = Arc::clone(&held[usize::from(view)]);
-                            db = db.apply_batch(first).await.unwrap();
-                        }
-                    }
-                }
-                let batch = held
-                    .last()
-                    .map_or_else(|| db.new_batch(), |parent| parent.new_batch::<Sha256>());
-                let batch = writes.iter().fold(batch, |batch, &(i, put)| {
-                    if put {
-                        live.insert(key(i), value(n, i));
-                    } else {
-                        live.remove(&key(i));
-                    }
-                    batch.write(key(i), put.then(|| value(n, i)))
-                });
-                held.push(batch.merkleize_with(&db, &mut policy).await.unwrap());
-            }
-            let leaf = held.pop().unwrap();
-
-            // The batch from `to_batch` has a diff and no operations. The detached clone's
-            // operations stay retained without its diff.
-            let diffs = leaf.ancestor_diffs.len();
-            let chunks = leaf.journal_batch.ancestor_items.len();
-            assert_eq!(diffs, leaf.bounds.ancestors.len());
-            match (view, oldest) {
-                (false, Oldest::Pending | Oldest::Applied) => assert_eq!(chunks, diffs),
-                (true, Oldest::Pending | Oldest::Applied) => assert_eq!(chunks + 1, diffs),
-                (_, Oldest::Detached) => assert_eq!(chunks, diffs + 1),
-            }
-
-            // Reads stay exact with every handle held, after the held handles are dropped, and
-            // after the leaf is applied.
-            let expected: Vec<_> = keys.iter().map(|key| live.get(key).copied()).collect();
-            for phase in 0..3 {
-                if phase == 1 {
-                    held.clear();
-                } else if phase == 2 {
-                    db = db.apply_batch(Arc::clone(&leaf)).await.unwrap();
-                }
-                for batch in held.iter().chain(&detached).chain([&leaf]) {
-                    assert_entries_name_their_updates(batch);
-                }
-
-                // While the handles are held, reads consult every retained diff, including an
-                // applied oldest batch's.
-                if phase == 0 {
-                    assert_eq!(leaf.read_diffs(db.bounds().end).count(), diffs + 1);
-                }
-                let child = leaf.new_batch::<Sha256>();
-                for (k, v) in keys.iter().zip(&expected) {
-                    assert_eq!(leaf.get(k, &db).await.unwrap(), *v);
-                    assert_eq!(child.get(k, &db).await.unwrap(), *v);
-                }
-                assert_eq!(leaf.get_many(&keys, &db).await.unwrap(), expected);
-                assert_eq!(child.get_many(&keys, &db).await.unwrap(), expected);
-                let (staged, values) = child.stage(&keys, &db).await.unwrap();
-                assert_eq!(values, expected);
-                let (_, _, values) = staged.expand(&keys, &db).await.unwrap();
-                assert_eq!(values, expected);
-            }
-
-            // The applied chain leaves exactly the live keys, each linked to the next.
-            let absent: Vec<_> = keys
-                .iter()
-                .filter(|key| !live.contains_key(*key))
-                .copied()
-                .collect();
-            assert_links(&db, &live, &absent).await;
-            db.destroy().await.unwrap();
-        }
-    }
-
-    /// Runs under a held floor and under the default policy, whose walk adds the entries of the
+    /// exact through the leaf of each chain here. In a chain rooted at a batch from `to_batch`,
+    /// the leaf retains one more diff than operation chunks. In a chain past a detached clone,
+    /// it retains one more chunk than diffs. In a chain whose applied oldest batch is still
+    /// held, reads still consult that batch's diff, because the batch is reachable. In the last
+    /// chain, a clone replaced its original before the next batch was built on it. Each chain
+    /// runs under a held floor and under the default policy, whose walk adds the entries of the
     /// updates it moves.
-    #[test]
-    fn retained_updates_serve_reads_in_every_chain_shape() {
-        deterministic::Runner::default()
-            .start(|context| retained_updates_serve_reads(context, Hold));
-        deterministic::Runner::default()
-            .start(|context| retained_updates_serve_reads(context, Proportional));
+    ///
+    /// An ordered database adds the entries of rewritten predecessors. `$neighbors` and `$links`
+    /// name the assertions on its neighbor reads and its links.
+    macro_rules! retained_updates_serve_reads {
+        ($name:ident, $db:ty $(, $neighbors:ident, $links:ident)?) => {
+            #[test]
+            fn $name() {
+                async fn run<P>(context: deterministic::Context, mut policy: P)
+                where
+                    P: Policy<mmr::Family, sha256::Digest, sha256::Digest>,
+                {
+                    type TestDb = $db;
+                    let key = |i: u8| Sha256::hash(&[&[b'k', i]]);
+                    let value = |batch: u8, i: u8| Sha256::hash(&[&[b'v', batch, i]]);
+                    let keys: Vec<_> = (0..14).map(key).collect();
+
+                    // Each batch's writes, as a key and whether the write is a put. Later
+                    // batches rewrite keys of earlier ones, delete a key an earlier batch
+                    // created and recreate one it deleted. Only the oldest batch writes key 13.
+                    // The last batch is the leaf the reads go through.
+                    let batches: [&[(u8, bool)]; 6] = [
+                        &[(0, true), (1, true), (2, false), (10, true), (13, true)],
+                        &[(0, true), (11, true)],
+                        &[],
+                        &[(10, false), (2, true), (3, true)],
+                        &[(1, true)],
+                        &[(0, true), (12, true), (4, false)],
+                    ];
+
+                    for (name, view, oldest, cloned) in [
+                        ("direct", false, Oldest::Pending, false),
+                        ("direct_detached", false, Oldest::Detached, false),
+                        ("direct_applied", false, Oldest::Applied, false),
+                        ("direct_cloned", false, Oldest::Pending, true),
+                        ("view", true, Oldest::Pending, false),
+                        ("view_detached", true, Oldest::Detached, false),
+                        ("view_applied", true, Oldest::Applied, false),
+                    ] {
+                        let config = fixed_db_config::<OneCap>(name);
+                        let mut db = TestDb::init(context.child(name), config, None)
+                            .await
+                            .unwrap();
+
+                        // Seed the database with keys the chain rewrites, deletes and never
+                        // writes.
+                        let mut live = BTreeMap::new();
+                        let seed = (0..8).fold(db.new_batch(), |batch, i| {
+                            live.insert(key(i), value(0, i));
+                            batch.write(key(i), Some(value(0, i)))
+                        });
+                        let seed = seed.merkleize_with(&db, &mut policy).await.unwrap();
+                        db = db.apply_batch(seed).await.unwrap();
+
+                        // The keys and values after each batch of the chain, by the batch's tip.
+                        let mut states = BTreeMap::new();
+                        let mut held = Vec::new();
+                        if view {
+                            let root = db.to_batch();
+                            states.insert(root.bounds.tip.size, live.clone());
+                            held.push(root);
+                        }
+                        let mut detached = None;
+                        for (n, writes) in (1u8..).zip(batches) {
+                            // Before the leaf is built, the oldest batch is applied unless it
+                            // stays pending. A detached clone keeps the oldest batch's
+                            // operations reachable while the link to the batch itself fails, so
+                            // the leaf records only the younger ancestors. A batch that stays
+                            // held keeps its link, so the leaf records it although the database
+                            // already holds its writes.
+                            if usize::from(n) == batches.len() {
+                                match oldest {
+                                    Oldest::Pending => {}
+                                    Oldest::Detached => {
+                                        let first = held.remove(usize::from(view));
+                                        db = db.apply_batch(Arc::clone(&first)).await.unwrap();
+                                        detached = Some(Arc::new((*first).clone()));
+                                    }
+                                    Oldest::Applied => {
+                                        let first = Arc::clone(&held[usize::from(view)]);
+                                        db = db.apply_batch(first).await.unwrap();
+                                    }
+                                }
+                            }
+                            let batch = held.last().map_or_else(
+                                || db.new_batch(),
+                                |parent| parent.new_batch::<Sha256>(),
+                            );
+                            let batch = writes.iter().fold(batch, |batch, &(i, put)| {
+                                if put {
+                                    live.insert(key(i), value(n, i));
+                                } else {
+                                    live.remove(&key(i));
+                                }
+                                batch.write(key(i), put.then(|| value(n, i)))
+                            });
+                            let batch = batch.merkleize_with(&db, &mut policy).await.unwrap();
+                            states.insert(batch.bounds.tip.size, live.clone());
+
+                            // A clone replaces the fourth batch, so the fifth is built on the
+                            // clone. The clone shares the original's diff and operations and
+                            // keeps its link to the third batch.
+                            if cloned && n == 4 {
+                                held.push(Arc::new((*batch).clone()));
+                            } else {
+                                held.push(batch);
+                            }
+                        }
+                        let leaf = held.pop().unwrap();
+
+                        // The batch from `to_batch` has a diff and no operations. The detached
+                        // clone's operations stay retained without its diff.
+                        let diffs = leaf.ancestor_diffs.len();
+                        let chunks = leaf.journal_batch.ancestor_items.len();
+                        assert_eq!(diffs, leaf.bounds.ancestors.len());
+                        match (view, oldest) {
+                            (false, Oldest::Pending | Oldest::Applied) => {
+                                assert_eq!(chunks, diffs)
+                            }
+                            (true, Oldest::Pending | Oldest::Applied) => {
+                                assert_eq!(chunks + 1, diffs)
+                            }
+                            (_, Oldest::Detached) => assert_eq!(chunks, diffs + 1),
+                        }
+
+                        // Reads stay exact with every handle held, after the held handles are
+                        // dropped, and after the leaf is applied.
+                        let expected: Vec<_> =
+                            keys.iter().map(|key| live.get(key).copied()).collect();
+                        for phase in 0..3 {
+                            if phase == 1 {
+                                held.clear();
+                            } else if phase == 2 {
+                                db = db.apply_batch(Arc::clone(&leaf)).await.unwrap();
+                            }
+                            for batch in held.iter().chain(&detached).chain([&leaf]) {
+                                assert_entries_name_their_updates(batch, &states);
+                            }
+
+                            // While the handles are held, reads consult every retained diff,
+                            // including an applied oldest batch's.
+                            if phase == 0 {
+                                assert_eq!(leaf.read_diffs(db.bounds().end).count(), diffs + 1);
+                            }
+                            let child = leaf.new_batch::<Sha256>();
+                            for (k, v) in keys.iter().zip(&expected) {
+                                assert_eq!(leaf.get(k, &db).await.unwrap(), *v);
+                                assert_eq!(child.get(k, &db).await.unwrap(), *v);
+                            }
+                            assert_eq!(leaf.get_many(&keys, &db).await.unwrap(), expected);
+                            assert_eq!(child.get_many(&keys, &db).await.unwrap(), expected);
+                            let (staged, values) = child.stage(&keys, &db).await.unwrap();
+                            assert_eq!(values, expected);
+                            let (_, _, values) = staged.expand(&keys, &db).await.unwrap();
+                            assert_eq!(values, expected);
+                            $($neighbors(&leaf, &db, &live, &keys).await;)?
+                        }
+
+                        // The applied chain leaves exactly the live values, and an ordered
+                        // database links each live key to the next.
+                        assert_eq!(db.get_many(&keys).await.unwrap(), expected);
+                        $(
+                            let absent: Vec<_> = keys
+                                .iter()
+                                .filter(|key| !live.contains_key(*key))
+                                .copied()
+                                .collect();
+                            $links(&db, &live, &absent).await;
+                        )?
+                        db.destroy().await.unwrap();
+                    }
+                }
+
+                deterministic::Runner::default().start(|context| run(context, Hold));
+                deterministic::Runner::default().start(|context| run(context, Proportional));
+            }
+        };
     }
+
+    retained_updates_serve_reads!(retained_updates_serve_reads_unordered, AnyUnordered);
+    retained_updates_serve_reads!(
+        retained_updates_serve_reads_ordered,
+        AnyOrdered,
+        assert_neighbors,
+        assert_links
+    );
 
     /// After an applied ancestor is dropped and the database is reinitialized at the chain's
     /// recorded database boundary, retained diffs keep reads through the chain exact, while
