@@ -1473,6 +1473,11 @@ mod tests {
     }
 
     #[test_traced("WARN")]
+    fn test_coding_restart_restores_cached_finalization_above_gap() {
+        harness::restart_restores_cached_finalization_above_gap::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
     fn test_coding_restart_skips_empty_heights_above_tip() {
         harness::restart_skips_empty_heights_above_tip::<CodingHarness>();
     }

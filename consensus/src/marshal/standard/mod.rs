@@ -1133,6 +1133,12 @@ mod tests {
     }
 
     #[test_traced("WARN")]
+    fn test_standard_restart_restores_cached_finalization_above_gap() {
+        harness::restart_restores_cached_finalization_above_gap::<InlineHarness>();
+        harness::restart_restores_cached_finalization_above_gap::<DeferredHarness>();
+    }
+
+    #[test_traced("WARN")]
     fn test_standard_restart_skips_empty_heights_above_tip() {
         harness::restart_skips_empty_heights_above_tip::<InlineHarness>();
         harness::restart_skips_empty_heights_above_tip::<DeferredHarness>();
