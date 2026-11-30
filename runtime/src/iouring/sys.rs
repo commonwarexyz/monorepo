@@ -1,22 +1,22 @@
 //! The io_uring kernel interface.
 //!
-//! [`IoUring`] creates a ring with SINGLE_ISSUER, DEFER_TASKRUN, NO_SQARRAY, and
-//! SQ_REWIND, maps its shared rings and SQE array, and owns the submission
+//! [`IoUring`] creates a ring with SINGLE_ISSUER, DEFER_TASKRUN, NO_SQARRAY,
+//! and SQ_REWIND, maps its shared rings and SQE array, and owns the submission
 //! queue writer, the completion queue reader, and the `io_uring_enter` and
-//! `io_uring_register` calls. This module also defines the kernel ABI they
-//! use, including [`SqueueEntry`] and its encoders.
+//! `io_uring_register` calls. This module also defines the kernel ABI they use,
+//! including [`SqueueEntry`] and its encoders.
 //!
 //! # Entries
 //!
 //! [`SqueueEntry`] mirrors `struct io_uring_sqe` from
 //! `include/uapi/linux/io_uring.h`. Each encoder starts from an all-zero entry
 //! and sets only the fields its opcode reads, so every other field stays zero.
-//! That includes `ioprio`, `buf_index`, `personality`, the union at offset
-//! 44, `addr3` outside [`SqueueEntry::futex_wait`], and the trailing word.
-//! The flags stay zero unless [`SqueueEntry::with_flags`] sets them.
-//! Pointers are stored as their addresses. Encoding performs no I/O and
-//! dereferences nothing, so the caller must keep every referenced buffer alive
-//! until the kernel posts the entry's completion.
+//! That includes `ioprio`, `buf_index`, `personality`, the union at offset 44,
+//! `addr3` outside [`SqueueEntry::futex_wait`], and the trailing word. The
+//! flags stay zero unless [`SqueueEntry::with_flags`] sets them. Pointers are
+//! stored as their addresses. Encoding performs no I/O and dereferences
+//! nothing, so the caller must keep every referenced buffer alive until the
+//! kernel posts the entry's completion.
 //!
 //! # Memory Access
 //!
@@ -87,7 +87,7 @@ const IORING_SQ_CQ_OVERFLOW: u32 = 1 << 1;
 const IORING_FSYNC_DATASYNC: u32 = 1;
 
 /// Write flag that makes a write to a socket whose peer has closed fail with
-/// `EPIPE` instead of raising `SIGPIPE` (Linux 6.18).
+/// `EPIPE` instead of raising `SIGPIPE`.
 const RWF_NOSIGNAL: i32 = 0x100;
 
 /// The largest length a read, write, send, or receive entry carries.

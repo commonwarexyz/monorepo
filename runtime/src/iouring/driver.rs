@@ -77,7 +77,7 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll, Waker},
-    time::{Duration, Instant},
+    time::Instant,
 };
 use tracing::warn;
 
@@ -431,37 +431,37 @@ impl Driver {
         // completion with a zero timeout arms an expired timer and sleeps until
         // it fires whenever no completion is ready, so a deadline that already
         // passed runs only the task work.
-        let mut timeout = Duration::ZERO;
+        let mut timeout = None;
         if let Enter::Wait {
             deadline: Some(deadline),
             ..
         } = mode
         {
-            timeout = deadline.saturating_duration_since(Instant::now());
-            if timeout.is_zero() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 mode = Enter::TaskWork;
+            } else {
+                timeout = Some(remaining);
             }
         }
 
-        // The ring asks the kernel to submit exactly the staged SQEs. The
-        // kernel skips GETEVENTS if it submits fewer, so a later service or
-        // retry must still run the task work.
         let result = match mode {
+            // Submit the staged SQEs. While the CQ has overflowed, also ask for
+            // events, so the kernel moves its overflow backlog into the CQ.
             Enter::Flush => ring.submit(),
+            // Submit the staged SQEs, then run a batch of deferred task work
+            // without waiting. The kernel skips the task work if it submits
+            // fewer SQEs than staged, and a later turn runs it.
             Enter::TaskWork => ring.submit_and_get_events(),
-            // EXT_ARG bounds a timed wait without reserving an SQE for a
-            // timeout. A deadline that already passed became a task-work
-            // enter.
-            Enter::Wait { deadline, iowait } => {
-                match ring.submit_and_wait(deadline.map(|_| timeout), iowait) {
-                    // This timeout bounds the enter. Request expiry belongs to
-                    // the wheel.
-                    Err(err) if deadline.is_some() && err.raw_os_error() == Some(libc::ETIME) => {
-                        Ok(0)
-                    }
-                    result => result,
-                }
-            }
+            // Submit the staged SQEs, then sleep until a completion is posted
+            // or the timeout passes.
+            Enter::Wait { iowait, .. } => match ring.submit_and_wait(timeout, iowait) {
+                // A park sleeps until the next deadline at most, so reaching
+                // it is the expected way the wait ends, not an error. The next
+                // service turn expires what is due.
+                Err(err) if timeout.is_some() && err.raw_os_error() == Some(libc::ETIME) => Ok(0),
+                result => result,
+            },
         };
 
         // The ring drops the SQEs the kernel consumed from its queue before
@@ -862,6 +862,7 @@ pub mod tests {
         sync::Arc,
         task::Wake,
         thread,
+        time::Duration,
     };
     use tracing_subscriber::layer::SubscriberExt as _;
 
@@ -3472,6 +3473,7 @@ pub mod tests {
                 // permanent and keeps its errno.
                 let retried = matches!(errno, libc::EINTR | libc::EAGAIN | libc::EBUSY)
                     || (errno == libc::ETIME && timed);
+
                 match result {
                     Ok(()) => assert!(retried, "errno {errno} was not reported"),
                     Err(error) => {
