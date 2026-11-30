@@ -127,9 +127,14 @@
 //! one that can release the slot. Dropping it tries to release the slot, then
 //! unmaps the mappings, then closes the descriptor. It does not wait for
 //! requests in flight, so the owner first retires every request whose memory
-//! the kernel may still access. The descriptor is `O_CLOEXEC` and the mappings
-//! are inherited across `fork`, but a forked child must not drive or modify
-//! the inherited ring.
+//! the kernel may still access. The descriptor is `O_CLOEXEC`, so `exec` drops
+//! the ring. A child that forks and keeps running shares the ring memory with
+//! its parent. It cannot enter the ring or register on it, since the registered
+//! slot does not carry over and SINGLE_ISSUER rejects any other task. It must
+//! still not touch the queues: reaping a completion view would move the
+//! parent's CQ head, which loses those completions, and pushing would overwrite
+//! SQEs the parent has staged. The rings are not marked `MADV_DONTFORK`, which
+//! liburing also leaves opt-in.
 //!
 //! # Scope
 //!
