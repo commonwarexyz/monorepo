@@ -56,7 +56,7 @@
 //!    - [`IoUring::submit_and_wait`] also waits for a completion, bounded by
 //!      an optional timeout passed in the enter's extended argument instead of
 //!      a timeout SQE. A parking worker uses it, with the ring futex wait from
-//!      [`SqueueEntry::futex_wait`] queued so a notification ends the park
+//!      `SqueueEntry::futex_wait` queued so a notification ends the park
 //!      through the same CQ.
 //!
 //!    A short count means the kernel stopped early, for example at an SQE it
@@ -80,15 +80,15 @@
 //!
 //! [`SqueueEntry`] mirrors the 64-byte `struct io_uring_sqe` and
 //! [`CqueueEntry`] the 16-byte `struct io_uring_cqe`. There is one encoder per
-//! operation the runtime submits and no generic builder. Each starts from an all-zero entry
-//! and sets only the fields its opcode reads, and the flags stay zero unless
-//! [`SqueueEntry::with_flags`] sets [`SqueueFlags::SKIP_SUCCESS`], the only
-//! flag offered. The encoders also carry the kernel limits the runtime relies
-//! on: read, write, send, and receive lengths are capped at `i32::MAX`, which
-//! the caller sees as a short transfer, and [`SqueueEntry::send_vectored`] is
-//! a socket write with `RWF_NOSIGNAL`, so a closed peer fails it with `EPIPE`
-//! instead of raising `SIGPIPE`. Encoding stores pointers as addresses,
-//! dereferences nothing, and performs no I/O.
+//! operation the runtime submits and no generic builder. Each starts from an
+//! all-zero entry and sets only the fields its opcode reads, and the flags stay
+//! zero unless [`SqueueEntry::with_flags`] sets [`SqueueFlags::SKIP_SUCCESS`],
+//! the only flag offered. The encoders also carry the kernel limits the runtime
+//! relies on: read, write, send, and receive lengths are capped at `i32::MAX`,
+//! which the caller sees as a short transfer, and
+//! [`SqueueEntry::send_vectored`] is a socket write with `RWF_NOSIGNAL`, so a
+//! closed peer fails it with `EPIPE` instead of raising `SIGPIPE`. Encoding
+//! stores pointers as addresses, dereferences nothing, and performs no I/O.
 //!
 //! # Submission
 //!
@@ -228,10 +228,20 @@ impl BitOrAssign for EnterFlags {
     }
 }
 
-/// Convert `duration` to a kernel timeout, saturating at `i64::MAX` seconds.
+/// The longest timeout passed to the kernel, in seconds (about 136 years).
+///
+/// The kernel turns a relative timeout into nanoseconds and adds the current
+/// time of a boot-relative clock without an overflow check. A larger timeout
+/// could wrap into a deadline that has already passed, which would end the
+/// wait at once. This bound leaves over 150 years of uptime below `i64::MAX`
+/// nanoseconds.
+const MAX_TIMEOUT_SECS: u64 = 1 << 32;
+
+/// Convert `duration` to a kernel timeout, clamped to [`MAX_TIMEOUT_SECS`].
 fn timespec(duration: Duration) -> libc::timespec {
+    let secs = duration.as_secs().min(MAX_TIMEOUT_SECS);
     libc::timespec {
-        tv_sec: i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
+        tv_sec: secs.cast_signed(),
         tv_nsec: i64::from(duration.subsec_nanos()),
     }
 }
@@ -877,8 +887,10 @@ impl SubmissionQueue<'_> {
     /// Panics if the queue is full.
     #[inline]
     pub unsafe fn push(&mut self, sqe: &SqueueEntry) {
-        assert!(!self.is_full(), "submission queue is full");
         let sq = &mut *self.sq;
+
+        // The bound also shows the increment below cannot overflow.
+        assert!(sq.staged < sq.entries, "submission queue is full");
 
         // SAFETY: The slot after the staged SQEs is below the slot count. The
         // kernel reads SQEs only during an enter, so it is not in use.
@@ -908,9 +920,9 @@ impl CompletionQueueInner {
     ///
     /// # Safety
     ///
-    /// `rings` must be valid for atomic reads and writes of `rings_len` bytes
-    /// as long as the reader is used. No other user-side reader may access
-    /// the queue.
+    /// `rings` must map a new ring, whose shared CQ head is still zero, and be
+    /// valid for atomic reads and writes of `rings_len` bytes as long as the
+    /// reader is used. No other user-side reader may access the queue.
     unsafe fn new(params: &Parameters, rings: NonNull<u8>, rings_len: usize) -> io::Result<Self> {
         let off = &params.cq_off;
         let entries = params.cq_entries;
@@ -1188,9 +1200,8 @@ impl IoUring {
     /// number of SQEs the kernel consumed. If that falls short of the staged
     /// count, the kernel returns without waiting. A wait that times out fails
     /// with `ETIME` only when the enter submitted no SQE. Otherwise the enter
-    /// returns the count, so `Ok` does not mean a completion was posted. `timeout` saturates at
-    /// `i64::MAX` seconds, and the kernel adds it to the current time without
-    /// an overflow check, so callers bound it well below about 292 years.
+    /// returns the count, so `Ok` does not mean a completion was posted.
+    /// `timeout` is clamped to [`MAX_TIMEOUT_SECS`].
     #[inline]
     pub fn submit_and_wait(&mut self, timeout: Option<Duration>, iowait: bool) -> io::Result<u32> {
         let mut flags = EnterFlags::GETEVENTS;
@@ -1322,8 +1333,10 @@ impl IoUring {
     /// Synchronously cancel a request with `user_data`.
     ///
     /// Without cancel flags, the kernel cancels only the first match. On
-    /// success the request can no longer run, and its `ECANCELED`
-    /// completion is posted like any other, by a later enter. Fails with
+    /// success the request can no longer start, and its own completion,
+    /// posted like any other by a later enter, reports how it ended:
+    /// `ECANCELED` for a queued request the cancel removed, such as a ring
+    /// futex wait, or its own result if it finished first. Fails with
     /// `ENOENT` when no live request with `user_data` can still be
     /// cancelled, for example because it completed or a wake already claimed
     /// it.
@@ -2104,22 +2117,28 @@ pub mod tests {
         assert_eq!(LIVE_MAPPINGS.get(), 0);
     }
 
-    /// A timeout converts field by field and saturates at `i64::MAX` seconds.
+    /// A timeout converts field by field and clamps at [`MAX_TIMEOUT_SECS`].
     #[test]
-    fn test_timespec_saturates() {
+    fn test_timespec_clamps() {
         // Seconds and nanoseconds carry over unchanged.
         let ts = timespec(Duration::new(3, 999_999_999));
         assert_eq!((ts.tv_sec, ts.tv_nsec), (3, 999_999_999));
 
-        // The largest representable number of seconds still fits.
-        let ts = timespec(Duration::new(i64::MAX as u64, 1));
-        assert_eq!((ts.tv_sec, ts.tv_nsec), (i64::MAX, 1));
+        // The bound itself still fits.
+        let max = MAX_TIMEOUT_SECS.cast_signed();
+        let ts = timespec(Duration::new(MAX_TIMEOUT_SECS, 1));
+        assert_eq!((ts.tv_sec, ts.tv_nsec), (max, 1));
 
-        // Larger durations saturate the seconds and keep the nanoseconds.
-        let ts = timespec(Duration::new(i64::MAX as u64 + 1, 7));
-        assert_eq!((ts.tv_sec, ts.tv_nsec), (i64::MAX, 7));
+        // Longer durations clamp the seconds and keep the nanoseconds.
+        let ts = timespec(Duration::new(MAX_TIMEOUT_SECS + 1, 7));
+        assert_eq!((ts.tv_sec, ts.tv_nsec), (max, 7));
         let ts = timespec(Duration::MAX);
-        assert_eq!((ts.tv_sec, ts.tv_nsec), (i64::MAX, 999_999_999));
+        assert_eq!((ts.tv_sec, ts.tv_nsec), (max, 999_999_999));
+
+        // The kernel can add the longest timeout to a clock that has run as
+        // long again without overflowing its nanosecond count.
+        let nanos = max * 1_000_000_000 + 999_999_999;
+        assert!(nanos.checked_mul(2).is_some());
     }
 
     /// A real ring submits through its registered slot, and its CQ yields each
