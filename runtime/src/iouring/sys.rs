@@ -2357,250 +2357,254 @@ pub mod tests {
         let enter = last_enter().unwrap();
         assert!(enter.timed && enter.no_iowait);
     }
-}
 
-#[cfg(test)]
-#[commonware_macros::test_group("miri")]
-mod squeue_entry_tests {
-    use super::*;
+    /// Golden tests of the SQE encoders, which touch no kernel state.
+    #[commonware_macros::test_group("miri")]
+    mod squeue_entry {
+        use super::*;
 
-    /// Distinctive descriptor.
-    const FD: RawFd = 0x0102_0304;
-    /// Distinctive `user_data`.
-    const USER_DATA: u64 = 0xA1A2_A3A4_A5A6_A7A8;
-    /// Distinctive length.
-    const LEN: u32 = 0x1112_1314;
+        /// Distinctive descriptor.
+        const FD: RawFd = 0x0102_0304;
+        /// Distinctive `user_data`.
+        const USER_DATA: u64 = 0xA1A2_A3A4_A5A6_A7A8;
+        /// Distinctive length.
+        const LEN: u32 = 0x1112_1314;
 
-    /// [`LEN`] as an encoder argument.
-    const LEN_ARG: usize = LEN as usize;
-    /// Distinctive offset.
-    const OFFSET: u64 = 0x2122_2324_2526_2728;
-    /// Distinctive `RWF_*` flags.
-    const RW_FLAGS: i32 = 0x31;
-    /// Distinctive address, cut to the pointer width, never dereferenced.
-    const ADDR: usize = 0x4142_4344_4546_4748_u64 as usize;
+        /// [`LEN`] as an encoder argument.
+        const LEN_ARG: usize = LEN as usize;
+        /// Distinctive offset.
+        const OFFSET: u64 = 0x2122_2324_2526_2728;
+        /// Distinctive `RWF_*` flags.
+        const RW_FLAGS: i32 = 0x31;
+        /// Distinctive address, cut to the pointer width, never dereferenced.
+        const ADDR: usize = 0x4142_4344_4546_4748_u64 as usize;
 
-    /// A pointer to `ADDR`, which no test dereferences.
-    const fn ptr<T>() -> *mut T {
-        std::ptr::without_provenance_mut(ADDR)
-    }
-
-    /// The 64 bytes of `sqe`.
-    fn image(sqe: SqueueEntry) -> [u8; 64] {
-        // SAFETY: `SqueueEntry` is `repr(C)` and 64 bytes, made only of integer fields
-        // whose offsets leave no padding, so every byte is initialized.
-        unsafe { mem::transmute::<SqueueEntry, [u8; 64]>(sqe) }
-    }
-
-    /// The uapi image of an entry, built from the kernel's field offsets
-    /// independently of [`SqueueEntry`].
-    struct Expected([u8; 64]);
-
-    impl Expected {
-        /// An image with `opcode` at 0, `fd` at 4, `user_data` at 32, and every
-        /// other byte zero.
-        fn new(opcode: u8, fd: i32, user_data: u64) -> Self {
-            let mut expected = Self([0; 64]);
-            expected.0[0] = opcode;
-            expected
-                .put(4, &fd.to_ne_bytes())
-                .put(32, &user_data.to_ne_bytes())
+        /// A pointer to `ADDR`, which no test dereferences.
+        const fn ptr<T>() -> *mut T {
+            std::ptr::without_provenance_mut(ADDR)
         }
 
-        /// Write `bytes` at `offset`.
-        fn put(mut self, offset: usize, bytes: &[u8]) -> Self {
-            self.0[offset..offset + bytes.len()].copy_from_slice(bytes);
-            self
+        /// The 64 bytes of `sqe`.
+        fn image(sqe: SqueueEntry) -> [u8; 64] {
+            // SAFETY: `SqueueEntry` is `repr(C)` and 64 bytes, made only of integer fields
+            // whose offsets leave no padding, so every byte is initialized.
+            unsafe { mem::transmute::<SqueueEntry, [u8; 64]>(sqe) }
         }
 
-        /// Write `off` at 8.
-        fn off(self, off: u64) -> Self {
-            self.put(8, &off.to_ne_bytes())
-        }
+        /// The uapi image of an entry, built from the kernel's field offsets
+        /// independently of [`SqueueEntry`].
+        struct Expected([u8; 64]);
 
-        /// Write `addr` at 16.
-        fn addr(self, addr: u64) -> Self {
-            self.put(16, &addr.to_ne_bytes())
-        }
+        impl Expected {
+            /// An image with `opcode` at 0, `fd` at 4, `user_data` at 32, and every
+            /// other byte zero.
+            fn new(opcode: u8, fd: i32, user_data: u64) -> Self {
+                let mut expected = Self([0; 64]);
+                expected.0[0] = opcode;
+                expected
+                    .put(4, &fd.to_ne_bytes())
+                    .put(32, &user_data.to_ne_bytes())
+            }
 
-        /// Write `len` at 24.
-        fn len(self, len: u32) -> Self {
-            self.put(24, &len.to_ne_bytes())
-        }
+            /// Write `bytes` at `offset`.
+            fn put(mut self, offset: usize, bytes: &[u8]) -> Self {
+                self.0[offset..offset + bytes.len()].copy_from_slice(bytes);
+                self
+            }
 
-        /// Write the per-opcode flags at 28.
-        fn op_flags(self, flags: u32) -> Self {
-            self.put(28, &flags.to_ne_bytes())
-        }
+            /// Write `off` at 8.
+            fn off(self, off: u64) -> Self {
+                self.put(8, &off.to_ne_bytes())
+            }
 
-        /// Write `addr3` at 48.
-        fn addr3(self, addr3: u64) -> Self {
-            self.put(48, &addr3.to_ne_bytes())
-        }
+            /// Write `addr` at 16.
+            fn addr(self, addr: u64) -> Self {
+                self.put(16, &addr.to_ne_bytes())
+            }
 
-        /// Assert that `sqe` has exactly this image.
-        #[track_caller]
-        fn check(self, sqe: SqueueEntry) {
-            assert_eq!(image(sqe), self.0);
-        }
-    }
+            /// Write `len` at 24.
+            fn len(self, len: u32) -> Self {
+                self.put(24, &len.to_ne_bytes())
+            }
 
-    #[test]
-    fn test_read() {
-        Expected::new(22, FD, USER_DATA)
-            .off(OFFSET)
-            .addr(ADDR as u64)
-            .len(LEN)
-            .op_flags(0x31)
-            .check(
-                SqueueEntry::read(FD, ptr(), LEN_ARG, OFFSET, RW_FLAGS).with_user_data(USER_DATA),
-            );
-    }
+            /// Write the per-opcode flags at 28.
+            fn op_flags(self, flags: u32) -> Self {
+                self.put(28, &flags.to_ne_bytes())
+            }
 
-    #[test]
-    fn test_write() {
-        Expected::new(23, FD, USER_DATA)
-            .off(OFFSET)
-            .addr(ADDR as u64)
-            .len(LEN)
-            .op_flags(0x31)
-            .check(
-                SqueueEntry::write(FD, ptr(), LEN_ARG, OFFSET, RW_FLAGS).with_user_data(USER_DATA),
-            );
-    }
+            /// Write `addr3` at 48.
+            fn addr3(self, addr3: u64) -> Self {
+                self.put(48, &addr3.to_ne_bytes())
+            }
 
-    #[test]
-    fn test_writev() {
-        Expected::new(2, FD, USER_DATA)
-            .off(OFFSET)
-            .addr(ADDR as u64)
-            .len(7)
-            .op_flags(0x31)
-            .check(SqueueEntry::writev(FD, ptr(), 7, OFFSET, RW_FLAGS).with_user_data(USER_DATA));
-    }
-
-    #[test]
-    fn test_send_vectored() {
-        // A socket write at offset zero with RWF_NOSIGNAL.
-        Expected::new(2, FD, USER_DATA)
-            .addr(ADDR as u64)
-            .len(7)
-            .op_flags(0x100)
-            .check(SqueueEntry::send_vectored(FD, ptr(), 7).with_user_data(USER_DATA));
-    }
-
-    /// Reads, writes, sends, and receives carry at most `i32::MAX` bytes,
-    /// since sends and receives reject larger lengths.
-    #[test]
-    fn test_lengths_are_capped() {
-        // Each requested length and the length the entry carries.
-        let max = i32::MAX as usize;
-        for (len, encoded) in [
-            (max - 1, i32::MAX as u32 - 1),
-            (max, i32::MAX as u32),
-            (max + 1, i32::MAX as u32),
-            (u32::MAX as usize, i32::MAX as u32),
-            ((u32::MAX as usize).saturating_add(1), i32::MAX as u32),
-            (usize::MAX, i32::MAX as u32),
-        ] {
-            for sqe in [
-                SqueueEntry::read(FD, ptr(), len, 0, 0),
-                SqueueEntry::write(FD, ptr(), len, 0, 0),
-                SqueueEntry::send(FD, ptr(), len),
-                SqueueEntry::recv(FD, ptr(), len),
-            ] {
-                assert_eq!(sqe.len(), encoded, "length {len}");
+            /// Assert that `sqe` has exactly this image.
+            #[track_caller]
+            fn check(self, sqe: SqueueEntry) {
+                assert_eq!(image(sqe), self.0);
             }
         }
-    }
 
-    #[test]
-    fn test_send() {
-        Expected::new(26, FD, USER_DATA)
-            .addr(ADDR as u64)
-            .len(LEN)
-            .check(SqueueEntry::send(FD, ptr(), LEN_ARG).with_user_data(USER_DATA));
-    }
-
-    #[test]
-    fn test_recv() {
-        Expected::new(27, FD, USER_DATA)
-            .addr(ADDR as u64)
-            .len(LEN)
-            .check(SqueueEntry::recv(FD, ptr(), LEN_ARG).with_user_data(USER_DATA));
-    }
-
-    #[test]
-    fn test_fdatasync() {
-        Expected::new(3, FD, USER_DATA)
-            .op_flags(1)
-            .check(SqueueEntry::fdatasync(FD).with_user_data(USER_DATA));
-    }
-
-    #[test]
-    fn test_ftruncate() {
-        Expected::new(55, FD, USER_DATA)
-            .off(OFFSET)
-            .check(SqueueEntry::ftruncate(FD, OFFSET).with_user_data(USER_DATA));
-    }
-
-    #[test]
-    fn test_connect() {
-        Expected::new(16, FD, USER_DATA)
-            .off(28)
-            .addr(ADDR as u64)
-            .check(SqueueEntry::connect(FD, ptr(), 28).with_user_data(USER_DATA));
-    }
-
-    #[test]
-    fn test_poll_add() {
-        let events = if cfg!(target_endian = "big") {
-            0x0002_0001
-        } else {
-            0x0001_0002
-        };
-        Expected::new(6, FD, USER_DATA)
-            .op_flags(events)
-            .check(SqueueEntry::poll_add(FD, 0x0001_0002).with_user_data(USER_DATA));
-    }
-
-    #[test]
-    fn test_poll32_events_swaps_halves_only_on_big_endian() {
-        assert_eq!(poll32_events(0x0001_0002, false), 0x0001_0002);
-        assert_eq!(poll32_events(0x0001_0002, true), 0x0002_0001);
-        assert_eq!(poll32_events(libc::POLLIN as u32, true), 0x0001_0000);
-    }
-
-    #[test]
-    fn test_futex_wait() {
-        // A mask other than all ones reaches addr3 unchanged, and the futex2
-        // flags fill the descriptor field.
-        for mask in [0b10, u64::from(u32::MAX)] {
-            Expected::new(51, 0x82, USER_DATA)
-                .off(0x5152_5354)
+        #[test]
+        fn test_read() {
+            Expected::new(22, FD, USER_DATA)
+                .off(OFFSET)
                 .addr(ADDR as u64)
-                .addr3(mask)
+                .len(LEN)
+                .op_flags(0x31)
                 .check(
-                    SqueueEntry::futex_wait(ptr(), 0x5152_5354, mask, 0x82)
+                    SqueueEntry::read(FD, ptr(), LEN_ARG, OFFSET, RW_FLAGS)
                         .with_user_data(USER_DATA),
                 );
         }
-    }
 
-    #[test]
-    fn test_async_cancel() {
-        Expected::new(14, -1, USER_DATA)
-            .addr(OFFSET)
-            .check(SqueueEntry::async_cancel(OFFSET).with_user_data(USER_DATA));
+        #[test]
+        fn test_write() {
+            Expected::new(23, FD, USER_DATA)
+                .off(OFFSET)
+                .addr(ADDR as u64)
+                .len(LEN)
+                .op_flags(0x31)
+                .check(
+                    SqueueEntry::write(FD, ptr(), LEN_ARG, OFFSET, RW_FLAGS)
+                        .with_user_data(USER_DATA),
+                );
+        }
 
-        // CQE_SKIP_SUCCESS is bit 6 of the flags byte at offset 1.
-        Expected::new(14, -1, USER_DATA)
-            .put(1, &[1 << 6])
-            .addr(OFFSET)
-            .check(
-                SqueueEntry::async_cancel(OFFSET)
-                    .with_flags(SqueueFlags::SKIP_SUCCESS)
-                    .with_user_data(USER_DATA),
-            );
+        #[test]
+        fn test_writev() {
+            Expected::new(2, FD, USER_DATA)
+                .off(OFFSET)
+                .addr(ADDR as u64)
+                .len(7)
+                .op_flags(0x31)
+                .check(
+                    SqueueEntry::writev(FD, ptr(), 7, OFFSET, RW_FLAGS).with_user_data(USER_DATA),
+                );
+        }
+
+        #[test]
+        fn test_send_vectored() {
+            // A socket write at offset zero with RWF_NOSIGNAL.
+            Expected::new(2, FD, USER_DATA)
+                .addr(ADDR as u64)
+                .len(7)
+                .op_flags(0x100)
+                .check(SqueueEntry::send_vectored(FD, ptr(), 7).with_user_data(USER_DATA));
+        }
+
+        /// Reads, writes, sends, and receives carry at most `i32::MAX` bytes,
+        /// since sends and receives reject larger lengths.
+        #[test]
+        fn test_lengths_are_capped() {
+            // Each requested length and the length the entry carries.
+            let max = i32::MAX as usize;
+            for (len, encoded) in [
+                (max - 1, i32::MAX as u32 - 1),
+                (max, i32::MAX as u32),
+                (max + 1, i32::MAX as u32),
+                (u32::MAX as usize, i32::MAX as u32),
+                ((u32::MAX as usize).saturating_add(1), i32::MAX as u32),
+                (usize::MAX, i32::MAX as u32),
+            ] {
+                for sqe in [
+                    SqueueEntry::read(FD, ptr(), len, 0, 0),
+                    SqueueEntry::write(FD, ptr(), len, 0, 0),
+                    SqueueEntry::send(FD, ptr(), len),
+                    SqueueEntry::recv(FD, ptr(), len),
+                ] {
+                    assert_eq!(sqe.len(), encoded, "length {len}");
+                }
+            }
+        }
+
+        #[test]
+        fn test_send() {
+            Expected::new(26, FD, USER_DATA)
+                .addr(ADDR as u64)
+                .len(LEN)
+                .check(SqueueEntry::send(FD, ptr(), LEN_ARG).with_user_data(USER_DATA));
+        }
+
+        #[test]
+        fn test_recv() {
+            Expected::new(27, FD, USER_DATA)
+                .addr(ADDR as u64)
+                .len(LEN)
+                .check(SqueueEntry::recv(FD, ptr(), LEN_ARG).with_user_data(USER_DATA));
+        }
+
+        #[test]
+        fn test_fdatasync() {
+            Expected::new(3, FD, USER_DATA)
+                .op_flags(1)
+                .check(SqueueEntry::fdatasync(FD).with_user_data(USER_DATA));
+        }
+
+        #[test]
+        fn test_ftruncate() {
+            Expected::new(55, FD, USER_DATA)
+                .off(OFFSET)
+                .check(SqueueEntry::ftruncate(FD, OFFSET).with_user_data(USER_DATA));
+        }
+
+        #[test]
+        fn test_connect() {
+            Expected::new(16, FD, USER_DATA)
+                .off(28)
+                .addr(ADDR as u64)
+                .check(SqueueEntry::connect(FD, ptr(), 28).with_user_data(USER_DATA));
+        }
+
+        #[test]
+        fn test_poll_add() {
+            let events = if cfg!(target_endian = "big") {
+                0x0002_0001
+            } else {
+                0x0001_0002
+            };
+            Expected::new(6, FD, USER_DATA)
+                .op_flags(events)
+                .check(SqueueEntry::poll_add(FD, 0x0001_0002).with_user_data(USER_DATA));
+        }
+
+        #[test]
+        fn test_poll32_events_swaps_halves_only_on_big_endian() {
+            assert_eq!(poll32_events(0x0001_0002, false), 0x0001_0002);
+            assert_eq!(poll32_events(0x0001_0002, true), 0x0002_0001);
+            assert_eq!(poll32_events(libc::POLLIN as u32, true), 0x0001_0000);
+        }
+
+        #[test]
+        fn test_futex_wait() {
+            // A mask other than all ones reaches addr3 unchanged, and the futex2
+            // flags fill the descriptor field.
+            for mask in [0b10, u64::from(u32::MAX)] {
+                Expected::new(51, 0x82, USER_DATA)
+                    .off(0x5152_5354)
+                    .addr(ADDR as u64)
+                    .addr3(mask)
+                    .check(
+                        SqueueEntry::futex_wait(ptr(), 0x5152_5354, mask, 0x82)
+                            .with_user_data(USER_DATA),
+                    );
+            }
+        }
+
+        #[test]
+        fn test_async_cancel() {
+            Expected::new(14, -1, USER_DATA)
+                .addr(OFFSET)
+                .check(SqueueEntry::async_cancel(OFFSET).with_user_data(USER_DATA));
+
+            // CQE_SKIP_SUCCESS is bit 6 of the flags byte at offset 1.
+            Expected::new(14, -1, USER_DATA)
+                .put(1, &[1 << 6])
+                .addr(OFFSET)
+                .check(
+                    SqueueEntry::async_cancel(OFFSET)
+                        .with_flags(SqueueFlags::SKIP_SUCCESS)
+                        .with_user_data(USER_DATA),
+                );
+        }
     }
 }
