@@ -142,7 +142,7 @@ produces, and on whether a block verifies.
   configuration—may be modified, with one exception: adding a dependency to `glue/fuzz/Cargo.toml`
   necessarily records it in the workspace `Cargo.lock`, and that lockfile entry is the only change
   permitted outside `glue/fuzz/`. All exercised behavior MUST be reached through public APIs
-  exposed by the existing crates.
+  exposed by the existing crates. Pre-existing unrelated working-tree changes MUST be preserved.
 - **R11 — Cluster node stack.** In the Twins, restart, and database-adapter targets, every engine
   MUST run the real stack: a Simplex engine, a marshal actor, the real Stateful actor, and a real
   QMDB-backed database selected for that target. The restart, database-adapter, and standard Twins
@@ -163,7 +163,8 @@ produces, and on whether a block verifies.
   and meets any applicable throughput floor in §10. Within a target, each bound MUST be fixed
   across all selected scenarios and database adapters; no configuration may receive relaxed
   limits. The prefix, cluster suffix heights, and leader term length MAY vary with the fuzz input
-  only within those fixed bounds.
+  only within those fixed bounds. Distinct targets may use different bounds because they exercise
+  different search spaces.
 - **R14 — Deterministic execution.** Every target MUST reproduce the same behavior and observations
   from the same input. Scheduling and randomized choices MUST depend only on the input bytes and
   execute under the deterministic runtime, without entropy-backed randomness or wall-clock time.
@@ -259,14 +260,9 @@ criteria; the checkable predicates are enumerated in §8.
   attributable to the exercised system rather than a distinguishing harness setting. This
   property does not apply to the probe target, whose source finalizations are intentionally
   fuzz-controlled under R21.
-- **P2 — Uniform per-target bounds.** Each target applies the same execution and resource bounds to
-  every scenario or database adapter it can select. Distinct targets may use different bounds
-  because they exercise different search spaces, but no selected configuration may receive relaxed
-  limits to make it pass.
-- **P3 — Adversary confinement.** In the Twins target, application-level faults occur only on the
-  secondary half; the primary half and every correct node use the correct application. The restart
-  targets, plain and database-adapter, use only
-  correct applications. Probe adversarial input is confined to
+- **P2 — Uniform per-target bounds.** See R13.
+- **P3 — Adversary confinement.** For the Twins and restart targets, see R5-R7 and R12. Probe
+  adversarial input is confined to
   the public boundaries and controls listed in R20 and R21, without altering the recorded
   source-state model.
 - **P4 — Contract-bounded application adversary.** In the Twins targets, the faulty application
@@ -275,7 +271,8 @@ criteria; the checkable predicates are enumerated in §8.
   what is excluded.
 - **P5 — Determinism and minimization.** Any failure must be reproducible from the crashing input
   and minimizable by the fuzzer, with no cross-run state leakage. The input's byte tape MUST NOT
-  be printed in `Debug` output; its length may be.
+  be printed in `Debug` output; its length may be. A failing input replayed MUST fail identically.
+  A failure that does not reproduce is itself a defect, in the harness rather than in glue.
 - **P6 — Search-space isolation.** Adding database-adapter and probe targets MUST NOT change the
   existing Twins or restart targets' input decoding, topology, scheduling, fault model, or safety
   predicates. Shared machinery MAY be refactored only when the existing targets remain behaviorally
@@ -406,7 +403,7 @@ Every target MUST use its bounded, deterministic structure below.
    themselves.
 4. **Measurement.** The run ends when every correct node applies the required heights past the
    script's last round, or the bounded timeout expires. Without a bound that is past the first 16
-   rounds. I1-I4 and I6 are checked over everything observed. A stalled run is not a liveness
+   rounds. I1-I4 are checked over everything observed. A stalled run is not a liveness
    failure.
 
 Twins observations MUST be keyed by engine because the compromised halves share an identity.
@@ -420,7 +417,7 @@ Twins observations MUST be keyed by engine because the compromised halves share 
    while a bounded schedule crashes and restarts at most one identity at a time. Storage
    partitions are retained, forcing reconciliation and lazy recovery.
 3. **Measurement.** The run ends when every correct node applies the required heights or the bounded
-   timeout expires. I1-I4, I6, and I9 are checked using the same observations and predicates as
+   timeout expires. I1-I4 and I9 are checked using the same observations and predicates as
    before. A stalled run is not a liveness failure.
 
 ### 7.3 Probe target
@@ -433,7 +430,7 @@ Twins observations MUST be keyed by engine because the compromised halves share 
    network delivery, and raw malformed traffic through public boundaries.
 4. **Measurement.** If a floor is emitted, I7 and I8 are checked against the recorded source state
    and resolving sample. No floor is required when a sufficient valid sample was not collected. I4
-   and I6 apply throughout.
+   applies throughout.
 
 ### 7.4 State-sync target
 
@@ -447,7 +444,7 @@ Twins observations MUST be keyed by engine because the compromised halves share 
    started, so an in-flight sync is interrupted and resumed; the general restart schedule then
    runs over every node.
 4. **Measurement.** The run ends when every node, the joiner included, has applied the required
-   heights, or the bounded timeout expires. I1-I4, I6, I9, and I10 are checked. A joiner whose
+   heights, or the bounded timeout expires. I1-I4, I9, and I10 are checked. A joiner whose
    sync stalls because the serving nodes pruned what it needed is a healthy timeout.
 
 ### 7.5 Database-set target
@@ -475,7 +472,7 @@ Twins observations MUST be keyed by engine because the compromised halves share 
 
 At each target's measurement point, every applicable invariant below MUST hold; a violation is a
 reportable defect. I1-I3 apply to correct nodes in the Twins, restart, database-adapter, and
-state-sync targets, with both compromised halves excluded from the Twins comparisons. I4-I6 apply
+state-sync targets, with both compromised halves excluded from the Twins comparisons. I4 applies
 to every target. I7-I8 apply to the probe target. I9 applies to every cluster target that prunes,
 I10 to the state-sync target, and I11 to the database-set target.
 
@@ -509,11 +506,8 @@ I10 to the state-sync target, and I11 to the database-set target.
   the faulty application inside the `Application` contract. In the probe target, all malformed or
   adversarial input is delivered through interfaces required to handle it safely. There is no panic
   allowlist: any panic in any target is a finding.
-- **I5 — Fuzz-only change scope.** Every change introduced by this feature MUST be confined to
-  `glue/fuzz/`. No file under `glue/src`, `storage/src`, `consensus/src`, or elsewhere in the
-  workspace may be modified, and any pre-existing unrelated working-tree changes MUST be preserved.
-- **I6 — Reproducibility.** A failing input replayed MUST fail identically. A failure that does not
-  reproduce is itself a defect, in the harness rather than in glue.
+- **I5 — Fuzz-only change scope.** Not a runtime check; see R10.
+- **I6 — Reproducibility.** Not a runtime check; see P5 and R14.
 - **I7 — Probe floor provenance.** If the discovering probe emits floor `F`, the oracle MUST
   establish that the resolving sample contains valid responses from at least `f + 1` distinct
   members of the solicited committee, that `F` is the highest-round finalization in that sample,

@@ -305,8 +305,7 @@ At the measurement point the following MUST hold for every honest node; a violat
   blocklisting an honest peer, MUST be directly observed at the measurement point
   and MUST be empty (pairs touching the byzantine node are exempt, since
   blocklisting a poison-serving adversary is correct).
-- **I4 — Source tree untouched.** `git status consensus/src` MUST stay clean across
-  the entire feature.
+- **I4 — Source tree untouched.** Not a runtime check; see R8.
 - **I5 — Composition soundness (construction-time).** No artifact the prefix
   fabricates may participate in a conflict that the engines could also produce.
   A violation of any invariant under I1 MUST therefore be attributable to

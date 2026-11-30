@@ -129,7 +129,7 @@ fact about the code under test, and it adds no obligation of its own.
   A file under `glue/src`, `cryptography/src`, `consensus/src`, or elsewhere in the workspace MUST
   NOT be modified, with one exception: adding a dependency to `glue/fuzz/Cargo.toml` necessarily
   records it in the workspace `Cargo.lock`. All exercised behavior MUST be reached through public
-  APIs of the existing crates.
+  APIs of the existing crates. Pre-existing unrelated working-tree changes MUST be preserved.
 - **R4. Deterministic execution.** Every target MUST run under `commonware_runtime::deterministic`
   runtime with its randomness supplied by `FuzzRng` over the input. Scheduling and randomized
   choices MUST depend only on the input bytes. Entropy-backed randomness and wall-clock time MUST
@@ -215,7 +215,9 @@ fact about the code under test, and it adds no obligation of its own.
   control: a fault planted inside the harness at the observation boundary that makes exactly that
   invariant fail. An invariant that another invariant always reports first in a target MAY have its
   control in another target or over built records. I11 constrains the working tree, not a run, and
-  is verified at delivery (section 10, step 1). In the two restart targets a fixed input
+  is verified at delivery (section 10, step 1). The regression suite of every target replays a
+  fixed input and compares what the two runs measured with one shared check, which names I10 when
+  they differ. In the two restart targets a fixed input
   MAY place a scheduled crash right after writes the test names, instead of at the time the tape
   draws (Choices made, item 35). Such a test MAY replace the crash and restart program that the
   target's run function lays out from the input with one it builds, and MAY enter the driver below
@@ -348,13 +350,14 @@ fact about the code under test, and it adds no obligation of its own.
   application, and the same configuration. A divergence among them is attributable to the
   exercised system.
 - **P2. Adversary confinement.** In the Twins targets, message-level and application-level faults
-  occur only on the compromised identity. The restart and state-sync targets contain no Byzantine
-  participant. Probe adversarial input enters only through the boundaries listed in R21 and R22.
+  occur only on the compromised identity. For the restart and state-sync targets, see R16 and
+  R23. Probe adversarial input enters only through the boundaries listed in R21 and R22.
 - **P3. Contract-bounded harness.** A run that fails only because the harness supplied behavior
   outside a documented contract of the DKG module is not a finding. R14, R16, and R24 state the
   contracts; section 9 records what is excluded.
 - **P4. Determinism and minimization.** Any failure must be reproducible from the crashing input
-  and minimizable by the fuzzer, with no cross-run state.
+  and minimizable by the fuzzer, with no cross-run state. A failing input replayed MUST fail
+  identically.
 - **P5. Search-space isolation.** Adding these targets MUST NOT change the fault model or the
   predicates of any existing target in `glue/fuzz`, nor the input decoding or topology of any
   existing target other than the stateful Twins targets. Those take the adversarial prefix from
@@ -643,11 +646,8 @@ targets. Section 8.1 gives the same sets as one table.
 - **I9. Correct nodes do not block each other.** No correct node may block another correct
   identity. Blocks on or by the compromised identity are permitted. In the probe target I14
   governs blocking instead.
-- **I10. Reproducibility.** A failing input replayed MUST fail identically. The regression suite
-  of every target replays a fixed input and compares what the two runs measured with one shared
-  check, which names I10 when they differ.
-- **I11. Fuzz-only change scope.** Every change introduced by this feature MUST be confined to
-  `glue/fuzz/` (R3), and pre-existing unrelated working-tree changes MUST be preserved.
+- **I10. Reproducibility.** Not a run-time check; see P4 and R19.
+- **I11. Fuzz-only change scope.** Not a run-time check; see R3.
 - **I12. Probe floor provenance.** A selection is the highest-round finalization among the valid
   latest-replies of exactly the first `f + 1` distinct dealers to deliver one, while the probe had
   a subscriber, after a latest-request of the probe and before its next one, each sent by the
