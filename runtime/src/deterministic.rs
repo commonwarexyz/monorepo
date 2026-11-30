@@ -46,8 +46,8 @@ pub use crate::storage::faulty::{
     Config as FaultConfig, PartialWriteMode, ResizeConfig, WriteConfig,
 };
 use crate::{
-    BlobVersion, Clock, Error, Execution, Handle, IoBufs, ListenerOf, METRICS_PREFIX, Name,
-    Panicked, child_label,
+    BlobVersion, Clock, Error, Execution, Handle, IoBufs, ListenerOf, METRICS_PREFIX,
+    MonotonicClock, Name, Panicked, child_label,
     network::{
         audited::Network as AuditedNetwork, deterministic::Network as DeterministicNetwork,
         metered::Network as MeteredNetwork,
@@ -1404,7 +1404,9 @@ impl Clock for Context {
             waker: None,
         }
     }
+}
 
+impl MonotonicClock for Context {
     fn monotonic(&self) -> Duration {
         self.current()
             .duration_since(UNIX_EPOCH)

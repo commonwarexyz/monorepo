@@ -3,7 +3,7 @@
 use crate::{Recipients, SendReceipt, UnlimitedSender};
 use commonware_actor::Unreliable;
 use commonware_cryptography::PublicKey;
-use commonware_runtime::{Clock, IoBufs, KeyedRateLimiter, Quota};
+use commonware_runtime::{Clock, IoBufs, KeyedRateLimiter, MonotonicClock, Quota};
 use commonware_utils::{channel::ring, sync::Mutex};
 use std::{cmp, collections::HashSet, fmt, mem, sync::Arc, time::SystemTime};
 
@@ -74,6 +74,15 @@ struct State<P: PublicKey, E: Clock> {
 }
 
 impl<P: PublicKey, E: Clock> State<P, E> {
+    /// Releases the reservations of `peers`.
+    fn release(&mut self, peers: &[P]) {
+        for peer in peers {
+            self.in_flight.remove(peer);
+        }
+    }
+}
+
+impl<P: PublicKey, E: MonotonicClock> State<P, E> {
     /// Refreshes the peers used for [`Recipients::All`] from the subscription.
     fn refresh_known_peers(&mut self) {
         if let Ok(peers) = self.peer_subscription.try_recv() {
@@ -154,13 +163,6 @@ impl<P: PublicKey, E: Clock> State<P, E> {
         empty_request || !reserved.is_empty()
     }
 
-    /// Releases the reservations of `peers`.
-    fn release(&mut self, peers: &[P]) {
-        for peer in peers {
-            self.in_flight.remove(peer);
-        }
-    }
-
     /// Charges each of `peers` for one message, leaving their reservations in place.
     fn charge(&mut self, peers: &[P]) {
         for peer in peers {
@@ -189,14 +191,14 @@ impl<P: PublicKey, E: Clock> State<P, E> {
 /// Reservations held by one send, released without charge unless committed.
 ///
 /// Owns every mark from the moment it is inserted until it is removed under the same lock as the
-/// final charge, so an unwind at any point (including from [`Clock::current`]) releases exactly
+/// final charge. If a clock read or another operation panics, the reservation releases only
 /// the marks this send holds.
 struct Reservation<'a, P: PublicKey, E: Clock> {
     state: &'a Mutex<State<P, E>>,
     peers: Vec<P>,
 }
 
-impl<P: PublicKey, E: Clock> Reservation<'_, P, E> {
+impl<P: PublicKey, E: MonotonicClock> Reservation<'_, P, E> {
     /// Charges the reserved peers, releases them, and returns them.
     fn commit(mut self) -> Vec<P> {
         let mut state = self.state.lock();
@@ -250,7 +252,7 @@ where
 
 impl<E, S, P> LimitedSender<E, S, P>
 where
-    E: Clock,
+    E: MonotonicClock,
     S: UnlimitedSender,
     P: Connected<PublicKey = S::PublicKey>,
 {
@@ -298,7 +300,7 @@ fn filter_rate_limited<'a, K, C>(
 ) -> (Vec<K>, Option<SystemTime>)
 where
     K: PublicKey,
-    C: Clock,
+    C: MonotonicClock,
 {
     let mut seen = HashSet::new();
     let mut allowed = Vec::new();
@@ -335,7 +337,7 @@ impl<S: UnlimitedSender, E: Clock> fmt::Debug for CheckedSender<'_, S, E> {
     }
 }
 
-impl<S: UnlimitedSender, E: Clock> CheckedSender<'_, S, E> {
+impl<S: UnlimitedSender, E: MonotonicClock> CheckedSender<'_, S, E> {
     /// Sends a message to `recipients` instead of the checked recipients.
     ///
     /// The rate limit is applied to `recipients` exactly as it is to the checked recipients in
@@ -386,7 +388,7 @@ impl<S: UnlimitedSender, E: Clock> CheckedSender<'_, S, E> {
     }
 }
 
-impl<S: UnlimitedSender, E: Clock> crate::CheckedSender for CheckedSender<'_, S, E> {
+impl<S: UnlimitedSender, E: MonotonicClock> crate::CheckedSender for CheckedSender<'_, S, E> {
     type PublicKey = S::PublicKey;
 
     fn recipients(&self) -> Vec<Self::PublicKey> {
@@ -1186,6 +1188,16 @@ mod tests {
             SystemTime::UNIX_EPOCH
         }
 
+        fn sleep(&self, _: Duration) -> impl Future<Output = ()> + Send + 'static + use<> {
+            std::future::ready(())
+        }
+
+        fn sleep_until(&self, _: SystemTime) -> impl Future<Output = ()> + Send + 'static + use<> {
+            std::future::ready(())
+        }
+    }
+
+    impl commonware_runtime::MonotonicClock for FaultyClock {
         fn monotonic(&self) -> Duration {
             let fault = {
                 let mut countdown = self.countdown.lock();
@@ -1202,14 +1214,6 @@ mod tests {
             _: Duration,
         ) -> impl Future<Output = ()> + Send + 'static + use<> {
             std::future::pending()
-        }
-
-        fn sleep(&self, _: Duration) -> impl Future<Output = ()> + Send + 'static + use<> {
-            std::future::ready(())
-        }
-
-        fn sleep_until(&self, _: SystemTime) -> impl Future<Output = ()> + Send + 'static + use<> {
-            std::future::ready(())
         }
     }
 

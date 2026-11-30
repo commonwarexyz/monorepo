@@ -1,8 +1,8 @@
 //! Mock implementations of runtime primitives for testing.
 
 use crate::{
-    Blob, BlobVersion, BufMut, Clock, Error, Handle, IoBufs, IoBufsMut, Metrics, Name, ReadOptions,
-    Spawner, Supervisor, WriteOptions,
+    Blob, BlobVersion, BufMut, Clock, Error, Handle, IoBufs, IoBufsMut, Metrics, MonotonicClock,
+    Name, ReadOptions, Spawner, Supervisor, WriteOptions,
     signal::Signal,
     telemetry::metrics::{Metric, Registered},
 };
@@ -515,17 +515,6 @@ macro_rules! forward_context {
                 self.inner.current()
             }
 
-            fn monotonic(&self) -> std::time::Duration {
-                self.inner.monotonic()
-            }
-
-            fn sleep_until_monotonic(
-                &self,
-                deadline: std::time::Duration,
-            ) -> impl Future<Output = ()> + Send + 'static + use<E> {
-                self.inner.sleep_until_monotonic(deadline)
-            }
-
             fn sleep(
                 &self,
                 duration: std::time::Duration,
@@ -538,6 +527,19 @@ macro_rules! forward_context {
                 deadline: std::time::SystemTime,
             ) -> impl Future<Output = ()> + Send + 'static + use<E> {
                 self.inner.sleep_until(deadline)
+            }
+        }
+
+        impl<E: MonotonicClock> MonotonicClock for $wrapper<E> {
+            fn monotonic(&self) -> std::time::Duration {
+                self.inner.monotonic()
+            }
+
+            fn sleep_until_monotonic(
+                &self,
+                deadline: std::time::Duration,
+            ) -> impl Future<Output = ()> + Send + 'static + use<E> {
+                self.inner.sleep_until_monotonic(deadline)
             }
         }
 

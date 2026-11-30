@@ -18,7 +18,8 @@ use crate::{
 };
 use commonware_macros::select;
 use commonware_runtime::{
-    Clock, ContextCell, Handle, Metrics, Network as RNetwork, Quota, Resolver, Spawner, spawn_cell,
+    Clock, ContextCell, Handle, Metrics, MonotonicClock, Network as RNetwork, Quota, Resolver,
+    Spawner, spawn_cell,
 };
 use commonware_stream::utils::Timeout;
 use commonware_utils::{SystemTimeExt, Widen, ordered::Set, union};
@@ -48,7 +49,9 @@ pub struct Network<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metric
     info_verifier: InfoVerifier<U::PublicKey>,
 }
 
-impl<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics, U: Upgrader> Network<E, U> {
+impl<E: Spawner + MonotonicClock + CryptoRng + RNetwork + Resolver + Metrics, U: Upgrader>
+    Network<E, U>
+{
     /// Create a new instance of an `authenticated` network.
     ///
     /// # Parameters

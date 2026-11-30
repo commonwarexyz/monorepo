@@ -8,7 +8,7 @@ use commonware_actor::{
     mailbox::{self, UnreliablePolicy},
 };
 use commonware_cryptography::PublicKey;
-use commonware_runtime::{Clock, IoBufs, Metrics, Quota};
+use commonware_runtime::{Clock, IoBufs, Metrics, MonotonicClock, Quota};
 use std::{
     collections::{BTreeMap, VecDeque},
     fmt::Debug,
@@ -84,7 +84,7 @@ impl<P: PublicKey, C: Clock> Clone for Sender<P, C> {
     }
 }
 
-impl<P: PublicKey, C: Clock> Sender<P, C> {
+impl<P: PublicKey, C: MonotonicClock> Sender<P, C> {
     pub(super) fn new(
         channel: Channel,
         max_size: u32,
@@ -105,7 +105,7 @@ impl<P: PublicKey, C: Clock> Sender<P, C> {
 impl<P, C> crate::LimitedSender for Sender<P, C>
 where
     P: PublicKey,
-    C: Clock,
+    C: MonotonicClock,
 {
     type PublicKey = P;
     type Checked<'a>
@@ -204,7 +204,7 @@ impl<P: PublicKey> Channels<P> {
         self.messenger.bind(mailbox);
     }
 
-    pub fn register<C: Clock + Metrics>(
+    pub fn register<C: MonotonicClock + Metrics>(
         &mut self,
         channel: Channel,
         rate: Quota,

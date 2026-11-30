@@ -20,8 +20,8 @@ use commonware_codec::{DecodeExt, FixedSize};
 use commonware_cryptography::PublicKey;
 use commonware_macros::select_loop;
 use commonware_runtime::{
-    Clock, ContextCell, Handle, IoBuf, IoBufs, Listener as _, Metrics, Network as RNetwork, Quota,
-    Spawner, spawn_cell,
+    Clock, ContextCell, Handle, IoBuf, IoBufs, Listener as _, Metrics, MonotonicClock,
+    Network as RNetwork, Quota, Spawner, spawn_cell,
     telemetry::metrics::{CounterFamily, MetricsExt as _},
 };
 use commonware_stream::utils::codec::{recv_frame, send_frame};
@@ -375,7 +375,7 @@ pub struct Network<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> 
     sent_messages: CounterFamily<metrics::Message>,
 }
 
-impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> {
+impl<E: RNetwork + Spawner + Rng + MonotonicClock + Metrics, P: PublicKey> Network<E, P> {
     /// Create a new simulated network with a given runtime and configuration.
     ///
     /// Returns a tuple containing the network instance and the oracle that can
@@ -1150,7 +1150,7 @@ impl<P: PublicKey, E: Clock> Debug for Sender<P, E> {
     }
 }
 
-impl<P: PublicKey, E: Clock> Sender<P, E> {
+impl<P: PublicKey, E: MonotonicClock> Sender<P, E> {
     fn new(
         me: P,
         channel: Channel,
@@ -1194,7 +1194,7 @@ impl<P: PublicKey, E: Clock> Sender<P, E> {
     }
 }
 
-impl<P: PublicKey, E: Clock> crate::LimitedSender for Sender<P, E> {
+impl<P: PublicKey, E: MonotonicClock> crate::LimitedSender for Sender<P, E> {
     type PublicKey = P;
     type Checked<'a>
         = LimitedCheckedSender<'a, UnlimitedSender<P, E>, E>
@@ -1235,7 +1235,9 @@ impl<P: PublicKey, E: Clock, F: SplitForwarder<P>> std::fmt::Debug for SplitSend
     }
 }
 
-impl<P: PublicKey, E: Clock, F: SplitForwarder<P>> crate::LimitedSender for SplitSender<P, E, F> {
+impl<P: PublicKey, E: MonotonicClock, F: SplitForwarder<P>> crate::LimitedSender
+    for SplitSender<P, E, F>
+{
     type PublicKey = P;
     type Checked<'a> = SplitCheckedSender<'a, P, E, F>;
 
@@ -1265,7 +1267,7 @@ pub struct SplitCheckedSender<'a, P: PublicKey, E: Clock, F: SplitForwarder<P>> 
     recipients: Recipients<P>,
 }
 
-impl<'a, P: PublicKey, E: Clock, F: SplitForwarder<P>> crate::CheckedSender
+impl<'a, P: PublicKey, E: MonotonicClock, F: SplitForwarder<P>> crate::CheckedSender
     for SplitCheckedSender<'a, P, E, F>
 {
     type PublicKey = P;

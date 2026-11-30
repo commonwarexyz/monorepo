@@ -1,7 +1,7 @@
 //! Per-connection rate limiting and metrics for inbound messages.
 
 use commonware_runtime::{
-    Clock, RateLimiter,
+    Clock, MonotonicClock, RateLimiter,
     telemetry::metrics::{CounterFamily, raw::Counter},
 };
 use std::hash::Hash;
@@ -13,7 +13,7 @@ pub(crate) struct Throttle<E: Clock> {
     limited: Counter,
 }
 
-impl<E: Clock> Throttle<E> {
+impl<E: MonotonicClock> Throttle<E> {
     pub(crate) fn new<L: Clone + Hash + Eq>(
         limiter: RateLimiter<E>,
         received: &CounterFamily<L>,

@@ -8,8 +8,8 @@ use crate::authenticated::{
 use commonware_cryptography::PublicKey;
 use commonware_macros::select_loop;
 use commonware_runtime::{
-    Clock, ContextCell, Handle, KeyedRateLimiter, Listener, Metrics, Network, Quota, SinkOf,
-    Spawner, StreamOf, spawn_cell,
+    Clock, ContextCell, Handle, KeyedRateLimiter, Listener, Metrics, MonotonicClock, Network,
+    Quota, SinkOf, Spawner, StreamOf, spawn_cell,
     telemetry::metrics::{Counter, MetricsExt as _},
 };
 use commonware_stream::Upgrader;
@@ -49,7 +49,7 @@ pub struct Actor<E: Spawner + Clock + Network + CryptoRng + Metrics, U: Upgrader
     handshakes_subnet_rate_limited: Counter,
 }
 
-impl<E: Spawner + Clock + Network + CryptoRng + Metrics, U: Upgrader> Actor<E, U>
+impl<E: Spawner + MonotonicClock + Network + CryptoRng + Metrics, U: Upgrader> Actor<E, U>
 where
     U::PublicKey: PublicKey,
 {

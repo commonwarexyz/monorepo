@@ -4,11 +4,11 @@
 //! In a [KeyedRateLimiter], each new key gets its own allowance of that size.
 //! The allowance refills by one cell every [Quota::replenish_interval], up to the burst size.
 //!
-//! The limiter measures refill with [Clock::monotonic], so a change to [Clock::current]
-//! does not change the allowance. A rejected check adds its wait to [Clock::current] to
-//! estimate a retry time.
+//! The limiter measures refill with [MonotonicClock::monotonic]. Wall clock adjustments
+//! do not change the allowance. A rejected check adds its wait to [crate::Clock::current]
+//! to estimate a retry time.
 
-use crate::Clock;
+use crate::MonotonicClock;
 use commonware_utils::{DurationExt as _, SystemTimeExt as _, time::NANOS_PER_SEC};
 use std::{
     collections::HashMap,
@@ -90,7 +90,7 @@ impl Quota {
 }
 
 /// Clock and quota parameters for [RateLimiter] and [KeyedRateLimiter].
-struct Gcra<C: Clock> {
+struct Gcra<C> {
     clock: C,
     /// Nanoseconds to replenish one cell.
     interval: u128,
@@ -98,7 +98,7 @@ struct Gcra<C: Clock> {
     capacity: u128,
 }
 
-impl<C: Clock> Gcra<C> {
+impl<C: MonotonicClock> Gcra<C> {
     const fn new(quota: Quota, clock: C) -> Self {
         let interval = quota.interval.as_nanos();
         Self {
@@ -121,7 +121,7 @@ impl<C: Clock> Gcra<C> {
         Err(Duration::from_nanos_saturating(next - allowed))
     }
 
-    /// Adds a wait to [Clock::current] to estimate a retry time.
+    /// Adds a wait to [crate::Clock::current] to estimate a retry time.
     /// Returns the greatest representable time if the sum is not representable.
     fn not_until(&self, wait: Duration) -> SystemTime {
         self.clock.current().saturating_add_ext(wait)
@@ -129,13 +129,13 @@ impl<C: Clock> Gcra<C> {
 }
 
 /// A rate limiter with one shared allowance.
-pub struct RateLimiter<C: Clock> {
+pub struct RateLimiter<C> {
     gcra: Gcra<C>,
-    /// Theoretical arrival time (TAT), in nanoseconds of [Clock::monotonic].
+    /// Theoretical arrival time (TAT), in nanoseconds of [MonotonicClock::monotonic].
     tat: u128,
 }
 
-impl<C: Clock> RateLimiter<C> {
+impl<C: MonotonicClock> RateLimiter<C> {
     /// Creates a limiter that can admit [Quota::burst_size] cells immediately.
     pub const fn new(quota: Quota, clock: C) -> Self {
         Self {
@@ -144,7 +144,7 @@ impl<C: Clock> RateLimiter<C> {
         }
     }
 
-    /// Admits and charges one cell at the current [Clock::monotonic] reading.
+    /// Admits and charges one cell at the current [MonotonicClock::monotonic] reading.
     /// Otherwise, returns that reading and the time to wait.
     fn admit(&mut self) -> Result<(), (Duration, Duration)> {
         let now = self.gcra.clock.monotonic();
@@ -159,7 +159,7 @@ impl<C: Clock> RateLimiter<C> {
 
     /// Admits and charges one cell, or returns an estimated retry time.
     ///
-    /// A rejected check charges nothing. The retry time is [Clock::current] plus the wait.
+    /// A rejected check charges nothing. The retry time is [crate::Clock::current] plus the wait.
     /// It is an estimate because the wall clock can change. If the sum is not representable,
     /// the retry time is the greatest representable time.
     pub fn check(&mut self) -> Result<(), SystemTime> {
@@ -168,7 +168,7 @@ impl<C: Clock> RateLimiter<C> {
 
     /// Waits until one cell can be admitted and charges it.
     ///
-    /// The wait uses [Clock::monotonic], so a change to [Clock::current] does not move it.
+    /// The wait uses [MonotonicClock::monotonic], so a change to [crate::Clock::current] does not move it.
     /// If the wake time is not representable, this future stays pending.
     pub async fn until_ready(&mut self) {
         while let Err((now, wait)) = self.admit() {
@@ -185,14 +185,14 @@ impl<C: Clock> RateLimiter<C> {
 /// The limiter uses a randomized hasher to resist collisions from attacker-chosen keys.
 /// Call [KeyedRateLimiter::retain_recent] periodically to remove keys whose allowance
 /// has fully refilled.
-pub struct KeyedRateLimiter<K, C: Clock> {
+pub struct KeyedRateLimiter<K, C> {
     gcra: Gcra<C>,
-    /// Theoretical arrival time for each tracked key, in nanoseconds of [Clock::monotonic].
+    /// Theoretical arrival time for each tracked key, in nanoseconds of [MonotonicClock::monotonic].
     /// A key without an entry has its full allowance.
     tats: HashMap<K, u128>,
 }
 
-impl<K: Hash + Eq + Clone, C: Clock> KeyedRateLimiter<K, C> {
+impl<K: Hash + Eq + Clone, C: MonotonicClock> KeyedRateLimiter<K, C> {
     /// Creates a limiter that can admit [Quota::burst_size] cells immediately for each new key.
     pub fn new(quota: Quota, clock: C) -> Self {
         Self {
@@ -203,7 +203,7 @@ impl<K: Hash + Eq + Clone, C: Clock> KeyedRateLimiter<K, C> {
 
     /// Admits and charges one cell for `key`, or returns an estimated retry time.
     ///
-    /// A rejected check charges nothing. The retry time is [Clock::current] plus the wait.
+    /// A rejected check charges nothing. The retry time is [crate::Clock::current] plus the wait.
     /// It is an estimate because the wall clock can change. If the sum is not representable,
     /// the retry time is the greatest representable time.
     pub fn check_key(&mut self, key: &K) -> Result<(), SystemTime> {
@@ -255,7 +255,7 @@ impl<K: Hash + Eq + Clone, C: Clock> KeyedRateLimiter<K, C> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Runner as _, Supervisor as _, deterministic};
+    use crate::{Clock, Runner as _, Supervisor as _, deterministic};
     use commonware_utils::{NZU32, sync::Mutex};
     use rstest::rstest;
     use std::{
@@ -307,16 +307,18 @@ mod tests {
             *self.wall.lock()
         }
 
-        fn monotonic(&self) -> Duration {
-            *self.monotonic.lock()
-        }
-
         fn sleep(&self, _: Duration) -> impl Future<Output = ()> + Send + 'static + use<> {
             unreachable_sleep()
         }
 
         fn sleep_until(&self, _: SystemTime) -> impl Future<Output = ()> + Send + 'static + use<> {
             unreachable_sleep()
+        }
+    }
+
+    impl MonotonicClock for ManualClock {
+        fn monotonic(&self) -> Duration {
+            *self.monotonic.lock()
         }
 
         fn sleep_until_monotonic(
@@ -624,7 +626,7 @@ mod tests {
     #[cfg_attr(target_os = "linux", case::iouring(crate::iouring::Runner::default()))]
     fn test_until_ready_bounds_unrepresentable_wait<R: crate::Runner>(#[case] executor: R)
     where
-        R::Context: Clock,
+        R::Context: MonotonicClock,
     {
         executor.start(|context| async move {
             let quota = Quota::with_period(Duration::MAX).unwrap();

@@ -11,7 +11,7 @@ use commonware_actor::mailbox;
 use commonware_cryptography::PublicKey;
 use commonware_macros::select_loop;
 use commonware_runtime::{
-    Clock, ContextCell, Handle, Metrics, Spawner, spawn_cell,
+    Clock, ContextCell, Handle, Metrics, MonotonicClock, Spawner, spawn_cell,
     telemetry::metrics::{CounterFamily, MetricsExt as _},
 };
 use commonware_stream::{Receiver, Sender};
@@ -34,7 +34,7 @@ pub struct Actor<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receive
     rate_limited: CounterFamily<metrics::Message<C>>,
 }
 
-impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, C: PublicKey>
+impl<E: Spawner + MonotonicClock + CryptoRng + Metrics, S: Sender, R: Receiver, C: PublicKey>
     Actor<E, S, R, C>
 {
     pub fn new(context: E, cfg: Config) -> (Self, Mailbox<Message<S, R, C>>) {

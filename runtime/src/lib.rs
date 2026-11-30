@@ -521,14 +521,6 @@ stability_scope!(BETA {
         /// Returns the current wall time.
         fn current(&self) -> SystemTime;
 
-        /// Returns the time since a fixed origin shared by this runtime's contexts.
-        /// This value never decreases. Wall clock adjustments do not affect it.
-        fn monotonic(&self) -> Duration;
-
-        /// Sleep until [Self::monotonic] reaches `deadline`.
-        /// If the runtime cannot represent the wake time, the future stays pending.
-        fn sleep_until_monotonic(&self, deadline: Duration) -> impl Future<Output = ()> + Send + 'static + use<Self>;
-
         /// Sleep for the given duration.
         fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send + 'static + use<Self>;
 
@@ -571,6 +563,17 @@ stability_scope!(BETA {
                 }
             }
         }
+    }
+
+    /// A clock that also measures elapsed time independently of wall time.
+    pub trait MonotonicClock: Clock {
+        /// Returns the time since a fixed origin shared by this runtime's contexts.
+        /// This value never decreases. Wall clock adjustments do not affect it.
+        fn monotonic(&self) -> Duration;
+
+        /// Sleep until [Self::monotonic] reaches `deadline`.
+        /// If the runtime cannot represent the wake time, the future stays pending.
+        fn sleep_until_monotonic(&self, deadline: Duration) -> impl Future<Output = ()> + Send + 'static + use<Self>;
     }
 
     /// Syntactic sugar for the type of [Sink] used by a given [Network] N.

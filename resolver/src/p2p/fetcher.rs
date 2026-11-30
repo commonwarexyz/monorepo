@@ -781,7 +781,7 @@ mod tests {
         utils::limited::{self, Connected},
     };
     use commonware_runtime::{
-        Clock, IoBufs, Quota, Runner as _, Supervisor as _,
+        Clock, IoBufs, MonotonicClock, Quota, Runner as _, Supervisor as _,
         deterministic::{self, Context, Runner},
         telemetry::metrics::metric_samples,
     };
@@ -922,13 +922,13 @@ mod tests {
         }
     }
 
-    impl<E: Clock, S: UnlimitedSender<PublicKey = PublicKey>> LimitedMockSender<E, S> {
+    impl<E: MonotonicClock, S: UnlimitedSender<PublicKey = PublicKey>> LimitedMockSender<E, S> {
         fn new(inner: S, quota: Quota, clock: E) -> Self {
             Self(limited::LimitedSender::new(inner, quota, clock, NoPeers))
         }
     }
 
-    impl<E: Clock, S: UnlimitedSender<PublicKey = PublicKey>> LimitedSender
+    impl<E: MonotonicClock, S: UnlimitedSender<PublicKey = PublicKey>> LimitedSender
         for LimitedMockSender<E, S>
     {
         type PublicKey = PublicKey;

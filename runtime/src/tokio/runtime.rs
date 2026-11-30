@@ -1,8 +1,8 @@
 #[cfg(feature = "external")]
 use crate::Pacer;
 use crate::{
-    BlobLayout, BlobVersion, Clock, Error, Execution, Handle, METRICS_PREFIX, Name, SinkOf,
-    StreamOf, child_label,
+    BlobLayout, BlobVersion, Clock, Error, Execution, Handle, METRICS_PREFIX, MonotonicClock, Name,
+    SinkOf, StreamOf, child_label,
     network::{
         metered::Network as MeteredNetwork,
         tokio::{Config as TokioNetworkConfig, Network as TokioNetwork},
@@ -707,6 +707,20 @@ impl Clock for Context {
         SystemTime::now()
     }
 
+    fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send + 'static + use<> {
+        tokio::time::sleep(duration)
+    }
+
+    fn sleep_until(
+        &self,
+        deadline: SystemTime,
+    ) -> impl Future<Output = ()> + Send + 'static + use<> {
+        let duration_until_deadline = deadline.duration_since(self.current()).unwrap_or_default();
+        tokio::time::sleep(duration_until_deadline)
+    }
+}
+
+impl MonotonicClock for Context {
     fn monotonic(&self) -> Duration {
         utils::monotonic_origin().elapsed()
     }
@@ -736,18 +750,6 @@ impl Clock for Context {
                 tokio::time::sleep_until(wake.into()).await;
             }
         }
-    }
-
-    fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send + 'static + use<> {
-        tokio::time::sleep(duration)
-    }
-
-    fn sleep_until(
-        &self,
-        deadline: SystemTime,
-    ) -> impl Future<Output = ()> + Send + 'static + use<> {
-        let duration_until_deadline = deadline.duration_since(self.current()).unwrap_or_default();
-        tokio::time::sleep(duration_until_deadline)
     }
 }
 

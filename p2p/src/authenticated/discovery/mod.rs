@@ -317,8 +317,8 @@ mod tests {
     use commonware_cryptography::{ChaCha20Poly1305, ed25519};
     use commonware_macros::{select, select_loop, test_group, test_traced};
     use commonware_runtime::{
-        Clock, Handle, IoBuf, Metrics, Network as RNetwork, Quota, Resolver, Runner, Spawner,
-        Supervisor as _, deterministic,
+        Clock, Handle, IoBuf, Metrics, MonotonicClock, Network as RNetwork, Quota, Resolver,
+        Runner, Spawner, Supervisor as _, deterministic,
         telemetry::metrics::{count_running_tasks, metric_samples},
         tokio,
     };
@@ -428,7 +428,7 @@ mod tests {
     /// We set a unique `base_port` for each test to avoid "address already in use"
     /// errors when tests are run immediately after each other.
     async fn run_network(
-        context: impl Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics,
+        context: impl Spawner + MonotonicClock + CryptoRng + RNetwork + Resolver + Metrics,
         max_message_size: u32,
         base_port: u16,
         n: usize,

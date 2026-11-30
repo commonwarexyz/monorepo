@@ -17,7 +17,8 @@ use crate::{
 use commonware_cryptography::PublicKey;
 use commonware_macros::select;
 use commonware_runtime::{
-    Clock, ContextCell, Handle, Metrics, Network as RNetwork, Quota, Resolver, Spawner, spawn_cell,
+    Clock, ContextCell, Handle, Metrics, MonotonicClock, Network as RNetwork, Quota, Resolver,
+    Spawner, spawn_cell,
 };
 use commonware_stream::{Upgrader, utils::Timeout};
 use commonware_utils::union;
@@ -43,7 +44,8 @@ where
     listener: listener::Updates,
 }
 
-impl<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics, U: Upgrader> Network<E, U>
+impl<E: Spawner + MonotonicClock + CryptoRng + RNetwork + Resolver + Metrics, U: Upgrader>
+    Network<E, U>
 where
     U::PublicKey: PublicKey,
 {

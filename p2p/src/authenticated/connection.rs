@@ -11,7 +11,7 @@ use commonware_actor::mailbox;
 use commonware_cryptography::PublicKey;
 use commonware_macros::select;
 use commonware_runtime::{
-    Clock, Error as RuntimeError, Handle, IoBufs, RateLimiter, Spawner, Supervisor,
+    Clock, Error as RuntimeError, Handle, IoBufs, MonotonicClock, RateLimiter, Spawner, Supervisor,
     telemetry::metrics::{CounterFamily, raw::Counter},
 };
 use std::{collections::BTreeMap, future::Future, hash::Hash, vec::Drain};
@@ -173,7 +173,7 @@ pub(crate) struct Inbox<E: Clock, P: PublicKey> {
     invalid: Counter,
 }
 
-impl<E: Clock + Supervisor, P: PublicKey> Inbox<E, P> {
+impl<E: MonotonicClock + Supervisor, P: PublicKey> Inbox<E, P> {
     /// Creates a rate limiter for each registered channel.
     pub(crate) fn new<L: Label<P>>(
         context: &E,

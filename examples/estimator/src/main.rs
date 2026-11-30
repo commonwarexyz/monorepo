@@ -9,7 +9,8 @@ use commonware_p2p::{
     utils::codec::{WrappedReceiver, WrappedSender, wrap},
 };
 use commonware_runtime::{
-    Clock, Handle, Metrics, Network as RNetwork, Quota, Runner, Spawner, deterministic,
+    Clock, Handle, Metrics, MonotonicClock, Network as RNetwork, Quota, Runner, Spawner,
+    deterministic,
 };
 use commonware_utils::{
     NZUsize, Probability,
@@ -300,7 +301,7 @@ fn run_single_simulation(
 }
 
 /// Core simulation logic that runs the network simulation
-async fn run_simulation_logic<C: Spawner + Clock + Metrics + RNetwork + Rng>(
+async fn run_simulation_logic<C: Spawner + MonotonicClock + Metrics + RNetwork + Rng>(
     context: C,
     proposer_idx: usize,
     peers: usize,
@@ -352,7 +353,7 @@ async fn run_simulation_logic<C: Spawner + Clock + Metrics + RNetwork + Rng>(
 }
 
 /// Set up network identities for all peers across regions
-async fn setup_network_identities<C: Clock>(
+async fn setup_network_identities<C: MonotonicClock>(
     peers: &[(ed25519::PublicKey, String)],
     oracle: &mut commonware_p2p::simulated::Oracle<ed25519::PublicKey, C>,
     distribution: &Distribution,
@@ -384,7 +385,7 @@ async fn setup_network_identities<C: Clock>(
 }
 
 /// Set up network links between all peers with appropriate latencies
-async fn setup_network_links<C: Clock>(
+async fn setup_network_links<C: MonotonicClock>(
     oracle: &mut commonware_p2p::simulated::Oracle<ed25519::PublicKey, C>,
     identities: &[PeerIdentity<C>],
     latencies: &Latencies,
@@ -409,7 +410,7 @@ async fn setup_network_links<C: Clock>(
 }
 
 /// Spawn jobs for all peers in the simulation
-fn spawn_peer_jobs<C: Spawner + Metrics + Clock>(
+fn spawn_peer_jobs<C: Spawner + Metrics + MonotonicClock>(
     context: &C,
     proposer_idx: usize,
     peers: usize,
@@ -549,7 +550,7 @@ async fn process_single_command_check<C: Clock>(
 }
 
 /// Process a single command in the DSL
-async fn process_command<C: Clock>(
+async fn process_command<C: MonotonicClock>(
     ctx: &C,
     command_ctx: &mut CommandContext,
     current_index: &mut usize,
