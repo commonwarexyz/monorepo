@@ -85,6 +85,34 @@ doc = false
 bench = false
 
 [[bin]]
+name = "journal_variable_prepared_append"
+path = "fuzz_targets/journal_variable_prepared_append.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "journal_segmented_fixed_operations"
+path = "fuzz_targets/journal_segmented_fixed_operations.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "journal_segmented_variable_operations"
+path = "fuzz_targets/journal_segmented_variable_operations.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "journal_fixed_sync_reset"
+path = "fuzz_targets/journal_fixed_sync_reset.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "archive_prunable_recovery"
 path = "fuzz_targets/archive_prunable_recovery.rs"
 test = false
