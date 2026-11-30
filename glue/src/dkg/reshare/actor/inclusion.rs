@@ -62,6 +62,12 @@ type ArtifactScanTask<'a, V, P> = BoxFuture<'a, Option<PendingLogs<V, P>>>;
 /// Shared log view used by verification and artifact assembly.
 type LogView<V, P> = Arc<PendingLogs<V, P>>;
 
+/// An active scan's request and the task that reads its range.
+type ActiveScan<'a, B, V, C> = (
+    ArtifactRequest<B, V, C>,
+    ArtifactScanTask<'a, V, <C as Signer>::PublicKey>,
+);
+
 /// A queued epoch-info request whose range has not been read.
 struct ArtifactRequest<B, V, C>
 where
@@ -82,10 +88,7 @@ where
     V: BlsVariant,
     C: Signer,
 {
-    active: Option<(
-        ArtifactRequest<B, V, C>,
-        ArtifactScanTask<'a, V, C::PublicKey>,
-    )>,
+    active: Option<ActiveScan<'a, B, V, C>>,
 }
 
 impl<'a, B, V, C> Default for ArtifactScan<'a, B, V, C>
