@@ -19,7 +19,6 @@ use crate::{BLOB_PAGE_SIZE, Error, IoBuf, IoBufMut, IoBufs, storage::iouring::Sh
 use bytes::Buf as _;
 use commonware_utils::{NZUsize, sync::AsyncMutex};
 use std::{
-    fs::File,
     net::TcpListener,
     os::fd::{AsRawFd, OwnedFd, RawFd},
     sync::{
@@ -870,11 +869,6 @@ pub enum WriteAtState {
     Syncing,
 }
 
-/// Build a data-only fsync SQE.
-fn build_datasync_sqe(file: &File) -> SqueueEntry {
-    SqueueEntry::fdatasync(file.as_raw_fd())
-}
-
 /// Return the terminal status of an operation that completes with zero or an errno, or
 /// `None` for a retry.
 fn on_status_cqe(state: WaiterState, result: i32) -> Option<Result<(), Error>> {
@@ -931,7 +925,7 @@ impl WriteAtRequest {
     /// Build the next positioned write SQE for the remaining bytes.
     fn build_sqe(&mut self) -> SqueueEntry {
         if self.state == WriteAtState::Syncing {
-            return build_datasync_sqe(&self.file);
+            return SqueueEntry::fdatasync(self.file.as_raw_fd());
         }
 
         // Durability comes from the data sync, so writes carry only the cache hint.
@@ -1014,7 +1008,7 @@ impl SyncRequest {
 
     /// Build the fsync SQE for this request.
     fn build_sqe(&self) -> SqueueEntry {
-        build_datasync_sqe(&self.file)
+        SqueueEntry::fdatasync(self.file.as_raw_fd())
     }
 
     /// Classify one fsync CQE and decide whether the logical request completes
@@ -1124,6 +1118,7 @@ mod tests {
     use crate::{iouring::waiter::tests::waiter_id, storage::hold::Hold};
     use bytes::Bytes;
     use std::{
+        fs::File,
         net::SocketAddr,
         os::unix::net::UnixStream,
         panic::{AssertUnwindSafe, catch_unwind},

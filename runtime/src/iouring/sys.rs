@@ -1947,8 +1947,13 @@ pub mod tests {
     fn test_cq_reports_dropped_completions() {
         let mut fake = FakeRing::new();
         let (cq, ring) = (&mut fake.cq, &fake.kernel);
+
+        // A posted CQE with no drop.
         ring.post(1, 0);
         assert_eq!(cq.overflow(), 0);
+
+        // The kernel counts a dropped completion, and the posted CQE stays in
+        // view.
         ring.word(fake_params().cq_off.overflow)
             .store(1, Ordering::Release);
         assert_eq!(cq.overflow(), 1);
@@ -2100,10 +2105,15 @@ pub mod tests {
     /// A timeout converts field by field and saturates at `i64::MAX` seconds.
     #[test]
     fn test_timespec_saturates() {
+        // Seconds and nanoseconds carry over unchanged.
         let ts = timespec(Duration::new(3, 999_999_999));
         assert_eq!((ts.tv_sec, ts.tv_nsec), (3, 999_999_999));
+
+        // The largest representable number of seconds still fits.
         let ts = timespec(Duration::new(i64::MAX as u64, 1));
         assert_eq!((ts.tv_sec, ts.tv_nsec), (i64::MAX, 1));
+
+        // Larger durations saturate the seconds and keep the nanoseconds.
         let ts = timespec(Duration::new(i64::MAX as u64 + 1, 7));
         assert_eq!((ts.tv_sec, ts.tv_nsec), (i64::MAX, 7));
         let ts = timespec(Duration::MAX);
@@ -2114,17 +2124,23 @@ pub mod tests {
     /// completion once.
     #[test]
     fn test_ring_submits_and_completes() {
+        // Fill the SQ.
         let mut ring = IoUring::new(4).unwrap();
         for user_data in 0..4 {
             // SAFETY: A NOP refers to no resources.
             unsafe { ring.submission().push(&nop(user_data)) };
         }
         assert!(ring.submission().is_full());
+
+        // One wait submits all four and waits for a completion, counted as
+        // iowait and without a timeout.
         assert_eq!(ring.submit_and_wait(None, true).unwrap(), 4);
         let enter = last_enter().unwrap();
         assert_eq!(enter.min_complete, 1);
         assert!(enter.getevents && !enter.no_iowait && !enter.timed);
         assert!(ring.submission().is_empty());
+
+        // Every NOP completes, and a second view finds nothing left.
         let mut completed: Vec<_> = ring.completion().map(|cqe| cqe.user_data()).collect();
         completed.sort_unstable();
         assert_eq!(completed, [0, 1, 2, 3]);
@@ -2252,8 +2268,11 @@ pub mod tests {
     /// takes, and the others keep entering through theirs.
     #[test]
     fn test_seventeenth_ring_on_a_thread_fails() {
+        // Sixteen rings fill the thread's table.
         let mut rings: Vec<_> = (0..16).map(|_| IoUring::new(1).unwrap()).collect();
         assert_eq!(LIVE_MAPPINGS.get(), 32);
+
+        // A seventeenth fails to register.
         let error = IoUring::new(1)
             .err()
             .expect("a seventeenth ring registered");
@@ -2263,11 +2282,14 @@ pub mod tests {
         // The failed ring unmapped both of its mappings.
         assert_eq!(LIVE_MAPPINGS.get(), 32);
 
+        // Dropping one ring frees its slot, which the next ring takes.
         let freed = rings.remove(5);
         let slot = freed.slot();
         drop(freed);
         rings.push(IoUring::new(1).unwrap());
         assert_eq!(rings.last().unwrap().slot(), slot);
+
+        // Every ring still enters through its own slot.
         for ring in &mut rings {
             // SAFETY: A NOP refers to no resources.
             unsafe { ring.submission().push(&nop(1)) };
@@ -2279,12 +2301,17 @@ pub mod tests {
     /// A timed wait on an empty ring times out after its timeout.
     #[test]
     fn test_ring_timed_wait_times_out() {
+        // Nothing is staged or in flight, so no completion can arrive.
         let mut ring = IoUring::new(4).unwrap();
         let timeout = Duration::from_millis(20);
         let start = std::time::Instant::now();
+
+        // The wait fails with ETIME once the timeout passes.
         let error = ring.submit_and_wait(Some(timeout), false).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::ETIME));
         assert!(start.elapsed() >= timeout);
+
+        // It was bounded through EXT_ARG and did not count as iowait.
         let enter = last_enter().unwrap();
         assert!(enter.timed && enter.no_iowait);
     }
@@ -2429,6 +2456,7 @@ mod squeue_entry_tests {
     /// since sends and receives reject larger lengths.
     #[test]
     fn test_lengths_are_capped() {
+        // Each requested length and the length the entry carries.
         let max = i32::MAX as usize;
         for (len, encoded) in [
             (max - 1, i32::MAX as u32 - 1),
