@@ -86,28 +86,25 @@ fn try_catch<T>(f: impl FnOnce() -> T + UnwindSafe) -> Result<T, Error> {
     })
 }
 
+/// One independent run of samples: branch `index` of a seed draws `index + 1` samples.
 #[derive(Copy, Clone)]
 struct Branch {
-    seed: u32,
-    thread: u32,
-    size: u32,
+    seed: u64,
+    index: u32,
 }
 
 impl Branch {
     const fn new(seed: u64) -> Self {
-        Self {
-            seed: (seed >> 32) as u32,
-            thread: seed as u32,
-            size: 0,
-        }
+        Self { seed, index: 0 }
     }
 
     fn try_from_hex(s: &str) -> Option<Self> {
         let bytes: [u8; 12] = from_hex(s)?.try_into().ok()?;
-        let seed = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        let thread = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-        let size = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-        Some(Self { seed, thread, size })
+        let (seed, index) = bytes.split_first_chunk()?;
+        Some(Self {
+            seed: u64::from_be_bytes(*seed),
+            index: u32::from_be_bytes(index.try_into().ok()?),
+        })
     }
 
     fn from_hex(s: &str) -> Self {
@@ -117,19 +114,21 @@ impl Branch {
     const fn next(self) -> Self {
         Self {
             seed: self.seed,
-            thread: self.thread.wrapping_add(1),
-            size: self.size.saturating_add(1),
+            index: self.index.saturating_add(1),
         }
     }
 
-    const fn rng_seed(self) -> u64 {
-        (self.seed as u64) << 32 | self.thread as u64
+    /// Every branch of every seed draws from its own stream.
+    fn rng(self) -> ChaCha8Rng {
+        let mut rng = ChaCha8Rng::seed_from_u64(self.seed);
+        rng.set_stream(self.index.into());
+        rng
     }
 }
 
 impl std::fmt::Display for Branch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "0x{:08x}{:08x}{:08x}", self.seed, self.thread, self.size)
+        write!(f, "0x{:016x}{:08x}", self.seed, self.index)
     }
 }
 
@@ -162,11 +161,10 @@ struct Sampler {
 impl Sampler {
     fn new_with_buf(branch: Branch, mut buf: Vec<u8>) -> Self {
         buf.clear();
-        let rng = ChaCha8Rng::seed_from_u64(branch.rng_seed());
         Self {
-            rng,
+            rng: branch.rng(),
             buf,
-            count: branch.size.into(),
+            count: branch.index.into(),
             last_bytes_used: 0,
         }
     }
@@ -457,6 +455,7 @@ pub fn test(s: impl FnMut(&mut arbitrary::Unstructured<'_>) -> Result<(), arbitr
 mod tests {
     use arbitrary::Unstructured;
     use rstest::rstest;
+    use std::panic::catch_unwind;
 
     #[derive(Debug)]
     enum Plan {
@@ -506,15 +505,25 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "MINIFUZZ_BRANCH = 0x")]
     fn reproduce_failure() {
-        super::Builder::default()
-            .with_reproduce("0x0000000000000000000000a0")
-            .test(|u| {
-                let v: u8 = u.arbitrary()?;
-                assert_ne!(v, 42);
-                Ok(())
-            });
+        let failure = |builder: super::Builder| {
+            let panic = catch_unwind(|| {
+                builder.with_search_limit(10_000).test(|u| {
+                    let v: u8 = u.arbitrary()?;
+                    assert_ne!(v, 42);
+                    Ok(())
+                })
+            })
+            .unwrap_err();
+            *panic.downcast::<String>().unwrap()
+        };
+        let found = failure(super::Builder::default().with_seed(0));
+        let (_, token) = found.split_once("MINIFUZZ_BRANCH = ").unwrap();
+        let (token, _) = token.split_once(')').unwrap();
+        assert_eq!(
+            failure(super::Builder::default().with_reproduce(token)),
+            found
+        );
     }
 
     #[test]
