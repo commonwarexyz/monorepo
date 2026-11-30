@@ -220,6 +220,8 @@
 //!
 //! The peer supports arbitrarily many concurrent fetches, but resource usage generally
 //! depends on the rate-limiting configuration of the underlying P2P network.
+//! Requests and responses to the same peer share one outbound quota. If responses use all
+//! of that quota, requests to that peer must wait for it to refill. Size the quota for both.
 
 use bytes::Bytes;
 use commonware_utils::{Span, channel::oneshot};
