@@ -91,11 +91,11 @@ mod tests {
                 block::DigestCounter,
                 harness::{
                     self, B, BLOCKS_PER_EPOCH, Ctx, D, DeferredHarness, EmptyProvider,
-                    InlineHarness, LINK, NAMESPACE, NUM_VALIDATORS, PAGE_CACHE_SIZE, PAGE_SIZE,
-                    QUORUM, S, StandardHarness, TEST_QUOTA, TestHarness, UNRELIABLE_LINK, V,
-                    ValidatorHandle, default_leader, make_raw_block, opened_cache_epochs,
-                    parse_processed_height, seed_processed_height, setup_network_links,
-                    setup_network_with_participants, wait_until,
+                    InlineHarness, LINK, NAMESPACE, NUM_VALIDATORS, Origin, PAGE_CACHE_SIZE,
+                    PAGE_SIZE, QUORUM, S, StandardHarness, TEST_QUOTA, TestHarness,
+                    UNRELIABLE_LINK, V, ValidatorHandle, default_leader, make_raw_block,
+                    opened_cache_epochs, parse_processed_height, seed_processed_height,
+                    setup_network_links, setup_network_with_participants, wait_until,
                 },
                 store::{Op, PacedStore, Recording},
                 strategy::{Gate, GatedStrategy},
@@ -1413,6 +1413,35 @@ mod tests {
                 "restart must recover the round of the kept finalization"
             );
         });
+    }
+
+    #[rstest]
+    // Consensus reports the late finalization.
+    #[case::reported(Origin::Reported)]
+    // The resolver delivers the late finalization after a hint.
+    #[case::delivered(Origin::Delivered)]
+    #[test_traced("WARN")]
+    fn test_standard_late_finalization_survives_prune_and_restart(#[case] origin: Origin) {
+        harness::late_finalization_survives_prune_and_restart::<InlineHarness>(origin);
+        harness::late_finalization_survives_prune_and_restart::<DeferredHarness>(origin);
+    }
+
+    #[test_traced("WARN")]
+    fn test_standard_prune_skips_finalization_sync_in_steady_state() {
+        harness::prune_skips_finalization_sync_in_steady_state::<InlineHarness>();
+        harness::prune_skips_finalization_sync_in_steady_state::<DeferredHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn test_standard_prune_syncs_late_finalization_before_pruning() {
+        harness::prune_syncs_late_finalization_before_pruning::<InlineHarness>();
+        harness::prune_syncs_late_finalization_before_pruning::<DeferredHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn test_standard_prune_keeps_dispatch_held_for_pooled_sync() {
+        harness::prune_keeps_dispatch_held_for_pooled_sync::<InlineHarness>();
+        harness::prune_keeps_dispatch_held_for_pooled_sync::<DeferredHarness>();
     }
 
     /// A fetch admitted before block one is acknowledged can deliver its late finalization in the

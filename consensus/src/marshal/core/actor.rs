@@ -1950,7 +1950,8 @@ where
     ///
     /// If marshal writes a finalization after dispatching its block, that write
     /// may still be in flight when the ack handler advances the processed floor
-    /// height.
+    /// height. [`Self::prune_finalized_archives`] does not prune below it until it
+    /// is durable.
     async fn try_dispatch_blocks(
         mut self: Box<Self>,
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
@@ -2215,11 +2216,13 @@ where
                 return (self, false);
             };
 
-            // Every finalization at or below the processed height must be durable, because
-            // [`Self::prune_finalized_archives`] keeps the newest one as the round-floor evidence
-            // that restart reads. Syncing only the certificate archive leaves earlier deferred
-            // writes in the dispatch gate, so the caller's sync still covers them and their
-            // dispatch resumes when it completes.
+            // A finalization at or below the processed height must be durable before
+            // [`Self::prune_finalized_archives`] relies on it, because the prune keeps the newest
+            // one as the round-floor evidence that restart reads. This write is synced here. One
+            // buffered before its block was acknowledged is covered by its pooled sync or, if a
+            // prune arrives first, by the prune. Syncing only the certificate archive leaves
+            // earlier deferred writes in the dispatch gate, so the caller's sync still covers them
+            // and their dispatch resumes when it completes.
             let round = finalization.round();
             self.finalizations_by_height = self
                 .finalizations_by_height
@@ -2836,7 +2839,66 @@ where
 
     /// Prunes finalized blocks below `height` and finalization certificates below the lower of
     /// `height` and the newest finalization at or below the processed height.
+    ///
+    /// The finalization this prune keeps is durable before the ones below it are deleted. A
+    /// finalization stored after its block was dispatched can still be buffered when the
+    /// acknowledgement moves the processed height onto it, whether consensus reported it or the
+    /// resolver delivered it. The prune then syncs the certificate archive before it prunes.
+    ///
+    /// ```text
+    ///  reported by consensus
+    ///
+    ///  application          > Update::Block(H)                     ack
+    ///  consensus                              report--.
+    ///  cache                                          w===#--.
+    ///  store::Certificates                                   w=============#
+    ///  processed height     H-1                                    H
+    ///  prune(H)                                                        s===# p
+    ///
+    ///  delivered by the resolver
+    ///
+    ///  application          > Update::Block(H)                     ack
+    ///  resolver                                     deliver--.
+    ///  store::Certificates                                   w=============#
+    ///  processed height     H-1                                    H
+    ///  prune(H)                                                        s===# p
+    ///
+    ///  w buffered write    = sync in flight    # durable    --. then    > delivery
+    ///  s sync the prune waits for    p prune of the older finalizations
+    /// ```
+    ///
+    /// The certificate archive when that prune arrives, with `G` and `H` in different sections and
+    /// block `H` delivered under the finalization at `T`:
+    ///
+    /// ```text
+    ///                          G      ..     H      ..     T
+    ///                       +------+------+------+------+------+
+    ///  store::Certificates  |  f   |      |  w   |      |  f   |  f durable, w buffered write
+    ///                       +------+------+------+------+------+
+    ///                                        ^
+    ///                                    processed
+    ///  prune(H)             deleted        kept          kept     once w is durable
+    /// ```
+    ///
+    /// Until that sync completes the prune deletes nothing, so a stop leaves the finalization at
+    /// `G`. After it, a stop leaves the one at `H`.
     async fn prune_finalized_archives(mut self: Box<Self>, height: Height) -> Box<Self> {
+        // Marshal syncs a finalization where it writes it or holds the write in the dispatch gate
+        // until a sync covers it, so a barrier at or below the processed height means the
+        // finalization this prune keeps may not be durable yet. Sync only the certificate archive
+        // and leave the gate as it is, so dispatch still waits for a sync of both archives.
+        if self
+            .dispatch_gate
+            .barrier()
+            .is_some_and(|lowest| lowest <= self.floor.processed_height())
+        {
+            self.finalizations_by_height = self
+                .finalizations_by_height
+                .sync()
+                .await
+                .unwrap_or_else(|e| panic!("failed to sync finalizations before prune: {e}"));
+        }
+
         // The newest finalization at or below the processed height stays queryable by height after
         // its block is pruned. Restart reads its round through [`Self::derive_cutoff`] to seed the
         // witnessed round and to raise the persisted round floor when it is missing or lower.

@@ -96,7 +96,7 @@ mod tests {
                 block::encode_block,
                 harness::{
                     self, BLOCKS_PER_EPOCH, CodingB, CodingCtx, CodingHarness, D, EmptyProvider, K,
-                    LINK, NAMESPACE, NUM_VALIDATORS, QUORUM, S, TEST_QUOTA, TestHarness,
+                    LINK, NAMESPACE, NUM_VALIDATORS, Origin, QUORUM, S, TEST_QUOTA, TestHarness,
                     UNRELIABLE_LINK, V, default_leader, genesis_commitment, make_coding_block,
                     opened_cache_epochs, setup_network_links, setup_network_with_participants,
                 },
@@ -1490,6 +1490,31 @@ mod tests {
     #[test_traced("WARN")]
     fn test_coding_delivered_finalization_skips_cache() {
         harness::delivered_finalization_skips_cache::<CodingHarness>();
+    }
+
+    #[rstest]
+    // Consensus reports the late finalization.
+    #[case::reported(Origin::Reported)]
+    // The resolver delivers the late finalization after a hint.
+    #[case::delivered(Origin::Delivered)]
+    #[test_traced("WARN")]
+    fn test_coding_late_finalization_survives_prune_and_restart(#[case] origin: Origin) {
+        harness::late_finalization_survives_prune_and_restart::<CodingHarness>(origin);
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_prune_skips_finalization_sync_in_steady_state() {
+        harness::prune_skips_finalization_sync_in_steady_state::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_prune_syncs_late_finalization_before_pruning() {
+        harness::prune_syncs_late_finalization_before_pruning::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_prune_keeps_dispatch_held_for_pooled_sync() {
+        harness::prune_keeps_dispatch_held_for_pooled_sync::<CodingHarness>();
     }
 
     /// The cache finds a finalization by block digest, and one digest can have several coding

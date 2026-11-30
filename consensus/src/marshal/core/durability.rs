@@ -211,4 +211,24 @@ mod tests {
         gate.release(stale);
         assert_eq!(gate.barrier(), Some(Height::new(9)));
     }
+
+    #[test]
+    fn test_gate_barrier_is_lowest_across_batches() {
+        let mut gate = DispatchGate::default();
+        gate.defer(Height::new(24));
+        let first = gate.adopt().expect("first batch");
+
+        // A later write below the in-flight batch lowers the barrier, before
+        // and after a sync adopts it.
+        gate.defer(Height::new(20));
+        assert_eq!(gate.barrier(), Some(Height::new(20)));
+        let second = gate.adopt().expect("second batch");
+        assert_eq!(gate.barrier(), Some(Height::new(20)));
+
+        // Releasing the earlier batch leaves the later, lower one in place.
+        gate.release(first);
+        assert_eq!(gate.barrier(), Some(Height::new(20)));
+        gate.release(second);
+        assert_eq!(gate.barrier(), None);
+    }
 }

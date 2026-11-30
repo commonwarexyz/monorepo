@@ -14,13 +14,14 @@ use crate::{
         },
         config::{Config, Start},
         core::{
-            Actor, Buffer, CommitmentFallback, DigestFallback, Mailbox, Processed, Variant, cache,
+            Actor, Buffer, CommitmentFallback, Cutoff, DigestFallback, Mailbox, Processed, Variant,
+            cache,
         },
         mocks::{
             application::{Application, ApplicationReporter},
             block::{Block, encode_block, ready},
             resolver::{FetchRecord, RecordingResolver},
-            store::{Op, PacedStore, Recording, WithheldSync},
+            store::{Op, PacedStore, Passed, Recording, WithheldSync},
         },
         resolver::{handler, p2p as resolver},
         standard::Standard,
@@ -59,6 +60,7 @@ use commonware_runtime::{
         MetricsExt as _,
         histogram::{Buckets, Timed},
     },
+    utils::reschedule,
 };
 use commonware_storage::{
     archive::{Identifier as ArchiveID, immutable, prunable},
@@ -67,7 +69,7 @@ use commonware_storage::{
 };
 use commonware_utils::{
     NZDuration, NZU16, NZU32, NZU64, NZUsize, TestRng,
-    channel::{mpsc, oneshot},
+    channel::{fallible::OneshotExt as _, mpsc, oneshot},
     non_empty, probability,
     sequence::U64,
     sync::Mutex,
@@ -84,7 +86,10 @@ use std::{
     collections::BTreeMap,
     future::Future,
     num::{NonZeroU16, NonZeroU64, NonZeroUsize},
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tracing::info;
@@ -7957,5 +7962,402 @@ pub fn delivered_finalization_skips_cache<H: TestHarness>() {
             before,
             "a finalization above the tip must not sync the cache"
         );
+    });
+}
+
+/// Builds a configuration whose first epoch holds every block of a test chain.
+fn single_epoch_config<H: TestHarness>(
+    partition_prefix: &str,
+    provider: P,
+    max_pending_acks: NonZeroUsize,
+) -> ActorConfig<H> {
+    Config {
+        epocher: FixedEpocher::new(NZU64!(100)),
+        ..actor_config::<H>(partition_prefix, provider, max_pending_acks)
+    }
+}
+
+/// A marshal started by [`start_before_late_finalization`].
+struct LateFinalizationRun<H: TestHarness> {
+    /// Verifies the finalizations of the chain.
+    provider: P,
+    /// Peer that hints name as the source of a fetch.
+    peer: K,
+    /// Blocks 1 through 26 with their finalizations.
+    chain: [Finalized<H>; 26],
+    /// The running actor, with the resolver that holds its channel, so a case can deliver
+    /// responses through it.
+    marshal: Marshal<H>,
+    /// Holds the dispatched blocks until a case acknowledges them.
+    application: Application<H::ApplicationBlock>,
+    /// Blocking syncs and prunes that reached the certificate archive.
+    passed: Arc<Mutex<Vec<Passed>>>,
+    /// Pooled syncs of the certificate archive, pending until a case completes them.
+    withheld: Arc<Mutex<Vec<oneshot::Sender<()>>>>,
+    /// Counts the blocking syncs of the block archive.
+    block_syncs: Arc<AtomicUsize>,
+}
+
+impl<H: TestHarness> LateFinalizationRun<H> {
+    /// Stores the finalization of block 20 on the path `origin` names, while block 20 awaits
+    /// its acknowledgement. Its pooled sync stays pending.
+    async fn store_late_finalization(&mut self, context: &deterministic::Context, origin: Origin) {
+        // The finalization reaches marshal on the path its origin names.
+        let late @ (_, finalization) = &self.chain[19];
+        match origin {
+            Origin::Reported => {
+                H::report_finalization(&mut self.marshal.mailbox, finalization.clone()).await;
+            }
+            Origin::Delivered => {
+                hint_and_deliver_finalization(context, &self.marshal, self.peer.clone(), late)
+                    .await;
+            }
+            Origin::Repaired | Origin::Missing => {
+                panic!("a late finalization must be reported or delivered")
+            }
+        }
+
+        // Marshal now serves the finalization of block 20.
+        assert!(self.has_finalization(20).await);
+    }
+
+    /// Returns whether marshal serves a finalization for the block at `height`.
+    async fn has_finalization(&self, height: u64) -> bool {
+        self.marshal
+            .mailbox
+            .get_finalization(Height::new(height))
+            .await
+            .is_some()
+    }
+
+    /// Acknowledges the oldest dispatched block, which must be the block at `height`, and
+    /// waits until marshal records it as processed.
+    async fn acknowledge(&self, height: u64) {
+        let height = Height::new(height);
+        assert_eq!(self.application.acknowledge_next(), Some(height));
+        while self.marshal.mailbox.get_processed().await != Some(Processed::Block(height)) {
+            reschedule().await;
+        }
+    }
+
+    /// Verifies the block at `height` and reports its finalization, so marshal stores both above
+    /// the processed height and reports the block as its tip.
+    async fn finalize(&mut self, height: u64) {
+        let (block, finalization) = &self.chain[height as usize - 1];
+        assert!(
+            self.marshal
+                .mailbox
+                .verified(finalization.round(), block.clone().into())
+                .await
+        );
+        H::report_finalization(&mut self.marshal.mailbox, finalization.clone()).await;
+        assert_eq!(
+            self.marshal.mailbox.get_info(Identifier::Latest).await,
+            Some((Height::new(height), H::digest(block)))
+        );
+    }
+
+    /// Takes the blocking syncs and prunes that reached the certificate archive since the
+    /// last call.
+    fn passed(&self) -> Vec<Passed> {
+        std::mem::take(&mut *self.passed.lock())
+    }
+
+    /// Returns how many blocking syncs reached the block archive.
+    fn block_syncs(&self) -> usize {
+        self.block_syncs.load(Ordering::Relaxed)
+    }
+}
+
+/// Starts marshal on stores that hold blocks 1 through `tip` and only the finalizations of
+/// blocks 10 and `tip`, with blocks 1 through 19 processed. Marshal dispatches from block 20
+/// under the finalization of `tip`, so a case can store the finalization of a block that is
+/// already dispatched.
+///
+/// Pooled syncs of the certificate archive stay pending, and its blocking syncs reach the
+/// archive. Blocking syncs of the block archive are counted.
+async fn start_before_late_finalization<H: TestHarness>(
+    context: &mut deterministic::Context,
+    partition_prefix: &str,
+    tip: u64,
+    max_pending_acks: NonZeroUsize,
+) -> LateFinalizationRun<H> {
+    // Create the validator set and a chain of 26 finalized blocks. Hints name the second
+    // participant as the peer to fetch from.
+    let Fixture {
+        schemes,
+        participants,
+        ..
+    } = bls12381_threshold_vrf::fixture::<V, _>(context, NAMESPACE, NUM_VALIDATORS);
+    let provider = ConstantProvider::new(schemes[0].clone());
+    let chain = finalized_chain::<H, 26>(&schemes);
+
+    // Blocks 1 through `tip` are stored, and only blocks 10 and `tip` have their
+    // finalizations. Blocks 1 through 19 are processed.
+    let stored: Vec<_> = chain[..tip as usize]
+        .iter()
+        .map(|(block, _)| block)
+        .collect();
+    let seed = context.child("seed");
+    seed_stores::<H, Prunable>(
+        &seed,
+        partition_prefix,
+        &stored,
+        &[&chain[9], &chain[tip as usize - 1]],
+    )
+    .await;
+    seed_processed_height(
+        context.child("metadata"),
+        partition_prefix,
+        Height::new(19),
+        None,
+    )
+    .await;
+
+    // Marshal runs on a certificate archive whose pooled syncs stay pending, and on a block
+    // archive that counts its blocking syncs.
+    let (certificates, blocks) = <Prunable as Stores<H>>::open(context, partition_prefix).await;
+    let certificates = WithheldSync::pooled(certificates);
+    let (passed, withheld) = (certificates.passed(), certificates.withheld());
+    let blocks = Recording::new(blocks, |_| 0);
+    let block_syncs = blocks.syncs();
+    let application = Application::<H::ApplicationBlock>::manual_ack();
+    let marshal = start_actor::<H, _, _, _>(
+        context,
+        certificates,
+        blocks,
+        single_epoch_config::<H>(partition_prefix, provider.clone(), max_pending_acks),
+        application.clone(),
+        None,
+    )
+    .await;
+
+    // Marshal dispatches from block 20 until the pending acknowledgements reach their limit.
+    let dispatched: Vec<_> = (20..)
+        .take(max_pending_acks.get())
+        .map(Height::new)
+        .collect();
+    while application.pending_ack_heights() != dispatched {
+        reschedule().await;
+    }
+    LateFinalizationRun {
+        provider,
+        peer: participants[1].clone(),
+        chain,
+        marshal,
+        application,
+        passed,
+        withheld,
+        block_syncs,
+    }
+}
+
+/// A finalization stored after its block was dispatched is still buffered when the
+/// acknowledgement moves the processed height onto it. A prune then keeps that finalization
+/// and deletes the older one, so the prune syncs it first and it survives an unclean shutdown.
+///
+/// ```text
+///  processed = 19, finalizations 10 and 25 durable, block 20 stored without its finalization
+///
+///  dispatch 20         covered by finalization 25, block 20 awaits its acknowledgement
+///  finalization 20     reported or delivered, buffered, its pooled sync stays pending
+///  acknowledge 20      processed = 20
+///  prune(20)           syncs finalization 20, keeps it, deletes finalization 10
+///  unclean shutdown    finalization 20 is still stored
+/// ```
+///
+/// With `Origin::Reported` consensus reports the late finalization. With `Origin::Delivered`
+/// the resolver delivers it after a hint.
+pub fn late_finalization_survives_prune_and_restart<H: TestHarness>(origin: Origin) {
+    const PREFIX: &str = "late-finalization-prune-restart";
+    let runner = deterministic::Runner::timed(Duration::from_secs(30));
+    let (provider, checkpoint) = runner.start_and_recover(|mut context| async move {
+        // Marshal dispatches block 20 under finalization 25.
+        let mut run =
+            start_before_late_finalization::<H>(&mut context, PREFIX, 25, NZUsize!(1)).await;
+
+        // Finalization 20 arrives while block 20 awaits its acknowledgement.
+        run.store_late_finalization(&context, origin).await;
+
+        // The acknowledgement moves the processed height onto block 20.
+        run.acknowledge(20).await;
+
+        // Pruning to height 20 keeps finalization 20 and removes finalization 10.
+        assert!(run.has_finalization(10).await);
+        run.marshal.mailbox.prune(Height::new(20));
+        assert!(!run.has_finalization(10).await);
+        run.provider
+    });
+
+    deterministic::Runner::from(checkpoint).start(|context| async move {
+        // The prune deleted finalization 10, and the finalization it kept survives the unclean
+        // shutdown.
+        let (certificates, blocks) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
+        assert!(
+            !certificates
+                .has(Height::new(10))
+                .await
+                .expect("pruned finalization lookup must succeed"),
+            "the prune must delete the older finalization"
+        );
+        assert!(
+            certificates
+                .has(Height::new(20))
+                .await
+                .expect("kept finalization lookup must succeed"),
+            "the kept finalization must survive the unclean shutdown"
+        );
+
+        // Drop the persisted round floor, so restart can recover the round only from the
+        // certificate archive.
+        seed_processed_height(context.child("metadata"), PREFIX, Height::new(20), None).await;
+        let (_actor, _mailbox, floor) = Actor::<_, H::Variant, _, _, _, _, _>::init(
+            context.child("actor"),
+            certificates,
+            blocks,
+            single_epoch_config::<H>(PREFIX, provider, NZUsize!(1)),
+        )
+        .await;
+        assert_eq!(
+            floor.cutoff(),
+            Cutoff::Round(Round::new(Epoch::zero(), View::new(20))),
+            "restart must recover the round of the kept finalization"
+        );
+    });
+}
+
+/// A prune skips the certificate sync when the dispatch gate is empty or its lowest height is
+/// above the processed height.
+pub fn prune_skips_finalization_sync_in_steady_state<H: TestHarness>() {
+    const PREFIX: &str = "prune-steady-state";
+    let runner = deterministic::Runner::timed(Duration::from_secs(30));
+    runner.start(|mut context| async move {
+        // Marshal has processed block 19 and the dispatch gate is empty.
+        let mut run =
+            start_before_late_finalization::<H>(&mut context, PREFIX, 25, NZUsize!(1)).await;
+
+        // Pruning to the processed height keeps finalization 10 and skips the sync.
+        run.marshal.mailbox.prune(Height::new(19));
+        assert!(run.has_finalization(10).await);
+        assert_eq!(run.passed(), vec![Passed::Prune(Height::new(10))]);
+
+        // Block 26 and its finalization are stored above the processed height, and their pooled
+        // sync stays pending. Block 26 is not dispatched.
+        run.finalize(26).await;
+        assert_eq!(run.application.pending_ack_heights(), vec![Height::new(20)]);
+
+        // The gate now holds height 26, above the processed height. Pruning skips the sync
+        // again.
+        run.marshal.mailbox.prune(Height::new(19));
+        assert!(run.has_finalization(10).await);
+        assert_eq!(run.passed(), vec![Passed::Prune(Height::new(10))]);
+    });
+}
+
+/// A prune syncs the certificate archive only once the processed height reaches the lowest
+/// height in the dispatch gate. It syncs before it prunes, and it never syncs the block
+/// archive.
+///
+/// ```text
+///  finalization 20 stored late, its pooled sync pending, so the gate stays at 20
+///
+///  processed    prune     certificate archive    block archive
+///  19           19        prune(10)              no sync
+///  20           20        sync, prune(20)        no sync
+///  21           21        sync, prune(20)        no sync
+///  21           15        sync, prune(15)        no sync
+/// ```
+pub fn prune_syncs_late_finalization_before_pruning<H: TestHarness>() {
+    const PREFIX: &str = "prune-syncs-late-finalization";
+    let runner = deterministic::Runner::timed(Duration::from_secs(30));
+    runner.start(|mut context| async move {
+        // Marshal dispatches blocks 20 and 21 under finalization 25, and finalization 20
+        // arrives while both await their acknowledgements.
+        let mut run =
+            start_before_late_finalization::<H>(&mut context, PREFIX, 25, NZUsize!(2)).await;
+        run.store_late_finalization(&context, Origin::Reported)
+            .await;
+
+        // The processed height is one below the gate. Pruning keeps finalization 10 and syncs
+        // neither archive.
+        run.marshal.mailbox.prune(Height::new(19));
+        assert!(run.has_finalization(10).await);
+        assert_eq!(run.passed(), vec![Passed::Prune(Height::new(10))]);
+        assert_eq!(run.block_syncs(), 0);
+
+        // The acknowledgement of block 20 moves the processed height onto the gate. Pruning
+        // syncs the certificate archive alone, and only then prunes it.
+        run.acknowledge(20).await;
+        run.marshal.mailbox.prune(Height::new(20));
+        assert!(!run.has_finalization(10).await);
+        assert_eq!(
+            run.passed(),
+            vec![Passed::Sync, Passed::Prune(Height::new(20))]
+        );
+        assert_eq!(run.block_syncs(), 0);
+
+        // The acknowledgement of block 21 moves the processed height past the gate, which
+        // stays at 20 while the pooled sync is pending. Pruning syncs again.
+        run.acknowledge(21).await;
+        run.marshal.mailbox.prune(Height::new(21));
+        assert!(run.has_finalization(20).await);
+        assert_eq!(
+            run.passed(),
+            vec![Passed::Sync, Passed::Prune(Height::new(20))]
+        );
+        assert_eq!(run.block_syncs(), 0);
+
+        // The condition reads the processed height and not the prune height, so a prune to a
+        // lower height syncs as well.
+        run.marshal.mailbox.prune(Height::new(15));
+        assert!(run.has_finalization(20).await);
+        assert_eq!(
+            run.passed(),
+            vec![Passed::Sync, Passed::Prune(Height::new(15))]
+        );
+        assert_eq!(run.block_syncs(), 0);
+    });
+}
+
+/// The sync a prune adds covers only the certificate archive and leaves the dispatch gate as
+/// it is. After the prune, block 22 stays held until a sync of both archives covers its batch.
+pub fn prune_keeps_dispatch_held_for_pooled_sync<H: TestHarness>() {
+    const PREFIX: &str = "prune-keeps-dispatch-held";
+    let runner = deterministic::Runner::timed(Duration::from_secs(30));
+    runner.start(|mut context| async move {
+        // Marshal dispatches blocks 20 and 21 under finalization 21, and finalization 20
+        // arrives while both await their acknowledgements.
+        let mut run =
+            start_before_late_finalization::<H>(&mut context, PREFIX, 21, NZUsize!(2)).await;
+        run.store_late_finalization(&context, Origin::Reported)
+            .await;
+
+        // Block 22 is stored with its finalization. A second pooled sync adopts its batch and
+        // stays pending.
+        run.finalize(22).await;
+
+        // The acknowledgement of block 20 moves the processed height onto finalization 20, so
+        // pruning syncs the certificate archive.
+        run.acknowledge(20).await;
+        run.marshal.mailbox.prune(Height::new(20));
+        assert!(!run.has_finalization(10).await);
+        assert_eq!(
+            run.passed(),
+            vec![Passed::Sync, Passed::Prune(Height::new(20))]
+        );
+
+        // The acknowledgement of block 21 retries dispatch. Block 22 stays held, because no
+        // sync of both archives has covered its batch.
+        run.acknowledge(21).await;
+        assert!(
+            run.application.pending_ack_heights().is_empty(),
+            "block must stay held until a sync of both archives covers its batch"
+        );
+
+        // Completing the pooled syncs releases block 22.
+        for sync in run.withheld.lock().drain(..) {
+            sync.send_lossy(());
+        }
+        assert_eq!(run.application.acknowledged().await, Height::new(22));
     });
 }
