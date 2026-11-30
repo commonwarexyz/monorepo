@@ -1294,10 +1294,9 @@ impl IoUring {
         // SAFETY: The slot names this ring in this thread's table, as
         // REGISTERED_RING tells the kernel. Pushing guaranteed that the staged
         // SQEs' resources stay valid until the kernel is done with them.
-        // `arg_ptr` is null
-        // exactly when EXT_ARG is unset, and otherwise points to an
-        // `io_uring_getevents_arg` of `arg_size` bytes whose timespec pointer
-        // refers to `timeout`. Both outlive the call.
+        // `arg_ptr` is null exactly when EXT_ARG is unset, and otherwise points
+        // to an `io_uring_getevents_arg` of `arg_size` bytes whose timespec
+        // pointer refers to `timeout`. Both outlive the call.
         let result = unsafe {
             libc::syscall(
                 libc::SYS_io_uring_enter,
