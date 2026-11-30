@@ -926,7 +926,7 @@ where
             Message::HintFinalized {
                 height, targets, ..
             } => {
-                // Skip if finalization is already available locally.
+                // Skip if the finalizations archive already holds this height.
                 if self.has_finalization_by_height(height).await {
                     return self;
                 }
@@ -1352,11 +1352,8 @@ where
     /// Notifies subscribers of a validated block and applies it to any
     /// pending floor transition.
     ///
-    /// Subscribers are notified before the block is persisted. This is not
-    /// observable while running because mailbox requests are only served
-    /// after the current `select_loop!` arm completes. After an unclean
-    /// shutdown, however, a subscriber may hold a block that marshal never
-    /// durably stored.
+    /// A subscriber can hold a block that marshal never durably stores, with
+    /// or without an unclean shutdown.
     ///
     /// Subscriptions make no durability promise. [`Self::try_dispatch_blocks`]
     /// provides durable height-ordered delivery and only sends a block once
@@ -2016,14 +2013,13 @@ where
     }
 
     /// Sync both finalization archives to durable storage, blocking the actor
-    /// until they are durable.
+    /// until they are durable, then clear the [`DispatchGate`] because every
+    /// write accepted before the sync is now durable.
     ///
-    /// Must be called within the same `select_loop!` arm as any preceding
-    /// [`Self::store_finalization`] / [`Self::try_repair_gaps`] writes, before yielding back
-    /// to the loop. This is the durability barrier for application delivery:
-    /// [`Self::try_dispatch_blocks`] must run only after this sync completes.
-    /// It also ensures archives are durable before the ack handler advances
-    /// the processed floor height. See [`Self::try_dispatch_blocks`] for details.
+    /// Like [`Self::start_finalized_sync`], this must be called within the same `select_loop!`
+    /// arm as the [`Self::store_finalization`] / [`Self::try_repair_gaps`] writes it covers,
+    /// before yielding back to the loop. See [`Self::try_dispatch_blocks`] for the crash safety
+    /// invariant.
     ///
     /// Blocking the actor stalls every mailbox caller behind the sync.
     /// Prefer [`Self::start_finalized_sync`] unless work later in the same
