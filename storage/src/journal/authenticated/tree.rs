@@ -44,8 +44,9 @@ const REPLAY_BATCH_BYTES: usize = 8 * 1024 * 1024;
 /// Regions filled concurrently by one request.
 const CONCURRENT_FILLS: usize = 8;
 
-/// Digests in each sealed segment of a [Level].
-const SEGMENT_LEN: usize = 1024;
+/// Digests in each sealed segment of a [Level]. A clone and its drop touch one reference count per
+/// sealed segment, and a clone copies fewer than this many digests per level.
+const SEGMENT_LEN: usize = 16 * 1024;
 
 /// Born nodes of one resident height at or past the boundary, in ordinal order.
 ///
