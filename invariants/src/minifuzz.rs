@@ -18,7 +18,7 @@
 //!
 //! ```ignore
 //! Builder::default()
-//!     .with_reproduce("0x000000000000002a0000002a")
+//!     .with_reproduce("0x000000000000002a0000002a00000040")
 //!     .test(|u| {
 //!         // same test body
 //!         Ok(())
@@ -86,35 +86,44 @@ fn try_catch<T>(f: impl FnOnce() -> T + UnwindSafe) -> Result<T, Error> {
     })
 }
 
-/// One independent run of samples: branch `index` of a seed draws `index + 1` samples.
+/// One independent run of samples: branch `index` of a seed draws `index + 1` samples, of `len`
+/// bytes each if that is known to be as much as a case reads.
 #[derive(Copy, Clone)]
 struct Branch {
     seed: u64,
     index: u32,
+    len: u32,
 }
 
 impl Branch {
     const fn new(seed: u64) -> Self {
-        Self { seed, index: 0 }
+        Self {
+            seed,
+            index: 0,
+            len: 0,
+        }
     }
 
     fn try_from_hex(s: &str) -> Option<Self> {
-        let bytes: [u8; 12] = from_hex(s)?.try_into().ok()?;
-        let (seed, index) = bytes.split_first_chunk()?;
+        let bytes: [u8; 16] = from_hex(s)?.try_into().ok()?;
+        let (seed, rest) = bytes.split_first_chunk()?;
+        let (index, len) = rest.split_first_chunk()?;
         Some(Self {
             seed: u64::from_be_bytes(*seed),
-            index: u32::from_be_bytes(index.try_into().ok()?),
+            index: u32::from_be_bytes(*index),
+            len: u32::from_be_bytes(len.try_into().ok()?),
         })
     }
 
     fn from_hex(s: &str) -> Self {
-        Self::try_from_hex(s).expect("invalid MINIFUZZ_BRANCH hex format (expected 24 hex chars)")
+        Self::try_from_hex(s).expect("invalid MINIFUZZ_BRANCH hex format (expected 32 hex chars)")
     }
 
-    const fn next(self) -> Self {
+    fn next(self, len: usize) -> Self {
         Self {
             seed: self.seed,
             index: self.index.saturating_add(1),
+            len: len.try_into().unwrap_or(u32::MAX),
         }
     }
 
@@ -128,7 +137,7 @@ impl Branch {
 
 impl std::fmt::Display for Branch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "0x{:016x}{:08x}", self.seed, self.index)
+        write!(f, "0x{:016x}{:08x}{:08x}", self.seed, self.index, self.len)
     }
 }
 
@@ -149,13 +158,22 @@ const MODIFY_PREFIX_NUMERATOR: usize = 100;
 const MODIFY_PREFIX_MIN_BYTES: usize = 8;
 const COPY_PORTION_NUMERATOR: usize = 50;
 
-const STRATEGY_WEIGHTS: [u32; 6] = [200, 20, 10, 50, 10, 200];
+const STRATEGY_WEIGHTS: [u32; 4] = [200, 20, 10, 50];
+
+/// Samples grow past this size only when a case reports that it ran out of data.
+const MAX_BUF_SIZE: usize = 1 << 13;
 
 struct Sampler {
     rng: ChaCha8Rng,
     buf: Vec<u8>,
     count: i64,
-    last_bytes_used: usize,
+    /// Whether the next sample should be as long as samples get: either nothing is known about
+    /// how much a case reads, or the last case ran out.
+    full: bool,
+    /// One more than the most that a case has read of a sample it did not finish, or 0 if every
+    /// case has finished its sample. A case reads zeros past the end of its sample, so finishing
+    /// one reveals nothing about how much it wanted.
+    enough: usize,
 }
 
 impl Sampler {
@@ -165,12 +183,37 @@ impl Sampler {
             rng: branch.rng(),
             buf,
             count: branch.index.into(),
-            last_bytes_used: 0,
+            full: branch.index == 0,
+            enough: branch.len as usize,
         }
     }
 
-    const fn set_bytes_used(&mut self, used: usize) {
-        self.last_bytes_used = used;
+    /// Records how much of the last sample its case left unread.
+    fn set_remaining(&mut self, remaining: usize) {
+        if remaining > 0 {
+            let used = self.buf.len() - remaining;
+            self.enough = self.enough.max(used + 1);
+        }
+        self.full = remaining == 0 && self.enough > 0;
+    }
+
+    /// Records that the last case failed for want of data.
+    fn set_starved(&mut self) {
+        if self.buf.len() >= MAX_BUF_SIZE {
+            let size = Saturating(self.buf.len());
+            let more = ADD_BYTES_COEFFS[0] * size * size
+                + ADD_BYTES_COEFFS[1] * size
+                + ADD_BYTES_COEFFS[2];
+            self.resize(self.buf.len() + more.0 / DIVISOR);
+        }
+        self.full = true;
+    }
+
+    /// Truncates the sample, or extends it with random bytes.
+    fn resize(&mut self, len: usize) {
+        let kept = self.buf.len().min(len);
+        self.buf.resize(len, 0);
+        self.rng.fill_bytes(&mut self.buf[kept..]);
     }
 
     fn new(branch: Branch) -> Self {
@@ -180,27 +223,6 @@ impl Sampler {
     fn switch(&mut self, branch: Branch) {
         let buf = std::mem::take(&mut self.buf);
         *self = Self::new_with_buf(branch, buf)
-    }
-
-    fn strategy_add_bytes(&mut self, force: bool) {
-        const MAX_BUF_SIZE: usize = 1 << 13; // 8KB cap
-        if !force && self.buf.len() >= MAX_BUF_SIZE {
-            return;
-        }
-        let size = self.buf.len();
-        let size = Saturating(size);
-        let num_bytes =
-            (ADD_BYTES_COEFFS[0] * size * size + ADD_BYTES_COEFFS[1] * size + ADD_BYTES_COEFFS[2])
-                .0
-                / DIVISOR;
-        let new_size = if force {
-            self.buf.len() + num_bytes
-        } else {
-            (self.buf.len() + num_bytes).min(MAX_BUF_SIZE)
-        };
-        let start = self.buf.len();
-        self.buf.resize(new_size, 0);
-        self.rng.fill_bytes(&mut self.buf[start..]);
     }
 
     fn strategy_modify_prefix(&mut self) {
@@ -252,16 +274,6 @@ impl Sampler {
     fn pick_strategy(&mut self) -> u32 {
         let mut weights = STRATEGY_WEIGHTS;
 
-        // If we have lots of unused bytes, reduce add_bytes weight (indices 4 and 5)
-        let unused = self.buf.len().saturating_sub(self.last_bytes_used);
-        if unused > 64 {
-            weights[4] = 0; // Don't grow if we have plenty of unused bytes
-            weights[5] = 0;
-        } else if unused > 16 {
-            weights[4] /= 4; // Reduce growth rate
-            weights[5] /= 4;
-        }
-
         // If buffer is small, favor modify_prefix more
         if self.buf.len() <= 16 {
             weights[0] = weights[0].saturating_mul(2);
@@ -288,15 +300,24 @@ impl Sampler {
         }
         self.count -= 1;
 
-        if self.buf.is_empty() {
-            self.strategy_add_bytes(false);
+        let len = if self.full {
+            self.buf.len().max(MAX_BUF_SIZE)
+        } else if self.enough > 0 {
+            self.enough
         } else {
+            // A test that reads whatever it is given takes the length as its size. Nothing says
+            // which sizes matter, so spread them evenly over orders of magnitude, from 8 bytes up.
+            let max = MAX_BUF_SIZE >> (self.rng.next_u32() % (MAX_BUF_SIZE.ilog2() - 2));
+            self.rng.next_u32() as usize % (max + 1)
+        };
+        let fresh = self.buf.is_empty();
+        self.resize(len);
+        if !fresh {
             match self.pick_strategy() {
                 0 => self.strategy_modify_prefix(),
                 1 => self.strategy_copy_portion(),
                 2 => self.strategy_clear_non_prefix(),
-                3 => self.strategy_arithmetic_non_prefix(),
-                _ => self.strategy_add_bytes(false),
+                _ => self.strategy_arithmetic_non_prefix(),
             }
         }
 
@@ -412,7 +433,6 @@ impl Builder {
                 if past_min && past_limit {
                     break 'search;
                 }
-                let sample_len = sample.len();
                 let started = Instant::now();
                 let result = try_catch(AssertUnwindSafe(|| {
                     let mut u = Unstructured::new(sample);
@@ -425,21 +445,21 @@ impl Builder {
                         panic!("failure ({ENV_VAR} = {branch}):\n{e}")
                     }
                     Ok((Err(arbitrary::Error::NotEnoughData), _)) => {
-                        sampler.strategy_add_bytes(true);
+                        sampler.set_starved();
                     }
                     Ok((Err(arbitrary::Error::IncorrectFormat), remaining)) => {
-                        sampler.set_bytes_used(sample_len - remaining);
+                        sampler.set_remaining(remaining);
                     }
                     Ok((Err(e), _)) => {
                         panic!("failure ({ENV_VAR} = {branch}) (while sampling):\n{e}")
                     }
                     Ok((Ok(()), remaining)) => {
-                        sampler.set_bytes_used(sample_len - remaining);
+                        sampler.set_remaining(remaining);
                         tries += 1;
                     }
                 }
             }
-            branch = branch.next();
+            branch = branch.next(sampler.enough);
             sampler.switch(branch);
         }
         eprintln!("failed to find, final: {}", branch);
@@ -455,7 +475,27 @@ pub fn test(s: impl FnMut(&mut arbitrary::Unstructured<'_>) -> Result<(), arbitr
 mod tests {
     use arbitrary::Unstructured;
     use rstest::rstest;
-    use std::panic::catch_unwind;
+    use std::{
+        collections::VecDeque,
+        panic::{AssertUnwindSafe, catch_unwind},
+    };
+
+    const SEEDS: u64 = 32;
+
+    /// Counts the seeds, out of [SEEDS], whose search makes `property` fail within `limit` cases.
+    fn found(limit: u64, property: impl Fn(&mut Unstructured<'_>) -> arbitrary::Result<()>) -> u64 {
+        (0..SEEDS)
+            .filter(|&seed| {
+                catch_unwind(AssertUnwindSafe(|| {
+                    super::Builder::default()
+                        .with_search_limit(limit)
+                        .with_seed(seed)
+                        .test(&property)
+                }))
+                .is_err()
+            })
+            .count() as u64
+    }
 
     #[derive(Debug)]
     enum Plan {
@@ -502,6 +542,41 @@ mod tests {
                 }
                 Ok(())
             });
+    }
+
+    /// A ring buffer whose head wraps one step late, checked against a model.
+    ///
+    /// Almost any long and varied run of pushes and pops fails, so random data finds this in a
+    /// case or two: what is measured is how soon a test that draws a lot is given real data.
+    #[rstest]
+    fn search_ring(#[values(4, 16, 64)] capacity: usize) {
+        let found = found(16, |u| {
+            let (mut ring, mut head, mut len) = (vec![0u8; capacity], 0, 0);
+            let mut model = VecDeque::new();
+            for _ in 0..u.int_in_range(0..=8 * capacity)? {
+                if u.arbitrary()? {
+                    let value = u.arbitrary()?;
+                    if len < capacity {
+                        ring[(head + len) % capacity] = value;
+                        len += 1;
+                        model.push_back(value);
+                    }
+                } else {
+                    let popped = (len > 0).then(|| {
+                        let value = ring[head % capacity];
+                        head = if head == capacity { 0 } else { head + 1 };
+                        len -= 1;
+                        value
+                    });
+                    assert_eq!(popped, model.pop_front());
+                }
+            }
+            Ok(())
+        });
+        assert!(
+            found >= SEEDS * 3 / 4,
+            "found with {found} of {SEEDS} seeds"
+        );
     }
 
     #[test]
