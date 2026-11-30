@@ -2379,6 +2379,7 @@ fn run_twins_planned<P: simplex::Simplex>(
 
 /// [`run_twins`] with a storage-copy composition of the copied identity; `None`
 /// runs the ordinary driver.
+#[cfg(any(feature = "mocks", test))]
 #[allow(clippy::too_many_arguments)]
 fn run_twins_with_copy<P: simplex::Simplex>(
     input: FuzzInput,
