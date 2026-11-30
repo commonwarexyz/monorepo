@@ -102,7 +102,7 @@
 
 use crate::{
     Context,
-    index::{Cursor, Unordered as Index},
+    index::Unordered as Index,
     journal::{
         Error as JournalError,
         authenticated::{self, Backing, Config as MerkleConfig, Journal, Recovery},
@@ -480,12 +480,7 @@ fn update_known_loc<F: Family, I: Index<Value = Location<F>>>(
     old_loc: Location<F>,
     new_loc: Location<F>,
 ) {
-    let mut cursor = index.get_mut(key).expect("key should be known to exist");
-    assert!(
-        cursor.find(|&loc| *loc == old_loc),
-        "known key with given old_loc should have been found"
-    );
-    cursor.update(new_loc);
+    index.replace(key, &old_loc, new_loc);
 }
 
 /// For the given `key` which is known to exist in the index with location `old_loc`, delete
@@ -499,10 +494,5 @@ fn delete_known_loc<F: Family, I: Index<Value = Location<F>>>(
     key: &[u8],
     old_loc: Location<F>,
 ) {
-    let mut cursor = index.get_mut(key).expect("key should be known to exist");
-    assert!(
-        cursor.find(|&loc| *loc == old_loc),
-        "known key with given old_loc should have been found"
-    );
-    cursor.delete();
+    index.remove_value(key, &old_loc);
 }

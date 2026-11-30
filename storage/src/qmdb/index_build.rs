@@ -1299,6 +1299,7 @@ where
                 .merge::<F>(context, &mut range, &mut sorter, records, activate)
                 .await?
         };
+        range.seal().await?;
         filled.push(range);
     }
 }
@@ -1403,6 +1404,7 @@ where
 
     // Records left by an interrupted build are never read.
     remove_scratch(&context, scratch).await?;
+    index.prepare().await?;
     let shared = Arc::new(Buckets {
         layout: Layout {
             partition_of: I::partition_of,
@@ -1560,6 +1562,13 @@ impl<F: Family, T: Translator, const P: usize> IndexBuild<F>
 }
 impl<F: Family, T: Translator, const P: usize> IndexBuild<F>
     for crate::index::partitioned::ordered::Index<T, Location<F>, P>
+{
+}
+impl<F, X, T> IndexBuild<F> for crate::index::disk::Index<X, T, Location<F>>
+where
+    F: Family,
+    X: Storage + commonware_runtime::Metrics + commonware_runtime::Clock + 'static,
+    T: Translator<Key: crate::index::disk::Word> + Default,
 {
 }
 

@@ -14,7 +14,7 @@ use crate::{
     merkle::{Family, Location, Proof},
     qmdb::{
         any::{
-            db::Db,
+            db::{Db, lookup_prev_stored, lookup_stored},
             operation::{Operation, update},
             ordered::{Neighbors, find_next_key_ascending},
         },
@@ -1072,11 +1072,11 @@ where
     /// collision siblings (other keys sharing the same translated-key bucket). The ordered path
     /// needs these so their `next_key` pointers are rewritten when a sibling is deleted. The
     /// unordered path skips them.
-    fn gather_existing_locations<E, C, I, const N: usize>(
+    async fn gather_existing_locations<E, C, I, const N: usize>(
         &self,
         mutations: &BTreeMap<U::Key, Option<U::Value>>,
         db: Compatible<'_, Db<F, E, C, I, H, U, S, N>>,
-    ) -> Vec<Location<F>>
+    ) -> Result<Vec<Location<F>>, crate::qmdb::Error<F>>
     where
         E: Context,
         C: Contiguous<Item = Operation<F, U>>,
@@ -1087,40 +1087,61 @@ where
         // location per key.
         let mut locations = Vec::with_capacity(mutations.len() * 3 / 2);
         if self.ancestors.is_empty() {
-            db.index
-                .get_many(mutations.keys(), |_, loc| locations.push(*loc));
+            if I::ON_DISK {
+                let keys: Vec<&[u8]> = mutations.keys().map(|key| key.as_ref()).collect();
+                let found = lookup_stored(&db.index, db.liveness(), db.strategy(), &keys).await?;
+                locations.extend(found.into_iter().map(|(_, loc)| loc));
+            } else {
+                db.index
+                    .get_many(mutations.keys(), |_, loc| locations.push(*loc));
+            }
         } else {
             // Keys whose committed locations still matter, each with the one location (if any) to
             // leave out of its own, probed together below.
             let mut probes = Vec::new();
-            let mut ancestors = DiffCursors::new(self.ancestors.iter().map(|a| a.diff.as_slice()));
-            for key in mutations.keys() {
-                match ancestors.resolve(key) {
-                    Some(DiffEntry::Deleted { .. }) => {
-                        // No active operation remains. resolve_creates handles any recreation.
-                    }
-                    Some(DiffEntry::Active {
-                        loc, base_old_loc, ..
-                    }) => {
-                        locations.push(*loc);
-                        if U::SIBLINGS {
-                            probes.push((key, *base_old_loc));
+            {
+                let mut ancestors =
+                    DiffCursors::new(self.ancestors.iter().map(|a| a.diff.as_slice()));
+                for key in mutations.keys() {
+                    match ancestors.resolve(key) {
+                        Some(DiffEntry::Deleted { .. }) => {
+                            // No active operation remains. resolve_creates handles any
+                            // recreation.
                         }
+                        Some(DiffEntry::Active {
+                            loc, base_old_loc, ..
+                        }) => {
+                            locations.push(*loc);
+                            if U::SIBLINGS {
+                                probes.push((key, *base_old_loc));
+                            }
+                        }
+                        None => probes.push((key, None)),
                     }
-                    None => probes.push((key, None)),
                 }
             }
-            db.index
-                .get_many(probes.iter().map(|(key, _)| key), |idx, loc| {
-                    if Some(*loc) != probes[idx].1 {
-                        locations.push(*loc);
-                    }
-                });
+            if I::ON_DISK {
+                let keys: Vec<&[u8]> = probes.iter().map(|(key, _)| key.as_ref()).collect();
+                let found = lookup_stored(&db.index, db.liveness(), db.strategy(), &keys).await?;
+                locations.extend(
+                    found
+                        .into_iter()
+                        .filter(|&(idx, loc)| Some(loc) != probes[idx].1)
+                        .map(|(_, loc)| loc),
+                );
+            } else {
+                db.index
+                    .get_many(probes.iter().map(|(key, _)| key), |idx, loc| {
+                        if Some(*loc) != probes[idx].1 {
+                            locations.push(*loc);
+                        }
+                    });
+            }
         }
         db.strategy()
             .sort_unstable_by(&mut locations, |a, b| a.cmp(b));
         locations.dedup();
-        locations
+        Ok(locations)
     }
 
     /// Resolve remaining mutations into creates in key order. Re-created keys inherit
@@ -1897,13 +1918,32 @@ where
                 _ => 1,
             })
             .sum();
-        let existing: usize = unstaged
-            .iter()
-            .map(|(key, value)| (key, value))
-            .chain(&prepared.mutations)
-            .filter(|&(key, _)| db.index.get(key.as_ref()).next().is_some())
-            .map(|(_, value)| made_inactive(value))
-            .sum();
+        let existing: usize = if I::ON_DISK {
+            let writes: Vec<(&K, &Option<V::Value>)> = unstaged
+                .iter()
+                .map(|(key, value)| (key, value))
+                .chain(&prepared.mutations)
+                .collect();
+            let keys: Vec<&[u8]> = writes.iter().map(|(key, _)| key.as_ref()).collect();
+            let mut present = vec![false; keys.len()];
+            for (idx, _) in lookup_stored(&db.index, db.liveness(), db.strategy(), &keys).await? {
+                present[idx] = true;
+            }
+            writes
+                .iter()
+                .zip(&present)
+                .filter(|(_, present)| **present)
+                .map(|((_, value), _)| made_inactive(value))
+                .sum()
+        } else {
+            unstaged
+                .iter()
+                .map(|(key, value)| (key, value))
+                .chain(&prepared.mutations)
+                .filter(|&(key, _)| db.index.get(key.as_ref()).next().is_some())
+                .map(|(_, value)| made_inactive(value))
+                .sum()
+        };
         let Limits { entries, skips } = policy.limits(staged + existing);
 
         // The walk reads nothing at or past the end of its window. Below the effective boundary
@@ -2419,7 +2459,7 @@ where
 
         // Resolve existing keys. Staged records already resolved their exact locations, so those
         // need no read.
-        let mut locations = m.gather_existing_locations(&mutations, db);
+        let mut locations = m.gather_existing_locations(&mutations, db).await?;
         if !staged_updates.is_empty() {
             let mut staged_at = 0;
             locations.retain(|loc| {
@@ -2611,7 +2651,7 @@ where
 
         // Resolve existing keys. Staged records already resolved their exact locations, so those
         // need no read. Other locations in their buckets still hold collision siblings.
-        let mut locations = m.gather_existing_locations(&mutations, db);
+        let mut locations = m.gather_existing_locations(&mutations, db).await?;
         if !staged_updates.is_empty() {
             let mut staged_at = 0;
             locations.retain(|loc| {
@@ -2660,21 +2700,27 @@ where
 
         // Look up prev_translated_key for created/deleted keys, including staged deletes.
         let mut prev_locations = Vec::new();
-        for key in deleted
-            .iter()
-            .map(|(k, _)| k)
-            .chain(created.iter().map(|(k, _, _)| k))
-            .chain(
-                staged_updates
-                    .iter()
-                    .filter(|(.., value)| value.is_none())
-                    .map(|(key, ..)| key),
-            )
         {
-            let Some((iter, _)) = db.index.prev_translated_key(key.as_ref()) else {
-                continue;
-            };
-            prev_locations.extend(iter.copied());
+            let keys: Vec<&K> = deleted
+                .iter()
+                .map(|(k, _)| k)
+                .chain(created.iter().map(|(k, _, _)| k))
+                .chain(
+                    staged_updates
+                        .iter()
+                        .filter(|(.., value)| value.is_none())
+                        .map(|(key, ..)| key),
+                )
+                .collect();
+            if I::ON_DISK {
+                let keys: Vec<&[u8]> = keys.iter().map(|key| key.as_ref()).collect();
+                prev_locations =
+                    lookup_prev_stored(&db.index, db.liveness(), db.strategy(), &keys).await?;
+            } else {
+                db.index
+                    .lookup_prev_many(&keys, db.liveness(), |_, loc, _| prev_locations.push(*loc))
+                    .await?;
+            }
         }
         prev_locations.sort();
         prev_locations.dedup();
@@ -2923,11 +2969,15 @@ where
         // Committed updates in each evicted key's bucket and the previous bucket, for keys this
         // batch leaves alone.
         let mut locations = Vec::new();
-        for key in &evicted {
-            locations.extend(db.index.get(key.as_ref()).copied());
-            if let Some((bucket, _)) = db.index.prev_translated_key(key.as_ref()) {
-                locations.extend(bucket.copied());
-            }
+        {
+            let keys: Vec<&K> = evicted.iter().collect();
+            let live = db.liveness();
+            db.index
+                .lookup_many(&keys, live, |_, loc| locations.push(*loc))
+                .await?;
+            db.index
+                .lookup_prev_many(&keys, live, |_, loc, _| locations.push(*loc))
+                .await?;
         }
         locations.sort_unstable();
         locations.dedup();

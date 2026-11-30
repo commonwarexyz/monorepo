@@ -9,7 +9,10 @@
 //! before they reach this bitmap, because database reads require a `Compatible` witness from
 //! [`crate::qmdb::chain`].
 
-use crate::merkle::{Family, Location};
+use crate::{
+    index::Liveness,
+    merkle::{Family, Location},
+};
 #[cfg(test)]
 use commonware_utils::bitmap::Readable as _;
 use commonware_utils::{
@@ -55,6 +58,16 @@ impl<const N: usize> Shared<N> {
     #[cfg(any(test, feature = "test-traits"))]
     pub(crate) fn get_bit(&self, loc: u64) -> bool {
         self.read().get_bit(loc)
+    }
+}
+
+/// A location is live while it holds an active operation. Locations that are pruned or past the
+/// end hold none.
+impl<F: Family, const N: usize> Liveness<Location<F>> for Shared<N> {
+    fn scan<R>(&self, f: impl FnOnce(&dyn Fn(&Location<F>) -> bool) -> R) -> R {
+        let bitmap = self.read();
+        let (start, end) = (bitmap.pruned_bits(), bitmap.len());
+        f(&|loc| (start..end).contains(&**loc) && bitmap.get_bit(**loc))
     }
 }
 

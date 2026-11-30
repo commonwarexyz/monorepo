@@ -14,10 +14,11 @@
 //! degrade substantially (each conflicting key may contain the desired value).
 
 use crate::translator::Translator;
-use commonware_runtime::Metrics;
+use commonware_parallel::Strategy;
 
 mod storage;
 
+commonware_macros::stability_mod!(ALPHA, pub mod disk);
 pub mod immutable;
 pub mod ordered;
 pub mod partitioned;
@@ -111,6 +112,49 @@ pub trait Cursor: Send + Sync {
     }
 }
 
+/// Reports which values of an index are still current.
+///
+/// An index that keeps values in storage does not erase one there when it is removed. It consults
+/// a [Liveness] on every lookup and skips the stale values. An index that holds its values in
+/// memory erases them and never consults it.
+pub trait Liveness<V>: Send + Sync {
+    /// Calls `f` with a predicate that reports whether a value is current. The predicate is
+    /// valid only during the call, so `f` should check every value it needs to at once.
+    fn scan<R>(&self, f: impl FnOnce(&dyn Fn(&V) -> bool) -> R) -> R;
+}
+
+/// A predicate over values is a [Liveness].
+impl<V, P: Fn(&V) -> bool + Send + Sync> Liveness<V> for P {
+    fn scan<R>(&self, f: impl FnOnce(&dyn Fn(&V) -> bool) -> R) -> R {
+        f(self)
+    }
+}
+
+/// A [Liveness] that reports every value as current.
+pub struct AlwaysLive;
+
+impl<V> Liveness<V> for AlwaysLive {
+    fn scan<R>(&self, f: impl FnOnce(&dyn Fn(&V) -> bool) -> R) -> R {
+        f(&|_| true)
+    }
+}
+
+/// A change to the values of one key's translated key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change<V> {
+    /// The key gains a value.
+    Insert(V),
+    /// One of the key's values is replaced by another.
+    Replace {
+        /// The value the key has.
+        old: V,
+        /// The value that takes its place.
+        new: V,
+    },
+    /// The key loses one of its values.
+    Remove(V),
+}
+
 /// A trait defining the operations provided by a memory-efficient index that maps translated keys
 /// to arbitrary values, with no ordering assumed over the key space.
 pub trait Unordered: Send + Sync {
@@ -127,6 +171,10 @@ pub trait Unordered: Send + Sync {
     /// Implementations whose lookup repeats most of the work of the mutation that follows set
     /// this to `false`, since probing them ahead adds work rather than overlapping misses.
     const LOOKUP_WARMS_UPDATE: bool = true;
+
+    /// Whether lookups must go through [Self::lookup_many] because the index keeps values on disk.
+    /// The synchronous lookups of such an index panic.
+    const ON_DISK: bool = false;
 
     /// Returns an iterator over all values associated with a translated key.
     ///
@@ -186,6 +234,114 @@ pub trait Unordered: Send + Sync {
     /// Remove all values associated with a translated key.
     fn remove(&mut self, key: &[u8]);
 
+    /// Visits the values associated with each key's translated key that the index can produce
+    /// without waiting, calling `visit(key_idx, value)` with the key's position in `keys`.
+    /// Appends to `missed` the position of every key it could not finish, for which it visits
+    /// nothing. [Self::lookup_many] finishes those.
+    ///
+    /// `live` reports which stored values are still current (see [Liveness]).
+    fn lookup_ready<K: AsRef<[u8]>>(
+        &self,
+        keys: &[K],
+        live: &impl Liveness<Self::Value>,
+        mut visit: impl FnMut(usize, &Self::Value),
+        missed: &mut Vec<usize>,
+    ) {
+        let _ = (live, missed);
+        self.get_many(keys.iter(), |key_idx, value| visit(key_idx, value));
+    }
+
+    /// Visits every value associated with each key's translated key, calling
+    /// `visit(key_idx, value)` with the key's position in `keys`.
+    ///
+    /// `live` reports which stored values are still current (see [Liveness]).
+    fn lookup_many<K: AsRef<[u8]> + Sync>(
+        &self,
+        keys: &[K],
+        live: &impl Liveness<Self::Value>,
+        mut visit: impl FnMut(usize, &Self::Value) + Send,
+    ) -> impl Future<Output = Result<(), commonware_runtime::Error>> + Send {
+        let _ = live;
+        self.get_many(keys.iter(), |key_idx, value| visit(key_idx, value));
+        core::future::ready(Ok(()))
+    }
+
+    /// Replaces `old` with `new` among the values of `key`'s translated key.
+    ///
+    /// # Panics
+    ///
+    /// May panic if `old` is not among those values.
+    fn replace(&mut self, key: &[u8], old: &Self::Value, new: Self::Value)
+    where
+        Self::Value: PartialEq,
+    {
+        let mut cursor = self.get_mut(key).expect("key should be known to exist");
+        assert!(
+            cursor.find(|value| value == old),
+            "known key with given old value should have been found"
+        );
+        cursor.update(new);
+    }
+
+    /// Removes `old` from the values of `key`'s translated key.
+    ///
+    /// # Panics
+    ///
+    /// May panic if `old` is not among those values.
+    fn remove_value(&mut self, key: &[u8], old: &Self::Value)
+    where
+        Self::Value: PartialEq,
+    {
+        let mut cursor = self.get_mut(key).expect("key should be known to exist");
+        assert!(
+            cursor.find(|value| value == old),
+            "known key with given old value should have been found"
+        );
+        cursor.delete();
+    }
+
+    /// Applies each of `changes` to the values of its key's translated key, as [Self::insert],
+    /// [Self::replace] and [Self::remove_value] would in turn. The keys must ascend. `strategy`
+    /// may apply changes to different keys in parallel.
+    ///
+    /// # Panics
+    ///
+    /// May panic if a value to replace or remove is not among its key's values.
+    fn update_many<K: AsRef<[u8]> + Sync>(
+        &mut self,
+        changes: &[(K, Change<Self::Value>)],
+        strategy: &impl Strategy,
+    ) where
+        Self::Value: Clone + PartialEq,
+    {
+        let _ = strategy;
+        for (key, change) in changes {
+            let key = key.as_ref();
+            match change {
+                Change::Insert(new) => self.insert(key, new.clone()),
+                Change::Replace { old, new } => self.replace(key, old, new.clone()),
+                Change::Remove(old) => self.remove_value(key, old),
+            }
+        }
+    }
+
+    /// Makes room for `additions` inserted values before they are applied, returning the index.
+    ///
+    /// `live` is as in [Self::lookup_many], and `strategy` may run the work in parallel. A
+    /// dropped or failed call destroys the index.
+    fn reserve(
+        self,
+        additions: usize,
+        live: &impl Liveness<Self::Value>,
+        strategy: &impl Strategy,
+    ) -> impl Future<Output = Result<Self, commonware_runtime::Error>> + Send
+    where
+        Self: Sized,
+    {
+        let _ = (additions, live, strategy);
+        core::future::ready(Ok(self))
+    }
+
     /// Returns the number of translated keys in the index.
     #[cfg(test)]
     fn keys(&self) -> usize;
@@ -200,13 +356,14 @@ pub trait Unordered: Send + Sync {
     fn pruned(&self) -> usize;
 }
 
-/// A trait for index types that can be constructed from a metrics context and translator.
-pub trait Factory: Unordered + Sized {
+/// A trait for index types that can be constructed from a context and translator. The index
+/// owns the context it is given, which the caller derives as a child of its own.
+pub trait Factory<E>: Unordered + Sized {
     /// The translator used by this index.
     type Translator: Translator;
 
-    /// Create a new index with the given metrics context and translator.
-    fn new(ctx: impl Metrics, translator: Self::Translator) -> Self;
+    /// Create a new index with the given context and translator.
+    fn new(ctx: E, translator: Self::Translator) -> Self;
 }
 
 /// A trait defining the additional operations provided by a memory-efficient index that allows
@@ -251,6 +408,47 @@ pub trait Ordered: Unordered {
     fn last_translated_key<'a>(
         &'a self,
     ) -> Option<impl Iterator<Item = &'a Self::Value> + Send + 'a>;
+
+    /// Visits every value of the translated key that precedes each key's translated key, calling
+    /// `visit(key_idx, value, wrapped)`. The lookup cycles around to the last translated key as
+    /// [Self::prev_translated_key] does, and `wrapped` reports whether it did. An empty index
+    /// yields no visits. `live` is as in [Unordered::lookup_many].
+    /// Visits what [Self::lookup_prev_many] would for the keys the index can answer without
+    /// waiting, and appends to `missed` the position of every key it could not finish, for which
+    /// it visits nothing.
+    fn lookup_prev_ready<K: AsRef<[u8]>>(
+        &self,
+        keys: &[K],
+        live: &impl Liveness<Self::Value>,
+        mut visit: impl FnMut(usize, &Self::Value, bool),
+        missed: &mut Vec<usize>,
+    ) {
+        let _ = (live, missed);
+        for (key_idx, key) in keys.iter().enumerate() {
+            if let Some((values, wrapped)) = self.prev_translated_key(key.as_ref()) {
+                for value in values {
+                    visit(key_idx, value, wrapped);
+                }
+            }
+        }
+    }
+
+    fn lookup_prev_many<K: AsRef<[u8]> + Sync>(
+        &self,
+        keys: &[K],
+        live: &impl Liveness<Self::Value>,
+        mut visit: impl FnMut(usize, &Self::Value, bool) + Send,
+    ) -> impl Future<Output = Result<(), commonware_runtime::Error>> + Send {
+        let _ = live;
+        for (key_idx, key) in keys.iter().enumerate() {
+            if let Some((values, wrapped)) = self.prev_translated_key(key.as_ref()) {
+                for value in values {
+                    visit(key_idx, value, wrapped);
+                }
+            }
+        }
+        core::future::ready(Ok(()))
+    }
 }
 
 #[cfg(test)]
@@ -511,6 +709,32 @@ mod tests {
             assert_eq!(index.keys(), 0);
             run_index_basic(&mut index);
             assert_eq!(index.keys(), 0);
+        });
+    }
+
+    fn run_index_update_many<I: Unordered<Value = u64>>(index: &mut I) {
+        index.insert(b"aa", 1);
+        index.insert(b"aa", 2);
+        index.insert(b"cc", 3);
+        index.update_many(
+            &[
+                (b"aa".as_slice(), Change::Replace { old: 2, new: 20 }),
+                (b"bb".as_slice(), Change::Insert(5)),
+                (b"cc".as_slice(), Change::Remove(3)),
+            ],
+            &commonware_parallel::Sequential,
+        );
+        assert_values(index, b"aa", &[1, 20]);
+        assert_values(index, b"bb", &[5]);
+        assert_values(index, b"cc", &[]);
+    }
+
+    #[test_traced]
+    fn test_index_update_many() {
+        let runner = deterministic::Runner::default();
+        runner.start(|context| async move {
+            run_index_update_many(&mut new_unordered(context.child("unordered")));
+            run_index_update_many(&mut new_ordered(context.child("ordered")));
         });
     }
 

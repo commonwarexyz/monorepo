@@ -53,6 +53,11 @@ pub(crate) trait Partitioned: Unordered {
     /// Move a loaded `range`'s contents into self at the partitions it was created with, which
     /// must be empty.
     fn install_range(&mut self, range: Self::Range);
+
+    /// Get ready to be built. A build calls this once, before it creates any range.
+    fn prepare(&mut self) -> impl Future<Output = Result<(), commonware_runtime::Error>> + Send {
+        core::future::ready(Ok(()))
+    }
 }
 
 /// A contiguous range of a [Partitioned] index's partitions, which accepts only bulk loads, so
@@ -65,6 +70,12 @@ pub(crate) trait PartitionRange: Sized {
     /// ascend and share one partition, which must fall within this range. Loading a partition
     /// that holds nothing yet sizes it for exactly these entries.
     fn load<'a>(&mut self, entries: impl ExactSizeIterator<Item = (&'a [u8], Self::Value)>);
+
+    /// Finish the loads made so far. A build calls this once the keys of a bucket are loaded,
+    /// which lets a range that keeps its entries in storage write them.
+    fn seal(&mut self) -> impl Future<Output = Result<(), commonware_runtime::Error>> + Send {
+        core::future::ready(Ok(()))
+    }
 }
 
 /// Get the partition index for the given key, along with the prefix-stripped key for probing

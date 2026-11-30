@@ -281,7 +281,15 @@ where
         self.metrics.lookups_requested.inc_by(keys.len() as u64);
 
         let value = |update: Update<K, VariableEncoding<V>>, _| update.1;
-        Ok(read_many_map(&self.index, &self.log, &self.strategy, keys, value).await?)
+        Ok(read_many_map(
+            &self.index,
+            &crate::index::AlwaysLive,
+            &self.log,
+            &self.strategy,
+            keys,
+            value,
+        )
+        .await?)
     }
 
     /// Returns a new empty batch of changes.
@@ -386,7 +394,7 @@ where
     ) -> Result<Self, Error>
     where
         E: Spawner,
-        I: IndexFactory<Value = Location> + IndexBuild<crate::mmr::Family>,
+        I: IndexFactory<E, Value = Location> + IndexBuild<crate::mmr::Family>,
     {
         // Variable-journal recovery rebuilds item offsets before selecting a commit. Keep the
         // recovery owner unpublished until that commit and its replay floor are validated.

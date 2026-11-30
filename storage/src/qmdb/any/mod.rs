@@ -212,7 +212,7 @@ where
     K: Key,
     V: ValueEncoding,
     C: authenticated::Backing<E, Item = Operation<F, UnorderedUpdate<K, V>>> + 'static,
-    I: IndexFactory<Value = Location<F>> + crate::qmdb::IndexBuild<F>,
+    I: IndexFactory<E, Value = Location<F>> + crate::qmdb::IndexBuild<F>,
     H: Hasher,
     S: Strategy,
     Operation<F, UnorderedUpdate<K, V>>: Codec,
@@ -239,7 +239,7 @@ where
     K: Key,
     V: ValueEncoding,
     C: authenticated::Backing<E, Item = Operation<F, OrderedUpdate<K, V>>> + 'static,
-    I: IndexFactory<Value = Location<F>> + OrderedIndex + crate::qmdb::IndexBuild<F>,
+    I: IndexFactory<E, Value = Location<F>> + OrderedIndex + crate::qmdb::IndexBuild<F>,
     H: Hasher,
     S: Strategy,
     Operation<F, OrderedUpdate<K, V>>: Codec,
@@ -274,7 +274,7 @@ where
     E: Context + Spawner,
     U: Update,
     H: Hasher,
-    I: IndexFactory<Value = Location<F>> + crate::qmdb::IndexBuild<F>,
+    I: IndexFactory<E, Value = Location<F>> + crate::qmdb::IndexBuild<F>,
     J: authenticated::Backing<E, Item = Operation<F, U>> + 'static,
     S: Strategy,
     Operation<F, U>: Codec,
@@ -518,6 +518,55 @@ pub(crate) mod test {
             init_scratch_partition: format!("scratch-{suffix}"),
             init_buffer: NZUsize!(1 << 21),
             init_concurrency,
+        }
+    }
+
+    /// A small disk index configuration, so ordinary tests rewrite and split segments.
+    fn disk_index_config<T: Translator>(
+        suffix: &str,
+        translator: T,
+        page_cache: CacheRef,
+    ) -> crate::index::disk::Config<T> {
+        crate::index::disk::Config {
+            translator,
+            partition: format!("index-{suffix}"),
+            page_cache,
+            delta_entries: NZUsize!(8),
+            segment_entries: NZUsize!(17),
+            write_buffer: NZUsize!(1024),
+            hints: 8,
+        }
+    }
+
+    /// Like [fixed_db_config], typed for a disk index.
+    pub(crate) fn fixed_db_config_disk<T: Translator + Default>(
+        suffix: &str,
+    ) -> Config<crate::index::disk::Config<T>, FConfig, Sequential> {
+        let cfg: Config<T, FConfig, Sequential> =
+            fixed_db_config_full(suffix, Sequential, NZUsize!(3));
+        Config {
+            translator: disk_index_config(suffix, cfg.translator, cfg.log.page_cache.clone()),
+            merkle: cfg.merkle,
+            log: cfg.log,
+            init_scratch_partition: cfg.init_scratch_partition,
+            init_buffer: cfg.init_buffer,
+            init_concurrency: cfg.init_concurrency,
+        }
+    }
+
+    /// Like [variable_db_config], typed for a disk index.
+    pub(crate) fn variable_db_config_disk<T: Translator + Default>(
+        suffix: &str,
+    ) -> Config<crate::index::disk::Config<T>, VConfig<((), ())>, Sequential> {
+        let cfg: Config<T, VConfig<((), ())>, Sequential> =
+            variable_db_config_full(suffix, NZUsize!(3));
+        Config {
+            translator: disk_index_config(suffix, cfg.translator, cfg.log.page_cache.clone()),
+            merkle: cfg.merkle,
+            log: cfg.log,
+            init_scratch_partition: cfg.init_scratch_partition,
+            init_buffer: cfg.init_buffer,
+            init_concurrency: cfg.init_concurrency,
         }
     }
 
@@ -1448,16 +1497,17 @@ pub(crate) mod test {
             values.push(db.get(key).await.unwrap());
         }
         let bitmap = &db.bitmap;
+        let mut locs = vec![Vec::new(); keys.len()];
+        db.index
+            .lookup_many(keys, db.liveness(), |i, loc| locs[i].push(*loc))
+            .await
+            .unwrap();
+        for locs in &mut locs {
+            locs.sort();
+        }
         Observed {
             active_keys: db.active_keys,
-            locs: keys
-                .iter()
-                .map(|key| {
-                    let mut locs: Vec<_> = db.index.get(key.as_ref()).copied().collect();
-                    locs.sort();
-                    locs
-                })
-                .collect(),
+            locs,
             bits: (bitmap.pruned_bits()..bitmap.len())
                 .filter(|loc| bitmap.get_bit(*loc))
                 .collect(),
@@ -1617,11 +1667,14 @@ pub(crate) mod test {
             live.len(),
             "index entries diverged from the log",
         );
-        for (key, loc) in &live {
-            assert!(
-                db.index.get(key.as_ref()).any(|entry| entry == loc),
-                "index misses the live update at {loc}",
-            );
+        let keys: Vec<_> = live.keys().collect();
+        let mut found = vec![Vec::new(); keys.len()];
+        db.index
+            .lookup_many(&keys, db.liveness(), |i, loc| found[i].push(*loc))
+            .await
+            .unwrap();
+        for ((_, loc), found) in live.iter().zip(&found) {
+            assert!(found.contains(loc), "index misses the live update at {loc}",);
         }
     }
 
@@ -2053,6 +2106,35 @@ pub(crate) mod test {
         OrderedFixedDb<mmr::Family, Context, Digest, Digest, Sha256, OneCap, Sequential>;
     type OrderedVariable =
         OrderedVariableDb<mmr::Family, Context, Digest, Digest, Sha256, OneCap, Sequential>;
+    type UnorderedFixedDisk = unordered::fixed::disk::Db<
+        mmr::Family,
+        Context,
+        Digest,
+        Digest,
+        Sha256,
+        OneCap,
+        Sequential,
+    >;
+    type UnorderedVariableDisk = unordered::variable::disk::Db<
+        mmr::Family,
+        Context,
+        Digest,
+        Digest,
+        Sha256,
+        OneCap,
+        Sequential,
+    >;
+    type OrderedFixedDisk =
+        ordered::fixed::disk::Db<mmr::Family, Context, Digest, Digest, Sha256, OneCap, Sequential>;
+    type OrderedVariableDisk = ordered::variable::disk::Db<
+        mmr::Family,
+        Context,
+        Digest,
+        Digest,
+        Sha256,
+        OneCap,
+        Sequential,
+    >;
     type UnorderedFixedP1 = unordered::fixed::partitioned::Db<
         mmr::Family,
         Context,
@@ -2223,6 +2305,10 @@ pub(crate) mod test {
             $cb!($($args)*, uvp2, UnorderedVariableP2, mmr::Family, variable_db_config_partitioned);
             $cb!($($args)*, ofp2, OrderedFixedP2, mmr::Family, fixed_db_config_partitioned);
             $cb!($($args)*, ovp2, OrderedVariableP2, mmr::Family, variable_db_config_partitioned);
+            $cb!($($args)*, ufd, UnorderedFixedDisk, mmr::Family, fixed_db_config_disk);
+            $cb!($($args)*, uvd, UnorderedVariableDisk, mmr::Family, variable_db_config_disk);
+            $cb!($($args)*, ofd, OrderedFixedDisk, mmr::Family, fixed_db_config_disk);
+            $cb!($($args)*, ovd, OrderedVariableDisk, mmr::Family, variable_db_config_disk);
         };
     }
 
@@ -2241,6 +2327,10 @@ pub(crate) mod test {
             $cb!($($args)*, uvp2, UnorderedVariableP2, mmr::Family, variable_db_config_partitioned);
             $cb!($($args)*, ofp2, OrderedFixedP2, mmr::Family, fixed_db_config_partitioned);
             $cb!($($args)*, ovp2, OrderedVariableP2, mmr::Family, variable_db_config_partitioned);
+            $cb!($($args)*, ufd, UnorderedFixedDisk, mmr::Family, fixed_db_config_disk);
+            $cb!($($args)*, uvd, UnorderedVariableDisk, mmr::Family, variable_db_config_disk);
+            $cb!($($args)*, ofd, OrderedFixedDisk, mmr::Family, fixed_db_config_disk);
+            $cb!($($args)*, ovd, OrderedVariableDisk, mmr::Family, variable_db_config_disk);
             $cb!($($args)*, uf_mmb, MmbUnorderedFixed, mmb::Family, fixed_db_config);
             $cb!($($args)*, uv_mmb, MmbUnorderedVariable, mmb::Family, variable_db_config);
             $cb!($($args)*, of_mmb, MmbOrderedFixed, mmb::Family, fixed_db_config);
@@ -2257,6 +2347,8 @@ pub(crate) mod test {
             $cb!($($args)*, ovp1, OrderedVariableP1, mmr::Family, variable_db_config_partitioned);
             $cb!($($args)*, ofp2, OrderedFixedP2, mmr::Family, fixed_db_config_partitioned);
             $cb!($($args)*, ovp2, OrderedVariableP2, mmr::Family, variable_db_config_partitioned);
+            $cb!($($args)*, ofd, OrderedFixedDisk, mmr::Family, fixed_db_config_disk);
+            $cb!($($args)*, ovd, OrderedVariableDisk, mmr::Family, variable_db_config_disk);
             $cb!($($args)*, of_mmb, MmbOrderedFixed, mmb::Family, fixed_db_config);
             $cb!($($args)*, ov_mmb, MmbOrderedVariable, mmb::Family, variable_db_config);
         };
@@ -7494,6 +7586,166 @@ pub(crate) mod test {
             assert_eq!(db.get(&key(1)).await.unwrap(), Some(val(1)));
 
             db.destroy().await.unwrap();
+        });
+    }
+
+    /// Most suspension points at which the disk-index recovery test interrupts each operation.
+    const DISK_INTERRUPTIONS: usize = 24;
+
+    async fn open_disk_db(context: &Context) -> OrderedFixedDisk {
+        OrderedFixedDisk::init(
+            context.child("storage"),
+            fixed_db_config_disk::<OneCap>("db"),
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Restart a disk-index database from `checkpoint` and check its index against its log.
+    fn restart_disk_db(checkpoint: deterministic::Checkpoint) -> deterministic::Checkpoint {
+        let ((), checkpoint) =
+            deterministic::Runner::from(checkpoint).start_and_recover(|context| async move {
+                *context.storage_fault_config().write() = Default::default();
+                let db = open_disk_db(&context).await;
+                assert_exact(&db).await;
+            });
+        checkpoint
+    }
+
+    /// Drop a disk-index database partway through initialization, at each of the first suspension
+    /// points, and fail storage operations partway through applies, then restart it. Whatever the
+    /// interrupted run left in the index's partition (partial build buckets, partial or replaced
+    /// segments, torn writes), the restart must rebuild an index that agrees with the log.
+    #[test_traced]
+    fn test_any_disk_index_recovers_from_interrupted_build_and_apply() {
+        // Seed enough keys for several build buckets and segments, with updates and deletes.
+        let ((), mut checkpoint) =
+            deterministic::Runner::default().start_and_recover(|context| async move {
+                let mut db = open_disk_db(&context).await;
+                for round in 0..4u64 {
+                    let mut batch = db.new_batch();
+                    for i in 0..200u64 {
+                        let value = (round != 2 || i % 7 != 0).then(|| to_digest(i + round * 1000));
+                        batch = batch.write(to_digest(i), value);
+                    }
+                    let merkleized = batch.merkleize(&db).await.unwrap();
+                    db = db.apply_batch(merkleized).await.unwrap();
+                }
+                let db = db.commit().await.unwrap();
+                assert_exact(&db).await;
+            });
+
+        // Interrupt the startup build after a growing number of polls.
+        let mut interrupted = 0;
+        for polls in 1..=DISK_INTERRUPTIONS {
+            let (finished, next) =
+                deterministic::Runner::from(checkpoint).start_and_recover(|context| async move {
+                    let init = open_disk_db(&context);
+                    pin_mut!(init);
+                    for _ in 0..polls {
+                        if poll!(&mut init).is_ready() {
+                            return true;
+                        }
+                        context.sleep(Duration::from_millis(1)).await;
+                    }
+                    false
+                });
+            checkpoint = restart_disk_db(next);
+            if finished {
+                break;
+            }
+            interrupted += 1;
+        }
+        assert!(interrupted > 0, "the startup build was never interrupted");
+
+        // Fail storage operations partway through applies that rewrite segments, then restart.
+        // Removal faults hit only the index, where a rewrite removes the segment's old blob.
+        // Write faults hit the index or the log and leave a random subset of the failed bytes
+        // behind.
+        let mut failed = 0;
+        for round in 0..DISK_INTERRUPTIONS as u64 {
+            let faults = if round % 2 == 0 {
+                deterministic::FaultConfig {
+                    remove_rate: Some(commonware_utils::Probability::new(1, 2).unwrap()),
+                    ..Default::default()
+                }
+            } else {
+                deterministic::FaultConfig {
+                    write_rate: Some(deterministic::WriteConfig {
+                        failure_rate: commonware_utils::Probability::new(1, 20).unwrap(),
+                        retention_rate: commonware_utils::Probability::new(1, 2).unwrap(),
+                        mode: deterministic::PartialWriteMode::Subset,
+                    }),
+                    ..Default::default()
+                }
+            };
+            let (applied, next) =
+                deterministic::Runner::from(checkpoint).start_and_recover(|context| async move {
+                    let db = open_disk_db(&context).await;
+                    let mut batch = db.new_batch();
+                    for i in 0..200u64 {
+                        let value = (i % 5 != 0).then(|| to_digest(i + 7777 + round));
+                        batch = batch.write(to_digest(i), value);
+                    }
+                    let merkleized = batch.merkleize(&db).await.unwrap();
+                    *context.storage_fault_config().write() = faults;
+                    let applied = db.apply_batch(merkleized).await;
+                    *context.storage_fault_config().write() = Default::default();
+                    match applied {
+                        Ok(db) => {
+                            assert_exact(&db).await;
+                            db.commit().await.unwrap();
+                            true
+                        }
+                        Err(_) => false,
+                    }
+                });
+            checkpoint = restart_disk_db(next);
+            if !applied {
+                failed += 1;
+            }
+        }
+        assert!(failed > 0, "no apply failed");
+        assert!(
+            failed < DISK_INTERRUPTIONS,
+            "no apply succeeded between the failures"
+        );
+    }
+
+    /// A batched read of a disk-index database finds every key when the page cache holds few of
+    /// the index's pages, so that lookups wait for them.
+    #[test_traced]
+    fn test_any_disk_index_batched_read_waits_for_pages() {
+        deterministic::Runner::default().start(|context| async move {
+            // Several segments of keys, each updated three times and some deleted at the end.
+            // One more small batch moves every entry out of memory before it is applied.
+            let mut db = open_disk_db(&context).await;
+            for round in 0..5u64 {
+                let mut batch = db.new_batch();
+                if round == 4 {
+                    batch = batch.write(to_digest(1000), Some(to_digest(1000)));
+                }
+                for i in (0..200u64).filter(|_| round < 4) {
+                    let value = (round != 3 || i % 7 != 0).then(|| to_digest(i + round * 1000));
+                    batch = batch.write(to_digest(i), value);
+                }
+                let merkleized = batch.merkleize(&db).await.unwrap();
+                db = db.apply_batch(merkleized).await.unwrap();
+            }
+            let db = db.commit().await.unwrap();
+
+            // One batch reads every key written and as many that never were.
+            let keys: Vec<Digest> = (0..400u64).map(to_digest).collect();
+            let waits = || counter(&context, "index_lookup_waits_total");
+            let before = waits();
+            let values = db.get_many(&keys).await.unwrap();
+            for (i, value) in values.into_iter().enumerate() {
+                let i = i as u64;
+                let expected = (i < 200 && i % 7 != 0).then(|| to_digest(i + 3000));
+                assert_eq!(value, expected, "key {i}");
+            }
+            assert!(waits() > before, "no lookup waited for a page");
         });
     }
 }

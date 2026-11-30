@@ -48,7 +48,7 @@ where
     F: merkle::Family,
     E: Context + Spawner,
     U: Update,
-    I: IndexFactory + IndexBuild<F>,
+    I: IndexFactory<E> + IndexBuild<F>,
     H: Hasher,
     C: Mutable<Item = Operation<F, U>> + 'static,
     S: Strategy,
@@ -95,7 +95,7 @@ where
             Config = <C as sync::Journal<F>>::Config,
         > + sync::Journal<F, Context = E, Op = Operation<F, U>>
         + 'static,
-    I: IndexFactory + IndexBuild<F> + Unordered<Value = Location<F>>,
+    I: IndexFactory<E> + IndexBuild<F> + Unordered<Value = Location<F>>,
     H: Hasher,
     U: Update,
     S: Strategy,
@@ -142,7 +142,7 @@ where
             Config = <C as sync::Journal<F>>::Config,
         > + sync::Journal<F, Context = E, Op = Operation<F, U>>
         + 'static,
-    I: IndexFactory + IndexBuild<F> + Unordered<Value = Location<F>>,
+    I: IndexFactory<E> + IndexBuild<F> + Unordered<Value = Location<F>>,
     H: Hasher,
     U: Update,
     S: Strategy,

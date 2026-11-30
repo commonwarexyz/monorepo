@@ -98,6 +98,30 @@ where
                 return Ok(None);
             }
 
+            if I::ON_DISK {
+                // The index reads its entries from storage, so gather the candidates first.
+                let live = self.liveness();
+                let mut locs = Vec::new();
+                self.index
+                    .lookup_many(&[key], live, |_, loc| locs.push(*loc))
+                    .await?;
+                if let Some(span) = self.find_span(locs.into_iter(), key).await? {
+                    return Ok(Some(span));
+                }
+                let mut prev = Vec::new();
+                self.index
+                    .lookup_prev_many(&[key], live, |_, loc, _| prev.push(*loc))
+                    .await?;
+                if prev.is_empty() {
+                    // DB is empty.
+                    return Ok(None);
+                }
+                let span = self.find_span(prev.into_iter(), key).await?.expect(
+                    "a span that includes any given key should always exist if db is non-empty",
+                );
+                return Ok(Some(span));
+            }
+
             // If the translated key is in the index, search its conflicts for the span.
             if let Some(span) = self
                 .find_span(self.index.get(key.as_ref()).copied(), key)
@@ -141,6 +165,30 @@ where
         key: &K,
     ) -> impl Future<Output = Result<Option<K>, crate::qmdb::Error<F>>> + Send {
         async move {
+            if I::ON_DISK {
+                // The index reads its entries from storage, so gather the candidates first.
+                let live = self.liveness();
+                let mut locs = Vec::new();
+                self.index
+                    .lookup_many(&[key], live, |_, loc| locs.push(*loc))
+                    .await?;
+                if let Some(prev) = self.find_strict_prev_key(locs.into_iter(), key).await? {
+                    return Ok(Some(prev));
+                }
+                let mut prev = Vec::new();
+                let mut wrapped = false;
+                self.index
+                    .lookup_prev_many(&[key], live, |_, loc, cycled| {
+                        prev.push(*loc);
+                        wrapped |= cycled;
+                    })
+                    .await?;
+                if wrapped {
+                    return Ok(None);
+                }
+                return self.find_strict_prev_key(prev.into_iter(), key).await;
+            }
+
             // The strict predecessor can share the query's translated key.
             if let Some(prev) = self
                 .find_strict_prev_key(self.index.get(key.as_ref()).copied(), key)

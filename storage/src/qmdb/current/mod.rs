@@ -421,7 +421,7 @@ where
     K: Key,
     V: ValueEncoding,
     C: authenticated::Backing<E, Item = Operation<F, UnorderedUpdate<K, V>>> + 'static,
-    I: IndexFactory<Value = Location<F>> + crate::qmdb::IndexBuild<F>,
+    I: IndexFactory<E, Value = Location<F>> + crate::qmdb::IndexBuild<F>,
     H: Hasher,
     S: Strategy,
     Operation<F, UnorderedUpdate<K, V>>: Codec,
@@ -449,7 +449,7 @@ where
     K: Key,
     V: ValueEncoding,
     C: authenticated::Backing<E, Item = Operation<F, OrderedUpdate<K, V>>> + 'static,
-    I: IndexFactory<Value = Location<F>> + OrderedIndex + crate::qmdb::IndexBuild<F>,
+    I: IndexFactory<E, Value = Location<F>> + OrderedIndex + crate::qmdb::IndexBuild<F>,
     H: Hasher,
     S: Strategy,
     Operation<F, OrderedUpdate<K, V>>: Codec,
@@ -482,7 +482,7 @@ where
     E: Context + Spawner,
     U: Update,
     H: Hasher,
-    I: IndexFactory<Value = Location<F>> + crate::qmdb::IndexBuild<F>,
+    I: IndexFactory<E, Value = Location<F>> + crate::qmdb::IndexBuild<F>,
     J: authenticated::Backing<E, Item = Operation<F, U>> + 'static,
     S: Strategy,
     Operation<F, U>: Codec,
@@ -930,6 +930,64 @@ pub mod tests {
             init_scratch_partition: format!("{partition_prefix}-scratch-partition"),
             init_buffer: NZUsize!(1 << 21),
             init_concurrency,
+        }
+    }
+
+    /// A small disk index configuration, so ordinary tests rewrite and split segments.
+    fn disk_index_config<T: Translator>(
+        partition_prefix: &str,
+        translator: T,
+        page_cache: CacheRef,
+    ) -> crate::index::disk::Config<T> {
+        crate::index::disk::Config {
+            translator,
+            partition: format!("{partition_prefix}-index-partition"),
+            page_cache,
+            delta_entries: NZUsize!(8),
+            segment_entries: NZUsize!(17),
+            write_buffer: NZUsize!(1024),
+            hints: 8,
+        }
+    }
+
+    /// Like [fixed_config], typed for a disk index.
+    pub(crate) fn fixed_config_disk<T: Translator + Default>(
+        partition_prefix: &str,
+    ) -> Config<crate::index::disk::Config<T>, FConfig, Sequential> {
+        let cfg: Config<T, FConfig, Sequential> = fixed_config_full(partition_prefix, NZUsize!(3));
+        Config {
+            translator: disk_index_config(
+                partition_prefix,
+                cfg.translator,
+                cfg.log.page_cache.clone(),
+            ),
+            merkle: cfg.merkle,
+            log: cfg.log,
+            grafted_metadata_partition: cfg.grafted_metadata_partition,
+            init_scratch_partition: cfg.init_scratch_partition,
+            init_buffer: cfg.init_buffer,
+            init_concurrency: cfg.init_concurrency,
+        }
+    }
+
+    /// Like [variable_config], typed for a disk index.
+    pub(crate) fn variable_config_disk<T: Translator + Default>(
+        partition_prefix: &str,
+    ) -> Config<crate::index::disk::Config<T>, VConfig<((), ())>, Sequential> {
+        let cfg: Config<T, VConfig<((), ())>, Sequential> =
+            variable_config_full(partition_prefix, NZUsize!(3));
+        Config {
+            translator: disk_index_config(
+                partition_prefix,
+                cfg.translator,
+                cfg.log.page_cache.clone(),
+            ),
+            merkle: cfg.merkle,
+            log: cfg.log,
+            grafted_metadata_partition: cfg.grafted_metadata_partition,
+            init_scratch_partition: cfg.init_scratch_partition,
+            init_buffer: cfg.init_buffer,
+            init_concurrency: cfg.init_concurrency,
         }
     }
 
@@ -1729,6 +1787,46 @@ pub mod tests {
         32,
         Sequential,
     >;
+    type OrderedFixedDiskDb = ordered::fixed::disk::Db<
+        mmr::Family,
+        Context,
+        Digest,
+        Digest,
+        Sha256,
+        OneCap,
+        32,
+        Sequential,
+    >;
+    type OrderedVariableDiskDb = ordered::variable::disk::Db<
+        mmb::Family,
+        Context,
+        Digest,
+        Digest,
+        Sha256,
+        OneCap,
+        32,
+        Sequential,
+    >;
+    type UnorderedFixedDiskDb = unordered::fixed::disk::Db<
+        mmb::Family,
+        Context,
+        Digest,
+        Digest,
+        Sha256,
+        OneCap,
+        32,
+        Sequential,
+    >;
+    type UnorderedVariableDiskDb = unordered::variable::disk::Db<
+        mmr::Family,
+        Context,
+        Digest,
+        Digest,
+        Sha256,
+        OneCap,
+        32,
+        Sequential,
+    >;
     type OrderedFixedP1Db = ordered::fixed::partitioned::Db<
         mmr::Family,
         Context,
@@ -2146,6 +2244,8 @@ pub mod tests {
             $cb!($($args)*, ovp1_mmb, OrderedVariableMmbP1Db, variable_config_partitioned, 128);
             $cb!($($args)*, ofp2_mmb, OrderedFixedMmbP2Db, fixed_config_partitioned, 128);
             $cb!($($args)*, ovp2_mmb, OrderedVariableMmbP2Db, variable_config_partitioned, 1000);
+            $cb!($($args)*, ofd, OrderedFixedDiskDb, fixed_config_disk, 128);
+            $cb!($($args)*, ovd, OrderedVariableDiskDb, variable_config_disk, 128);
         };
     }
 
@@ -2164,6 +2264,8 @@ pub mod tests {
             $cb!($($args)*, uvp1_mmb, UnorderedVariableMmbP1Db, variable_config_partitioned, 128);
             $cb!($($args)*, ufp2_mmb, UnorderedFixedMmbP2Db, fixed_config_partitioned, 128);
             $cb!($($args)*, uvp2_mmb, UnorderedVariableMmbP2Db, variable_config_partitioned, 128);
+            $cb!($($args)*, ufd, UnorderedFixedDiskDb, fixed_config_disk, 128);
+            $cb!($($args)*, uvd, UnorderedVariableDiskDb, variable_config_disk, 128);
         };
     }
 

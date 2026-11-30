@@ -5,7 +5,7 @@
 use super::operation::{Operation, update::Update};
 use crate::{
     Context,
-    index::Unordered as UnorderedIndex,
+    index::{Liveness, Ordered as OrderedIndex, Unordered as UnorderedIndex},
     journal::{
         authenticated,
         contiguous::{Contiguous, Mutable},
@@ -27,8 +27,9 @@ use core::{
 use std::sync::Arc;
 
 /// One shard's output from the fused [`Db::get_many_map`] path: mapped results for the shard's
-/// keys plus `(global key index, position)` pairs for page-cache misses.
-type ShardReads<T> = (Vec<Option<T>>, Vec<(usize, u64)>);
+/// keys, `(global key index, position)` pairs for page-cache misses, and the global indices of
+/// the keys the index could not look up without waiting.
+type ShardReads<T> = (Vec<Option<T>>, Vec<(usize, u64)>, Vec<usize>);
 
 /// Whether two `(key index, position)` candidates share a position.
 const fn same_position(a: &(usize, u64), b: &(usize, u64)) -> bool {
@@ -91,9 +92,13 @@ fn match_read_ops<F: Family, U: Update, T>(
 /// `keys` receives a clone of its update in every slot but the last.
 ///
 /// Positions the page cache holds are served without awaiting, split across `strategy` when the
-/// batch is large enough. One batched read then serves the rest.
+/// batch is large enough. One batched read then serves the rest. An index that keeps entries in
+/// storage reads the pages its lookups need alongside that read, followed by a batched read of
+/// the positions those pages hold. `live` reports which index locations are current, for an
+/// index that keeps stale ones.
 pub(crate) async fn read_many_map<F, R, I, U, S, T>(
     index: &I,
+    live: &impl Liveness<Location<F>>,
     reader: &R,
     strategy: &S,
     keys: &[impl Borrow<U::Key> + Sync],
@@ -111,50 +116,214 @@ where
     // candidate locations, read cached operations, and match them back to keys, collecting
     // misses. The strategy policy decides per batch size whether the pass runs on the
     // calling thread or sharded across the pool.
-    let (mut results, mut misses) =
+    let (mut results, mut misses, unprobed) =
         strategy.run_batches(keys.len(), NonZeroUsize::MIN, 1, |batches| {
             let mut shards = batches
                 .map_collect_vec(
                     |ranges| ranges,
-                    |range| resolve_cached(index, reader, &keys[range.clone()], &map, range.start),
+                    |range| {
+                        resolve_cached(index, live, reader, &keys[range.clone()], &map, range.start)
+                    },
                 )
                 .into_iter();
 
             // The first shard's vectors are kept and the rest appended, so a whole-input
             // run moves nothing and a split run reserves the results buffer once.
-            let (mut results, mut misses) = shards
+            let (mut results, mut misses, mut unprobed) = shards
                 .next()
                 .expect("run_batches must supply a batch for nonempty keys");
             results.reserve(keys.len() - results.len());
-            for (shard_results, shard_misses) in shards {
+            for (shard_results, shard_misses, shard_unprobed) in shards {
                 results.extend(shard_results);
                 misses.extend(shard_misses);
+                unprobed.extend(shard_unprobed);
             }
-            (results, misses)
+            (results, misses, unprobed)
         });
-    if misses.is_empty() {
+
+    // Shard probes have already served their hits. One batched read serves the candidates
+    // they missed.
+    let first = read_candidates(reader, &mut misses);
+    if unprobed.is_empty() {
+        let ops = first.await?;
+        fill_read(keys, &misses, ops, &map, &mut results);
         return Ok(results);
     }
 
-    // Shard probes have already served their hits. One batched read serves the remaining
-    // candidates, reading each distinct missed position once.
-    misses.sort_unstable_by_key(|&(_, pos)| pos);
-    let positions = dedup_positions(&misses);
+    // An index that keeps entries in storage could not look up every key without waiting. While
+    // the missed candidates are read, it reads the pages the rest need, and the candidates those
+    // pages hold are read in turn.
+    let pending: Vec<&[u8]> = unprobed
+        .iter()
+        .map(|&key_idx| keys[key_idx].borrow().as_ref())
+        .collect();
+    let rest = async {
+        let mut found = Vec::new();
+        index
+            .lookup_many(&pending, live, |at, loc| found.push((unprobed[at], **loc)))
+            .await?;
+        let ops = read_candidates(reader, &mut found).await?;
+        Ok::<_, crate::journal::Error>((found, ops))
+    };
+    let (first, rest) = futures::join!(first, rest);
+    fill_read(keys, &misses, first?, &map, &mut results);
+    let (found, ops) = rest?;
+    fill_read(keys, &found, ops, &map, &mut results);
+    Ok(results)
+}
+
+/// Read the operations at the positions of `candidates`, `(key index, position)` pairs, each
+/// distinct position once. Sorts `candidates` by position and returns the operation at each
+/// distinct position, in that order.
+async fn read_candidates<F, R, U>(
+    reader: &R,
+    candidates: &mut [(usize, u64)],
+) -> Result<Vec<Operation<F, U>>, crate::journal::Error>
+where
+    F: Family,
+    R: Contiguous<Item = Operation<F, U>>,
+    U: Update,
+{
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    candidates.sort_unstable_by_key(|&(_, pos)| pos);
+    let positions = dedup_positions(candidates);
     let ops = reader.read_many(&positions).await?;
     assert_eq!(
         ops.len(),
         positions.len(),
         "read_many returns one operation per position"
     );
+    Ok(ops)
+}
+
+/// Fill each unresolved key slot whose exact key is carried by one of `ops`, the operations
+/// [read_candidates] returned for `candidates`.
+fn fill_read<F: Family, U: Update, T>(
+    keys: &[impl Borrow<U::Key>],
+    candidates: &[(usize, u64)],
+    ops: Vec<Operation<F, U>>,
+    map: &impl Fn(U, Location<F>) -> T,
+    results: &mut [Option<T>],
+) {
     match_read_ops(
         keys,
-        &misses,
+        candidates,
         ops.into_iter().map(Some),
-        &map,
-        &mut results,
+        map,
+        results,
         |_, pos| unreachable!("read_many returns one operation per position, pos={pos}"),
     );
-    Ok(results)
+}
+
+/// Look up `keys` in an index that keeps its entries in storage. The lookups it can answer
+/// without waiting run across `strategy`, and one more lookup reads the pages the rest need.
+/// Returns every `(key index, location)` found, in no particular order.
+pub(crate) async fn lookup_stored<F, I, S>(
+    index: &I,
+    live: &impl Liveness<Location<F>>,
+    strategy: &S,
+    keys: &[&[u8]],
+) -> Result<Vec<(usize, Location<F>)>, commonware_runtime::Error>
+where
+    F: Family,
+    I: UnorderedIndex<Value = Location<F>>,
+    S: Strategy,
+{
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (mut found, missed) = strategy.run_batches(keys.len(), NonZeroUsize::MIN, 1, |batches| {
+        let mut shards = batches
+            .map_collect_vec(
+                |ranges| ranges,
+                |range| {
+                    let mut found = Vec::with_capacity(range.len());
+                    let mut missed = Vec::new();
+                    index.lookup_ready(
+                        &keys[range.clone()],
+                        live,
+                        |at, loc| found.push((range.start + at, *loc)),
+                        &mut missed,
+                    );
+                    for at in &mut missed {
+                        *at += range.start;
+                    }
+                    (found, missed)
+                },
+            )
+            .into_iter();
+        let (mut found, mut missed) = shards
+            .next()
+            .expect("run_batches must supply a batch for nonempty keys");
+        for (shard_found, shard_missed) in shards {
+            found.extend(shard_found);
+            missed.extend(shard_missed);
+        }
+        (found, missed)
+    });
+    if !missed.is_empty() {
+        let pending: Vec<&[u8]> = missed.iter().map(|&at| keys[at]).collect();
+        index
+            .lookup_many(&pending, live, |at, loc| found.push((missed[at], *loc)))
+            .await?;
+    }
+    Ok(found)
+}
+
+/// Like [lookup_stored], for the locations under the translated key that precedes each key's
+/// (see [OrderedIndex::lookup_prev_many]). Returns the locations found, in no particular order.
+pub(crate) async fn lookup_prev_stored<F, I, S>(
+    index: &I,
+    live: &impl Liveness<Location<F>>,
+    strategy: &S,
+    keys: &[&[u8]],
+) -> Result<Vec<Location<F>>, commonware_runtime::Error>
+where
+    F: Family,
+    I: OrderedIndex<Value = Location<F>>,
+    S: Strategy,
+{
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (mut found, missed) = strategy.run_batches(keys.len(), NonZeroUsize::MIN, 1, |batches| {
+        let mut shards = batches
+            .map_collect_vec(
+                |ranges| ranges,
+                |range| {
+                    let mut found = Vec::with_capacity(range.len());
+                    let mut missed = Vec::new();
+                    index.lookup_prev_ready(
+                        &keys[range.clone()],
+                        live,
+                        |_, loc, _| found.push(*loc),
+                        &mut missed,
+                    );
+                    for at in &mut missed {
+                        *at += range.start;
+                    }
+                    (found, missed)
+                },
+            )
+            .into_iter();
+        let (mut found, mut missed) = shards
+            .next()
+            .expect("run_batches must supply a batch for nonempty keys");
+        for (shard_found, shard_missed) in shards {
+            found.extend(shard_found);
+            missed.extend(shard_missed);
+        }
+        (found, missed)
+    });
+    if !missed.is_empty() {
+        let pending: Vec<&[u8]> = missed.iter().map(|&at| keys[at]).collect();
+        index
+            .lookup_prev_many(&pending, live, |_, loc, _| found.push(*loc))
+            .await?;
+    }
+    Ok(found)
 }
 
 /// Probe the index for `keys`, serve page-cache hits synchronously, and match them back to
@@ -163,6 +332,7 @@ where
 /// fallback read still validates the position.
 fn resolve_cached<F, R, I, U, T>(
     index: &I,
+    live: &impl Liveness<Location<F>>,
     reader: &R,
     keys: &[impl Borrow<U::Key>],
     map: &(impl Fn(U, Location<F>) -> T + Send + Sync),
@@ -175,12 +345,27 @@ where
     U: Update,
     T: Send,
 {
-    // Probe the in-memory index with the bytes a write indexes each key by. Each key may map
-    // to multiple locations due to hash collisions.
+    // Probe the index with the bytes a write indexes each key by. Each key may map to multiple
+    // locations due to hash collisions. An index that keeps entries in storage answers only for
+    // the keys whose entries it can reach without waiting.
     let mut candidates: Vec<(usize, u64)> = Vec::with_capacity(keys.len());
-    index.get_many(keys.iter().map(Borrow::borrow), |key_idx, &loc| {
-        candidates.push((key_idx, *loc))
-    });
+    let mut unprobed = Vec::new();
+    if I::ON_DISK {
+        let probes: Vec<&[u8]> = keys.iter().map(|key| key.borrow().as_ref()).collect();
+        index.lookup_ready(
+            &probes,
+            live,
+            |key_idx, loc| candidates.push((key_idx, **loc)),
+            &mut unprobed,
+        );
+        for key_idx in &mut unprobed {
+            *key_idx += base;
+        }
+    } else {
+        index.get_many(keys.iter().map(Borrow::borrow), |key_idx, &loc| {
+            candidates.push((key_idx, *loc))
+        });
+    }
 
     // Sort by position and deduplicate for the batched cache read.
     candidates.sort_unstable_by_key(|&(_, pos)| pos);
@@ -202,7 +387,7 @@ where
         &mut results,
         |key_idx, pos| misses.push((base + key_idx, pos)),
     );
-    (results, misses)
+    (results, misses, unprobed)
 }
 
 /// Type alias for the authenticated journal used by [Db].
@@ -366,6 +551,19 @@ where
     ) -> impl Future<Output = Result<Option<(U, Location<F>)>, crate::qmdb::Error<F>>> + Send {
         async move {
             // Translated keys can collide, so read candidates until the full key matches.
+            if I::ON_DISK {
+                let mut locs = Vec::new();
+                self.index
+                    .lookup_many(&[key], self.liveness(), |_, loc| locs.push(*loc))
+                    .await?;
+                for loc in locs {
+                    let update = self.read_update(loc).await?;
+                    if update.key() == key {
+                        return Ok(Some((update, loc)));
+                    }
+                }
+                return Ok(None);
+            }
             for loc in self.index.get(key.as_ref()).copied() {
                 let update = self.read_update(loc).await?;
                 if update.key() == key {
@@ -375,6 +573,12 @@ where
 
             Ok(None)
         }
+    }
+
+    /// Reports which index locations still hold an active operation. An index that keeps stale
+    /// locations consults it on every lookup.
+    pub(crate) fn liveness(&self) -> &Shared<N> {
+        &self.bitmap
     }
 
     /// Reads the update at `loc`, which must hold one, as every index location does.
@@ -411,7 +615,15 @@ where
         self.metrics.get_many_calls.inc();
         self.metrics.lookups_requested.inc_by(keys.len() as u64);
 
-        Ok(read_many_map(&self.index, &self.log, self.strategy(), keys, map).await?)
+        Ok(read_many_map(
+            &self.index,
+            self.liveness(),
+            &self.log,
+            self.strategy(),
+            keys,
+            map,
+        )
+        .await?)
     }
 
     /// Return the retained operation range `[start, end)`.

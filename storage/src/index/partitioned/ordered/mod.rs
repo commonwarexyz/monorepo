@@ -507,10 +507,10 @@ impl<T: Translator, V: Send + Sync, const P: usize> PartitionRange for RangeInde
     }
 }
 
-impl<T: Translator, V: Send + Sync, const P: usize> Factory for Index<T, V, P> {
+impl<E: Metrics, T: Translator, V: Send + Sync, const P: usize> Factory<E> for Index<T, V, P> {
     type Translator = T;
 
-    fn new(ctx: impl Metrics, translator: T) -> Self {
+    fn new(ctx: E, translator: T) -> Self {
         Self::new(ctx, translator)
     }
 }

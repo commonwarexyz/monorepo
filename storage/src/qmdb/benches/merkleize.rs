@@ -10,7 +10,8 @@
 //!   optimizes for.
 
 use crate::common::{
-    CHUNK_SIZE, Digest, REPLAY_BUFFER_SIZE, WRITE_BUFFER_SIZE, seed_db, write_random_updates,
+    AnyOFixDiskDb, AnyUFixDiskDb, CHUNK_SIZE, CurOFixDiskDb, CurUFixDiskDb, Digest,
+    REPLAY_BUFFER_SIZE, WRITE_BUFFER_SIZE, disk_index_cfg, seed_db, write_random_updates,
 };
 use commonware_bench::{Benchmark, Inputs, Metric, Workload};
 use commonware_cryptography::Sha256;
@@ -23,6 +24,7 @@ use commonware_runtime::{
     tokio::{Config, Context},
 };
 use commonware_storage::{
+    index::disk::Config as DiskIndexConfig,
     journal::{
         authenticated::Config as MerkleConfig,
         contiguous::{fixed::Config as FConfig, variable::Config as VConfig},
@@ -30,11 +32,15 @@ use commonware_storage::{
     merkle,
     qmdb::{
         any::{
+            Config as AnyConfig,
             traits::{DbAny, MerkleizedBatch, UnmerkleizedBatch as _},
             unordered::{fixed::Config as AnyFixedConfig, variable::Config as AnyVariableConfig},
         },
-        current::unordered::{
-            fixed::Config as CurrentFixedConfig, variable::Config as CurrentVariableConfig,
+        current::{
+            Config as CurrentConfig,
+            unordered::{
+                fixed::Config as CurrentFixedConfig, variable::Config as CurrentVariableConfig,
+            },
         },
     },
     translator::EightCap,
@@ -337,6 +343,39 @@ pub(crate) fn any_fix_cfg_with_cache(
         translator: EightCap,
         init_scratch_partition: format!("scratch-{PARTITION}"),
         init_buffer: NZUsize!(1 << 21),
+        init_concurrency: THREADS,
+    }
+}
+
+/// Like [any_fix_cfg_with_cache], for a disk index that shares the log's page cache.
+fn any_fix_disk_cfg_with_cache(
+    ctx: &impl Strategizer,
+    pc: CacheRef,
+) -> AnyConfig<DiskIndexConfig<EightCap>, FConfig, Rayon> {
+    let cfg = any_fix_cfg_with_cache(ctx, pc);
+    AnyConfig {
+        translator: disk_index_cfg(PARTITION, cfg.log.page_cache.clone()),
+        merkle: cfg.merkle,
+        log: cfg.log,
+        init_scratch_partition: cfg.init_scratch_partition,
+        init_buffer: cfg.init_buffer,
+        init_concurrency: THREADS,
+    }
+}
+
+/// Like [cur_fix_cfg_with_cache], for a disk index that shares the log's page cache.
+fn cur_fix_disk_cfg_with_cache(
+    ctx: &impl Strategizer,
+    pc: CacheRef,
+) -> CurrentConfig<DiskIndexConfig<EightCap>, FConfig, Rayon> {
+    let cfg = cur_fix_cfg_with_cache(ctx, pc);
+    CurrentConfig {
+        translator: disk_index_cfg(PARTITION, cfg.log.page_cache.clone()),
+        merkle: cfg.merkle,
+        log: cfg.log,
+        grafted_metadata_partition: cfg.grafted_metadata_partition,
+        init_scratch_partition: cfg.init_scratch_partition,
+        init_buffer: cfg.init_buffer,
         init_concurrency: THREADS,
     }
 }
@@ -652,6 +691,38 @@ macro_rules! variants {
 }
 
 variants! {
+    AnyFixedDisk {
+        name: "any::unordered::fixed::disk::mmr",
+        init: |ctx, page_cache| AnyUFixDiskDb::<commonware_storage::merkle::mmr::Family>::init(
+            ctx.child("storage"),
+            any_fix_disk_cfg_with_cache(ctx, page_cache),
+            None,
+        ),
+    }
+    AnyOrderedFixedDisk {
+        name: "any::ordered::fixed::disk::mmr",
+        init: |ctx, page_cache| AnyOFixDiskDb::<commonware_storage::merkle::mmr::Family>::init(
+            ctx.child("storage"),
+            any_fix_disk_cfg_with_cache(ctx, page_cache),
+            None,
+        ),
+    }
+    CurrentFixedDisk32 {
+        name: "current::unordered::fixed::disk::mmr chunk=32",
+        init: |ctx, page_cache| CurUFixDiskDb::<commonware_storage::merkle::mmr::Family>::init(
+            ctx.child("storage"),
+            cur_fix_disk_cfg_with_cache(ctx, page_cache),
+            None,
+        ),
+    }
+    CurrentOrderedFixedDisk32 {
+        name: "current::ordered::fixed::disk::mmr chunk=32",
+        init: |ctx, page_cache| CurOFixDiskDb::<commonware_storage::merkle::mmr::Family>::init(
+            ctx.child("storage"),
+            cur_fix_disk_cfg_with_cache(ctx, page_cache),
+            None,
+        ),
+    }
     AnyFixed {
         name: "any::unordered::fixed::mmr",
         init: |ctx, page_cache| AnyUFix::init(

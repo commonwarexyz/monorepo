@@ -3,7 +3,7 @@
 use super::{DiffCursors, DiffEntry, DiffMerge, MerkleizedBatch};
 use crate::{
     Context,
-    index::Unordered as UnorderedIndex,
+    index::{Change, Unordered as UnorderedIndex},
     journal::contiguous::Mutable,
     merkle::{Family, Location},
     qmdb::{
@@ -50,23 +50,31 @@ fn probe_index<'a, F: Family, K: Key + 'a, I: UnorderedIndex<Value = Location<F>
 
 /// Apply a single diff entry to the key index and activity bitmap in lockstep:
 /// install the entry's `Active` location and clear the key's prior location.
-fn apply_diff<F: Family, V, I: UnorderedIndex<Value = Location<F>>, const N: usize>(
+///
+/// An index that keeps entries in storage takes a batch's changes together, so its change is
+/// appended to `held` instead.
+fn apply_diff<'a, F: Family, K: Key, V, I: UnorderedIndex<Value = Location<F>>, const N: usize>(
     index: &mut I,
     bitmap: &mut bitmap::Prunable<N>,
-    key: &[u8],
+    held: &mut Vec<(&'a K, Change<Location<F>>)>,
+    key: &'a K,
     entry: &DiffEntry<F, V>,
     old_loc: Option<Location<F>>,
 ) {
-    match entry {
-        DiffEntry::Active { loc, .. } => match old_loc {
-            Some(old) => update_known_loc::<F, _>(index, key, old, *loc),
-            None => index.insert(key, *loc),
-        },
-        DiffEntry::Deleted { .. } => {
-            if let Some(old) = old_loc {
-                delete_known_loc::<F, _>(index, key, old);
-            }
+    let change = match (entry, old_loc) {
+        (DiffEntry::Active { loc, .. }, Some(old)) => Some(Change::Replace { old, new: *loc }),
+        (DiffEntry::Active { loc, .. }, None) => Some(Change::Insert(*loc)),
+        (DiffEntry::Deleted { .. }, Some(old)) => Some(Change::Remove(old)),
+        (DiffEntry::Deleted { .. }, None) => None,
+    };
+    match change {
+        Some(change) if I::ON_DISK => held.push((key, change)),
+        Some(Change::Replace { old, new }) => {
+            update_known_loc::<F, _>(index, key.as_ref(), old, new)
         }
+        Some(Change::Insert(new)) => index.insert(key.as_ref(), new),
+        Some(Change::Remove(old)) => delete_known_loc::<F, _>(index, key.as_ref(), old),
+        None => {}
     }
     if let Some(loc) = entry.loc() {
         bitmap.set_bit(*loc, true);
@@ -87,9 +95,11 @@ impl<F: Family, D: Digest, U: update::Update, S: Strategy> MerkleizedBatch<F, D,
         index: &mut I,
         bitmap: &mut bitmap::Prunable<N>,
         db_size: u64,
+        strategy: &S,
     ) {
         let tip = *self.bounds.tip.size;
         bitmap.extend_to(tip);
+        let mut held = Vec::new();
 
         if self.ancestor_diffs.is_empty() {
             // With no ancestors there is nothing to merge and no fixups to look up, so each chunk
@@ -97,7 +107,7 @@ impl<F: Family, D: Digest, U: update::Update, S: Strategy> MerkleizedBatch<F, D,
             for chunk in self.diff.chunks(PROBE_CHUNK) {
                 probe_index(index, chunk.iter().map(|(key, _)| key));
                 for (key, entry) in chunk {
-                    apply_diff(index, bitmap, key.as_ref(), entry, entry.base_old_loc());
+                    apply_diff(index, bitmap, &mut held, key, entry, entry.base_old_loc());
                 }
             }
         } else {
@@ -150,9 +160,14 @@ impl<F: Family, D: Digest, U: update::Update, S: Strategy> MerkleizedBatch<F, D,
                 }
                 probe_index(index, chunk.iter().map(|(key, _, _)| *key));
                 for &(key, entry, old) in &chunk {
-                    apply_diff(index, bitmap, key.as_ref(), entry, old);
+                    apply_diff(index, bitmap, &mut held, key, entry, old);
                 }
             }
+        }
+
+        // Changes held for an index that takes them together are in key order.
+        if !held.is_empty() {
+            index.update_many(&held, strategy);
         }
 
         // Maintain the invariant that only the most recent Commit operation can be active.
@@ -225,7 +240,7 @@ where
         // the database), so the index job's effects on error do not need to be rolled back.
         let strategy = self.strategy().clone();
         let log = self.log;
-        let mut index = self.index;
+        let index = self.index;
         let index_batch = Arc::clone(&batch);
         let index_bitmap = Arc::clone(&self.bitmap);
 
@@ -238,8 +253,23 @@ where
                 .iter()
                 .map(|diff| diff.len())
                 .sum::<usize>();
-        let index_job = strategy.spawn(work_hint, move |_| {
-            index_batch.apply_to_index(&mut index, &mut index_bitmap.write(), db_size);
+
+        // An index that keeps entries in storage makes room for this batch's additions first. It
+        // consults the activity bitmap, which still reflects the state before this batch. Only
+        // this batch's diff and the diffs of ancestors the database has not applied add entries.
+        // The ancestor list is newest first, so the unapplied ones are at the front.
+        let unapplied = batch
+            .bounds
+            .ancestors
+            .partition_point(|ancestor| ancestor.size > db_size);
+        let additions = batch.diff.len()
+            + batch.ancestor_diffs[..unapplied]
+                .iter()
+                .map(|diff| diff.len())
+                .sum::<usize>();
+        let mut index = index.reserve(additions, &*self.bitmap, &strategy).await?;
+        let index_job = strategy.spawn(work_hint, move |strategy| {
+            index_batch.apply_to_index(&mut index, &mut index_bitmap.write(), db_size, &strategy);
             index
         });
 

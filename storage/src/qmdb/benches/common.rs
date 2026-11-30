@@ -9,6 +9,7 @@ use commonware_runtime::{
     tokio::Context,
 };
 use commonware_storage::{
+    index::disk::Config as DiskIndexConfig,
     journal::{
         authenticated::Config as MerkleConfig,
         contiguous::{fixed::Config as FConfig, variable::Config as VConfig},
@@ -20,20 +21,27 @@ use commonware_storage::{
             ordered::{
                 fixed::{
                     Db as OFixed,
+                    disk::Db as OFixDisk,
                     partitioned::{Db as OFixPart, p256::Db as OFixP256},
                 },
                 variable::Db as OVariable,
             },
             traits::{DbAny, UnmerkleizedBatch},
             unordered::{
-                fixed::{Db as UFixed, partitioned::Db as UFixPart},
+                fixed::{Db as UFixed, disk::Db as UFixDisk, partitioned::Db as UFixPart},
                 variable::Db as UVariable,
             },
         },
         current::{
             Config as CurrentConfig,
-            ordered::{fixed::Db as OCFixed, variable::Db as OCVariable},
-            unordered::{fixed::Db as UCFixed, variable::Db as UCVariable},
+            ordered::{
+                fixed::{Db as OCFixed, disk::Db as OCFixDisk},
+                variable::Db as OCVariable,
+            },
+            unordered::{
+                fixed::{Db as UCFixed, disk::Db as UCFixDisk},
+                variable::Db as UCVariable,
+            },
         },
         immutable::fixed::{Config as ImmutableFixedConfig, Db as IFixed},
         keyless::variable::{Config as KeylessConfig, Db as Keyless},
@@ -60,6 +68,23 @@ pub const DELETE_FREQUENCY: u32 = 10;
 pub const VARIABLE_VALUE_MAX_LEN: usize = 256;
 pub const WRITE_BUFFER_SIZE: NonZeroUsize = NZUsize!(2 * 1024 * 1024);
 pub const REPLAY_BUFFER_SIZE: NonZeroUsize = NZUsize!(2 * 1024 * 1024);
+
+/// Entries a disk index holds in memory before it rewrites segments. Small enough that the
+/// smallest benchmark databases keep most of their entries in segments.
+pub const DISK_DELTA_ENTRIES: NonZeroUsize = NZUsize!(1 << 11);
+/// Entries per segment of a disk index (16 MiB).
+pub const DISK_SEGMENT_ENTRIES: NonZeroUsize = NZUsize!(1 << 20);
+/// Bytes a disk index writes and rewrites a segment through: half a segment.
+pub const DISK_WRITE_BUFFER: NonZeroUsize = NZUsize!(8 * 1024 * 1024);
+
+/// "Any" DBs whose snapshot index keeps most of its entries on disk.
+pub type AnyUFixDiskDb<F> = UFixDisk<F, Context, Digest, Digest, Sha256, EightCap, Rayon>;
+pub type AnyOFixDiskDb<F> = OFixDisk<F, Context, Digest, Digest, Sha256, EightCap, Rayon>;
+/// "Current" DBs whose snapshot index keeps most of its entries on disk.
+pub type CurUFixDiskDb<F> =
+    UCFixDisk<F, Context, Digest, Digest, Sha256, EightCap, CHUNK_SIZE, Rayon>;
+pub type CurOFixDiskDb<F> =
+    OCFixDisk<F, Context, Digest, Digest, Sha256, EightCap, CHUNK_SIZE, Rayon>;
 
 pub type AnyUFixDb<F> = UFixed<F, Context, Digest, Digest, Sha256, EightCap, Rayon>;
 pub type AnyOFixDb<F> = OFixed<F, Context, Digest, Digest, Sha256, EightCap, Rayon>;
@@ -185,6 +210,50 @@ pub fn any_fix_cfg_full(
         init_scratch_partition: format!("scratch-{PARTITION_FIX}"),
         init_buffer: NZUsize!(1 << 21),
         init_concurrency,
+    }
+}
+
+/// Configuration of a disk index that reads its segments through `page_cache`.
+pub fn disk_index_cfg(partition: &str, page_cache: CacheRef) -> DiskIndexConfig<EightCap> {
+    DiskIndexConfig {
+        translator: EightCap,
+        partition: format!("index-{partition}"),
+        page_cache,
+        delta_entries: DISK_DELTA_ENTRIES,
+        segment_entries: DISK_SEGMENT_ENTRIES,
+        write_buffer: DISK_WRITE_BUFFER,
+        hints: 0,
+    }
+}
+
+/// Like [any_fix_cfg], for a disk index that shares the log's page cache.
+pub fn any_fix_disk_cfg(
+    ctx: &impl Strategizer,
+) -> AnyConfig<DiskIndexConfig<EightCap>, FConfig, Rayon> {
+    let cfg = any_fix_cfg_full(ctx, ITEMS_PER_BLOB, PAGE_CACHE_SIZE, THREADS);
+    AnyConfig {
+        translator: disk_index_cfg(PARTITION_FIX, cfg.log.page_cache.clone()),
+        merkle: cfg.merkle,
+        log: cfg.log,
+        init_scratch_partition: cfg.init_scratch_partition,
+        init_buffer: cfg.init_buffer,
+        init_concurrency: cfg.init_concurrency,
+    }
+}
+
+/// Like [cur_fix_cfg], for a disk index that shares the log's page cache.
+pub fn cur_fix_disk_cfg(
+    ctx: &impl Strategizer,
+) -> CurrentConfig<DiskIndexConfig<EightCap>, FConfig, Rayon> {
+    let cfg = cur_fix_cfg(ctx);
+    CurrentConfig {
+        translator: disk_index_cfg(PARTITION_FIX, cfg.log.page_cache.clone()),
+        merkle: cfg.merkle,
+        log: cfg.log,
+        grafted_metadata_partition: cfg.grafted_metadata_partition,
+        init_scratch_partition: cfg.init_scratch_partition,
+        init_buffer: cfg.init_buffer,
+        init_concurrency: THREADS,
     }
 }
 
@@ -466,6 +535,30 @@ macro_rules! define_fixed_variants {
                     name: "any::ordered::fixed::mmb",
                     db: $crate::common::AnyOFixDb<commonware_storage::merkle::mmb::Family>,
                     cfg: $crate::common::any_fix_cfg,
+                }
+                {
+                    entry: AnyUnorderedFixedDiskMmr,
+                    name: "any::unordered::fixed::disk::mmr",
+                    db: $crate::common::AnyUFixDiskDb<commonware_storage::merkle::mmr::Family>,
+                    cfg: $crate::common::any_fix_disk_cfg,
+                }
+                {
+                    entry: AnyOrderedFixedDiskMmr,
+                    name: "any::ordered::fixed::disk::mmr",
+                    db: $crate::common::AnyOFixDiskDb<commonware_storage::merkle::mmr::Family>,
+                    cfg: $crate::common::any_fix_disk_cfg,
+                }
+                {
+                    entry: CurrentUnorderedFixedDiskMmb,
+                    name: "current::unordered::fixed::disk::mmb",
+                    db: $crate::common::CurUFixDiskDb<commonware_storage::merkle::mmb::Family>,
+                    cfg: $crate::common::cur_fix_disk_cfg,
+                }
+                {
+                    entry: CurrentOrderedFixedDiskMmb,
+                    name: "current::ordered::fixed::disk::mmb",
+                    db: $crate::common::CurOFixDiskDb<commonware_storage::merkle::mmb::Family>,
+                    cfg: $crate::common::cur_fix_disk_cfg,
                 }
                 {
                     entry: AnyUnorderedVariableMmr,

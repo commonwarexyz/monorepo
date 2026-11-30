@@ -77,6 +77,31 @@ pub mod partitioned {
     }
 }
 
+pub mod disk {
+    //! A variant of [super] whose index keeps most of its entries on disk. See
+    //! [`crate::index::disk`].
+
+    use super::*;
+    pub use super::{Operation, Update};
+    use crate::index::disk::{Config as IndexConfig, Index};
+
+    /// A disk-index variant of [super::Db].
+    pub type Db<F, E, K, V, H, T, const N: usize, S> = crate::qmdb::current::unordered::db::Db<
+        F,
+        E,
+        Journal<E, Operation<F, K, V>>,
+        K,
+        VariableEncoding<V>,
+        Index<E, T, Location<F>>,
+        H,
+        N,
+        S,
+    >;
+
+    /// Configuration for a [Db].
+    pub type Config<T, C, S> = current::Config<IndexConfig<T>, JournalConfig<C>, S>;
+}
+
 #[cfg(test)]
 mod test {
     use super::*;

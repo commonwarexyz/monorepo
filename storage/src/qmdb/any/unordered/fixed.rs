@@ -68,6 +68,34 @@ pub mod partitioned {
 }
 
 // pub(crate) so helpers can be used by the sync module.
+
+pub mod disk {
+    use super::{JournalConfig, any};
+    pub use super::{Operation, Update};
+    use crate::{
+        index::disk::{Config as IndexConfig, Index},
+        journal::contiguous::fixed::Journal,
+        merkle::Location,
+    };
+
+    /// A key-value QMDB whose index keeps most of its entries on disk.
+    ///
+    /// This is the disk-index variant of [super::Db]. Use it when the in-memory index of the
+    /// other variants is too large.
+    pub type Db<F, E, K, V, H, T, S> = crate::qmdb::any::unordered::Db<
+        F,
+        E,
+        Journal<E, Operation<F, K, V>>,
+        Index<E, T, Location<F>>,
+        H,
+        Update<K, V>,
+        S,
+    >;
+
+    /// Configuration for a [Db].
+    pub type Config<T, S> = any::Config<IndexConfig<T>, JournalConfig, S>;
+}
+
 #[cfg(test)]
 pub(crate) mod test {
     use super::*;

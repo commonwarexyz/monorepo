@@ -88,7 +88,7 @@ where
     F: Graftable,
     E: Context + Spawner,
     U: Update,
-    I: IndexFactory + crate::qmdb::IndexBuild<F>,
+    I: IndexFactory<E> + crate::qmdb::IndexBuild<F>,
     H: Hasher,
     J: Mutable<Item = Operation<F, U>> + 'static,
     S: Strategy,
@@ -204,7 +204,7 @@ where
             Config = <C as crate::qmdb::sync::Journal<F>>::Config,
         > + crate::qmdb::sync::Journal<F, Context = E, Op = Operation<F, U>>
         + 'static,
-    I: IndexFactory + crate::qmdb::IndexBuild<F> + UnorderedIndex<Value = Location<F>>,
+    I: IndexFactory<E> + crate::qmdb::IndexBuild<F> + UnorderedIndex<Value = Location<F>>,
     H: Hasher,
     U: Update,
     S: Strategy,
@@ -253,7 +253,7 @@ where
             Config = <C as crate::qmdb::sync::Journal<F>>::Config,
         > + crate::qmdb::sync::Journal<F, Context = E, Op = Operation<F, U>>
         + 'static,
-    I: IndexFactory + crate::qmdb::IndexBuild<F> + UnorderedIndex<Value = Location<F>>,
+    I: IndexFactory<E> + crate::qmdb::IndexBuild<F> + UnorderedIndex<Value = Location<F>>,
     H: Hasher,
     U: Update,
     S: Strategy,

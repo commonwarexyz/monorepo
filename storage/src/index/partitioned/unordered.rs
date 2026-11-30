@@ -105,10 +105,12 @@ impl<T: Translator, V: Send + Sync, const P: usize> PartitionRange for RangeInde
     }
 }
 
-impl<T: Translator, V: Send + Sync, const P: usize> super::super::Factory for Index<T, V, P> {
+impl<E: commonware_runtime::Metrics, T: Translator, V: Send + Sync, const P: usize>
+    super::super::Factory<E> for Index<T, V, P>
+{
     type Translator = T;
 
-    fn new(ctx: impl commonware_runtime::Metrics, translator: T) -> Self {
+    fn new(ctx: E, translator: T) -> Self {
         Self::new(ctx, translator)
     }
 }
