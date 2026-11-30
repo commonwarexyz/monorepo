@@ -90,6 +90,22 @@ bench = false
 required-features = ["twins"]
 
 [[bin]]
+name = "exp_simplex_cert_mock_twin_config"
+path = "fuzz_targets/exp_simplex_cert_mock_twin_config.rs"
+test = false
+doc = false
+bench = false
+required-features = ["twins"]
+
+[[bin]]
+name = "exp_simplex_cert_mock_twin_terms"
+path = "fuzz_targets/exp_simplex_cert_mock_twin_terms.rs"
+test = false
+doc = false
+bench = false
+required-features = ["twins"]
+
+[[bin]]
 name = "exp_simplex_cert_mock_audit_notarize_omission"
 path = "fuzz_targets/exp_simplex_cert_mock_audit_notarize_omission.rs"
 test = false
