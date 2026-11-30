@@ -549,6 +549,7 @@ impl EngineDefinition for SingleDbEngine {
             qmdb_resolver::Config {
                 peer_provider: oracle.manager(),
                 blocker: oracle.control(public_key.clone()),
+                operation_codec_config: (),
                 mailbox_size: NZUsize!(100),
                 me: Some(public_key.clone()),
                 fetch_timeout: NZDuration!(Duration::from_secs(2)),

@@ -258,6 +258,7 @@ pub async fn run(context: tokio::Context, args: Validator) {
         qmdb_resolver::Config {
             peer_provider: oracle.clone(),
             blocker: oracle.clone(),
+            operation_codec_config: (),
             mailbox_size: MAILBOX_SIZE,
             me: Some(local.clone()),
             fetch_timeout: NZDuration!(Duration::from_secs(2)),
