@@ -21,7 +21,7 @@ use commonware_consensus::{
     simplex::{ForwardPolicy, SkipBudget, SkipPolicy},
     types::{TermLength, ViewDelta},
 };
-use commonware_consensus_fuzz_core::{FuzzInput, HANDOFF_DECISIONS, simplex};
+use commonware_consensus_fuzz_core::{FuzzInput, HANDOFF_DECISIONS, MAX_RAW_BYTES, simplex};
 use commonware_utils::{FuzzRng, NonZeroDuration};
 use rand::Rng as _;
 use std::{
@@ -369,7 +369,8 @@ impl ConfigPlan {
 /// The plan is `ConfigPlan::from_bytes(ConfigPlan::draw_bytes(<whole input>))`,
 /// drawn before any byte is consumed, so every input length reaches every
 /// field. The whole input then decodes as the [`FuzzInput`] of the other Twins
-/// targets.
+/// targets, and a copy of it seeds the deterministic runtime, so short inputs,
+/// whose bytes the [`FuzzInput`] fields use up, still get different schedules.
 #[derive(Clone, Debug)]
 pub struct TwinConfigInput {
     /// Settings of the secondary half, the Twins case and the run base.
@@ -378,32 +379,44 @@ pub struct TwinConfigInput {
     /// overrides its partition, configuration and certify choice as in every
     /// Twins target.
     pub inner: FuzzInput,
+    /// Seed of the deterministic runtime: the first [`MAX_RAW_BYTES`] bytes of
+    /// the whole input, taken before any byte is consumed. `inner.raw_bytes`
+    /// still seeds the Twins scenario.
+    pub tape: Vec<u8>,
 }
 
 impl Arbitrary<'_> for TwinConfigInput {
     fn arbitrary(u: &mut Unstructured<'_>) -> arbitrary::Result<Self> {
-        let plan = ConfigPlan::from_bytes(ConfigPlan::draw_bytes(
-            u.peek_bytes(u.len()).unwrap_or_default(),
-        ));
+        let whole = u.peek_bytes(u.len()).unwrap_or_default();
+        let plan = ConfigPlan::from_bytes(ConfigPlan::draw_bytes(whole));
+        let tape = whole[..whole.len().min(MAX_RAW_BYTES)].to_vec();
         let inner = FuzzInput::arbitrary(u)?;
-        Ok(Self { plan, inner })
+        Ok(Self { plan, inner, tape })
     }
 }
 
 /// Runs one TwinsCampaign run of `input` and panics when a Twins check fails
 /// (no invalid certificate at an honest engine, the recorded vote invariants
 /// with the one compromised identity, the `N4F1C3` safety and agreement
-/// checks, and the liveness wait after the scripted prefix). On a panic it
-/// prints the input's `raw_bytes` and plan before resuming it.
+/// checks, and the liveness wait after the scripted prefix). The runtime is
+/// seeded from `input.tape`. On a panic it prints the input's `raw_bytes`,
+/// tape and plan before resuming it.
 fn fuzz_planned<P: simplex::Simplex>(input: TwinConfigInput, terms: bool) {
-    let TwinConfigInput { plan, mut inner } = input;
+    let TwinConfigInput {
+        plan,
+        mut inner,
+        tape,
+    } = input;
     plan.apply_base(&mut inner);
     let raw_bytes = inner.raw_bytes.clone();
+    let printed = tape.clone();
     let run_result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-        let _ = run_twins_planned::<P>(inner, plan, terms);
+        let _ = run_twins_planned::<P>(inner, plan, terms, tape);
     }));
     if let Err(payload) = run_result {
-        println!("Panicked with raw_bytes: {raw_bytes:?} plan: {plan:?} terms: {terms}");
+        println!(
+            "Panicked with raw_bytes: {raw_bytes:?} tape: {printed:?} plan: {plan:?} terms: {terms}"
+        );
         panic::resume_unwind(payload);
     }
 }
@@ -627,12 +640,15 @@ mod tests {
     }
 
     /// An input built with explicit plan bytes: the plan of the first six bytes
-    /// (missing ones read as 0) and the inner input of the rest.
+    /// (missing ones read as 0), the inner input of the rest, and the inner
+    /// input's `raw_bytes` as the runtime tape.
     fn explicit(bytes: &[u8]) -> TwinConfigInput {
         let rest = bytes.get(6..).unwrap_or_default();
+        let inner = FuzzInput::arbitrary_take_rest(Unstructured::new(rest)).expect("decodes");
         TwinConfigInput {
             plan: ConfigPlan::from_bytes(prefix(bytes)),
-            inner: FuzzInput::arbitrary_take_rest(Unstructured::new(rest)).expect("decodes"),
+            tape: inner.raw_bytes.clone(),
+            inner,
         }
     }
 
@@ -671,7 +687,7 @@ mod tests {
         let (inner, secondary, primary) = settings(&input, terms);
         let l = effective(&inner);
         observe::start();
-        let _ = run_twins_planned::<P>(inner.clone(), input.plan, terms);
+        let _ = run_twins_planned::<P>(inner.clone(), input.plan, terms, input.tape.clone());
         let observation = observe::take();
         let built = |engine| {
             observation
@@ -740,6 +756,33 @@ mod tests {
             rng.fill_bytes(&mut bytes);
             check(&bytes);
         }
+    }
+
+    #[test]
+    fn runtime_tape_is_the_capped_whole_input() {
+        for bytes in [&[][..], &[0x00], &[0x01], &[0x1a, 0x1a, 0x1a, 0x1a]] {
+            assert_eq!(decode(bytes).tape, bytes);
+        }
+        // Short inputs use up their bytes in the inner fields, yet get
+        // different, non-empty tapes.
+        let (a, b) = (decode(&[0x01]), decode(&[0x02]));
+        assert!(a.inner.raw_bytes.is_empty() && b.inner.raw_bytes.is_empty());
+        assert!(!a.tape.is_empty() && a.tape != b.tape);
+        let long: Vec<u8> = (0..MAX_RAW_BYTES + 10).map(|i| i as u8).collect();
+        assert_eq!(decode(&long).tape, &long[..MAX_RAW_BYTES]);
+    }
+
+    #[test]
+    fn runtime_tape_seeds_the_runtime() {
+        let input = explicit(&[0xa8, 0x00, 0x06, 0x00, 0x00, 0x00]);
+        let other = TwinConfigInput {
+            tape: vec![0x5a; 8],
+            ..input.clone()
+        };
+        let first = run_observed(input.clone(), false);
+        assert!(first.auditor.is_some(), "run reached its end");
+        assert_eq!(first.auditor, run_observed(input, false).auditor);
+        assert_ne!(first.auditor, run_observed(other, false).auditor);
     }
 
     #[test]
@@ -1013,12 +1056,15 @@ mod tests {
 
     /// A terms run whose honest quorum finalizes its 27 required containers
     /// after the computed deadline (at about 522 of 450 simulated seconds) with
-    /// the secondary engine on term length 5 against the run's 3. It passes
-    /// with the doubled deadline of the terms entry.
+    /// the secondary engine on term length 5 against the run's 3, on the empty
+    /// runtime tape. It passes with the doubled deadline of the terms entry.
     #[test]
     fn terms_run_past_the_computed_deadline_passes() {
         let bytes = [0x1a, 0x1a, 0x1a, 0x1a];
-        let input = decode(&bytes);
+        let input = TwinConfigInput {
+            tape: Vec::new(),
+            ..decode(&bytes)
+        };
         let (inner, secondary, primary) = settings(&input, true);
         assert_eq!(inner.required_containers, 27);
         assert_eq!(primary.term_length.get(), 3);
@@ -1109,6 +1155,7 @@ mod tests {
                 let control = TwinConfigInput {
                     plan: ConfigPlan::from_bytes(plan_bytes),
                     inner: input.inner.clone(),
+                    tape: input.tape.clone(),
                 };
                 let changed = settings(&control, terms).1 != settings(&input, terms).1;
                 let replay = run_observed(control, terms);
