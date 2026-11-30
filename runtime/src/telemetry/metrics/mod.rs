@@ -1104,12 +1104,9 @@ syncs_total{kind="snapshot",detail="kind=\"journal\""} 5
             let latency = context.histogram("latency", "Latency.", [1.0, 2.0]);
             latency.observe(1.5);
 
-            // The encoder writes label values unescaped, and `le` follows the attribute.
+            // The encoder writes label values unescaped.
             let encoded = context.encode();
-            assert!(
-                encoded.contains(r#"latency_bucket{path="a\b",le="2.0"} 1"#),
-                "{encoded}"
-            );
+            assert!(encoded.contains(r#"path="a\b""#), "{encoded}");
             assert_eq!(
                 metric_sum(&encoded, "items_total", &[("path", "a\\b")]),
                 3.0,

@@ -245,6 +245,9 @@ pub(crate) mod tests {
         assert_encode_inline_size(&payload);
         assert_encode_inline_size(&vec![payload.clone(), payload.clone()]);
         assert_encode_inline_size(&Some(payload.clone()));
+        assert_encode_inline_size(&Lazy::new(payload.clone()));
+        assert_encode_inline_size(&Arc::new(payload.clone()));
+        assert_encode_inline_size(&(1u32, payload.clone()));
         assert_encode_inline_size(&BTreeMap::from([(1u32, payload)]));
     }
 

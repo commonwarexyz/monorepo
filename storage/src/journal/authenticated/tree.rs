@@ -145,9 +145,7 @@ impl<D: Copy> Resident<D> {
             let Some(total) = len.checked_add(additional) else {
                 continue;
             };
-            let Some(capacity) = total.checked_next_power_of_two() else {
-                continue;
-            };
+            let capacity = total.checked_next_power_of_two().unwrap_or(total);
             let _ = level.nodes.try_reserve_exact(capacity - len);
         }
     }
@@ -1484,7 +1482,8 @@ mod tests {
 
     /// Reserving for a replay leaves every level room for the nodes the replay adds, so the
     /// replay regrows none, in trees opened at boundaries on and off level edges. A level's room
-    /// reaches the next power of two at or above its nodes. A replay reserves that room by itself.
+    /// reaches the next power of two at or above its nodes and stays under twice its nodes. A
+    /// replay reserves that room by itself.
     async fn replay_regrows_no_level<F: Family>(context: deterministic::Context) {
         let hasher = Standard::<Sha256>::new(Bagging::ForwardFold);
         let total = 513;
@@ -1517,6 +1516,10 @@ mod tests {
                     assert!(
                         room <= capacity,
                         "{case}: room must reach the next power of two at or above the nodes"
+                    );
+                    assert!(
+                        capacity < 2 * len.max(1),
+                        "{case}: room must stay under twice the nodes"
                     );
                 }
 
