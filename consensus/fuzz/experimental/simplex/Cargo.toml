@@ -106,6 +106,14 @@ bench = false
 required-features = ["twins"]
 
 [[bin]]
+name = "exp_simplex_cert_mock_ghost_cluster"
+path = "fuzz_targets/exp_simplex_cert_mock_ghost_cluster.rs"
+test = false
+doc = false
+bench = false
+required-features = ["twins"]
+
+[[bin]]
 name = "exp_simplex_cert_mock_twins_midcopy"
 path = "fuzz_targets/exp_simplex_cert_mock_twins_midcopy.rs"
 test = false

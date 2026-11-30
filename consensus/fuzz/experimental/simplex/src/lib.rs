@@ -8,6 +8,7 @@ pub(crate) mod chaos;
 pub mod evidence;
 #[cfg(any(feature = "mocks", test))]
 pub mod flood;
+pub mod ghost;
 pub mod happens_before;
 pub mod invariants;
 pub(crate) mod mallory;
