@@ -46,9 +46,13 @@ use commonware_cryptography::{
 use commonware_p2p::simulated::{Config as NetworkConfig, Link, Network, Oracle};
 use commonware_parallel::Sequential;
 use commonware_runtime::{
-    Clock, Handle, ReadOptions, Spawner, Supervisor as _, buffer::paged::CacheRef, deterministic,
+    Clock, Error as RuntimeError, Handle, ReadOptions, Spawner, Supervisor as _,
+    buffer::paged::CacheRef, deterministic, reschedule,
 };
-use commonware_storage::journal::segmented::variable::{Config as JConfig, Journal};
+use commonware_storage::journal::{
+    Error as JournalError,
+    segmented::variable::{Config as JConfig, Journal},
+};
 use commonware_utils::{FuzzRng, NZDuration, NZU16, NZU32, NZUsize, channel::mpsc, probability};
 #[cfg(any(feature = "mocks", test))]
 pub use simplex::{
@@ -1224,32 +1228,64 @@ pub struct JournaledVotes {
     pub finalizes: BTreeSet<(View, Sha256Digest)>,
 }
 
+/// Executor passes [`journaled_votes`] waits for the tasks of an aborted engine
+/// to release the voter journal.
+///
+/// The runtime aborts every descendant of a task when that task is destroyed,
+/// and destroys each of them at its next poll, so one or two passes free the
+/// journal. A journal that is still open after this many passes has an owner
+/// that no abort reached.
+pub const JOURNAL_RELEASE_PASSES: u32 = 64;
+
 /// Reads the durable content of the voter journal in `partition`, opened as
 /// [`start_validator_engine`] configures it, and returns the votes it holds
-/// (any signer). The journal is opened on `context` with the attribute
-/// `read = read`, so each read of a run needs its own `read` value. Panics if
-/// the journal cannot be opened or replayed. Call it only while no engine has
-/// the partition open.
+/// (any signer). The journal is opened on a child of `context` with the
+/// attribute `read = read`, so each read of a run needs its own `read` value.
+///
+/// Call it only after every engine on the partition was aborted and its handle
+/// awaited. The sub-tasks of such an engine run no more code, but each one owns
+/// its storage until the executor polls it once more. While the runtime reports
+/// a blob of the journal as open, the read yields to the executor and tries
+/// again, at most [`JOURNAL_RELEASE_PASSES`] times.
+///
+/// Panics if the journal is still open after that, or if it cannot be opened
+/// or replayed for another reason.
 pub async fn journaled_votes<P: simplex::Simplex>(
     context: deterministic::Context,
     scheme: &P::Scheme,
     partition: &str,
     read: u64,
 ) -> JournaledVotes {
-    let mut replay = Journal::<_, Artifact<P::Scheme, Sha256Digest>>::init(
-        context.with_attribute("read", read),
-        JConfig {
-            partition: partition.to_string(),
-            compression: None,
-            codec_config: scheme.certificate_codec_config(),
-            page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
-            write_buffer: NZUsize!(1024 * 1024),
-            replay_buffer: NZUsize!(1024 * 1024),
-        },
-        ReadOptions::DONT_CACHE,
-    )
-    .await
-    .expect("unable to open the voter journal");
+    let context = context.with_attribute("read", read);
+    let mut passes = 0;
+    let mut replay = loop {
+        let opened = Journal::<_, Artifact<P::Scheme, Sha256Digest>>::init(
+            context.child("journal"),
+            JConfig {
+                partition: partition.to_string(),
+                compression: None,
+                codec_config: scheme.certificate_codec_config(),
+                page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
+                write_buffer: NZUsize!(1024 * 1024),
+                replay_buffer: NZUsize!(1024 * 1024),
+            },
+            ReadOptions::DONT_CACHE,
+        )
+        .await;
+        match opened {
+            Ok(replay) => break replay,
+            Err(JournalError::Runtime(RuntimeError::BlobAlreadyOpen(_, blob))) => {
+                assert!(
+                    passes < JOURNAL_RELEASE_PASSES,
+                    "voter journal still open after {passes} executor passes: \
+                     blob {blob} of partition {partition} has an owner that no abort reached",
+                );
+                passes += 1;
+                reschedule().await;
+            }
+            Err(error) => panic!("unable to open the voter journal: {error:?}"),
+        }
+    };
     let mut votes = JournaledVotes::default();
     while let Some(item) = replay.next().await {
         let (_, _, _, artifact) = item.expect("unable to replay the voter journal");
@@ -2532,6 +2568,10 @@ pub enum Mode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::simplex::Simplex as _;
+    use commonware_runtime::{Runner as _, Storage as _};
+    use commonware_utils::channel::oneshot;
+    use std::future::pending;
 
     #[test]
     fn optimistic_views_fold_splits_zero_and_nonzero_evenly() {
@@ -2541,5 +2581,80 @@ mod tests {
             .collect();
         assert_eq!(folded[..max as usize], vec![0; max as usize][..]);
         assert_eq!(folded[max as usize..], (1..=max).collect::<Vec<_>>()[..]);
+    }
+
+    /// Partition of the journal that the tests of [`journaled_votes`] read.
+    const HELD_PARTITION: &str = "held";
+
+    /// Name of the journal section that the holder task of those tests owns.
+    const HELD_SECTION: [u8; 8] = 1u64.to_be_bytes();
+
+    /// Spawns an "engine" task whose child task owns one section of the voter
+    /// journal and never ends. Returns the engine's handle once the child owns
+    /// the section.
+    async fn engine_with_journal_owner(context: &deterministic::Context) -> Handle<()> {
+        let (owned, owns) = oneshot::channel();
+        let engine = context.child("engine").spawn(|context| async move {
+            let _voter = context.child("voter").spawn(|context| async move {
+                let _section = context
+                    .open(HELD_PARTITION, &HELD_SECTION)
+                    .await
+                    .expect("the section must open");
+                let _ = owned.send(());
+                pending::<()>().await;
+            });
+            pending::<()>().await;
+        });
+        owns.await.expect("the voter must report");
+        engine
+    }
+
+    /// Aborts an engine whose sub-task owns the journal, awaits the engine's
+    /// handle and reads the journal at once. Returns whether the sub-task still
+    /// owned its section when the handle resolved.
+    fn read_after_abort(seed: u64) -> bool {
+        deterministic::Runner::seeded(seed).start(|mut context| async move {
+            let (_, schemes) = SimplexCertificateMock::setup(&mut context, NAMESPACE, 4);
+            let engine = engine_with_journal_owner(&context).await;
+            engine.abort();
+            let _ = engine.await;
+            let still_owned = matches!(
+                context.open(HELD_PARTITION, &HELD_SECTION).await,
+                Err(RuntimeError::BlobAlreadyOpen(_, _))
+            );
+            let votes = journaled_votes::<SimplexCertificateMock>(
+                context.child("durability"),
+                &schemes[0],
+                HELD_PARTITION,
+                0,
+            )
+            .await;
+            assert_eq!(votes, JournaledVotes::default());
+            still_owned
+        })
+    }
+
+    #[test]
+    fn journaled_votes_waits_for_the_aborted_owner_of_the_journal() {
+        // The executor polls the reader and the aborted sub-task in a seeded
+        // order, so only some seeds reach the read while the section is owned.
+        let raced = (0..32).filter(|seed| read_after_abort(*seed)).count();
+        assert!(raced > 0, "no seed read the journal before its release");
+    }
+
+    #[test]
+    #[should_panic(expected = "voter journal still open after 64 executor passes")]
+    fn journaled_votes_stops_waiting_for_an_owner_that_was_not_aborted() {
+        deterministic::Runner::default().start(|mut context| async move {
+            let (_, schemes) = SimplexCertificateMock::setup(&mut context, NAMESPACE, 4);
+            let _engine = engine_with_journal_owner(&context).await;
+            journaled_votes::<SimplexCertificateMock>(
+                context.child("durability"),
+                &schemes[0],
+                HELD_PARTITION,
+                0,
+            )
+            .await;
+        });
     }
 }

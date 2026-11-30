@@ -59,12 +59,19 @@ where
 
 /// Abort and await both the engine and application handles.
 ///
-/// Aborting the engine handle cascades to every engine sub-task (the runtime
-/// aborts a finished task's descendants), and awaiting each handle drives the
-/// aborted task to termination, so once this returns, no task of the aborted
-/// incarnation is still schedulable. The runner calls this FIRST on a durable
-/// restart, before re-registration, so a second incarnation never coexists with
-/// the first.
+/// Awaiting a handle waits until the runtime has destroyed that task, and the
+/// destruction aborts every engine sub-task (the runtime aborts a finished
+/// task's descendants). The runtime never polls the code of an aborted task
+/// again, so once this returns, no task of the aborted incarnation can act. The
+/// runner calls this FIRST on a durable restart, before re-registration, so a
+/// second incarnation never coexists with the first.
+///
+/// The sub-tasks themselves are not yet destroyed when this returns: the
+/// runtime drops an aborted task at that task's next poll. Until the executor
+/// has polled them once more, they still own what they hold, such as the blobs
+/// of the voter journal. A caller that opens the validator's partition right
+/// after this call must wait for that, as
+/// [`journaled_votes`](commonware_consensus_fuzz_core::journaled_votes) does.
 pub(crate) async fn abort_tasks<P, R>(mv: &mut ManagedValidator<P, R>)
 where
     P: Simplex,
