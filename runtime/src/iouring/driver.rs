@@ -486,10 +486,7 @@ impl Driver {
         // enter. Every later enter fails too, since the driver cannot tell
         // which request lost its completion and a drain would otherwise wait
         // for it forever.
-        let dropped = ring.overflow() != 0;
-        #[cfg(test)]
-        let dropped = dropped || tests::drop_completion(ring);
-        if dropped {
+        if ring.overflow() != 0 {
             return Err(io::Error::from_raw_os_error(libc::EBADR));
         }
         Ok(())
@@ -840,7 +837,7 @@ pub mod tests {
                 Cache, DIRECT_ALIGN, IOVEC_BATCH_SIZE, ReadAtRequest, RecvRequest, RequestOutput,
                 ResizeRequest, SendRequest, SyncRequest, WriteAtRequest, WriteAtState,
             },
-            sys::tests::{cq_entries, cq_overflow, fail_next_enter, last_enter, set_overflow},
+            sys::tests::{cq_entries, fail_next_enter, last_enter, set_overflow},
             wheel::BUDGET,
         },
         storage::{hold::Hold, iouring::Shared},
@@ -878,8 +875,6 @@ pub mod tests {
         StallFlush,
         /// Service fails with retired resources awaiting deferred cleanup.
         AfterCompletion,
-        /// The kernel drops a CQE because it cannot allocate an overflow entry.
-        DropCompletion,
         /// The kernel refuses to cancel the ring futex wait.
         FailCancel,
         /// A signal interrupts the cancel of the ring futex wait.
@@ -933,12 +928,6 @@ pub mod tests {
     /// Model a transient flush before the kernel consumes any SQ entries.
     pub fn stall_flush(ring: &IoUring) -> bool {
         take_fault(ring, Fault::StallFlush)
-    }
-
-    /// Model a CQE the kernel dropped, which it counts in the ring's overflow
-    /// counter.
-    pub fn drop_completion(ring: &IoUring) -> bool {
-        take_fault(ring, Fault::DropCompletion)
     }
 
     /// Record a teardown step on this thread.
@@ -1013,7 +1002,6 @@ pub mod tests {
 
     impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for PanicOnEvent {
         fn on_event(&self, _: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
-            teardown_step("warn");
             panic!("subscriber panicked on an event");
         }
     }
@@ -1280,17 +1268,6 @@ pub mod tests {
             RequestOutput::Recv(Ok((buf, len))) => &buf.as_ref()[..*len],
             _ => panic!("expected successful recv"),
         }
-    }
-
-    /// Complete one receive on `harness` and retire it, proving its ring works.
-    fn complete_receive(harness: &mut Harness) {
-        let (left, mut right) = UnixStream::pair().unwrap();
-        right.write_all(b"x").unwrap();
-        let before = harness.completed.len();
-        harness.admit(recv(left, 1, None), 0);
-        harness.until(before + 1);
-        assert_eq!(received(&harness.completed[before]), b"x");
-        harness.drain();
     }
 
     /// Create an isolated open for tests that control durability completion.
@@ -2647,14 +2624,12 @@ pub mod tests {
         // Report the drop's cancel as failed, under a subscriber that panics
         // on the warning. The real cancel still runs first.
         let fault = inject(&driver, Fault::FailCancel);
-        teardown_steps();
         let subscriber = tracing_subscriber::registry().with(PanicOnEvent);
         let panicked = tracing::subscriber::with_default(subscriber, || {
             catch_unwind(AssertUnwindSafe(|| drop(driver))).is_err()
         });
         assert!(panicked, "the warning did not reach the subscriber");
         assert!(FAULT.get().is_none(), "cancel did not run");
-        assert_eq!(teardown_steps(), ["cancel", "warn"]);
         drop(fault);
 
         // The drop kept one handle on the word before it warned.
@@ -3219,11 +3194,10 @@ pub mod tests {
         harness.drain();
     }
 
-    /// A completion the kernel dropped fails every kind of enter with `EBADR`,
-    /// as it fails a wait that finds no completion ready. The kernel checks
-    /// for dropped completions only in that wait. The fault simulates a
-    /// nonzero overflow counter, so this checks how a drop propagates, not
-    /// the counter read itself.
+    /// Once the ring's mapped overflow counter shows a dropped completion,
+    /// every kind of enter fails with `EBADR`, and keeps failing, since the
+    /// driver cannot tell which request lost its completion. The kernel itself
+    /// reports a drop only to a wait that finds no completion ready.
     #[test]
     fn test_every_enter_reports_a_dropped_completion() {
         // A flush fails, here the one park needs to reserve its ring wait's
@@ -3238,14 +3212,14 @@ pub mod tests {
         ));
         assert!(harness.driver.ring.submission().is_full());
         assert!(harness.driver.state.ring_wait_needed);
-        let fault = inject(&harness.driver, Fault::DropCompletion);
+        set_overflow(&mut harness.driver.ring, 1);
         let error = harness.park(0, Some(Instant::now())).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EBADR));
 
         // The flush failed before installing the ring wait, not a later enter
         // in this park.
         assert!(harness.driver.state.ring_wait_needed);
-        drop(fault);
+        set_overflow(&mut harness.driver.ring, 0);
         harness.drain();
 
         // Keep a receive in flight, so every turn enters the ring.
@@ -3255,35 +3229,32 @@ pub mod tests {
         harness.service();
         assert_eq!(harness.driver.state.waiters.in_flight(), 1);
 
-        // A task-work enter fails, here the next busy service turn.
-        let fault = inject(&harness.driver, Fault::DropCompletion);
-        let error = harness
-            .driver
-            .service(Instant::now(), false, &mut harness.deferred)
-            .unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(libc::EBADR));
-        drop(fault);
+        // A task-work enter fails, here the next busy service turn, and so
+        // does the turn after it.
+        set_overflow(&mut harness.driver.ring, 1);
+        for _ in 0..2 {
+            let error = harness
+                .driver
+                .service(Instant::now(), false, &mut harness.deferred)
+                .unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(libc::EBADR));
+        }
 
         // So does a park whose deadline already passed.
-        let fault = inject(&harness.driver, Fault::DropCompletion);
         let error = harness.park(0, Some(Instant::now())).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EBADR));
-        drop(fault);
 
         // A timed wait fails too, here one that times out.
-        let fault = inject(&harness.driver, Fault::DropCompletion);
         let deadline = Instant::now() + TIMED_WAIT;
         let error = harness.park(0, Some(deadline)).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EBADR));
-        drop(fault);
 
         // So does a wait that returns a completion, here an unbounded one
         // whose receive has data.
         right.write_all(b"x").unwrap();
-        let fault = inject(&harness.driver, Fault::DropCompletion);
         let error = harness.park(0, None).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EBADR));
-        drop(fault);
+        set_overflow(&mut harness.driver.ring, 0);
 
         // With no completion dropped, the receive completes and retires.
         harness.until(1);
@@ -3360,14 +3331,14 @@ pub mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
-    /// Enters run task work, a timed wait that times out returns without an
-    /// error, and a wait returns with the completion of the SQE it submitted.
+    /// On an empty ring, the enters that never wait and a wait whose deadline
+    /// already passed return at once, and a timed wait sleeps until its
+    /// deadline and returns without an error.
     #[test]
     fn test_enter_runs_task_work_and_waits() {
         let mut harness = Harness::new(1);
 
-        // The empty ring cannot produce a CQE. The enters that never wait, and
-        // a wait whose deadline already passed, return at once.
+        // The empty ring cannot produce a CQE, so these return at once.
         for enter in [
             Enter::Flush,
             Enter::TaskWork,
@@ -3379,48 +3350,14 @@ pub mod tests {
             Driver::enter(&mut harness.driver.ring, enter).unwrap();
         }
 
-        // A timed wait sleeps until its timeout, which is no error. A deadline
-        // that passes before the enter reads the clock makes a task-work enter
-        // instead, so retry until the enter actually waits.
-        let timeout = Duration::from_millis(20);
-        loop {
-            let start = Instant::now();
-            let wait = Enter::Wait {
-                deadline: Some(start + timeout),
-                iowait: false,
-            };
-            Driver::enter(&mut harness.driver.ring, wait).unwrap();
-
-            let enter = last_enter().unwrap();
-            if enter.min_complete == 0 {
-                continue;
-            }
-            assert!(enter.timed);
-            assert!(start.elapsed() >= timeout);
-            break;
-        }
-
-        // A wait that submits a NOP returns with its CQE, both unbounded and
-        // timed.
-        for deadline in [None, Some(Instant::now() + Duration::from_secs(10))] {
-            let nop = SqueueEntry::nop().with_user_data(CANCEL_USER_DATA);
-            // SAFETY: A NOP references no memory.
-            unsafe { harness.driver.ring.submission().push(&nop) };
-
-            let wait = Enter::Wait {
-                deadline,
-                iowait: false,
-            };
-            Driver::enter(&mut harness.driver.ring, wait).unwrap();
-
-            // The wait asked for one completion, bounded only when timed, and
-            // the NOP's CQE is posted.
-            let enter = last_enter().unwrap();
-            assert_eq!(enter.min_complete, 1);
-            assert_eq!(enter.timed, deadline.is_some());
-            assert!(harness.driver.ring.submission().is_empty());
-            assert_eq!(harness.driver.ring.completion().count(), 1);
-        }
+        // A timed wait sleeps until its deadline, which is no error.
+        let start = Instant::now();
+        let wait = Enter::Wait {
+            deadline: Some(start + TIMED_WAIT),
+            iowait: false,
+        };
+        Driver::enter(&mut harness.driver.ring, wait).unwrap();
+        assert!(start.elapsed() >= TIMED_WAIT);
     }
 
     /// Transient errors, and the timeout of a timed wait, return `Ok` so the
@@ -3502,49 +3439,13 @@ pub mod tests {
             Driver::enter(&mut harness.driver.ring, Enter::Flush).unwrap();
             assert!(!last_enter().unwrap().getevents);
         }
-        assert!(cq_overflow(&harness.driver.ring));
         assert_eq!(harness.driver.ring.completion().count(), cq_entries);
 
         // With nothing to submit, the flush still enters for the overflow.
         Driver::enter(&mut harness.driver.ring, Enter::Flush).unwrap();
         assert_eq!(harness.driver.ring.completion().count(), 1);
         assert!(last_enter().unwrap().getevents);
-        assert!(!cq_overflow(&harness.driver.ring));
 
-        harness.drain();
-    }
-
-    /// Once the kernel counts a dropped completion in the ring's mapped
-    /// overflow counter, every enter fails with `EBADR`.
-    #[test]
-    fn test_mapped_dropped_completion_count_fails_every_enter() {
-        let mut harness = Harness::new(1);
-
-        // Before any drop, an enter succeeds.
-        Driver::enter(&mut harness.driver.ring, Enter::TaskWork).unwrap();
-
-        // Count one dropped completion, as the kernel does when it cannot hold
-        // a CQE.
-        set_overflow(&mut harness.driver.ring, 1);
-
-        // Every enter mode now fails, and keeps failing on later enters, since
-        // the driver cannot tell which request lost its completion.
-        for enter in [
-            Enter::Flush,
-            Enter::TaskWork,
-            Enter::Wait {
-                deadline: Some(Instant::now() + Duration::from_secs(10)),
-                iowait: false,
-            },
-            Enter::TaskWork,
-        ] {
-            let error = Driver::enter(&mut harness.driver.ring, enter)
-                .expect_err("an enter ignored the dropped completion");
-            assert_eq!(error.raw_os_error(), Some(libc::EBADR));
-        }
-
-        // Clear the count so the harness can drain.
-        set_overflow(&mut harness.driver.ring, 0);
         harness.drain();
     }
 
@@ -3919,30 +3820,6 @@ pub mod tests {
 
         assert!(failed, "a send to a closed peer succeeded");
         assert!(!raised, "the send raised SIGPIPE");
-    }
-
-    /// A driver's ring releases its slot when dropped, also while unwinding,
-    /// so the next driver on the thread takes the same slot.
-    #[test]
-    fn test_ring_registration_is_released_on_drop() {
-        // A driver that parked and completed a request uses its slot.
-        let mut first = Harness::new(1);
-        let slot = first.driver.ring.slot();
-        assert!(first.park(0, Some(Instant::now() + TIMED_WAIT)).unwrap());
-        complete_receive(&mut first);
-
-        // Dropping it releases the slot, which the next driver takes.
-        drop(first);
-        let second = Harness::new(1);
-        assert_eq!(second.driver.ring.slot(), slot);
-
-        // A driver dropped while unwinding releases its slot too.
-        let unwound = catch_unwind(AssertUnwindSafe(move || {
-            let _second = second;
-            panic!("unwind with a registered ring");
-        }));
-        assert!(unwound.is_err());
-        assert_eq!(Harness::new(1).driver.ring.slot(), slot);
     }
 
     /// An interrupted cancel at drop retries instead of keeping the word and

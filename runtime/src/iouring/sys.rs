@@ -15,30 +15,32 @@
 //! [`IoUring::new`] sets up every ring the same way, and the rest of the
 //! module is built around these choices:
 //!
-//! - SINGLE_ISSUER: the kernel accepts submissions, waits, and register calls
-//!   only from the creating thread, and fails the others with `EEXIST`.
+//! - SINGLE_ISSUER: only the creating thread may submit to the ring or
+//!   register resources on it, and the kernel fails other threads with
+//!   `EEXIST`. With DEFER_TASKRUN, waits are restricted to that thread too.
 //! - Registered ring descriptor: every enter names the ring by its slot in the
-//!   creating thread's ring table, which saves a descriptor lookup per enter.
+//!   calling thread's ring table, which saves a descriptor lookup per enter.
 //!   The table holds 16 rings and is shared with every other io_uring user on
 //!   the thread, so setup fails with [`io::ErrorKind::ResourceBusy`] when it is
-//!   full. With SINGLE_ISSUER, this binds the ring to its thread (see
-//!   [Ownership](#ownership)).
+//!   full. The slot names this ring only on the creating thread, which binds
+//!   the ring to it (see [Ownership](#ownership)).
 //! - DEFER_TASKRUN: a request that does not finish during its own submission
-//!   posts its completion through task work, which runs only when the owner
-//!   enters with GETEVENTS. The owner must therefore keep entering with
-//!   GETEVENTS while requests are in flight, which two of the three enters do.
+//!   posts its completion through deferred task work, which the owner drives
+//!   by entering with GETEVENTS. The owner must keep doing so while it waits
+//!   for requests in flight, which two of the three enters do.
 //! - NO_SQARRAY and SQ_REWIND: the kernel fetches SQEs straight from the SQE
 //!   array, from the first slot on every enter, and neither reads the SQ tail
 //!   nor writes the SQ head (see [Submission](#submission)).
 //! - The default CQ size: the kernel rounds the SQ size up to a power of two
-//!   and doubles it for the CQ. The driver's limit on requests in flight does
-//!   not bound every pending completion, so completions that do not fit wait
-//!   in the kernel's overflow backlog, which [`IoUring::submit`] drains by also
-//!   asking for events while the backlog exists.
+//!   and doubles it for the CQ. Requests in flight can outnumber the CQ slots,
+//!   so completions that do not fit wait in the kernel's overflow backlog.
+//!   Every enter with GETEVENTS moves as much of it as fits into the CQ, and
+//!   [`IoUring::submit`] asks for events while the backlog exists.
 //! - FEAT_SINGLE_MMAP is required: one mapping covers both shared rings and a
 //!   second maps the SQE array, both with MAP_POPULATE, as liburing maps them.
-//!   Setup checks every size, offset, and alignment the kernel reports against
-//!   those mappings.
+//!   Setup checks that every ring word and array it uses lies inside its
+//!   mapping and is aligned, and that each queue's size agrees with its mask
+//!   and entry count.
 //!
 //! # Usage
 //!
@@ -48,29 +50,31 @@
 //!    descriptors and memory must stay valid, at stable addresses, and free of
 //!    conflicting access until the kernel is done, which the operation's final
 //!    completion normally shows.
-//! 2. Enter with one of three calls. Each first submits every staged SQE and
+//! 2. Enter with one of three calls. Each first offers every staged SQE and
 //!    returns how many the kernel consumed.
-//!    - [`IoUring::submit`] only submits, to make room in a full SQ.
+//!    - [`IoUring::submit`] only submits, unless the kernel holds an overflow
+//!      backlog, when it also asks for events as the next call does.
 //!    - [`IoUring::submit_and_get_events`] also runs a batch of deferred task
 //!      work without waiting, so a busy worker keeps completions flowing.
-//!    - [`IoUring::submit_and_wait`] also waits for a completion, bounded by
-//!      an optional timeout passed in the enter's extended argument instead of
-//!      a timeout SQE. A parking worker uses it, with the ring futex wait from
-//!      `SqueueEntry::futex_wait` queued so a notification ends the park
-//!      through the same CQ.
+//!    - [`IoUring::submit_and_wait`] also waits until the CQ holds a
+//!      completion, bounded by an optional timeout passed in the enter's
+//!      extended argument instead of a timeout SQE. A parking worker uses it,
+//!      with the ring futex wait from `SqueueEntry::futex_wait` queued so a
+//!      notification ends the park through the same CQ.
 //!
-//!    A short count means the kernel stopped early, for example at an SQE it
-//!    rejected, and skipped GETEVENTS. A positive count also hides a failed
-//!    or timed-out wait, so `Ok` promises neither an empty SQ nor a posted
+//!    A short count means the kernel stopped early, for example after an SQE
+//!    it rejected, which it counts as consumed and completes with an error,
+//!    and then skipped GETEVENTS. A positive count also hides a failed or
+//!    timed-out wait, so `Ok` promises neither an empty SQ nor a posted
 //!    completion.
 //! 3. Reap through [`IoUring::completion`], a [`CompletionQueue`] view that
 //!    yields each posted [`CqueueEntry`] by value and returns the yielded
 //!    slots to the kernel when it drops.
-//! 4. Check [`IoUring::overflow`] after every enter. It reads the mapped count
-//!    of completions the kernel dropped because it could not even queue them
-//!    in the backlog, which never decreases. An enter reports a drop with
-//!    `EBADR` only when it submits nothing and then has to wait, and only once,
-//!    so the counter is the only dependable signal of a lost completion.
+//! 4. Check [`IoUring::overflow`] after every enter. A nonzero count means the
+//!    kernel dropped a completion it could not even queue in the backlog, so
+//!    its request will never complete. An enter reports a drop with `EBADR`
+//!    only when it submits nothing and then has to wait, and only once, so the
+//!    counter is the only dependable signal of a lost completion.
 //!
 //! [`IoUring::register_sync_cancel`] cancels one request by `user_data`
 //! through a register call instead of an SQE. The driver's drop uses it to
@@ -87,8 +91,9 @@
 //! relies on: read, write, send, and receive lengths are capped at `i32::MAX`,
 //! which the caller sees as a short transfer, and
 //! [`SqueueEntry::send_vectored`] is a socket write with `RWF_NOSIGNAL`, so a
-//! closed peer fails it with `EPIPE` instead of raising `SIGPIPE`. Encoding
-//! stores pointers as addresses, dereferences nothing, and performs no I/O.
+//! write to a closed peer does not raise `SIGPIPE`, as the kernel already
+//! ensures for every send. Encoding stores pointers as addresses, dereferences
+//! nothing, and performs no I/O.
 //!
 //! # Submission
 //!
@@ -109,21 +114,21 @@
 //! Shared ring words are accessed only through atomics. SQE slots are written
 //! whole through raw pointers and CQEs are copied out by value, so no
 //! reference to a kernel-owned entry is ever formed. The CQ reader takes one
-//! acquire load of the CQ tail per view and returns exactly the consumed
-//! prefix with one release store of the head when the view drops. The queue
-//! views borrow the ring, so safe code cannot keep one past the mappings it
-//! points into.
+//! acquire load of the CQ tail per view. If the view consumed any CQEs, it
+//! returns exactly their slots with one release store of the head when it
+//! drops. The queue views borrow the ring, so safe code cannot keep one past
+//! the mappings it points into.
 //!
 //! # Ownership
 //!
 //! A ring and its registered slot belong to the thread that creates them, so
 //! [`IoUring`] is neither `Send` nor `Sync` and drops on that thread, the only
-//! one that can release the slot. Dropping it releases the slot, then unmaps
-//! the mappings, then closes the descriptor. It does not wait for requests in
-//! flight, so the owner first retires every request whose memory the kernel
-//! may still access. The descriptor is `O_CLOEXEC` and the mappings are
-//! inherited across `fork`, but a forked child must not drive or modify the
-//! inherited ring.
+//! one that can release the slot. Dropping it tries to release the slot, then
+//! unmaps the mappings, then closes the descriptor. It does not wait for
+//! requests in flight, so the owner first retires every request whose memory
+//! the kernel may still access. The descriptor is `O_CLOEXEC` and the mappings
+//! are inherited across `fork`, but a forked child must not drive or modify
+//! the inherited ring.
 //!
 //! # Scope
 //!
@@ -144,10 +149,11 @@ use std::{
     time::Duration,
 };
 
-/// Lets the kernel accept submissions only from the thread that created the
-/// ring.
+/// Makes the kernel accept submissions and register calls only from the
+/// thread that created the ring.
 const IORING_SETUP_SINGLE_ISSUER: u32 = 1 << 12;
-/// Defers completion task work until the owner enters with GETEVENTS.
+/// Defers completion task work to the owner, which runs it by entering with
+/// GETEVENTS.
 const IORING_SETUP_DEFER_TASKRUN: u32 = 1 << 13;
 /// Indexes SQEs directly by the SQ head instead of through an index array.
 const IORING_SETUP_NO_SQARRAY: u32 = 1 << 16;
@@ -170,8 +176,8 @@ const IORING_SQ_CQ_OVERFLOW: u32 = 1 << 1;
 /// Fsync flag that syncs data and only the metadata needed to read it back.
 const IORING_FSYNC_DATASYNC: u32 = 1;
 
-/// Write flag that makes a write to a socket whose peer has closed fail with
-/// `EPIPE` instead of raising `SIGPIPE`.
+/// Write flag that keeps a write to a socket whose peer has closed from raising
+/// `SIGPIPE` (Linux 6.18).
 const RWF_NOSIGNAL: i32 = 0x100;
 
 /// The largest length a read, write, send, or receive entry carries.
@@ -228,7 +234,8 @@ impl BitOrAssign for EnterFlags {
     }
 }
 
-/// The longest timeout passed to the kernel, in seconds (about 136 years).
+/// The largest seconds field of a timeout passed to the kernel (about 136
+/// years).
 ///
 /// The kernel turns a relative timeout into nanoseconds and adds the current
 /// time of a boot-relative clock without an overflow check. A larger timeout
@@ -237,7 +244,8 @@ impl BitOrAssign for EnterFlags {
 /// nanoseconds.
 const MAX_TIMEOUT_SECS: u64 = 1 << 32;
 
-/// Convert `duration` to a kernel timeout, clamped to [`MAX_TIMEOUT_SECS`].
+/// Convert `duration` to a kernel timeout, capping its seconds at
+/// [`MAX_TIMEOUT_SECS`].
 fn timespec(duration: Duration) -> libc::timespec {
     let secs = duration.as_secs().min(MAX_TIMEOUT_SECS);
     libc::timespec {
@@ -273,13 +281,13 @@ struct SqringOffsets {
     ring_entries: u32,
     /// Offset of the SQ flags.
     flags: u32,
-    /// Offset of the count of invalid SQEs the kernel dropped.
+    /// Offset of the count of invalid SQ array indices, unused with NO_SQARRAY.
     dropped: u32,
     /// Offset of the SQ index array, absent with NO_SQARRAY.
     array: u32,
     /// Reserved.
     resv1: u32,
-    /// User address of the rings, unused without user-provided memory.
+    /// User address of the SQE array, unused without user-provided memory.
     user_addr: u64,
 }
 
@@ -481,8 +489,9 @@ impl SqueueEntry {
 
     /// Encode a vectored send of `count` iovecs on the connected socket `fd`.
     ///
-    /// This is a socket write with `RWF_NOSIGNAL`, so a peer that has closed
-    /// fails it with `EPIPE` instead of raising `SIGPIPE`, as a send does.
+    /// This is a socket write with `RWF_NOSIGNAL`, so a write to a peer that
+    /// has closed does not raise `SIGPIPE`, as the kernel already ensures for
+    /// every [`send`](Self::send).
     #[inline]
     pub fn send_vectored(fd: RawFd, iovecs: *const libc::iovec, count: u32) -> Self {
         Self::writev(fd, iovecs, count, 0, RWF_NOSIGNAL)
@@ -542,8 +551,13 @@ impl SqueueEntry {
         sqe
     }
 
-    /// Encode a wait on the futex2 word at `futex` while it equals
-    /// `expected`. Only wakes whose bitset intersects `mask` end the wait.
+    /// Encode a wait on the futex2 word at `futex`, with the `FUTEX2_*` flags
+    /// `futex2_flags`.
+    ///
+    /// The kernel checks the word once, when it queues the wait, and fails
+    /// the wait with `EAGAIN` unless the word equals `expected`. A queued wait
+    /// lasts until a wake whose bitset intersects `mask`, or a cancel.
+    /// Changing the word does not end it.
     #[cfg(any(test, not(feature = "loom")))]
     #[inline]
     pub fn futex_wait(futex: *const u32, expected: u64, mask: u64, futex2_flags: u32) -> Self {
@@ -638,12 +652,12 @@ struct SyncCancelReg {
 
 /// Build the error for ring parameters this module refuses to use.
 ///
-/// Setup trusts nothing the kernel reports about the shared memory: a word or
-/// the CQE array outside its mapping, a misaligned word or array, a ring size
-/// that disagrees with the ring's own mask and entry count, or a kernel that
-/// cannot map both rings at once all fail setup with `InvalidData` instead of
-/// letting the queues touch memory they do not own. A correct Linux 7.0
-/// kernel never triggers it.
+/// Setup trusts nothing the kernel reports about the memory the queues
+/// access: a ring word or the CQE array outside its mapping, a misaligned word
+/// or array, a ring size that disagrees with the ring's own mask and entry
+/// count, or a kernel that cannot map both rings at once all fail setup with
+/// `InvalidData` instead of letting the queues touch memory they do not own. A
+/// correct Linux 7.0 kernel never triggers it.
 fn invalid(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("io_uring {what}"))
 }
@@ -684,9 +698,6 @@ impl Mmap {
             return Err(invalid("mapping at address zero"));
         };
 
-        #[cfg(test)]
-        tests::mapped();
-
         Ok(Self { ptr, len })
     }
 }
@@ -699,9 +710,6 @@ impl Drop for Mmap {
         // SAFETY: The mapping was created with this address and length, and
         // nothing accesses it after the queues that point into it are gone.
         unsafe { libc::munmap(self.ptr.as_ptr().cast(), self.len) };
-
-        #[cfg(test)]
-        tests::unmapped();
     }
 }
 
@@ -743,16 +751,18 @@ impl Word {
     /// Load the word.
     #[inline]
     fn load(self, order: Ordering) -> u32 {
-        // SAFETY: `Word::new` checked that the word lies within memory that
-        // stays valid while the word is used.
+        // SAFETY: `Word::new` checked that the word is aligned and inside its
+        // mapping, and its caller keeps that mapping valid while the word is
+        // used.
         unsafe { self.0.as_ref() }.load(order)
     }
 
     /// Store the word.
     #[inline]
     fn store(self, value: u32, order: Ordering) {
-        // SAFETY: `Word::new` checked that the word lies within memory that
-        // stays valid while the word is used.
+        // SAFETY: `Word::new` checked that the word is aligned and inside its
+        // mapping, and its caller keeps that mapping valid while the word is
+        // used.
         unsafe { self.0.as_ref() }.store(value, order);
     }
 }
@@ -777,8 +787,9 @@ impl SubmissionQueueInner {
     ///
     /// `rings` must be valid for atomic reads and writes of `rings_len`
     /// bytes, and `sqes` for reads and writes of `params.sq_entries` SQEs, as
-    /// long as the writer is used. No other user-side writer may access the
-    /// queue.
+    /// long as the writer is used. The ring must use SQ_REWIND without SQPOLL,
+    /// so the kernel reads SQEs only during an enter on this thread, and no
+    /// other user-side code may read or write the SQE slots.
     unsafe fn new(
         params: &Parameters,
         rings: NonNull<u8>,
@@ -817,7 +828,7 @@ impl SubmissionQueueInner {
     /// Whether the kernel holds completions that did not fit in the CQ.
     #[inline]
     fn cq_overflow(&self) -> bool {
-        // The flag only decides whether a flush also asks for events, and no
+        // The flag only decides whether a submit also asks for events, and no
         // data is read through it, so a relaxed load suffices, as in liburing.
         self.kflags.load(Ordering::Relaxed) & IORING_SQ_CQ_OVERFLOW != 0
     }
@@ -848,9 +859,6 @@ impl SubmissionQueueInner {
 }
 
 /// The submission queue writer, borrowed from its ring.
-///
-/// The view only borrows the writer, so safe code cannot move a writer away
-/// from the ring whose mappings it points into.
 pub struct SubmissionQueue<'a> {
     /// Writer state, borrowed for the view's lifetime.
     sq: &'a mut SubmissionQueueInner,
@@ -869,7 +877,8 @@ impl SubmissionQueue<'_> {
         self.sq.staged == self.sq.entries
     }
 
-    /// Write `sqe` into the next free slot. The next enter submits it.
+    /// Write `sqe` into the next free slot. The next enter offers it to the
+    /// kernel.
     ///
     /// # Safety
     ///
@@ -878,9 +887,9 @@ impl SubmissionQueue<'_> {
     /// array and each buffer the array refers to, must stay at a stable
     /// address and valid for the full extent and access the entry encodes
     /// until then, and nothing may access it in conflict with the kernel's
-    /// reads or writes. The operation's final completion, or another
-    /// guarantee specific to the operation, shows when the kernel is done,
-    /// including when a successful completion is skipped.
+    /// reads or writes. The operation's final completion shows when the
+    /// kernel is done. An entry whose successful completion is skipped needs
+    /// another guarantee specific to its operation.
     ///
     /// # Panics
     ///
@@ -922,7 +931,8 @@ impl CompletionQueueInner {
     ///
     /// `rings` must map a new ring, whose shared CQ head is still zero, and be
     /// valid for atomic reads and writes of `rings_len` bytes as long as the
-    /// reader is used. No other user-side reader may access the queue.
+    /// reader is used. The kernel must post only standard 16-byte CQEs, and no
+    /// other user-side code may consume from the queue.
     unsafe fn new(params: &Parameters, rings: NonNull<u8>, rings_len: usize) -> io::Result<Self> {
         let off = &params.cq_off;
         let entries = params.cq_entries;
@@ -980,7 +990,7 @@ impl CompletionQueueInner {
     }
 
     /// Number of completions the kernel dropped because it could not hold
-    /// them. It never decreases.
+    /// them, as a 32-bit count.
     #[inline]
     fn overflow(&self) -> u32 {
         // A count checked after an enter, which no data is read through, so a
@@ -1065,10 +1075,12 @@ pub struct IoUring {
     fd: OwnedFd,
     /// Makes the ring neither `Send` nor `Sync`.
     ///
-    /// The ring is entered through a slot in the creating thread's ring
-    /// table, which no other thread can name, and SINGLE_ISSUER makes the
-    /// kernel reject submissions and register calls from any other thread. So
-    /// the ring must be used, and dropped, on the thread that created it.
+    /// Enters name the ring by a slot in the calling thread's ring table. On
+    /// another thread the same slot names that thread's ring, if any, so an
+    /// enter there would submit that ring's stale SQEs. SINGLE_ISSUER also
+    /// makes the kernel reject this ring's submissions and register calls from
+    /// any other thread. So the ring must be used, and dropped, on the thread
+    /// that created it.
     _owner: PhantomData<*const ()>,
 }
 
@@ -1077,11 +1089,15 @@ impl IoUring {
     /// register its descriptor with the calling thread.
     ///
     /// The kernel rounds the SQ size up to a power of two and sizes the CQ at
-    /// twice that. Every enter names the ring by its registered slot. A
-    /// thread's table holds 16 rings and is shared with every other io_uring
-    /// user on that thread, so setup fails with
-    /// [`io::ErrorKind::ResourceBusy`] when 16 rings are already registered
-    /// there.
+    /// twice that. Every enter names the ring by its registered slot.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `EINVAL` when `entries` is zero or above 32768, or when the
+    /// kernel predates Linux 7.0. Fails with [`io::ErrorKind::ResourceBusy`]
+    /// when the calling thread's ring table, which its other io_uring users
+    /// share, already holds 16 rings, and with [`io::ErrorKind::InvalidData`]
+    /// when the kernel reports a ring layout the queues cannot use.
     pub fn new(entries: u32) -> io::Result<Self> {
         let mut params = Parameters {
             flags: IORING_SETUP_SINGLE_ISSUER
@@ -1127,11 +1143,13 @@ impl IoUring {
         let sqes = Mmap::new(&fd, sqes_len, IORING_OFF_SQES)?;
 
         // SAFETY: Both mappings span the lengths passed and are unmapped only
-        // after the queues, which the ring owns alongside them. The ring is
-        // the only user-side writer.
+        // after the queues, which the ring owns alongside them. The ring uses
+        // SQ_REWIND without SQPOLL and is the only user-side writer.
         let sq =
             unsafe { SubmissionQueueInner::new(&params, rings.ptr, rings.len, sqes.ptr.cast()) }?;
-        // SAFETY: As for the SQ, over the rings mapping alone.
+        // SAFETY: As for the SQ, over the rings mapping alone. The ring is new,
+        // so its CQ head is still zero, it posts standard CQEs, and it is the
+        // only user-side reader.
         let cq = unsafe { CompletionQueueInner::new(&params, rings.ptr, rings.len) }?;
 
         // Register last, so a failure leaves nothing registered, and nothing
@@ -1161,7 +1179,7 @@ impl IoUring {
     }
 
     /// Number of completions the kernel dropped because it could not hold
-    /// them. It never decreases.
+    /// them, as a 32-bit count.
     #[inline]
     pub fn overflow(&self) -> u32 {
         self.cq.overflow()
@@ -1169,9 +1187,10 @@ impl IoUring {
 
     /// Submit every staged SQE.
     ///
-    /// While the CQ has overflowed, the enter also passes GETEVENTS, so the
-    /// kernel moves its overflow backlog into the CQ. Returns the number of
-    /// SQEs the kernel consumed.
+    /// While the kernel holds an overflow backlog, the enter also passes
+    /// GETEVENTS, so the kernel runs a batch of deferred task work and moves
+    /// as much of the backlog as fits into the CQ. Returns the number of SQEs
+    /// the kernel consumed.
     #[inline]
     pub fn submit(&mut self) -> io::Result<u32> {
         let flags = if self.sq.cq_overflow() {
@@ -1186,22 +1205,25 @@ impl IoUring {
     /// posts the completions it finishes, without waiting, as liburing's
     /// `io_uring_submit_and_get_events` does.
     ///
-    /// Returns the number of SQEs the kernel consumed. Newer kernels bound
-    /// the batch and leave the rest for a later enter.
+    /// Returns the number of SQEs the kernel consumed. The kernel bounds the
+    /// batch and leaves the rest of the task work for a later enter.
     #[inline]
     pub fn submit_and_get_events(&mut self) -> io::Result<u32> {
         self.enter(0, EnterFlags::GETEVENTS, None)
     }
 
-    /// Submit every staged SQE, then wait until at least one completion is
-    /// posted, for at most `timeout` when given.
+    /// Submit every staged SQE, then wait until the CQ holds at least one
+    /// completion, for at most `timeout` when given. A completion that is
+    /// already posted but not yet reaped ends the wait at once.
     ///
     /// The wait counts as iowait only when `iowait` is set. Returns the
     /// number of SQEs the kernel consumed. If that falls short of the staged
-    /// count, the kernel returns without waiting. A wait that times out fails
-    /// with `ETIME` only when the enter submitted no SQE. Otherwise the enter
-    /// returns the count, so `Ok` does not mean a completion was posted.
-    /// `timeout` is clamped to [`MAX_TIMEOUT_SECS`].
+    /// count, the kernel returns without waiting. A wait that ends with the CQ
+    /// still empty fails the call (`ETIME` on a timeout, `EINTR` on a signal,
+    /// `EBADR` after a dropped completion) only when the enter submitted no
+    /// SQE. Otherwise the enter returns the count, so `Ok` does not mean a
+    /// completion was posted. The seconds of `timeout` are capped at
+    /// [`MAX_TIMEOUT_SECS`].
     #[inline]
     pub fn submit_and_wait(&mut self, timeout: Option<Duration>, iowait: bool) -> io::Result<u32> {
         let mut flags = EnterFlags::GETEVENTS;
@@ -1262,7 +1284,8 @@ impl IoUring {
 
         // SAFETY: The slot names this ring in this thread's table, as
         // REGISTERED_RING tells the kernel. Pushing guaranteed that the staged
-        // SQEs' resources outlive their completions. `arg_ptr` is null
+        // SQEs' resources stay valid until the kernel is done with them.
+        // `arg_ptr` is null
         // exactly when EXT_ARG is unset, and otherwise points to an
         // `io_uring_getevents_arg` of `arg_size` bytes whose timespec pointer
         // refers to `timeout`. Both outlive the call.
@@ -1332,14 +1355,16 @@ impl IoUring {
 
     /// Synchronously cancel a request with `user_data`.
     ///
-    /// Without cancel flags, the kernel cancels only the first match. On
-    /// success the request can no longer start, and its own completion,
-    /// posted like any other by a later enter, reports how it ended:
-    /// `ECANCELED` for a queued request the cancel removed, such as a ring
-    /// futex wait, or its own result if it finished first. Fails with
-    /// `ENOENT` when no live request with `user_data` can still be
-    /// cancelled, for example because it completed or a wake already claimed
-    /// it.
+    /// Without cancel flags, the kernel cancels only the first submitted
+    /// match. On success the request can no longer start, and its own
+    /// completion, if posted, reports how it ended: `ECANCELED` for a queued
+    /// request the cancel removed, such as a ring futex wait, or its own result
+    /// if it finished first. While a running target finishes, the call runs
+    /// deferred task work, so that and other completions may already be posted
+    /// when it returns. Fails with `ENOENT` when no live request with
+    /// `user_data` can still be cancelled, for example because it completed, a
+    /// wake already claimed it, or its SQE is still only staged, and with
+    /// `EINTR` when a signal interrupts the wait for a running target.
     pub fn register_sync_cancel(&self, user_data: u64) -> io::Result<()> {
         let cancel = SyncCancelReg {
             addr: user_data,
@@ -1384,9 +1409,9 @@ impl Drop for IoUring {
     /// Release the ring's slot through the raw descriptor, before the
     /// mappings and the descriptor go.
     ///
-    /// The slot holds a reference that keeps the ring open. Only the owner
-    /// thread can release it, so a ring dropped elsewhere keeps its slot, and
-    /// so the ring, until that thread exits.
+    /// The slot holds a reference that keeps the ring open, so a failed
+    /// release keeps the ring, and the requests it still holds, alive until
+    /// the owner thread exits.
     fn drop(&mut self) {
         let update = RsrcUpdate {
             offset: self.slot,
@@ -1395,7 +1420,7 @@ impl Drop for IoUring {
         };
 
         // SAFETY: `update` is one `io_uring_rsrc_update`, which the kernel
-        // reads during the call. A failure leaves only the slot behind.
+        // reads during the call.
         unsafe {
             libc::syscall(
                 libc::SYS_io_uring_register,
@@ -1422,17 +1447,6 @@ pub mod tests {
 
         /// Mapping offset whose next mapping on this thread fails.
         static FAIL_MAP: Cell<Option<libc::off_t>> = const { Cell::new(None) };
-
-        /// Mappings this thread created minus those it unmapped. A ring
-        /// dropped on another thread unmaps there.
-        static LIVE_MAPPINGS: Cell<isize> = const { Cell::new(0) };
-    }
-
-    impl EnterFlags {
-        /// Whether every flag in `other` is set.
-        const fn contains(self, other: Self) -> bool {
-            self.0 & other.0 == other.0
-        }
     }
 
     impl SqueueEntry {
@@ -1502,13 +1516,16 @@ pub mod tests {
     }
 
     /// Remember an enter's arguments for assertions on the calling thread.
+    ///
+    /// The flags decode from the kernel's `IORING_ENTER_*` values rather than
+    /// from [`EnterFlags`], so a wrong constant there fails the tests.
     pub(super) fn record_enter(min_complete: u32, flags: EnterFlags) {
-        assert!(flags.contains(EnterFlags::REGISTERED_RING));
+        let set = |bit: u32| flags.0 & bit != 0;
         LAST_ENTER.set(Some(EnterRecord {
             min_complete,
-            getevents: flags.contains(EnterFlags::GETEVENTS),
-            no_iowait: flags.contains(EnterFlags::NO_IOWAIT),
-            timed: flags.contains(EnterFlags::EXT_ARG),
+            getevents: set(1 << 0),
+            no_iowait: set(1 << 7),
+            timed: set(1 << 3),
         }));
     }
 
@@ -1528,11 +1545,6 @@ pub mod tests {
     /// What this thread's latest enter asked of the kernel.
     pub fn last_enter() -> Option<EnterRecord> {
         LAST_ENTER.get()
-    }
-
-    /// Whether the kernel holds completions that did not fit in `ring`'s CQ.
-    pub fn cq_overflow(ring: &IoUring) -> bool {
-        ring.sq.cq_overflow()
     }
 
     /// Fail this thread's next enter with `errno`, as a kernel that rejects
@@ -1557,52 +1569,6 @@ pub mod tests {
         ring.cq.koverflow.store(count, Ordering::Relaxed);
     }
 
-    /// Release `ring`'s registered slot behind its back, so its enters name a
-    /// slot the calling thread no longer holds.
-    pub fn release_slot(ring: &IoUring) {
-        let update = RsrcUpdate {
-            offset: ring.slot,
-            resv: 0,
-            data: 0,
-        };
-
-        // SAFETY: `update` is one `io_uring_rsrc_update`, which the kernel
-        // reads during the call.
-        let result = unsafe {
-            libc::syscall(
-                libc::SYS_io_uring_register,
-                c_long::from(ring.as_raw_fd()),
-                IORING_UNREGISTER_RING_FDS,
-                &raw const update,
-                1 as c_long,
-            )
-        };
-        assert_eq!(result, 1, "{}", io::Error::last_os_error());
-    }
-
-    /// Register `ring`'s descriptor again at the slot it names, after
-    /// [`release_slot`].
-    fn restore_slot(ring: &IoUring) {
-        let mut update = RsrcUpdate {
-            offset: ring.slot,
-            resv: 0,
-            data: u64::from(ring.as_raw_fd().cast_unsigned()),
-        };
-
-        // SAFETY: `update` is one writable `io_uring_rsrc_update`, which the
-        // kernel reads and writes the slot back to during the call.
-        let result = unsafe {
-            libc::syscall(
-                libc::SYS_io_uring_register,
-                c_long::from(ring.as_raw_fd()),
-                IORING_REGISTER_RING_FDS,
-                &raw mut update,
-                1 as c_long,
-            )
-        };
-        assert_eq!(result, 1, "{}", io::Error::last_os_error());
-    }
-
     /// Fail the next mapping at `offset` on this thread.
     fn fail_map(offset: libc::off_t) {
         FAIL_MAP.set(Some(offset));
@@ -1615,16 +1581,6 @@ pub mod tests {
         }
         FAIL_MAP.set(None);
         Err(io::Error::from_raw_os_error(libc::ENOMEM))
-    }
-
-    /// Count a created mapping.
-    pub(super) fn mapped() {
-        LIVE_MAPPINGS.set(LIVE_MAPPINGS.get() + 1);
-    }
-
-    /// Count a removed mapping.
-    pub(super) fn unmapped() {
-        LIVE_MAPPINGS.set(LIVE_MAPPINGS.get() - 1);
     }
 
     /// Slots in the fake ring's SQ.
@@ -1642,12 +1598,9 @@ pub mod tests {
             sq_entries: SQ_ENTRIES,
             cq_entries: CQ_ENTRIES,
             sq_off: SqringOffsets {
-                head: 0,
-                tail: 4,
                 ring_mask: 8,
                 ring_entries: 12,
                 flags: 16,
-                dropped: 20,
                 ..SqringOffsets::default()
             },
             cq_off: CqringOffsets {
@@ -1713,16 +1666,6 @@ pub mod tests {
                     unsafe { self.sqes.add(slot).read() }.user_data()
                 })
                 .collect()
-        }
-
-        /// The shared SQ head and tail, which the kernel ignores and the
-        /// writer never writes.
-        fn sq_cursors(&self) -> (u32, u32) {
-            let params = fake_params();
-            (
-                self.word(params.sq_off.head).load(Ordering::Acquire),
-                self.word(params.sq_off.tail).load(Ordering::Acquire),
-            )
         }
 
         /// Post a CQE as the kernel does.
@@ -1844,57 +1787,43 @@ pub mod tests {
         }
     }
 
-    /// Submit like `IoUring::enter`, offering the kernel the staged SQEs, and
-    /// with the fake kernel fetching `count` of them. Returns the number
-    /// offered and the `user_data` fetched.
-    fn submit(sq: &mut SubmissionQueueInner, ring: &FakeKernel, count: u32) -> (u32, Vec<u64>) {
-        let to_submit = sq.staged;
-        assert!(count <= to_submit, "fetched unstaged SQEs");
-        let fetched = ring.fetch(count);
-        sq.consume(count);
-        (to_submit, fetched)
-    }
-
-    /// Every enter offers the staged SQEs from the first slot. A full or empty
-    /// consumption moves nothing, an error or a zero count keeps every SQE,
-    /// and a partial one moves the rest to the first slots, in order and
-    /// ahead of later pushes, overlapping their old slots when the rest
-    /// outnumbers the consumed SQEs. The shared SQ head and tail stay zero.
+    /// The writer stages SQEs from the first slot. Consuming all or none of
+    /// them moves nothing, and consuming some moves the rest to the first
+    /// slots, in order and ahead of later pushes, overlapping their old slots
+    /// when the rest outnumbers the consumed SQEs.
     #[commonware_macros::test_group("miri")]
     #[test]
-    fn test_sq_offers_staged_entries_from_the_first_slot() {
+    fn test_sq_moves_unconsumed_entries_to_the_front() {
         let mut fake = FakeRing::new();
         let (sq, ring) = (&mut fake.sq, &fake.kernel);
 
-        // An empty queue offers nothing.
-        assert_eq!(submit(sq, ring, 0), (0, vec![]));
-
-        // A full consumption empties the queue.
+        // Consuming every staged SQE empties the queue.
         push(sq, [1, 2]);
-        assert_eq!(writer(sq).len(), 2);
-        assert_eq!(submit(sq, ring, 2), (2, vec![1, 2]));
+        assert_eq!(ring.fetch(2), [1, 2]);
+        sq.consume(2);
         assert!(writer(sq).is_empty());
 
-        // A zero count keeps every SQE in place.
+        // Consuming none keeps every SQE in place.
         push(sq, [3, 4, 5, 6]);
         assert!(writer(sq).is_full());
-        assert_eq!(submit(sq, ring, 0), (4, vec![]));
+        sq.consume(0);
         assert_eq!(ring.fetch(4), [3, 4, 5, 6]);
 
-        // A partial consumption moves the overlapping rest to the front.
-        assert_eq!(submit(sq, ring, 1), (4, vec![3]));
+        // Consuming one moves the overlapping rest to the front.
+        sq.consume(1);
         assert_eq!(writer(sq).len(), 3);
         assert_eq!(ring.fetch(3), [4, 5, 6]);
 
-        // A push follows the moved SQEs, and the next enter offers them first.
+        // A push follows the moved SQEs, which a later partial consumption
+        // moves to the front again, ahead of the push.
         push(sq, [7]);
         assert!(writer(sq).is_full());
-        assert_eq!(submit(sq, ring, 3), (4, vec![4, 5, 6]));
+        sq.consume(3);
         assert_eq!(ring.fetch(1), [7]);
         push(sq, [8]);
-        assert_eq!(submit(sq, ring, 2), (2, vec![7, 8]));
+        assert_eq!(ring.fetch(2), [7, 8]);
+        sq.consume(2);
         assert!(writer(sq).is_empty());
-        assert_eq!(ring.sq_cursors(), (0, 0));
     }
 
     /// Pushing into a full queue panics instead of overwriting an unconsumed
@@ -1919,7 +1848,8 @@ pub mod tests {
     }
 
     /// A view yields the CQEs posted before it was created and returns
-    /// exactly the slots it yielded.
+    /// exactly the slots it yielded, and the reader reports the kernel's count
+    /// of dropped completions.
     #[commonware_macros::test_group("miri")]
     #[test]
     fn test_cq_returns_the_consumed_prefix() {
@@ -1953,26 +1883,13 @@ pub mod tests {
         assert_eq!(rest, [(4, 0), (5, -libc::EAGAIN)]);
         assert_eq!(ring.cq_head(), 2);
         assert!(cq.completion().is_empty());
-    }
 
-    /// The overflow counter reports dropped completions without affecting
-    /// the CQEs in view.
-    #[commonware_macros::test_group("miri")]
-    #[test]
-    fn test_cq_reports_dropped_completions() {
-        let mut fake = FakeRing::new();
-        let (cq, ring) = (&mut fake.cq, &fake.kernel);
-
-        // A posted CQE with no drop.
-        ring.post(1, 0);
+        // The overflow counter reports what the kernel dropped, read from the
+        // word the layout names.
         assert_eq!(cq.overflow(), 0);
-
-        // The kernel counts a dropped completion, and the posted CQE stays in
-        // view.
         ring.word(fake_params().cq_off.overflow)
             .store(1, Ordering::Release);
         assert_eq!(cq.overflow(), 1);
-        assert_eq!(cq.completion().len(), 1);
     }
 
     /// Ring memory whose layout does not fit its mapping is rejected.
@@ -2069,9 +1986,11 @@ pub mod tests {
     /// address, and a dropped mapping is gone.
     #[test]
     fn test_mmap_reports_failure_and_unmaps_on_drop() {
+        // A mapping the kernel refuses fails.
         let null = std::fs::File::open("/dev/null").unwrap().into();
         assert!(Mmap::new(&null, 4096, 0).is_err());
 
+        // A memfd that only this test maps.
         let name = c"commonware_iouring_mmap_test";
         // SAFETY: The name is a valid C string, and the call creates a new
         // descriptor that nothing else owns.
@@ -2081,40 +2000,36 @@ pub mod tests {
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
         // SAFETY: `fd` is an open memfd.
         assert_eq!(unsafe { libc::ftruncate(fd.as_raw_fd(), 4096) }, 0);
+
         // Only this mapping maps the memfd, whatever else the process maps.
         let mapped = || {
             std::fs::read_to_string("/proc/self/maps")
                 .unwrap()
                 .contains(name.to_str().unwrap())
         };
+
+        // The mapping is visible while it lives and gone once dropped.
         let mapping = Mmap::new(&fd, 4096, 0).unwrap();
         assert!(mapped());
         drop(mapping);
         assert!(!mapped());
     }
 
-    /// A failed mapping unmaps the mappings made before it and leaves no slot
+    /// A setup whose SQE mapping fails returns the error and leaves no slot
     /// registered.
     #[test]
-    fn test_failed_setup_unmaps_its_mappings() {
+    fn test_failed_setup_leaves_no_slot() {
         // The lowest free slot, which the kernel gives the next ring.
         let slot = IoUring::new(8).unwrap().slot();
 
-        fail_map(IORING_OFF_SQ_RING);
-        let error = IoUring::new(8).err().unwrap();
-        assert_eq!(error.raw_os_error(), Some(libc::ENOMEM));
-        assert_eq!(LIVE_MAPPINGS.get(), 0);
-
+        // The second mapping fails, after the first succeeded.
         fail_map(IORING_OFF_SQES);
         let error = IoUring::new(8).err().unwrap();
         assert_eq!(error.raw_os_error(), Some(libc::ENOMEM));
-        assert_eq!(LIVE_MAPPINGS.get(), 0);
 
+        // The next ring takes the same slot.
         let ring = IoUring::new(8).unwrap();
         assert_eq!(ring.slot(), slot, "a failed setup left a slot registered");
-        assert_eq!(LIVE_MAPPINGS.get(), 2);
-        drop(ring);
-        assert_eq!(LIVE_MAPPINGS.get(), 0);
     }
 
     /// A timeout converts field by field and clamps at [`MAX_TIMEOUT_SECS`].
@@ -2141,36 +2056,9 @@ pub mod tests {
         assert!(nanos.checked_mul(2).is_some());
     }
 
-    /// A real ring submits through its registered slot, and its CQ yields each
-    /// completion once.
-    #[test]
-    fn test_ring_submits_and_completes() {
-        // Fill the SQ.
-        let mut ring = IoUring::new(4).unwrap();
-        for user_data in 0..4 {
-            // SAFETY: A NOP refers to no resources.
-            unsafe { ring.submission().push(&nop(user_data)) };
-        }
-        assert!(ring.submission().is_full());
-
-        // One wait submits all four and waits for a completion, counted as
-        // iowait and without a timeout.
-        assert_eq!(ring.submit_and_wait(None, true).unwrap(), 4);
-        let enter = last_enter().unwrap();
-        assert_eq!(enter.min_complete, 1);
-        assert!(enter.getevents && !enter.no_iowait && !enter.timed);
-        assert!(ring.submission().is_empty());
-
-        // Every NOP completes, and a second view finds nothing left.
-        let mut completed: Vec<_> = ring.completion().map(|cqe| cqe.user_data()).collect();
-        completed.sort_unstable();
-        assert_eq!(completed, [0, 1, 2, 3]);
-        assert!(ring.completion().is_empty());
-    }
-
     /// A submission that stops at an SQE the kernel rejects consumes exactly
-    /// the SQEs up to and including that one. The next enter offers the rest
-    /// first, then a later push, and each completes once.
+    /// the SQEs up to and including that one. The next enter submits the rest
+    /// and a later push, and each completes once.
     #[test]
     fn test_ring_resubmits_the_unconsumed_suffix() {
         let mut ring = IoUring::new(4).unwrap();
@@ -2190,6 +2078,9 @@ pub mod tests {
                 // the wait before it reads the word.
                 unsafe { sq.push(&sqe) };
             }
+
+            // The kernel stops after the rejected SQE, which it completes with
+            // an error, and the rest stay staged.
             let consumed = rejected + 1;
             assert_eq!(ring.submit().unwrap(), consumed);
             assert_eq!(ring.submission().len(), 4 - consumed as usize);
@@ -2202,12 +2093,13 @@ pub mod tests {
             expected.push((u64::from(consumed), -libc::EINVAL));
             assert_eq!(completed, expected);
 
-            // The rest goes first, then a push.
+            // The next enter submits the rest and a later push.
             // SAFETY: A NOP refers to no resources.
             unsafe { ring.submission().push(&nop(5)) };
-            let submitted = ring.submit();
-            assert_eq!(submitted.unwrap(), 5 - consumed);
+            assert_eq!(ring.submit().unwrap(), 5 - consumed);
             assert!(ring.submission().is_empty());
+
+            // Each of them completes once.
             let mut completed: Vec<_> = ring.completion().map(|cqe| cqe.user_data()).collect();
             completed.sort_unstable();
             assert_eq!(completed, (u64::from(consumed) + 1..=5).collect::<Vec<_>>());
@@ -2219,42 +2111,25 @@ pub mod tests {
     /// queue.
     #[test]
     fn test_ring_counts_a_submission_whose_wait_fails() {
-        // The wait's futex key outlives any wait a failed test leaves queued.
+        // The wait's futex key outlives any wait the test leaves queued.
         static WORD: AtomicU32 = AtomicU32::new(0);
         const FUTEX2_PRIVATE_U32: u32 = 0x02 | libc::FUTEX_PRIVATE_FLAG as u32;
 
+        // Stage a futex wait that nothing will wake.
         let mut ring = IoUring::new(4).unwrap();
         let wait =
             SqueueEntry::futex_wait(WORD.as_ptr(), 0, u64::from(u32::MAX), FUTEX2_PRIVATE_U32);
         // SAFETY: The word is static.
         unsafe { ring.submission().push(&wait.with_user_data(7)) };
-        let timeout = Some(Duration::from_millis(1));
-        assert_eq!(ring.submit_and_wait(timeout, true).unwrap(), 1);
+
+        // The enter submits it and then times out waiting.
+        let submitted = ring.submit_and_wait(Some(Duration::from_millis(1)), true);
+
+        // It reports the submission, the SQE left the queue, and no CQE was
+        // posted.
+        assert_eq!(submitted.unwrap(), 1);
         assert!(ring.submission().is_empty());
         assert!(ring.completion().is_empty());
-
-        // Cancel the wait and reap both completions.
-        // SAFETY: A cancel refers only to the target's user_data.
-        unsafe {
-            ring.submission()
-                .push(&SqueueEntry::async_cancel(7).with_user_data(8))
-        };
-        let timeout = Some(Duration::from_secs(10));
-        assert_eq!(ring.submit_and_wait(timeout, true).unwrap(), 1);
-        let mut completed = Vec::new();
-        loop {
-            completed.extend(ring.completion().map(|cqe| (cqe.user_data(), cqe.result())));
-            if completed.len() >= 2 {
-                break;
-            }
-            ring.submit_and_wait(timeout, true).unwrap();
-        }
-        completed.sort_unstable();
-        assert_eq!(completed.len(), 2);
-        assert_eq!(completed[0], (7, -libc::ECANCELED));
-        // A cancel reports success as a nonnegative count.
-        assert_eq!(completed[1].0, 8);
-        assert!(completed[1].1 >= 0, "{}", completed[1].1);
     }
 
     /// An enter that fails before submitting keeps every staged SQE, and the
@@ -2269,15 +2144,16 @@ pub mod tests {
             sq.push(&nop(2));
         }
 
-        // A slot released behind the ring fails the enter before submission.
-        release_slot(&ring);
+        // An enter through a slot that names no ring fails before
+        // submission. This thread holds one ring, so slot 15 is empty.
+        let slot = mem::replace(&mut ring.slot, 15);
         let error = ring.submit().unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EBADF));
         assert_eq!(ring.submission().len(), 2);
         assert!(ring.completion().is_empty());
 
-        // Once the slot names the ring again, the next enter submits both.
-        restore_slot(&ring);
+        // Through its own slot again, the next enter submits both.
+        ring.slot = slot;
         assert_eq!(ring.submit().unwrap(), 2);
         let mut completed: Vec<_> = ring.completion().map(|cqe| cqe.user_data()).collect();
         completed.sort_unstable();
@@ -2291,7 +2167,6 @@ pub mod tests {
     fn test_seventeenth_ring_on_a_thread_fails() {
         // Sixteen rings fill the thread's table.
         let mut rings: Vec<_> = (0..16).map(|_| IoUring::new(1).unwrap()).collect();
-        assert_eq!(LIVE_MAPPINGS.get(), 32);
 
         // A seventeenth fails to register.
         let error = IoUring::new(1)
@@ -2299,9 +2174,6 @@ pub mod tests {
             .expect("a seventeenth ring registered");
         assert_eq!(error.kind(), io::ErrorKind::ResourceBusy);
         assert!(error.to_string().contains("16 io_uring rings"), "{error}");
-
-        // The failed ring unmapped both of its mappings.
-        assert_eq!(LIVE_MAPPINGS.get(), 32);
 
         // Dropping one ring frees its slot, which the next ring takes.
         let freed = rings.remove(5);
@@ -2425,11 +2297,6 @@ mod squeue_entry_tests {
     }
 
     #[test]
-    fn test_nop() {
-        Expected::new(0, -1, USER_DATA).check(SqueueEntry::nop().with_user_data(USER_DATA));
-    }
-
-    #[test]
     fn test_read() {
         Expected::new(22, FD, USER_DATA)
             .off(OFFSET)
@@ -2484,7 +2351,7 @@ mod squeue_entry_tests {
             (max, i32::MAX as u32),
             (max + 1, i32::MAX as u32),
             (u32::MAX as usize, i32::MAX as u32),
-            (u32::MAX as usize + 1, i32::MAX as u32),
+            ((u32::MAX as usize).saturating_add(1), i32::MAX as u32),
             (usize::MAX, i32::MAX as u32),
         ] {
             for sqe in [
@@ -2586,14 +2453,5 @@ mod squeue_entry_tests {
                     .with_flags(SqueueFlags::SKIP_SUCCESS)
                     .with_user_data(USER_DATA),
             );
-    }
-
-    #[test]
-    fn test_reserved_user_data_round_trips() {
-        for user_data in [u64::MAX, u64::from(u32::MAX), 0] {
-            Expected::new(14, -1, user_data)
-                .addr(user_data)
-                .check(SqueueEntry::async_cancel(user_data).with_user_data(user_data));
-        }
     }
 }

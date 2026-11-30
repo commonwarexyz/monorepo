@@ -2174,14 +2174,20 @@ mod tests {
                 Cache::Enabled,
             );
 
-            // A signed CQE cannot report the entire u32-sized prefix at once.
+            // Each write submits at most i32::MAX bytes, then advances to the
+            // remaining suffix.
             for _ in 0..2 {
-                assert_eq!(write.build_sqe().opcode(), SqueueEntry::WRITE);
+                let sqe = write.build_sqe();
+                assert_eq!(
+                    (sqe.opcode(), sqe.len()),
+                    (SqueueEntry::WRITE, i32::MAX as u32)
+                );
                 assert!(write.on_cqe(ACTIVE, i32::MAX).is_none());
             }
 
             assert_eq!(write.write.remaining_len(), 2);
-            assert_eq!(write.build_sqe().opcode(), SqueueEntry::WRITE);
+            let sqe = write.build_sqe();
+            assert_eq!((sqe.opcode(), sqe.len()), (SqueueEntry::WRITE, 2));
             let mut result = write.on_cqe(ACTIVE, 2);
             assert_eq!(write.offset, 17 + len as u64);
             assert!(write.write.is_complete());
