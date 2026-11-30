@@ -167,7 +167,6 @@ use std::num::Saturating;
 const DIVISOR: usize = 1000;
 const ADD_BYTES_COEFFS: [Saturating<usize>; 3] =
     [Saturating(100), Saturating(1000), Saturating(8000)];
-const MODIFY_PREFIX_NUMERATOR: usize = 100;
 const COPY_PORTION_NUMERATOR: usize = 50;
 
 /// The words that open a sample, where a test makes its first choices, such as which operation
@@ -177,7 +176,7 @@ const COPY_PORTION_NUMERATOR: usize = 50;
 const HEAD_STEPS: [u32; 2] = [0x9E37_79B9, 0xBB67_AE85];
 const HEAD_BYTES: usize = 4 * HEAD_STEPS.len();
 
-const STRATEGY_WEIGHTS: [u32; 4] = [200, 20, 10, 50];
+const STRATEGY_WEIGHTS: [u32; 3] = [20, 10, 50];
 
 /// Samples grow past this size only when a case reports that it ran out of data.
 const MAX_BUF_SIZE: usize = 1 << 13;
@@ -248,16 +247,9 @@ impl Sampler {
             let more = ADD_BYTES_COEFFS[0] * size * size
                 + ADD_BYTES_COEFFS[1] * size
                 + ADD_BYTES_COEFFS[2];
-            self.resize(self.buf.len() + more.0 / DIVISOR);
+            self.buf.resize(self.buf.len() + more.0 / DIVISOR, 0);
         }
         self.full = true;
-    }
-
-    /// Truncates the sample, or extends it with random bytes.
-    fn resize(&mut self, len: usize) {
-        let kept = self.buf.len().min(len);
-        self.buf.resize(len, 0);
-        self.rng.fill_bytes(&mut self.buf[kept..]);
     }
 
     fn new(branch: Branch) -> Self {
@@ -267,13 +259,6 @@ impl Sampler {
     fn switch(&mut self, branch: Branch) {
         let buf = std::mem::take(&mut self.buf);
         *self = Self::new_with_buf(branch, buf)
-    }
-
-    fn strategy_modify_prefix(&mut self) {
-        let prefix_len = self.buf.len() * MODIFY_PREFIX_NUMERATOR / DIVISOR;
-        if prefix_len > HEAD_BYTES {
-            self.rng.fill_bytes(&mut self.buf[HEAD_BYTES..prefix_len]);
-        }
     }
 
     fn strategy_copy_portion(&mut self) {
@@ -312,19 +297,9 @@ impl Sampler {
     }
 
     fn pick_strategy(&mut self) -> u32 {
-        let mut weights = STRATEGY_WEIGHTS;
-
-        // If buffer is small, favor modify_prefix more
-        if self.buf.len() <= 16 {
-            weights[0] = weights[0].saturating_mul(2);
-        }
-
-        let total: u32 = weights.iter().sum();
-        if total == 0 {
-            return 0; // Fallback to modify_prefix
-        }
+        let total: u32 = STRATEGY_WEIGHTS.iter().sum();
         let mut choice = self.rng.next_u32() % total;
-        for (i, &w) in weights.iter().enumerate() {
+        for (i, &w) in STRATEGY_WEIGHTS.iter().enumerate() {
             if choice < w {
                 return i as u32;
             }
@@ -350,20 +325,21 @@ impl Sampler {
             let max = MAX_BUF_SIZE >> (self.rng.next_u32() % (MAX_BUF_SIZE.ilog2() - 2));
             self.rng.next_u32() as usize % (max + 1)
         };
-        let fresh = self.buf.is_empty();
-        self.resize(len);
+        self.buf.resize(len, 0);
+        self.rng.fill_bytes(&mut self.buf);
         self.write_head();
-        if !fresh {
+        // Half of the samples stay random. The others are edited, once or more, to hold what
+        // random bytes seldom do.
+        while self.rng.next_u32() % 2 == 1 {
             match self.pick_strategy() {
-                0 => self.strategy_modify_prefix(),
-                1 => self.strategy_copy_portion(),
-                2 => self.strategy_clear_non_prefix(),
+                0 => self.strategy_copy_portion(),
+                1 => self.strategy_clear_non_prefix(),
                 _ => self.strategy_arithmetic_non_prefix(),
             }
-            // A sample that starts with all that the last case read would repeat that case.
-            while !self.last.is_empty() && self.buf.starts_with(&self.last) {
-                self.write_head();
-            }
+        }
+        // A sample that starts with all that the last case read would repeat that case.
+        while !self.last.is_empty() && self.buf.starts_with(&self.last) {
+            self.write_head();
         }
 
         Some(self.buf.as_slice())
@@ -617,6 +593,23 @@ mod tests {
                     assert_eq!(popped, model.pop_front());
                 }
             }
+            Ok(())
+        });
+        assert!(
+            found >= SEEDS * 3 / 4,
+            "found with {found} of {SEEDS} seeds"
+        );
+    }
+
+    /// One byte of those a test draws has to take one value: the first of a kilobyte, one in the
+    /// middle, or the last.
+    ///
+    /// Random data finds this within 1024 cases 49 times in 50: what is measured is whether what a
+    /// case reads varies from case to case all the way to its end.
+    #[rstest]
+    fn search_needle(#[values(0, 512, 1023)] offset: usize) {
+        let found = found(1024, |u| {
+            assert_ne!(u.bytes(1024)?[offset], 42);
             Ok(())
         });
         assert!(
