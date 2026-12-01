@@ -14,6 +14,30 @@
 )]
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
 
+// The monorepo compiles `WIP` items by default and marks its builds as requiring a stability cfg
+// (see `.cargo/config.toml`). Flags that replace the configured ones would silently skip `WIP`
+// code, so a marked build that selects no level is rejected.
+#[cfg(all(
+    commonware_stability_required,
+    not(any(
+        commonware_stability_WIP,
+        commonware_stability_ALPHA,
+        commonware_stability_BETA,
+        commonware_stability_GAMMA,
+        commonware_stability_DELTA,
+        commonware_stability_EPSILON,
+        commonware_stability_RESERVED
+    ))
+))]
+compile_error!(concat!(
+    "a stability cfg must be set when building in the monorepo\n",
+    "\n",
+    "RUSTFLAGS, RUSTDOCFLAGS or target rustflags replaced the flags in `.cargo/config.toml`.\n",
+    "Add one of these to the flags you set:\n",
+    "  --cfg commonware_stability_WIP    compiles everything (the default here)\n",
+    "  --cfg commonware_stability_ALPHA  compiles what consumers get",
+));
+
 /// Heap-allocate an async function's state machine.
 ///
 /// An async function's future embeds every nested future and all locals held

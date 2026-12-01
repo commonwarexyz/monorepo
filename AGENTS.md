@@ -19,7 +19,8 @@ Commonware is a Rust workspace of high-performance distributed-systems primitive
 
 All public APIs need a stability annotation. Use `#[stability(LEVEL)]`, `stability_scope!`, or `stability_mod!`; exported macros require the manual `cfg(not(any(..., commonware_stability_RESERVED)))` form (`WIP` also requires `commonware_stability_WIP`).
 
-- `WIP` sits below `ALPHA`. `WIP` items compile only when `commonware_stability_WIP` is set, which `.cargo/config.toml` does for builds inside the monorepo. Builds with no stability cfg, like consumers', get `ALPHA` and above. Anything that overrides `RUSTFLAGS`/`RUSTDOCFLAGS` (or `CARGO_TARGET_*_RUSTFLAGS`) must also pass that cfg.
+- New code is `ALPHA` unless a maintainer asks for `WIP`. A normal build leaves `WIP` out, but builds, tests, and docs run inside this repository include it.
+- If you set compiler flags yourself, Cargo drops the repository's stability flag, so add `--cfg commonware_stability_WIP` to keep `WIP` or `--cfg commonware_stability_ALPHA` to build what users get.
 - At WIP and ALPHA, breaking API, wire, and storage changes are allowed. Do not add compatibility shims.
 - At BETA and above, wire and storage changes require a migration path.
 - Run `just check-stability` and, when useful, `just unstable-public` after changing public APIs.

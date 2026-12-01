@@ -235,21 +235,3 @@ fn test_alpha_is_default() {
     ));
     assert_eq!(ALPHA_ITEM_COMPILED, expected);
 }
-
-// The monorepo enables `WIP` in `.cargo/config.toml`. A job that overrides `RUSTFLAGS` without
-// `--cfg commonware_stability_WIP` silently drops `WIP` code (and its tests), so fail loudly.
-#[cfg(not(any(
-    commonware_stability_ALPHA,
-    commonware_stability_BETA,
-    commonware_stability_GAMMA,
-    commonware_stability_DELTA,
-    commonware_stability_EPSILON,
-    commonware_stability_RESERVED
-)))]
-#[test]
-fn test_workspace_compiles_wip_by_default() {
-    assert!(
-        std::hint::black_box(WIP_ITEM_COMPILED && WIP_SCOPE_COMPILED),
-        "WIP is not compiled; add `--cfg commonware_stability_WIP` to RUSTFLAGS/RUSTDOCFLAGS"
-    );
-}

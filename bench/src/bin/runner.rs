@@ -13,11 +13,16 @@ use std::{
     process::{Command, Stdio},
 };
 
+/// File that collects the raw gungraun output of every benchmark.
 const RAW_OUTPUT: &str = "gungraun-output.jsonl";
+
+/// File that benchmarks write their custom metrics to.
 const CUSTOM_OUTPUT: &str = "commonware-bench-metrics.jsonl";
-// Setting `RUSTFLAGS` overrides `.cargo/config.toml`, so a tracker built inside the monorepo
-// (where that config enables `WIP`) must forward the `WIP` cfg itself. A tracker built elsewhere
-// must not, or it would compile `WIP` code in the commonware dependencies of external projects.
+
+/// Flags the tracker passes to benchmark builds through `RUSTFLAGS`.
+///
+/// `RUSTFLAGS` replaces the rustflags in `.cargo/config.toml`, so a tracker built with `WIP`
+/// passes it on. A tracker built without it leaves `WIP` off.
 const BENCHMARK_TRACKING_CFG: &str = if cfg!(commonware_stability_WIP) {
     "--cfg benchmark_tracking --cfg commonware_stability_WIP"
 } else {

@@ -10,6 +10,10 @@ permissions:
 jobs:
   All:
     runs-on: ubuntu-latest
+    # Verify each package in the view consumers build. RUSTFLAGS replaces the rustflags in
+    # .cargo/config.toml, which would otherwise let a package that depends on WIP code pass.
+    env:
+      RUSTFLAGS: --cfg commonware_stability_ALPHA
     steps:
     - name: Checkout repository
       uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
