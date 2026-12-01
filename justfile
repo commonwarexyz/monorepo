@@ -290,45 +290,29 @@ _conformance-fixtures mode *args='':
 unstable-public *args='':
     NIGHTLY_VERSION="{{ env_nightly_version }}" ./scripts/find_unstable_public.sh {{ args }}
 
-# Check stability builds. Optionally specify level (0-5 or WIP/ALPHA/BETA/GAMMA/DELTA/EPSILON) and/or crate (-p <crate>).
-# The monorepo compiles WIP by default (see .cargo/config.toml); selecting a level here overrides it. ALPHA
-# matches the build consumers get with no stability cfg.
-# Examples: just check-stability, just check-stability 3, just check-stability DELTA, just check-stability GAMMA -p commonware-cryptography
+# Check stability builds. Optionally specify level (WIP/ALPHA/BETA/GAMMA/DELTA/EPSILON) and/or crate (-p <crate>).
+# The monorepo compiles WIP by default (see .cargo/config.toml). Each check replaces that default with its
+# level, so ALPHA matches the build consumers get with no stability cfg.
+# Examples: just check-stability, just check-stability DELTA, just check-stability GAMMA -p commonware-cryptography
 check-stability *args='':
     #!/usr/bin/env bash
     all_args="{{ args }}"
     level=""
-    extra_args=""
+    extra_args="$all_args"
     # Build exclude flags from shared config
     source scripts/stability_helpers.sh
     excludes=$(stability_exclude_flags)
-    # Level names in order (index 0-5)
+    # Level names in order of increasing stability
     LEVEL_NAMES=(WIP ALPHA BETA GAMMA DELTA EPSILON)
-    # Convert name to index by iterating the array
-    name_to_num() {
-        for i in "${!LEVEL_NAMES[@]}"; do
-            if [ "${LEVEL_NAMES[$i]}" = "$1" ]; then
-                echo "$i"
-                return
-            fi
-        done
-    }
-    # Check if first arg is a level (number 0-5 or name)
+    # Check if first arg is a level name
     first_arg="${all_args%% *}"
-    if [[ "$first_arg" =~ ^[0-5]$ ]]; then
-        level="$first_arg"
-        extra_args="${all_args#* }"
-        if [ "$extra_args" = "$first_arg" ]; then extra_args=""; fi
-    else
-        num=$(name_to_num "$first_arg")
-        if [ -n "$num" ]; then
-            level="$num"
+    for name in "${LEVEL_NAMES[@]}"; do
+        if [ "$name" = "$first_arg" ]; then
+            level="$name"
             extra_args="${all_args#* }"
             if [ "$extra_args" = "$first_arg" ]; then extra_args=""; fi
-        else
-            extra_args="$all_args"
         fi
-    fi
+    done
     # Create level-specific wrapper symlinks so Cargo sees different fingerprints
     mkdir -p target/stability-wrappers
     for name in "${LEVEL_NAMES[@]}"; do
@@ -347,6 +331,6 @@ check-stability *args='':
         echo "Checking for unmarked public items..."
         ./scripts/find_unstable_public.sh $extra_args
     else
-        echo "Checking commonware_stability_${LEVEL_NAMES[$level]}..."
-        COMMONWARE_STABILITY_LEVEL="${LEVEL_NAMES[$level]}" RUSTC_WRAPPER="" RUSTC_WORKSPACE_WRAPPER="target/stability-wrappers/wrapper_${LEVEL_NAMES[$level]}" cargo check --workspace --lib $excludes $extra_args
+        echo "Checking commonware_stability_${level}..."
+        COMMONWARE_STABILITY_LEVEL="${level}" RUSTC_WRAPPER="" RUSTC_WORKSPACE_WRAPPER="target/stability-wrappers/wrapper_${level}" cargo check --workspace --lib $excludes $extra_args
     fi

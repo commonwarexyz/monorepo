@@ -818,8 +818,11 @@ jobs:
           tool: just@1.43.0,cargo-hack@0.6.43
       - name: Print Rust version
         run: rustc --version
+      # RUSTFLAGS replaces the rustflags in .cargo/config.toml. The msrv toolchain selects ALPHA,
+      # the view consumers build, so code at ALPHA or above that depends on WIP fails here under
+      # every feature set. The other toolchains keep the monorepo's WIP view.
       - name: Check feature powerset
-        run: RUSTFLAGS="-D warnings --cfg commonware_stability_WIP" just hack ${{ matrix.partition.args }} check
+        run: RUSTFLAGS="-D warnings --cfg commonware_stability_${{ matrix.toolchain == 'msrv' && 'ALPHA' || 'WIP' }}" just hack ${{ matrix.partition.args }} check
       - name: Report nightly failure
         if: failure() && matrix.toolchain == 'nightly'
         run: |
