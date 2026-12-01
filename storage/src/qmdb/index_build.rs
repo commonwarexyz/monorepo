@@ -938,8 +938,11 @@ where
         .await?;
     pin_mut!(stream);
     while let Some(batch) = stream.next().await {
-        for (loc, op) in batch? {
-            visitor.visit(&op);
+        let batch = batch?;
+
+        // Borrow each operation where the decoder wrote it, rather than moving it out of the batch.
+        for (loc, op) in (batch.start..).zip(&batch.items) {
+            visitor.visit(op);
             if loc < layout.floor {
                 continue;
             }
