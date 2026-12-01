@@ -17,9 +17,11 @@ Commonware is a Rust workspace of high-performance distributed-systems primitive
 
 ## Public API and compatibility
 
-All public APIs need a stability annotation. Use `#[stability(LEVEL)]`, `stability_scope!`, or `stability_mod!`; exported macros require the manual `cfg(not(any(..., commonware_stability_RESERVED)))` form.
+All public APIs need a stability annotation. Use `#[stability(LEVEL)]`, `stability_scope!`, or `stability_mod!`; exported macros require the manual `cfg(not(any(..., commonware_stability_RESERVED)))` form (`WIP` also requires `commonware_stability_WIP`).
 
-- At ALPHA, breaking API, wire, and storage changes are allowed. Do not add compatibility shims.
+- New code is `ALPHA` unless a maintainer asks for `WIP`. A normal build leaves `WIP` out, but builds, tests, and docs run inside this repository include it.
+- If you set compiler flags yourself, Cargo drops the repository's stability flag, so add `--cfg commonware_stability_WIP` to keep `WIP` or `--cfg commonware_stability_ALPHA` to build what users get.
+- At WIP and ALPHA, breaking API, wire, and storage changes are allowed. Do not add compatibility shims.
 - At BETA and above, wire and storage changes require a migration path.
 - Run `just check-stability` and, when useful, `just unstable-public` after changing public APIs.
 - Add codec conformance coverage for new encoded public types, and regenerate fixtures only for deliberate format changes.
