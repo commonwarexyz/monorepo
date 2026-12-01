@@ -24,7 +24,7 @@ All public APIs need a stability annotation. Use `#[stability(LEVEL)]`, `stabili
 - Run `just check-stability` and, when useful, `just unstable-public` after changing public APIs.
 - Add codec conformance coverage for new encoded public types, and regenerate fixtures only for deliberate format changes.
 
-Document public APIs clearly. Use `//!` for module docs, `///` for items, and include `# Examples` or `# Safety` where relevant. Keep comments concise, above the code they explain, and use plain ASCII characters. Do not write comments that narrate a change (e.g. "used to call bar() here") or describe implementation-specific behavior on a trait definition.
+Document public APIs clearly. Use `//!` for module docs, `///` for items, and include `# Examples` or `# Safety` where relevant. Keep comments concise, above the code they explain, and use plain ASCII characters. Do not describe implementation-specific behavior on a trait definition. [Comments and docs](#comments-and-docs) has more rules.
 
 ## Tests and validation
 
@@ -58,13 +58,39 @@ Async protocol tests must use the deterministic runtime. Use `commonware_utils::
 ## Local conventions
 
 - Keep `mod.rs` minimal, use `cfg_if!` for platform-specific implementations, and put imports at module scope.
-- Use `thiserror` for error types.
+- Use `thiserror` for error types. Do not print a `source` field in the `#[error]` message: tools that print the error chain already show the cause.
+- Give each component that registers metrics its own child context. Two registrations of one name on one context share handles.
 - Label runtime actors with `context.child(...)`; use `context.shared(true).spawn()` for CPU-intensive work in async code.
 - Per-peer gauges report current state, so remove a peer's entry when that state ends, such as when it leaves the tracked set, disconnects, or is unblocked. Per-peer counters record history and keep their entries.
 - When diagnosing a bug, add a failing test before claiming the cause. Mutable storage-operation failures are fatal: do not keep using that database instance or report its inconsistent state as a defect.
 - Storage handles and runtime writers take `self` on asynchronous methods that mutate storage and return it on success, so an error or a dropped future destroys it. A method may borrow instead when a failure leaves its receiver unchanged or permanently failed. Synchronous methods that perform no I/O borrow.
+
+## Comments and docs
+
+- Comments describe how the code functions today, not how it compares to earlier code or to the change that wrote them. Do not write "now", "no longer", "instead of", "used to", or "after this PR" to compare with earlier code. The PR description records the change.
+- When a change alters behavior or renames a concept, update every doc, comment, and test name that describes it. Search for the old term before review.
+- State each invariant once, on the item that owns it, and link to that item from other places.
+- Use one term for each concept. Use only terms that the repository defines.
+- Keep a doc comment about as long as the docs near it. Put detail on the item or variant it explains.
+- Document what a caller must know: `# Panics`, configuration that must match on every peer, resources that a value keeps open (blobs, file descriptors, disk space), and operations that are not atomic across a crash.
+- If code looks wrong but is correct, write why in a comment, so that nobody "fixes" it. If a trade-off accepts a weakness, document the weakness.
+
+## Invariants and tests
+
+- Make a broken invariant fail loudly. Use `assert!` instead of `debug_assert!` when the check is cheap and a violation in a release build gives a wrong result without a sign. Prefer types, witnesses, and compile-time assertions (e.g. `!Send`) that make misuse fail to compile.
+- Remove error paths that cannot occur, and bounds, derives, and parameters that the code does not need.
+- A test must fail when the mechanism it covers is removed or weakened. Assert the specific error or value (e.g. `-EPIPE`, not any `Err`). For a limit, check that the test fails when the limit changes by one.
+- Run each test on every variant that the change touches (e.g. ordered and unordered, standard and coding). Prefer one generic case to a copy for each variant.
+- Make fuzzers and `Arbitrary` implementations generate adversarial inputs (e.g. small-order points and non-canonical encodings), not only values built from valid ones.
+
+## Pull requests and review
+
 - Write PR descriptions in DRY [Simplified Technical English](https://www.asd-ste100.org/): short sentences, active voice, one meaning per word, and each fact stated once. Link generously to source code, pinned to a commit, for concepts unique to this repository.
 - Before opening a PR for review, rebase its commits into logical chunks so reviewers can read one commit at a time. PRs are squash-merged, so only the PR title and description reach `main`. Make a change its own PR, stacked on any PR it needs, if `main` can take it alone and someone may want to accept, revert, or bisect it alone. Otherwise, make it its own commit if a reviewer can check it alone.
+- Support a performance claim with interleaved runs against `main`. Measure the case that the change targets.
+- For a breaking change, add each label that applies: `breaking-api`, `breaking-format`, or `breaking-metric`. Tell callers what to change. Pin links to docs.rs to a release.
+- To move a stacked PR onto `main`, rebase it. If you only change the base in GitHub, the commits of the lower PR stay in the diff.
+- Answer each review thread. Say what changed, cite the commit, and name the test that covers it. If you do not apply a suggestion, say why. If a review shows that the PR description is wrong, correct the description.
 
 ## Task-specific guides
 

@@ -18,7 +18,7 @@ The Commonware Library provides robust, high-performance primitives and contribu
 > [Just's installation guide](https://github.com/casey/just?tab=readme-ov-file#installation), or run
 > `cargo install just` on any platform.
 
-This repository uses the default cargo and clippy formatting rules for `.rs` files, treating warnings as errors. The [agent guidance](AGENTS.md) records the always-applicable repository constraints. Its [tests and validation](AGENTS.md#tests-and-validation) section lists the `just` commands for testing, linting and formatting, and which checks each kind of change needs.
+This repository uses the default cargo and clippy formatting rules for `.rs` files, treating warnings as errors. The [agent guidance](AGENTS.md) records the always-applicable repository constraints. Its [tests and validation](AGENTS.md#tests-and-validation) section lists the `just` commands for testing, linting and formatting, and which checks each kind of change needs. Its [comments and docs](AGENTS.md#comments-and-docs), [invariants and tests](AGENTS.md#invariants-and-tests), and [pull requests and review](AGENTS.md#pull-requests-and-review) sections list what reviewers ask for most often.
 
 Lint recipes use the pinned rustup toolchains described in the [toolchain policy](AGENTS.md#toolchain-policy). Clippy, rustfmt, required nightly tools, and Dylint read their pins from [`.github/toolchains.toml`](.github/toolchains.toml). The Dylint `rust-toolchain` file is a symlink to this shared configuration so rustup discovers its compiler automatically. Set `NIGHTLY_VERSION` to override the tooling nightly, or to an empty value to use `cargo` from `PATH`.
 
