@@ -325,7 +325,14 @@ pub(super) mod tests {
         // The keys each batch of the chain sets. The counts differ, so a location resolved
         // against the wrong chunk lands on another key's set. The third batch sets nothing, the
         // last batch is the leaf the reads go through, and key 14 is never set.
-        let batches: [&[u8]; 6] = [&[1, 2, 3, 4, 5], &[6, 7], &[], &[8, 9, 10], &[11], &[12, 13]];
+        let batches: [&[u8]; 6] = [
+            &[1, 2, 3, 4, 5],
+            &[6, 7],
+            &[],
+            &[8, 9, 10],
+            &[11],
+            &[12, 13],
+        ];
 
         for (name, view, oldest, cloned) in [
             ("direct", false, Oldest::Pending, false),
@@ -370,10 +377,9 @@ pub(super) mod tests {
                         }
                     }
                 }
-                let batch = held.last().map_or_else(
-                    || db.new_batch(),
-                    |parent| parent.new_batch::<Sha256>(),
-                );
+                let batch = held
+                    .last()
+                    .map_or_else(|| db.new_batch(), |parent| parent.new_batch::<Sha256>());
                 let batch = sets.iter().fold(batch, |batch, &i| {
                     expected[usize::from(i)] = Some(value(n, i));
                     batch.set(key(i), value(n, i))
