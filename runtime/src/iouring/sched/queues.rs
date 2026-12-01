@@ -240,19 +240,21 @@ impl Queues {
     }
 
     /// Scan every run queue but worker `index`'s once, from `start`, and steal
-    /// half of the first backlog found into `ready`. Returns whether a steal
-    /// moved any runnable. The caller holds a search count and supplies worker
-    /// `index`'s empty run queue, with `start` inside the pool. A pending claim
-    /// can leave insufficient room even in an empty destination.
+    /// half of the first backlog found. Returns the oldest runnable stolen,
+    /// for the caller to poll next, and moves the rest into `ready`. The
+    /// returned runnable is never published in `ready`, so that poll needs no
+    /// pop. The caller holds a search count and supplies worker `index`'s
+    /// empty run queue, with `start` inside the pool. A pending claim can
+    /// leave insufficient room even in an empty destination.
     ///
     /// A lone runnable is taken only if a spawn queued it.
     #[inline]
-    pub fn steal(&self, index: u32, start: usize, ready: &mut Ready) -> bool {
+    pub fn steal(&self, index: u32, start: usize, ready: &mut Ready) -> Option<Runnable> {
         let workers = self.locals.len();
         (0..workers)
             .map(|offset| (start + offset) % workers)
             .filter(|&victim| victim != index as usize)
-            .any(|victim| self.locals[victim].steal_into(ready) > 0)
+            .find_map(|victim| self.locals[victim].steal_into(ready))
     }
 
     /// Whether a run queue other than worker `index`'s holds an unclaimed

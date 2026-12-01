@@ -2438,8 +2438,8 @@ mod loom_tests {
         engine::park::Parker,
         sched::{
             idle::{
-                Park, Searcher,
-                tests::{WakePoint, clear_wake_hooks, on_wake_point},
+                Look, Park, Searcher,
+                tests::{WakePoint, clear_wake_hooks, on_wake_point, search_then_look},
             },
             pool::KICK,
             queue::{CAPACITY, Push},
@@ -2600,8 +2600,14 @@ mod loom_tests {
                 continue;
             }
 
-            if searcher.search(ready) || searcher.publish_and_look(ready) {
+            // A runnable a steal handed over is polled next, as in the drive
+            // loop.
+            let (again, stolen) = search_then_look(&mut searcher, ready);
+            if again {
                 searcher.leave_search();
+                if let Some(runnable) = stolen {
+                    complete(pool, set, runnable, completed, tasks);
+                }
                 continue;
             }
             if completed.load(Ordering::Acquire) == tasks {
@@ -2658,8 +2664,12 @@ mod loom_tests {
                 continue;
             }
 
-            if searcher.search(ready) || searcher.publish_and_look(ready) {
+            let (again, stolen) = search_then_look(&mut searcher, ready);
+            if again {
                 searcher.leave_search();
+                if let Some(runnable) = stolen {
+                    run(set, runnable);
+                }
                 continue;
             }
             if stop.load(Ordering::Acquire) {
@@ -2952,9 +2962,9 @@ mod loom_tests {
                 move || {
                     let mut ready = pool.queue(1).owner();
                     let mut searcher = Searcher::new(&pool, 1);
-                    let _ = searcher.search(&mut ready);
+                    let stolen = searcher.search(&mut ready);
                     searcher.leave_search();
-                    while let Some(runnable) = ready.pop() {
+                    for runnable in stolen.into_iter().chain(std::iter::from_fn(|| ready.pop())) {
                         complete(&pool, &set, runnable, &completed, KICK);
                     }
                     wait_ran(&ran);
@@ -3100,7 +3110,7 @@ mod loom_tests {
             let mut r1 = pool.queue(1).owner();
             let mut searcher = Searcher::new(&pool, 1);
             let seen = p1.observe();
-            assert!(searcher.publish_and_look(&mut r1));
+            assert!(matches!(searcher.publish_and_look(&mut r1), Look::Run));
             assert!(r1.is_empty(), "the claimed lap must not steal");
             assert!(!pool.idle().is_idle(1));
             assert!(pool.idle().is_idle(3));
@@ -3172,9 +3182,8 @@ mod loom_tests {
     ///
     /// A runnable pushed into an empty run queue is queued marked, so a thief
     /// can also steal it alone, before the second push or after a steal emptied
-    /// the queue. A thief queues what it steals unmarked, so a stolen lone
-    /// runnable cannot be stolen again. After a peer runs a task, the owner
-    /// drains its queue.
+    /// the queue. A thief keeps a lone runnable it steals for its next poll.
+    /// After a peer runs a task, the owner drains its queue.
     #[test]
     fn test_backlog_behind_a_busy_worker_is_stolen_with_lone_steals() {
         backlog_behind_a_busy_worker(spawn_or_enqueue, 4, true);
@@ -3205,8 +3214,13 @@ mod loom_tests {
                 move || {
                     let mut ready = pool.queue(1).owner();
                     let mut searcher = Searcher::new(&pool, 1);
-                    let _ = searcher.search(&mut ready);
+                    let stolen = searcher.search(&mut ready);
                     searcher.leave_search();
+
+                    if let Some(runnable) = stolen {
+                        run(&set, runnable);
+                    }
+
                     drain(&set, &mut ready);
                 }
             });
@@ -3242,8 +3256,8 @@ mod loom_tests {
     /// [`spawn_or_enqueue`], at one preemption.
     ///
     /// A searcher can also steal a lone runnable queued marked into an empty
-    /// run queue, and its count's return must still hand the kick on to the
-    /// parked peer.
+    /// run queue, which it keeps unpublished for its next poll, and its count's
+    /// return must still hand the kick on to the parked peer.
     #[test]
     fn test_kick_left_to_a_searcher_is_handed_on_with_lone_steals() {
         kick_left_to_a_searcher(spawn_or_enqueue, 1);
@@ -3275,7 +3289,7 @@ mod loom_tests {
     /// The claim model with a lone runnable, queued marked, as its backlog.
     ///
     /// The claimed look took its count for that runnable, which the peer that
-    /// the last return wakes then steals.
+    /// the last return wakes then steals and keeps for its next poll.
     #[rstest]
     #[case::prompt_return(false, false)]
     #[case::prompt_drop(false, true)]
@@ -3341,7 +3355,7 @@ mod loom_tests {
             let mut zero = Searcher::new(&pool, 0);
             let mut two = Searcher::new(&pool, 2);
             assert_eq!(zero.prepare_park(&r0), Park::Wait);
-            assert!(!two.search(&mut r2));
+            assert!(two.search(&mut r2).is_none());
 
             // Worker three overflows. Its kicks see worker two's count, and
             // the overflow's push claims only worker zero.
@@ -3449,10 +3463,17 @@ mod loom_tests {
                 move || {
                     let mut ready = pool.queue(1).owner();
                     let mut searcher = Searcher::new(&pool, 1);
-                    assert!(!searcher.search(&mut ready));
+                    assert!(searcher.search(&mut ready).is_none());
                     reach(&gate, 1);
                     await_stage(&gate, 2);
-                    let _ = searcher.search(&mut ready);
+                    let stolen = searcher.search(&mut ready);
+
+                    // Steals take from the head, so a steal that took the
+                    // oldest task came before any of worker two's.
+                    let first = stolen.as_ref().is_some_and(|runnable| {
+                        runnable.0.as_ptr().addr().get()
+                            == oldest.load(std::sync::atomic::Ordering::Relaxed)
+                    });
 
                     // Loom runs every model thread on one OS thread, so the
                     // hook would also run for another worker's last return.
@@ -3470,15 +3491,10 @@ mod loom_tests {
                     searcher.leave_search();
                     clear_wake_hooks();
 
-                    // Run what the steal took, counting it. Steals take from
-                    // the head, so a steal that took the oldest task first
-                    // came before any of worker two's.
-                    let mut first = false;
+                    // Run the stolen runnable first, as the drive loop does,
+                    // then what the steal published, counting both.
                     let mut taken = 0;
-                    while let Some(runnable) = ready.pop() {
-                        first |= taken == 0
-                            && runnable.0.as_ptr().addr().get()
-                                == oldest.load(std::sync::atomic::Ordering::Relaxed);
+                    for runnable in stolen.into_iter().chain(std::iter::from_fn(|| ready.pop())) {
                         run(&set, runnable);
                         taken += 1;
                     }
@@ -3554,12 +3570,12 @@ mod loom_tests {
                 move || {
                     let mut ready = pool.queue(1).owner();
                     let mut searcher = Searcher::new(&pool, 1);
-                    assert!(!searcher.search(&mut ready));
+                    assert!(searcher.search(&mut ready).is_none());
                     reach(&gate, 1);
                     await_stage(&gate, 2);
-                    let _ = searcher.search(&mut ready);
+                    let stolen = searcher.search(&mut ready);
                     searcher.leave_search();
-                    while let Some(runnable) = ready.pop() {
+                    for runnable in stolen.into_iter().chain(std::iter::from_fn(|| ready.pop())) {
                         complete(&pool, &set, runnable, &completed, TASKS);
                     }
                 }

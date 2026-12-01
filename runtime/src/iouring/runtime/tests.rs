@@ -446,7 +446,8 @@ fn kernel_service() -> (bool, bool) {
 pub enum ParkPoint {
     /// After a search or a last look took work and the worker returned its
     /// search count, before the catch-up of a deferred kernel enter and the
-    /// worker's next poll. Reached only when its run queue holds a runnable.
+    /// worker's next poll. Reached only when a steal left the worker a
+    /// runnable to poll or its run queue holds one.
     Took,
     /// After a turn's service, messages and callbacks, before the worker
     /// decides whether to go round again, for pending work or a deadline that
@@ -6782,8 +6783,8 @@ fn test_due_sleep_fires_beside_a_full_run_queue() {
     });
 }
 
-/// A task stolen alone runs before another steal can take it, since only a
-/// spawn marks a lone runnable claimable and a steal marks nothing it moves.
+/// A task stolen alone runs on its thief, which keeps it out of its run queue
+/// for its next poll, so no other steal can take it.
 ///
 /// Worker one steals the only task, a lone spawn, and holds it after returning
 /// its search count until worker zero has searched and looked before its wait
@@ -6832,13 +6833,16 @@ fn test_stolen_task_is_polled_before_another_steal() {
     });
 }
 
-/// The runnables a steal moves keep their order in the thief's run queue, so
-/// the oldest runs first. The root wakes four idle tasks on worker zero, and
-/// worker one, woken by that backlog, waits until all four are queued, then
-/// steals the two oldest. The second wakes itself until the first has run, so
-/// polling it first would let it hold the first back.
+/// A runnable that a steal kept for the thief's next poll goes ahead of the
+/// runnables the steal queued in the thief's run queue.
+///
+/// The root wakes four idle tasks on worker zero, and worker one, woken by that
+/// backlog, waits until all four are queued, then steals the two oldest. It
+/// keeps the first and queues the second, which wakes itself until the first
+/// has run. Polling the run queue first would let the second hold the first
+/// back.
 #[test]
-fn test_stolen_runnables_are_polled_oldest_first() {
+fn test_stolen_runnable_is_polled_before_the_thief_run_queue() {
     /// Polls after which the second task stops waiting for the first, within
     /// one batch.
     const LIMIT: usize = 16;
@@ -6918,5 +6922,253 @@ fn test_stolen_runnables_are_polled_oldest_first() {
     assert_eq!(
         early, 0,
         "the second task was polled {early} times before the first"
+    );
+}
+
+/// A worker that stole a task for its next poll offers it to the other workers
+/// before a catch-up's callbacks run, since a callback may wait for exactly
+/// that task.
+///
+/// Worker one, with a receive in its ring, steals the only task, a lone spawn,
+/// in the search before it parks, with its kernel enter deferred. At that steal
+/// it registers an already due timer, which only the catch-up service collects.
+/// The timer's callback blocks on worker one until the stolen task has run,
+/// which only worker two, parked, can do.
+#[test]
+fn test_callback_waiting_for_the_task_its_worker_stole_makes_progress() {
+    /// A callback that blocks until `ran` is set, then records the thread it
+    /// ran on.
+    struct WaitForTask {
+        /// Whether the stolen task ran.
+        ran: Arc<AtomicBool>,
+        /// The thread that finished the callback.
+        done: Mutex<Option<ThreadId>>,
+    }
+
+    impl ArcWake for WaitForTask {
+        fn wake_by_ref(this: &Arc<Self>) {
+            spin_until(
+                || this.ran.load(Ordering::SeqCst),
+                "another worker must run the stolen task",
+            );
+            *this.done.lock() = Some(thread::current().id());
+        }
+    }
+
+    Runner::new(config().with_worker_threads(3)).start(|context| async move {
+        let pool = context.shared.pool.clone();
+        let ran = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::new(WaitForTask {
+            ran: ran.clone(),
+            done: Mutex::new(None),
+        });
+
+        // Worker one, the lowest parked worker, holds a receive in its ring,
+        // so its idle turns defer kernel service.
+        every_worker_waits(&pool).await;
+        let (receiver, _peer) = occupy_worker_one(&context, true);
+        every_worker_waits(&pool).await;
+
+        // At the turn that takes the task, register a timer that is already
+        // due, after the turn's own service, so only the catch-up collects it.
+        // Worker two parks again first if the steal's count return kicked it,
+        // and then nothing wakes it until the offer, so no peer rescues it.
+        let thief = Arc::new(Mutex::new(None));
+        on_next_park(&pool, 1, ParkPoint::Took, {
+            let pool = pool.clone();
+            let thief = thief.clone();
+            let trigger = trigger.clone();
+            move || {
+                *thief.lock() = Some(thread::current().id());
+                assert_eq!(kernel_service(), (true, true), "the enter must be deferred");
+                spin_until(
+                    || is_waiting(&pool, 2) && pool.idle().search_count() == 0,
+                    "worker two must wait",
+                );
+                let local = Local::current().unwrap();
+                let mut local = local.borrow_mut();
+                local.timers_mut().insert_due(waker(trigger));
+            }
+        });
+
+        // A lone spawn wakes no worker, so notify worker one, which steals it
+        // while this root stays in its poll until the callback has finished.
+        let stolen = context.child("stolen").spawn(move |_| async move {
+            ran.store(true, Ordering::SeqCst);
+        });
+        pool.mailbox(1).unparker.unpark();
+        spin_until(|| trigger.done.lock().is_some(), "the callback must finish");
+        let thief = (*thief.lock()).expect("worker one must steal the task");
+        assert_eq!(thief, receiver, "worker one must hold the receive");
+        assert_eq!(
+            *trigger.done.lock(),
+            Some(thief),
+            "the callback must run on the worker that stole the task"
+        );
+        stolen.await.unwrap();
+    });
+}
+
+/// A pool worker whose drive loop unwinds after a steal, before the poll the
+/// steal left it, offers that runnable to the other workers before its root is
+/// destroyed, so another worker runs it.
+///
+/// Worker one steals the only task, a lone spawn, and unwinds, and the root on
+/// worker zero waits until the task has run, which only worker two, parked, can
+/// do.
+#[test]
+fn test_unwinding_worker_offers_the_runnable_it_stole() {
+    let thief = Arc::new(Mutex::new(None));
+    let ran_on = Arc::new(Mutex::new(None));
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let (thief, ran_on) = (thief.clone(), ran_on.clone());
+        Runner::new(config().with_worker_threads(3)).start(|context| async move {
+            let pool = context.shared.pool.clone();
+            every_worker_waits(&pool).await;
+            on_next_park(&pool, 1, ParkPoint::Took, {
+                let thief = thief.clone();
+                move || {
+                    *thief.lock() = Some(thread::current().id());
+                    panic!("worker one unwinds after its steal");
+                }
+            });
+
+            // A lone spawn wakes no worker, so notify worker one, which steals
+            // it while this root spins and unwinds before its poll.
+            let _task = context.spawn({
+                let ran_on = ran_on.clone();
+                move |_| async move {
+                    *ran_on.lock() = Some(thread::current().id());
+                }
+            });
+
+            pool.mailbox(1).unparker.unpark();
+            spin_until(
+                || ran_on.lock().is_some(),
+                "another worker must run the stolen task",
+            );
+            pending::<()>().await;
+        })
+    }));
+
+    let panic = result.expect_err("the unwinding worker's panic is resumed");
+    assert_eq!(
+        panic.downcast_ref::<&str>(),
+        Some(&"worker one unwinds after its steal")
+    );
+    let thief = (*thief.lock()).expect("worker one must steal");
+    let ran_on = (*ran_on.lock()).expect("the stolen task must run");
+    assert_ne!(ran_on, thief, "the unwinding worker ran the task");
+}
+
+/// A worker zero that unwinds after a steal, before the poll the steal left it,
+/// offers the stolen runnable to the other workers before it destroys its root,
+/// so a root destructor that waits for that task sees it run.
+///
+/// A busy task on another worker spawns the lone task into its own run queue,
+/// worker zero steals it and unwinds, and the third worker, parked, must run
+/// it.
+#[test]
+fn test_root_destructor_after_an_unwind_with_a_stolen_runnable_sees_it_run() {
+    /// Waits a bounded time for the stolen task to run when dropped after the
+    /// steal, then releases the busy task.
+    struct WaitOnDrop {
+        /// Set once worker zero has stolen the lone task.
+        took: Arc<AtomicBool>,
+        /// Set by the lone task.
+        ran: Arc<AtomicBool>,
+        /// Set if the lone task ran within the wait.
+        progressed: Arc<AtomicBool>,
+        /// Ends the busy task.
+        release: Arc<AtomicBool>,
+    }
+
+    impl Drop for WaitOnDrop {
+        fn drop(&mut self) {
+            if self.took.load(Ordering::SeqCst) {
+                let deadline = Instant::now() + TEST_TIMEOUT;
+                while !self.ran.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    std::hint::spin_loop();
+                }
+                self.progressed
+                    .store(self.ran.load(Ordering::SeqCst), Ordering::SeqCst);
+            }
+            self.release.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let took = Arc::new(AtomicBool::new(false));
+    let ran = Arc::new(AtomicBool::new(false));
+    let progressed = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let (took, ran, progressed, release) = (
+            took.clone(),
+            ran.clone(),
+            progressed.clone(),
+            release.clone(),
+        );
+        Runner::new(config().with_worker_threads(3)).start(move |context| async move {
+            let pool = context.shared.pool.clone();
+            let _guard = WaitOnDrop {
+                took: took.clone(),
+                ran: ran.clone(),
+                progressed,
+                release: release.clone(),
+            };
+            every_worker_waits(&pool).await;
+
+            // The busy task lets the wakes of its start settle and waits until
+            // the third worker waits, then spawns the lone task into its own
+            // run queue, which wakes no worker, and keeps its worker busy
+            // until the root is destroyed.
+            let spawned = Arc::new(AtomicBool::new(false));
+            let _busy = spawn_elsewhere(&context, {
+                let context = context.child("busy");
+                let pool = pool.clone();
+                let spawned = spawned.clone();
+                let release = release.clone();
+                let ran = ran.clone();
+                async move {
+                    let other = if thread::current().name() == Some("iouring-pool-1") {
+                        2
+                    } else {
+                        1
+                    };
+                    thread::sleep(Duration::from_millis(50));
+                    spin_until(|| is_waiting(&pool, other), "the third worker must wait");
+                    let _lone = context.child("lone").spawn(move |_| async move {
+                        ran.store(true, Ordering::SeqCst);
+                    });
+                    spawned.store(true, Ordering::SeqCst);
+                    while !release.load(Ordering::SeqCst) {
+                        std::hint::spin_loop();
+                    }
+                }
+            });
+            spin_until(
+                || spawned.load(Ordering::SeqCst),
+                "the busy task must spawn",
+            );
+            assert!(!ran.load(Ordering::SeqCst), "the lone task must still wait");
+
+            // Worker zero steals the lone task once this root waits, and
+            // unwinds before its poll.
+            on_next_park(&pool, 0, ParkPoint::Took, {
+                let took = took.clone();
+                move || {
+                    took.store(true, Ordering::SeqCst);
+                    panic!("worker zero unwinds after its steal");
+                }
+            });
+            pending::<()>().await;
+        })
+    }));
+    let panic = result.expect_err("the unwinding worker's panic is resumed");
+    assert!(extract_panic_message(&*panic).contains("worker zero unwinds after its steal"));
+    assert!(took.load(Ordering::SeqCst), "worker zero must steal");
+    assert!(
+        progressed.load(Ordering::SeqCst),
+        "the root's destructor waited for a task only its unwinding worker could poll"
     );
 }
