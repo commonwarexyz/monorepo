@@ -88,6 +88,16 @@
 //! - no newer tip update is pending
 //! ```
 //!
+//! # Serving
+//!
+//! [`p2p`] resolvers serve peers from snapshots that [`Stateful`](super::Stateful) publishes
+//! through a [`Publisher`], never from the live databases. The actor captures every database at
+//! one applied height and publishes the set at startup, after a state-sync handoff, when a barrier
+//! starts, and after a prune. Served state can therefore run ahead of disk. That is safe because
+//! peers verify everything they fetch against a finalized root, so a crash only delays re-serving
+//! finalized state until replay catches up. Served state can also trail the applied tip by up to
+//! one in-flight barrier, so a peer syncing to a newer target waits for the next publication.
+//!
 //! # Failures
 //!
 //! Database failures are fatal. [`DatabaseSet`] implementations panic when a database fails to
@@ -203,8 +213,8 @@ pub trait ManagedDb<E>: Send + Sync + Sized {
     /// [`Unmerkleized`] type as [`ManagedDb::new_batch`](Self::new_batch).
     type Merkleized: Merkleized<Unmerkleized = Self::Unmerkleized>;
 
-    /// Error returned by [`Self::apply`], [`Self::finalize`], and [`Self::prune`], and carried by
-    /// [`InitError::Database`] from [`Self::init`].
+    /// Error returned by [`Self::apply`], [`Self::finalize`], [`Self::snapshot`], and
+    /// [`Self::prune`], and carried by [`InitError::Database`] from [`Self::init`].
     type Error: Debug + Send;
 
     /// Configuration passed to [`Self::init`].

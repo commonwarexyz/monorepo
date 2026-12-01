@@ -889,6 +889,70 @@ mod tests {
         });
     }
 
+    /// The handoff publishes the synced anchor first, then the applied handoff when its barrier
+    /// starts, then fresh snapshots once its prune completes.
+    #[test]
+    fn transition_publishes_anchor_handoff_and_post_prune_snapshots() {
+        deterministic::Runner::default().start(|context| async move {
+            let (mut harness, mut artifact) =
+                TestHarness::new(context.child("harness"), anchor(7, 9)).await;
+            harness.syncing.pruning = Some(Pruning::new(
+                PruneConfig {
+                    maintenance_interval: NZUsize!(1),
+                    retained_marshal_blocks: 0,
+                    retained_qmdb_blocks: 0,
+                },
+                harness.syncing.marshal.max_pending_acks(),
+                0,
+            ));
+            let control = FlushControl::default();
+            artifact.databases = Single::from(TestDb::gated(control.clone()));
+            let publication_context = context.child("publication");
+            let (publisher, subscriber) = Publisher::new(&publication_context);
+            harness.syncing.snapshot_publisher = publisher;
+
+            let first = TestBlock::child(&TestBlock::new(7, 9), 10);
+            let second = TestBlock::child(&first, 11);
+            let (first_acknowledgement, _first_waiter) = Exact::handle();
+            let (second_acknowledgement, _second_waiter) = Exact::handle();
+            let (anchor_capture, release_anchor) = TestDb::gate_next_snapshot();
+            let mut transition = context.child("transition").spawn(move |_| {
+                harness.syncing.transition(
+                    artifact,
+                    [
+                        FinalizedHandoff::Apply(digested(first), first_acknowledgement),
+                        FinalizedHandoff::Apply(digested(second), second_acknowledgement),
+                    ],
+                )
+            });
+
+            // The synced anchor publishes before any handoff block applies.
+            anchor_capture.await.unwrap();
+            assert_eq!(subscriber.latest(), None);
+            let (handoff_capture, release_handoff) = TestDb::gate_next_snapshot();
+            release_anchor.send(()).unwrap();
+            handoff_capture.await.unwrap();
+            assert_eq!(subscriber.latest(), Some((0, None)));
+
+            // The handoff barrier publishes both applied blocks, and the prune publishes again.
+            let (prune_capture, release_prune) = TestDb::gate_next_snapshot();
+            release_handoff.send(()).unwrap();
+            control
+                .next_flush()
+                .await
+                .send(Ok(()))
+                .expect("handoff must be waiting on its database flush");
+            select! {
+                _ = prune_capture => {},
+                _ = &mut transition => panic!("the handoff must publish again after its prune"),
+            }
+            assert_eq!(subscriber.latest(), Some((2, None)));
+            assert_eq!(control.pruned.lock().as_slice(), &[8]);
+            release_prune.send(()).unwrap();
+            transition.await.expect("transition failed");
+        });
+    }
+
     /// A runner whose spawned tasks' panics resolve their handles with an error.
     fn panicking_runner() -> deterministic::Runner {
         deterministic::Runner::new(

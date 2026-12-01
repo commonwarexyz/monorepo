@@ -65,24 +65,19 @@ use super::{
     park::{Parker, RING_WAIT_USER_DATA, Unparker},
     request::{Request, RequestOutput},
     runtime::{Deferred, RingConfig},
+    sys::{CompletionQueue, IoUring, SqueueEntry, SqueueFlags, SubmissionQueue},
     waiter::{CompletionOutcome, Observer, UserData, WaiterId, Waiters},
 };
 use crate::Error;
 use commonware_utils::{channel::oneshot, sync::OwnedAsyncMutexGuard};
 use futures::{Stream, future::BoxFuture, stream::FuturesUnordered};
-use io_uring::{
-    EnterFlags, IoUring,
-    opcode::AsyncCancel,
-    squeue::{Flags as SqeFlags, SubmissionQueue},
-    types::{CancelBuilder, SubmitArgs, Timespec},
-};
 use std::{
     collections::VecDeque,
     io, mem,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll, Waker},
-    time::{Duration, Instant},
+    time::Instant,
 };
 use tracing::warn;
 
@@ -94,8 +89,9 @@ const CANCEL_USER_DATA: UserData = u32::MAX as UserData;
 
 /// Ring and request state accessed exclusively by the owning worker.
 ///
-/// Drop it on the owner thread, the only thread that can cancel its ring futex
-/// wait.
+/// The ring's registered slot belongs to the thread that creates the driver,
+/// so the driver is neither `Send` nor `Sync` and always drops on that thread,
+/// the only one that can cancel its ring futex wait and release the slot.
 pub struct Driver {
     /// The worker's ring. Closing it only queues its teardown in the kernel, so
     /// cleanup retires every operation that can access request memory before
@@ -139,7 +135,8 @@ struct State {
 /// What [`Driver::enter`] asks of the kernel after submitting queued SQEs.
 #[derive(Clone, Copy)]
 enum Enter {
-    /// Nothing more. Used to make room in a full SQ.
+    /// Nothing more, unless the CQ has overflowed, when the kernel also moves
+    /// its overflow backlog into the CQ. Used to make room in a full SQ.
     Flush,
     /// Run deferred task work, which posts finished requests to the CQ, and
     /// return without waiting.
@@ -157,16 +154,16 @@ enum Enter {
 impl Driver {
     /// Create a ring on its permanent owner thread after configuration validation.
     ///
+    /// Fails if the thread's ring table, which other io_uring users on the
+    /// thread share, already holds 16 rings.
+    ///
     /// Uses the CQ sizing and overflow policy described by [`RingConfig::size`].
     /// Request deadlines are measured from `now`.
     pub fn new(cfg: &RingConfig, unparker: Unparker, now: Instant) -> io::Result<Self> {
         assert!(cfg.size > 0 && cfg.size.is_power_of_two() && cfg.size <= 32_768);
 
         // Deferred task work runs during GETEVENTS, supplied by service or park.
-        let ring = IoUring::builder()
-            .setup_single_issuer()
-            .setup_defer_taskrun()
-            .build(cfg.size)?;
+        let ring = IoUring::new(cfg.size)?;
         let size = cfg.size as usize;
 
         Ok(Self {
@@ -313,7 +310,7 @@ impl Driver {
     ) -> io::Result<bool> {
         // Finish posted work before expiring requests, then install new
         // deadlines.
-        self.state.reap(&mut self.ring, deferred);
+        self.state.reap(self.ring.completion(), deferred);
         self.state.advance_timeouts(now, deferred);
         self.state.register_deadlines(now, deferred);
         self.state.poll_acquisitions(deferred);
@@ -326,7 +323,7 @@ impl Driver {
 
         while self
             .state
-            .fill_submission_queue(&mut self.ring, latest_due, deferred)
+            .fill_submission_queue(&mut self.ring.submission(), latest_due, deferred)
         {
             let before = self.ring.submission().len();
             Self::enter(&mut self.ring, Enter::Flush)?;
@@ -343,13 +340,12 @@ impl Driver {
         let service_kernel = !self.is_empty()
             && (!defer_kernel_service || !deferred.is_empty() || self.has_pending_submissions());
 
+        // New CQEs can complete requests or end the ring futex wait, which the
+        // next blocking park then queues again.
         if service_kernel {
             Self::enter(&mut self.ring, Enter::TaskWork)?;
         }
-
-        // New CQEs can complete requests or end the ring futex wait, which the
-        // next blocking park then queues again.
-        self.state.reap(&mut self.ring, deferred);
+        self.state.reap(self.ring.completion(), deferred);
 
         #[cfg(test)]
         tests::after_service(&self.ring, &self.state, deferred)?;
@@ -420,11 +416,11 @@ impl Driver {
 
     /// Submit queued SQEs, then do what `mode` asks of the kernel.
     ///
-    /// The caller reaps the CQ afterwards. A timeout or a transient error
-    /// (`EINTR`, `EAGAIN`, `EBUSY`) returns `Ok` because the next service
-    /// turn retries, so `Ok` does not mean the kernel consumed the SQ or posted
-    /// a completion. Other errors are permanent, and once the kernel has
-    /// dropped a completion every enter fails with `EBADR`.
+    /// A timeout or a transient error (`EINTR`, `EAGAIN`, `EBUSY`) returns
+    /// `Ok` because the next service turn retries, so `Ok` does not mean the
+    /// kernel consumed the SQ or posted a completion. Other errors are
+    /// permanent, and once the kernel has dropped a completion every enter
+    /// fails with `EBADR`.
     fn enter(ring: &mut IoUring, mut mode: Enter) -> io::Result<()> {
         #[cfg(test)]
         if matches!(mode, Enter::Flush) && tests::stall_flush(ring) {
@@ -435,94 +431,50 @@ impl Driver {
         // completion with a zero timeout arms an expired timer and sleeps until
         // it fires whenever no completion is ready, so a deadline that already
         // passed runs only the task work.
-        let mut timeout = Duration::ZERO;
+        let mut timeout = None;
         if let Enter::Wait {
             deadline: Some(deadline),
             ..
         } = mode
         {
-            timeout = deadline.saturating_duration_since(Instant::now());
-            if timeout.is_zero() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 mode = Enter::TaskWork;
+            } else {
+                timeout = Some(remaining);
             }
         }
 
         let result = match mode {
-            // The crate adds GETEVENTS when the CQ has overflowed, so the kernel
-            // also moves its overflow backlog into the CQ.
+            // Submit the staged SQEs. While the CQ has overflowed, also ask for
+            // events, so the kernel moves its overflow backlog into the CQ.
             Enter::Flush => ring.submit(),
-            // GETEVENTS with no minimum completion count runs a batch of
-            // deferred task work and returns, as liburing's
-            // `io_uring_submit_and_get_events` does. Newer kernels bound the
-            // batch and leave the rest for a later enter.
-            Enter::TaskWork => {
-                let to_submit =
-                    u32::try_from(ring.submission().len()).expect("SQ length must fit u32");
-
-                // SAFETY: `to_submit` counts only entries already published to
-                // the SQ, whose resources stay alive until their CQEs, and no
-                // argument pointer is passed.
-                unsafe {
-                    ring.submitter().enter::<libc::sigset_t>(
-                        to_submit,
-                        0,
-                        EnterFlags::GETEVENTS.bits(),
-                        None,
-                    )
-                }
-            }
-            Enter::Wait { deadline, iowait } => {
-                let to_submit =
-                    u32::try_from(ring.submission().len()).expect("SQ length must fit u32");
-                let mut flags = EnterFlags::GETEVENTS;
-
-                if !iowait {
-                    flags |= EnterFlags::NO_IOWAIT;
-                }
-
-                // EXT_ARG bounds the wait without reserving an SQE for a timeout.
-                let ts = deadline.map(|_| {
-                    Timespec::new()
-                        .sec(timeout.as_secs())
-                        .nsec(timeout.subsec_nanos())
-                });
-                let args = ts.as_ref().map(|ts| SubmitArgs::new().timespec(ts));
-
-                if args.is_some() {
-                    flags |= EnterFlags::EXT_ARG;
-                }
-
-                #[cfg(test)]
-                tests::record_wait(flags);
-
-                // SAFETY: `to_submit` counts only entries already published to
-                // the SQ, whose resources stay alive until their CQEs, and
-                // `args` outlives the call. Without EXT_ARG the kernel reads the
-                // null argument as an absent signal mask and ignores its size.
-                let result = unsafe {
-                    ring.submitter()
-                        .enter(to_submit, 1, flags.bits(), args.as_ref())
-                };
-
-                match result {
-                    // This timeout bounds the enter. Request expiry belongs to
-                    // the wheel.
-                    Err(err) if err.raw_os_error() == Some(libc::ETIME) => Ok(0),
-                    result => result,
-                }
-            }
+            // Submit the staged SQEs, then run a batch of deferred task work
+            // without waiting. The kernel skips the task work if it submits
+            // fewer SQEs than staged, and a later turn runs it.
+            Enter::TaskWork => ring.submit_and_get_events(),
+            // Submit the staged SQEs, then sleep until a completion is posted
+            // or the timeout passes.
+            Enter::Wait { iowait, .. } => match ring.submit_and_wait(timeout, iowait) {
+                // A park sleeps until the next deadline at most, so reaching
+                // it is the expected way the wait ends, not an error. The next
+                // service turn expires what is due.
+                Err(err) if timeout.is_some() && err.raw_os_error() == Some(libc::ETIME) => Ok(0),
+                result => result,
+            },
         };
 
-        // A transient error falls through and returns `Ok`, so the caller
-        // reaps before retrying. An immediate retry here could spin while the
-        // kernel needs CQ space to make further progress.
-        if let Err(err) = result
-            && !matches!(
-                err.raw_os_error(),
-                Some(libc::EINTR | libc::EAGAIN | libc::EBUSY)
-            )
-        {
-            return Err(err);
+        // The ring drops the SQEs the kernel consumed from its queue before
+        // any error is normalized here.
+        if let Err(err) = result {
+            match err.raw_os_error() {
+                // A transient error falls through and returns `Ok`, so the
+                // caller reaps before retrying. An immediate retry here could
+                // spin while the kernel needs CQ space to make further
+                // progress.
+                Some(libc::EINTR | libc::EAGAIN | libc::EBUSY) => {}
+                _ => return Err(err),
+            }
         }
 
         // The kernel reports a dropped completion only once, and only from an
@@ -534,10 +486,7 @@ impl Driver {
         // enter. Every later enter fails too, since the driver cannot tell
         // which request lost its completion and a drain would otherwise wait
         // for it forever.
-        let dropped = ring.completion().overflow() != 0;
-        #[cfg(test)]
-        let dropped = dropped || tests::drop_completion(ring);
-        if dropped {
+        if ring.overflow() != 0 {
             return Err(io::Error::from_raw_os_error(libc::EBADR));
         }
         Ok(())
@@ -554,24 +503,27 @@ impl Drop for Driver {
         // a live wait synchronously, and keep the word allocated if that fails.
         //
         // SINGLE_ISSUER rejects the cancel from any thread but the owner with
-        // EEXIST. That would leak the word, and until the ring's teardown
-        // cancels the wait, it could take a ring wake meant for a later driver
-        // on the same parker. So the driver must drop on its owner thread, as
-        // worker cleanup does.
+        // EEXIST. The driver is not `Send`, so it always drops on its owner
+        // thread.
         //
-        // No wait is live once its completion was reaped.
+        // No wait is live once its completion was reaped. The ring's own drop
+        // then releases its registered slot.
         if self.state.ring_wait_needed {
             return;
         }
 
         loop {
-            let cancel = CancelBuilder::user_data(RING_WAIT_USER_DATA);
-            match self.ring.submitter().register_sync_cancel(None, cancel) {
+            let result = self.ring.register_sync_cancel(RING_WAIT_USER_DATA);
+            #[cfg(test)]
+            let result = tests::cancel_failure(&self.ring).map_or(result, Err);
+            match result {
                 Ok(()) => return,
                 Err(error) => match error.raw_os_error() {
-                    // The wait already completed, or its SQE was never
-                    // submitted. Without SQPOLL, an unsubmitted SQE stays
-                    // inert through ring destruction.
+                    // The wait already completed, a wake already claimed it
+                    // (which leaves only its completion pending, and never
+                    // reads the word), or its SQE was never submitted.
+                    // Without SQPOLL, an unsubmitted SQE stays inert through
+                    // ring destruction.
                     Some(libc::ENOENT) => return,
                     Some(libc::EINTR) => continue,
                     _ => {
@@ -762,11 +714,7 @@ impl State {
             // SAFETY: The waiter retains every referenced descriptor and buffer
             // until its operation CQE. The SQ has capacity, and no callback can
             // retire the waiter between constructing and pushing this SQE.
-            unsafe {
-                submission_queue
-                    .push(&sqe)
-                    .expect("checked operation SQ capacity");
-            }
+            unsafe { submission_queue.push(&sqe) };
         }
 
         // Only a completion can release this limit. A flush cannot, and
@@ -788,19 +736,14 @@ impl State {
 
             // Only the target's CQE can retire it, so a successful
             // cancellation posts no CQE. The kernel still posts a failure.
-            let cancel = AsyncCancel::new(id.user_data())
-                .build()
-                .flags(SqeFlags::SKIP_SUCCESS)
-                .user_data(CANCEL_USER_DATA);
+            let cancel = SqueueEntry::async_cancel(id.user_data())
+                .with_flags(SqueueFlags::SKIP_SUCCESS)
+                .with_user_data(CANCEL_USER_DATA);
 
             // SAFETY: AsyncCancel carries only the stable user_data identity.
             // Its target's waiter retains every kernel-visible owner, and the
             // loop checked SQ capacity before taking this queued identity.
-            unsafe {
-                submission_queue
-                    .push(&cancel)
-                    .expect("checked cancellation SQ capacity");
-            }
+            unsafe { submission_queue.push(&cancel) };
         }
 
         !self.pending_cancels.is_empty()
@@ -811,26 +754,23 @@ impl State {
     /// [`Self::stage_ready_requests`]).
     fn fill_submission_queue(
         &mut self,
-        ring: &mut IoUring,
+        submission_queue: &mut SubmissionQueue<'_>,
         latest_due: Option<Instant>,
         deferred: &mut Deferred,
     ) -> bool {
-        // One SQ view batches tail publication until it is dropped on return.
-        let mut submission_queue = ring.submission();
-
         // Cancellation must progress even when all operation slots are occupied.
-        if self.stage_cancellations(&mut submission_queue) {
+        if self.stage_cancellations(submission_queue) {
             return true;
         }
 
-        self.stage_ready_requests(&mut submission_queue, latest_due, deferred)
+        self.stage_ready_requests(submission_queue, latest_due, deferred)
     }
 
-    /// Reap every posted CQE without invoking observer callbacks.
-    fn reap(&mut self, ring: &mut IoUring, deferred: &mut Deferred) {
+    /// Reap every CQE in `completion` without invoking observer callbacks.
+    fn reap(&mut self, completion: CompletionQueue<'_>, deferred: &mut Deferred) {
         // Dropping this CQ view returns the consumed slots to the kernel.
         // Observer callbacks remain deferred until the worker borrow ends.
-        for cqe in ring.completion() {
+        for cqe in completion {
             self.handle_cqe(cqe.user_data(), cqe.result(), deferred);
         }
     }
@@ -897,19 +837,19 @@ pub mod tests {
                 Cache, DIRECT_ALIGN, IOVEC_BATCH_SIZE, ReadAtRequest, RecvRequest, RequestOutput,
                 ResizeRequest, SyncRequest, WriteAtRequest, WriteAtState,
             },
+            sys::tests::{cq_entries, fail_next_enter, last_enter, set_overflow},
             wheel::BUDGET,
         },
         storage::{hold::Hold, iouring::Shared},
     };
     use commonware_utils::{TestRng, channel::oneshot};
-    use io_uring::opcode::Nop;
     use rand::RngExt as _;
     use std::{
-        cell::Cell,
+        cell::{Cell, RefCell},
         fs::{self, OpenOptions},
         io::Write,
         os::{
-            fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+            fd::{AsRawFd as _, FromRawFd, OwnedFd, RawFd},
             unix::{fs::OpenOptionsExt as _, net::UnixStream},
         },
         panic::{AssertUnwindSafe, catch_unwind},
@@ -917,6 +857,7 @@ pub mod tests {
         sync::Arc,
         task::Wake,
         thread,
+        time::Duration,
     };
     use tracing_subscriber::layer::SubscriberExt as _;
 
@@ -932,20 +873,23 @@ pub mod tests {
         StallFlush,
         /// Service fails with retired resources awaiting deferred cleanup.
         AfterCompletion,
-        /// The kernel drops a CQE because it cannot allocate an overflow entry.
-        DropCompletion,
+        /// The kernel refuses to cancel the ring futex wait.
+        FailCancel,
+        /// A signal interrupts the cancel of the ring futex wait.
+        InterruptCancel,
     }
 
     thread_local! {
         /// One failure scoped to the calling thread and the selected ring.
         static FAULT: Cell<Option<(RawFd, Fault)>> = const { Cell::new(None) };
 
+        /// Driver teardown steps and panicking warnings on this thread, in
+        /// order.
+        static TEARDOWN: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+
         /// Callback run once at the end of this thread's next service turn
         /// that leaves a durability request waiting for its permit.
         static WHILE_ACQUIRING: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
-
-        /// Flags of this thread's latest wait enter.
-        static LAST_WAIT: Cell<Option<EnterFlags>> = const { Cell::new(None) };
     }
 
     /// Clear an unused injection when its test scope exits or unwinds.
@@ -984,15 +928,24 @@ pub mod tests {
         take_fault(ring, Fault::StallFlush)
     }
 
-    /// Model a CQE the kernel dropped, which it counts in the ring's overflow
-    /// counter.
-    pub fn drop_completion(ring: &IoUring) -> bool {
-        take_fault(ring, Fault::DropCompletion)
+    /// Record a teardown step on this thread.
+    fn teardown_step(step: &'static str) {
+        TEARDOWN.with_borrow_mut(|steps| steps.push(step));
     }
 
-    /// Remember a wait's flags for assertions on the calling thread.
-    pub fn record_wait(flags: EnterFlags) {
-        LAST_WAIT.set(Some(flags));
+    /// Take this thread's recorded teardown steps.
+    fn teardown_steps() -> Vec<&'static str> {
+        TEARDOWN.take()
+    }
+
+    /// Record a cancel of the ring futex wait and model its refusal. The real
+    /// cancel still runs first.
+    pub fn cancel_failure(ring: &IoUring) -> Option<io::Error> {
+        teardown_step("cancel");
+        if take_fault(ring, Fault::InterruptCancel) {
+            return Some(io::Error::from_raw_os_error(libc::EINTR));
+        }
+        take_fault(ring, Fault::FailCancel).then(|| io::Error::from_raw_os_error(libc::EIO))
     }
 
     /// Fail service when retired resources are awaiting deferred cleanup, and
@@ -1216,11 +1169,11 @@ pub mod tests {
 
         /// Fill the one-slot SQ with a control SQE that uses no operation slot.
         fn fill_with_control(&mut self) {
-            let nop = Nop::new().build().user_data(CANCEL_USER_DATA);
+            let nop = SqueueEntry::nop().with_user_data(CANCEL_USER_DATA);
 
             // SAFETY: Nop references no memory that the kernel could access.
             unsafe {
-                self.driver.ring.submission().push(&nop).unwrap();
+                self.driver.ring.submission().push(&nop);
             }
         }
 
@@ -1952,7 +1905,7 @@ pub mod tests {
                     None,
                     &mut harness.deferred,
                 ));
-                harness.driver.ring.submit_and_wait(1).unwrap();
+                harness.driver.ring.submit_and_wait(None, true).unwrap();
                 assert!(matches!(
                     probe.try_lock(),
                     Err(fs::TryLockError::WouldBlock)
@@ -1971,7 +1924,7 @@ pub mod tests {
                 harness
                     .driver
                     .state
-                    .reap(&mut harness.driver.ring, &mut harness.deferred);
+                    .reap(harness.driver.ring.completion(), &mut harness.deferred);
                 assert!(matches!(
                     probe.try_lock(),
                     Err(fs::TryLockError::WouldBlock)
@@ -1987,7 +1940,7 @@ pub mod tests {
                 if consume_cancel {
                     // The cancellation finds no target, and its failure CQE is
                     // consumed without the driver seeing it.
-                    harness.driver.ring.submit_and_wait(1).unwrap();
+                    harness.driver.ring.submit_and_wait(None, true).unwrap();
                     assert!(harness.driver.ring.submission().is_empty());
                     let cqes: Vec<_> = harness
                         .driver
@@ -2648,70 +2601,42 @@ pub mod tests {
         }
     }
 
-    /// A driver dropped off its owner thread cannot cancel its ring wait,
-    /// since the ring accepts the cancel only from the thread that created it.
-    /// The drop then keeps the word allocated under the wait it leaves queued.
-    #[test]
-    fn test_driver_drop_off_its_owner_leaks_the_word() {
-        // A park with a short deadline leaves its ring wait queued.
-        let parker = Parker::new();
-        let unparker = parker.unparker();
-        let handles_without_driver = handles(&parker);
-        let mut driver =
-            Driver::new(&RingConfig::default(), unparker.clone(), Instant::now()).unwrap();
-        assert!(
-            driver
-                .park(&parker, 0, Some(Instant::now() + Duration::from_millis(2)))
-                .unwrap()
-        );
-
-        // Drop the driver on another thread, while a duplicate descriptor
-        // keeps the ring, and so any wait its cancel missed, alive.
-        let ring = hold_ring(&driver);
-        thread::spawn(move || drop(driver)).join().unwrap();
-
-        // The cancel failed, so the drop kept one handle and the wait is
-        // still queued.
-        assert_eq!(handles(&parker), handles_without_driver + 1);
-        assert_eq!(wake(&unparker, 2), 1, "the ring wait was cancelled");
-        drop(ring);
-    }
-
     /// A drop whose cancel fails keeps the word allocated before it reports
     /// the failure, so a tracing subscriber that panics on the warning cannot
-    /// free the word under the wait left queued.
+    /// free the word under a wait left queued. The unwind still drops the
+    /// ring, which releases its slot.
     #[test]
     fn test_failed_cancel_keeps_the_word_if_the_warning_panics() {
         // A park with a short deadline leaves its ring wait queued.
         let parker = Parker::new();
-        let unparker = parker.unparker();
         let handles_without_driver = handles(&parker);
         let mut driver =
-            Driver::new(&RingConfig::default(), unparker.clone(), Instant::now()).unwrap();
+            Driver::new(&RingConfig::default(), parker.unparker(), Instant::now()).unwrap();
+        let slot = driver.ring.slot();
         assert!(
             driver
                 .park(&parker, 0, Some(Instant::now() + Duration::from_millis(2)))
                 .unwrap()
         );
 
-        // Drop the driver off its owner thread, so its cancel fails, under a
-        // subscriber that panics on the warning. A duplicate descriptor keeps
-        // the ring, and so the wait, alive.
-        let ring = hold_ring(&driver);
-        let panicked = thread::spawn(move || {
-            let subscriber = tracing_subscriber::registry().with(PanicOnEvent);
-            tracing::subscriber::with_default(subscriber, || {
-                catch_unwind(AssertUnwindSafe(|| drop(driver))).is_err()
-            })
-        })
-        .join()
-        .unwrap();
+        // Report the drop's cancel as failed, under a subscriber that panics
+        // on the warning. The real cancel still runs first.
+        let fault = inject(&driver, Fault::FailCancel);
+        let subscriber = tracing_subscriber::registry().with(PanicOnEvent);
+        let panicked = tracing::subscriber::with_default(subscriber, || {
+            catch_unwind(AssertUnwindSafe(|| drop(driver))).is_err()
+        });
         assert!(panicked, "the warning did not reach the subscriber");
+        assert!(FAULT.get().is_none(), "cancel did not run");
+        drop(fault);
 
-        // The wait is still queued, and the drop kept one handle on its word.
-        assert_eq!(wake(&unparker, 2), 1, "the ring wait was cancelled");
+        // The drop kept one handle on the word before it warned.
         assert_eq!(handles(&parker), handles_without_driver + 1);
-        drop(ring);
+
+        // The unwind dropped the ring, so the next driver on this thread takes
+        // the released slot.
+        let next = Driver::new(&RingConfig::default(), parker.unparker(), Instant::now()).unwrap();
+        assert_eq!(next.ring.slot(), slot);
     }
 
     /// A park reserves an SQ slot for its ring wait before arming. A full SQ is
@@ -2728,7 +2653,7 @@ pub mod tests {
             // The receive fills the SQ before the ring wait has a slot. Keep
             // the SQE unsubmitted so park must flush before arming.
             assert!(!harness.driver.state.fill_submission_queue(
-                &mut harness.driver.ring,
+                &mut harness.driver.ring.submission(),
                 None,
                 &mut harness.deferred
             ));
@@ -3267,11 +3192,10 @@ pub mod tests {
         harness.drain();
     }
 
-    /// A completion the kernel dropped fails every kind of enter with `EBADR`,
-    /// as it fails a wait that finds no completion ready. The kernel checks
-    /// for dropped completions only in that wait. The fault simulates a
-    /// nonzero overflow counter, so this checks how a drop propagates, not
-    /// the counter read itself.
+    /// Once the ring's mapped overflow counter shows a dropped completion,
+    /// every kind of enter fails with `EBADR`, and keeps failing, since the
+    /// driver cannot tell which request lost its completion. The kernel itself
+    /// reports a drop only to a wait that finds no completion ready.
     #[test]
     fn test_every_enter_reports_a_dropped_completion() {
         // A flush fails, here the one park needs to reserve its ring wait's
@@ -3280,20 +3204,20 @@ pub mod tests {
         let (socket, _peer) = UnixStream::pair().unwrap();
         harness.admit(recv(socket, 1, None), 0);
         assert!(!harness.driver.state.fill_submission_queue(
-            &mut harness.driver.ring,
+            &mut harness.driver.ring.submission(),
             None,
             &mut harness.deferred
         ));
         assert!(harness.driver.ring.submission().is_full());
         assert!(harness.driver.state.ring_wait_needed);
-        let fault = inject(&harness.driver, Fault::DropCompletion);
+        set_overflow(&mut harness.driver.ring, 1);
         let error = harness.park(0, Some(Instant::now())).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EBADR));
 
         // The flush failed before installing the ring wait, not a later enter
         // in this park.
         assert!(harness.driver.state.ring_wait_needed);
-        drop(fault);
+        set_overflow(&mut harness.driver.ring, 0);
         harness.drain();
 
         // Keep a receive in flight, so every turn enters the ring.
@@ -3303,35 +3227,32 @@ pub mod tests {
         harness.service();
         assert_eq!(harness.driver.state.waiters.in_flight(), 1);
 
-        // A task-work enter fails, here the next busy service turn.
-        let fault = inject(&harness.driver, Fault::DropCompletion);
-        let error = harness
-            .driver
-            .service(Instant::now(), false, &mut harness.deferred)
-            .unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(libc::EBADR));
-        drop(fault);
+        // A task-work enter fails, here the next busy service turn, and so
+        // does the turn after it.
+        set_overflow(&mut harness.driver.ring, 1);
+        for _ in 0..2 {
+            let error = harness
+                .driver
+                .service(Instant::now(), false, &mut harness.deferred)
+                .unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(libc::EBADR));
+        }
 
         // So does a park whose deadline already passed.
-        let fault = inject(&harness.driver, Fault::DropCompletion);
         let error = harness.park(0, Some(Instant::now())).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EBADR));
-        drop(fault);
 
         // A timed wait fails too, here one that times out.
-        let fault = inject(&harness.driver, Fault::DropCompletion);
         let deadline = Instant::now() + TIMED_WAIT;
         let error = harness.park(0, Some(deadline)).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EBADR));
-        drop(fault);
 
         // So does a wait that returns a completion, here an unbounded one
         // whose receive has data.
         right.write_all(b"x").unwrap();
-        let fault = inject(&harness.driver, Fault::DropCompletion);
         let error = harness.park(0, None).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EBADR));
-        drop(fault);
+        set_overflow(&mut harness.driver.ring, 0);
 
         // With no completion dropped, the receive completes and retires.
         harness.until(1);
@@ -3349,13 +3270,14 @@ pub mod tests {
         // Return whether an unbounded park passed NO_IOWAIT. A NOP the park
         // submits ends its wait, so the check depends on no deadline.
         let no_iowait = |harness: &mut Harness| {
-            let nop = Nop::new().build().user_data(CANCEL_USER_DATA);
+            let nop = SqueueEntry::nop().with_user_data(CANCEL_USER_DATA);
 
             // SAFETY: A NOP references no memory.
-            unsafe { harness.driver.ring.submission().push(&nop).unwrap() };
+            unsafe { harness.driver.ring.submission().push(&nop) };
             assert!(harness.park(0, None).unwrap());
-
-            LAST_WAIT.take().unwrap().contains(EnterFlags::NO_IOWAIT)
+            let enter = last_enter().unwrap();
+            assert_eq!(enter.min_complete, 1);
+            enter.no_iowait
         };
 
         // A receive without data keeps only network I/O in flight.
@@ -3407,20 +3329,17 @@ pub mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
+    /// On an empty ring, the enters that never wait and a wait whose deadline
+    /// already passed return at once, and a timed wait sleeps until its
+    /// deadline and returns without an error.
     #[test]
-    fn test_enter_distinguishes_timeout_from_failure() {
+    fn test_enter_runs_task_work_and_waits() {
         let mut harness = Harness::new(1);
 
-        // The empty ring cannot produce a CQE. A wait that times out, a wait
-        // whose deadline already passed and the enters that never wait still
-        // succeed.
+        // The empty ring cannot produce a CQE, so these return at once.
         for enter in [
             Enter::Flush,
             Enter::TaskWork,
-            Enter::Wait {
-                deadline: Some(Instant::now() + TIMED_WAIT),
-                iowait: false,
-            },
             Enter::Wait {
                 deadline: Some(Instant::now()),
                 iowait: false,
@@ -3429,33 +3348,103 @@ pub mod tests {
             Driver::enter(&mut harness.driver.ring, enter).unwrap();
         }
 
-        // SAFETY: This isolated test closes the unused ring descriptor once,
-        // then forgets the ring mapping owner before another FD can reuse it.
-        assert_eq!(unsafe { libc::close(harness.driver.ring.as_raw_fd()) }, 0);
-        let results = [
-            Enter::Flush,
-            Enter::TaskWork,
-            Enter::Wait {
-                deadline: None,
-                iowait: false,
-            },
-            Enter::Wait {
-                deadline: Some(Instant::now() + Duration::from_secs(1)),
-                iowait: false,
-            },
-            Enter::Wait {
-                deadline: Some(Instant::now()),
-                iowait: false,
-            },
-        ]
-        .map(|enter| Driver::enter(&mut harness.driver.ring, enter));
-        std::mem::forget(harness.driver);
+        // A timed wait sleeps until its deadline, which is no error.
+        let start = Instant::now();
+        let wait = Enter::Wait {
+            deadline: Some(start + TIMED_WAIT),
+            iowait: false,
+        };
+        Driver::enter(&mut harness.driver.ring, wait).unwrap();
+        assert!(start.elapsed() >= TIMED_WAIT);
+    }
 
-        // Every enter path must preserve a permanent error. Forget the closed
-        // ring before asserting so a failure cannot try to close its FD again.
-        for result in results {
-            assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EBADF));
+    /// Transient errors, and the timeout of a timed wait, return `Ok` so the
+    /// caller reaps. Every other error fails the enter, including a timeout of
+    /// an enter that set none.
+    #[test]
+    fn test_enter_classifies_errors() {
+        let mut harness = Harness::new(1);
+
+        // Each error the kernel can return, in every enter mode. Only the
+        // timed wait sets a timeout.
+        let errors = [
+            libc::EINTR,
+            libc::EAGAIN,
+            libc::EBUSY,
+            libc::ETIME,
+            libc::EBADF,
+            libc::EINVAL,
+        ];
+        let enters = || {
+            [
+                (Enter::Flush, false),
+                (Enter::TaskWork, false),
+                (
+                    Enter::Wait {
+                        deadline: None,
+                        iowait: false,
+                    },
+                    false,
+                ),
+                (
+                    Enter::Wait {
+                        deadline: Some(Instant::now() + Duration::from_secs(10)),
+                        iowait: false,
+                    },
+                    true,
+                ),
+            ]
+        };
+
+        for errno in errors {
+            for (enter, timed) in enters() {
+                // The ring returns the error instead of entering.
+                fail_next_enter(errno);
+                let result = Driver::enter(&mut harness.driver.ring, enter);
+                assert_eq!(last_enter().unwrap().timed, timed);
+
+                // Transient errors and a timed wait's own timeout return Ok,
+                // so the next service turn retries. Everything else is
+                // permanent and keeps its errno.
+                let retried = matches!(errno, libc::EINTR | libc::EAGAIN | libc::EBUSY)
+                    || (errno == libc::ETIME && timed);
+
+                match result {
+                    Ok(()) => assert!(retried, "errno {errno} was not reported"),
+                    Err(error) => {
+                        assert!(!retried, "errno {errno} was reported");
+                        assert_eq!(error.raw_os_error(), Some(errno));
+                    }
+                }
+            }
         }
+    }
+
+    /// A flush adds GETEVENTS while the CQ has overflowed, so the kernel moves
+    /// overflowed completions into the CQ once reaping makes room.
+    #[test]
+    fn test_flush_moves_overflowed_completions_into_the_cq() {
+        let mut harness = Harness::new(1);
+        let cq_entries = cq_entries(&harness.driver.ring) as usize;
+
+        // Each NOP completes inline during its flush. One more than the CQ
+        // holds leaves a completion in the kernel's overflow list. Until then,
+        // a flush only submits.
+        for _ in 0..=cq_entries {
+            let nop = SqueueEntry::nop().with_user_data(CANCEL_USER_DATA);
+            // SAFETY: A NOP references no memory.
+            unsafe { harness.driver.ring.submission().push(&nop) };
+            Driver::enter(&mut harness.driver.ring, Enter::Flush).unwrap();
+            assert!(!last_enter().unwrap().getevents);
+        }
+        assert_eq!(harness.driver.ring.completion().count(), cq_entries);
+
+        // With nothing to submit, the flush still enters for the overflow.
+        Driver::enter(&mut harness.driver.ring, Enter::Flush).unwrap();
+        assert_eq!(harness.driver.ring.completion().count(), 1);
+        assert!(last_enter().unwrap().getevents);
+
+        harness.drain();
     }
 
     /// Whether `completed` is a local receive with tag `tag` that timed out.
@@ -3754,7 +3743,7 @@ pub mod tests {
         // the receive behind them.
         let latest_due = harness.driver.state.deadlines.latest_due(now);
         harness.driver.state.fill_submission_queue(
-            &mut harness.driver.ring,
+            &mut harness.driver.ring.submission(),
             latest_due,
             &mut harness.deferred,
         );
@@ -3774,5 +3763,36 @@ pub mod tests {
         }
 
         harness.drain();
+    }
+
+    /// An interrupted cancel at drop retries instead of keeping the word and
+    /// warning.
+    #[test]
+    fn test_interrupted_cancel_is_retried() {
+        // A park with a short deadline leaves its ring wait queued.
+        let parker = Parker::new();
+        let handles_without_driver = handles(&parker);
+        let mut driver =
+            Driver::new(&RingConfig::default(), parker.unparker(), Instant::now()).unwrap();
+        assert!(
+            driver
+                .park(&parker, 0, Some(Instant::now() + Duration::from_millis(2)))
+                .unwrap()
+        );
+
+        // Report the drop's first cancel as interrupted, under a subscriber
+        // that panics on any warning.
+        let fault = inject(&driver, Fault::InterruptCancel);
+        teardown_steps();
+        let subscriber = tracing_subscriber::registry().with(PanicOnEvent);
+        tracing::subscriber::with_default(subscriber, || drop(driver));
+
+        // The drop cancelled again instead of warning.
+        assert!(FAULT.get().is_none(), "cancel did not run");
+        assert_eq!(teardown_steps(), ["cancel", "cancel"]);
+        drop(fault);
+
+        // The retry removed the wait, so the drop kept no handle on the word.
+        assert_eq!(handles(&parker), handles_without_driver);
     }
 }
