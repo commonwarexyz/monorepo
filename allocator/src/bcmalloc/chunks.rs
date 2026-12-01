@@ -334,27 +334,6 @@ impl<'a> Chunks<'a> {
         self.free_at(first, n, 0);
     }
 
-    /// Claims every free chunk one word at a time, hands each maximal free run to `visit`, records
-    /// that the runs were purged, and gives the chunks back.
-    ///
-    /// The caller returns the runs' pages to the OS in `visit` and returns whether that worked. A
-    /// run whose pages went back counts as purged, and one whose pages stayed keeps its state, so a
-    /// dirty chunk is not taken for zeros. While `visit` runs the run belongs to the caller, so
-    /// nobody can allocate and use it at the same time. The cost is that other threads see up to 64
-    /// chunks of free memory as missing while a word is being drained.
-    pub(crate) fn drain(&self, mut visit: impl FnMut(Range<usize>) -> bool) {
-        for (w, word) in self.used.iter().take(Self::words_for(self.len)).enumerate() {
-            let valid = self.valid_mask(w);
-            let claimed = !word.fetch_or(valid, Ordering::AcqRel) & valid;
-            let purged = Self::visit_runs(w, claimed, &mut visit);
-            if claimed != 0 {
-                self.purged[w].fetch_or(purged, Ordering::Relaxed);
-                self.dirty[w].fetch_and(!purged, Ordering::Relaxed);
-                word.fetch_and(!claimed, Ordering::Release);
-            }
-        }
-    }
-
     /// Hands each maximal run of the chunks of word `w` set in `claimed` to `visit`, and returns
     /// the chunks of the runs for which it returned true.
     fn visit_runs(w: usize, claimed: u64, visit: &mut impl FnMut(Range<usize>) -> bool) -> u64 {
@@ -377,9 +356,11 @@ impl<'a> Chunks<'a> {
     /// recently. Dirty chunks in a granule that is partly in use wait until it is wholly free.
     ///
     /// Only chunks that this pass has claimed are visited, so `visit` may return their pages to the
-    /// OS without risk to a live allocation. It returns whether that worked, as for
-    /// [`drain`](Self::drain). The claims are release operations, so a thread that sees a chunk
+    /// OS without risk to a live allocation. It returns whether that worked. A run whose pages
+    /// went back counts as purged, and one whose pages stayed keeps its state, so a dirty chunk is
+    /// not taken for zeros. The claims are release operations, so a thread that sees a chunk
     /// missing because of this pass also sees anything the caller stored before the pass began.
+    /// While a word's chunks are held, other threads see them as allocated.
     pub(crate) fn purge_pass(
         &self,
         now: u64,
@@ -810,7 +791,7 @@ mod tests {
         chunks.free_at(first, 4, 100);
         // The kernel refused to take the pages back, as it does for pages locked in memory.
         chunks.purge_pass(1000, 10, |_| false);
-        chunks.drain(|_| false);
+        chunks.purge_pass(u64::MAX, 0, |_| false);
         assert_eq!(
             chunks.alloc(4, 1, 0),
             Some(first),
@@ -867,27 +848,26 @@ mod tests {
     }
 
     #[test]
-    fn drain_visits_exactly_the_free_runs_and_restores_them() {
+    fn a_pass_without_a_delay_takes_only_free_chunks_that_were_used() {
         let bitmap = Bitmap::new(200);
         let chunks = bitmap.chunks();
         let a = chunks.alloc(10, 1, 0).unwrap();
         let b = chunks.alloc(70, 1, 0).unwrap();
-        let free_before = chunks.free_chunks();
+        chunks.free_at(a, 4, 7);
 
-        let mut visited = vec![false; 200];
-        chunks.drain(|run| {
-            for chunk in run {
-                assert!(!visited[chunk], "chunk {chunk} visited twice");
-                visited[chunk] = true;
-            }
+        let mut visited = Vec::new();
+        assert!(!chunks.purge_pass(u64::MAX, 0, |run| {
+            visited.push(run);
             true
-        });
-
-        let expected: Vec<_> = (0..200)
-            .map(|c| !(a..a + 10).contains(&c) && !(b..b + 70).contains(&c))
-            .collect();
-        assert_eq!(visited, expected);
-        assert_eq!(chunks.free_chunks(), free_before);
+        }));
+        assert_eq!(
+            visited,
+            vec![a..a + 4],
+            "chunks that held nothing have no pages"
+        );
+        assert_eq!(chunks.free_chunks(), 200 - 6 - 70);
+        chunks.free_at(a + 4, 6, 7);
+        chunks.free_at(b, 70, 7);
     }
 
     #[test]

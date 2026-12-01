@@ -39,11 +39,11 @@
 
 use crate::bcmalloc::{
     chunks::CHUNK_SHIFT,
-    config::Config,
+    config::{Commit, Config},
     heap::HeapData,
     region::{Entry, Error, Mapping, Region, Stats},
     size_class::{MAX_SMALL, MIN_ALIGN, TABLE_MAX},
-    sync::{AtomicPtr, AtomicU64, AtomicUsize, Ordering},
+    sync::{AtomicPtr, AtomicU64, AtomicUsize, Ordering, yield_now},
     sys, tls,
 };
 use core::{
@@ -63,6 +63,13 @@ const SPARE_HEAPS_PER_CPU: usize = 4;
 /// memory only once a thread uses it.
 const MIN_SPARE_HEAPS: usize = 8;
 const MAX_SPARE_HEAPS: usize = 1024;
+
+/// The value of [`Bcmalloc::creating`] while no thread is backing a region.
+const NOBODY: usize = 0;
+
+/// The value of [`Bcmalloc::creating`] once the configuration has been refused. No later attempt
+/// can do better, so none is made.
+const REFUSED: usize = 1;
 
 /// Zeroed requests below this many bytes are cleared without asking whether the memory is fresh,
 /// as [`HeapData::alloc_zeroed`] does.
@@ -98,7 +105,9 @@ fn set_out_of_memory() {
 ///
 /// The region is reserved on first use with the default [`Config`]. Use [`Bcmalloc::with_config`]
 /// to size it for the program. If the operating system refuses the reservation, the allocator
-/// retries with half the capacity, down to 256 MiB.
+/// retries with half the capacity, down to 256 MiB. Threads that start together may each reserve
+/// a region, of which one is kept, but a region that is backed up front with
+/// [`Commit::Populate`] or [`Commit::Lock`] is backed by one thread while the others wait.
 ///
 /// ```
 /// use commonware_allocator::bcmalloc::{Bcmalloc, Commit, Config};
@@ -139,6 +148,12 @@ fn set_out_of_memory() {
 pub struct Bcmalloc {
     config: Config,
     region: AtomicPtr<Region<'static>>,
+    /// [`NOBODY`], [`REFUSED`], or two more than the id of the process whose thread is backing
+    /// a region with memory before it publishes it. See [`Bcmalloc::create`].
+    creating: AtomicUsize,
+    /// How many times a region was backed with memory up front.
+    #[cfg(test)]
+    backings: AtomicUsize,
     /// The thread-specific key under which threads keep their heap, or `tls::NO_KEY`.
     key: AtomicUsize,
     directory: Directory,
@@ -228,6 +243,9 @@ impl Bcmalloc {
         Self {
             config,
             region: AtomicPtr::new(ptr::null_mut()),
+            creating: AtomicUsize::new(NOBODY),
+            #[cfg(test)]
+            backings: AtomicUsize::new(0),
             key: AtomicUsize::new(tls::NO_KEY),
             directory: Directory::new(),
         }
@@ -432,35 +450,119 @@ impl Bcmalloc {
         self.existing().or_else(|| self.create())
     }
 
+    /// Creates the region, or returns the one another thread created first.
+    ///
+    /// Reserving a region costs a system call or two, so threads that start together each
+    /// reserve one, the first to publish its own wins, and the others unmap theirs. Nobody waits.
+    /// Backing a region with memory up front costs as much as the region is big, so that is done
+    /// by one thread at a time, before the region is published, and the others wait for it. A
+    /// thread that waits makes sure the one it waits for is in its own process: the child of a
+    /// fork has only the thread that forked, and takes over from a parent thread that was backing
+    /// a region then.
+    ///
+    /// Only a refused configuration is remembered. A reservation or a lock that the operating
+    /// system refuses is tried again by the next allocation, since limits can change.
     #[cold]
     fn create(&self) -> Option<&'static Region<'static>> {
+        let eager = self.config.commit_mode() != Commit::Lazy;
+        // SAFETY: getpid has no preconditions and cannot fail.
+        let me = unsafe { libc::getpid() } as usize + 2;
+        loop {
+            if let Some(region) = self.existing() {
+                return Some(region);
+            }
+            match self.creating.load(Ordering::Acquire) {
+                REFUSED => return None,
+                NOBODY if !eager => break,
+                NOBODY => {
+                    if self
+                        .creating
+                        .compare_exchange(NOBODY, me, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        // The last holder may have published a region before it let go.
+                        if let Some(region) = self.existing() {
+                            self.creating.store(NOBODY, Ordering::Release);
+                            return Some(region);
+                        }
+                        break;
+                    }
+                }
+                holder if holder == me => yield_now(),
+                // The holder is a thread of the process this one was forked from.
+                holder => {
+                    let _ = self.creating.compare_exchange(
+                        holder,
+                        NOBODY,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    );
+                }
+            }
+        }
+        let created = self.reserve().and_then(|mapping| {
+            #[cfg(test)]
+            if eager {
+                self.backings.fetch_add(1, Ordering::Relaxed);
+            }
+            mapping.back(&self.config).map(|()| mapping)
+        });
+        let region = self.publish(created);
+        if eager {
+            // The thread that was backing lets go. A refused configuration stays refused.
+            let _ =
+                self.creating
+                    .compare_exchange(me, NOBODY, Ordering::Release, Ordering::Relaxed);
+        }
+        region
+    }
+
+    /// Publishes the region of the mapping that this thread made, or returns the one that another
+    /// thread published first. A thread whose own region the operating system refused uses a
+    /// region that another thread got meanwhile, since threads that start together each ask for
+    /// one and a limit may have room for only the first.
+    fn publish(&self, created: Result<Mapping, Error>) -> Option<&'static Region<'static>> {
+        match created {
+            Ok(mapping) => {
+                let candidate = ptr::from_ref(mapping.region())
+                    .cast::<Region<'static>>()
+                    .cast_mut();
+                match self.region.compare_exchange(
+                    ptr::null_mut(),
+                    candidate,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => Some(mapping.leak()),
+                    // Another thread got there first. Our mapping has no users, so dropping it
+                    // unmaps it.
+                    Err(existing) => {
+                        drop(mapping);
+                        // SAFETY: the winner leaked its mapping.
+                        unsafe { existing.as_ref() }
+                    }
+                }
+            }
+            Err(Error::InvalidConfig) => {
+                self.creating.store(REFUSED, Ordering::Release);
+                None
+            }
+            Err(_) => self.existing(),
+        }
+    }
+
+    /// Reserves a region for this allocator's configuration, with half the capacity each time
+    /// the operating system refuses, down to [`MIN_CAPACITY`].
+    fn reserve(&self) -> Result<Mapping, Error> {
         let mut config = self.config;
         let spares =
             (SPARE_HEAPS_PER_CPU * sys::online_cpus()).clamp(MIN_SPARE_HEAPS, MAX_SPARE_HEAPS);
-        let mapping = loop {
-            match Mapping::with_spare_heaps(&config, spares) {
-                Ok(mapping) => break mapping,
+        loop {
+            match Mapping::reserve(&config, spares) {
                 Err(Error::OutOfAddressSpace) if config.capacity_bytes() / 2 >= MIN_CAPACITY => {
                     config = config.capacity(config.capacity_bytes() / 2);
                 }
-                Err(_) => return None,
-            }
-        };
-        let candidate = ptr::from_ref(mapping.region())
-            .cast::<Region<'static>>()
-            .cast_mut();
-        match self.region.compare_exchange(
-            ptr::null_mut(),
-            candidate,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => Some(mapping.leak()),
-            // Another thread got there first. Our mapping has no users, so dropping it unmaps it.
-            Err(existing) => {
-                drop(mapping);
-                // SAFETY: the winner leaked its mapping.
-                unsafe { existing.as_ref() }
+                result => return result,
             }
         }
     }
@@ -728,6 +830,84 @@ mod tests {
     }
 
     #[test]
+    fn threads_that_start_together_back_one_region_between_them() {
+        use std::sync::{Arc, Barrier};
+        const THREADS: usize = 8;
+        let config = Config::new()
+            .capacity(1 << 26)
+            .max_heaps(THREADS)
+            .commit(Commit::Populate);
+        let allocator: &'static Bcmalloc = Box::leak(Box::new(Bcmalloc::with_config(config)));
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let threads: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let layout = Layout::new::<u64>();
+                    // SAFETY: the layout is not zero sized, and the block is freed once.
+                    unsafe {
+                        let block = allocator.alloc(layout);
+                        assert!(!block.is_null());
+                        allocator.dealloc(block, layout);
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(
+            allocator.backings.load(Ordering::Relaxed),
+            1,
+            "every thread that raced for the region backed one of its own"
+        );
+    }
+
+    #[test]
+    fn the_child_of_a_fork_takes_over_from_a_parent_that_was_backing_the_region() {
+        let config = Config::new()
+            .capacity(1 << 26)
+            .max_heaps(4)
+            .commit(Commit::Populate);
+        let allocator: &'static Bcmalloc = Box::leak(Box::new(Bcmalloc::with_config(config)));
+        // What the child sees: a holder from another process, which has no thread here.
+        // SAFETY: getpid has no preconditions.
+        let parent = unsafe { libc::getpid() } as usize + 3;
+        allocator.creating.store(parent, Ordering::Release);
+        let block = NonNull::new(allocator.malloc(16)).expect("the region was never created");
+        // SAFETY: the block is live and freed once.
+        unsafe { allocator.free_unsized(block) };
+        assert_eq!(allocator.creating.load(Ordering::Relaxed), NOBODY);
+    }
+
+    #[test]
+    fn a_thread_whose_region_was_refused_uses_the_one_another_thread_got() {
+        // Nobody has a region, so the allocation fails and the next one asks again.
+        let allocator = instance();
+        assert!(allocator.publish(Err(Error::OutOfAddressSpace)).is_none());
+        assert_eq!(allocator.creating.load(Ordering::Relaxed), NOBODY);
+        // Another thread published its region while the system refused this thread's.
+        let block = NonNull::new(allocator.malloc(16)).unwrap();
+        let region = allocator
+            .publish(Err(Error::OutOfAddressSpace))
+            .expect("the region that is there");
+        assert!(ptr::eq(region, allocator.existing().unwrap()));
+        // SAFETY: the block is live and freed once.
+        unsafe { allocator.free_unsized(block) };
+    }
+
+    #[test]
+    fn a_refused_configuration_is_not_tried_again() {
+        let config = Config::new().capacity(1 << 26).max_heaps(0);
+        let allocator: &'static Bcmalloc = Box::leak(Box::new(Bcmalloc::with_config(config)));
+        assert!(allocator.malloc(16).is_null());
+        assert_eq!(allocator.creating.load(Ordering::Relaxed), REFUSED);
+        assert!(allocator.malloc(16).is_null());
+        assert!(allocator.stats().is_none());
+    }
+
+    #[test]
     fn a_block_can_be_freed_and_resized_with_the_layout_the_allocator_reports() {
         let allocator = instance();
         for (size, align) in [(1, 1), (100, 8), (5000, 64), (300_000, 4096), (3 << 20, 16)] {
@@ -854,11 +1034,8 @@ mod tests {
         let grown = NonNull::new(unsafe { allocator.realloc_unsized(block, 300_000) }).unwrap();
         assert_ne!(grown, block);
         // SAFETY: the grown block holds the first 60 bytes of the old one.
-        assert!(
-            unsafe { core::slice::from_raw_parts(grown.as_ptr(), 60) }
-                .iter()
-                .all(|&b| b == 7)
-        );
+        let kept = unsafe { core::slice::from_raw_parts(grown.as_ptr(), 60) };
+        assert!(kept.iter().all(|&b| b == 7));
         assert_eq!(allocator.usable_size(grown), Some(5 * (64 << 10)));
         // SAFETY: as above.
         assert!(unsafe { allocator.realloc_unsized(grown, usize::MAX) }.is_null());
@@ -888,11 +1065,8 @@ mod tests {
             // SAFETY: the layout is not zero sized.
             let block = unsafe { allocator.alloc_zeroed(zeroed) };
             // SAFETY: the block holds 3000 bytes.
-            assert!(
-                unsafe { core::slice::from_raw_parts(block, 3000) }
-                    .iter()
-                    .all(|&b| b == 0)
-            );
+            let bytes = unsafe { core::slice::from_raw_parts(block, 3000) };
+            assert!(bytes.iter().all(|&b| b == 0));
             // SAFETY: the block is live with this layout.
             unsafe { allocator.dealloc(block, zeroed) };
         })
@@ -940,11 +1114,8 @@ mod tests {
                 allocator.realloc(block, layout, 300_000)
             };
             // SAFETY: the grown block holds at least 100 bytes.
-            assert!(
-                unsafe { core::slice::from_raw_parts(grown, 100) }
-                    .iter()
-                    .all(|&b| b == 5)
-            );
+            let kept = unsafe { core::slice::from_raw_parts(grown, 100) };
+            assert!(kept.iter().all(|&b| b == 5));
             // SAFETY: the grown block is live with the new size, and is freed once.
             unsafe { allocator.dealloc(grown, Layout::from_size_align(300_000, 8).unwrap()) };
             let zeroed = NonNull::new(allocator.calloc(10, 100)).unwrap();

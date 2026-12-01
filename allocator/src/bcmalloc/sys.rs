@@ -134,19 +134,56 @@ pub(crate) unsafe fn lock(ptr: NonNull<u8>, len: usize) -> bool {
     }
 }
 
+/// The calling thread's `errno`.
+#[cfg(not(miri))]
+fn errno() -> libc::c_int {
+    // SAFETY: the location is the calling thread's errno, valid for as long as the thread lives.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        *libc::__errno_location()
+    }
+    // SAFETY: as above.
+    #[cfg(target_vendor = "apple")]
+    unsafe {
+        *libc::__error()
+    }
+}
+
+/// What the kernel did with the pages of a [`discard`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Discard {
+    /// The pages went back.
+    Done,
+    /// The pages are locked in memory, so they stay, and asking again would be refused again.
+    Locked,
+    /// The pages stay for a reason that may pass, such as a kernel that is short of memory.
+    Busy,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// What the calling thread's next [`discard`] reports instead of asking the kernel.
+    pub(crate) static NEXT_DISCARD: core::cell::Cell<Option<Discard>> =
+        const { core::cell::Cell::new(None) };
+}
+
 /// Whether pages that [`discard`] gave back read as zeros when next touched.
 pub(crate) const DISCARD_ZEROES: bool = cfg!(all(target_os = "linux", not(miri)));
 
 /// Tells the kernel the contents of the range are no longer needed, so it may reclaim the physical
 /// pages. The range stays mapped and usable. Reading it afterwards returns zeros on Linux and
-/// either the old contents or zeros on macOS. Returns whether the kernel took the advice. It
-/// refuses for pages that are locked in memory, which then keep their contents.
+/// either the old contents or zeros on macOS. Returns what the kernel did. Pages that stay keep
+/// their contents.
 ///
 /// # Safety
 ///
 /// The range must lie within a live reservation, and no live allocation may overlap it.
 #[must_use]
-pub(crate) unsafe fn discard(ptr: NonNull<u8>, len: usize) -> bool {
+pub(crate) unsafe fn discard(ptr: NonNull<u8>, len: usize) -> Discard {
+    #[cfg(test)]
+    if let Some(injected) = NEXT_DISCARD.with(core::cell::Cell::take) {
+        return injected;
+    }
     #[cfg(not(miri))]
     {
         #[cfg(target_os = "linux")]
@@ -156,13 +193,22 @@ pub(crate) unsafe fn discard(ptr: NonNull<u8>, len: usize) -> bool {
         #[cfg(target_os = "macos")]
         const ADVICE: libc::c_int = libc::MADV_FREE_REUSABLE;
         // SAFETY: forwarded from the caller.
-        unsafe { libc::madvise(ptr.as_ptr().cast(), len, ADVICE) == 0 }
+        if unsafe { libc::madvise(ptr.as_ptr().cast(), len, ADVICE) } == 0 {
+            return Discard::Done;
+        }
+        // The kernel answers EINVAL for pages that are locked in memory, and nothing else here
+        // can make the arguments invalid.
+        if errno() == libc::EINVAL {
+            Discard::Locked
+        } else {
+            Discard::Busy
+        }
     }
     // Miri has no pages to give back, and does not take discarded memory for zeros.
     #[cfg(miri)]
     {
         let _ = (ptr, len);
-        true
+        Discard::Done
     }
 }
 
@@ -433,7 +479,7 @@ mod tests {
         // SAFETY: the range is a live reservation with no other users.
         unsafe {
             ptr.as_ptr().write(9);
-            assert!(discard(ptr, LEN));
+            assert_eq!(discard(ptr, LEN), Discard::Done);
             assert_eq!(ptr.as_ptr().read(), 0);
             release(ptr, LEN);
         }
@@ -446,9 +492,28 @@ mod tests {
         // SAFETY: the range is a live reservation with no other users.
         unsafe {
             ptr.as_ptr().write(9);
-            assert!(discard(ptr, LEN));
+            assert_eq!(discard(ptr, LEN), Discard::Done);
             ptr.as_ptr().write(3);
             assert_eq!(ptr.as_ptr().read(), 3);
+            release(ptr, LEN);
+        }
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn discarding_locked_pages_is_refused_for_good() {
+        let ptr = reservation();
+        // SAFETY: the range is a live reservation with no other users.
+        unsafe {
+            // Pinning memory needs a high enough RLIMIT_MEMLOCK, which CI cannot promise.
+            if lock(ptr, LEN) {
+                let refused = discard(ptr, LEN);
+                // macOS takes the advice for wired pages and leaves them resident.
+                assert!(
+                    refused == Discard::Locked || cfg!(target_os = "macos"),
+                    "{refused:?}"
+                );
+            }
             release(ptr, LEN);
         }
     }

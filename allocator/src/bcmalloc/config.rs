@@ -13,8 +13,9 @@ pub enum Commit {
     /// given back, so the allocator never takes a page fault. The whole capacity counts as
     /// resident from the start.
     Populate,
-    /// As `Populate`, and the pages are also pinned in RAM so they are never swapped out. This
-    /// needs a high enough `RLIMIT_MEMLOCK`, and creating the region fails without it.
+    /// As `Populate`, and the pages are also pinned in RAM so they are never swapped out, along
+    /// with the allocator's metadata. This needs a high enough `RLIMIT_MEMLOCK`, and creating the
+    /// region fails without it.
     Lock,
 }
 

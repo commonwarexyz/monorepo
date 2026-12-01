@@ -89,7 +89,7 @@ Section 10 explains how huge pages are kept whole once they are in use.
 
 **NUMA.** On a machine with more than one NUMA node, the chunks are split into one contiguous part per node, and each part asks the kernel to prefer its node's memory. A heap takes its slabs from the part of the node its thread was running on when it claimed the heap, and borrows from the other parts only when its own is full. A thread's memory therefore sits on its own node without the allocator ever asking where it runs on the fast path.
 
-The configuration decides how eager to be. `Commit::Lazy` touches nothing. `Commit::Populate` backs every page before the first allocation, and `Commit::Lock` also pins them. With those, a program gets TigerBeetle's posture directly. The memory is resident from the start and stays resident, because such a region never gives pages back, there are no page faults on the allocation path, and the capacity is a hard limit.
+The configuration decides how eager to be. `Commit::Lazy` touches nothing. `Commit::Populate` backs every page of the managed memory before the first allocation, and `Commit::Lock` pins the metadata and the managed memory, which backs them too. With those, a program gets TigerBeetle's posture directly. The memory is resident from the start and stays resident, because such a region never gives pages back, there are no page faults on the allocation path, and the capacity is a hard limit.
 
 ## 4. Chunks
 
@@ -208,11 +208,13 @@ In the huge-page zone, a pass only takes a 2 MiB page whose 32 chunks are all fr
 
 The next claim of a purged chunk has to know. Allocation checks the given-back bitmap for the run it just claimed and, on macOS, tells the kernel that the pages are in use again. macOS has two ways to give pages back. The lazy one leaves them in the process's footprint until the system is short of memory. The reusable one takes them out of the footprint at once, and wants a matching call before reuse so that the accounting is right. Linux needs no second call, because discarded pages come back as zeros.
 
-A pass makes free chunks look allocated while it holds them. If a pass holds every free chunk, an allocation that looks at the bitmap would fail although memory is free. The allocator therefore does not report that the region is full until it has looked again with no pass overlapping the attempt, and two counters, one for passes running and one for passes finished, tell it whether any did.
+One pass runs at a time. A lock that a pass only ever tries to take keeps a second thread whose clock came due, or a `trim`, from walking the same chunks, and a pass that finds it taken leaves the work to the holder.
 
-`trim` is the explicit version. It empties every heap that no thread holds, then gives back every free chunk, whole huge page or not, because the caller asked for it.
+A pass makes free chunks look allocated while it holds them. If a pass holds every free chunk, an allocation that looks at the bitmap would fail although memory is free. The allocator therefore does not report that the region is full until it has looked again with no pass overlapping the attempt, and two counters, one for passes running and one for passes finished, tell it whether any did. A claim that waits for a pass this way pauses a few times and then yields the processor, in case the pass was descheduled.
 
-Some regions keep their pages. One backed up front with `Commit::Populate` or `Commit::Lock` asked to stay resident, so its clock never runs and `trim` only empties heaps. The kernel also refuses to discard pages that are locked in memory, which happens when a program pins its memory with `mlockall`, and those pages keep their contents. A chunk is recorded as given back only when the kernel took its pages, so a zeroed request never trusts a refused run to read as zeros, and the first refusal makes the region keep its pages from then on, since asking again would only be refused again.
+`trim` is the explicit version. It empties every heap that no thread holds, then makes a pass that does not wait for chunks to age. Like any pass, it takes only chunks that were used since their pages last went back, because the others hold no pages, and only whole huge pages in the huge-page zone.
+
+Some regions keep their pages. One backed up front with `Commit::Populate` or `Commit::Lock` asked to stay resident, so its clock never runs and `trim` only empties heaps. The kernel also refuses to discard pages that are locked in memory, which happens when a program pins its memory with `mlockall`, and those pages keep their contents. A chunk is recorded as given back only when the kernel took its pages, so a zeroed request never trusts a refused run to read as zeros. The kernel's answer for locked pages makes the region keep its pages from then on, since asking again would only be refused again. Any other refusal may pass, so those chunks stay marked for a later pass.
 
 ## 11. Metrics
 
@@ -268,10 +270,11 @@ These are the costs.
 - The capacity is a hard limit. A purge pass or a trim makes some chunks look allocated while it holds them, so a request that needs those chunks waits for the pass to finish. It does not fail.
 - A heap holds blocks in its bins and outboxes until it needs them, fills a message, or is flushed. A thread that goes quiet keeps them until it exits or calls `flush_thread`. The bins of one heap hold at most their initial capacity plus 2 MiB.
 - Each heap keeps up to 16 MiB of freed blocks of whole chunks for reuse until its maintenance steps or a flush return them. A thread that only allocates such blocks never runs maintenance, so only a flush or its exit returns them.
-- Memory in a slab that is only partly free is never returned, and in the huge-page zone neither is a huge page that is partly in use, except by `trim`.
+- Memory in a slab that is only partly free is never returned, and in the huge-page zone neither is a huge page that is partly in use.
 - A heap picks its zone from its own size and its classes' use, not from how much of each page it touches, so a big heap can still hold a few huge pages it barely uses.
 - A zeroed request that a bin serves always writes zeros, even when the block happens to be fresh.
 - The NUMA parts are fixed when the region is created, and a heap keeps the node of the CPU its thread first ran on.
+- A fork is not announced to the allocator. The child of a program with other threads keeps their heaps taken, and if one of them was in a purge pass at that moment, the child's purge lock stays held: it gives no memory back from then on, a trim waits 65536 yields and does nothing, and a claim of chunks that fails while that pass held chunks waits for them without end. A child that calls `exec` is not affected. Handlers that the allocator registers for the fork would close this, and are not there yet.
 
 [^tigerbeetle]: [A Database Without Dynamic Memory Allocation](https://tigerbeetle.com/blog/2022-10-12-a-database-without-dynamic-memory/) explains why TigerBeetle sizes everything from fixed limits at start-up and what that buys.
 [^llfree]: [LLFree, scalable and optionally-persistent page-frame allocation](https://www.usenix.org/conference/atc23/presentation/wrenger) is a lock-free frame allocator whose every transaction is a single atomic change of a single cache line.

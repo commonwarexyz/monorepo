@@ -2957,11 +2957,8 @@ mod tests {
                 // A few bytes stand for all of them, which Miri would read one at a time.
                 for at in [0, size / 2, size - 1] {
                     // SAFETY: the block holds at least `size` bytes.
-                    assert_eq!(
-                        unsafe { grown.as_ptr().add(at).read() },
-                        1,
-                        "byte {at} moved"
-                    );
+                    let byte = unsafe { grown.as_ptr().add(at).read() };
+                    assert_eq!(byte, 1, "byte {at} moved");
                 }
                 // SAFETY: the block is live with the grown layout.
                 unsafe { heap.dealloc(grown, Layout::from_size_align(grown_size, align).unwrap()) };
@@ -2969,11 +2966,8 @@ mod tests {
             let zeroed = heap.alloc_zeroed(layout(100, align)).unwrap();
             assert!(zeroed.as_ptr().addr().is_multiple_of(align));
             // SAFETY: the block holds 100 bytes.
-            assert!(
-                unsafe { slice::from_raw_parts(zeroed.as_ptr(), 100) }
-                    .iter()
-                    .all(|&b| b == 0)
-            );
+            let bytes = unsafe { slice::from_raw_parts(zeroed.as_ptr(), 100) };
+            assert!(bytes.iter().all(|&b| b == 0));
             // SAFETY: the block is live with this layout.
             unsafe { heap.dealloc(zeroed, layout(100, align)) };
         }

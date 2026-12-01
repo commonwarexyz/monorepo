@@ -12,7 +12,7 @@ pub(crate) use core::sync::atomic::{
 pub(crate) use loom::sync::atomic::{
     AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering, fence,
 };
-#[cfg(all(test, feature = "loom"))]
+#[cfg(feature = "loom")]
 pub(crate) use loom::thread::yield_now;
 
 /// Lets other threads run, for a thread that waits on one of them.
