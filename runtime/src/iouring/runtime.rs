@@ -287,7 +287,7 @@ type BoxedTask = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// Configuration of each worker's io_uring instance.
 ///
-/// The runtime targets Linux 7.0 or newer and always uses single-issuer mode
+/// The runtime requires Linux 7.0 or newer and always uses single-issuer mode
 /// with deferred task work. The same configuration applies to pool and
 /// dedicated workers.
 #[derive(Clone, Debug)]
@@ -297,11 +297,12 @@ pub struct RingConfig {
     /// Must be nonzero and round to at most 32,768. Defaults to 128. The runtime
     /// chooses 1024 for its production default and 128 when built for tests.
     ///
-    /// The CQ uses the kernel default of twice the rounded SQ size. Cancellation
-    /// and ring wait CQEs also use that space, and cancellation acknowledgements
-    /// can outlive their requests. The operation limit therefore does not bound
-    /// all pending CQEs. The runtime relies on the kernel's CQ overflow backlog
-    /// (`IORING_FEAT_NODROP`), drained by subsequent completion-service enters.
+    /// The CQ uses the kernel default of twice the rounded SQ size. Failed
+    /// cancellation and ring wait CQEs also use that space, and a failed
+    /// cancellation's CQE can outlive its request. The operation limit therefore
+    /// does not bound all pending CQEs. The runtime relies on the kernel's CQ
+    /// overflow backlog (`IORING_FEAT_NODROP`), drained by subsequent
+    /// completion-service enters.
     pub size: u32,
 }
 
@@ -1696,7 +1697,7 @@ impl Worker {
         let local = Local::new(shared.clone(), role, &parker).map_err(|error| {
             catch_unwind(AssertUnwindSafe(|| {
                 panic!(
-                    "failed to create native io_uring worker (the runtime targets Linux 7.0 or newer): {error}"
+                    "failed to create native io_uring worker: {error} (the runtime requires Linux 7.0 or newer)"
                 )
             }))
             .expect_err("a startup error must panic")

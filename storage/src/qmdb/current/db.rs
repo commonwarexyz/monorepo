@@ -780,6 +780,46 @@ where
     }
 }
 
+#[commonware_macros::stability(ALPHA)]
+impl<F, E, C, I, H, U, const N: usize, S> Db<F, E, C, I, H, U, N, S>
+where
+    F: merkle::Graftable,
+    E: Context,
+    C: crate::journal::contiguous::Snapshottable<Item = Operation<F, U>>,
+    I: UnorderedIndex<Value = Location<F>>,
+    H: Hasher,
+    U: Update,
+    S: Strategy,
+    Operation<F, U>: Codec,
+{
+    /// Capture an owned immutable snapshot of the database's operations log, with bounds
+    /// frozen at capture. The snapshot includes applied-but-uncommitted operations.
+    /// It serves the ops-tree proofs state sync needs. Grafted proofs require the live bitmap,
+    /// which keeps no history, so those remain live-only.
+    ///
+    /// Capture behaves as
+    /// [`authenticated::Journal::snapshot`](crate::journal::authenticated::Journal::snapshot)
+    /// describes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the capture fails, which consumes the database.
+    #[boxed]
+    pub async fn snapshot(
+        mut self,
+    ) -> Result<
+        (
+            Self,
+            crate::journal::authenticated::Snapshot<F, C::Reader, H, S>,
+        ),
+        Error<F>,
+    > {
+        let log;
+        (self.any, log) = self.any.snapshot().await?;
+        Ok((self, log))
+    }
+}
+
 /// Compute the safe sync boundary from the chunk-aligned inactivity floor and the current
 /// ops-tree size.
 ///
@@ -1235,6 +1275,7 @@ mod tests {
                 unordered::{fixed, variable},
             },
             floor::Hold,
+            sync::source::tests::{assert_snapshot_serves, serve_encoded, snapshot_requests},
         },
         translator::{OneCap, TwoCap},
     };
@@ -1624,6 +1665,45 @@ mod tests {
         });
     }
 
+    /// A snapshot serves what the operations log served at capture while the database updates
+    /// the captured keys, flipping their activity bits and raising the floor past a bitmap chunk,
+    /// and prunes past them.
+    #[test_traced]
+    fn test_snapshot_serves_like_live_log() {
+        let executor = deterministic::Runner::default();
+        executor.start(|ctx| async move {
+            let db = MmrDb::init(
+                ctx.child("storage"),
+                fixed_config::<OneCap>("snapshot-churn"),
+                None,
+            )
+            .await
+            .unwrap();
+            let db = populate_fixed_db::<mmr::Family, _>(db, 0, 10).await;
+            let earlier = db.bounds().end;
+            let db = populate_fixed_db::<mmr::Family, _>(db, 10, 10).await;
+            let latest = db.bounds().end;
+            let requests = snapshot_requests(earlier, latest);
+            let expected = serve_encoded(&db.any, &requests).await;
+            let (mut db, snapshot) = db.snapshot().await.unwrap();
+
+            let mut rounds = 0;
+            while db.sync_boundary() <= latest {
+                rounds += 1;
+                assert!(
+                    rounds <= 64,
+                    "floor never rose past the captured operations"
+                );
+                db = populate_fixed_db::<mmr::Family, _>(db, 0, 20).await;
+            }
+            let boundary = db.sync_boundary();
+            db = db.prune(boundary).await.unwrap();
+            assert!(db.bounds().start >= latest);
+            assert_snapshot_serves(&snapshot, &requests, &expected, latest).await;
+
+            db.destroy().await.unwrap();
+        });
+    }
     /// Reading a retained graft root never consults the fallback tree, even after a prefix release.
     #[test]
     fn test_retained_graft_reads() {

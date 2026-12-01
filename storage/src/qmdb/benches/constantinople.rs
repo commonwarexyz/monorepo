@@ -2,18 +2,18 @@
 //!
 //! Times the full per-block state pipeline (staged load, staged merkleize, root) on the
 //! tokio runtime with EightCap, matching the production validator shape. Runs against the
-//! unordered or ordered fixed `any`/`current` DBs over `mmb`. Prints per-iteration latency with
-//! a load/merkleize phase split and the speculative root (a cross-binary parity check:
-//! any optimization must reproduce identical roots).
+//! `any` and `current` DBs listed below, over `mmb`. Prints per-iteration latency with a
+//! load/merkleize phase split and the speculative root (a cross-binary parity check: any
+//! optimization must reproduce identical roots).
 //!
 //! Usage:
 //!   cargo bench -p commonware-storage --bench constantinople -- <db> [depth] [iters] [keys] [reads] [read_chunks] [updates] [threads] [page_cache] [policy]
 //!
 //! - db: one of "any::unordered::fixed::mmb", "any::ordered::fixed::mmb",
-//!   "any::unordered::variable::mmb", "current::unordered::fixed::mmb", or
-//!   "current::ordered::fixed::mmb", matching the qmdb criterion bench variant names
-//!   (required; without it the harness no-ops so blanket `cargo bench --benches`
-//!   invocations skip it)
+//!   "any::unordered::variable::mmb", "current::unordered::fixed::mmb",
+//!   "current::ordered::fixed::mmb", or "current::ordered::variable::mmb", matching the qmdb
+//!   criterion bench variant names (required; without it the harness no-ops so blanket
+//!   `cargo bench --benches` invocations skip it)
 //! - depth: number of pending ancestor batches under the timed batch
 //! - iters: timed iterations (default 15)
 //! - keys: total seeded keys (default 1,000,000)
@@ -52,7 +52,9 @@ use commonware_storage::{
             unordered::{fixed::Config as AnyConfig, variable::Config as AnyVarConfig},
         },
         current::{
-            ordered::fixed::Config as CurrentOrderedConfig,
+            ordered::{
+                fixed::Config as CurrentOrderedConfig, variable::Config as CurrentOrderedVarConfig,
+            },
             unordered::fixed::Config as CurrentConfig,
         },
         floor::Bounded,
@@ -141,6 +143,26 @@ type CurrentOrderedMerkleized = std::sync::Arc<
         mmb::Family,
         Digest,
         commonware_storage::qmdb::any::ordered::fixed::Update<Digest, Digest>,
+        CHUNK_SIZE,
+        Rayon,
+    >,
+>;
+
+type CurrentOrderedVarDb = commonware_storage::qmdb::current::ordered::variable::Db<
+    mmb::Family,
+    Context,
+    Digest,
+    Digest,
+    Sha256,
+    EightCap,
+    CHUNK_SIZE,
+    Rayon,
+>;
+type CurrentOrderedVarMerkleized = std::sync::Arc<
+    commonware_storage::qmdb::current::batch::MerkleizedBatch<
+        mmb::Family,
+        Digest,
+        commonware_storage::qmdb::any::ordered::variable::Update<Digest, Digest>,
         CHUNK_SIZE,
         Rayon,
     >,
@@ -259,7 +281,7 @@ fn report(db: &str, args: &Args, mut times_ms: Vec<f64>) {
     );
 }
 
-// One macro body for both db types: their batch APIs match but share no trait, and a bench does
+// One macro body for all db types: their batch APIs match but share no trait, and a bench does
 // not warrant inventing one.
 macro_rules! run_pipeline {
     ($db:ident, $args:ident, $label:literal, $merkleized:ty) => {{
@@ -408,8 +430,9 @@ fn main() {
                 | "any::unordered::variable::mmb"
                 | "current::unordered::fixed::mmb"
                 | "current::ordered::fixed::mmb"
+                | "current::ordered::variable::mmb"
         ),
-        "db: any::unordered::fixed::mmb|any::ordered::fixed::mmb|any::unordered::variable::mmb|current::unordered::fixed::mmb|current::ordered::fixed::mmb"
+        "db: any::unordered::fixed::mmb|any::ordered::fixed::mmb|any::unordered::variable::mmb|current::unordered::fixed::mmb|current::ordered::fixed::mmb|current::ordered::variable::mmb"
     );
     assert!(
         args.iters > 0
@@ -433,7 +456,6 @@ fn main() {
 
     Runner::new(RConfig::default()).start(|ctx| async move {
         let pc = CacheRef::new(PAGE_SIZE, page_cache);
-        let pc_var = pc.clone();
         let merkle_config = MerkleConfig {
             partition: "constantinople-merkle-metadata".into(),
             replay_buffer: REPLAY_BUFFER,
@@ -443,6 +465,15 @@ fn main() {
         let journal_config = FConfig {
             partition: "constantinople-log".into(),
             items_per_blob: ITEMS_PER_BLOB,
+            page_cache: pc.clone(),
+            write_buffer: WRITE_BUFFER,
+            replay_buffer: REPLAY_BUFFER,
+        };
+        let var_journal_config = VConfig {
+            partition: "constantinople-var-log".into(),
+            items_per_section: ITEMS_PER_BLOB,
+            compression: None,
+            codec_config: ((), ()),
             page_cache: pc,
             write_buffer: WRITE_BUFFER,
             replay_buffer: REPLAY_BUFFER,
@@ -488,6 +519,27 @@ fn main() {
                     CurrentOrderedMerkleized
                 )
             }
+            "current::ordered::variable::mmb" => {
+                let cfg = CurrentOrderedVarConfig {
+                    merkle: merkle_config,
+                    log: var_journal_config,
+                    grafted_metadata_partition: "constantinople-grafted-metadata".into(),
+                    translator: EightCap,
+                    init_scratch_partition: "constantinople-var-scratch".into(),
+                    init_record_buffer: NZUsize!(64 << 20),
+                    init_buffer: NZUsize!(1 << 21),
+                    init_concurrency: threads,
+                };
+                let db = CurrentOrderedVarDb::init(ctx.child("db"), cfg, None)
+                    .await
+                    .unwrap();
+                run_pipeline!(
+                    db,
+                    args,
+                    "current::ordered::variable::mmb",
+                    CurrentOrderedVarMerkleized
+                )
+            }
             "any::ordered::fixed::mmb" => {
                 let cfg = AnyOrderedConfig {
                     merkle: merkle_config,
@@ -506,15 +558,7 @@ fn main() {
             "any::unordered::variable::mmb" => {
                 let cfg = AnyVarConfig {
                     merkle: merkle_config,
-                    log: VConfig {
-                        partition: "constantinople-var-log".into(),
-                        items_per_section: ITEMS_PER_BLOB,
-                        compression: None,
-                        codec_config: ((), ()),
-                        page_cache: pc_var,
-                        write_buffer: WRITE_BUFFER,
-                        replay_buffer: REPLAY_BUFFER,
-                    },
+                    log: var_journal_config,
                     translator: EightCap,
                     init_scratch_partition: "constantinople-var-scratch".into(),
                     init_record_buffer: NZUsize!(64 << 20),
