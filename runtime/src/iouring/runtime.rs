@@ -118,10 +118,12 @@
 //! [`Config::with_global_queue_interval`] picks from its two queues and
 //! whenever its own run queue is empty. Taking a share returns one runnable to
 //! poll next and queues the rest in the run queue, no more than it has room for
-//! and no more than would fill it to half. A pool worker that finds both queues
-//! empty after a service pass tries to steal before parking, or relies on
-//! workers already holding search counts when the search cap refuses it.
-//! Several workers can recheck the same queue. A thief polls the oldest
+//! and no more than would fill it to half. Before those limits, a worker whose
+//! run queue holds two or more runnables and whose interval is above 1 aims for
+//! at least [`BUSY_SHARE`](super::pool::BUSY_SHARE). A pool worker that finds
+//! both queues empty after a service pass tries to steal before parking, or
+//! relies on workers already holding search counts when the search cap refuses
+//! it. Several workers can recheck the same queue. A thief polls the oldest
 //! runnable it stole next, ahead of both queues and outside the interval's
 //! count, and offers it to the global queue first if it must run callbacks or
 //! unwind before that poll.
@@ -401,7 +403,10 @@ impl Config {
     /// sooner at the cost of more synchronization. At 1, a busy worker checks
     /// the global queue before every pick and polls its own queued tasks only
     /// while the global queue is empty. A runnable a worker stole for its next
-    /// poll goes ahead of both queues and is not counted.
+    /// poll goes ahead of both queues and is not counted. At `u32::MAX`, a
+    /// worker whose run queue never empties takes from the global queue only
+    /// once every four billion or so picks, so global work can wait for
+    /// another worker to run dry.
     pub const fn with_global_queue_interval(mut self, interval: u32) -> Self {
         self.global_queue_interval = interval;
         self
@@ -2174,10 +2179,12 @@ impl Worker {
     /// Take the next runnable to poll: a share of the pool's global queue every
     /// [`Config::with_global_queue_interval`] calls, otherwise the oldest
     /// runnable in this worker's run queue, otherwise a share of the global
-    /// queue. An empty global take falls back to the run queue. The drive loop
-    /// polls a runnable a steal kept for it without calling this, so that poll
-    /// is not counted. `pool` must be this worker's pool, and the caller must
-    /// hold no Local borrow.
+    /// queue. A take on an interval above 1 while the run queue holds two or
+    /// more runnables aims for at least
+    /// [`BUSY_SHARE`](super::pool::BUSY_SHARE). An empty global take falls back
+    /// to the run queue. The drive loop polls a runnable a steal kept for it
+    /// without calling this, so that poll is not counted. `pool` must be this
+    /// worker's pool, and the caller must hold no Local borrow.
     // The drive loop is instantiated in the caller's crate, so the common case
     // is inlined there and the global queue sits behind a call.
     #[inline]
@@ -2197,19 +2204,27 @@ impl Worker {
                 return None;
             }
         }
-        Self::take_global(&self.local, pool)
+        Self::take_global(&self.local, pool, self.global_queue_interval)
     }
 
     /// Return the oldest global runnable and append the rest of its capped
     /// share to the run queue. Fall back to the oldest run queue runnable if
     /// the global queue was empty. `local` must be an unborrowed pool worker
-    /// of `pool`.
+    /// of `pool`, and `interval` its global queue interval.
     #[inline(never)]
     #[must_use]
-    fn take_global(local: &RefCell<Local>, pool: &Pool) -> Option<Runnable> {
+    fn take_global(local: &RefCell<Local>, pool: &Pool, interval: u32) -> Option<Runnable> {
+        // At an interval of 1 the worker checks again on its next pick, and a
+        // larger share would only queue runnables behind its own work, where
+        // later global arrivals can keep them waiting.
+        let busy_share = if interval > 1 {
+            super::pool::BUSY_SHARE
+        } else {
+            1
+        };
         let mut local = local.borrow_mut();
         let ready = local.ready_mut();
-        pool.take(ready).or_else(|| ready.pop())
+        pool.take(ready, busy_share).or_else(|| ready.pop())
     }
 
     /// Try to steal from the other run queues, then publish this worker idle

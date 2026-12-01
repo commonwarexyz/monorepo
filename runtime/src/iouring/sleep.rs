@@ -2395,7 +2395,7 @@ mod loom_tests {
     use crate::iouring::{
         mailbox::{Mailbox, Message},
         park::Parker,
-        pool::Pool,
+        pool::{BUSY_SHARE, Pool},
         task::{AfterPoll, Ready},
         tasks::Tasks,
     };
@@ -2546,30 +2546,31 @@ mod loom_tests {
         }
     }
 
-    /// Continue from `after`, the result of a poll of the model's only task,
-    /// as the pool's only worker does. That worker polls again at once after a
-    /// wake during a poll, and otherwise only a runnable that a wake published
-    /// to the global queue. Returns whether the task completed.
-    fn work(pool: &Pool, set: &Tasks, ready: &mut Ready, mut after: AfterPoll) -> bool {
-        loop {
-            let runnable = match after {
-                AfterPoll::Done => match pool.take(ready) {
-                    Some(runnable) => runnable,
-                    None => return false,
-                },
-                AfterPoll::Requeue(runnable) => runnable,
-                AfterPoll::Retire(task) => {
-                    drop(set.remove(&task));
-                    return true;
-                }
-            };
-
-            after = runnable.poll(set.id());
-        }
-    }
-
     #[test]
     fn test_task_polls_racing_an_ending_observe_it() {
+        /// Continue from `after`, the result of a poll of the model's only
+        /// task, as the pool's only worker does. That worker polls again at
+        /// once after a wake during a poll, and otherwise only a runnable that
+        /// a wake published to the global queue. Returns whether the task
+        /// completed.
+        fn work(pool: &Pool, set: &Tasks, ready: &mut Ready, mut after: AfterPoll) -> bool {
+            loop {
+                let runnable = match after {
+                    AfterPoll::Done => match pool.take(ready, BUSY_SHARE) {
+                        Some(runnable) => runnable,
+                        None => return false,
+                    },
+                    AfterPoll::Requeue(runnable) => runnable,
+                    AfterPoll::Retire(task) => {
+                        drop(set.remove(&task));
+                        return true;
+                    }
+                };
+
+                after = runnable.poll(set.id());
+            }
+        }
+
         for (close, adopt) in [(false, false), (false, true), (true, false), (true, true)] {
             loom::model(move || {
                 // A pool with no runner, so every wake that publishes a
