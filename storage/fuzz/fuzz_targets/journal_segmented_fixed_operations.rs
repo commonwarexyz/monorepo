@@ -14,9 +14,12 @@ use arbitrary::{Arbitrary, Result, Unstructured};
 use commonware_runtime::{
     ReadOptions, Runner, Supervisor as _, buffer::paged::CacheRef, deterministic,
 };
-use commonware_storage::journal::{
-    Error,
-    segmented::fixed::{Config, Journal as FixedJournal},
+use commonware_storage::{
+    Sections,
+    journal::{
+        Error,
+        segmented::fixed::{Config, Journal as FixedJournal},
+    },
 };
 use commonware_storage_fuzz::stream;
 use commonware_utils::{NZU16, NZUsize};
@@ -42,6 +45,10 @@ const POSITIONS: u64 = 12;
 const MAX_READ_MANY: u64 = 4;
 const MAX_READ_STEP: u64 = 3;
 const MAX_SPARE_BUFFER: usize = 16;
+
+/// Forms of a section selection that `sync` takes: an array, a borrowed array, a slice and a
+/// vector.
+const SELECTION_FORMS: u64 = 4;
 const MIN_OPERATIONS: usize = 8;
 const MAX_OPERATIONS: usize = 64;
 
@@ -232,6 +239,14 @@ impl Model {
             .get(&section)
             .map_or(0, |items| items.len() as u64)
     }
+}
+
+/// A selection must yield `expected`, in order.
+fn check_selection(selection: impl Sections, expected: &[u64]) {
+    assert!(
+        selection.sections().eq(expected.iter().copied()),
+        "a selection yields other sections than {expected:?}"
+    );
 }
 
 fn config() -> Config {
@@ -433,11 +448,43 @@ fn fuzz(input: FuzzInput) {
 
                 Operation::Sync { section } => {
                     let section = section.max(model.floor);
-                    journal = journal.sync(section).await.expect("sync failed");
-                    assert_eq!(
-                        journal.section_len(section).expect("section_len failed"),
-                        model.len(section)
-                    );
+                    // Select the section and the newest one. The section's length picks the
+                    // form of the selection, and every form must select the same sections.
+                    let newest = model
+                        .sections
+                        .keys()
+                        .next_back()
+                        .copied()
+                        .unwrap_or(section);
+                    let expected = vec![section, newest];
+                    let array = [section, newest];
+                    journal = match model.len(section) % SELECTION_FORMS {
+                        0 => {
+                            check_selection(array, &expected);
+                            journal.sync(array).await
+                        }
+                        1 => {
+                            let borrowed = &array;
+                            check_selection(borrowed, &expected);
+                            journal.sync(borrowed).await
+                        }
+                        2 => {
+                            let slice = array.as_slice();
+                            check_selection(slice, &expected);
+                            journal.sync(slice).await
+                        }
+                        _ => {
+                            check_selection(array.to_vec(), &expected);
+                            journal.sync(array.to_vec()).await
+                        }
+                    }
+                    .expect("sync failed");
+                    for section in expected {
+                        assert_eq!(
+                            journal.section_len(section).expect("section_len failed"),
+                            model.len(section)
+                        );
+                    }
                 }
 
                 Operation::StartSync { section } => {

@@ -10,7 +10,8 @@ use commonware_storage::{
     merkle::{Family as MerkleFamily, Location, mmb, mmr},
     qmdb::{
         ProofExt as _,
-        immutable::{Config, variable::Db as Immutable},
+        immutable::{Config, initial_root, variable::Db as Immutable},
+        value::VariableEncoding,
     },
     translator::TwoCap,
 };
@@ -126,6 +127,11 @@ fn fuzz_family<F: MerkleFamily>(input: &FuzzInput, suffix: &str) {
         async move {
             let cfg = db_config(suffix);
             let mut db = FuzzDb::<F>::init(context, cfg, None).await.unwrap();
+            assert_eq!(
+                db.root(),
+                initial_root::<F, Digest, VariableEncoding<Vec<u8>>, Sha256>(),
+                "a new database does not start at the initial root"
+            );
 
             let mut keys_set: Vec<Digest> = Vec::new();
             let mut last_commit_loc: Option<Location<F>> = None;

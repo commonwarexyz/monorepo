@@ -63,7 +63,9 @@ use commonware_cryptography::{
     certificate::{ConstantProvider, Provider, Scoped},
     ed25519,
 };
-use commonware_glue::stateful::probe::{Config as ProbeConfig, Mailbox as ProbeMailbox, Probe};
+use commonware_glue::stateful::probe::{
+    Config as ProbeConfig, Mailbox as ProbeMailbox, Probe, max_payload_size,
+};
 use commonware_macros::select;
 use commonware_p2p::{
     Recipients, Sender as _,
@@ -123,6 +125,18 @@ const SECTION_ITEMS: NonZeroU64 = NZU64!(10);
 /// block, so the cluster's block over the standard marshal serves.
 type ProbeBlock = Block<StandardMarshal>;
 type Variant = Standard<ProbeBlock>;
+
+/// A payload a real probe hands to the network, a request or a response,
+/// must fit the limit the probe gives for the committee.
+fn assert_within_limit(payload: &[u8]) {
+    let limit = max_payload_size::<Variant, Scheme>(COMMITTEE);
+    assert!(
+        payload.len() <= limit,
+        "I12 violated: a probe sent a payload of {} bytes, over its limit of {limit}",
+        payload.len()
+    );
+}
+
 type Floor = Finalization<Scheme, Digest>;
 type Mailbox = ProbeMailbox<Scheme, Variant>;
 type Marshal = MarshalMailbox<Scheme, Variant>;
@@ -712,6 +726,7 @@ impl Harness {
             let wrapped = {
                 let ledger = ledger.clone();
                 sender.clone().split_with(move |_, intended, message| {
+                    assert_within_limit(message.as_ref());
                     if index == 0 {
                         ledger.note_request();
                         Some(intended.clone())
@@ -767,6 +782,7 @@ impl Harness {
         let withheld = {
             let captured = captured.clone();
             sender.clone().split_with(move |_, _, message| {
+                assert_within_limit(message.as_ref());
                 captured.lock().get_or_insert(message.as_ref().to_vec());
                 None
             })

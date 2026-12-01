@@ -309,3 +309,10 @@ path = "fuzz_targets/keccak256.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "bls12381_threshold_verify_message"
+path = "fuzz_targets/bls12381_threshold_verify_message.rs"
+test = false
+doc = false
+bench = false

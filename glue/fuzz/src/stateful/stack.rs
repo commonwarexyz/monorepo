@@ -18,12 +18,14 @@
 //! peers once its marshal is attached.
 
 use super::{
-    Ctx, EPOCH_LENGTH, IO_BUFFER_SIZE, MAILBOX_SIZE, PAGE_CACHE_SIZE, PAGE_SIZE, PublicKey, Scheme,
+    Ctx, Digest, EPOCH_LENGTH, IO_BUFFER_SIZE, MAILBOX_SIZE, PAGE_CACHE_SIZE, PAGE_SIZE, PublicKey,
+    Scheme,
     app::Block,
     backend::{Backend, Databases},
     invariants::{EngineObservations, ObservingReporter, Startup},
     marshal::{ErasedApplication, ErasedReporter, Marshal},
 };
+use commonware_codec::FixedSize as _;
 use commonware_consensus::{
     marshal::{
         self,
@@ -90,6 +92,9 @@ const TERM_STALL_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Items per archive section.
 const SECTION_ITEMS: NonZeroU64 = NZU64!(10);
+
+/// Operations the database resolver serves per request.
+const MAX_SERVE_OPS: NonZeroU64 = NZU64!(16);
 
 /// What an engine needs of a leader-election configuration.
 pub(super) trait ElectorConfig: elector::Config<Scheme> + Sync {}
@@ -377,12 +382,28 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
                 me: Some(identity.clone()),
                 fetch_timeout: NZDuration!(RESOLVER_TIMEOUT),
                 fetch_retry_delay: RESOLVER_RETRY,
-                max_serve_ops: NZU64!(16),
+                max_serve_ops: MAX_SERVE_OPS,
                 priority_requests: false,
                 priority_responses: false,
             },
         );
-    database_resolver.start(channels.database);
+
+    // Every payload the resolver sends, a request or a response, must fit the
+    // limit the sync actor gives for this configuration.
+    let max_payload =
+        qmdb_resolver::max_payload_size::<mmr::Family, Digest>(MAX_SERVE_OPS, B::Op::SIZE);
+    let (database_sender, database_receiver) = channels.database;
+    let sender = identity.clone();
+    let (database_sender, _) = database_sender.split_with(move |_, intended, payload| {
+        assert!(
+            payload.as_ref().len() <= max_payload,
+            "I12 violated: the database resolver of {sender} sent a payload of {} bytes, over \
+             its limit of {max_payload}",
+            payload.as_ref().len()
+        );
+        Some(intended.clone())
+    });
+    database_resolver.start((database_sender, database_receiver));
 
     let (stateful_actor, stateful_mailbox) = StatefulActor::new(
         context.child("stateful"),

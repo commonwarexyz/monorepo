@@ -171,11 +171,50 @@ fn exercise_map(
     let vec: Vec<(u32, u64)> = map.clone().into();
     assert_eq!(vec.len(), map.len());
 
+    // A conversion of the values stops at the first entry it rejects, here the one `index`
+    // picks. An index one past the end rejects none.
+    let rejected = index % (map.len() + 1);
+    let mut calls = 0;
+    let converted = map.clone().try_map_values_into(|key, value| {
+        calls += 1;
+        if calls > rejected {
+            Err(*key)
+        } else {
+            Ok(u128::from(value) + u128::from(write_value))
+        }
+    });
+    match converted {
+        Err(key) => {
+            assert_eq!(Some(&key), map.get(rejected));
+            assert_eq!(calls, rejected + 1);
+        }
+        Ok(converted) => {
+            assert_eq!(rejected, map.len());
+            assert_eq!(calls, map.len());
+            let keys: &[u32] = converted.as_ref();
+            assert_eq!(keys, AsRef::<[u32]>::as_ref(&map));
+            assert!(
+                converted
+                    .values()
+                    .iter()
+                    .copied()
+                    .eq(vec
+                        .iter()
+                        .map(|(_, value)| u128::from(*value) + u128::from(write_value)))
+            );
+        }
+    }
+
     let target = if map.is_empty() {
         0
     } else {
         truncate_to % (map.len() + 1)
     };
+
+    // Keys and values form a map only when their counts match.
+    let keys: &Set<u32> = map.as_ref();
+    let rebuilt = Map::from_parts(keys.clone(), map.values()[..target].to_vec());
+    assert_eq!(rebuilt.as_ref(), (target == map.len()).then_some(&map));
     map.truncate(target);
     assert_eq!(map.len(), target);
     assert_eq!(map.values().len(), target);

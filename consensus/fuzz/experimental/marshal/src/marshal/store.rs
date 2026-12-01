@@ -1028,12 +1028,27 @@ pub(crate) fn run_store(input: MarshalActorStoreInput, hooks: &StoreHooks) -> St
                     by_digest,
                 } => {
                     let block = &canonical[block_index(block_idx)];
-                    let returned = if by_digest {
-                        mailbox.get_block(&block.digest()).await
+                    let digest = block.digest();
+                    // The request names the block the way an archive does, so the answer
+                    // also depends on the conversion into a marshal identifier.
+                    let identifier: Identifier<_> = if by_digest {
+                        ArchiveIdentifier::Key(&digest).into()
                     } else {
-                        mailbox.get_block(block.height()).await
+                        ArchiveIdentifier::Index(block.height().get()).into()
                     };
-                    if let Some(returned) = returned {
+                    match &identifier {
+                        Identifier::Digest(converted) if by_digest => assert_eq!(
+                            *converted, digest,
+                            "archive key converted to another digest",
+                        ),
+                        Identifier::Height(converted) if !by_digest => assert_eq!(
+                            *converted,
+                            block.height(),
+                            "archive index converted to another height",
+                        ),
+                        _ => panic!("archive identifier converted to another kind of request"),
+                    }
+                    if let Some(returned) = mailbox.get_block(identifier).await {
                         assert_returned_block(block, returned.inner(), "GetBlock");
                     }
                 }

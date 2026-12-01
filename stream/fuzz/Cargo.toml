@@ -49,3 +49,10 @@ path = "fuzz_targets/e2e.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "stream_recv_frame"
+path = "fuzz_targets/stream_recv_frame.rs"
+test = false
+doc = false
+bench = false
