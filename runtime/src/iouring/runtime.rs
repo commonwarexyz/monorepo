@@ -99,8 +99,12 @@
 //! its run queue overflows or to a worker that steals it, as the
 //! [pool](super::sched::pool) describes.
 //!
-//! A push that leaves a stealable backlog offers it to a parked worker unless
-//! an existing search count covers finding or handing on that work. A count
+//! A push that leaves two or more queued runnables offers them to a parked
+//! worker unless an existing search count covers finding or handing on that
+//! work. A lone runnable wakes no one, and a worker looking for work takes it
+//! only if a spawn queued it. Its owner usually polls a lone woken runnable
+//! next, so this keeps tasks that work together on one worker from splitting,
+//! and one stuck behind its owner's long poll waits for its owner. A count
 //! can belong to a searching worker or to a wake that has reserved it but has
 //! not yet claimed a worker.
 //!
@@ -151,7 +155,7 @@
 //! run queue, no more than it has room for and no more than would fill it to
 //! half. A pool worker that finds both queues empty after a service pass tries
 //! to steal before parking, or relies on workers already holding search counts
-//! when the search cap refuses it.
+//! when the search cap refuses it. Several workers can recheck the same queue.
 //!
 //! Before parking, the worker checks readiness again because polls and
 //! callbacks can produce more work. Pool workers coordinate through
@@ -1877,6 +1881,11 @@ impl Worker {
                 // Running again ends a search, and the catch-up's callbacks run
                 // user code.
                 searcher.leave_search();
+
+                #[cfg(test)]
+                if !self.local.borrow().ready().is_empty() {
+                    tests::at_park(tests::ParkPoint::Took);
+                }
 
                 if owed {
                     self.catch_up(None);
