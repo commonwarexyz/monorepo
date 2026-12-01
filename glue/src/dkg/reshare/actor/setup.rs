@@ -14,7 +14,7 @@ use commonware_consensus::{
     Block, Heightable as _,
     marshal::{
         Identifier,
-        core::{CommitmentFallback, Processed, Variant as MarshalVariant},
+        core::{Processed, Variant as MarshalVariant},
     },
     simplex::{scheme::Scheme as SimplexScheme, types::Finalization},
     types::{Epoch, EpochPhase, Epocher, FixedEpocher, Height},
@@ -391,7 +391,7 @@ where
         self.register_epoch(info, share).await;
         let block = self
             .marshal
-            .subscribe_by_commitment(floor.proposal.payload, CommitmentFallback::Wait)
+            .acquire(floor.proposal.payload)
             .await
             .expect("marshal must yield state sync floor block");
         let height = block.height();
