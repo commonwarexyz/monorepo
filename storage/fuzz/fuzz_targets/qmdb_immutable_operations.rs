@@ -166,10 +166,32 @@ fn fuzz_family<F: MerkleFamily>(input: &FuzzInput, suffix: &str) {
 
                         let end = db.bounds().end;
                         let pending_count = pending_sets.len() as u64;
+                        let written = pending_sets.clone();
                         let mut batch = db.new_batch();
                         for (k, v) in pending_sets.drain(..) {
                             batch = batch.set(k, v);
                         }
+
+                        // The batch reads its own writes, and the database for every other key.
+                        let read = batch.get_many(&keys_set, &db).await.unwrap();
+                        for (key, value) in keys_set.iter().zip(&read) {
+                            match written.iter().find(|(k, _)| k == key) {
+                                Some((_, v)) => {
+                                    assert_eq!(value.as_ref(), Some(v), "batch lost its write")
+                                }
+                                None => assert_eq!(
+                                    *value,
+                                    db.get(key).await.unwrap(),
+                                    "batch read diverged from the database"
+                                ),
+                            }
+                            assert_eq!(
+                                batch.get(key, &db).await.unwrap(),
+                                *value,
+                                "single batch read diverged from the batched read"
+                            );
+                        }
+
                         if advance_floor {
                             // Advance floor to the commit location (end of this batch).
                             // total_size = end + pending_count + 1 (commit op).
@@ -178,9 +200,64 @@ fn fuzz_family<F: MerkleFamily>(input: &FuzzInput, suffix: &str) {
                         }
                         let merkleized =
                             batch.with_metadata(metadata).merkleize(&db).await.unwrap();
+
+                        // A child batch reads what its merkleized parent reads.
+                        let speculative = merkleized.get_many(&keys_set, &db).await.unwrap();
+                        for (key, value) in keys_set.iter().zip(&speculative) {
+                            assert_eq!(
+                                merkleized.get(key, &db).await.unwrap(),
+                                *value,
+                                "single merkleized read diverged from the batched read"
+                            );
+                        }
+                        let child = merkleized.new_batch::<Sha256>();
+                        assert_eq!(
+                            child.get_many(&keys_set, &db).await.unwrap(),
+                            speculative,
+                            "child read diverged from its parent"
+                        );
+
+                        // The batch was built after the last commit, so the store still holds every
+                        // node its proof and its pinned nodes need.
+                        let (start, ops) = merkleized.operations();
+                        let root = merkleized.root();
+                        let proof = merkleized.proof(&db).expect("batch proof");
+                        assert!(
+                            proof.verify::<Sha256, _>(start, ops.iter(), &root),
+                            "batch proof did not verify"
+                        );
+                        let pins = merkleized.pinned_nodes(&db).expect("batch pinned nodes");
+                        assert!(
+                            proof.verify_with_pinned_nodes::<Sha256, _>(
+                                start,
+                                ops.iter(),
+                                &pins,
+                                &root
+                            ),
+                            "batch proof did not verify with the pinned nodes"
+                        );
+                        drop(child);
+
                         let db = db.apply_batch(merkleized).await.unwrap();
                         let db = db.commit().await.unwrap();
                         last_commit_loc = Some(db.bounds().end - 1);
+
+                        // The applied database and its own batch answer as the batch did.
+                        assert_eq!(db.root(), root, "applied root diverged from the batch root");
+                        let snapshot = db.to_batch();
+                        assert_eq!(snapshot.root(), root, "snapshot root diverged");
+                        assert_eq!(
+                            snapshot.get_many(&keys_set, &db).await.unwrap(),
+                            speculative,
+                            "snapshot read diverged from the batch"
+                        );
+                        for (key, value) in keys_set.iter().zip(&speculative) {
+                            assert_eq!(
+                                db.get(key).await.unwrap(),
+                                *value,
+                                "applied read diverged from the batch"
+                            );
+                        }
                         db
                     }
 

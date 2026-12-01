@@ -14,6 +14,7 @@ use std::{fmt::Debug, future::Future};
 
 pub mod floor;
 pub mod index;
+pub mod staged;
 
 /// Input bytes that seed the [stream].
 pub const SEED_BYTES: usize = 8;
