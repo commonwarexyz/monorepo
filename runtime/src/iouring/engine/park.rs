@@ -801,6 +801,12 @@ pub mod tests {
         word(unparker) & WAITERS != 0
     }
 
+    /// Wake an armed wait of either kind without advancing the notification
+    /// sequence.
+    pub fn wake_spuriously(unparker: &Unparker) {
+        unparker.futex_wake(WAITERS);
+    }
+
     /// Read the word without acquiring producer memory.
     fn word(unparker: &Unparker) -> u32 {
         unparker.word.load(Ordering::Relaxed)
