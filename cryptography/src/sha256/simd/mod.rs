@@ -22,9 +22,18 @@
 //! bytes, one block each).
 //!
 //! AVX-512 hashes batches of 16 equal-length contiguous messages in independent
-//! SIMD lanes, producing the ordinary SHA-256 digest of each message.
+//! SIMD lanes, producing the ordinary SHA-256 digest of each message. It also
+//! hashes groups of 16 messages that the caller wrote in place with room for
+//! their padding, which it writes once into that room and compresses with no
+//! copy.
 
+#[cfg(target_arch = "x86_64")]
+use super::{BLOCK_LENGTH, MAX_FIXED};
 use super::{DIGEST_LENGTH, Digest};
+#[cfg(target_arch = "x86_64")]
+use crate::StridedLayout;
+#[cfg(target_arch = "x86_64")]
+use core::num::NonZeroUsize;
 
 #[cfg(all(target_arch = "aarch64", any(target_feature = "sha2", feature = "std")))]
 mod aarch64;
@@ -185,6 +194,100 @@ pub(super) fn hash_x16(messages: [&[u8]; X16_LANES]) -> Option<[Digest; X16_LANE
             Some(digests)
         } else {
             None
+        }
+    }
+}
+
+/// The length of a message of at most [MAX_FIXED] bytes once SHA-256 pads it.
+/// It is one block, or two when the padding does not fit after the message in
+/// the first.
+#[cfg(target_arch = "x86_64")]
+const fn padded_len(len: usize) -> usize {
+    (len + 9).div_ceil(BLOCK_LENGTH) * BLOCK_LENGTH
+}
+
+/// The layout in which [hash_strided] hashes `len`-byte messages with the
+/// AVX-512 kernel, or `None` when it hashes them one at a time.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(super) fn strided_layout(len: usize) -> Option<StridedLayout> {
+    (len <= MAX_FIXED && supports_hash_x16()).then(|| StridedLayout {
+        stride: padded_len(len),
+        width: NonZeroUsize::new(X16_LANES).expect("lane count is nonzero"),
+    })
+}
+
+/// Hash the messages in whole groups of 16 slots from the start of `buffer`
+/// with the AVX-512 kernel, and return how many messages it hashed. Message
+/// `i` is the first `len` bytes of the `stride`-byte slot `i`, and its digest
+/// goes to `out[i]`.
+///
+/// The padding of each message is written into its slot after it, ending
+/// with the message's length in bits as a big-endian `u64`:
+///
+/// ```text
+///   |<--------- padded_len(len) ---------->|
+///   +---------+------+--------+------------+--------+
+///   | message | 0x80 | 0x00.. | bit length | unused |
+///   +---------+------+--------+------------+--------+
+///   |<------------------ stride ------------------->|
+/// ```
+///
+/// Hashes nothing when the kernel is unavailable, `len` exceeds [MAX_FIXED],
+/// or `stride` leaves no room for the padding. The caller must have checked
+/// that `buffer` holds exactly `out.len()` slots and `len <= stride`.
+#[cfg(target_arch = "x86_64")]
+pub(super) fn hash_strided(
+    buffer: &mut [u8],
+    stride: usize,
+    len: usize,
+    out: &mut [Digest],
+) -> usize {
+    if out.len() < X16_LANES || len > MAX_FIXED || !supports_hash_x16() {
+        return 0;
+    }
+    let padded = padded_len(len);
+    if stride < padded {
+        return 0;
+    }
+
+    cfg_if::cfg_if! {
+        if #[cfg(any(
+            feature = "std",
+            all(
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "avx512vl",
+            ),
+        ))] {
+            // A group spans at most the whole buffer, so its size cannot overflow.
+            let group = X16_LANES * stride;
+            let bit_len = ((len as u64) * 8).to_be_bytes();
+            let groups = buffer
+                .chunks_exact_mut(group)
+                .zip(out.chunks_exact_mut(X16_LANES));
+            let mut hashed = 0;
+            for (slots, digests) in groups {
+                for slot in slots.chunks_exact_mut(stride) {
+                    slot[len] = 0x80;
+                    slot[len + 1..padded - 8].fill(0);
+                    slot[padded - 8..padded].copy_from_slice(&bit_len);
+                }
+                let messages: [&[u8]; X16_LANES] = core::array::from_fn(|lane| {
+                    let start = lane * stride;
+                    &slots[start..start + padded]
+                });
+                let digests = digests.try_into().expect("chunk holds one digest per lane");
+
+                // SAFETY: `supports_hash_x16` established every required
+                // target feature.
+                unsafe { x86_64::hash_x16_padded(messages, digests) };
+                hashed += X16_LANES;
+            }
+            hashed
+        } else {
+            let _ = (buffer, padded);
+            0
         }
     }
 }

@@ -83,6 +83,43 @@ pub(in crate::sha256::simd) unsafe fn hash_x16_equal(inputs: [&[u8]; LANES]) -> 
     output
 }
 
+/// Hash 16 messages that already end in their SHA-256 padding, so each is a
+/// whole number of blocks, in one pass over their blocks.
+///
+/// Input lane `i` maps to `out[i]`.
+///
+/// # Safety
+///
+/// The caller must establish AVX512F, AVX512BW, and AVX512VL availability.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+pub(in crate::sha256::simd) unsafe fn hash_x16_padded(
+    inputs: [&[u8]; LANES],
+    out: &mut [Digest; LANES],
+) {
+    let len = inputs[0].len();
+    assert!(
+        len.is_multiple_of(BLOCK_LENGTH) && inputs[1..].iter().all(|input| input.len() == len),
+        "SHA-256 x16 padded inputs must be equal whole blocks"
+    );
+
+    let mut state = Align64([[0u32; LANES]; DIGEST_WORDS]);
+    for (word, lanes) in state.0.iter_mut().enumerate() {
+        lanes.fill(IV[word]);
+    }
+    let mut data_pointers: [*const u8; LANES] = core::array::from_fn(|lane| inputs[lane].as_ptr());
+
+    // SAFETY: Every input has `len` readable bytes, which are `len / 64`
+    // blocks. The function target features satisfy the compressor.
+    unsafe { compress_blocks(&mut state, &mut data_pointers, len / BLOCK_LENGTH) };
+
+    for (lane, digest) in out.iter_mut().enumerate() {
+        for (word, lanes) in state.0.iter().enumerate() {
+            let offset = word * 4;
+            digest.0[offset..offset + 4].copy_from_slice(&lanes[lane].to_be_bytes());
+        }
+    }
+}
+
 /// Compress `blocks` consecutive blocks per lane into the word-major state.
 ///
 /// Advances every input pointer by `blocks * BLOCK_LENGTH` bytes. Zero blocks
