@@ -662,8 +662,7 @@ impl EngineDefinition for MultiDbEngine {
         let publication_context = context.child("publication");
         let (snapshot_publisher, snapshot_subscriber) =
             crate::stateful::db::Publisher::<MultiSnapshot<_>>::new(&publication_context);
-        let snapshot_subscriber_a = snapshot_subscriber.view(|snapshots| &snapshots.0);
-        let snapshot_subscriber_b = snapshot_subscriber.view(|snapshots| &snapshots.1);
+        let (snapshot_subscriber_a, snapshot_subscriber_b) = snapshot_subscriber.members();
         let (qmdb_resolver_actor_a, qmdb_sync_resolver_a) = qmdb_resolver::Actor::new(
             context.child("qmdb_resolver_a"),
             qmdb_resolver::Config {
@@ -675,7 +674,7 @@ impl EngineDefinition for MultiDbEngine {
                 fetch_timeout: NZDuration!(Duration::from_secs(2)),
                 fetch_retry_delay: Duration::from_millis(100),
                 max_serve_ops: SYNC_BATCH_SIZE,
-                serve_timeout: NZDuration!(Duration::from_secs(2)),
+                serve_timeout: NZDuration!(Duration::from_secs(1)),
                 priority_requests: false,
                 priority_responses: false,
             },
@@ -694,7 +693,7 @@ impl EngineDefinition for MultiDbEngine {
                 fetch_timeout: NZDuration!(Duration::from_secs(2)),
                 fetch_retry_delay: Duration::from_millis(100),
                 max_serve_ops: SYNC_BATCH_SIZE,
-                serve_timeout: NZDuration!(Duration::from_secs(2)),
+                serve_timeout: NZDuration!(Duration::from_secs(1)),
                 priority_requests: false,
                 priority_responses: false,
             },

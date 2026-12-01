@@ -113,8 +113,8 @@ where
     /// Publishes the latest snapshots for serving peers.
     ///
     /// Create it with [`Publisher::new`] and hand the returned
-    /// [`Subscriber`](crate::stateful::db::Subscriber), or a
-    /// [view](crate::stateful::db::Subscriber::view) of one database's snapshot, to each
+    /// [`Subscriber`](crate::stateful::db::Subscriber), or for a set of several databases each of
+    /// its [members](crate::stateful::db::Subscriber::members), to the
     /// [`p2p::Actor`](crate::stateful::db::p2p::Actor) that serves that database.
     pub snapshot_publisher: Publisher<SnapshotsOf<A::Databases, E>>,
 

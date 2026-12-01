@@ -482,19 +482,9 @@ where
                         .drive(prune.run(self.processor.databases(), &self.marshal), &mut actions)
                         .await;
                     // The published snapshots predate this prune and pin the pruned storage, so
-                    // capture and publish afresh right away. Starting the successor barrier now
-                    // does both.
-                    if durability.needs_barrier() {
-                        if !start_barrier(
-                            self.context.as_present(),
-                            &mut durability,
-                            &mut verifications,
-                            &mut actions,
-                            &mut self.processor,
-                        ).await {
-                            return;
-                        }
-                    } else {
+                    // capture and publish afresh right away. When applied state needs a barrier,
+                    // the next iteration starts one, which publishes.
+                    if !durability.needs_barrier() {
                         verifications
                             .drive(self.processor.publish_snapshot(), &mut actions)
                             .await;

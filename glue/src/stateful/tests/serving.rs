@@ -754,6 +754,7 @@ macro_rules! serving_engine {
                 let (snapshot_publisher, snapshot_subscriber) = crate::stateful::db::Publisher::<
                     crate::stateful::db::SnapshotsOf<SlowSet<$layout>, Ctx>,
                 >::new(&publication_context);
+                let (snapshot_subscriber_a, snapshot_subscriber_b) = snapshot_subscriber.members();
                 // One resolver per member, each typed by the snapshot it serves.
                 let (qmdb_actor_a, qmdb_mailbox_a) = qmdb_resolver::Actor::new(
                     context.child("qmdb_resolver_a"),
@@ -766,11 +767,11 @@ macro_rules! serving_engine {
                         fetch_timeout: NZDuration!(Duration::from_secs(2)),
                         fetch_retry_delay: Duration::from_millis(100),
                         max_serve_ops: SYNC_BATCH_SIZE,
-                        serve_timeout: NZDuration!(Duration::from_secs(2)),
+                        serve_timeout: NZDuration!(Duration::from_secs(1)),
                         priority_requests: false,
                         priority_responses: false,
                     },
-                    snapshot_subscriber.view(|snapshots| &snapshots.0),
+                    snapshot_subscriber_a,
                 );
                 qmdb_actor_a.start(qmdb_a_network);
                 let (qmdb_actor_b, qmdb_mailbox_b) = qmdb_resolver::Actor::new(
@@ -784,11 +785,11 @@ macro_rules! serving_engine {
                         fetch_timeout: NZDuration!(Duration::from_secs(2)),
                         fetch_retry_delay: Duration::from_millis(100),
                         max_serve_ops: SYNC_BATCH_SIZE,
-                        serve_timeout: NZDuration!(Duration::from_secs(2)),
+                        serve_timeout: NZDuration!(Duration::from_secs(1)),
                         priority_requests: false,
                         priority_responses: false,
                     },
-                    snapshot_subscriber.view(|snapshots| &snapshots.1),
+                    snapshot_subscriber_b,
                 );
                 qmdb_actor_b.start(qmdb_b_network);
                 let resolvers = (

@@ -20,7 +20,7 @@
 //!   verification of that block, share one processing call.
 //! - Finalization: processing of the finalized block and of competing branches finishes before
 //!   the block's state is applied, while processing of its descendants may continue. The
-//!   processor publishes snapshots after the finalization hook completes. The caller coordinates
+//!   processor publishes snapshots before the finalization hook runs. The caller coordinates
 //!   durability, so one database barrier can cover several finalizations.
 
 use crate::stateful::{
@@ -2093,6 +2093,10 @@ mod tests {
             let config = qmdb_config("db_config");
             let app = ExecutionApp::new();
             let mut harness = Harness::with_app(context, provider, config, app).await;
+            let publication_context = harness
+                .context_cell
+                .as_present()
+                .child("replacement_publication");
             harness.processor = Processor::new(
                 ExecutionApp::new(),
                 harness.processor.databases().clone(),
@@ -2111,7 +2115,7 @@ mod tests {
                     1,
                     0,
                 )),
-                crate::stateful::db::Publisher::new(harness.context_cell.as_present()).0,
+                crate::stateful::db::Publisher::new(&publication_context).0,
                 Sequential,
             );
 

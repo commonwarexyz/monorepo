@@ -1,16 +1,4 @@
-//! Serving the latest published database snapshots.
-//!
-//! [`Publisher::new`] creates a [`Publisher`] and a [`Subscriber`] over a shared
-//! cell containing the latest published snapshots. The actor captures every
-//! database at one applied height and publishes the set at startup, after a
-//! state-sync handoff, when a barrier starts, and after a prune. Served state
-//! may therefore run ahead of disk. That is safe because peers verify
-//! everything they fetch against a finalized root, and finalized state survives
-//! any local crash by replay. Every publish site labels at the latest applied
-//! height, so publication stays monotone (asserted in [`Publisher::publish`]).
-//!
-//! A prune leaves the served snapshots pinning the pruned storage, so the prune
-//! path captures and publishes fresh snapshots right after pruning.
+//! Publishing database snapshots to the resolvers that serve peers.
 
 use commonware_consensus::types::Height;
 use commonware_runtime::{
@@ -60,10 +48,12 @@ impl Metrics {
     }
 }
 
-/// Publishes the latest snapshots to its [`Subscriber`]s.
+/// Publishes the latest snapshots to its [`Subscriber`]s, on the schedule described in
+/// [Serving](crate::stateful::db#serving).
 ///
-/// Only the [`Stateful`](crate::stateful::Stateful) actor publishes: pass the publisher in its
-/// config and hand the subscriber to the serving resolvers.
+/// Only the [`Stateful`](crate::stateful::Stateful) actor publishes. Pass the publisher in its
+/// config, and hand the subscriber, or for a set of several databases each of its
+/// [members](Subscriber::members), to the resolver that serves that database.
 pub struct Publisher<S> {
     /// The cell subscribers take the served snapshots from.
     cell: Arc<Cell<S>>,
@@ -73,6 +63,9 @@ pub struct Publisher<S> {
 
 impl<S> Publisher<S> {
     /// Create a [`Publisher`] and a [`Subscriber`] of the published values.
+    ///
+    /// The publisher registers its metrics on `context`, so give each publisher a context of its
+    /// own.
     pub fn new<E: RuntimeMetrics>(context: &E) -> (Self, Subscriber<S>) {
         let cell = Arc::new(Cell {
             state: Mutex::new(State::Empty),
@@ -139,13 +132,37 @@ impl<S, M> Clone for Subscriber<S, M> {
 
 impl<S> Subscriber<S> {
     /// Derive a subscriber for the part of each snapshot set that `view` returns.
-    pub fn view<M>(&self, view: fn(&S) -> &M) -> Subscriber<S, M> {
+    fn view<M>(&self, view: fn(&S) -> &M) -> Subscriber<S, M> {
         Subscriber {
             cell: self.cell.clone(),
             view,
         }
     }
 }
+
+/// Implements `members` for subscribers of a snapshot set with the given members.
+macro_rules! impl_members {
+    ($($M:ident : $idx:tt),+) => {
+        impl_members!(@set ($($M,)+); $($M: $idx),+);
+    };
+    (@set $S:ty; $($M:ident : $idx:tt),+) => {
+        impl<$($M),+> Subscriber<$S> {
+            /// One subscriber per member of the published sets, in set order.
+            pub fn members(&self) -> ($(Subscriber<$S, $M>,)+) {
+                ($(self.view(|set| &set.$idx),)+)
+            }
+        }
+    };
+}
+
+impl_members!(M1: 0);
+impl_members!(M1: 0, M2: 1);
+impl_members!(M1: 0, M2: 1, M3: 2);
+impl_members!(M1: 0, M2: 1, M3: 2, M4: 3);
+impl_members!(M1: 0, M2: 1, M3: 2, M4: 3, M5: 4);
+impl_members!(M1: 0, M2: 1, M3: 2, M4: 3, M5: 4, M6: 5);
+impl_members!(M1: 0, M2: 1, M3: 2, M4: 3, M5: 4, M6: 5, M7: 6);
+impl_members!(M1: 0, M2: 1, M3: 2, M4: 3, M5: 4, M6: 5, M7: 6, M8: 7);
 
 impl<S, M> Subscriber<S, M> {
     /// The latest published snapshots, or `None` before the first publish or
@@ -222,15 +239,15 @@ mod tests {
     }
 
     #[test]
-    fn viewed_subscriber_serves_its_part_of_the_snapshot() {
+    fn members_serve_their_part_of_the_snapshot() {
         deterministic::Runner::default().start(|context| async move {
-            let (mut publisher, subscriber) = Publisher::<(u32, u32)>::new(&context);
-            let first_db = subscriber.view(|set| &set.0);
-            assert!(first_db.latest().is_none());
+            let (mut publisher, subscriber) = Publisher::<(u32, u64)>::new(&context);
+            let (first, second) = subscriber.members();
+            assert!(first.latest().is_none() && second.latest().is_none());
             publisher.publish(Height::new(1), (1, 10));
-            assert_eq!(first_db.latest(), Some(1));
+            assert_eq!((first.latest(), second.latest()), (Some(1), Some(10)));
             publisher.publish(Height::new(2), (2, 20));
-            assert_eq!(first_db.latest(), Some(2));
+            assert_eq!((first.latest(), second.latest()), (Some(2), Some(20)));
         });
     }
 }

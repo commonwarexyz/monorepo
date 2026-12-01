@@ -968,7 +968,7 @@ mod tests {
     }
 
     #[test]
-    fn captured_snapshot_survives_recovery_append_prune_and_publisher_close() {
+    fn captured_snapshot_survives_append_prune_and_publisher_close() {
         deterministic::Runner::default().start(|context| async move {
             let cfg = db_config("captured_snapshot");
             let mut db = TestDb::init(context.child("initial"), cfg.clone(), None)
@@ -1131,10 +1131,10 @@ mod tests {
         });
     }
 
-    /// A source whose serves never finish.
-    struct StalledSource;
+    /// A source that holds `T` and never finishes a serve.
+    struct StalledSource<T = ()>(T);
 
-    impl Source for StalledSource {
+    impl<T: Send + Sync> Source for StalledSource<T> {
         type Family = mmr::Family;
         type Digest = sha256::Digest;
         type Op = TestOp;
@@ -1150,7 +1150,7 @@ mod tests {
     #[test]
     fn stalled_serve_releases_snapshot() {
         deterministic::Runner::default().start(|context| async move {
-            let source = Arc::new(StalledSource);
+            let source = Arc::new(StalledSource(()));
             let publication_context = context.child("publication");
             let (mut publisher, subscriber) = Publisher::new(&publication_context);
             publisher.publish(Height::zero(), source.clone());
@@ -1176,6 +1176,63 @@ mod tests {
             actor.serves.next_completed().await;
             assert_eq!(Arc::strong_count(&source), 2);
             assert!(context.current() < start + Duration::from_secs(1));
+        });
+    }
+
+    /// Stopping the actor drops its in-flight serves, so their snapshots stop holding the
+    /// database's storage open.
+    #[test]
+    fn stopping_releases_in_flight_snapshots() {
+        deterministic::Runner::default().start(|context| async move {
+            let cfg = db_config("stopped_serve");
+            let db = TestDb::init(context.child("db"), cfg.clone(), None)
+                .await
+                .unwrap();
+            let (db, snapshot) = db.snapshot().await.unwrap();
+            drop(db);
+            let publication_context = context.child("publication");
+            let (mut publisher, subscriber) = Publisher::new(&publication_context);
+            publisher.publish(Height::zero(), Arc::new(StalledSource(snapshot)));
+            let (mut actor, _mailbox) =
+                Actor::new(context.child("actor"), test_config(), subscriber);
+            let (response_tx, response_rx) = oneshot::channel();
+            actor.handle_produce(test_request_at(Location::new(1)), response_tx);
+            drop(publisher);
+
+            // Only the serve holds the snapshot, and it keeps the storage open.
+            let Err(err) = TestDb::init(context.child("blocked"), cfg.clone(), None).await else {
+                panic!("reopen must fail while a serve holds a snapshot");
+            };
+            assert!(
+                format!("{err:?}").contains("BlobAlreadyOpen"),
+                "unexpected error: {err:?}"
+            );
+
+            let peer = ed25519::PrivateKey::from_seed(1).public_key();
+            let (network, oracle) = Network::new_with_peers(
+                context.child("network"),
+                commonware_p2p::simulated::Config {
+                    max_size: 1 << 16,
+                    max_peers_per_set: NZUsize!(1),
+                    disconnect_on_block: true,
+                    tracked_peer_sets: NZUsize!(1),
+                },
+                [peer.clone()],
+            )
+            .await;
+            network.start();
+            let net = oracle
+                .control(peer)
+                .register(0, Quota::per_second(NZU32!(100)))
+                .await
+                .unwrap();
+            let handle = actor.start(net);
+            handle.abort();
+            let _ = handle.await;
+            assert!(response_rx.await.is_err());
+            TestDb::init(context.child("reopened"), cfg, None)
+                .await
+                .unwrap();
         });
     }
 
@@ -2266,7 +2323,7 @@ mod tests {
                         fetch_timeout: NZDuration!(Duration::from_secs(2)),
                         fetch_retry_delay: Duration::from_millis(50),
                         max_serve_ops: NZU64!(16),
-                        serve_timeout: NZDuration!(Duration::from_secs(2)),
+                        serve_timeout: NZDuration!(Duration::from_secs(1)),
                         priority_requests: false,
                         priority_responses: false,
                     },
@@ -2293,7 +2350,7 @@ mod tests {
                     fetch_timeout: NZDuration!(Duration::from_secs(2)),
                     fetch_retry_delay: Duration::from_millis(50),
                     max_serve_ops: NZU64!(16),
-                    serve_timeout: NZDuration!(Duration::from_secs(2)),
+                    serve_timeout: NZDuration!(Duration::from_secs(1)),
                     priority_requests: false,
                     priority_responses: false,
                 },
