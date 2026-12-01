@@ -217,13 +217,12 @@ where
             return Ok(Some(value.clone()));
         }
         let floor = self.floor(&*db);
-        if let Some(parent) = self.parent.as_ref() {
-            if let Some(value) = parent
+        if let Some(parent) = self.parent.as_ref()
+            && let Some(value) = parent
                 .read_chunks(db.bounds().end, floor)
                 .find_map(|(base, items)| lookup_active(base, items, key, floor))
-            {
-                return Ok(Some(value.clone()));
-            }
+        {
+            return Ok(Some(value.clone()));
         }
         // Fall through to base DB.
         db.get_from(key, floor).await
