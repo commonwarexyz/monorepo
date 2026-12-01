@@ -1,0 +1,172 @@
+//! A scalable global allocator that reserves its memory up front, for long-lived, highly
+//! concurrent programs.
+//!
+//! bcmalloc is a global allocator for Rust programs that run for a long time on many threads. It
+//! reserves its address space once, at a size you choose, and never grows past it, so the program's
+//! memory has a hard ceiling, while the pages inside are only backed as they are used and go back
+//! to the operating system when they fall idle. Each thread allocates and frees through its own
+//! heap without atomic instructions, and blocks freed on another thread go home in batches, one
+//! compare-and-swap per batch. A program that wants its memory resident for its whole run can back
+//! or pin the whole region before its first allocation with [`Commit::Populate`] or
+//! [`Commit::Lock`]. [DESIGN.md] explains how it works, and [BENCHMARKS.md] has every
+//! measurement.
+//!
+//! Declare it as the global allocator, and the region is reserved the first time anything
+//! allocates.
+//!
+//! ```
+//! use commonware_allocator::bcmalloc::Bcmalloc;
+//!
+//! #[global_allocator]
+//! static GLOBAL: Bcmalloc = Bcmalloc::new();
+//!
+//! let numbers: Vec<u64> = (0..1000).collect();
+//! assert_eq!(numbers.iter().sum::<u64>(), 499_500);
+//! ```
+//!
+//! To size the region for your program, pass a [`Config`]. Every method is `const`, so the
+//! configuration sits in the static.
+//!
+//! ```
+//! use commonware_allocator::bcmalloc::{Bcmalloc, Commit, Config};
+//!
+//! #[global_allocator]
+//! static GLOBAL: Bcmalloc = Bcmalloc::with_config(
+//!     Config::new().capacity(8 << 30).max_heaps(256).commit(Commit::Lazy),
+//! );
+//!
+//! let text = String::from("allocated from an 8 GiB region");
+//! assert_eq!(GLOBAL.stats().unwrap().heaps_in_use, 1);
+//! # drop(text);
+//! ```
+//!
+//! The same allocator is available without the global hook. A [`Mapping`] owns a region, and
+//! each thread takes a [`Heap`] from it.
+//!
+//! ```
+//! use core::alloc::Layout;
+//! use commonware_allocator::bcmalloc::{Config, Mapping};
+//!
+//! let mapping = Mapping::new(&Config::new().capacity(64 << 20).max_heaps(4))?;
+//! let heap = mapping.region().heap().expect("a free heap");
+//!
+//! let layout = Layout::new::<[u64; 8]>();
+//! let block = heap.alloc(layout).expect("memory");
+//! // SAFETY: the block came from this region with this layout and is not used again.
+//! unsafe { heap.dealloc(block, layout) };
+//! # Ok::<(), commonware_allocator::bcmalloc::Error>(())
+//! ```
+//!
+//! With the `bcmalloc-allocator-api` feature, the allocator also implements the standard
+//! library's `Allocator` trait, which has been stable since Rust 1.100. A collection can then
+//! take it as a parameter without it being the global allocator. A heap implements the trait too,
+//! for code that wants one thread's heap.
+//!
+//! ```
+//! # #[cfg(feature = "bcmalloc-allocator-api")] {
+//! use commonware_allocator::bcmalloc::Bcmalloc;
+//!
+//! static ALLOCATOR: Bcmalloc = Bcmalloc::new();
+//!
+//! let mut numbers = Vec::new_in(&ALLOCATOR);
+//! numbers.extend(0..1000_u32);
+//! assert_eq!(numbers.iter().sum::<u32>(), 499_500);
+//! # }
+//! ```
+//!
+//! # Metrics
+//!
+//! With the `bcmalloc-metrics` feature, every heap counts its allocations and frees by size
+//! class, the slabs it holds, and the slow paths it takes, and `Bcmalloc::metrics` sums the
+//! counts into a snapshot that prints as a report. Only a heap's own thread writes its counters,
+//! with plain adds on cache lines the allocator touches anyway, so the feature costs little enough
+//! to leave on in production.
+//!
+//! ```rust,ignore
+//! use commonware_allocator::bcmalloc::Bcmalloc;
+//!
+//! #[global_allocator]
+//! static GLOBAL: Bcmalloc = Bcmalloc::new();
+//!
+//! if let Some(metrics) = GLOBAL.metrics() {
+//!     eprintln!("{metrics}");
+//! }
+//! ```
+//!
+//! The C library in `allocator/bcmalloc/cabi` prints the same report at exit when it is built
+//! with the feature and `BCMALLOC_SHOW_METRICS` is set.
+//!
+//! # Configuration
+//!
+//! | Option       | Default | What it does                                                                     |
+//! | ------------ | ------- | -------------------------------------------------------------------------------- |
+//! | `capacity`   | 64 GiB  | Size of the region. It is address space until memory is touched.                 |
+//! | `max_heaps`  | 4096    | How many threads get a heap of their own.                                        |
+//! | `commit`     | `Lazy`  | `Populate` backs every page now and `Lock` also pins them in RAM.                |
+//! | `huge_pages` | on      | Huge pages on Linux for big heaps, big processes and big blocks. macOS has none. |
+//! | `numa`       | on      | Splits the region between NUMA nodes on Linux machines with several.             |
+//!
+//! # Limits
+//!
+//! - The capacity is a hard limit. Nothing grows the region after start-up, and an allocation that
+//!   does not fit fails. Through the global allocator, a failed allocation aborts the program.
+//! - The default region is 64 GiB of address space. Under strict overcommit
+//!   (`vm.overcommit_memory=2`), or with a limit on a process's data or address space, the kernel
+//!   counts all of it. The global allocator then retries with half the capacity until the
+//!   reservation fits, down to 256 MiB.
+//! - Alignments above 4 MiB are refused, and the allocation fails. A request aligned to more than
+//!   64 KiB takes a run of whole chunks of its own, at least 128 KiB, whatever its size.
+//! - Threads past `max_heaps` share a few spare heaps, one call at a time. They do not fail, but
+//!   they allocate more slowly than threads with a heap of their own, so set `max_heaps` to the
+//!   most threads the program runs at once.
+//! - Idle memory goes back to the operating system from the allocator's slower operations, such as
+//!   refilling a thread's cache, and not from a background thread. A program that goes quiet keeps
+//!   what it freed until it allocates enough to reach one of them, or until it calls
+//!   [`Bcmalloc::trim`].
+//! - A region backed up front with `Commit::Populate` or `Commit::Lock` keeps every page and
+//!   gives nothing back. So does any region once the kernel refuses to take pages back, as it does
+//!   for memory the program has locked, for example with `mlockall`.
+//! - It builds for 64-bit Linux and macOS. Other Unix systems are untested, and other systems,
+//!   Windows among them, are refused at compile time.
+//! - The `bcmalloc-allocator-api` feature needs Rust 1.100, where the standard library's
+//!   `Allocator` trait became stable.
+//!
+//! # Testing
+//!
+//! The lock-free code is checked with loom (`just test-loom`), the unsafe code with Miri under
+//! strict provenance (`just bcmalloc-miri` in `allocator/`), and the allocator and its chunk bitmap
+//! with the fuzz targets in `allocator/fuzz` (`just fuzz allocator/fuzz`), which compare them
+//! against reference models. DESIGN.md and BENCHMARKS.md sit in `allocator/bcmalloc` with the
+//! benchmark suites and a C library to preload, and the recipes in `allocator/justfile` run them.
+//!
+//! [DESIGN.md]: https://github.com/commonwarexyz/monorepo/blob/main/allocator/bcmalloc/DESIGN.md
+//! [BENCHMARKS.md]: https://github.com/commonwarexyz/monorepo/blob/main/allocator/bcmalloc/BENCHMARKS.md
+
+#[cfg(feature = "bcmalloc-allocator-api")]
+mod allocator;
+mod cache;
+mod chunks;
+mod config;
+#[cfg(not(feature = "loom"))]
+mod global;
+mod heap;
+#[cfg(feature = "bcmalloc-metrics")]
+mod metrics;
+mod region;
+mod size_class;
+mod slab;
+mod sync;
+mod sys;
+#[cfg(any(test, feature = "fuzz"))]
+pub mod testing;
+#[cfg(not(feature = "loom"))]
+mod tls;
+
+pub use config::{Commit, Config};
+#[cfg(not(feature = "loom"))]
+pub use global::Bcmalloc;
+pub use heap::Heap;
+#[cfg(feature = "bcmalloc-metrics")]
+pub use metrics::{ClassMetrics, Events, Metrics};
+pub use region::{Error, Mapping, Region, Stats};
+pub use size_class::{MAX_ALIGN, MAX_SMALL};
