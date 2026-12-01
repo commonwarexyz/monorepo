@@ -80,7 +80,6 @@ mod tests {
         Automaton, Block, CertifiableAutomaton, CertifiableBlock, Handoff, Heightable, History,
         Relay, Reporter,
         marshal::{
-            ancestry::{AncestorStream, BlockProvider},
             coding::{
                 Coding, Marshaled, MarshaledConfig, shards,
                 types::{
@@ -119,7 +118,7 @@ mod tests {
     use commonware_codec::{DecodeExt as _, Encode, FixedSize};
     use commonware_coding::{Config as CodingConfig, ReedSolomon, Scheme as _};
     use commonware_cryptography::{
-        Committable, Digested, Digestible, Hasher,
+        Committable, Digestible, Hasher,
         certificate::{ConstantProvider, Membership, Scheme as _, Verifier as _, mocks::Fixture},
         sha256::Sha256,
     };
@@ -128,13 +127,7 @@ mod tests {
     use commonware_parallel::Sequential;
     use commonware_resolver::{Delivery, Fetch, Outcome, Resolution, Resolver, TargetedResolver};
     use commonware_runtime::{
-        Clock, Metrics, Runner, Supervisor as _,
-        buffer::paged::CacheRef,
-        deterministic,
-        telemetry::metrics::{
-            MetricsExt as _,
-            histogram::{Buckets, Timed},
-        },
+        Clock, Metrics, Runner, Supervisor as _, buffer::paged::CacheRef, deterministic,
         utils::reschedule,
     };
     use commonware_storage::archive::{Archive as _, immutable};
@@ -144,7 +137,7 @@ mod tests {
         sync::Mutex,
         vec::NonEmptyVec,
     };
-    use futures::StreamExt as _;
+    use futures::{FutureExt as _, StreamExt as _};
     use std::{sync::Arc, time::Duration};
 
     type TestCodingVariant = Coding<CodingB, ReedSolomon<Sha256>, Sha256, K>;
@@ -158,12 +151,6 @@ mod tests {
         minimum_shards: NZU16!(1),
         extra_shards: NZU16!(1),
     };
-
-    #[test]
-    fn mailbox_provides_application_blocks() {
-        fn assert_provider<P: BlockProvider<Block = CodingB>>() {}
-        assert_provider::<core::Mailbox<S, TestCodingVariant>>();
-    }
 
     /// A coding buffer that serves inserted blocks and records subscriptions without resolving
     /// them.
@@ -712,45 +699,6 @@ mod tests {
         });
     }
 
-    #[test_traced("WARN")]
-    fn test_coding_block_provider_parent_fetches_by_commitment() {
-        let runner = deterministic::Runner::timed(Duration::from_secs(30));
-        runner.start(|mut context| async move {
-            let Fixture {
-                participants,
-                schemes,
-                ..
-            } = bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
-            let provider = ConstantProvider::new(schemes[0].clone());
-            let buffer = RecordingCodingBuffer::default();
-            let (marshal, _resolver, _actor_handle) = start_coding_actor_with_recording(
-                context.child("actor_stack"),
-                "coding-provider-parent-commitment",
-                provider,
-                buffer.clone(),
-            )
-            .await;
-
-            let (parent_ctx, parent) = missing_candidate(participants[0].clone());
-            let child_ctx = CodingCtx {
-                round: Round::new(Epoch::zero(), View::new(2)),
-                leader: participants[0].clone(),
-                parent: (parent_ctx.round.view(), parent.commitment()),
-            };
-            let child = make_coding_block(child_ctx, parent.digest(), Height::new(2), 200);
-            let child = Digested::precomputed(child.clone(), child.digest());
-            let subscription = marshal.subscribe_parent(&child);
-
-            context.sleep(Duration::from_millis(100)).await;
-            assert_eq!(
-                buffer.commitment_subscription_count(),
-                1,
-                "parent walkback should use the coding parent commitment"
-            );
-            drop(subscription);
-        });
-    }
-
     /// A coded block names its parent twice. Its consensus context carries the parent's
     /// commitment, and the vote binds that context to consensus. Its parent field carries the
     /// parent's digest. The ancestry walk fetches by the commitment and checks the digest, so a
@@ -819,8 +767,8 @@ mod tests {
                 assert!(mailbox.verified(parent_round, parent.clone()).await);
                 assert!(mailbox.verified(round, candidate.clone()).await);
 
-                // Verify the candidate with an application that reads its ancestry down to
-                // genesis and accepts only if it gets there.
+                // Verify the candidate with an application that reads its ancestry from genesis
+                // through the parent and accepts only if it gets there.
                 let shards =
                     start_shard_mailbox(context.child("shards"), participants, provider.clone())
                         .await;
@@ -844,12 +792,14 @@ mod tests {
                     .await
                     .expect("certify must resolve");
 
-                // A linked parent leads the walk to genesis. A mismatched one ends it at the
-                // parent, and nothing is requested from peers in either case.
-                let mut walked = vec![candidate.digest(), parent.digest()];
-                if linked {
-                    walked.push(genesis.digest());
-                }
+                // A linked parent leads the walk to genesis, and the application reads the branch
+                // from there. A mismatched one ends the walk at the parent, so the read fails
+                // before it yields a block. Nothing is requested from peers in either case.
+                let walked = if linked {
+                    vec![genesis.digest(), parent.digest(), candidate.digest()]
+                } else {
+                    vec![]
+                };
                 assert_eq!(
                     *application.blocks.lock(),
                     walked,
@@ -5235,7 +5185,7 @@ mod tests {
             );
 
             // Neither the certified fork nor a cached untrusted child authenticates these fetches
-            for (index, ancestor) in [&chain[1], &chain[0]].into_iter().enumerate() {
+            for (index, ancestor) in [&chain[0], &chain[1]].into_iter().enumerate() {
                 while resolver.fetches().len() < index + 2 {
                     reschedule().await;
                 }
@@ -5245,7 +5195,7 @@ mod tests {
                 let mut subscription = mailbox.acquire(ancestor.commitment());
                 let _ = mailbox.get_processed().await;
 
-                if index == 0 {
+                if index == 1 {
                     assert!(
                         !resolver
                             .deliver(fetch.clone(), certified_ancestor.encode())
@@ -5265,6 +5215,8 @@ mod tests {
                 );
             }
 
+            // Certification completes, and the verifier walked the selected branch forward from
+            // genesis through the candidate.
             assert!(
                 marshaled
                     .certify(
@@ -5275,11 +5227,8 @@ mod tests {
                     .await
                     .unwrap()
             );
-            let expected: Vec<_> = chain
-                .iter()
-                .rev()
-                .map(Digestible::digest)
-                .chain(std::iter::once(genesis_block().digest()))
+            let expected: Vec<_> = std::iter::once(genesis_block().digest())
+                .chain(chain.iter().map(Digestible::digest))
                 .collect();
             assert_eq!(*application.blocks.lock(), expected);
 
@@ -5335,7 +5284,8 @@ mod tests {
     /// a block whose parent has not been checked against a grandparent the validator does not
     /// hold. The walk below the parent requests the grandparent by commitment. The request lives
     /// as long as a verification gate waits on it. A finalization below a gate's round keeps the
-    /// gate and its request, and a finalization at or above that round ends both.
+    /// gate and its wait, and a finalization at or above that round ends both. The request ends
+    /// with the last gate that waits on it.
     #[test_traced("WARN")]
     fn issue_5716_regression() {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
@@ -5378,7 +5328,7 @@ mod tests {
             // The leader of views 1 to 3 withholds its first block. Its second block follows the
             // first in consensus and claims a height far above it, and its third block follows
             // the second.
-            let (withheld_round, withheld) = block(1, (0, genesis), 1, 100);
+            let (_, withheld) = block(1, (0, genesis), 1, 100);
             let (parent_round, parent) = block(2, (1, withheld.commitment()), 15, 200);
             let (round, candidate) = block(3, (2, parent.commitment()), 16, 300);
 
@@ -5386,7 +5336,7 @@ mod tests {
             assert!(mailbox.verified(parent_round, parent.clone()).await);
             assert!(mailbox.verified(round, candidate.clone()).await);
 
-            // Verify both with an application that reads a block's ancestry down to genesis.
+            // Verify both with an application that reads a block's ancestry from genesis.
             let shards = start_shard_mailbox(
                 context.child("shards"),
                 participants.clone(),
@@ -5417,8 +5367,8 @@ mod tests {
             );
 
             // Verification of the parent requests the withheld block by commitment. The
-            // application reads the candidate and its parent, and the walk below the parent
-            // joins that request.
+            // application reads the candidate's ancestry from genesis, and the walk below the
+            // parent joins that request. The read yields nothing while the walk waits.
             let active = |resolver: &RecordingResolver| {
                 let mut active: Vec<_> = resolver
                     .active_fetches()
@@ -5432,14 +5382,12 @@ mod tests {
                 handler::Key::Block(withheld.commitment()),
                 handler::Annotation::Subscription,
             );
-            while active(&resolver).is_empty() || application.blocks.lock().len() < 2 {
+            while active(&resolver).is_empty() {
                 reschedule().await;
             }
+            context.sleep(Duration::from_millis(100)).await;
             assert_eq!(active(&resolver), [withheld_request]);
-            assert_eq!(
-                *application.blocks.lock(),
-                [candidate.digest(), parent.digest()]
-            );
+            assert!(application.blocks.lock().is_empty());
 
             // Reports a finalization through the wrapper. The wrapper discards the gates at or
             // below its round and forwards the finalization to marshal. Marshal then processes
@@ -5464,10 +5412,12 @@ mod tests {
                 let _ = mailbox.get_processed().await;
             };
 
-            // Another block of view 1 finalizes at height 1. The gates of views 2 and 3 are for
-            // later rounds, so the wrapper keeps them and the request they wait on stays.
-            let (_, winner) = block(1, (0, genesis), 1, 150);
-            finalize(&winner, withheld_round, View::zero()).await;
+            // Another block of view 2 finalizes at height 1. The parent's gate is for that round,
+            // so the wrapper discards it and with it the parent's wait on the withheld block. The
+            // candidate's gate is for a later round, so the wrapper keeps it, and the request
+            // stays for the candidate's read alone.
+            let (_, winner) = block(2, (0, genesis), 1, 150);
+            finalize(&winner, parent_round, View::zero()).await;
             assert_eq!(
                 active(&resolver),
                 [withheld_request],
@@ -5475,10 +5425,10 @@ mod tests {
             );
 
             // A block built on the winner finalizes in view 4. The candidate was proposed in
-            // view 3, so it can never be finalized. The wrapper discards both gates, and the
-            // request ends with the callers that waited on it.
-            let (finalized_round, finalized) = block(4, (1, winner.commitment()), 2, 400);
-            finalize(&finalized, finalized_round, withheld_round.view()).await;
+            // view 3, so it can never be finalized. The wrapper discards its gate, and the
+            // request ends with the read that waited on it.
+            let (finalized_round, finalized) = block(4, (2, winner.commitment()), 2, 400);
+            finalize(&finalized, finalized_round, parent_round.view()).await;
             assert_eq!(
                 active(&resolver),
                 [],
@@ -5490,11 +5440,11 @@ mod tests {
     /// Regression test for https://github.com/commonwarexyz/monorepo/pull/5717.
     ///
     /// Marshal stores a delivered block that only certification backs under the epoch of the
-    /// block's own height, and only when the cache has recorded that epoch. Here a walk that
-    /// starts from a certified block requests its parent, and the parent claims a height in an
-    /// epoch consensus has not reached. Marshal delivers the parent to the walk without caching
-    /// it or opening a cache for that epoch. Once a round of that epoch is cached, the same
-    /// response is cached too.
+    /// block's own height, and only when the cache has recorded that epoch. Here a range below a
+    /// certified block requests its parent, and the parent claims a height in an epoch consensus
+    /// has not reached. Marshal delivers the parent to the range without caching it or opening a
+    /// cache for that epoch. Once a round of that epoch is cached, the same response is cached
+    /// too.
     #[test_traced("WARN")]
     fn pr_5717_regression() {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
@@ -5536,45 +5486,36 @@ mod tests {
             let round = Round::new(Epoch::zero(), View::new(2));
             let child = block(round, (1, parent.commitment()), height + 1);
 
-            // The validator holds the child and records it as certified, which extends to the
-            // parent the child names. An application starts a walk from the child.
+            // The validator holds the child and records it as certified. Certification extends to
+            // the parent the child names. An application reads the height below the child from a
+            // history that holds only the child.
             assert!(mailbox.verified(round, child.clone()).await);
             mailbox.report(Activity::Certification(CodingHarness::make_notarization(
                 Proposal::new(round, parent_round.view(), child.commitment()),
                 &schemes,
                 QUORUM,
             )));
-            let mut ancestry = AncestorStream::new(
-                Arc::new(context.child("ancestry")),
-                mailbox.clone(),
-                [child.inner_digested()],
-                Timed::new(context.histogram(
-                    "ancestor_fetch_duration",
-                    "Histogram of time taken to fetch a block via the ancestry stream, in seconds",
-                    Buckets::LOCAL,
-                )),
-            );
-            assert_eq!(
-                ancestry.next().await.map(|block| block.digest()),
-                Some(child.digest())
-            );
+            let history = History::suffix([child.commitment()]);
+            let source = mailbox.blocks_with_parent(child.height(), child.commitment(), history);
+            let mut range = source.range(parent.height()..=parent.height());
 
-            // The walk requests the parent by the commitment the child names.
+            // The walk below the child requests the parent by the commitment the child names.
             let request = (
                 handler::Key::Block(parent.commitment()),
                 handler::Annotation::Subscription,
             );
             while resolver.fetches().is_empty() {
+                assert!(range.next().now_or_never().is_none());
                 reschedule().await;
             }
             let fetch = resolver.fetches().remove(0);
             assert_eq!((fetch.key, fetch.subscriber), request);
 
-            // A peer serves the parent, and the walk reads it.
+            // A peer serves the parent, and the range reads it.
             assert!(resolver.deliver(fetch, parent.encode()).await);
             assert_eq!(
-                ancestry.next().await.map(|block| block.digest()),
-                Some(parent.digest())
+                range.next().await.unwrap().unwrap().digest(),
+                parent.digest()
             );
 
             // Marshal answers a query only after it has finished with the delivery. It did not

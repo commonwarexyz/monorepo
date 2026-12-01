@@ -76,11 +76,11 @@ mod tests {
         History, Relay, Reporter, Viewable,
         marshal::{
             Identifier, Update,
-            ancestry::{Ancestry, BlockProvider},
             application::{
                 gates::{GateOutcome, Gates},
                 relay,
             },
+            blocks::Ancestry,
             config::{Config, Start},
             core::{Actor, Cutoff, Mailbox, Processed, cache, durability::Durable as _},
             mocks::{
@@ -164,12 +164,6 @@ mod tests {
         },
         time::Duration,
     };
-
-    #[test]
-    fn mailbox_provides_application_blocks() {
-        fn assert_provider<P: BlockProvider<Block = B>>() {}
-        assert_provider::<Mailbox<S, Standard<B>>>();
-    }
 
     /// Locally built blocks keep their identity through persistence and replay restores it once.
     #[test_traced("WARN")]
@@ -277,10 +271,15 @@ mod tests {
                     digests.push(digest);
                 }
 
-                let mut cursor = marshal.get_block(&parent).await.unwrap();
-                for expected in (0..3).rev() {
-                    cursor = marshal.subscribe_parent(&cursor).await.unwrap();
-                    assert_eq!(cursor.height(), Height::new(expected));
+                let blocks = marshal.blocks_with_parent(
+                    Height::new(3),
+                    parent,
+                    History::anchored(digests.clone()),
+                );
+                let mut range = blocks.range(Height::new(1)..=Height::new(3));
+                for expected in 1..=3 {
+                    let block = range.next().await.unwrap().unwrap();
+                    assert_eq!(block.height(), Height::new(expected));
                 }
                 assert_eq!(counter.count(), 3, "{kind:?} ancestry hashing");
                 assert_eq!(setup.application.pending_ack_heights().len(), 3);
@@ -376,38 +375,6 @@ mod tests {
                 .ok()?;
             Some(Scoped::scheme(Arc::clone(scheme)))
         }
-    }
-
-    #[test_traced("WARN")]
-    fn test_standard_block_provider_parent_fetches_by_commitment() {
-        let runner = deterministic::Runner::timed(Duration::from_secs(30));
-        runner.start(|mut context| async move {
-            let Fixture { schemes, .. } =
-                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
-            let buffer = RecordingBuffer::default();
-            let (mailbox, buffer, _resolver, _actor_handle) = start_standard_actor(
-                context.child("validator"),
-                "standard-provider-parent-commitment",
-                ConstantProvider::new(schemes[0].clone()),
-                Application::<B>::manual_ack(),
-                Some(buffer),
-                Start::Genesis(StandardHarness::genesis_block(NUM_VALIDATORS as u16)),
-            )
-            .await;
-            let buffer = buffer.expect("buffer was provided");
-
-            let parent = make_raw_block(Sha256::hash(&[b""]), Height::new(1), 100);
-            let child = make_raw_block(parent.digest(), Height::new(2), 200);
-            let subscription = mailbox.subscribe_parent(&ready(child.clone()));
-
-            context.sleep(Duration::from_millis(100)).await;
-            assert_eq!(
-                buffer.commitment_subscription_count(),
-                1,
-                "parent walkback should use the standard parent commitment"
-            );
-            drop(subscription);
-        });
     }
 
     fn assert_finalize_deterministic<H: TestHarness>(
@@ -2936,10 +2903,8 @@ mod tests {
             // application progress advances the floor.
             let missing = make_raw_block(Sha256::hash(&[b"missing-parent"]), Height::new(2), 999);
             let missing_digest = missing.digest();
-            let child = make_raw_block(missing_digest, Height::new(3), 1_000);
             let mut first = mailbox.acquire(missing_digest);
             let mut second = mailbox.acquire(missing_digest);
-            let mut parent = Box::pin(mailbox.subscribe_parent(&ready(child.clone())));
 
             // The anchor subscription resolves when the block arrives.
             let anchor_wait = mailbox.acquire(anchor.digest());
@@ -2969,32 +2934,17 @@ mod tests {
             // Parent availability determines subscription lifetime.
             assert!(matches!(first.try_recv(), Err(TryRecvError::Empty)));
             assert!(matches!(second.try_recv(), Err(TryRecvError::Empty)));
-            select! {
-                result = &mut parent => {
-                    panic!("parent subscription resolved at processed floor: {result:?}");
-                },
-                _ = context.sleep(Duration::from_millis(100)) => {},
-            };
 
             // A new caller joins acquisition even after progress passed its height.
             let mut late_first = mailbox.acquire(missing_digest);
-            let mut late_parent = Box::pin(mailbox.subscribe_parent(&ready(child.clone())));
             let _ = mailbox.get_processed().await;
             assert!(matches!(late_first.try_recv(), Err(TryRecvError::Empty)));
-            select! {
-                result = &mut late_parent => {
-                    panic!("late parent subscription resolved before availability: {result:?}");
-                },
-                _ = context.sleep(Duration::from_millis(100)) => {},
-            };
 
             // Later local availability satisfies every registered caller.
             let _ = buffer.broadcast(Recipients::All, ready(missing.clone()));
             assert_eq!(first.await.unwrap().digest(), missing_digest);
             assert_eq!(second.await.unwrap().digest(), missing_digest);
-            assert_eq!(parent.await.unwrap().digest(), missing_digest);
             assert_eq!(late_first.await.unwrap().digest(), missing_digest);
-            assert_eq!(late_parent.await.unwrap().digest(), missing_digest);
         })
     }
 
@@ -4948,7 +4898,8 @@ mod tests {
     /// its vote for a block and without the block, and then verify that block's descendants. The
     /// walk below an unchecked descendant requests the missing block by digest. The request lives
     /// as long as a verification gate waits on it. A finalization below a gate's round keeps the
-    /// gate and its request, and a finalization at or above that round ends both.
+    /// gate and its wait, and a finalization at or above that round ends both. The request ends
+    /// with the last gate that waits on it.
     #[test_traced("WARN")]
     fn issue_5718_regression() {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
@@ -4989,14 +4940,14 @@ mod tests {
             // The leader of views 1 to 3 sent its first block to this validator alone, and the
             // validator lost it in a crash after voting for it. The second block follows the
             // first and claims a height far above it, and the third block follows the second.
-            let (lost_round, lost) = block(1, (0, genesis.digest()), 1, 100);
+            let (_, lost) = block(1, (0, genesis.digest()), 1, 100);
             let (parent_round, parent) = block(2, (1, lost.digest()), 15, 200);
             let (round, candidate) = block(3, (2, parent.digest()), 16, 300);
             assert!(marshal.verified(parent_round, ready(parent.clone())).await);
             assert!(marshal.verified(round, ready(candidate.clone())).await);
 
             // The validator votes for both blocks it holds, with an application that reads a
-            // block's ancestry down to genesis.
+            // block's ancestry from genesis.
             let application = WalkingVerifyingApp::<B, S>::default();
             let mut deferred = Deferred::new(
                 context.child("deferred"),
@@ -5017,8 +4968,8 @@ mod tests {
             }
 
             // Verification of the parent requests the lost block by digest. The application
-            // reads the candidate and its parent, and the walk below the parent joins that
-            // request.
+            // reads the candidate's ancestry from genesis, and the walk below the parent joins
+            // that request. The read yields nothing while the walk waits.
             let active = |resolver: &RecordingResolver| {
                 let mut active: Vec<_> = resolver
                     .active_fetches()
@@ -5032,14 +4983,12 @@ mod tests {
                 handler::Key::Block(lost.digest()),
                 handler::Annotation::Subscription,
             );
-            while active(&resolver).is_empty() || application.blocks.lock().len() < 2 {
+            while active(&resolver).is_empty() {
                 reschedule().await;
             }
+            context.sleep(Duration::from_millis(100)).await;
             assert_eq!(active(&resolver), [lost_request]);
-            assert_eq!(
-                *application.blocks.lock(),
-                [candidate.digest(), parent.digest()]
-            );
+            assert!(application.blocks.lock().is_empty());
 
             // Reports a finalization through the wrapper. The wrapper discards the gates at or
             // below its round and forwards the finalization to marshal. Marshal then processes
@@ -5063,10 +5012,12 @@ mod tests {
                 prune_canceled(&marshal).await;
             };
 
-            // Another block of view 1 finalizes at height 1. The gates of views 2 and 3 are for
-            // later rounds, so the wrapper keeps them and the request they wait on stays.
-            let (_, winner) = block(1, (0, genesis.digest()), 1, 150);
-            finalize(&winner, lost_round, View::zero()).await;
+            // Another block of view 2 finalizes at height 1. The parent's gate is for that round,
+            // so the wrapper discards it and with it the parent's wait on the lost block. The
+            // candidate's gate is for a later round, so the wrapper keeps it, and the request
+            // stays for the candidate's read alone.
+            let (_, winner) = block(2, (0, genesis.digest()), 1, 150);
+            finalize(&winner, parent_round, View::zero()).await;
             assert_eq!(
                 active(&resolver),
                 [lost_request],
@@ -5074,14 +5025,106 @@ mod tests {
             );
 
             // A block built on the winner finalizes in view 4. The candidate was proposed in
-            // view 3, so it can never be finalized. The wrapper discards both gates, and the
-            // request ends with the callers that waited on it.
-            let (finalized_round, finalized) = block(4, (1, winner.digest()), 2, 400);
-            finalize(&finalized, finalized_round, lost_round.view()).await;
+            // view 3, so it can never be finalized. The wrapper discards its gate, and the
+            // request ends with the read that waited on it.
+            let (finalized_round, finalized) = block(4, (2, winner.digest()), 2, 400);
+            finalize(&finalized, finalized_round, parent_round.view()).await;
             assert_eq!(
                 active(&resolver),
                 [],
                 "the request must end once no gate waits on the lost block"
+            );
+        });
+    }
+
+    /// A proposal's application reads the branch selected by the history its request carries,
+    /// ending at the parent's height. The range requests the commitments the history supplies
+    /// together. A walk from the parent alone would learn the lower one only from the body of
+    /// the higher.
+    #[test_traced("WARN")]
+    fn test_inline_propose_reads_ancestry_through_its_history() {
+        let runner = deterministic::Runner::timed(Duration::from_secs(30));
+        runner.start(|mut context| async move {
+            let Fixture {
+                participants,
+                schemes,
+                ..
+            } = bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let genesis = StandardHarness::genesis_block(NUM_VALIDATORS as u16);
+            let (marshal, _buffer, resolver, _actor_handle) = start_standard_actor(
+                context.child("validator"),
+                "inline-propose-history",
+                ConstantProvider::new(schemes[0].clone()),
+                Application::<B>::default(),
+                Some(RecordingBuffer::default()),
+                Start::Genesis(genesis.clone()),
+            )
+            .await;
+
+            // Three blocks follow genesis. The validator holds only the last, the parent of its
+            // proposal.
+            let block = |view, parent: (u64, D), height, timestamp| {
+                let round = Round::new(Epoch::zero(), View::new(view));
+                let block = B::new::<Sha256>(
+                    Ctx {
+                        round,
+                        leader: participants[1].clone(),
+                        parent: (View::new(parent.0), parent.1),
+                    },
+                    parent.1,
+                    Height::new(height),
+                    timestamp,
+                );
+                (round, block)
+            };
+            let (_, one) = block(1, (0, genesis.digest()), 1, 100);
+            let (_, two) = block(2, (1, one.digest()), 2, 200);
+            let (parent_round, parent) = block(3, (2, two.digest()), 3, 300);
+            assert!(marshal.verified(parent_round, ready(parent.clone())).await);
+
+            // Propose on the parent with a history that names all three blocks, through an
+            // application that reads the branch from genesis.
+            let application = WalkingVerifyingApp::<B, S>::default();
+            let mut inline = Inline::new(
+                context.child("inline"),
+                application.clone(),
+                marshal,
+                FixedEpocher::new(BLOCKS_PER_EPOCH),
+            );
+            let proposal = inline.propose(
+                Ctx {
+                    round: Round::new(Epoch::zero(), View::new(4)),
+                    leader: participants[0].clone(),
+                    parent: (parent_round.view(), parent.digest()),
+                },
+                History::suffix([one.digest(), two.digest(), parent.digest()]),
+            );
+
+            // The read requests both missing blocks before either arrives.
+            context.sleep(Duration::from_millis(100)).await;
+            assert_eq!(resolver.active_fetches().len(), 2);
+            for block in [&one, &two] {
+                assert!(
+                    resolver.active_subscription(block.digest()).is_some(),
+                    "the read must request every commitment the history supplies"
+                );
+            }
+
+            // Once both arrive, the application reads the branch through the parent and builds
+            // nothing, so the proposal is declined.
+            for block in [&one, &two] {
+                let fetch = resolver.active_subscription(block.digest()).unwrap();
+                deliver_acquisition_test_block(&resolver, fetch, block).await;
+            }
+            assert!(proposal.await.is_err());
+            assert_eq!(
+                *application.blocks.lock(),
+                [
+                    genesis.digest(),
+                    one.digest(),
+                    two.digest(),
+                    parent.digest()
+                ]
             );
         });
     }
@@ -12765,7 +12808,7 @@ mod tests {
         async fn prepare(
             &mut self,
             context: (Runtime, Ctx),
-            ancestry: impl Ancestry<B>,
+            ancestry: Ancestry<B>,
             input: (),
         ) -> Handoff<Digested<B>> {
             self.prepares.fetch_add(1, Ordering::SeqCst);
@@ -12777,7 +12820,7 @@ mod tests {
         async fn propose(
             &mut self,
             (_, context): (Runtime, Ctx),
-            _: impl Ancestry<B>,
+            _: Ancestry<B>,
             _: (),
         ) -> Option<Digested<B>> {
             self.build_started
@@ -12791,7 +12834,7 @@ mod tests {
             Some(ready(self.block.clone()))
         }
 
-        async fn verify(&mut self, _: (Runtime, Ctx), _: impl Ancestry<B>) -> bool {
+        async fn verify(&mut self, _: (Runtime, Ctx), _: Digested<B>, _: Ancestry<B>) -> bool {
             let started = self.verify_started.lock().take();
             if let Some(started) = started {
                 let release = self.verify_release.lock().take().unwrap();
