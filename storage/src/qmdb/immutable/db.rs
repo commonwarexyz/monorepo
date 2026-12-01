@@ -1,4 +1,4 @@
-use super::{Config, Operation, batch};
+use super::{Config, Operation, batch, proof::KeyValueProof};
 use crate::{
     Context,
     index::immutable::Index,
@@ -6,7 +6,7 @@ use crate::{
         authenticated,
         contiguous::{Contiguous, Mutable},
     },
-    merkle::{Family, Location, Proof},
+    merkle::{Family, Location, Proof, verification},
     qmdb::{
         Error, chain,
         metrics::Metrics,
@@ -262,13 +262,22 @@ where
         let _timer = self.metrics.get_timer();
         self.metrics.get_calls.inc();
         self.metrics.lookups_requested.inc();
+        Ok(self.find(key, floor).await?.map(|(_, value)| value))
+    }
+
+    /// Find the operation at or above `floor` that sets `key`, and return its location and value.
+    async fn find(
+        &self,
+        key: &K,
+        floor: Location<F>,
+    ) -> Result<Option<(Location<F>, V::Value)>, Error<F>> {
         for loc in self.index.get(key.as_ref()) {
             let loc = Location::new(loc);
             if loc < floor {
                 continue;
             }
             if let Some(v) = Self::get_from_loc(&self.journal, key, loc).await? {
-                return Ok(Some(v));
+                return Ok(Some((loc, v)));
             }
         }
         Ok(None)
@@ -456,6 +465,32 @@ where
     ) -> Result<(Proof<F, H::Digest>, Vec<Operation<F, K, V>>), Error<F>> {
         self.historical_proof(self.bounds().end, start_loc, max_ops)
             .await
+    }
+
+    /// Return a proof that `key` has its value at [`Self::root`], and that value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::KeyNotFound`] if no operation at or above the inactivity floor sets
+    /// `key`.
+    pub async fn key_value_proof(
+        &self,
+        key: &K,
+    ) -> Result<(KeyValueProof<F, K, V, H::Digest>, V::Value), Error<F>> {
+        let floor = self.inactivity_floor_loc;
+        let Some((loc, value)) = self.find(key, floor).await? else {
+            return Err(Error::KeyNotFound);
+        };
+
+        // The journal always ends with a commit operation.
+        let size = self.bounds().end;
+        let last = size - 1;
+        let commit = self.journal.journal.read(*last).await?;
+        let proof =
+            verification::multi_proof(&self.journal, F::inactive_peaks(size, floor), &[loc, last])
+                .await?;
+
+        Ok((KeyValueProof { proof, loc, commit }, value))
     }
 
     /// Prune operations prior to `prune_loc` without changing the db's root. Pruning leaves

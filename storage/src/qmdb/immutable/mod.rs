@@ -30,6 +30,10 @@
 //! require it and reject the operations on that error. Merkleization leaves the database
 //! unchanged, so the replica can continue.
 //!
+//! [`Db::key_value_proof`] proves the value of a key to a verifier that holds only the root. The
+//! [proof](proof::KeyValueProof) includes the last commit, so the verifier rejects a set that
+//! the floor has retired.
+//!
 //! The floor must be monotonically non-decreasing across commits and must not exceed
 //! the batch's commit location. New batches inherit the database or parent batch's floor. Use
 //! [`with_inactivity_floor`](batch::UnmerkleizedBatch::with_inactivity_floor) to advance it.
@@ -104,6 +108,7 @@ mod compact;
 mod db;
 pub mod fixed;
 mod operation;
+pub mod proof;
 pub(crate) mod sync;
 pub mod variable;
 
@@ -154,9 +159,10 @@ pub(super) mod tests {
     use super::*;
     use crate::{
         journal::contiguous::{Mutable, Snapshottable},
-        merkle::{Family, Location},
+        merkle::{Family, Location, verification},
         qmdb::{
             Error, ProofExt as _,
+            immutable::proof::KeyValueProof,
             sync::source::tests::{assert_snapshot_serves, serve_encoded, snapshot_requests},
         },
         translator::TwoCap,
@@ -329,6 +335,114 @@ pub(super) mod tests {
             .merkleize(&db)
             .await;
         assert!(result.is_ok());
+        db.destroy().await.unwrap();
+    }
+
+    /// A key-value proof verifies only for the value of its key at the proven root, and not for
+    /// a set that the floor has retired.
+    #[boxed]
+    pub(crate) async fn run_key_value_proof<F: Family, V, C>(
+        context: deterministic::Context,
+        open_db: impl Fn(
+            deterministic::Context,
+        ) -> Pin<Box<dyn Future<Output = TestDb<F, V, C>> + Send>>,
+    ) where
+        V: ValueEncoding<Value = Digest>,
+        C: Mutable<Item = Operation<F, Digest, V>>,
+        C::Item: EncodeShared,
+    {
+        let mut db = open_db(context.child("db")).await;
+        let value = |i: u8| Sha256::fill(i.wrapping_add(100));
+        let mut commits = Vec::new();
+        for keys in [0..4u8, 4..9u8] {
+            let mut batch = db.new_batch();
+            for i in keys {
+                batch = batch.set(Sha256::fill(i), value(i));
+            }
+            let batch = batch.merkleize(&db).await.unwrap();
+            db = db.apply_batch(batch).await.unwrap();
+            commits.push(db.bounds().end - 1);
+        }
+        let root = db.root();
+
+        for i in 0..9u8 {
+            let key = Sha256::fill(i);
+            let (proof, proven) = db.key_value_proof(&key).await.unwrap();
+            assert_eq!(proven, value(i));
+            assert!(proof.verify::<Sha256>(key, proven, &root));
+            assert!(!proof.verify::<Sha256>(key, value(i + 1), &root));
+            assert!(!proof.verify::<Sha256>(Sha256::fill(i + 1), proven, &root));
+            assert!(!proof.verify::<Sha256>(key, proven, &Sha256::fill(0xFF)));
+        }
+        assert!(matches!(
+            db.key_value_proof(&Sha256::fill(200u8)).await,
+            Err(Error::KeyNotFound)
+        ));
+
+        // A proof whose commit is not the last operation does not verify, though the root
+        // authenticates both of its operations.
+        let key = Sha256::fill(0u8);
+        let (proof, _) = db.key_value_proof(&key).await.unwrap();
+        let set = Operation::<F, Digest, V>::Set(key, value(0));
+        let earlier = KeyValueProof {
+            proof: verification::multi_proof(
+                &db.journal,
+                proof.proof.inactive_peaks,
+                &[proof.loc, commits[0]],
+            )
+            .await
+            .unwrap(),
+            loc: proof.loc,
+            commit: db.journal.journal.read(*commits[0]).await.unwrap(),
+        };
+        assert!(earlier.proof.verify_multi::<Sha256, _>(
+            &[
+                (earlier.loc, set.clone()),
+                (commits[0], earlier.commit.clone())
+            ],
+            &root
+        ));
+        assert!(!earlier.verify::<Sha256>(key, value(0), &root));
+
+        // Raise the floor past the first batch. The database no longer proves its keys, and a
+        // proof assembled for one of them does not verify, though the root still authenticates
+        // the set.
+        let floor = commits[0] + 1;
+        let batch = db
+            .new_batch()
+            .with_inactivity_floor(floor)
+            .merkleize(&db)
+            .await
+            .unwrap();
+        let db = db.apply_batch(batch).await.unwrap();
+        let root = db.root();
+        assert!(matches!(
+            db.key_value_proof(&key).await,
+            Err(Error::KeyNotFound)
+        ));
+        let size = db.bounds().end;
+        let last = size - 1;
+        let retired = KeyValueProof {
+            proof: verification::multi_proof(
+                &db.journal,
+                F::inactive_peaks(size, floor),
+                &[proof.loc, last],
+            )
+            .await
+            .unwrap(),
+            loc: proof.loc,
+            commit: db.journal.journal.read(*last).await.unwrap(),
+        };
+        assert!(retired.proof.verify_multi::<Sha256, _>(
+            &[(retired.loc, set), (last, retired.commit.clone())],
+            &root
+        ));
+        assert!(!retired.verify::<Sha256>(key, value(0), &root));
+
+        // A key at or above the floor still verifies.
+        let key = Sha256::fill(8u8);
+        let (proof, proven) = db.key_value_proof(&key).await.unwrap();
+        assert!(proof.verify::<Sha256>(key, proven, &root));
         db.destroy().await.unwrap();
     }
 

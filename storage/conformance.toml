@@ -630,6 +630,14 @@ hash = "dc80b72d7844bed754df86c936b9e2ad8250069e115dc5f10071a42fe8ae918e"
 n_cases = 65536
 hash = "0e4cef5c12e842f14d8d56dccfb39160e826d09566e66c4b6ae2feff0f860eec"
 
+["commonware_storage::qmdb::immutable::proof::tests::conformance::CodecConformance<KeyValueProof<mmb::Family,U64,FixedEncoding<U64>,\nSha256Digest>>"]
+n_cases = 65536
+hash = "a52422bbfbebda6b2292fff73aab8d6028575339ee8ea9cfd049204f563dcb1e"
+
+["commonware_storage::qmdb::immutable::proof::tests::conformance::CodecConformance<KeyValueProof<mmr::Family,U64,FixedEncoding<U64>,\nSha256Digest>>"]
+n_cases = 65536
+hash = "13cde675bc5e3974ca1ef76c9fa74b9e3b3648b506538d82c90dc79900d45a15"
+
 ["commonware_storage::qmdb::keyless::operation::tests::conformance::CodecConformance<Operation<mmr::Family,FixedEncoding<U64>>>"]
 n_cases = 65536
 hash = "4e3874fc713b943de75b406ce2db453a8912f67d687ecdc8372595048ba2ad61"
