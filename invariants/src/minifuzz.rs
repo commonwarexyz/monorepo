@@ -313,6 +313,10 @@ impl Sampler {
     /// Breaks a stretch into runs, and sets the bits of each run all to zero, all to one, or
     /// leaves them. A value that a run covers is the least or the most of its range, and a value
     /// that a run ends in is close to one of them.
+    ///
+    /// Half as often, a run has only the lowest bit of each of its bytes set, which is the bit
+    /// that a yes or no is read from. Whatever asks whether to go on is told to, as in a run of
+    /// ones, but the values in between still differ.
     fn saturate(&mut self, mut stretch: std::ops::Range<usize>) {
         if stretch.is_empty() {
             return;
@@ -320,21 +324,22 @@ impl Sampler {
         // Runs are of any length up to twice that of the stretch, so that some cover all of it.
         let longest = 1 << (self.rng.next_u32() % (stretch.len().ilog2() + 2));
         // A run that the bytes before the stretch end in goes on into it.
-        let mut bits = match stretch.start.checked_sub(1).map(|before| self.buf[before]) {
+        let mut kind = match stretch.start.checked_sub(1).map(|before| self.buf[before]) {
             Some(0x00) => 0,
-            Some(0xFF) => 1,
-            _ => self.rng.next_u32() % 3,
+            Some(0xFF) => 2,
+            _ => self.rng.next_u32() % 6,
         };
         while !stretch.is_empty() {
             let run = 1 + self.rng.next_u32() as usize % longest;
             let run = stretch.start..stretch.end.min(stretch.start + run);
             stretch.start = run.end;
-            match bits {
-                0 => self.buf[run].fill(0x00),
-                1 => self.buf[run].fill(0xFF),
+            match kind {
+                0 | 1 => self.buf[run].fill(0x00),
+                2 | 3 => self.buf[run].fill(0xFF),
+                4 => self.buf[run].iter_mut().for_each(|byte| *byte |= 1),
                 _ => {}
             }
-            bits = self.rng.next_u32() % 3;
+            kind = self.rng.next_u32() % 6;
         }
     }
 
@@ -669,6 +674,30 @@ mod tests {
     fn search_vector(#[values(3, 6)] len: usize) {
         let found = found(1024, |u| {
             assert!(u.arbitrary::<Vec<u64>>()?.len() < len);
+            Ok(())
+        });
+        assert!(
+            found >= SEEDS * 3 / 4,
+            "found with {found} of {SEEDS} seeds"
+        );
+    }
+
+    /// A set of keys with room for only so many, which leaves out whichever come after.
+    ///
+    /// The keys are drawn as a vector usually is, so random data draws 17 of them about once in
+    /// 2^17 cases: what is measured is whether the items of a long collection differ from one
+    /// another.
+    #[rstest]
+    fn search_set(#[values(4, 16)] room: usize) {
+        let found = found(1024, |u| {
+            let keys: Vec<u64> = u.arbitrary()?;
+            let mut set = Vec::new();
+            for key in &keys {
+                if !set.contains(key) && set.len() < room {
+                    set.push(*key);
+                }
+            }
+            assert_eq!(set.len(), keys.iter().collect::<HashSet<_>>().len());
             Ok(())
         });
         assert!(
