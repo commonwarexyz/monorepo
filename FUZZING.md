@@ -25,9 +25,8 @@ $ cargo +nightly fuzz run roundtrip --help
 > `just fuzz <dir> <max_time>`.
 
 > [!NOTE]
-> `cargo-fuzz` sets `RUSTFLAGS` itself, which replaces the rustflags in [`.cargo/config.toml`](./.cargo/config.toml).
-> When running it directly, export `RUSTFLAGS="--cfg commonware_stability_WIP"` first (the `justfile` does this).
-> The build fails without it.
+> `cargo fuzz` sets `RUSTFLAGS` on its own, so Cargo drops the repository's stability flag.
+> When you run it directly, first export `RUSTFLAGS="--cfg commonware_stability_WIP"`. `just fuzz` already does this.
 
 ### Coverage
 

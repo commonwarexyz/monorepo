@@ -1,19 +1,13 @@
-# Compile the `WIP` stability tier throughout the monorepo (tests, benches, examples, docs).
-#
-# Cargo reads this file for commands run from inside this repository and never for a dependency,
-# so consumers of the published crates keep the default (`ALPHA`) and never compile `WIP` code.
-#
-# Cargo uses the first rustflags source it finds: `CARGO_ENCODED_RUSTFLAGS`, then `RUSTFLAGS`,
-# then all matching `target.<triple>.rustflags` and `target.<cfg>.rustflags` entries (including
-# `CARGO_TARGET_<triple>_RUSTFLAGS`), then `build.rustflags`. Rustdocflags are resolved separately
-# in the same order. Anything that sets an earlier source must also pass
-# `--cfg commonware_stability_WIP` or select another level.
+# Builds, tests and docs run in this repository include `WIP` code, because this flag turns it on.
+# Cargo reads this file only for commands run inside this repository, never for dependents.
+# Cargo uses the first flags it finds: `CARGO_ENCODED_RUSTFLAGS`, `RUSTFLAGS`, target rustflags,
+# then `build.rustflags` set here. Rustdoc flags work the same way. So when you set your own,
+# add `--cfg commonware_stability_WIP` or `--cfg commonware_stability_ALPHA`, or the build errors.
 [build]
 rustflags = ["--cfg", "commonware_stability_WIP"]
 rustdocflags = ["--cfg", "commonware_stability_WIP"]
 
-# Marks every build run from inside this repository as one that must select a stability cfg.
-# Flags from an earlier source replace the ones above but not this marker, so `commonware-macros`
-# rejects a build that lost them.
+# Cargo keeps passing this variable even when it drops the flags above. `commonware-macros` uses it
+# to tell the build is inside this repository, so it can raise the missing flag error.
 [env]
 COMMONWARE_STABILITY_REQUIRED = "1"
