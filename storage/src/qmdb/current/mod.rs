@@ -391,6 +391,11 @@ pub struct Config<T: Translator, J, S: Strategy> {
     /// used for anything else.
     pub init_scratch_partition: String,
 
+    /// Size (in bytes) of the operation records init holds in memory while it rebuilds the index.
+    /// Once it holds more, it starts writing them to `init_scratch_partition`. A larger buffer
+    /// trades memory for scratch I/O.
+    pub init_record_buffer: NonZeroUsize,
+
     /// Size (in bytes) of the read buffer used to replay the log during init.
     pub init_buffer: NonZeroUsize,
 
@@ -408,6 +413,7 @@ impl<T: Translator, J, S: Strategy> From<Config<T, J, S>> for AnyConfig<T, J, S>
             log: cfg.log,
             translator: cfg.translator,
             init_scratch_partition: cfg.init_scratch_partition,
+            init_record_buffer: cfg.init_record_buffer,
             init_buffer: cfg.init_buffer,
             init_concurrency: cfg.init_concurrency,
         }
@@ -891,6 +897,7 @@ pub mod tests {
             grafted_metadata_partition: format!("{partition_prefix}-grafted-metadata-partition"),
             translator: T::default(),
             init_scratch_partition: format!("{partition_prefix}-scratch-partition"),
+            init_record_buffer: NZUsize!(1024),
             init_buffer: NZUsize!(1 << 21),
             init_concurrency,
         }
@@ -928,6 +935,7 @@ pub mod tests {
             grafted_metadata_partition: format!("{partition_prefix}-grafted-metadata-partition"),
             translator: T::default(),
             init_scratch_partition: format!("{partition_prefix}-scratch-partition"),
+            init_record_buffer: NZUsize!(1024),
             init_buffer: NZUsize!(1 << 21),
             init_concurrency,
         }
@@ -2054,6 +2062,7 @@ pub mod tests {
                 grafted_metadata_partition: "forged-exclusion-grafted".to_string(),
                 translator: OneCap,
                 init_scratch_partition: "forged-exclusion-log-scratch".to_string(),
+                init_record_buffer: NZUsize!(1024),
                 init_buffer: NZUsize!(1 << 21),
                 init_concurrency: NZUsize!(1),
             };

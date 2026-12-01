@@ -125,6 +125,7 @@ pub(crate) mod test {
             },
             translator: TwoCap,
             init_scratch_partition: format!("scratch-{seed}"),
+            init_record_buffer: NZUsize!(1024),
             init_buffer: NZUsize!(1 << 21),
             init_concurrency: NZUsize!(2),
         }

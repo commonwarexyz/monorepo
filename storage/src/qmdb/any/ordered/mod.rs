@@ -1483,6 +1483,7 @@ mod test {
                 grafted_metadata_partition: config.grafted_metadata_partition,
                 translator: config.translator,
                 init_scratch_partition: config.init_scratch_partition,
+                init_record_buffer: config.init_record_buffer,
                 init_buffer: config.init_buffer,
                 init_concurrency: config.init_concurrency,
             };
@@ -1852,6 +1853,7 @@ mod test {
                 merkle: base.merkle,
                 translator: base.translator,
                 init_scratch_partition: base.init_scratch_partition,
+                init_record_buffer: base.init_record_buffer,
                 init_buffer: base.init_buffer,
                 init_concurrency: base.init_concurrency,
             };

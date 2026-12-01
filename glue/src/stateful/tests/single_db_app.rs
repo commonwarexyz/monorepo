@@ -83,6 +83,7 @@ pub(super) fn qmdb_config(prefix: &str, page_cache: CacheRef) -> fixed::Config<T
         },
         translator: TwoCap,
         init_scratch_partition: format!("{prefix}-qmdb-log-journal-scratch"),
+        init_record_buffer: NZUsize!(64 << 20),
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: NZUsize!(2),
     }
@@ -545,6 +546,7 @@ impl EngineDefinition for SingleDbEngine {
                     peer_provider: oracle.manager(),
                     blocker: oracle.control(public_key.clone()),
                     database: None,
+                    operation_codec_config: (),
                     mailbox_size: NZUsize!(100),
                     me: Some(public_key.clone()),
                     fetch_timeout: NZDuration!(Duration::from_secs(2)),

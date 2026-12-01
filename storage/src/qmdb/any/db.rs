@@ -586,6 +586,7 @@ where
         shared_bitmap: Option<Arc<Shared<N>>>,
         init_concurrency: NonZeroUsize,
         init_buffer: NonZeroUsize,
+        init_record_buffer: NonZeroUsize,
         scratch_partition: &str,
         metrics: Metrics<E>,
     ) -> Result<Self, crate::qmdb::Error<F>>
@@ -614,6 +615,7 @@ where
                     &log,
                     init_concurrency,
                     init_buffer,
+                    init_record_buffer,
                     scratch_partition,
                 )
                 .await?;
@@ -767,5 +769,43 @@ where
         // retaining the entire `self` in the future.
         let Self { log, .. } = self;
         log.destroy().await.map_err(Into::into)
+    }
+}
+
+#[commonware_macros::stability(ALPHA)]
+impl<F, E, C, I, H, U, const N: usize, S> Db<F, E, C, I, H, U, S, N>
+where
+    F: Family,
+    E: Context,
+    C: crate::journal::contiguous::Snapshottable<Item = Operation<F, U>>,
+    I: UnorderedIndex<Value = Location<F>>,
+    H: Hasher,
+    U: Update,
+    S: Strategy,
+    Operation<F, U>: Codec,
+{
+    /// Capture an owned immutable snapshot of the database's operations log, with bounds
+    /// frozen at capture. The snapshot includes applied-but-uncommitted operations.
+    ///
+    /// Capture behaves as
+    /// [`authenticated::Journal::snapshot`](crate::journal::authenticated::Journal::snapshot)
+    /// describes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the capture fails, which consumes the database.
+    #[boxed]
+    pub async fn snapshot(
+        mut self,
+    ) -> Result<
+        (
+            Self,
+            crate::journal::authenticated::Snapshot<F, C::Reader, H, S>,
+        ),
+        crate::qmdb::Error<F>,
+    > {
+        let log;
+        (self.log, log) = self.log.snapshot().await?;
+        Ok((self, log))
     }
 }

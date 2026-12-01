@@ -137,6 +137,7 @@ fn test_config(test_name: &str) -> StoreConfig {
         },
         translator: TwoCap,
         init_scratch_partition: format!("{test_name}-log-scratch"),
+        init_record_buffer: NZUsize!(64 << 20),
         init_buffer: NZUsize!(1 << 21),
         strategy: Sequential,
         init_concurrency: NZUsize!(1),

@@ -183,6 +183,7 @@ pub fn any_fix_cfg_full(
         log: fix_log_cfg(PARTITION_FIX, page_cache, items_per_blob),
         translator: EightCap,
         init_scratch_partition: format!("scratch-{PARTITION_FIX}"),
+        init_record_buffer: NZUsize!(64 << 20),
         init_buffer: NZUsize!(1 << 21),
         init_concurrency,
     }
@@ -217,6 +218,7 @@ pub fn cur_fix_cfg_with(
         grafted_metadata_partition: format!("grafted-metadata-{PARTITION_FIX}"),
         translator: EightCap,
         init_scratch_partition: format!("scratch-{PARTITION_FIX}"),
+        init_record_buffer: NZUsize!(64 << 20),
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: THREADS,
     }
@@ -236,6 +238,7 @@ pub fn any_var_digest_cfg_with(
         log: var_log_cfg(PARTITION_VAR, page_cache, ((), ()), items_per_blob),
         translator: EightCap,
         init_scratch_partition: format!("scratch-{PARTITION_VAR}"),
+        init_record_buffer: NZUsize!(64 << 20),
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: THREADS,
     }
@@ -258,6 +261,7 @@ pub fn cur_var_digest_cfg_with(
         grafted_metadata_partition: format!("grafted-metadata-{PARTITION_VAR}"),
         translator: EightCap,
         init_scratch_partition: format!("scratch-{PARTITION_VAR}"),
+        init_record_buffer: NZUsize!(64 << 20),
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: THREADS,
     }
@@ -285,6 +289,7 @@ pub fn any_var_vec_cfg_with(
         ),
         translator: EightCap,
         init_scratch_partition: format!("scratch-{PARTITION_VAR}"),
+        init_record_buffer: NZUsize!(64 << 20),
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: THREADS,
     }
@@ -312,6 +317,7 @@ pub fn cur_var_vec_cfg_with(
         grafted_metadata_partition: format!("grafted-metadata-{PARTITION_VAR}"),
         translator: EightCap,
         init_scratch_partition: format!("scratch-{PARTITION_VAR}"),
+        init_record_buffer: NZUsize!(64 << 20),
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: THREADS,
     }
@@ -353,6 +359,7 @@ pub fn store_cfg(ctx: &impl Strategizer) -> StoreConfig<EightCap, VarVecCfg, Ray
         ),
         translator: EightCap,
         init_scratch_partition: format!("scratch-{PARTITION_STORE}"),
+        init_record_buffer: NZUsize!(64 << 20),
         init_buffer: NZUsize!(1 << 21),
         strategy: ctx.strategy(THREADS),
         init_concurrency: NZUsize!(1),

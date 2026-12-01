@@ -42,6 +42,7 @@ async fn build_db<F, E, U, I, H, C, S>(
     apply_batch_size: NonZeroU64,
     init_concurrency: NonZeroUsize,
     init_buffer: NonZeroUsize,
+    init_record_buffer: NonZeroUsize,
     scratch_partition: &str,
 ) -> Result<Db<F, E, C, I, H, U, S>, qmdb::Error<F>>
 where
@@ -77,6 +78,7 @@ where
         None,
         init_concurrency,
         init_buffer,
+        init_record_buffer,
         scratch_partition,
         metrics,
     )
@@ -166,6 +168,7 @@ where
             apply_batch_size,
             config.init_concurrency,
             config.init_buffer,
+            config.init_record_buffer,
             &config.init_scratch_partition,
         )
         .await

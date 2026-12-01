@@ -195,6 +195,11 @@ pub struct Config<T: Translator, J, S: Strategy> {
     /// used for anything else.
     pub init_scratch_partition: String,
 
+    /// Size (in bytes) of the operation records init holds in memory while it rebuilds the index.
+    /// Once it holds more, it starts writing them to `init_scratch_partition`. A larger buffer
+    /// trades memory for scratch I/O.
+    pub init_record_buffer: NonZeroUsize,
+
     /// Size (in bytes) of the read buffer used to replay the log during init.
     pub init_buffer: NonZeroUsize,
 
@@ -314,6 +319,7 @@ where
         let index_context = context.child("index_build");
         let metrics = Metrics::new(context);
         let (concurrency, buffer) = (cfg.init_concurrency, cfg.init_buffer);
+        let record_buffer = cfg.init_record_buffer;
         let scratch = cfg.init_scratch_partition;
 
         // A build on several tasks hashes the journal's operations as it replays them, so the log
@@ -330,6 +336,7 @@ where
                             &journal,
                             concurrency,
                             buffer,
+                            record_buffer,
                             &scratch,
                             leaves,
                         )
@@ -348,6 +355,7 @@ where
                             &journal,
                             concurrency,
                             buffer,
+                            record_buffer,
                             &scratch,
                         )
                         .await?;
@@ -376,6 +384,7 @@ where
         bitmap,
         cfg.init_concurrency,
         cfg.init_buffer,
+        cfg.init_record_buffer,
         &cfg.init_scratch_partition,
         metrics,
     )
@@ -466,6 +475,7 @@ pub(crate) mod test {
             },
             translator: T::default(),
             init_scratch_partition: format!("scratch-{suffix}"),
+            init_record_buffer: NZUsize!(1024),
             init_buffer: NZUsize!(1 << 21),
             init_concurrency,
         }
@@ -516,6 +526,7 @@ pub(crate) mod test {
             },
             translator: T::default(),
             init_scratch_partition: format!("scratch-{suffix}"),
+            init_record_buffer: NZUsize!(1024),
             init_buffer: NZUsize!(1 << 21),
             init_concurrency,
         }

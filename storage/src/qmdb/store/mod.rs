@@ -37,6 +37,7 @@
 //!         },
 //!         translator: TwoCap,
 //!         init_scratch_partition: "test-partition-scratch".into(),
+//!         init_record_buffer: NZUsize!(64 << 20),
 //!         init_buffer: NZUsize!(1 << 21),
 //!         strategy: Sequential,
 //!         init_concurrency: NZUsize!(8),

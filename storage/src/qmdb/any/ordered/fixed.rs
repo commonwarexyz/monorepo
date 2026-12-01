@@ -798,6 +798,7 @@ pub(crate) mod test {
                     &log,
                     NZUsize!(4),
                     NZUsize!(1 << 21),
+                    cfg.init_record_buffer,
                     &cfg.init_scratch_partition,
                 )
                 .await;
@@ -843,6 +844,7 @@ pub(crate) mod test {
                         &log,
                         core::num::NonZeroUsize::new(concurrency).unwrap(),
                         NZUsize!(1 << 21),
+                        cfg.init_record_buffer,
                         &cfg.init_scratch_partition,
                     )
                     .await
@@ -909,6 +911,7 @@ pub(crate) mod test {
                             &log,
                             core::num::NonZeroUsize::new(concurrency).unwrap(),
                             NZUsize!(1 << 21),
+                            cfg.init_record_buffer,
                             &cfg.init_scratch_partition,
                         )
                         .await
