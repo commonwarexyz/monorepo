@@ -94,6 +94,7 @@ pub(crate) mod test {
             cache::Cache,
             floor::{Bounded, Proportional},
             index_build::{Rebuild, delete_key, update_key},
+            sync::source::tests::{assert_snapshot_serves, serve_encoded, snapshot_requests},
         },
         translator::{OneCap, TwoCap},
     };
@@ -1861,6 +1862,33 @@ pub(crate) mod test {
                 .await
                 .unwrap();
             serves(&db).await;
+            db.destroy().await.unwrap();
+        });
+    }
+
+    /// A snapshot serves what the database served at capture while the database rewrites every
+    /// captured key and prunes past it, so it carries neither the keyed index nor the activity
+    /// bitmap.
+    #[test]
+    fn test_any_fixed_snapshot() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let db = create_test_db(context.child("storage")).await;
+            let db = apply_ops(db, create_test_ops(10)).await;
+            let earlier = db.bounds().end;
+            let db = apply_ops(db, create_test_ops_seeded(10, 1)).await;
+            let latest = db.bounds().end;
+            let requests = snapshot_requests(earlier, latest);
+            let expected = serve_encoded(&db, &requests).await;
+            let (db, snapshot) = db.snapshot().await.unwrap();
+
+            let db = apply_ops(db, create_test_ops(10)).await;
+            let db = apply_ops(db, create_test_ops_seeded(10, 1)).await;
+            let boundary = db.sync_boundary();
+            let db = db.prune(boundary).await.unwrap();
+            assert!(db.bounds().start > Location::new(4));
+            assert_snapshot_serves(&snapshot, &requests, &expected, latest).await;
+
             db.destroy().await.unwrap();
         });
     }
