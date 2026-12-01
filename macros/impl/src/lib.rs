@@ -24,6 +24,10 @@ mod nextest;
 /// Highest stability level index (`EPSILON`).
 const MAX_LEVEL: u8 = 5;
 
+/// Error reported for input that is not a level name.
+const LEVEL_NAME_ERROR: &str =
+    "expected stability level: WIP, ALPHA, BETA, GAMMA, DELTA, or EPSILON";
+
 /// Stability level input: one of the named levels (WIP, ALPHA, BETA, GAMMA, DELTA, EPSILON).
 ///
 /// Integer levels are not accepted, so inserting a level can never silently change what an
@@ -31,9 +35,6 @@ const MAX_LEVEL: u8 = 5;
 struct StabilityLevel {
     value: u8,
 }
-
-const LEVEL_NAME_ERROR: &str =
-    "expected stability level: WIP, ALPHA, BETA, GAMMA, DELTA, or EPSILON";
 
 impl Parse for StabilityLevel {
     fn parse(input: ParseStream<'_>) -> Result<Self> {
