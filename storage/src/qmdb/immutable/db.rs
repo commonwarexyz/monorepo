@@ -587,15 +587,15 @@ where
 
         // Journal writes and index inserts are independent until batch publication.
         let apply_index = async {
-            for (key, entry) in batch.diff.iter() {
-                self.index.insert(key.as_ref(), *entry.loc);
+            for (key, loc) in batch.diff.iter() {
+                self.index.insert(key.as_ref(), **loc);
             }
             for (i, ancestor_diff) in batch.ancestor_diffs.iter().enumerate() {
                 if batch.bounds.ancestors[i].size <= db_size {
                     continue;
                 }
-                for (key, entry) in ancestor_diff.iter() {
-                    self.index.insert(key.as_ref(), *entry.loc);
+                for (key, loc) in ancestor_diff.iter() {
+                    self.index.insert(key.as_ref(), **loc);
                 }
             }
         };
