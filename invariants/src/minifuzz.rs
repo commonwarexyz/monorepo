@@ -185,9 +185,12 @@ struct Sampler {
     rng: ChaCha8Rng,
     buf: Vec<u8>,
     count: i64,
-    /// Whether the next sample should be as long as samples get: either nothing is known about
-    /// how much a case reads, or the last case ran out.
-    full: bool,
+    /// Whether this is the first sample of a search, when nothing is known of how much a case
+    /// reads.
+    first: bool,
+    /// The length to extend the last sample to, if its case ran out of data. The case is run
+    /// again on the same sample, with more to read.
+    retry: Option<usize>,
     /// One more than the most that a case has read of a sample it did not finish, or 0 if every
     /// case has finished its sample. A case reads zeros past the end of its sample, so finishing
     /// one reveals nothing about how much it wanted.
@@ -212,7 +215,8 @@ impl Sampler {
             rng: branch.rng(),
             buf,
             count: branch.index.into(),
-            full: branch.index == 0,
+            first: branch.index == 0,
+            retry: None,
             enough: branch.len as usize,
             last: Vec::new(),
             head,
@@ -236,20 +240,22 @@ impl Sampler {
         self.last.extend_from_slice(&self.buf[..used]);
         if remaining > 0 {
             self.enough = self.enough.max(used + 1);
+        } else if self.enough > 0 && self.buf.len() < MAX_BUF_SIZE {
+            self.retry = Some(MAX_BUF_SIZE);
         }
-        self.full = remaining == 0 && self.enough > 0;
     }
 
     /// Records that the last case failed for want of data.
     fn set_starved(&mut self) {
-        if self.buf.len() >= MAX_BUF_SIZE {
+        self.retry = Some(if self.buf.len() < MAX_BUF_SIZE {
+            MAX_BUF_SIZE
+        } else {
             let size = Saturating(self.buf.len());
             let more = ADD_BYTES_COEFFS[0] * size * size
                 + ADD_BYTES_COEFFS[1] * size
                 + ADD_BYTES_COEFFS[2];
-            self.buf.resize(self.buf.len() + more.0 / DIVISOR, 0);
-        }
-        self.full = true;
+            self.buf.len() + more.0 / DIVISOR
+        });
     }
 
     fn new(branch: Branch) -> Self {
@@ -310,15 +316,23 @@ impl Sampler {
 
     /// The reason this isn't in an impl Iterator is because of lifetimes.
     fn next(&mut self) -> Option<&[u8]> {
+        // A retry belongs to the sample it extends, so it does not count as one of the branch's.
+        if let Some(len) = self.retry.take() {
+            let kept = self.buf.len();
+            self.buf.resize(len, 0);
+            self.rng.fill_bytes(&mut self.buf[kept..]);
+            return Some(self.buf.as_slice());
+        }
+
         if self.count < 0 {
             return None;
         }
         self.count -= 1;
 
-        let len = if self.full {
-            self.buf.len().max(MAX_BUF_SIZE)
-        } else if self.enough > 0 {
+        let len = if self.enough > 0 {
             self.enough
+        } else if std::mem::take(&mut self.first) {
+            MAX_BUF_SIZE
         } else {
             // A test that reads whatever it is given takes the length as its size. Nothing says
             // which sizes matter, so spread them evenly over orders of magnitude, from 8 bytes up.
@@ -593,6 +607,23 @@ mod tests {
                     assert_eq!(popped, model.pop_front());
                 }
             }
+            Ok(())
+        });
+        assert!(
+            found >= SEEDS * 3 / 4,
+            "found with {found} of {SEEDS} seeds"
+        );
+    }
+
+    /// A vector that must not be too long, drawn as vectors usually are, an item at a time for as
+    /// long as another byte says to go on.
+    ///
+    /// Random data makes it `len` long once in `2^len` cases: what is measured is whether a case
+    /// that reads past the end of its sample is run again with more to read.
+    #[rstest]
+    fn search_vector(#[values(3, 6)] len: usize) {
+        let found = found(1024, |u| {
+            assert!(u.arbitrary::<Vec<u64>>()?.len() < len);
             Ok(())
         });
         assert!(
