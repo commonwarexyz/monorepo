@@ -396,15 +396,14 @@ pub(super) mod tests {
             }
             let leaf = held.pop().unwrap();
 
-            // The batch from `to_batch` has a diff and no operations. The detached clone's
-            // operations stay retained without its diff.
-            let diffs = leaf.ancestor_diffs.len();
+            // The batch from `to_batch` has no operations chunk. The detached clone's
+            // operations stay retained beyond `bounds.ancestors`.
+            let ancestors = leaf.bounds.ancestors.len();
             let chunks = leaf.journal_batch.ancestor_items.len();
-            assert_eq!(diffs, leaf.bounds.ancestors.len());
             match (view, oldest) {
-                (false, Oldest::Pending | Oldest::Applied) => assert_eq!(chunks, diffs),
-                (true, Oldest::Pending | Oldest::Applied) => assert_eq!(chunks + 1, diffs),
-                (_, Oldest::Detached) => assert_eq!(chunks, diffs + 1),
+                (false, Oldest::Pending | Oldest::Applied) => assert_eq!(chunks, ancestors),
+                (true, Oldest::Pending | Oldest::Applied) => assert_eq!(chunks + 1, ancestors),
+                (_, Oldest::Detached) => assert_eq!(chunks, ancestors + 1),
             }
 
             // Reads stay exact with every handle held, after the other handles are dropped, and
@@ -417,10 +416,18 @@ pub(super) mod tests {
                     db = db.apply_batch(Arc::clone(&leaf)).await.unwrap();
                 }
 
-                // While the handles are held, reads consult every retained diff, including an
-                // applied oldest batch's.
+                // While the handles are held, reads consult every non-empty retained ancestor
+                // chunk, including an applied oldest batch's (and excluding a detached clone).
                 if phase == 0 {
-                    assert_eq!(leaf.read_diffs(db.bounds().end).count(), diffs + 1);
+                    let expected_chunks = match (view, oldest) {
+                        (true, Oldest::Pending | Oldest::Applied) => ancestors,
+                        _ => ancestors + 1,
+                    };
+                    assert_eq!(
+                        leaf.read_chunks(db.bounds().end, leaf.bounds.inactivity_floor)
+                            .count(),
+                        expected_chunks
+                    );
                 }
                 let child = leaf.new_batch::<Sha256>();
                 for (k, v) in keys.iter().zip(&expected) {
