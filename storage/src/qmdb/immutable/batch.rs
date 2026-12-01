@@ -75,6 +75,9 @@ where
     /// Pending mutations.
     mutations: BTreeMap<K, V::Value>,
 
+    /// Whether merkleization rejects a key that is already set.
+    require_new_keys: bool,
+
     /// Parent batch in the chain. `None` for batches created directly from the DB.
     parent: Option<Arc<MerkleizedBatch<F, H::Digest, K, V, S>>>,
 
@@ -179,9 +182,27 @@ where
         )
     }
 
+    /// Require that no key this batch sets is already set.
+    ///
+    /// [`merkleize`](Self::merkleize) then returns [`Error::KeyAlreadySet`] if an ancestor batch,
+    /// or an operation at or above the inactivity floor this batch builds on, sets one of the
+    /// keys. The check reads only those operations, so every database at the same commitment
+    /// answers alike. It costs one key lookup per key and cannot see a key that the floor has
+    /// retired.
+    ///
+    /// The requirement applies to this batch only. Child batches start without it.
+    pub const fn require_new_keys(mut self) -> Self {
+        self.require_new_keys = true;
+        self
+    }
+
     /// Set a key to a value.
     ///
     /// The key must not already be set in the database history or in any ancestor batch.
+    ///
+    /// Only a batch that [requires new keys](Self::require_new_keys) checks this. Without the
+    /// check, a batch that sets a key again still merkleizes and applies, the root then
+    /// authenticates both operations, and which of the values a read returns is unspecified.
     pub fn set(mut self, key: K, value: V::Value) -> Self {
         self.mutations.insert(key, value);
         self
@@ -285,6 +306,34 @@ where
         Ok(results)
     }
 
+    /// Whether an ancestor batch or `db` sets one of this batch's keys at or above `floor`.
+    async fn sets_existing_key<E, C, T>(
+        &self,
+        db: &Db<F, E, K, V, C, H, T, S>,
+        floor: Location<F>,
+    ) -> Result<bool, Error<F>>
+    where
+        E: Context,
+        C: Mutable<Item = Operation<F, K, V>>,
+        C::Item: EncodeShared,
+        T: Translator,
+    {
+        if let Some(parent) = self.parent.as_ref() {
+            let db_size = db.bounds().end;
+            for key in self.mutations.keys() {
+                if parent
+                    .read_diffs(db_size)
+                    .any(|diff| lookup_active(diff, key, floor).is_some())
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        let keys: Vec<&K> = self.mutations.keys().collect();
+        let values = db.get_many_from(&keys, floor).await?;
+        Ok(values.iter().any(Option::is_some))
+    }
+
     /// Resolve mutations into operations and return a merkleized batch.
     ///
     /// The commit records the batch's inactivity floor (see [`Self::with_inactivity_floor`]), which
@@ -296,6 +345,8 @@ where
     ///   unapplied ancestor was dropped.
     /// - Returns [`Error::FloorRegressed`] if `inactivity_floor` is below the floor this batch
     ///   builds on, and [`Error::FloorBeyondCommit`] if it is past the commit location.
+    /// - Returns [`Error::KeyAlreadySet`] if the batch
+    ///   [requires new keys](Self::require_new_keys) and sets a key that is already set.
     #[tracing::instrument(name = "qmdb.immutable.batch.merkleize", level = "info", skip_all)]
     pub async fn merkleize<E, C, T>(
         mut self,
@@ -328,6 +379,9 @@ where
         }
         let db = chain::merkleizable(db, db.commitment(), boundary, ancestors.iter().copied())?;
         let start_floor = self.floor(&*db);
+        if self.require_new_keys && self.sets_existing_key(&db, start_floor).await? {
+            return Err(Error::KeyAlreadySet);
+        }
 
         // Build operations: one Set per key, then Commit. `self.mutations` is a BTreeMap, so
         // iteration yields keys in sorted order, which `diff` relies on for binary search.
@@ -592,6 +646,7 @@ where
         UnmerkleizedBatch {
             journal_batch: self.journal_batch.new_batch::<H>(),
             mutations: BTreeMap::new(),
+            require_new_keys: false,
             parent: Some(Arc::clone(self)),
             metadata: None,
             inactivity_floor: self.bounds.inactivity_floor,
@@ -617,6 +672,7 @@ where
         UnmerkleizedBatch {
             journal_batch: self.journal.new_batch(),
             mutations: BTreeMap::new(),
+            require_new_keys: false,
             parent: None,
             metadata: None,
             inactivity_floor: self.inactivity_floor_loc,

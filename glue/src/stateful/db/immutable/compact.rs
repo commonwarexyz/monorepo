@@ -32,6 +32,8 @@ where
     immutable::Operation<F, K, V>: CodecShared,
 {
     /// Sets `key` to `value` in the batch.
+    ///
+    /// A compact database keeps no key index, so it cannot check that `key` is new.
     pub fn set(mut self, key: K, value: V::Value) -> Self {
         self.batch = self.batch.set(key, value);
         self

@@ -74,6 +74,18 @@ where
         self.batch.get_many(keys, &db).await
     }
 
+    /// Requires that no key this batch sets is already set, by an ancestor batch or by applied
+    /// state at or above the inactivity floor.
+    ///
+    /// [`merkleize`](crate::stateful::db::Unmerkleized::merkleize) then returns
+    /// [`Error::KeyAlreadySet`] for a key that is already set. The database stays usable after
+    /// this error. When the keys come from a block, treat the error as an invalid block, not as a
+    /// database failure.
+    pub fn require_new_keys(mut self) -> Self {
+        self.batch = self.batch.require_new_keys();
+        self
+    }
+
     /// Sets `key` to `value` in the batch.
     pub fn set(mut self, key: K, value: V::Value) -> Self {
         self.batch = self.batch.set(key, value);
@@ -216,6 +228,54 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(child.bounds().inactivity_floor, mmr::Location::new(1));
+        });
+    }
+
+    #[test]
+    fn require_new_keys_rejects_set_key_and_keeps_database() {
+        deterministic::Runner::default().start(|context| async move {
+            let config = fixed_config("require-new-keys");
+            let db = FixedDb::init(context.child("db"), config, None)
+                .await
+                .unwrap();
+            let db = Shared::new("test", db);
+            let (key, value) = (Sha256::hash(&[&[1]]), Sha256::hash(&[&[2]]));
+
+            let first = db
+                .new_batch_for_test::<_>()
+                .await
+                .set(key, value)
+                .require_new_keys();
+            let first = crate::stateful::db::Unmerkleized::merkleize(first)
+                .await
+                .unwrap();
+            {
+                let (slot, database) = db.write().await;
+                let database = <FixedDb as ManagedDb<_>>::apply(database, first)
+                    .await
+                    .unwrap();
+                slot.put(database);
+            }
+
+            // A batch that sets the applied key again is refused.
+            let again = db
+                .new_batch_for_test::<_>()
+                .await
+                .set(key, value)
+                .require_new_keys();
+            let result = crate::stateful::db::Unmerkleized::merkleize(again).await;
+            assert!(matches!(result, Err(Error::KeyAlreadySet)));
+
+            // The database still builds batches after the refusal.
+            let next = db
+                .new_batch_for_test::<_>()
+                .await
+                .set(Sha256::hash(&[&[3]]), value)
+                .require_new_keys();
+            let next = crate::stateful::db::Unmerkleized::merkleize(next)
+                .await
+                .unwrap();
+            assert_eq!(next.get(&key).await.unwrap(), Some(value));
         });
     }
 

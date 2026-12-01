@@ -450,6 +450,11 @@ pub enum Error<F: Family> {
     #[error("floor beyond commit location: floor {0} > commit loc {1}")]
     FloorBeyondCommit(Location<F>, Location<F>),
 
+    /// An [immutable] batch that requires new keys sets a key that an ancestor batch, or an
+    /// operation at or above the inactivity floor the batch builds on, already sets.
+    #[error("key already set")]
+    KeyAlreadySet,
+
     /// The requested operation count is zero or its final operation is a retained non-commit.
     #[error("size {0} is not a commit boundary")]
     NotCommitBoundary(Location<F>),

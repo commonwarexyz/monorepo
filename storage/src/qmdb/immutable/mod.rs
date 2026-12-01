@@ -20,6 +20,16 @@
 //! At the same commitment, key lookups give the same results on live, pruned, reopened, and
 //! synced databases. A retired key must not be set again.
 //!
+//! # Key uniqueness
+//!
+//! A key must be set at most once. A batch checks this only on request:
+//! [`require_new_keys`](batch::UnmerkleizedBatch::require_new_keys) makes merkleization return
+//! [`Error::KeyAlreadySet`](crate::qmdb::Error::KeyAlreadySet) for a key that is already set at
+//! or above the floor. A writer whose keys are unique by construction can skip the check. A
+//! replica that executes operations from another party, such as a block from a proposer, should
+//! require it and reject the operations on that error. Merkleization leaves the database
+//! unchanged, so the replica can continue.
+//!
 //! The floor must be monotonically non-decreasing across commits and must not exceed
 //! the batch's commit location. New batches inherit the database or parent batch's floor. Use
 //! [`with_inactivity_floor`](batch::UnmerkleizedBatch::with_inactivity_floor) to advance it.
@@ -212,6 +222,115 @@ pub(super) mod tests {
         TwoCap,
         commonware_parallel::Sequential,
     >;
+
+    /// A batch that requires new keys refuses a key that the database or an ancestor batch sets
+    /// at or above the floor, and merkleizes as an unchecked batch does otherwise.
+    #[boxed]
+    pub(crate) async fn run_require_new_keys<F: Family, V, C>(
+        context: deterministic::Context,
+        open_db: impl Fn(
+            deterministic::Context,
+        ) -> Pin<Box<dyn Future<Output = TestDb<F, V, C>> + Send>>,
+    ) where
+        V: ValueEncoding<Value = Digest>,
+        C: Mutable<Item = Operation<F, Digest, V>>,
+        C::Item: EncodeShared,
+    {
+        let db = open_db(context.child("db")).await;
+        let (applied, pending, fresh) = (Sha256::fill(1u8), Sha256::fill(2u8), Sha256::fill(3u8));
+        let value = Sha256::fill(100u8);
+        let seed = db
+            .new_batch()
+            .set(applied, value)
+            .require_new_keys()
+            .merkleize(&db)
+            .await
+            .unwrap();
+        let db = db.apply_batch(seed).await.unwrap();
+
+        // The database sets `applied`.
+        let result = db
+            .new_batch()
+            .set(fresh, value)
+            .set(applied, value)
+            .require_new_keys()
+            .merkleize(&db)
+            .await;
+        assert!(matches!(result, Err(Error::KeyAlreadySet)));
+
+        // An unapplied parent sets `pending`, and an unapplied child sets `fresh`.
+        let parent = db
+            .new_batch()
+            .set(pending, value)
+            .merkleize(&db)
+            .await
+            .unwrap();
+        let child = parent
+            .new_batch::<Sha256>()
+            .set(fresh, value)
+            .merkleize(&db)
+            .await
+            .unwrap();
+        for key in [applied, pending, fresh] {
+            let result = child
+                .new_batch::<Sha256>()
+                .set(key, value)
+                .require_new_keys()
+                .merkleize(&db)
+                .await;
+            assert!(matches!(result, Err(Error::KeyAlreadySet)));
+        }
+
+        // `twin` shares `applied`'s translated key but is a new key. The check does not change
+        // the batch it accepts.
+        let mut twin = [1u8; 32];
+        twin[31] = 9;
+        let twin = Digest(twin);
+        let checked = db
+            .new_batch()
+            .set(twin, value)
+            .require_new_keys()
+            .merkleize(&db)
+            .await
+            .unwrap();
+        let unchecked = db
+            .new_batch()
+            .set(twin, value)
+            .merkleize(&db)
+            .await
+            .unwrap();
+        assert_eq!(checked.root(), unchecked.root());
+
+        // A child does not inherit the requirement.
+        let result = checked
+            .new_batch::<Sha256>()
+            .set(twin, value)
+            .merkleize(&db)
+            .await;
+        assert!(result.is_ok());
+
+        // The database stays usable after the refusals.
+        let db = db.apply_batch(checked).await.unwrap();
+        assert_eq!(db.get(&twin).await.unwrap(), Some(value));
+
+        // The check cannot see a key that the floor has retired.
+        let floor = db.bounds().end;
+        let retire = db
+            .new_batch()
+            .with_inactivity_floor(floor)
+            .merkleize(&db)
+            .await
+            .unwrap();
+        let db = db.apply_batch(retire).await.unwrap();
+        let result = db
+            .new_batch()
+            .set(applied, value)
+            .require_new_keys()
+            .merkleize(&db)
+            .await;
+        assert!(result.is_ok());
+        db.destroy().await.unwrap();
+    }
 
     /// Reads stay exact after the ancestor batches are dropped, because merkleization
     /// retains their diffs.
