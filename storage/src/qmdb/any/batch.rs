@@ -163,9 +163,9 @@ const GATHER_PREFETCH_DISTANCE: usize = 16;
 
 /// What happened to a key in this batch.
 ///
-/// A read takes an active entry's value from the update at its `loc`, which every batch that
-/// retains the diff also retains (see [`MerkleizedBatch::update_at`]).
-#[derive(Clone, Copy)]
+/// A read takes an active entry's value from the update at its `loc` (see
+/// [`MerkleizedBatch::update_at`]).
+#[derive(Clone)]
 pub(crate) enum DiffEntry<F: Family> {
     /// Key was updated (existing) or created (new).
     Active {
@@ -2310,20 +2310,20 @@ where
         // Record ancestor-diff resolutions so the staged write reuses the resolved location at
         // merkleize. A write that falls back to a normal mutation pays for location gathering, a
         // journal re-read, and per-key re-resolution through the ancestors, and that cost grows
-        // with ancestor overlap. The parent retains the operations of every diff a read consults,
-        // so the cached payload comes from the resolved update even after its ancestor is dropped.
+        // with ancestor overlap. The cached payload comes from the resolved update (see
+        // `MerkleizedBatch::update_at`).
         let (mut results, unresolved) = self.resolve_uncommitted_reads(
             keys,
             db.strategy(),
             db.bounds().end,
-            |slot, loc, update| resolutions[slot] = Some((loc, U::cached(update))),
+            |slot, loc, update| resolutions[slot] = Some((loc, update.cached())),
         );
         Self::fill_committed_reads(
             unresolved,
             db,
             &mut results,
             |data, loc| {
-                let payload = U::cached(&data);
+                let payload = data.cached();
                 (data.into_value(), loc, payload)
             },
             |slot, (value, loc, payload)| {
@@ -6652,23 +6652,15 @@ pub(crate) mod tests {
     enum Oldest {
         /// It stays unapplied and held.
         Pending,
-        /// It is applied and kept only as a detached clone.
+        /// It is applied and kept only as a detached clone, so the leaf retains its operations
+        /// but not its diff.
         Detached,
-        /// It is applied and still held.
+        /// It is applied and still held, so reads still consult its diff.
         Applied,
     }
 
-    /// Reads through a batch take each value from the update its diff entry names. They stay
-    /// exact through the leaf of each chain here. In a chain rooted at a batch from `to_batch`,
-    /// the leaf retains one more diff than operation chunks. In a chain past a detached clone,
-    /// it retains one more chunk than diffs. In a chain whose applied oldest batch is still
-    /// held, reads still consult that batch's diff, because the batch is reachable. In the last
-    /// chain, a clone replaced its original before the next batch was built on it. Each chain
-    /// runs under a held floor and under the default policy, whose walk adds the entries of the
-    /// updates it moves.
-    ///
-    /// An ordered database adds the entries of rewritten predecessors. `$neighbors` and `$links`
-    /// name the assertions on its neighbor reads and its links.
+    /// Reads through the leaf of each chain shape take each value from the update its diff entry
+    /// names. `$neighbors` and `$links` check an ordered database's neighbor reads and links.
     macro_rules! retained_updates_serve_reads {
         ($name:ident, $db:ty $(, $neighbors:ident, $links:ident)?) => {
             #[test]
@@ -6729,12 +6721,7 @@ pub(crate) mod tests {
                         }
                         let mut detached = None;
                         for (n, writes) in (1u8..).zip(batches) {
-                            // Before the leaf is built, the oldest batch is applied unless it
-                            // stays pending. A detached clone keeps the oldest batch's
-                            // operations reachable while the link to the batch itself fails, so
-                            // the leaf records only the younger ancestors. A batch that stays
-                            // held keeps its link, so the leaf records it although the database
-                            // already holds its writes.
+                            // Before the leaf is built, apply the oldest batch as `oldest` says.
                             if usize::from(n) == batches.len() {
                                 match oldest {
                                     Oldest::Pending => {}

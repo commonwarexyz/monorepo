@@ -52,7 +52,7 @@ impl<K: Key, V: ValueEncoding> UpdateTrait for Update<K, V> {
         self.1
     }
 
-    fn cached(_: &Self) {}
+    fn cached(&self) {}
 
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
