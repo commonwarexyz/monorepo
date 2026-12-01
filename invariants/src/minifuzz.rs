@@ -176,10 +176,11 @@ const COPY_PORTION_NUMERATOR: usize = 50;
 const HEAD_STEPS: [u32; 2] = [0x9E37_79B9, 0xBB67_AE85];
 const HEAD_BYTES: usize = 4 * HEAD_STEPS.len();
 
-const STRATEGY_WEIGHTS: [u32; 3] = [20, 10, 50];
-
 /// Samples grow past this size only when a case reports that it ran out of data.
 const MAX_BUF_SIZE: usize = 1 << 13;
+
+/// One sample in this many is saturated from end to end, its head included.
+const SATURATED: u64 = 8;
 
 struct Sampler {
     rng: ChaCha8Rng,
@@ -199,18 +200,19 @@ struct Sampler {
     last: Vec<u8>,
     /// The words that open the next sample.
     head: [u32; 2],
+    /// The number of samples drawn before the next one, in this branch and the ones before it.
+    drawn: u64,
 }
 
 impl Sampler {
     fn new_with_buf(branch: Branch, mut buf: Vec<u8>) -> Self {
         buf.clear();
-        // The head carries on from where the branch before this one left it.
+        // The head carries on from where the branch before this one left it. It does not step
+        // for a sample that is saturated over it.
+        let drawn = branch.start();
+        let steps = (drawn - drawn / SATURATED) as u32;
         let mut shared = branch.shared_rng();
-        let head = HEAD_STEPS.map(|step| {
-            shared
-                .next_u32()
-                .wrapping_add(step.wrapping_mul(branch.start() as u32))
-        });
+        let head = HEAD_STEPS.map(|step| shared.next_u32().wrapping_add(step.wrapping_mul(steps)));
         Self {
             rng: branch.rng(),
             buf,
@@ -220,14 +222,18 @@ impl Sampler {
             enough: branch.len as usize,
             last: Vec::new(),
             head,
+            drawn,
         }
     }
 
-    /// Opens the sample with the head, and steps the head.
+    /// Opens the sample with the head.
     fn write_head(&mut self) {
         for (bytes, word) in self.buf.chunks_mut(4).zip(self.head) {
             bytes.copy_from_slice(&word.to_le_bytes()[..bytes.len()]);
         }
+    }
+
+    fn step_head(&mut self) {
         for (word, step) in self.head.iter_mut().zip(HEAD_STEPS) {
             *word = word.wrapping_add(step);
         }
@@ -268,50 +274,44 @@ impl Sampler {
     }
 
     fn strategy_copy_portion(&mut self) {
-        if self.buf.len() < 2 {
-            return;
-        }
         let portion_size = (self.buf.len() * COPY_PORTION_NUMERATOR / DIVISOR).max(1);
         let portion_size = portion_size.min(self.buf.len() / 2);
+        let Some(body) = self.buf.len().checked_sub(HEAD_BYTES + portion_size) else {
+            return;
+        };
         let src_start = (self.rng.next_u32() as usize) % (self.buf.len() - portion_size + 1);
-        let dst_start = (self.rng.next_u32() as usize) % (self.buf.len() - portion_size + 1);
+        let dst_start = HEAD_BYTES + (self.rng.next_u32() as usize) % (body + 1);
         self.buf
             .copy_within(src_start..src_start + portion_size, dst_start);
     }
 
-    fn strategy_clear_non_prefix(&mut self) {
-        let prefix_len = HEAD_BYTES.min(self.buf.len());
-        if prefix_len >= self.buf.len() {
-            return;
-        }
-        let start = prefix_len + (self.rng.next_u32() as usize) % (self.buf.len() - prefix_len);
-        let len = ((self.rng.next_u32() as usize) % (self.buf.len() - start)).max(1);
-        self.buf[start..start + len].fill(0);
+    /// Picks a stretch of the sample past its head, of a length spread evenly over orders of
+    /// magnitude. It is empty if the sample has nothing past its head.
+    fn stretch(&mut self) -> std::ops::Range<usize> {
+        let Some(body) = self.buf.len().checked_sub(HEAD_BYTES + 1) else {
+            return 0..0;
+        };
+        let max = (body + 1) >> (self.rng.next_u32() % ((body + 1).ilog2() + 1));
+        let len = 1 + self.rng.next_u32() as usize % max;
+        let start = HEAD_BYTES + self.rng.next_u32() as usize % (body + 2 - len);
+        start..start + len
     }
 
-    fn strategy_arithmetic_non_prefix(&mut self) {
-        let prefix_len = HEAD_BYTES.min(self.buf.len());
-        if prefix_len >= self.buf.len() {
-            return;
-        }
-        let start = prefix_len + (self.rng.next_u32() as usize) % (self.buf.len() - prefix_len);
-        let len = ((self.rng.next_u32() as usize) % (self.buf.len() - start)).max(1);
-        let delta = self.rng.next_u32() as u8;
-        for b in &mut self.buf[start..start + len] {
-            *b = b.wrapping_add(delta);
-        }
-    }
-
-    fn pick_strategy(&mut self) -> u32 {
-        let total: u32 = STRATEGY_WEIGHTS.iter().sum();
-        let mut choice = self.rng.next_u32() % total;
-        for (i, &w) in STRATEGY_WEIGHTS.iter().enumerate() {
-            if choice < w {
-                return i as u32;
+    /// Breaks a stretch into runs, and sets the bits of each run all to zero, all to one, or
+    /// leaves them. A value that a run covers is the least or the most of its range, and a value
+    /// that a run ends in is close to one of them.
+    fn saturate(&mut self, mut stretch: std::ops::Range<usize>) {
+        let longest = 1 << (self.rng.next_u32() % 7);
+        while !stretch.is_empty() {
+            let run = 1 + self.rng.next_u32() as usize % longest;
+            let run = stretch.start..stretch.end.min(stretch.start + run);
+            stretch.start = run.end;
+            match self.rng.next_u32() % 3 {
+                0 => self.buf[run].fill(0x00),
+                1 => self.buf[run].fill(0xFF),
+                _ => {}
             }
-            choice -= w;
         }
-        0
     }
 
     /// The reason this isn't in an impl Iterator is because of lifetimes.
@@ -345,15 +345,25 @@ impl Sampler {
         // Half of the samples stay random. The others are edited, once or more, to hold what
         // random bytes seldom do.
         while self.rng.next_u32() % 2 == 1 {
-            match self.pick_strategy() {
-                0 => self.strategy_copy_portion(),
-                1 => self.strategy_clear_non_prefix(),
-                _ => self.strategy_arithmetic_non_prefix(),
+            if self.rng.next_u32() % 2 == 1 {
+                self.strategy_copy_portion();
+            } else {
+                let stretch = self.stretch();
+                self.saturate(stretch);
             }
         }
+        // The edits leave the head alone, so that it covers the first choices of a test. For
+        // those to take the values at the ends of their range too, some samples are saturated
+        // from end to end. They come at fixed places, so that the head can step past them.
+        if self.drawn % SATURATED == SATURATED - 1 {
+            self.saturate(0..self.buf.len());
+        } else {
+            self.step_head();
+        }
+        self.drawn += 1;
         // A sample that starts with all that the last case read would repeat that case.
         while !self.last.is_empty() && self.buf.starts_with(&self.last) {
-            self.write_head();
+            self.rng.fill_bytes(&mut self.buf);
         }
 
         Some(self.buf.as_slice())
@@ -629,6 +639,42 @@ mod tests {
         assert!(
             found >= SEEDS * 3 / 4,
             "found with {found} of {SEEDS} seeds"
+        );
+    }
+
+    /// An addition of four limbs that drops the carry out of adding the carry in.
+    ///
+    /// It fails only when two limbs sum to the most a limb holds while a carry comes in, which
+    /// random limbs of 16 bits or more all but never do: what is measured is how often the values
+    /// that a test draws sit at the ends of their range.
+    #[test]
+    fn search_carry() {
+        fn carry<T: for<'a> Arbitrary<'a> + Into<u128> + Copy>(
+            u: &mut Unstructured<'_>,
+        ) -> arbitrary::Result<()> {
+            let bits = 8 * size_of::<T>();
+            let (a, b): ([T; 4], [T; 4]) = u.arbitrary()?;
+            let sum = |lossy| {
+                let mut carry = 0;
+                std::array::from_fn::<u128, 4, _>(|i| {
+                    let sum = a[i].into() + b[i].into();
+                    let limb = sum + carry;
+                    carry = if lossy { sum } else { limb } >> bits;
+                    limb & ((1 << bits) - 1)
+                })
+            };
+            assert_eq!(sum(true), sum(false));
+            Ok(())
+        }
+        let found = [
+            found(1024, carry::<u8>),
+            found(1024, carry::<u16>),
+            found(1024, carry::<u32>),
+            found(1024, carry::<u64>),
+        ];
+        assert!(
+            found.iter().all(|&found| found >= SEEDS * 3 / 4),
+            "found with {found:?} of {SEEDS} seeds"
         );
     }
 
