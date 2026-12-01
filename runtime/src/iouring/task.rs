@@ -845,15 +845,16 @@ impl Runnable {
     /// that worker belongs to the task's pool, is not closing, and either has
     /// nothing else queued or is the pool's only worker. Otherwise it goes to
     /// the pool's global queue, and the push wakes a parked worker to start it.
-    /// Local delivery can still export the runnable through an overflow in
-    /// [`Pool::enqueue`]. The caller must hold no `Local` borrow.
+    /// Another worker may steal a runnable kept this way at once (see
+    /// [`Pool::enqueue_spawned`]), and an overflow there can still export it.
+    /// The caller must hold no `Local` borrow.
     pub fn spawn(self) {
         let owner = self.0.owner;
         let refused = Local::with_current(|local| match local {
             Some(local)
                 if local.serves(owner) && (local.ready().is_empty() || local.workers() == 1) =>
             {
-                local.enqueue(self);
+                local.enqueue_spawned(self);
                 None
             }
             _ => Some(self),
@@ -2089,15 +2090,15 @@ pub mod tests {
 mod loom_tests {
     use super::{
         AfterPending, AfterPoll, Panics, Pool, REF_ONE, REFS, Ready, Runnable, State, Task, Tasks,
-        tests::queue,
     };
     use crate::iouring::{
         idle::{
             Park, Searcher,
-            tests::{WakePoint, on_wake_point},
+            tests::{WakePoint, clear_wake_hooks, on_wake_point},
         },
         park::Parker,
-        queue::{CAPACITY, STEALABLE},
+        pool::KICK,
+        queue::{CAPACITY, Push},
     };
     use loom::{
         sync::{
@@ -2108,7 +2109,9 @@ mod loom_tests {
     };
     use rstest::rstest;
     use std::{
+        cell::Cell,
         future::{Future, poll_fn},
+        rc::Rc,
         task::{Poll, Waker},
     };
 
@@ -2416,24 +2419,48 @@ mod loom_tests {
         }
     }
 
+    /// Queues a runnable in a worker's run queue, as [`Pool::enqueue`] or
+    /// [`spawn_or_enqueue`] does.
+    type Enqueue = fn(&Pool, &mut Ready, Runnable);
+
+    /// Queue `runnable` in `ready` as a local spawn if `ready` is empty and as
+    /// a local wake otherwise.
+    ///
+    /// Into an empty run queue it is queued marked through
+    /// `Pool::enqueue_spawned`, so a thief can steal it alone. Otherwise it is
+    /// queued unmarked through `Pool::enqueue`. A real spawn into a nonempty
+    /// run queue goes to the global queue when the pool has more than one
+    /// worker, so the helper simplifies such a spawn to a wake, which keeps the
+    /// backlog in the run queue for the kicks and steals the models explore.
+    fn spawn_or_enqueue(pool: &Pool, ready: &mut Ready, runnable: Runnable) {
+        if ready.is_empty() {
+            pool.enqueue_spawned(ready, runnable);
+        } else {
+            pool.enqueue(ready, runnable);
+        }
+    }
+
     /// Create `tasks` tasks retained by `set` that each raise `ran` when
-    /// polled. Their runnables go into `ready` through `Pool::enqueue`, as the
-    /// worker's own wakes do, so every push that leaves a stealable backlog
-    /// kicks. `ready` must own a run queue of `pool`. Returns the tasks so the
-    /// model can check their references at the end.
+    /// polled.
+    ///
+    /// Each runnable goes into `ready` through `enqueue`, and every push that
+    /// leaves [`KICK`] or more queued kicks. `ready` must own a run queue of
+    /// `pool`. Returns the tasks so the model can check their references at
+    /// the end.
     fn enqueue_raising(
         pool: &std::sync::Arc<Pool>,
         set: &Tasks,
         ready: &mut Ready,
         ran: &Ran,
         tasks: usize,
+        enqueue: Enqueue,
     ) -> Vec<Task> {
         (0..tasks)
             .map(|_| {
                 let (task, runnable) =
                     Task::new(raising(ran), set, std::sync::Arc::downgrade(pool));
                 assert!(set.insert(task.clone()).is_ok());
-                pool.enqueue(ready, runnable);
+                enqueue(pool, ready, runnable);
                 task
             })
             .collect()
@@ -2470,21 +2497,26 @@ mod loom_tests {
     }
 
     /// Create `tasks` tasks retained by `set` that each complete on their
-    /// first poll, counting it in `ran`. Their runnables go into `ready`
-    /// through `Pool::enqueue`, as [`enqueue_raising`] queues its own.
-    /// `ready` must own a run queue of `pool`. Returns the tasks so the model
-    /// can check their references at the end.
+    /// first poll, counting it in `ran`, and in `runs` if given, which loom
+    /// does not track. Their runnables go into `ready` unmarked, through
+    /// `Pool::enqueue`. `ready` must own a run queue of `pool`. Returns the
+    /// tasks so the model can check their references at the end.
     fn enqueue_counting(
         pool: &std::sync::Arc<Pool>,
         set: &Tasks,
         ready: &mut Ready,
         ran: &RanCount,
+        runs: Option<&std::sync::Arc<std::sync::atomic::AtomicUsize>>,
         tasks: usize,
     ) -> Vec<Task> {
         (0..tasks)
             .map(|_| {
                 let ran = ran.clone();
+                let runs = runs.cloned();
                 let future = poll_fn(move |_| {
+                    if let Some(runs) = &runs {
+                        runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     *ran.0.lock().unwrap() += 1;
                     ran.1.notify_all();
                     Poll::Ready(())
@@ -2497,39 +2529,17 @@ mod loom_tests {
             .collect()
     }
 
-    /// A push from outside the pool racing a worker's park, waiting or
-    /// spinning, is never lost.
-    #[test]
-    fn test_foreign_push_racing_a_park_is_never_lost() {
-        for spin in [false, true] {
-            foreign_pushes(1, 1, spin, None);
-        }
-    }
-
-    /// A push from outside the pool racing two workers' parks is never lost,
-    /// whichever worker it wakes and whichever takes it.
-    #[rstest]
-    #[case::waiting(false)]
-    #[case::spinning(true)]
-    fn test_foreign_push_racing_two_parks_is_never_lost(#[case] spin: bool) {
-        foreign_pushes(2, 1, spin, Some(3));
-    }
-
-    /// Successive pushes from outside the pool racing a worker's takes and park
-    /// are never lost. A take never hides a later push from the worker.
-    #[test]
-    fn test_successive_foreign_pushes_racing_a_take_are_never_lost() {
-        foreign_pushes(1, 2, false, Some(3));
-    }
-
     /// A backlog behind a busy worker reaches a peer that is searching,
-    /// parking, or parked when the push that makes it stealable kicks.
-    /// Blocking the owner until a stolen task runs makes a lost kick deadlock.
-    #[test]
-    fn test_backlog_behind_a_busy_worker_is_stolen() {
+    /// parking, or parked when the push that queues [`KICK`] runnables kicks.
+    ///
+    /// Worker zero queues the backlog through `enqueue`. Blocking it until a
+    /// stolen task runs makes a lost kick deadlock. With `drain_owner`, worker
+    /// zero then runs only what its run queue still holds, while its peer goes
+    /// on through its worker loop. Otherwise it resumes its own worker loop.
+    fn backlog_behind_a_busy_worker(enqueue: Enqueue, bound: usize, drain_owner: bool) {
         let mut builder = loom::model::Builder::new();
-        builder.preemption_bound = Some(3);
-        builder.check(|| {
+        builder.preemption_bound = Some(bound);
+        builder.check(move || {
             let (pool, parkers) = pool(2);
             let [p0, p1] = parker_array(parkers);
             let set = Arc::new(Tasks::new(2));
@@ -2542,20 +2552,26 @@ mod loom_tests {
                 let completed = completed.clone();
                 move || {
                     let mut ready = pool.queue(1).owner();
-                    work(
-                        &pool, &set, &mut ready, &p1, 1, &completed, STEALABLE, false,
-                    );
+                    work(&pool, &set, &mut ready, &p1, 1, &completed, KICK, false);
                 }
             });
 
             // Worker zero queues the tasks in its own run queue, then blocks as
             // in a long poll until one of them has run, then runs what is left.
             let mut ready = pool.queue(0).owner();
-            let handles = enqueue_raising(&pool, &set, &mut ready, &ran, STEALABLE);
+            let handles = enqueue_raising(&pool, &set, &mut ready, &ran, KICK, enqueue);
             wait_ran(&ran);
-            work(
-                &pool, &set, &mut ready, &p0, 0, &completed, STEALABLE, false,
-            );
+
+            // A peer has already run a task. The owner drains its remainder
+            // while its peer finishes its own work, or runs on as a worker.
+            if drain_owner {
+                while let Some(runnable) = ready.pop() {
+                    complete(&pool, &set, runnable, &completed, KICK);
+                }
+            } else {
+                work(&pool, &set, &mut ready, &p0, 0, &completed, KICK, false);
+            }
+
             thief.join().unwrap();
             for task in handles {
                 assert_eq!(refs(&task.state), 1);
@@ -2563,71 +2579,16 @@ mod loom_tests {
         });
     }
 
-    /// Returning the last search count hands a suppressed kick to a parked
-    /// peer, even when the former searcher blocks in a long poll. A lost
-    /// handoff leaves worker zero blocked and its peer parked, which loom
-    /// reports as a deadlock.
-    #[test]
-    fn test_kick_left_to_a_searcher_is_handed_on() {
+    /// The hand-on model through quiescence, at `bound` preemptions.
+    ///
+    /// Worker zero queues the backlog through `enqueue`. Worker one blocks in
+    /// its long poll until a task has run, worker zero resumes its own worker
+    /// loop after the handoff, and the workers run on until both tasks
+    /// complete, when the last completion wakes every worker.
+    fn kick_left_to_a_searcher(enqueue: Enqueue, bound: usize) {
         let mut builder = loom::model::Builder::new();
-        builder.preemption_bound = Some(2);
-        builder.check(|| {
-            let (pool, parkers) = pool(3);
-            let [_p0, _p1, p2] = parker_array(parkers);
-            let set = Arc::new(Tasks::new(3));
-            let stop = Arc::new(AtomicBool::new(false));
-            let ran: Ran = Arc::new((Mutex::new(false), Condvar::new()));
-
-            // Worker one searches, then starts a long poll. It returns its
-            // count, runs whatever its search stole, and does nothing more, as
-            // a worker blocked in that poll.
-            let searching = thread::spawn({
-                let pool = pool.clone();
-                let set = set.clone();
-                move || {
-                    let mut ready = pool.queue(1).owner();
-                    let mut searcher = Searcher::new(&pool, 1);
-                    let _ = searcher.search(&mut ready);
-                    searcher.leave_search();
-                    drain(&set, &mut ready);
-                }
-            });
-            let parked = thread::spawn({
-                let pool = pool.clone();
-                let set = set.clone();
-                let stop = stop.clone();
-                move || {
-                    let mut ready = pool.queue(2).owner();
-                    work_until(&pool, &set, &mut ready, &p2, 2, &stop);
-                }
-            });
-
-            // Both pushes race the searches and the peer's publication.
-            let mut ready = pool.queue(0).owner();
-            let handles = enqueue_raising(&pool, &set, &mut ready, &ran, STEALABLE);
-            wait_ran(&ran);
-
-            // It then ends its peer and runs what is left.
-            searching.join().unwrap();
-            stop_peer(&pool, 2, &stop);
-            parked.join().unwrap();
-            drain(&set, &mut ready);
-            for task in handles {
-                assert_eq!(refs(&task.state), 1);
-            }
-        });
-    }
-
-    /// The hand-on model through quiescence, at one preemption. Worker one
-    /// blocks in its long poll until a task has run, worker zero resumes its
-    /// own worker loop after the handoff, and the workers run on until both
-    /// tasks complete, when the last completion wakes every worker. The model
-    /// above explores the handoff itself at two preemptions.
-    #[test]
-    fn test_kick_left_to_a_searcher_is_handed_on_through_quiescence() {
-        let mut builder = loom::model::Builder::new();
-        builder.preemption_bound = Some(1);
-        builder.check(|| {
+        builder.preemption_bound = Some(bound);
+        builder.check(move || {
             let (pool, parkers) = pool(3);
             let [p0, _p1, p2] = parker_array(parkers);
             let set = Arc::new(Tasks::new(3));
@@ -2648,7 +2609,7 @@ mod loom_tests {
                     let _ = searcher.search(&mut ready);
                     searcher.leave_search();
                     while let Some(runnable) = ready.pop() {
-                        complete(&pool, &set, runnable, &completed, STEALABLE);
+                        complete(&pool, &set, runnable, &completed, KICK);
                     }
                     wait_ran(&ran);
                 }
@@ -2659,24 +2620,20 @@ mod loom_tests {
                 let completed = completed.clone();
                 move || {
                     let mut ready = pool.queue(2).owner();
-                    work(
-                        &pool, &set, &mut ready, &p2, 2, &completed, STEALABLE, false,
-                    );
+                    work(&pool, &set, &mut ready, &p2, 2, &completed, KICK, false);
                 }
             });
 
-            // Worker zero queues both tasks, whose pushes race the searches
-            // and the peer's publication, then blocks as in a long poll until
-            // one of them has run.
+            // Worker zero queues both tasks, whose pushes race the searches and
+            // the peer's publication, then blocks as in a long poll until one
+            // of them has run.
             let mut ready = pool.queue(0).owner();
-            let handles = enqueue_raising(&pool, &set, &mut ready, &ran, STEALABLE);
+            let handles = enqueue_raising(&pool, &set, &mut ready, &ran, KICK, enqueue);
             wait_ran(&ran);
 
             // It then resumes its own worker loop until both tasks complete.
             searching.join().unwrap();
-            work(
-                &pool, &set, &mut ready, &p0, 0, &completed, STEALABLE, false,
-            );
+            work(&pool, &set, &mut ready, &p0, 0, &completed, KICK, false);
             parked.join().unwrap();
             for task in handles {
                 assert_eq!(refs(&task.state), 1);
@@ -2689,10 +2646,10 @@ mod loom_tests {
     /// before a blocking poll, and that last return hands a kick the counts
     /// suppressed to a parked peer. The claim's notification may also arrive
     /// only after the worker ran on, and dropping the searcher returns the
-    /// count as an unwind does. Worker zero holds two runnables queued
-    /// without a kick.
-    fn claim_after_search_cas(delayed: bool, dropping: bool) {
-        let backlog = STEALABLE;
+    /// count as an unwind does. Worker zero holds `backlog` runnables queued
+    /// without a kick: a lone one marked, as a spawn into an empty run queue
+    /// queues it, or more unmarked, as wakes queue them.
+    fn claim_after_search_cas(backlog: usize, delayed: bool, dropping: bool) {
         // The backlog and the task the push brings.
         let tasks = backlog + 1;
 
@@ -2736,7 +2693,12 @@ mod loom_tests {
                 let (task, runnable) =
                     Task::new(raising(&ran), &set, std::sync::Arc::downgrade(&pool));
                 assert!(set.insert(task).is_ok());
-                queue(&mut r0, runnable);
+                let push = if backlog == 1 {
+                    r0.push_marked(runnable)
+                } else {
+                    r0.push(runnable)
+                };
+                assert!(matches!(push, Push::Pushed(_)));
             }
 
             // The pushed task blocks in its poll until a stolen task
@@ -2825,7 +2787,133 @@ mod loom_tests {
         });
     }
 
-    /// Each notification timing and count return runs in its own model.
+    /// A push from outside the pool racing a worker's park, waiting or
+    /// spinning, is never lost.
+    #[test]
+    fn test_foreign_push_racing_a_park_is_never_lost() {
+        for spin in [false, true] {
+            foreign_pushes(1, 1, spin, None);
+        }
+    }
+
+    /// A push from outside the pool racing two workers' parks is never lost,
+    /// whichever worker it wakes and whichever takes it.
+    #[rstest]
+    #[case::waiting(false)]
+    #[case::spinning(true)]
+    fn test_foreign_push_racing_two_parks_is_never_lost(#[case] spin: bool) {
+        foreign_pushes(2, 1, spin, Some(3));
+    }
+
+    /// Successive pushes from outside the pool racing a worker's takes and park
+    /// are never lost. A take never hides a later push from the worker.
+    #[test]
+    fn test_successive_foreign_pushes_racing_a_take_are_never_lost() {
+        foreign_pushes(1, 2, false, Some(3));
+    }
+
+    /// The backlog model with the backlog queued as wakes queue it, at three
+    /// preemptions.
+    ///
+    /// Worker zero resumes its own worker loop once a peer ran a task.
+    #[test]
+    fn test_backlog_behind_a_busy_worker_is_stolen() {
+        backlog_behind_a_busy_worker(Pool::enqueue, 3, false);
+    }
+
+    /// The backlog model with the backlog queued through [`spawn_or_enqueue`],
+    /// at four preemptions.
+    ///
+    /// A runnable pushed into an empty run queue is queued marked, so a thief
+    /// can also steal it alone, before the second push or after a steal emptied
+    /// the queue. A thief queues what it steals unmarked, so a stolen lone
+    /// runnable cannot be stolen again. After a peer runs a task, the owner
+    /// drains its queue.
+    #[test]
+    fn test_backlog_behind_a_busy_worker_is_stolen_with_lone_steals() {
+        backlog_behind_a_busy_worker(spawn_or_enqueue, 4, true);
+    }
+
+    /// Returning the last search count hands a suppressed kick to a parked
+    /// peer, even when the former searcher blocks in a long poll.
+    ///
+    /// A lost handoff leaves worker zero blocked and its peer parked, which
+    /// loom reports as a deadlock.
+    #[test]
+    fn test_kick_left_to_a_searcher_is_handed_on() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(2);
+        builder.check(|| {
+            let (pool, parkers) = pool(3);
+            let [_p0, _p1, p2] = parker_array(parkers);
+            let set = Arc::new(Tasks::new(3));
+            let stop = Arc::new(AtomicBool::new(false));
+            let ran: Ran = Arc::new((Mutex::new(false), Condvar::new()));
+
+            // Worker one searches, then starts a long poll. It returns its
+            // count, runs whatever its search stole, and does nothing more, as
+            // a worker blocked in that poll.
+            let searching = thread::spawn({
+                let pool = pool.clone();
+                let set = set.clone();
+                move || {
+                    let mut ready = pool.queue(1).owner();
+                    let mut searcher = Searcher::new(&pool, 1);
+                    let _ = searcher.search(&mut ready);
+                    searcher.leave_search();
+                    drain(&set, &mut ready);
+                }
+            });
+
+            let parked = thread::spawn({
+                let pool = pool.clone();
+                let set = set.clone();
+                let stop = stop.clone();
+                move || {
+                    let mut ready = pool.queue(2).owner();
+                    work_until(&pool, &set, &mut ready, &p2, 2, &stop);
+                }
+            });
+
+            // Both pushes race the searches and the peer's publication.
+            let mut ready = pool.queue(0).owner();
+            let handles = enqueue_raising(&pool, &set, &mut ready, &ran, KICK, Pool::enqueue);
+            wait_ran(&ran);
+
+            // It then ends its peer and runs what is left.
+            searching.join().unwrap();
+            stop_peer(&pool, 2, &stop);
+            parked.join().unwrap();
+            drain(&set, &mut ready);
+
+            for task in handles {
+                assert_eq!(refs(&task.state), 1);
+            }
+        });
+    }
+
+    /// The hand-on model through quiescence with the backlog queued through
+    /// [`spawn_or_enqueue`], at one preemption.
+    ///
+    /// A searcher can also steal a lone runnable queued marked into an empty
+    /// run queue, and its count's return must still hand the kick on to the
+    /// parked peer.
+    #[test]
+    fn test_kick_left_to_a_searcher_is_handed_on_with_lone_steals() {
+        kick_left_to_a_searcher(spawn_or_enqueue, 1);
+    }
+
+    /// The hand-on model through quiescence with the backlog queued as wakes
+    /// queue it, at one preemption.
+    ///
+    /// `test_kick_left_to_a_searcher_is_handed_on` explores the handoff itself
+    /// at two preemptions.
+    #[test]
+    fn test_kick_left_to_a_searcher_is_handed_on_through_quiescence() {
+        kick_left_to_a_searcher(Pool::enqueue, 1);
+    }
+
+    /// The claim model with a backlog of [`KICK`] runnables, queued unmarked.
     #[rstest]
     #[case::prompt_return(false, false)]
     #[case::prompt_drop(false, true)]
@@ -2835,7 +2923,23 @@ mod loom_tests {
         #[case] delayed: bool,
         #[case] dropping: bool,
     ) {
-        claim_after_search_cas(delayed, dropping);
+        claim_after_search_cas(KICK, delayed, dropping);
+    }
+
+    /// The claim model with a lone runnable, queued marked, as its backlog.
+    ///
+    /// The claimed look took its count for that runnable, which the peer that
+    /// the last return wakes then steals.
+    #[rstest]
+    #[case::prompt_return(false, false)]
+    #[case::prompt_drop(false, true)]
+    #[case::delayed_return(true, false)]
+    #[case::delayed_drop(true, true)]
+    fn test_claim_after_search_cas_hands_on_a_lone_runnable_before_a_blocking_poll(
+        #[case] delayed: bool,
+        #[case] dropping: bool,
+    ) {
+        claim_after_search_cas(1, delayed, dropping);
     }
 
     /// A parker that returns the last search count and runs because the
@@ -2895,7 +2999,7 @@ mod loom_tests {
 
             // Worker three overflows. Its kicks see worker two's count, and
             // the overflow's push claims only worker zero.
-            let handles = enqueue_raising(&pool, &set, &mut r3, &ran, TASKS);
+            let handles = enqueue_raising(&pool, &set, &mut r3, &ran, TASKS, spawn_or_enqueue);
 
             // Worker zero resumes with the claim's count, takes one runnable,
             // and returns the count. Worker two still holds one, so it is not
@@ -2923,6 +3027,7 @@ mod loom_tests {
             peer.join().unwrap();
 
             assert_eq!(completed.load(Ordering::Acquire), TASKS);
+
             for task in handles {
                 assert_eq!(refs(&task.state), 1);
             }
@@ -2960,12 +3065,20 @@ mod loom_tests {
     /// tasks before their owner resumes. Schedules where worker one steals one
     /// and returns a nonfinal count require worker two to find the remaining
     /// backlog, rather than park after observing a stale claim. A lost handoff
-    /// leaves the owner blocked and loom reports a deadlock. Claims round down.
-    /// Pushes and scans retain their concurrent queue publication.
+    /// leaves the owner blocked and loom reports a deadlock. Pushes and scans
+    /// retain their concurrent queue publication. The model fails if no
+    /// execution has worker one take only the oldest runnable, before worker
+    /// two took any, and return a nonfinal count while worker two has run
+    /// none.
     #[test]
     fn test_search_return_publishes_the_steal_to_the_last_return() {
         /// Backlog requiring more progress than one half-backlog steal.
-        const TASKS: usize = STEALABLE + 1;
+        const TASKS: usize = KICK + 1;
+        /// Set by an execution that reaches the schedule above. Loom tracks
+        /// neither it nor the record of the oldest task and of the runs, so
+        /// they add no executions.
+        static REACHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        REACHED.store(false, std::sync::atomic::Ordering::Relaxed);
         let mut builder = loom::model::Builder::new();
         builder.preemption_bound = Some(2);
         builder.check(|| {
@@ -2975,6 +3088,8 @@ mod loom_tests {
             let stop = Arc::new(AtomicBool::new(false));
             let ran: RanCount = Arc::new((Mutex::new(0), Condvar::new()));
             let gate: Gate = Arc::new((Mutex::new(0), Condvar::new()));
+            let oldest = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
             // An empty search takes a count, held across the pushes so their
             // kicks are left to it. This worker then scans once more, runs
@@ -2983,6 +3098,8 @@ mod loom_tests {
                 let pool = pool.clone();
                 let set = set.clone();
                 let gate = gate.clone();
+                let oldest = oldest.clone();
+                let runs = runs.clone();
                 move || {
                     let mut ready = pool.queue(1).owner();
                     let mut searcher = Searcher::new(&pool, 1);
@@ -2990,8 +3107,38 @@ mod loom_tests {
                     reach(&gate, 1);
                     await_stage(&gate, 2);
                     let _ = searcher.search(&mut ready);
+
+                    // Loom runs every model thread on one OS thread, so the
+                    // hook would also run for another worker's last return.
+                    // None can return the last count while this one holds a
+                    // count, and this one reaches no loom operation between
+                    // its return and clearing the hook, so the hook runs only
+                    // if this return is the last.
+                    let last = Rc::new(Cell::new(false));
+                    on_wake_point(WakePoint::LastSearchReturn, {
+                        let last = last.clone();
+                        move || last.set(true)
+                    });
+                    // Before this return only worker two can have run a task.
+                    let unran = runs.load(std::sync::atomic::Ordering::Relaxed) == 0;
                     searcher.leave_search();
-                    drain(&set, &mut ready);
+                    clear_wake_hooks();
+
+                    // Run what the steal took, counting it. Steals take from
+                    // the head, so a steal that took the oldest task first
+                    // came before any of worker two's.
+                    let mut first = false;
+                    let mut taken = 0;
+                    while let Some(runnable) = ready.pop() {
+                        first |= taken == 0
+                            && runnable.0.as_ptr().addr().get()
+                                == oldest.load(std::sync::atomic::Ordering::Relaxed);
+                        run(&set, runnable);
+                        taken += 1;
+                    }
+                    if first && unran && taken == 1 && !last.get() {
+                        REACHED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
             });
             let parked = thread::spawn({
@@ -3008,7 +3155,11 @@ mod loom_tests {
             // then blocks as in a long poll until two have run.
             await_stage(&gate, 1);
             let mut ready = pool.queue(0).owner();
-            let handles = enqueue_counting(&pool, &set, &mut ready, &ran, TASKS);
+            let handles = enqueue_counting(&pool, &set, &mut ready, &ran, Some(&runs), TASKS);
+            oldest.store(
+                handles[0].as_ptr().addr().get(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
             reach(&gate, 2);
             wait_ran_count(&ran, TASKS - 1);
 
@@ -3021,6 +3172,10 @@ mod loom_tests {
                 assert_eq!(refs(&task.state), 1);
             }
         });
+        assert!(
+            REACHED.load(std::sync::atomic::Ordering::Relaxed),
+            "no execution had worker one take only the oldest runnable and return a nonfinal count"
+        );
     }
 
     /// The publication model through quiescence, at one preemption, with a
@@ -3031,7 +3186,7 @@ mod loom_tests {
     #[test]
     fn test_search_return_publishes_the_steal_to_the_last_return_through_quiescence() {
         /// Backlog whose half is a steal of two.
-        const TASKS: usize = 2 * STEALABLE;
+        const TASKS: usize = 2 * KICK;
         let mut builder = loom::model::Builder::new();
         builder.preemption_bound = Some(1);
         builder.check(|| {
@@ -3077,7 +3232,7 @@ mod loom_tests {
             // then blocks as in a long poll until three have run.
             await_stage(&gate, 1);
             let mut ready = pool.queue(0).owner();
-            let handles = enqueue_counting(&pool, &set, &mut ready, &ran, TASKS);
+            let handles = enqueue_counting(&pool, &set, &mut ready, &ran, None, TASKS);
             reach(&gate, 2);
             wait_ran_count(&ran, TASKS - 1);
 

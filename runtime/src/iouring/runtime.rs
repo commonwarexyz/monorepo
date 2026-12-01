@@ -67,8 +67,12 @@
 //! its run queue overflows or to a worker that steals it, as the
 //! [pool](super::pool) describes.
 //!
-//! A push that leaves a stealable backlog offers it to a parked worker unless
-//! an existing search count covers finding or handing on that work. A count
+//! A push that leaves two or more queued runnables offers them to a parked
+//! worker unless an existing search count covers finding or handing on that
+//! work. A lone runnable wakes no one, and a worker looking for work takes it
+//! only if a spawn queued it. Its owner usually polls a lone woken runnable
+//! next, so this keeps tasks that work together on one worker from splitting,
+//! and one stuck behind its owner's long poll waits for its owner. A count
 //! can belong to a searching worker or to a wake that has reserved it but has
 //! not yet claimed a worker.
 //!
@@ -116,7 +120,8 @@
 //! rest in the run queue, no more than it has room for and no more than would
 //! fill it to half. A pool worker that finds both queues empty after a service
 //! pass tries to steal before parking, or relies on workers already holding
-//! search counts when the search cap refuses it.
+//! search counts when the search cap refuses it. Several workers can recheck
+//! the same queue.
 //!
 //! Before parking, the worker checks readiness again because polls and
 //! callbacks can produce more work. Pool workers coordinate through
@@ -1310,14 +1315,24 @@ impl Local {
             .ready
     }
 
-    /// Queue a runnable on this pool worker, offering stealable backlog or
-    /// exporting overflow through [`Pool::enqueue`]. The runnable must belong
-    /// to this pool. Panics on a dedicated worker.
+    /// Queue a runnable on this pool worker, offering a backlog to a parked
+    /// worker or exporting overflow through [`Pool::enqueue`]. The runnable
+    /// must belong to this pool. Panics on a dedicated worker.
     #[inline]
     pub fn enqueue(&mut self, runnable: Runnable) {
         let Self { seat, shared, .. } = self;
         let seat = seat.as_mut().expect("the worker must be a pool worker");
         shared.pool.enqueue(&mut seat.ready, runnable);
+    }
+
+    /// Queue a new task's first runnable on this pool worker, where another
+    /// worker may steal it at once, as [`Pool::enqueue_spawned`] does. The
+    /// runnable must belong to this pool. Panics on a dedicated worker.
+    #[inline]
+    pub fn enqueue_spawned(&mut self, runnable: Runnable) {
+        let Self { seat, shared, .. } = self;
+        let seat = seat.as_mut().expect("the worker must be a pool worker");
+        shared.pool.enqueue_spawned(&mut seat.ready, runnable);
     }
 
     /// Release an operation on its worker, directly or through its mailbox.
@@ -2424,6 +2439,11 @@ impl Worker {
                 // Running again ends a search, and the catch-up's callbacks run
                 // user code.
                 searcher.leave_search();
+
+                #[cfg(test)]
+                if !self.local.borrow().ready().is_empty() {
+                    tests::at_park(searcher.pool(), searcher.index(), tests::ParkPoint::Took);
+                }
 
                 if kernel_deferred && needs_kernel {
                     self.service(false);
