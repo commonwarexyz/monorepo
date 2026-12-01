@@ -1,6 +1,7 @@
-//! Warns when a release build sets no stability cfg, or more than one stability level.
+//! Reads the stability cfgs this crate is built with, which match those of the crates it gates.
 //!
-//! It reads the cfgs this crate is built with, which match those of the crates it gates.
+//! Warns when a release build sets no stability cfg, or more than one stability level. Tells the
+//! crate when the build must select a stability cfg.
 
 use std::env;
 
@@ -14,6 +15,9 @@ const WIP_LEVEL: &str = "WIP";
 /// `RESERVED` is a special level that excludes ALL stability-marked items, used for finding unmarked public API.
 const RESERVED_LEVEL: &str = "RESERVED";
 
+/// Environment variable the monorepo's Cargo configuration sets for every build run inside it.
+const REQUIRED_MARKER: &str = "COMMONWARE_STABILITY_REQUIRED";
+
 /// Returns all levels to check, including RESERVED.
 fn all_levels() -> impl Iterator<Item = &'static str> {
     LEVELS
@@ -22,32 +26,27 @@ fn all_levels() -> impl Iterator<Item = &'static str> {
         .chain(std::iter::once(RESERVED_LEVEL))
 }
 
-/// Returns the stability levels whose cfgs are set in the environment.
+/// Returns the stability levels whose cfgs this crate is built with.
+///
+/// Cargo sets `CARGO_CFG_<name>` for every cfg passed to the compiler.
 fn stability_cfgs() -> Vec<&'static str> {
-    // Check CARGO_CFG_* env vars (set by cargo for --cfg flags)
-    let found: Vec<_> = all_levels()
+    all_levels()
         .filter(|level| {
             let var = format!("CARGO_CFG_COMMONWARE_STABILITY_{}", level);
             env::var_os(var).is_some()
-        })
-        .collect();
-    if !found.is_empty() {
-        return found;
-    }
-
-    // Check CARGO_ENCODED_RUSTFLAGS
-    let encoded = env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
-    all_levels()
-        .filter(|level| {
-            let cfg = format!("commonware_stability_{}", level);
-            encoded.split('\u{1f}').any(|flag| flag.contains(&cfg))
         })
         .collect()
 }
 
 fn main() {
-    println!("cargo:rerun-if-env-changed=CARGO_ENCODED_RUSTFLAGS");
     println!("cargo:rerun-if-env-changed=PROFILE");
+    println!("cargo:rerun-if-env-changed={REQUIRED_MARKER}");
+
+    // Pass the marker on as a cfg, which reaches the compiler and rustdoc alike.
+    println!("cargo:rustc-check-cfg=cfg(commonware_stability_required)");
+    if env::var_os(REQUIRED_MARKER).is_some() {
+        println!("cargo:rustc-cfg=commonware_stability_required");
+    }
 
     // Skip stability warnings for development profiles (debug, test)
     let profile = env::var("PROFILE").unwrap_or_default();

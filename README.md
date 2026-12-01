@@ -83,7 +83,7 @@ RUSTFLAGS="--cfg commonware_stability_BETA" RUSTDOCFLAGS="--cfg commonware_stabi
 RUSTFLAGS="--cfg commonware_stability_BETA" cargo build -p my-app
 ```
 
-`ALPHA` is the default: a build that sets no `commonware_stability_<level>` flag compiles every primitive at `ALPHA` or above and none at `WIP`. `WIP` is the only opt-in level. It is compiled when `--cfg commonware_stability_WIP` is set and no other level is, which the monorepo does by default in [`.cargo/config.toml`](./.cargo/config.toml) (cargo reads this file only for builds run inside this repository). Anything in the monorepo that overrides `RUSTFLAGS` or `RUSTDOCFLAGS` must also pass `--cfg commonware_stability_WIP`. `WIP` code may only depend on primitives at `WIP` or above, and `ALPHA` or above code must never depend on `WIP`; `just check-stability` enforces both.
+`ALPHA` is the default: a build that sets no `commonware_stability_<level>` flag compiles every primitive at `ALPHA` or above and none at `WIP`. `WIP` is the only opt-in level. It is compiled when `--cfg commonware_stability_WIP` is set and no other level is, which the monorepo does by default in [`.cargo/config.toml`](./.cargo/config.toml) (cargo reads this file for commands run from inside this repository, never for a dependency). Anything that replaces those flags (`RUSTFLAGS`, `RUSTDOCFLAGS`, or target rustflags, including a contributor's own Cargo configuration) must also pass `--cfg commonware_stability_WIP` or select another level, and `commonware-macros` rejects a build that does neither. `WIP` code may only depend on primitives at `WIP` or above, and `ALPHA` or above code must never depend on `WIP`. CI builds the `ALPHA` view to enforce this.
 
 ## Platform Compatibility
 

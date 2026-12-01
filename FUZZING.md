@@ -25,8 +25,9 @@ $ cargo +nightly fuzz run roundtrip --help
 > `just fuzz <dir> <max_time>`.
 
 > [!NOTE]
-> `cargo-fuzz` sets `RUSTFLAGS` itself, which overrides [`.cargo/config.toml`](./.cargo/config.toml). To fuzz
-> `WIP` code, run `cargo-fuzz` with `RUSTFLAGS="--cfg commonware_stability_WIP"` (the `justfile` does this).
+> `cargo-fuzz` sets `RUSTFLAGS` itself, which replaces the rustflags in [`.cargo/config.toml`](./.cargo/config.toml).
+> When running it directly, export `RUSTFLAGS="--cfg commonware_stability_WIP"` first (the `justfile` does this).
+> The build fails without it.
 
 ### Coverage
 
