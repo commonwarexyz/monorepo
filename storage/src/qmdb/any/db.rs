@@ -11,8 +11,7 @@ use crate::{
         contiguous::{Contiguous, Mutable},
     },
     merkle::{Family, Location, Proof},
-    qmdb::{
-        Error, chain::Commitment, metrics::Metrics, bitmap::{Candidates as _, Shared}, },
+    qmdb::{Error, bitmap::Candidates as _, chain::Commitment, metrics::Metrics},
 };
 use commonware_codec::{Codec, CodecShared};
 use commonware_cryptography::Hasher;
@@ -452,7 +451,7 @@ where
     ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, I, H, U, N, S> {
         let candidates = candidates.min(self.active_keys);
         let mut locations = Vec::with_capacity(candidates);
-        (&*self.bitmap).fill(
+        (&self.bitmap).fill(
             self.inactivity_floor_loc,
             *self.log.size(),
             candidates,
