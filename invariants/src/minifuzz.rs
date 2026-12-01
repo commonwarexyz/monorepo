@@ -201,6 +201,8 @@ struct Sampler {
     head: [u32; 2],
     /// The number of samples drawn before the next one, in this branch and the ones before it.
     drawn: u64,
+    /// Whether the last sample was saturated from end to end.
+    saturated: bool,
 }
 
 impl Sampler {
@@ -222,6 +224,7 @@ impl Sampler {
             last: Vec::new(),
             head,
             drawn,
+            saturated: false,
         }
     }
 
@@ -311,16 +314,27 @@ impl Sampler {
     /// leaves them. A value that a run covers is the least or the most of its range, and a value
     /// that a run ends in is close to one of them.
     fn saturate(&mut self, mut stretch: std::ops::Range<usize>) {
-        let longest = 1 << (self.rng.next_u32() % 7);
+        if stretch.is_empty() {
+            return;
+        }
+        // Runs are of any length up to twice that of the stretch, so that some cover all of it.
+        let longest = 1 << (self.rng.next_u32() % (stretch.len().ilog2() + 2));
+        // A run that the bytes before the stretch end in goes on into it.
+        let mut bits = match stretch.start.checked_sub(1).map(|before| self.buf[before]) {
+            Some(0x00) => 0,
+            Some(0xFF) => 1,
+            _ => self.rng.next_u32() % 3,
+        };
         while !stretch.is_empty() {
             let run = 1 + self.rng.next_u32() as usize % longest;
             let run = stretch.start..stretch.end.min(stretch.start + run);
             stretch.start = run.end;
-            match self.rng.next_u32() % 3 {
+            match bits {
                 0 => self.buf[run].fill(0x00),
                 1 => self.buf[run].fill(0xFF),
                 _ => {}
             }
+            bits = self.rng.next_u32() % 3;
         }
     }
 
@@ -331,6 +345,11 @@ impl Sampler {
             let kept = self.buf.len();
             self.buf.resize(len, 0);
             self.rng.fill_bytes(&mut self.buf[kept..]);
+            // More of a saturated sample is saturated too. That is how a collection that goes on
+            // for as long as its bytes say gets long.
+            if self.saturated {
+                self.saturate(kept..len);
+            }
             return Some(self.buf.as_slice());
         }
 
@@ -370,7 +389,8 @@ impl Sampler {
         // The edits leave the head alone, so that it covers the first choices of a test. For
         // those to take the values at the ends of their range too, some samples are saturated
         // from end to end. They come at fixed places, so that the head can step past them.
-        if self.drawn % SATURATED == SATURATED - 1 {
+        self.saturated = self.drawn % SATURATED == SATURATED - 1;
+        if self.saturated {
             self.saturate(0..self.buf.len());
         } else {
             self.step_head();
@@ -649,6 +669,31 @@ mod tests {
     fn search_vector(#[values(3, 6)] len: usize) {
         let found = found(1024, |u| {
             assert!(u.arbitrary::<Vec<u64>>()?.len() < len);
+            Ok(())
+        });
+        assert!(
+            found >= SEEDS * 3 / 4,
+            "found with {found} of {SEEDS} seeds"
+        );
+    }
+
+    /// A sum over a vector, taken a few items at a time, that drops a last item left on its own
+    /// after two full steps or more.
+    ///
+    /// The vector is drawn as vectors usually are, so random data makes it long enough for a step
+    /// of 8 about once in 2^17 cases: what is measured is how long the collections that a test
+    /// draws get.
+    #[rstest]
+    fn search_sum(#[values(2, 4, 8)] step: usize) {
+        let found = found(1024, |u| {
+            let items: Vec<u32> = u.arbitrary()?;
+            let steps = items.chunks_exact(step);
+            let rest = steps.remainder();
+            let mut sum: u64 = steps.flatten().map(|&item| u64::from(item)).sum();
+            if items.len() < 2 * step || rest.len() != 1 {
+                sum += rest.iter().map(|&item| u64::from(item)).sum::<u64>();
+            }
+            assert_eq!(sum, items.iter().map(|&item| u64::from(item)).sum());
             Ok(())
         });
         assert!(
