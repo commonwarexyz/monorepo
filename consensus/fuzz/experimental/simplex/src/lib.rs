@@ -8,6 +8,7 @@ pub(crate) mod chaos;
 pub mod evidence;
 #[cfg(any(feature = "mocks", test))]
 pub mod flood;
+pub mod ghost;
 pub mod happens_before;
 pub mod invariants;
 pub(crate) mod mallory;
@@ -2352,15 +2353,17 @@ fn run_twins<P: simplex::Simplex>(
         plan,
         false,
         None,
+        None,
     )
 }
 
 /// One TwinsCampaign run whose secondary half is built with `plan`, with the
-/// plan's term step when `terms` is set.
+/// plan's term step when `terms` is set, on a runtime seeded from `tape`.
 fn run_twins_planned<P: simplex::Simplex>(
     input: FuzzInput,
     plan: twin_config::ConfigPlan,
     terms: bool,
+    tape: Vec<u8>,
 ) -> Option<happens_before::Summary> {
     run_twins_full::<P>(
         input,
@@ -2372,6 +2375,7 @@ fn run_twins_planned<P: simplex::Simplex>(
         Some(plan),
         terms,
         None,
+        Some(tape),
     )
 }
 
@@ -2399,11 +2403,13 @@ fn run_twins_with_copy<P: simplex::Simplex>(
         plan,
         false,
         copy,
+        None,
     )
 }
 
 /// [`run_twins_with_copy`] whose secondary half also gets the plan's term step
-/// when `terms` is set.
+/// when `terms` is set, on a runtime seeded from `runtime_tape` (from
+/// `input.raw_bytes` when `None`).
 #[allow(clippy::too_many_arguments)]
 fn run_twins_full<P: simplex::Simplex>(
     mut input: FuzzInput,
@@ -2415,6 +2421,7 @@ fn run_twins_full<P: simplex::Simplex>(
     plan: Option<twin_config::ConfigPlan>,
     terms: bool,
     copy: Option<storage_copy::Setup<P>>,
+    runtime_tape: Option<Vec<u8>>,
 ) -> Option<happens_before::Summary> {
     if state_coverage || happens_before {
         state_cov::reset();
@@ -2441,8 +2448,11 @@ fn run_twins_full<P: simplex::Simplex>(
     ) + copy.as_ref().map_or(0, |_| {
         storage_copy::COPY_VIEWS[7] + 5 * P::effective_term_length(input.term_length).get()
     });
-    let mut cfg =
-        bounded_fuzz_runtime_config(&input.raw_bytes, input.required_containers, prefix_views);
+    let mut cfg = bounded_fuzz_runtime_config(
+        runtime_tape.as_deref().unwrap_or(&input.raw_bytes),
+        input.required_containers,
+        prefix_views,
+    );
     if terms {
         // A secondary engine on another term length slows the honest quorum's
         // finalizations after the scripted prefix, so the run gets twice the

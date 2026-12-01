@@ -1696,8 +1696,11 @@ where
     )
 }
 
+/// [`spawn_filtered_validator_with_reporter`] with the engine's storage
+/// partition named by the caller, so two engines with one key can run in one
+/// runtime on separate journals.
 #[allow(clippy::too_many_arguments)]
-pub fn spawn_filtered_validator_with_reporter<
+pub fn spawn_filtered_validator_with_reporter_in<
     P,
     EC,
     R,
@@ -1708,6 +1711,7 @@ pub fn spawn_filtered_validator_with_reporter<
     ResolverSender,
     ResolverReceiver,
 >(
+    partition: String,
     context: deterministic::Context,
     oracle: &Oracle<PublicKeyOf<P>, deterministic::Context>,
     participants: &[PublicKeyOf<P>],
@@ -1762,7 +1766,6 @@ where
     let _app_handle = actor.start();
     let automaton = reporter.automaton(&context, application.clone());
 
-    let partition = validator.to_string();
     let _engine_handle = start_validator_engine::<P, EC, _, _, _, _, _, _, _, _, _, _>(
         &context,
         oracle.control(validator),
@@ -1783,6 +1786,70 @@ where
     );
 
     reporter
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_filtered_validator_with_reporter<
+    P,
+    EC,
+    R,
+    PendingSender,
+    PendingReceiver,
+    RecoveredSender,
+    RecoveredReceiver,
+    ResolverSender,
+    ResolverReceiver,
+>(
+    context: deterministic::Context,
+    oracle: &Oracle<PublicKeyOf<P>, deterministic::Context>,
+    participants: &[PublicKeyOf<P>],
+    scheme: P::Scheme,
+    validator: PublicKeyOf<P>,
+    elector: EC,
+    relay: Arc<block_relay::Relay<PublicKeyOf<P>>>,
+    leader_timeout: Duration,
+    certification_timeout: Duration,
+    mailbox_size: NonZeroUsize,
+    forwarding: ForwardPolicy,
+    pending: (PendingSender, PendingReceiver),
+    recovered: (RecoveredSender, RecoveredReceiver),
+    resolver: (ResolverSender, ResolverReceiver),
+    certify: CertifyChoice,
+    handoff: Handoff<()>,
+    wiring: ReporterWiring,
+) -> R
+where
+    P: simplex::Simplex,
+    EC: ElectorConfig<P::Scheme>,
+    R: HarnessReporter<P, EC, block_relay::Mailbox<PublicKeyOf<P>>>,
+    PendingSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
+    PendingReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+    RecoveredSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
+    RecoveredReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+    ResolverSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
+    ResolverReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+{
+    let partition = validator.to_string();
+    spawn_filtered_validator_with_reporter_in::<P, EC, R, _, _, _, _, _, _>(
+        partition,
+        context,
+        oracle,
+        participants,
+        scheme,
+        validator,
+        elector,
+        relay,
+        leader_timeout,
+        certification_timeout,
+        mailbox_size,
+        forwarding,
+        pending,
+        recovered,
+        resolver,
+        certify,
+        handoff,
+        wiring,
+    )
 }
 
 /// Default link used by the round-indexed fault scheduler when re-establishing edges.

@@ -1,0 +1,1365 @@
+//! Ghost cluster: two clusters of correct engines with the same keys.
+//!
+//! Two clusters of four production engines run in one deterministic runtime,
+//! each on its own simulated network, block relay and storage partitions.
+//! Every vote that the engine of one identity (the ghost) sends in cluster 2 is
+//! also sent, byte for byte and to the same recipients, from that identity on
+//! the network of cluster 1. Nothing else crosses: no certificate, resolver
+//! message or block, and nothing from cluster 1 to cluster 2. The harness
+//! sends, changes and forges no message of its own.
+//!
+//! To cluster 1 the ghost identity is one identity of four that signs more than
+//! one vote per view, so the run is checked with the Standard-mode invariants on
+//! the other three engines of cluster 1, with the ghost as the one Byzantine
+//! identity, plus three checks of the harness itself: the ghost world stays
+//! fault-free, every copy is a vote of the ghost, and only the ghost is blocked.
+//!
+//! The [`GhostPlan`] joins the worlds: which identity is the ghost, whether
+//! cluster 1 also runs its own engine for it (full) or not (silent), whether a
+//! copy is sent at once (free) or held until cluster 1 reaches its view (held),
+//! how long cluster 2 starts before cluster 1, and how many views early a held
+//! copy is released.
+
+use crate::{check_state_bounds, invariants, should_bound_standard_liveness, whole_run_engines};
+use arbitrary::{Arbitrary, Unstructured};
+use commonware_actor::{Feedback, Unreliable};
+use commonware_codec::DecodeExt;
+use commonware_consensus::{
+    IndexSubscription, Monitor, Viewable,
+    simplex::{
+        mocks::reporter,
+        types::{Activity, Vote},
+    },
+    types::{Attributable, Epoch, View},
+};
+use commonware_consensus_fuzz_core::{
+    BlockFilterChoice, CertifyChoice, EPOCH, FUZZ_LOG_ENV, FuzzInput, MAX_RAW_BYTES,
+    MAX_SLEEP_DURATION, N4F0C4, N4F1C3, PublicKeyOf, block_relay, bounded_fuzz_runtime_config,
+    continuation, default_link, setup_network, simplex,
+    simplex_audit::{ActivityRecorder, summaries},
+    spawn_filtered_validator_with_reporter_in,
+    utils::{Action, Partition, link_peers, register},
+};
+use commonware_cryptography::sha256::Digest as Sha256Digest;
+use commonware_p2p::{
+    CheckedSender, LimitedSender, Recipients, Sender,
+    simulated::{Config as NetworkConfig, Network},
+};
+use commonware_runtime::{Clock, IoBuf, IoBufs, Runner, Spawner, Supervisor as _, deterministic};
+use commonware_utils::{FuzzRng, NZUsize, sync::Mutex};
+use futures::future::join_all;
+use rand::Rng as _;
+use std::{
+    collections::{BTreeSet, HashSet},
+    fmt::Debug,
+    panic,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
+
+/// Fewest containers every honest engine of cluster 1 must finalize in a
+/// connected run.
+pub const GHOST_MIN_CONTAINERS: u64 = 8;
+/// Start leads of cluster 2, in milliseconds, selected by plan bits 5..4.
+pub const LEAD_MS: [u64; 4] = [0, 10, 20, 40];
+/// Runtime time between two rounds of the held-copy pump.
+const PUMP_INTERVAL: Duration = Duration::from_millis(5);
+/// Leader timeout of every engine, as in Standard mode.
+const LEADER_TIMEOUT: Duration = Duration::from_secs(1);
+/// Certification timeout of every engine, as in Standard mode.
+const CERTIFICATION_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How the two worlds are joined.
+///
+/// Every byte gives a valid plan; bit 7 is ignored, so `b` and `b | 0x80` give
+/// the same plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GhostPlan {
+    /// Participant index (0 to 3) of the identity whose cluster-2 votes are
+    /// copied into cluster 1 (bits 1..0).
+    pub ghost: usize,
+    /// Cluster 1 runs no engine for the ghost identity (bit 2).
+    pub silent: bool,
+    /// Copies are sent at once; when clear they are held until cluster 1
+    /// reaches their view (bit 3).
+    pub free: bool,
+    /// Runtime milliseconds cluster 2 starts before cluster 1:
+    /// `LEAD_MS[(byte >> 4) & 3]` (bits 5..4).
+    pub lead_ms: u64,
+    /// A held copy is released this many views before cluster 1 reaches its
+    /// view, 0 or 1 (bit 6).
+    pub ahead: u64,
+}
+
+impl GhostPlan {
+    /// The plan of one plan byte, with the bit layout of the field docs.
+    pub const fn from_byte(byte: u8) -> Self {
+        Self {
+            ghost: (byte & 3) as usize,
+            silent: byte & 4 != 0,
+            free: byte & 8 != 0,
+            lead_ms: LEAD_MS[((byte >> 4) & 3) as usize],
+            ahead: ((byte >> 6) & 1) as u64,
+        }
+    }
+
+    /// The plan byte of an input: the first byte of a [`FuzzRng`] stream built
+    /// from all of `data`. Every input, the empty one included, gives a byte,
+    /// and a change of any input byte can change it.
+    pub fn draw_byte(data: &[u8]) -> u8 {
+        let mut byte = [0u8; 1];
+        FuzzRng::new(data.to_vec()).fill_bytes(&mut byte);
+        byte[0]
+    }
+}
+
+/// Input of `exp_simplex_cert_mock_ghost_cluster`.
+///
+/// The plan is `GhostPlan::from_byte(GhostPlan::draw_byte(<whole input>))`,
+/// drawn before any byte is consumed. The whole input then decodes as the
+/// [`FuzzInput`] of the other targets, and a copy of it seeds the deterministic
+/// runtime, so a short input varies the plan, the base run and the schedule.
+#[derive(Clone, Debug)]
+pub struct GhostInput {
+    /// How the two worlds are joined.
+    pub plan: GhostPlan,
+    /// The run fields before [`effective`] coerces them.
+    pub base: FuzzInput,
+    /// Seed of the deterministic runtime: the first [`MAX_RAW_BYTES`] bytes of
+    /// the whole input, taken before any byte is consumed. `base.raw_bytes`,
+    /// which short inputs leave empty, seeds nothing.
+    pub tape: Vec<u8>,
+}
+
+impl Arbitrary<'_> for GhostInput {
+    fn arbitrary(u: &mut Unstructured<'_>) -> arbitrary::Result<Self> {
+        let whole = u.peek_bytes(u.len()).unwrap_or_default();
+        let plan = GhostPlan::from_byte(GhostPlan::draw_byte(whole));
+        let tape = whole[..whole.len().min(MAX_RAW_BYTES)].to_vec();
+        let base = FuzzInput::arbitrary(u)?;
+        Ok(Self { plan, base, tape })
+    }
+}
+
+/// The run fields of `input`, coerced for two clusters with one ghost:
+/// `configuration` is `N4F1C3`, `certify` is `CertifyChoice::Always`,
+/// `block_filter` is `BlockFilterChoice::None`, an adaptive partition becomes
+/// `Connected` (a static one too in the silent variant), and
+/// `required_containers` is at least [`GHOST_MIN_CONTAINERS`]. Every other
+/// field keeps its decoded value.
+pub fn effective(input: &GhostInput) -> FuzzInput {
+    let mut base = input.base.clone();
+    base.configuration = N4F1C3;
+    base.certify = CertifyChoice::Always;
+    base.block_filter = BlockFilterChoice::None;
+    base.partition = match base.partition {
+        Partition::Adaptive(_) => Partition::Connected,
+        Partition::Static(_) if input.plan.silent => Partition::Connected,
+        partition => partition,
+    };
+    base.required_containers = base.required_containers.max(GHOST_MIN_CONTAINERS);
+    base
+}
+
+/// What one run showed. Every count is over the whole run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GhostEvidence {
+    /// The plan of the run.
+    pub plan: GhostPlan,
+    /// Notarize votes of the ghost copied into cluster 1 (sent or held).
+    pub copied_notarize: u64,
+    /// Nullify votes of the ghost copied into cluster 1 (sent or held).
+    pub copied_nullify: u64,
+    /// Finalize votes of the ghost copied into cluster 1 (sent or held).
+    pub copied_finalize: u64,
+    /// `ConflictingNotarize` reports of honest engines of cluster 1 against the
+    /// ghost.
+    pub conflicting_notarize: u64,
+    /// `ConflictingFinalize` reports of honest engines of cluster 1 against the
+    /// ghost.
+    pub conflicting_finalize: u64,
+    /// `NullifyFinalize` reports of honest engines of cluster 1 against the
+    /// ghost.
+    pub nullify_finalize: u64,
+    /// Views in which an honest engine of cluster 1 reported a fault of the
+    /// ghost.
+    pub conflict_views: u64,
+    /// Distinct `(view, payload)` finalize votes of the ghost that an honest
+    /// engine of cluster 1 recorded, for a payload cluster 1 never notarized or
+    /// finalized in that view and cluster 2 did.
+    pub other_world_finalize: u64,
+    /// Highest view any honest engine of cluster 1 finalized (0 when none).
+    pub finalized_cluster1: u64,
+    /// Highest view any engine of cluster 2 finalized (0 when none).
+    pub finalized_cluster2: u64,
+    /// Participant indices that blocked the ghost on network 1, ascending.
+    pub ghost_blockers: Vec<usize>,
+    /// Blocked pairs on network 1 whose target is the ghost.
+    pub blocks_on_ghost: u64,
+    /// Blocked pairs on network 1 whose target is another identity.
+    pub blocks_on_others: u64,
+    /// Blocked pairs on network 2.
+    pub blocks_in_ghost_world: u64,
+}
+
+/// What one reporter of cluster 2 counted against its peers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorldReport {
+    /// Fault reports, over every identity and view.
+    pub faults: usize,
+    /// Invalid votes.
+    pub invalid_votes: usize,
+    /// Invalid certificates.
+    pub invalid_certificates: usize,
+}
+
+/// The ghost world is fault-free, first part: no reporter of cluster 2 holds a fault report, an invalid
+/// vote or an invalid certificate.
+///
+/// # Panics
+///
+/// With a message starting `ghost world not fault-free:` when any entry of `reports` counts
+/// one.
+pub fn check_ghost_world_reports(reports: &[WorldReport]) {
+    for (index, report) in reports.iter().enumerate() {
+        assert!(
+            *report == WorldReport::default(),
+            "ghost world not fault-free: engine {index} of the ghost world reported {report:?}"
+        );
+    }
+}
+
+/// Every copy is a vote of the ghost: a copied buffer is a vote whose signer is participant `ghost`.
+///
+/// Returns the decoded vote.
+///
+/// # Panics
+///
+/// With a message starting `copy is not a ghost vote:` when `buf` does not decode as a
+/// vote or its signer is another participant.
+pub fn check_copy<P: simplex::Simplex>(buf: &IoBuf, ghost: usize) -> Vote<P::Scheme, Sha256Digest> {
+    let vote = Vote::<P::Scheme, Sha256Digest>::decode(buf.clone()).unwrap_or_else(|err| {
+        panic!("copy is not a ghost vote: a copied buffer is not a vote: {err:?}")
+    });
+    let signer = match &vote {
+        Vote::Notarize(vote) => vote.signer(),
+        Vote::Nullify(vote) => vote.signer(),
+        Vote::Finalize(vote) => vote.signer(),
+    };
+    assert!(
+        signer.get() as usize == ghost,
+        "copy is not a ghost vote: a copied vote of view {} is signed by participant {signer}, not by the ghost {ghost}",
+        vote.view(),
+    );
+    vote
+}
+
+/// Only the ghost is blocked: on network 1 every blocked pair `(blocker, blocked)` has `ghost` as
+/// its target, and network 2 has no blocked pair.
+///
+/// # Panics
+///
+/// With a message starting `unexpected block:` otherwise.
+pub fn check_blocks<K: PartialEq + Debug>(network1: &[(K, K)], network2: &[(K, K)], ghost: &K) {
+    for (blocker, blocked) in network1 {
+        assert!(
+            blocked == ghost,
+            "unexpected block: {blocker:?} blocked {blocked:?}, not the ghost {ghost:?}, on network 1"
+        );
+    }
+    assert!(
+        network2.is_empty(),
+        "unexpected block: blocks on network 2: {network2:?}"
+    );
+}
+
+type CopyLog = Arc<Mutex<Vec<IoBuf>>>;
+
+/// A copy that waits until cluster 1 reaches its view.
+struct Held<K: commonware_cryptography::PublicKey> {
+    view: u64,
+    to: Recipients<K>,
+    buf: IoBuf,
+    priority: bool,
+}
+
+type Queue<K> = Arc<Mutex<Vec<Held<K>>>>;
+
+/// Where a copy goes: at once through the ghost's sender on network 1, or to the
+/// queue of the pump.
+#[derive(Clone)]
+enum CopyTo<T: Sender> {
+    Free(T),
+    Held(Queue<T::PublicKey>, fn(&IoBuf) -> u64),
+}
+
+/// The ghost's vote sender in cluster 2. Each send is copied, unchanged and to
+/// the recipients the inner check kept, into cluster 1, then sent to cluster 2.
+/// A send whose check keeps no recipient is not copied.
+#[derive(Clone)]
+struct Tee<S, T: Sender> {
+    inner: S,
+    copy: CopyTo<T>,
+    log: CopyLog,
+}
+
+impl<S, T> LimitedSender for Tee<S, T>
+where
+    S: LimitedSender,
+    T: Sender<PublicKey = S::PublicKey>,
+{
+    type PublicKey = S::PublicKey;
+    type Checked<'a>
+        = TeeChecked<'a, S::Checked<'a>, T>
+    where
+        Self: 'a;
+
+    fn check(
+        &mut self,
+        recipients: Recipients<Self::PublicKey>,
+    ) -> Result<Self::Checked<'_>, SystemTime> {
+        let Self { inner, copy, log } = self;
+        inner.check(recipients).map(|inner| TeeChecked {
+            to: inner.recipients(),
+            inner,
+            copy,
+            log,
+        })
+    }
+}
+
+struct TeeChecked<'a, C, T: Sender> {
+    inner: C,
+    copy: &'a mut CopyTo<T>,
+    log: &'a CopyLog,
+    to: Vec<T::PublicKey>,
+}
+
+impl<C, T> CheckedSender for TeeChecked<'_, C, T>
+where
+    C: CheckedSender,
+    T: Sender<PublicKey = C::PublicKey>,
+{
+    type PublicKey = C::PublicKey;
+
+    fn recipients(&self) -> Vec<Self::PublicKey> {
+        self.inner.recipients()
+    }
+
+    fn send(self, message: impl Into<IoBufs> + Send, priority: bool) -> Unreliable<Feedback> {
+        let buf: IoBuf = message.into().coalesce();
+        if !self.to.is_empty() {
+            self.log.lock().push(buf.clone());
+            let to = Recipients::Some(self.to);
+            match self.copy {
+                CopyTo::Free(copy) => {
+                    copy.send(to, buf.clone(), priority);
+                }
+                CopyTo::Held(queue, view_of) => queue.lock().push(Held {
+                    view: view_of(&buf),
+                    to,
+                    buf: buf.clone(),
+                    priority,
+                }),
+            }
+        }
+        self.inner.send(buf, priority)
+    }
+}
+
+/// View of a vote buffer, 0 when it does not decode ([`check_copy`] reports it).
+fn vote_view<P: simplex::Simplex>(buf: &IoBuf) -> u64 {
+    Vote::<P::Scheme, Sha256Digest>::decode(buf.clone()).map_or(0, |vote| vote.view().get())
+}
+
+type Summary<P> = reporter::Reporter<
+    deterministic::Context,
+    <P as simplex::Simplex>::Scheme,
+    <P as simplex::Simplex>::Elector,
+    Sha256Digest,
+>;
+
+/// One more than the highest view for which a reporter of `reporters` holds a
+/// notarization, a nullification or a finalization (1 when none).
+fn reached<P: simplex::Simplex>(reporters: &[Summary<P>]) -> u64 {
+    let mut last = 0;
+    for reporter in reporters {
+        let views = [
+            reporter.notarizations.lock().keys().max().copied(),
+            reporter.nullifications.lock().keys().max().copied(),
+            reporter.finalizations.lock().keys().max().copied(),
+        ];
+        for view in views.into_iter().flatten() {
+            last = last.max(view.get());
+        }
+    }
+    last + 1
+}
+
+type Recorder<P> = ActivityRecorder<
+    deterministic::Context,
+    <P as simplex::Simplex>::Scheme,
+    <P as simplex::Simplex>::Elector,
+    Sha256Digest,
+>;
+
+/// Runs one input and returns its evidence and the auditor state taken before
+/// the metrics read.
+fn run_inner<P: simplex::Simplex>(input: GhostInput) -> (GhostEvidence, String) {
+    let plan = input.plan;
+    let ghost = plan.ghost;
+    let tape = input.tape.clone();
+    let input = effective(&input);
+    let cfg = bounded_fuzz_runtime_config(&tape, input.required_containers, 0);
+    deterministic::Runner::new(cfg).start(move |mut context| async move {
+        let config = input.configuration;
+        let n = config.n as usize;
+        let term_length = P::effective_term_length(input.term_length);
+        let elector = || P::elector(term_length, input.optimistic_views);
+
+        // Cluster 1: the cluster under test.
+        let (oracle, participants, schemes, mut registrations) =
+            setup_network::<P>(&mut context, &input).await;
+        let relay = Arc::new(block_relay::Relay::new());
+        relay.set_certify_requires_block(false);
+
+        // Cluster 2: the same keys on a reliable network of their own.
+        let (network2, mut oracle2) = Network::new_with_peers(
+            context.child("ghost_network"),
+            NetworkConfig {
+                max_size: continuation::MAX_MESSAGE,
+                max_peers_per_set: NZUsize!(participants.len()),
+                disconnect_on_block: false,
+                tracked_peer_sets: NZUsize!(1),
+            },
+            participants.clone(),
+        )
+        .await;
+        network2.start();
+        let mut registrations2 = register(&mut oracle2, &participants).await;
+        link_peers(
+            &mut oracle2,
+            &participants,
+            Action::Link(default_link()),
+            None,
+        )
+        .await;
+        let relay2 = Arc::new(block_relay::Relay::new());
+        relay2.set_certify_requires_block(false);
+
+        let log: CopyLog = Arc::new(Mutex::new(Vec::new()));
+        let queue: Queue<PublicKeyOf<P>> = Arc::new(Mutex::new(Vec::new()));
+        let ghost_sender = registrations
+            .get(&participants[ghost])
+            .expect("the ghost is registered on network 1")
+            .0
+            .0
+            .clone();
+        let (copy, mut pump_sender) = if plan.free {
+            (CopyTo::Free(ghost_sender), None)
+        } else {
+            (
+                CopyTo::Held(queue.clone(), vote_view::<P> as fn(&IoBuf) -> u64),
+                Some(ghost_sender),
+            )
+        };
+        let mut copy = Some(copy);
+
+        // Engines of cluster 2.
+        let mut reporters2: Vec<Recorder<P>> = Vec::new();
+        for (i, validator) in participants.iter().enumerate() {
+            let (pending, recovered, resolver) = registrations2
+                .remove(validator)
+                .expect("every participant is registered on network 2");
+            let ctx = context
+                .child("ghost")
+                .with_attribute("ghost_key", validator);
+            let partition = format!("ghost_{validator}");
+            let reporter = if i == ghost {
+                let tee = Tee {
+                    inner: pending.0,
+                    copy: copy.take().expect("one ghost"),
+                    log: log.clone(),
+                };
+                spawn_filtered_validator_with_reporter_in::<P, _, Recorder<P>, _, _, _, _, _, _>(
+                    partition,
+                    ctx,
+                    &oracle2,
+                    &participants,
+                    schemes[i].clone(),
+                    validator.clone(),
+                    elector(),
+                    relay2.clone(),
+                    LEADER_TIMEOUT,
+                    CERTIFICATION_TIMEOUT,
+                    input.mailbox_size,
+                    input.forwarding,
+                    (tee, pending.1),
+                    recovered,
+                    resolver,
+                    input.certify,
+                    input.handoff,
+                    input.reporting,
+                )
+            } else {
+                spawn_filtered_validator_with_reporter_in::<P, _, Recorder<P>, _, _, _, _, _, _>(
+                    partition,
+                    ctx,
+                    &oracle2,
+                    &participants,
+                    schemes[i].clone(),
+                    validator.clone(),
+                    elector(),
+                    relay2.clone(),
+                    LEADER_TIMEOUT,
+                    CERTIFICATION_TIMEOUT,
+                    input.mailbox_size,
+                    input.forwarding,
+                    pending,
+                    recovered,
+                    resolver,
+                    input.certify,
+                    input.handoff,
+                    input.reporting,
+                )
+            };
+            reporters2.push(reporter);
+        }
+        if plan.lead_ms > 0 {
+            context.sleep(Duration::from_millis(plan.lead_ms)).await;
+        }
+
+        // Engines of cluster 1. In the silent variant the ghost's channels stay
+        // alive and unused.
+        let mut parked = None;
+        let mut reporters: Vec<(PublicKeyOf<P>, Recorder<P>)> = Vec::new();
+        for (i, validator) in participants.iter().enumerate() {
+            let (pending, recovered, resolver) = registrations
+                .remove(validator)
+                .expect("every participant is registered on network 1");
+            if i == ghost && plan.silent {
+                parked = Some((pending, recovered, resolver));
+                continue;
+            }
+            let ctx = context
+                .child("validator")
+                .with_attribute("public_key", validator);
+            let reporter =
+                spawn_filtered_validator_with_reporter_in::<P, _, Recorder<P>, _, _, _, _, _, _>(
+                    validator.to_string(),
+                    ctx,
+                    &oracle,
+                    &participants,
+                    schemes[i].clone(),
+                    validator.clone(),
+                    elector(),
+                    relay.clone(),
+                    LEADER_TIMEOUT,
+                    CERTIFICATION_TIMEOUT,
+                    input.mailbox_size,
+                    input.forwarding,
+                    pending,
+                    recovered,
+                    resolver,
+                    input.certify,
+                    input.handoff,
+                    input.reporting,
+                );
+            if i != ghost {
+                reporters.push((validator.clone(), reporter));
+            }
+        }
+
+        if let Some(mut sender) = pump_sender.take() {
+            let honest: Vec<Summary<P>> = reporters
+                .iter()
+                .map(|(_, reporter)| reporter.recording().inner().clone())
+                .collect();
+            let queue = queue.clone();
+            let ahead = plan.ahead;
+            context.child("ghost_pump").spawn(move |ctx| async move {
+                loop {
+                    ctx.sleep(PUMP_INTERVAL).await;
+                    let limit = reached::<P>(&honest) + ahead;
+                    let due: Vec<_> = {
+                        let mut held = queue.lock();
+                        let (due, wait) = held.drain(..).partition(|h| h.view <= limit);
+                        *held = wait;
+                        due
+                    };
+                    for held in due {
+                        sender.send(held.to, held.buf, held.priority);
+                    }
+                }
+            });
+        }
+
+        if should_bound_standard_liveness(&input) {
+            let mut finalizers = Vec::new();
+            for (validator, reporter) in reporters.iter_mut() {
+                let required_containers = input.required_containers;
+                let (mut latest, mut monitor): (View, IndexSubscription<View>) =
+                    reporter.subscribe().await;
+                finalizers.push(
+                    context
+                        .child("finalizer")
+                        .with_attribute("public_key", validator)
+                        .spawn(move |_| async move {
+                            while latest.get() < required_containers {
+                                latest = monitor.recv().await.expect("event missing");
+                            }
+                        }),
+                );
+            }
+            join_all(finalizers).await;
+        } else {
+            context.sleep(MAX_SLEEP_DURATION).await;
+        }
+
+        let recordings: Vec<_> = reporters
+            .iter()
+            .map(|(_, reporter)| reporter.recording().clone())
+            .collect();
+        let honest = summaries(&recordings);
+        let world: Vec<Summary<P>> = reporters2
+            .iter()
+            .map(|reporter| reporter.recording().inner().clone())
+            .collect();
+        let ghost_key = participants[ghost].clone();
+
+        // Every copy is a vote of the ghost; count the copies by kind.
+        let mut evidence = GhostEvidence {
+            plan,
+            copied_notarize: 0,
+            copied_nullify: 0,
+            copied_finalize: 0,
+            conflicting_notarize: 0,
+            conflicting_finalize: 0,
+            nullify_finalize: 0,
+            conflict_views: 0,
+            other_world_finalize: 0,
+            finalized_cluster1: last_finalized::<P>(&honest),
+            finalized_cluster2: last_finalized::<P>(&world),
+            ghost_blockers: Vec::new(),
+            blocks_on_ghost: 0,
+            blocks_on_others: 0,
+            blocks_in_ghost_world: 0,
+        };
+        for buf in log.lock().iter() {
+            match check_copy::<P>(buf, ghost) {
+                Vote::Notarize(_) => evidence.copied_notarize += 1,
+                Vote::Nullify(_) => evidence.copied_nullify += 1,
+                Vote::Finalize(_) => evidence.copied_finalize += 1,
+            }
+        }
+
+        // Conflict reports and other-world finalize votes at honest engines.
+        let notarized = |reporters: &[Summary<P>]| {
+            let mut set = HashSet::new();
+            for reporter in reporters {
+                for (view, notarization) in reporter.notarizations.lock().iter() {
+                    set.insert((view.get(), notarization.proposal.payload));
+                }
+                for (view, (finalization, _)) in reporter.finalizations.lock().iter() {
+                    set.insert((view.get(), finalization.proposal.payload));
+                }
+            }
+            set
+        };
+        let notarized1 = notarized(&honest);
+        let notarized2 = notarized(&world);
+        let mut conflict_views = BTreeSet::new();
+        let mut other_world = BTreeSet::new();
+        for reporter in &honest {
+            for (view, by_payload) in reporter.finalizes.lock().iter() {
+                for (payload, signers) in by_payload {
+                    let key = (view.get(), *payload);
+                    if signers.contains(&ghost_key)
+                        && !notarized1.contains(&key)
+                        && notarized2.contains(&key)
+                    {
+                        other_world.insert(key);
+                    }
+                }
+            }
+            if let Some(by_view) = reporter.faults.lock().get(&ghost_key) {
+                conflict_views.extend(by_view.keys().map(|view| view.get()));
+                for activity in by_view.values().flatten() {
+                    match activity {
+                        Activity::ConflictingNotarize(_) => evidence.conflicting_notarize += 1,
+                        Activity::ConflictingFinalize(_) => evidence.conflicting_finalize += 1,
+                        Activity::NullifyFinalize(_) => evidence.nullify_finalize += 1,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        evidence.conflict_views = conflict_views.len() as u64;
+        evidence.other_world_finalize = other_world.len() as u64;
+
+        // The ghost world is fault-free.
+        let reports: Vec<WorldReport> = world
+            .iter()
+            .map(|reporter| WorldReport {
+                faults: reporter
+                    .faults
+                    .lock()
+                    .values()
+                    .flat_map(|by_view| by_view.values())
+                    .map(HashSet::len)
+                    .sum(),
+                invalid_votes: *reporter.invalid_votes.lock(),
+                invalid_certificates: *reporter.invalid_certificates.lock(),
+            })
+            .collect();
+        check_ghost_world_reports(&reports);
+        let states = invariants::extract(world, n);
+        let safety = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            invariants::check::<P>(N4F0C4, term_length, input.optimistic_views, states);
+        }));
+        if let Err(payload) = safety {
+            let message = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or("non-string panic");
+            panic!("ghost world not fault-free: the ghost world fails the fault-free safety checks: {message}");
+        }
+
+        // Only the ghost is blocked.
+        let blocked1 = oracle.blocked().await.expect("network 1 answers");
+        let blocked2 = oracle2.blocked().await.expect("network 2 answers");
+        check_blocks(&blocked1, &blocked2, &ghost_key);
+        let mut blockers = BTreeSet::new();
+        for (blocker, blocked) in &blocked1 {
+            if *blocked == ghost_key {
+                evidence.blocks_on_ghost += 1;
+                if let Some(index) = participants.iter().position(|p| p == blocker) {
+                    blockers.insert(index);
+                }
+            } else {
+                evidence.blocks_on_others += 1;
+            }
+        }
+        evidence.ghost_blockers = blockers.into_iter().collect();
+        evidence.blocks_in_ghost_world = blocked2.len() as u64;
+
+        // The Standard-mode oracle on the honest engines of cluster 1.
+        invariants::check_no_invalid_certificates(&recordings);
+        invariants::check_recorded_vote_invariants_with_byzantine(
+            &HashSet::from([ghost]),
+            elector(),
+            Epoch::new(EPOCH),
+            term_length,
+            input.optimistic_views,
+            input.handoff,
+            &recordings,
+        );
+        let states = invariants::extract(honest, n);
+        invariants::check::<P>(config, term_length, input.optimistic_views, states);
+
+        let auditor_state = context.auditor().state();
+        check_state_bounds::<P, _>(
+            &context,
+            config,
+            term_length,
+            input.optimistic_views,
+            &whole_run_engines(
+                None::<&continuation::Runner<P>>,
+                config.faults as usize,
+                &reporters,
+                ActivityRecorder::recording,
+            ),
+        );
+        drop(parked);
+        (evidence, auditor_state)
+    })
+}
+
+/// Highest view a reporter of `reporters` finalized, 0 when none.
+fn last_finalized<P: simplex::Simplex>(reporters: &[Summary<P>]) -> u64 {
+    reporters
+        .iter()
+        .filter_map(|reporter| reporter.finalizations.lock().keys().max().map(|v| v.get()))
+        .max()
+        .unwrap_or(0)
+}
+
+/// Runs one input and returns its evidence.
+///
+/// The deterministic runtime is seeded from `input.tape`. Cluster 2 (four
+/// engines, partitions `ghost_<key>`) is spawned first on a
+/// reliable network of its own; after `plan.lead_ms` of runtime time cluster 1
+/// is spawned on the network of Standard mode (the input's static partition and
+/// degraded links apply), with the engines of the three honest identities and,
+/// in the full variant, the ghost's own engine. Every engine is the honest
+/// validator of Standard mode with the input's settings. Each vote send of the
+/// ghost in cluster 2 is copied unchanged, to the recipients its check kept,
+/// into cluster 1: at once in a
+/// free plan; in a held plan a pump releases, every 5 ms of runtime time, each
+/// queued copy whose view is at most `plan.ahead` views past the view after the
+/// highest certificate an honest reporter of cluster 1 holds.
+///
+/// When the coerced input is connected, the run waits until every honest
+/// engine of cluster 1 finalized `required_containers`; otherwise it runs for
+/// [`MAX_SLEEP_DURATION`].
+///
+/// # Panics
+///
+/// When a check fails, in this order: every copy is a vote of the ghost
+/// (`copy is not a ghost vote:`), the ghost world holds no fault report,
+/// invalid vote or invalid certificate and passes the `N4F0C4` safety checks
+/// (`ghost world not fault-free:`), only the ghost is blocked on network 1 and
+/// nothing on network 2 (`unexpected block:`), then on the honest engines of
+/// cluster 1:
+/// no invalid certificate, the recorded vote invariants with the ghost as the
+/// only Byzantine identity, the `N4F1C3` safety and agreement checks, and the
+/// state bounds. A connected run that does not finalize ends in the runtime
+/// timeout.
+pub fn run_observed<P: simplex::Simplex>(input: GhostInput) -> GhostEvidence {
+    run_inner::<P>(input).0
+}
+
+/// Fuzz entry of `exp_simplex_cert_mock_ghost_cluster`: [`run_observed`], then,
+/// when `CONSENSUS_FUZZ_LOG` is set, one line `ghost evidence: <evidence>` on
+/// standard error.
+pub fn fuzz<P: simplex::Simplex>(input: GhostInput) {
+    let evidence = run_observed::<P>(input);
+    if std::env::var_os(FUZZ_LOG_ENV).is_some() {
+        eprintln!("ghost evidence: {evidence:?}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SimplexCertificateMock;
+    use commonware_codec::Encode as _;
+    use commonware_consensus::{
+        simplex::types::{Certificate, Notarization, Notarize, Proposal},
+        types::Round,
+    };
+    use commonware_consensus_fuzz_core::NAMESPACE;
+    use commonware_cryptography::{Hasher as _, Sha256};
+    use commonware_parallel::Sequential;
+    use commonware_utils::iter::NonEmpty;
+    use std::{collections::BTreeMap, path::PathBuf};
+
+    type P = SimplexCertificateMock;
+
+    /// Environment variable naming the corpus directory the reach diagnostic
+    /// reads.
+    const CORPUS_ENV: &str = "GHOST_CORPUS";
+
+    fn decode(bytes: &[u8]) -> GhostInput {
+        GhostInput::arbitrary_take_rest(Unstructured::new(bytes)).expect("decodes")
+    }
+
+    fn base(bytes: &[u8]) -> FuzzInput {
+        FuzzInput::arbitrary_take_rest(Unstructured::new(bytes)).expect("decodes")
+    }
+
+    /// An input with an explicit plan byte, the base input of `rest`, and the
+    /// base input's `raw_bytes` as the runtime tape.
+    fn explicit(plan: u8, rest: &[u8]) -> GhostInput {
+        let base = base(rest);
+        GhostInput {
+            plan: GhostPlan::from_byte(plan),
+            tape: base.raw_bytes.clone(),
+            base,
+        }
+    }
+
+    fn message(payload: Box<dyn std::any::Any + Send>) -> String {
+        payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_default()
+    }
+
+    fn panic_message(run: impl FnOnce()) -> String {
+        message(panic::catch_unwind(panic::AssertUnwindSafe(run)).expect_err("must panic"))
+    }
+
+    #[test]
+    fn plan_bits_decode() {
+        for b in 0..=u8::MAX {
+            let plan = GhostPlan::from_byte(b);
+            assert_eq!(plan.ghost, usize::from(b & 3));
+            assert_eq!(plan.silent, b & 4 != 0);
+            assert_eq!(plan.free, b & 8 != 0);
+            assert_eq!(plan.lead_ms, [0, 10, 20, 40][usize::from((b >> 4) & 3)]);
+            assert_eq!(plan.ahead, u64::from((b >> 6) & 1));
+            assert_eq!(plan, GhostPlan::from_byte(b | 0x80));
+        }
+    }
+
+    #[test]
+    fn input_draws_plan_from_whole_input() {
+        let mut rng = commonware_utils::test_rng();
+        let mut inputs: Vec<Vec<u8>> = vec![Vec::new()];
+        for len in 1..=64 {
+            let mut bytes = vec![0u8; len];
+            rng.fill_bytes(&mut bytes);
+            inputs.push(bytes);
+        }
+        for bytes in &inputs {
+            let input = decode(bytes);
+            assert_eq!(
+                input.plan,
+                GhostPlan::from_byte(GhostPlan::draw_byte(bytes))
+            );
+            assert_eq!(format!("{:?}", input.base), format!("{:?}", base(bytes)));
+        }
+    }
+
+    #[test]
+    fn one_byte_inputs_reach_every_plan_family() {
+        let mut families = BTreeSet::new();
+        let mut leads = BTreeSet::new();
+        let mut ahead = BTreeSet::new();
+        for b in 0..=u8::MAX {
+            let plan = decode(&[b]).plan;
+            families.insert((plan.ghost, plan.silent, plan.free));
+            leads.insert(plan.lead_ms);
+            ahead.insert(plan.ahead);
+        }
+        assert_eq!(families.len(), 16);
+        assert_eq!(leads.len(), LEAD_MS.len());
+        assert_eq!(ahead.len(), 2);
+    }
+
+    #[test]
+    fn effective_coerces_the_regression_input() {
+        let input = explicit(0x9f, &[0x0b, 0x60]);
+        assert_eq!(input.base.configuration, N4F0C4);
+        assert!(matches!(
+            input.base.certify,
+            CertifyChoice::SingleCancel { .. }
+        ));
+        let coerced = effective(&input);
+        assert_eq!(coerced.configuration, N4F1C3);
+        assert!(matches!(coerced.certify, CertifyChoice::Always));
+        assert!(matches!(coerced.block_filter, BlockFilterChoice::None));
+        assert_eq!(coerced.partition, Partition::Connected);
+        assert_eq!(coerced.required_containers, GHOST_MIN_CONTAINERS);
+    }
+
+    #[test]
+    fn effective_keeps_static_partitions_only_in_the_full_variant() {
+        let mut rng = commonware_utils::test_rng();
+        let (mut kept, mut cleared) = (0, 0);
+        for _ in 0..2_000 {
+            let mut bytes = vec![0u8; 32];
+            rng.fill_bytes(&mut bytes);
+            let decoded = base(&bytes);
+            if !matches!(decoded.partition, Partition::Static(_)) {
+                continue;
+            }
+            for plan in [0u8, 4] {
+                let input = GhostInput {
+                    plan: GhostPlan::from_byte(plan),
+                    base: decoded.clone(),
+                    tape: Vec::new(),
+                };
+                let coerced = effective(&input);
+                if input.plan.silent {
+                    assert_eq!(coerced.partition, Partition::Connected);
+                    cleared += 1;
+                } else {
+                    assert_eq!(coerced.partition, decoded.partition);
+                    kept += 1;
+                }
+            }
+        }
+        assert!(kept > 0 && cleared > 0);
+    }
+
+    #[test]
+    fn silent_ghost_with_a_single_cancel_input_finalizes() {
+        let evidence = run_observed::<P>(explicit(0x9f, &[0x0b, 0x60]));
+        assert!(evidence.finalized_cluster1 >= GHOST_MIN_CONTAINERS);
+    }
+
+    #[test]
+    fn empty_base_shows_emergence() {
+        for plan in [0u8, 8, 4, 12] {
+            let evidence = run_observed::<P>(explicit(plan, &[]));
+            let conflicts = evidence.conflicting_notarize
+                + evidence.conflicting_finalize
+                + evidence.nullify_finalize;
+            if plan == 0 || plan == 8 {
+                assert!(conflicts > 0, "plan {plan}: {evidence:?}");
+                for honest in (0..4).filter(|i| *i != evidence.plan.ghost) {
+                    assert!(
+                        evidence.ghost_blockers.contains(&honest),
+                        "plan {plan}: {evidence:?}"
+                    );
+                }
+            }
+            if plan != 8 {
+                assert!(
+                    evidence.other_world_finalize > 0,
+                    "plan {plan}: {evidence:?}"
+                );
+            }
+            if plan == 4 || plan == 12 {
+                assert_eq!(conflicts, 0, "plan {plan}: {evidence:?}");
+            }
+            assert_eq!(evidence.blocks_in_ghost_world, 0);
+            assert_eq!(evidence.blocks_on_others, 0);
+        }
+    }
+
+    #[test]
+    fn runs_are_deterministic() {
+        for input in [
+            explicit(0, &[]),
+            explicit(0x9f, &[0x0b, 0x60]),
+            decode(&[0x2a, 7]),
+        ] {
+            let first = run_inner::<P>(input.clone());
+            let second = run_inner::<P>(input);
+            assert_eq!(first, second);
+        }
+    }
+
+    #[test]
+    fn planted_invalid_certificate_is_reported() {
+        invariants::install_certificate_probe(true);
+        let message = panic_message(|| {
+            run_observed::<P>(explicit(0, &[]));
+        });
+        let log = invariants::take_certificate_probe().expect("the probe stays installed");
+        assert!(
+            message.contains("Invariant violation: honest reporter"),
+            "wrong panic: {message}"
+        );
+        assert!(
+            message.contains("counted 1 invalid certificates"),
+            "wrong panic: {message}"
+        );
+        assert_eq!(log.len(), 1, "the planted run must stop in its first check");
+        let call = &log[0];
+        let planted = call.last().expect("the check judges a reporter");
+        assert_eq!(planted.invalid_certificates, 1);
+        assert!(
+            call[..call.len() - 1]
+                .iter()
+                .all(|judged| judged.invalid_certificates == 0)
+        );
+    }
+
+    #[test]
+    fn gc3_accepts_only_blocks_of_the_ghost() {
+        check_blocks(&[(1u8, 0u8), (2, 0)], &[], &0);
+        let message = panic_message(|| check_blocks(&[(1u8, 2u8)], &[], &0));
+        assert!(message.starts_with("unexpected block:"), "{message}");
+        let message = panic_message(|| check_blocks(&[(1u8, 0u8)], &[(2, 0)], &0));
+        assert!(message.starts_with("unexpected block:"), "{message}");
+    }
+
+    #[test]
+    fn gc1_rejects_any_report_in_the_ghost_world() {
+        check_ghost_world_reports(&[WorldReport::default(); 4]);
+        for report in [
+            WorldReport {
+                faults: 1,
+                ..Default::default()
+            },
+            WorldReport {
+                invalid_votes: 1,
+                ..Default::default()
+            },
+            WorldReport {
+                invalid_certificates: 1,
+                ..Default::default()
+            },
+        ] {
+            let mut reports = [WorldReport::default(); 4];
+            reports[2] = report;
+            let message = panic_message(|| check_ghost_world_reports(&reports));
+            assert!(
+                message.starts_with("ghost world not fault-free:"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn gc2_accepts_only_votes_of_the_ghost() {
+        deterministic::Runner::default().start(|mut context| async move {
+            let (_, schemes) = <P as simplex::Simplex>::setup(&mut context, NAMESPACE, 4);
+            let proposal = Proposal::new(
+                Round::new(Epoch::new(EPOCH), View::new(1)),
+                View::new(0),
+                Sha256::hash(&[b"ghost"]),
+            );
+            let votes: Vec<_> = schemes
+                .iter()
+                .map(|scheme| Notarize::sign(scheme, proposal.clone()).expect("signs"))
+                .collect();
+            let ghost = 1;
+            let own = IoBuf::from(Vote::Notarize(votes[ghost].clone()).encode());
+            assert!(matches!(check_copy::<P>(&own, ghost), Vote::Notarize(_)));
+
+            let other = IoBuf::from(Vote::Notarize(votes[2].clone()).encode());
+            let message = panic_message(|| {
+                check_copy::<P>(&other, ghost);
+            });
+            assert!(
+                message.starts_with("copy is not a ghost vote:"),
+                "{message}"
+            );
+
+            let notarization = Notarization::from_notarizes(
+                &schemes[0],
+                NonEmpty::try_new(votes.iter().take(3)).expect("three votes"),
+                &Sequential,
+            )
+            .expect("assembles");
+            let certificate = IoBuf::from(
+                Certificate::<<P as simplex::Simplex>::Scheme, Sha256Digest>::Notarization(
+                    notarization,
+                )
+                .encode(),
+            );
+            let message = panic_message(|| {
+                check_copy::<P>(&certificate, ghost);
+            });
+            assert!(
+                message.starts_with("copy is not a ghost vote:"),
+                "{message}"
+            );
+        });
+    }
+
+    #[test]
+    fn runtime_tape_is_the_capped_whole_input() {
+        for bytes in [&[][..], &[0x00], &[0x01], &[0x9f, 0x0b, 0x60]] {
+            assert_eq!(decode(bytes).tape, bytes);
+        }
+        // Short inputs use up their bytes in the base fields, yet get
+        // different, non-empty tapes.
+        let (a, b) = (decode(&[0x01]), decode(&[0x02]));
+        assert!(a.base.raw_bytes.is_empty() && b.base.raw_bytes.is_empty());
+        assert!(!a.tape.is_empty() && a.tape != b.tape);
+        let long: Vec<u8> = (0..MAX_RAW_BYTES + 10).map(|i| i as u8).collect();
+        assert_eq!(decode(&long).tape, &long[..MAX_RAW_BYTES]);
+    }
+
+    #[test]
+    fn runtime_tape_seeds_the_runtime() {
+        let input = explicit(0, &[]);
+        let other = GhostInput {
+            tape: vec![0x5a; 8],
+            ..input.clone()
+        };
+        let first = run_inner::<P>(input.clone());
+        assert_eq!(first, run_inner::<P>(input));
+        assert_ne!(first.1, run_inner::<P>(other).1);
+    }
+
+    /// A sender whose check keeps only the requested recipients in `keep`, and
+    /// that records the recipients of every send.
+    #[derive(Clone)]
+    struct Limited {
+        participants: Vec<PublicKeyOf<P>>,
+        keep: Vec<PublicKeyOf<P>>,
+        refuse_with_error: bool,
+        sent: Arc<Mutex<Vec<Vec<PublicKeyOf<P>>>>>,
+    }
+
+    struct LimitedChecked {
+        to: Vec<PublicKeyOf<P>>,
+        sent: Arc<Mutex<Vec<Vec<PublicKeyOf<P>>>>>,
+    }
+
+    impl Limited {
+        fn new(participants: &[PublicKeyOf<P>], keep: &[PublicKeyOf<P>]) -> Self {
+            Self {
+                participants: participants.to_vec(),
+                keep: keep.to_vec(),
+                refuse_with_error: false,
+                sent: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn sent(&self) -> Vec<Vec<PublicKeyOf<P>>> {
+            self.sent.lock().clone()
+        }
+    }
+
+    impl LimitedSender for Limited {
+        type PublicKey = PublicKeyOf<P>;
+        type Checked<'a> = LimitedChecked;
+
+        fn check(
+            &mut self,
+            recipients: Recipients<Self::PublicKey>,
+        ) -> Result<Self::Checked<'_>, SystemTime> {
+            let requested = match recipients {
+                Recipients::All => self.participants.clone(),
+                Recipients::Some(peers) => peers,
+                Recipients::One(peer) => vec![peer],
+            };
+            let to: Vec<_> = requested
+                .into_iter()
+                .filter(|peer| self.keep.contains(peer))
+                .collect();
+            if to.is_empty() && self.refuse_with_error {
+                return Err(SystemTime::UNIX_EPOCH);
+            }
+            Ok(LimitedChecked {
+                to,
+                sent: self.sent.clone(),
+            })
+        }
+    }
+
+    impl CheckedSender for LimitedChecked {
+        type PublicKey = PublicKeyOf<P>;
+
+        fn recipients(&self) -> Vec<Self::PublicKey> {
+            self.to.clone()
+        }
+
+        fn send(self, _: impl Into<IoBufs> + Send, _: bool) -> Unreliable<Feedback> {
+            self.sent.lock().push(self.to);
+            Unreliable::new(Feedback::Ok)
+        }
+    }
+
+    fn participants() -> Vec<PublicKeyOf<P>> {
+        deterministic::Runner::default().start(|mut context| async move {
+            <P as simplex::Simplex>::setup(&mut context, NAMESPACE, 4).0
+        })
+    }
+
+    #[test]
+    fn tee_copies_to_the_recipients_the_check_kept() {
+        let peers = participants();
+        let kept = vec![peers[1].clone(), peers[3].clone()];
+        let buf = IoBuf::from(vec![7u8; 4]);
+
+        // Free copy: both worlds send to the kept recipients.
+        let inner = Limited::new(&peers, &kept);
+        let copy = Limited::new(&peers, &peers);
+        let log: CopyLog = Arc::new(Mutex::new(Vec::new()));
+        let mut tee = Tee {
+            inner: inner.clone(),
+            copy: CopyTo::Free(copy.clone()),
+            log: log.clone(),
+        };
+        tee.check(Recipients::All)
+            .expect("part is kept")
+            .send(buf.clone(), false);
+        assert_eq!(inner.sent(), vec![kept.clone()]);
+        assert_eq!(copy.sent(), vec![kept.clone()]);
+        assert_eq!(log.lock().len(), 1);
+
+        // Held copy: the queued copy carries the kept recipients.
+        let inner = Limited::new(&peers, &kept);
+        let queue: Queue<PublicKeyOf<P>> = Arc::new(Mutex::new(Vec::new()));
+        let mut tee = Tee {
+            inner: inner.clone(),
+            copy: CopyTo::<Limited>::Held(queue.clone(), |_| 5),
+            log: Arc::new(Mutex::new(Vec::new())),
+        };
+        tee.check(Recipients::Some(peers.clone()))
+            .expect("part is kept")
+            .send(buf.clone(), true);
+        assert_eq!(inner.sent(), vec![kept.clone()]);
+        let held = queue.lock();
+        assert_eq!(held.len(), 1);
+        assert!(matches!(&held[0].to, Recipients::Some(to) if *to == kept));
+        assert_eq!(held[0].view, 5);
+        assert!(held[0].priority);
+    }
+
+    #[test]
+    fn tee_makes_no_copy_when_the_check_keeps_no_recipient() {
+        let peers = participants();
+        let buf = IoBuf::from(vec![7u8; 4]);
+        for refuse_with_error in [true, false] {
+            let inner = Limited {
+                refuse_with_error,
+                ..Limited::new(&peers, &[])
+            };
+            let copy = Limited::new(&peers, &peers);
+            let queue: Queue<PublicKeyOf<P>> = Arc::new(Mutex::new(Vec::new()));
+            let log: CopyLog = Arc::new(Mutex::new(Vec::new()));
+            let mut free = Tee {
+                inner: inner.clone(),
+                copy: CopyTo::Free(copy.clone()),
+                log: log.clone(),
+            };
+            let mut held = Tee {
+                inner: inner.clone(),
+                copy: CopyTo::<Limited>::Held(queue.clone(), |_| 1),
+                log: log.clone(),
+            };
+            for tee in [&mut free, &mut held] {
+                match tee.check(Recipients::All) {
+                    Ok(checked) => {
+                        assert!(!refuse_with_error);
+                        checked.send(buf.clone(), false);
+                    }
+                    Err(_) => assert!(refuse_with_error),
+                }
+            }
+            assert!(copy.sent().is_empty());
+            assert!(queue.lock().is_empty());
+            assert!(log.lock().is_empty());
+        }
+    }
+
+    /// Reach of the plan fields and of the base run over the corpus named by
+    /// `GHOST_CORPUS`, by input length. Prints one table; asserts nothing.
+    #[test]
+    #[ignore = "diagnostic: needs GHOST_CORPUS"]
+    fn corpus_reach() {
+        let dir = PathBuf::from(std::env::var(CORPUS_ENV).expect("GHOST_CORPUS is set"));
+        let mut rows: BTreeMap<usize, Vec<GhostInput>> = BTreeMap::new();
+        for entry in std::fs::read_dir(&dir).expect("corpus directory") {
+            let bytes = std::fs::read(entry.expect("entry").path()).expect("file");
+            rows.entry(bytes.len()).or_default().push(decode(&bytes));
+        }
+        println!(
+            "len files | ghost(0..3) silent free lead(0,10,20,40) ahead | partitions(C,S,A) configs containers terms"
+        );
+        for (len, inputs) in rows {
+            let mut ghosts = [0usize; 4];
+            let mut leads = [0usize; 4];
+            let (mut silent, mut free, mut ahead) = (0, 0, 0);
+            let mut partitions = [0usize; 3];
+            let mut configs = BTreeSet::new();
+            let mut containers = BTreeSet::new();
+            let mut terms = BTreeSet::new();
+            for input in &inputs {
+                ghosts[input.plan.ghost] += 1;
+                leads[LEAD_MS
+                    .iter()
+                    .position(|l| *l == input.plan.lead_ms)
+                    .unwrap()] += 1;
+                silent += usize::from(input.plan.silent);
+                free += usize::from(input.plan.free);
+                ahead += input.plan.ahead as usize;
+                partitions[match input.base.partition {
+                    Partition::Connected => 0,
+                    Partition::Static(_) => 1,
+                    Partition::Adaptive(_) => 2,
+                }] += 1;
+                configs.insert(format!("{:?}", input.base.configuration));
+                containers.insert(effective(input).required_containers);
+                terms.insert(input.base.term_length.get());
+            }
+            println!(
+                "{len} {} | {ghosts:?} {silent} {free} {leads:?} {ahead} | {partitions:?} {} {containers:?} {terms:?}",
+                inputs.len(),
+                configs.len(),
+            );
+        }
+    }
+}
