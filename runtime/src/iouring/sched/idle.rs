@@ -789,7 +789,7 @@ pub mod tests {
         engine::park::{Parker, tests::notifications},
         sched::{
             pool::{
-                KICK, Pool,
+                BUSY_SHARE, KICK, Pool,
                 tests::{pool, push, ready, task},
             },
             queue::CAPACITY,
@@ -1369,7 +1369,7 @@ pub mod tests {
         // Worker zero resumes with the claim's count, takes a share, and
         // returns the count before polling. The return is not the last.
         zero.finish_park();
-        pool.take(&mut r0).unwrap().discard();
+        pool.take(&mut r0, BUSY_SHARE).unwrap().discard();
         zero.leave_search();
         assert!(pool.idle().is_idle(1));
         assert!(!notified(&pool, 1));

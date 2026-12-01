@@ -153,12 +153,15 @@
 //! picks it tries the global queue if its run queue is empty and the global
 //! mirror is nonzero. Taking a share returns one runnable to poll next and
 //! queues the rest in the run queue, no more than it has room for and no more
-//! than would fill it to half. A pool worker that finds both queues empty after
-//! a service pass tries to steal before parking, or relies on workers already
-//! holding search counts when the search cap refuses it. Several workers can
-//! recheck the same queue. A thief polls the oldest runnable it stole next,
-//! ahead of both queues and outside the interval's count, and offers it to the
-//! global queue first if it must run callbacks or unwind before that poll.
+//! than would fill it to half. Before those limits, a worker whose run queue
+//! holds two or more runnables and whose interval is above 1 aims for at least
+//! [`BUSY_SHARE`](super::sched::pool::BUSY_SHARE). A pool worker that finds
+//! both queues empty after a service pass tries to steal before parking, or
+//! relies on workers already holding search counts when the search cap refuses
+//! it. Several workers can recheck the same queue. A thief polls the oldest
+//! runnable it stole next, ahead of both queues and outside the interval's
+//! count, and offers it to the global queue first if it must run callbacks or
+//! unwind before that poll.
 //!
 //! Before parking, the worker checks readiness again because polls and
 //! callbacks can produce more work. Pool workers coordinate through
@@ -414,7 +417,10 @@ impl Config {
     /// sooner at the cost of more synchronization. At 1, a busy worker checks
     /// the global queue before every pick and polls its own queued tasks only
     /// while the global queue is empty. A runnable a worker stole for its next
-    /// poll goes ahead of both queues and is not counted.
+    /// poll goes ahead of both queues and is not counted. At `u32::MAX`, a
+    /// worker whose run queue never empties takes from the global queue only
+    /// once every four billion or so picks, so global work can wait for
+    /// another worker to run dry.
     pub const fn with_global_queue_interval(mut self, interval: u32) -> Self {
         self.global_queue_interval = interval;
         self
@@ -1622,10 +1628,12 @@ impl Worker {
     /// Take the next runnable to poll, as `shift` picks it: a share of the
     /// pool's global queue every [`Config::with_global_queue_interval`] calls,
     /// otherwise the oldest runnable in this worker's run queue, otherwise a
-    /// share of the global queue. An empty global take falls back to the run
-    /// queue. A runnable a search stole for this pick comes first and is not
-    /// counted (see [`Shift::step`]). `shift` must be this pool worker's, and
-    /// the caller must hold no Local borrow.
+    /// share of the global queue. A take on an interval above 1 while the run
+    /// queue holds two or more runnables aims for at least
+    /// [`BUSY_SHARE`](super::sched::pool::BUSY_SHARE). An empty global take
+    /// falls back to the run queue. A runnable a search stole for this pick
+    /// comes first and is not counted (see [`Shift::step`]). `shift` must be
+    /// this pool worker's, and the caller must hold no Local borrow.
     // The drive loop is instantiated in the caller's crate, so the common case
     // is inlined there and the global queue sits behind a call.
     #[inline]

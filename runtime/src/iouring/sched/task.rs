@@ -2441,7 +2441,7 @@ mod loom_tests {
                 Look, Park, Searcher,
                 tests::{WakePoint, clear_wake_hooks, on_wake_point, search_then_look},
             },
-            pool::KICK,
+            pool::{BUSY_SHARE, KICK},
             queue::{CAPACITY, Push},
             queues::Ready,
         },
@@ -2593,7 +2593,7 @@ mod loom_tests {
                 return;
             }
             let seen = parker.observe();
-            let next = ready.pop().or_else(|| pool.take(ready));
+            let next = ready.pop().or_else(|| pool.take(ready, BUSY_SHARE));
             if let Some(runnable) = next {
                 searcher.leave_search();
                 complete(pool, set, runnable, completed, tasks);
@@ -2657,7 +2657,7 @@ mod loom_tests {
                 return;
             }
             let seen = parker.observe();
-            let next = ready.pop().or_else(|| pool.take(ready));
+            let next = ready.pop().or_else(|| pool.take(ready, BUSY_SHARE));
             if let Some(runnable) = next {
                 searcher.leave_search();
                 run(set, runnable);
@@ -3131,7 +3131,7 @@ mod loom_tests {
             // that return, ran a stolen task. Worker three can also take
             // the pushed task first and block in its poll instead, until
             // worker zero drains the backlog.
-            if let Some(blocking) = pool.take(&mut r1) {
+            if let Some(blocking) = pool.take(&mut r1, BUSY_SHARE) {
                 assert!(r1.is_empty());
                 complete(&pool, &set, blocking, &completed, tasks);
             }
@@ -3365,7 +3365,7 @@ mod loom_tests {
             // and returns the count. Worker two still holds one, so it is not
             // the last.
             zero.finish_park();
-            let first_zero = pool.take(&mut r0).unwrap();
+            let first_zero = pool.take(&mut r0, BUSY_SHARE).unwrap();
             zero.leave_search();
             assert!(r0.is_empty());
 
@@ -3373,7 +3373,7 @@ mod loom_tests {
             // and takes one runnable.
             assert_eq!(two.prepare_park(&r2), Park::Run);
             two.leave_search();
-            let first_two = pool.take(&mut r2).unwrap();
+            let first_two = pool.take(&mut r2, BUSY_SHARE).unwrap();
             assert!(r2.is_empty());
             drop((zero, two));
             reach(&gate, 2);
