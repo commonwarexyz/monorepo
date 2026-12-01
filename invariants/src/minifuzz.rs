@@ -167,7 +167,6 @@ use std::num::Saturating;
 const DIVISOR: usize = 1000;
 const ADD_BYTES_COEFFS: [Saturating<usize>; 3] =
     [Saturating(100), Saturating(1000), Saturating(8000)];
-const COPY_PORTION_NUMERATOR: usize = 50;
 
 /// The words that open a sample, where a test makes its first choices, such as which operation
 /// to run. Each steps by its own irrational fraction of its range from one sample to the next,
@@ -273,18 +272,6 @@ impl Sampler {
         *self = Self::new_with_buf(branch, buf)
     }
 
-    fn strategy_copy_portion(&mut self) {
-        let portion_size = (self.buf.len() * COPY_PORTION_NUMERATOR / DIVISOR).max(1);
-        let portion_size = portion_size.min(self.buf.len() / 2);
-        let Some(body) = self.buf.len().checked_sub(HEAD_BYTES + portion_size) else {
-            return;
-        };
-        let src_start = (self.rng.next_u32() as usize) % (self.buf.len() - portion_size + 1);
-        let dst_start = HEAD_BYTES + (self.rng.next_u32() as usize) % (body + 1);
-        self.buf
-            .copy_within(src_start..src_start + portion_size, dst_start);
-    }
-
     /// Picks a stretch of the sample past its head, of a length spread evenly over orders of
     /// magnitude. It is empty if the sample has nothing past its head.
     fn stretch(&mut self) -> std::ops::Range<usize> {
@@ -295,6 +282,29 @@ impl Sampler {
         let len = 1 + self.rng.next_u32() as usize % max;
         let start = HEAD_BYTES + self.rng.next_u32() as usize % (body + 2 - len);
         start..start + len
+    }
+
+    /// Copies onto a stretch from elsewhere in the sample, so that values that the two cover are
+    /// equal. They are only if they line up, which they do if the copy moves them by a multiple
+    /// of their size: it moves them by a multiple of a power of two.
+    fn copy(&mut self, stretch: std::ops::Range<usize>) {
+        let unit = 1 << (self.rng.next_u32() % 6);
+        let first = stretch.start % unit;
+        let Some(room) = self.buf.len().checked_sub(first + stretch.len()) else {
+            return;
+        };
+        // Every place a multiple of the unit away, but for the stretch itself.
+        let places = room / unit;
+        if places == 0 {
+            return;
+        }
+        let mut place = self.rng.next_u32() as usize % places;
+        if first + place * unit >= stretch.start {
+            place += 1;
+        }
+        let start = first + place * unit;
+        self.buf
+            .copy_within(start..start + stretch.len(), stretch.start);
     }
 
     /// Breaks a stretch into runs, and sets the bits of each run all to zero, all to one, or
@@ -342,14 +352,19 @@ impl Sampler {
         self.buf.resize(len, 0);
         self.rng.fill_bytes(&mut self.buf);
         self.write_head();
-        // Half of the samples stay random. The others are edited, once or more, to hold what
-        // random bytes seldom do.
-        while self.rng.next_u32() % 2 == 1 {
-            if self.rng.next_u32() % 2 == 1 {
-                self.strategy_copy_portion();
-            } else {
+        // Half of the samples stay random. The others are edited, four times on average, to hold
+        // what random bytes seldom do.
+        if self.rng.next_u32() % 2 == 1 {
+            loop {
                 let stretch = self.stretch();
-                self.saturate(stretch);
+                if self.rng.next_u32() % 2 == 1 {
+                    self.copy(stretch);
+                } else {
+                    self.saturate(stretch);
+                }
+                if self.rng.next_u32().is_multiple_of(4) {
+                    break;
+                }
             }
         }
         // The edits leave the head alone, so that it covers the first choices of a test. For
@@ -639,6 +654,49 @@ mod tests {
         assert!(
             found >= SEEDS * 3 / 4,
             "found with {found} of {SEEDS} seeds"
+        );
+    }
+
+    /// A set of intervals that merges those that overlap, but not those that only touch.
+    ///
+    /// It fails only when one interval ends where another starts, and random ends of 16 bits or
+    /// more all but never agree: what is measured is how often two of the values that a test
+    /// draws are equal.
+    #[test]
+    fn search_intervals() {
+        fn intervals<T: for<'a> Arbitrary<'a> + Ord + Copy>(
+            u: &mut Unstructured<'_>,
+        ) -> arbitrary::Result<()> {
+            let mut set: Vec<(T, T)> = Vec::new();
+            for _ in 0..u.int_in_range(1..=8)? {
+                let (a, b): (T, T) = u.arbitrary()?;
+                let (mut start, mut end) = (a.min(b), a.max(b));
+                if start == end {
+                    continue;
+                }
+                set.retain(|&(s, e)| {
+                    let apart = s >= end || start >= e;
+                    if !apart {
+                        start = start.min(s);
+                        end = end.max(e);
+                    }
+                    apart
+                });
+                set.push((start, end));
+                set.sort();
+            }
+            assert!(set.windows(2).all(|pair| pair[0].1 < pair[1].0));
+            Ok(())
+        }
+        let found = [
+            found(1024, intervals::<u8>),
+            found(1024, intervals::<u16>),
+            found(1024, intervals::<u32>),
+            found(1024, intervals::<u64>),
+        ];
+        assert!(
+            found.iter().all(|&found| found >= SEEDS * 3 / 4),
+            "found with {found:?} of {SEEDS} seeds"
         );
     }
 
