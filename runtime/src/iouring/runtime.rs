@@ -115,13 +115,16 @@
 //! peer stalled in a long poll (see [`super::sleep`]).
 //!
 //! A pool worker takes a share of the global queue every
-//! [`Config::with_global_queue_interval`] takes and whenever its own run queue
-//! is empty. Taking a share returns one runnable to poll next and queues the
-//! rest in the run queue, no more than it has room for and no more than would
-//! fill it to half. A pool worker that finds both queues empty after a service
-//! pass tries to steal before parking, or relies on workers already holding
-//! search counts when the search cap refuses it. Several workers can recheck
-//! the same queue.
+//! [`Config::with_global_queue_interval`] picks from its two queues and
+//! whenever its own run queue is empty. Taking a share returns one runnable to
+//! poll next and queues the rest in the run queue, no more than it has room for
+//! and no more than would fill it to half. A pool worker that finds both queues
+//! empty after a service pass tries to steal before parking, or relies on
+//! workers already holding search counts when the search cap refuses it.
+//! Several workers can recheck the same queue. A thief polls the oldest
+//! runnable it stole next, ahead of both queues and outside the interval's
+//! count, and offers it to the global queue first if it must run callbacks or
+//! unwind before that poll.
 //!
 //! Before parking, the worker checks readiness again because polls and
 //! callbacks can produce more work. Pool workers coordinate through
@@ -182,7 +185,7 @@
 
 use super::{
     driver::Driver,
-    idle::Searcher,
+    idle::{Look, Searcher},
     mailbox::{Mailbox, Message},
     park::Parker,
     pool::{MAX_WORKERS, Pool, Threads},
@@ -390,13 +393,15 @@ impl Config {
         self
     }
 
-    /// Set how often a busy pool worker looks at the global queue first: every
-    /// `interval`th poll. Defaults to 31.
+    /// Set how often a busy pool worker takes from the global queue before its
+    /// own run queue: every `interval`th time it picks a runnable from the two
+    /// queues. Defaults to 31.
     ///
     /// Must be nonzero. A smaller interval starts tasks in the global queue
     /// sooner at the cost of more synchronization. At 1, a busy worker checks
-    /// the global queue before every poll and polls its own queued tasks only
-    /// while the global queue is empty.
+    /// the global queue before every pick and polls its own queued tasks only
+    /// while the global queue is empty. A runnable a worker stole for its next
+    /// poll goes ahead of both queues and is not counted.
     pub const fn with_global_queue_interval(mut self, interval: u32) -> Self {
         self.global_queue_interval = interval;
         self
@@ -509,8 +514,8 @@ impl Config {
         self.worker_threads
     }
 
-    /// Return how often a busy pool worker looks at the global queue first:
-    /// every Nth poll.
+    /// Return how often a busy pool worker takes from the global queue before
+    /// its own run queue: every Nth pick from the two queues.
     pub const fn global_queue_interval(&self) -> u32 {
         self.global_queue_interval
     }
@@ -1644,6 +1649,11 @@ pub struct Worker {
     ///
     /// [`Wheel::bound`]: super::wheel::Wheel::bound
     backlog: bool,
+    /// The runnable this pool worker's last search stole for its next poll,
+    /// kept out of its run queue so that poll needs no pop. Only this worker
+    /// can reach it here, so a worker that must run user code before that poll
+    /// first offers it to the others through the global queue.
+    stolen: Option<Runnable>,
     /// False until kernel retirement and callback cleanup have finished.
     finished: bool,
 }
@@ -1672,6 +1682,7 @@ impl Worker {
             global_queue_interval,
             rescue_at: Instant::now(),
             backlog: false,
+            stolen: None,
             finished: false,
         };
         worker.scope = Some(Scope::install(local));
@@ -1733,7 +1744,25 @@ impl Worker {
         // outside it so root destruction can orphan operations or spawn more work.
         let result = catch_unwind(AssertUnwindSafe(|| {
             let root = build();
-            worker.drive(pin!(root), &root_waker)
+            let mut root = pin!(root);
+
+            // An unwind out of the drive loop can leave the runnable a steal
+            // kept for this pool worker's next poll, and destroys the root,
+            // whose destructor may wait for that runnable. This is the only
+            // place an unwinding worker offers it, before the root is
+            // destroyed. If worker zero has already closed the global queue,
+            // the offer discards it instead, since the task set closed first.
+            // A normal return holds none, since the drive loop polls it next
+            // or offers it before the callbacks that precede that poll.
+            match catch_unwind(AssertUnwindSafe(|| {
+                worker.drive(root.as_mut(), &root_waker)
+            })) {
+                Ok(output) => output,
+                Err(panic) => {
+                    worker.offer_stolen(&shared.pool);
+                    resume_unwind(panic)
+                }
+            }
         }));
         let output = match result {
             Ok(output) => output,
@@ -2145,8 +2174,10 @@ impl Worker {
     /// Take the next runnable to poll: a share of the pool's global queue every
     /// [`Config::with_global_queue_interval`] calls, otherwise the oldest
     /// runnable in this worker's run queue, otherwise a share of the global
-    /// queue. An empty global take falls back to the run queue. `pool` must be
-    /// this worker's pool, and the caller must hold no Local borrow.
+    /// queue. An empty global take falls back to the run queue. The drive loop
+    /// polls a runnable a steal kept for it without calling this, so that poll
+    /// is not counted. `pool` must be this worker's pool, and the caller must
+    /// hold no Local borrow.
     // The drive loop is instantiated in the caller's crate, so the common case
     // is inlined there and the global queue sits behind a call.
     #[inline]
@@ -2184,13 +2215,16 @@ impl Worker {
     /// Try to steal from the other run queues, then publish this worker idle
     /// and look once more. Returns whether to run again instead of waiting,
     /// because the search stole or observed work or a claim answered the last
-    /// look, even if that work is gone by the next turn. `searcher` must be
-    /// this worker's, with its run queue empty and Local unborrowed. A true
-    /// result leaves no publication but may hold a search count. A false result
-    /// leaves a live publication for the caller to end through
+    /// look, even if observed work is gone by the next turn. A runnable stolen
+    /// for the next poll is left in [`Self::stolen`]. `searcher` must be this
+    /// worker's, with its run queue empty and Local unborrowed. A true result
+    /// leaves no publication but may hold a search count. A false result leaves
+    /// a live publication for the caller to end through
     /// [`Searcher::finish_park`] once its wait or spin returns.
-    fn search_before_park(&self, searcher: &mut Searcher<'_>) -> bool {
-        if searcher.search(self.local.borrow_mut().ready_mut()) {
+    fn search_before_park(&mut self, searcher: &mut Searcher<'_>) -> bool {
+        let stolen = searcher.search(self.local.borrow_mut().ready_mut());
+        if stolen.is_some() {
+            self.stolen = stolen;
             return true;
         }
 
@@ -2201,8 +2235,14 @@ impl Worker {
             tests::ParkPoint::BeforeIdle,
         );
 
-        if searcher.publish_and_look(self.local.borrow_mut().ready_mut()) {
-            return true;
+        let look = searcher.publish_and_look(self.local.borrow_mut().ready_mut());
+        match look {
+            Look::Wait => {}
+            Look::Run => return true,
+            Look::Stole(runnable) => {
+                self.stolen = Some(runnable);
+                return true;
+            }
         }
 
         #[cfg(test)]
@@ -2213,6 +2253,20 @@ impl Worker {
         );
 
         false
+    }
+
+    /// Move the runnable a steal left for this worker's next poll, if any, into
+    /// the global queue, where the other workers can take it, so user code this
+    /// worker runs before that poll does not hide it. The push wakes a parked
+    /// worker if it claims one. Otherwise the runnable waits for a worker's
+    /// next global take. A closed queue hands it back, and it is discarded,
+    /// since the task set closed first and teardown clears its task.
+    fn offer_stolen(&mut self, pool: &Pool) {
+        if let Some(runnable) = self.stolen.take()
+            && let Err(runnable) = pool.push(runnable)
+        {
+            runnable.discard();
+        }
     }
 
     /// Drive tasks and one separately pinned root through bounded service turns.
@@ -2275,7 +2329,10 @@ impl Worker {
                 let slice_end = self.backlog.then(|| Instant::now() + BACKLOG_SLICE);
 
                 for _ in 0..BATCH_SIZE {
-                    let Some(runnable) = self.next_runnable(pool) else {
+                    // A runnable a search stole goes first, as only this
+                    // worker can poll it.
+                    let Some(runnable) = self.stolen.take().or_else(|| self.next_runnable(pool))
+                    else {
                         break;
                     };
 
@@ -2441,12 +2498,19 @@ impl Worker {
                 searcher.leave_search();
 
                 #[cfg(test)]
-                if !self.local.borrow().ready().is_empty() {
+                if self.stolen.is_some() || !self.local.borrow().ready().is_empty() {
                     tests::at_park(searcher.pool(), searcher.index(), tests::ParkPoint::Took);
                 }
 
                 if kernel_deferred && needs_kernel {
                     self.service(false);
+
+                    // The callbacks may wait for the stolen runnable, so offer
+                    // it to the other workers before they run.
+                    if !self.local.borrow().deferred.is_empty() {
+                        self.offer_stolen(&shared.pool);
+                    }
+
                     self.callbacks(None);
                 }
 
