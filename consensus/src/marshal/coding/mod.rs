@@ -867,6 +867,103 @@ mod tests {
         }
     }
 
+    /// A forward range below a history suffix follows a coded block's context parent only when the
+    /// block's parent field names the same block. A range that ends below a block naming two
+    /// parents fails with `InvalidParent` and does not yield the context parent.
+    #[test_traced("WARN")]
+    fn test_coding_range_ends_below_block_naming_two_parents() {
+        for linked in [true, false] {
+            let runner = deterministic::Runner::timed(Duration::from_secs(30));
+            runner.start(|mut context| async move {
+                let Fixture {
+                    participants,
+                    schemes,
+                    ..
+                } = bls12381_threshold_vrf::fixture::<V, _>(
+                    &mut context,
+                    NAMESPACE,
+                    NUM_VALIDATORS,
+                );
+                let (mailbox, resolver, _actor_handle) = start_coding_actor_with_recording(
+                    context.child("validator"),
+                    "range-two-parents",
+                    ConstantProvider::new(schemes[0].clone()),
+                    RecordingCodingBuffer::default(),
+                )
+                .await;
+
+                // The parent names genesis in both places. The child's context names the parent,
+                // and its parent field names the parent only when `linked`.
+                let coding_config = coding_config_for_participants(NUM_VALIDATORS as u16);
+                let genesis = genesis_block();
+                let parent_round = Round::new(Epoch::zero(), View::new(1));
+                let parent: TestCodedBlock = encode_block(
+                    make_coding_block(
+                        CodingCtx {
+                            round: parent_round,
+                            leader: participants[0].clone(),
+                            parent: (View::zero(), genesis_coding_commitment(&genesis)),
+                        },
+                        genesis.digest(),
+                        Height::new(1),
+                        100,
+                    ),
+                    coding_config,
+                );
+                let parent_field = if linked {
+                    parent.digest()
+                } else {
+                    Sha256::hash(&[b"not the context parent"])
+                };
+                let round = Round::new(Epoch::zero(), View::new(2));
+                let child: TestCodedBlock = encode_block(
+                    make_coding_block(
+                        CodingCtx {
+                            round,
+                            leader: participants[0].clone(),
+                            parent: (parent_round.view(), parent.commitment()),
+                        },
+                        parent_field,
+                        Height::new(2),
+                        200,
+                    ),
+                    coding_config,
+                );
+                assert!(mailbox.verified(parent_round, parent.clone()).await);
+                assert!(mailbox.verified(round, child.clone()).await);
+
+                // Read the height below the child from a suffix that holds only the child.
+                let history = History::suffix([child.commitment()]);
+                let source =
+                    mailbox.blocks_with_parent(child.height(), child.commitment(), history);
+                let mut range = source.range(parent.height()..=parent.height());
+                let read = range.next().await.expect("the range must yield once");
+
+                // A linked child leads the range to its parent. A child naming two parents ends
+                // it, and nothing is requested from peers in either case.
+                if linked {
+                    assert_eq!(read.unwrap().digest(), parent.digest());
+                } else {
+                    assert!(
+                        matches!(read, Err(crate::marshal::blocks::Error::InvalidParent)),
+                        "a block naming two parents must not lead the range to either"
+                    );
+                    assert_eq!(source.digest(parent.height()), None);
+                }
+                assert!(range.next().await.is_none());
+
+                // The child stays readable at its own height either way.
+                let mut range = source.range(child.height()..=child.height());
+                let read = range.next().await.expect("the range must yield once");
+                assert_eq!(read.unwrap().digest(), child.digest());
+                assert!(
+                    resolver.fetches().is_empty(),
+                    "linked={linked}: the range must request nothing from peers"
+                );
+            });
+        }
+    }
+
     /// An exact-commitment delivery reaches its subscriber even when the block's parent digest
     /// disagrees with its parent commitment. Block validation during verification owns that
     /// check.
@@ -1625,6 +1722,13 @@ mod tests {
     #[test_traced("WARN")]
     fn test_coding_hint_finalized_triggers_fetch() {
         harness::hint_finalized_triggers_fetch::<CodingHarness>();
+    }
+
+    /// Coding marshal streams selected blocks forward across finalized history, below an anchored
+    /// history, and below a suffix.
+    #[test_traced("WARN")]
+    fn test_coding_blocks_forward_range() {
+        harness::blocks_forward_range::<CodingHarness>();
     }
 
     #[test_traced("WARN")]
