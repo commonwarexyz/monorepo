@@ -368,9 +368,7 @@ where
         };
 
         // Reads take each retained diff entry's value from the operation chunks the journal batch
-        // collected when it was merkleized above (see [`MerkleizedBatch::value_at`]). The
-        // ancestors whose diffs this batch retains stayed alive in `live_ancestors` across that
-        // collection, so the chunks reach back at least to the oldest of them.
+        // collected when it was merkleized above (see [`MerkleizedBatch::value_at`]).
         if let Some(oldest) = live_ancestors.last() {
             let (base, _) = batch
                 .chunks()
