@@ -33,7 +33,7 @@ use crate::{
     qmdb::operation::Operation,
     translator::Translator,
 };
-use bytes::BufMut as _;
+use bytes::{BufMut as _, Bytes};
 use commonware_codec::Encode;
 use commonware_runtime::{
     Blob, Error as RuntimeError, Handle, IoBufMut, ReadOptions, Spawner, Storage, WriteOptions,
@@ -82,20 +82,11 @@ const STAGE_BYTES: usize = 8 * 1024;
 #[cfg(test)]
 const STAGE_BYTES: usize = 64;
 
-/// Bytes of records a build holds in memory across its buckets before they start writing theirs
-/// to the scratch blob. A build that never holds more creates no blob. The records are counted
-/// as they arrive, so the bound holds whatever size the keys are. A larger budget trades memory
-/// for scratch I/O: in benchmarks on a fast disk, a build that held every record in memory was
-/// 13% faster and used 42 GiB more. Small in tests so ordinary logs use a blob.
-#[cfg(not(test))]
-const MEMORY_BYTES: u64 = 64 << 20;
-#[cfg(test)]
-const MEMORY_BYTES: u64 = 1024;
-
 /// Bytes of records a bucket collects before it writes them to the scratch blob, once the build
-/// holds more than [MEMORY_BYTES]. A bucket with fewer keeps them in memory, so a build with many
-/// buckets holds up to this much for each. Small writes are costly: in benchmarks, a build that
-/// wrote 256 KiB at a time took 19% longer. Small in tests so ordinary logs write several times.
+/// holds more records than its record buffer allows. A bucket with fewer keeps them in memory, so
+/// a build with many buckets holds up to this much for each. Small writes are costly: in
+/// benchmarks, a build that wrote 256 KiB at a time took 19% longer. Small in tests so ordinary
+/// logs write several times.
 #[cfg(not(test))]
 const SPILL_BYTES: usize = 4 << 20;
 #[cfg(test)]
@@ -111,15 +102,18 @@ const READ_BYTES: usize = 512;
 /// Name of a build's blob in its scratch partition.
 const SCRATCH_BLOB: &[u8] = b"records";
 
-/// Bytes of records above which a bucket is sorted in pieces that are then merged, rather than
-/// all at once. Buckets of the expected size stay below it. A bucket exceeds it when keys crowd
-/// into few partitions or are rewritten many times. Small in tests so ordinary logs merge.
+/// Bytes of a bucket's records in the scratch blob above which the bucket is sorted in pieces
+/// that are then merged, rather than all at once. It bounds what a sorting task reads back, so
+/// the records a bucket still holds in memory do not count. Buckets of the expected size stay
+/// below it. A bucket exceeds it when keys crowd into few partitions or are rewritten many
+/// times. Small in tests so ordinary logs merge.
 #[cfg(not(test))]
 const MERGE_BYTES: usize = 256 << 20;
 #[cfg(test)]
 const MERGE_BYTES: usize = 6144;
 
-/// Bytes of records per piece of a bucket that is sorted in pieces. Small in tests so a merged
+/// Bytes of records per piece of a bucket that is sorted in pieces, and the most a bucket writes
+/// to the scratch blob as one run, so that a run fits in a piece. Small in tests so a merged
 /// bucket has several.
 #[cfg(not(test))]
 const PIECE_BYTES: usize = 128 << 20;
@@ -210,18 +204,54 @@ impl Layout {
         buf.extend_from_slice(key);
     }
 
+    /// Read the key length of the record at `at` in `data`. Returns the length and where the
+    /// record's tagged location starts.
+    fn key_len(data: &[u8], at: usize) -> (usize, usize) {
+        match data[at] {
+            u8::MAX => {
+                let len = u32::from_le_bytes(data[at + 1..at + 5].try_into().expect("4 bytes"));
+                (len as usize, at + 5)
+            }
+            len => (usize::from(len), at + 1),
+        }
+    }
+
     /// Read the record at `at` in `data`. Returns its tagged location, where its key starts and
     /// the key's length. The next record follows the key.
-    fn decode(&self, data: &[u8], mut at: usize) -> (Tagged, usize, usize) {
-        let mut len = data[at] as usize;
-        at += 1;
-        if len == u8::MAX as usize {
-            len = u32::from_le_bytes(data[at..at + 4].try_into().expect("4 bytes")) as usize;
-            at += 4;
-        }
+    fn decode(&self, data: &[u8], at: usize) -> (Tagged, usize, usize) {
+        let (len, at) = Self::key_len(data, at);
         let mut tagged = [0u8; 8];
         tagged[..self.loc_bytes].copy_from_slice(&data[at..at + self.loc_bytes]);
         (Tagged(u64::from_le_bytes(tagged)), at + self.loc_bytes, len)
+    }
+
+    /// The key of the record at `at` in `data`.
+    fn key<'a>(&self, data: &'a [u8], at: usize) -> &'a [u8] {
+        let (len, at) = Self::key_len(data, at);
+        &data[at + self.loc_bytes..][..len]
+    }
+
+    /// Split `data`, whole records, into ranges of whole records. A range holds at most `limit`
+    /// bytes, unless it is one record that is larger.
+    fn pieces(&self, data: &[u8], limit: usize) -> Vec<Range<usize>> {
+        let mut pieces = Vec::with_capacity(data.len() / limit + 1);
+        let mut start = 0;
+
+        // Records that fit one range are not walked.
+        if data.len() > limit {
+            let mut at = 0;
+            while at < data.len() {
+                let (_, key_at, key_len) = self.decode(data, at);
+                let next = key_at + key_len;
+                if next - start > limit && at > start {
+                    pieces.push(start..at);
+                    start = at;
+                }
+                at = next;
+            }
+        }
+        pieces.push(start..data.len());
+        pieces
     }
 }
 
@@ -240,35 +270,30 @@ struct Record {
     prefix: u64,
     /// The operation's tagged location, which orders a key's operations oldest first.
     tagged: Tagged,
-    /// Where the key starts in the bucket's records.
-    key_at: u32,
-    key_len: u32,
+    /// Where the record starts in the bucket's records. The key and its length are read from
+    /// there, so a bucket of any size can be sorted at once.
+    at: usize,
 }
 
 impl Record {
     /// The record's key in `data`, the records it was parsed from.
-    fn key<'a>(&self, data: &'a [u8]) -> &'a [u8] {
-        &data[self.key_at as usize..][..self.key_len as usize]
+    fn key<'a>(&self, data: &'a [u8], layout: Layout) -> &'a [u8] {
+        layout.key(data, self.at)
     }
 }
 
 /// Return the newest record of each key in `data`, records in any order, in ascending key order.
 fn sort_records(data: &[u8], layout: Layout) -> Vec<Record> {
-    assert!(
-        u32::try_from(data.len()).is_ok(),
-        "too many records to sort at once"
-    );
     let mut records = Vec::with_capacity(data.len() / layout.record_bytes + 1);
     let mut at = 0;
     while at < data.len() {
         let (tagged, key_at, key_len) = layout.decode(data, at);
-        at = key_at + key_len;
         records.push(Record {
-            prefix: key_prefix(&data[key_at..at]),
+            prefix: key_prefix(&data[key_at..key_at + key_len]),
             tagged,
-            key_at: key_at as u32,
-            key_len: key_len as u32,
+            at,
         });
+        at = key_at + key_len;
     }
 
     // Operations of one key end up adjacent, oldest first. Keys are compared in full, so keys
@@ -276,15 +301,15 @@ fn sort_records(data: &[u8], layout: Layout) -> Vec<Record> {
     records.sort_unstable_by(|a, b| {
         a.prefix
             .cmp(&b.prefix)
-            .then_with(|| a.key(data).cmp(b.key(data)))
+            .then_with(|| a.key(data, layout).cmp(b.key(data, layout)))
             .then_with(|| a.tagged.cmp(&b.tagged))
     });
     let mut kept = 0;
     for i in 0..records.len() {
         let record = records[i];
-        let newest = records
-            .get(i + 1)
-            .is_none_or(|next| next.prefix != record.prefix || next.key(data) != record.key(data));
+        let newest = records.get(i + 1).is_none_or(|next| {
+            next.prefix != record.prefix || next.key(data, layout) != record.key(data, layout)
+        });
         if newest {
             records[kept] = record;
             kept += 1;
@@ -318,18 +343,15 @@ where
 
     // Survivors are distinct keys in ascending order, and a partition's keys are contiguous in
     // that order, so each partition is loaded at once. A key's partition depends only on its
-    // first bytes, which the prefix holds.
-    let partition = |record: &Record| {
-        let prefix = record.prefix.to_be_bytes();
-        (layout.partition_of)(&prefix[..(record.key_len as usize).min(prefix.len())])
-    };
+    // first eight bytes, which the prefix holds, followed by zeros when the key is shorter.
+    let partition = |record: &Record| (layout.partition_of)(&record.prefix.to_be_bytes());
     let mut rest = records.as_slice();
     while let Some(first) = rest.first() {
         let first = partition(first);
         let (run, tail) = rest.split_at(rest.partition_point(|record| partition(record) == first));
         index.load(run.iter().map(|record| {
             (
-                record.key(data),
+                record.key(data, layout),
                 Location::new(layout.floor + record.tagged.offset()),
             )
         }));
@@ -517,8 +539,15 @@ const fn leading_runs(runs: &[(u64, usize)], limit: usize) -> usize {
 struct Buckets<B, R> {
     layout: Layout,
     buckets: Vec<Mutex<Bucket<R>>>,
-    /// Bytes of records the buckets hold in memory.
+    /// Bytes of records the buckets hold in memory, and of those a bucket is writing to the
+    /// scratch blob.
     held: AtomicU64,
+    /// Bytes of records the buckets hold in memory before they start writing theirs to the
+    /// scratch blob. A build that never holds more creates no blob. The records are counted as
+    /// they arrive, so the bound holds whatever size the keys are. A larger buffer trades memory
+    /// for scratch I/O: in benchmarks on a fast disk, a build that held every record in memory
+    /// was 13% faster and used 42 GiB more.
+    record_buffer: u64,
     /// Sets of empty staging buffers, one buffer per bucket, that decoders pass between them.
     spare: Mutex<Vec<Vec<Vec<u8>>>>,
 
@@ -537,8 +566,9 @@ impl<B: Blob, R> Buckets<B, R> {
     async fn write(
         &self,
         context: &impl Storage<Blob = B>,
-        records: Vec<u8>,
+        records: impl Into<Bytes> + Send,
     ) -> Result<(u64, usize), RuntimeError> {
+        let records = records.into();
         let blob = {
             let mut opened = self.blob.lock().await;
             match &*opened {
@@ -589,35 +619,39 @@ impl<B: Blob, R> Buckets<B, R> {
     }
 
     /// Move the records in `staged` into `bucket`, leaving `staged` empty. Once the build holds
-    /// more than [MEMORY_BYTES] of records in memory, a bucket that has collected enough of them
-    /// writes them to the scratch blob.
+    /// more records in memory than its record buffer allows, a bucket that has collected enough
+    /// of them writes them to the scratch blob.
     async fn append(
         &self,
         context: &impl Storage<Blob = B>,
         bucket: usize,
         staged: &mut Vec<u8>,
     ) -> Result<(), RuntimeError> {
-        let run = {
+        let records = {
             let mut bucket = self.buckets[bucket].lock();
             bucket.buf.extend_from_slice(staged);
             let added = staged.len() as u64;
             staged.clear();
             let held = self.held.fetch_add(added, Ordering::Relaxed) + added;
-            if held <= MEMORY_BYTES || bucket.buf.len() < SPILL_BYTES {
+            if held <= self.record_buffer || bucket.buf.len() < SPILL_BYTES {
                 return Ok(());
             }
-            self.held
-                .fetch_sub(bucket.buf.len() as u64, Ordering::Relaxed);
             core::mem::replace(
                 &mut bucket.buf,
                 Vec::with_capacity(SPILL_BYTES + STAGE_BYTES),
             )
         };
 
-        // Buckets are read back only after every decoder is done, so the run can be recorded
-        // once its write completes.
-        let run = self.write(context, run).await?;
-        self.buckets[bucket].lock().runs.push(run);
+        // The records are written a piece at a time, so a bucket that is sorted in pieces reads
+        // each run back whole. They count as held until they are written, so buckets go on
+        // writing while memory holds more than the record buffer allows. Buckets are read back
+        // only after every decoder is done, so a run can be recorded once its write completes.
+        let records = Bytes::from(records);
+        for piece in self.layout.pieces(&records, PIECE_BYTES) {
+            let run = self.write(context, records.slice(piece)).await?;
+            self.held.fetch_sub(run.1 as u64, Ordering::Relaxed);
+            self.buckets[bucket].lock().runs.push(run);
+        }
         Ok(())
     }
 
@@ -664,9 +698,9 @@ impl<B: Blob, R> Buckets<B, R> {
         Ok(Run::new(blocks))
     }
 
-    /// Insert the keys that survive a bucket too large to sort at once into `index`, where `buf`
-    /// and `runs` hold the bucket's records. Calls `activate` with each survivor's offset from
-    /// the floor and returns their number.
+    /// Insert the keys that survive a bucket into `index`, where `buf` and `runs` hold the
+    /// bucket's records and `runs` hold too many to read back at once. Calls `activate` with each
+    /// survivor's offset from the floor and returns their number.
     ///
     /// The records are sorted a piece at a time. Each piece keeps the newest record of each of
     /// its keys and returns to the scratch blob as a sorted run. Merging runs brings every
@@ -703,7 +737,7 @@ impl<B: Blob, R> Buckets<B, R> {
             self.read(piece, &mut data).await?;
             let mut run = RunWriter::default();
             for record in sort_records(&data, layout) {
-                self.push(context, &mut run, record.key(&data), record.tagged)
+                self.push(context, &mut run, record.key(&data, layout), record.tagged)
                     .await?;
             }
             sorted.push_back(self.finish(context, run).await?);
@@ -1080,13 +1114,15 @@ where
         }
         let (mut range, buf, runs) = buckets.take(bucket);
 
-        // A bucket's records can exceed what a narrow address space counts, and such a bucket
-        // is merged, so they are counted in 64 bits.
+        // The records a bucket keeps in the scratch blob can exceed what a narrow address space
+        // counts, and such a bucket is merged, so they are counted in 64 bits. The records it
+        // still holds in memory are sorted where they are, so they do not count against
+        // [MERGE_BYTES].
         let stored: u64 = runs.iter().map(|&(_, len)| len as u64).sum();
         let activate = |offset| active.set(offset);
         active_keys += if runs.is_empty() {
             load_bucket::<F, _>(&mut range, &buf, buckets.layout, activate)
-        } else if stored + buf.len() as u64 <= MERGE_BYTES as u64 {
+        } else if stored <= MERGE_BYTES as u64 {
             let mut data = buf;
             data.reserve_exact(stored as usize);
             buckets.read(&runs, &mut data).await?;
@@ -1149,7 +1185,7 @@ async fn close_scratch<B, R>(
 /// task. The order operations arrive in does not matter, because a key's operations are
 /// compared directly.
 ///
-/// Once a build holds more than [MEMORY_BYTES] of records, a bucket that has collected
+/// Once a build holds more than `init_record_buffer` bytes of records, a bucket that has collected
 /// [SPILL_BYTES] of them writes them to a blob of the `scratch` partition. Returns the number
 /// of active keys and the activity bitmap (see [Rebuild::build_index]).
 ///
@@ -1163,6 +1199,7 @@ async fn build<F, E, C, I, S>(
     log: &Arc<C>,
     init_concurrency: NonZeroUsize,
     init_buffer: NonZeroUsize,
+    init_record_buffer: NonZeroUsize,
     scratch: &str,
     scan: S,
 ) -> Result<(usize, BitMap), Error<F>>
@@ -1219,6 +1256,7 @@ where
             })
             .collect(),
         held: AtomicU64::new(0),
+        record_buffer: init_record_buffer.get() as u64,
         spare: Mutex::new(Vec::new()),
         scratch: scratch.to_string(),
         blob: AsyncMutex::new(None),
@@ -1329,6 +1367,9 @@ pub(super) trait Rebuild<F: Family>: Index<Value = Location<F>> + Sized {
     ///
     /// `init_buffer` sizes the replay read buffer (in bytes). `scratch` names a partition the
     /// build may keep temporary data in, which it removes before returning, including on error.
+    /// It starts writing records there once it holds more than `init_record_buffer` bytes of them
+    /// in memory.
+    #[allow(clippy::too_many_arguments)]
     fn build_index<E, C>(
         &mut self,
         context: E,
@@ -1336,6 +1377,7 @@ pub(super) trait Rebuild<F: Family>: Index<Value = Location<F>> + Sized {
         log: &Arc<C>,
         init_concurrency: NonZeroUsize,
         init_buffer: NonZeroUsize,
+        init_record_buffer: NonZeroUsize,
         scratch: &str,
     ) -> impl Future<Output = Result<(usize, BitMap), Error<F>>> + Send
     where
@@ -1353,6 +1395,7 @@ pub(super) trait Rebuild<F: Family>: Index<Value = Location<F>> + Sized {
         log: &Arc<C>,
         init_concurrency: NonZeroUsize,
         init_buffer: NonZeroUsize,
+        init_record_buffer: NonZeroUsize,
         scratch: &str,
         leaves: LeafSink<F, H>,
     ) -> impl Future<Output = Result<(usize, BitMap), Error<F>>> + Send
@@ -1381,6 +1424,7 @@ impl<F: Family, I: Partitioned<Value = Location<F>>> Rebuild<F> for I {
         log: &Arc<C>,
         init_concurrency: NonZeroUsize,
         init_buffer: NonZeroUsize,
+        init_record_buffer: NonZeroUsize,
         scratch: &str,
     ) -> Result<(usize, BitMap), Error<F>>
     where
@@ -1394,6 +1438,7 @@ impl<F: Family, I: Partitioned<Value = Location<F>>> Rebuild<F> for I {
             log,
             init_concurrency,
             init_buffer,
+            init_record_buffer,
             scratch,
             IndexOnly,
         )
@@ -1407,6 +1452,7 @@ impl<F: Family, I: Partitioned<Value = Location<F>>> Rebuild<F> for I {
         log: &Arc<C>,
         init_concurrency: NonZeroUsize,
         init_buffer: NonZeroUsize,
+        init_record_buffer: NonZeroUsize,
         scratch: &str,
         leaves: LeafSink<F, H>,
     ) -> Result<(usize, BitMap), Error<F>>
@@ -1422,6 +1468,7 @@ impl<F: Family, I: Partitioned<Value = Location<F>>> Rebuild<F> for I {
             log,
             init_concurrency,
             init_buffer,
+            init_record_buffer,
             scratch,
             leaves,
         )
@@ -1451,6 +1498,9 @@ mod tests {
     };
     use rand::RngExt as _;
     use std::collections::HashMap;
+
+    /// A record buffer small enough that ordinary logs write records to scratch.
+    const RECORD_BUFFER: NonZeroUsize = NZUsize!(1024);
 
     /// An operation of a log held in memory.
     #[derive(Clone)]
@@ -1648,16 +1698,32 @@ mod tests {
         Log,
     }
 
-    /// Build `index` from `log`, starting at `floor`, on `tasks` tasks, and check the index, the
-    /// active-key count and the activity bitmap against the operations applied in order. A build
-    /// that replays the whole log must also pass every chunk on once, in order.
+    /// [check_build_with] the [RECORD_BUFFER].
     async fn check_build<I>(
+        context: deterministic::Context,
+        index: I,
+        log: Vec<TestOp>,
+        floor: u64,
+        tasks: usize,
+        replay: Replay,
+    ) where
+        I: Partitioned + Index<Value = Location<mmr::Family>>,
+    {
+        check_build_with(context, index, log, floor, tasks, replay, RECORD_BUFFER).await;
+    }
+
+    /// Build `index` from `log`, starting at `floor`, on `tasks` tasks that hold up to
+    /// `record_buffer` bytes of records in memory, and check the index, the active-key count and
+    /// the activity bitmap against the operations applied in order. A build that replays the
+    /// whole log must also pass every chunk on once, in order.
+    async fn check_build_with<I>(
         context: deterministic::Context,
         mut index: I,
         log: Vec<TestOp>,
         floor: u64,
         tasks: usize,
         replay: Replay,
+        record_buffer: NonZeroUsize,
     ) where
         I: Partitioned + Index<Value = Location<mmr::Family>>,
     {
@@ -1688,6 +1754,7 @@ mod tests {
                     &log,
                     tasks,
                     buffer,
+                    record_buffer,
                     "scratch",
                     scan,
                 )
@@ -1706,6 +1773,7 @@ mod tests {
                     &log,
                     tasks,
                     buffer,
+                    record_buffer,
                     "scratch",
                     scan,
                 )
@@ -1931,6 +1999,7 @@ mod tests {
                 },
                 buckets: Vec::new(),
                 held: AtomicU64::new(0),
+                record_buffer: 0,
                 spare: Default::default(),
                 scratch: "scratch".to_string(),
                 blob: Default::default(),
@@ -1984,12 +2053,267 @@ mod tests {
                     &Arc::new(MemoryLog(log.clone())),
                     NonZeroUsize::MIN,
                     NZUsize!(1024),
+                    RECORD_BUFFER,
                     "scratch",
                     IndexOnly,
                 )
                 .await;
                 assert!(matches!(result, Err(Error::Runtime(_))));
                 context.storage_fault_config().write().write_rate = None;
+            }
+        });
+    }
+
+    #[test]
+    fn test_build_within_record_buffer_writes_no_scratch() {
+        // A build that cannot write to scratch succeeds only when its record buffer holds every
+        // record, because only then does it write nothing there.
+        deterministic::Runner::default().start(|context| async move {
+            let ops = test_log(4000, |rng| vec![rng.random(); 32]);
+            context.storage_fault_config().write().write_rate = Some(deterministic::WriteConfig {
+                failure_rate: probability!(1.0),
+                retention_rate: probability!(0.0),
+                mode: deterministic::PartialWriteMode::Prefix,
+            });
+            for (record_buffer, fits) in [(NZUsize!(1 << 20), true), (RECORD_BUFFER, false)] {
+                let context = context.child("case").with_attribute("fits", fits);
+                let mut index =
+                    partitioned::unordered::Index::<_, _, 1>::new(context.child("index"), EightCap);
+                let result = build(
+                    &mut index,
+                    context.child("build"),
+                    Location::<mmr::Family>::new(0),
+                    &Arc::new(MemoryLog(ops.clone())),
+                    NZUsize!(3),
+                    NZUsize!(1024),
+                    record_buffer,
+                    "scratch",
+                    IndexOnly,
+                )
+                .await;
+                if fits {
+                    let (active_keys, _) = result.unwrap();
+                    assert!(active_keys > 0);
+                    assert_eq!(index.items(), active_keys);
+                } else {
+                    assert!(matches!(result, Err(Error::Runtime(_))));
+                }
+                assert!(matches!(
+                    context.scan("scratch").await,
+                    Err(RuntimeError::PartitionMissing(_))
+                ));
+            }
+            context.storage_fault_config().write().write_rate = None;
+        });
+    }
+
+    #[test]
+    fn test_build_sorts_one_bucket_in_memory() {
+        // An unpartitioned index has one bucket, however many records the build replays. A build
+        // that holds them all in memory sorts them at once and writes nothing to scratch, which
+        // a build that cannot write shows by succeeding.
+        deterministic::Runner::default().start(|context| async move {
+            let ops = test_log(4000, |rng| vec![rng.random(); 32]);
+            context.storage_fault_config().write().write_rate = Some(deterministic::WriteConfig {
+                failure_rate: probability!(1.0),
+                retention_rate: probability!(0.0),
+                mode: deterministic::PartialWriteMode::Prefix,
+            });
+            let mut index = unordered::Index::new(context.child("index"), EightCap);
+            let (active_keys, _) = build(
+                &mut index,
+                context.child("build"),
+                Location::<mmr::Family>::new(0),
+                &Arc::new(MemoryLog(ops)),
+                NZUsize!(3),
+                NZUsize!(1024),
+                NZUsize!(1 << 20),
+                "scratch",
+                IndexOnly,
+            )
+            .await
+            .unwrap();
+            context.storage_fault_config().write().write_rate = None;
+            assert!(active_keys > 0);
+            assert_eq!(index.items(), active_keys);
+        });
+    }
+
+    #[test]
+    fn test_build_overflows_large_record_buffer() {
+        // One bucket that fills a record buffer larger than a piece writes it out as several
+        // runs and goes on. The build then sorts the runs in pieces, the last of them with the
+        // records still in memory.
+        deterministic::Runner::default().start(|context| async move {
+            for tasks in [1, 3] {
+                let context = context.child("case").with_attribute("tasks", tasks);
+                check_build_with(
+                    context.child("build"),
+                    unordered::Index::new(context.child("index"), EightCap),
+                    test_log(4000, |rng| vec![rng.random(); 32]),
+                    0,
+                    tasks,
+                    Replay::Floor,
+                    NZUsize!(10 * PIECE_BYTES),
+                )
+                .await;
+            }
+        });
+    }
+
+    /// One empty bucket of a build whose records go to the `scratch` partition once it holds more
+    /// than `record_buffer` bytes of them.
+    fn one_bucket<B, R>(layout: Layout, record_buffer: u64, range: Option<R>) -> Buckets<B, R> {
+        Buckets {
+            layout,
+            buckets: vec![Mutex::new(Bucket {
+                buf: Vec::new(),
+                runs: Vec::new(),
+                range,
+            })],
+            held: AtomicU64::new(0),
+            record_buffer,
+            spare: Default::default(),
+            scratch: "scratch".to_string(),
+            blob: Default::default(),
+            end: AtomicU64::new(0),
+        }
+    }
+
+    /// A layout that puts every key in one partition, and records of uneven sizes that fill
+    /// several pieces.
+    fn several_pieces() -> (Layout, Vec<u8>) {
+        let layout = Layout {
+            partition_of: |_| 0,
+            per_bucket: 1,
+            floor: 0,
+            loc_bytes: 2,
+            record_bytes: 24,
+        };
+        let mut rng = test_rng();
+        let mut records = Vec::new();
+        let mut loc = 0;
+        while records.len() <= 5 * PIECE_BYTES {
+            let key = vec![rng.random::<u8>(); rng.random_range(0..40)];
+            layout.encode(&mut records, &key, layout.tag(loc, false));
+            loc += 1;
+        }
+        (layout, records)
+    }
+
+    #[test]
+    fn test_spilled_records_stay_held_until_written() {
+        // Records a bucket is writing to scratch still count against the record buffer, so the
+        // build goes on writing while they are in memory. The write here waits to open the blob,
+        // which lets the count be read while the records are on their way out.
+        deterministic::Runner::default().start(|context| async move {
+            let storage = SlowOpen(context.child("storage"));
+            let (layout, mut staged) = several_pieces();
+            let appended = staged.len() as u64;
+            let buckets = one_bucket::<_, ()>(layout, PIECE_BYTES as u64, None);
+            let (written, held) = futures::join!(buckets.append(&storage, 0, &mut staged), async {
+                buckets.held.load(Ordering::Relaxed)
+            },);
+            written.unwrap();
+            assert_eq!(held, appended);
+            assert_eq!(buckets.held.load(Ordering::Relaxed), 0);
+        });
+    }
+
+    #[test]
+    fn test_large_spill_is_written_in_pieces() {
+        // A bucket that holds more than a piece when the build runs out of room writes its
+        // records as several runs, each of whole records and no larger than a piece.
+        deterministic::Runner::default().start(|context| async move {
+            let (layout, appended) = several_pieces();
+            let buckets = one_bucket::<_, ()>(layout, PIECE_BYTES as u64, None);
+            buckets
+                .append(&context, 0, &mut appended.clone())
+                .await
+                .unwrap();
+            let runs = buckets.buckets[0].lock().runs.clone();
+            assert!(buckets.buckets[0].lock().buf.is_empty());
+            assert!(runs.len() > 1);
+
+            // The runs hold the appended records in order, and each ends where a record ends.
+            let mut written = Vec::new();
+            for run in &runs {
+                assert!(run.1 <= PIECE_BYTES);
+                let mut data = Vec::new();
+                buckets
+                    .read(core::slice::from_ref(run), &mut data)
+                    .await
+                    .unwrap();
+                let mut at = 0;
+                while at < data.len() {
+                    let (_, key_at, key_len) = layout.decode(&data, at);
+                    at = key_at + key_len;
+                }
+                assert_eq!(at, data.len());
+                written.extend_from_slice(&data);
+            }
+            assert_eq!(written, appended);
+        });
+    }
+
+    #[test]
+    fn test_bucket_mostly_in_memory_sorts_at_once() {
+        // A bucket is sorted at once when it reads little back from scratch, however many records
+        // it still holds in memory. Sorting it in pieces would write sorted runs to scratch.
+        deterministic::Runner::default().start(|context| async move {
+            type TestIndex = unordered::Index<EightCap, Location<mmr::Family>>;
+            let mut index = TestIndex::new(context.child("index"), EightCap);
+            let layout = Layout {
+                partition_of: <TestIndex as Partitioned>::partition_of,
+                per_bucket: 1,
+                floor: 0,
+                loc_bytes: 2,
+                record_bytes: 11,
+            };
+            let buckets = one_bucket(layout, u64::MAX, Some(index.new_range(0, 1)));
+
+            // Keep more records in memory than a bucket reads back to sort at once, and write a
+            // few to scratch.
+            let (mut held, mut stored) = (Vec::new(), Vec::new());
+            let mut ops = 0u64;
+            while held.len() <= 2 * MERGE_BYTES {
+                let records = if ops.is_multiple_of(64) {
+                    &mut stored
+                } else {
+                    &mut held
+                };
+                layout.encode(records, &ops.to_be_bytes(), layout.tag(ops, false));
+                ops += 1;
+            }
+            let run = buckets.write(&context, stored).await.unwrap();
+            assert!(run.1 <= MERGE_BYTES);
+            {
+                let mut bucket = buckets.buckets[0].lock();
+                bucket.buf = held;
+                bucket.runs.push(run);
+            }
+
+            let active = Atomic::zeroes(ops);
+            let (filled, active_keys) = sort_and_load::<mmr::Family, _, _>(
+                &context,
+                &buckets,
+                &AtomicUsize::new(0),
+                &active,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                buckets.end.load(Ordering::Relaxed),
+                run.1 as u64,
+                "the bucket must not write sorted runs"
+            );
+            assert_eq!(active_keys as u64, ops);
+            for range in filled {
+                index.install_range(range);
+            }
+            assert_eq!(index.items() as u64, ops);
+            for key in [0, ops / 2, ops - 1] {
+                assert!(index.get(&key.to_be_bytes()).any(|loc| **loc == key));
             }
         });
     }
@@ -2018,6 +2342,7 @@ mod tests {
                     &log,
                     NZUsize!(tasks),
                     NZUsize!(1024),
+                    RECORD_BUFFER,
                     "scratch",
                     scan,
                 )
@@ -2065,6 +2390,7 @@ mod tests {
                     &Arc::new(MemoryLog(ops.clone())),
                     NZUsize!(tasks),
                     NZUsize!(1024),
+                    RECORD_BUFFER,
                     "scratch",
                     IndexOnly,
                 )
@@ -2165,6 +2491,7 @@ mod tests {
                             &log,
                             NZUsize!(3),
                             NZUsize!(1024),
+                            RECORD_BUFFER,
                             "scratch",
                             scan,
                         )
@@ -2267,6 +2594,7 @@ mod tests {
                     &log,
                     NZUsize!(tasks),
                     NZUsize!(1024),
+                    RECORD_BUFFER,
                     "scratch",
                     IndexOnly,
                 )

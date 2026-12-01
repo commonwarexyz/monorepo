@@ -44,7 +44,8 @@ pub(crate) trait Partitioned: Unordered {
     fn partition_count(&self) -> usize;
 
     /// The partition index that holds `key`. It depends on no more than the key's first eight
-    /// bytes and never decreases as keys ascend.
+    /// bytes, takes a shorter key as if zero bytes followed it, and never decreases as keys
+    /// ascend.
     fn partition_of(key: &[u8]) -> usize;
 
     /// Create a [Self::Range] covering partitions `[offset, offset + count)`.
@@ -97,6 +98,25 @@ pub(crate) fn partition_index_and_sub_key<const P: usize>(key: &[u8]) -> (usize,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A key shorter than the prefix lands in the partition of the key with zero bytes after it.
+    #[test]
+    fn test_partitioned_short_key_as_zero_padded() {
+        fn check<const P: usize>() {
+            for len in 0..=P {
+                let key = vec![0xAB; len];
+                let mut padded = [0u8; 8];
+                padded[..len].copy_from_slice(&key);
+                assert_eq!(
+                    partition_index_and_sub_key::<P>(&key).0,
+                    partition_index_and_sub_key::<P>(&padded).0,
+                );
+            }
+        }
+        check::<1>();
+        check::<2>();
+        check::<3>();
+    }
 
     #[test]
     fn test_partitioned_prefix_length_1() {

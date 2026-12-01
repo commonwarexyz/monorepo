@@ -55,6 +55,11 @@ pub struct Config<T: Translator, C, S: Strategy> {
     /// used for anything else.
     pub init_scratch_partition: String,
 
+    /// Size (in bytes) of the operation records init holds in memory while it rebuilds the index.
+    /// Once it holds more, it starts writing them to `init_scratch_partition`. A larger buffer
+    /// trades memory for scratch I/O.
+    pub init_record_buffer: NonZeroUsize,
+
     /// Size (in bytes) of the read buffer used to replay the log during init.
     pub init_buffer: NonZeroUsize,
 
@@ -458,6 +463,7 @@ where
                 &log,
                 cfg.init_concurrency,
                 cfg.init_buffer,
+                cfg.init_record_buffer,
                 &cfg.init_scratch_partition,
             )
             .await?;
@@ -875,6 +881,7 @@ mod test {
             },
             translator: TwoCap,
             init_scratch_partition: "journal-scratch".into(),
+            init_record_buffer: NZUsize!(1024),
             init_buffer: NZUsize!(1 << 21),
             strategy: Sequential,
             init_concurrency: NZUsize!(1),
@@ -1168,6 +1175,7 @@ mod test {
             },
             translator: TwoCap,
             init_scratch_partition: format!("scratch-{suffix}"),
+            init_record_buffer: NZUsize!(1024),
             init_buffer: NZUsize!(1 << 21),
             strategy: Sequential,
             init_concurrency: NZUsize!(1),
@@ -2448,6 +2456,7 @@ mod test {
                 },
                 translator: TwoCap,
                 init_scratch_partition: "journal-scratch".into(),
+                init_record_buffer: NZUsize!(1024),
                 init_buffer: NZUsize!(1 << 21),
                 strategy: Sequential,
                 init_concurrency: NZUsize!(1),
@@ -2504,6 +2513,7 @@ mod test {
             },
             translator: OneCap,
             init_scratch_partition: format!("{partition}-scratch"),
+            init_record_buffer: NZUsize!(1024),
             init_buffer: NZUsize!(1 << 21),
             strategy: Sequential,
             init_concurrency: NZUsize!(1),
@@ -2657,6 +2667,7 @@ mod test {
                     log: cfg.log,
                     translator: CountingTranslator(lookups.clone()),
                     init_scratch_partition: cfg.init_scratch_partition,
+                    init_record_buffer: cfg.init_record_buffer,
                     init_buffer: cfg.init_buffer,
                     strategy: cfg.strategy,
                     init_concurrency: cfg.init_concurrency,

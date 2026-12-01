@@ -160,6 +160,7 @@ mod test {
                 grafted_metadata_partition: base.grafted_metadata_partition.clone(),
                 translator: TwoCap,
                 init_scratch_partition: base.init_scratch_partition.clone(),
+                init_record_buffer: base.init_record_buffer,
                 init_buffer: base.init_buffer,
                 init_concurrency: NZUsize!(2),
             };

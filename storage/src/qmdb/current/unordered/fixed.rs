@@ -622,6 +622,7 @@ pub mod test {
                 grafted_metadata_partition: "rebranch-current-metadata".into(),
                 translator: TwoCap,
                 init_scratch_partition: "rebranch-ops-journal-scratch".into(),
+                init_record_buffer: NZUsize!(1024),
                 init_buffer: NZUsize!(1 << 16),
                 init_concurrency: NZUsize!(2),
             }

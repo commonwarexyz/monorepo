@@ -171,6 +171,7 @@ fn fuzz_family<F: MerkleFamily>(data: &FuzzInput, suffix: &str) {
                 },
                 translator: EightCap,
                 init_scratch_partition: format!("test-qmdb-scratch-{suffix}"),
+                init_record_buffer: NZUsize!(64 << 20),
                 init_buffer: NZUsize!(1 << 21),
                 init_concurrency: NZUsize!(2),
             };

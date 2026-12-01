@@ -161,6 +161,7 @@ fn fuzz_family<F: Graftable>(data: &FuzzInput, suffix: &str) {
             grafted_metadata_partition: format!("fuzz-current-{suffix}-grafted-merkle-metadata"),
             translator: TwoCap,
             init_scratch_partition: format!("fuzz-current-{suffix}-log-journal-scratch"),
+            init_record_buffer: NZUsize!(64 << 20),
             init_buffer: NZUsize!(1 << 21),
             init_concurrency: NZUsize!(2),
         };

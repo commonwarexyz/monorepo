@@ -586,6 +586,7 @@ where
         shared_bitmap: Option<Arc<Shared<N>>>,
         init_concurrency: NonZeroUsize,
         init_buffer: NonZeroUsize,
+        init_record_buffer: NonZeroUsize,
         scratch_partition: &str,
         metrics: Metrics<E>,
     ) -> Result<Self, crate::qmdb::Error<F>>
@@ -614,6 +615,7 @@ where
                     &log,
                     init_concurrency,
                     init_buffer,
+                    init_record_buffer,
                     scratch_partition,
                 )
                 .await?;
