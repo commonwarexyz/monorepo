@@ -361,10 +361,9 @@ where
         let db = chain::merkleizable(db, db.commitment(), boundary, ancestors.iter().copied())?;
         let start_floor = self.floor(&*db);
 
-        // The Commit follows the appends. Reserving its slot exactly keeps a full vector from
-        // doubling for one operation.
+        // Build operations: one Append per value, then Commit.
         let mut ops = self.appends;
-        ops.reserve_exact(1);
+        ops.reserve_exact(1); // Keeps a full vector from doubling to fit the Commit.
         ops.push(Operation::Commit(metadata, inactivity_floor));
 
         let total_size = self.base.size + ops.len() as u64;
