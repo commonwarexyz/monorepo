@@ -49,6 +49,27 @@
 //! consider the *invariants* you want your code to satisfy. This both helps in
 //! understanding and implementing your code, but also in more effectively testing
 //! it.
+//!
+//! # How samples are drawn
+//!
+//! A test reads its input from a sample of bytes, and what a search finds follows from how those
+//! bytes are chosen:
+//!
+//! - The first case gets a long sample. After that, a sample is as long as the most that a case
+//!   has read. A case reads zeros past the end of its sample, so one that reads to the end is run
+//!   again on the same sample, extended. A test that always reads to the end, taking the length
+//!   of its input as its size, gets lengths spread over orders of magnitude instead.
+//! - Every sample is drawn afresh, and half are left random. The others are edited to hold what
+//!   random bytes seldom do: runs of zero bits and of one bits, which put values at the ends of
+//!   their range, runs of odd bytes, which make collections long, and copies of one stretch onto
+//!   another, which make values equal.
+//! - The first 8 bytes of a sample are not random. They step through their range from one
+//!   sample to the next, so that the first choices a test makes, such as which operation to run,
+//!   have each been made within a few times as many cases as there are choices.
+//!
+//! A sample is made without knowing the ranges that its bytes will be read into. A value drawn
+//! with `int_in_range` therefore takes the lowest value of its range often, but the highest
+//! often only if the range spans a power of two.
 
 use arbitrary::Unstructured;
 use commonware_formatting::from_hex;
