@@ -52,6 +52,13 @@ pub struct Limits {
 /// Chooses how a batch advances its inactivity floor.
 ///
 /// [`Proportional`] is the policy for batches that need no custom rule.
+///
+/// The policy's limits and decisions are part of the batch: they select the operations the walk
+/// appends and the floor the commit records, and so the root. Replicas that must reach the same
+/// root must run the same policy with the same state. State that a replica reads locally, such as
+/// its clock or its configuration, makes the roots of replicas diverge on the same writes. Derive
+/// the policy's state only from data that all replicas agree on, such as the height of the block
+/// that the batch executes.
 pub trait Policy<F: Family, K, V> {
     /// Whether [`decide`](Self::decide) may evict an entry.
     ///
