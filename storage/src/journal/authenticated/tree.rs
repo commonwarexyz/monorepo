@@ -370,8 +370,7 @@ impl<F: Family, H: Hasher<F>> ChunkHasher<F, H> {
         }
         let (start, height, min_height) = (self.chunk.start, self.height, self.min_height);
 
-        // The tree's peaks at the subtree's end that lie in it below `min_height`. A tree has at
-        // most `MAX_PINNED_NODES` peaks.
+        // The tree's peaks at the subtree's end that lie in it below `min_height`.
         let end = F::location_to_position(Location::new(self.chunk.end));
         let mut low_peaks = [(Position::<F>::default(), 0); merkle::MAX_PINNED_NODES];
         let mut count = 0;
@@ -852,7 +851,7 @@ impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
         })?;
 
         // Move `mem` to the new end without its leaves. It needs only the peaks there, and those
-        // born before `initial` are already in it. A tip has at most `MAX_PINNED_NODES` peaks.
+        // born before `initial` are already in it.
         let mut peaks = [(Position::<F>::default(), D::EMPTY); merkle::MAX_PINNED_NODES];
         let mut count = 0;
         for pos in F::nodes_to_pin(leaves).filter(|&pos| pos >= initial) {
@@ -927,9 +926,8 @@ impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
             self.resident.extend(end, node)?;
         }
 
-        // Pin the new tip's peaks alongside peaks from earlier published states. Batches retain
-        // the appended nodes needed to prove intermediate states. A tip has at most
-        // `MAX_PINNED_NODES` peaks.
+        // Pin the peaks at the new end alongside peaks from earlier published states. Batches
+        // retain the appended nodes needed to prove intermediate states.
         let leaves = Location::try_from(end)?;
         let mut peaks = [(Position::<F>::default(), D::EMPTY); merkle::MAX_PINNED_NODES];
         let mut count = 0;
