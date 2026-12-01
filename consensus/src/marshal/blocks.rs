@@ -3,7 +3,7 @@
 use super::core::{Mailbox, Variant};
 use crate::{Block, Heightable, History, types::Height};
 use commonware_cryptography::{Digested, Digestible, certificate::Scheme};
-use commonware_utils::sync::Mutex;
+use commonware_utils::{channel::oneshot, sync::Mutex};
 use futures::{
     FutureExt as _, Stream,
     future::{BoxFuture, WeakShared},
@@ -33,6 +33,11 @@ trait Source<B: Block>: Send + Sync {
         self: Arc<Self>,
         height: Height,
     ) -> BoxFuture<'static, Result<Option<B::Digest>, Error>>;
+
+    /// Registers forward demand for the part of `heights` whose commitments the source holds.
+    /// Dropping the returned receiver releases the demand. Returns `None` when the source holds
+    /// no commitment in `heights` or serves no such demand.
+    fn prefetch(&self, heights: RangeInclusive<Height>) -> Option<oneshot::Receiver<()>>;
 }
 
 /// Adapts the callback constructor to a branch source.
@@ -71,6 +76,10 @@ where
     ) -> BoxFuture<'static, Result<Option<B::Digest>, Error>> {
         let digest = self.digest(height);
         Box::pin(async move { Ok(digest) })
+    }
+
+    fn prefetch(&self, _heights: RangeInclusive<Height>) -> Option<oneshot::Receiver<()>> {
+        None
     }
 }
 
@@ -197,6 +206,13 @@ impl<S: Scheme, V: Variant> Mailbox<S, V> {
     /// that is not finalized, or return the finalized block at a height the branch does not pass
     /// through. A range that reaches the misplaced commitment fails its height check. Such a
     /// block fails its own certification, so nothing built on it can finalize.
+    ///
+    /// A polled range keeps the part of its remaining heights that `history` covers prefetched
+    /// in forward order, within the capacity shared by all ranges
+    /// ([`Config::max_repair`](super::Config)). Once the walk has started, the range takes the
+    /// body of the history's first commitment from the walk and does not prefetch it. Each
+    /// range's window of pending acquisitions and buffered bodies is additional to that
+    /// capacity, as are the bodies a walk retains.
     pub fn blocks_with_parent(
         &self,
         parent_height: Height,
@@ -316,10 +332,11 @@ impl<V: Variant> Walk<V> {
         self.known.get(depth).copied()
     }
 
-    /// Returns whether the walk has discovered a commitment or has a step in flight.
+    /// Returns whether the walk has read the body of its first commitment and still holds it or
+    /// went on from it, or has that read in flight.
     fn started(&self) -> bool {
         let stepping = self.step.as_ref().and_then(WeakShared::upgrade).is_some();
-        stepping || self.known.len() > 1
+        stepping || self.known.len() > 1 || self.bodies.contains_key(&self.start)
     }
 
     /// Returns the lowest known height and its commitment.
@@ -499,6 +516,31 @@ impl<S: Scheme, V: Variant> Source<V::ApplicationBlock> for SelectedSource<S, V>
             Ok(commitment.map(V::commitment_to_inner))
         })
     }
+
+    fn prefetch(&self, heights: RangeInclusive<Height>) -> Option<oneshot::Receiver<()>> {
+        // Demand covers only the requested heights the supplied commitments select, as indices
+        // into them. A range takes the body of the first commitment from the walk once the walk
+        // has started, so demand then begins above it. The walk stays locked until the lease is
+        // enqueued, so no step can read that body between the check and the registration.
+        let first = suffix_start(self.parent_height, self.commitments.len())?;
+        let walk = match &self.below {
+            Below::Walked(walk) => Some(walk.lock()),
+            Below::Canonical | Below::Unknown => None,
+        };
+        let held = if walk.as_ref().is_some_and(|walk| walk.started()) {
+            first.checked_add(1)?
+        } else {
+            first
+        };
+        let start = heights.start().get().max(held);
+        let end = heights.end().get().min(self.parent_height.get());
+        if start > end || self.commitments.is_empty() {
+            return None;
+        }
+        let start = usize::try_from(start - first).ok()?;
+        let end = usize::try_from(end - first).ok()?.checked_add(1)?;
+        Some(self.marshal.prefetch(self.commitments.clone(), start..end))
+    }
 }
 
 impl<B: Block> Blocks<B> {
@@ -604,6 +646,7 @@ impl<B: Block> Blocks<B> {
             end,
             previous: None,
             pending: FuturesOrdered::new(),
+            _lease: None,
         }
     }
 }
@@ -620,6 +663,9 @@ pub struct BlockRange<B: Block> {
     previous: Option<B::Digest>,
     /// Acquisitions in flight or completed but not yet yielded, in height order.
     pending: FuturesOrdered<BoxFuture<'static, Result<Digested<B>, Error>>>,
+    /// Forward demand for the range's heights, held from its first poll until it yields its last
+    /// block or an error. Dropping the receiver releases the demand.
+    _lease: Option<oneshot::Receiver<()>>,
 }
 
 impl<B: Block> Unpin for BlockRange<B> {}
@@ -634,6 +680,16 @@ impl<B: Block> Stream for BlockRange<B> {
         if this.next.is_some() && this.end > this.blocks.tip {
             this.next = None;
             return Poll::Ready(Some(Err(Error::InvalidHeight)));
+        }
+
+        // The first poll with a height to read registers forward demand for the range. Only on
+        // that poll is nothing pending and nothing yielded, because every poll leaves an
+        // acquisition pending, yields a block, or ends the range with an error.
+        if this.pending.is_empty()
+            && this.previous.is_none()
+            && let Some(height) = this.next
+        {
+            this._lease = this.blocks.source.prefetch(height..=this.end);
         }
 
         // Keep up to a window of acquisitions pending, in height order.
@@ -666,9 +722,14 @@ impl<B: Block> Stream for BlockRange<B> {
             Ok(block)
         });
 
+        // An error ends the range and cancels its outstanding acquisitions, and a finished
+        // range releases its demand.
         if result.is_err() {
             this.next = None;
             this.pending.clear();
+        }
+        if this.next.is_none() && this.pending.is_empty() {
+            this._lease = None;
         }
         Poll::Ready(Some(result))
     }
@@ -688,7 +749,7 @@ mod tests {
     use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
     use commonware_utils::{NZUsize, channel::oneshot, sync::Mutex};
     use futures::{FutureExt, StreamExt};
-    use std::collections::BTreeMap;
+    use std::{collections::BTreeMap, ops::Range};
 
     type TestBlock = EmptyBlock<Sha256>;
     type TestMessage = Message<harness::S, Standard<TestBlock>>;
@@ -757,7 +818,9 @@ mod tests {
         infos: Vec<Height>,
         acquired: Vec<Sha256Digest>,
         awaited: Vec<Height>,
+        prefetched: Vec<Range<usize>>,
         open: Vec<oneshot::Sender<Digested<TestBlock>>>,
+        leases: Vec<oneshot::Sender<()>>,
     }
 
     impl Scripted {
@@ -809,6 +872,10 @@ mod tests {
                             Some(block) => drop(response.send(digested(block.clone()))),
                             None => self.open.push(response),
                         }
+                    }
+                    TestMessage::Prefetch { range, lease, .. } => {
+                        self.prefetched.push(range);
+                        self.leases.push(lease);
                     }
                     _ => panic!("test must script every marshal request"),
                 }
@@ -936,9 +1003,52 @@ mod tests {
         });
     }
 
+    /// A range's first poll registers demand only for its heights that the history supplies, and
+    /// dropping the range closes that lease.
+    #[test]
+    fn range_scopes_prefetch_to_its_lifetime() {
+        deterministic::Runner::default().start(|context| async move {
+            // A source over an anchored history of heights 4 through 9.
+            let (marshal, mut receiver) = marshal(context, 8);
+            let blocks = chain(10);
+            let commitments: Arc<[_]> = blocks[4..].iter().map(Digestible::digest).collect();
+            let source = marshal.blocks_with_parent(
+                Height::new(9),
+                blocks[9].digest(),
+                History::anchored(commitments.clone()),
+            );
+            let source_clone = source.clone();
+
+            // The first poll registers demand for heights 4 through 7 of the range.
+            let mut range = source.range(Height::new(2)..=Height::new(7));
+            assert!(receiver.recv().now_or_never().is_none());
+            assert!(range.next().now_or_never().is_none());
+            let TestMessage::Prefetch {
+                commitments: observed,
+                range: selected,
+                lease,
+                ..
+            } = receiver.recv().await.unwrap()
+            else {
+                panic!("range demand must precede body acquisition");
+            };
+            assert!(Arc::ptr_eq(&commitments, &observed));
+            assert_eq!(selected, 0..4);
+            assert!(!lease.is_closed());
+
+            // Dropping the range releases the demand, and clones keep the metadata.
+            drop(range);
+            assert!(lease.is_closed());
+            assert_eq!(
+                source_clone.digest(Height::new(7)),
+                Some(blocks[7].digest())
+            );
+        });
+    }
+
     /// Reading heights a suffix supplies, including its lowest commitment, sends only demand and
     /// acquisitions and never starts the walk. Bodies that arrive out of order are yielded in
-    /// height order.
+    /// height order, and yielding the last one releases the demand.
     #[test]
     fn resident_range_reads_without_walking() {
         deterministic::Runner::default().start(|context| async move {
@@ -964,11 +1074,21 @@ mod tests {
             assert_eq!(source.digest(Height::new(6)), None);
             assert!(drain(&mut receiver).is_empty());
 
+            // Polling a range over heights 8 and 9 registers their demand and acquires each body.
             let mut range = source.range(Height::new(8)..=Height::new(9));
             assert!(range.next().now_or_never().is_none());
+            let mut lease = None;
             let mut responses = BTreeMap::new();
             for message in drain(&mut receiver) {
                 match message {
+                    TestMessage::Prefetch {
+                        range: selected,
+                        lease: held,
+                        ..
+                    } => {
+                        assert_eq!(selected, 1..3);
+                        lease = Some(held);
+                    }
                     TestMessage::Acquire {
                         commitment,
                         fetch,
@@ -981,6 +1101,7 @@ mod tests {
                     _ => panic!("a resident range must only prefetch and acquire"),
                 }
             }
+            let lease = lease.expect("resident range must register demand");
             assert_eq!(responses.len(), 2);
 
             // Out-of-order results are delivered in order.
@@ -996,23 +1117,38 @@ mod tests {
                 range.next().await.unwrap().unwrap().height(),
                 Height::new(8)
             );
+            assert!(!lease.is_closed());
             assert_eq!(
                 range.next().await.unwrap().unwrap().height(),
                 Height::new(9)
             );
 
-            // Reading the lowest commitment's body does not start the walk either.
-            let mut range = source.range(Height::new(7)..=Height::new(7));
-            assert!(range.next().now_or_never().is_none());
+            // Yielding the last block releases the demand while the range is still alive.
+            assert!(lease.is_closed());
+            assert!(range.next().await.is_none());
+
+            // Reading the lowest commitment's body registers its demand and acquires it, and
+            // does not start the walk either.
+            let mut lowest = source.range(Height::new(7)..=Height::new(7));
+            assert!(lowest.next().now_or_never().is_none());
+            let mut acquired = Vec::new();
             for message in drain(&mut receiver) {
-                assert!(
-                    matches!(message, TestMessage::Acquire { .. }),
-                    "a resident range must only prefetch and acquire"
-                );
+                match message {
+                    TestMessage::Prefetch {
+                        range: selected, ..
+                    } => assert_eq!(selected, 0..1),
+                    TestMessage::Acquire { commitment, .. } => acquired.push(commitment),
+                    _ => panic!("a resident range must only prefetch and acquire"),
+                }
             }
+            assert_eq!(acquired, [blocks[7].digest()]);
         });
     }
 
+    /// With nothing finalized, a range below a suffix discovers each commitment by walking parent
+    /// links. Every body is acquired once, demand covers only the supplied commitments, and no read
+    /// waits on finalized storage. A later range leaves the suffix's first commitment out of its
+    /// demand.
     #[test]
     fn range_below_suffix_walks_parent_links() {
         deterministic::Runner::default().start(|context| async move {
@@ -1030,6 +1166,9 @@ mod tests {
             // Read heights 3 through 9, below and through the suffix.
             let mut range = source.range(Height::new(3)..=Height::new(9));
             scripted.read(&mut receiver, &mut range, &blocks[3..]);
+
+            // Demand covers only the supplied commitments.
+            assert_eq!(scripted.prefetched, vec![0..3]);
 
             // Each step sampled finalized storage at the lowest known height, and no read
             // waited on it.
@@ -1049,6 +1188,12 @@ mod tests {
                 assert_eq!(source.digest(block.height), Some(block.digest()));
             }
             assert_eq!(source.digest(Height::new(1)), None);
+
+            // A later range from the suffix's first height leaves that commitment out of its
+            // demand, because the walk reads its body.
+            let mut range = source.range(Height::new(7)..=Height::new(9));
+            scripted.read(&mut receiver, &mut range, &blocks[7..]);
+            assert_eq!(scripted.prefetched, vec![0..3, 1..3]);
         });
     }
 
@@ -1310,6 +1455,7 @@ mod tests {
             assert_eq!(scripted.awaited, [0, 0, 1, 2, 3].map(Height::new));
             assert!(scripted.infos.is_empty());
             assert!(scripted.acquired.is_empty());
+            assert!(scripted.prefetched.is_empty());
 
             // A bound parent seeds an empty anchored history. The parent is read by its
             // commitment and everything below it from finalized storage.
@@ -1412,7 +1558,8 @@ mod tests {
 
     /// A walk that finds the body of its lowest commitment at another height ends with
     /// `InvalidHeight`. A range reading that height reports the same error from the walk's
-    /// reading and does not acquire the body again.
+    /// reading and does not acquire the body again. The error releases the demand the range
+    /// registered.
     #[test]
     fn misplaced_body_is_acquired_once() {
         deterministic::Runner::default().start(|context| async move {
@@ -1430,11 +1577,14 @@ mod tests {
             assert_eq!(digest, Err(Error::InvalidHeight));
             assert_eq!(scripted.acquisitions(&misplaced), 1);
 
-            // A range at that height fails without another request.
+            // A range at that height fails without another acquisition. It sends only its
+            // demand, and the error has already released it.
             let mut range = source.range(Height::new(9)..=Height::new(9));
             let read = range.next().now_or_never().flatten();
             assert!(matches!(read, Some(Err(Error::InvalidHeight))));
-            assert_eq!(scripted.answer(&mut receiver), 0);
+            assert_eq!(scripted.answer(&mut receiver), 1);
+            assert_eq!(scripted.prefetched, vec![0..1]);
+            assert!(scripted.leases.iter().all(oneshot::Sender::is_closed));
             assert_eq!(scripted.acquisitions(&misplaced), 1);
         });
     }
@@ -1496,12 +1646,13 @@ mod tests {
             );
             let mut range = source.range(Height::new(5)..=Height::new(8));
             assert!(range.next().now_or_never().is_none());
-            assert_eq!(scripted.answer(&mut receiver), 2);
+            assert_eq!(scripted.answer(&mut receiver), 3);
             assert!(range.next().now_or_never().is_none());
             assert_eq!(scripted.answer(&mut receiver), 1);
 
             // The range acquires the body above the lowest commitment, and the walk's first
             // step the body at it.
+            assert_eq!(scripted.prefetched, vec![0..2]);
             assert_eq!(scripted.infos, [Height::new(7)]);
             assert_eq!(scripted.acquisitions(&blocks[7]), 1);
             assert_eq!(scripted.acquisitions(&blocks[8]), 1);
@@ -1512,6 +1663,7 @@ mod tests {
             drop(source);
             drop(range);
             assert!(scripted.open.iter().all(oneshot::Sender::is_closed));
+            assert!(scripted.leases.iter().all(oneshot::Sender::is_closed));
             assert_eq!(scripted.answer(&mut receiver), 0);
 
             // A later reader starts the same step again.
@@ -1629,6 +1781,105 @@ mod tests {
                 assert_eq!(scripted.infos, [9, 8].map(Height::new));
                 assert_eq!(scripted.acquired, [blocks[9].digest()]);
                 assert!(scripted.awaited.is_empty());
+            }
+        });
+    }
+
+    /// Any error a range yields, whether height, digest, parent, or availability, closes its
+    /// demand, cancels its outstanding acquisitions, and releases its buffered bodies before the
+    /// range drops.
+    #[test]
+    fn range_error_releases_prefetch_and_bodies() {
+        deterministic::Runner::default().start(|context| async move {
+            // Each error case uses its own marshal and fails the range at height 1.
+            for expected in [
+                Error::InvalidHeight,
+                Error::InvalidDigest,
+                Error::InvalidParent,
+                Error::Unavailable,
+            ] {
+                let (marshal, mut receiver) = marshal(
+                    context.child(match expected {
+                        Error::InvalidHeight => "invalid_height",
+                        Error::InvalidDigest => "invalid_digest",
+                        Error::InvalidParent => "invalid_parent",
+                        Error::Unavailable => "unavailable",
+                    }),
+                    8,
+                );
+                let mut blocks = chain(6);
+                let replacement = match expected {
+                    Error::InvalidHeight => TestBlock::new(blocks[0].digest(), Height::new(7), 1),
+                    Error::InvalidDigest => TestBlock::new(blocks[0].digest(), Height::new(1), 99),
+                    Error::InvalidParent => {
+                        // Match the detached body's digest so linkage is the only failed check.
+                        blocks[1] = TestBlock::new(Sha256::fill(7), Height::new(1), 1);
+                        blocks[1].clone()
+                    }
+                    Error::Unavailable => blocks[1].clone(),
+                };
+
+                // A range over an anchored history of the chain registers demand and acquires
+                // every body.
+                let commitments: Vec<_> = blocks.iter().map(Digestible::digest).collect();
+                let source = marshal.blocks_with_parent(
+                    Height::new(5),
+                    blocks[5].digest(),
+                    History::anchored(commitments),
+                );
+                let mut range = source.range(Height::new(1)..=Height::new(5));
+                assert!(range.next().now_or_never().is_none());
+                let TestMessage::Prefetch {
+                    range: selected,
+                    lease,
+                    ..
+                } = receiver.recv().await.unwrap()
+                else {
+                    panic!("range demand must precede body acquisition");
+                };
+                assert_eq!(selected, 1..6);
+                let mut responses = BTreeMap::new();
+                for _ in 1..=5 {
+                    let TestMessage::Acquire {
+                        commitment,
+                        response,
+                        ..
+                    } = receiver.recv().await.unwrap()
+                    else {
+                        panic!("the range must acquire every body");
+                    };
+                    responses.insert(commitment, response);
+                }
+
+                // Keep a completed body buffered behind the failing request.
+                let buffered = Arc::new(blocks[5].clone());
+                let retained = Arc::downgrade(&buffered);
+                responses
+                    .remove(&blocks[5].digest())
+                    .unwrap()
+                    .send(digested(buffered))
+                    .unwrap();
+                assert!(range.next().now_or_never().is_none());
+                assert!(retained.upgrade().is_some());
+                assert!(!lease.is_closed());
+                assert!(responses.values().all(|response| !response.is_closed()));
+
+                // Height 1 fails when its acquisition closes or its replacement arrives.
+                let response = responses.remove(&blocks[1].digest()).unwrap();
+                if expected == Error::Unavailable {
+                    drop(response);
+                } else {
+                    response.send(digested(replacement)).unwrap();
+                }
+                assert_eq!(range.next().await.unwrap().unwrap_err(), expected);
+
+                // Terminal errors cancel demand while the range itself remains alive.
+                assert!(lease.is_closed());
+                assert_eq!(responses.len(), 3);
+                assert!(responses.values().all(oneshot::Sender::is_closed));
+                assert!(retained.upgrade().is_none());
+                assert!(range.next().await.is_none());
+                assert!(receiver.recv().now_or_never().is_none());
             }
         });
     }
