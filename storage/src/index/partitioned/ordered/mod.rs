@@ -133,11 +133,7 @@ impl<T: Translator, V: Send + Sync, const P: usize> Index<T, V, P> {
         const {
             assert!(P > 0 && P <= 3, "P must be in 1..=3");
         }
-        let count = 1usize << (P * 8);
-        let partitions = (0..count)
-            .map(|_| Partition::default())
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
+        let partitions = Partition::new_table(1usize << (P * 8));
         Self {
             translator,
             partitions,
@@ -387,8 +383,8 @@ impl<T: Translator, V: Send + Sync, const P: usize, G: GaugeHandle, C: CounterHa
     }
 
     /// Insert every `(sub-key, value)` of `entries` in the partition at local slot `i`, as
-    /// [Self::insert_slot] would one at a time. A partition that holds nothing yet gets arrays
-    /// of exactly the entries' size, written in one pass.
+    /// [Self::insert_slot] would one at a time. A partition that holds nothing yet gets one
+    /// allocation of exactly the entries' size, written in one pass.
     fn load_slot<'a>(&mut self, i: usize, entries: impl ExactSizeIterator<Item = (&'a [u8], V)>) {
         if !self.partitions[i].is_empty() || self.spilled_partition(i).is_some() {
             for (sub, value) in entries {
@@ -396,14 +392,10 @@ impl<T: Translator, V: Send + Sync, const P: usize, G: GaugeHandle, C: CounterHa
             }
             return;
         }
-        let mut keys = Vec::with_capacity(entries.len());
-        let mut vals = Vec::with_capacity(entries.len());
-        for (sub, value) in entries {
-            keys.push(self.translator.transform(sub));
-            vals.push(value);
-        }
-        let items = keys.len();
-        let distinct = self.partitions[i].fill(keys, vals);
+        let translator = &self.translator;
+        let partition = &mut self.partitions[i];
+        let distinct = partition.fill(entries.map(|(sub, value)| (translator.transform(sub), value)));
+        let items = partition.len();
         self.keys.inc_by(distinct as i64);
         self.items.inc_by(items as i64);
         self.maybe_spill(i);
@@ -429,10 +421,7 @@ impl<T: Translator, V: Send + Sync + 'static, const P: usize> Partitioned for In
     /// after every [WORKER_METRICS_BATCH] updates, so concurrent workers update the shared metrics
     /// once per batch.
     fn new_range(&self, offset: usize, count: usize) -> RangeIndex<T, V, P> {
-        let partitions = (0..count)
-            .map(|_| Partition::default())
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
+        let partitions = Partition::new_table(count);
         RangeIndex {
             index: Index {
                 translator: self.translator.clone(),
@@ -467,7 +456,12 @@ impl<T: Translator, V: Send + Sync + 'static, const P: usize> Partitioned for In
                 self.partitions[global].is_empty(),
                 "install target range must be empty"
             );
-            self.partitions[global] = std::mem::take(partition);
+            // The swap hands any allocation the empty target still owns to the worker, which frees
+            // it. Swapping two all-zero entries changes nothing, so skipping it leaves both
+            // tables' zeroed pages unwritten where the range is sparse.
+            if !(partition.is_zeroed() && self.partitions[global].is_zeroed()) {
+                std::mem::swap(&mut self.partitions[global], partition);
+            }
         }
 
         // Drain only the partitions that actually spilled (remapping local -> global), rather than
