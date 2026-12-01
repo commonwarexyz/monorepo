@@ -14,7 +14,7 @@ use commonware_storage::{
     qmdb::{
         ProofExt as _,
         any::{
-            Db as AnyDb,
+            Db as AnyDb, initial_root,
             unordered::{Operation, Update, fixed::Config},
         },
         value::FixedEncoding,
@@ -158,6 +158,11 @@ fn fuzz_family<F: MerkleFamily>(data: &FuzzInput, suffix: &str) {
             let mut db = GenericDb::<F>::init(context.child("storage"), cfg, None)
                     .await
                     .expect("init qmdb");
+            assert_eq!(
+                db.root(),
+                initial_root::<F, Update<Key, FixedEncoding<Value>>, Sha256>(),
+                "a new database does not start at the initial root"
+            );
 
             // committed_state tracks state after apply_batch. pending_expected tracks
             // uncommitted mutations that haven't been applied yet.

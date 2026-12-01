@@ -18,7 +18,7 @@ use commonware_cryptography::{
         ops::{aggregate, compute_public},
         variant::Variant,
     },
-    certificate::{AssemblyError, Scheme as CertScheme, Subject, Verifier as CertVerifier},
+    certificate::{AssemblyError, Scheme as CertScheme, Scoped, Subject, Verifier as CertVerifier},
     ed25519::{self, PrivateKey as Ed25519PrivateKey},
     secp256r1::standard::PrivateKey as SecpPrivateKey,
     sha256::Digest as Sha256Digest,
@@ -364,6 +364,14 @@ where
     let Some((signers, verifier)) = F::setup(&mut rng, n) else {
         return;
     };
+
+    // The largest certificate the scheme promises for this committee. A scope over the scheme
+    // must promise the same.
+    let max_certificate = <F::Scheme as CertVerifier>::max_certificate_size(n);
+    assert_eq!(
+        <Scoped<F::Scheme> as CertVerifier>::max_certificate_size(n),
+        max_certificate
+    );
     let n = n as usize;
     let quorum = N3f1::quorum(n) as usize;
     let cfg = verifier.certificate_codec_config();
@@ -477,6 +485,10 @@ where
                         &Sequential,
                     ));
                     let encoded = certificate.encode();
+                    assert!(
+                        encoded.len() <= max_certificate,
+                        "a certificate exceeds the size its scheme promises"
+                    );
                     let decoded =
                         CertOf::<F>::decode_cfg(encoded, &cfg).expect("certificate roundtrips");
                     assert_eq!(decoded, certificate);
@@ -558,8 +570,12 @@ where
                         &certificate,
                         &Sequential,
                     );
-                    let re = CertOf::<F>::decode_cfg(certificate.encode(), &cfg)
-                        .expect("re-encode roundtrips");
+                    let encoded = certificate.encode();
+                    assert!(
+                        encoded.len() <= max_certificate,
+                        "a decoded certificate exceeds the size its scheme promises"
+                    );
+                    let re = CertOf::<F>::decode_cfg(encoded, &cfg).expect("re-encode roundtrips");
                     assert_eq!(re, certificate);
                 }
             }

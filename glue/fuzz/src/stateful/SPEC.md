@@ -474,7 +474,8 @@ At each target's measurement point, every applicable invariant below MUST hold; 
 reportable defect. I1-I3 apply to correct nodes in the Twins, restart, database-adapter, and
 state-sync targets, with both compromised halves excluded from the Twins comparisons. I4 applies
 to every target. I7-I8 apply to the probe target. I9 applies to every cluster target that prunes,
-I10 to the state-sync target, and I11 to the database-set target.
+I10 to the state-sync target, and I11 to the database-set target. I12 applies to the probe target
+and to every cluster target.
 
 - **I1 — Chain of blocks.** The finalized chains observed at the correct nodes MUST be consistent
   in the sense of the chain-of-blocks method: at most one distinct block per height across all
@@ -549,6 +550,11 @@ I10 to the state-sync target, and I11 to the database-set target.
   unchanged; re-executing the serving set's later history on the synced set MUST reproduce the
   recorded targets and roots at every height; and reopening the set at the anchor MUST restore
   its targets and roots exactly, after which re-execution MUST reproduce them again.
+- **I12 — Payload limits.** Every payload a real probe handed to the network in the probe target
+  MUST fit `stateful::probe::max_payload_size` for the committee, and every payload a node's
+  database resolver handed to the network in a cluster target MUST fit
+  `stateful::db::p2p::max_payload_size` for the resolver's configuration. An application sizes
+  its network from these limits, so a larger payload is one the network refuses.
 
 An invariant MUST NOT be disabled, weakened, or narrowed to make a configuration pass. A
 configuration that cannot satisfy one is either a reportable defect or an exclusion recorded in §9;

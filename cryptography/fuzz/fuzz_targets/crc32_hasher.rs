@@ -92,8 +92,13 @@ fn fuzz_chunked_vs_whole(chunks: &[Vec<u8>]) {
     let mut all_data = Vec::new();
 
     for chunk in chunks {
+        // A stream resumed from the checksum of the data so far continues that stream.
+        let mut resumed = OurCrc32::resume(OurCrc32::checksum(&all_data));
         all_data.extend_from_slice(chunk);
         our_hasher.update(chunk);
+        resumed.update(chunk);
+        let (_, resumed) = resumed.finalize();
+        assert_eq!(resumed.as_u32(), CRC32C_REF.checksum(&all_data));
     }
 
     let (_, our_final) = our_hasher.finalize();

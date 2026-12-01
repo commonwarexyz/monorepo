@@ -37,3 +37,10 @@ path = "fuzz_targets/codec_roundtrip.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "codec_nonzero_vec"
+path = "fuzz_targets/codec_nonzero_vec.rs"
+test = false
+doc = false
+bench = false

@@ -9,7 +9,10 @@
 use crate::aggregation_certificate_mock::Scheme as MockScheme;
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_codec::{Copying, Decode, DecodeExt, Encode, EncodeSize, Read, ReadExt};
-use commonware_consensus::aggregation::types::{Ack, Activity, Certificate, Item, TipAck};
+use commonware_consensus::aggregation::{
+    max_payload_size,
+    types::{Ack, Activity, Certificate, Item, TipAck},
+};
 use commonware_cryptography::{ed25519::PublicKey, sha256::Digest as Sha256Digest};
 
 /// Concrete mock scheme matching the flags used by the aggregation engine
@@ -31,7 +34,9 @@ pub fn fuzz(data: &[u8]) {
     let rest = u.take_rest();
     let _ = Item::<Sha256Digest>::decode(Copying(rest));
     let _ = Ack::<Scheme, Sha256Digest>::decode(Copying(rest));
-    let _ = TipAck::<Scheme, Sha256Digest>::decode(Copying(rest));
+    if let Ok(tip_ack) = TipAck::<Scheme, Sha256Digest>::decode(Copying(rest)) {
+        assert_within_payload_limit(&tip_ack);
+    }
     let _ = Certificate::<Scheme, Sha256Digest>::decode_cfg(Copying(rest), &());
     let _ = Activity::<Scheme, Sha256Digest>::decode_cfg(Copying(rest), &());
 }
@@ -60,10 +65,20 @@ fn roundtrip_tip_ack(u: &mut Unstructured<'_>) {
     let Ok(tip_ack) = TipAck::<Scheme, Sha256Digest>::arbitrary(u) else {
         return;
     };
+    assert_within_payload_limit(&tip_ack);
     let encoded = tip_ack.encode();
     assert_eq!(encoded.len(), tip_ack.encode_size());
     let decoded = TipAck::<Scheme, Sha256Digest>::read(&mut Copying(&encoded)).unwrap();
     assert_eq!(encoded, decoded.encode());
+}
+
+/// A tip ack is the only payload aggregation sends, so each one must fit the limit that
+/// sizes the network.
+fn assert_within_payload_limit(tip_ack: &TipAck<Scheme, Sha256Digest>) {
+    assert!(
+        tip_ack.encode_size() <= max_payload_size::<Scheme, Sha256Digest>(),
+        "a tip ack exceeds the payload limit"
+    );
 }
 
 fn roundtrip_certificate(u: &mut Unstructured<'_>) {

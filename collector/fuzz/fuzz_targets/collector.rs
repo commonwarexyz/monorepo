@@ -28,7 +28,7 @@ use commonware_codec::{
 };
 use commonware_collector::{
     Handler, Monitor, Originator,
-    p2p::{Config, Engine, Mailbox},
+    p2p::{Config, Engine, Mailbox, max_message_size},
 };
 use commonware_cryptography::{
     Committable, Hasher, Sha256, Signer,
@@ -596,9 +596,20 @@ impl Model {
                 .iter()
                 .position(|peer| peer == &origin)
                 .expect("a message must come from an engine");
-            match decode(bytes.as_ref())
-                .expect("an engine must send a tag followed by the encoding it names")
-            {
+            let message = decode(bytes.as_ref())
+                .expect("an engine must send a tag followed by the encoding it names");
+
+            // A message must fit the bound the crate gives for a request or a response of
+            // its size.
+            let limit = match &message {
+                Message::Request(request) => max_message_size(request.encode_size(), 0),
+                Message::Response(response) => max_message_size(0, response.encode_size()),
+            };
+            assert!(
+                bytes.as_ref().len() <= limit,
+                "an engine must keep every message within the size limit"
+            );
+            match message {
                 // An engine sends the Byzantine peer only the requests its originator addressed
                 // to it.
                 Message::Request(request) => {

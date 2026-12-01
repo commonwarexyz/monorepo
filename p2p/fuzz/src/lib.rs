@@ -6,6 +6,7 @@ use commonware_p2p::{
     authenticated::{
         discovery,
         lookup::{self, Network as LookupNetwork},
+        peer_set_limit,
     },
 };
 use commonware_runtime::{
@@ -161,6 +162,22 @@ pub struct Peer<S, R, O> {
     pub network: PeerNetwork<S, R, O>,
 }
 
+/// The peer set limit of `peer`'s network: a set may hold every peer of the topology.
+///
+/// The local identity takes a slot whether or not it is among the participants, so the limit
+/// is the number of peers with and without it.
+fn max_peers_per_set(peer: &PeerCtx) -> NonZeroUsize {
+    let local = &peer.info.public_key;
+    let peers = peer.topo.peers.iter().map(|info| &info.public_key);
+    let limit = peer_set_limit(peers.clone(), local);
+    assert_eq!(limit.get(), peer.topo.peers.len());
+    assert_eq!(
+        peer_set_limit(peers.filter(|pk| *pk != local), local),
+        limit
+    );
+    limit
+}
+
 /// Trait for abstracting over different p2p network implementations (Discovery, Lookup) during fuzzing.
 ///
 /// This allows the same fuzzing logic to test multiple network implementations by providing
@@ -251,11 +268,7 @@ impl NetworkScheme for Discovery {
             peer.info.address,
             peer.info.address,
             bootstrappers,
-            peer.topo
-                .peers
-                .len()
-                .try_into()
-                .expect("topology must contain at least one peer"),
+            max_peers_per_set(peer),
             MAX_MSG_SIZE,
             NZUsize!(100), // Small mailbox to encourage backpressure
         );
@@ -335,11 +348,7 @@ impl NetworkScheme for Lookup {
             ),
             b"fuzz_namespace",
             peer.info.address,
-            peer.topo
-                .peers
-                .len()
-                .try_into()
-                .expect("topology must contain at least one peer"),
+            max_peers_per_set(peer),
             MAX_MSG_SIZE,
             NZUsize!(1_000),
         );

@@ -239,7 +239,7 @@ pub(super) trait Backend: Clone + Send + Sync + 'static {
     const NAME: &'static str;
 
     /// The operation the database serves to state-syncing peers.
-    type Op: Codec<Cfg = ()> + Send + Sync + Clone + 'static;
+    type Op: Codec<Cfg = ()> + FixedSize + Send + Sync + Clone + 'static;
 
     /// The concrete database.
     type Db: StateSyncDb<Runtime, Resolver<Self>>
