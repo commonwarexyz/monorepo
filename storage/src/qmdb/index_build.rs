@@ -1238,6 +1238,12 @@ where
     let per_bucket = partitions.div_ceil(buckets);
     let buckets = partitions.div_ceil(per_bucket);
 
+    // A bucket's buffer is sized up front for its share of the records the record buffer lets the
+    // build hold, so it is not copied to a larger one as it fills while its bucket is locked.
+    let in_memory = bytes.min(init_record_buffer.get() as u64);
+    let reserve =
+        |count: usize| (u128::from(in_memory) * count as u128 / partitions as u128) as usize;
+
     // Records left by an interrupted build are never read.
     remove_scratch(&context, scratch).await?;
     let shared = Arc::new(Buckets {
@@ -1251,10 +1257,11 @@ where
         buckets: (0..buckets)
             .map(|bucket| {
                 let lo = bucket * per_bucket;
+                let count = per_bucket.min(partitions - lo);
                 Mutex::new(Bucket {
-                    buf: Vec::new(),
+                    buf: Vec::with_capacity(reserve(count)),
                     runs: Vec::new(),
-                    range: Some(index.new_range(lo, per_bucket.min(partitions - lo))),
+                    range: Some(index.new_range(lo, count)),
                 })
             })
             .collect(),
