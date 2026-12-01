@@ -74,9 +74,9 @@ pub(super) struct PageReader<B: Blob> {
     /// The size of the blob.
     logical_blob_size: u64,
     /// The logical offset the replay ends at. No byte at or past it is yielded.
-    end: u64,
+    logical_end: u64,
     /// The physical offset reads stop at: the end of the stored page that holds the last byte
-    /// before `end`, or of the last stored page when `end` lies past them.
+    /// before `logical_end`, or of the last stored page when `logical_end` lies past them.
     physical_end: u64,
     /// Immutable logical bytes of the final partial page.
     partial_page: Option<Bytes>,
@@ -138,7 +138,7 @@ impl<B: Blob> PageReader<B> {
             page_size,
             physical_blob_size,
             logical_blob_size,
-            end: logical_blob_size,
+            logical_end: logical_blob_size,
             physical_end: physical_blob_size,
             partial_page: partial_page.map(Bytes::from),
             blob_page: 0,
@@ -154,7 +154,7 @@ impl<B: Blob> PageReader<B> {
         let page_size: u64 = Widen::widen(self.page_size);
         let physical_page_size: u64 = Widen::widen(self.physical_page_size);
         self.blob_page = page;
-        self.end = end;
+        self.logical_end = end;
         self.physical_end = end
             .div_ceil(page_size)
             .saturating_mul(physical_page_size)
@@ -264,11 +264,11 @@ impl<B: Blob> PageReader<B> {
         let page_size: u64 = Widen::widen(self.page_size);
         let stored = self.blob_page.saturating_mul(page_size);
         if start_offset == self.physical_blob_size
-            && self.end > stored
+            && self.logical_end > stored
             && let Some(partial_page) = &self.partial_page
         {
             self.blob_page += 1;
-            let len = partial_page.len().min((self.end - stored) as usize);
+            let len = partial_page.len().min((self.logical_end - stored) as usize);
             return Ok(Some((
                 BufferState {
                     buffer: partial_page.clone(),
@@ -317,7 +317,7 @@ impl<B: Blob> PageReader<B> {
         let past_end = self
             .blob_page
             .saturating_mul(page_size)
-            .saturating_sub(self.end) as usize;
+            .saturating_sub(self.logical_end) as usize;
         total_logical -= past_end;
         last_len -= past_end;
 
@@ -511,7 +511,7 @@ pub struct Replay<B: Blob> {
     reader: PageReader<B>,
     /// Sync buffering component.
     buffer: ReplayBuf,
-    /// Whether the blob has been fully read.
+    /// Whether the replay has read up to its end.
     exhausted: bool,
 }
 
@@ -532,7 +532,8 @@ impl<B: Blob> Replay<B> {
         self.reader.blob_size()
     }
 
-    /// Returns true if the reader has been exhausted (no more pages to read).
+    /// Returns true if the replay has read up to its end: the end of the blob, or of the range
+    /// given to [Self::seek_to_range].
     ///
     /// When exhausted, the buffer may still contain data that hasn't been consumed.
     /// Callers should check `remaining()` to see if there's data left to process.
@@ -544,7 +545,7 @@ impl<B: Blob> Replay<B> {
     ///
     /// This method fills the buffer from the blob until either:
     /// - At least `n` bytes are available (returns `Ok(true)`)
-    /// - The blob is exhausted with fewer than `n` bytes (returns `Ok(false)`)
+    /// - The replay is exhausted with fewer than `n` bytes (returns `Ok(false)`)
     /// - A read error occurs (returns `Err`)
     ///
     /// When `Ok(false)` is returned, callers should still attempt to process
@@ -570,11 +571,12 @@ impl<B: Blob> Replay<B> {
         self.seek_to_range(offset..self.reader.blob_size())
     }
 
-    /// Seeks to `range.start` and ends the replay at `range.end`, as if the blob ended there.
+    /// Seeks to `range.start` and ends the replay at `range.end`.
     ///
     /// No byte at or past the end is yielded, and no page past the one that holds the last byte
-    /// before it is read. A replay of part of a blob therefore reads ahead no further than that
-    /// part. An empty range yields nothing.
+    /// before it is read. Reads are of whole pages, so a replay of part of a blob reads the pages
+    /// that hold that part and none after them. An empty range, including one whose start is past
+    /// its end, yields nothing and reads nothing.
     ///
     /// Returns `Err(BlobInsufficientLength)` if the range extends past the blob.
     pub fn seek_to_range(&mut self, range: Range<u64>) -> Result<(), Error> {
@@ -1134,7 +1136,7 @@ mod tests {
                 .unwrap();
             let page = |index: usize| (index * PIPE_PHYSICAL_PAGE) as u64;
 
-            // A range from inside the second page to inside the second page of the next batch
+            // A range from inside the second page to inside the first page of the next batch
             // reads one batch and that one page. A replay to the end of the blob would have
             // started every batch the buffer holds.
             let (start, end) = (64 + 36, PIPE_BATCH_LOGICAL + 64 + 6);
@@ -1196,6 +1198,61 @@ mod tests {
             replay.seek_to(offset as u64).unwrap();
             take(&mut replay, &data[offset..]).await;
             assert!(!replay.ensure(1).await.unwrap());
+        });
+    }
+
+    /// Every range of a blob that ends in a partial page yields exactly its bytes, reads each
+    /// stored page that holds them once and no other page, and then reports the replay
+    /// exhausted. This covers ranges that end inside or at the end of the last stored page,
+    /// where the partial page that follows holds none of the range.
+    #[test_traced]
+    fn test_every_ranged_seek_of_a_small_blob() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            // Pages of 16 bytes and batches of two of them, over four stored pages and a partial
+            // page of 5 bytes held in memory.
+            const PAGE: usize = 16;
+            const PHYSICAL: usize = PAGE + Checksum::SIZE;
+            const STORED: usize = 4 * PAGE;
+            const LEN: usize = STORED + 5;
+            let (sealed, calls, data, _) = recorded_blob(
+                &context,
+                b"every-range",
+                NZU16!(16),
+                8 * PHYSICAL,
+                LEN,
+                Reads::default(),
+            )
+            .await;
+            let mut replay = sealed
+                .replay(NZUsize!(8 * PHYSICAL), ReadOptions::default())
+                .unwrap();
+
+            for start in 0..=LEN {
+                for end in start..=LEN {
+                    calls.lock().clear();
+                    replay.seek_to_range(start as u64..end as u64).unwrap();
+                    take(&mut replay, &data[start..end]).await;
+                    assert!(!replay.ensure(1).await.unwrap(), "range {start}..{end}");
+                    assert!(replay.is_exhausted(), "range {start}..{end}");
+
+                    let read: Vec<usize> = calls
+                        .lock()
+                        .iter()
+                        .flat_map(|(_, ranges)| ranges.clone())
+                        .flat_map(|(offset, len)| {
+                            let first = offset as usize / PHYSICAL;
+                            first..first + len / PHYSICAL
+                        })
+                        .collect();
+                    let expected: Vec<usize> = if start < end {
+                        (start / PAGE..end.min(STORED).div_ceil(PAGE)).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    assert_eq!(read, expected, "range {start}..{end}");
+                }
+            }
         });
     }
 

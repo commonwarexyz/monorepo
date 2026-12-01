@@ -565,8 +565,9 @@ impl<'a, B: RBlob> Blob<'a, B> {
     }
 
     /// Return a sequential replay handle over the bytes in `range`, which ends with the blob if
-    /// the blob is shorter. The handle reads nothing past the range, so a replay of part of a
-    /// blob does not read ahead into the rest of it.
+    /// the blob is shorter. The handle yields nothing past the range and reads no page past the
+    /// one that holds its last byte, so a replay of part of a blob does not read ahead into the
+    /// rest of it.
     ///
     /// Constructing the handle is cheap. Paged replay stores prefetch settings, and writer-view
     /// replay starts with an empty buffer. Read buffers are allocated later by `Replay::ensure`.

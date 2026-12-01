@@ -188,8 +188,8 @@ fn first_in_blob(pruning_boundary: u64, blob: u64, items_per_blob: u64) -> Resul
 ///
 /// The stream is split into one state per blob so replay can start at a mid-blob pruning boundary,
 /// stop at the journal's logical end, and avoid reading across blob files. Each state reads no
-/// further than the last item of `range` in its blob. `buffer` is a byte budget for each blob
-/// replay, not an item count.
+/// page of its blob past the one that holds the end of `range`'s last item there. `buffer` is a
+/// byte budget for each blob replay, not an item count.
 fn replay_stream<'a, B: RBlob, A: CodecFixedShared>(
     blobs: &Blobs<'a, B>,
     bounds: Range<u64>,
@@ -4348,11 +4348,14 @@ mod tests {
                 .await
                 .unwrap();
 
-            // The pages that hold items `[start, end)` of one blob.
+            // The stored pages that hold items `[start, end)` of one blob. A blob's items end
+            // inside a page, which is held in memory and never read.
             let page = PAGE_SIZE.get() as u64;
             let physical_page = page + commonware_runtime::buffer::paged::CHECKSUM_SIZE;
+            let item = Digest::SIZE as u64;
+            let stored = 1000 * item / page;
             let pages = |start: u64, end: u64| {
-                (end * Digest::SIZE as u64).div_ceil(page) - start * Digest::SIZE as u64 / page
+                (end * item).div_ceil(page).min(stored) - start * item / page
             };
 
             // Ranges inside a blob, up to the end of a blob, and across two blobs.
@@ -4382,9 +4385,9 @@ mod tests {
                 let after = context.encode();
                 let read =
                     counter(&after, "storage_read_bytes") - counter(&before, "storage_read_bytes");
-                assert!(read > 0);
-                assert!(
-                    read <= expected * physical_page,
+                assert_eq!(
+                    read,
+                    expected * physical_page,
                     "range {range:?} read {read} bytes"
                 );
             }
