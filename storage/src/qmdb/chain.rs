@@ -38,11 +38,25 @@ use std::{
 
 /// A database reference proven compatible with a batch chain.
 ///
-/// Only [`Bounds::compatible`], [`Commitment::compatible`], and [`merkleizable`] create one, and
-/// callers must pass them the wrapped database's own commitment. Every state mutation takes the
+/// Only [`Bounds::compatible`], [`Commitment::compatible`], and [`merkleizable`] create one from a
+/// database, and callers must pass them the wrapped database's own commitment. [`Self::map`]
+/// narrows one to a part of that database. Both helpers are associated functions, so they never
+/// shadow a database method reached through [`Deref`]. Every state mutation takes the
 /// database by value, so the database stays in the checked state while this borrow lives. Public
 /// database methods reached through [`Deref`] do not require the witness.
 pub(crate) struct Compatible<'a, T>(&'a T);
+
+impl<'a, T> Compatible<'a, T> {
+    /// Narrow the witness to a part of the checked database, such as its bitmap.
+    pub(crate) fn map<U>(this: Self, part: impl FnOnce(&'a T) -> &'a U) -> Compatible<'a, U> {
+        Compatible(part(this.0))
+    }
+
+    /// Return the checked reference for the witness's whole lifetime.
+    pub(crate) const fn into_ref(this: Self) -> &'a T {
+        this.0
+    }
+}
 
 impl<T> Clone for Compatible<'_, T> {
     fn clone(&self) -> Self {
