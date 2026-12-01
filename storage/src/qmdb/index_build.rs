@@ -546,7 +546,7 @@ struct Buckets<B, R> {
     /// scratch blob. A build that never holds more creates no blob. The records are counted as
     /// they arrive, so the bound holds whatever size the keys are. A larger buffer trades memory
     /// for scratch I/O: in benchmarks on a fast disk, a build that held every record in memory
-    /// was 13% faster and used 42 GiB more.
+    /// was 6% faster and used 56 GiB more.
     record_buffer: u64,
     /// Sets of empty staging buffers, one buffer per bucket, that decoders pass between them.
     spare: Mutex<Vec<Vec<Vec<u8>>>>,
