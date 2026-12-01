@@ -19,7 +19,7 @@ use crate::{
             operation::{Operation, update},
         },
         bitmap::{Candidates, fill_from},
-        chain::Bounds,
+        chain::{Bounds, Compatible},
         current::{db::compute_ops_root_witness, grafting, proof::OpsRootWitness},
         floor::{Policy, Proportional},
         operation::Key,
@@ -497,9 +497,10 @@ where
             grafted_parent,
             bitmap_parent,
         } = self;
-        let bitmap_parent = BitmapView::over(bitmap_parent, &db.any.bitmap)
-            .trim_committed()
-            .ok_or(Error::StaleBatch)?;
+        let any = inner.compatible(&db.any).map_err(|_| Error::StaleBatch)?;
+        let bitmap_parent =
+            BitmapView::gated(bitmap_parent, Compatible::map(any, |any| &any.bitmap))
+                .ok_or(Error::StaleBatch)?;
 
         let (prepared, staged) = inner
             .resolve_updates_prefetched(slots, unstaged, &db.any, &*policy, &bitmap_parent)
@@ -584,9 +585,10 @@ where
             grafted_parent,
             bitmap_parent,
         } = self;
-        let bitmap_parent = BitmapView::over(bitmap_parent, &db.any.bitmap)
-            .trim_committed()
-            .ok_or(Error::StaleBatch)?;
+        let any = inner.compatible(&db.any).map_err(|_| Error::StaleBatch)?;
+        let bitmap_parent =
+            BitmapView::gated(bitmap_parent, Compatible::map(any, |any| &any.bitmap))
+                .ok_or(Error::StaleBatch)?;
         let (inner, staged) = inner.resolve_updates(slots, unstaged, db.any.strategy());
         let prepared = inner.prepare(&db.any)?;
         let inner = prepared
@@ -648,9 +650,10 @@ where
             grafted_parent,
             bitmap_parent,
         } = self;
-        let bitmap_parent = BitmapView::over(bitmap_parent, &db.any.bitmap)
-            .trim_committed()
-            .ok_or(Error::StaleBatch)?;
+        let any = inner.compatible(&db.any).map_err(|_| Error::StaleBatch)?;
+        let bitmap_parent =
+            BitmapView::gated(bitmap_parent, Compatible::map(any, |any| &any.bitmap))
+                .ok_or(Error::StaleBatch)?;
         let prepared = inner.prepare(&db.any)?;
         let inner = prepared
             .walk_floor_and_merkleize(Vec::new(), &bitmap_parent, policy)
@@ -711,9 +714,10 @@ where
             grafted_parent,
             bitmap_parent,
         } = self;
-        let bitmap_parent = BitmapView::over(bitmap_parent, &db.any.bitmap)
-            .trim_committed()
-            .ok_or(Error::StaleBatch)?;
+        let any = inner.compatible(&db.any).map_err(|_| Error::StaleBatch)?;
+        let bitmap_parent =
+            BitmapView::gated(bitmap_parent, Compatible::map(any, |any| &any.bitmap))
+                .ok_or(Error::StaleBatch)?;
         let prepared = inner.prepare(&db.any)?;
         let inner = prepared
             .walk_floor_and_merkleize(Vec::new(), &bitmap_parent, policy)
@@ -975,11 +979,11 @@ where
 /// A batch's speculative bitmap overlays, oldest first. Read through [`BitmapView`].
 pub(crate) type Overlays<const N: usize> = Vec<Arc<ChunkOverlay<N>>>;
 
-/// A batch's bitmap, read as `overlays` over `committed`, the DB's bitmap they were built on. A
-/// chunk comes from the newest overlay that materialized it, else from the DB's bitmap.
+/// A batch's bitmap, read as `overlays` over `committed`, a DB's bitmap at the state they were
+/// built on. A chunk comes from the newest overlay that materialized it, else from the DB's bitmap.
 ///
-/// The view performs no validity check of its own. Its consumers run behind the batch-chain gate
-/// (see [`crate::qmdb::chain`]), which refuses stale batches before they read through it.
+/// Merkleize builds the view with [`Self::gated`], so the batch-chain gate (see
+/// [`crate::qmdb::chain`]) has admitted the DB before any overlay is trimmed or read.
 #[derive(Debug)]
 pub(crate) struct BitmapView<'a, const N: usize> {
     overlays: Overlays<N>,
@@ -996,10 +1000,20 @@ impl<'a, const N: usize> BitmapView<'a, N> {
         }
     }
 
-    /// Drop the overlays `apply_batch` has already applied to the DB's bitmap. Returns `None` when
-    /// the oldest remaining overlay was not built on the DB's bitmap, because the DB is at a state
-    /// older than the one an earlier merkleize trimmed against (for example after a bounded reopen
-    /// at an ancestor). Reads would then mix two bitmaps.
+    /// View `overlays` over `committed`, the bitmap of a DB the batch-chain gate admitted, then
+    /// [trim](Self::trim_committed) it. Without the gate, a same-size state off the chain would
+    /// keep overlays built on another state.
+    pub(crate) fn gated(
+        overlays: Overlays<N>,
+        committed: Compatible<'a, bitmap::Prunable<N>>,
+    ) -> Option<Self> {
+        Self::over(overlays, Compatible::into_ref(committed)).trim_committed()
+    }
+
+    /// Drop the overlays the DB's state already includes, those no longer than its bitmap. Returns
+    /// `None` when the oldest remaining overlay was not built on that state, because the DB is at
+    /// a state older than one an earlier merkleize trimmed against (for example after a bounded
+    /// reopen at an ancestor). Reads would then mix two states.
     fn trim_committed(mut self) -> Option<Self> {
         let committed = self.committed.len();
         self.overlays.retain(|overlay| overlay.len > committed);

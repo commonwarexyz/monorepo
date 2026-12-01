@@ -4859,6 +4859,255 @@ pub mod tests {
         child_merkleize_after_bounded_reopen_is_stale::<mmb::Family>();
     }
 
+    /// A same-size fork after a bounded reopen keeps a held descendant's overlay through the trim,
+    /// because its size matches the state the overlay was built on. Merkleizing a child must still
+    /// return `StaleBatch`, since the fork is not a state of the descendant's chain.
+    fn child_merkleize_on_same_size_fork_is_stale<F: merkle::Graftable>() {
+        type TestDb<F> =
+            unordered::variable::Db<F, Context, Digest, Digest, Sha256, OneCap, 32, Sequential>;
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let ctx = context.child("db");
+            let config = variable_config::<OneCap>("same-size-fork");
+            let db = TestDb::<F>::init(ctx.child("storage"), config.clone(), None)
+                .await
+                .unwrap();
+
+            // S0 <- A1 <- A2, both durable, and `p` merkleized at A2.
+            let a1 = db
+                .new_batch()
+                .write(key(0), Some(val(0)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            let db = db.apply_batch(Arc::clone(&a1)).await.unwrap();
+            let db = db.commit().await.unwrap();
+            let a1_size = db.bounds().end;
+            let a2 = a1
+                .new_batch::<Sha256>()
+                .write(key(1), Some(val(1)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            let db = db.apply_batch(Arc::clone(&a2)).await.unwrap();
+            let db = db.commit().await.unwrap();
+            let p = a2
+                .new_batch::<Sha256>()
+                .write(key(2), Some(val(2)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+
+            // Reopen at A1 and apply a sibling of A2 with the same size but other operations.
+            drop(db);
+            let db = TestDb::<F>::init(ctx.child("reopen"), config, Some(a1_size))
+                .await
+                .unwrap();
+            let fork = db
+                .new_batch()
+                .write(key(1), Some(val(101)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            let db = db.apply_batch(fork).await.unwrap();
+            assert_eq!(db.bounds().end, a2.bounds().tip.size);
+            assert_ne!(db.root(), a2.root());
+
+            let err = p
+                .new_batch::<Sha256>()
+                .write(key(3), Some(val(3)))
+                .merkleize(&db)
+                .await
+                .err();
+            assert!(matches!(err, Some(Error::StaleBatch)));
+
+            db.destroy().await.unwrap();
+        });
+    }
+
+    #[test_traced("INFO")]
+    fn test_current_child_merkleize_on_same_size_fork_is_stale_mmr() {
+        child_merkleize_on_same_size_fork_is_stale::<mmr::Family>();
+    }
+
+    #[test_traced("INFO")]
+    fn test_current_child_merkleize_on_same_size_fork_is_stale_mmb() {
+        child_merkleize_on_same_size_fork_is_stale::<mmb::Family>();
+    }
+
+    /// Reopening at an ancestor and applying the batches above it again restores the state a held
+    /// batch was merkleized over, so its child merkleizes as if the DB had built it.
+    fn child_merkleize_after_reopen_and_reapply<F: merkle::Graftable>() {
+        type TestDb<F> =
+            unordered::variable::Db<F, Context, Digest, Digest, Sha256, OneCap, 32, Sequential>;
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let ctx = context.child("db");
+            let config = variable_config::<OneCap>("reopen-and-reapply");
+            let db = TestDb::<F>::init(ctx.child("storage"), config.clone(), None)
+                .await
+                .unwrap();
+
+            // `p` is merkleized over unapplied A1 and A2, so it carries their overlays.
+            let a1 = db
+                .new_batch()
+                .write(key(0), Some(val(0)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            let a2 = a1
+                .new_batch::<Sha256>()
+                .write(key(1), Some(val(1)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            let p = a2
+                .new_batch::<Sha256>()
+                .write(key(2), Some(val(2)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            let db = db.apply_batch(Arc::clone(&a1)).await.unwrap();
+            let db = db.commit().await.unwrap();
+            let a1_size = db.bounds().end;
+            let db = db.apply_batch(Arc::clone(&a2)).await.unwrap();
+            let db = db.commit().await.unwrap();
+
+            // Reopen at A1 and apply A2 again.
+            drop(db);
+            let db = TestDb::<F>::init(ctx.child("reopen"), config, Some(a1_size))
+                .await
+                .unwrap();
+            let db = db.apply_batch(Arc::clone(&a2)).await.unwrap();
+            assert_eq!(db.root(), a2.root());
+
+            let child = p
+                .new_batch::<Sha256>()
+                .write(key(3), Some(val(3)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            let native = db
+                .new_batch()
+                .write(key(2), Some(val(2)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            assert_eq!(native.root(), p.root());
+            let expected = native
+                .new_batch::<Sha256>()
+                .write(key(3), Some(val(3)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            assert_eq!(child.root(), expected.root());
+            assert_eq!(child.ops_root(), expected.ops_root());
+
+            let db = db.apply_batch(child).await.unwrap();
+            assert_eq!(db.root(), expected.root());
+            assert_eq!(db.get(&key(2)).await.unwrap(), Some(val(2)));
+            assert_eq!(db.get(&key(3)).await.unwrap(), Some(val(3)));
+
+            db.destroy().await.unwrap();
+        });
+    }
+
+    #[test_traced("INFO")]
+    fn test_current_child_merkleize_after_reopen_and_reapply_mmr() {
+        child_merkleize_after_reopen_and_reapply::<mmr::Family>();
+    }
+
+    #[test_traced("INFO")]
+    fn test_current_child_merkleize_after_reopen_and_reapply_mmb() {
+        child_merkleize_after_reopen_and_reapply::<mmb::Family>();
+    }
+
+    /// A child built on one instance merkleizes against another instance that applied its parent
+    /// and is pruned to a different boundary. The trim drops the parent's overlay, and the result
+    /// matches a batch built on the second instance.
+    fn child_merkleize_on_instance_that_applied_parent<F: merkle::Graftable>() {
+        type TestDb<F> =
+            unordered::variable::Db<F, Context, Digest, Digest, Sha256, OneCap, 32, Sequential>;
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let db_a = TestDb::<F>::init(
+                context.child("a"),
+                variable_config::<OneCap>("applied-parent-a"),
+                None,
+            )
+            .await
+            .unwrap();
+            let db_b = TestDb::<F>::init(
+                context.child("b"),
+                variable_config::<OneCap>("applied-parent-b"),
+                None,
+            )
+            .await
+            .unwrap();
+
+            // Identical states whose inactivity floor is past the first bitmap chunk.
+            let (mut db_a, mut db_b) = (db_a, db_b);
+            for round in 0..2u64 {
+                let mut batch_a = db_a.new_batch();
+                let mut batch_b = db_b.new_batch();
+                for i in 0..300 {
+                    batch_a = batch_a.write(key(i), Some(val(i + round * 1_000)));
+                    batch_b = batch_b.write(key(i), Some(val(i + round * 1_000)));
+                }
+                let batch_a = batch_a.merkleize(&db_a).await.unwrap();
+                let batch_b = batch_b.merkleize(&db_b).await.unwrap();
+                db_a = db_a.apply_batch(batch_a).await.unwrap();
+                db_a = db_a.commit().await.unwrap();
+                db_b = db_b.apply_batch(batch_b).await.unwrap();
+                db_b = db_b.commit().await.unwrap();
+            }
+
+            // A prunes and B does not, so their bitmaps keep different chunks.
+            let boundary = db_a.sync_boundary();
+            let db_a = db_a.prune(boundary).await.unwrap();
+            assert!(db_a.any.bitmap.pruned_chunks() > db_b.any.bitmap.pruned_chunks());
+            assert_eq!(db_a.root(), db_b.root());
+
+            // `child` is built on A over `parent`, which B then applies.
+            let parent = db_a
+                .new_batch()
+                .write(key(0), Some(val(5_000)))
+                .merkleize(&db_a)
+                .await
+                .unwrap();
+            let child = parent.new_batch::<Sha256>().write(key(1), Some(val(5_001)));
+            let db_b = db_b.apply_batch(Arc::clone(&parent)).await.unwrap();
+            assert_eq!(db_b.root(), parent.root());
+
+            let expected = db_b
+                .new_batch()
+                .write(key(1), Some(val(5_001)))
+                .merkleize(&db_b)
+                .await
+                .unwrap();
+            let child = child.merkleize(&db_b).await.unwrap();
+            assert_eq!(child.root(), expected.root());
+            assert_eq!(child.ops_root(), expected.ops_root());
+
+            let db_b = db_b.apply_batch(child).await.unwrap();
+            assert_eq!(db_b.root(), expected.root());
+            assert_eq!(db_b.get(&key(1)).await.unwrap(), Some(val(5_001)));
+
+            db_a.destroy().await.unwrap();
+            db_b.destroy().await.unwrap();
+        });
+    }
+
+    #[test_traced("INFO")]
+    fn test_current_child_merkleize_on_instance_that_applied_parent_mmr() {
+        child_merkleize_on_instance_that_applied_parent::<mmr::Family>();
+    }
+
+    #[test_traced("INFO")]
+    fn test_current_child_merkleize_on_instance_that_applied_parent_mmb() {
+        child_merkleize_on_instance_that_applied_parent::<mmb::Family>();
+    }
+
     /// Regression: applying a batch after its ancestor Arc is dropped (without
     /// committing) must still apply the ancestor's bitmap pushes/clears and
     /// index diffs.

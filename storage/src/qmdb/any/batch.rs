@@ -1559,6 +1559,21 @@ where
         self.keys.is_empty()
     }
 
+    /// Check that `db` is at a state of this batch's chain, as
+    /// [`UnmerkleizedBatch::compatible`] does.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn compatible<'a, E, C, I, const N: usize>(
+        &self,
+        db: &'a Db<F, E, C, I, H, U, S, N>,
+    ) -> Result<Compatible<'a, Db<F, E, C, I, H, U, S, N>>, crate::qmdb::Error<F>>
+    where
+        E: Context,
+        C: Contiguous<Item = Operation<F, U>>,
+        I: UnorderedIndex<Value = Location<F>>,
+    {
+        self.batch.compatible(db)
+    }
+
     /// Set the metadata recorded in the commit, replacing any set before staging.
     pub fn with_metadata(mut self, metadata: impl Into<Option<U::Value>>) -> Self {
         self.batch.metadata = metadata.into();
