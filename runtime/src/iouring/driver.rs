@@ -135,18 +135,122 @@ pub struct Driver {
     state: State,
 }
 
+/// Requests waiting for SQ space, in FIFO order.
+///
+/// Every queued request has exactly one ID here, in the queue or the backlog.
+/// Cancelled and expired requests leave their IDs behind until staging or
+/// compaction drops them. A storage request that reaches the front while
+/// `storage_limit` storage operations are in flight moves to the backlog, so it
+/// does not hold back the network requests behind it. The backlog stages first,
+/// in its own order, once the storage queue depth has room.
+struct ReadyQueue {
+    /// FIFO of initial and follow-up operation SQEs.
+    queue: VecDeque<WaiterId>,
+    /// Storage requests set aside at the storage queue depth, in FIFO order.
+    backlog: VecDeque<WaiterId>,
+    /// Maximum storage operation SQEs in flight at once.
+    storage_limit: usize,
+}
+
+impl ReadyQueue {
+    /// Create an empty queue with room for `capacity` IDs that keeps at most
+    /// `storage_limit` storage operations in flight.
+    fn new(capacity: usize, storage_limit: usize) -> Self {
+        Self {
+            queue: VecDeque::with_capacity(capacity),
+            backlog: VecDeque::new(),
+            storage_limit,
+        }
+    }
+
+    /// Whether the storage queue depth has room for another operation.
+    const fn storage_has_room(&self, waiters: &Waiters) -> bool {
+        waiters.storage_in_flight() < self.storage_limit
+    }
+
+    /// Whether a request may be ready to stage now.
+    fn has_stageable(&self, waiters: &Waiters) -> bool {
+        !self.queue.is_empty() || (!self.backlog.is_empty() && self.storage_has_room(waiters))
+    }
+
+    /// Queue `id` behind every request already queued.
+    fn enqueue(&mut self, id: WaiterId) {
+        self.queue.push_back(id);
+    }
+
+    /// Remove and return the next request to stage.
+    ///
+    /// Drops stale IDs on the way, and moves storage requests that reach the
+    /// front of the queue while the storage queue depth is full to the backlog.
+    fn dequeue(&mut self, waiters: &Waiters) -> Option<WaiterId> {
+        // The backlog goes first while the depth has room, in the order its
+        // requests arrived.
+        if self.storage_has_room(waiters) {
+            while let Some(id) = self.backlog.pop_front() {
+                if waiters.is_pending(id) {
+                    return Some(id);
+                }
+            }
+        }
+
+        while let Some(id) = self.queue.pop_front() {
+            // Drop stale IDs without consuming SQ capacity.
+            if !waiters.is_pending(id) {
+                continue;
+            }
+
+            // A storage request beyond the depth waits in the backlog for a
+            // storage CQE, letting the requests behind it stage.
+            if !self.storage_has_room(waiters) && waiters.is_storage(id) {
+                self.backlog.push_back(id);
+                continue;
+            }
+
+            return Some(id);
+        }
+
+        None
+    }
+
+    /// Return `id`, which [`Self::dequeue`] just removed, to its place.
+    ///
+    /// A storage request goes to the front of the backlog. One that came from
+    /// the queue was only returned because the backlog held no live request,
+    /// so it keeps its place there too.
+    fn restore(&mut self, waiters: &Waiters, id: WaiterId) {
+        if waiters.is_storage(id) {
+            self.backlog.push_front(id);
+        } else {
+            self.queue.push_front(id);
+        }
+    }
+
+    /// Drop stale IDs once they exceed both 64 and `queued`, the number of
+    /// live requests waiting here. Both queues keep their FIFO order.
+    fn compact(&mut self, waiters: &Waiters, queued: usize) {
+        let stale = self
+            .queue
+            .len()
+            .checked_add(self.backlog.len())
+            .expect("queue length overflow")
+            .checked_sub(queued)
+            .expect("queued request missing from ready queue");
+
+        if stale <= 64 || stale <= queued {
+            return;
+        }
+
+        self.queue.retain(|id| waiters.is_pending(*id));
+        self.backlog.retain(|id| waiters.is_pending(*id));
+    }
+}
+
 /// Request state borrowed independently of the ring's SQ and CQ mappings.
 struct State {
     /// Queued requests, in-flight requests, and unconsumed local results.
     waiters: Waiters,
-    /// FIFO of initial and follow-up operation SQEs, with lazily removed stale IDs.
-    ready_queue: VecDeque<WaiterId>,
-    /// Storage requests that reached the front of the ready queue while
-    /// `storage_limit` operations were in flight, in FIFO order, with lazily
-    /// removed stale IDs.
-    storage_backlog: VecDeque<WaiterId>,
-    /// Most storage operation SQEs in flight at once.
-    storage_limit: usize,
+    /// Requests waiting for SQ space.
+    ready_queue: ReadyQueue,
     /// Accepted durability requests awaiting their open's permit, absent from the FIFO.
     acquiring: FuturesUnordered<BoxFuture<'static, (WaiterId, OwnedAsyncMutexGuard<()>)>>,
     /// Permit grants wake ring service even after the ordinary mailbox closes.
@@ -215,9 +319,7 @@ impl Driver {
             ring,
             state: State {
                 waiters: Waiters::new(size),
-                ready_queue: VecDeque::with_capacity(size),
-                storage_backlog: VecDeque::new(),
-                storage_limit: storage_depth,
+                ready_queue: ReadyQueue::new(size, storage_depth),
                 acquiring: FuturesUnordered::new(),
                 acquisition_waker: Arc::new(unparker.clone()).into(),
                 pending_deadlines: VecDeque::with_capacity(size),
@@ -278,7 +380,7 @@ impl Driver {
                 }
             }
         } else {
-            self.state.ready_queue.push_back(id);
+            self.state.ready_queue.enqueue(id);
         }
         id
     }
@@ -295,9 +397,7 @@ impl Driver {
 
     /// Whether actionable staging or deadline registration must run before parking.
     pub fn has_pending_submissions(&self) -> bool {
-        !self.state.ready_queue.is_empty()
-            || (!self.state.storage_backlog.is_empty()
-                && self.state.waiters.storage_in_flight() < self.state.storage_limit)
+        self.state.ready_queue.has_stageable(&self.state.waiters)
             || !self.state.pending_deadlines.is_empty()
             || !self.state.pending_cancels.is_empty()
     }
@@ -638,7 +738,7 @@ impl State {
         if let Some(result) = self.waiters.acquire_durability(id, permit) {
             self.complete(id, result, deferred);
         } else {
-            self.ready_queue.push_back(id);
+            self.ready_queue.enqueue(id);
         }
     }
 
@@ -740,25 +840,11 @@ impl State {
     /// Remove stale queue IDs once they exceed both 64 and the live queued count.
     fn compact_ready_queue(&mut self) {
         // Requests awaiting a permit have no ready ID. Every other pending
-        // request without an in-flight SQE has exactly one, in the ready queue
-        // or the storage backlog. Extra IDs are stale.
+        // request without an in-flight SQE has exactly one. Extra IDs are
+        // stale. Queued cancellations and expirations leave IDs behind even
+        // when staging stops early.
         let queued = self.waiters.len() - self.waiters.in_flight() - self.acquiring.len();
-        let stale = self
-            .ready_queue
-            .len()
-            .checked_add(self.storage_backlog.len())
-            .expect("queue length overflow")
-            .checked_sub(queued)
-            .expect("queued request missing from ready queue");
-        if stale <= 64 || stale <= queued {
-            return;
-        }
-
-        // Queued cancellations and expirations leave IDs behind even when
-        // staging stops early. Compact in place without disturbing FIFO order.
-        self.ready_queue.retain(|id| self.waiters.is_pending(*id));
-        self.storage_backlog
-            .retain(|id| self.waiters.is_pending(*id));
+        self.ready_queue.compact(&self.waiters, queued);
     }
 
     /// Stage operation SQEs in FIFO order, returning whether an SQ flush is
@@ -770,54 +856,7 @@ impl State {
         latest_due: Option<Instant>,
         deferred: &mut Deferred,
     ) -> bool {
-        // Storage requests that waited for capacity go before later ones, in
-        // the order they arrived, while the storage queue depth has room.
-        while self.waiters.storage_in_flight() < self.storage_limit {
-            let Some(id) = self.storage_backlog.front().copied() else {
-                break;
-            };
-
-            // Cancelled requests leave their IDs behind. Drop them without
-            // consuming SQ capacity.
-            if !self.waiters.is_pending(id) {
-                self.storage_backlog.pop_front();
-                continue;
-            }
-
-            // A full SQ needs a flush before this request can stage. It keeps
-            // its place at the front of the backlog meanwhile.
-            if submission_queue.is_full() {
-                return true;
-            }
-
-            // Staging counts the request toward the storage queue depth until
-            // its operation CQE.
-            self.storage_backlog.pop_front();
-            let sqe = self.waiters.stage(id);
-
-            // SAFETY: As below, the waiter retains every referenced owner
-            // until its operation CQE, and the SQ has capacity.
-            unsafe { submission_queue.push(&sqe) };
-        }
-
-        while let Some(id) = self.ready_queue.front().copied() {
-            // Cancelled and expired requests leave their IDs behind. Drop them
-            // without consuming SQ capacity or reporting a flush.
-            if !self.waiters.is_pending(id) {
-                self.ready_queue.pop_front();
-                continue;
-            }
-
-            // A storage request beyond the storage queue depth moves to the
-            // backlog and waits there for a storage CQE, so it does not hold
-            // back the network requests behind it.
-            if self.waiters.storage_in_flight() >= self.storage_limit && self.waiters.is_storage(id)
-            {
-                self.ready_queue.pop_front();
-                self.storage_backlog.push_back(id);
-                continue;
-            }
-
+        while let Some(id) = self.ready_queue.dequeue(&self.waiters) {
             // Time spent queued can exhaust the deadline, so a due request
             // finishes here, as at admission, and never reaches the kernel.
             // The queue is in admission order, so the requests behind it
@@ -827,16 +866,19 @@ impl State {
                     .deadline(id)
                     .is_some_and(|deadline| deadline <= latest_due)
             }) {
-                self.ready_queue.pop_front();
                 self.complete(id, Err(Error::Timeout), deferred);
                 continue;
             }
 
+            // A full SQ needs a flush before this request can stage. It goes
+            // back to its place at the front meanwhile.
             if submission_queue.is_full() {
+                self.ready_queue.restore(&self.waiters, id);
                 return true;
             }
 
-            self.ready_queue.pop_front();
+            // Staging counts a storage request toward the storage queue depth
+            // until its operation CQE.
             let sqe = self.waiters.stage(id);
 
             // SAFETY: The waiter retains every referenced descriptor and buffer
@@ -948,7 +990,7 @@ impl State {
         // Waiters releases an operation's in-flight count before returning its outcome.
         match self.waiters.on_completion(user_data, result) {
             // Partial progress rejoins the tail behind already queued work.
-            CompletionOutcome::Requeue(id) => self.ready_queue.push_back(id),
+            CompletionOutcome::Requeue(id) => self.ready_queue.enqueue(id),
             CompletionOutcome::Complete(id, result) => self.complete(id, result, deferred),
         }
     }
@@ -1377,7 +1419,7 @@ pub mod tests {
                 CompletionOutcome::Complete(id, result) => {
                     self.driver.state.complete(id, result, &mut self.deferred)
                 }
-                CompletionOutcome::Requeue(id) => self.driver.state.ready_queue.push_back(id),
+                CompletionOutcome::Requeue(id) => self.driver.state.ready_queue.enqueue(id),
             }
             self.collect();
         }
@@ -1469,7 +1511,7 @@ pub mod tests {
         // Only the baseline receive stays pending, with no queued ID or
         // deadline left behind.
         assert_eq!(harness.driver.len(), 1);
-        assert!(harness.driver.state.ready_queue.is_empty());
+        assert!(harness.driver.state.ready_queue.queue.is_empty());
         assert!(harness.driver.state.pending_deadlines.is_empty());
         assert!(harness.driver.next_deadline().is_none());
         assert!(!harness.driver.has_pending_submissions());
@@ -1490,7 +1532,7 @@ pub mod tests {
             .register_deadlines(now, &mut harness.deferred);
         harness.driver.state.compact_ready_queue();
 
-        assert_eq!(harness.driver.state.ready_queue.len(), 1);
+        assert_eq!(harness.driver.state.ready_queue.queue.len(), 1);
 
         // Staging pops the stale ID without pushing an SQE, so no flush is
         // needed and only the baseline receive stays in flight.
@@ -1501,7 +1543,7 @@ pub mod tests {
         );
 
         assert!(!flush);
-        assert!(harness.driver.state.ready_queue.is_empty());
+        assert!(harness.driver.state.ready_queue.queue.is_empty());
         assert!(harness.driver.ring.submission().is_empty());
         assert_eq!(harness.driver.state.waiters.in_flight(), 1);
 
@@ -1589,7 +1631,7 @@ pub mod tests {
                 // Compact after every round and track the longest queue.
                 harness.driver.state.compact_ready_queue();
                 harness.completed.clear();
-                peak_queued = peak_queued.max(harness.driver.state.ready_queue.len());
+                peak_queued = peak_queued.max(harness.driver.state.ready_queue.queue.len());
             }
         }
 
@@ -1603,6 +1645,7 @@ pub mod tests {
             .driver
             .state
             .ready_queue
+            .queue
             .iter()
             .copied()
             .filter(|id| harness.driver.state.waiters.is_pending(*id))
@@ -1624,7 +1667,7 @@ pub mod tests {
         // A storage queue depth of three on a ring of two entries keeps more
         // reads in flight than one submission holds.
         let mut harness = Harness::new(2);
-        harness.driver.state.storage_limit = 3;
+        harness.driver.state.ready_queue.storage_limit = 3;
         let (directory, held) = make_file("storage_cap");
         fs::write(directory.join("blob"), [7_u8; 64]).unwrap();
 
@@ -1651,7 +1694,8 @@ pub mod tests {
             harness
                 .driver
                 .state
-                .storage_backlog
+                .ready_queue
+                .backlog
                 .iter()
                 .copied()
                 .filter(|id| harness.driver.state.waiters.is_pending(*id))
@@ -1689,7 +1733,10 @@ pub mod tests {
         assert!(harness.driver.state.waiters.is_in_flight(receive));
         assert_eq!(harness.driver.state.waiters.in_flight(), 4);
         assert_eq!(harness.driver.state.waiters.storage_in_flight(), 3);
-        assert_eq!(harness.driver.state.storage_backlog, [reads[3], reads[4]]);
+        assert_eq!(
+            harness.driver.state.ready_queue.backlog,
+            [reads[3], reads[4]]
+        );
 
         // At the depth, the backlog needs a storage CQE, not another turn.
         assert!(!harness.driver.has_pending_submissions());
@@ -1718,7 +1765,7 @@ pub mod tests {
             harness.orphan(id);
             harness.driver.state.compact_ready_queue();
             harness.completed.clear();
-            peak = peak.max(harness.driver.state.storage_backlog.len());
+            peak = peak.max(harness.driver.state.ready_queue.backlog.len());
         }
 
         assert!(peak <= 128, "retained {peak} backlog entries");
@@ -1793,7 +1840,7 @@ pub mod tests {
         peer.write_all(b"x").unwrap();
         harness.until(7);
         assert_eq!(received(&harness.completed[6]), b"x");
-        assert!(harness.driver.state.storage_backlog.is_empty());
+        assert!(harness.driver.state.ready_queue.backlog.is_empty());
 
         // Drop the ring before the open and its directory.
         harness.drain();
@@ -1820,7 +1867,7 @@ pub mod tests {
         harness.service();
 
         assert_eq!(harness.driver.state.waiters.in_flight(), MAX_FLUSHES);
-        assert_eq!(harness.driver.state.ready_queue.len(), 2);
+        assert_eq!(harness.driver.state.ready_queue.queue.len(), 2);
         assert!(harness.driver.has_pending_submissions());
         assert!(!harness.park(0, None).unwrap());
 
@@ -1929,10 +1976,13 @@ pub mod tests {
             // even if there is no SQ space and its slot has already been reused.
             assert_eq!(flush, with_pending);
             assert_eq!(
-                harness.driver.state.ready_queue.len(),
+                harness.driver.state.ready_queue.queue.len(),
                 usize::from(with_pending)
             );
-            assert_eq!(harness.driver.state.ready_queue.front().copied(), pending);
+            assert_eq!(
+                harness.driver.state.ready_queue.queue.front().copied(),
+                pending
+            );
             assert_eq!(harness.driver.state.waiters.in_flight(), 0);
             assert!(harness.driver.ring.submission().is_full());
 
@@ -2304,7 +2354,7 @@ pub mod tests {
         // Partial progress leaves the request queued, with no SQE in flight.
         harness.simulated_completion(id, 4);
 
-        assert_eq!(harness.driver.state.ready_queue.len(), 1);
+        assert_eq!(harness.driver.state.ready_queue.queue.len(), 1);
 
         // Expiring between SQEs must finish locally, without an async cancel.
         let fires = harness.fires_at(deadline);
@@ -2385,7 +2435,7 @@ pub mod tests {
                 // and retires the request at this CQE.
                 harness.simulated_completion(id, result);
 
-                assert!(harness.driver.state.ready_queue.is_empty());
+                assert!(harness.driver.state.ready_queue.queue.is_empty());
                 assert!(harness.driver.is_empty());
                 assert_eq!(harness.completed.len(), 1);
                 assert!(matches!(
@@ -2475,7 +2525,7 @@ pub mod tests {
                     // including one that would otherwise continue the read or fall back.
                     harness.simulated_completion(id, result);
                     assert!(harness.driver.is_empty());
-                    assert!(harness.driver.state.ready_queue.is_empty());
+                    assert!(harness.driver.state.ready_queue.queue.is_empty());
                     assert_eq!(harness.driver.state.waiters.in_flight(), 0);
                     let RequestOutput::ReadAt(output) = &harness.completed[0].output else {
                         panic!("a read request must return a read output");
@@ -2511,7 +2561,7 @@ pub mod tests {
                 Some(result) => {
                     let id = harness.stage(request, None, 0);
                     harness.simulated_completion(id, result);
-                    assert_eq!(harness.driver.state.ready_queue.len(), 1);
+                    assert_eq!(harness.driver.state.ready_queue.queue.len(), 1);
                     id
                 }
             };
@@ -2529,7 +2579,7 @@ pub mod tests {
             ));
 
             harness.service();
-            assert!(harness.driver.state.ready_queue.is_empty());
+            assert!(harness.driver.state.ready_queue.queue.is_empty());
             assert_eq!(harness.driver.state.waiters.in_flight(), 0);
 
             harness.completed.clear();
@@ -2574,7 +2624,7 @@ pub mod tests {
         harness.collect();
         harness.simulated_completion(id, -libc::EINVAL);
         assert_eq!(harness.driver.len(), 1);
-        assert_eq!(harness.driver.state.ready_queue.len(), 1);
+        assert_eq!(harness.driver.state.ready_queue.queue.len(), 1);
 
         // The kernel serves the buffered read through the open's file, and the request retires
         // with one result for the forwarded observer.
@@ -3138,7 +3188,7 @@ pub mod tests {
         // The failed flush must not consume or mark the queued operation as
         // in-flight. Its next attempt follows one GETEVENTS service point.
         assert!(!harness.driver.state.waiters.is_in_flight(id));
-        assert_eq!(harness.driver.state.ready_queue.front(), Some(&id));
+        assert_eq!(harness.driver.state.ready_queue.queue.front(), Some(&id));
         assert!(FAULT.get().is_none());
 
         harness.until(1);
@@ -3207,9 +3257,12 @@ pub mod tests {
             };
             let second = harness.admit(successor, 1);
             assert_eq!(harness.driver.len(), 2);
-            assert_eq!(harness.driver.state.ready_queue.pop_front(), Some(first));
+            assert_eq!(
+                harness.driver.state.ready_queue.queue.pop_front(),
+                Some(first)
+            );
             assert!(
-                !harness.driver.state.ready_queue.contains(&second),
+                !harness.driver.state.ready_queue.queue.contains(&second),
                 "durability request became ready before its predecessor was accounted"
             );
 
@@ -3302,8 +3355,11 @@ pub mod tests {
                 harness.driver.orphan(first, &mut harness.deferred);
             }
             for (index, result) in completions.iter().enumerate() {
-                assert_eq!(harness.driver.state.ready_queue.pop_front(), Some(first));
-                assert!(harness.driver.state.ready_queue.is_empty());
+                assert_eq!(
+                    harness.driver.state.ready_queue.queue.pop_front(),
+                    Some(first)
+                );
+                assert!(harness.driver.state.ready_queue.queue.is_empty());
                 harness.driver.state.waiters.stage(first);
                 harness
                     .driver
@@ -3316,7 +3372,7 @@ pub mod tests {
 
                 if index + 1 < completions.len() {
                     assert_eq!(harness.driver.state.acquiring.len(), 1);
-                    assert!(!harness.driver.state.ready_queue.contains(&second));
+                    assert!(!harness.driver.state.ready_queue.queue.contains(&second));
                     assert!(file.durability.try_lock().is_err());
                 }
             }
@@ -3326,7 +3382,7 @@ pub mod tests {
 
             // The whole-file sync credits the write completed before it under the permit, so the
             // successor resolves without an SQE.
-            assert!(harness.driver.state.ready_queue.is_empty());
+            assert!(harness.driver.state.ready_queue.queue.is_empty());
             assert!(!harness.driver.state.waiters.is_pending(second));
             if !multibatch {
                 assert!(matches!(
@@ -3374,7 +3430,7 @@ pub mod tests {
         // Permit waits have no queue entry. Counting them as queued would
         // leave the 65 stale IDs below the compaction threshold.
         harness.driver.state.compact_ready_queue();
-        assert_eq!(harness.driver.state.ready_queue, [independent]);
+        assert_eq!(harness.driver.state.ready_queue.queue, [independent]);
         assert_eq!(harness.driver.state.acquiring.len(), 2);
         assert_eq!(harness.driver.len(), 4);
 
@@ -3384,7 +3440,7 @@ pub mod tests {
         assert_eq!(harness.driver.len(), 2);
         assert_eq!(harness.driver.state.waiters.in_flight(), 0);
         assert!(!harness.driver.has_pending_submissions());
-        assert!(harness.driver.state.ready_queue.is_empty());
+        assert!(harness.driver.state.ready_queue.queue.is_empty());
         drop(permit);
         harness.until(4);
         for (completed, tag) in harness.completed.iter().zip([1, 0, 2, 3]) {
