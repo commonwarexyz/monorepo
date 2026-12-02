@@ -70,11 +70,11 @@
 //! 3. Reap through [`IoUring::completion`], a [`CompletionQueue`] view that
 //!    yields each posted [`CqueueEntry`] by value and returns the yielded
 //!    slots to the kernel when it drops.
-//! 4. Check [`IoUring::overflow`] after every enter. A nonzero count means the
-//!    kernel dropped a completion it could not even queue in the backlog, so
-//!    its request will never complete. An enter reports a drop with `EBADR`
-//!    only when it submits nothing and then has to wait, and only once, so the
-//!    counter is the only dependable signal of a lost completion.
+//! 4. Check [`IoUring::has_dropped_completions`] after every enter. A dropped
+//!    completion is one the kernel could not even queue in the backlog, so its
+//!    request will never complete. An enter reports a drop with `EBADR` only
+//!    when it submits nothing and then has to wait, and only once, so the
+//!    kernel's mapped count of drops is the only dependable signal.
 //!
 //! [`IoUring::register_sync_cancel`] cancels one request by `user_data`
 //! through a register call instead of an SQE. The driver's drop uses it to
@@ -833,7 +833,7 @@ impl SubmissionQueueInner {
 
     /// Whether the kernel holds completions that did not fit in the CQ.
     #[inline]
-    fn cq_overflow(&self) -> bool {
+    fn has_overflowed_completions(&self) -> bool {
         // The flag only decides whether a submit also asks for events, and no
         // data is read through it, so a relaxed load suffices, as in liburing.
         self.kflags.load(Ordering::Relaxed) & IORING_SQ_CQ_OVERFLOW != 0
@@ -926,7 +926,7 @@ struct CompletionQueueInner {
     /// The CQ tail the kernel writes.
     ktail: Word,
     /// The count of completions the kernel dropped.
-    koverflow: Word,
+    kdropped: Word,
     /// Number of slots minus one.
     mask: u32,
     /// Count of CQEs consumed.
@@ -982,7 +982,7 @@ impl CompletionQueueInner {
             cqes,
             khead: word(off.head)?,
             ktail: word(off.tail)?,
-            koverflow: word(off.overflow)?,
+            kdropped: word(off.overflow)?,
             mask: entries - 1,
             head: 0,
             published: 0,
@@ -998,13 +998,12 @@ impl CompletionQueueInner {
         CompletionQueue { tail, cq: self }
     }
 
-    /// Number of completions the kernel dropped because it could not hold
-    /// them, as a 32-bit count.
+    /// Whether the kernel dropped a completion because it could not hold it.
     #[inline]
-    fn overflow(&self) -> u32 {
+    fn has_dropped(&self) -> bool {
         // A count checked after an enter, which no data is read through, so a
         // relaxed load suffices.
-        self.koverflow.load(Ordering::Relaxed)
+        self.kdropped.load(Ordering::Relaxed) != 0
     }
 }
 
@@ -1187,18 +1186,18 @@ impl IoUring {
         self.cq.completion()
     }
 
-    /// Number of completions the kernel dropped because it could not hold
-    /// them, as a 32-bit count.
+    /// Whether the kernel dropped a completion because it could not hold it.
+    /// A dropped completion is lost for good.
     #[inline]
-    pub fn overflow(&self) -> u32 {
-        self.cq.overflow()
+    pub fn has_dropped_completions(&self) -> bool {
+        self.cq.has_dropped()
     }
 
     /// Whether the kernel holds completions that did not fit the CQ, which
     /// a GETEVENTS enter moves into the space that reaping frees.
     #[inline]
-    pub fn has_overflow_backlog(&self) -> bool {
-        self.sq.cq_overflow()
+    pub fn has_overflowed_completions(&self) -> bool {
+        self.sq.has_overflowed_completions()
     }
 
     /// Submit every staged SQE.
@@ -1209,7 +1208,7 @@ impl IoUring {
     /// the kernel consumed.
     #[inline]
     pub fn submit(&mut self) -> io::Result<u32> {
-        let flags = if self.sq.cq_overflow() {
+        let flags = if self.sq.has_overflowed_completions() {
             EnterFlags::GETEVENTS
         } else {
             EnterFlags::empty()
@@ -1584,10 +1583,12 @@ pub mod tests {
         ring.cq.mask + 1
     }
 
-    /// Store `count` in `ring`'s mapped dropped-completion counter, as a
-    /// kernel that dropped that many completions does.
-    pub fn set_overflow(ring: &mut IoUring, count: u32) {
-        ring.cq.koverflow.store(count, Ordering::Relaxed);
+    /// Mark `ring` as having `dropped` completions, as a kernel that dropped
+    /// one does through its mapped counter.
+    pub fn set_dropped_completions(ring: &mut IoUring, dropped: bool) {
+        ring.cq
+            .kdropped
+            .store(u32::from(dropped), Ordering::Relaxed);
     }
 
     /// The shared SQ head and tail of `ring`.
@@ -1948,12 +1949,12 @@ pub mod tests {
         drop(cq.completion());
         assert_eq!(ring.cq_head(), 6);
 
-        // The overflow counter reports what the kernel dropped, read from the
-        // word the layout names.
-        assert_eq!(cq.overflow(), 0);
+        // A dropped completion is reported through the counter word the
+        // layout names.
+        assert!(!cq.has_dropped());
         ring.word(fake_params().cq_off.overflow)
             .store(1, Ordering::Release);
-        assert_eq!(cq.overflow(), 1);
+        assert!(cq.has_dropped());
     }
 
     /// Ring memory whose layout does not fit its mapping is rejected.

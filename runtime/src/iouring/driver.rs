@@ -408,8 +408,8 @@ impl Driver {
                 reaped += batch;
                 // A CQ smaller than the batch cannot return a whole batch.
                 // The kernel then keeps the rest as an overflow backlog.
-                let more =
-                    batch >= TASK_WORK_BATCH || (batch != 0 && self.ring.has_overflow_backlog());
+                let more = batch >= TASK_WORK_BATCH
+                    || (batch != 0 && self.ring.has_overflowed_completions());
                 if !more || reaped >= BUDGET as usize || self.is_empty() {
                     break;
                 }
@@ -552,12 +552,12 @@ impl Driver {
         // enter that submitted no SQEs and then waited with no completion
         // ready. An enter that submits discards the wait's result, and a flush,
         // a task-work enter or a wait that finds completions queued never
-        // reaches the check. The ring's overflow counter grows only when the
-        // kernel drops a CQE and never decreases, so check it after every
-        // enter. Every later enter fails too, since the driver cannot tell
+        // reaches the check. The kernel's count of dropped completions grows
+        // only when it drops a CQE and never decreases, so check it after
+        // every enter. Every later enter fails too, since the driver cannot tell
         // which request lost its completion and a drain would otherwise wait
         // for it forever.
-        if ring.overflow() != 0 {
+        if ring.has_dropped_completions() {
             return Err(io::Error::from_raw_os_error(libc::EBADR));
         }
         Ok(())
@@ -940,7 +940,7 @@ pub mod tests {
                 Cache, DIRECT_ALIGN, IOVEC_BATCH_SIZE, ReadAtRequest, RecvRequest, RequestOutput,
                 ResizeRequest, SyncRequest, WriteAtRequest, WriteAtState,
             },
-            sys::tests::{cq_entries, fail_next_enter, last_enter, set_overflow},
+            sys::tests::{cq_entries, fail_next_enter, last_enter, set_dropped_completions},
             wheel::BUDGET,
         },
         storage::{hold::Hold, iouring::Shared},
@@ -2649,7 +2649,7 @@ pub mod tests {
         harness.service();
         assert_eq!(harness.completed.len(), COUNT);
         assert!(harness.driver.is_empty());
-        assert!(!harness.driver.ring.has_overflow_backlog());
+        assert!(!harness.driver.ring.has_overflowed_completions());
         harness.drain();
     }
 
@@ -3592,7 +3592,7 @@ pub mod tests {
         harness.drain();
     }
 
-    /// Once the ring's mapped overflow counter shows a dropped completion,
+    /// Once the ring's mapped count of dropped completions is nonzero,
     /// every kind of enter fails with `EBADR`, and keeps failing, since the
     /// driver cannot tell which request lost its completion. The kernel itself
     /// reports a drop only to a wait that finds no completion ready.
@@ -3610,14 +3610,14 @@ pub mod tests {
         ));
         assert!(harness.driver.ring.submission().is_full());
         assert!(harness.driver.state.ring_wait_needed);
-        set_overflow(&mut harness.driver.ring, 1);
+        set_dropped_completions(&mut harness.driver.ring, true);
         let error = harness.park(0, Some(Instant::now())).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EBADR));
 
         // The flush failed before installing the ring wait, not a later enter
         // in this park.
         assert!(harness.driver.state.ring_wait_needed);
-        set_overflow(&mut harness.driver.ring, 0);
+        set_dropped_completions(&mut harness.driver.ring, false);
         harness.drain();
 
         // Keep a receive in flight, so every turn enters the ring.
@@ -3629,7 +3629,7 @@ pub mod tests {
 
         // A task-work enter fails, here the next busy service turn, and so
         // does the turn after it.
-        set_overflow(&mut harness.driver.ring, 1);
+        set_dropped_completions(&mut harness.driver.ring, true);
         for _ in 0..2 {
             let error = harness
                 .driver
@@ -3652,7 +3652,7 @@ pub mod tests {
         right.write_all(b"x").unwrap();
         let error = harness.park(0, None).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EBADR));
-        set_overflow(&mut harness.driver.ring, 0);
+        set_dropped_completions(&mut harness.driver.ring, false);
 
         // With no completion dropped, the receive completes and retires.
         harness.until(1);
@@ -3929,7 +3929,7 @@ pub mod tests {
 
         /// Whether the kernel holds completions it could not place in the CQ.
         fn overflowing(harness: &mut Harness) -> bool {
-            harness.driver.ring.has_overflow_backlog()
+            harness.driver.ring.has_overflowed_completions()
         }
 
         /// Re-run one test of this module in a child without core dumps,
@@ -4007,7 +4007,7 @@ pub mod tests {
             // and nothing was dropped. Without a reap the driver cannot have
             // retired any request.
             assert!(overflowing(&mut harness));
-            assert_eq!(harness.driver.ring.overflow(), 0);
+            assert!(!harness.driver.ring.has_dropped_completions());
             assert_eq!(harness.driver.ring.completion().len(), 4);
             assert_eq!(harness.driver.state.waiters.in_flight(), 12);
             assert_eq!(harness.driver.len(), 12);
@@ -4015,7 +4015,7 @@ pub mod tests {
             assert!(probes.iter().all(Probe::retained));
 
             harness.until(12);
-            assert_eq!(harness.driver.ring.overflow(), 0);
+            assert!(!harness.driver.ring.has_dropped_completions());
             assert_eq!(harness.driver.state.waiters.in_flight(), 0);
 
             // Each tag receives exactly its own byte in its own buffer.
@@ -4099,7 +4099,7 @@ pub mod tests {
             }
             stage_unreaped(&mut harness);
             assert!(overflowing(&mut harness));
-            assert_eq!(harness.driver.ring.overflow(), 0);
+            assert!(!harness.driver.ring.has_dropped_completions());
             assert_eq!(harness.driver.state.waiters.in_flight(), 8);
 
             for (id, _) in &targets {
@@ -4162,7 +4162,7 @@ pub mod tests {
                 .unwrap();
             }
 
-            assert_eq!(harness.driver.ring.overflow(), 0);
+            assert!(!harness.driver.ring.has_dropped_completions());
             assert_eq!(harness.driver.state.waiters.in_flight(), 0);
             assert!(harness.driver.is_empty());
 
@@ -4208,7 +4208,7 @@ pub mod tests {
             assert!(harness.driver.is_empty());
             assert!(!harness.driver.has_pending_submissions());
             assert_eq!(harness.driver.state.waiters.in_flight(), 0);
-            assert_eq!(harness.driver.ring.overflow(), 0);
+            assert!(!harness.driver.ring.has_dropped_completions());
             assert!(probes.iter().all(|(probe, _, _)| probe.released()));
 
             // Every request surfaces exactly once with its own buffer.
@@ -4323,7 +4323,7 @@ pub mod tests {
                     {
                         let owner = crate::iouring::runtime::Local::current().unwrap();
                         let mut local = owner.borrow_mut();
-                        set_overflow(&mut local.driver.as_mut().unwrap().ring, 1);
+                        set_dropped_completions(&mut local.driver.as_mut().unwrap().ring, true);
                     }
 
                     // A short sleep makes the worker enter the ring again.
@@ -4434,7 +4434,7 @@ pub mod tests {
             assert!(sockets.iter().all(|(fd, _, _)| Arc::strong_count(fd) == 1));
             assert!(short.released());
             assert_eq!(harness.driver.state.waiters.in_flight(), 0);
-            assert_eq!(harness.driver.ring.overflow(), 0);
+            assert!(!harness.driver.ring.has_dropped_completions());
             harness.drain();
         }
     }
