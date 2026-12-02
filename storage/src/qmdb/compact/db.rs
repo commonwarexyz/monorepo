@@ -662,13 +662,8 @@ where
 
     // After the checks above, `start` is the request's last commit location. The witness's
     // pinned nodes are the pinned nodes for this request.
-    let need_pins = matches!(request, Request::Boundary { .. });
-    let (op, proof, pinned_nodes) = if request.size() == tip.size() {
-        (
-            tip.witness.commit.clone(),
-            tip.proof.clone(),
-            need_pins.then(|| tip.witness.pinned_nodes.clone()),
-        )
+    let retained = if request.size() == tip.size() {
+        None
     } else {
         // Load and rebuild the retained witness that commits exactly `size` leaves.
         let pruned = || Error::from(crate::journal::Error::ItemPruned(*request.start()));
@@ -677,22 +672,26 @@ where
         let entry = entry
             .filter(|entry| entry.size == request.size())
             .ok_or_else(pruned)?;
-        let retained = witness::rebuild::<F, O, H, S>(strategy.clone(), entry, codec_cfg)?.tip;
-        (
-            retained.witness.commit,
-            retained.proof,
-            need_pins.then_some(retained.witness.pinned_nodes),
-        )
+        Some(witness::rebuild::<F, O, H, S>(strategy.clone(), entry, codec_cfg)?.tip)
     };
-    Ok(match request {
-        Request::Operations { .. } => Response::Operations {
-            proof,
-            operations: vec![op],
+    Ok(match (request, retained) {
+        (Request::Operations { .. }, None) => Response::Operations {
+            proof: tip.proof.clone(),
+            operations: vec![tip.witness.commit.clone()],
         },
-        Request::Boundary { .. } => Response::Boundary {
-            proof,
-            op,
-            pinned_nodes: pinned_nodes.expect("boundary request collects pinned nodes"),
+        (Request::Operations { .. }, Some(retained)) => Response::Operations {
+            proof: retained.proof,
+            operations: vec![retained.witness.commit],
+        },
+        (Request::Boundary { .. }, None) => Response::Boundary {
+            proof: tip.proof.clone(),
+            op: tip.witness.commit.clone(),
+            pinned_nodes: tip.witness.pinned_nodes.clone(),
+        },
+        (Request::Boundary { .. }, Some(retained)) => Response::Boundary {
+            proof: retained.proof,
+            op: retained.witness.commit,
+            pinned_nodes: retained.witness.pinned_nodes,
         },
     })
 }
