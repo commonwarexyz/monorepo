@@ -86,6 +86,10 @@ where
     /// awaits.
     pub serve_timeout: NonZeroDuration,
 
+    /// Most peer requests served at once, above which a request gets an error response without
+    /// taking a snapshot.
+    pub max_concurrent_serves: NonZeroUsize,
+
     /// Whether fetch requests are sent with network priority.
     pub priority_requests: bool,
 
@@ -348,6 +352,10 @@ where
         if let Request::Operations { max_ops, .. } = key
             && max_ops > self.config.max_serve_ops
         {
+            self.metrics.serve_requests.inc(status::Status::Dropped);
+            return;
+        }
+        if self.serves.len() >= self.config.max_concurrent_serves.get() {
             self.metrics.serve_requests.inc(status::Status::Dropped);
             return;
         }
@@ -631,6 +639,7 @@ mod tests {
             fetch_retry_delay: Duration::from_millis(10),
             max_serve_ops: NZU64!(16),
             serve_timeout: NZDuration!(Duration::from_secs(10)),
+            max_concurrent_serves: NZUsize!(64),
             priority_requests: false,
             priority_responses: false,
         }
@@ -897,6 +906,7 @@ mod tests {
                     fetch_retry_delay: Duration::from_millis(10),
                     max_serve_ops,
                     serve_timeout: NZDuration!(Duration::from_secs(5)),
+                    max_concurrent_serves: NZUsize!(64),
                     priority_requests: false,
                     priority_responses: false,
                 },
@@ -1306,6 +1316,65 @@ mod tests {
             actor.handle_produce(request, response_tx);
 
             assert!(response_rx.await.is_err());
+        });
+    }
+
+    /// A request above `max_concurrent_serves` is refused before it takes a snapshot, and a slot
+    /// freed by a timed-out serve serves the next request.
+    #[test]
+    fn produce_refuses_requests_above_max_concurrent_serves() {
+        deterministic::Runner::default().start(|context| async move {
+            // Serves of a locked database stall until their deadline.
+            let stalled = init_db(context.child("stalled_db"), "concurrent-stalled").await;
+            let (slot, db) = stalled.write().await;
+            let mut config = test_config();
+            config.serve_timeout = NZDuration!(Duration::from_secs(1));
+            config.max_concurrent_serves = NZUsize!(2);
+            let (mut publisher, mut actor, _mailbox) =
+                test_actor(context.child("actor"), Some(stalled.clone()), config);
+            let stalled_request = test_request_at(Location::new(1));
+            let (first_tx, first_rx) = oneshot::channel();
+            actor.handle_produce(stalled_request, first_tx);
+            context.sleep(Duration::from_millis(500)).await;
+            let (second_tx, _second_rx) = oneshot::channel();
+            actor.handle_produce(stalled_request, second_tx);
+
+            // With every slot taken, even a servable snapshot is not cloned for a new request.
+            let ready = init_db(context.child("ready_db"), "concurrent-ready").await;
+            let request = test_request_at(ready.read().await.bounds().end);
+            let expected = expected_payload(&ready, request).await;
+            publisher.publish(Height::new(1), ready.clone());
+            let holders = Arc::strong_count(&ready.0);
+            let (refused_tx, mut refused_rx) = oneshot::channel();
+            actor.handle_produce(request, refused_tx);
+            assert!(matches!(
+                refused_rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            ));
+            assert_eq!(Arc::strong_count(&ready.0), holders);
+            let metrics = context.encode();
+            assert!(
+                metrics.contains("actor_serve_requests_total{status=\"Dropped\"} 1\n"),
+                "refusal not counted: {metrics}"
+            );
+
+            // The first serve's deadline frees its slot for the next request.
+            actor.serves.next_completed().await;
+            assert!(first_rx.await.is_err());
+            let (response_tx, response_rx) = oneshot::channel();
+            actor.handle_produce(request, response_tx);
+            actor.serves.next_completed().await;
+            assert_eq!(response_rx.await.unwrap(), expected);
+            let metrics = context.encode();
+            assert!(
+                metrics.contains("actor_serve_requests_total{status=\"Timeout\"} 1\n"),
+                "timeout not counted: {metrics}"
+            );
+            assert!(
+                metrics.contains("actor_serve_requests_total{status=\"Success\"} 1\n"),
+                "serve not counted: {metrics}"
+            );
+            slot.put(db);
         });
     }
 
@@ -2379,6 +2448,7 @@ mod tests {
                         fetch_retry_delay: Duration::from_millis(50),
                         max_serve_ops: NZU64!(16),
                         serve_timeout: NZDuration!(Duration::from_secs(1)),
+                        max_concurrent_serves: NZUsize!(64),
                         priority_requests: false,
                         priority_responses: false,
                     },
@@ -2406,6 +2476,7 @@ mod tests {
                     fetch_retry_delay: Duration::from_millis(50),
                     max_serve_ops: NZU64!(16),
                     serve_timeout: NZDuration!(Duration::from_secs(1)),
+                    max_concurrent_serves: NZUsize!(64),
                     priority_requests: false,
                     priority_responses: false,
                 },

@@ -13,9 +13,10 @@
 //! the resolver blocks the sender and retries. Callers judge the validity of every other
 //! response, and a rejection has the same effect. Serving is best effort: a peer request gets an
 //! error response when no snapshot has been published, when it asks for more than
-//! [`Config::max_serve_ops`] operations, when the snapshot cannot serve it within
-//! [`Config::serve_timeout`], or when the actor is overloaded. A serve holds its snapshot until it
-//! finishes, so the timeout also bounds how long a slow serve pins that snapshot's storage.
+//! [`Config::max_serve_ops`] operations, when [`Config::max_concurrent_serves`] requests are
+//! already being served, when the snapshot cannot serve it within [`Config::serve_timeout`], or
+//! when the actor's message queue is full. A serve holds its snapshot until it finishes, so the
+//! timeout also bounds how long a slow serve pins that snapshot's storage.
 //!
 //! # Message Sizes
 //!
