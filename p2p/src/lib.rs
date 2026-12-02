@@ -262,7 +262,8 @@ stability_scope!(BETA {
         ///
         /// # Panics
         ///
-        /// Panics if `message` exceeds the sender's configured maximum application payload size.
+        /// Panics if `message` reaches the transport and exceeds its configured maximum
+        /// application payload size.
         ///
         /// # Returns
         ///

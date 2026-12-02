@@ -492,8 +492,8 @@ where
             return;
         }
 
-        // After a failed submission, scan again after the retry delay. A rejection spends no
-        // quota, so a zero delay uses the fallback.
+        // A failed submission adds a retry deadline. A zero delay uses the fallback because a
+        // rejection spends no quota.
         if failed_submission {
             let delay = if self.retry_delay.is_zero() {
                 ZERO_DELAY_FALLBACK
