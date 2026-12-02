@@ -150,7 +150,20 @@ impl<V> Slot<V> {
 }
 
 /// Unresolved read slot paired with its original key.
-type PendingRead<'a, K> = (usize, &'a K);
+///
+/// Implements [`Borrow<K>`] so slices of pending reads pass directly to database batch-read
+/// methods without copying keys into a temporary vector.
+struct PendingRead<'a, K> {
+    slot: usize,
+    key: &'a K,
+}
+
+impl<K> Borrow<K> for PendingRead<'_, K> {
+    #[inline]
+    fn borrow(&self) -> &K {
+        self.key
+    }
+}
 
 /// Values resolved from in-memory batches plus the slots that still need database reads.
 type UncommittedReadResolution<'a, K, V> = (Vec<Option<V>>, Vec<PendingRead<'a, K>>);
@@ -776,11 +789,11 @@ fn resolve_pending_from_diffs<'a, K, F: Family, V, S: Strategy>(
     let resolve = |chunk: &[PendingRead<'a, K>]| -> Vec<(usize, &'a DiffEntry<F>)> {
         chunk
             .iter()
-            .filter_map(|(slot, key)| {
+            .filter_map(|pending| {
                 diffs
                     .iter()
-                    .find_map(|diff| lookup_sorted(diff, key))
-                    .map(|entry| (*slot, entry))
+                    .find_map(|diff| lookup_sorted(diff, pending.key))
+                    .map(|entry| (pending.slot, entry))
             })
             .collect()
     };
@@ -823,7 +836,7 @@ where
         if let Some(value) = local(key) {
             results[i] = value;
         } else {
-            pending.push((i, key));
+            pending.push(PendingRead { slot: i, key });
         }
     }
 
@@ -842,8 +855,8 @@ where
         value_at,
     );
 
-    let unresolved = pending.into_iter().filter(|(i, _)| !resolved[*i]).collect();
-    (results, unresolved)
+    pending.retain(|pending| !resolved[pending.slot]);
+    (results, pending)
 }
 
 /// k-way sorted merge over diff slices in priority order. On equal keys, the lowest-indexed
@@ -2240,10 +2253,9 @@ where
             return Ok(());
         }
 
-        let db_keys: Vec<_> = unresolved.iter().map(|(_, key)| *key).collect();
-        let db_results = db.get_many_map(&db_keys, map).await?;
-        for ((slot, _), result) in unresolved.into_iter().zip(db_results) {
-            results[slot] = result.map(|value| apply(slot, value));
+        let db_results = db.get_many_map(&unresolved, map).await?;
+        for (pending, result) in unresolved.into_iter().zip(db_results) {
+            results[pending.slot] = result.map(|value| apply(pending.slot, value));
         }
         Ok(())
     }
@@ -3437,10 +3449,9 @@ where
         );
 
         if !unresolved.is_empty() {
-            let db_keys: Vec<_> = unresolved.iter().map(|(_, key)| *key).collect();
-            let db_results = db.get_many(&db_keys).await?;
-            for ((slot, _), value) in unresolved.into_iter().zip(db_results) {
-                results[slot] = value;
+            let db_results = db.get_many(&unresolved).await?;
+            for (pending, value) in unresolved.into_iter().zip(db_results) {
+                results[pending.slot] = value;
             }
         }
 
@@ -9180,7 +9191,10 @@ pub(crate) mod tests {
             let pending: Vec<PendingRead<'_, u64>> = keys[..len]
                 .iter()
                 .enumerate()
-                .map(|(i, key)| (2 * i + 1, key))
+                .map(|(i, key)| PendingRead {
+                    slot: 2 * i + 1,
+                    key,
+                })
                 .collect();
             let mut resolved = vec![false; 2 * len + 1];
             let mut results = vec![Some(u64::MAX); 2 * len + 1];
@@ -9198,20 +9212,21 @@ pub(crate) mod tests {
             );
 
             let mut expected_hits = Vec::new();
-            for (slot, key) in &pending {
-                let value = expected(**key);
+            for pending in &pending {
+                let slot = pending.slot;
+                let value = expected(*pending.key);
                 assert_eq!(
-                    resolved[*slot],
+                    resolved[slot],
                     value.is_some(),
                     "slot {slot} of {len} reads must resolve exactly when a diff holds its key"
                 );
                 assert_eq!(
-                    results[*slot],
+                    results[slot],
                     value.unwrap_or(Some(u64::MAX)),
                     "slot {slot} of {len} reads must hold the nearest update's value or be untouched"
                 );
                 if let Some(Some(value)) = value {
-                    expected_hits.push((*slot, value, Some(value + 1)));
+                    expected_hits.push((slot, value, Some(value + 1)));
                 }
             }
             for slot in (0..=2 * len).step_by(2) {
