@@ -69,10 +69,12 @@ bcmalloc-bench-check:
 # The library is target/cabi/bcmalloc/libbcmalloc_c.so (or .dylib). The initial-exec TLS model
 # needs nightly, and is what a preloaded library wants. A panic aborts: nothing may unwind into C
 # anyway, and without unwind paths the fast paths need no stack frame and end in jumps to the slow
-# paths. It builds in its own target directory, so the flags do not rebuild the rest of the
-# workspace.
+# paths. Functions start on a cache line: where the linker happened to put malloc, calloc or free
+# 48 bytes into one, programs that call them all the time spent 4% to 8% more time in user code,
+# and which build was the unlucky one changed with every unrelated edit. It builds in its own
+# target directory, so the flags do not rebuild the rest of the workspace.
 bcmalloc-cabi:
-    RUSTFLAGS="-Z tls-model=initial-exec -C panic=abort --cfg commonware_stability_WIP" cargo {{ nightly_version }} build -p commonware-allocator-bcmalloc-cabi --profile bcmalloc --target-dir target/cabi
+    RUSTFLAGS="-Z tls-model=initial-exec -C panic=abort -C llvm-args=-align-all-functions=6 --cfg commonware_stability_WIP" cargo {{ nightly_version }} build -p commonware-allocator-bcmalloc-cabi --profile bcmalloc --target-dir target/cabi
 
 # Check the C++ operators of bcmalloc's C library in a C++ program that preloads it.
 #
@@ -80,7 +82,7 @@ bcmalloc-cabi:
 # through the library. It builds as bcmalloc-cabi does, without the nightly TLS model, in a target
 # directory of its own.
 bcmalloc-cabi-cxx:
-    RUSTFLAGS="-C panic=abort --cfg commonware_stability_WIP" cargo build -p commonware-allocator-bcmalloc-cabi --profile bcmalloc --target-dir target/cabi-cxx
+    RUSTFLAGS="-C panic=abort -C llvm-args=-align-all-functions=6 --cfg commonware_stability_WIP" cargo build -p commonware-allocator-bcmalloc-cabi --profile bcmalloc --target-dir target/cabi-cxx
     c++ -std=c++17 -O2 -Wall allocator/bcmalloc/cabi/tests/operator_new.cpp -o target/cabi-cxx/operator_new -ldl
     LD_PRELOAD=target/cabi-cxx/bcmalloc/libbcmalloc_c.so target/cabi-cxx/operator_new
 
