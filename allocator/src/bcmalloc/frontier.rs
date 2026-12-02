@@ -55,7 +55,8 @@
 //!   would be resident and unused. A step that would commit more than its request first
 //!   commits one page of the request and looks whether it is backed.
 //!
-//! The first step of an end is not raised, so a program that never asks an end twice holds no
+//! The first step of an end is not raised to 64 MiB. It commits its request and an eighth of
+//! what the part holds already, at its other end, so a program that uses little holds little
 //! more than it asked for. If the kernel refuses a step, the smallest step that covers the
 //! request is tried before the request fails, because a limit that refuses a large step may
 //! still have room for a small one.

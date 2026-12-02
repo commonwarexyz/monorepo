@@ -478,10 +478,10 @@ fn soft_limit(resource: libc::__rlimit_resource_t) -> Option<usize> {
 
 /// Whether the system counts memory against the program when it is committed, and not only when
 /// it is touched, read from what `/proc/sys/vm/overcommit_memory` holds: only the strict mode 2
-/// does. Text that says nothing counts as strict, which costs speed and no memory.
+/// does. Anything but the two other modes counts as strict, which costs speed and no memory.
 #[cfg(any(test, all(target_os = "linux", not(miri))))]
 const fn is_strict(overcommit: &[u8]) -> bool {
-    !matches!(overcommit.first(), Some(b'0' | b'1'))
+    !matches!(overcommit, b"0" | b"1" | b"0\n" | b"1\n")
 }
 
 /// Whether memory that is committed and never touched costs the program anything: whether the
@@ -720,6 +720,7 @@ mod tests {
         assert!(is_strict(b"2\n"));
         // A file that cannot be read, or says something new, is taken for the strict mode.
         assert!(is_strict(b"") && is_strict(b"3\n") && is_strict(b"\n"));
+        assert!(is_strict(b"10\n") && is_strict(b"1 \n") && is_strict(b"02"));
     }
 
     #[test]

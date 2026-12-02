@@ -111,10 +111,11 @@ fn an_end_grows_in_small_steps_under_a_limit_on_data_and_by_64_mib_without_one()
     limit_data(before);
     assert!(limited <= 40 * MIB, "{limited} bytes for 20 MiB of blocks");
     // Without a limit, where the system charges memory when it is touched, the next step of the
-    // same end is 64 MiB.
-    let strict = std::fs::read_to_string("/proc/sys/vm/overcommit_memory")
-        .is_ok_and(|mode| mode.trim() == "2");
-    if before == libc::RLIM_INFINITY && !strict {
+    // same end is 64 MiB. A system that does not say how it charges counts as one that charges
+    // memory when it is committed, as the allocator takes it.
+    let overcommits = std::fs::read_to_string("/proc/sys/vm/overcommit_memory")
+        .is_ok_and(|mode| matches!(mode.as_str(), "0" | "1" | "0\n" | "1\n"));
+    if before == libc::RLIM_INFINITY && overcommits {
         while region.stats().committed == limited {
             blocks.push(heap.alloc(layout).expect("room in the region"));
             assert!(blocks.len() < 64, "no step in 64 MiB of blocks");
