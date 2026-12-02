@@ -193,14 +193,13 @@ pub struct Config {
     #[arg(long, value_parser = value_parser!(usize))]
     worker_threads: Option<usize>,
 
-    /// io_uring SQ size, which bounds one submission, rounded up to a power of two. Defaults to
-    /// 1024.
-    /// Requires `--backend iouring`.
+    /// io_uring SQ size, which bounds one submission, rounded up to a power of two.
+    /// Defaults to 1024. Requires `--backend iouring`.
     #[arg(long, value_parser = value_parser!(u32).range(1..=32768))]
     pub ring_size: Option<u32>,
 
-    /// Storage operations each io_uring worker keeps in flight. Defaults to the runtime's own
-    /// setting. Requires `--backend iouring`.
+    /// Storage operations each io_uring worker keeps in flight. Defaults to the runtime's
+    /// own setting. Requires `--backend iouring`.
     #[arg(long, value_parser = value_parser!(u32).range(1..))]
     pub storage_queue_depth: Option<u32>,
 

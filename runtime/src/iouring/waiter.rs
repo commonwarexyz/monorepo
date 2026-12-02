@@ -155,12 +155,6 @@ impl Waiters {
         self.in_flight
     }
 
-    /// Whether the ID refers to an unfinished storage request.
-    pub fn is_storage(&self, id: WaiterId) -> bool {
-        self.get(id)
-            .is_some_and(|waiter| waiter.request.is_storage())
-    }
-
     /// Number of staged storage operation SQEs whose CQEs have not been
     /// consumed.
     pub const fn storage_in_flight(&self) -> usize {
@@ -201,11 +195,6 @@ impl Waiters {
             Entry::Pending(waiter) => Some(waiter),
             _ => None,
         }
-    }
-
-    /// Return whether the ID refers to an unfinished request.
-    pub fn is_pending(&self, id: WaiterId) -> bool {
-        self.get(id).is_some()
     }
 
     /// Install an acquired permit before checking for a local terminal result.
@@ -528,11 +517,22 @@ impl Waiters {
         outcome
     }
 
+    /// Return whether the ID refers to an unfinished request.
+    pub fn is_pending(&self, id: WaiterId) -> bool {
+        self.get(id).is_some()
+    }
+
     /// Return whether a waiter currently has an operation SQE in flight.
     ///
     /// Returns `false` for stale IDs and retained results.
     pub fn is_in_flight(&self, id: WaiterId) -> bool {
         self.get(id).is_some_and(|waiter| waiter.in_flight)
+    }
+
+    /// Return whether the ID refers to an unfinished storage request.
+    pub fn is_storage(&self, id: WaiterId) -> bool {
+        self.get(id)
+            .is_some_and(|waiter| waiter.request.is_storage())
     }
 }
 

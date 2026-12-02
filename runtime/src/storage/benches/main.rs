@@ -26,7 +26,7 @@ use crate::{
 use commonware_allocator::mimalloc;
 #[cfg(target_os = "linux")]
 use commonware_runtime::iouring;
-use commonware_runtime::{Runner as _, tokio};
+use commonware_runtime::{tokio, Runner as _};
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc::new(mimalloc::Config::DEFAULT);
@@ -73,11 +73,11 @@ fn run_iouring(cfg: &Config) -> Result<Report> {
         .with_ring_config(iouring::RingConfig {
             size: cfg.effective_ring_size().unwrap(),
         });
-    if let Some(global_queue_interval) = cfg.global_queue_interval {
-        runtime_cfg = runtime_cfg.with_global_queue_interval(global_queue_interval);
-    }
     if let Some(depth) = cfg.storage_queue_depth {
         runtime_cfg = runtime_cfg.with_storage_queue_depth(depth);
+    }
+    if let Some(global_queue_interval) = cfg.global_queue_interval {
+        runtime_cfg = runtime_cfg.with_global_queue_interval(global_queue_interval);
     }
     iouring::Runner::new(runtime_cfg).start(|context| run_benchmark(cfg, context))
 }
