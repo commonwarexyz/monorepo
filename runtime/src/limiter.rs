@@ -1,12 +1,4 @@
 //! Rate limiting with the generic cell rate algorithm (GCRA).
-//!
-//! A new [RateLimiter] can admit up to [Quota::burst_size] cells immediately.
-//! In a [KeyedRateLimiter], each new key gets its own allowance of that size.
-//! The allowance refills by one cell every [Quota::replenish_interval], up to the burst size.
-//!
-//! The limiter counts only forward steps between [Clock::current] reads. After a backward
-//! step, refill resumes from the new reading. If the clock moves back and forth, the same
-//! time span can refill quota more than once. The available allowance never exceeds the burst size.
 
 use crate::Clock;
 use commonware_utils::{DurationExt as _, SystemTimeExt as _, time::NANOS_PER_SEC};
@@ -117,7 +109,7 @@ impl<C: Clock> Gcra<C> {
         }
     }
 
-    /// Samples the clock and returns elapsed nanoseconds since creation.
+    /// Samples the clock and returns the nanoseconds accumulated over forward steps.
     /// A backward step adds nothing.
     fn now(&mut self) -> u128 {
         let current = self.clock.current();
@@ -146,9 +138,17 @@ impl<C: Clock> Gcra<C> {
 }
 
 /// A rate limiter with one shared allowance.
+///
+/// A new limiter can admit up to [Quota::burst_size] cells immediately. The allowance refills
+/// by one cell every [Quota::replenish_interval], up to the burst size.
+///
+/// The limiter counts only forward steps between [Clock::current] reads. After a backward
+/// step, refill resumes from the new reading. If the clock moves back and forth, the same
+/// time span can refill quota more than once. The available allowance never exceeds the
+/// burst size.
 pub struct RateLimiter<C: Clock> {
     gcra: Gcra<C>,
-    /// Theoretical arrival time (TAT), in elapsed nanoseconds since creation.
+    /// Theoretical arrival time (TAT), in accumulated forward nanoseconds.
     tat: u128,
 }
 
@@ -192,6 +192,9 @@ impl<C: Clock> RateLimiter<C> {
 }
 
 /// A rate limiter that tracks each key independently.
+///
+/// Each new key gets its own allowance of [Quota::burst_size] cells. The refill and clock
+/// rules of [RateLimiter] apply to each key.
 ///
 /// The limiter uses a randomized hasher to resist collisions from attacker-chosen keys.
 /// Call [KeyedRateLimiter::retain_recent] periodically to remove keys whose allowance
@@ -413,8 +416,9 @@ mod tests {
 
     #[test]
     fn test_backward_step_counts_as_zero_elapsed() {
-        let clock = ManualClock::new(START + Duration::from_secs(1_000));
+        let clock = ManualClock::new(START + Duration::from_secs(900));
         let mut limiter = RateLimiter::new(Quota::per_second(NZU32!(10)), clock.clone());
+        clock.advance(Duration::from_secs(100));
         for _ in 0..10 {
             limiter.check().unwrap();
         }
@@ -521,6 +525,9 @@ mod tests {
         assert_eq!(limiter.check_key(&1), Err(earliest));
         clock.advance(Duration::from_secs(1));
         limiter.check_key_available(&1).unwrap();
+
+        // A cell that the peek reported stays available after a backward step.
+        clock.rewind(Duration::from_secs(1));
         limiter.check_key(&1).unwrap();
     }
 
