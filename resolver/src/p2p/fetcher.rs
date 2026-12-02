@@ -241,8 +241,8 @@ where
     /// Next sequence number for pending requests.
     pending_sequence: u64,
 
-    /// When the next scan may run. A scan that sends nothing sets it, and a change to the queue
-    /// or the peers resets it to [Waiter::Ready].
+    /// When the next scan may run. A scan that sends nothing sets it, and a change to the queue,
+    /// the targets or the peers resets it to [Waiter::Ready].
     waiter: Waiter,
 
     /// Delay before retrying an unresolved fetch or a failed send.
@@ -504,8 +504,8 @@ where
         }
 
         // Without a wake time, wait for an external change. Also park when the scan started at
-        // the clock limit and the only wake time is the limit: that time is already due and the
-        // clock cannot pass it, so the engine would scan again at once.
+        // the clock limit and its next wake time is the limit. If the clock stays there, an
+        // immediate retry would repeat the failed scan.
         self.waiter = match next_deadline {
             Some(deadline) if deadline < SystemTime::limit() || now < SystemTime::limit() => {
                 Waiter::Until(deadline)
@@ -538,9 +538,8 @@ where
             .checked_add(1)
             .expect("pending sequence must not overflow");
 
-        // A previous pending key may have pushed the waiter far into the future
-        // because no eligible peer could serve it. A newly queued key can still
-        // be fetchable, so wake pending processing immediately.
+        // An earlier scan may have parked the fetcher or set a later deadline, and this key can
+        // be servable sooner.
         self.waiter = Waiter::Ready;
         self.pending.put(
             key,
