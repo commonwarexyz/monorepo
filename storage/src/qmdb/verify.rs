@@ -114,14 +114,13 @@ impl<F: Family, D: Digest> ProofExt<F, D> for Proof<F, D> {
         pinned_nodes: &[D],
         root: &D,
     ) -> bool {
-        self.try_verify_range_inclusion_with_pinned_nodes(
+        self.verify_range_inclusion_with_pinned_nodes_leaves(
             &qmdb::hasher::<H>(),
             start_loc,
             leaf_ops(ops),
             pinned_nodes,
             root,
         )
-        .is_some()
     }
 
     fn verify_and_extract_digests<'a, H: Hasher<Digest = D>, O: Encode + 'a>(
@@ -778,5 +777,74 @@ mod tests {
     #[test_traced]
     fn test_multi_proof_single_element_mmb() {
         multi_proof_single_element_inner::<mmb::Family>();
+    }
+
+    fn verify_variable_length_ops_inner<F: Family>() {
+        let hasher = test_hasher();
+        let mut merkle = Mem::<F, Digest>::new();
+
+        // Mix long and short variable-length operations so scratch-buffer reuse is exercised when
+        // a shorter leaf follows a longer one.
+        let operations: Vec<Vec<u8>> = vec![
+            vec![0xAB; 64],
+            vec![0x01; 3],
+            Vec::new(),
+            vec![0xCD; 128],
+            vec![0x02],
+        ];
+        {
+            let mut batch = merkle.new_batch();
+            for op in &operations {
+                let encoded = op.encode();
+                batch = batch.add(&hasher, &encoded);
+            }
+            let batch = batch.merkleize(&merkle, &hasher);
+            merkle.apply_batch(&batch).unwrap();
+        }
+        let root = merkle.root(&hasher, 0).unwrap();
+
+        let proof = qmdb_range_proof(
+            &hasher,
+            &merkle,
+            0,
+            Location::<F>::new(0)..Location::<F>::new(operations.len() as u64),
+        );
+        assert!(proof.verify::<Sha256, _>(Location::<F>::new(0), &operations, &root));
+        assert!(proof.verify_with_pinned_nodes::<Sha256, _>(
+            Location::<F>::new(0),
+            &operations,
+            &[],
+            &root,
+        ));
+        assert!(
+            proof
+                .verify_and_extract_digests::<Sha256, _>(Location::<F>::new(0), &operations, &root)
+                .is_ok()
+        );
+
+        let proof_store = proof
+            .to_proof_store::<Sha256, _>(Location::<F>::new(0), &operations, &root)
+            .unwrap();
+        let locs = [
+            Location::<F>::new(0),
+            Location::<F>::new(3),
+            Location::<F>::new(4),
+        ];
+        let multi_proof = proof_store.multi_proof(&locs, &[]).unwrap();
+        let selected: Vec<_> = locs
+            .iter()
+            .map(|&loc| (loc, operations[*loc as usize].clone()))
+            .collect();
+        assert!(multi_proof.verify_multi::<Sha256, _>(&selected, &root));
+    }
+
+    #[test_traced]
+    fn test_verify_variable_length_ops_mmr() {
+        verify_variable_length_ops_inner::<mmr::Family>();
+    }
+
+    #[test_traced]
+    fn test_verify_variable_length_ops_mmb() {
+        verify_variable_length_ops_inner::<mmb::Family>();
     }
 }

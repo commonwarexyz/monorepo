@@ -459,6 +459,29 @@ impl<F: Family, D: Digest> Proof<F, D> {
         H: Hasher<F, Digest = D>,
         E: AsRef<[u8]>,
     {
+        self.verify_range_inclusion_with_pinned_nodes_leaves(
+            hasher,
+            start_loc,
+            elements,
+            pinned_nodes,
+            root,
+        )
+    }
+
+    /// Like [`Self::verify_range_inclusion_with_pinned_nodes`], accepting any [`LeafBytes`]
+    /// elements.
+    pub(crate) fn verify_range_inclusion_with_pinned_nodes_leaves<H, E>(
+        &self,
+        hasher: &H,
+        start_loc: Location<F>,
+        elements: impl IntoIterator<Item = E, IntoIter: ExactSizeIterator>,
+        pinned_nodes: &[D],
+        root: &D,
+    ) -> bool
+    where
+        H: Hasher<F, Digest = D>,
+        E: LeafBytes,
+    {
         self.try_verify_range_inclusion_with_pinned_nodes(
             hasher,
             start_loc,
@@ -472,9 +495,9 @@ impl<F: Family, D: Digest> Proof<F, D> {
     /// Fallible implementation of [Self::verify_range_inclusion_with_pinned_nodes].
     ///
     /// Returns `Some(())` if the proof and pins are consistent with `root`, `None` otherwise. The
-    /// `Option` return lets the body use `?` on each fallible step; the public wrapper converts to
-    /// `bool` via `.is_some()`.
-    pub(crate) fn try_verify_range_inclusion_with_pinned_nodes<H, E>(
+    /// `Option` return lets the body use `?` on each fallible step; the wrapper converts to `bool`
+    /// via `.is_some()`.
+    fn try_verify_range_inclusion_with_pinned_nodes<H, E>(
         &self,
         hasher: &H,
         start_loc: Location<F>,
