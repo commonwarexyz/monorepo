@@ -18,10 +18,10 @@ The fuzz targets are in [`allocator/fuzz`](../fuzz). The recipes in [`allocator/
 <!-- generated:overview -->
 | Compared with mimalloc             | system | bcmalloc | jemalloc | snmalloc |
 | ---------------------------------- | ------ | -------- | -------- | -------- |
-| development suite, Linux, speed    | 0.56   | 1.64     | 0.79     | 1.03     |
+| development suite, Linux, speed    | 0.57   | 1.66     | 0.79     | 1.04     |
 | Rust programs, Linux, speed        | 0.74   | 1.17     | 1.05     | 1.06     |
-| mimalloc-bench, Linux, speed       | -      | 1.01     | 0.82     | 0.93     |
-| mimalloc-bench, Linux, peak memory | -      | 1.47     | 1.36     | 1.38     |
+| mimalloc-bench, Linux, speed       | -      | 1.02     | 0.82     | 0.94     |
+| mimalloc-bench, Linux, peak memory | -      | 1.45     | 1.37     | 1.39     |
 <!-- /generated:overview -->
 
 The development suite has 52 synthetic workloads and is what the allocator is tuned against. The Rust programs, built on serde_json, regex, syn, hyper, tokio, fjall and rayon, and the C programs of mimalloc-bench are never tuned against. Figures are relative to mimalloc, and above 1.00 is better, faster or less memory. [BENCHMARKS.md](BENCHMARKS.md) has the method, the machines, every table, and the programs where bcmalloc is not the fastest.
