@@ -235,7 +235,8 @@ def read_perf(path):
             try:
                 counters[parts[2]] = counters.get(parts[2], 0) + float(parts[0])
             except ValueError:
-                pass
+                # perf writes a placeholder such as "<not counted>" for an event it could not count.
+                continue
     return counters
 
 

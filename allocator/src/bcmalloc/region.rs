@@ -1541,6 +1541,7 @@ impl Entry {
 fn auto_capacity(heaps: usize) -> usize {
     // Miri backs every reservation with real memory.
     if cfg!(miri) {
+        let _ = heaps;
         return AUTO_CAPACITY_MIN;
     }
     #[cfg(target_os = "linux")]

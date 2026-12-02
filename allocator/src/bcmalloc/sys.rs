@@ -723,8 +723,9 @@ mod tests {
         assert!(is_strict(b"10\n") && is_strict(b"1 \n") && is_strict(b"02"));
     }
 
+    // Miri gives the stack a made-up address.
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(miri)))]
     fn addresses_are_as_wide_as_the_systems_user_space() {
         assert!((39..=57).contains(&address_bits()), "{}", address_bits());
     }

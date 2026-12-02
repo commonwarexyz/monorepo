@@ -521,6 +521,10 @@ impl Bcmalloc {
     ///
     /// Only a refused configuration is remembered. A reservation or a lock that the operating
     /// system refuses is tried again by the next allocation, since limits can change.
+    ///
+    /// An allocation that the backing thread makes while it backs, as a call into the system
+    /// may when this allocator is the program's `malloc`, gets no memory instead of waiting
+    /// for its own thread.
     #[cold]
     fn create(&self) -> Option<&'static Region<'static>> {
         let eager = self.config.commit_mode() != Commit::Lazy;
@@ -547,6 +551,7 @@ impl Bcmalloc {
                         break;
                     }
                 }
+                _ if tls::backing() => return None,
                 holder if holder == me => yield_now(),
                 // The holder is a thread of the process this one was forked from.
                 holder => {
@@ -559,6 +564,7 @@ impl Bcmalloc {
                 }
             }
         }
+        tls::set_backing(eager);
         let created = self.reserve().and_then(|mapping| {
             #[cfg(test)]
             if eager {
@@ -566,6 +572,7 @@ impl Bcmalloc {
             }
             mapping.back(&self.config).map(|()| mapping)
         });
+        tls::set_backing(false);
         let region = self.publish(created);
         if eager {
             // The thread that was backing lets go. A refused configuration stays refused.
@@ -948,6 +955,36 @@ mod tests {
         // SAFETY: the block is live and freed once.
         unsafe { allocator.free_unsized(block) };
         assert_eq!(allocator.creating.load(Ordering::Relaxed), NOBODY);
+    }
+
+    #[test]
+    fn an_allocation_made_while_its_own_thread_backs_the_region_gets_no_memory() {
+        let config = Config::new()
+            .capacity(Capacity::Fixed(1 << 26))
+            .max_heaps(4)
+            .commit(Commit::Populate);
+        let allocator: &'static Bcmalloc = Box::leak(Box::new(Bcmalloc::with_config(config)));
+        // What a call into the system sees when it allocates while this thread backs the region.
+        // SAFETY: getpid has no preconditions.
+        let me = unsafe { libc::getpid() } as usize + 2;
+        allocator.creating.store(me, Ordering::Release);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let inner = std::thread::spawn(move || {
+            tls::set_backing(true);
+            let refused = allocator.create().is_none();
+            tls::set_backing(false);
+            sender.send(refused).unwrap();
+        });
+        let refused = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the allocation waited for its own thread");
+        inner.join().unwrap();
+        assert!(refused);
+        // Once the thread is done, the region is created as usual.
+        allocator.creating.store(NOBODY, Ordering::Release);
+        let block = NonNull::new(allocator.malloc(16)).unwrap();
+        // SAFETY: the block is live and freed once.
+        unsafe { allocator.free_unsized(block) };
     }
 
     #[test]
