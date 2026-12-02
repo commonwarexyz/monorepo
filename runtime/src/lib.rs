@@ -56,8 +56,6 @@ stability_scope!(BETA {
     use commonware_macros::select;
     use commonware_parallel::Rayon;
     use futures::FutureExt as _;
-    mod limiter;
-    pub use limiter::{KeyedRateLimiter, Quota, RateLimiter};
     use std::{
         future::Future,
         io::Error as IoError,
@@ -68,6 +66,9 @@ stability_scope!(BETA {
     };
     pub(crate) use telemetry::metrics::{METRICS_PREFIX, child_label, prefixed_name};
     use thiserror::Error;
+
+    mod limiter;
+    pub use limiter::{KeyedRateLimiter, Quota, RateLimiter};
 
     pub mod iobuf;
     pub use iobuf::{Builder as IoBufsBuilder, IoBuf, IoBufMut, IoBufs, IoBufsMut};
