@@ -1,3 +1,4 @@
+use super::mailbox::RemovalGuard;
 use crate::{
     marshal::resolver::handler::{Annotation, Key, Request},
     simplex::types::Finalization,
@@ -174,6 +175,8 @@ pub(super) fn retained_from<E: Epocher>(
 /// Dropping the pending floor aborts its buffer waiter, if one exists.
 struct Pending<S: Scheme, C: Digest> {
     finalization: Finalization<S, C>,
+    /// Keeps reads ordered through the actor while the floor waits for its anchor.
+    removal: RemovalGuard,
     _aborter: Option<Aborter>,
 }
 
@@ -194,8 +197,8 @@ pub(super) struct State<S: Scheme, C: Digest> {
     /// above the processed height. Cache retention follows this round because a round floor that
     /// covers a whole epoch has no view to measure retention from.
     witnessed: Round,
-    /// The configured floor until startup takes it.
-    configured: Option<Finalization<S, C>>,
+    /// The configured floor and its removal guard until startup takes ownership.
+    configured: Option<(Finalization<S, C>, RemovalGuard)>,
     /// A floor finalization awaiting its anchor block.
     pending: Option<Pending<S, C>>,
 }
@@ -204,7 +207,7 @@ impl<S: Scheme, C: Digest> State<S, C> {
     /// Creates floor state from the configured floor, if any, the restored floor, and the newest
     /// finalization round recovered from the archives.
     pub(super) const fn new(
-        configured: Option<Finalization<S, C>>,
+        configured: Option<(Finalization<S, C>, RemovalGuard)>,
         floor: Floor,
         witnessed: Round,
     ) -> Self {
@@ -219,7 +222,7 @@ impl<S: Scheme, C: Digest> State<S, C> {
 
     /// Takes the configured floor, if any.
     #[must_use]
-    pub(super) const fn take_configured(&mut self) -> Option<Finalization<S, C>> {
+    pub(super) const fn take_configured(&mut self) -> Option<(Finalization<S, C>, RemovalGuard)> {
         self.configured.take()
     }
 
@@ -303,20 +306,25 @@ impl<S: Scheme, C: Digest> State<S, C> {
     pub(super) fn set_pending(
         &mut self,
         finalization: Finalization<S, C>,
+        removal: RemovalGuard,
         aborter: Option<Aborter>,
     ) {
         self.pending = Some(Pending {
             finalization,
+            removal,
             _aborter: aborter,
         });
     }
 
-    /// Takes the pending floor if `commitment` is its payload.
+    /// Takes the matching floor and the guard that protects its prune.
     #[must_use]
-    pub(super) fn take_matching(&mut self, commitment: C) -> Option<Finalization<S, C>> {
+    pub(super) fn take_matching(
+        &mut self,
+        commitment: C,
+    ) -> Option<(Finalization<S, C>, RemovalGuard)> {
         self.pending
             .take_if(|pending| pending.finalization.proposal.payload == commitment)
-            .map(|pending| pending.finalization)
+            .map(|pending| (pending.finalization, pending.removal))
     }
 
     /// Returns true when the resolver request is above all processed floors.

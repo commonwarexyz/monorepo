@@ -167,7 +167,7 @@ mod tests {
         num::{NonZeroU32, NonZeroU64, NonZeroUsize},
         sync::{
             Arc, Weak,
-            atomic::{AtomicUsize, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         },
         time::Duration,
     };
@@ -10875,6 +10875,8 @@ mod tests {
         context: deterministic::Context,
         sync_pace: Duration,
         read_pace: Duration,
+        /// Injects one certificate lookup error so the test can observe the mailbox retry.
+        fail_next_read: Arc<AtomicBool>,
     }
 
     impl<T: crate::marshal::store::Blocks> crate::marshal::store::Blocks for PacedStore<T> {
@@ -10939,7 +10941,9 @@ mod tests {
         }
     }
 
-    impl<T: crate::marshal::store::Certificates> crate::marshal::store::Certificates for PacedStore<T> {
+    impl<T: crate::marshal::store::Certificates<Error = commonware_storage::archive::Error>>
+        crate::marshal::store::Certificates for PacedStore<T>
+    {
         type BlockDigest = T::BlockDigest;
         type Commitment = T::Commitment;
         type Scheme = T::Scheme;
@@ -10982,6 +10986,9 @@ mod tests {
         ) -> Result<Option<Finalization<Self::Scheme, Self::Commitment>>, Self::Error> {
             if !self.read_pace.is_zero() {
                 self.context.sleep(self.read_pace).await;
+            }
+            if self.fail_next_read.swap(false, Ordering::Relaxed) {
+                return Err(commonware_storage::archive::Error::RecordCorrupted);
             }
             self.inner.get(id).await
         }
@@ -11067,12 +11074,14 @@ mod tests {
                 context: context.child("finalizations_pacer"),
                 sync_pace,
                 read_pace,
+                fail_next_read: Default::default(),
             },
             PacedStore {
                 inner: finalized_blocks,
                 context: context.child("blocks_pacer"),
                 sync_pace,
                 read_pace,
+                fail_next_read: Default::default(),
             },
         )
     }
@@ -11516,7 +11525,14 @@ mod tests {
                     },
                     response,
                 });
-                context.sleep(Duration::from_millis(1)).await;
+                let (second, second_rx) = oneshot::channel();
+                resolver.enqueue(handler::Message::Produce {
+                    key: handler::Key::Finalized {
+                        height: Height::new(1),
+                    },
+                    response: second,
+                });
+                let served = response_rx.await.expect("first backfill must complete");
                 let requested_at = context.current();
                 let verified = mailbox.get_verified(round).await;
                 let elapsed = context
@@ -11532,11 +11548,22 @@ mod tests {
                     "get_verified queued behind the backfill read: took {elapsed:?}"
                 );
 
-                // The serve itself completes with the identical wire encoding.
-                let served = response_rx.await.expect("finalized height must be served");
+                // The second peer read and a local height read each take READ_PACE.
+                let local = mailbox.get_block(Height::new(1)).await.unwrap();
+                assert_eq!(local.digest(), block.digest());
+                let elapsed = context.current().duration_since(requested_at).unwrap();
+                assert!(
+                    elapsed < READ_PACE * 3 / 2,
+                    "serialized height and peer reads: {elapsed:?}"
+                );
+
+                assert_eq!(
+                    second_rx.await.expect("second backfill must complete"),
+                    served
+                );
                 assert_eq!(served, (finalization, block).encode());
                 let encoded = context.encode();
-                assert!(has_metric_value(&encoded, "served_total", 1));
+                assert!(has_metric_value(&encoded, "served_total", 2));
 
                 // Aborting marshal must release the stores even during a paced serve.
                 let (response, response_rx) = oneshot::channel();
@@ -11666,6 +11693,152 @@ mod tests {
             assert!(answered >= 1, "no serve completed");
             let encoded = context.encode();
             assert!(has_metric_value(&encoded, "served_total", answered));
+        });
+    }
+
+    /// Height reads of stored data must not wait for the actor loop, even while it is blocked
+    /// on a sync of the finalized stores. A prune sent before a read still applies to it.
+    #[test_traced("WARN")]
+    fn test_standard_height_reads_skip_blocked_loop() {
+        const SYNC_PACE: Duration = Duration::from_secs(1);
+        let runner = deterministic::Runner::timed(Duration::from_secs(120));
+        runner.start(|mut context| async move {
+            let Fixture { schemes, .. } =
+                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let genesis = StandardHarness::genesis_block(NUM_VALIDATORS as u16);
+            let mut blocks = vec![genesis.inner().clone()];
+            for height in 1..=31u64 {
+                let parent = blocks.last().expect("chain starts at genesis").digest();
+                blocks.push(make_raw_block(parent, Height::new(height), height * 100));
+            }
+            let finalize = |block: &B| {
+                let view = block.height().get();
+                StandardHarness::make_finalization(
+                    Proposal::new(
+                        Round::new(Epoch::zero(), View::new(view)),
+                        View::new(view - 1),
+                        block.digest(),
+                    ),
+                    &schemes,
+                    QUORUM,
+                )
+            };
+
+            // Reads are instant, but every sync of the finalized stores takes SYNC_PACE.
+            let mut config = test_config(
+                "height-reads",
+                ConstantProvider::new(schemes[0].clone()),
+                NZUsize!(1),
+            );
+            config.epocher = FixedEpocher::new(NZU64!(100));
+            let (finalizations_by_height, finalized_blocks) =
+                paced_finalized_stores(&context, "height-reads", SYNC_PACE, Duration::ZERO).await;
+            let fail_certificate_read = finalizations_by_height.fail_next_read.clone();
+            let (actor, mut mailbox, _) = Actor::init(
+                context.child("actor"),
+                finalizations_by_height,
+                finalized_blocks,
+                config,
+            )
+            .await;
+            let buffer = RecordingBuffer::default();
+            for block in &blocks[1..=21] {
+                buffer.insert(block.clone());
+            }
+            let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
+            let application = Application::<B>::default();
+            let _actor_handle = actor.start(application.clone(), buffer, (resolver_rx, resolver));
+
+            // Finalizing the tip repairs every block below it from the buffer without its
+            // finalization. Let the paced syncs settle before measuring.
+            let tip = &blocks[21];
+            StandardHarness::report_finalization(&mut mailbox, finalize(tip)).await;
+            while mailbox.get_processed().await != Some(Processed::Block(tip.height())) {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+            context.sleep(SYNC_PACE * 2).await;
+
+            assert!(mailbox.get_block(Height::new(5)).await.is_some());
+
+            // A late finalization for a repaired block blocks the loop on a certificate sync.
+            let reported_at = context.current();
+            StandardHarness::report_finalization(&mut mailbox, finalize(&blocks[15])).await;
+            context.sleep(Duration::from_millis(1)).await;
+
+            // Stored heights are read without waiting for the loop or the sync. Block one has
+            // no finalization, so its info comes from the block itself.
+            let block = mailbox.get_block(tip.height()).await;
+            assert_eq!(block.expect("tip block missing").digest(), tip.digest());
+            let finalization = mailbox.get_finalization(tip.height()).await;
+            assert_eq!(
+                finalization
+                    .expect("tip finalization missing")
+                    .proposal
+                    .payload,
+                tip.digest()
+            );
+            assert_eq!(
+                mailbox.get_info(Height::new(1)).await,
+                Some((Height::new(1), blocks[1].digest()))
+            );
+            let elapsed = context
+                .current()
+                .duration_since(reported_at)
+                .expect("time went backwards");
+            assert!(
+                elapsed < SYNC_PACE / 10,
+                "height reads waited for the loop or its sync: took {elapsed:?}"
+            );
+
+            // A prune queued behind the blocked loop removes the first two sections. A read sent
+            // after it waits for the actor to apply it instead of returning the pruned block.
+            mailbox.prune(Height::new(20));
+            assert!(mailbox.get_block(Height::new(5)).await.is_none());
+            let elapsed = context
+                .current()
+                .duration_since(reported_at)
+                .expect("time went backwards");
+            assert!(
+                elapsed >= SYNC_PACE,
+                "the read did not wait for the queued prune: took {elapsed:?}"
+            );
+
+            // With the prune applied, stored heights are read directly again.
+            let reported_at = context.current();
+            StandardHarness::report_finalization(&mut mailbox, finalize(&blocks[20])).await;
+            context.sleep(Duration::from_millis(10)).await;
+            let proof = mailbox.get_finalization(blocks[20].height()).await.unwrap();
+            assert_eq!(proof.proposal.payload, blocks[20].digest());
+            assert!(context.current().duration_since(reported_at).unwrap() < SYNC_PACE / 10);
+
+            // Both stores have the tip. A certificate error retries through the blocked actor
+            // before returning info, even though the block alone could answer immediately.
+            fail_certificate_read.store(true, Ordering::Relaxed);
+            assert_eq!(
+                mailbox.get_info(tip.height()).await,
+                Some((tip.height(), tip.digest()))
+            );
+            assert!(context.current().duration_since(reported_at).unwrap() >= SYNC_PACE);
+
+            // Installing a floor can prune in a later handler when its missing anchor arrives.
+            let anchor = &blocks[31];
+            let proof = finalize(anchor);
+            let round = proof.round();
+            mailbox.set_floor(proof);
+            assert_eq!(
+                mailbox.get_processed().await,
+                Some(Processed::Block(tip.height()))
+            );
+            assert_eq!(
+                mailbox.get_block(tip.height()).await.unwrap().digest(),
+                tip.digest()
+            );
+            let (ack, _receiver) = oneshot::channel();
+            mailbox.verified_deferred(round, ready(anchor.clone()), ack);
+
+            // The actor is now applying the floor, with the tip still stored.
+            context.sleep(Duration::from_millis(10)).await;
+            assert!(mailbox.get_block(tip.height()).await.is_none());
         });
     }
 

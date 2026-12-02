@@ -6,21 +6,35 @@
 //! The server and actor loop are polled concurrently in one task, so cancellation drops both
 //! futures and releases the stores before the actor's handle completes.
 //!
+//! The server also answers [LocalRead]s, the height lookups of the [Mailbox](super::Mailbox), so
+//! a caller reading stored data does not queue behind the actor's messages. The two share one
+//! task, so a read still waits while the actor runs synchronous work. A local miss
+//! answers `None`, and the caller retries through the actor, which handles every message sent
+//! before the read. The mailbox skips local reads while a prune or floor is pending. The server
+//! polls one local read and one peer read independently, so either can progress during the other.
+//!
 //! Writers wait for a store's previous data sync before requesting the write lock. Even a
 //! queued writer would block later readers. Split data syncs can finish outside the lock.
 //! Stores with a blocking `start_sync` still flush under it.
 //!
-//! The submission channel is bounded. A request that overflows is dropped. Peers can retry.
+//! Both submission channels are bounded. A peer request that overflows is dropped. Peers can
+//! retry. A local read that overflows is sent through the actor instead.
 
-use super::Variant;
+use super::{
+    Variant,
+    mailbox::{PendingRemovals, RemovalGuard},
+};
 use crate::{
+    Heightable as _,
     marshal::store::{Blocks, Certificates},
     simplex::types::Finalization,
     types::Height,
 };
 use bytes::Bytes;
 use commonware_codec::Encode;
-use commonware_cryptography::Digestible;
+use commonware_cryptography::{Digestible, certificate::Scheme};
+use commonware_macros::select;
+use commonware_parallel::Strategy;
 use commonware_runtime::{
     Handle, Metrics as RuntimeMetrics,
     telemetry::{
@@ -35,7 +49,7 @@ use commonware_utils::{
     sync::{AsyncRwLockReadGuard, TracedAsyncRwLock},
 };
 use std::{future::Future, num::NonZeroUsize, sync::Arc};
-use tracing::{Span, debug, warn};
+use tracing::{Instrument as _, Span, debug, debug_span, warn};
 
 /// A mutation panicked mid-write, destroying the stores.
 const POISONED: &str = "finalized stores poisoned";
@@ -50,6 +64,74 @@ struct Request {
     response_tx: oneshot::Sender<Bytes>,
 }
 
+/// A mailbox lookup that the finalized storage server can answer independently of the actor.
+pub(super) struct LocalRead<S: Scheme, V: Variant> {
+    /// Parent span of the mailbox call.
+    span: Span,
+    /// Finalized height to look up.
+    height: Height,
+    /// Selects the lookup and carries its result back to the caller.
+    reply: LocalReply<S, V>,
+}
+
+/// Each channel carries `None` when the caller should retry through the actor.
+pub(super) enum LocalReply<S: Scheme, V: Variant> {
+    /// Receives the finalized block's height and digest.
+    Info(oneshot::Sender<Option<(Height, <V::Block as Digestible>::Digest)>>),
+    /// Receives the restored block.
+    Block(oneshot::Sender<Option<V::Block>>),
+    /// Receives the finalization certificate.
+    Finalization(oneshot::Sender<Option<Finalization<S, V::Commitment>>>),
+}
+
+/// Submits [LocalRead]s to the server.
+pub(crate) struct LocalReads<S: Scheme, V: Variant> {
+    /// Bounded queue for reads that can bypass the actor.
+    tx: mpsc::Sender<LocalRead<S, V>>,
+    /// Sends reads through the actor while a floor or prune is pending.
+    removals: PendingRemovals,
+}
+
+impl<S: Scheme, V: Variant> Clone for LocalReads<S, V> {
+    fn clone(&self) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            removals: self.removals.clone(),
+        }
+    }
+}
+
+impl<S: Scheme, V: Variant> LocalReads<S, V> {
+    pub(super) const fn new(tx: mpsc::Sender<LocalRead<S, V>>, removals: PendingRemovals) -> Self {
+        Self { tx, removals }
+    }
+
+    pub(super) fn hold_removal(&self) -> RemovalGuard {
+        self.removals.hold()
+    }
+
+    /// Submit a read and wait for its answer. Also answers `None` if a removal is pending, the
+    /// channel is full, or the server is gone.
+    pub(super) async fn submit<T>(
+        &self,
+        span: Span,
+        height: Height,
+        reply: impl FnOnce(oneshot::Sender<Option<T>>) -> LocalReply<S, V>,
+    ) -> Option<T> {
+        if !self.removals.is_empty() {
+            return None;
+        }
+        let permit = self.tx.try_reserve().ok()?;
+        let (response, receiver) = oneshot::channel();
+        permit.send(LocalRead {
+            span,
+            height,
+            reply: reply(response),
+        });
+        receiver.await.ok().flatten()
+    }
+}
+
 /// Stop before reusing a store whose sync failed.
 async fn settle(pending: &mut Option<Shared<Handle<()>>>) {
     if let Some(sync) = pending.take() {
@@ -59,9 +141,9 @@ async fn settle(pending: &mut Option<Shared<Handle<()>>>) {
 }
 
 /// The certificate and block stores behind one lock.
-pub(super) struct Storage<C, B> {
-    // The underlying block and certificate stores.
-    inner: Arc<TracedAsyncRwLock<Option<(C, B)>>>,
+pub(super) struct Storage<C, B, L> {
+    /// Shared access to the certificate and block stores.
+    pub(super) reader: Reader<C, B>,
     /// Pooled flush the next certificate mutation must await before taking the write lock.
     certificate_sync: Option<Shared<Handle<()>>>,
     /// Pooled flush the next block mutation must await before taking the write lock.
@@ -70,13 +152,17 @@ pub(super) struct Storage<C, B> {
     submission_tx: mpsc::Sender<Request>,
     /// Requests dropped because the submission channel was full.
     dropped: Counter,
+    /// Keeps the local server running while the actor drains its last mailbox messages.
+    local_tx: mpsc::Sender<L>,
+    /// Orders every local read handle against removals for these stores.
+    removals: PendingRemovals,
     /// Server transferred to the actor's task when it starts.
-    server: Option<Server<C, B>>,
+    server: Option<Server<C, B, L>>,
 }
 
-impl<C, B> Storage<C, B> {
+impl<C, B, L> Storage<C, B, L> {
     /// Take the server to poll alongside the actor loop.
-    pub const fn take_server(&mut self) -> Server<C, B> {
+    pub const fn take_server(&mut self) -> Server<C, B, L> {
         self.server
             .take()
             .expect("finalized server already started")
@@ -84,16 +170,12 @@ impl<C, B> Storage<C, B> {
 
     /// Read guard over the certificate store.
     pub async fn finalizations(&self) -> AsyncRwLockReadGuard<'_, C> {
-        AsyncRwLockReadGuard::map(self.inner.read().await, |slot| {
-            &slot.as_ref().expect(POISONED).0
-        })
+        AsyncRwLockReadGuard::map(self.reader.read().await, |stores| &stores.0)
     }
 
     /// Read guard over the block store.
     pub async fn blocks(&self) -> AsyncRwLockReadGuard<'_, B> {
-        AsyncRwLockReadGuard::map(self.inner.read().await, |slot| {
-            &slot.as_ref().expect(POISONED).1
-        })
+        AsyncRwLockReadGuard::map(self.reader.read().await, |stores| &stores.1)
     }
 
     /// Run a consuming mutation over both stores.
@@ -103,7 +185,7 @@ impl<C, B> Storage<C, B> {
     where
         Fut: Future<Output = (C, B, T)>,
     {
-        let mut guard = self.inner.write().await;
+        let mut guard = self.reader.0.write().await;
         let (finalizations, blocks) = guard.take().expect(POISONED);
         let (finalizations, blocks, out) = f(finalizations, blocks).await;
         *guard = Some((finalizations, blocks));
@@ -124,7 +206,14 @@ impl<C, B> Storage<C, B> {
     }
 }
 
-impl<C, B> Storage<C, B>
+impl<C, B, S: Scheme, V: Variant> Storage<C, B, LocalRead<S, V>> {
+    /// A handle for submitting local reads.
+    pub fn local_reads(&self) -> LocalReads<S, V> {
+        LocalReads::new(self.local_tx.clone(), self.removals.clone())
+    }
+}
+
+impl<C, B, L> Storage<C, B, L>
 where
     C: Certificates<BlockDigest = <B::Block as Digestible>::Digest>,
     B: Blocks,
@@ -260,27 +349,6 @@ where
         .await
     }
 
-    /// The finalized block at `height`.
-    pub async fn get_block(&self, height: Height) -> Option<B::Block> {
-        self.blocks()
-            .await
-            .get(ArchiveID::Index(height.get()))
-            .await
-            .unwrap_or_else(|e| panic!("failed to get finalized block: {e}"))
-    }
-
-    /// The certificate at `height`.
-    pub async fn get_finalization(
-        &self,
-        height: Height,
-    ) -> Option<Finalization<C::Scheme, C::Commitment>> {
-        self.finalizations()
-            .await
-            .get(ArchiveID::Index(height.get()))
-            .await
-            .unwrap_or_else(|e| panic!("failed to get finalization: {e}"))
-    }
-
     /// The finalized block with `digest`.
     pub async fn get_block_by_digest(
         &self,
@@ -328,8 +396,8 @@ where
     }
 }
 
-/// Reader over the stores, held by the backfill server.
-struct Reader<C, B>(Arc<TracedAsyncRwLock<Option<(C, B)>>>);
+/// Reads the finalized stores for the actor and the server handling local and peer requests.
+pub(super) struct Reader<C, B>(Arc<TracedAsyncRwLock<Option<(C, B)>>>);
 
 impl<C, B> Reader<C, B> {
     /// Read guard over the stores.
@@ -338,7 +406,72 @@ impl<C, B> Reader<C, B> {
     }
 }
 
-/// Counters for submitted requests. Every submitted request lands in exactly one.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum ReadError<C, B> {
+    /// The certificate lookup failed before it could establish a hit or miss.
+    #[error("failed to get finalization: {0}")]
+    Certificate(C),
+    /// The fallback block lookup failed after a certificate miss.
+    #[error("failed to get finalized block: {0}")]
+    Block(B),
+}
+
+impl<C: Certificates, B: Blocks> Reader<C, B> {
+    pub(super) async fn finalization(
+        &self,
+        height: Height,
+    ) -> Result<Option<Finalization<C::Scheme, C::Commitment>>, C::Error> {
+        self.read()
+            .await
+            .0
+            .get(ArchiveID::Index(height.get()))
+            .await
+    }
+
+    pub(super) async fn stored_block(&self, height: Height) -> Result<Option<B::Block>, B::Error> {
+        self.read()
+            .await
+            .1
+            .get(ArchiveID::Index(height.get()))
+            .await
+    }
+
+    pub(super) async fn block<V: Variant<StoredBlock = B::Block>>(
+        &self,
+        height: Height,
+        strategy: &impl Strategy,
+    ) -> Result<Option<V::Block>, B::Error> {
+        let Some(stored) = self.stored_block(height).await? else {
+            return Ok(None);
+        };
+        Ok(Some(V::restore_across(stored, strategy).await))
+    }
+
+    pub(super) async fn info<V: Variant<StoredBlock = B::Block, Commitment = C::Commitment>>(
+        &self,
+        height: Height,
+        strategy: &impl Strategy,
+    ) -> Result<Option<(Height, <V::Block as Digestible>::Digest)>, ReadError<C::Error, B::Error>>
+    {
+        if let Some(certificate) = self
+            .finalization(height)
+            .await
+            .map_err(ReadError::Certificate)?
+        {
+            return Ok(Some((
+                height,
+                V::commitment_to_inner(certificate.proposal.payload),
+            )));
+        }
+        Ok(self
+            .block::<V>(height, strategy)
+            .await
+            .map_err(ReadError::Block)?
+            .map(|block| (block.height(), block.digest())))
+    }
+}
+
+/// Counters for peer requests. Every submitted peer request lands in exactly one.
 struct Metrics {
     served: Counter,
     missing: Counter,
@@ -346,13 +479,15 @@ struct Metrics {
     abandoned: Counter,
 }
 
-/// Wrap the stores and prepare the backfill server. `capacity` bounds the submission channel.
+/// Wrap the stores and prepare the server. `capacity` bounds the peer submission channel and
+/// `local_capacity` bounds the local read channel.
 pub(super) fn new<E, V, C, B>(
     context: E,
     finalizations: C,
     blocks: B,
     capacity: NonZeroUsize,
-) -> Storage<C, B>
+    local_capacity: NonZeroUsize,
+) -> Storage<C, B, LocalRead<C::Scheme, V>>
 where
     E: RuntimeMetrics,
     V: Variant,
@@ -360,6 +495,7 @@ where
     B: Blocks<Block = V::StoredBlock>,
 {
     let (submission_tx, submission_rx) = mpsc::channel(capacity.get());
+    let (local_tx, local_rx) = mpsc::channel(local_capacity.get());
     let inner = Arc::new(TracedAsyncRwLock::new(
         "marshal.finalized",
         Some((finalizations, blocks)),
@@ -383,28 +519,36 @@ where
     let server = Server {
         reader: Reader(Arc::clone(&inner)),
         submission_rx,
+        local_rx,
         metrics,
     };
     Storage {
-        inner,
+        reader: Reader(inner),
         certificate_sync: None,
         block_sync: None,
         submission_tx,
         dropped,
+        local_tx,
+        removals: PendingRemovals::default(),
         server: Some(server),
     }
 }
 
-/// Queued backfill work polled independently from the actor loop.
-pub(super) struct Server<C, B> {
+/// Queued backfill work and local reads, polled independently from the actor loop.
+pub(super) struct Server<C, B, L> {
     reader: Reader<C, B>,
     submission_rx: mpsc::Receiver<Request>,
+    /// Height lookups submitted directly by local mailboxes.
+    local_rx: mpsc::Receiver<L>,
     metrics: Metrics,
 }
 
-/// Serve requests until the actor drops its storage or cancels this future.
-pub(super) async fn run<V, C, B>(server: Server<C, B>)
-where
+/// Serve requests until the actor drops its storage or cancels this future. `strategy` restores
+/// blocks for local reads.
+pub(super) async fn run<V, C, B>(
+    server: Server<C, B, LocalRead<C::Scheme, V>>,
+    strategy: impl Strategy,
+) where
     V: Variant,
     C: Certificates<BlockDigest = <V::Block as Digestible>::Digest, Commitment = V::Commitment>,
     B: Blocks<Block = V::StoredBlock>,
@@ -412,11 +556,73 @@ where
     let Server {
         reader,
         mut submission_rx,
+        mut local_rx,
         metrics,
     } = server;
-    while let Some(request) = submission_rx.recv().await {
-        serve::<V, _, _>(&reader, request, &metrics).await;
+
+    let local = async {
+        while let Some(LocalRead {
+            span,
+            height,
+            reply,
+        }) = local_rx.recv().await
+        {
+            let span = |operation: &'static str| {
+                debug_span!(
+                    parent: &span,
+                    "marshal.finalized.local_read",
+                    operation,
+                    height = height.traced()
+                )
+            };
+            match reply {
+                LocalReply::Info(tx) => {
+                    answer(tx, reader.info::<V>(height, &strategy), span("get_info")).await;
+                }
+                LocalReply::Block(tx) => {
+                    answer(tx, reader.block::<V>(height, &strategy), span("get_block")).await;
+                }
+                LocalReply::Finalization(tx) => {
+                    answer(tx, reader.finalization(height), span("get_finalization")).await;
+                }
+            }
+            // Let peer reads progress even if every local read is immediately ready.
+            if !local_rx.is_empty() {
+                commonware_runtime::reschedule().await;
+            }
+        }
+    };
+    select! {
+        _ = local => {},
+        _ = async {
+            while let Some(request) = submission_rx.recv().await {
+                serve::<V, _, _>(&reader, request, &metrics).await;
+                if !submission_rx.is_empty() {
+                    commonware_runtime::reschedule().await;
+                }
+            }
+        } => {},
     }
+}
+
+/// Answer `response` with the result of `read`, skipping the read if the requester left.
+async fn answer<T, E: std::fmt::Display>(
+    response: oneshot::Sender<Option<T>>,
+    read: impl Future<Output = Result<Option<T>, E>>,
+    span: Span,
+) {
+    if response.is_closed() {
+        return;
+    }
+    async {
+        let value = read.await.unwrap_or_else(|err| {
+            warn!(%err, "failed to read finalized storage");
+            None
+        });
+        response.send_lossy(value);
+    }
+    .instrument(span)
+    .await;
 }
 
 /// Serve one request. A miss or a read failure drops the response, which the requester sees
@@ -491,7 +697,6 @@ where
 mod tests {
     use super::*;
     use crate::{
-        Heightable as _,
         marshal::{
             mocks::harness::{self, TestHarness as _},
             standard::Standard,
@@ -501,6 +706,7 @@ mod tests {
     };
     use commonware_cryptography::certificate::mocks::Fixture;
     use commonware_macros::test_traced;
+    use commonware_parallel::Sequential;
     use commonware_runtime::{
         Runner, Spawner as _, Supervisor as _,
         buffer::paged::CacheRef,
@@ -513,26 +719,34 @@ mod tests {
     use futures::FutureExt as _;
     use std::{panic::AssertUnwindSafe, time::Duration};
 
-    /// Storage with a submission channel of `capacity`. The archives are never touched,
-    /// so the slot stays empty and the receiver is handed back to the test.
+    type TestRead = LocalRead<harness::S, Standard<harness::B>>;
+
+    /// Storage with empty archives and both request receivers exposed to the test.
     fn storage(
         context: &deterministic::Context,
         capacity: usize,
-    ) -> (Storage<(), ()>, mpsc::Receiver<Request>) {
+    ) -> (
+        Storage<(), (), TestRead>,
+        mpsc::Receiver<Request>,
+        mpsc::Receiver<TestRead>,
+    ) {
         let (submission_tx, submission_rx) = mpsc::channel(capacity);
+        let (local_tx, local_rx) = mpsc::channel(1);
         let storage = Storage {
-            inner: Arc::new(TracedAsyncRwLock::new("test", None)),
+            reader: Reader(Arc::new(TracedAsyncRwLock::new("test", None))),
             certificate_sync: None,
             block_sync: None,
             submission_tx,
             dropped: context.counter("dropped", "dropped"),
+            local_tx,
+            removals: PendingRemovals::default(),
             server: None,
         };
-        (storage, submission_rx)
+        (storage, submission_rx, local_rx)
     }
 
     #[test_traced("ERROR")]
-    fn test_peer_read_during_overlapping_certificate_sync() {
+    fn local_read_during_overlapping_certificate_sync() {
         fn config(partition: &str) -> prunable::Config<EightCap, ()> {
             prunable::Config {
                 translator: EightCap,
@@ -591,11 +805,13 @@ mod tests {
                 certificates,
                 blocks,
                 NZUsize!(1),
+                NZUsize!(1),
             );
+            let reads = storage.local_reads();
             let server = storage.take_server();
             let _server = context
                 .child("server")
-                .spawn(|_| run::<Standard<harness::B>, _, _>(server));
+                .spawn(|_| run::<Standard<harness::B>, _, _>(server, Sequential));
             let height = block.height();
             let digest = block.digest();
             storage
@@ -604,16 +820,20 @@ mod tests {
             let (_certificate_sync, block_sync) = storage.start_sync().await;
             block_sync.await.unwrap();
 
-            // Queue a peer read before the writer borrows the storage.
-            let (response, read) = oneshot::channel();
-            storage.serve(height, response);
             let next = harness::make_raw_block(digest, Height::new(2), 2);
             let writer =
                 storage.put_finalization(next.height(), next.digest(), proof(2, next.digest()));
             let mut writer = std::pin::pin!(AssertUnwindSafe(writer).catch_unwind());
             assert!(futures::poll!(&mut writer).is_pending());
             assert!(pending.entered() > 0);
-            assert!(read.await.is_ok());
+            assert_eq!(
+                reads
+                    .submit(Span::none(), height, LocalReply::Block)
+                    .await
+                    .unwrap()
+                    .digest(),
+                digest
+            );
 
             // The failed prerequisite must stop the writer before it buffers the second certificate.
             fail_pending_syncs(&pending);
@@ -627,10 +847,89 @@ mod tests {
     }
 
     #[test_traced("ERROR")]
+    fn test_local_read_handles_share_pending_removals() {
+        deterministic::Runner::default().start(|context| async move {
+            let (storage, _peer_rx, mut rx) = storage(&context, 1);
+            let reads = storage.local_reads();
+            let removal = storage.local_reads().hold_removal();
+            assert!(matches!(
+                reads
+                    .submit(Span::none(), Height::zero(), LocalReply::Block)
+                    .now_or_never(),
+                Some(None)
+            ));
+            assert!(rx.is_empty());
+            drop(removal);
+            let mut read =
+                std::pin::pin!(reads.submit(Span::none(), Height::zero(), LocalReply::Block));
+            assert!(futures::poll!(&mut read).is_pending());
+            drop(rx.recv().await.unwrap());
+            assert!(read.await.is_none());
+        });
+    }
+
+    #[test_traced("ERROR")]
+    fn test_local_read_misses_when_channel_full() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let (storage, _, _local_rx) = storage(&context, 1);
+            let reads = storage.local_reads();
+
+            // Fill the channel. The next read answers `None` at once, so the mailbox
+            // retries through the actor instead of waiting for room.
+            let (response, _response_rx) = oneshot::channel();
+            reads
+                .tx
+                .try_send(TestRead {
+                    span: Span::none(),
+                    height: Height::new(1),
+                    reply: LocalReply::Block(response),
+                })
+                .expect("channel has room for one read");
+            assert!(
+                reads
+                    .submit(Span::none(), Height::new(2), LocalReply::Block)
+                    .await
+                    .is_none()
+            );
+            assert!(
+                reads
+                    .submit(Span::none(), Height::new(2), LocalReply::Finalization)
+                    .await
+                    .is_none()
+            );
+            assert!(
+                reads
+                    .submit(Span::none(), Height::new(2), LocalReply::Info)
+                    .await
+                    .is_none()
+            );
+        });
+    }
+
+    #[test_traced("ERROR")]
+    fn test_local_read_misses_when_server_gone() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let (storage, _, local_rx) = storage(&context, 1);
+            let reads = storage.local_reads();
+
+            // Dropping the receiver stands in for the server exiting.
+            drop(local_rx);
+            assert!(
+                reads
+                    .submit(Span::none(), Height::new(1), LocalReply::Block)
+                    .await
+                    .is_none()
+            );
+        });
+    }
+
+    #[test_traced("ERROR")]
     fn test_drops_when_channel_full() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let (storage, _submission_rx) = storage(&context, 1);
+            let (storage, _submission_rx, _) = storage(&context, 1);
 
             // The channel holds one: the first request is accepted, the second is
             // dropped and the peer sees a closed channel rather than a hang.
@@ -650,7 +949,7 @@ mod tests {
     fn test_drops_when_task_gone() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let (storage, submission_rx) = storage(&context, 1);
+            let (storage, submission_rx, _) = storage(&context, 1);
 
             // Dropping the receiver stands in for the backfill server exiting:
             // requests are dropped and counted, not lost silently.
