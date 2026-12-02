@@ -24,8 +24,6 @@
 //! A [`Region`] is the shared, thread-safe half of the allocator. Threads take a [`Heap`] from it
 //! to allocate. A [`Mapping`] owns the memory behind a region and unmaps it on drop.
 
-#[cfg(not(feature = "loom"))]
-use crate::bcmalloc::sync::AtomicPtr;
 use crate::bcmalloc::{
     cache::CacheLine,
     chunks::{CHUNK_SHIFT, CHUNK_SIZE, Chunks, Shape, WORD},
@@ -34,7 +32,7 @@ use crate::bcmalloc::{
     heap::{Claim, Heap, HeapData},
     size_class::{BIN_SLOTS, Class, Request, classify},
     slab::{Block, Slab},
-    sync::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence, yield_now},
+    sync::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering, fence, yield_now},
     sys,
 };
 use core::{
@@ -191,13 +189,217 @@ pub struct Region<'a> {
     purge_inline: bool,
     clock: Clock,
     occupancy: Occupancy,
-    /// The next of the regions that the global allocator pauses around a fork, if this region is
-    /// one of them.
-    #[cfg(not(feature = "loom"))]
+    /// Where to read whether a fork that pauses this region is under way, if any does: the
+    /// flag of its [`Forks`].
+    forking: AtomicPtr<AtomicBool>,
+    /// The next of the regions that those forks pause.
+    #[cfg(any(test, not(feature = "loom")))]
     next_at_fork: AtomicPtr<Region<'static>>,
     #[cfg(feature = "bcmalloc-metrics")]
     counters: crate::bcmalloc::metrics::RegionCounters,
     _storage: PhantomData<&'a [HeapData]>,
+}
+
+/// Takes `lock`, which is held while it is true, or returns false if another thread has it.
+/// A thread that finds the lock held writes nothing, which leaves the lock's cache line with
+/// its holder, and under loom leaves no store behind that the model could read for ever.
+fn try_take(lock: &AtomicBool) -> bool {
+    lock.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_ok()
+}
+
+/// Takes `lock` as [`try_take`] does, and waits while another thread has it.
+#[cfg(any(test, not(feature = "loom")))]
+fn take(lock: &AtomicBool) {
+    while lock.load(Ordering::Relaxed) || !try_take(lock) {
+        yield_now();
+    }
+}
+
+/// What the regions of the global allocator and the forks of the process share, so that a fork
+/// copies no region with a purge pass in it: the child has none of the other threads, and a
+/// pass that one of them was making would leave it a purge lock that nobody gives back and
+/// chunks that nobody holds.
+///
+/// A fork is the time from [`before`](Self::before) to [`after`](Self::after), which the
+/// thread that forks calls around the copy. It takes the purge lock of every region in the
+/// list, which waits for the passes that are running there. A region that joins the list later
+/// is one that the fork does not hold, and a pass does not start in a region while a fork is
+/// under way, which it reads before it takes the purge lock. Three orders make that enough:
+///
+/// - A region joins the list and is published in one step that no fork's reading of the list
+///   falls into, because both hold `links`. So a region that a fork did not find was
+///   published after the fork had read the list, and so after the fork had begun.
+/// - A thread only makes a pass in a region that it found published, so it reads whether a
+///   fork is under way after that fork began, and finds that it is, until the fork is over.
+/// - In a region that the fork did find, a pass that read too early either has the purge lock,
+///   and the fork waits for it, or finds the lock taken.
+///
+/// `links` is held for a few instructions and nothing waits while it holds it, so nothing
+/// that a thread holds while it allocates for the first time can be what a fork waits for.
+/// It names the process of its holder, as the turn to commit does, and a process takes it
+/// over from another: the child of a fork has no thread to give back what a thread of its
+/// parent held at the copy, and a fork handler of the program may allocate in the child
+/// before any handler of the allocator has run. The list is whole at every moment in which
+/// it is held, so whoever takes it over finds it so. `forking` is held across the fork, by
+/// forks alone.
+#[cfg(any(test, not(feature = "loom")))]
+#[derive(Debug)]
+pub(crate) struct Forks {
+    /// Whether a thread is between its calls of `before` and `after`. Forks take turns
+    /// through it: some systems run the handlers of forks that two threads make at once side
+    /// by side, and the second would replace `paused`.
+    forking: AtomicBool,
+    /// The process id of the thread that has a region join the list and publishes it, or
+    /// that reads the list for a fork, or zero.
+    links: AtomicUsize,
+    /// The regions that forks pause, newest first.
+    first: AtomicPtr<Region<'static>>,
+    /// The newest of the regions whose purge lock the fork that is under way took.
+    paused: AtomicPtr<Region<'static>>,
+}
+
+#[cfg(any(test, not(feature = "loom")))]
+impl Forks {
+    /// No regions and no fork.
+    #[cfg(not(feature = "loom"))]
+    pub(crate) const fn new() -> Self {
+        Self {
+            forking: AtomicBool::new(false),
+            links: AtomicUsize::new(0),
+            first: AtomicPtr::new(ptr::null_mut()),
+            paused: AtomicPtr::new(ptr::null_mut()),
+        }
+    }
+
+    /// No regions and no fork. loom's atomics have no constant constructors.
+    #[cfg(feature = "loom")]
+    pub(crate) fn new() -> Self {
+        Self {
+            forking: AtomicBool::new(false),
+            links: AtomicUsize::new(0),
+            first: AtomicPtr::new(ptr::null_mut()),
+            paused: AtomicPtr::new(ptr::null_mut()),
+        }
+    }
+
+    /// Runs `act` while no other thread changes or reads the list.
+    fn linking<T>(&self, act: impl FnOnce() -> T) -> T {
+        // SAFETY: getpid has no preconditions and cannot fail.
+        let me = unsafe { libc::getpid() } as usize;
+        loop {
+            // A thread only writes once it has seen that it may have the list: nobody has
+            // it, or a thread of the process that this one was forked from.
+            let holder = self.links.load(Ordering::Relaxed);
+            if holder != me
+                && self
+                    .links
+                    .compare_exchange(holder, me, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+            {
+                break;
+            }
+            yield_now();
+        }
+        let done = act();
+        self.links.store(0, Ordering::Release);
+        done
+    }
+
+    /// Runs `act` on the regions from `first` to the oldest.
+    fn each(first: *mut Region<'static>, act: fn(&Region<'static>)) {
+        let mut next = first;
+        // SAFETY: a region stays alive for as long as it is in the list.
+        while let Some(region) = unsafe { next.as_ref() } {
+            act(region);
+            next = region.next_at_fork.load(Ordering::Acquire);
+        }
+    }
+
+    /// Has `region` join the regions that forks pause and calls `publish`, which makes the
+    /// region known to other threads if no other region took its place, and tells which.
+    /// Returns what `publish` returned. A region that was not published has left the list
+    /// again.
+    ///
+    /// # Safety
+    ///
+    /// `region` must be a region that no other thread knows of. It must stay alive until this
+    /// returns, and for as long as `self` is used if `publish` returns true, and `self` must
+    /// stay alive for as long as the region is used.
+    pub(crate) unsafe fn publish(
+        &self,
+        region: *mut Region<'static>,
+        publish: impl FnOnce() -> bool,
+    ) -> bool {
+        // SAFETY: the caller keeps the region alive.
+        let new = unsafe { &*region };
+        new.forking
+            .store(ptr::from_ref(&self.forking).cast_mut(), Ordering::Relaxed);
+        self.linking(|| {
+            // Acquired, because a thread that took the list over from another process did
+            // not get it from the thread that stored this.
+            let first = self.first.load(Ordering::Acquire);
+            new.next_at_fork.store(first, Ordering::Relaxed);
+            self.first.store(region, Ordering::Release);
+            let published = publish();
+            if !published {
+                self.first.store(first, Ordering::Release);
+            }
+            published
+        })
+    }
+
+    /// Begins a fork: waits for the fork that is under way and for the purge passes that are
+    /// running, and keeps new passes from starting.
+    ///
+    /// The turn to commit memory is not taken. The child takes over a turn that a thread of
+    /// its parent had, because the turn names its process, and a thread that held the turn
+    /// through the fork would wait for itself if a fork handler of the program allocated.
+    pub(crate) fn before(&self) {
+        take(&self.forking);
+        let first = self.linking(|| self.first.load(Ordering::Acquire));
+        self.paused.store(first, Ordering::Relaxed);
+        Self::each(first, Region::pause_purging);
+    }
+
+    /// Ends a fork, in the process that forked and in its child, and lets purge passes run
+    /// again.
+    pub(crate) fn after(&self) {
+        Self::each(self.paused.load(Ordering::Relaxed), Region::resume_purging);
+        self.forking.store(false, Ordering::Release);
+    }
+
+    /// Whether the fork that is under way took the purge lock of `region`.
+    #[cfg(all(test, not(miri)))]
+    pub(crate) fn paused(&self, region: &Region<'_>) -> bool {
+        let mut next = self.paused.load(Ordering::Relaxed);
+        // SAFETY: a region stays alive for as long as it is in the list.
+        while let Some(paused) = unsafe { next.as_ref() } {
+            if ptr::eq(
+                ptr::from_ref(paused).cast::<u8>(),
+                ptr::from_ref(region).cast(),
+            ) {
+                return true;
+            }
+            next = paused.next_at_fork.load(Ordering::Acquire);
+        }
+        false
+    }
+
+    /// Leaves `links` held by a process that this one is not, as a thread that was
+    /// publishing a region when the process was copied leaves it in the copy.
+    #[cfg(all(test, not(feature = "loom"), not(miri)))]
+    pub(crate) fn strand_a_publisher(&self) {
+        self.linking(|| ());
+        // Free a moment ago, and no process has this number.
+        while self
+            .links
+            .compare_exchange(0, usize::MAX, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            yield_now();
+        }
+    }
 }
 
 /// The state of the purge clock, on lines of its own. Every free of chunks writes `aging`, and
@@ -352,7 +554,8 @@ impl<'a> Region<'a> {
                 _line: [],
                 chunks: AtomicUsize::new(0),
             },
-            #[cfg(not(feature = "loom"))]
+            forking: AtomicPtr::new(ptr::null_mut()),
+            #[cfg(any(test, not(feature = "loom")))]
             next_at_fork: AtomicPtr::new(ptr::null_mut()),
             #[cfg(feature = "bcmalloc-metrics")]
             counters: crate::bcmalloc::metrics::RegionCounters::new(),
@@ -693,7 +896,8 @@ impl<'a> Region<'a> {
     /// allocate altogether. Unlike [`trim`](Self::trim) it honours the delay, so memory that the
     /// program is about to use again stays. It does nothing in a region that keeps its pages.
     /// While another pass is running it does nothing either and returns true, because that pass
-    /// only says at its end whether it left chunks waiting.
+    /// only says at its end whether it left chunks waiting, and so it does while the process
+    /// forks, if the region is the global allocator's.
     pub fn maintain(&self) -> bool {
         if self.clock.keeps_pages.load(Ordering::Relaxed) {
             return false;
@@ -950,23 +1154,28 @@ impl<'a> Region<'a> {
     /// has a region in which no pass holds chunks, so its copy can purge and never waits for
     /// chunks that a thread it does not have was holding. Nothing that allocates waits for the
     /// lock, so the caller may allocate while it holds it.
-    #[cfg(not(feature = "loom"))]
-    pub(crate) fn pause_purging(&self) {
-        while self.clock.purging.swap(true, Ordering::Acquire) {
-            yield_now();
-        }
+    #[cfg(any(test, not(feature = "loom")))]
+    fn pause_purging(&self) {
+        take(&self.clock.purging);
     }
 
     /// Gives back the purge lock that [`pause_purging`](Self::pause_purging) took.
-    #[cfg(not(feature = "loom"))]
-    pub(crate) fn resume_purging(&self) {
+    #[cfg(any(test, not(feature = "loom")))]
+    fn resume_purging(&self) {
         self.clock.purging.store(false, Ordering::Release);
     }
 
-    /// The link to the next of the regions that the global allocator pauses around a fork.
-    #[cfg(not(feature = "loom"))]
-    pub(crate) const fn next_at_fork(&self) -> &AtomicPtr<Region<'static>> {
-        &self.next_at_fork
+    /// Whether the purge lock is held, by a pass or by a fork.
+    #[cfg(all(test, not(miri)))]
+    pub(crate) fn purging_is_held(&self) -> bool {
+        self.clock.purging.load(Ordering::Acquire)
+    }
+
+    /// Whether a fork that pauses this region is under way.
+    fn forks_are_under_way(&self) -> bool {
+        // SAFETY: whoever named the flag keeps it alive for as long as the region is used.
+        unsafe { self.forking.load(Ordering::Relaxed).as_ref() }
+            .is_some_and(|forking| forking.load(Ordering::Acquire))
     }
 
     /// Whether a claim that just failed, and read the hold count as `holds` before it tried, was
@@ -1085,7 +1294,9 @@ impl<'a> Region<'a> {
     /// still waiting for a later pass, or None if another pass holds the purge lock, in which
     /// case this one did nothing.
     fn pass(&self, now: u64, delay: u64, budget: Option<u64>) -> Option<bool> {
-        if self.clock.purging.swap(true, Ordering::Acquire) {
+        // A fork that is under way holds the lock of every region it found, and has not seen
+        // a region that was published since.
+        if self.forks_are_under_way() || !try_take(&self.clock.purging) {
             return None;
         }
         // Take the flag first so that a free that races with the pass sets it again. Taking it
@@ -2691,6 +2902,48 @@ mod loom_tests {
                 "the region looked full while a pass held its chunk"
             );
             purger.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn a_fork_copies_no_region_with_a_purge_pass_in_it() {
+        loom::model(|| {
+            let forks = Forks::new();
+            let test = TestRegion::new(1, 1);
+            let region = test.region();
+            // SAFETY: every thread is joined below, before the region and the forks go away.
+            let (region, forks) = unsafe { (forever(&region), &*ptr::from_ref(&forks)) };
+            // What an allocator's pointer to its region is to the threads that use it.
+            let published = loom::sync::Arc::new(AtomicBool::new(false));
+            let publisher = {
+                let published = published.clone();
+                thread::spawn(move || {
+                    // SAFETY: nobody knows the region yet, and it and the forks outlive the
+                    // threads.
+                    unsafe {
+                        forks.publish(ptr::from_ref(region).cast_mut(), || {
+                            published.store(true, Ordering::Release);
+                            true
+                        })
+                    }
+                })
+            };
+            let purger = thread::spawn(move || {
+                if published.load(Ordering::Acquire) {
+                    region.purge_pass(u64::MAX);
+                }
+            });
+            // This thread forks. The assertion stands where the process is copied.
+            forks.before();
+            let (paused, held) = (forks.paused(region), region.purging_is_held());
+            assert_eq!(
+                paused, held,
+                "the fork holds the purge lock of a region it did not find, or a pass does"
+            );
+            forks.after();
+            assert!(publisher.join().unwrap());
+            purger.join().unwrap();
+            assert!(!region.purging_is_held());
         });
     }
 }

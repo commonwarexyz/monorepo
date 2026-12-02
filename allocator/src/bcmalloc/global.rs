@@ -41,7 +41,7 @@ use crate::bcmalloc::{
     chunks::CHUNK_SHIFT,
     config::{Commit, Config},
     heap::HeapData,
-    region::{Entry, Error, Mapping, Region, Stats},
+    region::{Entry, Error, Forks, Mapping, Region, Stats},
     size_class::{MAX_SMALL, MIN_ALIGN, TABLE_MAX},
     sync::{AtomicPtr, AtomicU64, AtomicUsize, Ordering, yield_now},
     sys, tls,
@@ -51,59 +51,49 @@ use core::{
     ptr::{self, NonNull},
 };
 
-/// The regions of every allocator of this process, newest first, which a fork pauses.
-static AT_FORK: AtomicPtr<Region<'static>> = AtomicPtr::new(ptr::null_mut());
+/// The forks of this process and the regions of every allocator in it. See [`Forks`].
+static FORKS: Forks = Forks::new();
 
-/// The newest of the regions whose purge lock the handler before a fork took, for the handlers
-/// after it. A region that is created during the fork is not one of them.
-static PAUSED: AtomicPtr<Region<'static>> = AtomicPtr::new(ptr::null_mut());
-
-/// Runs `act` on the regions from `first` to the oldest.
-fn each_region(first: *mut Region<'static>, act: fn(&Region<'static>)) {
-    let mut next = first;
-    // SAFETY: the list holds the regions of leaked mappings, which live as long as the program.
-    while let Some(region) = unsafe { next.as_ref() } {
-        act(region);
-        next = region.next_at_fork().load(Ordering::Acquire);
-    }
-}
-
-/// Runs before a fork, in the thread that forks. It waits for the purge passes that are running
-/// and keeps new ones from starting, so that the child, which has none of the other threads,
-/// does not inherit a purge lock that nobody gives back or chunks that a pass was holding.
-///
-/// The turn to commit memory is not taken here. The child takes over a turn that a thread of
-/// its parent had, because the turn names its process, and a thread that held the turn through
-/// the fork would wait for itself if a fork handler of the program allocated.
+/// Runs before a fork, in the thread that forks.
 extern "C" fn before_fork() {
-    let first = AT_FORK.load(Ordering::Acquire);
-    PAUSED.store(first, Ordering::Relaxed);
-    each_region(first, Region::pause_purging);
+    FORKS.before();
 }
 
-/// Runs after a fork, in the parent and in the child, and lets purge passes run again.
+/// Runs after a fork, in the process that forked and in the child.
 extern "C" fn after_fork() {
-    each_region(PAUSED.load(Ordering::Relaxed), Region::resume_purging);
+    FORKS.after();
 }
 
-/// Has every fork of this process find `region` with no purge pass running. The first region
-/// of the process registers the handlers, which reach the later ones through the list.
-fn pause_at_forks(region: &'static Region<'static>) {
-    let mut first = AT_FORK.load(Ordering::Acquire);
-    loop {
-        region.next_at_fork().store(first, Ordering::Release);
-        let this = ptr::from_ref(region).cast_mut();
-        match AT_FORK.compare_exchange_weak(first, this, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => break,
-            Err(now) => first = now,
-        }
-    }
-    if first.is_null() {
-        // SAFETY: the handlers are plain functions that only touch leaked regions. If the
-        // system has no room for them, forks go on as they did without.
-        unsafe { libc::pthread_atfork(Some(before_fork), Some(after_fork), Some(after_fork)) };
-    }
+/// Registers the fork handlers. The loader calls this before the program starts and nothing
+/// else does: `pthread_atfork` may allocate, and it must not be called from a fork handler,
+/// which is where the first allocation of an allocator may come from. Handlers that are
+/// registered this early also run last before a fork and first after it, so the handlers of
+/// the program run while no fork is held.
+#[cfg_attr(miri, allow(dead_code, reason = "Miri runs no program that forks"))]
+extern "C" fn register() {
+    // SAFETY: the handlers are plain functions that only touch statics and leaked regions. If
+    // the system has no room for them, forks go on as they did without.
+    unsafe { libc::pthread_atfork(Some(before_fork), Some(after_fork), Some(after_fork)) };
 }
+
+/// Has the loader call [`register`]: a pointer to it among the functions to run when the
+/// program or the library that holds the allocator is loaded.
+#[cfg(all(not(miri), not(target_vendor = "apple")))]
+#[used]
+#[unsafe(link_section = ".init_array")]
+static REGISTER: extern "C" fn() = register;
+
+// The same for Apple's loader. The pointer is written in assembly because a sanitizer pads
+// every static with memory that must not be touched, and the linker takes the padding in
+// this section for pointers to nothing. The sanitizers know to leave `.init_array` alone.
+#[cfg(all(not(miri), target_vendor = "apple"))]
+core::arch::global_asm!(
+    ".section __DATA,__mod_init_func,mod_init_funcs",
+    ".p2align 3",
+    ".quad {register}",
+    ".text",
+    register = sym register,
+);
 
 /// How many spare heaps the region has for threads without a heap of their own, per online CPU.
 /// With one per CPU, the threads that run at once often found every spare held and had to yield,
@@ -596,24 +586,27 @@ impl Bcmalloc {
                 let candidate = ptr::from_ref(mapping.region())
                     .cast::<Region<'static>>()
                     .cast_mut();
-                match self.region.compare_exchange(
-                    ptr::null_mut(),
-                    candidate,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => {
-                        let region = mapping.leak();
-                        pause_at_forks(region);
-                        Some(region)
-                    }
+                // SAFETY: nobody knows the region yet, the mapping lives until the end of this
+                // arm and is leaked if the region is published, and the forks are a static.
+                let published = unsafe {
+                    FORKS.publish(candidate, || {
+                        self.region
+                            .compare_exchange(
+                                ptr::null_mut(),
+                                candidate,
+                                Ordering::AcqRel,
+                                Ordering::Relaxed,
+                            )
+                            .is_ok()
+                    })
+                };
+                if published {
+                    Some(mapping.leak())
+                } else {
                     // Another thread got there first. Our mapping has no users, so dropping it
                     // unmaps it.
-                    Err(existing) => {
-                        drop(mapping);
-                        // SAFETY: the winner leaked its mapping.
-                        unsafe { existing.as_ref() }
-                    }
+                    drop(mapping);
+                    self.existing()
                 }
             }
             Err(Error::InvalidConfig) => {
@@ -706,6 +699,13 @@ impl Bcmalloc {
         let Some(region) = self.region() else {
             return ptr::null_mut();
         };
+        // Creating the region calls into the system. Were any of those calls to allocate, as
+        // they may when this allocator is the program's `malloc`, the thread has bound a heap
+        // by now, and binding another would leave that one taken for good.
+        if let Some(data) = self.bound_heap() {
+            // SAFETY: as above.
+            return unsafe { data.alloc(layout) };
+        }
         if let Some(data) = self.bind(region) {
             // SAFETY: binding claimed the heap for this thread.
             return unsafe { data.alloc(layout) };
@@ -991,8 +991,31 @@ mod tests {
         unsafe { allocator.free_unsized(block) };
     }
 
+    /// Held by a test that calls the fork handlers itself, for as long as it looks at what
+    /// they did: the handlers act on every region of the process, which tests may share.
+    static HANDLERS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+    /// The only test that is calling the fork handlers, until it is dropped.
+    struct Alone;
+
+    impl Alone {
+        fn new() -> Self {
+            while HANDLERS.swap(true, Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            Self
+        }
+    }
+
+    impl Drop for Alone {
+        fn drop(&mut self) {
+            HANDLERS.store(false, Ordering::Release);
+        }
+    }
+
     #[test]
     fn a_fork_finds_no_purge_pass_running_and_does_not_stop_allocation() {
+        let _alone = Alone::new();
         let allocator = instance();
         let block = NonNull::new(allocator.malloc(16)).unwrap();
         let region = allocator.existing().unwrap();
@@ -1012,6 +1035,178 @@ mod tests {
         allocator.flush_thread();
         allocator.trim();
         assert!(!region.maintain(), "the purge lock was not given back");
+    }
+
+    /// Whether the fork that is under way took the purge lock of the region of each allocator.
+    fn the_fork_paused(allocators: &[&Bcmalloc]) -> bool {
+        allocators.iter().all(|allocator| {
+            allocator
+                .existing()
+                .is_some_and(|region| FORKS.paused(region) && region.purging_is_held())
+        })
+    }
+
+    #[test]
+    fn forks_that_overlap_each_copy_a_process_with_no_purge_pass() {
+        use std::{
+            sync::mpsc,
+            thread,
+            time::{Duration, Instant},
+        };
+        let _alone = Alone::new();
+        let (first, second) = (instance(), instance());
+        let block = NonNull::new(first.malloc(16)).unwrap();
+        // This thread is forking: glibc runs the handlers of forks that two threads make at
+        // once side by side.
+        before_fork();
+        // Another thread makes the first allocation of an allocator, whose region is not one
+        // of those that this fork paused.
+        let (told, published) = mpsc::channel();
+        let publisher = thread::spawn(move || {
+            let block = second.malloc(16) as usize;
+            told.send(()).unwrap();
+            block
+        });
+        let _ = published.recv_timeout(Duration::from_millis(50));
+        // A third thread forks too, and looks at the regions as its fork would copy them.
+        let forker = thread::spawn(move || {
+            before_fork();
+            let paused = the_fork_paused(&[first, second]);
+            after_fork();
+            paused
+        });
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(50) {
+            thread::yield_now();
+        }
+        after_fork();
+        let paused = forker.join().unwrap();
+        let other = NonNull::new(publisher.join().unwrap() as *mut u8).unwrap();
+        assert!(
+            paused,
+            "a fork that began during another one went on with a purge lock free"
+        );
+        // SAFETY: the blocks are live and freed once.
+        unsafe {
+            first.free_unsized(block);
+            second.free_unsized(other);
+        }
+    }
+
+    #[test]
+    fn a_fork_handler_of_the_program_can_make_the_first_allocation_of_an_allocator() {
+        use std::{sync::mpsc, thread, time::Duration};
+        let _alone = Alone::new();
+        let allocator = instance();
+        let (tell, told) = mpsc::channel();
+        // A handler that the program registered before the allocator's own runs between them,
+        // on the thread that forks.
+        thread::spawn(move || {
+            before_fork();
+            let block = allocator.malloc(16) as usize;
+            let region = allocator.existing().expect("the region of the block");
+            // No pass can start, which maintenance reports by asking to be called again.
+            let quiet = region.maintain() && !region.purging_is_held();
+            after_fork();
+            tell.send((block, quiet, region.maintain())).unwrap();
+        });
+        let (block, quiet, waiting) = told
+            .recv_timeout(Duration::from_secs(10))
+            .expect("an allocation in a fork handler waited for the fork it was part of");
+        assert!(
+            quiet,
+            "a purge pass could start in a region that joined a fork"
+        );
+        assert!(!waiting, "no pass can run after the fork");
+        // SAFETY: the block is live and freed once.
+        unsafe { allocator.free_unsized(NonNull::new(block as *mut u8).unwrap()) };
+    }
+
+    #[test]
+    fn the_child_of_a_fork_publishes_though_a_thread_of_its_parent_was_publishing() {
+        use std::{sync::mpsc, thread, time::Duration};
+        let _alone = Alone::new();
+        let allocator = instance();
+        before_fork();
+        // What the child sees if the process was copied while another thread was publishing
+        // a region: that thread's hold on the list, and no thread to let go of it.
+        FORKS.strand_a_publisher();
+        // A handler of the program that was registered before the allocator's runs in the
+        // child before the allocator's own does, and may be the first to use an allocator.
+        let (done, is_done) = mpsc::channel();
+        thread::spawn(move || done.send(allocator.malloc(16) as usize).unwrap());
+        let block = is_done.recv_timeout(Duration::from_secs(10));
+        after_fork();
+        let block = block.expect("the child waited for a thread of its parent to publish a region");
+        // SAFETY: the block is live and freed once.
+        unsafe { allocator.free_unsized(NonNull::new(block as *mut u8).unwrap()) };
+    }
+
+    #[test]
+    fn a_fork_whose_handler_allocates_does_not_wait_for_a_region_that_waits_for_the_fork() {
+        use std::{sync::mpsc, thread, time::Duration};
+        let _alone = Alone::new();
+        let config = Config::new()
+            .capacity(Capacity::Fixed(1 << 26))
+            .max_heaps(4)
+            .commit(Commit::Populate);
+        let allocator: &'static Bcmalloc = Box::leak(Box::new(Bcmalloc::with_config(config)));
+        let (begun, has_begun) = mpsc::channel();
+        let (go, may_go) = mpsc::channel();
+        let (done, is_done) = mpsc::channel();
+        // A thread forks. One of the program's handlers, registered before the allocator's,
+        // runs between them and allocates from an allocator that another thread is the first
+        // to use, and so is backing up front.
+        thread::spawn(move || {
+            before_fork();
+            begun.send(()).unwrap();
+            may_go.recv().unwrap();
+            let block = allocator.malloc(16) as usize;
+            after_fork();
+            done.send(block).unwrap();
+        });
+        has_begun.recv().unwrap();
+        let backer = thread::spawn(move || allocator.malloc(16) as usize);
+        // The other thread has the region to itself from here until it has published it.
+        while allocator.creating.load(Ordering::Acquire) == NOBODY && allocator.existing().is_none()
+        {
+            thread::yield_now();
+        }
+        go.send(()).unwrap();
+        let block = is_done
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the fork waited for the region, and the region for the fork");
+        let other = backer.join().unwrap();
+        // SAFETY: the blocks are live and freed once.
+        unsafe {
+            allocator.free_unsized(NonNull::new(block as *mut u8).unwrap());
+            allocator.free_unsized(NonNull::new(other as *mut u8).unwrap());
+        }
+    }
+
+    #[test]
+    fn the_first_allocation_of_an_allocator_does_not_wait_for_a_fork() {
+        use std::{sync::mpsc, thread, time::Duration};
+        let _alone = Alone::new();
+        let allocator = instance();
+        before_fork();
+        // A thread may hold a lock that the fork takes after this handler, in a handler of a
+        // library that was loaded earlier or in the C library, so its allocation must not wait.
+        let (done, is_done) = mpsc::channel();
+        thread::spawn(move || done.send(allocator.malloc(16) as usize).unwrap());
+        let block = is_done.recv_timeout(Duration::from_secs(10));
+        // The region was not there when the fork began, and no pass may start in it now.
+        let quiet = allocator.existing().is_none_or(Region::maintain);
+        after_fork();
+        let block = block.expect("a first allocation waited for a fork to end");
+        assert!(
+            quiet,
+            "a purge pass ran in a region that was published during a fork"
+        );
+        let region = allocator.existing().unwrap();
+        assert!(!region.maintain(), "no pass can run after the fork");
+        // SAFETY: the block is live and freed once.
+        unsafe { allocator.free_unsized(NonNull::new(block as *mut u8).unwrap()) };
     }
 
     #[test]
