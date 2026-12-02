@@ -204,9 +204,12 @@ stability_scope!(BETA {
         ///
         /// The rate limit is shared with every clone of the originating [`LimitedSender`].
         /// A pre-checked recipient whose rate limit was consumed through a clone since the
-        /// check is skipped. A recipient may also be skipped while another submission to it
-        /// is in progress, even if quota remains. The send proceeds with the remaining
-        /// recipients; if all are skipped, it is rejected.
+        /// check is skipped. The send proceeds with the remaining recipients; if all are
+        /// skipped, it is rejected.
+        ///
+        /// The [`UnlimitedSender`] that submits the message, and a destructor of `message` that
+        /// runs during the submission, must not call into a clone of the originating
+        /// [`LimitedSender`], because the send can hold a lock that all clones share.
         ///
         /// # Offline Recipients
         ///
@@ -253,9 +256,8 @@ stability_scope!(BETA {
         ///
         /// # Rate Limiting
         ///
-        /// Skips rate-limited recipients and may skip recipients busy with another submission.
-        /// The sender still attempts the remaining recipients. If all are skipped, the returned
-        /// list is empty.
+        /// Skips rate-limited recipients. The sender still attempts the remaining recipients. If
+        /// all are skipped, the returned list is empty.
         ///
         /// # Panics
         ///

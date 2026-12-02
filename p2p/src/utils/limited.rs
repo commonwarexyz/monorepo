@@ -40,12 +40,9 @@ pub trait Connected: Clone + Send + Sync + 'static {
 /// send, the send skips that recipient. If every checked recipient is skipped, the send is
 /// rejected.
 ///
-/// A send reserves its recipients while the wrapped sender submits the message, outside the
-/// shared limiter lock. A send that overlaps another send to the same recipient skips that
-/// recipient, even if the other submission is ultimately not accepted, while sends to different
-/// recipients proceed independently. [`LimitedSender::check`] ignores reservations, so it may
-/// retain a recipient that a later send skips. The wrapped sender's send method must return
-/// without blocking.
+/// The wrapped sender's send method, and a payload destructor that runs during the submission,
+/// must not call into a clone of this sender, because a send holds the lock that all clones share
+/// while it submits. The wrapped sender's send method must return without blocking.
 pub struct LimitedSender<E, S, P>
 where
     E: Clock,
@@ -67,8 +64,6 @@ struct State<P: PublicKey, E: Clock> {
     peer_subscription: ring::Receiver<Vec<P>>,
     // Snapshot used until the subscription yields a newer peer list
     known_peers: Vec<P>,
-    // Peers reserved by sends whose submission has not yet returned
-    in_flight: HashSet<P>,
     // Number of tracked peers at which the rate limiter is next pruned
     prune_at: usize,
 }
@@ -105,63 +100,12 @@ impl<P: PublicKey, E: Clock> State<P, E> {
         }
     }
 
-    /// Reserves the unique `recipients` that are neither rate-limited nor reserved by another
-    /// send, appending each to `reserved` as soon as it is marked.
-    /// For [`Recipients::Some`], the caller provides space for the full list.
-    ///
-    /// Returns whether the reservation should be submitted: `false` if recipients were requested
-    /// but none could be reserved.
-    fn reserve(&mut self, recipients: Recipients<P>, reserved: &mut Vec<P>) -> bool {
-        // A peer that is already reserved, including an earlier duplicate in the same list, is
-        // skipped, so the reservation set also removes duplicates
-        let empty_request = match recipients {
-            Recipients::One(peer) => {
-                if reservable(&mut self.rate_limit, &self.in_flight, &peer) {
-                    reserved.reserve_exact(1);
-                    self.in_flight.insert(peer.clone());
-                    reserved.push(peer);
-                }
-                false
-            }
-            Recipients::Some(peers) => {
-                let empty = peers.is_empty();
-                for peer in peers {
-                    if reservable(&mut self.rate_limit, &self.in_flight, &peer) {
-                        self.in_flight.insert(peer.clone());
-                        reserved.push(peer);
-                    }
-                }
-                empty
-            }
-            Recipients::All => {
-                self.refresh_known_peers();
-                reserved.reserve_exact(self.known_peers.len());
-                for peer in &self.known_peers {
-                    if reservable(&mut self.rate_limit, &self.in_flight, peer) {
-                        let owned = peer.clone();
-                        self.in_flight.insert(peer.clone());
-                        reserved.push(owned);
-                    }
-                }
-                self.known_peers.is_empty()
-            }
-        };
-        empty_request || !reserved.is_empty()
-    }
-
-    /// Releases the reservations of `peers`.
-    fn release(&mut self, peers: &[P]) {
-        for peer in peers {
-            self.in_flight.remove(peer);
-        }
-    }
-
-    /// Charges each of `peers` for one message, leaving their reservations in place.
+    /// Charges each of `peers` for one message.
     fn charge(&mut self, peers: &[P]) {
         for peer in peers {
-            // The reservation kept every other send from spending this quota since it was checked
+            // The caller has held the lock since it found the peer available, so its quota remains
             let charged = self.rate_limit.check_key(peer);
-            debug_assert!(charged.is_ok(), "reserved recipient must have quota");
+            debug_assert!(charged.is_ok(), "available recipient must have quota");
         }
     }
 
@@ -178,51 +122,6 @@ impl<P: PublicKey, E: Clock> State<P, E> {
     fn prune(&mut self) {
         self.rate_limit.retain_recent();
         self.prune_at = cmp::max(MIN_PRUNE_AT, self.rate_limit.len().saturating_mul(2));
-    }
-}
-
-/// Returns whether `peer` is neither reserved nor rate-limited.
-///
-/// Callers mark a reservable peer and record it in spare capacity of the reservation's list
-/// without any fallible step in between, so every mark is owned as soon as it exists.
-fn reservable<P: PublicKey, E: Clock>(
-    rate_limit: &mut KeyedRateLimiter<P, E>,
-    in_flight: &HashSet<P>,
-    peer: &P,
-) -> bool {
-    !in_flight.contains(peer) && rate_limit.check_key_available(peer).is_ok()
-}
-
-/// Reservations held by one send, released without charge unless committed.
-///
-/// Owns every mark from the moment it is inserted until it is removed under the same lock as the
-/// final charge, so an unwind at any point (including from [`Clock::current`]) releases exactly
-/// the marks this send holds.
-struct Reservation<'a, P: PublicKey, E: Clock> {
-    state: &'a Mutex<State<P, E>>,
-    peers: Vec<P>,
-}
-
-impl<P: PublicKey, E: Clock> Reservation<'_, P, E> {
-    /// Charges the reserved peers, releases them, and returns them.
-    fn commit(mut self) -> Vec<P> {
-        let mut state = self.state.lock();
-
-        // Keep the marks until every charge succeeds, so an unwinding charge releases them all
-        // and cannot leave a gap in which another send reserves a peer this one later releases
-        state.charge(&self.peers);
-        state.release(&self.peers);
-        let peers = mem::take(&mut self.peers);
-        state.maybe_prune();
-        peers
-    }
-}
-
-impl<P: PublicKey, E: Clock> Drop for Reservation<'_, P, E> {
-    fn drop(&mut self) {
-        if !self.peers.is_empty() {
-            self.state.lock().release(&self.peers);
-        }
     }
 }
 
@@ -267,7 +166,6 @@ where
             rate_limit: KeyedRateLimiter::new(quota, clock),
             peer_subscription: peers.subscribe(),
             known_peers: peers.peers(),
-            in_flight: HashSet::new(),
             prune_at: MIN_PRUNE_AT,
         }));
         Self {
@@ -354,42 +252,27 @@ impl<S: UnlimitedSender, E: Clock> CheckedSender<'_, S, E> {
         message: impl Into<IoBufs> + Send,
         priority: bool,
     ) -> SendReceipt<S::PublicKey> {
-        // Convert the message before reserving recipients, as the conversion may run arbitrary
-        // code
+        // Convert the message before taking the lock shared by all clones, as the conversion may
+        // run arbitrary code
         let message = message.into();
 
-        // Reserve the recipients so no other send can spend their quota until this submission
-        // returns. The wrapped sender runs outside the lock shared by all clones because dropping
-        // a message can run arbitrary code. The reservation exists before the first mark, so an
-        // unwind while reserving releases every mark already taken.
-        let single = matches!(recipients, Recipients::One(_));
-        let mut reservation = Reservation {
-            state: self.state,
-            peers: match &recipients {
-                Recipients::Some(peers) => Vec::with_capacity(peers.len()),
-                _ => Vec::new(),
-            },
-        };
-        if !self
-            .state
-            .lock()
-            .reserve(recipients, &mut reservation.peers)
-        {
+        // Hold the lock from the availability test to the charge, so no clone can spend the quota
+        // of a recipient in between
+        let mut state = self.state.lock();
+        let Ok(recipients) = state.available(recipients) else {
             return SendReceipt::new(Unreliable::Rejected, Vec::new());
-        }
-        let recipients = if single {
-            Recipients::One(reservation.peers[0].clone())
-        } else {
-            Recipients::Some(reservation.peers.clone())
         };
-
-        // Charge only an accepted submission. Otherwise, including on unwind, dropping the
-        // reservation releases it without charge.
+        let peers = match &recipients {
+            Recipients::One(peer) => vec![peer.clone()],
+            Recipients::Some(peers) => peers.clone(),
+            Recipients::All => unreachable!("available recipients are always resolved"),
+        };
         let feedback = self.sender.send(recipients, message, priority);
-        if !feedback.accepted() {
-            return SendReceipt::new(feedback, Vec::new());
+        if feedback.accepted() {
+            state.charge(&peers);
+            state.maybe_prune();
         }
-        SendReceipt::new(feedback, reservation.commit())
+        SendReceipt::new(feedback, peers)
     }
 }
 
@@ -427,17 +310,11 @@ mod tests {
 
     type PublicKey = ed25519::PublicKey;
     type SentMessage = (Recipients<PublicKey>, IoBuf, bool);
-    type Hook = Box<dyn FnOnce() + Send>;
 
-    #[derive(Clone)]
+    #[derive(Debug, Clone)]
     struct MockSender {
         sent: Arc<Mutex<Vec<SentMessage>>>,
         feedback: Arc<Mutex<Unreliable<Feedback>>>,
-        // Runs once during the next submission, before it returns
-        hook: Arc<Mutex<Option<Hook>>>,
-        // Latest submission, whatever its feedback, replaced (and dropped) by the next one
-        held: Arc<Mutex<Option<IoBuf>>>,
-        hold: bool,
     }
 
     impl MockSender {
@@ -445,9 +322,6 @@ mod tests {
             Self {
                 sent: Arc::new(Mutex::new(Vec::new())),
                 feedback: Arc::new(Mutex::new(Unreliable::new(Feedback::Ok))),
-                hook: Arc::new(Mutex::new(None)),
-                held: Arc::new(Mutex::new(None)),
-                hold: false,
             }
         }
 
@@ -455,18 +329,8 @@ mod tests {
             *self.feedback.lock() = feedback;
         }
 
-        fn set_hook(&self, hook: impl FnOnce() + Send + 'static) {
-            *self.hook.lock() = Some(Box::new(hook));
-        }
-
         fn sent_messages(&self) -> Vec<SentMessage> {
             self.sent.lock().clone()
-        }
-    }
-
-    impl fmt::Debug for MockSender {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.debug_struct("MockSender").finish_non_exhaustive()
         }
     }
 
@@ -488,14 +352,6 @@ mod tests {
             priority: bool,
         ) -> Unreliable<Feedback> {
             let message = message.into().coalesce();
-            let hook = self.hook.lock().take();
-            if let Some(hook) = hook {
-                hook();
-            }
-            if self.hold {
-                let previous = self.held.lock().replace(message.clone());
-                drop(previous);
-            }
             let feedback = *self.feedback.lock();
             if feedback.accepted() {
                 self.sent.lock().push((recipients, message, priority));
@@ -965,310 +821,6 @@ mod tests {
             assert!(receipt.recipients().is_empty());
             assert_eq!(sender.sent_messages().len(), 1);
         });
-    }
-
-    /// Buffer owner that records, when released, whether the limiter lock was free.
-    struct LockProbe {
-        lock_free: Arc<dyn Fn() -> bool + Send + Sync>,
-        releases: Arc<Mutex<Vec<bool>>>,
-    }
-
-    impl AsRef<[u8]> for LockProbe {
-        fn as_ref(&self) -> &[u8] {
-            b"probe"
-        }
-    }
-
-    impl Drop for LockProbe {
-        fn drop(&mut self) {
-            // Probe without blocking so a violation fails the test instead of deadlocking
-            self.releases.lock().push((self.lock_free)());
-        }
-    }
-
-    #[test]
-    fn message_released_outside_limiter_lock() {
-        Runner::default().start(|context| async move {
-            let sender = MockSender::new();
-            let peers = MockPeers::new();
-            let mut limited =
-                LimitedSender::new(sender.clone(), quota_per_second(1), context, peers);
-            let state = limited.state.clone();
-            let lock_free: Arc<dyn Fn() -> bool + Send + Sync> =
-                Arc::new(move || state.try_lock().is_some());
-            let releases = Arc::new(Mutex::new(Vec::new()));
-            let probe = || {
-                IoBuf::from(bytes::Bytes::from_owner(LockProbe {
-                    lock_free: lock_free.clone(),
-                    releases: releases.clone(),
-                }))
-            };
-            let peer = key(1);
-
-            // The wrapped sender drops unaccepted submissions before returning
-            for feedback in [Unreliable::Rejected, Unreliable::new(Feedback::Closed)] {
-                sender.set_feedback(feedback);
-                let receipt = limited
-                    .check(Recipients::One(peer.clone()))
-                    .unwrap()
-                    .send_with_receipt(probe(), false);
-                assert_eq!(receipt.feedback(), feedback);
-            }
-            assert_eq!(*releases.lock(), vec![true, true]);
-
-            // An accepted submission is charged and retained by the wrapped sender
-            sender.set_feedback(Unreliable::new(Feedback::Ok));
-            let checked = limited.check(Recipients::One(peer)).unwrap();
-            assert!(checked.send(probe(), false).accepted());
-            assert_eq!(releases.lock().len(), 2);
-            sender.sent.lock().clear();
-            assert_eq!(*releases.lock(), vec![true, true, true]);
-
-            // A send whose recipient was charged through a clone since the check is not submitted
-            let mut other = limited.clone();
-            let stale = limited.check(Recipients::One(key(2))).unwrap();
-            other
-                .check(Recipients::One(key(2)))
-                .unwrap()
-                .send(IoBuf::from(b"winner"), false);
-            assert_eq!(stale.send(probe(), false), Unreliable::Rejected);
-            assert_eq!(*releases.lock(), vec![true, true, true, true]);
-        });
-    }
-
-    #[test]
-    fn queued_payload_released_outside_limiter_lock() {
-        Runner::default().start(|context| async move {
-            let mut sender = MockSender::new();
-            sender.hold = true;
-            sender.set_feedback(Unreliable::Rejected);
-            let mut limited =
-                LimitedSender::new(sender, quota_per_second(1), context, MockPeers::new());
-            let state = limited.state.clone();
-            let lock_free: Arc<dyn Fn() -> bool + Send + Sync> =
-                Arc::new(move || state.try_lock().is_some());
-            let releases = Arc::new(Mutex::new(Vec::new()));
-            let probe = || {
-                IoBuf::from(bytes::Bytes::from_owner(LockProbe {
-                    lock_free: lock_free.clone(),
-                    releases: releases.clone(),
-                }))
-            };
-
-            // The wrapped sender retains the first payload and drops it while submitting the
-            // second, as a queue discarding earlier work would
-            for _ in 0..2 {
-                let checked = limited.check(Recipients::One(key(1))).unwrap();
-                assert_eq!(checked.send(probe(), false), Unreliable::Rejected);
-            }
-            assert_eq!(*releases.lock(), vec![true]);
-            assert!(limited.state.lock().in_flight.is_empty());
-        });
-    }
-
-    #[test]
-    fn overlapping_send_skips_only_reserved_peers() {
-        Runner::default().start(|context| async move {
-            let sender = MockSender::new();
-            let mut limited = LimitedSender::new(
-                sender.clone(),
-                quota_per_second(2),
-                context,
-                MockPeers::new(),
-            );
-            let (busy, unrelated) = (key(1), key(2));
-
-            // While the submission to busy is in flight, a clone reaches only the unrelated peer
-            let mut other = limited.clone();
-            let overlapping = Arc::new(Mutex::new(Vec::new()));
-            sender.set_hook({
-                let (busy, unrelated, overlapping) =
-                    (busy.clone(), unrelated.clone(), overlapping.clone());
-                move || {
-                    let both = Recipients::Some(vec![busy.clone(), unrelated]);
-                    let receipt = other
-                        .check(both)
-                        .unwrap()
-                        .send_with_receipt(IoBuf::from(b"both"), false);
-                    overlapping.lock().push(receipt);
-                    let receipt = other
-                        .check(Recipients::One(busy))
-                        .unwrap()
-                        .send_with_receipt(IoBuf::from(b"busy"), false);
-                    overlapping.lock().push(receipt);
-                }
-            });
-            let receipt = limited
-                .check(Recipients::One(busy.clone()))
-                .unwrap()
-                .send_with_receipt(IoBuf::from(b"first"), false);
-            assert_eq!(receipt.recipients(), std::slice::from_ref(&busy));
-
-            let overlapping = overlapping.lock();
-            assert_eq!(overlapping[0].feedback(), Unreliable::new(Feedback::Ok));
-            assert_eq!(
-                overlapping[0].recipients(),
-                std::slice::from_ref(&unrelated)
-            );
-            assert_eq!(overlapping[1].feedback(), Unreliable::Rejected);
-            assert!(overlapping[1].recipients().is_empty());
-
-            // Each accepted submission charged its recipients once and released them
-            assert!(limited.state.lock().in_flight.is_empty());
-            assert_eq!(sender.sent_messages().len(), 2);
-            for peer in [busy, unrelated] {
-                let receipt = limited
-                    .check(Recipients::One(peer.clone()))
-                    .unwrap()
-                    .send_with_receipt(IoBuf::from(b"remaining cell"), false);
-                assert_eq!(receipt.recipients(), std::slice::from_ref(&peer));
-                assert!(limited.check(Recipients::One(peer)).is_err());
-            }
-        });
-    }
-
-    #[test]
-    fn unaccepted_or_panicked_send_releases_reservations() {
-        Runner::default().start(|context| async move {
-            let sender = MockSender::new();
-            let mut limited = LimitedSender::new(
-                sender.clone(),
-                quota_per_second(1),
-                context,
-                MockPeers::new(),
-            );
-            let peers = Recipients::Some(vec![key(1), key(2)]);
-
-            // A rejected submission releases its reservations without charge
-            sender.set_feedback(Unreliable::Rejected);
-            let checked = limited.check(peers.clone()).unwrap();
-            assert_eq!(
-                checked.send(IoBuf::from(b"rejected"), false),
-                Unreliable::Rejected
-            );
-            assert!(limited.state.lock().in_flight.is_empty());
-
-            // A panicking submission releases its reservations without charge
-            sender.set_feedback(Unreliable::new(Feedback::Ok));
-            sender.set_hook(|| panic!("submission panicked"));
-            let checked = limited.check(peers.clone()).unwrap();
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                checked.send(IoBuf::from(b"panicked"), false)
-            }));
-            assert!(result.is_err());
-            assert!(limited.state.lock().in_flight.is_empty());
-
-            // Both recipients still have their full quota
-            let receipt = limited
-                .check(peers.clone())
-                .unwrap()
-                .send_with_receipt(IoBuf::from(b"accepted"), false);
-            assert_eq!(receipt.into_recipients(), vec![key(1), key(2)]);
-            assert!(limited.state.lock().in_flight.is_empty());
-            assert!(limited.check(peers).is_err());
-        });
-    }
-
-    /// A fixed clock whose read panics once a countdown of reads elapses.
-    #[derive(Clone)]
-    struct FaultyClock {
-        countdown: Arc<Mutex<Option<usize>>>,
-    }
-
-    impl FaultyClock {
-        fn new() -> Self {
-            Self {
-                countdown: Arc::new(Mutex::new(None)),
-            }
-        }
-
-        /// Makes the `reads`-th subsequent read panic.
-        fn panic_on_read(&self, reads: usize) {
-            *self.countdown.lock() = Some(reads);
-        }
-    }
-
-    impl commonware_runtime::Clock for FaultyClock {
-        fn current(&self) -> SystemTime {
-            let fault = {
-                let mut countdown = self.countdown.lock();
-                let remaining = countdown.map(|remaining| remaining - 1);
-                *countdown = remaining.filter(|remaining| *remaining > 0);
-                remaining == Some(0)
-            };
-            assert!(!fault, "clock read failed");
-            SystemTime::UNIX_EPOCH
-        }
-
-        fn sleep(&self, _: Duration) -> impl Future<Output = ()> + Send + 'static + use<> {
-            std::future::ready(())
-        }
-
-        fn sleep_until(&self, _: SystemTime) -> impl Future<Output = ()> + Send + 'static + use<> {
-            std::future::ready(())
-        }
-    }
-
-    #[test]
-    fn clock_panic_while_reserving_releases_marks() {
-        let sender = MockSender::new();
-        let clock = FaultyClock::new();
-        let mut limited = LimitedSender::new(
-            sender.clone(),
-            quota_per_second(1),
-            clock.clone(),
-            MockPeers::new(),
-        );
-        let peers = Recipients::Some(vec![key(1), key(2)]);
-
-        // The first peer is marked before reading the clock for the second panics
-        let checked = limited.check(peers.clone()).unwrap();
-        clock.panic_on_read(2);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            checked.send(IoBuf::from(b"reserving"), false)
-        }));
-        assert!(result.is_err());
-        assert!(limited.state.lock().in_flight.is_empty());
-        assert!(sender.sent_messages().is_empty());
-
-        // Nothing was charged, so both peers remain reachable
-        let receipt = limited
-            .check(peers)
-            .unwrap()
-            .send_with_receipt(IoBuf::from(b"accepted"), false);
-        assert_eq!(receipt.into_recipients(), vec![key(1), key(2)]);
-    }
-
-    #[test]
-    fn clock_panic_while_charging_releases_marks() {
-        let sender = MockSender::new();
-        let clock = FaultyClock::new();
-        let mut limited = LimitedSender::new(
-            sender.clone(),
-            quota_per_second(1),
-            clock.clone(),
-            MockPeers::new(),
-        );
-        let peers = Recipients::Some(vec![key(1), key(2)]);
-
-        // Reserving reads the clock once per peer, and charging the second peer panics after the
-        // submission was accepted
-        let checked = limited.check(peers).unwrap();
-        clock.panic_on_read(4);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            checked.send(IoBuf::from(b"charging"), false)
-        }));
-        assert!(result.is_err());
-        assert_eq!(sender.sent_messages().len(), 1);
-        assert!(limited.state.lock().in_flight.is_empty());
-
-        // Released marks let a later send reserve any peer it still has quota for
-        let receipt = limited
-            .check(Recipients::One(key(2)))
-            .unwrap()
-            .send_with_receipt(IoBuf::from(b"after"), false);
-        assert_eq!(receipt.into_recipients(), vec![key(2)]);
-        assert!(limited.state.lock().in_flight.is_empty());
     }
 
     #[test]
