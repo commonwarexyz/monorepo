@@ -7,6 +7,10 @@
     not(feature = "loom"),
     not(miri)
 ))]
+#![allow(
+    clippy::disallowed_types,
+    reason = "commonware-allocator does not depend on commonware-utils, whose locks the lint prefers"
+)]
 
 use commonware_allocator::bcmalloc::{Capacity, Config, Mapping};
 use core::alloc::Layout;
