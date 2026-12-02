@@ -185,6 +185,42 @@ jobs:
         --workspace-remap "$GITHUB_WORKSPACE" --profile ${{ matrix.shard.profile }}
         --partition slice:${{ matrix.shard.partition }}/${{ matrix.shard.partitions }} --verbose
 
+  # A test that gives minifuzz a seed and a case limit runs the same cases every time. Once a
+  # day, run them all with other seeds and more cases. A failure reports the input that
+  # reproduces it, whatever the seed was. Other runs keep the cases that each test sets.
+  Tests-Explore:
+    name: "Tests-Explore (partition: ${{ matrix.partition }}/2)"
+    needs: Tests-Build
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: [1, 2]
+    env:
+      MINIFUZZ_SEED: random
+      MINIFUZZ_SCALE: 8
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+    - name: Configure swap
+      uses: ./.github/actions/swap
+    - name: Install nextest
+      uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
+      with:
+        tool: cargo-nextest@0.9.133
+    - name: Download tests
+      uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+      with:
+        name: tests-ubuntu-latest
+        path: ${{ runner.temp }}
+    - name: Run tests
+      run: >-
+        cargo-nextest nextest run --archive-file "$RUNNER_TEMP/tests.tar.zst"
+        --workspace-remap "$GITHUB_WORKSPACE" --profile default
+        --partition slice:${{ matrix.partition }}/2 --no-fail-fast --verbose
+
   Tests-Subset:
     name: "Tests-Subset (os: ${{ matrix.os }}, package: ${{ matrix.package }}, flags: \"${{ matrix.flags }}\"${{ matrix.rustflags && format(', rustflags: \"{0}\"', matrix.rustflags) || '' }}, cpu: \"${{ matrix.sde && format('native, else sde -{0}', matrix.sde) || matrix.qemu && format('native, else qemu -cpu {0}', matrix.qemu) || 'native' }}${{ matrix.cpu-features && format(' [{0}]', matrix.cpu-features) || '' }}\")${{ matrix.partition && format(' (partition: {0})', matrix.partition) || '' }}"
     runs-on: ${{ matrix.os }}

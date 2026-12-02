@@ -45,6 +45,11 @@
 //!
 //! Use `with_search_limit` or `with_search_time` to control how long the fuzzer runs.
 //!
+//! A test that sets a seed and a limit runs the same cases every time. To run others without
+//! editing the test, set the `MINIFUZZ_SEED` environment variable to a seed to use in place of
+//! the one that the test sets, or to `random`, and set `MINIFUZZ_SCALE` to a number to multiply
+//! the limit by.
+//!
 //! # Why minifuzz?
 //!
 //! Minifuzz's goal is to both make it easier to write property tests, and to make
@@ -196,12 +201,44 @@ impl std::fmt::Display for Branch {
     }
 }
 
+/// Reads an environment variable.
+///
+/// The tests of this module measure what a search finds with a given seed and limit, so none of
+/// the variables reach them.
+fn env(name: &str) -> Option<String> {
+    if cfg!(test) {
+        return None;
+    }
+    std::env::var(name).ok()
+}
+
 const ENV_VAR: &str = "MINIFUZZ_BRANCH";
 
 fn branch_from_env() -> Option<Branch> {
-    std::env::var(ENV_VAR)
-        .ok()
-        .and_then(|s| Branch::try_from_hex(&s))
+    env(ENV_VAR).and_then(|s| Branch::try_from_hex(&s))
+}
+
+const SEED_ENV_VAR: &str = "MINIFUZZ_SEED";
+
+/// Reads the seed that takes the place of the one a test sets: a number, in hex after `0x`, or
+/// `random` for one that differs from run to run.
+fn parse_seed(s: &str) -> u64 {
+    let s = s.trim();
+    if s == "random" {
+        return UnwrapErr(SysRng).next_u64();
+    }
+    s.strip_prefix("0x")
+        .map_or_else(|| s.parse(), |hex| u64::from_str_radix(hex, 16))
+        .unwrap_or_else(|_| panic!("invalid {SEED_ENV_VAR} (expected a number or `random`): {s}"))
+}
+
+const SCALE_ENV_VAR: &str = "MINIFUZZ_SCALE";
+
+/// Reads the number that the case limit of a test is multiplied by.
+fn parse_scale(s: &str) -> u64 {
+    s.trim()
+        .parse()
+        .unwrap_or_else(|_| panic!("invalid {SCALE_ENV_VAR} (expected a number): {s}"))
 }
 
 const INPUT_ENV_VAR: &str = "MINIFUZZ_INPUT";
@@ -225,7 +262,7 @@ impl Input {
     }
 
     fn from_env() -> Option<Self> {
-        std::env::var(INPUT_ENV_VAR).ok().map(|s| Self::parse(&s))
+        env(INPUT_ENV_VAR).map(|s| Self::parse(&s))
     }
 
     /// Writes the bytes to a file named after them, and returns its path.
@@ -591,12 +628,16 @@ impl Default for Builder {
 
 impl Builder {
     /// Sets the RNG seed for deterministic fuzzing.
+    ///
+    /// The `MINIFUZZ_SEED` environment variable takes the place of this seed.
     pub const fn with_seed(mut self, seed: u64) -> Self {
         self.seed = Some(seed);
         self
     }
 
     /// Limits the fuzzer to run a fixed number of test cases.
+    ///
+    /// The `MINIFUZZ_SCALE` environment variable multiplies this limit.
     pub const fn with_search_limit(mut self, search_limit: u64) -> Self {
         if self.min_iterations > search_limit {
             self.min_iterations = search_limit;
@@ -649,13 +690,15 @@ impl Builder {
             }
             return;
         }
-        let mut branch = match (self.reproduce, self.seed) {
+        let seed = env(SEED_ENV_VAR).map(|s| parse_seed(&s)).or(self.seed);
+        let mut branch = match (self.reproduce, seed) {
             (Some(b), _) => b,
             (None, Some(seed)) => Branch::new(seed),
             (None, None) => {
                 branch_from_env().unwrap_or_else(|| Branch::new(UnwrapErr(SysRng).next_u64()))
             }
         };
+        let scale = env(SCALE_ENV_VAR).map_or(1, |s| parse_scale(&s));
         let mut sampler = Sampler::new(branch);
         let mut tries: u64 = 0;
         let deadline = match self.search_bound {
@@ -663,7 +706,7 @@ impl Builder {
             SearchBound::Limit(_) => None,
         };
         let limit = match self.search_bound {
-            SearchBound::Limit(l) => l,
+            SearchBound::Limit(l) => l.saturating_mul(scale),
             SearchBound::Time(_) => u64::MAX,
         };
         // A running case cannot be interrupted, so a deadline checked only
@@ -1117,6 +1160,31 @@ mod tests {
             Ok(())
         });
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn parse_seed() {
+        assert_eq!(super::parse_seed("42"), 42);
+        assert_eq!(super::parse_seed(" 0x2a\n"), 42);
+        assert_eq!(super::parse_seed("0xffffffffffffffff"), u64::MAX);
+        assert_ne!(super::parse_seed("random"), super::parse_seed("random"));
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid MINIFUZZ_SEED")]
+    fn parse_seed_invalid() {
+        super::parse_seed("seed");
+    }
+
+    #[test]
+    fn parse_scale() {
+        assert_eq!(super::parse_scale("8"), 8);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid MINIFUZZ_SCALE")]
+    fn parse_scale_invalid() {
+        super::parse_scale("0.5");
     }
 
     #[test]
