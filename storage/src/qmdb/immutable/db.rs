@@ -318,10 +318,8 @@ where
         candidates.sort_unstable_by_key(|&(_, pos)| pos);
 
         let same_pos = |a: &(usize, u64), b: &(usize, u64)| a.1 == b.1;
-        let positions: Vec<u64> = candidates
-            .chunk_by(same_pos)
-            .map(|group| group[0].1)
-            .collect();
+        let mut positions: Vec<u64> = Vec::with_capacity(candidates.len());
+        positions.extend(candidates.chunk_by(same_pos).map(|group| group[0].1));
 
         let ops = self.journal.read_many(&positions).await?;
         assert_eq!(
@@ -586,15 +584,15 @@ where
 
         // Journal writes and index inserts are independent until batch publication.
         let apply_index = async {
-            for (key, entry) in batch.diff.iter() {
-                self.index.insert(key.as_ref(), *entry.loc);
+            for (key, loc) in batch.diff.iter() {
+                self.index.insert(key.as_ref(), **loc);
             }
             for (i, ancestor_diff) in batch.ancestor_diffs.iter().enumerate() {
                 if batch.bounds.ancestors[i].size <= db_size {
                     continue;
                 }
-                for (key, entry) in ancestor_diff.iter() {
-                    self.index.insert(key.as_ref(), *entry.loc);
+                for (key, loc) in ancestor_diff.iter() {
+                    self.index.insert(key.as_ref(), **loc);
                 }
             }
         };

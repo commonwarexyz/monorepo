@@ -10,6 +10,7 @@ The Commonware Library provides robust, high-performance primitives and contribu
 - Refactoring for the sake of refactoring
 - Trivial changes from accounts farming contribution metrics (especially when aided by an LLM)
 - New primitives and/or dialects that are ecosystem-specific
+- Code below [`ALPHA`](./README.md#stability) (`WIP` is for work a maintainer has committed to finish)
 
 # Development workflow
 
