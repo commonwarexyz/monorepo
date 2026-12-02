@@ -236,7 +236,14 @@ The messages carry pointers and are not lists threaded through the blocks. A lis
 
 The inbox is a stack that any thread pushes onto and that only its owner empties, with one swap. Nothing is ever popped by anyone else, so the stack cannot suffer the ABA problem. The owner reads it when a bin runs dry, which is when it needs blocks, and also when a bin overflows and before it starts a message of its own, so that a thread that only frees still gets its messages back. It files each pointer into its bin, or into its slab if the bin is full. A message records the class of its blocks while they are all of one class, and the owner then copies as many as fit into the bin at once. Otherwise the chunk map tells it the class of each block. The message itself is then freed like any other block.
 
-Two properties make this safe. A block in a message still counts as in use in its slab, so the slab cannot be released and its chunk map entry cannot change while the block is on its way. And a heap slot outlives its threads. A heap whose thread has exited keeps its inbox, and the next thread to claim the slot, or a call to `trim`, reads it.
+Two properties make this safe. A block in a message still counts as in use in its slab, so the slab cannot be released and its chunk map entry cannot change while the block is on its way. And a heap slot outlives its threads. A heap whose thread has exited keeps its inbox.
+
+Mail to a heap that nobody holds has no reader, and its blocks would keep their slabs in use until a thread claimed the slot, which in a program whose producer threads come and go is memory that never comes back: 64 MiB in one test. So that mail always has someone who answers for it, the head of the inbox carries a mark while a thread holds the heap. The mark and the mail are one atomic word, and a claim, a release and a push each change it with a compare-and-swap, so they happen in one order and a sender learns from the swap it makes anyway whether the heap was held.
+
+- A sender that pushed onto an inbox without the mark posted to a heap that nobody held. It borrows the heap for a moment and gives the blocks in its inbox back to their slabs, or files them into the bins of a spare heap, which keeps its bins from one borrower to the next.
+- A sender that saw the mark posted before the holder let go. The holder either reads the mail as usual, or finds it in the word it swaps to clear the mark as it lets go, and reads it then.
+
+A heap that nobody holds therefore has no mail, except for the moment in which a thread is on its way to read it. Asking the claim flag after the push instead would cost a second touch of a cache line that the owner is busy with, and could miss a holder that lets go between the push and the look.
 
 ## 8. Reallocation
 

@@ -488,7 +488,7 @@ impl<'a> Region<'a> {
     }
 
     /// Borrows a spare heap for one operation, which the caller ends with
-    /// [`HeapData::release_claim`]. It tries spare number `hint`, reduced to the number of spares,
+    /// [`Region::release`]. It tries spare number `hint`, reduced to the number of spares,
     /// first and waits while every spare is held. Returns the number of the spare it took, the hint
     /// for next time, and the heap, or None if no spare has been used yet and the operating system
     /// refused the memory for the bins of one.
@@ -560,9 +560,8 @@ impl<'a> Region<'a> {
                 let entry = self.entry(self.chunk_index(ptr.as_ptr()));
                 #[cfg(feature = "bcmalloc-metrics")]
                 self.counters.frees[entry.class().index()].add(1);
-                let owner = entry.owner();
                 // SAFETY: the caller gives the block up, and the chunk map names its owner.
-                unsafe { self.heap_slot(owner).post_block(ptr.as_ptr().cast()) };
+                unsafe { self.post_blocks(entry.owner(), &[ptr.as_ptr().cast()]) };
             }
             Some(Request::Huge { chunks, .. }) => {
                 #[cfg(feature = "bcmalloc-metrics")]
@@ -576,6 +575,57 @@ impl<'a> Region<'a> {
                 self.purge_if_due();
             }
             None => debug_assert!(false, "layout was never allocated by this region"),
+        }
+    }
+
+    /// Sends heap `owner` blocks of its slabs, each on its own, and reads the heap's mail if
+    /// nobody held it. See [`HeapData::post`].
+    ///
+    /// # Safety
+    ///
+    /// The blocks must be in-use blocks of slabs owned by heap `owner`, which the caller gives
+    /// up.
+    pub(crate) unsafe fn post_blocks(&self, owner: u32, blocks: &[*mut Block]) {
+        let heap = self.heap_slot(owner);
+        let mut held = true;
+        for &block in blocks {
+            // SAFETY: forwarded.
+            held &= unsafe { heap.post_block(block) };
+        }
+        if !held {
+            self.rescue(heap);
+        }
+    }
+
+    /// Reads the mail of `heap`, which was posted while no thread held it, or was found waiting
+    /// when its holder let go.
+    ///
+    /// The caller borrows the heap for a moment and gives what the inbox holds back to the
+    /// heap's slabs, or to the bins of a spare heap, and slabs that empty go back to the region.
+    /// If another thread has taken the heap meanwhile, the mail is that thread's to read. Mail
+    /// that arrives during the read is found when this caller lets go, and read in turn.
+    ///
+    /// A heap that is read this way may send blocks on to a heap that nobody holds either, which
+    /// is then read from inside this call. That cannot go deep: a heap that nobody holds has no
+    /// mail unless a thread is on its way to read it, so there are no more such heaps than there
+    /// are threads at this point at once.
+    #[cold]
+    pub(crate) fn rescue(&self, heap: &HeapData) {
+        while heap.borrow_used() {
+            let spare = heap.id() as usize >= self.heap_count - self.spares;
+            // SAFETY: the slot was just taken, and no operation on it is under way.
+            unsafe { heap.take_mail(self, spare) };
+            if !heap.release_claim() {
+                break;
+            }
+        }
+    }
+
+    /// Ends a borrow of `heap`, and reads the mail that arrived for it during the borrow and
+    /// that the borrower did not read.
+    pub(crate) fn release(&self, heap: &HeapData) {
+        if heap.release_claim() {
+            self.rescue(heap);
         }
     }
 
@@ -598,7 +648,7 @@ impl<'a> Region<'a> {
                 if data.borrow_used() {
                     // SAFETY: we just took the slot.
                     unsafe { data.flush(self) };
-                    data.release_claim();
+                    self.release(data);
                 }
             }
             if heaps

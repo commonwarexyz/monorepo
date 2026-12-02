@@ -81,12 +81,16 @@ use crate::bcmalloc::{
     region::{Entry, HUGE_PAGE_CHUNKS, Region},
     size_class::{CLASSES, Class, MAX_SMALL, Request, STEP, TABLE_MAX, TABLE_STEPS, classify},
     slab::{Block, List, Owned, Returns, Slab},
-    sync::{AtomicBool, AtomicPtr, AtomicU64, Ordering},
+    sync::{AtomicPtr, AtomicU64, Ordering},
 };
 use core::{alloc::Layout, cell::Cell, fmt, marker::PhantomData, ptr, ptr::NonNull};
 
 /// The tag on an inbox link that marks a node as a single block and not a message.
 const SINGLE: usize = 0b1;
+
+/// The tag on the head of an inbox that is the claim on the heap: set while a thread holds it.
+/// See [`HeapData::post`].
+const HELD: usize = 0b10;
 
 /// The size of a message, which is the block size of one class.
 const MESSAGE_BYTES: usize = 512;
@@ -302,8 +306,9 @@ struct Lists {
 /// What other threads touch in a heap slot, kept on a line of its own.
 struct Shared {
     _line: [CacheLine; 0],
-    claimed: AtomicBool,
-    /// Single blocks and messages sent to this heap, as a push-only stack.
+    /// Single blocks and messages sent to this heap, as a push-only stack, with the claim on
+    /// the slot in its [`HELD`] bit. The two are one word so that a sender learns from its
+    /// push whether a thread holds the heap. See [`HeapData::post`].
     inbox: AtomicPtr<Block>,
 }
 
@@ -367,8 +372,8 @@ pub(crate) enum Claim {
 
 /// The state of one heap slot in a region.
 ///
-/// Everything but `claimed` and `inbox` belongs to whichever thread has claimed the slot. An
-/// all-zero value is a valid, unclaimed, empty heap.
+/// Everything but the inbox, which holds the claim, belongs to whichever thread has claimed the
+/// slot. An all-zero value is a valid, unclaimed, empty heap.
 pub(crate) struct HeapData {
     shared: Shared,
     private: Private,
@@ -378,7 +383,7 @@ impl fmt::Debug for HeapData {
     /// Formats only what other threads may read. The rest belongs to the claimant.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HeapData")
-            .field("claimed", &self.shared.claimed)
+            .field("claimed", &self.is_claimed())
             .field("inbox", &self.shared.inbox)
             .finish_non_exhaustive()
     }
@@ -398,7 +403,6 @@ impl HeapData {
         Self {
             shared: Shared {
                 _line: [],
-                claimed: AtomicBool::new(false),
                 inbox: AtomicPtr::new(ptr::null_mut()),
             },
             private: Private {
@@ -516,14 +520,20 @@ impl HeapData {
         used
     }
 
-    /// Takes the slot if no one holds it.
+    /// Takes the slot if no one holds it, by setting the claim on its inbox.
     fn try_take(&self) -> bool {
-        !self.shared.claimed.load(Ordering::Relaxed)
-            && self
-                .shared
-                .claimed
-                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok()
+        let inbox = &self.shared.inbox;
+        let mut head = inbox.load(Ordering::Relaxed);
+        loop {
+            if head.addr() & HELD != 0 {
+                return false;
+            }
+            let held = head.map_addr(|addr| addr | HELD);
+            match inbox.compare_exchange_weak(head, held, Ordering::Acquire, Ordering::Relaxed) {
+                Ok(_) => return true,
+                Err(actual) => head = actual,
+            }
+        }
     }
 
     /// Sets up a slot that was just taken as heap number `id` of the region, or gives it up
@@ -678,48 +688,79 @@ impl HeapData {
         let region = unsafe { self.region() };
         // SAFETY: forwarded.
         unsafe { self.empty_caches(region) };
-        self.release_claim();
+        let mail = self.release_claim();
         region.vacate();
+        if mail {
+            region.rescue(self);
+        }
     }
 
-    /// Gives the slot up for another thread to claim.
-    pub(crate) fn release_claim(&self) {
-        self.shared.claimed.store(false, Ordering::Release);
+    /// Gives the slot up for another thread to claim, and returns whether mail was waiting in
+    /// its inbox at that moment. The caller then has to see to that mail, with
+    /// [`Region::rescue`], because no later sender will: see [`post`](Self::post).
+    pub(crate) fn release_claim(&self) -> bool {
+        let inbox = &self.shared.inbox;
+        let mut head = inbox.load(Ordering::Relaxed);
+        loop {
+            let free = head.map_addr(|addr| addr & !HELD);
+            match inbox.compare_exchange_weak(head, free, Ordering::Release, Ordering::Relaxed) {
+                Ok(_) => return !free.is_null(),
+                Err(actual) => head = actual,
+            }
+        }
     }
 
     pub(crate) fn is_claimed(&self) -> bool {
-        self.shared.claimed.load(Ordering::Relaxed)
+        self.shared.inbox.load(Ordering::Relaxed).addr() & HELD != 0
     }
 
     /// Whether anything waits in the inbox.
     pub(crate) fn has_mail(&self) -> bool {
-        !self.shared.inbox.load(Ordering::Relaxed).is_null()
+        self.shared.inbox.load(Ordering::Relaxed).addr() & !HELD != 0
     }
 
-    /// Sends this heap one block of its own slabs, from any thread.
+    /// Sends this heap one block of its own slabs, from any thread, and returns whether a
+    /// thread held the heap, as [`post`](Self::post) does.
     ///
     /// # Safety
     ///
     /// `block` must be an in-use block of a slab owned by this heap, which the caller gives up.
-    pub(crate) unsafe fn post_block(&self, block: *mut Block) {
+    #[must_use]
+    pub(crate) unsafe fn post_block(&self, block: *mut Block) -> bool {
         // SAFETY: forwarded.
-        unsafe { self.post(block.map_addr(|addr| addr | SINGLE), block) };
+        unsafe { self.post(block.map_addr(|addr| addr | SINGLE), block) }
     }
 
-    /// Pushes an inbox node, whose untagged address is `raw`, onto this heap's inbox.
+    /// Pushes an inbox node, whose untagged address is `raw`, onto this heap's inbox, and returns
+    /// whether a thread held the heap at that moment.
+    ///
+    /// Mail waits for the thread that holds the heap to read it. A heap whose thread has exited,
+    /// or a spare heap that nobody is borrowing, has no such thread, and the blocks in its inbox
+    /// would keep their slabs in use until some thread claimed the slot. So that mail always
+    /// has someone who answers for it, the claim on the heap is a bit of the inbox's head. The
+    /// claim and the mail are one atomic word, and every change to either is a compare-and-swap
+    /// on it, so they happen in one order:
+    ///
+    /// - A sender that swapped its node in over a head without the claim posted to a heap that
+    ///   nobody held, and reads the mail for it. See [`Region::rescue`].
+    /// - A sender that saw the claim posted before the holder let go. The holder either reads
+    ///   the mail, or finds it in the word it swaps to give the claim up, and reads it then.
     ///
     /// # Safety
     ///
     /// `raw` must be a block that the caller owns and gives up, whose first word may be
     /// overwritten.
-    unsafe fn post(&self, node: *mut Block, raw: *mut Block) {
+    #[must_use]
+    unsafe fn post(&self, node: *mut Block, raw: *mut Block) -> bool {
         let inbox = &self.shared.inbox;
         let mut head = inbox.load(Ordering::Relaxed);
         loop {
+            let held = head.addr() & HELD;
             // SAFETY: the node is ours until the compare-and-swap publishes it.
-            unsafe { (*raw).next = head };
-            match inbox.compare_exchange_weak(head, node, Ordering::Release, Ordering::Relaxed) {
-                Ok(_) => return,
+            unsafe { (*raw).next = head.map_addr(|addr| addr & !HELD) };
+            let marked = node.map_addr(|addr| addr | held);
+            match inbox.compare_exchange_weak(head, marked, Ordering::Release, Ordering::Relaxed) {
+                Ok(_) => return held != 0,
                 Err(actual) => head = actual,
             }
         }
@@ -1585,10 +1626,8 @@ impl HeapData {
         }
         let others = &blocks[..len];
         if directly {
-            for &block in others {
-                // SAFETY: the block belongs to `owner` and is given up.
-                unsafe { region.heap_slot(owner).post_block(block) };
-            }
+            // SAFETY: the blocks belong to `owner` and are given up.
+            unsafe { region.post_blocks(owner, others) };
         } else {
             // SAFETY: as above.
             unsafe { self.send_run(others, class, owner) };
@@ -1658,7 +1697,7 @@ impl HeapData {
         let message = unsafe { self.open_outbox(region, outbox, class, owner) };
         if message.is_null() {
             // SAFETY: the caller gives the block up, and it belongs to `owner`.
-            return unsafe { region.heap_slot(owner).post_block(block) };
+            return unsafe { region.post_blocks(owner, &[block]) };
         }
         // SAFETY: an open message is ours until it is posted, and it is never left full.
         let count = unsafe {
@@ -1698,11 +1737,8 @@ impl HeapData {
             // SAFETY: the caller holds the claim.
             let message = unsafe { self.open_outbox(region, outbox, class, owner) };
             if message.is_null() {
-                for &block in rest {
-                    // SAFETY: the caller gives the block up, and it belongs to `owner`.
-                    unsafe { region.heap_slot(owner).post_block(block) };
-                }
-                return;
+                // SAFETY: the caller gives the blocks up, and they belong to `owner`.
+                return unsafe { region.post_blocks(owner, rest) };
             }
             // SAFETY: an open message is ours until it is posted, and it is never left full.
             let mut count = unsafe { (*message).count as usize };
@@ -1799,21 +1835,24 @@ impl HeapData {
         let dest = region.heap_slot(outbox.dest.get());
         outbox.bytes.set(0);
         // SAFETY: the message is ours until it is posted.
-        match unsafe { (*message).count } {
-            0 => {}
+        let held = match unsafe { (*message).count } {
+            0 => return,
             1 => {
                 // SAFETY: as above, and the block belongs to the destination.
                 unsafe {
                     (*message).count = 0;
-                    dest.post_block((*message).blocks[0]);
+                    dest.post_block((*message).blocks[0])
                 }
             }
             _ => {
                 count!(self, MessagesPosted, 1);
                 outbox.message.set(ptr::null_mut());
                 // SAFETY: the message is a block of ours, given up here.
-                unsafe { dest.post(message.cast(), message.cast()) };
+                unsafe { dest.post(message.cast(), message.cast()) }
             }
+        };
+        if !held {
+            region.rescue(dest);
         }
     }
 
@@ -1838,7 +1877,7 @@ impl HeapData {
     /// The caller must hold the claim, and must not be in the middle of returning blocks to one of
     /// this heap's slabs, which reading the inbox may also do.
     unsafe fn read_mail(&self, region: &Region<'_>) -> bool {
-        if self.private.draining.get() || self.shared.inbox.load(Ordering::Relaxed).is_null() {
+        if self.private.draining.get() || !self.has_mail() {
             return false;
         }
         self.private.draining.set(true);
@@ -1848,6 +1887,32 @@ impl HeapData {
         true
     }
 
+    /// Reads the inbox on behalf of a heap that no thread was holding, for the caller that has
+    /// just borrowed it. A spare heap keeps what it reads in its bins for its next borrower. Any
+    /// other heap is left as its last thread left it, with nothing outside its slabs, which is
+    /// how the next thread to claim it expects to find it.
+    ///
+    /// # Safety
+    ///
+    /// The caller must hold the claim, with no operation on the heap under way.
+    pub(crate) unsafe fn take_mail(&self, region: &Region<'_>, spare: bool) {
+        // SAFETY: forwarded.
+        unsafe {
+            if spare {
+                self.read_mail(region);
+            } else {
+                self.empty_caches(region);
+            }
+        }
+    }
+
+    /// The number of this heap among the slots of its region.
+    ///
+    /// The caller must hold the claim.
+    pub(crate) const fn id(&self) -> u32 {
+        self.private.id.get()
+    }
+
     /// Takes everything in the inbox and files each block in its bin, or in its slab if the bin is
     /// full. Messages are then freed like any other block.
     ///
@@ -1855,7 +1920,13 @@ impl HeapData {
     ///
     /// The caller must hold the claim.
     unsafe fn drain_inbox(&self, region: &Region<'_>) {
-        let mut node = self.shared.inbox.swap(ptr::null_mut(), Ordering::Acquire);
+        // The inbox is left empty and still claimed, which it is by the caller.
+        let empty = ptr::without_provenance_mut(HELD);
+        let mut node = self
+            .shared
+            .inbox
+            .swap(empty, Ordering::Acquire)
+            .map_addr(|addr| addr & !HELD);
         if !node.is_null() {
             count!(self, MailReads, 1);
         }
@@ -2509,7 +2580,11 @@ impl HeapData {
                 claim(block, "an outbox");
             }
         }
-        let mut node = self.shared.inbox.load(Ordering::Acquire);
+        let mut node = self
+            .shared
+            .inbox
+            .load(Ordering::Acquire)
+            .map_addr(|addr| addr & !HELD);
         while !node.is_null() {
             let raw = node.map_addr(|addr| addr & !SINGLE);
             if node.addr() & SINGLE != 0 {
@@ -2736,7 +2811,7 @@ mod tests {
 
     /// Whether anything waits in the inbox of `heap`.
     fn has_mail(heap: &Heap<'_>) -> bool {
-        !heap.data.shared.inbox.load(Ordering::Relaxed).is_null()
+        heap.data.has_mail()
     }
 
     /// A size whose class shares cache lines between blocks, so its blocks always go home.
@@ -3642,6 +3717,91 @@ mod tests {
     }
 
     #[test]
+    fn blocks_freed_to_the_heap_of_a_thread_that_has_gone_are_not_stranded() {
+        // A producer allocates and exits, and a consumer frees what it made. Nobody holds the
+        // producer's heap, so nobody would read the mail that the frees send it.
+        let test = TestRegion::new(512, 2);
+        let region = test.region();
+        let consumer = region.heap().unwrap();
+        let producer = region.heap().unwrap();
+        let layout = layout(1024, 8);
+        // Miri runs enough of them to fill a few slabs.
+        let count = if cfg!(miri) { 1000 } else { 16_000 };
+        let blocks = alloc_many(&producer, layout, count);
+        drop(producer);
+        let held = used(&region);
+        assert!(held >= count * 1024);
+        free_all(&consumer, layout, blocks);
+        consumer.flush();
+        consumer.validate();
+        // The producer's heap keeps what a heap keeps for its next thread, a slab of the class,
+        // and the consumer the slab its messages were made of.
+        assert!(
+            used(&region) <= 4 * CHUNK_SIZE,
+            "{} of {held} bytes are still held for a heap that nobody uses",
+            used(&region)
+        );
+        // The next thread to take the slot finds a heap that works.
+        let next = region.heap().unwrap();
+        next.validate();
+        let again = alloc_many(&next, layout, 100);
+        free_all(&next, layout, again);
+        drop(next);
+        drop(consumer);
+        region.trim();
+        assert_eq!(used(&region), 0);
+    }
+
+    #[test]
+    fn a_free_without_a_heap_to_a_heap_that_nobody_holds_is_taken_in() {
+        let test = TestRegion::new(128, 1);
+        let region = test.region();
+        let heap = region.heap().unwrap();
+        let layout = layout(2048, 8);
+        // Every free reads the heap's mail on its own, which Miri does slowly, so it gets the
+        // blocks of two slabs.
+        let count = if cfg!(miri) { 40 } else { 1000 };
+        let blocks = alloc_many(&heap, layout, count);
+        drop(heap);
+        assert!(used(&region) >= count * 2048);
+        for block in blocks {
+            // SAFETY: allocated with this layout and freed once.
+            unsafe { region.dealloc(block, layout) };
+        }
+        assert_eq!(
+            used(&region),
+            CHUNK_SIZE,
+            "the heap keeps one slab of the class"
+        );
+    }
+
+    #[test]
+    fn mail_that_arrives_as_a_heap_is_let_go_is_read_by_whoever_lets_go() {
+        let test = TestRegion::new(128, 2);
+        let region = test.region();
+        let sender = region.heap().unwrap();
+        let owner = region.heap().unwrap();
+        let layout = layout(2048, 8);
+        let blocks = alloc_many(&owner, layout, 1000);
+        // The mail arrives while the owner still holds its heap, so the sender leaves it to the
+        // owner, and the owner then lets go without another look at its inbox, as a thread does
+        // that exits between the two.
+        free_all(&sender, layout, blocks);
+        sender.flush();
+        let owner = owner.leak();
+        assert!(owner.has_mail());
+        assert!(
+            owner.release_claim(),
+            "the mail was waiting as the heap was let go"
+        );
+        region.vacate();
+        assert!(used(&region) >= 1000 * 2048);
+        region.rescue(owner);
+        assert!(!owner.has_mail() && !owner.is_claimed());
+        assert!(used(&region) <= 4 * CHUNK_SIZE, "{} bytes", used(&region));
+    }
+
+    #[test]
     fn trimming_empties_idle_heaps() {
         let test = TestRegion::new(128, 1);
         let region = test.region();
@@ -3771,7 +3931,7 @@ mod tests {
 #[cfg(all(test, feature = "loom"))]
 mod loom_tests {
     use super::*;
-    use crate::bcmalloc::testing::TestRegion;
+    use crate::bcmalloc::{sync::AtomicBool, testing::TestRegion};
     use core::mem;
     use loom::thread;
 
@@ -3908,6 +4068,38 @@ mod loom_tests {
                 found, expected,
                 "a freed block went missing or appeared twice"
             );
+        });
+    }
+
+    #[test]
+    fn mail_posted_as_its_heap_is_let_go_always_has_a_reader() {
+        loom::model(|| {
+            let test = TestRegion::new(2, 2);
+            let region = test.region();
+            let owner = region.heap().unwrap();
+            let layout = layout();
+            let block = SendPtr(owner.alloc(layout).unwrap());
+            let slot = owner.data;
+            mem::forget(owner);
+
+            // SAFETY: the freeing thread is joined below, before the region goes away.
+            let shared = unsafe { forever(&region) };
+            let freer = thread::spawn(move || {
+                let block = block;
+                // SAFETY: the block is live, allocated with this layout, and freed once.
+                unsafe { shared.dealloc(block.0, layout) };
+            });
+            // The thread that owns the heap exits while the block is on its way home. Either it
+            // finds the mail as it lets go, or the sender finds that nobody holds the heap.
+            // SAFETY: the claim is this thread's, and nothing uses the heap afterwards.
+            unsafe { slot.give_up() };
+            freer.join().unwrap();
+            assert!(!slot.is_claimed());
+            assert!(
+                !slot.has_mail(),
+                "a block waits in the inbox of a heap that nobody holds or is coming for"
+            );
+            assert_eq!(region.stats().heaps_in_use, 0);
         });
     }
 

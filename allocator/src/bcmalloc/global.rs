@@ -718,7 +718,7 @@ fn with_spare<T>(region: &Region<'_>, op: impl FnOnce(&HeapData) -> T) -> Option
     let (spare, data) = region.borrow_spare(tls::spare())?;
     tls::set_spare(spare);
     let result = op(data);
-    data.release_claim();
+    region.release(data);
     Some(result)
 }
 
