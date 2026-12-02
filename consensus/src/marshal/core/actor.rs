@@ -46,7 +46,7 @@ use commonware_runtime::{
 };
 use commonware_storage::archive::Identifier as ArchiveID;
 use commonware_utils::{
-    Acknowledgement,
+    Acknowledgement, NZUsize,
     acknowledgement::Exact,
     channel::{fallible::OneshotExt, oneshot},
     futures::{AbortablePool, Pool},
@@ -248,13 +248,15 @@ where
             last_processed_height.map(|height| Self::processed(&finalized_blocks, height));
 
         // Put both stores behind the lock and prepare the server. A resolver batch forwards at
-        // most `max_repair` requests, so one batch always fits the peer channel. Local reads that
+        // most `max_repair` requests, and the actor does not wait for the server to drain, so the
+        // peer channel holds two batches. Under sustained backfill load the overflow drops honest
+        // requests, and one peer within its rate limit can crowd out the others. Local reads that
         // overflow their channel go through the mailbox, so it gets the mailbox's capacity.
         let storage = finalized::new::<_, V, _, _>(
             context.child("storage"),
             finalizations_by_height,
             finalized_blocks,
-            config.max_repair,
+            config.max_repair.saturating_mul(NZUsize!(2)),
             config.mailbox_size,
         );
         let local_reads = storage.local_reads();

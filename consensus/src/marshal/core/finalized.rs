@@ -471,7 +471,7 @@ impl<C: Certificates, B: Blocks> Reader<C, B> {
     }
 }
 
-/// Counters for peer requests. Every submitted peer request lands in exactly one.
+/// Counters for peer requests. Every peer request the server finishes lands in exactly one.
 struct Metrics {
     served: Counter,
     missing: Counter,
