@@ -13,6 +13,7 @@ use super::{
     rate::{DefaultRate, HighRate, LowRate, Rate, RateDecoder, RateEncoder},
 };
 use arbitrary::Unstructured;
+use commonware_invariants::draw::Draw as _;
 use fixedbitset::FixedBitSet;
 
 /// Shard lengths in bytes for rate cases: one 2-byte element, one 64-byte chunk, and one element
@@ -70,29 +71,23 @@ impl EnginePlan {
     }
 }
 
+/// Chunk counts for multiplication cases: none, a few, and one more than fills the widest
+/// vector.
+const MUL_CHUNKS: [usize; 18] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 65];
+
+/// Chunks per shard for transform cases.
+const TRANSFORM_CHUNKS: [usize; 11] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 17, 65];
+
 /// Checks multiplication on fuzzed chunks with `compare_mul`.
 ///
-/// Draws `log_m` from logarithm edge cases, including `GF_MODULUS`, or at random. Draws 0, 1,
-/// 2, 3, or 65 chunks, or 4 to 16.
+/// Draws `log_m` from every logarithm, and its edge cases often, including `GF_MODULUS`. Draws
+/// the chunk count from `MUL_CHUNKS`.
 fn fuzz_mul(u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
-    let log_m = match u.int_in_range(0..=7)? {
-        0 => 0,
-        1 => 1,
-        2 => 2,
-        3 => GF_MODULUS / 2,
-        4 => GF_MODULUS / 2 + 1,
-        5 => GF_MODULUS - 1,
-        6 => GF_MODULUS,
-        _ => u.arbitrary()?,
-    };
-    let mul_chunks = match u.int_in_range(0..=5)? {
-        0 => 0,
-        1 => 1,
-        2 => 2,
-        3 => 3,
-        4 => 65,
-        _ => u.int_in_range(4..=16)?,
-    };
+    let log_m = u.int_at(
+        0..=GF_MODULUS,
+        &[1, 2, GF_MODULUS / 2, GF_MODULUS / 2 + 1, GF_MODULUS - 1],
+    )?;
+    let mul_chunks = *u.one_of(&MUL_CHUNKS)?;
     let mut mul_input = vec![[0; SHARD_CHUNK_BYTES]; mul_chunks];
     let mut input = Input::new(u.bytes(u.len())?);
     fill_chunks(&mut mul_input, &mut input);
@@ -103,29 +98,15 @@ fn fuzz_mul(u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
 /// Checks FFT and IFFT on a fuzzed block with `compare_transform`.
 ///
 /// The block of `size = 2^k` shards, `k` in `0..=6`, starts at shard `pos` and is followed by up
-/// to three suffix shards. `skew_delta` is an edge value or random in `0..=GF_ORDER - size`.
+/// to three suffix shards. `skew_delta` is in `0..=GF_ORDER - size`, and often an edge value.
+/// The chunks per shard come from `TRANSFORM_CHUNKS`.
 fn fuzz_transform(u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
-    let size = 1usize << u.int_in_range(0..=6)?;
-    let pos = u.int_in_range(0..=5)?;
-    let suffix = u.int_in_range(0..=3)?;
-    let truncated_size = u.int_in_range(0..=size)?;
-    let max_skew = GF_ORDER - size;
-    let skew_delta = match u.int_in_range(0..=5)? {
-        0 => 0,
-        1 => 1.min(max_skew),
-        2 => 7.min(max_skew),
-        3 => max_skew,
-        4 => 17.min(max_skew),
-        _ => usize::from(u.arbitrary::<u16>()?) % (max_skew + 1),
-    };
-    let shard_chunks = match u.int_in_range(0..=5)? {
-        0 => 0,
-        1 => 1,
-        2 => 2,
-        3 => 17,
-        4 => 65,
-        _ => u.int_in_range(3..=8)?,
-    };
+    let size = 1usize << u.choice(7)?;
+    let pos = u.choice(6)?;
+    let suffix = u.choice(4)?;
+    let truncated_size = u.int(0..=size)?;
+    let skew_delta = u.int_at(0..=GF_ORDER - size, &[1, 7, 17])?;
+    let shard_chunks = *u.one_of(&TRANSFORM_CHUNKS)?;
     let shard_count = pos + size + suffix;
     let mut transform_input = vec![[0; SHARD_CHUNK_BYTES]; shard_count * shard_chunks];
     let mut input = Input::new(u.bytes(u.len())?);
@@ -145,8 +126,8 @@ fn fuzz_transform(u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
 /// Checks the short Walsh locator on a fuzzed power-of-two domain `n <= 2^15` and truncation
 /// `end` in `1..=n`.
 fn fuzz_locator(u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
-    let n = 1usize << u.int_in_range(0..=15)?;
-    let end = u.int_in_range(1..=n)?;
+    let n = 1usize << u.choice(16)?;
+    let end = u.int(1..=n)?;
     compare_short_locator(n, end, u.arbitrary()?);
     Ok(())
 }
@@ -195,15 +176,11 @@ const DERIVATIVE_CHUNKS: [usize; 10] = [0, 1, 3, 7, 8, 9, 17, 63, 64, 65];
 /// Checks `formal_derivative` with `compare_derivative` on a fuzzed shard count and chunks per
 /// shard.
 ///
-/// The count comes from `DERIVATIVE_COUNTS` or from `0..=129`. The chunks per shard come from
-/// `DERIVATIVE_CHUNKS`.
+/// The count is in `0..=129`, and often one of `DERIVATIVE_COUNTS`. The chunks per shard come
+/// from `DERIVATIVE_CHUNKS`.
 fn fuzz_derivative(u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
-    let count = if u.arbitrary::<bool>()? {
-        DERIVATIVE_COUNTS[u.int_in_range(0..=20)?]
-    } else {
-        u.int_in_range(0..=129)?
-    };
-    let chunks = DERIVATIVE_CHUNKS[u.int_in_range(0..=9)?];
+    let count = u.int_at(0..=129, &DERIVATIVE_COUNTS)?;
+    let chunks = *u.one_of(&DERIVATIVE_CHUNKS)?;
     let mut input = vec![[0; SHARD_CHUNK_BYTES]; count * chunks];
     fill_chunks(&mut input, &mut Input::new(u.bytes(u.len())?));
     compare_derivative(&input, count, chunks);
@@ -269,10 +246,10 @@ impl RatePlan {
         if matches!(self, Self::Locator) {
             return fuzz_rate_locator(u);
         }
-        let small = u.int_in_range(2..=4)?;
-        let large = u.int_in_range(9..=12)?;
-        let shard_bytes_a = SHARD_SIZES[u.int_in_range(0..=5)?];
-        let shard_bytes_b = SHARD_SIZES[u.int_in_range(0..=5)?];
+        let small = 2 + u.choice(3)?;
+        let large = 9 + u.choice(4)?;
+        let shard_bytes_a = *u.one_of(&SHARD_SIZES)?;
+        let shard_bytes_b = *u.one_of(&SHARD_SIZES)?;
 
         let (counts_a, counts_b) = match self {
             Self::MatchesNaive(RateKind::High) | Self::Contract(RateKind::High) => {
@@ -307,8 +284,8 @@ impl RatePlan {
 /// `1..=64`, a fuzzed rate, and a fuzzed received mask over the decoding domain.
 fn fuzz_rate_locator(u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
     let high = u.arbitrary::<bool>()?;
-    let original_count = u.int_in_range(1usize..=64)?;
-    let recovery_count = u.int_in_range(1usize..=64)?;
+    let original_count = u.int(1usize..=64)?;
+    let recovery_count = u.int(1usize..=64)?;
     let chunk = if high { recovery_count } else { original_count }.next_power_of_two();
     let end = chunk + if high { original_count } else { recovery_count };
     let mut received = FixedBitSet::with_capacity(end);
