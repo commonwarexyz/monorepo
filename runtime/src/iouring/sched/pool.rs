@@ -826,7 +826,12 @@ pub mod tests {
 
         /// Steal from the other run queues into worker `index`'s, as
         /// [`Queues::steal`] does.
-        pub fn steal(&self, index: u32, start: usize, ready: &mut Ready) -> Option<Runnable> {
+        pub fn steal(
+            &self,
+            index: u32,
+            start: usize,
+            ready: &mut Ready,
+        ) -> Option<(Runnable, bool)> {
             self.queues.steal(index, start, ready)
         }
 
@@ -1402,7 +1407,7 @@ pub mod tests {
         let (spawned, runnable) = task(&set);
         pool.enqueue_spawned(&mut zero, runnable);
         assert!(pool.has_stealable(1));
-        let stolen = pool
+        let (stolen, _) = pool
             .steal(1, 0, &mut one)
             .expect("the lone runnable is stolen");
         assert!(one.is_empty());
