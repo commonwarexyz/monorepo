@@ -13,8 +13,26 @@
 //! });
 //! ```
 //!
-//! On failure, the output includes a hex token like `MINIFUZZ_BRANCH = 0x...`.
-//! Use `with_reproduce` to replay that exact failure:
+//! On failure, the output includes the input of the failing case, like `MINIFUZZ_INPUT = 0x...`.
+//! Use `with_input` to run that case again, or set the `MINIFUZZ_INPUT` environment variable to
+//! do so without editing the test:
+//!
+//! ```ignore
+//! Builder::default()
+//!     .with_input("0x2a00ff")
+//!     .test(|u| {
+//!         // same test body
+//!         Ok(())
+//!     });
+//! ```
+//!
+//! An input is the bytes that the case read, so it outlives any change to how samples are drawn,
+//! and it can be kept as a regression test. An input that is too long to print is written to a
+//! file, and the path of the file takes the place of the hex.
+//!
+//! A test that keeps state from one case to the next does not fail on the input alone. For
+//! those, the output also includes a hex token like `MINIFUZZ_BRANCH = 0x...`. Use
+//! `with_reproduce` to replay the cases that led to the failure:
 //!
 //! ```ignore
 //! Builder::default()
@@ -72,11 +90,14 @@
 //! often only if the range spans a power of two.
 
 use arbitrary::Unstructured;
-use commonware_formatting::from_hex;
+use commonware_formatting::{from_hex, hex};
 use rand::rngs::SysRng;
 use rand_chacha::ChaCha8Rng;
 use rand_core::{Rng as _, SeedableRng, UnwrapErr};
 use std::{
+    cell::Cell,
+    hash::{DefaultHasher, Hash as _, Hasher as _},
+    num::Saturating,
     panic::{AssertUnwindSafe, UnwindSafe, catch_unwind},
     time::{Duration, Instant},
 };
@@ -183,7 +204,118 @@ fn branch_from_env() -> Option<Branch> {
         .and_then(|s| Branch::try_from_hex(&s))
 }
 
-use std::num::Saturating;
+const INPUT_ENV_VAR: &str = "MINIFUZZ_INPUT";
+
+/// An input longer than this is written to a file instead of being printed.
+const MAX_PRINTED_INPUT: usize = 512;
+
+/// The bytes that a case reads, to run it again on its own.
+struct Input(Vec<u8>);
+
+impl Input {
+    /// Reads an input from hex after `0x`, or else from the file at a path.
+    fn parse(s: &str) -> Self {
+        let s = s.trim();
+        let bytes = if s.starts_with("0x") {
+            from_hex(s).unwrap_or_else(|| panic!("invalid {INPUT_ENV_VAR} hex: {s}"))
+        } else {
+            std::fs::read(s).unwrap_or_else(|e| panic!("unreadable {INPUT_ENV_VAR} file {s}: {e}"))
+        };
+        Self(bytes)
+    }
+
+    fn from_env() -> Option<Self> {
+        std::env::var(INPUT_ENV_VAR).ok().map(|s| Self::parse(&s))
+    }
+
+    /// Writes the bytes to a file named after them, and returns its path.
+    fn save(&self) -> Option<String> {
+        let mut hasher = DefaultHasher::new();
+        self.0.hash(&mut hasher);
+        let path = std::env::temp_dir().join(format!("minifuzz-{:016x}", hasher.finish()));
+        std::fs::write(&path, &self.0).ok()?;
+        Some(path.to_str()?.to_string())
+    }
+
+    /// What [`Self::parse`] reads the input back from. A long input is written to a file.
+    fn token(&self) -> String {
+        if self.0.len() > MAX_PRINTED_INPUT
+            && let Some(path) = self.save()
+        {
+            return path;
+        }
+        format!("0x{}", hex(&self.0))
+    }
+}
+
+/// The part of a sample that a case left unread.
+#[derive(Copy, Clone)]
+struct Unread {
+    start: usize,
+    end: usize,
+}
+
+impl Unread {
+    const fn len(self) -> usize {
+        self.end - self.start
+    }
+
+    /// The bytes that are enough to run the case again.
+    ///
+    /// A case reads zeros past the end of its sample, so what it read from the front is enough,
+    /// unless it also read from the back, as a length is. Where its back is then matters.
+    fn input(self, sample: &[u8]) -> Input {
+        let read = if self.end == sample.len() {
+            &sample[..self.start]
+        } else {
+            sample
+        };
+        Input(read.to_vec())
+    }
+}
+
+/// Hands a sample to a case, and notes what is left of it when the case ends, however it ends.
+struct Reader<'a, 'b> {
+    u: Unstructured<'a>,
+    sample: &'a [u8],
+    unread: &'b Cell<Unread>,
+}
+
+impl Drop for Reader<'_, '_> {
+    fn drop(&mut self) {
+        let rest = self.u.peek_bytes(self.u.len()).unwrap_or_default();
+        let start = (rest.as_ptr() as usize).wrapping_sub(self.sample.as_ptr() as usize);
+        // A case that swapped its sample for other data has read all that matters of it.
+        let unread = match start.checked_add(rest.len()) {
+            Some(end) if end <= self.sample.len() => Unread { start, end },
+            _ => Unread {
+                start: self.sample.len(),
+                end: self.sample.len(),
+            },
+        };
+        self.unread.set(unread);
+    }
+}
+
+/// Runs a case on a sample: how it ended, unless it panicked, and what it left unread.
+fn run(
+    s: &mut impl FnMut(&mut Unstructured<'_>) -> Result<(), arbitrary::Error>,
+    sample: &[u8],
+) -> (Result<Result<(), arbitrary::Error>, Error>, Unread) {
+    let unread = Cell::new(Unread {
+        start: 0,
+        end: sample.len(),
+    });
+    let result = try_catch(AssertUnwindSafe(|| {
+        let mut reader = Reader {
+            u: Unstructured::new(sample),
+            sample,
+            unread: &unread,
+        };
+        s(&mut reader.u)
+    }));
+    (result, unread.get())
+}
 
 const DIVISOR: usize = 1000;
 const ADD_BYTES_COEFFS: [Saturating<usize>; 3] =
@@ -442,6 +574,7 @@ pub struct Builder {
     min_iterations: u64,
     seed: Option<u64>,
     reproduce: Option<Branch>,
+    input: Option<Input>,
 }
 
 impl Default for Builder {
@@ -451,55 +584,50 @@ impl Default for Builder {
             min_iterations: 100,
             seed: None,
             reproduce: None,
+            input: None,
         }
     }
 }
 
 impl Builder {
     /// Sets the RNG seed for deterministic fuzzing.
-    pub const fn with_seed(self, seed: u64) -> Self {
-        Self {
-            seed: Some(seed),
-            ..self
-        }
+    pub const fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = Some(seed);
+        self
     }
 
     /// Limits the fuzzer to run a fixed number of test cases.
-    pub const fn with_search_limit(self, search_limit: u64) -> Self {
-        let min_iterations = if self.min_iterations > search_limit {
-            search_limit
-        } else {
-            self.min_iterations
-        };
-        Self {
-            search_bound: SearchBound::Limit(search_limit),
-            min_iterations,
-            ..self
+    pub const fn with_search_limit(mut self, search_limit: u64) -> Self {
+        if self.min_iterations > search_limit {
+            self.min_iterations = search_limit;
         }
+        self.search_bound = SearchBound::Limit(search_limit);
+        self
     }
 
     /// Limits the fuzzer to run for a fixed duration.
-    pub const fn with_search_time(self, duration: Duration) -> Self {
-        Self {
-            search_bound: SearchBound::Time(duration),
-            ..self
-        }
+    pub const fn with_search_time(mut self, duration: Duration) -> Self {
+        self.search_bound = SearchBound::Time(duration);
+        self
     }
 
     /// Sets the minimum number of iterations to run, even if the time limit is reached.
-    pub const fn with_min_iterations(self, min_iterations: u64) -> Self {
-        Self {
-            min_iterations,
-            ..self
-        }
+    pub const fn with_min_iterations(mut self, min_iterations: u64) -> Self {
+        self.min_iterations = min_iterations;
+        self
     }
 
     /// Reproduces a failure from its hex token (the `MINIFUZZ_BRANCH = ...` output).
-    pub fn with_reproduce(self, hex: &str) -> Self {
-        Self {
-            reproduce: Some(Branch::from_hex(hex)),
-            ..self
-        }
+    pub fn with_reproduce(mut self, hex: &str) -> Self {
+        self.reproduce = Some(Branch::from_hex(hex));
+        self
+    }
+
+    /// Runs only the case that reads this input (the `MINIFUZZ_INPUT = ...` output): hex after
+    /// `0x`, or else the path of a file that holds the bytes.
+    pub fn with_input(mut self, input: &str) -> Self {
+        self.input = Some(Input::parse(input));
+        self
     }
 
     /// Runs the fuzz test. Panics if a failure is found.
@@ -507,6 +635,20 @@ impl Builder {
         self,
         mut s: impl FnMut(&mut arbitrary::Unstructured<'_>) -> Result<(), arbitrary::Error>,
     ) {
+        if let Some(input) = self.input.or_else(Input::from_env) {
+            let token = input.token();
+            match run(&mut s, &input.0).0 {
+                Err(e) => panic!("failure ({INPUT_ENV_VAR} = {token}):\n{e}"),
+                Ok(Err(
+                    e @ (arbitrary::Error::NotEnoughData | arbitrary::Error::IncorrectFormat),
+                )) => eprintln!("input rejected: {e}"),
+                Ok(Err(e)) => {
+                    panic!("failure ({INPUT_ENV_VAR} = {token}) (while sampling):\n{e}")
+                }
+                Ok(Ok(())) => eprintln!("input passed"),
+            }
+            return;
+        }
         let mut branch = match (self.reproduce, self.seed) {
             (Some(b), _) => b,
             (None, Some(seed)) => Branch::new(seed),
@@ -540,27 +682,27 @@ impl Builder {
                     break 'search;
                 }
                 let started = Instant::now();
-                let result = try_catch(AssertUnwindSafe(|| {
-                    let mut u = Unstructured::new(sample);
-                    let res = s(&mut u);
-                    (res, u.len())
-                }));
+                let (result, unread) = run(&mut s, sample);
                 longest_case = longest_case.max(started.elapsed());
                 match result {
                     Err(e) => {
-                        panic!("failure ({ENV_VAR} = {branch}):\n{e}")
+                        let input = unread.input(sample).token();
+                        panic!("failure ({INPUT_ENV_VAR} = {input}, {ENV_VAR} = {branch}):\n{e}")
                     }
-                    Ok((Err(arbitrary::Error::NotEnoughData), _)) => {
+                    Ok(Err(arbitrary::Error::NotEnoughData)) => {
                         sampler.set_starved();
                     }
-                    Ok((Err(arbitrary::Error::IncorrectFormat), remaining)) => {
-                        sampler.set_remaining(remaining);
+                    Ok(Err(arbitrary::Error::IncorrectFormat)) => {
+                        sampler.set_remaining(unread.len());
                     }
-                    Ok((Err(e), _)) => {
-                        panic!("failure ({ENV_VAR} = {branch}) (while sampling):\n{e}")
+                    Ok(Err(e)) => {
+                        let input = unread.input(sample).token();
+                        panic!(
+                            "failure ({INPUT_ENV_VAR} = {input}, {ENV_VAR} = {branch}) (while sampling):\n{e}"
+                        )
                     }
-                    Ok((Ok(()), remaining)) => {
-                        sampler.set_remaining(remaining);
+                    Ok(Ok(())) => {
+                        sampler.set_remaining(unread.len());
                         tries += 1;
                     }
                 }
@@ -890,24 +1032,104 @@ mod tests {
         }
     }
 
+    /// What a failure says to tell where it can be found again, under a name.
+    fn token<'a>(failure: &'a str, name: &str) -> &'a str {
+        let (_, rest) = failure.split_once(name).unwrap();
+        let rest = rest.strip_prefix(" = ").unwrap();
+        rest.split([',', ')']).next().unwrap()
+    }
+
+    /// What a search for `property` fails with.
+    fn failure(
+        builder: super::Builder,
+        property: impl Fn(&mut Unstructured<'_>) -> arbitrary::Result<()>,
+    ) -> String {
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            builder.with_search_limit(10_000).test(&property)
+        }))
+        .unwrap_err();
+        *panic.downcast::<String>().unwrap()
+    }
+
+    /// Finds a failure of `property`, and requires the input it reports to fail in the same way
+    /// when run on its own. Returns that input.
+    fn replays(property: impl Fn(&mut Unstructured<'_>) -> arbitrary::Result<()>) -> Vec<u8> {
+        let found = failure(super::Builder::default().with_seed(0), &property);
+        let input = token(&found, "MINIFUZZ_INPUT");
+        let replayed = failure(super::Builder::default().with_input(input), &property);
+        assert_eq!(
+            replayed.split_once('\n').unwrap().1,
+            found.split_once('\n').unwrap().1
+        );
+        let bytes = super::Input::parse(input).0;
+        if !input.starts_with("0x") {
+            std::fs::remove_file(input).unwrap();
+        }
+        bytes
+    }
+
+    #[test]
+    fn replay_input() {
+        let input = replays(|u| {
+            let (a, b): (u8, u16) = u.arbitrary()?;
+            assert!(u16::from(a) > b, "{a} {b}");
+            Ok(())
+        });
+        assert_eq!(input.len(), 3);
+    }
+
+    /// A case that draws more items than its sample holds reads zeros for the rest.
+    #[test]
+    fn replay_input_read_past_its_end() {
+        replays(|u| {
+            let items: Vec<u64> = u.arbitrary()?;
+            assert!(items.len() < 6, "{items:?}");
+            Ok(())
+        });
+    }
+
+    /// A length is read from the back of a sample, so where the back is matters to the case.
+    #[test]
+    fn replay_input_read_from_the_back() {
+        replays(|u| {
+            let bytes: &[u8] = u.arbitrary()?;
+            assert!(bytes.len() < 64, "{bytes:?}");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn replay_input_too_long_to_print() {
+        let input = replays(|u| {
+            let bytes = u.bytes(1024)?;
+            assert_ne!(bytes[1023], 42, "{bytes:?}");
+            Ok(())
+        });
+        assert_eq!(input.len(), 1024);
+    }
+
+    #[test]
+    fn replay_input_that_passes() {
+        let mut calls = 0;
+        super::Builder::default().with_input("0x2a").test(|u| {
+            calls += 1;
+            assert_eq!(u.arbitrary::<u8>()?, 42);
+            Ok(())
+        });
+        assert_eq!(calls, 1);
+    }
+
     #[test]
     fn reproduce_failure() {
-        let failure = |builder: super::Builder| {
-            let panic = catch_unwind(|| {
-                builder.with_search_limit(10_000).test(|u| {
-                    let v: u8 = u.arbitrary()?;
-                    assert_ne!(v, 42);
-                    Ok(())
-                })
-            })
-            .unwrap_err();
-            *panic.downcast::<String>().unwrap()
+        let property = |u: &mut Unstructured<'_>| {
+            let v: u8 = u.arbitrary()?;
+            assert_ne!(v, 42);
+            Ok(())
         };
-        let found = failure(super::Builder::default().with_seed(0));
-        let (_, token) = found.split_once("MINIFUZZ_BRANCH = ").unwrap();
-        let (token, _) = token.split_once(')').unwrap();
+        let found = failure(super::Builder::default().with_seed(0), property);
+        let branch = token(&found, "MINIFUZZ_BRANCH");
         assert_eq!(
-            failure(super::Builder::default().with_reproduce(token)),
+            failure(super::Builder::default().with_reproduce(branch), property),
             found
         );
     }
