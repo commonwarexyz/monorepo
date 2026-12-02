@@ -46,7 +46,7 @@ use commonware_runtime::{
 };
 use commonware_storage::archive::Identifier as ArchiveID;
 use commonware_utils::{
-    Acknowledgement,
+    Acknowledgement, NZUsize,
     acknowledgement::Exact,
     channel::{fallible::OneshotExt, oneshot},
     futures::{AbortablePool, Pool},
@@ -247,13 +247,15 @@ where
         let last_processed =
             last_processed_height.map(|height| Self::processed(&finalized_blocks, height));
 
-        // Put both stores behind the lock and prepare the backfill server. A resolver
-        // batch forwards at most `max_repair` requests, so one batch always fits the channel.
+        // Put both stores behind the lock and prepare the backfill server. A resolver batch
+        // forwards at most `max_repair` requests, and the actor does not wait for the server to
+        // drain, so the channel holds two batches. Under sustained backfill load the overflow
+        // drops honest requests, and one peer within its rate limit can crowd out the others.
         let storage = finalized::new::<_, V, _, _>(
             context.child("storage"),
             finalizations_by_height,
             finalized_blocks,
-            config.max_repair,
+            config.max_repair.saturating_mul(NZUsize!(2)),
         );
 
         // Create metrics
