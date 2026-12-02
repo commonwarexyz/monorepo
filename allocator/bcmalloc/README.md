@@ -18,9 +18,7 @@ The fuzz targets are in [`allocator/fuzz`](../fuzz). The recipes in [`allocator/
 <!-- generated:overview -->
 | Compared with mimalloc             | system | bcmalloc | jemalloc | snmalloc |
 | ---------------------------------- | ------ | -------- | -------- | -------- |
-| development suite, macOS, speed    | 0.52   | 2.09     | 0.86     | 1.24     |
 | development suite, Linux, speed    | 0.64   | 1.82     | 0.89     | 1.18     |
-| Rust programs, macOS, speed        | 0.94   | 1.03     | 0.96     | 1.04     |
 | Rust programs, Linux, speed        | 0.72   | 1.13     | 1.03     | 1.05     |
 | mimalloc-bench, Linux, speed       | -      | 1.02     | 0.82     | 0.94     |
 | mimalloc-bench, Linux, peak memory | -      | 1.49     | 1.37     | 1.40     |

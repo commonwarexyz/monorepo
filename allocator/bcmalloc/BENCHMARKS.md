@@ -8,7 +8,7 @@ Every number on this page, and the figure, comes from [benchmarks.json](benchmar
 
 ## Method
 
-- **Machines.** An Apple M4 Max, where the system allocator is libmalloc, and an idle 32-core AMD EPYC 9354P with Ubuntu 24.04, glibc 2.39, transparent huge pages set to `madvise` and CPU boost on. The [machines table](#machines) gives the exact systems.
+- **Machine.** An idle 32-core AMD EPYC 9354P with Ubuntu 24.04, glibc 2.39, transparent huge pages set to `madvise` and CPU boost on. The [machines table](#machines) gives the exact system. Every result on this page is from Linux. A laptop under other load is too noisy to tell allocators apart, so there are no macOS results.
 - **Versions.** The recorded Rust suites used the latest published crates, mimalloc 0.1.52 (mimalloc 3.3.2), tikv-jemallocator 0.7 (jemalloc 5.3.1) and snmalloc-rs 0.7.6. The suites now run mimalloc as `commonware-allocator` vendors it, at the release in [`allocator/mimalloc/VERSION`](../mimalloc/VERSION), with `Config::DEFAULT`, because the workspace cannot link a second copy of mimalloc. mimalloc-bench pins mimalloc 1.8.2, so it was rebuilt with mimalloc 3.6.1, the latest release, next to jemalloc 5.4.0 and snmalloc 0.7.6. Rust is 1.100.
 - **Runs.** Every Rust workload runs ten times per allocator, in a fresh process each time, with the allocators taking turns in a rotating order. The tables show medians, and bold marks the best median and every median whose 95% bootstrap interval overlaps it. The cold rows are the first pass of each workload and the others the steady state. Each mimalloc-bench program ran ten times per allocator through `scripts/mbrun.py`, which runs the suite's own binaries with their arguments but times them in nanoseconds, rotates the allocators within every run, and repeats a program that finishes in a fraction of a second several times within one sample, so that a timer tick does not decide it. Its table shows the median time of one repetition and the median peak resident memory. The programs that report their own throughput, larson, rptest, xmalloc-test, glibc-thread and redis, are scored by it and converted to a time as mimalloc-bench's `bench.sh` converts it.
 - **Reproducing.** The recipes are in [`allocator/justfile`](../justfile). `just bcmalloc-bench`, `just bcmalloc-bench-apps` and `just bcmalloc-mbrun` run the three sets, and `just bcmalloc-mimalloc-bench` runs mimalloc-bench's own driver. `just bcmalloc-bench --save PATH` keeps the raw samples, `just bcmalloc-bench --load PATH` prints their report again, and `just bcmalloc-bench-compare OLD NEW` compares two of them.
@@ -18,9 +18,7 @@ Every number on this page, and the figure, comes from [benchmarks.json](benchmar
 <!-- generated:overview -->
 | Compared with mimalloc             | system | bcmalloc | jemalloc | snmalloc |
 | ---------------------------------- | ------ | -------- | -------- | -------- |
-| development suite, macOS, speed    | 0.52   | 2.09     | 0.86     | 1.24     |
 | development suite, Linux, speed    | 0.64   | 1.82     | 0.89     | 1.18     |
-| Rust programs, macOS, speed        | 0.94   | 1.03     | 0.96     | 1.04     |
 | Rust programs, Linux, speed        | 0.72   | 1.13     | 1.03     | 1.05     |
 | mimalloc-bench, Linux, speed       | -      | 1.02     | 0.82     | 0.94     |
 | mimalloc-bench, Linux, peak memory | -      | 1.49     | 1.37     | 1.40     |
@@ -28,16 +26,14 @@ Every number on this page, and the figure, comes from [benchmarks.json](benchmar
 
 Each figure is mimalloc's time or peak memory divided by the other allocator's, so above 1.00 means faster or smaller. It is the geometric mean over the suite's speed workloads, or over its programs for memory.
 
-bcmalloc is the fastest allocator on both development suites, by a wide margin in most groups, though jemalloc is slightly ahead on the sharing group on Linux and mimalloc on the resizing group on macOS. It is the fastest on the Rust programs on Linux. On macOS it is level with snmalloc, which is faster on the rayon pipeline there, and mimalloc is faster on json. On mimalloc-bench it is the fastest of the four, 2% ahead of mimalloc, and holds two thirds of mimalloc's peak memory, the least of the four. It is not the fastest on every program there. mimalloc is faster on sh6bench by 12%, mstress by 8%, glibc-simple by 5%, sh8bench by 4%, alloc-testN by 2%, and leanN and malloc-large by 1%. On sh6bench the gap closes when every heap takes huge pages, but that costs small programs several times their memory, so bcmalloc keeps small threads on small pages. snmalloc is faster on glibc-thread by 6%, redis by 3%, and cfrac and espresso by 1%.
+bcmalloc is the fastest allocator on the development suite, by a wide margin in most groups, though jemalloc is slightly ahead on the sharing group. It is the fastest on the Rust programs. On mimalloc-bench it is the fastest of the four, 2% ahead of mimalloc, and holds two thirds of mimalloc's peak memory, the least of the four. It is not the fastest on every program there. mimalloc is faster on sh6bench by 12%, mstress by 8%, glibc-simple by 5%, sh8bench by 4%, alloc-testN by 2%, and leanN and malloc-large by 1%. On sh6bench the gap closes when every heap takes huge pages, but that costs small programs several times their memory, so bcmalloc keeps small threads on small pages. snmalloc is faster on glibc-thread by 6%, redis by 3%, and cfrac and espresso by 1%.
 
 ## Machines
 
 <!-- generated:machines -->
 | Suite                    | Machine                                                           | Runs | Date       |
 | ------------------------ | ----------------------------------------------------------------- | ---- | ---------- |
-| development suite, macOS | Apple M4 Max, macOS 27.0.1                                        | 10   | 2026-11-14 |
 | development suite, Linux | AMD EPYC 9354P 32-Core Processor, Ubuntu 24.04.2 LTS, Linux 6.8.0 | 10   | 2026-11-14 |
-| Rust programs, macOS     | Apple M4 Max, macOS 27.0.1                                        | 10   | 2026-11-14 |
 | Rust programs, Linux     | AMD EPYC 9354P 32-Core Processor, Ubuntu 24.04.2 LTS, Linux 6.8.0 | 10   | 2026-11-14 |
 | mimalloc-bench, Linux    | AMD EPYC 9354P 32-Core Processor, Ubuntu 24.04.2 LTS, Linux 6.8.0 | 10   | 2026-11-14 |
 <!-- /generated:machines -->
@@ -87,69 +83,6 @@ The geometric means, then the wall time in seconds and the peak resident memory 
 ## Rust programs
 
 Each program is a crate written for its own purpose and driven with a fixed input. They are built on serde_json, regex, syn, a hyper server with eight clients and one with 256, tokio channels, a fjall key-value store and a rayon pipeline.
-
-### macOS
-
-<!-- generated:apps:macos:summary -->
-| Compared with mimalloc | system | bcmalloc | mimalloc | jemalloc | snmalloc |
-| ---------------------- | ------ | -------- | -------- | -------- | -------- |
-| speed, all workloads   | 0.94   | 1.03     | 1.00     | 0.96     | 1.04     |
-| peak resident memory   | 1.18   | 0.97     | 1.00     | 1.12     | 1.11     |
-| speed, cold            | 0.94   | 1.04     | 1.00     | 0.96     | 1.07     |
-| latency, p99           | 1.00   | 1.04     | 1.00     | 1.02     | 1.03     |
-<!-- /generated:apps:macos:summary -->
-
-<!-- generated:apps:macos -->
-<details>
-<summary>Every workload on macOS</summary>
-
-Median of 10 runs. Bold marks the best median and every median whose 95% bootstrap interval overlaps it.
-
-### apps
-
-| Workload                | system    | bcmalloc     | mimalloc   | jemalloc     | snmalloc      |
-| ----------------------- | --------- | ------------ | ---------- | ------------ | ------------- |
-| json (MB/s)             | 271.5     | 310.6        | **322.4**  | 265.2        | **314.2**     |
-| regex (MB/s)            | 1460.0    | **1538.0**   | **1532.0** | 1458.0       | **1534.0**    |
-| syn (MB/s)              | 16.8      | **21.6**     | **20.6**   | 16.6         | 20.1          |
-| http (kreq/s)           | **225.9** | **229.7**    | **233.6**  | **234.4**    | **232.1**     |
-| tokio channels (Mmsg/s) | 4.03      | **4.51**     | 4.10       | 4.38         | 4.41          |
-| kv store (ops/s)        | 244400.0  | **246200.0** | 246000.0   | **246900.0** | **249500.0**  |
-| http many (req/s)       | 148600.0  | **151800.0** | 148300.0   | **150600.0** | **151500.0**  |
-| rayon (records/s)       | 2570000.0 | 2985000.0    | 2680000.0  | 2717000.0    | **3484000.0** |
-
-### apps, cold
-
-| Workload                | system    | bcmalloc     | mimalloc     | jemalloc     | snmalloc      |
-| ----------------------- | --------- | ------------ | ------------ | ------------ | ------------- |
-| json (MB/s)             | 271.9     | **311.1**    | **319.8**    | 264.7        | **312.9**     |
-| regex (MB/s)            | 1456.0    | **1540.0**   | **1532.0**   | **1461.0**   | **1536.0**    |
-| syn (MB/s)              | 16.4      | **21.5**     | 20.5         | 16.5         | 20.0          |
-| http (kreq/s)           | **222.4** | **236.3**    | **228.5**    | **228.9**    | **230.9**     |
-| tokio channels (Mmsg/s) | 4.02      | **4.48**     | 4.08         | **4.43**     | **4.42**      |
-| kv store (ops/s)        | 243500.0  | **248400.0** | **244400.0** | 239800.0     | **248800.0**  |
-| http many (req/s)       | 147800.0  | **150500.0** | 147500.0     | **148700.0** | **151000.0**  |
-| rayon (records/s)       | 2356000.0 | 2741000.0    | 2402000.0    | 2493000.0    | **3691000.0** |
-
-### apps, latency (p50 / p99 / p999)
-
-| Workload       | system         | bcmalloc       | mimalloc       | jemalloc       | snmalloc       |
-| -------------- | -------------- | -------------- | -------------- | -------------- | -------------- |
-| http many (us) | - / 2138.0 / - | - / 2050.0 / - | - / 2133.0 / - | - / 2081.0 / - | - / 2070.0 / - |
-
-### Summary
-
-| Compared with mimalloc | system | bcmalloc | mimalloc | jemalloc | snmalloc |
-| ---------------------- | ------ | -------- | -------- | -------- | -------- |
-| speed, all workloads   | 0.94   | 1.03     | 1.00     | 0.96     | 1.04     |
-| peak resident memory   | 1.18   | 0.97     | 1.00     | 1.12     | 1.11     |
-| speed, cold            | 0.94   | 1.04     | 1.00     | 0.96     | 1.07     |
-| latency, p99           | 1.00   | 1.04     | 1.00     | 1.02     | 1.03     |
-
-</details>
-<!-- /generated:apps:macos -->
-
-### Linux
 
 <!-- generated:apps:linux:summary -->
 | Compared with mimalloc | system | bcmalloc | mimalloc | jemalloc | snmalloc |
@@ -213,251 +146,6 @@ Median of 10 runs. Bold marks the best median and every median whose 95% bootstr
 ## Development suite
 
 Eight groups of synthetic workloads, from single-thread loops to producer and consumer rings, Larson, false sharing, standard collections, resizing, large blocks, latency percentiles and memory after a burst.
-
-### macOS
-
-<!-- generated:dev:macos:summary -->
-| Compared with mimalloc | system | bcmalloc | mimalloc | jemalloc | snmalloc |
-| ---------------------- | ------ | -------- | -------- | -------- | -------- |
-| speed, pair            | 0.56   | 4.01     | 1.00     | 0.55     | 1.74     |
-| speed, bulk            | 0.30   | 1.41     | 1.00     | 0.42     | 0.83     |
-| speed, churn           | 0.30   | 2.61     | 1.00     | 1.47     | 1.59     |
-| speed, sharing         | 0.54   | 2.84     | 1.00     | 2.06     | 1.56     |
-| speed, false sharing   | 0.86   | 1.01     | 1.00     | 0.66     | 1.00     |
-| speed, collections     | 0.71   | 1.33     | 1.00     | 0.66     | 1.19     |
-| speed, resizing        | 0.89   | 0.93     | 1.00     | 0.93     | 0.90     |
-| speed, large           | 0.97   | 1.07     | 1.00     | 0.14     | 0.15     |
-| speed, all workloads   | 0.52   | 2.09     | 1.00     | 0.86     | 1.24     |
-| memory held afterwards | 2.36   | 3.48     | 1.00     | 0.96     | 3.91     |
-| peak resident memory   | 0.99   | 0.97     | 1.00     | 0.98     | 1.08     |
-| speed, mean of groups  | 0.59   | 1.65     | 1.00     | 0.67     | 0.93     |
-| speed, cold            | 0.51   | 2.04     | 1.00     | 0.86     | 1.25     |
-| latency, p99           | 0.53   | 3.41     | 1.00     | 2.41     | 1.73     |
-<!-- /generated:dev:macos:summary -->
-
-<!-- generated:dev:macos -->
-<details>
-<summary>Every workload on macOS</summary>
-
-Median of 10 runs. Bold marks the best median and every median whose 95% bootstrap interval overlaps it.
-
-### pair
-
-| Workload              | system | bcmalloc  | mimalloc | jemalloc | snmalloc |
-| --------------------- | ------ | --------- | -------- | -------- | -------- |
-| pair 16 B (Mops/s)    | 152.8  | **468.8** | 225.0    | 143.6    | 398.7    |
-| pair 64 B (Mops/s)    | 138.2  | **400.4** | 220.5    | 143.1    | 388.0    |
-| pair 256 B (Mops/s)   | 129.0  | **420.9** | 182.4    | 141.0    | 343.7    |
-| pair 1 KiB (Mops/s)   | 54.4   | **388.6** | 149.5    | 134.4    | 286.4    |
-| pair 4 KiB (Mops/s)   | 72.3   | **393.5** | 93.8     | 112.0    | 161.1    |
-| pair 16 KiB (Mops/s)  | 61.2   | **366.9** | 89.1     | 55.4     | 166.2    |
-| pair 64 KiB (Mops/s)  | 14.4   | **381.0** | 87.6     | 11.5     | 162.6    |
-| pair 256 KiB (Mops/s) | 14.1   | **236.7** | 89.3     | 7.75     | 39.5     |
-| pair 1 MiB (Mops/s)   | 14.3   | **237.7** | 4.04     | 7.84     | 19.6     |
-
-### pair, cold
-
-| Workload              | system | bcmalloc  | mimalloc | jemalloc | snmalloc |
-| --------------------- | ------ | --------- | -------- | -------- | -------- |
-| pair 16 B (Mops/s)    | 153.1  | **461.8** | 225.1    | 143.6    | 398.9    |
-| pair 64 B (Mops/s)    | 138.0  | **401.2** | 220.6    | 143.3    | 387.7    |
-| pair 256 B (Mops/s)   | 128.2  | **416.3** | 182.0    | 141.0    | 345.5    |
-| pair 1 KiB (Mops/s)   | 54.2   | **388.8** | 149.6    | 134.4    | 286.5    |
-| pair 4 KiB (Mops/s)   | 72.5   | **387.0** | 94.6     | 112.0    | 161.8    |
-| pair 16 KiB (Mops/s)  | 60.9   | **367.8** | 88.7     | 54.9     | 165.8    |
-| pair 64 KiB (Mops/s)  | 14.4   | **372.8** | 88.8     | 11.4     | 162.8    |
-| pair 256 KiB (Mops/s) | 14.2   | **234.6** | 88.5     | 7.56     | 39.3     |
-| pair 1 MiB (Mops/s)   | 14.1   | **235.7** | 4.02     | 7.81     | 19.7     |
-
-### bulk
-
-| Workload                     | system | bcmalloc  | mimalloc | jemalloc | snmalloc |
-| ---------------------------- | ------ | --------- | -------- | -------- | -------- |
-| bulk 32 B in order (Mops/s)  | 98.3   | **311.7** | 173.8    | 67.0     | 218.7    |
-| bulk 32 B shuffled (Mops/s)  | 49.5   | **190.4** | 182.6    | 61.1     | 171.1    |
-| bulk 512 B shuffled (Mops/s) | 11.8   | **99.6**  | 66.7     | 37.3     | 32.9     |
-
-### bulk, cold
-
-| Workload                     | system | bcmalloc  | mimalloc | jemalloc | snmalloc |
-| ---------------------------- | ------ | --------- | -------- | -------- | -------- |
-| bulk 32 B in order (Mops/s)  | 85.6   | **253.9** | 156.9    | 64.4     | 199.1    |
-| bulk 32 B shuffled (Mops/s)  | 47.5   | **173.8** | 164.4    | 58.6     | 158.7    |
-| bulk 512 B shuffled (Mops/s) | 11.2   | **58.5**  | 47.9     | 26.9     | 28.4     |
-
-### churn
-
-| Workload                            | system | bcmalloc   | mimalloc | jemalloc | snmalloc |
-| ----------------------------------- | ------ | ---------- | -------- | -------- | -------- |
-| churn small (Mops/s)                | 48.4   | **234.5**  | 97.9     | 123.8    | 214.6    |
-| churn medium (Mops/s)               | 25.9   | **233.2**  | 58.7     | 110.8    | 119.9    |
-| churn mixed (Mops/s)                | 35.7   | **229.9**  | 83.8     | 114.2    | 128.4    |
-| churn skewed (Mops/s)               | 49.1   | **187.3**  | 154.4    | 128.8    | 175.3    |
-| churn mixed 4 threads (Mops/s)      | 39.7   | **894.0**  | 307.7    | 444.7    | 427.5    |
-| churn mixed 8 threads (Mops/s)      | 68.0   | **1766.0** | 429.9    | 865.8    | 798.2    |
-| churn mixed 16 threads (Mops/s)     | 93.5   | **2259.0** | 609.4    | 1163.0   | 1070.0   |
-| churn skewed 8 threads (Mops/s)     | 168.8  | **1419.0** | 866.5    | 975.2    | 1312.0   |
-| churn mixed oversubscribed (Mops/s) | 124.3  | **2308.0** | 804.0    | 1213.0   | 1134.0   |
-| churn large set (Mops/s)            | 7.28   | **67.3**   | 11.6     | 31.5     | 25.3     |
-| churn with work (Mops/s)            | 3.17   | **3.43**   | **3.39** | 3.37     | **3.43** |
-
-### churn, cold
-
-| Workload                            | system | bcmalloc   | mimalloc | jemalloc | snmalloc |
-| ----------------------------------- | ------ | ---------- | -------- | -------- | -------- |
-| churn small (Mops/s)                | 48.2   | **234.3**  | 98.0     | 122.5    | 213.8    |
-| churn medium (Mops/s)               | 25.9   | **231.8**  | 58.6     | 110.6    | 118.6    |
-| churn mixed (Mops/s)                | 35.6   | **229.3**  | 83.5     | 113.9    | 128.8    |
-| churn skewed (Mops/s)               | 48.3   | **186.5**  | 154.1    | 128.8    | 174.8    |
-| churn mixed 4 threads (Mops/s)      | 39.4   | **883.9**  | 320.4    | 444.0    | 427.2    |
-| churn mixed 8 threads (Mops/s)      | 66.2   | **1719.0** | 434.1    | 866.0    | 800.5    |
-| churn mixed 16 threads (Mops/s)     | 91.8   | **2127.0** | 642.1    | 1162.0   | 1059.0   |
-| churn skewed 8 threads (Mops/s)     | 164.3  | **1419.0** | 848.8    | 976.8    | 1311.0   |
-| churn mixed oversubscribed (Mops/s) | 90.5   | **2282.0** | 836.0    | 1217.0   | 1110.0   |
-| churn large set (Mops/s)            | 6.63   | **41.7**   | 10.5     | 22.8     | 22.2     |
-| churn with work (Mops/s)            | 3.16   | **3.42**   | 3.40     | 3.37     | **3.42** |
-
-### sharing
-
-| Workload                        | system | bcmalloc   | mimalloc | jemalloc  | snmalloc |
-| ------------------------------- | ------ | ---------- | -------- | --------- | -------- |
-| larson 8 threads (Mops/s)       | 35.4   | **1643.0** | 668.9    | 884.8     | 730.5    |
-| ring 4 threads (Mops/s)         | 112.2  | **479.2**  | 111.9    | 443.6     | 177.1    |
-| ring 8 threads (Mops/s)         | 110.1  | 547.4      | 80.6     | **566.5** | 179.3    |
-| channel 1 pair (Mops/s)         | 28.9   | **60.3**   | 25.6     | 54.1      | 43.1     |
-| channel 4 pairs (Mops/s)        | 47.0   | 113.7      | 59.6     | **131.3** | 119.9    |
-| shared table 8 threads (Mops/s) | 22.8   | **97.0**   | 39.6     | 83.0      | 36.2     |
-| thread lifecycle (Mops/s)       | 37.3   | **196.5**  | 102.7    | 44.7      | 190.3    |
-
-### sharing, cold
-
-| Workload                        | system | bcmalloc   | mimalloc | jemalloc  | snmalloc  |
-| ------------------------------- | ------ | ---------- | -------- | --------- | --------- |
-| larson 8 threads (Mops/s)       | 35.5   | **1553.0** | 657.3    | 869.7     | 727.1     |
-| ring 4 threads (Mops/s)         | 97.5   | **472.8**  | 108.3    | 439.8     | 177.2     |
-| ring 8 threads (Mops/s)         | 109.8  | **546.4**  | 80.2     | **547.9** | 178.1     |
-| channel 1 pair (Mops/s)         | 28.7   | **60.3**   | 25.8     | 51.3      | 50.9      |
-| channel 4 pairs (Mops/s)        | 45.4   | 113.8      | 55.8     | **134.1** | 117.6     |
-| shared table 8 threads (Mops/s) | 19.8   | **97.4**   | 39.3     | 93.0      | 35.7      |
-| thread lifecycle (Mops/s)       | 35.6   | **187.5**  | 102.4    | 44.3      | **182.8** |
-
-### false sharing
-
-| Workload                         | system  | bcmalloc    | mimalloc    | jemalloc    | snmalloc    |
-| -------------------------------- | ------- | ----------- | ----------- | ----------- | ----------- |
-| cache scratch 8 threads (Mops/s) | 26740.0 | **31060.0** | **30820.0** | 13390.0     | **30960.0** |
-| cache thrash 8 threads (Mops/s)  | 26560.0 | **31040.0** | **30920.0** | **30890.0** | **30990.0** |
-
-### false sharing, cold
-
-| Workload                         | system  | bcmalloc    | mimalloc    | jemalloc    | snmalloc    |
-| -------------------------------- | ------- | ----------- | ----------- | ----------- | ----------- |
-| cache scratch 8 threads (Mops/s) | 27890.0 | **31060.0** | 30930.0     | 12630.0     | 30970.0     |
-| cache thrash 8 threads (Mops/s)  | 28290.0 | **31040.0** | **30950.0** | **30890.0** | **31020.0** |
-
-### collections
-
-| Workload                        | system | bcmalloc  | mimalloc | jemalloc | snmalloc  |
-| ------------------------------- | ------ | --------- | -------- | -------- | --------- |
-| hash map (Mops/s)               | 8.37   | **15.8**  | 12.8     | 13.9     | 14.9      |
-| btree map (Mops/s)              | 5.64   | **7.02**  | 6.06     | 6.51     | 6.57      |
-| strings (Mops/s)                | 7.58   | 8.81      | 8.82     | 7.67     | **8.99**  |
-| linked list (Mops/s)            | 92.9   | **182.9** | 149.8    | 66.4     | **192.5** |
-| binary trees (Mops/s)           | 75.3   | **204.9** | 120.2    | 56.2     | 157.6     |
-| tree rewrite (Mops/s)           | 79.3   | **255.6** | 129.0    | 57.9     | 172.2     |
-| binary trees with work (Mops/s) | 54.1   | **91.3**  | 75.1     | 44.0     | 85.8      |
-
-### collections, cold
-
-| Workload                        | system | bcmalloc  | mimalloc | jemalloc | snmalloc  |
-| ------------------------------- | ------ | --------- | -------- | -------- | --------- |
-| hash map (Mops/s)               | 8.19   | **14.9**  | 12.2     | 13.7     | 14.6      |
-| btree map (Mops/s)              | 5.54   | **6.90**  | 5.97     | 6.34     | 6.55      |
-| strings (Mops/s)                | 7.59   | 8.78      | 8.80     | 7.65     | **8.95**  |
-| linked list (Mops/s)            | 90.5   | **177.0** | 145.9    | 65.9     | **185.1** |
-| binary trees (Mops/s)           | 74.3   | **196.1** | 119.3    | 56.0     | 154.8     |
-| tree rewrite (Mops/s)           | 79.3   | **255.7** | 129.4    | 57.4     | 171.5     |
-| binary trees with work (Mops/s) | 54.4   | **91.3**  | 75.4     | 44.0     | 88.4      |
-
-### resizing
-
-| Workload                | system    | bcmalloc  | mimalloc   | jemalloc  | snmalloc  |
-| ----------------------- | --------- | --------- | ---------- | --------- | --------- |
-| vec growth (Mops/s)     | 871.9     | 680.4     | 641.7      | **967.1** | 870.0     |
-| string growth (Mops/s)  | 1965.0    | 1937.0    | **3031.0** | 2499.0    | 2114.0    |
-| many vectors (Mops/s)   | **306.9** | **319.8** | **315.0**  | **309.9** | **313.4** |
-| realloc random (Mops/s) | 9.11      | **13.3**  | 12.5       | 7.76      | 8.50      |
-
-### resizing, cold
-
-| Workload                | system | bcmalloc  | mimalloc   | jemalloc  | snmalloc  |
-| ----------------------- | ------ | --------- | ---------- | --------- | --------- |
-| vec growth (Mops/s)     | 919.9  | 691.9     | 650.3      | **960.3** | 849.5     |
-| string growth (Mops/s)  | 1962.0 | 1942.0    | **2998.0** | 2291.0    | 2100.0    |
-| many vectors (Mops/s)   | 298.4  | **318.0** | **312.6**  | 305.4     | **313.3** |
-| realloc random (Mops/s) | 9.10   | **13.2**  | 12.4       | 7.75      | 8.52      |
-
-### large
-
-| Workload               | system | bcmalloc | mimalloc | jemalloc | snmalloc |
-| ---------------------- | ------ | -------- | -------- | -------- | -------- |
-| medium blocks (Mops/s) | 1.76   | **2.08** | 1.56     | 1.37     | 0.70     |
-| large blocks (Mops/s)  | 0.21   | 0.21     | **0.25** | 0.01     | 0.01     |
-
-### large, cold
-
-| Workload               | system | bcmalloc | mimalloc | jemalloc | snmalloc |
-| ---------------------- | ------ | -------- | -------- | -------- | -------- |
-| medium blocks (Mops/s) | 1.72   | **2.04** | 1.50     | 1.31     | 0.68     |
-| large blocks (Mops/s)  | 0.17   | 0.17     | **0.21** | 0.01     | 0.01     |
-
-### memory
-
-| Workload              | system | bcmalloc | mimalloc  | jemalloc | snmalloc  |
-| --------------------- | ------ | -------- | --------- | -------- | --------- |
-| burst retention (MiB) | 22.0   | 7.44     | 260.6     | 266.3    | **5.48**  |
-| half freed (MiB)      | 153.4  | 154.1    | **153.2** | 155.9    | 153.6     |
-| phase churn (MiB)     | 133.3  | 122.4    | 148.2     | 163.4    | **118.1** |
-
-### latency
-
-| Workload                     | system | bcmalloc | mimalloc | jemalloc | snmalloc |
-| ---------------------------- | ------ | -------- | -------- | -------- | -------- |
-| latency churn 1 thread (ns)  | 16.3   | **3.25** | 7.16     | 7.81     | 5.21     |
-| latency churn 8 threads (ns) | 105.1  | **3.27** | 16.3     | 7.81     | 7.17     |
-| latency remote frees (ns)    | 149.7  | 90.5     | 326.2    | **44.3** | 196.0    |
-
-### latency, latency (p50 / p99 / p999)
-
-| Workload                     | system               | bcmalloc            | mimalloc             | jemalloc           | snmalloc             |
-| ---------------------------- | -------------------- | ------------------- | -------------------- | ------------------ | -------------------- |
-| latency churn 1 thread (ns)  | 13.0 / 16.3 / 18.2   | 1.31 / 3.25 / 4.56  | 4.56 / 7.16 / 9.11   | 3.91 / 7.81 / 9.77 | 3.27 / 5.21 / 8.45   |
-| latency churn 8 threads (ns) | 54.7 / 105.1 / 135.4 | 1.95 / 3.27 / 5.20  | 7.16 / 16.3 / 22.5   | 3.91 / 7.81 / 9.77 | 3.91 / 7.17 / 10.4   |
-| latency remote frees (ns)    | 29.9 / 149.7 / 369.1 | 1.31 / 90.5 / 379.6 | 7.81 / 326.2 / 583.3 | 7.81 / 44.3 / 71.6 | 6.50 / 196.0 / 840.5 |
-
-### Summary
-
-| Compared with mimalloc | system | bcmalloc | mimalloc | jemalloc | snmalloc |
-| ---------------------- | ------ | -------- | -------- | -------- | -------- |
-| speed, pair            | 0.56   | 4.01     | 1.00     | 0.55     | 1.74     |
-| speed, bulk            | 0.30   | 1.41     | 1.00     | 0.42     | 0.83     |
-| speed, churn           | 0.30   | 2.61     | 1.00     | 1.47     | 1.59     |
-| speed, sharing         | 0.54   | 2.84     | 1.00     | 2.06     | 1.56     |
-| speed, false sharing   | 0.86   | 1.01     | 1.00     | 0.66     | 1.00     |
-| speed, collections     | 0.71   | 1.33     | 1.00     | 0.66     | 1.19     |
-| speed, resizing        | 0.89   | 0.93     | 1.00     | 0.93     | 0.90     |
-| speed, large           | 0.97   | 1.07     | 1.00     | 0.14     | 0.15     |
-| speed, all workloads   | 0.52   | 2.09     | 1.00     | 0.86     | 1.24     |
-| memory held afterwards | 2.36   | 3.48     | 1.00     | 0.96     | 3.91     |
-| peak resident memory   | 0.99   | 0.97     | 1.00     | 0.98     | 1.08     |
-| speed, mean of groups  | 0.59   | 1.65     | 1.00     | 0.67     | 0.93     |
-| speed, cold            | 0.51   | 2.04     | 1.00     | 0.86     | 1.25     |
-| latency, p99           | 0.53   | 3.41     | 1.00     | 2.41     | 1.73     |
-
-</details>
-<!-- /generated:dev:macos -->
-
-### Linux
 
 <!-- generated:dev:linux:summary -->
 | Compared with mimalloc | system | bcmalloc | mimalloc | jemalloc | snmalloc |
