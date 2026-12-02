@@ -86,6 +86,44 @@ fn a_limit_on_address_space_bounds_the_whole_reservation_with_the_default_heaps(
     );
 }
 
+#[test]
+fn an_end_grows_in_small_steps_under_a_limit_on_data_and_by_64_mib_without_one() {
+    let _turn = LIMITED.lock().unwrap();
+    let config = Config::new()
+        .capacity(Capacity::Fixed(8 << 30))
+        .max_heaps(4);
+    let mapping = Mapping::new(&config).unwrap();
+    let region = mapping.region();
+    let heap = region.heap().unwrap();
+    let layout = Layout::from_size_align(MIB, 16).unwrap();
+    let mut blocks = Vec::new();
+    // A limit that is far away still counts every byte that is made usable, so the steps stay
+    // an eighth of what is committed, 4 MiB at the least.
+    let before = limit_data(data_now() + (4 << 30));
+    for _ in 0..20 {
+        blocks.push(heap.alloc(layout).expect("room under the limit"));
+    }
+    let limited = region.stats().committed;
+    limit_data(before);
+    assert!(limited <= 40 * MIB, "{limited} bytes for 20 MiB of blocks");
+    // Without a limit, where the system charges memory when it is touched, the next step of the
+    // same end is 64 MiB.
+    let strict = std::fs::read_to_string("/proc/sys/vm/overcommit_memory")
+        .is_ok_and(|mode| mode.trim() == "2");
+    if before == libc::RLIM_INFINITY && !strict {
+        while region.stats().committed == limited {
+            blocks.push(heap.alloc(layout).expect("room in the region"));
+            assert!(blocks.len() < 64, "no step in 64 MiB of blocks");
+        }
+        let grown = region.stats().committed - limited;
+        assert!(grown >= 64 * MIB, "a step of {grown} bytes");
+    }
+    for block in blocks {
+        // SAFETY: the block is live with this layout and freed once.
+        unsafe { heap.dealloc(block, layout) };
+    }
+}
+
 /// How many bytes of data the process has now, as the limit on it counts them.
 fn data_now() -> libc::rlim_t {
     let status = std::fs::read_to_string("/proc/self/status").unwrap();

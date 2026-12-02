@@ -476,6 +476,56 @@ fn soft_limit(resource: libc::__rlimit_resource_t) -> Option<usize> {
         .then(|| usize::try_from(limit.rlim_cur).unwrap_or(usize::MAX))
 }
 
+/// Whether the system counts memory against the program when it is committed, and not only when
+/// it is touched, read from what `/proc/sys/vm/overcommit_memory` holds: only the strict mode 2
+/// does. Text that says nothing counts as strict, which costs speed and no memory.
+#[cfg(any(test, all(target_os = "linux", not(miri))))]
+const fn is_strict(overcommit: &[u8]) -> bool {
+    !matches!(overcommit.first(), Some(b'0' | b'1'))
+}
+
+/// Whether memory that is committed and never touched costs the program anything: whether the
+/// system counts commits (strict overcommit). Where the system cannot say, it does.
+#[cfg_attr(
+    not(all(target_os = "linux", not(miri))),
+    allow(
+        clippy::missing_const_for_fn,
+        reason = "only Linux reads the system here"
+    )
+)]
+pub(crate) fn counts_commit() -> bool {
+    #[cfg(all(target_os = "linux", not(miri)))]
+    {
+        let mut buffer = [0_u8; 8];
+        let read = read_file(c"/proc/sys/vm/overcommit_memory", &mut buffer);
+        is_strict(&buffer[..read])
+    }
+    #[cfg(not(all(target_os = "linux", not(miri))))]
+    {
+        true
+    }
+}
+
+/// Whether a limit on the data of this process (`RLIMIT_DATA`) is set, which counts every
+/// private mapping that can be written, touched or not.
+#[cfg_attr(
+    not(all(target_os = "linux", not(miri))),
+    allow(
+        clippy::missing_const_for_fn,
+        reason = "only Linux asks the system here"
+    )
+)]
+pub(crate) fn data_is_limited() -> bool {
+    #[cfg(all(target_os = "linux", not(miri)))]
+    {
+        soft_limit(libc::RLIMIT_DATA).is_some()
+    }
+    #[cfg(not(all(target_os = "linux", not(miri))))]
+    {
+        false
+    }
+}
+
 /// The number that `text` starts with, or zero if it starts with none.
 #[cfg(any(test, all(target_os = "linux", not(miri))))]
 fn first_number(text: &[u8]) -> usize {
@@ -662,6 +712,14 @@ mod tests {
         assert_eq!(status_kilobytes(status, b"VmPeak:"), 5820);
         assert_eq!(status_kilobytes(status, b"VmSwap:"), 0);
         assert_eq!(status_kilobytes(b"VmLck:", b"VmLck:"), 0);
+    }
+
+    #[test]
+    fn only_the_two_overcommitting_modes_make_untouched_memory_free() {
+        assert!(!is_strict(b"0\n") && !is_strict(b"1\n"));
+        assert!(is_strict(b"2\n"));
+        // A file that cannot be read, or says something new, is taken for the strict mode.
+        assert!(is_strict(b"") && is_strict(b"3\n") && is_strict(b"\n"));
     }
 
     #[test]

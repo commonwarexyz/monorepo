@@ -1598,6 +1598,7 @@ impl Mapping {
                 ],
                 page,
                 eager: AtomicBool::new(false),
+                counted: sys::counts_commit(),
             }
         } else {
             Backing::Ready

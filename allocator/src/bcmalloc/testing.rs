@@ -97,6 +97,8 @@ pub struct Recorder {
     refusals: AtomicUsize,
     calls: crate::bcmalloc::sync::AtomicUsize,
     eager: AtomicBool,
+    /// Whether memory counts against the program once it is committed, touched or not.
+    counted: AtomicBool,
     /// The bitmap word whose memory a step last looked at to see whether commits back memory,
     /// or `usize::MAX` if none has looked.
     probed: AtomicUsize,
@@ -112,6 +114,7 @@ impl Recorder {
             refusals: AtomicUsize::new(0),
             calls: crate::bcmalloc::sync::AtomicUsize::new(0),
             eager: AtomicBool::new(false),
+            counted: AtomicBool::new(true),
             probed: AtomicUsize::new(usize::MAX),
         }
     }
@@ -183,6 +186,18 @@ impl Recorder {
     /// Makes commits back memory at once from now on.
     pub fn back_eagerly(&self) {
         self.eager.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether memory counts against the program once it is committed, as it does under strict
+    /// overcommit or a limit on data. A record starts out counting.
+    pub(crate) fn is_counted(&self) -> bool {
+        self.counted.load(Ordering::SeqCst)
+    }
+
+    /// Makes committed memory free until it is touched from now on, as it is where the system
+    /// overcommits and no limit counts it.
+    pub fn count_nothing(&self) {
+        self.counted.store(false, Ordering::SeqCst);
     }
 
     /// Lets `words` more bitmap words be committed, each standing for 4 MiB of chunks, and has

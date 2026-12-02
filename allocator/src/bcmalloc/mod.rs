@@ -126,10 +126,13 @@
 //!   290 KiB for its slot and its bins, which the limit counts.
 //! - On Linux the region is reserved as memory that cannot be used and is made usable in steps as
 //!   it is needed, so strict overcommit (`vm.overcommit_memory=2`), a limit on the process's
-//!   data, `mlockall` and core dumps only see what the program has used, in steps of at least
-//!   4 MiB. Memory that was made usable stays so, which means that the commit charge follows the
-//!   peak of the heap, and address space is never returned. [`Stats::committed`] tells how much
-//!   is usable.
+//!   data and locked memory only see what the program has used, in steps of at least 4 MiB.
+//!   Where the system only counts memory that is touched, which is how Linux comes, an end of
+//!   the heap that grows a second time is made usable 64 MiB at a time. That costs nothing
+//!   until it is touched, but a core dump lists it and an `mlockall(MCL_CURRENT)` that comes
+//!   later backs it. Memory that was made usable stays so, which means that the commit charge
+//!   follows the peak of the heap, and address space is never returned. [`Stats::committed`]
+//!   tells how much is usable.
 //! - A program that locks the memory it has (`mlockall(MCL_CURRENT)`) under a finite
 //!   `RLIMIT_MEMLOCK` needs a [`Capacity::Fixed`] region below that limit, because the kernel
 //!   counts the whole reservation whether or not it holds pages.

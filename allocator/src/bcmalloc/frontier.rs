@@ -38,15 +38,27 @@
 //!
 //! # Steps
 //!
-//! A step is an eighth of what the part has committed so far, at least one bitmap word (4 MiB of
-//! chunks) and at most 256 (1 GiB), and never less than the request. Steps that grow with use
-//! keep the system calls few while a small program is charged for little more than it uses: one
-//! end of a part reaches 8 GiB in 59 steps, and from there the limit of 1 GiB makes it one step
-//! for each further GiB. If the kernel refuses a step, the smallest step that
-//! covers the request is tried before the request fails, because a limit that refuses a large
-//! step may still have room for a small one. When the kernel backs memory as it is committed,
-//! as it does for a program that has locked its memory, every step is as small as the request,
-//! since the rest of a larger step would be resident and unused.
+//! A step is an eighth of what the part has committed so far, at most 256 bitmap words (1 GiB
+//! of chunks) and never less than the request. How small it may be depends on what memory
+//! costs the program once it is committed and before it is touched:
+//!
+//! - Where the system counts memory when it is committed, under strict overcommit or a limit on
+//!   the program's data, an end grows by one bitmap word (4 MiB) at least, so that the program
+//!   is charged for little more than it uses.
+//! - Where the system counts memory when it is touched, which is how Linux comes, an end that
+//!   has grown before grows by 16 words (64 MiB) at least. Threads that start together wait
+//!   for every step, and 64 threads that each built 4 MiB waited 45 times with the small steps
+//!   and 4 times with these, which is the difference between 13 and 22 million blocks a
+//!   second. Go grows its heap in arenas of this size for the same reason.
+//! - Where the kernel backs memory as it is committed, as it does for a program that has
+//!   locked its memory, every step is as small as the request, since the rest of a larger step
+//!   would be resident and unused. A step that would commit more than its request first
+//!   commits one page of the request and looks whether it is backed.
+//!
+//! The first step of an end is not raised, so a program that never asks an end twice holds no
+//! more than it asked for. If the kernel refuses a step, the smallest step that covers the
+//! request is tried before the request fails, because a limit that refuses a large step may
+//! still have room for a small one.
 //!
 //! # Turns
 //!
@@ -67,6 +79,11 @@ use core::ops::Range;
 /// How many times a thread that waits for its turn to commit only pauses before it yields to
 /// other threads on every further look. The holder is in the kernel for a few system calls.
 const TURN_SPINS: u32 = 16;
+
+/// The least bitmap words that an end grows by after its first step where memory that is
+/// committed and never touched costs nothing: 64 MiB of chunks, the size of the arenas in which
+/// Go's heap grows.
+const FREE_STEP: usize = 16;
 
 /// The most bitmap words one step commits beyond its request, 1 GiB of chunks.
 const MAX_STEP: usize = 256;
@@ -100,6 +117,9 @@ pub(crate) enum Backing {
         page: usize,
         /// Set once the kernel was seen to back memory as it is committed.
         eager: AtomicBool,
+        /// Whether the system counts memory against the program when it is committed (strict
+        /// overcommit), as it said when the region was made.
+        counted: bool,
     },
     /// A test records which words were committed and checks every use against the record. The
     /// record outlives whatever it backs.
@@ -137,33 +157,55 @@ impl Backing {
         }
     }
 
-    /// Notes whether the kernel backs memory with pages as it is committed, judged from one
-    /// page of the chunks of `words`: the last if the step grew the low end of a part, and the
-    /// first if it grew the high end. That page is the furthest from what was asked for, in
-    /// memory that was just committed beyond it, so no thread has had a reason to touch it.
-    fn probe(&self, words: &Range<usize>, grew_low: bool) {
-        let word = if grew_low { words.end - 1 } else { words.start };
-        if let Self::Stepped {
-            tables,
-            page,
-            eager,
-        } = self
-        {
-            let chunks = &tables[tables.len() - 1];
-            let offset = if grew_low {
-                ((word + 1) * chunks.stride).min(chunks.len) - page
-            } else {
-                word * chunks.stride
-            };
-            // SAFETY: the page lies in a range that was just committed.
-            if unsafe { crate::bcmalloc::sys::resident(chunks.base.add(offset)) } {
-                eager.store(true, Ordering::Relaxed);
-            }
-        }
+    /// Finds out whether the kernel backs memory with pages as it is committed, as it does for
+    /// memory that the program has locked, and remembers a yes. It commits one page of the
+    /// chunks of bitmap word `word`, the first or the last, and looks whether the page is
+    /// there. The word is one that the caller is about to commit and that no mark covers, so
+    /// no thread can have touched the page. A step asks this before it commits more than its
+    /// request, because the rest would be memory in use for nothing.
+    fn backs_at_once(&self, word: usize, last: bool) -> bool {
         #[cfg(any(test, feature = "fuzz"))]
         if let Some(record) = self.recorder() {
             record.probe(word);
+            return record.is_eager();
         }
+        let Self::Stepped {
+            tables,
+            page,
+            eager,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let chunks = &tables[tables.len() - 1];
+        let offset = if last {
+            ((word + 1) * chunks.stride).min(chunks.len) - page
+        } else {
+            word * chunks.stride
+        };
+        // SAFETY: the page lies in the reservation, and committing it changes no contents.
+        let backed = unsafe {
+            let at = chunks.base.add(offset);
+            crate::bcmalloc::sys::commit(at, *page) && crate::bcmalloc::sys::resident(at)
+        };
+        if backed {
+            eager.store(true, Ordering::Relaxed);
+        }
+        backed
+    }
+
+    /// The least bitmap words that an end grows by once it has grown before: [`FREE_STEP`]
+    /// where memory that is committed and never touched costs the program nothing, and one word
+    /// where the system counts it, under strict overcommit or a limit on the program's data.
+    fn least_step(&self) -> usize {
+        let free = match self {
+            Self::Ready => false,
+            Self::Stepped { counted, .. } => !counted && !crate::bcmalloc::sys::data_is_limited(),
+            #[cfg(any(test, feature = "fuzz"))]
+            Self::Recorded(_) => self.recorder().is_some_and(|record| !record.is_counted()),
+        };
+        if free { FREE_STEP } else { 1 }
     }
 
     /// Whether the kernel backs memory as it is committed, so that a step should be no larger
@@ -393,7 +435,15 @@ impl<'a> Frontier<'a> {
         let step = if self.backing.is_eager() {
             0
         } else {
-            (extent.committed() / 8).clamp(1, MAX_STEP)
+            // The first step of an end brings no more than an eighth of the part with it, which
+            // for an end of a part that holds nothing yet is its request.
+            let grown = if grow_low { low - start } else { end - high };
+            let least = if grown == 0 {
+                1
+            } else {
+                self.backing.least_step()
+            };
+            (extent.committed() / 8).clamp(least, MAX_STEP)
         };
         // The smallest range that covers the request, and the range a whole step would commit,
         // which never goes past the other mark.
@@ -405,10 +455,14 @@ impl<'a> Frontier<'a> {
                 high.saturating_sub(step).max(low).min(gap.start)..high,
             )
         };
+        // More than the request is only committed where it would not be backed at once.
+        let asked = if grow_low { low } else { high - 1 };
+        let most = if most != least && self.backing.backs_at_once(asked, !grow_low) {
+            least.clone()
+        } else {
+            most
+        };
         let done = if self.backing.commit(&most) {
-            if most != least {
-                self.backing.probe(&most, grow_low);
-            }
             most
         } else if most != least && self.backing.commit(&least) {
             least
@@ -648,20 +702,62 @@ mod tests {
     }
 
     #[test]
-    fn a_step_looks_for_backed_memory_at_the_end_that_nothing_asked_for() {
+    fn a_step_looks_whether_memory_is_backed_before_it_commits_more_than_was_asked() {
         let storage = Recorded::new(10_000, 1);
         let frontier = storage.frontier();
-        // A step that is all request has no memory that nothing will touch.
+        // A step that is all request has nothing to decide.
         assert!(frontier.ensure(0..800, End::Low));
         assert_eq!(storage.recorder.probed(), None);
-        // A hundred words up for the sake of one: the last is the furthest from the request.
+        // A hundred words up for the sake of one: it looks at the one, next to the mark.
         assert!(frontier.ensure(800..801, End::Low));
         assert_eq!(marks(&frontier, 0).0, 0..900);
-        assert_eq!(storage.recorder.probed(), Some(899));
-        // And down from the top, where the request is the last word and the first the furthest.
+        assert_eq!(storage.recorder.probed(), Some(800));
+        // And down from the top, where the request is the last word.
         assert!(frontier.ensure(9999..10_000, End::High));
         assert_eq!(marks(&frontier, 0).1, 9888..10_000);
-        assert_eq!(storage.recorder.probed(), Some(9888));
+        assert_eq!(storage.recorder.probed(), Some(9999));
+    }
+
+    #[test]
+    fn an_end_grows_by_64_mib_at_least_where_untouched_memory_is_free() {
+        let storage = Recorded::new(100_000, 1);
+        let frontier = storage.frontier();
+        storage.recorder.count_nothing();
+        // The first step of an end is its request, so that a program that never asks again
+        // holds no more than it asked for.
+        assert!(frontier.ensure(0..1, End::Low));
+        assert_eq!(marks(&frontier, 0), (0..1, 100_000..100_000));
+        assert!(frontier.ensure(99_998..100_000, End::High));
+        assert_eq!(marks(&frontier, 0), (0..1, 99_998..100_000));
+        // From then on a step is sixteen words at least, at either end.
+        assert!(frontier.ensure(1..2, End::Low));
+        assert_eq!(marks(&frontier, 0).0, 0..1 + FREE_STEP);
+        assert!(frontier.ensure(99_997..99_998, End::High));
+        assert_eq!(marks(&frontier, 0).1, 99_998 - FREE_STEP..100_000);
+        assert!(frontier.ensure(17..18, End::Low));
+        assert_eq!(marks(&frontier, 0).0, 0..17 + FREE_STEP);
+        // An eighth of what is committed takes over once that is more.
+        assert!(frontier.ensure(33..800, End::Low));
+        assert!(frontier.ensure(800..801, End::Low));
+        assert_eq!(marks(&frontier, 0).0, 0..800 + (800 + 18) / 8);
+        // Memory that is backed as it is committed gets steps of the request whatever it costs.
+        storage.recorder.back_eagerly();
+        let low = marks(&frontier, 0).0.end;
+        assert!(frontier.ensure(low..low + 1, End::Low));
+        assert_eq!(marks(&frontier, 0).0, 0..low + 1);
+    }
+
+    #[test]
+    fn an_end_grows_by_an_eighth_where_committed_memory_is_counted() {
+        let storage = Recorded::new(100_000, 1);
+        let frontier = storage.frontier();
+        // One word at a time, as under strict overcommit or a limit on data.
+        for w in 0..16 {
+            assert!(frontier.ensure(w..w + 1, End::Low));
+            assert_eq!(marks(&frontier, 0).0, 0..w + 1);
+        }
+        assert!(frontier.ensure(16..17, End::Low));
+        assert_eq!(marks(&frontier, 0).0, 0..18);
     }
 
     #[test]
