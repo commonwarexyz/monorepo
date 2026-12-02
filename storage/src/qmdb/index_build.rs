@@ -761,7 +761,7 @@ struct Buckets<B, R> {
     /// scratch blob. A build that never holds more creates no blob. The records are counted as
     /// they arrive, so the bound holds whatever size the keys are. A larger buffer trades memory
     /// for scratch I/O: in benchmarks on a fast disk, a build that held every record in memory
-    /// was 13% faster and used 42 GiB more.
+    /// was 6% faster and used 56 GiB more.
     record_buffer: u64,
     /// Sets of empty staging buffers, one buffer per bucket, that decoders pass between them.
     spare: Mutex<Vec<Vec<Vec<u8>>>>,
@@ -1468,6 +1468,12 @@ where
     let per_bucket = partitions.div_ceil(buckets);
     let buckets = partitions.div_ceil(per_bucket);
 
+    // A bucket's buffer is sized up front for its share of the records the record buffer lets the
+    // build hold, so it is not copied to a larger one as it fills while its bucket is locked.
+    let in_memory = bytes.min(init_record_buffer.get() as u64);
+    let reserve =
+        |count: usize| (u128::from(in_memory) * count as u128 / partitions as u128) as usize;
+
     // Records left by an interrupted build are never read.
     remove_scratch(&context, scratch).await?;
     let shared = Arc::new(Buckets {
@@ -1481,9 +1487,13 @@ where
         buckets: (0..buckets)
             .map(|bucket| {
                 let lo = bucket * per_bucket;
+                let count = per_bucket.min(partitions - lo);
                 Mutex::new(Bucket {
-                    records: Records::default(),
-                    range: Some(index.new_range(lo, per_bucket.min(partitions - lo))),
+                    records: Records {
+                        buf: Vec::with_capacity(reserve(count)),
+                        ..Records::default()
+                    },
+                    range: Some(index.new_range(lo, count)),
                 })
             })
             .collect(),

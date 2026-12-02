@@ -214,7 +214,7 @@ pub(super) mod tests {
     >;
 
     /// Reads stay exact after the ancestor batches are dropped, because merkleization
-    /// retains their diffs.
+    /// retains their diffs and operations.
     #[boxed]
     pub(crate) async fn run_dropped_ancestor_reads<F: Family, V, C>(
         context: deterministic::Context,
@@ -291,6 +291,152 @@ pub(super) mod tests {
         }
         assert_eq!(db.get(&untouched).await.unwrap(), Some(untouched_value));
         db.destroy().await.unwrap();
+    }
+
+    /// What happens to the oldest batch of a chain before its leaf is merkleized.
+    #[derive(Clone, Copy)]
+    enum Oldest {
+        /// It stays unapplied and held.
+        Pending,
+        /// It is applied and kept only as a detached clone, so the leaf retains its operations
+        /// but not its diff.
+        Detached,
+        /// It is applied and still held, so reads still consult its diff.
+        Applied,
+    }
+
+    /// Reads through the leaf of each chain shape take each value from the set operation its
+    /// diff entry names.
+    #[boxed]
+    pub(crate) async fn run_retained_operations_serve_reads<F: Family, V, C>(
+        context: deterministic::Context,
+        open_db: impl Fn(
+            deterministic::Context,
+        ) -> Pin<Box<dyn Future<Output = TestDb<F, V, C>> + Send>>,
+    ) where
+        V: ValueEncoding<Value = Digest>,
+        C: Mutable<Item = Operation<F, Digest, V>>,
+        C::Item: EncodeShared,
+    {
+        let key = |i: u8| Sha256::hash(&[&[b'k', i]]);
+        let value = |batch: u8, i: u8| Sha256::hash(&[&[b'v', batch, i]]);
+        let keys: Vec<_> = (0..15).map(key).collect();
+
+        // The keys each batch of the chain sets. The counts differ, so a location resolved
+        // against the wrong chunk lands on another key's set. The third batch sets nothing, the
+        // last batch is the leaf the reads go through, and key 14 is never set.
+        let batches: [&[u8]; 6] = [
+            &[1, 2, 3, 4, 5],
+            &[6, 7],
+            &[],
+            &[8, 9, 10],
+            &[11],
+            &[12, 13],
+        ];
+
+        for (name, view, oldest, cloned) in [
+            ("direct", false, Oldest::Pending, false),
+            ("direct_detached", false, Oldest::Detached, false),
+            ("direct_applied", false, Oldest::Applied, false),
+            ("direct_cloned", false, Oldest::Pending, true),
+            ("view", true, Oldest::Pending, false),
+            ("view_detached", true, Oldest::Detached, false),
+            ("view_applied", true, Oldest::Applied, false),
+        ] {
+            let mut db = open_db(context.child(name)).await;
+
+            // Seed the database with a key the chain never sets.
+            let mut expected = vec![None; keys.len()];
+            expected[0] = Some(value(0, 0));
+            let seed = db
+                .new_batch()
+                .set(key(0), value(0, 0))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            db = db.apply_batch(seed).await.unwrap();
+
+            let mut held = Vec::new();
+            if view {
+                held.push(db.to_batch());
+            }
+            let mut detached = None;
+            for (n, sets) in (1u8..).zip(batches) {
+                // Before the leaf is built, apply the oldest batch as `oldest` says.
+                if usize::from(n) == batches.len() {
+                    match oldest {
+                        Oldest::Pending => {}
+                        Oldest::Detached => {
+                            let first = held.remove(usize::from(view));
+                            db = db.apply_batch(Arc::clone(&first)).await.unwrap();
+                            detached = Some(Arc::new((*first).clone()));
+                        }
+                        Oldest::Applied => {
+                            let first = Arc::clone(&held[usize::from(view)]);
+                            db = db.apply_batch(first).await.unwrap();
+                        }
+                    }
+                }
+                let batch = held
+                    .last()
+                    .map_or_else(|| db.new_batch(), |parent| parent.new_batch::<Sha256>());
+                let batch = sets.iter().fold(batch, |batch, &i| {
+                    expected[usize::from(i)] = Some(value(n, i));
+                    batch.set(key(i), value(n, i))
+                });
+                let batch = batch.merkleize(&db).await.unwrap();
+
+                // A clone replaces the fourth batch, so the fifth is built on the clone. The clone
+                // shares the original's diff and operations and keeps its link to the third batch.
+                if cloned && n == 4 {
+                    held.push(Arc::new((*batch).clone()));
+                } else {
+                    held.push(batch);
+                }
+            }
+            let leaf = held.pop().unwrap();
+
+            // The batch from `to_batch` has a diff and no operations. The detached clone's
+            // operations stay retained without its diff.
+            let diffs = leaf.ancestor_diffs.len();
+            let chunks = leaf.journal_batch.ancestor_items.len();
+            assert_eq!(diffs, leaf.bounds.ancestors.len());
+            match (view, oldest) {
+                (false, Oldest::Pending | Oldest::Applied) => assert_eq!(chunks, diffs),
+                (true, Oldest::Pending | Oldest::Applied) => assert_eq!(chunks + 1, diffs),
+                (_, Oldest::Detached) => assert_eq!(chunks, diffs + 1),
+            }
+
+            // Reads stay exact with every handle held, after the other handles are dropped, and
+            // after the leaf is applied.
+            for phase in 0..3 {
+                if phase == 1 {
+                    held.clear();
+                    drop(detached.take());
+                } else if phase == 2 {
+                    db = db.apply_batch(Arc::clone(&leaf)).await.unwrap();
+                }
+
+                // While the handles are held, reads consult every retained diff, including an
+                // applied oldest batch's.
+                if phase == 0 {
+                    assert_eq!(leaf.read_diffs(db.bounds().end).count(), diffs + 1);
+                }
+                let child = leaf.new_batch::<Sha256>();
+                for (k, v) in keys.iter().zip(&expected) {
+                    assert_eq!(leaf.get(k, &db).await.unwrap(), *v);
+                    assert_eq!(child.get(k, &db).await.unwrap(), *v);
+                }
+                assert_eq!(leaf.get_many(&keys, &db).await.unwrap(), expected);
+                assert_eq!(child.get_many(&keys, &db).await.unwrap(), expected);
+            }
+
+            // The applied chain leaves exactly the values the reads reported.
+            for (k, v) in keys.iter().zip(&expected) {
+                assert_eq!(db.get(k).await.unwrap(), *v);
+            }
+            db.destroy().await.unwrap();
+        }
     }
 
     /// Speculative reads binary-search a merkleized batch's diff, so every key of a multi-key
