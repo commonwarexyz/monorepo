@@ -219,7 +219,7 @@ where
         }
         let floor = self.floor(&*db);
         if let Some(parent) = self.parent.as_ref()
-            && let Some(value) = parent.read_value(key, db.bounds().end, floor)
+            && let Some(value) = parent.read_value(key, db.bounds().end, floor, &mut None)
         {
             return Ok(Some(value.clone()));
         }
@@ -254,10 +254,8 @@ where
         let mut results: Vec<Option<V::Value>> = Vec::with_capacity(keys.len());
         let mut db_indices = Vec::new();
         let mut db_keys = Vec::new();
-        let min_end = self
-            .parent
-            .as_ref()
-            .map(|parent| parent.read_min_end(db.bounds().end, floor));
+        let db_size = db.bounds().end;
+        let mut min_end = None;
 
         for (i, key) in keys.iter().enumerate() {
             let key = key.borrow();
@@ -268,10 +266,8 @@ where
             }
 
             // Check the parent's retained operation chunks.
-            if let (Some(parent), Some(min_end)) = (self.parent.as_ref(), min_end)
-                && let Some(value) = parent
-                    .chunks_above(min_end)
-                    .find_map(|(base, items)| lookup_active(base, items, key, floor))
+            if let Some(parent) = self.parent.as_ref()
+                && let Some(value) = parent.read_value(key, db_size, floor, &mut min_end)
             {
                 results.push(Some(value.clone()));
                 continue;
@@ -488,7 +484,10 @@ where
     }
 
     /// Yield the retained operation chunks whose end location exceeds `min_end`, newest first.
-    fn chunks_above(&self, min_end: u64) -> impl Iterator<Item = (u64, &[Operation<F, K, V>])> {
+    pub(super) fn chunks_above(
+        &self,
+        min_end: u64,
+    ) -> impl Iterator<Item = (u64, &[Operation<F, K, V>])> {
         self.chunks()
             .take_while(move |(base, items)| base + Widen::widen(items.len()) > min_end)
     }
@@ -508,7 +507,7 @@ where
     /// The walk stops at the first ancestor that is both unreachable and applied (the database
     /// holds that layer and every older one) and skips chunks entirely below `floor`. A reachable
     /// applied ancestor stays in the walk so its writes resolve from memory.
-    fn read_min_end(&self, db_size: Location<F>, floor: Location<F>) -> u64 {
+    pub(super) fn read_min_end(&self, db_size: Location<F>, floor: Location<F>) -> u64 {
         let mut reachable = iter::once_with(|| self.ancestors()).flatten();
         let mut min_end = *self.bounds.db.size;
         for state in &self.bounds.ancestors {
@@ -520,30 +519,29 @@ where
         min_end.max(*floor)
     }
 
-    /// Yield the operation chunks a read consults before a compatible database at `db_size`
-    /// operations, newest first: this batch's own, then each ancestor's that ends above
-    /// [`Self::read_min_end`]. Chunks that end at or below `floor` hold only operations below it
-    /// and are left out. This batch's own chunk ends above the bound unless it is empty, so it
-    /// comes first whenever any chunk is yielded.
-    pub(super) fn read_chunks(
+    /// The value set for `key`, at or above `floor`, in the operation chunks a read consults
+    /// before a compatible database at `db_size`: this batch's own, then each ancestor's that ends
+    /// above [`Self::read_min_end`], newest first.
+    ///
+    /// This batch's own chunk is searched before the ancestors are walked to find that bound, so a
+    /// key this batch sets costs no walk. `min_end` holds the bound once a read has computed it,
+    /// so reads that share it with the same `db_size` and `floor` walk at most once.
+    fn read_value(
         &self,
+        key: &K,
         db_size: Location<F>,
         floor: Location<F>,
-    ) -> impl Iterator<Item = (u64, &[Operation<F, K, V>])> {
-        self.chunks_above(self.read_min_end(db_size, floor))
-    }
-
-    /// The value set for `key` in the chunks of [`Self::read_chunks`], at or above `floor`.
-    ///
-    /// This batch's own chunk is searched before the ancestors are walked to find the bound for
-    /// the rest, so a key this batch sets costs no walk.
-    fn read_value(&self, key: &K, db_size: Location<F>, floor: Location<F>) -> Option<&V::Value> {
+        min_end: &mut Option<u64>,
+    ) -> Option<&V::Value> {
         let (base, items) = self
             .chunks()
             .next()
             .expect("a batch has its own operation chunk");
         lookup_active(base, items, key, floor).or_else(|| {
-            self.read_chunks(db_size, floor)
+            // This batch's own chunk ends above the bound unless it is empty, so it is the first
+            // chunk yielded, if any.
+            let bound = *min_end.get_or_insert_with(|| self.read_min_end(db_size, floor));
+            self.chunks_above(bound)
                 .skip(1)
                 .find_map(|(base, items)| lookup_active(base, items, key, floor))
         })
@@ -582,7 +580,7 @@ where
     {
         let db = self.bounds.compatible(db, db.commitment())?;
         let floor = self.bounds.inactivity_floor;
-        if let Some(value) = self.read_value(key, db.bounds().end, floor) {
+        if let Some(value) = self.read_value(key, db.bounds().end, floor, &mut None) {
             return Ok(Some(value.clone()));
         }
         db.get_from(key, floor).await
@@ -616,14 +614,12 @@ where
         let mut results: Vec<Option<V::Value>> = Vec::with_capacity(keys.len());
         let mut db_indices = Vec::new();
         let mut db_keys = Vec::new();
-        let min_end = self.read_min_end(db.bounds().end, floor);
+        let db_size = db.bounds().end;
+        let mut min_end = None;
 
         for (i, key) in keys.iter().enumerate() {
             let key = key.borrow();
-            if let Some(value) = self
-                .chunks_above(min_end)
-                .find_map(|(base, items)| lookup_active(base, items, key, floor))
-            {
+            if let Some(value) = self.read_value(key, db_size, floor, &mut min_end) {
                 results.push(Some(value.clone()));
                 continue;
             }

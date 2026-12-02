@@ -337,16 +337,16 @@ pub(super) mod tests {
         ];
 
         // The location of each key's set, from the operations of the batch that set it.
-        let record =
-            |locations: &mut Vec<Option<u64>>,
-             (start, ops): (Location<F>, Arc<Vec<Operation<F, Digest, V>>>)| {
-                for (offset, op) in ops.iter().enumerate() {
-                    if let Operation::Set(k, _) = op {
-                        let i = keys.iter().position(|candidate| candidate == k).unwrap();
-                        locations[i] = Some(*start + offset as u64);
-                    }
+        let record = |locations: &mut Vec<Option<u64>>,
+                      start: Location<F>,
+                      ops: &[Operation<F, Digest, V>]| {
+            for (offset, op) in ops.iter().enumerate() {
+                if let Operation::Set(k, _) = op {
+                    let i = keys.iter().position(|candidate| candidate == k).unwrap();
+                    locations[i] = Some(*start + offset as u64);
                 }
-            };
+            }
+        };
 
         // A floored leaf raises the floor to the second operation of the fourth batch, so that
         // batch's first set falls below it and its other sets do not.
@@ -373,7 +373,8 @@ pub(super) mod tests {
                 .merkleize(&db)
                 .await
                 .unwrap();
-            record(&mut locations, seed.operations());
+            let (start, ops) = seed.operations();
+            record(&mut locations, start, &ops);
             db = db.apply_batch(seed).await.unwrap();
 
             let mut held = Vec::new();
@@ -412,9 +413,10 @@ pub(super) mod tests {
                     _ => batch,
                 };
                 let batch = batch.merkleize(&db).await.unwrap();
-                record(&mut locations, batch.operations());
+                let (start, ops) = batch.operations();
+                record(&mut locations, start, &ops);
                 if floored && n == 4 {
-                    floor = Some(*batch.operations().0 + 1);
+                    floor = Some(*start + 1);
                 }
 
                 // A clone replaces the fourth batch, so the fifth is built on the clone. The clone
@@ -469,11 +471,8 @@ pub(super) mod tests {
                         (false, true, Oldest::Pending | Oldest::Applied) => ancestors,
                         (false, ..) => ancestors + 1,
                     };
-                    assert_eq!(
-                        leaf.read_chunks(db.bounds().end, leaf.bounds.inactivity_floor)
-                            .count(),
-                        expected_chunks
-                    );
+                    let min_end = leaf.read_min_end(db.bounds().end, leaf.bounds.inactivity_floor);
+                    assert_eq!(leaf.chunks_above(min_end).count(), expected_chunks);
                 }
                 let child = leaf.new_batch::<Sha256>();
                 for (k, v) in keys.iter().zip(&expected) {
