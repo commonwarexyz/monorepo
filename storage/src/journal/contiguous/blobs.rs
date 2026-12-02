@@ -732,7 +732,8 @@ impl<'a, B: RBlob> Replay<'a, B> {
         })
     }
 
-    /// Return whether the underlying blob has reached EOF.
+    /// Return whether the replay has read up to its end: the end of its range, or of the blob
+    /// if the blob is shorter.
     ///
     /// The replay buffer may still hold bytes after this becomes true.
     pub(super) const fn is_exhausted(&self) -> bool {
@@ -742,7 +743,7 @@ impl<'a, B: RBlob> Replay<'a, B> {
         }
     }
 
-    /// Ensure at least `n` logical bytes are buffered unless EOF is reached first.
+    /// Ensure at least `n` logical bytes are buffered unless the replay ends first.
     pub(super) async fn ensure(&mut self, n: usize) -> Result<bool, Error> {
         match &mut self.inner {
             ReplayInner::Paged(replay) => Ok(replay.ensure(n).await?),
@@ -814,7 +815,7 @@ impl<'a, B: RBlob> ViewReplay<'a, B> {
         })
     }
 
-    /// Return whether the source view has no more bytes to read.
+    /// Return whether the replay has read up to its end.
     const fn is_exhausted(&self) -> bool {
         self.exhausted
     }

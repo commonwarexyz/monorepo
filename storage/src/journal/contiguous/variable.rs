@@ -6167,14 +6167,14 @@ mod tests {
         executor.start(|context| async move {
             let cfg = Config {
                 partition: "replay-inconsistent-end".into(),
-                items_per_section: NZU64!(2),
+                items_per_section: NZU64!(3),
                 compression: None,
                 codec_config: (),
                 page_cache: CacheRef::new(SMALL_PAGE_SIZE, NZUsize!(16)),
                 write_buffer: NZUsize!(1024),
                 replay_buffer: NZUsize!(1024),
             };
-            let appended = (0..4)
+            let appended = (0..6)
                 .map(|i| FixedBytes::new([i as u8; 300]))
                 .collect::<Vec<_>>();
             let mut journal = Journal::<_, FixedBytes<300>>::init(context.child("j"), cfg)
@@ -6184,17 +6184,22 @@ mod tests {
             journal = journal.sync().await.unwrap();
 
             // Pair the real data with an offsets journal of the test's choosing. Frames are 302
-            // bytes and two fill a blob, so the consistent offsets are 0, 302, 0 and 302. A replay
-            // of position 0 ends where position 1 starts, and a replay of positions 1 and 2 ends
-            // where position 3 starts.
-            for (label, offsets, same_blob, across_blobs) in [
-                ("consistent", [0, 302, 0, 302], true, true),
-                ("same-blob", [0, 0, 0, 302], false, true),
-                ("across-blobs", [0, 302, 0, 0], true, false),
+            // bytes and three fill a blob, so the consistent offsets are 0, 302 and 604 in each
+            // blob. A replay of position 0 starts with its blob and ends where position 1 starts.
+            // A replay of position 1 starts 302 bytes into its blob and ends where position 2
+            // starts. A replay of positions 2 and 3 ends in the second blob, where position 4
+            // starts.
+            for (label, offsets, at_start, mid_blob, across_blobs) in [
+                ("consistent", [0, 302, 604, 0, 302, 604], true, true, true),
+                ("at_start", [0, 0, 604, 0, 302, 604], false, true, true),
+                // Position 2's offset lies past its blob's start, so only the comparison with
+                // position 1's offset rejects it.
+                ("mid_blob", [0, 302, 100, 0, 302, 604], true, false, true),
+                ("across_blobs", [0, 302, 604, 0, 0, 604], true, true, false),
             ] {
                 let offsets_cfg = fixed::Config {
                     partition: format!("replay-inconsistent-end-{label}"),
-                    items_per_blob: NZU64!(2),
+                    items_per_blob: NZU64!(3),
                     page_cache: CacheRef::new(SMALL_PAGE_SIZE, NZUsize!(16)),
                     write_buffer: NZUsize!(1024),
                     replay_buffer: NZUsize!(1024),
@@ -6210,15 +6215,17 @@ mod tests {
                 let (_, offsets) = offsets_journal.snapshot().await.unwrap();
                 let reader = Reader::<_, FixedBytes<300>> {
                     data: journal.0.blobs.reader(),
-                    bounds: 0..4,
+                    bounds: 0..6,
                     offsets,
-                    items_per_blob: NZU64!(2),
+                    items_per_blob: NZU64!(3),
                     codec_config: (),
                     compressed: false,
                     metrics: journal.0.metrics.clone(),
                 };
 
-                for (range, consistent) in [(0..1, same_blob), (1..3, across_blobs)] {
+                for (range, consistent) in
+                    [(0..1, at_start), (1..2, mid_blob), (2..4, across_blobs)]
+                {
                     let states = reader
                         .replay_states(range.clone(), NZUsize!(1024), ReadOptions::default())
                         .await;
