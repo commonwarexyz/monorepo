@@ -1029,7 +1029,7 @@ fn catch_up_callback_after_the_count_returns(catch_up: CatchUp) {
                 }
             }
         });
-        pool.idle().notify(&mailboxes);
+        pool.idle().notify(&mailboxes, || true);
         spin_until(
             || {
                 if reached.load(Ordering::SeqCst) {

@@ -597,13 +597,25 @@ impl Pool {
     /// leave insufficient room even in an empty destination.
     ///
     /// A lone runnable is taken only if a spawn queued it.
+    ///
+    /// Also reports whether `ready` and the victim's run queue were both
+    /// empty when read after the steal, as a steal of the only runnable its
+    /// victim held leaves them. The victim's owner can pop or queue between
+    /// the claim and those reads, so the report need not match what the
+    /// claim took.
     #[inline]
-    pub fn steal(&self, index: u32, start: usize, ready: &mut Ready) -> Option<Runnable> {
+    pub fn steal(&self, index: u32, start: usize, ready: &mut Ready) -> Option<(Runnable, bool)> {
         let workers = self.workers();
         (0..workers)
             .map(|offset| (start + offset) % workers)
             .filter(|&victim| victim != index as usize)
-            .find_map(|victim| self.queues[victim].steal_into(ready))
+            .find_map(|victim| {
+                let runnable = self.queues[victim].steal_into(ready)?;
+                Some((
+                    runnable,
+                    ready.is_empty() && self.queues[victim].is_drained(),
+                ))
+            })
     }
 
     /// Ask [`Idle::notify`] to wake a parked worker for a run queue's backlog
@@ -616,7 +628,39 @@ impl Pool {
         // the caller published before this fence: the run queue's new tail or
         // the return of the last search count.
         fence(Ordering::SeqCst);
-        self.idle.notify(&self.mailboxes);
+        self.idle.notify(&self.mailboxes, || true);
+    }
+
+    /// Hand on the search duty of the last returned count as [`Self::kick`]
+    /// does, but wake a parked worker only if the global queue or a run queue,
+    /// the returning worker's included, holds work that a woken worker could
+    /// take. The duty covers only such work. A push that saw the count skipped
+    /// its kick only for a backlog that a steal can take, a parked worker that
+    /// saw the count skipped its last look only at the run queues, and a
+    /// global push wakes a worker regardless of the count. A backlog popped or
+    /// claimed since needs no wake. A claim hands the oldest runnable it took
+    /// to its thief's next poll and moves the rest to the thief's run queue,
+    /// which the check also reads, and the thief holds a count of its own. The
+    /// check follows the fence: a push whose fence comes first has its tail
+    /// seen here, and one whose fence comes after sees the return and kicks
+    /// itself. Checked before the fence, both could miss each other and strand
+    /// the backlog. A take queues its share in the taker's run queue with
+    /// neither a kick nor a fence. The check reads the global queue's length
+    /// first so that it covers that share as a look does (see [`super::idle`]).
+    #[inline]
+    pub fn kick_for_work(&self) {
+        // Pairs with the fences in `Self::kick` and `Searcher::prepare_park`
+        // as the fence in `Self::kick` does.
+        fence(Ordering::SeqCst);
+        // Read the length before the run queues. A take stores the taker's
+        // run queue tail, then the length with Release, under the global
+        // lock, so a zero length read here with Acquire carries the tail of
+        // the share queued by the take that emptied the queue, and of every
+        // earlier take. Read after the run queues, a zero could follow a stale
+        // tail and miss that share. A nonzero length wakes a worker anyway.
+        self.idle.notify(&self.mailboxes, || {
+            self.has_global() || self.queues.iter().any(LocalQueue::is_stealable)
+        });
     }
 
     /// Whether a run queue other than worker `index`'s holds an unclaimed
@@ -1443,7 +1487,7 @@ pub mod tests {
         let (spawned, runnable) = task(&set);
         pool.enqueue_spawned(&mut zero, runnable);
         assert!(pool.has_stealable(1));
-        let stolen = pool
+        let (stolen, _) = pool
             .steal(1, 0, &mut one)
             .expect("the lone runnable is stolen");
         assert!(one.is_empty());

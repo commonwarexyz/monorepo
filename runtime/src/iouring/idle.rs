@@ -72,7 +72,13 @@
 //! A worker returns its count before it runs user code: before every poll, the
 //! root's included, before every nonempty batch of callbacks, and whenever it
 //! goes round its loop again without parking. The last count returned this way
-//! hands the duty on. It fences and wakes a parked worker, as a kick does.
+//! hands the duty on. It fences and wakes a parked worker, as a kick does,
+//! unless its search's steal appeared to take the only runnable its victim
+//! held, with its own run queue and the victim's both empty when read after
+//! the steal. Such a return wakes one only if it then finds a global runnable
+//! or a stealable backlog in some run queue, its own included, which is all a
+//! woken worker could take (see
+//! [`Pool::kick_for_work`](super::pool::Pool::kick_for_work)).
 //!
 //! A parking worker publishes its idle bit, returns its count without handing
 //! it on, fences, and looks once more. A global runnable sends it back to work.
@@ -83,11 +89,11 @@
 //!
 //! A held count makes the parking worker wait without reading the other run
 //! queues, since that count's last return will find a backlog or wake a parked
-//! worker, this one included. Otherwise a stealable backlog in another run
-//! queue sends it to search. A thief whose claim holds room in the parking
-//! worker's run queue holds a count, so that wait covers it as well. Every exit
-//! of the drive loop, unwinding included, withdraws a live publication and
-//! returns a held count before the worker destroys its root.
+//! worker, this one included, if any backlog remains. Otherwise a stealable
+//! backlog in another run queue sends it to search. A thief whose claim holds
+//! room in the parking worker's run queue holds a count, so that wait covers it
+//! as well. Every exit of the drive loop, unwinding included, withdraws a live
+//! publication and returns a held count before the worker destroys its root.
 //!
 //! ```text
 //! push or kick                           parking worker i
@@ -121,7 +127,9 @@
 //! A take queues its share without a kick. A look that reads the length the
 //! take left, or a later one, sees the share. A worker that parked on a zero
 //! from before the push that filled the queue was seen by that push, and that
-//! push wakes a worker for it.
+//! push wakes a worker for it. A last return that checks for work reads the
+//! length before the run queues for the same reason, so a zero it reads
+//! carries the tail of the share queued by the take that left it.
 //!
 //! A notification that arrives before the worker arms its wait moves the
 //! sequence the wait compares against, so the wait returns at once. A claimed
@@ -199,11 +207,15 @@ impl Idle {
         }
     }
 
-    /// Wake a parked worker for a run queue's backlog, unless a worker holding
-    /// or reserving a search count will find it or hand the duty on. The caller
-    /// has fenced after publishing work or returning the last search count.
-    /// `mailboxes` are the pool's, in worker order.
-    pub fn notify(&self, mailboxes: &[Arc<Mailbox>]) {
+    /// Wake a parked worker for a run queue's backlog if `has_work` reports
+    /// work a woken worker could take, unless a worker holding or reserving a
+    /// search count will find it or hand the duty on.
+    ///
+    /// The caller has fenced after publishing work or returning the last search
+    /// count. `has_work` is called after that fence, and only once no count is
+    /// held and a worker is published idle, so it costs nothing when no wake
+    /// could follow. `mailboxes` are the pool's, in worker order.
+    pub fn notify(&self, mailboxes: &[Arc<Mailbox>], has_work: impl Fn() -> bool) {
         loop {
             // A worker holding a count either finds the backlog or hands the
             // duty on when it returns the last count. The caller's fence
@@ -215,9 +227,10 @@ impl Idle {
                 return;
             }
 
-            // With no worker published idle, there is nobody to wake.
+            // With no worker published idle, there is nobody to wake, and
+            // without work, nothing to wake one for.
             let idle = self.set.load(Ordering::Relaxed);
-            if idle == 0 {
+            if idle == 0 || !has_work() {
                 return;
             }
 
@@ -431,6 +444,10 @@ pub struct Searcher<'a> {
     published: bool,
     /// Whether the worker holds a search count.
     searching: bool,
+    /// Whether this worker's run queue and its last victim's were both empty
+    /// when read after its last steal, so its last count return wakes a
+    /// parked worker only for work that remains.
+    took_last: bool,
     /// State of the xorshift generator that picks where each search starts.
     rng: u32,
 }
@@ -446,6 +463,7 @@ impl<'a> Searcher<'a> {
             index,
             published: false,
             searching: false,
+            took_last: false,
             // Zero is the generator's fixed point.
             rng: index + 1,
         }
@@ -479,7 +497,9 @@ impl<'a> Searcher<'a> {
         // Scan the other run queues from `start` and steal from the first
         // backlog found.
         let start = self.rng as usize % pool.workers();
-        pool.steal(self.index, start, ready)
+        let (runnable, took_last) = pool.steal(self.index, start, ready)?;
+        self.took_last |= took_last;
+        Some(runnable)
     }
 
     /// Take a search count unless the total is already at least half the
@@ -514,7 +534,8 @@ impl<'a> Searcher<'a> {
     /// Return the held search count. Panics if the worker is still published.
     /// The caller holds exactly one count. A worker returning the last count
     /// was the one other workers relied on to find what they kicked, so it
-    /// fences and wakes a parked worker to carry on the search.
+    /// fences and wakes a parked worker to carry on the search, after a steal
+    /// that emptied its victim only if work remains.
     #[inline(never)]
     fn end_search(&mut self) {
         // A published worker returns its count in its park. That park's last
@@ -526,22 +547,35 @@ impl<'a> Searcher<'a> {
         );
 
         self.searching = false;
+        let took_last = mem::take(&mut self.took_last);
         let pool = self.pool;
 
         // Release publishes a successful steal's claim release and destination
         // tail before this worker can enter user code. Every count modification
         // is an RMW, so a later last return reads this release sequence and its
         // following fence acquires both queue updates. That fence can be in
-        // `Pool::kick`, `Idle::undo_claim`, or `Searcher::prepare_park`. If
-        // this is the last return, both updates already precede the kick's
-        // fence in this thread.
+        // `Pool::kick`, `Pool::kick_for_work`, `Idle::undo_claim`, or
+        // `Searcher::prepare_park`. `Pool::kick_for_work` reads the queues
+        // itself after it, so a finished thief's released claim never shows it
+        // a stale gap. If this is the last return, both updates already precede
+        // the kick's fence in this thread.
         if pool.idle().searching.fetch_sub(1, Ordering::Release) == 1 {
             #[cfg(test)]
             tests::at_wake_point(tests::WakePoint::LastSearchReturn);
 
             // That was the last count, so wake a parked worker, if any, to carry
-            // on the search.
-            pool.kick();
+            // on the search. After a steal that emptied its victim, such as a
+            // lone spawn's, a parked worker woken for nothing would only search
+            // and park again, so the wake waits for work that remains. Other
+            // returns wake one regardless, since more work tends to follow a
+            // backlog. The report of an emptied victim comes from reads after
+            // the steal, which only pick between two wakes that both keep the
+            // duty.
+            if took_last {
+                pool.kick_for_work();
+            } else {
+                pool.kick();
+            }
         }
     }
 
@@ -976,6 +1010,120 @@ pub mod tests {
         // Only worker one polls the task.
         stolen.discard();
         first.clear();
+    }
+
+    /// The last count returned after a steal that took the only runnable its
+    /// victim held wakes a parked worker only if work remains, while one
+    /// returned after a steal that left a backlog behind wakes one regardless.
+    ///
+    /// Worker one steals from worker zero, a lone spawn or the older of two
+    /// woken tasks, while worker zero runs what is left and parks on worker
+    /// one's count, with nothing queued anywhere when the count returns.
+    #[test]
+    fn test_last_return_after_an_emptying_steal_wakes_only_for_work() {
+        for (queued, wakes) in [(1, 0), (2, 1)] {
+            let pool = pool(2);
+            let set = Tasks::new(2);
+            let (mut zero, mut one) = (ready(&pool, 0), ready(&pool, 1));
+            let (mut a, mut b) = (Searcher::new(&pool, 0), Searcher::new(&pool, 1));
+            let mut tasks = Vec::new();
+
+            // Worker zero queues a lone spawn, which a steal may take, or two
+            // woken tasks.
+            for _ in 0..queued {
+                let (task, runnable) = task(&set);
+
+                if queued == 1 {
+                    pool.enqueue_spawned(&mut zero, runnable);
+                } else {
+                    pool.enqueue(&mut zero, runnable);
+                }
+
+                tasks.push(task);
+            }
+
+            // Worker one steals the oldest for its next poll. The second of
+            // two stays with worker zero, which runs it.
+            let stolen = b.search(&mut one).expect("worker one steals");
+            assert_eq!(task_of(&stolen).as_ptr(), tasks[0].as_ptr());
+            assert!(one.is_empty());
+            assert_eq!(zero.len(), queued - 1);
+
+            while let Some(runnable) = zero.pop() {
+                runnable.discard();
+            }
+
+            // Worker zero parks on worker one's count.
+            assert!(b.searching);
+            assert!(!a.searched(&mut zero));
+            assert!(!a.looked(&mut zero));
+
+            // Worker one returns its count before its poll. Only the return
+            // after a steal that left a backlog wakes worker zero.
+            let mailbox = pool.mailbox(0);
+            let before = notifications(&mailbox.unparker);
+            b.leave_search();
+            assert_eq!(
+                notifications(&mailbox.unparker),
+                before + wakes,
+                "a last return after stealing one of {queued}"
+            );
+            a.finish_park();
+            assert!(a.search(&mut zero).is_none());
+            a.leave_search();
+            assert_eq!(pool.idle().search_count(), 0);
+
+            stolen.discard();
+
+            for task in tasks {
+                task.clear();
+            }
+        }
+    }
+
+    /// The last count returned after a steal that took the only runnable its
+    /// victim held wakes a parked worker for a lone spawn queued on that victim
+    /// since, which kicks no one by itself.
+    ///
+    /// Worker two parks with nothing queued, worker one steals worker zero's
+    /// lone spawn, and worker zero, still busy, then spawns another while
+    /// worker one holds its count.
+    #[test]
+    fn test_last_return_after_an_emptying_steal_wakes_for_a_new_lone_spawn() {
+        let pool = pool(3);
+        let set = Tasks::new(3);
+        let (mut zero, mut one, mut two) = (ready(&pool, 0), ready(&pool, 1), ready(&pool, 2));
+        let (mut b, mut c) = (Searcher::new(&pool, 1), Searcher::new(&pool, 2));
+        assert_eq!(c.prepare_park(&two), Park::Wait);
+
+        // Worker one steals worker zero's lone spawn for its next poll.
+        let (first, runnable) = task(&set);
+        pool.enqueue_spawned(&mut zero, runnable);
+        let stolen = b.search(&mut one).expect("worker one steals");
+        assert_eq!(task_of(&stolen).as_ptr(), first.as_ptr());
+        assert!(one.is_empty());
+        assert!(zero.is_empty());
+
+        // Worker zero spawns another lone task, which wakes no one.
+        let mailbox = pool.mailbox(2);
+        let (second, runnable) = task(&set);
+        pool.enqueue_spawned(&mut zero, runnable);
+        assert_eq!(notifications(&mailbox.unparker), 0);
+
+        // Worker one returns the last count before its poll, which finds the
+        // new spawn and wakes worker two, which steals it.
+        b.leave_search();
+        assert_eq!(notifications(&mailbox.unparker), 1);
+        c.finish_park();
+        let taken = c.search(&mut two).expect("worker two steals");
+        assert_eq!(task_of(&taken).as_ptr(), second.as_ptr());
+        c.leave_search();
+        assert_eq!(pool.idle().search_count(), 0);
+
+        stolen.discard();
+        taken.discard();
+        first.clear();
+        second.clear();
     }
 
     /// A push into the global queue claims the lowest published worker, and
@@ -1722,7 +1870,7 @@ mod loom_tests {
     };
     use crate::iouring::{
         park::Parker,
-        pool::{Pool, tests::pool},
+        pool::{BUSY_SHARE, Pool, tests::pool},
         task::{AfterPoll, Runnable, Task, tests::refs},
         tasks::Tasks,
     };
@@ -1954,8 +2102,7 @@ mod loom_tests {
                     let mut ready = pool.queue(1).owner();
                     let mut searcher = Searcher::new(&pool, 1);
                     searcher.searching = true;
-                    let stolen = pool.steal(1, 0, &mut ready);
-                    let stolen = stolen.expect("the backlog is stolen");
+                    let (stolen, _) = pool.steal(1, 0, &mut ready).expect("the backlog is stolen");
                     searcher.leave_search();
                     stolen.discard();
                     ready.discard();
@@ -2104,6 +2251,184 @@ mod loom_tests {
             run_queued(&pool, &set, &mut owner, &runs);
             first.join().unwrap();
             last.join().unwrap();
+            check_done(&pool, &runs, &owner, tasks);
+        });
+    }
+
+    /// A run queue's backlog races the last return of a search count after a
+    /// steal that emptied its victim, which wakes a parked worker only if it
+    /// then finds work a woken worker could take.
+    ///
+    /// Worker one holds the only count, from such a steal, and returns it.
+    /// Worker zero queues two runnables, whose kick skips the wake while it
+    /// sees that count, and then blocks as in a long poll until one of them has
+    /// run on worker two, which searches, parks and retries as the drive loop
+    /// does. Worker two's last look also skips the run queues while it sees the
+    /// count. Either the push's fence precedes the return's, and the return's
+    /// check sees the backlog, or the push sees the return and kicks itself. A
+    /// check made before the return's fence can miss the backlog while both the
+    /// kick and the look still see the count, which leaves worker two parked
+    /// and worker zero blocked, and loom reports the deadlock.
+    #[test]
+    fn test_backlog_racing_the_gated_last_search_return() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(3);
+        builder.check(|| {
+            let (pool, parker) = pool_with_parker(3, 2);
+            let pool = Arc::new(pool);
+            let set = Arc::new(Tasks::new(1));
+            let runs = Runs::new(2);
+
+            // Worker one's search emptied its victim, and it still holds its
+            // count.
+            pool.idle().searching.store(1, Ordering::Relaxed);
+            let returning = thread::spawn({
+                let pool = pool.clone();
+                move || {
+                    let mut searcher = Searcher::new(&pool, 1);
+                    searcher.searching = true;
+                    searcher.took_last = true;
+                    searcher.leave_search();
+                }
+            });
+
+            let parking = thread::spawn({
+                let (pool, set, runs) = (pool.clone(), set.clone(), runs.clone());
+                move || {
+                    let mut searcher = Searcher::new(&pool, 2);
+                    search_until_done(&pool, &set, &mut searcher, &parker, 2, &runs);
+                }
+            });
+
+            let mut owner = pool.queue(0).owner();
+            let tasks = enqueue_runs(&pool, &set, &mut owner, &runs, 0..2);
+            runs.wait(1);
+            run_queued(&pool, &set, &mut owner, &runs);
+            returning.join().unwrap();
+            parking.join().unwrap();
+            check_done(&pool, &runs, &owner, tasks);
+        });
+    }
+
+    /// Takes from the global queue race the last return of a search count after
+    /// a steal that emptied its victim.
+    ///
+    /// Worker zero holds one runnable of its own, and three wait in the global
+    /// queue. Worker one returns the count it kept from such a steal. Worker
+    /// two, which holds a count from a search that found nothing, looks once
+    /// more, then takes, searches, parks and retries as the drive loop does.
+    /// Worker zero takes with a busy share of 1, as a worker at a global queue
+    /// interval of 1 does, polls what it took and takes again, then blocks as
+    /// in a long poll until a runnable has run elsewhere. Its first take queues
+    /// one runnable behind its own without a kick, and its second can empty the
+    /// global queue, so the return's check sees that backlog only by reading
+    /// the global queue's length before the run queues. Read in the other
+    /// order, the check can miss both, which leaves worker two parked and
+    /// worker zero blocked, and loom reports the deadlock.
+    #[test]
+    fn test_takes_racing_the_gated_last_search_return() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(2);
+        builder.check(|| {
+            let (pool, parker) = pool_with_parker(3, 2);
+            let pool = Arc::new(pool);
+            let set = Arc::new(Tasks::new(1));
+            let runs = Runs::new(4);
+            let mut owner = pool.queue(0).owner();
+            let mut tasks = enqueue_runs(&pool, &set, &mut owner, &runs, 0..1);
+
+            // Worker one stole a lone runnable and worker two found nothing,
+            // and both still hold their counts.
+            pool.idle().searching.store(2, Ordering::Relaxed);
+
+            // The other three tasks wait in the global queue.
+            for index in 1..4 {
+                let runs = runs.clone();
+                let future = std::future::poll_fn(move |_| {
+                    runs.each[index].fetch_add(1, Ordering::Relaxed);
+                    *runs.all.lock().unwrap() += 1;
+                    runs.ran.notify_all();
+                    std::task::Poll::Ready(())
+                });
+
+                let (task, runnable) = Task::new(future, &set, Arc::downgrade(&pool));
+                assert!(set.insert(task.clone()).is_ok());
+                assert!(pool.push(runnable).is_ok());
+                tasks.push(task);
+            }
+
+            let returning = thread::spawn({
+                let pool = pool.clone();
+                move || {
+                    let mut searcher = Searcher::new(&pool, 1);
+                    searcher.searching = true;
+                    searcher.took_last = true;
+                    searcher.leave_search();
+                }
+            });
+
+            let parking = thread::spawn({
+                let (pool, set, runs) = (pool.clone(), set.clone(), runs.clone());
+                move || {
+                    let mut ready = pool.queue(2).owner();
+                    let mut searcher = Searcher::new(&pool, 2);
+                    searcher.searching = true;
+                    let seen = parker.observe();
+
+                    match searcher.publish_and_look(&mut ready) {
+                        Look::Wait => {
+                            parker.park(seen, None);
+                            searcher.finish_park();
+                        }
+                        Look::Run => searcher.leave_search(),
+                        Look::Stole(runnable) => {
+                            let stolen = Some(runnable);
+                            run_taken(&pool, &set, &mut searcher, stolen, &mut ready, &runs);
+                        }
+                    }
+
+                    while runs.total() < runs.each.len() {
+                        let seen = parker.observe();
+
+                        if let Some(runnable) = pool.take(&mut ready, BUSY_SHARE) {
+                            let taken = Some(runnable);
+                            run_taken(&pool, &set, &mut searcher, taken, &mut ready, &runs);
+                            continue;
+                        }
+
+                        let (run, stolen) = search_then_look(&mut searcher, &mut ready);
+
+                        if run {
+                            run_taken(&pool, &set, &mut searcher, stolen, &mut ready, &runs);
+                            continue;
+                        }
+
+                        if runs.total() < runs.each.len() {
+                            parker.park(seen, None);
+                        }
+
+                        searcher.finish_park();
+                    }
+                }
+            });
+
+            // The owner waits for one run elsewhere beyond its own.
+            let mut needed = 1;
+            if let Some(runnable) = pool.take(&mut owner, 1) {
+                run_one(&pool, &set, runnable, &runs);
+                needed += 1;
+            }
+
+            let second = pool.take(&mut owner, 1);
+            runs.wait(needed);
+
+            if let Some(runnable) = second {
+                run_one(&pool, &set, runnable, &runs);
+            }
+
+            run_queued(&pool, &set, &mut owner, &runs);
+            returning.join().unwrap();
+            parking.join().unwrap();
             check_done(&pool, &runs, &owner, tasks);
         });
     }
