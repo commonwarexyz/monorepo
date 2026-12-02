@@ -12,8 +12,11 @@
 //! past state of the structure rather than its current state.
 
 use crate::merkle::{
-    Bagging, Error, Family, Location, Position, Proof, RangePlan, hasher::Hasher,
-    multi_proof_positions, proof::Blueprint, storage::Storage,
+    Bagging, Error, Family, Location, Position, Proof, RangePlan,
+    hasher::Hasher,
+    multi_proof_positions,
+    proof::{Blueprint, LeafBytes},
+    storage::Storage,
 };
 use ahash::AHashMap;
 use commonware_cryptography::Digest;
@@ -59,6 +62,21 @@ impl<F: Family, D: Digest> ProofStore<F, D> {
     where
         H: Hasher<F, Digest = D>,
         E: AsRef<[u8]>,
+    {
+        Self::new_leaves(hasher, proof, start_loc, elements, root)
+    }
+
+    /// Like [`Self::new`], accepting any [`LeafBytes`] elements.
+    pub(crate) fn new_leaves<H, E>(
+        hasher: &H,
+        proof: &Proof<F, D>,
+        start_loc: Location<F>,
+        elements: impl IntoIterator<Item = E, IntoIter: ExactSizeIterator>,
+        root: &D,
+    ) -> Result<Self, Error<F>>
+    where
+        H: Hasher<F, Digest = D>,
+        E: LeafBytes,
     {
         let bagging = hasher.root_bagging();
         let (digests, elements_len) =
