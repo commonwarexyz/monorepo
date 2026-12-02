@@ -150,12 +150,15 @@
 //! - A region backed up front with `Commit::Populate` or `Commit::Lock` keeps every page and
 //!   gives nothing back. So does any region once the kernel refuses to take pages back, as it does
 //!   for memory the program has locked, for example with `mlockall`.
-//! - A fork copies the allocator as it is at that moment and tells it nothing. In the child of a
-//!   program with other threads, the heaps of those threads stay taken. If one of them was
-//!   giving pages back to the operating system just then, the child gives none back from then
-//!   on, [`Bcmalloc::trim`] waits for a moment and does nothing, and a request for chunks that
-//!   fails may wait without end for the chunks that thread held. A child that calls `exec`
-//!   right away, as most do, is not affected.
+//! - A fork copies the allocator as it is at that moment. The global allocator makes sure that
+//!   no thread is giving pages back just then, so the child gives memory back and allocates as
+//!   its parent does. What stays behind are the heaps of the parent's other threads, which the
+//!   child has no thread for: they and the blocks in their caches stay taken, a fixed amount
+//!   that the child cannot use. A [`Region`] that a program maps itself is not watched: a
+//!   child forked while one of its threads was in a purge pass gives no memory back from then
+//!   on, and a request for chunks that fails there may wait without end. A child that calls
+//!   `exec` right away, as most do, is not affected either way. A fork from a signal handler
+//!   that interrupted the allocator is not supported.
 //! - It builds for 64-bit Linux and macOS. Other Unix systems are untested, and other systems,
 //!   Windows among them, are refused at compile time.
 //! - The `bcmalloc-allocator-api` feature needs Rust 1.100, where the standard library's

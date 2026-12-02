@@ -51,6 +51,60 @@ use core::{
     ptr::{self, NonNull},
 };
 
+/// The regions of every allocator of this process, newest first, which a fork pauses.
+static AT_FORK: AtomicPtr<Region<'static>> = AtomicPtr::new(ptr::null_mut());
+
+/// The newest of the regions whose purge lock the handler before a fork took, for the handlers
+/// after it. A region that is created during the fork is not one of them.
+static PAUSED: AtomicPtr<Region<'static>> = AtomicPtr::new(ptr::null_mut());
+
+/// Runs `act` on the regions from `first` to the oldest.
+fn each_region(first: *mut Region<'static>, act: fn(&Region<'static>)) {
+    let mut next = first;
+    // SAFETY: the list holds the regions of leaked mappings, which live as long as the program.
+    while let Some(region) = unsafe { next.as_ref() } {
+        act(region);
+        next = region.next_at_fork().load(Ordering::Acquire);
+    }
+}
+
+/// Runs before a fork, in the thread that forks. It waits for the purge passes that are running
+/// and keeps new ones from starting, so that the child, which has none of the other threads,
+/// does not inherit a purge lock that nobody gives back or chunks that a pass was holding.
+///
+/// The turn to commit memory is not taken here. The child takes over a turn that a thread of
+/// its parent had, because the turn names its process, and a thread that held the turn through
+/// the fork would wait for itself if a fork handler of the program allocated.
+extern "C" fn before_fork() {
+    let first = AT_FORK.load(Ordering::Acquire);
+    PAUSED.store(first, Ordering::Relaxed);
+    each_region(first, Region::pause_purging);
+}
+
+/// Runs after a fork, in the parent and in the child, and lets purge passes run again.
+extern "C" fn after_fork() {
+    each_region(PAUSED.load(Ordering::Relaxed), Region::resume_purging);
+}
+
+/// Has every fork of this process find `region` with no purge pass running. The first region
+/// of the process registers the handlers, which reach the later ones through the list.
+fn pause_at_forks(region: &'static Region<'static>) {
+    let mut first = AT_FORK.load(Ordering::Acquire);
+    loop {
+        region.next_at_fork().store(first, Ordering::Release);
+        let this = ptr::from_ref(region).cast_mut();
+        match AT_FORK.compare_exchange_weak(first, this, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(now) => first = now,
+        }
+    }
+    if first.is_null() {
+        // SAFETY: the handlers are plain functions that only touch leaked regions. If the
+        // system has no room for them, forks go on as they did without.
+        unsafe { libc::pthread_atfork(Some(before_fork), Some(after_fork), Some(after_fork)) };
+    }
+}
+
 /// How many spare heaps the region has for threads without a heap of their own, per online CPU.
 /// With one per CPU, the threads that run at once often found every spare held and had to yield,
 /// and 64 threads on 32 CPUs allocated six times slower than with four.
@@ -548,7 +602,11 @@ impl Bcmalloc {
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 ) {
-                    Ok(_) => Some(mapping.leak()),
+                    Ok(_) => {
+                        let region = mapping.leak();
+                        pause_at_forks(region);
+                        Some(region)
+                    }
                     // Another thread got there first. Our mapping has no users, so dropping it
                     // unmaps it.
                     Err(existing) => {
@@ -931,6 +989,29 @@ mod tests {
         assert!(stats.committed <= stats.capacity);
         // SAFETY: the block is live and freed once.
         unsafe { allocator.free_unsized(block) };
+    }
+
+    #[test]
+    fn a_fork_finds_no_purge_pass_running_and_does_not_stop_allocation() {
+        let allocator = instance();
+        let block = NonNull::new(allocator.malloc(16)).unwrap();
+        let region = allocator.existing().unwrap();
+        before_fork();
+        // What the process is like while it is copied: no pass can start, which maintenance
+        // reports by asking to be called again.
+        assert!(region.maintain(), "a pass ran during a fork");
+        // Memory that was never used can still be committed and handed out, as a fork handler
+        // of the program may need.
+        let more = NonNull::new(allocator.malloc(8 << 20)).expect("allocation waited for a fork");
+        after_fork();
+        // SAFETY: the blocks are live and freed once.
+        unsafe {
+            allocator.free_unsized(more);
+            allocator.free_unsized(block);
+        }
+        allocator.flush_thread();
+        allocator.trim();
+        assert!(!region.maintain(), "the purge lock was not given back");
     }
 
     #[test]

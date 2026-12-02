@@ -24,6 +24,8 @@
 //! A [`Region`] is the shared, thread-safe half of the allocator. Threads take a [`Heap`] from it
 //! to allocate. A [`Mapping`] owns the memory behind a region and unmaps it on drop.
 
+#[cfg(not(feature = "loom"))]
+use crate::bcmalloc::sync::AtomicPtr;
 use crate::bcmalloc::{
     cache::CacheLine,
     chunks::{CHUNK_SHIFT, CHUNK_SIZE, Chunks, Shape, WORD},
@@ -189,6 +191,10 @@ pub struct Region<'a> {
     purge_inline: bool,
     clock: Clock,
     occupancy: Occupancy,
+    /// The next of the regions that the global allocator pauses around a fork, if this region is
+    /// one of them.
+    #[cfg(not(feature = "loom"))]
+    next_at_fork: AtomicPtr<Region<'static>>,
     #[cfg(feature = "bcmalloc-metrics")]
     counters: crate::bcmalloc::metrics::RegionCounters,
     _storage: PhantomData<&'a [HeapData]>,
@@ -346,6 +352,8 @@ impl<'a> Region<'a> {
                 _line: [],
                 chunks: AtomicUsize::new(0),
             },
+            #[cfg(not(feature = "loom"))]
+            next_at_fork: AtomicPtr::new(ptr::null_mut()),
             #[cfg(feature = "bcmalloc-metrics")]
             counters: crate::bcmalloc::metrics::RegionCounters::new(),
             _storage: PhantomData,
@@ -935,6 +943,30 @@ impl<'a> Region<'a> {
             }
         }
         None
+    }
+
+    /// Waits for the purge pass that is running, if one is, and keeps the purge lock until
+    /// [`resume_purging`](Self::resume_purging). A process that is copied meanwhile, by a fork,
+    /// has a region in which no pass holds chunks, so its copy can purge and never waits for
+    /// chunks that a thread it does not have was holding. Nothing that allocates waits for the
+    /// lock, so the caller may allocate while it holds it.
+    #[cfg(not(feature = "loom"))]
+    pub(crate) fn pause_purging(&self) {
+        while self.clock.purging.swap(true, Ordering::Acquire) {
+            yield_now();
+        }
+    }
+
+    /// Gives back the purge lock that [`pause_purging`](Self::pause_purging) took.
+    #[cfg(not(feature = "loom"))]
+    pub(crate) fn resume_purging(&self) {
+        self.clock.purging.store(false, Ordering::Release);
+    }
+
+    /// The link to the next of the regions that the global allocator pauses around a fork.
+    #[cfg(not(feature = "loom"))]
+    pub(crate) const fn next_at_fork(&self) -> &AtomicPtr<Region<'static>> {
+        &self.next_at_fork
     }
 
     /// Whether a claim that just failed, and read the hold count as `holds` before it tried, was
