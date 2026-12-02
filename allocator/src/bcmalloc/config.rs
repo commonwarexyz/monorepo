@@ -19,6 +19,22 @@ pub enum Commit {
     Lock,
 }
 
+/// Who gives idle memory back to the operating system.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Purge {
+    /// Threads that allocate run the purge clock from their slower operations, a bounded amount
+    /// of work at a time. Nothing else is needed, and a program that stops allocating keeps what
+    /// it freed until it calls [`Bcmalloc::maintain`](crate::bcmalloc::Bcmalloc::maintain) or
+    /// [`Bcmalloc::trim`](crate::bcmalloc::Bcmalloc::trim).
+    #[default]
+    Inline,
+    /// Threads that allocate never give memory back. The program calls
+    /// [`Bcmalloc::maintain`](crate::bcmalloc::Bcmalloc::maintain) from a thread or a task of its
+    /// own instead, as TCMalloc and jemalloc run their release from a background thread, so that
+    /// no allocation ever waits for the kernel to unmap pages.
+    Manual,
+}
+
 /// Region settings. Every method is `const`, so a configuration can sit in a `static`.
 ///
 /// ```
@@ -35,11 +51,12 @@ pub struct Config {
     huge_pages: bool,
     numa: bool,
     commit: Commit,
+    purge: Purge,
 }
 
 impl Config {
-    /// The defaults are 64 GiB of address space, 4096 heaps, lazy commit, and transparent huge
-    /// pages on Linux.
+    /// The defaults are 64 GiB of address space, 4096 heaps, lazy commit, idle memory given back
+    /// by the threads that allocate, and transparent huge pages on Linux.
     pub const fn new() -> Self {
         Self {
             capacity: 64 << 30,
@@ -47,6 +64,7 @@ impl Config {
             huge_pages: cfg!(target_os = "linux"),
             numa: true,
             commit: Commit::Lazy,
+            purge: Purge::Inline,
         }
     }
 
@@ -102,6 +120,13 @@ impl Config {
         self
     }
 
+    /// Sets who gives idle memory back to the operating system.
+    #[must_use]
+    pub const fn purge(mut self, purge: Purge) -> Self {
+        self.purge = purge;
+        self
+    }
+
     /// The configured region size in bytes.
     pub const fn capacity_bytes(&self) -> usize {
         self.capacity
@@ -122,6 +147,10 @@ impl Config {
 
     pub(crate) const fn commit_mode(&self) -> Commit {
         self.commit
+    }
+
+    pub(crate) const fn purge_mode(&self) -> Purge {
+        self.purge
     }
 }
 

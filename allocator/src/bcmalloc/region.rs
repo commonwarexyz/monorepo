@@ -26,8 +26,8 @@
 
 use crate::bcmalloc::{
     cache::CacheLine,
-    chunks::{CHUNK_SHIFT, CHUNK_SIZE, Chunks},
-    config::{Commit, Config},
+    chunks::{CHUNK_SHIFT, CHUNK_SIZE, Chunks, WORD},
+    config::{Commit, Config, Purge},
     heap::{Heap, HeapData},
     size_class::{BIN_SLOTS, Class, Request, classify},
     slab::{Block, Slab},
@@ -45,6 +45,12 @@ use core::{
 /// How often the purge clock ticks, in milliseconds, and how long free chunks must have gone
 /// unused before they go back to the OS.
 const PURGE_INTERVAL_MS: u64 = 10;
+
+/// How long a purge pass that an allocating thread runs may take, in nanoseconds, before it
+/// leaves the rest to the next tick. The thread was on its way to allocate, so the pass is kept
+/// to a tenth of the interval. PartitionAlloc bounds its periodic reclaim the same way, at 2 ms
+/// a round. A pass from [`Region::maintain`] or [`Region::trim`] has no such bound.
+const PASS_BUDGET_NS: u64 = 1_000_000;
 
 /// The alignment of the managed memory: one bitmap word of 64 chunks, 4 MiB. Every word then covers
 /// two whole huge pages, and every slab, which is at most 8 chunks, starts on a multiple of its
@@ -66,7 +72,8 @@ pub(crate) const HUGE_PAGE_CHUNKS: usize = (2 << 20) / CHUNK_SIZE;
 const SPARE_SPINS: u32 = 16;
 
 /// How many times a claim that a purge pass may have beaten looks again, pausing between the
-/// looks, before it yields to other threads on every further look.
+/// looks, before it yields to other threads on every further look. A pass holds the chunks of
+/// one bitmap word at a time, for as long as the kernel takes to unmap them.
 const PURGE_SPINS: u32 = 16;
 
 /// How many times a trim yields to the pass that holds the purge lock before it leaves the free
@@ -138,6 +145,8 @@ pub struct Region<'a> {
     /// How many of the slots that [`Region::heap`] hands out are not held. A claim takes one
     /// before it looks for the slot, and giving a heap up returns it.
     vacant: AtomicUsize,
+    /// Whether allocating threads run the purge clock. See [`Purge`].
+    purge_inline: bool,
     clock: Clock,
     occupancy: Occupancy,
     #[cfg(feature = "bcmalloc-metrics")]
@@ -154,13 +163,8 @@ struct Clock {
     next_purge: AtomicU64,
     /// Whether any free chunk may still be waiting to be purged or to age towards it.
     aging: AtomicBool,
-    /// Held by the one purge pass or trim that is giving pages back.
+    /// Held by the one purge pass that is giving pages back, whoever started it.
     purging: AtomicBool,
-    /// How many purge passes and trims are holding free chunks right now, which makes the chunks
-    /// look allocated to everyone else.
-    purges_active: AtomicUsize,
-    /// How many purge passes and trims have finished.
-    purges_done: AtomicUsize,
     /// Set when the region keeps every page it has backed: from the start in a region backed up
     /// front, and from the first time the kernel refuses to take pages back, as it does for pages
     /// that the program locked in memory. The purge clock then stops, and `trim` leaves pages.
@@ -168,8 +172,8 @@ struct Clock {
 }
 
 /// How many chunks slabs and blocks of whole chunks hold, which tells a big process from a small
-/// one. Every claim and free of chunks writes it, so it keeps a line of its own, away from `aging`,
-/// which the slow paths of allocation read.
+/// one and is what [`Region::stats`] reports. Every claim and free of chunks writes it, so it keeps
+/// a line of its own, away from `aging`, which the slow paths of allocation read.
 #[derive(Debug)]
 struct Occupancy {
     _line: [CacheLine; 0],
@@ -191,14 +195,16 @@ unsafe impl Sync for Region<'_> {}
 ///
 /// * `base` must point to `chunk_count` chunks of writable memory aligned to 4 MiB, valid for as
 ///   long as `'a`, and used by nothing else.
-/// * `words` must be zeroed bitmap storage for `chunk_count` chunks, `slabs` must hold
-///   `chunk_count` unused descriptors, `map` `chunk_count` entries, and `heaps` unclaimed heap
-///   slots, the last `spare_heaps` of which are spare heaps.
+/// * `words` must be zeroed bitmap storage and `control` zeroed control storage for
+///   `chunk_count` chunks, `slabs` must hold `chunk_count` unused descriptors, `map`
+///   `chunk_count` entries, and `heaps` unclaimed heap slots, the last `spare_heaps` of which are
+///   spare heaps.
 /// * `bin_slots` must point to [`BIN_SLOTS`] writable pointers for each heap slot, valid for as
 ///   long as `'a` and used by nothing else.
 pub(crate) struct Parts<'a> {
     pub(crate) base: *mut u8,
     pub(crate) words: &'a [AtomicU64],
+    pub(crate) control: &'a [AtomicU64],
     pub(crate) chunk_count: usize,
     pub(crate) slabs: &'a [Slab],
     pub(crate) map: &'a [AtomicU64],
@@ -209,6 +215,8 @@ pub(crate) struct Parts<'a> {
     pub(crate) nodes: usize,
     /// Whether the part of each node has a zone for transparent huge pages. See [`Region::part`].
     pub(crate) huge_zone: bool,
+    /// Who gives idle memory back.
+    pub(crate) purge: Purge,
 }
 
 impl<'a> Region<'a> {
@@ -241,10 +249,15 @@ impl<'a> Region<'a> {
         };
         // Huge pages go back whole, and small pages one chunk at a time.
         let chunks = if zones > 1 {
-            Chunks::with_granule(parts.words, parts.chunk_count, HUGE_PAGE_CHUNKS)
-                .coarse_in_odd_parts(nodes * zones, HUGE_PURGE_WAIT)
+            Chunks::with_granule(
+                parts.words,
+                parts.control,
+                parts.chunk_count,
+                HUGE_PAGE_CHUNKS,
+            )
+            .coarse_in_odd_parts(nodes * zones, HUGE_PURGE_WAIT)
         } else {
-            Chunks::with_granule(parts.words, parts.chunk_count, 1)
+            Chunks::with_granule(parts.words, parts.control, parts.chunk_count, 1)
         };
         Self {
             base: parts.base,
@@ -259,13 +272,12 @@ impl<'a> Region<'a> {
             words,
             claimed_mark: AtomicUsize::new(0),
             vacant: AtomicUsize::new(parts.heaps.len() - parts.spare_heaps),
+            purge_inline: parts.purge == Purge::Inline,
             clock: Clock {
                 _line: [],
                 next_purge: AtomicU64::new(0),
                 aging: AtomicBool::new(false),
                 purging: AtomicBool::new(false),
-                purges_active: AtomicUsize::new(0),
-                purges_done: AtomicUsize::new(0),
                 keeps_pages: AtomicBool::new(false),
             },
             occupancy: Occupancy {
@@ -436,10 +448,11 @@ impl<'a> Region<'a> {
         if self.clock.keeps_pages.load(Ordering::Relaxed) {
             return;
         }
-        // A pass that is running took the flag before the flushes above freed their chunks, so
-        // the trim waits for it and looks at every word itself.
+        // A pass that is running may have looked at a word before the flushes above freed its
+        // chunks, so the trim waits for it and makes a pass of its own, which does not wait for
+        // chunks to age.
         let mut waits = 0;
-        while !self.purge_pass_with(u64::MAX, 0) {
+        while self.pass(u64::MAX, 0, None).is_none() {
             if waits == TRIM_WAITS {
                 return;
             }
@@ -448,22 +461,43 @@ impl<'a> Region<'a> {
         }
     }
 
-    /// A snapshot of how full the region is.
+    /// Gives the pages of chunks that have been free for the purge delay back to the operating
+    /// system, and returns whether free chunks are still waiting for their turn, which tells the
+    /// caller to come back.
+    ///
+    /// This is the work that allocating threads otherwise do on a clock from their slower
+    /// operations, a little at a time. A program that calls it from a thread or a task of its
+    /// own, every 10 ms or so while it returns true, gives memory back without waiting for an
+    /// allocation to come by, and with [`Purge::Manual`] keeps the work off the threads that
+    /// allocate altogether. Unlike [`trim`](Self::trim) it honours the delay, so memory that the
+    /// program is about to use again stays. It does nothing in a region that keeps its pages.
+    /// While another pass is running it does nothing either and returns true, because that pass
+    /// only says at its end whether it left chunks waiting.
+    pub fn maintain(&self) -> bool {
+        if self.clock.keeps_pages.load(Ordering::Relaxed) {
+            return false;
+        }
+        let ran = self.pass(sys::monotonic_ms(), PURGE_INTERVAL_MS, None);
+        ran.is_none() || self.clock.aging.load(Ordering::Relaxed)
+    }
+
+    /// A snapshot of how full the region is. It reads two counters, whatever the size of the
+    /// region, and is exact when no other thread is claiming or freeing chunks or heaps.
     pub fn stats(&self) -> Stats {
-        let claimed = self.claimed_mark.load(Ordering::Acquire);
+        // A free can be counted before the claim it undoes, so the count is read as signed.
+        let used = self.occupancy.chunks.load(Ordering::Relaxed) as isize;
+        let used = (used.max(0) as usize).min(self.chunks.len());
+        let vacant = self.vacant.load(Ordering::Relaxed);
         Stats {
             capacity: self.chunks.len() << CHUNK_SHIFT,
-            free: self.chunks.free_chunks() << CHUNK_SHIFT,
-            heaps_in_use: self.heaps[..claimed]
-                .iter()
-                .filter(|heap| heap.is_claimed())
-                .count(),
+            free: (self.chunks.len() - used) << CHUNK_SHIFT,
+            heaps_in_use: (self.heaps.len() - self.spares).saturating_sub(vacant),
         }
     }
 
     /// A snapshot of the allocator's metrics, summed over every heap slot that has been claimed and
-    /// the spare heaps. It costs a pass over those slots and the chunk bitmap, so call it now and
-    /// then, not on a hot path. See [`Metrics`](crate::bcmalloc::Metrics).
+    /// the spare heaps. It costs a pass over those slots, so call it now and then, not on a hot
+    /// path. See [`Metrics`](crate::bcmalloc::Metrics).
     #[cfg(feature = "bcmalloc-metrics")]
     pub fn metrics(&self) -> crate::bcmalloc::Metrics {
         use crate::bcmalloc::metrics::Event;
@@ -554,10 +588,15 @@ impl<'a> Region<'a> {
         part: usize,
     ) -> Option<(usize, bool)> {
         let home = self.home(part);
-        let first = match self.chunks.alloc_near(n, align, hint, home.clone()) {
-            Some(first) => first,
-            None => self.alloc_chunks_after_purge(n, align, hint, home)?,
-        };
+        let first = self
+            .chunks
+            .alloc_near(n, align, hint, home.clone())
+            .or_else(|| self.alloc_chunks_after_purge(n, align, hint, home));
+        if n > WORD {
+            // The search may have claimed words in a place and given them back.
+            self.start_aging();
+        }
+        let first = first?;
         self.occupancy.chunks.fetch_add(n, Ordering::Relaxed);
         let zeroed = self.chunks.is_clean(first, n, sys::DISCARD_ZEROES);
         self.chunks.take_purged(first, n, |run| {
@@ -627,19 +666,16 @@ impl<'a> Region<'a> {
             return false;
         }
         // A purge pass may hold the chunks for a moment, so a failed claim only counts when no
-        // pass overlapped it, as for any other claim.
+        // pass held any chunks during it, as for any other claim.
         let mut spins = 0;
         loop {
-            let active = self.clock.purges_active.load(Ordering::Acquire);
-            let done = self.clock.purges_done.load(Ordering::Acquire);
+            let holds = self.chunks.holds();
             if self.chunks.claim_at(start, more) {
                 break;
             }
-            fence(Ordering::Acquire);
-            if active == 0
-                && self.clock.purges_active.load(Ordering::Acquire) == 0
-                && self.clock.purges_done.load(Ordering::Acquire) == done
-            {
+            // The claim may have taken the chunks of one word and given them back.
+            self.start_aging();
+            if self.unbeaten(holds) {
                 return false;
             }
             Self::wait_for_purge(&mut spins);
@@ -660,7 +696,7 @@ impl<'a> Region<'a> {
     }
 
     /// Looks again for chunks after a failed claim, in case a purge pass was holding the free
-    /// ones. The region is only reported full when no pass overlapped a failed attempt.
+    /// ones. The region is only reported full when no pass held chunks during a failed attempt.
     #[cold]
     fn alloc_chunks_after_purge(
         &self,
@@ -671,29 +707,34 @@ impl<'a> Region<'a> {
     ) -> Option<usize> {
         let mut spins = 0;
         loop {
-            let active = self.clock.purges_active.load(Ordering::Acquire);
-            let done = self.clock.purges_done.load(Ordering::Acquire);
+            let holds = self.chunks.holds();
             // Every round looks at the bitmap, so chunks that are free for some other reason can
             // be used even while a pass that was descheduled is still holding its own.
             if let Some(first) = self.chunks.alloc_near(n, align, hint, home.clone()) {
                 return Some(first);
             }
-            // The attempt may have failed because of chunks that a pass claimed. Seeing such a
-            // claim synchronises with the pass, so after this fence its counters are visible.
-            fence(Ordering::Acquire);
-            if active == 0
-                && self.clock.purges_active.load(Ordering::Acquire) == 0
-                && self.clock.purges_done.load(Ordering::Acquire) == done
-            {
+            if self.unbeaten(holds) {
                 return None;
             }
             Self::wait_for_purge(&mut spins);
         }
     }
 
-    /// Pauses a claim that a purge pass overlapped before it looks again. The pass may have been
-    /// descheduled while it holds the chunks, so after a few pauses the claim lets it run. Loom
-    /// has to see a yield on every round to explore the pass it waits for.
+    /// Whether a claim that just failed, and read the hold count as `holds` before it tried, was
+    /// refused by the bitmap alone: no purge pass held chunks at any time during the attempt.
+    ///
+    /// A pass makes the count odd before it claims the chunks of a word and even again after it
+    /// has let them go. The attempt may have failed because of chunks that a pass claimed.
+    /// Seeing such a claim synchronises with the pass, so after the fence the count it wrote
+    /// before the claim is visible, and it is odd or has moved on.
+    fn unbeaten(&self, holds: u64) -> bool {
+        fence(Ordering::Acquire);
+        holds.is_multiple_of(2) && self.chunks.holds() == holds
+    }
+
+    /// Pauses a claim that a purge pass may have beaten before it looks again. The pass may have
+    /// been descheduled while it holds the chunks, so after a few pauses the claim lets it run.
+    /// Loom has to see a yield on every round to explore the pass it waits for.
     fn wait_for_purge(spins: &mut u32) {
         if cfg!(feature = "loom") || *spins == PURGE_SPINS {
             yield_now();
@@ -708,11 +749,19 @@ impl<'a> Region<'a> {
     pub(crate) fn free_chunks(&self, first: usize, n: usize) {
         self.occupancy.chunks.fetch_sub(n, Ordering::Relaxed);
         self.chunks.free_at(first, n, sys::monotonic_ms());
+        self.start_aging();
+    }
+
+    /// Starts the purge clock, unless the region keeps its pages, after chunks became free that
+    /// a purge pass may have to look at. A free does, and so does a claim of chunks in several
+    /// bitmap words that took some and gave them back: a pass that looked meanwhile saw them in
+    /// use, dropped their words from the summary and found no reason to run again.
+    fn start_aging(&self) {
         if self.clock.keeps_pages.load(Ordering::Relaxed) {
             return;
         }
-        // A read-modify-write, so that the pass that consumes the flag also sees the bits above no
-        // matter which free it read the flag from.
+        // A read-modify-write that comes after the chunks were announced, so that the pass that
+        // consumes the flag also sees their bits no matter which thread it read the flag from.
         self.clock.aging.fetch_or(true, Ordering::Release);
     }
 
@@ -749,6 +798,9 @@ impl<'a> Region<'a> {
 
     #[cold]
     fn purge_when_due(&self) {
+        if !self.purge_inline {
+            return;
+        }
         if self.clock.keeps_pages.load(Ordering::Relaxed) {
             // Frees no longer set the flag, so this runs at most once after the pages are kept.
             self.clock.aging.store(false, Ordering::Relaxed);
@@ -768,47 +820,49 @@ impl<'a> Region<'a> {
                 )
                 .is_ok();
         if won {
-            self.purge_pass(now);
+            self.pass(now, PURGE_INTERVAL_MS, Some(PASS_BUDGET_NS));
         }
     }
 
-    /// One tick of the purge clock at time `now` in milliseconds. Does nothing if another pass
-    /// or a trim is running, which looks at the same chunks.
+    /// One tick of the purge clock at time `now` in milliseconds, without a bound on its time.
+    /// Does nothing if another pass is running, which looks at the same chunks.
+    #[cfg(test)]
     pub(crate) fn purge_pass(&self, now: u64) {
-        self.purge_pass_with(now, PURGE_INTERVAL_MS);
+        self.pass(now, PURGE_INTERVAL_MS, None);
     }
 
     /// Gives back the pages of the free chunks that have gone unused for `delay` milliseconds at
-    /// time `now`, unless another pass holds the purge lock. Returns whether it ran.
-    fn purge_pass_with(&self, now: u64, delay: u64) -> bool {
+    /// time `now`, for at most `budget` nanoseconds if there is one. Returns whether chunks are
+    /// still waiting for a later pass, or None if another pass holds the purge lock, in which
+    /// case this one did nothing.
+    fn pass(&self, now: u64, delay: u64, budget: Option<u64>) -> Option<bool> {
         if self.clock.purging.swap(true, Ordering::Acquire) {
-            return false;
+            return None;
         }
         // Take the flag first so that a free that races with the pass sets it again. Taking it
         // acquires the bits of every free that set it.
         self.clock.aging.swap(false, Ordering::Acquire);
-        self.clock.purges_active.fetch_add(1, Ordering::Release);
         #[cfg(feature = "bcmalloc-metrics")]
         self.counters.purge_passes.add(1);
-        let mut refused = false;
-        let pending = self.chunks.purge_pass(now, delay, |run| {
+        let deadline = budget.map(|budget| sys::monotonic_ns().saturating_add(budget));
+        let more = || deadline.is_none_or(|deadline| sys::monotonic_ns() < deadline);
+        let pending = self.chunks.purge_pass_while(now, delay, more, |run| {
             #[cfg(feature = "bcmalloc-metrics")]
             let len = run.len() as u64;
             let given = self.give_back(run);
-            refused |= !given;
             #[cfg(feature = "bcmalloc-metrics")]
             self.counters.chunks_purged.add(if given { len } else { 0 });
             given
         });
-        self.clock.purges_done.fetch_add(1, Ordering::Release);
-        self.clock.purges_active.fetch_sub(1, Ordering::Release);
-        // Chunks that are still too young, or that the kernel kept for now, wait for a later
-        // pass. A region that keeps its pages for good has nothing to wait for.
-        if pending || (refused && !self.clock.keeps_pages.load(Ordering::Relaxed)) {
+        // Chunks that are still too young, that the kernel kept for now, or that the pass had no
+        // time for wait for a later pass. A region that keeps its pages for good has nothing to
+        // wait for.
+        let waiting = pending && !self.clock.keeps_pages.load(Ordering::Relaxed);
+        if waiting {
             self.clock.aging.fetch_or(true, Ordering::Release);
         }
         self.clock.purging.store(false, Ordering::Release);
-        true
+        Some(waiting)
     }
 
     /// The descriptor stored for the slab whose first chunk is chunk `first`.
@@ -975,6 +1029,7 @@ impl Entry {
 /// The byte offsets of each part of a mapping.
 #[derive(Clone, Copy, Debug)]
 struct Geometry {
+    control: usize,
     heaps: usize,
     bins: usize,
     slabs: usize,
@@ -987,8 +1042,11 @@ struct Geometry {
 impl Geometry {
     /// Lays out a region of `chunks` chunks and `heaps` heap slots, or None on overflow.
     fn new(chunks: usize, heaps: usize) -> Option<Self> {
-        let heaps_at =
-            mem::size_of::<Region<'_>>().checked_next_multiple_of(mem::align_of::<HeapData>())?;
+        let control_at =
+            mem::size_of::<Region<'_>>().next_multiple_of(mem::align_of::<CacheLine>());
+        let heaps_at = control_at
+            .checked_add(Chunks::control_words(chunks) * mem::size_of::<AtomicU64>())?
+            .checked_next_multiple_of(mem::align_of::<HeapData>())?;
         let bins_at = heaps_at.checked_add(heaps.checked_mul(mem::size_of::<HeapData>())?)?;
         let bin_bytes = BIN_SLOTS * mem::size_of::<*mut Block>();
         let slabs_at = bins_at
@@ -1001,6 +1059,7 @@ impl Geometry {
         let data = words_end.checked_next_multiple_of(SLAB_ALIGN)?;
         let total = data.checked_add(chunks.checked_mul(CHUNK_SIZE)?)?;
         Some(Self {
+            control: control_at,
             heaps: heaps_at,
             bins: bins_at,
             slabs: slabs_at,
@@ -1090,6 +1149,10 @@ impl Mapping {
                 at(geometry.words).cast::<AtomicU64>(),
                 Chunks::storage_words(chunks),
             );
+            let control = slice::from_raw_parts(
+                at(geometry.control).cast::<AtomicU64>(),
+                Chunks::control_words(chunks),
+            );
             let nodes = if config.wants_numa() {
                 sys::numa_nodes()
             } else {
@@ -1098,6 +1161,7 @@ impl Mapping {
             let region = Region::from_parts(Parts {
                 base: at(geometry.data),
                 words,
+                control,
                 chunk_count: chunks,
                 slabs,
                 map,
@@ -1106,6 +1170,7 @@ impl Mapping {
                 bin_slots: at(geometry.bins).cast::<*mut Block>(),
                 nodes,
                 huge_zone: config.wants_huge_pages() && cfg!(target_os = "linux"),
+                purge: config.purge_mode(),
             });
             ptr::write(base.as_ptr().cast::<Region<'static>>(), region);
         }
@@ -1262,14 +1327,13 @@ mod tests {
         // SAFETY: the block is live with this layout.
         let block = unsafe { heap.realloc(block, layout(20), 9 << CHUNK_SHIFT) }.unwrap();
         // What a purge pass looks like while it holds the free tail.
-        region.clock.purges_active.fetch_add(1, Ordering::Release);
+        region.chunks.set_held(true);
         assert!(region.chunks.claim_at(9, 11));
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 std::thread::sleep(std::time::Duration::from_millis(20));
                 region.chunks.free_at(9, 11, 0);
-                region.clock.purges_done.fetch_add(1, Ordering::Release);
-                region.clock.purges_active.fetch_sub(1, Ordering::Release);
+                region.chunks.set_held(false);
             });
             // SAFETY: the block is live with nine chunks.
             let grown = unsafe { heap.realloc(block, layout(9), 12 << CHUNK_SHIFT) };
@@ -1353,7 +1417,7 @@ mod tests {
         let a = region.alloc_chunks(1, 1, 0, 0).unwrap();
         region.alloc_chunks(1, 1, 0, 0).unwrap();
         // A pass that was descheduled while holding some other chunks.
-        region.clock.purges_active.fetch_add(1, Ordering::Release);
+        region.chunks.set_held(true);
         region.free_chunks(a, 1);
         let (sender, receiver) = mpsc::channel();
         std::thread::scope(|scope| {
@@ -1364,9 +1428,96 @@ mod tests {
             });
             let found = receiver.recv_timeout(Duration::from_secs(5));
             // Let the retry finish whatever happened, so that the scope can end.
-            region.clock.purges_active.fetch_sub(1, Ordering::Release);
+            region.chunks.set_held(false);
             assert_eq!(found, Ok(Some(a)), "the retry waited for the pass");
         });
+    }
+
+    #[test]
+    fn a_claim_of_chunks_in_use_fails_at_once_while_a_pass_runs_elsewhere() {
+        let test = crate::bcmalloc::testing::TestRegion::new(4, 1);
+        let region = test.region();
+        let first = region.alloc_chunks(2, 1, 0, 0).unwrap();
+        region.alloc_chunks(2, 1, 0, 0).unwrap();
+        // A pass that has the purge lock and holds no chunks, as one does between two words.
+        region.clock.purging.store(true, Ordering::Release);
+        assert!(
+            !region.grow_in_place(first.min(2), 2, 3),
+            "the chunks after the block are in use"
+        );
+        assert_eq!(region.alloc_chunks(1, 1, 0, 0), None);
+    }
+
+    #[test]
+    fn statistics_cost_the_same_whatever_the_capacity() {
+        let test = crate::bcmalloc::testing::TestRegion::new(200, 2);
+        let region = test.region();
+        let stats = |free: usize, heaps_in_use| Stats {
+            capacity: 200 << CHUNK_SHIFT,
+            free: free << CHUNK_SHIFT,
+            heaps_in_use,
+        };
+        assert_eq!(region.stats(), stats(200, 0));
+        let heap = region.heap().unwrap();
+        let run = region.alloc_chunks(70, 1, 0, 0).unwrap();
+        assert_eq!(region.stats(), stats(130, 1));
+        assert!(region.grow_in_place(run, 70, 72));
+        assert_eq!(region.stats(), stats(128, 1));
+        region.free_chunks(run, 72);
+        drop(heap);
+        assert_eq!(region.stats(), stats(200, 0));
+        // Chunks that a pass holds while their pages go back are still free.
+        region.chunks.purge_pass(u64::MAX, 0, |_| {
+            assert_eq!(region.stats().free, 200 << CHUNK_SHIFT);
+            true
+        });
+    }
+
+    #[test]
+    fn maintenance_that_finds_another_pass_running_asks_to_be_called_again() {
+        let test = crate::bcmalloc::testing::TestRegion::new(8, 1).with_manual_purge();
+        let region = test.region();
+        // Another pass has taken the flag that says chunks are waiting, and may set it again.
+        region.clock.purging.store(true, Ordering::Release);
+        assert!(region.maintain(), "the other pass may leave chunks waiting");
+        region.clock.purging.store(false, Ordering::Release);
+        assert!(!region.maintain());
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn maintenance_gives_back_what_has_aged_and_reports_what_has_not() {
+        let test = crate::bcmalloc::testing::TestRegion::new(8, 1).with_manual_purge();
+        let region = test.region();
+        assert!(!region.maintain(), "nothing was freed");
+        let chunk = region.alloc_chunks(1, 1, 0, 0).unwrap();
+        region.free_chunks(chunk, 1);
+        assert!(region.maintain(), "the chunk is too young to go");
+        assert_eq!(region.chunks.waiting(), (1, 0));
+        std::thread::sleep(std::time::Duration::from_millis(3 * PURGE_INTERVAL_MS));
+        // The clock is due, and the threads that allocate leave it alone.
+        region.purge_if_due();
+        assert_eq!(region.chunks.waiting(), (1, 0));
+        assert!(!region.maintain());
+        assert_eq!(region.chunks.waiting(), (0, 0));
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn a_pass_from_an_allocating_thread_stops_when_its_time_is_up() {
+        let test = crate::bcmalloc::testing::TestRegion::new(4 * 64, 1);
+        let region = test.region();
+        for word in 0..4 {
+            assert!(region.chunks.claim_at(word * 64, 1));
+            region.free_chunks(word * 64, 1);
+        }
+        // No time at all still does one word of work.
+        assert_eq!(region.pass(u64::MAX, 0, Some(0)), Some(true));
+        assert_eq!(region.chunks.waiting(), (3, 0));
+        assert!(region.clock.aging.load(Ordering::Relaxed));
+        assert_eq!(region.pass(u64::MAX, 0, Some(u64::MAX)), Some(false));
+        assert_eq!(region.chunks.waiting(), (0, 0));
+        assert!(!region.clock.aging.load(Ordering::Relaxed));
     }
 
     #[test]
@@ -1656,15 +1807,86 @@ mod loom_tests {
             freer.join().unwrap();
             purger.join().unwrap();
             // Whatever the pass missed has to be announced, or nothing would ever look again.
-            let mut missed = 0;
-            region.chunks.purge_pass(u64::MAX, 0, |run| {
-                missed += run.len();
-                true
-            });
+            let (waiting, lost) = region.chunks.waiting();
+            assert_eq!(lost, 0, "a dirty free chunk fell out of the summary");
             assert!(
-                missed == 0 || region.clock.aging.load(Ordering::Acquire),
+                waiting == 0 || region.clock.aging.load(Ordering::Acquire),
                 "a free chunk is dirty and nothing is going to purge it"
             );
+        });
+    }
+
+    /// Whether nothing is left behind: every dirty, free chunk is named in the summary, and if
+    /// there is one, the purge clock is running.
+    fn nothing_is_stranded(region: &Region<'_>) {
+        let (waiting, lost) = region.chunks.waiting();
+        assert_eq!(lost, 0, "a dirty free chunk fell out of the summary");
+        assert!(
+            waiting == 0 || region.clock.aging.load(Ordering::Acquire),
+            "a free chunk is dirty and nothing is going to purge it"
+        );
+    }
+
+    #[test]
+    fn a_block_that_cannot_grow_as_a_pass_looks_leaves_its_chunks_to_a_later_pass() {
+        loom::model(|| {
+            let test: &'static TestRegion =
+                std::boxed::Box::leak(std::boxed::Box::new(TestRegion::new(128, 1)));
+            let region: &'static Region<'static> =
+                std::boxed::Box::leak(std::boxed::Box::new(test.region()));
+            // A block in chunk 0, a dirty and free chunk after it, and a chunk in use in the
+            // next bitmap word, which the block runs into when it tries to grow.
+            assert_eq!(region.alloc_chunks(1, 1, 0, 0), Some(0));
+            assert_eq!(region.alloc_chunks(1, 1, 0, 0), Some(1));
+            assert_eq!(region.alloc_chunks(1, 1, 1, 0), Some(64));
+            region.free_chunks(1, 1);
+            let purger = thread::spawn(move || region.purge_pass(u64::MAX));
+            // The claim takes the free chunks of the first word and gives them back. A pass that
+            // looked meanwhile saw them in use and dropped the word.
+            assert!(!region.grow_in_place(0, 1, 65));
+            purger.join().unwrap();
+            nothing_is_stranded(region);
+        });
+    }
+
+    #[test]
+    fn a_long_run_that_is_given_back_as_a_pass_looks_leaves_its_chunks_to_a_later_pass() {
+        let mut model = loom::model::Builder::new();
+        model.preemption_bound = Some(3);
+        model.check(|| {
+            let test: &'static TestRegion =
+                std::boxed::Box::leak(std::boxed::Box::new(TestRegion::new(128, 1)));
+            let region: &'static Region<'static> =
+                std::boxed::Box::leak(std::boxed::Box::new(test.region()));
+            // Chunk 0 is dirty and free. A run of 65 chunks has one place, which a claim of
+            // chunk 64 takes from it after it has claimed the first word.
+            assert_eq!(region.alloc_chunks(1, 1, 0, 0), Some(0));
+            region.free_chunks(0, 1);
+            let purger = thread::spawn(move || region.purge_pass(u64::MAX));
+            let other = thread::spawn(move || region.chunks.claim_at(64, 1));
+            let run = region.alloc_chunks(65, 1, 0, 0);
+            purger.join().unwrap();
+            assert!(run.is_some() ^ other.join().unwrap());
+            nothing_is_stranded(region);
+        });
+    }
+
+    #[test]
+    fn a_claim_is_never_refused_because_a_pass_holds_the_only_free_chunk() {
+        loom::model(|| {
+            let test: &'static TestRegion =
+                std::boxed::Box::leak(std::boxed::Box::new(TestRegion::new(1, 1)));
+            let region: &'static Region<'static> =
+                std::boxed::Box::leak(std::boxed::Box::new(test.region()));
+            let chunk = region.alloc_chunks(1, 1, 0, 0).unwrap();
+            region.free_chunks(chunk, 1);
+            let purger = thread::spawn(move || region.purge_pass(u64::MAX));
+            assert_eq!(
+                region.alloc_chunks(1, 1, 0, 0),
+                Some(chunk),
+                "the region looked full while a pass held its chunk"
+            );
+            purger.join().unwrap();
         });
     }
 }

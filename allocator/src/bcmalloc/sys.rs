@@ -274,6 +274,38 @@ pub(crate) fn monotonic_ms() -> u64 {
     }
 }
 
+/// A monotonic clock in nanoseconds, for bounding how long a piece of work takes.
+pub(crate) fn monotonic_ns() -> u64 {
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        let (ticks, frequency): (u64, u64);
+        // SAFETY: both registers are readable from user space and reading them has no effects.
+        unsafe {
+            core::arch::asm!(
+                "mrs {}, cntvct_el0",
+                out(reg) ticks,
+                options(nomem, nostack, preserves_flags)
+            );
+            core::arch::asm!(
+                "mrs {}, cntfrq_el0",
+                out(reg) frequency,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+        (u128::from(ticks) * 1_000_000_000 / u128::from(frequency.max(1))) as u64
+    }
+    #[cfg(not(all(target_arch = "aarch64", not(miri))))]
+    {
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: the pointer is valid for the call.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut now) };
+        now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
+    }
+}
+
 /// How many CPUs are online, or 1 if the system does not say. It reads no files and allocates
 /// nothing, so the allocator can ask while it sets itself up.
 #[cfg(not(feature = "loom"))]
@@ -527,6 +559,13 @@ mod tests {
         assert!(
             after >= before + 25 && after <= before + 1000,
             "{before} then {after}"
+        );
+        let fine = monotonic_ns();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let elapsed = monotonic_ns() - fine;
+        assert!(
+            (2_000_000..1_000_000_000).contains(&elapsed),
+            "{elapsed} ns"
         );
     }
 }

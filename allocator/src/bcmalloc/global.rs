@@ -276,6 +276,13 @@ impl Bcmalloc {
         }
     }
 
+    /// Gives the pages of chunks that have been free for a while back to the operating system,
+    /// and returns whether free chunks are still waiting for their turn. See
+    /// [`Region::maintain`]. It returns false if nothing has been allocated yet.
+    pub fn maintain(&self) -> bool {
+        self.existing().is_some_and(Region::maintain)
+    }
+
     /// The layout of the whole block that `ptr` points to: its full usable size, and an alignment
     /// of
     /// 16. It is None if `ptr` is not in this allocator's region.

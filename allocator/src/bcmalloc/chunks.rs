@@ -54,6 +54,28 @@
 //! caller returns the pages to the OS, and the next claim of a purged chunk learns that it must
 //! prepare them for use again.
 //!
+//! A pass does not walk the bitmap to find those words. A summary has one bit for every bitmap
+//! word, set when a chunk of the word is freed, and above it a second level has one bit for every
+//! word of the first. A pass visits only the words whose bits are set, so it costs what there is
+//! to give back and not what the region could hold. mimalloc summarizes the bitmaps of its arenas
+//! the same way.
+//!
+//! ```text
+//!   level 2   | 0 1 0 0 ... |             one bit per word of level 1
+//!                 |
+//!   level 1   | 0 0 1 0 ... 1 0 |         one bit per bitmap word
+//!                   |       |
+//!   bitmap    ... word 130  word 190 ...  the words with chunks to give back
+//! ```
+//!
+//! The summary must never lose a word that has a dirty, free chunk. A free sets the bits of its
+//! word after it has cleared the used bits, always, without looking at them first. A pass takes a
+//! bit before it reads the word that the bit stands for, and sets it again if it leaves anything
+//! behind: chunks that are still too young, chunks whose pages the kernel kept, and words it had
+//! no time for. Both sides change the same atomic, so one of them sees the other. If the free
+//! comes second, its bits stay set for the next pass. If the pass's take comes second, it is an
+//! acquire of the free's release, so the pass reads the word as the free left it.
+//!
 //! Pages are given back in granules of a fixed number of chunks. In memory backed by transparent
 //! huge pages a granule is one 2 MiB page, 32 chunks, and a pass only takes a granule whose every
 //! chunk is free. Returning part of a huge page would split it into small pages, which costs the
@@ -74,7 +96,7 @@
 //! first thread's writes visible to the second.
 
 use crate::bcmalloc::sync::{AtomicU64, Ordering};
-use core::ops::Range;
+use core::{mem, ops::Range};
 
 /// log2 of the chunk size.
 pub(crate) const CHUNK_SHIFT: usize = 16;
@@ -83,7 +105,12 @@ pub(crate) const CHUNK_SHIFT: usize = 16;
 pub(crate) const CHUNK_SIZE: usize = 1 << CHUNK_SHIFT;
 
 /// Chunks per bitmap word.
-const WORD: usize = 64;
+pub(crate) const WORD: usize = 64;
+
+/// How many words of the control storage come before the summary. The first is the hold count
+/// and the second the cursor, and the rest keep the summary off the line that a pass writes for
+/// every word it holds.
+const CONTROL_HEADER: usize = 128 / mem::size_of::<AtomicU64>();
 
 /// The bitmaps of chunks. See the [module documentation](self).
 #[derive(Debug)]
@@ -97,6 +124,17 @@ pub(crate) struct Chunks<'a> {
     purged: &'a [AtomicU64],
     /// For each word, the latest time that one of its chunks was freed, in milliseconds.
     stamps: &'a [AtomicU64],
+    /// One bit per bitmap word, set while the word may hold a dirty chunk that is free. See the
+    /// [module documentation](self).
+    summary: &'a [AtomicU64],
+    /// One bit per word of `summary`, set while the word may have a bit set.
+    top: &'a [AtomicU64],
+    /// How many times a purge pass has started or stopped holding the chunks of a word, which
+    /// look allocated to everyone else meanwhile. It is odd while a pass holds some.
+    holds: &'a AtomicU64,
+    /// The bitmap word at which the next purge pass starts, so that a pass that ran out of time
+    /// is followed by one that goes on after the word it stopped at.
+    cursor: &'a AtomicU64,
     len: usize,
     /// How many chunks are purged together, a power of two of at most 64.
     granule: usize,
@@ -121,14 +159,26 @@ impl<'a> Chunks<'a> {
         4 * Self::words_for(chunks)
     }
 
-    /// Wraps zeroed bitmap storage that tracks `len` chunks, purging `granule` aligned chunks at
-    /// a time. `granule` must be a power of two of at most 64.
+    /// The number of words of control storage needed to track `chunks` chunks: the state of the
+    /// purge pass and both levels of the summary.
+    pub(crate) const fn control_words(chunks: usize) -> usize {
+        let summary = Self::words_for(chunks).div_ceil(WORD);
+        CONTROL_HEADER + summary + summary.div_ceil(WORD)
+    }
+
+    /// Wraps zeroed bitmap storage and control storage that track `len` chunks, purging `granule`
+    /// aligned chunks at a time. `granule` must be a power of two of at most 64.
     ///
     /// # Panics
     ///
-    /// Panics if `words` is shorter than [`Chunks::storage_words`] for `len`, or `granule` is not
-    /// a power of two of at most 64.
-    pub(crate) fn with_granule(words: &'a [AtomicU64], len: usize, granule: usize) -> Self {
+    /// Panics if `words` is shorter than [`Chunks::storage_words`] or `control` shorter than
+    /// [`Chunks::control_words`] for `len`, or `granule` is not a power of two of at most 64.
+    pub(crate) fn with_granule(
+        words: &'a [AtomicU64],
+        control: &'a [AtomicU64],
+        len: usize,
+        granule: usize,
+    ) -> Self {
         assert!(
             granule.is_power_of_two() && granule <= WORD,
             "bad purge granule {granule}"
@@ -138,11 +188,21 @@ impl<'a> Chunks<'a> {
         let (used, rest) = words.split_at(each);
         let (dirty, rest) = rest.split_at(each);
         let (purged, rest) = rest.split_at(each);
+        assert!(
+            control.len() >= Self::control_words(len),
+            "control storage too short for {len} chunks"
+        );
+        let (header, levels) = control.split_at(CONTROL_HEADER);
+        let (summary, levels) = levels.split_at(each.div_ceil(WORD));
         Self {
             used,
             dirty,
             purged,
             stamps: &rest[..each],
+            summary,
+            top: &levels[..summary.len().div_ceil(WORD)],
+            holds: &header[0],
+            cursor: &header[1],
             len,
             granule,
             coarse_parts: 0,
@@ -191,7 +251,8 @@ impl<'a> Chunks<'a> {
         self.len
     }
 
-    /// The number of chunks currently free.
+    /// The number of chunks currently free. This walks the whole bitmap, which only tests afford.
+    #[cfg(any(test, feature = "fuzz"))]
     pub(crate) fn free_chunks(&self) -> usize {
         let allocated: usize = self
             .used
@@ -202,18 +263,18 @@ impl<'a> Chunks<'a> {
         self.len - allocated
     }
 
-    /// Claims `n` contiguous chunks and returns the index of the first.
-    ///
-    /// The run starts at a multiple of `align`, which must be a power of two and at most 64.
-    /// `hint` is the bitmap word at which single-chunk searches begin. Returns `None` if no run
-    /// is free.
+    /// As [`alloc_near`](Self::alloc_near), with the whole bitmap as the home.
     #[cfg(any(test, feature = "fuzz"))]
     pub(crate) fn alloc(&self, n: usize, align: usize, hint: usize) -> Option<usize> {
         self.alloc_near(n, align, hint, 0..Self::words_for(self.len))
     }
 
-    /// As [`alloc`](Self::alloc), but looks in the bitmap words of `home` first and only then in
-    /// the whole bitmap. This is how a heap keeps to the memory of its own NUMA node.
+    /// Claims `n` contiguous chunks and returns the index of the first.
+    ///
+    /// The run starts at a multiple of `align`, which must be a power of two and at most 64.
+    /// `hint` is the bitmap word at which single-chunk searches begin. Returns `None` if no run
+    /// is free. It looks in the bitmap words of `home` first and only then in the whole bitmap,
+    /// which is how a heap keeps to the memory of its own NUMA node.
     pub(crate) fn alloc_near(
         &self,
         n: usize,
@@ -236,7 +297,8 @@ impl<'a> Chunks<'a> {
         self.alloc_in(n, align, hint, 0..words)
     }
 
-    /// Claims a run whose words all lie in `words`, as [`alloc`](Self::alloc) places them.
+    /// Claims a run whose words all lie in `words`, as [`alloc_near`](Self::alloc_near) places
+    /// them.
     fn alloc_in(&self, n: usize, align: usize, hint: usize, words: Range<usize>) -> Option<usize> {
         let count = words.len();
         match n {
@@ -293,7 +355,10 @@ impl<'a> Chunks<'a> {
     }
 
     /// Clears the bits of chunks that a failed claim took, without marking them dirty or touching
-    /// their clock, since nothing was ever stored in them.
+    /// their clock, since nothing was ever stored in them. Some of them may have been dirty
+    /// before the claim, and a purge pass that saw them in use has dropped their words from the
+    /// summary, so the words are announced again. Whoever makes such a claim for a region then
+    /// starts its purge clock, as a free does.
     fn release(&self, first: usize, n: usize) {
         let end = first + n;
         let mut chunk = first;
@@ -303,12 +368,13 @@ impl<'a> Chunks<'a> {
             self.used[word].fetch_and(!run_mask(take, offset), Ordering::Release);
             chunk += take;
         }
+        self.announce(first / WORD..(end - 1) / WORD + 1);
     }
 
     /// Returns `n` chunks starting at `first`, which were freed at time `now` in milliseconds.
     ///
-    /// The run must be exactly one previously returned by [`alloc`](Self::alloc), or a part of
-    /// one. The time starts the clock that decides when the chunks are purged.
+    /// The run must be exactly one previously returned by [`alloc_near`](Self::alloc_near), or a
+    /// part of one. The time starts the clock that decides when the chunks are purged.
     pub(crate) fn free_at(&self, first: usize, n: usize, now: u64) {
         debug_assert!(n > 0 && first + n <= self.len);
         let mut chunk = first;
@@ -326,6 +392,27 @@ impl<'a> Chunks<'a> {
             debug_assert_eq!(before & mask, mask, "freeing chunks that are not allocated");
             chunk += take;
         }
+        self.announce(first / WORD..(end - 1) / WORD + 1);
+    }
+
+    /// Sets the summary bits of the bitmap words in `words`, whose chunks the caller has freed,
+    /// so that the next purge pass visits them.
+    ///
+    /// Each bit is set whether or not it already is. A pass may be about to clear a bit that is
+    /// set, and only a write to the same atomic is ordered against its take. Both levels are
+    /// release operations that come after the frees, so that a pass that takes a bit set here
+    /// sees the chunks free and dirty.
+    fn announce(&self, words: Range<usize>) {
+        set_bits(self.summary, words.clone());
+        set_bits(self.top, words.start / WORD..(words.end - 1) / WORD + 1);
+    }
+
+    /// How many times a purge pass has started or stopped holding chunks. A claim that fails
+    /// reads it before and after: the claim was not beaten by a pass if the count is even and
+    /// did not change. The caller reads it the second time after an acquire fence, because a
+    /// claim that saw chunks held by a pass has only read them with relaxed loads.
+    pub(crate) fn holds(&self) -> u64 {
+        self.holds.load(Ordering::Acquire)
     }
 
     /// Returns `n` chunks starting at `first` as [`Chunks::free_at`] does, with the clock at zero.
@@ -352,65 +439,195 @@ impl<'a> Chunks<'a> {
 
     /// One pass of the purge clock at time `now` in milliseconds. Free granules with a dirty chunk,
     /// in a word whose latest free is at least `delay` old, are claimed and handed to `visit` in
-    /// maximal runs. Returns whether such granules remain because their word was freed into too
-    /// recently. Dirty chunks in a granule that is partly in use wait until it is wholly free.
+    /// maximal runs. Dirty chunks in a granule that is partly in use wait until it is wholly free.
+    ///
+    /// The pass visits the words that the summary names, starting where the last pass stopped.
+    /// After every word it asks `more` whether to go on, and stops when the answer is no, so a
+    /// pass does at least one word of work and the caller bounds the rest. Returns whether chunks
+    /// are still waiting for a later pass: those of words that were freed into too recently, runs
+    /// for which `visit` returned false, and everything a pass that stopped early did not reach.
     ///
     /// Only chunks that this pass has claimed are visited, so `visit` may return their pages to the
     /// OS without risk to a live allocation. It returns whether that worked. A run whose pages
     /// went back counts as purged, and one whose pages stayed keeps its state, so a dirty chunk is
-    /// not taken for zeros. The claims are release operations, so a thread that sees a chunk
-    /// missing because of this pass also sees anything the caller stored before the pass began.
-    /// While a word's chunks are held, other threads see them as allocated.
+    /// not taken for zeros. While a word's chunks are held, other threads see them as allocated,
+    /// and [`holds`](Self::holds) tells them so.
+    ///
+    /// Only one pass may run at a time, which the caller ensures.
+    pub(crate) fn purge_pass_while(
+        &self,
+        now: u64,
+        delay: u64,
+        mut more: impl FnMut() -> bool,
+        mut visit: impl FnMut(Range<usize>) -> bool,
+    ) -> bool {
+        let start = self.cursor.load(Ordering::Relaxed) as usize % (self.summary.len() * WORD);
+        // The group of the summary that the pass starts in, and the word of it that comes first.
+        let (from, skip) = (start / WORD, start % WORD);
+        let (first, low) = (from / WORD, from % WORD);
+        let last = self.top.len();
+        let mut pending = false;
+        // Every word of the top level once, in order from the one the cursor is in. That one is
+        // split: its groups from the cursor on come first and the ones below it last. The group
+        // the cursor is in is split the same way, so that the word a pass stopped at is the last
+        // one that the passes after it come back to.
+        for step in 0..=last {
+            let index = (first + step) % last;
+            let mask = match step {
+                0 => u64::MAX << low,
+                _ if step == last => !(u64::MAX << low) | 1 << low,
+                _ => u64::MAX,
+            };
+            let top = &self.top[index];
+            let mut set = top.load(Ordering::Relaxed) & mask;
+            while set != 0 {
+                let bit = 1 << set.trailing_zeros();
+                set &= !bit;
+                let group = index * WORD + bit.trailing_zeros() as usize;
+                // The words of the group that this visit takes.
+                let within = match step {
+                    _ if group != from => u64::MAX,
+                    0 => u64::MAX << skip,
+                    _ => !(u64::MAX << skip),
+                };
+                if within == 0 {
+                    continue;
+                }
+                // Take the bit, then the group's bits, and only then read the words they stand
+                // for, so that a free that sets them again after this is not lost.
+                top.fetch_and(!bit, Ordering::Acquire);
+                let taken = self.summary[group].fetch_and(!within, Ordering::Acquire);
+                let mut words = taken & within;
+                let mut keep = 0;
+                let mut next = start;
+                let mut stop = false;
+                while words != 0 && !stop {
+                    let word = 1 << words.trailing_zeros();
+                    words &= !word;
+                    let w = group * WORD + word.trailing_zeros() as usize;
+                    if self.purge_word(w, now, delay, &mut visit) {
+                        keep |= word;
+                    }
+                    next = w + 1;
+                    stop = !more();
+                }
+                keep |= words;
+                if keep != 0 {
+                    self.summary[group].fetch_or(keep, Ordering::Release);
+                    pending = true;
+                }
+                // The bit also stands for the words of the group that this visit left alone.
+                if keep != 0 || taken & !within != 0 {
+                    top.fetch_or(bit, Ordering::Release);
+                }
+                if stop {
+                    self.cursor.store(next as u64, Ordering::Relaxed);
+                    return true;
+                }
+            }
+        }
+        pending
+    }
+
+    /// A purge pass, as [`purge_pass_while`](Self::purge_pass_while) makes it, that does not stop
+    /// before it has visited every word the summary names.
+    #[cfg(any(test, feature = "fuzz"))]
     pub(crate) fn purge_pass(
         &self,
         now: u64,
         delay: u64,
-        mut visit: impl FnMut(Range<usize>) -> bool,
+        visit: impl FnMut(Range<usize>) -> bool,
     ) -> bool {
-        let mut pending = false;
+        self.purge_pass_while(now, delay, || true, visit)
+    }
+
+    /// Makes the hold count odd if `held` and even otherwise, as a purge pass does around the
+    /// chunks it holds.
+    #[cfg(all(test, not(feature = "loom")))]
+    pub(crate) fn set_held(&self, held: bool) {
+        let holds = self.holds.load(Ordering::Relaxed);
+        if (holds % 2 == 1) != held {
+            self.holds.store(holds + 1, Ordering::Release);
+        }
+    }
+
+    /// How many bitmap words have chunks that a purge pass would take, were they old enough, and
+    /// how many of those the summary does not name at both levels. The second number must be
+    /// zero whenever no free or pass is in progress.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> (usize, usize) {
+        let (mut waiting, mut lost) = (0, 0);
         for w in 0..Self::words_for(self.len) {
             let valid = self.valid_mask(w);
-            if self.dirty[w].load(Ordering::Relaxed) & valid == 0 {
-                continue;
-            }
-            if now.saturating_sub(self.stamps[w].load(Ordering::Relaxed)) < self.delay_of(w, delay)
-            {
-                let free = !self.used[w].load(Ordering::Relaxed) & valid;
-                let dirty = self.dirty[w].load(Ordering::Relaxed);
-                pending |= self.purgeable(w, free, dirty, valid) != 0;
-                continue;
-            }
-            // Claim the free granules that hold a dirty chunk. A dirty chunk in use was reclaimed
-            // after it was freed and becomes dirty again when it is freed.
-            let mut seen = self.used[w].load(Ordering::Relaxed);
-            let claimed = loop {
-                let want = self.purgeable(
-                    w,
-                    !seen & valid,
-                    self.dirty[w].load(Ordering::Relaxed),
-                    valid,
-                );
-                if want == 0 {
-                    break 0;
-                }
-                match self.used[w].compare_exchange_weak(
-                    seen,
-                    seen | want,
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => break want,
-                    Err(actual) => seen = actual,
-                }
-            };
-            let purged = Self::visit_runs(w, claimed, &mut visit);
-            if claimed != 0 {
-                self.purged[w].fetch_or(purged, Ordering::Relaxed);
-                self.dirty[w].fetch_and(!purged, Ordering::Relaxed);
-                self.used[w].fetch_and(!claimed, Ordering::Release);
+            let free = !self.used[w].load(Ordering::Acquire) & valid;
+            let dirty = self.dirty[w].load(Ordering::Acquire);
+            if self.purgeable(w, free, dirty, valid) != 0 {
+                waiting += 1;
+                let group = w / WORD;
+                let named = self.summary[group].load(Ordering::Acquire) >> (w % WORD) & 1 == 1
+                    && self.top[group / WORD].load(Ordering::Acquire) >> (group % WORD) & 1 == 1;
+                lost += usize::from(!named);
             }
         }
-        pending
+        (waiting, lost)
+    }
+
+    /// Gives back what a purge pass may take of bitmap word `w`, and returns whether the word
+    /// still has chunks for a later pass: free granules with a dirty chunk that are too young, or
+    /// that `visit` refused.
+    fn purge_word(
+        &self,
+        w: usize,
+        now: u64,
+        delay: u64,
+        visit: &mut impl FnMut(Range<usize>) -> bool,
+    ) -> bool {
+        let valid = self.valid_mask(w);
+        let dirty = self.dirty[w].load(Ordering::Relaxed);
+        let free = !self.used[w].load(Ordering::Relaxed) & valid;
+        // A dirty chunk in use was reclaimed after it was freed, and one in a granule that is
+        // partly in use waits for the rest. The free that makes either one purgeable announces
+        // the word again.
+        if self.purgeable(w, free, dirty, valid) == 0 {
+            return false;
+        }
+        if now.saturating_sub(self.stamps[w].load(Ordering::Relaxed)) < self.delay_of(w, delay) {
+            return true;
+        }
+        // The count is odd before the first chunk is claimed, so a thread that finds a chunk
+        // missing because of the claim, which is a release operation, also finds the count odd
+        // or moved on.
+        let holds = self.holds.load(Ordering::Relaxed);
+        self.holds.store(holds + 1, Ordering::Release);
+        let mut seen = self.used[w].load(Ordering::Relaxed);
+        let claimed = loop {
+            let want = self.purgeable(
+                w,
+                !seen & valid,
+                self.dirty[w].load(Ordering::Relaxed),
+                valid,
+            );
+            if want == 0 {
+                break 0;
+            }
+            match self.used[w].compare_exchange_weak(
+                seen,
+                seen | want,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break want,
+                Err(actual) => seen = actual,
+            }
+        };
+        let purged = Self::visit_runs(w, claimed, visit);
+        if claimed != 0 {
+            self.purged[w].fetch_or(purged, Ordering::Relaxed);
+            self.dirty[w].fetch_and(!purged, Ordering::Relaxed);
+            self.used[w].fetch_and(!claimed, Ordering::Release);
+        }
+        self.holds.store(holds + 2, Ordering::Release);
+        purged != claimed
     }
 
     /// The chunks of word `w` that a purge would take: every granule that is entirely `free` and
@@ -571,11 +788,26 @@ impl<'a> Chunks<'a> {
     }
 
     /// Releases the first `claimed` whole words of a span claim that is being abandoned. The words
-    /// are entirely ours, so a plain store is enough.
+    /// are entirely ours, so a plain store is enough. They are announced for the reason that
+    /// [`release`](Self::release) gives.
     fn undo(&self, first: usize, claimed: usize) {
         for word in &self.used[first..first + claimed] {
             word.store(0, Ordering::Release);
         }
+        if claimed > 0 {
+            self.announce(first..first + claimed);
+        }
+    }
+}
+
+/// Sets the bits `bits` of a bitmap, with one release operation for each word they are in.
+fn set_bits(bitmap: &[AtomicU64], bits: Range<usize>) {
+    let last = bits.end - 1;
+    let words = bitmap.iter().enumerate();
+    for (index, word) in words.take(last / WORD + 1).skip(bits.start / WORD) {
+        let from = bits.start.max(index * WORD) - index * WORD;
+        let to = last.min(index * WORD + WORD - 1) - index * WORD;
+        word.fetch_or(run_mask(to - from + 1, from), Ordering::Release);
     }
 }
 
@@ -848,6 +1080,166 @@ mod tests {
     }
 
     #[test]
+    fn a_pass_visits_the_words_the_summary_names_and_no_others() {
+        // Three words of the summary, the last of them short, under one word of the top level.
+        let bitmap = Bitmap::new(2 * 64 * WORD + 100);
+        let chunks = bitmap.chunks();
+        assert_eq!(chunks.summary.len(), 3);
+        let places = [3, 64 * WORD + 5 * WORD + 1, 2 * 64 * WORD + 99];
+        for &chunk in &places {
+            assert!(chunks.claim_at(chunk, 1));
+        }
+        assert_eq!(chunks.waiting(), (0, 0));
+        chunks.purge_pass(1000, 10, |_| panic!("nothing was freed"));
+        for &chunk in &places {
+            chunks.free_at(chunk, 1, 0);
+        }
+        assert_eq!(chunks.waiting(), (3, 0));
+        let mut purged = Vec::new();
+        assert!(!chunks.purge_pass(1000, 10, |run| {
+            purged.extend(run);
+            true
+        }));
+        assert_eq!(purged, places);
+        assert_eq!(chunks.waiting(), (0, 0));
+        assert!(
+            chunks
+                .summary
+                .iter()
+                .chain(chunks.top)
+                .all(|word| word.load(Ordering::Relaxed) == 0),
+            "a pass that left nothing behind left a bit set"
+        );
+    }
+
+    #[test]
+    fn a_run_freed_across_words_is_announced_in_every_word() {
+        let bitmap = Bitmap::new(70 * WORD);
+        let chunks = bitmap.chunks();
+        // The run covers the last word of one summary word and the first words of the next.
+        let (first, n) = (63 * WORD + 10, 3 * WORD);
+        assert!(chunks.claim_at(first, n));
+        chunks.free_at(first, n, 0);
+        assert_eq!(chunks.waiting(), (4, 0));
+        let mut purged = 0;
+        chunks.purge_pass(1000, 10, |run| {
+            purged += run.len();
+            true
+        });
+        assert_eq!(purged, n);
+    }
+
+    #[test]
+    fn a_pass_that_is_stopped_goes_on_where_it_stopped() {
+        let bitmap = Bitmap::new(3 * 64 * WORD);
+        let chunks = bitmap.chunks();
+        let places = [1, 64 * WORD + 2, 2 * 64 * WORD + 3];
+        for &chunk in &places {
+            assert!(chunks.claim_at(chunk, 1));
+            chunks.free_at(chunk, 1, 0);
+        }
+        let mut purged = Vec::new();
+        for round in 0..3 {
+            let stopped = chunks.purge_pass_while(
+                1000,
+                10,
+                || false,
+                |run| {
+                    purged.extend(run);
+                    true
+                },
+            );
+            assert!(stopped, "a pass that stopped has not seen everything");
+            assert_eq!(purged.len(), round + 1, "a pass does one word of work");
+            assert_eq!(chunks.waiting(), (2 - round, 0));
+        }
+        assert_eq!(purged, places);
+        assert!(!chunks.purge_pass(1000, 10, |_| panic!("nothing is left")));
+    }
+
+    #[test]
+    fn a_pass_that_is_stopped_keeps_the_words_it_did_not_reach() {
+        let bitmap = Bitmap::new(4 * WORD);
+        let chunks = bitmap.chunks();
+        assert!(chunks.claim_at(0, 4 * WORD));
+        chunks.free_at(0, 4 * WORD, 0);
+        let mut purged = 0;
+        let mut passes = 0;
+        while chunks.purge_pass_while(
+            1000,
+            10,
+            || false,
+            |run| {
+                purged += run.len();
+                true
+            },
+        ) {
+            passes += 1;
+            assert_eq!(chunks.waiting(), (4 - passes, 0));
+        }
+        assert_eq!((purged, passes), (4 * WORD, 4));
+    }
+
+    #[test]
+    fn chunks_the_kernel_kept_stay_announced() {
+        let bitmap = Bitmap::new(8);
+        let chunks = bitmap.chunks();
+        let first = chunks.alloc(4, 1, 0).unwrap();
+        chunks.free_at(first, 4, 0);
+        assert!(
+            chunks.purge_pass(1000, 10, |_| false),
+            "the chunks wait for a pass that the kernel agrees with"
+        );
+        assert_eq!(chunks.waiting(), (1, 0));
+        assert!(!chunks.purge_pass(1000, 10, |_| true));
+    }
+
+    #[test]
+    fn a_failed_claim_announces_the_dirty_chunks_it_gives_back() {
+        let bitmap = Bitmap::new(3 * WORD);
+        let chunks = bitmap.chunks();
+        assert!(chunks.claim_at(0, 1));
+        chunks.free_at(0, 1, 0);
+        chunks.purge_pass(5, 10, |_| panic!("too early"));
+        // A pass that runs while a claim holds the chunk drops its word from the summary.
+        assert!(chunks.claim_at(WORD + 1, 1));
+        chunks.used[0].fetch_or(1, Ordering::Relaxed);
+        chunks.purge_pass(1000, 10, |_| panic!("the chunk is in use"));
+        chunks.used[0].fetch_and(!1, Ordering::Relaxed);
+        assert_eq!(chunks.waiting(), (1, 1));
+        // The claim finds the second word taken and gives the first back.
+        assert!(!chunks.claim_at(0, WORD + 2));
+        assert_eq!(chunks.waiting(), (1, 0));
+    }
+
+    #[test]
+    fn a_pass_that_stops_at_a_word_goes_on_with_the_next_one() {
+        let bitmap = Bitmap::new(3 * WORD);
+        let chunks = bitmap.chunks();
+        for w in 0..3 {
+            assert!(chunks.claim_at(w * WORD, 1));
+            chunks.free_at(w * WORD, 1, 0);
+        }
+        // Every pass has time for one word, and the kernel keeps the pages of whatever it is
+        // given, so each word stays for a later pass.
+        let mut visited = Vec::new();
+        for _ in 0..4 {
+            let waiting = chunks.purge_pass_while(
+                100,
+                10,
+                || false,
+                |run| {
+                    visited.push(run.start / WORD);
+                    false
+                },
+            );
+            assert!(waiting);
+        }
+        assert_eq!(visited, [0, 1, 2, 0], "a word kept the others waiting");
+        assert_eq!(chunks.waiting(), (3, 0));
+    }
+
+    #[test]
     fn a_pass_without_a_delay_takes_only_free_chunks_that_were_used() {
         let bitmap = Bitmap::new(200);
         let chunks = bitmap.chunks();
@@ -1054,7 +1446,7 @@ mod tests {
 
 #[cfg(all(test, feature = "loom"))]
 mod loom_tests {
-    use crate::bcmalloc::testing::Bitmap;
+    use crate::bcmalloc::{sync::Ordering, testing::Bitmap};
     use loom::{sync::Arc, thread};
 
     /// Runs `claim` on two threads against one bitmap and returns what each got.
@@ -1149,6 +1541,78 @@ mod loom_tests {
                 bitmap.chunks().free_chunks(),
                 2 - usize::from(claimed.is_some())
             );
+        });
+    }
+
+    /// A bitmap of two words with chunk 0 dirty, free and old, and chunk 64 in use.
+    fn one_dirty_chunk() -> Arc<Bitmap> {
+        let bitmap = Arc::new(Bitmap::new(128));
+        assert!(bitmap.chunks().claim_at(0, 1));
+        assert!(bitmap.chunks().claim_at(64, 1));
+        bitmap.chunks().free_at(0, 1, 0);
+        bitmap
+    }
+
+    /// Runs a purge pass on another thread and returns how many chunks it gave back.
+    fn pass(bitmap: &Arc<Bitmap>) -> thread::JoinHandle<usize> {
+        let bitmap = bitmap.clone();
+        thread::spawn(move || {
+            let mut purged = 0;
+            bitmap.chunks().purge_pass(100, 10, |run| {
+                purged += run.len();
+                true
+            });
+            purged
+        })
+    }
+
+    #[test]
+    fn a_free_racing_a_pass_is_purged_or_stays_in_the_summary() {
+        loom::model(|| {
+            let bitmap = one_dirty_chunk();
+            let purger = pass(&bitmap);
+            // A second free into the word that the pass is looking at.
+            assert!(bitmap.chunks().claim_at(1, 1));
+            bitmap.chunks().free_at(1, 1, 0);
+            let purged = purger.join().unwrap();
+            let (waiting, lost) = bitmap.chunks().waiting();
+            assert_eq!(lost, 0, "a dirty free chunk fell out of the summary");
+            assert!(
+                purged == 2 || waiting == 1,
+                "{purged} purged and nothing waits"
+            );
+        });
+    }
+
+    #[test]
+    fn a_claim_that_rolls_back_while_a_pass_looks_keeps_the_summary() {
+        loom::model(|| {
+            let bitmap = one_dirty_chunk();
+            let purger = pass(&bitmap);
+            // The claim takes the dirty chunk, finds chunk 64 taken, and gives the chunk back.
+            assert!(!bitmap.chunks().claim_at(0, 65));
+            let purged = purger.join().unwrap();
+            let (waiting, lost) = bitmap.chunks().waiting();
+            assert_eq!(lost, 0, "a dirty free chunk fell out of the summary");
+            assert_eq!(purged + waiting, 1);
+        });
+    }
+
+    #[test]
+    fn a_claim_that_a_pass_beat_sees_the_hold_count_move() {
+        loom::model(|| {
+            let bitmap = one_dirty_chunk();
+            let purger = pass(&bitmap);
+            let chunks = bitmap.chunks();
+            let before = chunks.holds();
+            let claimed = chunks.claim_at(0, 1);
+            loom::sync::atomic::fence(Ordering::Acquire);
+            let unbeaten = before.is_multiple_of(2) && chunks.holds() == before;
+            assert!(
+                claimed || !unbeaten,
+                "a free chunk looked taken and nothing said that a pass held it"
+            );
+            purger.join().unwrap();
         });
     }
 

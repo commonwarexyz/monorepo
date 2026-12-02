@@ -5,6 +5,7 @@
 
 use crate::bcmalloc::{
     chunks::{CHUNK_SHIFT, Chunks},
+    config::Purge,
     heap::{Heap, HeapData},
     region::{Parts, Region},
     size_class::BIN_SLOTS,
@@ -62,6 +63,7 @@ pub const fn iterations(native: usize) -> usize {
 #[derive(Debug)]
 pub(crate) struct Bitmap {
     words: Vec<AtomicU64>,
+    control: Vec<AtomicU64>,
     len: usize,
     granule: usize,
 }
@@ -75,11 +77,10 @@ impl Bitmap {
 
     /// Storage that tracks `len` chunks, all free, purged `granule` chunks at a time.
     pub(crate) fn with_granule(len: usize, granule: usize) -> Self {
-        let words = (0..Chunks::storage_words(len))
-            .map(|_| AtomicU64::new(0))
-            .collect();
+        let zeroed = |words| (0..words).map(|_| AtomicU64::new(0)).collect();
         Self {
-            words,
+            words: zeroed(Chunks::storage_words(len)),
+            control: zeroed(Chunks::control_words(len)),
             len,
             granule,
         }
@@ -87,7 +88,7 @@ impl Bitmap {
 
     /// The allocator over this storage.
     pub(crate) fn chunks(&self) -> Chunks<'_> {
-        Chunks::with_granule(&self.words, self.len, self.granule)
+        Chunks::with_granule(&self.words, &self.control, self.len, self.granule)
     }
 }
 
@@ -133,6 +134,7 @@ unsafe impl Sync for Buffer {}
 #[derive(Debug)]
 pub struct TestRegion {
     words: Box<[AtomicU64]>,
+    control: Box<[AtomicU64]>,
     slabs: Box<[Slab]>,
     map: Box<[AtomicU64]>,
     heaps: Box<[HeapData]>,
@@ -142,6 +144,7 @@ pub struct TestRegion {
     chunks: usize,
     nodes: usize,
     huge_zone: bool,
+    purge: Purge,
 }
 
 impl TestRegion {
@@ -157,6 +160,7 @@ impl TestRegion {
         unsafe {
             Self {
                 words: zeroed(Chunks::storage_words(chunks), || AtomicU64::new(0)),
+                control: zeroed(Chunks::control_words(chunks), || AtomicU64::new(0)),
                 slabs: zeroed(chunks, Slab::new),
                 map: zeroed(chunks, || AtomicU64::new(0)),
                 heaps: zeroed(heaps, HeapData::new),
@@ -166,6 +170,7 @@ impl TestRegion {
                 chunks,
                 nodes: 1,
                 huge_zone: false,
+                purge: Purge::Inline,
             }
         }
     }
@@ -185,6 +190,15 @@ impl TestRegion {
     pub fn with_huge_zone(self) -> Self {
         Self {
             huge_zone: true,
+            ..self
+        }
+    }
+
+    /// This region with the purge clock left to [`Region::maintain`], as [`Purge::Manual`] asks.
+    #[must_use]
+    pub fn with_manual_purge(self) -> Self {
+        Self {
+            purge: Purge::Manual,
             ..self
         }
     }
@@ -213,6 +227,7 @@ impl TestRegion {
             Region::from_parts(Parts {
                 base: self.memory.as_ptr(),
                 words: &self.words,
+                control: &self.control,
                 chunk_count: self.chunks,
                 slabs: &self.slabs,
                 map: &self.map,
@@ -221,6 +236,7 @@ impl TestRegion {
                 bin_slots: self.bins.as_ptr().cast::<*mut Block>().cast_mut(),
                 nodes: self.nodes,
                 huge_zone: self.huge_zone,
+                purge: self.purge,
             })
         }
     }

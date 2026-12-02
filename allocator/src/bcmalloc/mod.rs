@@ -98,13 +98,14 @@
 //!
 //! # Configuration
 //!
-//! | Option       | Default | What it does                                                                     |
-//! | ------------ | ------- | -------------------------------------------------------------------------------- |
-//! | `capacity`   | 64 GiB  | Size of the region. It is address space until memory is touched.                 |
-//! | `max_heaps`  | 4096    | How many threads get a heap of their own.                                        |
-//! | `commit`     | `Lazy`  | `Populate` backs every page now and `Lock` also pins them in RAM.                |
-//! | `huge_pages` | on      | Huge pages on Linux for big heaps, big processes and big blocks. macOS has none. |
-//! | `numa`       | on      | Splits the region between NUMA nodes on Linux machines with several.             |
+//! | Option       | Default  | What it does                                                                     |
+//! | ------------ | -------- | -------------------------------------------------------------------------------- |
+//! | `capacity`   | 64 GiB   | Size of the region. It is address space until memory is touched.                 |
+//! | `max_heaps`  | 4096     | How many threads get a heap of their own.                                        |
+//! | `commit`     | `Lazy`   | `Populate` backs every page now and `Lock` also pins them in RAM.                |
+//! | `purge`      | `Inline` | `Manual` leaves giving memory back to the program's calls of `maintain`.         |
+//! | `huge_pages` | on       | Huge pages on Linux for big heaps, big processes and big blocks. macOS has none. |
+//! | `numa`       | on       | Splits the region between NUMA nodes on Linux machines with several.             |
 //!
 //! # Limits
 //!
@@ -120,9 +121,11 @@
 //!   they allocate more slowly than threads with a heap of their own, so set `max_heaps` to the
 //!   most threads the program runs at once.
 //! - Idle memory goes back to the operating system from the allocator's slower operations, such as
-//!   refilling a thread's cache, and not from a background thread. A program that goes quiet keeps
-//!   what it freed until it allocates enough to reach one of them, or until it calls
-//!   [`Bcmalloc::trim`].
+//!   refilling a thread's cache, at most a millisecond of work every 10 ms, and not from a thread
+//!   of the allocator's own. A program that goes quiet keeps what it freed until it allocates
+//!   enough to reach one of them, or until it calls [`Bcmalloc::maintain`] or [`Bcmalloc::trim`].
+//!   A program with a thread or a task to spare calls [`Bcmalloc::maintain`] from it every 10 ms
+//!   or so, and with [`Purge::Manual`] no allocation ever waits for memory to go back.
 //! - A region backed up front with `Commit::Populate` or `Commit::Lock` keeps every page and
 //!   gives nothing back. So does any region once the kernel refuses to take pages back, as it does
 //!   for memory the program has locked, for example with `mlockall`.
@@ -168,7 +171,7 @@ pub mod testing;
 #[cfg(not(feature = "loom"))]
 mod tls;
 
-pub use config::{Commit, Config};
+pub use config::{Commit, Config, Purge};
 #[cfg(not(feature = "loom"))]
 pub use global::Bcmalloc;
 pub use heap::Heap;
