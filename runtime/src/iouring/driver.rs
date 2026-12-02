@@ -225,7 +225,7 @@ impl ReadyQueue {
         if waiters.is_storage(id) {
             assert!(
                 self.storage_ready(waiters),
-                "storage request restored beyond the storage queue depth"
+                "a restored storage request must fit within the storage queue depth"
             );
             self.backlog.push_front(id);
         } else {
@@ -240,7 +240,7 @@ impl ReadyQueue {
             .queue
             .len()
             .checked_add(self.backlog.len())
-            .expect("queue length overflow")
+            .expect("ready queue lengths must sum within usize")
             .checked_sub(queued)
             .expect("queued request missing from ready queue");
 
