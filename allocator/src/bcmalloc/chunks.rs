@@ -95,8 +95,11 @@
 //! and then reused by another. The release on the free and the acquire on the next claim make the
 //! first thread's writes visible to the second.
 
-use crate::bcmalloc::sync::{AtomicU64, Ordering};
-use core::{mem, ops::Range};
+use crate::bcmalloc::{
+    frontier::{Backing, End, Extent, Frontier},
+    sync::{AtomicU64, Ordering},
+};
+use core::{marker::PhantomData, mem, ops::Range};
 
 /// log2 of the chunk size.
 pub(crate) const CHUNK_SHIFT: usize = 16;
@@ -107,23 +110,57 @@ pub(crate) const CHUNK_SIZE: usize = 1 << CHUNK_SHIFT;
 /// Chunks per bitmap word.
 pub(crate) const WORD: usize = 64;
 
-/// How many words of the control storage come before the summary. The first is the hold count
-/// and the second the cursor, and the rest keep the summary off the line that a pass writes for
-/// every word it holds.
+/// How many words of the control storage come before the frontier's marks. The first is the hold
+/// count and the second the cursor, and the rest keep what follows off the line that a pass
+/// writes for every word it holds.
 const CONTROL_HEADER: usize = 128 / mem::size_of::<AtomicU64>();
+
+/// How a bitmap is split and purged.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Shape {
+    /// The number of chunks tracked.
+    pub(crate) len: usize,
+    /// Into how many parts the bitmap words are split, as [`Region::home`] splits them. Each
+    /// part commits its memory from both of its ends.
+    ///
+    /// [`Region::home`]: crate::bcmalloc::region::Region::home
+    pub(crate) parts: usize,
+    /// How many chunks are purged together, a power of two of at most 64.
+    pub(crate) granule: usize,
+    /// If set, only the odd parts are purged in granules, and only after this many times the
+    /// purge delay. The others go a chunk at a time.
+    pub(crate) zoned: Option<u64>,
+}
+
+impl Shape {
+    /// `len` chunks in one part, purged a chunk at a time.
+    #[cfg(any(test, feature = "fuzz"))]
+    pub(crate) const fn plain(len: usize) -> Self {
+        Self {
+            len,
+            parts: 1,
+            granule: 1,
+            zoned: None,
+        }
+    }
+}
 
 /// The bitmaps of chunks. See the [module documentation](self).
 #[derive(Debug)]
 pub(crate) struct Chunks<'a> {
-    /// One bit per chunk, set while the chunk is allocated.
-    used: &'a [AtomicU64],
-    /// Set for chunks that have been freed since they were last purged, so their pages may still
-    /// be resident. Chunks that were never used are not set, because they hold no pages.
-    dirty: &'a [AtomicU64],
-    /// Set for chunks whose pages have been given back to the operating system.
-    purged: &'a [AtomicU64],
-    /// For each word, the latest time that one of its chunks was freed, in milliseconds.
-    stamps: &'a [AtomicU64],
+    /// Four arrays of one word for every 64 chunks, one after the other. They are reached
+    /// through a pointer and not as slices, because on Linux the words of chunks that were never
+    /// needed are not accessible. See [`Chunks::word`].
+    ///
+    /// 1. One bit per chunk, set while the chunk is allocated.
+    /// 2. Set for chunks that have been freed since they were last purged, so their pages may
+    ///    still be resident. Chunks that were never used are not set, because they hold no pages.
+    /// 3. Set for chunks whose pages have been given back to the operating system.
+    /// 4. For each word, the latest time that one of its chunks was freed, in milliseconds.
+    bitmap: *const AtomicU64,
+    /// Which bitmap words are committed. A word that is not has no chunk in use and is never
+    /// read.
+    frontier: Frontier<'a>,
     /// One bit per bitmap word, set while the word may hold a dirty chunk that is free. See the
     /// [module documentation](self).
     summary: &'a [AtomicU64],
@@ -135,18 +172,19 @@ pub(crate) struct Chunks<'a> {
     /// The bitmap word at which the next purge pass starts, so that a pass that ran out of time
     /// is followed by one that goes on after the word it stopped at.
     cursor: &'a AtomicU64,
-    len: usize,
-    /// How many chunks are purged together, a power of two of at most 64.
-    granule: usize,
-    /// If not zero, the words are split into this many parts as [`Region::home`] splits them,
-    /// and only the words of the odd parts are purged in granules. The others go a chunk at a
-    /// time.
-    ///
-    /// [`Region::home`]: crate::bcmalloc::region::Region::home
-    coarse_parts: usize,
-    /// How many times the purge delay the words of the odd parts wait.
-    coarse_wait: u64,
+    shape: Shape,
+    _bitmap: PhantomData<&'a [AtomicU64]>,
 }
+
+// SAFETY: the pointers are the addresses of atomics, in storage that outlives the chunks.
+unsafe impl Send for Chunks<'_> {}
+// SAFETY: as above.
+unsafe impl Sync for Chunks<'_> {}
+
+const USED: usize = 0;
+const DIRTY: usize = 1;
+const PURGED: usize = 2;
+const STAMPS: usize = 3;
 
 impl<'a> Chunks<'a> {
     /// The number of bitmap words needed to track `chunks` chunks.
@@ -159,122 +197,176 @@ impl<'a> Chunks<'a> {
         4 * Self::words_for(chunks)
     }
 
-    /// The number of words of control storage needed to track `chunks` chunks: the state of the
-    /// purge pass and both levels of the summary.
-    pub(crate) const fn control_words(chunks: usize) -> usize {
+    /// The number of words of control storage needed to track `chunks` chunks in `parts` parts:
+    /// the state of the purge pass, the marks of the frontier and both levels of the summary.
+    pub(crate) const fn control_words(chunks: usize, parts: usize) -> usize {
         let summary = Self::words_for(chunks).div_ceil(WORD);
-        CONTROL_HEADER + summary + summary.div_ceil(WORD)
+        CONTROL_HEADER
+            + Frontier::mark_words(parts).next_multiple_of(CONTROL_HEADER)
+            + summary
+            + summary.div_ceil(WORD)
     }
 
-    /// Wraps zeroed bitmap storage and control storage that track `len` chunks, purging `granule`
-    /// aligned chunks at a time. `granule` must be a power of two of at most 64.
+    /// Wraps zeroed bitmap storage and control storage that track chunks of the given shape.
+    ///
+    /// # Safety
+    ///
+    /// `bitmap` must point to [`Chunks::storage_words`] words for `shape.len` chunks that live as
+    /// long as `'a` and are used through these chunks alone. Unless the backing is
+    /// [`Backing::Ready`], only the words that the backing has committed need to be accessible,
+    /// and those must read as zeros when they first are.
     ///
     /// # Panics
     ///
-    /// Panics if `words` is shorter than [`Chunks::storage_words`] or `control` shorter than
-    /// [`Chunks::control_words`] for `len`, or `granule` is not a power of two of at most 64.
-    pub(crate) fn with_granule(
-        words: &'a [AtomicU64],
+    /// Panics if `control` is shorter than [`Chunks::control_words`] for the shape, the granule is
+    /// not a power of two of at most 64, or there are more parts than bitmap words.
+    pub(crate) unsafe fn new(
+        bitmap: *const AtomicU64,
         control: &'a [AtomicU64],
-        len: usize,
-        granule: usize,
+        shape: Shape,
+        backing: Backing,
     ) -> Self {
         assert!(
-            granule.is_power_of_two() && granule <= WORD,
-            "bad purge granule {granule}"
+            shape.granule.is_power_of_two() && shape.granule <= WORD,
+            "bad purge granule {}",
+            shape.granule
         );
-        let each = Self::words_for(len);
-        assert!(words.len() >= 4 * each, "bitmap too short for {len} chunks");
-        let (used, rest) = words.split_at(each);
-        let (dirty, rest) = rest.split_at(each);
-        let (purged, rest) = rest.split_at(each);
         assert!(
-            control.len() >= Self::control_words(len),
-            "control storage too short for {len} chunks"
+            control.len() >= Self::control_words(shape.len, shape.parts),
+            "control storage too short for {} chunks",
+            shape.len
         );
-        let (header, levels) = control.split_at(CONTROL_HEADER);
-        let (summary, levels) = levels.split_at(each.div_ceil(WORD));
+        let words = Self::words_for(shape.len);
+        let (header, rest) = control.split_at(CONTROL_HEADER);
+        let (marks, rest) =
+            rest.split_at(Frontier::mark_words(shape.parts).next_multiple_of(CONTROL_HEADER));
+        let (summary, rest) = rest.split_at(words.div_ceil(WORD));
         Self {
-            used,
-            dirty,
-            purged,
-            stamps: &rest[..each],
+            bitmap,
+            frontier: Frontier::new(marks, words, shape.parts, backing),
             summary,
-            top: &levels[..summary.len().div_ceil(WORD)],
+            top: &rest[..summary.len().div_ceil(WORD)],
             holds: &header[0],
             cursor: &header[1],
-            len,
-            granule,
-            coarse_parts: 0,
-            coarse_wait: 1,
+            shape,
+            _bitmap: PhantomData,
         }
     }
 
-    /// These chunks with only the odd ones of `parts` parts purged in granules, and only after
-    /// `wait` times the purge delay. See [`Chunks::coarse_parts`](Self#structfield.coarse_parts).
-    pub(crate) const fn coarse_in_odd_parts(self, parts: usize, wait: u64) -> Self {
-        Self {
-            coarse_parts: parts,
-            coarse_wait: wait,
-            ..self
-        }
+    /// Word `w` of one of the four arrays of the bitmap.
+    ///
+    /// The caller must know that the word is committed, which is so when the frontier covers it,
+    /// when the caller holds a chunk of the word, or when the summary names it, since only words
+    /// with a chunk that was once in use are ever named. Tests check every call against a record
+    /// of what was committed.
+    #[inline(always)]
+    fn word(&self, array: usize, w: usize) -> &AtomicU64 {
+        debug_assert!(array < 4 && w < Self::words_for(self.shape.len));
+        #[cfg(any(test, feature = "fuzz"))]
+        self.frontier.check(w);
+        // SAFETY: the index is inside the array, and the word is committed, as the caller knows.
+        unsafe { &*self.bitmap.add(array * Self::words_for(self.shape.len) + w) }
     }
 
-    /// Whether word `w` lies in an odd part, or there are no parts.
+    /// The word of the bitmap of chunks in use that holds chunk `64 * w`.
+    #[inline(always)]
+    fn used(&self, w: usize) -> &AtomicU64 {
+        self.word(USED, w)
+    }
+
+    /// Whether word `w` lies in a part that is purged in granules.
     const fn is_coarse(&self, w: usize) -> bool {
-        let parts = self.coarse_parts;
-        if parts == 0 {
-            return true;
-        }
-        // The part whose words `p * words / parts..(p + 1) * words / parts` hold `w`.
-        let words = Self::words_for(self.len);
-        let part = ((w + 1) * parts).div_ceil(words) - 1;
-        part % 2 == 1
+        self.shape.zoned.is_none() || self.frontier.part_of(w) % 2 == 1
     }
 
     /// How many chunks of word `w` are purged together.
     const fn granule_of(&self, w: usize) -> usize {
-        if self.is_coarse(w) { self.granule } else { 1 }
+        if self.is_coarse(w) {
+            self.shape.granule
+        } else {
+            1
+        }
     }
 
     /// How long the chunks of word `w` wait before a purge, for a purge delay of `delay`.
     const fn delay_of(&self, w: usize, delay: u64) -> u64 {
-        if self.coarse_parts != 0 && self.is_coarse(w) {
-            delay * self.coarse_wait
-        } else {
-            delay
+        match self.shape.zoned {
+            Some(wait) if self.is_coarse(w) => delay * wait,
+            _ => delay,
         }
+    }
+
+    /// Panics if chunk `index`, which is about to be used, was never committed according to the
+    /// record of a test.
+    #[cfg(any(test, feature = "fuzz"))]
+    pub(crate) fn check(&self, index: usize) {
+        self.frontier.check(index / WORD);
     }
 
     /// The number of chunks tracked.
     pub(crate) const fn len(&self) -> usize {
-        self.len
+        self.shape.len
+    }
+
+    /// Whether the record of a test lets `slots` heap slots be committed with their bin slots,
+    /// or None if the operating system is to be asked.
+    #[cfg(any(test, feature = "fuzz"))]
+    pub(crate) fn recorded_slots(&self, slots: usize) -> Option<bool> {
+        self.frontier.recorded_slots(slots)
+    }
+
+    /// Runs `commit`, which commits memory of the region other than chunks, in a turn of the
+    /// kind that a commit of chunks takes, unless `committed` says there is nothing left to do.
+    /// See [`Frontier::alone`].
+    pub(crate) fn alone(
+        &self,
+        committed: impl Fn() -> bool,
+        commit: impl FnOnce() -> bool,
+    ) -> bool {
+        self.frontier.alone(committed, commit)
+    }
+
+    /// Whether the memory of chunk `index` and of everything that describes it is committed.
+    /// Every chunk that is in use is.
+    #[cfg(not(feature = "loom"))]
+    pub(crate) fn is_committed(&self, index: usize) -> bool {
+        let w = index / WORD;
+        self.frontier.extent_at(w).covers(w)
+    }
+
+    /// How many chunks have their memory committed.
+    pub(crate) fn committed(&self) -> usize {
+        let (committed, last) = self.frontier.committed();
+        // The last word may stand for fewer chunks than its bits.
+        let short = Self::words_for(self.shape.len) * WORD - self.shape.len;
+        committed * WORD - if last { short } else { 0 }
     }
 
     /// The number of chunks currently free. This walks the whole bitmap, which only tests afford.
     #[cfg(any(test, feature = "fuzz"))]
     pub(crate) fn free_chunks(&self) -> usize {
-        let allocated: usize = self
-            .used
-            .iter()
-            .take(Self::words_for(self.len))
-            .map(|w| w.load(Ordering::Relaxed).count_ones() as usize)
+        let allocated: usize = (0..Self::words_for(self.shape.len))
+            .filter(|&w| self.frontier.extent_at(w).covers(w))
+            .map(|w| self.used(w).load(Ordering::Relaxed).count_ones() as usize)
             .sum();
-        self.len - allocated
+        self.shape.len - allocated
     }
 
     /// As [`alloc_near`](Self::alloc_near), with the whole bitmap as the home.
     #[cfg(any(test, feature = "fuzz"))]
     pub(crate) fn alloc(&self, n: usize, align: usize, hint: usize) -> Option<usize> {
-        self.alloc_near(n, align, hint, 0..Self::words_for(self.len))
+        self.alloc_near(n, align, hint, 0..Self::words_for(self.shape.len))
     }
 
     /// Claims `n` contiguous chunks and returns the index of the first.
     ///
     /// The run starts at a multiple of `align`, which must be a power of two and at most 64.
-    /// `hint` is the bitmap word at which single-chunk searches begin. Returns `None` if no run
-    /// is free. It looks in the bitmap words of `home` first and only then in the whole bitmap,
-    /// which is how a heap keeps to the memory of its own NUMA node.
+    /// `hint` is the bitmap word at which single-chunk searches begin. It looks in the bitmap
+    /// words of `home` first and only then in the whole bitmap, which is how a heap keeps to the
+    /// memory of its own NUMA node.
+    ///
+    /// Returns `None` if no run is free anywhere, or if a run is free only in memory that is not
+    /// committed and the operating system refused the smallest step that would commit it.
     pub(crate) fn alloc_near(
         &self,
         n: usize,
@@ -283,53 +375,195 @@ impl<'a> Chunks<'a> {
         home: Range<usize>,
     ) -> Option<usize> {
         debug_assert!(n > 0 && align.is_power_of_two() && align <= WORD);
-        if n > self.len {
+        if n > self.shape.len {
             return None;
         }
-        let words = Self::words_for(self.len);
+        let words = Self::words_for(self.shape.len);
         let home = home.start.min(words)..home.end.min(words);
+        // Once the system has refused to commit memory, the search goes on in what is committed
+        // and does not ask again.
+        let mut refused = false;
         if !home.is_empty()
             && home.len() < words
-            && let Some(first) = self.alloc_in(n, align, hint, home)
+            && let Some(first) = self.alloc_in(n, align, hint, home, &mut refused)
         {
             return Some(first);
         }
-        self.alloc_in(n, align, hint, 0..words)
+        self.alloc_in(n, align, hint, 0..words, &mut refused)
     }
 
     /// Claims a run whose words all lie in `words`, as [`alloc_near`](Self::alloc_near) places
     /// them.
-    fn alloc_in(&self, n: usize, align: usize, hint: usize, words: Range<usize>) -> Option<usize> {
-        let count = words.len();
+    fn alloc_in(
+        &self,
+        n: usize,
+        align: usize,
+        hint: usize,
+        words: Range<usize>,
+        refused: &mut bool,
+    ) -> Option<usize> {
         match n {
             1 => {
-                let start = hint.wrapping_sub(words.start) % count;
+                let start = hint.wrapping_sub(words.start) % words.len();
                 let start = if words.contains(&hint) || words.start == 0 {
-                    start
+                    words.start + start
                 } else {
-                    0
+                    words.start
                 };
-                (0..count)
-                    .map(|i| words.start + (start + i) % count)
-                    .find_map(|w| self.claim(w, 1, align, false))
+                if let Some(first) = self.scan(start..words.end, false, 1, align, refused) {
+                    return Some(first);
+                }
+                self.scan(words.start..start, false, 1, align, refused)
             }
-            2..=WORD => words.rev().find_map(|w| self.claim(w, n, align, true)),
-            _ => self.claim_span(n, words),
+            2..=WORD => self.scan(words, true, n, align, refused),
+            _ => self.claim_span(n, words, refused),
         }
     }
 
-    /// Claims exactly the `n` chunks from `first` if every one of them is free, and returns whether
-    /// it did. A run that spans words is claimed one word at a time and given back if a later word
-    /// is taken, so this is obstruction-free like the claim of a long run.
+    /// Claims a run of `n <= 64` chunks in the first of the bitmap words in `words` that has
+    /// one, looking from the highest word down if `down` and from the lowest up otherwise.
+    ///
+    /// A word that is not committed has no chunk in use, so it is not read. Its memory is
+    /// committed first, and then it is claimed like any other word, with the compare-and-swap
+    /// that decides who owns a chunk. Once `refused` is set, such words are passed over.
+    ///
+    /// A search from the top reads every full word above the first one with room, so the cost
+    /// of placing a run grows with the runs that are live above it. Searching the committed
+    /// words from the mark instead finds room at once in a heap that only grows, but it hands
+    /// out the memory that the last step committed before the holes that frees left higher up,
+    /// which trades the reads for page faults and resident memory: a heap of 2 GiB that
+    /// replaces its blocks at random ran 5% slower that way.
+    fn scan(
+        &self,
+        words: Range<usize>,
+        down: bool,
+        n: usize,
+        align: usize,
+        refused: &mut bool,
+    ) -> Option<usize> {
+        let mut rest = words;
+        while !rest.is_empty() {
+            let w = if down { rest.end - 1 } else { rest.start };
+            let extent = self.frontier.extent_at(w);
+            if extent.covers(w) {
+                // The committed words from `w` on, up to the mark or the end of the part.
+                let (found, left) = if down {
+                    let from = if w >= extent.high {
+                        extent.high
+                    } else {
+                        extent.start
+                    };
+                    let from = from.max(rest.start);
+                    let found = (from..rest.end)
+                        .rev()
+                        .find_map(|w| self.claim(w, n, align, true));
+                    (found, rest.start..from)
+                } else {
+                    let to = if w < extent.low {
+                        extent.low
+                    } else {
+                        extent.end
+                    };
+                    let to = to.min(rest.end);
+                    let found = (rest.start..to).find_map(|w| self.claim(w, n, align, false));
+                    (found, to..rest.end)
+                };
+                if found.is_some() {
+                    return found;
+                }
+                rest = left;
+                continue;
+            }
+            // Every word between the marks is free, so the first one the run fits in will do. Only
+            // the last word of the bitmap can be too short for it.
+            if !*refused && run_starts(self.valid_mask(w), n, align) != 0 {
+                let end = if down { End::High } else { End::Low };
+                if self.frontier.ensure(w..w + 1, end) {
+                    if let Some(first) = self.claim(w, n, align, down) {
+                        return Some(first);
+                    }
+                } else if let Some(first) = self.claim_by_a_mark(&extent, w, n, align, down) {
+                    return Some(first);
+                } else {
+                    *refused = true;
+                }
+            }
+            rest = match (*refused, down) {
+                // Nothing else between the marks can be used either.
+                (true, true) => rest.start..extent.low.min(w),
+                (true, false) => extent.high.max(w + 1)..rest.end,
+                // Another thread took the word first, or the run does not fit in it.
+                (false, true) => rest.start..w,
+                (false, false) => w + 1..rest.end,
+            };
+        }
+        None
+    }
+
+    /// Claims a run of `n <= 64` chunks in one of the two words next to the marks of `extent`,
+    /// for a search whose step to word `w` was refused. A word between the marks is committed
+    /// together with all the words from it to a mark, and a limit that has no room for them may
+    /// have room for the one word next to a mark, which is the smallest step there is. If `w` is
+    /// such a word, or the step to one is refused too, there is nothing smaller to ask for.
+    #[cold]
+    fn claim_by_a_mark(
+        &self,
+        extent: &Extent,
+        w: usize,
+        n: usize,
+        align: usize,
+        down: bool,
+    ) -> Option<usize> {
+        let (low, high) = ((extent.low, End::Low), (extent.high - 1, End::High));
+        if w == low.0 || w == high.0 {
+            return None;
+        }
+        for (word, end) in if down { [high, low] } else { [low, high] } {
+            if run_starts(self.valid_mask(word), n, align) == 0 {
+                continue;
+            }
+            if !self.frontier.ensure(word..word + 1, end) {
+                return None;
+            }
+            // Another thread may take the word first.
+            if let Some(first) = self.claim(word, n, align, down) {
+                return Some(first);
+            }
+        }
+        None
+    }
+
+    /// Claims exactly the `n` chunks from `first` if every one of them is free and their memory
+    /// can be committed, and returns whether it did. A run that spans words is claimed one word
+    /// at a time and given back if a later word is taken, so this is obstruction-free like the
+    /// claim of a long run.
     pub(crate) fn claim_at(&self, first: usize, n: usize) -> bool {
-        debug_assert!(n > 0 && first + n <= self.len);
+        debug_assert!(n > 0 && first + n <= self.shape.len);
         let end = first + n;
+        // A run with a chunk in use fails before memory is committed for the rest of it, which
+        // would stay committed for nothing.
+        let mut extent = self.frontier.extent_at(first / WORD);
+        let mut chunk = first;
+        while chunk < end {
+            let (word, offset) = (chunk / WORD, chunk % WORD);
+            let take = (WORD - offset).min(end - chunk);
+            if !self.is_free_in(word, run_mask(take, offset), false, &mut extent) {
+                return false;
+            }
+            chunk += take;
+        }
+        if !self
+            .frontier
+            .ensure(first / WORD..(end - 1) / WORD + 1, End::High)
+        {
+            return false;
+        }
         let mut chunk = first;
         while chunk < end {
             let (word, offset) = (chunk / WORD, chunk % WORD);
             let take = (WORD - offset).min(end - chunk);
             let mask = run_mask(take, offset);
-            let used = &self.used[word];
+            let used = self.used(word);
             let mut seen = used.load(Ordering::Relaxed);
             loop {
                 if seen & mask != 0 {
@@ -365,7 +599,8 @@ impl<'a> Chunks<'a> {
         while chunk < end {
             let (word, offset) = (chunk / WORD, chunk % WORD);
             let take = (WORD - offset).min(end - chunk);
-            self.used[word].fetch_and(!run_mask(take, offset), Ordering::Release);
+            self.used(word)
+                .fetch_and(!run_mask(take, offset), Ordering::Release);
             chunk += take;
         }
         self.announce(first / WORD..(end - 1) / WORD + 1);
@@ -376,7 +611,7 @@ impl<'a> Chunks<'a> {
     /// The run must be exactly one previously returned by [`alloc_near`](Self::alloc_near), or a
     /// part of one. The time starts the clock that decides when the chunks are purged.
     pub(crate) fn free_at(&self, first: usize, n: usize, now: u64) {
-        debug_assert!(n > 0 && first + n <= self.len);
+        debug_assert!(n > 0 && first + n <= self.shape.len);
         let mut chunk = first;
         let end = first + n;
         while chunk < end {
@@ -386,9 +621,9 @@ impl<'a> Chunks<'a> {
             // These change before the chunks become free, so that a pass that sees the chunks free
             // also sees them dirty. A pass that read the time before it moved may still take the
             // chunks at once, which costs them a page fault and nothing else.
-            self.dirty[word].fetch_or(mask, Ordering::Relaxed);
-            self.stamps[word].fetch_max(now, Ordering::Relaxed);
-            let before = self.used[word].fetch_and(!mask, Ordering::Release);
+            self.word(DIRTY, word).fetch_or(mask, Ordering::Relaxed);
+            self.word(STAMPS, word).fetch_max(now, Ordering::Relaxed);
+            let before = self.used(word).fetch_and(!mask, Ordering::Release);
             debug_assert_eq!(before & mask, mask, "freeing chunks that are not allocated");
             chunk += take;
         }
@@ -557,10 +792,13 @@ impl<'a> Chunks<'a> {
     #[cfg(test)]
     pub(crate) fn waiting(&self) -> (usize, usize) {
         let (mut waiting, mut lost) = (0, 0);
-        for w in 0..Self::words_for(self.len) {
+        for w in 0..Self::words_for(self.shape.len) {
+            if !self.frontier.extent_at(w).covers(w) {
+                continue;
+            }
             let valid = self.valid_mask(w);
-            let free = !self.used[w].load(Ordering::Acquire) & valid;
-            let dirty = self.dirty[w].load(Ordering::Acquire);
+            let free = !self.used(w).load(Ordering::Acquire) & valid;
+            let dirty = self.word(DIRTY, w).load(Ordering::Acquire);
             if self.purgeable(w, free, dirty, valid) != 0 {
                 waiting += 1;
                 let group = w / WORD;
@@ -583,15 +821,16 @@ impl<'a> Chunks<'a> {
         visit: &mut impl FnMut(Range<usize>) -> bool,
     ) -> bool {
         let valid = self.valid_mask(w);
-        let dirty = self.dirty[w].load(Ordering::Relaxed);
-        let free = !self.used[w].load(Ordering::Relaxed) & valid;
+        let dirty = self.word(DIRTY, w).load(Ordering::Relaxed);
+        let free = !self.used(w).load(Ordering::Relaxed) & valid;
         // A dirty chunk in use was reclaimed after it was freed, and one in a granule that is
         // partly in use waits for the rest. The free that makes either one purgeable announces
         // the word again.
         if self.purgeable(w, free, dirty, valid) == 0 {
             return false;
         }
-        if now.saturating_sub(self.stamps[w].load(Ordering::Relaxed)) < self.delay_of(w, delay) {
+        let stamp = self.word(STAMPS, w).load(Ordering::Relaxed);
+        if now.saturating_sub(stamp) < self.delay_of(w, delay) {
             return true;
         }
         // The count is odd before the first chunk is claimed, so a thread that finds a chunk
@@ -599,18 +838,18 @@ impl<'a> Chunks<'a> {
         // or moved on.
         let holds = self.holds.load(Ordering::Relaxed);
         self.holds.store(holds + 1, Ordering::Release);
-        let mut seen = self.used[w].load(Ordering::Relaxed);
+        let mut seen = self.used(w).load(Ordering::Relaxed);
         let claimed = loop {
             let want = self.purgeable(
                 w,
                 !seen & valid,
-                self.dirty[w].load(Ordering::Relaxed),
+                self.word(DIRTY, w).load(Ordering::Relaxed),
                 valid,
             );
             if want == 0 {
                 break 0;
             }
-            match self.used[w].compare_exchange_weak(
+            match self.used(w).compare_exchange_weak(
                 seen,
                 seen | want,
                 Ordering::AcqRel,
@@ -622,9 +861,9 @@ impl<'a> Chunks<'a> {
         };
         let purged = Self::visit_runs(w, claimed, visit);
         if claimed != 0 {
-            self.purged[w].fetch_or(purged, Ordering::Relaxed);
-            self.dirty[w].fetch_and(!purged, Ordering::Relaxed);
-            self.used[w].fetch_and(!claimed, Ordering::Release);
+            self.word(PURGED, w).fetch_or(purged, Ordering::Relaxed);
+            self.word(DIRTY, w).fetch_and(!purged, Ordering::Relaxed);
+            self.used(w).fetch_and(!claimed, Ordering::Release);
         }
         self.holds.store(holds + 2, Ordering::Release);
         purged != claimed
@@ -660,9 +899,9 @@ impl<'a> Chunks<'a> {
             let (word, offset) = (chunk / WORD, chunk % WORD);
             let take = (WORD - offset).min(end - chunk);
             let mask = run_mask(take, offset);
-            let mut used = self.dirty[word].load(Ordering::Relaxed);
+            let mut used = self.word(DIRTY, word).load(Ordering::Relaxed);
             if !purged_reads_zero {
-                used |= self.purged[word].load(Ordering::Relaxed);
+                used |= self.word(PURGED, word).load(Ordering::Relaxed);
             }
             if used & mask != 0 {
                 return false;
@@ -682,8 +921,9 @@ impl<'a> Chunks<'a> {
             let (word, offset) = (chunk / WORD, chunk % WORD);
             let take = (WORD - offset).min(end - chunk);
             let mask = run_mask(take, offset);
-            if self.purged[word].load(Ordering::Relaxed) & mask != 0 {
-                let mut rest = self.purged[word].fetch_and(!mask, Ordering::Relaxed) & mask;
+            let purged = self.word(PURGED, word);
+            if purged.load(Ordering::Relaxed) & mask != 0 {
+                let mut rest = purged.fetch_and(!mask, Ordering::Relaxed) & mask;
                 while rest != 0 {
                     let start = rest.trailing_zeros() as usize;
                     let run = (rest >> start).trailing_ones() as usize;
@@ -697,7 +937,7 @@ impl<'a> Chunks<'a> {
 
     /// Bits of word `w` that correspond to real chunks.
     const fn valid_mask(&self, w: usize) -> u64 {
-        let remaining = self.len - w * WORD;
+        let remaining = self.shape.len - w * WORD;
         if remaining >= WORD {
             u64::MAX
         } else {
@@ -705,10 +945,10 @@ impl<'a> Chunks<'a> {
         }
     }
 
-    /// Claims a run of `n <= 64` chunks inside word `w`, preferring the highest start if `highest`
-    /// and the lowest otherwise.
+    /// Claims a run of `n <= 64` chunks inside word `w`, which must be committed, preferring the
+    /// highest start if `highest` and the lowest otherwise.
     fn claim(&self, w: usize, n: usize, align: usize, highest: bool) -> Option<usize> {
-        let word = &self.used[w];
+        let word = self.used(w);
         let unusable = !self.valid_mask(w);
         let mut seen = word.load(Ordering::Relaxed);
         loop {
@@ -730,34 +970,102 @@ impl<'a> Chunks<'a> {
     }
 
     /// Claims `n > 64` chunks that start on a word boundary, preferring the highest address.
-    fn claim_span(&self, n: usize, words: Range<usize>) -> Option<usize> {
+    ///
+    /// The search looks at one place for the run at a time, from the top. When a word of that
+    /// place is taken, no place that needs the word can do, so the next place it looks at lies
+    /// wholly below the word, or has the word as its last, partial one if the chunks it needs of
+    /// it are free. Words that are not committed are free and are not read. Their memory is
+    /// committed before the run is claimed, and once `refused` is set they count as taken and
+    /// the search passes over all of them at once.
+    fn claim_span(&self, n: usize, words: Range<usize>, refused: &mut bool) -> Option<usize> {
         let (full, rest) = (n / WORD, n % WORD);
-        let end = (words.end * WORD).min(self.len);
+        let need = full + usize::from(rest > 0);
+        let end = (words.end * WORD).min(self.shape.len);
         if end < words.start * WORD + n {
             return None;
         }
-        (words.start..=(end - n) / WORD)
-            .rev()
-            .find(|&first| {
-                self.looks_free(first, full, rest) && self.try_claim_span(first, full, rest)
-            })
-            .map(|first| first * WORD)
+        let mut first = (end - n) / WORD;
+        // The marks of the part the search is in, read again when it leaves the part and after
+        // every commit. Marks that have moved on since only make a word look uncommitted that
+        // no longer is, and the claim settles that.
+        let mut extent = self.frontier.extent_at(first + need - 1);
+        loop {
+            #[cfg(all(test, not(feature = "loom")))]
+            tests::PLACES.with(|places| places.set(places.get() + 1));
+            let Some(mut taken) = self.taken_in(first, full, rest, *refused, &mut extent) else {
+                if !self.frontier.ensure(first..first + need, End::High) {
+                    *refused = true;
+                } else if self.try_claim_span(first, full, rest) {
+                    return Some(first * WORD);
+                }
+                extent = self.frontier.extent_at(first + need - 1);
+                // The place has a word that is taken now, by another claim or because its
+                // memory was refused, which the next look finds.
+                continue;
+            };
+            if !extent.covers(taken) {
+                // The word is one that cannot be committed, and neither can any other between
+                // the marks of its part, so the next place lies below all of them.
+                taken = extent.low;
+            }
+            let as_tail = rest > 0
+                && taken < first + full
+                && self.is_free_in(taken, run_mask(rest, 0), *refused, &mut extent);
+            let below = if as_tail { full } else { need };
+            match taken.checked_sub(below) {
+                Some(next) if next >= words.start => first = next,
+                _ => return None,
+            }
+        }
     }
 
-    /// A cheap, racy pre-check that avoids claiming words that are obviously taken.
-    fn looks_free(&self, first: usize, full: usize, rest: usize) -> bool {
-        self.used[first..first + full]
-            .iter()
-            .all(|w| w.load(Ordering::Relaxed) == 0)
-            && (rest == 0
-                || self.used[first + full].load(Ordering::Relaxed) & run_mask(rest, 0) == 0)
+    /// The highest of the `full` whole words from `first`, and the word after them of which the
+    /// low `rest` chunks count, that has a chunk in use, or None if a run could be claimed there.
+    fn taken_in(
+        &self,
+        first: usize,
+        full: usize,
+        rest: usize,
+        refused: bool,
+        extent: &mut Extent,
+    ) -> Option<usize> {
+        let need = full + usize::from(rest > 0);
+        (first..first + need).rev().find(|&w| {
+            let mask = if w == first + full {
+                run_mask(rest, 0)
+            } else {
+                u64::MAX
+            };
+            !self.is_free_in(w, mask, refused, extent)
+        })
     }
 
-    /// Claims `full` whole words and the low `rest` bits of the next, undoing everything if any
-    /// of them is taken.
+    /// Whether the chunks of word `w` in `mask` are free. A word that is not committed is free
+    /// without a look, unless `uncommitted_is_taken`. `extent` holds the marks of a part, and
+    /// those of the part of `w` afterwards.
+    fn is_free_in(
+        &self,
+        w: usize,
+        mask: u64,
+        uncommitted_is_taken: bool,
+        extent: &mut Extent,
+    ) -> bool {
+        if w < extent.start || w >= extent.end {
+            *extent = self.frontier.extent_at(w);
+        }
+        if extent.covers(w) {
+            self.used(w).load(Ordering::Relaxed) & mask == 0
+        } else {
+            !uncommitted_is_taken
+        }
+    }
+
+    /// Claims `full` whole words and the low `rest` bits of the next, all of them committed,
+    /// undoing everything if any of them is taken.
     fn try_claim_span(&self, first: usize, full: usize, rest: usize) -> bool {
-        for (claimed, word) in self.used[first..first + full].iter().enumerate() {
-            if word
+        for claimed in 0..full {
+            if self
+                .used(first + claimed)
                 .compare_exchange(0, u64::MAX, Ordering::Acquire, Ordering::Relaxed)
                 .is_err()
             {
@@ -766,7 +1074,7 @@ impl<'a> Chunks<'a> {
             }
         }
         if rest > 0 {
-            let (word, mask) = (&self.used[first + full], run_mask(rest, 0));
+            let (word, mask) = (self.used(first + full), run_mask(rest, 0));
             let mut seen = word.load(Ordering::Relaxed);
             loop {
                 if seen & mask != 0 {
@@ -791,8 +1099,8 @@ impl<'a> Chunks<'a> {
     /// are entirely ours, so a plain store is enough. They are announced for the reason that
     /// [`release`](Self::release) gives.
     fn undo(&self, first: usize, claimed: usize) {
-        for word in &self.used[first..first + claimed] {
-            word.store(0, Ordering::Release);
+        for w in first..first + claimed {
+            self.used(w).store(0, Ordering::Release);
         }
         if claimed > 0 {
             self.announce(first..first + claimed);
@@ -867,6 +1175,70 @@ mod tests {
     use super::*;
     use crate::bcmalloc::testing::{Bitmap, ChunkModel, Rng, iterations};
     use std::{vec, vec::Vec};
+
+    std::thread_local! {
+        /// How many places the calling thread's searches for long runs have looked at.
+        pub(super) static PLACES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn a_run_with_a_chunk_in_use_is_refused_before_memory_is_committed_for_it() {
+        let bitmap = Bitmap::new(4 * WORD);
+        let (chunks, record) = (bitmap.chunks(), bitmap.recorder());
+        assert!(chunks.claim_at(63, 1));
+        assert_eq!(record.committed(), 1);
+        // The run starts in the committed word, at a chunk that is free, runs into the one
+        // that is in use, and goes on into two words that are not committed.
+        assert!(!chunks.claim_at(62, 130));
+        assert_eq!(record.committed(), 1, "memory was committed for nothing");
+        assert_eq!(chunks.free_chunks(), 4 * WORD - 1);
+        // A run that is free is committed and claimed as before.
+        assert!(chunks.claim_at(64, 130));
+        assert_eq!(record.committed(), 4);
+    }
+
+    #[test]
+    fn a_run_goes_next_to_a_mark_when_the_system_refuses_the_step_to_a_word_further_in() {
+        // The last word is too short for the run, so the search from the top comes to the word
+        // below it, which only a step of two words commits. The limit has room for one.
+        let bitmap = Bitmap::new(2 * WORD + 1);
+        let (chunks, record) = (bitmap.chunks(), bitmap.recorder());
+        record.limit(1);
+        let run = chunks
+            .alloc(2, 1, 0)
+            .expect("the first word takes a step of one");
+        assert!(run + 2 <= WORD);
+        assert_eq!(record.committed(), 1);
+        // A search for one chunk that starts in the middle of what is not committed.
+        let bitmap = Bitmap::new(100 * WORD);
+        let (chunks, record) = (bitmap.chunks(), bitmap.recorder());
+        record.limit(1);
+        assert_eq!(chunks.alloc(1, 1, 50), Some(0));
+        assert_eq!(record.committed(), 1);
+        // With no room for a step of one word either, the search ends: the step to the word it
+        // started at is refused, and so is the step of one word that it then asks for.
+        let bitmap = Bitmap::new(100 * WORD);
+        bitmap.recorder().limit(0);
+        assert_eq!(bitmap.chunks().alloc(1, 1, 50), None);
+        assert_eq!(bitmap.recorder().refusals(), 2);
+    }
+
+    #[test]
+    fn a_long_run_is_not_looked_for_in_memory_that_the_system_refused() {
+        let bitmap = Bitmap::new(10_000 * WORD);
+        let (chunks, record) = (bitmap.chunks(), bitmap.recorder());
+        // A little memory at the top of the bitmap, and then no more.
+        assert_eq!(chunks.alloc(65, 1, 0), Some(9998 * WORD));
+        record.limit(0);
+        let before = PLACES.get();
+        assert_eq!(chunks.alloc(65, 1, 0), None);
+        let places = PLACES.get() - before;
+        assert!(
+            places < 8,
+            "the search looked at {places} places in memory it cannot have"
+        );
+        assert_eq!(record.committed(), 2);
+    }
 
     #[test]
     fn single_chunks_fill_the_bitmap_from_the_bottom() {
@@ -1080,6 +1452,127 @@ mod tests {
     }
 
     #[test]
+    fn memory_is_committed_where_chunks_are_claimed_and_nowhere_else() {
+        let bitmap = Bitmap::new(100 * WORD);
+        let (chunks, record) = (bitmap.chunks(), bitmap.recorder());
+        assert_eq!((chunks.committed(), record.committed()), (0, 0));
+        assert_eq!(chunks.free_chunks(), 100 * WORD);
+        // Single chunks commit from the bottom, and runs from the top.
+        assert_eq!(chunks.alloc(1, 1, 0), Some(0));
+        assert_eq!(chunks.alloc(8, 8, 0), Some(100 * WORD - 8));
+        assert_eq!(chunks.committed(), 2 * WORD);
+        assert!(record.is_committed(0) && record.is_committed(99));
+        // A run of several words commits the words it takes, next to what is committed.
+        assert_eq!(chunks.alloc(2 * WORD + 5, 1, 0), Some(97 * WORD));
+        assert!((97..100).all(|w| record.is_committed(w)) && !record.is_committed(96));
+        // Chunks in committed memory are found before more is committed.
+        let committed = record.committed();
+        for _ in 0..WORD - 1 {
+            chunks.alloc(1, 1, 0).unwrap();
+        }
+        assert_eq!(record.committed(), committed);
+        assert_eq!(
+            chunks.alloc(1, 1, 0),
+            Some(WORD),
+            "the next word from the bottom"
+        );
+        assert!(record.committed() > committed);
+        assert_eq!(chunks.committed(), record.committed() * WORD);
+    }
+
+    #[test]
+    fn runs_take_the_highest_committed_place_before_memory_that_is_fresh() {
+        let bitmap = Bitmap::new(1000 * WORD);
+        let (chunks, record) = (bitmap.chunks(), bitmap.recorder());
+        // A hundred words at the top are committed and free, as after a large step.
+        assert!(chunks.claim_at(900 * WORD, 100 * WORD));
+        chunks.free_at(900 * WORD, 100 * WORD, 0);
+        // Runs go to the top and work their way down, so that the holes that frees leave up
+        // there are used before the words nearer the mark.
+        assert_eq!(chunks.alloc(8, 8, 0), Some(999 * WORD + 56));
+        for _ in 0..7 {
+            chunks.alloc(8, 8, 0).unwrap();
+        }
+        assert_eq!(chunks.alloc(8, 8, 0), Some(998 * WORD + 56));
+        chunks.free_at(999 * WORD + 16, 8, 0);
+        assert_eq!(chunks.alloc(8, 8, 0), Some(999 * WORD + 16));
+        assert_eq!(
+            record.committed(),
+            100,
+            "nothing more was committed meanwhile"
+        );
+        // Single chunks come from the bottom of the part.
+        assert_eq!(chunks.alloc(1, 1, 0), Some(0));
+    }
+
+    #[test]
+    fn a_short_last_word_is_committed_and_counted_as_what_it_holds() {
+        let bitmap = Bitmap::new(WORD + 3);
+        let chunks = bitmap.chunks();
+        // The run does not fit in the three chunks of the last word, which stays as it is.
+        assert_eq!(chunks.alloc(4, 1, 0), Some(WORD - 4));
+        assert_eq!(chunks.committed(), WORD);
+        assert_eq!(chunks.alloc(2, 1, 0), Some(WORD + 1));
+        assert_eq!(chunks.committed(), WORD + 3);
+        assert_eq!(chunks.free_chunks(), WORD + 3 - 6);
+    }
+
+    #[test]
+    fn a_request_fails_for_want_of_memory_only_when_committed_memory_has_no_room() {
+        let bitmap = Bitmap::new(10 * WORD);
+        let (chunks, record) = (bitmap.chunks(), bitmap.recorder());
+        assert_eq!(chunks.alloc(1, 1, 0), Some(0));
+        record.limit(0);
+        // The first word has room for everything that fits in a word.
+        for _ in 0..WORD - 9 {
+            chunks.alloc(1, 1, 0).unwrap();
+        }
+        assert_eq!(chunks.alloc(8, 8, 0), Some(WORD - 8));
+        assert_eq!(
+            record.refusals(),
+            1,
+            "the system was asked once and refused"
+        );
+        assert_eq!(chunks.alloc(1, 1, 0), None);
+        assert_eq!(chunks.alloc(2 * WORD, 1, 0), None);
+        assert!(!chunks.claim_at(5 * WORD, 3));
+        assert_eq!(record.committed(), 1);
+        assert_eq!(
+            chunks.free_chunks(),
+            9 * WORD,
+            "the failures left nothing behind"
+        );
+        // Room in committed memory is used whatever the system says.
+        chunks.free_at(7, 1, 0);
+        assert_eq!(chunks.alloc(1, 1, 0), Some(7));
+        // The system has memory again, and so has the allocator.
+        record.limit(usize::MAX);
+        assert_eq!(chunks.alloc(2 * WORD, 1, 0), Some(8 * WORD));
+        assert!(chunks.claim_at(5 * WORD, 3));
+    }
+
+    #[test]
+    fn a_run_of_several_words_goes_to_the_highest_place_that_is_free() {
+        let bitmap = Bitmap::new(12 * WORD);
+        let chunks = bitmap.chunks();
+        // Chunks in use in words 9, 6 and 2, each past the chunks a run's last word needs.
+        for word in [9, 6, 2] {
+            assert!(chunks.claim_at(word * WORD + 40, 1));
+        }
+        // Two whole words and ten chunks: words 10 and 11 have no third word after them, and
+        // word 9 is taken, so the run takes words 7 and 8 and the start of word 9.
+        assert_eq!(chunks.alloc(2 * WORD + 10, 1, 0), Some(7 * WORD));
+        // The next one fits below word 6 with its tail in it.
+        assert_eq!(chunks.alloc(2 * WORD + 10, 1, 0), Some(4 * WORD));
+        // Three whole words fit only in the top two words and nowhere else.
+        assert_eq!(chunks.alloc(3 * WORD, 1, 0), None);
+        assert_eq!(chunks.alloc(2 * WORD, 1, 0), Some(10 * WORD));
+        // Words 0 and 1 are left, with the start of word 2 after them.
+        assert_eq!(chunks.alloc(2 * WORD + 40, 1, 0), Some(0));
+        assert_eq!(chunks.alloc(WORD + 1, 1, 0), None);
+    }
+
+    #[test]
     fn a_pass_visits_the_words_the_summary_names_and_no_others() {
         // Three words of the summary, the last of them short, under one word of the top level.
         let bitmap = Bitmap::new(2 * 64 * WORD + 100);
@@ -1201,14 +1694,14 @@ mod tests {
         assert!(chunks.claim_at(0, 1));
         chunks.free_at(0, 1, 0);
         chunks.purge_pass(5, 10, |_| panic!("too early"));
-        // A pass that runs while a claim holds the chunk drops its word from the summary.
-        assert!(chunks.claim_at(WORD + 1, 1));
-        chunks.used[0].fetch_or(1, Ordering::Relaxed);
+        // A claim of a run that goes on into the next word takes the chunk, and a pass that runs
+        // meanwhile drops its word from the summary.
+        assert!(chunks.claim_at(0, 1));
         chunks.purge_pass(1000, 10, |_| panic!("the chunk is in use"));
-        chunks.used[0].fetch_and(!1, Ordering::Relaxed);
-        assert_eq!(chunks.waiting(), (1, 1));
-        // The claim finds the second word taken and gives the first back.
-        assert!(!chunks.claim_at(0, WORD + 2));
+        assert_eq!(chunks.waiting(), (0, 0));
+        // The claim finds that another thread took a chunk of the next word, and gives this one
+        // back.
+        chunks.release(0, 1);
         assert_eq!(chunks.waiting(), (1, 0));
     }
 
@@ -1294,6 +1787,12 @@ mod tests {
 
     fn random_step(model: &mut ChunkModel, rng: &mut Rng) {
         {
+            // Now and then the system runs short of memory to commit, and recovers.
+            match rng.below(100) {
+                0 => model.limit(rng.below(3)),
+                1..=2 => model.limit(usize::MAX),
+                _ => {}
+            }
             if rng.below(100) < 4 {
                 model.purge(rng.below(12) as u64);
             } else if model.live() == 0 || rng.below(100) < 55 {
@@ -1360,11 +1859,22 @@ mod tests {
         chunks.take_purged(first, 4, |_| ());
     }
 
+    /// `len` chunks in `parts` parts, of which the odd ones are purged a huge page at a time
+    /// after `wait` times the delay.
+    const fn zoned(len: usize, parts: usize, wait: u64) -> Shape {
+        Shape {
+            len,
+            parts,
+            granule: 32,
+            zoned: Some(wait),
+        }
+    }
+
     #[test]
     fn only_the_odd_parts_are_purged_in_huge_pages() {
         // Four words in two parts, so the huge page granule applies from chunk 128 on.
-        let bitmap = Bitmap::with_granule(256, 32);
-        let chunks = bitmap.chunks().coarse_in_odd_parts(2, 1);
+        let bitmap = Bitmap::with_shape(zoned(256, 2, 1));
+        let chunks = bitmap.chunks();
         for first in [0, 128] {
             assert!(chunks.claim_at(first, 2));
             chunks.free_at(first + 1, 1, 0);
@@ -1382,8 +1892,8 @@ mod tests {
     }
     #[test]
     fn huge_pages_wait_longer_before_they_are_purged() {
-        let bitmap = Bitmap::with_granule(256, 32);
-        let chunks = bitmap.chunks().coarse_in_odd_parts(2, 10);
+        let bitmap = Bitmap::with_shape(zoned(256, 2, 10));
+        let chunks = bitmap.chunks();
         for first in [0, 128] {
             assert!(chunks.claim_at(first, 32));
             chunks.free_at(first, 32, 0);
@@ -1409,8 +1919,8 @@ mod tests {
     fn the_granule_of_a_word_follows_the_parts_of_the_region() {
         for words in 1..40 {
             for parts in (2..=8).step_by(2).filter(|&parts| parts <= words) {
-                let bitmap = Bitmap::with_granule(words * WORD, 32);
-                let chunks = bitmap.chunks().coarse_in_odd_parts(parts, 1);
+                let bitmap = Bitmap::with_shape(zoned(words * WORD, parts, 1));
+                let chunks = bitmap.chunks();
                 for part in 0..parts {
                     for w in part * words / parts..(part + 1) * words / parts {
                         let want = if part % 2 == 1 { 32 } else { 1 };
@@ -1541,6 +2051,58 @@ mod loom_tests {
                 bitmap.chunks().free_chunks(),
                 2 - usize::from(claimed.is_some())
             );
+        });
+    }
+
+    // Every read and write of a bitmap word checks that the word was committed, so in the models
+    // below a claim that could run ahead of its own commit, or of another thread's, fails.
+
+    #[test]
+    fn what_is_committed_is_counted_from_one_look_at_the_marks() {
+        loom::model(|| {
+            // The second word stands for one chunk, and is committed while the count is taken.
+            let bitmap = Arc::new(Bitmap::new(65));
+            let other = bitmap.clone();
+            let counter = thread::spawn(move || other.chunks().committed());
+            assert!(bitmap.chunks().claim_at(64, 1));
+            let committed = counter.join().unwrap();
+            assert!(committed <= 1, "{committed} chunks of one are committed");
+            assert_eq!(bitmap.chunks().committed(), 1);
+        });
+    }
+
+    #[test]
+    fn claims_that_race_for_one_step_commit_it_before_they_claim() {
+        loom::model(|| {
+            let low = |bitmap: &Bitmap| bitmap.chunks().alloc(1, 1, 0).unwrap();
+            let (bitmap, a, b) = race(64, low, low);
+            assert_ne!(a, b);
+            assert_eq!(bitmap.chunks().free_chunks(), 64 - 2);
+            assert_eq!(bitmap.recorder().calls(), 1, "the step was committed twice");
+        });
+    }
+
+    #[test]
+    fn claims_from_both_ends_of_a_part_commit_before_they_claim() {
+        loom::model(|| {
+            let low = |bitmap: &Bitmap| bitmap.chunks().alloc(1, 1, 0).unwrap();
+            let high = |bitmap: &Bitmap| bitmap.chunks().alloc(2, 1, 0).unwrap();
+            let (bitmap, a, b) = race(2 * 64, low, high);
+            assert_eq!((a, b), (0, 2 * 64 - 2));
+            assert_eq!(bitmap.recorder().committed(), 2);
+        });
+    }
+
+    #[test]
+    fn a_span_and_a_single_chunk_commit_steps_from_both_ends() {
+        loom::model(|| {
+            let span = |bitmap: &Bitmap| bitmap.chunks().alloc(65, 1, 0).unwrap();
+            let single = |bitmap: &Bitmap| bitmap.chunks().alloc(1, 1, 0).unwrap();
+            let (bitmap, a, b) = race(3 * 64, span, single);
+            // The span takes the second word and the start of the third, and the chunk the first.
+            assert_eq!((a, b), (64, 0));
+            assert_eq!(bitmap.chunks().free_chunks(), 3 * 64 - 66);
+            assert_eq!(bitmap.recorder().committed(), 3);
         });
     }
 

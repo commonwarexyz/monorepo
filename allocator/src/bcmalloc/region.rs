@@ -26,9 +26,10 @@
 
 use crate::bcmalloc::{
     cache::CacheLine,
-    chunks::{CHUNK_SHIFT, CHUNK_SIZE, Chunks, WORD},
+    chunks::{CHUNK_SHIFT, CHUNK_SIZE, Chunks, Shape, WORD},
     config::{Commit, Config, Purge},
-    heap::{Heap, HeapData},
+    frontier::{Backing, Table},
+    heap::{Claim, Heap, HeapData},
     size_class::{BIN_SLOTS, Class, Request, classify},
     slab::{Block, Slab},
     sync::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence, yield_now},
@@ -36,7 +37,9 @@ use crate::bcmalloc::{
 };
 use core::{
     alloc::Layout,
-    fmt, mem,
+    fmt,
+    marker::PhantomData,
+    mem,
     ops::Range,
     ptr::{self, NonNull},
     slice,
@@ -89,6 +92,9 @@ pub enum Error {
     InvalidConfig,
     /// The operating system refused to reserve the address space.
     OutOfAddressSpace,
+    /// The operating system refused to make the memory that every region needs from the start
+    /// usable, for example because of a limit on committed memory.
+    OutOfMemory,
     /// [`Commit::Lock`] was requested and the kernel would not pin the memory.
     LockFailed,
 }
@@ -98,6 +104,7 @@ impl fmt::Display for Error {
         f.write_str(match self {
             Self::InvalidConfig => "invalid region configuration",
             Self::OutOfAddressSpace => "the operating system refused to reserve the region",
+            Self::OutOfMemory => "the operating system refused the region's first memory",
             Self::LockFailed => "the operating system refused to pin the region in memory",
         })
     }
@@ -113,6 +120,10 @@ pub struct Stats {
     /// How much of it is not currently part of any slab or huge allocation. Memory inside slabs
     /// that is free but not yet returned is not counted.
     pub free: usize,
+    /// How much of it has been made usable so far. On Linux the managed memory is committed in
+    /// steps as it is first needed and stays committed, so this only grows. Elsewhere, and in a
+    /// region that is backed up front, it is the capacity.
+    pub committed: usize,
     /// How many heaps are claimed right now.
     pub heaps_in_use: usize,
 }
@@ -125,15 +136,29 @@ pub struct Stats {
 pub struct Region<'a> {
     base: *mut u8,
     chunks: Chunks<'a>,
-    slabs: &'a [Slab],
-    /// For every chunk of a slab, the owning heap and the class. See [`Entry`].
-    map: &'a [AtomicU64],
-    heaps: &'a [HeapData],
-    /// How many slots at the end of `heaps` are spare heaps, which [`Region::heap`] never hands
-    /// out and threads without a heap of their own borrow one operation at a time.
+    /// One descriptor for every chunk, and for every chunk of a slab the owning heap and the
+    /// class (see [`Entry`]). They are reached through pointers and not as slices, because on
+    /// Linux only the entries of chunks that have been claimed are sure to be accessible.
+    slabs: *const Slab,
+    map: *const AtomicU64,
+    /// The heap slots. The last `spares` of them are spare heaps, which [`Region::heap`] never
+    /// hands out and threads without a heap of their own borrow one operation at a time.
+    heaps: *const HeapData,
+    heap_count: usize,
     spares: usize,
-    /// The bin slots of every heap, [`BIN_SLOTS`] for each, owned by whoever claims the heap.
+    /// How many of the heap slots that [`Region::heap`] hands out are committed with their bin
+    /// slots, from the first. The spare heaps always are, and their bin slots are committed when
+    /// they are first borrowed.
+    heaps_backed: AtomicUsize,
+    /// The bin slots of every heap, `bin_stride` for each, owned by whoever claims the heap.
     bin_slots: *mut *mut Block,
+    /// How many bin slots apart the slots of two heaps are: [`BIN_SLOTS`], or more where the slots
+    /// of a heap fill whole pages of their own.
+    bin_stride: usize,
+    /// Whether heap slots and bin slots have to be committed before their first use.
+    steps: bool,
+    /// Whether the bin slots of a heap are backed with memory when it is first claimed.
+    prefault: bool,
     /// How many NUMA nodes the region is split between, into how many zones the part of each node
     /// is split, and how many bitmap words there are. See [`Region::part`].
     nodes: usize,
@@ -151,6 +176,7 @@ pub struct Region<'a> {
     occupancy: Occupancy,
     #[cfg(feature = "bcmalloc-metrics")]
     counters: crate::bcmalloc::metrics::RegionCounters,
+    _storage: PhantomData<&'a [HeapData]>,
 }
 
 /// The state of the purge clock, on lines of its own. Every free of chunks writes `aging`, and
@@ -193,85 +219,106 @@ unsafe impl Sync for Region<'_> {}
 
 /// The storage a [`Region`] is assembled from.
 ///
-/// * `base` must point to `chunk_count` chunks of writable memory aligned to 4 MiB, valid for as
-///   long as `'a`, and used by nothing else.
-/// * `words` must be zeroed bitmap storage and `control` zeroed control storage for
-///   `chunk_count` chunks, `slabs` must hold `chunk_count` unused descriptors, `map`
-///   `chunk_count` entries, and `heaps` unclaimed heap slots, the last `spare_heaps` of which are
-///   spare heaps.
-/// * `bin_slots` must point to [`BIN_SLOTS`] writable pointers for each heap slot, valid for as
-///   long as `'a` and used by nothing else.
+/// * `base` must point to `chunk_count` chunks of memory aligned to 4 MiB, valid for as long as
+///   `'a`, and used by nothing else.
+/// * `bitmap` must point to zeroed bitmap storage for `chunk_count` chunks, `slabs` to that many
+///   unused descriptors and `map` to that many entries, and `control` must be zeroed control
+///   storage for the chunks and their parts.
+/// * Unless the backing is [`Backing::Ready`], the chunks and those three arrays need only be
+///   accessible where the backing has committed them, and must read as zeros when they first
+///   are.
+/// * `heaps` must point to `heap_count` unclaimed heap slots, the last `spare_heaps` of which
+///   are spare heaps, and `bin_slots` to `bin_stride` pointers for each of them. If `steps`, the
+///   spare heaps are accessible and the rest becomes so when [`sys::commit`] is called on its
+///   pages, where the bin slots of a heap fill whole pages of their own. Otherwise all of it is.
 pub(crate) struct Parts<'a> {
     pub(crate) base: *mut u8,
-    pub(crate) words: &'a [AtomicU64],
+    pub(crate) bitmap: *const AtomicU64,
     pub(crate) control: &'a [AtomicU64],
     pub(crate) chunk_count: usize,
-    pub(crate) slabs: &'a [Slab],
-    pub(crate) map: &'a [AtomicU64],
-    pub(crate) heaps: &'a [HeapData],
+    pub(crate) slabs: *const Slab,
+    pub(crate) map: *const AtomicU64,
+    pub(crate) heaps: *const HeapData,
+    pub(crate) heap_count: usize,
     pub(crate) spare_heaps: usize,
     pub(crate) bin_slots: *mut *mut Block,
+    pub(crate) bin_stride: usize,
     /// How many NUMA nodes to split the chunks between, at least 1.
     pub(crate) nodes: usize,
     /// Whether the part of each node has a zone for transparent huge pages. See [`Region::part`].
     pub(crate) huge_zone: bool,
     /// Who gives idle memory back.
     pub(crate) purge: Purge,
+    /// How the chunks and the arrays that describe them become accessible.
+    pub(crate) backing: Backing,
+    pub(crate) steps: bool,
+    pub(crate) prefault: bool,
 }
 
 impl<'a> Region<'a> {
+    /// Into how many NUMA nodes, and into how many zones for each, a region of `chunks` chunks
+    /// is split when the machine has `nodes` nodes and a zone for transparent huge pages is
+    /// wanted if `huge_zone`.
+    ///
+    /// A region too small to give every node a word of its own is not split at all, because the
+    /// parts are numbered by physical node. Zones are given up first, since they only decide
+    /// placement.
+    pub(crate) const fn split(chunks: usize, nodes: usize, huge_zone: bool) -> (usize, usize) {
+        let words = Chunks::words_for(chunks);
+        let nodes = if nodes <= words && nodes > 0 {
+            nodes
+        } else {
+            1
+        };
+        let zones = if huge_zone && 2 * nodes <= words {
+            2
+        } else {
+            1
+        };
+        (nodes, zones)
+    }
+
     /// Assembles a region from its parts.
     ///
     /// # Safety
     ///
     /// The parts must satisfy the contract documented on [`Parts`].
     pub(crate) unsafe fn from_parts(parts: Parts<'a>) -> Self {
-        debug_assert_eq!(parts.slabs.len(), parts.chunk_count);
-        debug_assert_eq!(parts.map.len(), parts.chunk_count);
         // Heap ids must stay below the bit that marks huge blocks, and a huge block's length in
         // chunks must fit in the bits below it. See `Entry::huge`.
-        debug_assert!(parts.heaps.len() <= Entry::HUGE_OWNER as usize);
+        debug_assert!(parts.heap_count <= Entry::HUGE_OWNER as usize);
         debug_assert!(parts.chunk_count < Entry::HUGE_OWNER as usize);
-        debug_assert!(parts.spare_heaps <= parts.heaps.len());
+        debug_assert!(parts.spare_heaps <= parts.heap_count);
         let words = Chunks::words_for(parts.chunk_count);
-        // A region too small to give every node a word of its own is not split at all, because
-        // the parts are numbered by physical node. Zones are given up first, since they only
-        // decide placement.
-        let nodes = if parts.nodes <= words {
-            parts.nodes.max(1)
-        } else {
-            1
-        };
-        let zones = if parts.huge_zone && 2 * nodes <= words {
-            2
-        } else {
-            1
-        };
+        let (nodes, zones) = Self::split(parts.chunk_count, parts.nodes, parts.huge_zone);
         // Huge pages go back whole, and small pages one chunk at a time.
-        let chunks = if zones > 1 {
-            Chunks::with_granule(
-                parts.words,
-                parts.control,
-                parts.chunk_count,
-                HUGE_PAGE_CHUNKS,
-            )
-            .coarse_in_odd_parts(nodes * zones, HUGE_PURGE_WAIT)
-        } else {
-            Chunks::with_granule(parts.words, parts.control, parts.chunk_count, 1)
+        let shape = Shape {
+            len: parts.chunk_count,
+            parts: nodes * zones,
+            granule: if zones > 1 { HUGE_PAGE_CHUNKS } else { 1 },
+            zoned: (zones > 1).then_some(HUGE_PURGE_WAIT),
         };
+        // SAFETY: forwarded from the caller.
+        let chunks = unsafe { Chunks::new(parts.bitmap, parts.control, shape, parts.backing) };
+        let slots = parts.heap_count - parts.spare_heaps;
         Self {
             base: parts.base,
             chunks,
             slabs: parts.slabs,
             map: parts.map,
             heaps: parts.heaps,
+            heap_count: parts.heap_count,
             spares: parts.spare_heaps,
+            heaps_backed: AtomicUsize::new(if parts.steps { 0 } else { slots }),
             bin_slots: parts.bin_slots,
+            bin_stride: parts.bin_stride,
+            steps: parts.steps,
+            prefault: parts.prefault,
             nodes,
             zones,
             words,
             claimed_mark: AtomicUsize::new(0),
-            vacant: AtomicUsize::new(parts.heaps.len() - parts.spare_heaps),
+            vacant: AtomicUsize::new(slots),
             purge_inline: parts.purge == Purge::Inline,
             clock: Clock {
                 _line: [],
@@ -286,10 +333,12 @@ impl<'a> Region<'a> {
             },
             #[cfg(feature = "bcmalloc-metrics")]
             counters: crate::bcmalloc::metrics::RegionCounters::new(),
+            _storage: PhantomData,
         }
     }
 
-    /// Claims a free heap, or returns `None` if every one is in use.
+    /// Claims a free heap, or returns `None` if every one is in use, or if the operating system
+    /// refuses the memory that a heap which was never used needs for its slot and its bins.
     pub fn heap(&self) -> Option<Heap<'_>> {
         if !self.take_vacancy() {
             return None;
@@ -297,18 +346,105 @@ impl<'a> Region<'a> {
         // The search stops at the first free slot, so it only ever touches one slot that has never
         // been used. Bounding it by `claimed_mark` instead would make concurrent claims race for
         // that one slot and fail although others are free.
-        for (id, data) in self.heaps[..self.heaps.len() - self.spares]
-            .iter()
-            .enumerate()
-        {
-            if data.claim(id as u32, self) {
-                self.claimed_mark.fetch_max(id + 1, Ordering::Release);
-                return Some(Heap::new(self, data));
+        for id in 0..self.heap_count - self.spares {
+            if id >= self.heaps_backed.load(Ordering::Acquire) && !self.back_heaps(id) {
+                break;
+            }
+            let data = self.heap_slot(id as u32);
+            match data.claim(id as u32, self) {
+                Claim::Won => {
+                    self.claimed_mark.fetch_max(id + 1, Ordering::Release);
+                    return Some(Heap::new(self, data));
+                }
+                Claim::Held => {}
+                Claim::Refused => break,
             }
         }
-        // A trim was holding the free slot for a moment.
+        // A trim was holding the free slot for a moment, or the memory was refused.
         self.vacate();
         None
+    }
+
+    /// Commits the heap slots up to slot `id` with their bin slots, and returns whether the
+    /// operating system agreed. Each call commits as many slots again as are committed, so the
+    /// threads of a program that starts many at once share a few calls, and a program with few
+    /// threads commits few slots. If the system refuses that many, the slots up to `id` alone
+    /// are tried, as a step of chunks is tried again at the size of its request.
+    #[cold]
+    fn back_heaps(&self, id: usize) -> bool {
+        let backed = || id < self.heaps_backed.load(Ordering::Acquire);
+        self.chunks.alone(backed, || {
+            let slots = self.heap_count - self.spares;
+            let backed = self.heaps_backed.load(Ordering::Acquire);
+            if id < backed {
+                return true;
+            }
+            // A limit that has no room for the whole step may have room for the one slot.
+            let step = (id + 1).max(2 * backed).min(slots);
+            let to = if self.commit_heaps(backed..step) {
+                step
+            } else if step > id + 1 && self.commit_heaps(backed..id + 1) {
+                id + 1
+            } else {
+                return false;
+            };
+            // Published only now that the slots are committed, and never lowered.
+            self.heaps_backed.fetch_max(to, Ordering::Release);
+            true
+        })
+    }
+
+    /// Commits the heap slots `slots`, which follow the ones that are committed, with their bin
+    /// slots, and returns whether the operating system agreed.
+    fn commit_heaps(&self, slots: Range<usize>) -> bool {
+        #[cfg(any(test, feature = "fuzz"))]
+        if let Some(granted) = self.chunks.recorded_slots(slots.len()) {
+            return granted;
+        }
+        let (page, size) = (sys::page_size(), mem::size_of::<HeapData>());
+        let from = slots.start * size / page * page;
+        let len = (slots.end * size).next_multiple_of(page) - from;
+        let bins = slots.len() * self.bin_stride * mem::size_of::<*mut Block>();
+        // SAFETY: the slots lie in the region's reservation, in which the slots are followed by
+        // the spare heaps or the bin slots, so the page that the rounding adds does too. The bin
+        // slots of every heap fill whole pages of their own in a region that steps.
+        unsafe {
+            sys::commit(self.heaps.cast_mut().byte_add(from).cast(), len)
+                && sys::commit(self.bin_slots(slots.start as u32).cast(), bins)
+        }
+    }
+
+    /// Makes the bin slots of heap `id`, which was never claimed before, ready for use, and
+    /// returns whether the operating system agreed. The bin slots of a heap that a thread keeps
+    /// were committed with its slot, and those of a spare heap are committed here.
+    pub(crate) fn back_bins(&self, id: u32) -> bool {
+        if !self.steps && !self.prefault {
+            return true;
+        }
+        let slots = self.bin_slots(id).cast::<u8>();
+        let len = self.bin_stride * mem::size_of::<*mut Block>();
+        let spare = id as usize >= self.heap_count - self.spares;
+        let commit = || {
+            #[cfg(any(test, feature = "fuzz"))]
+            if let Some(granted) = self.chunks.recorded_slots(1) {
+                return granted;
+            }
+            // SAFETY: a region that steps gives the bin slots of every heap whole pages of their
+            // own in its reservation.
+            unsafe { sys::commit(slots, len) }
+        };
+        // SAFETY: a region that prefaults gives the bin slots of every heap whole pages of their
+        // own in its reservation too, and nothing is stored in these yet.
+        unsafe {
+            // Nobody else commits the bin slots of a heap that this thread has taken.
+            if self.steps && spare && !self.chunks.alone(|| false, commit) {
+                return false;
+            }
+            if self.prefault {
+                sys::populate(NonNull::new_unchecked(slots), len);
+            }
+        }
+        true
     }
 
     /// Counts one free slot as taken, or returns false if none is free. When every slot is held
@@ -339,27 +475,38 @@ impl<'a> Region<'a> {
     /// Borrows a spare heap for one operation, which the caller ends with
     /// [`HeapData::release_claim`]. It tries spare number `hint`, reduced to the number of spares,
     /// first and waits while every spare is held. Returns the number of the spare it took, the hint
-    /// for next time, and the heap.
+    /// for next time, and the heap, or None if no spare has been used yet and the operating system
+    /// refused the memory for the bins of one.
     ///
     /// Spare heaps serve threads without a heap of their own: threads past the configured number of
     /// heaps, and threads that gave theirs back at exit. A spare keeps its bins and slabs from one
     /// borrower to the next, so a borrow costs one compare-and-swap.
     #[cfg(any(test, not(feature = "loom")))]
-    pub(crate) fn borrow_spare(&self, hint: usize) -> (usize, &HeapData) {
+    pub(crate) fn borrow_spare(&self, hint: usize) -> Option<(usize, &HeapData)> {
         assert!(self.spares > 0, "the region has no spare heaps");
-        let first = self.heaps.len() - self.spares;
+        let first = self.heap_count - self.spares;
         let hint = if hint < self.spares {
             hint
         } else {
             hint % self.spares
         };
         let mut spins = 0;
+        // Once the system has refused the bins of a spare that was never used, only the spares
+        // that have theirs will do, and the system is not asked again.
+        let mut refused = false;
         loop {
+            let mut held = false;
             for index in (hint..self.spares).chain(0..hint) {
-                let id = first + index;
-                if self.heaps[id].borrow(id as u32, self) {
-                    return (index, &self.heaps[id]);
+                let id = (first + index) as u32;
+                match self.heap_slot(id).borrow(id, self, !refused) {
+                    Claim::Won => return Some((index, self.heap_slot(id))),
+                    Claim::Held => held = true,
+                    Claim::Refused => refused = true,
                 }
+            }
+            if refused && !held {
+                // No spare is in another thread's hands, so there is none to wait for.
+                return None;
             }
             // A borrower holds a spare for one operation, but threads past the cap often outnumber
             // the cores, so a waiter soon lets the holder run. Loom has to see a yield on every
@@ -376,10 +523,10 @@ impl<'a> Region<'a> {
     /// The slots that may hold memory, with their ids: those claimed so far and the spare heaps.
     fn used_heaps(&self) -> impl Iterator<Item = (usize, &HeapData)> + Clone {
         let claimed = self.claimed_mark.load(Ordering::Acquire);
-        let spare = self.heaps.len() - self.spares;
+        let spare = self.heap_count - self.spares;
         (0..claimed)
-            .chain(spare..self.heaps.len())
-            .map(|id| (id, &self.heaps[id]))
+            .chain(spare..self.heap_count)
+            .map(|id| (id, self.heap_slot(id as u32)))
     }
 
     /// Frees a block without a heap, from any thread.
@@ -431,8 +578,9 @@ impl<'a> Region<'a> {
         // passes take in what arrived. Each pass sends less, because a heap only sends blocks of
         // other heaps and those come to rest in their own slabs.
         for _ in 0..4 {
-            for (id, data) in heaps.clone() {
-                if data.borrow(id as u32, self) {
+            for (_, data) in heaps.clone() {
+                // A slot that no thread ever used holds nothing.
+                if data.borrow_used() {
                     // SAFETY: we just took the slot.
                     unsafe { data.flush(self) };
                     data.release_claim();
@@ -481,8 +629,9 @@ impl<'a> Region<'a> {
         ran.is_none() || self.clock.aging.load(Ordering::Relaxed)
     }
 
-    /// A snapshot of how full the region is. It reads two counters, whatever the size of the
-    /// region, and is exact when no other thread is claiming or freeing chunks or heaps.
+    /// A snapshot of how full the region is. It reads two counters and the marks of the region's
+    /// few parts, whatever the size of the region, and is exact when no other thread is claiming
+    /// or freeing chunks or heaps.
     pub fn stats(&self) -> Stats {
         // A free can be counted before the claim it undoes, so the count is read as signed.
         let used = self.occupancy.chunks.load(Ordering::Relaxed) as isize;
@@ -491,7 +640,8 @@ impl<'a> Region<'a> {
         Stats {
             capacity: self.chunks.len() << CHUNK_SHIFT,
             free: (self.chunks.len() - used) << CHUNK_SHIFT,
-            heaps_in_use: (self.heaps.len() - self.spares).saturating_sub(vacant),
+            committed: self.chunks.committed() << CHUNK_SHIFT,
+            heaps_in_use: (self.heap_count - self.spares).saturating_sub(vacant),
         }
     }
 
@@ -588,10 +738,12 @@ impl<'a> Region<'a> {
         part: usize,
     ) -> Option<(usize, bool)> {
         let home = self.home(part);
+        let holds = self.chunks.holds();
         let first = self
             .chunks
             .alloc_near(n, align, hint, home.clone())
-            .or_else(|| self.alloc_chunks_after_purge(n, align, hint, home));
+            // A search that no purge pass beat has seen all there is, and is not repeated.
+            .or_else(|| self.alloc_chunks_after_purge(n, align, hint, home, holds));
         if n > WORD {
             // The search may have claimed words in a place and given them back.
             self.start_aging();
@@ -695,8 +847,9 @@ impl<'a> Region<'a> {
         true
     }
 
-    /// Looks again for chunks after a failed claim, in case a purge pass was holding the free
-    /// ones. The region is only reported full when no pass held chunks during a failed attempt.
+    /// Looks again for chunks after a claim failed that read the hold count as `holds` before
+    /// it tried, in case a purge pass was holding the free ones. The region is only reported full
+    /// when no pass held chunks during a failed attempt.
     #[cold]
     fn alloc_chunks_after_purge(
         &self,
@@ -704,20 +857,19 @@ impl<'a> Region<'a> {
         align: usize,
         hint: usize,
         home: Range<usize>,
+        mut holds: u64,
     ) -> Option<usize> {
         let mut spins = 0;
-        loop {
-            let holds = self.chunks.holds();
+        while !self.unbeaten(holds) {
+            Self::wait_for_purge(&mut spins);
+            holds = self.chunks.holds();
             // Every round looks at the bitmap, so chunks that are free for some other reason can
             // be used even while a pass that was descheduled is still holding its own.
             if let Some(first) = self.chunks.alloc_near(n, align, hint, home.clone()) {
                 return Some(first);
             }
-            if self.unbeaten(holds) {
-                return None;
-            }
-            Self::wait_for_purge(&mut spins);
         }
+        None
     }
 
     /// Whether a claim that just failed, and read the hold count as `holds` before it tried, was
@@ -865,14 +1017,35 @@ impl<'a> Region<'a> {
         Some(waiting)
     }
 
-    /// The descriptor stored for the slab whose first chunk is chunk `first`.
-    pub(crate) const fn slab(&self, first: usize) -> &Slab {
-        &self.slabs[first]
+    /// Panics in tests if chunk `index`, whose descriptor or map entry is about to be used, was
+    /// never committed.
+    #[inline(always)]
+    #[cfg_attr(
+        not(any(test, feature = "fuzz")),
+        allow(
+            clippy::missing_const_for_fn,
+            reason = "only tests check anything here"
+        )
+    )]
+    fn check(&self, index: usize) {
+        debug_assert!(index < self.chunks.len());
+        #[cfg(any(test, feature = "fuzz"))]
+        self.chunks.check(index);
+        let _ = index;
+    }
+
+    /// The descriptor stored for the slab whose first chunk is chunk `first`, which the caller
+    /// holds.
+    pub(crate) fn slab(&self, first: usize) -> &Slab {
+        self.check(first);
+        // SAFETY: the table has a descriptor for every chunk, and the descriptors of chunks that
+        // are held are committed.
+        unsafe { &*self.slabs.add(first) }
     }
 
     /// The first descriptor, with provenance over the whole table.
     pub(crate) const fn slabs_ptr(&self) -> *const Slab {
-        self.slabs.as_ptr()
+        self.slabs
     }
 
     /// The address of chunk `index`.
@@ -911,34 +1084,51 @@ impl<'a> Region<'a> {
 
     /// The bin slots of heap `id`, with provenance over all of them.
     pub(crate) const fn bin_slots(&self, id: u32) -> *mut *mut Block {
-        self.bin_slots.wrapping_add(id as usize * BIN_SLOTS)
+        self.bin_slots.wrapping_add(id as usize * self.bin_stride)
     }
 
-    /// The heap slot with id `id`.
+    /// The heap slot with id `id`, which must be a slot that was claimed at some time or a
+    /// spare heap.
     pub(crate) const fn heap_slot(&self, id: u32) -> &HeapData {
-        &self.heaps[id as usize]
+        debug_assert!((id as usize) < self.heap_count);
+        // SAFETY: the id is that of a slot, and slots that were ever claimed and the spare heaps
+        // are committed.
+        unsafe { &*self.heaps.add(id as usize) }
     }
 
-    /// The chunk map entry of chunk `index`.
+    /// The slot of the chunk map for chunk `index`, which is in use.
+    #[inline(always)]
+    fn map_slot(&self, index: usize) -> &AtomicU64 {
+        self.check(index);
+        // SAFETY: the map has an entry for every chunk, and the entries of chunks that are in
+        // use are committed.
+        unsafe { &*self.map.add(index) }
+    }
+
+    /// The chunk map entry of chunk `index`, which is in use.
     pub(crate) fn entry(&self, index: usize) -> Entry {
-        Entry(self.map[index].load(Ordering::Relaxed))
+        Entry(self.map_slot(index).load(Ordering::Relaxed))
     }
 
     /// The first chunk map entry, with provenance over the whole map.
     pub(crate) const fn map_ptr(&self) -> *const AtomicU64 {
-        self.map.as_ptr()
+        self.map
     }
 
-    /// Records that the chunks from `first` hold a huge block of `chunks` chunks.
+    /// Records that the chunks from `first`, which the caller holds, are a huge block of `chunks`
+    /// chunks.
     pub(crate) fn set_huge(&self, first: usize, chunks: usize) {
-        self.map[first].store(Entry::huge(chunks).0, Ordering::Relaxed);
+        self.map_slot(first)
+            .store(Entry::huge(chunks).0, Ordering::Relaxed);
     }
 
     /// The layout of the whole block that `ptr` points to, as the allocator holds it, or None if
-    /// `ptr` is outside the region. It is only meaningful for the start of a live block.
+    /// `ptr` is outside the region or in memory of it that was never made usable. It is only
+    /// meaningful for the start of a live block.
     #[cfg(not(feature = "loom"))]
     pub(crate) fn block_layout(&self, ptr: *const u8) -> Option<Layout> {
-        if !self.contains(ptr) {
+        // A chunk that was never committed holds no block, and its map entry cannot be read.
+        if !self.contains(ptr) || !self.chunks.is_committed(self.chunk_index(ptr)) {
             return None;
         }
         let entry = self.entry(self.chunk_index(ptr));
@@ -956,8 +1146,8 @@ impl<'a> Region<'a> {
     /// it, so relaxed stores are enough.
     pub(crate) fn set_owner(&self, first: usize, n: usize, owner: u32, class: Class) {
         let entry = Entry::new(owner, class);
-        for slot in &self.map[first..first + n] {
-            slot.store(entry.0, Ordering::Relaxed);
+        for index in first..first + n {
+            self.map_slot(index).store(entry.0, Ordering::Relaxed);
         }
     }
 }
@@ -1032,6 +1222,8 @@ struct Geometry {
     control: usize,
     heaps: usize,
     bins: usize,
+    /// How many bin slots apart the slots of two heaps are.
+    bin_stride: usize,
     slabs: usize,
     map: usize,
     words: usize,
@@ -1040,15 +1232,22 @@ struct Geometry {
 }
 
 impl Geometry {
-    /// Lays out a region of `chunks` chunks and `heaps` heap slots, or None on overflow.
-    fn new(chunks: usize, heaps: usize) -> Option<Self> {
+    /// Lays out a region of `chunks` chunks in `parts` parts with `heaps` heap slots, for pages of
+    /// `page` bytes, or None on overflow.
+    ///
+    /// The header and the control storage come first and end on a page boundary, because they
+    /// are the only part that every region needs from the start. The bin slots of each heap fill
+    /// whole pages of their own, so that they can be committed and backed for one heap alone.
+    fn new(chunks: usize, heaps: usize, parts: usize, page: usize) -> Option<Self> {
         let control_at =
             mem::size_of::<Region<'_>>().next_multiple_of(mem::align_of::<CacheLine>());
         let heaps_at = control_at
-            .checked_add(Chunks::control_words(chunks) * mem::size_of::<AtomicU64>())?
-            .checked_next_multiple_of(mem::align_of::<HeapData>())?;
-        let bins_at = heaps_at.checked_add(heaps.checked_mul(mem::size_of::<HeapData>())?)?;
-        let bin_bytes = BIN_SLOTS * mem::size_of::<*mut Block>();
+            .checked_add(Chunks::control_words(chunks, parts) * mem::size_of::<AtomicU64>())?
+            .checked_next_multiple_of(page.max(mem::align_of::<HeapData>()))?;
+        let bins_at = heaps_at
+            .checked_add(heaps.checked_mul(mem::size_of::<HeapData>())?)?
+            .checked_next_multiple_of(page)?;
+        let bin_bytes = (BIN_SLOTS * mem::size_of::<*mut Block>()).next_multiple_of(page);
         let slabs_at = bins_at
             .checked_add(heaps.checked_mul(bin_bytes)?)?
             .checked_next_multiple_of(mem::align_of::<Slab>())?;
@@ -1062,6 +1261,7 @@ impl Geometry {
             control: control_at,
             heaps: heaps_at,
             bins: bins_at,
+            bin_stride: bin_bytes / mem::size_of::<*mut Block>(),
             slabs: slabs_at,
             map: map_at,
             words: words_at,
@@ -1100,8 +1300,8 @@ impl Mapping {
     ///
     /// # Errors
     ///
-    /// Fails if the configuration is unusable, the operating system refuses the reservation, or
-    /// [`Commit::Lock`] cannot be honoured.
+    /// Fails if the configuration is unusable, the operating system refuses the reservation or
+    /// the first memory of the region, or [`Commit::Lock`] cannot be honoured.
     pub fn new(config: &Config) -> Result<Self, Error> {
         let mapping = Self::reserve(config, 0)?;
         mapping.back(config)?;
@@ -1125,57 +1325,107 @@ impl Mapping {
         if heaps > Entry::HUGE_OWNER as usize || chunks >= Entry::HUGE_OWNER as usize {
             return Err(Error::InvalidConfig);
         }
-        let geometry = Geometry::new(chunks, heaps).ok_or(Error::InvalidConfig)?;
+        let nodes = if config.wants_numa() {
+            sys::numa_nodes()
+        } else {
+            1
+        };
+        let huge_zone = config.wants_huge_pages() && cfg!(target_os = "linux");
+        let (nodes, zones) = Region::split(chunks, nodes, huge_zone);
+        let page = sys::page_size();
+        let geometry =
+            Geometry::new(chunks, heaps, nodes * zones, page).ok_or(Error::InvalidConfig)?;
         let raw_len = geometry
             .total
             .checked_add(SLAB_ALIGN)
             .ok_or(Error::InvalidConfig)?;
-        let raw = sys::reserve(raw_len).ok_or(Error::OutOfAddressSpace)?;
+        let steps = config.commits_in_steps();
+        let raw = sys::reserve(raw_len, !steps).map_err(|_| Error::OutOfAddressSpace)?;
 
         // The kernel only promises page alignment and slabs need more. The slack is never touched.
         let pad = raw.as_ptr().addr().wrapping_neg() & (SLAB_ALIGN - 1);
         // SAFETY: the reservation is `SLAB_ALIGN` longer than the layout needs.
         let base = unsafe { NonNull::new_unchecked(raw.as_ptr().add(pad)) };
         let mapping = Self { raw, raw_len, base };
+        // SAFETY: every offset in `geometry` lies inside the reservation.
+        let at = |offset: usize| unsafe { base.as_ptr().add(offset) };
+
+        if steps {
+            // The header and the control storage are needed at once, and the spare heaps are few
+            // and looked at by every trim. Everything else is committed when it is first used.
+            let spare_heaps =
+                (geometry.heaps + (heaps - spares) * mem::size_of::<HeapData>()) / page * page;
+            // SAFETY: both ranges are page aligned and inside the reservation.
+            let committed = unsafe {
+                sys::commit(at(0), geometry.heaps)
+                    && (spares == 0 || sys::commit(at(spare_heaps), geometry.bins - spare_heaps))
+            };
+            if !committed {
+                return Err(Error::OutOfMemory);
+            }
+        }
+        let backing = if steps {
+            // One table for each array that has an entry, or 64 of them, for every bitmap word,
+            // in the order in which a step commits them: the metadata, and the chunks last.
+            let each = Chunks::words_for(chunks) * mem::size_of::<AtomicU64>();
+            let table = |offset: usize, stride: usize, len: usize| Table {
+                base: at(offset),
+                stride,
+                len,
+            };
+            let word = mem::size_of::<AtomicU64>();
+            Backing::Stepped {
+                tables: [
+                    table(geometry.words, word, each),
+                    table(geometry.words + each, word, each),
+                    table(geometry.words + 2 * each, word, each),
+                    table(geometry.words + 3 * each, word, each),
+                    table(geometry.map, WORD * word, chunks * word),
+                    table(
+                        geometry.slabs,
+                        WORD * mem::size_of::<Slab>(),
+                        chunks * mem::size_of::<Slab>(),
+                    ),
+                    table(geometry.data, WORD * CHUNK_SIZE, chunks * CHUNK_SIZE),
+                ],
+                page,
+                eager: AtomicBool::new(false),
+            }
+        } else {
+            Backing::Ready
+        };
 
         // SAFETY: every offset in `geometry` lies inside the zeroed reservation, with the alignment
-        // its type needs, and an all-zero value is valid for each of the types.
+        // its type needs, an all-zero value is valid for each of the types, and the header and
+        // the control storage are accessible.
         unsafe {
-            let at = |offset: usize| base.as_ptr().add(offset);
-            let heap_slots = slice::from_raw_parts(at(geometry.heaps).cast::<HeapData>(), heaps);
-            let slabs = slice::from_raw_parts(at(geometry.slabs).cast::<Slab>(), chunks);
-            let map = slice::from_raw_parts(at(geometry.map).cast::<AtomicU64>(), chunks);
-            let words = slice::from_raw_parts(
-                at(geometry.words).cast::<AtomicU64>(),
-                Chunks::storage_words(chunks),
-            );
             let control = slice::from_raw_parts(
                 at(geometry.control).cast::<AtomicU64>(),
-                Chunks::control_words(chunks),
+                Chunks::control_words(chunks, nodes * zones),
             );
-            let nodes = if config.wants_numa() {
-                sys::numa_nodes()
-            } else {
-                1
-            };
             let region = Region::from_parts(Parts {
                 base: at(geometry.data),
-                words,
+                bitmap: at(geometry.words).cast::<AtomicU64>(),
                 control,
                 chunk_count: chunks,
-                slabs,
-                map,
-                heaps: heap_slots,
+                slabs: at(geometry.slabs).cast::<Slab>(),
+                map: at(geometry.map).cast::<AtomicU64>(),
+                heaps: at(geometry.heaps).cast::<HeapData>(),
+                heap_count: heaps,
                 spare_heaps: spares,
                 bin_slots: at(geometry.bins).cast::<*mut Block>(),
+                bin_stride: geometry.bin_stride,
                 nodes,
-                huge_zone: config.wants_huge_pages() && cfg!(target_os = "linux"),
+                huge_zone,
                 purge: config.purge_mode(),
+                backing,
+                steps,
+                prefault: config.commit_mode() == Commit::Populate,
             });
             ptr::write(base.as_ptr().cast::<Region<'static>>(), region);
         }
 
-        mapping.advise();
+        mapping.advise(config, &geometry, page);
         Ok(mapping)
     }
 
@@ -1195,12 +1445,37 @@ impl Mapping {
     }
 
     /// Tells the kernel which node's memory and which page size each part of the region prefers.
-    fn advise(&self) {
+    ///
+    /// Only the zones for transparent huge pages ask for them. Where the system hands them out
+    /// unasked, the rest of the region asks not to get them: a huge page under a bitmap, a heap
+    /// slot or a slab that the program touches in one place is 2 MiB of memory for a few bytes
+    /// of use. The chunk map is left to the system, because one huge page of it serves the frees
+    /// of 16 GiB of chunks. Asking for no huge pages rules out every size of them, including
+    /// the 64 KiB ones that would suit a chunk, so the zones for small pages only ask when the
+    /// system would otherwise use 2 MiB ones.
+    fn advise(&self, config: &Config, geometry: &Geometry, page: usize) {
         let region = self.region();
+        let small = |from: usize, to: usize| {
+            let from = from.next_multiple_of(page);
+            if from < to {
+                // SAFETY: the range is page aligned and inside the reservation.
+                unsafe {
+                    let start = NonNull::new_unchecked(self.base.as_ptr().add(from));
+                    sys::advise_small(start, to - from);
+                }
+            }
+        };
+        if !config.wants_huge_pages() {
+            small(0, geometry.total);
+        } else {
+            small(0, geometry.map / page * page);
+            small(geometry.words, geometry.data);
+        }
+        let small_zones = config.wants_huge_pages() && sys::huge_pages_always();
         for node in 0..region.nodes {
             let chunks = |words: Range<usize>| {
-                (words.start * 64).min(region.chunks.len())
-                    ..(words.end * 64).min(region.chunks.len())
+                (words.start * WORD).min(region.chunks.len())
+                    ..(words.end * WORD).min(region.chunks.len())
             };
             let all = chunks(region.node_words(node));
             if region.nodes > 1 && !all.is_empty() {
@@ -1223,6 +1498,13 @@ impl Mapping {
                     );
                 }
             }
+            let low = chunks(region.home(region.part(node, false)));
+            if small_zones && !(region.zones == 1 && config.wants_huge_pages()) && !low.is_empty() {
+                small(
+                    geometry.data + (low.start << CHUNK_SHIFT),
+                    geometry.data + (low.end << CHUNK_SHIFT),
+                );
+            }
         }
     }
 
@@ -1230,23 +1512,37 @@ impl Mapping {
     /// reserved with, asks. Nothing may have been allocated from the region yet. A region that
     /// is locked is not populated first, because locking backs every page itself, and a limit on
     /// locked memory then refuses before any page is touched.
+    ///
+    /// A populated region has its chunks, the metadata that describes them and its heap slots
+    /// backed here. The bin slots of a heap, about 281 KiB, are backed when a thread first
+    /// claims the heap, which keeps the memory of the heaps that are never used out of the
+    /// program. A locked region pins everything here, the bin slots of every heap included, so
+    /// that whether it fits is known at start-up.
     pub(crate) fn back(&self, config: &Config) -> Result<(), Error> {
         let region = self.region();
+        let start = self.base.addr().get();
+        let end = region.chunk_ptr(0).addr() + region.span();
         match config.commit_mode() {
             Commit::Lazy => {}
             Commit::Populate => {
                 // Memory backed up front stays backed, so the allocator never faults it in again.
                 region.clock.keeps_pages.store(true, Ordering::Relaxed);
-                // SAFETY: the chunks are inside the reservation and hold nothing yet.
+                let bins = region.bin_slots.addr();
+                let after_bins = region.slabs.addr();
+                // SAFETY: both ranges are inside the reservation and accessible, and no other
+                // thread has the region yet.
                 unsafe {
-                    sys::populate(NonNull::new_unchecked(region.chunk_ptr(0)), region.span());
+                    sys::populate(self.base, bins - start);
+                    sys::populate(
+                        NonNull::new_unchecked(self.base.as_ptr().add(after_bins - start)),
+                        end - after_bins,
+                    );
                 }
             }
             Commit::Lock => {
                 region.clock.keeps_pages.store(true, Ordering::Relaxed);
-                let end = region.chunk_ptr(0).addr() + region.span();
                 // SAFETY: the metadata and the chunks after it are inside the reservation.
-                let locked = unsafe { sys::lock(self.base, end - self.base.addr().get()) };
+                let locked = unsafe { sys::lock(self.base, end - start) };
                 if !locked {
                     return Err(Error::LockFailed);
                 }
@@ -1271,8 +1567,9 @@ mod tests {
 
     const MIB: usize = 1 << 20;
 
+    /// A small region that commits its memory in steps, as on Linux, wherever it can.
     const fn config(capacity: usize) -> Config {
-        Config::new().capacity(capacity).max_heaps(4)
+        Config::new().capacity(capacity).max_heaps(4).stepped(true)
     }
 
     #[test]
@@ -1380,6 +1677,11 @@ mod tests {
             Stats {
                 capacity: 64 * MIB,
                 free: 64 * MIB,
+                committed: if config(0).commits_in_steps() {
+                    0
+                } else {
+                    64 * MIB
+                },
                 heaps_in_use: 0
             }
         );
@@ -1391,6 +1693,191 @@ mod tests {
         assert_eq!(region.stats().heaps_in_use, 1);
         // SAFETY: allocated just above with this layout.
         unsafe { heap.dealloc(block, layout) };
+    }
+
+    #[test]
+    fn a_heap_gets_its_slot_alone_when_the_system_refuses_a_whole_step_of_them() {
+        let test = crate::bcmalloc::testing::TestRegion::new(64, 12);
+        let region = test.region();
+        let backed = || region.heaps_backed.load(Ordering::Relaxed);
+        let heaps: std::vec::Vec<_> = (0..4).map(|_| region.heap().unwrap()).collect();
+        assert_eq!(backed(), 4);
+        // The next step would commit four slots, and the system has room for one.
+        test.recorder().limit_slots(1);
+        let fifth = region.heap().expect("the one slot that fits");
+        assert_eq!(backed(), 5);
+        assert!(region.heap().is_none());
+        assert_eq!((backed(), region.stats().heaps_in_use), (5, 5));
+        test.recorder().limit_slots(usize::MAX);
+        let sixth = region.heap().expect("a slot now that there is room");
+        assert_eq!(backed(), 10);
+        drop((heaps, fifth, sixth));
+    }
+
+    #[test]
+    fn a_thread_borrows_a_spare_that_has_its_bins_when_the_system_refuses_another() {
+        let test = crate::bcmalloc::testing::TestRegion::new(64, 1).with_spare_heaps(3);
+        let region = test.region();
+        // No spare has its bins yet, and the system has no memory for them.
+        test.recorder().limit_slots(0);
+        assert!(region.borrow_spare(0).is_none());
+        test.recorder().limit_slots(1);
+        let (used, data) = region.borrow_spare(0).expect("the bins of one spare fit");
+        data.release_claim();
+        // Wherever the search starts, it ends at the spare that can be used.
+        for hint in 0..3 {
+            let (spare, data) = region.borrow_spare(hint).expect("a spare has its bins");
+            assert_eq!(spare, used);
+            data.release_claim();
+        }
+        // While another thread has it, a borrower waits for it.
+        let (_, data) = region.borrow_spare(used).unwrap();
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                let (spare, data) = region.borrow_spare(used + 1).expect("the spare comes back");
+                data.release_claim();
+                spare
+            });
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            data.release_claim();
+            assert_eq!(waiter.join().unwrap(), used);
+        });
+    }
+
+    #[test]
+    fn a_pointer_into_a_chunk_that_was_never_committed_has_no_block() {
+        let test = crate::bcmalloc::testing::TestRegion::new(4 * WORD, 1);
+        let region = test.region();
+        let heap = region.heap().unwrap();
+        let layout = Layout::from_size_align(100, 16).unwrap();
+        let block = heap.alloc(layout).unwrap();
+        assert!(region.block_layout(block.as_ptr()).is_some());
+        // In the region, in a bitmap word that no step has reached.
+        let unused = region.chunk_ptr(2 * WORD);
+        assert!(region.contains(unused) && region.stats().committed <= (2 * WORD) << CHUNK_SHIFT);
+        assert_eq!(region.block_layout(unused), None);
+        // SAFETY: allocated just above with this layout.
+        unsafe { heap.dealloc(block, layout) };
+    }
+
+    #[test]
+    fn a_claim_that_no_pass_beat_fails_after_one_search() {
+        let test = crate::bcmalloc::testing::TestRegion::new(8 * WORD, 1);
+        let region = test.region();
+        test.recorder().limit(0);
+        assert_eq!(region.alloc_chunks(1, 1, 0, 0), None);
+        assert_eq!(test.recorder().calls(), 1, "the search was repeated");
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", not(miri)))]
+    fn the_metadata_from_the_header_to_the_chunk_map_asks_for_small_pages() {
+        let mapping = Mapping::new(&config(64 * MIB)).unwrap();
+        let header = mapping.base.as_ptr().addr();
+        let maps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let mut lines = maps.lines();
+        // The mapping that holds the header, and then the line with its flags.
+        let holds_header = |line: &str| {
+            let range = line.split(' ').next().unwrap_or_default();
+            range.split_once('-').is_some_and(|(from, to)| {
+                let address = |text| usize::from_str_radix(text, 16);
+                matches!((address(from), address(to)), (Ok(from), Ok(to)) if (from..to).contains(&header))
+            })
+        };
+        assert!(lines.any(holds_header), "the region is not mapped");
+        let flags = lines.find(|line| line.starts_with("VmFlags:")).unwrap();
+        assert!(
+            flags.split(' ').any(|flag| flag == "nh"),
+            "the header may get huge pages: {flags}"
+        );
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn heap_slots_are_committed_as_many_again_each_time() {
+        let mapping = Mapping::new(&config(64 * MIB).max_heaps(40)).unwrap();
+        let region = mapping.region();
+        assert_eq!(region.heaps_backed.load(Ordering::Relaxed), 0);
+        let mut steps = std::vec::Vec::new();
+        let heaps: std::vec::Vec<_> = (0..40)
+            .map(|_| {
+                let heap = region.heap().unwrap();
+                steps.push(region.heaps_backed.load(Ordering::Relaxed));
+                // The bin slots of the heap were committed with its slot.
+                let layout = Layout::from_size_align(100, 16).unwrap();
+                let block = heap.alloc(layout).unwrap();
+                // SAFETY: allocated just above with this layout.
+                unsafe { heap.dealloc(block, layout) };
+                heap
+            })
+            .collect();
+        steps.dedup();
+        assert_eq!(steps, [1, 2, 4, 8, 16, 32, 40]);
+        drop(heaps);
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn a_region_serves_its_whole_capacity_whether_or_not_it_commits_in_steps() {
+        for stepped in [false, true] {
+            let mapping = Mapping::new(&config(64 * MIB).max_heaps(40).stepped(stepped)).unwrap();
+            let region = mapping.region();
+            let committed = || region.stats().committed;
+            assert_eq!(committed(), if stepped { 0 } else { 64 * MIB });
+            // More heaps than are committed in one go, each of which needs its bin slots.
+            let heaps: std::vec::Vec<_> = (0..40).map(|_| region.heap().unwrap()).collect();
+            assert!(region.heap().is_none());
+            let layout = |size: usize| Layout::from_size_align(size, 16).unwrap();
+            let mut blocks = std::vec::Vec::new();
+            let alloc = |blocks: &mut std::vec::Vec<_>, heap: &Heap<'_>, size: usize| {
+                let Some(block) = heap.alloc(layout(size)) else {
+                    return false;
+                };
+                // SAFETY: the block holds `size` bytes.
+                unsafe {
+                    block.as_ptr().write(1);
+                    block.as_ptr().add(size - 1).write(2);
+                }
+                blocks.push((block, size));
+                true
+            };
+            // Small blocks from the bottom, slabs of large ones and a block of several bitmap
+            // words from the top.
+            for heap in &heaps {
+                assert!(alloc(&mut blocks, heap, 100) && alloc(&mut blocks, heap, 40 << 10));
+            }
+            assert!(alloc(&mut blocks, &heaps[0], 9 * MIB));
+            if stepped {
+                let stats = region.stats();
+                assert!(
+                    stats.committed >= stats.capacity - stats.free
+                        && stats.committed < 64 * MIB
+                        && stats.committed.is_multiple_of(4 * MIB),
+                    "{stats:?}"
+                );
+            }
+            // The block grows into chunks that may not be committed yet.
+            let (block, size) = blocks.pop().unwrap();
+            // SAFETY: the block is live with this layout.
+            let grown = unsafe { heaps[0].realloc(block, layout(size), 13 * MIB) }.unwrap();
+            // SAFETY: the block holds 13 MiB.
+            unsafe { grown.as_ptr().add(13 * MIB - 1).write(3) };
+            blocks.push((grown, 13 * MIB));
+            // Whatever is left can be used, down to the last bitmap word.
+            while alloc(&mut blocks, &heaps[1], MIB) {}
+            assert!(region.stats().free < 4 * MIB, "{:?}", region.stats());
+            assert_eq!(committed(), 64 * MIB);
+            for (block, size) in blocks.drain(..) {
+                // SAFETY: each block is live with this layout and freed once.
+                unsafe { heaps[2].dealloc(block, layout(size)) };
+            }
+            for _ in 0..3 {
+                heaps.iter().for_each(Heap::flush);
+            }
+            region.trim();
+            assert_eq!(region.stats().free, 64 * MIB);
+            assert_eq!(committed(), 64 * MIB, "what was committed stays committed");
+        }
     }
 
     #[test]
@@ -1423,7 +1910,7 @@ mod tests {
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 sender
-                    .send(region.alloc_chunks_after_purge(1, 1, 0, 0..1))
+                    .send(region.alloc_chunks_after_purge(1, 1, 0, 0..1, region.chunks.holds()))
                     .unwrap()
             });
             let found = receiver.recv_timeout(Duration::from_secs(5));
@@ -1456,6 +1943,7 @@ mod tests {
             capacity: 200 << CHUNK_SHIFT,
             free: free << CHUNK_SHIFT,
             heaps_in_use,
+            ..region.stats()
         };
         assert_eq!(region.stats(), stats(200, 0));
         let heap = region.heap().unwrap();
@@ -1829,22 +2317,25 @@ mod loom_tests {
 
     #[test]
     fn a_block_that_cannot_grow_as_a_pass_looks_leaves_its_chunks_to_a_later_pass() {
-        loom::model(|| {
+        let mut model = loom::model::Builder::new();
+        model.preemption_bound = Some(3);
+        model.check(|| {
             let test: &'static TestRegion =
                 std::boxed::Box::leak(std::boxed::Box::new(TestRegion::new(128, 1)));
             let region: &'static Region<'static> =
                 std::boxed::Box::leak(std::boxed::Box::new(test.region()));
-            // A block in chunk 0, a dirty and free chunk after it, and a chunk in use in the
-            // next bitmap word, which the block runs into when it tries to grow.
+            // A block in chunk 0 and a dirty and free chunk after it. The block tries to grow
+            // into the next bitmap word as another thread takes a chunk there.
             assert_eq!(region.alloc_chunks(1, 1, 0, 0), Some(0));
             assert_eq!(region.alloc_chunks(1, 1, 0, 0), Some(1));
-            assert_eq!(region.alloc_chunks(1, 1, 1, 0), Some(64));
             region.free_chunks(1, 1);
             let purger = thread::spawn(move || region.purge_pass(u64::MAX));
-            // The claim takes the free chunks of the first word and gives them back. A pass that
-            // looked meanwhile saw them in use and dropped the word.
-            assert!(!region.grow_in_place(0, 1, 65));
+            let other = thread::spawn(move || region.chunks.claim_at(64, 1));
+            // A claim that loses has taken the free chunks of the first word and gives them
+            // back. A pass that looked meanwhile saw them in use and dropped the word.
+            let grown = region.grow_in_place(0, 1, 65);
             purger.join().unwrap();
+            assert!(grown ^ other.join().unwrap());
             nothing_is_stranded(region);
         });
     }

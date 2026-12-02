@@ -353,6 +353,18 @@ struct Private {
     events: crate::bcmalloc::metrics::HeapEvents,
 }
 
+/// What became of an attempt to take a heap slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Claim {
+    /// The slot is the caller's.
+    Won,
+    /// Another thread holds the slot.
+    Held,
+    /// The slot was free, but it was never used and the operating system refused the memory for
+    /// its bins. It is free again.
+    Refused,
+}
+
 /// The state of one heap slot in a region.
 ///
 /// Everything but `claimed` and `inbox` belongs to whichever thread has claimed the slot. An
@@ -465,23 +477,43 @@ impl HeapData {
     }
 
     /// Tries to claim this slot as heap number `id` of the region, for a thread to keep.
-    pub(crate) fn claim(&self, id: u32, region: &Region<'_>) -> bool {
-        let won = self.try_take();
-        if won {
-            self.adopt(id, region);
+    pub(crate) fn claim(&self, id: u32, region: &Region<'_>) -> Claim {
+        if !self.try_take() {
+            return Claim::Held;
         }
-        won
+        self.adopt_or_release(id, region)
     }
 
     /// Tries to take this slot, as heap number `id` of the region, for as long as one operation
     /// takes. Unlike [`claim`](Self::claim), it keeps whatever the heap held when it was last
-    /// released, which is what spare heaps and `trim` want. Only the first taker sets it up.
-    pub(crate) fn borrow(&self, id: u32, region: &Region<'_>) -> bool {
-        let won = self.try_take();
-        if won && self.private.region.get().is_null() {
-            self.adopt(id, region);
+    /// released, which is what spare heaps want. Only the first taker sets it up, and only if
+    /// `fresh`: otherwise a slot that was never used is refused without asking for its memory.
+    #[cfg(any(test, not(feature = "loom")))]
+    pub(crate) fn borrow(&self, id: u32, region: &Region<'_>, fresh: bool) -> Claim {
+        if !self.try_take() {
+            return Claim::Held;
         }
-        won
+        if !self.private.region.get().is_null() {
+            Claim::Won
+        } else if fresh {
+            self.adopt_or_release(id, region)
+        } else {
+            self.release_claim();
+            Claim::Refused
+        }
+    }
+
+    /// Tries to take this slot for one operation if a thread has ever used it, and returns
+    /// whether it did. A slot that was never set up holds nothing, and is left alone.
+    pub(crate) fn borrow_used(&self) -> bool {
+        if !self.try_take() {
+            return false;
+        }
+        let used = !self.private.region.get().is_null();
+        if !used {
+            self.release_claim();
+        }
+        used
     }
 
     /// Takes the slot if no one holds it.
@@ -494,18 +526,36 @@ impl HeapData {
                 .is_ok()
     }
 
-    /// Sets up a slot that was just taken as heap number `id` of the region.
-    fn adopt(&self, id: u32, region: &Region<'_>) {
+    /// Sets up a slot that was just taken as heap number `id` of the region, or gives it up
+    /// again if the operating system refuses the memory for its bins.
+    fn adopt_or_release(&self, id: u32, region: &Region<'_>) -> Claim {
+        if self.adopt(id, region) {
+            Claim::Won
+        } else {
+            self.release_claim();
+            Claim::Refused
+        }
+    }
+
+    /// Sets up a slot that was just taken as heap number `id` of the region. Returns false, and
+    /// changes nothing, if the slot was never used and its bin slots cannot be made ready.
+    fn adopt(&self, id: u32, region: &Region<'_>) -> bool {
         let private = &self.private;
+        let slots = region.bin_slots(id);
+        // The bin slots of a slot that was used before are ready, and its bins point at them.
+        if private.slots.get() != slots && !region.back_bins(id) {
+            return false;
+        }
         private.id.set(id);
         private.region.set(ptr::from_ref(region).cast());
         private.base.set(region.chunk_ptr(0));
         private.span.set(region.span());
         private.slabs.set(region.slabs_ptr());
         private.map.set(region.map_ptr());
-        private.slots.set(region.bin_slots(id));
+        private.slots.set(slots);
         self.settle_on(region, region.current_node());
         self.init_bins();
+        true
     }
 
     /// Makes the heap take its chunks from the part of the region of NUMA node `node`.
@@ -1342,8 +1392,9 @@ impl HeapData {
         (offset < self.private.span.get()).then(|| self.entry_of(ptr))
     }
 
-    /// How many bytes the block at `ptr` holds, or `None` if `ptr` is not in the region. The
-    /// answer is only meaningful for the start of a live block.
+    /// How many bytes the block at `ptr` holds, or `None` if `ptr` is not in the region. A
+    /// pointer in the region must be the start of a live block, since the chunk map can only be
+    /// read where chunks are in use.
     #[cfg(not(feature = "loom"))]
     #[inline(always)]
     pub(crate) fn usable_size(&self, ptr: NonNull<u8>) -> Option<usize> {
@@ -3533,8 +3584,8 @@ mod tests {
         let region = test.region();
         let bound = region.heap().unwrap();
         assert!(region.heap().is_none(), "spare heaps are never handed out");
-        let (first, data) = region.borrow_spare(0);
-        let (second, other) = region.borrow_spare(0);
+        let (first, data) = region.borrow_spare(0).unwrap();
+        let (second, other) = region.borrow_spare(0).unwrap();
         assert_eq!((first, second), (0, 1), "a borrowed spare is passed over");
         other.release_claim();
 
@@ -3542,7 +3593,7 @@ mod tests {
         // SAFETY: the spare is borrowed until its claim is released.
         let block = NonNull::new(unsafe { data.alloc(layout) }).unwrap();
         data.release_claim();
-        let (again, data) = region.borrow_spare(first);
+        let (again, data) = region.borrow_spare(first).unwrap();
         assert_eq!(again, first, "a free spare is taken where the hint says");
         // SAFETY: as above.
         let next = NonNull::new(unsafe { data.alloc(layout) }).unwrap();
@@ -3698,13 +3749,14 @@ mod tests {
         let test = TestRegion::new(4, 1);
         let region = test.region();
         assert!(!data.is_claimed());
-        assert!(data.claim(0, &region));
-        assert!(
-            !data.claim(0, &region),
+        assert_eq!(data.claim(0, &region), Claim::Won);
+        assert_eq!(
+            data.claim(0, &region),
+            Claim::Held,
             "a claimed slot cannot be claimed again"
         );
         data.release_claim();
-        assert!(data.claim(0, &region));
+        assert_eq!(data.claim(0, &region), Claim::Won);
     }
 
     #[test]
@@ -3796,7 +3848,7 @@ mod loom_tests {
     fn threads_without_a_heap_never_share_a_spare() {
         /// Borrows the spare and checks that no other thread is inside it.
         fn borrow_alone(region: &Region<'_>, inside: &AtomicBool) {
-            let (_, data) = region.borrow_spare(0);
+            let (_, data) = region.borrow_spare(0).unwrap();
             assert!(
                 !inside.swap(true, Ordering::Relaxed),
                 "two threads borrowed one spare"

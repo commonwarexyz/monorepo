@@ -6,7 +6,10 @@
     reason = "the workloads behind benchmarks.json hand blocks between threads through std's Mutex"
 )]
 
-use super::harness::{Block, Outcome, Rng, Scale, empty_slots, parallel, raw_alloc, raw_free};
+use super::{
+    churn::WIDE,
+    harness::{Block, Outcome, Rng, Scale, empty_slots, parallel, raw_alloc, raw_free},
+};
 use std::{
     hint::black_box,
     sync::{
@@ -176,6 +179,29 @@ pub(crate) fn thread_lifecycle(scale: Scale) -> Outcome {
         ops: (waves * THREADS * 2000) as u64,
         elapsed: start.elapsed(),
     }
+}
+
+/// A program that starts its workers at once. Twice as many threads as the machine has cores
+/// start together, and each builds a working set of 4 MiB in blocks of 16 bytes to 16 KiB, writes
+/// to every block and then frees them all. The first pass is the one that tells: every thread
+/// asks for memory that the allocator has not handed out before, at the same moment. One
+/// operation is a block.
+pub(crate) fn worker_start(scale: Scale) -> Outcome {
+    let threads = 2 * thread::available_parallelism().map_or(1, usize::from);
+    let target = scale.ops(4 << 20);
+    parallel(threads, |id| {
+        let mut rng = Rng::new(0x57 + id as u64);
+        let mut live = Vec::new();
+        let mut bytes = 0;
+        while bytes < target {
+            let size = WIDE.pick(&mut rng);
+            let block = Block::new(size);
+            block.touch_pages();
+            bytes += size;
+            live.push(block);
+        }
+        live.len() as u64
+    })
 }
 
 /// How many times a false sharing workload allocates and frees an object per thread.

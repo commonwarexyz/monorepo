@@ -49,7 +49,9 @@ The allocator is built in layers, from the thread down to the reservation.
 
 ## 3. The region
 
-At first use the allocator asks the operating system for one big mapping and never asks again. The mapping is read-write anonymous memory flagged so that the kernel does not charge the whole size against the commit limit. Nothing is backed by a physical page until it is touched, so reserving 64 GiB costs address space and nothing else.
+At first use the allocator asks the operating system for one big mapping and never asks for address space again. Nothing in it is backed by a physical page until it is touched, so reserving 64 GiB costs address space and nothing else.
+
+One mapping is a choice, and it buys three things. A free finds its chunk map entry with a subtraction, a shift and one load, because the map is one array. A pointer that the allocator never handed out is told apart by one comparison against the range, with no load at all, which is what the C interface does with a foreign pointer. And the bitmap, the descriptors and the map stay plain arrays indexed by chunk number, with no table of segments to publish or look up. None of this needs the mapping to be small. It needs it to be one range, so the region grows inside its reservation and never by adding mappings.
 
 The mapping holds the allocator's own metadata and the memory it hands out, laid out so that the zero-filled pages the kernel provides are already a valid starting state. Beyond the region's header, nothing is written at start-up.
 
@@ -61,17 +63,51 @@ Metadata sits next to the memory it describes and never inside a slab. The descr
 
 The **chunk map** has one word per chunk. For every chunk of a slab it records the heap that owns the slab and the slab's size class. TCMalloc and snmalloc call this structure a pagemap. Here it is a flat array, because the region is one reservation. A free reads one word of it to learn both the size class and whether the block belongs to the calling thread's heap.
 
+**Committing in steps.** On Linux the reservation starts out as memory that cannot be read or written, and is made usable in steps as chunks are needed. A range that was never made usable costs nothing but address space in every way that matters to a server:
+
+- under strict overcommit (`vm.overcommit_memory=2`) it is not charged against the commit limit, where a writable mapping is charged in full whatever its flags;
+- a program that locks its memory with `mlockall` does not have it filled with pages, where a writable 64 GiB mapping is populated until the kernel kills the program;
+- it does not count against a limit on the process's data (`RLIMIT_DATA`);
+- it is left out of core dumps, where a writable mapping is dumped whole, 66 GiB for a program with 29 MiB of memory.
+
+PartitionAlloc, scudo and Go reserve their large ranges the same way, and TCMalloc and jemalloc commit inaccessible reservations piece by piece.
+
+Chunks are taken from both ends of each part of the region, single chunks from the bottom and runs from the top, as section 4 describes. Each part therefore has two marks: how many bitmap words are committed at its low end, and how many at its high end. A step moves one mark and makes the same range of chunk numbers usable in every array that chunks index, which are the four arrays of the bitmap, the chunk map, the slab descriptors, and the chunks themselves, in that order.
+
+![One part of the region with the memory committed at its low and high ends, the reserved memory between two marks, the same ranges committed in the bitmaps, the chunk map and the descriptors, and the four steps of a claim beyond a mark](assets/frontier.svg)
+
+**Figure 3.** The commit frontier of one part. Memory between the marks is reserved and costs nothing. A claim that needs it commits first, and the marks only ever move towards each other.
+
+No lock makes a step safe. The rules are these, and section 12 lists them with the rest of the allocator's invariants.
+
+- **Commit before publish.** A mark is published, with an atomic maximum, only after every system call for its range has succeeded, metadata before chunks. A refused step publishes nothing.
+- **Commit before claim.** A thread claims chunks, with the compare-and-swap of section 4, only after it has read marks that cover the whole run. Every chunk in use is therefore committed, and so is everything a free, a remote free or a lookup of a valid pointer touches.
+- **Never decommit.** Nothing that a mark covers is made inaccessible again.
+- **Ownership by compare-and-swap only.** Committing memory that is committed already changes nothing, so two threads may make the same step and both publish. Which of them gets a chunk is decided as it always was.
+- **One step at a time.** The kernel changes the mappings of a process one call at a time, so threads that run out of committed memory together queue up there and then repeat what the thread before them did. A thread therefore takes a turn before it commits, and on its turn looks at the marks again. A thread that waits for a turn reads the turn and the marks, yields between its looks, and stops waiting as soon as the memory it needs is committed. In the workload `worker start` of the development suite, where 64 threads start together on 32 cores and each builds a working set of 4 MiB, the first pass handed out 12.5 million blocks a second with the turn and 10.2 million without it, in a comparison side by side that is not among the recorded results. The turn saves work and protects nothing, and it is not fair: a thread can lose it to others, each of which commits a step. It is a word that names the process of the thread that has it, so that the child of a fork, which has none of its parent's other threads, takes over a turn that nobody is left to give back.
+- **Uncommitted words read as free.** A search does not load a bitmap word beyond the marks. Nothing there can be in use, so the word counts as free, is committed, and is then claimed like any other. The search therefore looks at the same places in the same order as it would in a region that was usable from the start.
+
+A step is an eighth of what the part has committed so far, at least one bitmap word, which is 4 MiB of chunks, and at most 1 GiB, and never less than the request. A program that prints one line is then charged for a few megabytes. One end of a part reaches 8 GiB in 59 steps, and from there the limit of 1 GiB makes it one step for each further GiB, 115 by 64 GiB, each of them seven system calls. If the kernel refuses a step, the smallest step that covers the request is tried before the request fails, because a limit that has no room for a large step may have room for a small one. A request only fails when nothing fits in committed memory and the kernel refused that smallest step. When the kernel backs memory as it is committed, which it does for a program that locked its memory, the allocator notices that the tail of a step is resident and makes every later step as small as its request, since the rest would be memory in use for nothing.
+
+The heap slots and the bin slots follow the same rules with a mark of their own, and their commits take the same turn. A thread that needs a slot beyond the mark commits as many slots again as are committed, each with its bin slots, which fill whole pages, and only the slot it needs if the system refuses that many. A program with one thread then commits one slot, and 64 threads that start at once share seven steps. The bin slots of a spare heap are committed when the heap is first borrowed. A thread whose heap cannot get that memory allocates from a spare heap, from one that has its bins if the system refuses them to another, and fails only if no spare has them.
+
+macOS keeps the reservation writable from the start. It charges nothing for untouched memory and has no strict accounting to satisfy, and the allocator's logic is the same with a commit that does nothing. The tests run the protocol of Linux there too, and under Miri and loom against a record of what was committed that every use of a bitmap word, a descriptor or a map entry is checked against.
+
 A few parts of the OS interface differ between the supported platforms, and the platform layer hides them.
 
-| Operation    | Linux                              | macOS                          |
-| ------------ | ---------------------------------- | ------------------------------ |
-| reserve      | mmap with MAP_NORESERVE            | mmap with MAP_NORESERVE        |
-| huge pages   | madvise MADV_HUGEPAGE on one zone  | none, there is no THP          |
-| NUMA parts   | mbind with a preferred node        | none                           |
-| populate     | MADV_POPULATE_WRITE, else touch    | touch every page               |
-| lock         | mlock                              | mlock                          |
-| discard      | MADV_DONTNEED, reads back zeros    | MADV_FREE_REUSABLE, not zeroed |
-| reuse        | nothing                            | MADV_FREE_REUSE                |
+| Operation    | Linux                                 | macOS                          |
+| ------------ | ------------------------------------- | ------------------------------ |
+| reserve      | mmap, PROT_NONE, MAP_NORESERVE        | mmap with MAP_NORESERVE        |
+| commit       | mprotect to read-write, in steps      | not needed                     |
+| huge pages   | madvise MADV_HUGEPAGE on one zone     | none, there is no THP          |
+| small pages  | madvise MADV_NOHUGEPAGE where it pays | none                           |
+| NUMA parts   | mbind with a preferred node           | none                           |
+| populate     | MADV_POPULATE_WRITE, else touch       | touch every page               |
+| lock         | mlock                                 | mlock                          |
+| discard      | MADV_DONTNEED, reads back zeros       | MADV_FREE_REUSABLE, not zeroed |
+| reuse        | nothing                               | MADV_FREE_REUSE                |
+
+The reservation keeps `MAP_NORESERVE`. Strict overcommit ignores the flag, and under the default heuristic mode it lets a single step be larger than the machine's memory, as a single allocation always could be.
 
 **Huge pages.** On Linux part of the region asks for transparent huge pages. A 2 MiB page needs one TLB entry where 4 KiB pages need 512, so programs whose working set is larger than the TLB covers stop paying for address translation, and a fresh huge page costs one page fault instead of 512. The cost is that memory is backed, and given back, 2 MiB at a time, so a huge page that is touched in one place is resident in all of it. The part of the region of each NUMA node is therefore split into two zones. The lower one uses small pages, and the upper one is a single range advised with `MADV_HUGEPAGE`. Memory goes to the huge-page zone when it will be used densely.
 
@@ -81,15 +117,17 @@ A few parts of the OS interface differ between the supported platforms, and the 
 - A block of whole chunks is usually a buffer or an arena that the program fills. It comes from the huge-page zone when its heap is big, and always when it spans 2 MiB or more.
 - A process counts as big once its slabs and blocks of whole chunks take up 64 MiB. In a big process, a heap's slabs of any class it has filled come from the huge-page zone whatever the heap's size. Many threads that each use a little of a large heap would otherwise fault their slabs in a page at a time, all at once, while a small program never gets that far and keeps its footprint.
 
+Only the huge-page zones ask for huge pages. On a system that hands them out unasked, with the setting `always`, the rest of the region asks not to get them. The bitmaps, the descriptors, the heap slots and the bin slots are touched a few bytes at a time, and a 2 MiB page under each touch made a program with 64 small objects hold 19 MiB. The small-page zones ask too, but only on such a system, because the request rules out every size of huge page, including the 64 KiB ones that suit a chunk. The chunk map is left to the system: one huge page of it serves the frees of 16 GiB of chunks. With `huge_pages(false)` the whole region asks for small pages.
+
 ![The part of each NUMA node split into a small-page zone and a huge-page zone, with the slabs and runs of a small heap and of a big heap placed in them](assets/zones.svg)
 
-**Figure 3.** The two zones. Threads that each use a little memory never hold a huge page they barely touch, and a heap that fills huge pages gets them.
+**Figure 4.** The two zones. Threads that each use a little memory never hold a huge page they barely touch, and a heap that fills huge pages gets them.
 
 Section 10 explains how huge pages are kept whole once they are in use.
 
 **NUMA.** On a machine with more than one NUMA node, the chunks are split into one contiguous part per node, and each part asks the kernel to prefer its node's memory. A heap takes its slabs from the part of the node its thread was running on when it claimed the heap, and borrows from the other parts only when its own is full. A thread's memory therefore sits on its own node without the allocator ever asking where it runs on the fast path.
 
-The configuration decides how eager to be. `Commit::Lazy` touches nothing. `Commit::Populate` backs every page of the managed memory before the first allocation, and `Commit::Lock` pins the metadata and the managed memory, which backs them too. With those, a program gets TigerBeetle's posture directly. The memory is resident from the start and stays resident, because such a region never gives pages back, there are no page faults on the allocation path, and the capacity is a hard limit.
+The configuration decides how eager to be. `Commit::Lazy` touches nothing. `Commit::Populate` backs the chunks, the metadata that describes them and the heap slots before the first allocation, and backs the bin slots of a heap, about 281 KiB, when a thread first claims it, so that heaps nobody uses cost nothing. `Commit::Lock` pins all of it up front, the bin slots of every heap slot included, so that whether the region fits the limit on locked memory is known when the program starts and not when it spawns a thread. That is 281 KiB for each heap slot and spare heap, 1.1 GiB at the default of 4096 heaps, so a locked region should set `max_heaps` to what it needs. Either way the region is writable from the start and has nothing left to commit. With those modes a program gets TigerBeetle's posture directly. The memory is resident from the start and stays resident, because such a region never gives pages back, there are no page faults on the allocation path, and the capacity is a hard limit.
 
 ## 4. Chunks
 
@@ -99,7 +137,7 @@ A request for a run of up to 64 chunks fits in one bitmap word. To find a run of
 
 ![Folding a bitmap word to find runs of free chunks, then claiming one with a compare-and-swap, and rolling back a claim that spans words](assets/chunks.svg)
 
-**Figure 4.** Claiming chunks. The fold finds every run start in a word with a few shifts and ANDs. The claim is one compare-and-swap. A run longer than a word claims whole words one at a time and gives them back if it loses.
+**Figure 5.** Claiming chunks. The fold finds every run start in a word with a few shifts and ANDs. The claim is one compare-and-swap. A run longer than a word claims whole words one at a time and gives them back if it loses.
 
 Freeing a run is one `fetch_and` per word it touches. Neighbouring free chunks coalesce by being neighbours, because there is nothing to merge. Every transaction is a single atomic change to one word, which is the rule LLFree is built on[^llfree]. There is never a moment when a chunk belongs to nothing, so a concurrent search can never be told that the region is full while memory is free.
 
@@ -115,7 +153,7 @@ A request of up to 64 KiB is rounded up to one of 87 size classes. Classes are 8
 
 ![Rounding waste across the size classes, with the three slab sizes shaded](assets/size-classes.svg)
 
-**Figure 5.** Rounding waste by request size. Each dot is the worst request for one class. The two shaded bands show which slab size serves which blocks.
+**Figure 6.** Rounding waste by request size. Each dot is the worst request for one class. The two shaded bands show which slab size serves which blocks.
 
 Each class is carved out of slabs, which are runs of chunks aligned to their own size. Bigger blocks get bigger slabs, so every slab holds at least eight blocks and the unusable tail is smaller than one block.
 
@@ -132,7 +170,7 @@ Anything above 64 KiB gets a run of whole chunks to itself, as jemalloc gives la
 
 ![A slab of blocks and its descriptor, with the free bitmap, the counters and the list links](assets/slab.svg)
 
-**Figure 6.** Anatomy of a slab. The descriptor lives outside the slab and only the owning heap touches it. Blocks in a heap's bins, in messages on their way home, or in the program's hands all count as in use.
+**Figure 7.** Anatomy of a slab. The descriptor lives outside the slab and only the owning heap touches it. Blocks in a heap's bins, in messages on their way home, or in the program's hands all count as in use.
 
 A block's index in its slab is its offset divided by the block size. The class sizes are not powers of two, so the division is a multiplication by a precomputed reciprocal and a shift, which is exact for every offset in a slab. jemalloc divides by its bin sizes the same way[^jemalloc-div].
 
@@ -140,7 +178,7 @@ A block's index in its slab is its offset divided by the block size. The class s
 
 ![A burst of two block sizes, then the small blocks die and their chunks become slabs of other classes](assets/reuse.svg)
 
-**Figure 7.** Reuse across classes. An allocator that keeps a free list per size class cannot do this, because a freed 64 byte block cannot serve a 4 KiB request. Here the only memory that is ever free for reuse is a whole slab.
+**Figure 8.** Reuse across classes. An allocator that keeps a free list per size class cannot do this, because a freed 64 byte block cannot serve a 4 KiB request. Here the only memory that is ever free for reuse is a whole slab.
 
 Each class keeps one empty slab, so that a loop that allocates and frees one block does not move a slab in and out of the bitmap.
 
@@ -150,7 +188,7 @@ A heap is a thread's private view of the region. For each size class it keeps a 
 
 ![The bins of a heap as stacks of pointers, how a pop and a push work, and how a refill fills a bin from a slab's bitmap](assets/bins.svg)
 
-**Figure 8.** A heap's bins. Allocating pops the top pointer and freeing pushes one. An empty bin is refilled to half from the front slab's bitmap, and a full bin gives its older half back.
+**Figure 9.** A heap's bins. Allocating pops the top pointer and freeing pushes one. An empty bin is refilled to half from the front slab's bitmap, and a full bin gives its older half back.
 
 The fast path of an allocation is a table lookup for the bin and a pop. The fast path of a free is one load from the chunk map, whose entry names the owning heap and the bin, and a push. Neither uses an atomic instruction or touches the block, and in the C library on x86-64 malloc compiles to 19 instructions and free to 30, with no stack frame and with jumps to the slow paths. A free reads where the chunk map is from the allocator's static, not from the heap, so that its load of the map entry does not wait for the thread-local load. The bins are the thread caches of jemalloc and the per-CPU arrays of TCMalloc[^jemalloc][^tcmalloc]. Because a bin is a stack, a block that was just freed is the next one handed out, while it is still in the cache.
 
@@ -176,7 +214,7 @@ A free reads the chunk map entry of the block, which names the heap that owns it
 
 ![A consumer thread sends blocks to the producer that owns them. The blocks go into an outbox message, the message goes onto the producer's inbox with one compare-and-swap, and the producer files the pointers into its bins](assets/messages.svg)
 
-**Figure 9.** A remote free. The sender writes only pointers, into memory it owns. The owner reads only the message, and files the pointers into its bins without touching the blocks. A block that travels alone is the one exception, because its link is written into the block itself.
+**Figure 10.** A remote free. The sender writes only pointers, into memory it owns. The owner reads only the message, and files the pointers into its bins without touching the blocks. A block that travels alone is the one exception, because its link is written into the block itself.
 
 The messages carry pointers and are not lists threaded through the blocks. A list would make the sender write into each freed block, whose cache line usually sits in the owner's core, and the owner would then read every block in turn to find the next. With messages, the only memory that moves between cores is the message itself, one line per eight blocks.
 
@@ -233,16 +271,47 @@ With the `bcmalloc-metrics` feature, every heap counts what it does, and `Bcmall
 
 The counters follow the per-thread statistics of TCMalloc and jemalloc. Only the heap's own thread writes them, with a relaxed load and a relaxed store, which compiles to an ordinary add with no locked instruction and no cache line that another core writes. The allocation and free counts sit next to the bin they count, on a line the fast path touches anyway, and everything else is counted on slow paths. A snapshot reads only the counters, never state that another thread owns, so it can be taken while the program runs. Without the feature none of it is compiled.
 
-## 12. How it is checked
+## 12. Invariants
+
+The lock-free parts of the allocator rest on a short list of rules. Each is stated where the code that keeps it lives, and the models and tests of the next section check them.
+
+**Safety.** These hold at every moment, for every interleaving.
+
+| | Invariant | How it is kept |
+|---|---|---|
+| S1 | A mark of the commit frontier only describes memory whose commits all succeeded | The mark is published after the last system call for its range returned, with an atomic maximum. The kernel makes a commit visible to every thread, so what matters is the order in each thread: commit, then publish, and read the mark, then use. The mark is also written with a release and read with an acquire, which is a precaution that no model checks |
+| S2 | Committed memory stays committed | Nothing a mark covers is ever made inaccessible or mapped over |
+| S3 | A chunk is claimed only after its memory is committed | The claiming thread reads marks that cover the whole run before its compare-and-swap, so every chunk in use, and every bitmap word, descriptor and map entry a free or a lookup of a valid pointer touches, is committed |
+| S4 | A bitmap word is read only when it is committed | A search treats words beyond the marks as free without loading them, a free reads the words of chunks it holds, and a purge pass reads the words the summary names, which only ever names words with a chunk that was in use |
+| S5 | Newly committed metadata is zero | The reservation is never written or advised to keep contents before it is committed |
+| S6 | Who owns a chunk is decided by the compare-and-swap on its bitmap word and nothing else | A commit changes no contents, so commits that overlap, or share a page at their edges, cannot hand a chunk to two threads |
+| S7 | A chunk in use is never given back to the system | A purge pass claims chunks with the same compare-and-swap before it discards their pages |
+| S8 | A heap's slot and its bin slots are committed before the heap writes them | The slot and its bin slots are committed before a claim looks at the slot, and the bin slots of a spare heap before the borrow that found them unused sets up its bins. A borrow that cannot get them gives the slot up and takes a spare that has them |
+| S9 | A step the kernel refused leaves the allocator as it was | The mark is not published, the claim is not made, and metadata is committed first so that what the kernel keeps charged is small |
+
+**Liveness.** These say that work is not lost and nobody waits for ever.
+
+| | Invariant | How it is kept |
+|---|---|---|
+| L1 | Every free chunk whose pages could go back is visited by a later purge pass | A free sets its summary bits after it clears the used bits, always. A pass takes a bit before it reads the word and sets it again if it leaves anything. A claim that rolls back announces the words it gives back, and the region sets the flag that starts the next pass after every claim that can have rolled back, as it does after a free. A pass that leaves chunks waiting, or stops early, sets it too |
+| L2 | A request fails only if no run is free in committed memory and the kernel refused the smallest step that would commit one, or no run is free at all | The search covers the whole region, a refused step is retried at the size of the request, and for a run within one bitmap word then at the one word next to a mark, which is the smallest step there is. A claim that a purge pass may have beaten looks again. After a refusal the search passes over all the memory that is not committed at once, so a request that fails costs what is committed and not what is reserved |
+| L3 | A thread waits for a commit only while a thread of its own process is making one, and stops when the memory it needs is committed | Commits take turns through one word, which is given back after the system calls of one step. A thread that waits reads the marks between its looks at the turn. The turn is not fair, so a waiter can see several steps of other threads go by. The word names the holder's process, and a turn that a fork left behind is taken over |
+| L4 | A thread waits for a purge pass only while the pass holds chunks, one bitmap word at a time | The hold counter is odd exactly then, and a claim that fails with the counter even and unchanged returns at once |
+| L5 | One pass runs at a time, and a pass that stops goes on later after the word it stopped at, so that a word the kernel keeps refusing does not hold up the others | Passes take a try-lock, and only its holder moves the cursor, which names a bitmap word |
+
+The rules about memory order follow from these. Publishing a mark and reading it are a release and an acquire. A reader may see an old mark, which only describes less than is committed. The marks of the two ends of a part are independent, and nothing requires the low one to stay below the high one: they meet or cross when the part is all committed.
+
+## 13. How it is checked
 
 Concurrency bugs hide from tests that pass, so the allocator is checked in several independent ways.
 
 | Tool                 | What it covers                                                                                        |
 | -------------------- | ----------------------------------------------------------------------------------------------------- |
-| loom                 | Every interleaving of the chunk bitmap, a purge pass with its summary and counter, heap claims, borrows, inbox pushes |
+| loom                 | Every interleaving of the chunk bitmap, commits and the marks of the frontier, a purge pass with its summary and counter, heap claims, borrows, inbox pushes |
+| commit record        | In every unit test, model and fuzz run, each use of a bitmap word, a descriptor or a map entry is checked against a record of what was committed, which can also refuse commits as the kernel does. The record stands in for the kernel, so the models check the order of events, that nothing is used before its commit has returned, and not the memory ordering of the marks |
 | Miri                 | All unit tests under strict provenance, on the portable thread lookup                                  |
-| fuzzing              | Random operation sequences against a model, with a validator that checks every structure after a step |
-| unit tests           | Every module, including a causal test for each bug found, with line coverage reported to Codecov       |
+| fuzzing              | Random operation sequences against a model, with commits that are refused at random, and a validator that checks every structure after a step |
+| unit tests           | Every module, including a causal test for each bug found, with line coverage reported to Codecov. On Linux one runs under a limit on the process's data, and elsewhere the regions under test commit in steps as on Linux |
 | benchmarks           | Sixteen threads starting at once, and a fresh process for every workload                               |
 | preloaded C programs | mimalloc-bench's programs run with debug assertions on, many times over, to catch rare interleavings   |
 | independent review   | Every change, read-only, by a second model that writes its own reproductions                           |
@@ -251,7 +320,7 @@ After every few operations the test harness walks every slab of every heap and c
 
 As for memory ordering, a chunk claim is an `Acquire` compare-and-swap, and a free is a `Release` `fetch_and`. A purge pass claims with `AcqRel`, so a thread that finds a chunk missing because of a pass also sees the counter of that pass. A free sets its summary bits with `Release` after it clears the used bits, and a pass takes them with `Acquire`. An inbox push is a `Release` compare-and-swap and the owner's swap is an `Acquire`, which carries the sender's writes, the message and everything the program wrote into the blocks, to the owner. The chunk map is written when a slab starts and read with relaxed loads, because every thread that frees a block got it through some synchronisation of its own that carries the write along.
 
-## 13. Where it wins, and what it costs
+## 14. Where it wins, and what it costs
 
 The design spends a little memory and some bookkeeping to keep three things cheap, which are the common allocation and free, memory that moves between threads, and memory that has to come back.
 
@@ -273,12 +342,14 @@ These are the costs.
 - **Per-thread caches hold memory.** A heap's bins and outboxes keep blocks that other threads cannot use until the heap flushes them, and a thread that goes quiet keeps them until it exits or calls `flush_thread`.
 - **Huge pages raise the floor for big heaps.** In the huge-page zone memory is backed and returned 2 MiB at a time, so a heap past the threshold can hold up to a few huge pages that are partly empty.
 
-## 14. Limits
+## 15. Limits
 
 - Alignments above 4 MiB are refused. A request aligned to more than 64 KiB takes a run of whole chunks of its own, at least 128 KiB, whatever its size.
 - Threads past `max_heaps` share the spare heaps, four per online CPU and at most 1024, one call at a time. They do not fail, but each call costs a few times what it costs a thread with a heap of its own, and more of them allocating at once than there are spares wait on each other, so `max_heaps` should still cover the threads a program runs at once.
 - Allocations over 4 MiB claim several bitmap words and are obstruction-free, not lock-free.
 - The capacity is a hard limit. A purge pass makes the chunks of one bitmap word look allocated while it gives their pages back, so a request that needs those chunks waits for it to let them go. It does not fail.
+- Address space is never returned, and on Linux neither is commit charge: memory that was committed stays committed, so under strict overcommit the charge follows the peak of the heap and not its current size. The pages themselves still go back.
+- The parts of the region are fixed fractions of it. Each NUMA node has a part, split in two zones on Linux, and a single block cannot be larger than what is free in a row, which is at most a zone and its neighbour's free end.
 - A heap holds blocks in its bins and outboxes until it needs them, fills a message, or is flushed. A thread that goes quiet keeps them until it exits or calls `flush_thread`. The bins of one heap hold at most their initial capacity plus 2 MiB.
 - Each heap keeps up to 16 MiB of freed blocks of whole chunks for reuse until its maintenance steps or a flush return them. A thread that only allocates such blocks never runs maintenance, so only a flush or its exit returns them.
 - Memory in a slab that is only partly free is never returned, and in the huge-page zone neither is a huge page that is partly in use.

@@ -3,51 +3,124 @@
 //! The allocator manages one large mapping that it reserves at start-up. Everything it needs from
 //! the OS is a handful of calls on that mapping, and Linux and macOS differ in only a few of them.
 //!
-//! | Operation       | Linux                             | macOS                              |
-//! | --------------- | --------------------------------- | ---------------------------------- |
-//! | [`reserve`]     | `mmap` with `MAP_NORESERVE`       | `mmap` with `MAP_NORESERVE`        |
-//! | [`advise_huge`] | `madvise(MADV_HUGEPAGE)`          | nothing, there is no THP           |
-//! | [`populate`]    | `MADV_POPULATE_WRITE`, else touch | touch every page                   |
-//! | [`lock`]        | `mlock`                           | `mlock`                            |
-//! | [`discard`]     | `MADV_DONTNEED`, reads as zeros   | `MADV_FREE_REUSABLE`, not zeroed   |
-//! | [`reuse`]       | nothing                           | `MADV_FREE_REUSE`                  |
+//! | Operation        | Linux                               | macOS                            |
+//! | ---------------- | ----------------------------------- | -------------------------------- |
+//! | [`reserve`]      | `mmap`, `PROT_NONE`, `MAP_NORESERVE` | `mmap` with `MAP_NORESERVE`      |
+//! | [`commit`]       | `mprotect` to read-write            | not needed                       |
+//! | [`advise_huge`]  | `madvise(MADV_HUGEPAGE)`            | nothing, there is no THP         |
+//! | [`advise_small`] | `madvise(MADV_NOHUGEPAGE)`          | nothing                          |
+//! | [`populate`]     | `MADV_POPULATE_WRITE`, else touch   | touch every page                 |
+//! | [`lock`]         | `mlock`                             | `mlock`                          |
+//! | [`discard`]      | `MADV_DONTNEED`, reads as zeros     | `MADV_FREE_REUSABLE`, not zeroed |
+//! | [`reuse`]        | nothing                             | `MADV_FREE_REUSE`                |
 //!
-//! A reservation is ordinary read-write anonymous memory that the kernel only backs with physical
-//! pages when they are first touched. Reserving tens of gigabytes therefore costs address space and
-//! nothing else. Under Miri only the reservation exists and every hint does nothing.
+//! A reservation is anonymous memory that the kernel only backs with physical pages when they are
+//! first touched, so it costs address space and nothing else. On Linux it starts out inaccessible
+//! and is committed in steps, as the `frontier` module describes, and elsewhere it is read-write
+//! from the start. A region that is backed up front is read-write from the start everywhere.
+//! Under Miri only the reservation exists, it is always read-write, and every hint does nothing.
 
 use core::ptr::NonNull;
 
 #[cfg(not(unix))]
 compile_error!("bcmalloc supports Linux and macOS only");
 
-/// Reserves `len` bytes of zeroed, lazily committed, read-write memory.
+/// Reserves `len` bytes of zeroed, lazily backed memory, which is read-write if `accessible` and
+/// otherwise cannot be read or written until it is [committed](commit).
 ///
-/// The mapping is page aligned. Returns `None` if the kernel refuses, for example because the
-/// address space or an overcommit limit is exhausted.
-pub(crate) fn reserve(len: usize) -> Option<NonNull<u8>> {
+/// The mapping is page aligned. If the kernel refuses, for example because the address space or
+/// a limit on locked memory is exhausted, the error is its `errno`.
+pub(crate) fn reserve(len: usize, accessible: bool) -> Result<NonNull<u8>, libc::c_int> {
     #[allow(unused_mut)]
     let mut flags = libc::MAP_PRIVATE | libc::MAP_ANON;
-    // The kernel must not charge the whole reservation against the commit limit.
+    // The kernel must not charge the whole reservation against the commit limit. Under the
+    // heuristic overcommit mode the flag also lets a single step be larger than the memory
+    // there is, as one mapping of that size always could.
     #[cfg(not(miri))]
     {
         flags |= libc::MAP_NORESERVE;
     }
-    // SAFETY: an anonymous mapping at a kernel-chosen address cannot alias existing memory.
-    let ptr = unsafe {
-        libc::mmap(
-            core::ptr::null_mut(),
-            len,
-            libc::PROT_READ | libc::PROT_WRITE,
-            flags,
-            -1,
-            0,
-        )
-    };
-    if ptr == libc::MAP_FAILED {
-        None
+    // Miri has no memory protection, so its reservations are always accessible.
+    let protection = if accessible || cfg!(miri) {
+        libc::PROT_READ | libc::PROT_WRITE
     } else {
-        NonNull::new(ptr.cast())
+        libc::PROT_NONE
+    };
+    // SAFETY: an anonymous mapping at a kernel-chosen address cannot alias existing memory.
+    let ptr = unsafe { libc::mmap(core::ptr::null_mut(), len, protection, flags, -1, 0) };
+    if ptr == libc::MAP_FAILED {
+        return Err(errno());
+    }
+    NonNull::new(ptr.cast()).ok_or(libc::ENOMEM)
+}
+
+/// Makes `len` bytes at `ptr` of a reservation readable and writable, and returns whether the
+/// kernel agreed. It refuses when the memory would exceed a commit or data limit. Memory that is
+/// accessible already keeps its contents, so committing a range twice, or from two threads at
+/// once, is harmless.
+///
+/// # Safety
+///
+/// The range must lie within a live reservation and be page aligned.
+pub(crate) unsafe fn commit(ptr: *mut u8, len: usize) -> bool {
+    #[cfg(not(miri))]
+    {
+        // SAFETY: forwarded from the caller, and making memory accessible changes no contents.
+        unsafe { libc::mprotect(ptr.cast(), len, libc::PROT_READ | libc::PROT_WRITE) == 0 }
+    }
+    #[cfg(miri)]
+    {
+        let _ = (ptr, len);
+        true
+    }
+}
+
+/// Whether the page at `ptr` is backed by physical memory right now. Where the system cannot
+/// say, it is not.
+///
+/// # Safety
+///
+/// The page must lie within a live reservation, and `ptr` must be page aligned.
+#[cfg_attr(
+    not(all(target_os = "linux", not(miri))),
+    allow(
+        clippy::missing_const_for_fn,
+        reason = "only Linux asks the system here"
+    )
+)]
+pub(crate) unsafe fn resident(ptr: *mut u8) -> bool {
+    #[cfg(all(target_os = "linux", not(miri)))]
+    {
+        let mut status = 0_u8;
+        // SAFETY: forwarded from the caller, and the status has room for the one page asked about.
+        let known = unsafe { libc::mincore(ptr.cast(), 1, &raw mut status) == 0 };
+        known && status & 1 == 1
+    }
+    #[cfg(not(all(target_os = "linux", not(miri))))]
+    {
+        let _ = ptr;
+        false
+    }
+}
+
+/// The size of a page of memory in bytes.
+pub(crate) fn page_size() -> usize {
+    // SAFETY: sysconf has no preconditions.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    usize::try_from(page).unwrap_or(4096).max(4096)
+}
+
+/// The calling thread's `errno`.
+fn errno() -> libc::c_int {
+    // SAFETY: the location is the calling thread's errno, valid for as long as the thread lives.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        *libc::__errno_location()
+    }
+    // SAFETY: as above.
+    #[cfg(target_vendor = "apple")]
+    unsafe {
+        *libc::__error()
     }
 }
 
@@ -85,12 +158,78 @@ pub(crate) unsafe fn advise_huge(ptr: NonNull<u8>, len: usize) {
     let _ = (ptr, len);
 }
 
-/// Backs every page of the range with physical memory now instead of on first touch.
+/// Asks the kernel not to back the range with transparent huge pages of any size.
 ///
 /// # Safety
 ///
-/// The range must lie within a live reservation that holds nothing the caller needs, because the
-/// fallback path overwrites the first byte of every page with zero.
+/// The range must lie within a live reservation.
+#[cfg_attr(
+    not(all(target_os = "linux", not(miri))),
+    allow(
+        clippy::missing_const_for_fn,
+        reason = "only Linux makes a system call here"
+    )
+)]
+pub(crate) unsafe fn advise_small(ptr: NonNull<u8>, len: usize) {
+    #[cfg(all(target_os = "linux", not(miri)))]
+    // SAFETY: forwarded from the caller, and the advice never changes memory contents.
+    unsafe {
+        libc::madvise(ptr.as_ptr().cast(), len, libc::MADV_NOHUGEPAGE);
+    }
+    #[cfg(not(all(target_os = "linux", not(miri))))]
+    let _ = (ptr, len);
+}
+
+/// Whether the system backs ordinary memory with 2 MiB transparent huge pages without being
+/// asked, which is what the setting `always` means. It reads one small file and allocates
+/// nothing.
+#[cfg_attr(
+    not(all(target_os = "linux", not(miri))),
+    allow(
+        clippy::missing_const_for_fn,
+        reason = "only Linux reads the system here"
+    )
+)]
+pub(crate) fn huge_pages_always() -> bool {
+    #[cfg(all(target_os = "linux", not(miri)))]
+    {
+        let mut buffer = [0_u8; 64];
+        let read = read_file(c"/sys/kernel/mm/transparent_hugepage/enabled", &mut buffer);
+        // The file lists every setting with the current one in brackets.
+        buffer[..read]
+            .windows(8)
+            .any(|window| window == b"[always]")
+    }
+    #[cfg(not(all(target_os = "linux", not(miri))))]
+    {
+        false
+    }
+}
+
+/// Reads the start of the file at `path` into `buffer` and returns how many bytes it read, or
+/// zero if the file cannot be read. It allocates nothing.
+#[cfg(all(target_os = "linux", not(miri)))]
+fn read_file(path: &core::ffi::CStr, buffer: &mut [u8]) -> usize {
+    // SAFETY: the path is a valid C string and the buffer is ours.
+    let read = unsafe {
+        let fd = libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+        if fd < 0 {
+            return 0;
+        }
+        let read = libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len());
+        libc::close(fd);
+        read
+    };
+    usize::try_from(read).unwrap_or(0)
+}
+
+/// Backs every page of the range with physical memory now instead of on first touch, and leaves
+/// its contents as they are.
+///
+/// # Safety
+///
+/// The range must lie within a live reservation, be accessible, and have no other thread using
+/// it, because the fallback path reads and rewrites the first byte of every page.
 #[cfg(not(miri))]
 pub(crate) unsafe fn populate(ptr: NonNull<u8>, len: usize) {
     #[cfg(target_os = "linux")]
@@ -98,11 +237,12 @@ pub(crate) unsafe fn populate(ptr: NonNull<u8>, len: usize) {
     if unsafe { libc::madvise(ptr.as_ptr().cast(), len, libc::MADV_POPULATE_WRITE) } == 0 {
         return;
     }
-    // SAFETY: sysconf has no preconditions.
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
-    for offset in (0..len).step_by(page) {
-        // SAFETY: the offset is inside the reservation, which is writable.
-        unsafe { ptr.as_ptr().add(offset).write_volatile(0) };
+    for offset in (0..len).step_by(page_size()) {
+        // SAFETY: the offset is inside the reservation, which is writable and ours alone.
+        unsafe {
+            let byte = ptr.as_ptr().add(offset);
+            byte.write_volatile(byte.read_volatile());
+        }
     }
 }
 
@@ -131,21 +271,6 @@ pub(crate) unsafe fn lock(ptr: NonNull<u8>, len: usize) -> bool {
     {
         let _ = (ptr, len);
         false
-    }
-}
-
-/// The calling thread's `errno`.
-#[cfg(not(miri))]
-fn errno() -> libc::c_int {
-    // SAFETY: the location is the calling thread's errno, valid for as long as the thread lives.
-    #[cfg(target_os = "linux")]
-    unsafe {
-        *libc::__errno_location()
-    }
-    // SAFETY: as above.
-    #[cfg(target_vendor = "apple")]
-    unsafe {
-        *libc::__error()
     }
 }
 
@@ -330,20 +455,7 @@ pub(crate) fn numa_nodes() -> usize {
         // The kernel lists online nodes as ranges such as "0-3". Reading the file needs no
         // allocation, which matters because this runs inside the first allocation.
         let mut buffer = [0_u8; 64];
-        let path = c"/sys/devices/system/node/online";
-        // SAFETY: the path is a valid C string and the buffer is ours.
-        let read = unsafe {
-            let fd = libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
-            if fd < 0 {
-                return 1;
-            }
-            let read = libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len());
-            libc::close(fd);
-            read
-        };
-        let Ok(read) = usize::try_from(read) else {
-            return 1;
-        };
+        let read = read_file(c"/sys/devices/system/node/online", &mut buffer);
         parse_node_list(&buffer[..read])
     }
     #[cfg(not(all(target_os = "linux", not(miri))))]
@@ -475,7 +587,38 @@ mod tests {
     const LEN: usize = 1 << 20;
 
     fn reservation() -> NonNull<u8> {
-        reserve(LEN).expect("a 1 MiB reservation always succeeds")
+        reserve(LEN, true).expect("a 1 MiB reservation always succeeds")
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn memory_is_committed_in_steps_that_keep_what_was_written() {
+        let ptr = reserve(LEN, false).expect("a 1 MiB reservation always succeeds");
+        let half = LEN / 2;
+        // SAFETY: the ranges are inside the live reservation and page aligned, and only
+        // committed memory is touched.
+        unsafe {
+            assert!(!resident(ptr.as_ptr()));
+            assert!(commit(ptr.as_ptr(), half));
+            assert_eq!(ptr.as_ptr().read(), 0, "committed memory reads as zeros");
+            ptr.as_ptr().write(7);
+            assert!(resident(ptr.as_ptr()) || !cfg!(target_os = "linux"));
+            // A step that overlaps one that was committed before changes nothing in it.
+            assert!(commit(ptr.as_ptr(), LEN));
+            assert_eq!(ptr.as_ptr().read(), 7);
+            assert_eq!(ptr.as_ptr().add(LEN - 1).read(), 0);
+            release(ptr, LEN);
+        }
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn a_reservation_the_kernel_refuses_reports_why() {
+        let refused = reserve(usize::MAX & !0xffff, false).unwrap_err();
+        assert!(
+            refused == libc::ENOMEM || refused == libc::EINVAL,
+            "errno {refused}"
+        );
     }
 
     #[test]

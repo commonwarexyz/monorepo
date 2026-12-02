@@ -269,7 +269,8 @@ pub unsafe extern "C" fn pvalloc(size: usize) -> *mut c_void {
 #[cfg_attr(not(test), unsafe(no_mangle))]
 pub unsafe extern "C" fn malloc_usable_size(ptr: *mut c_void) -> usize {
     NonNull::new(ptr.cast::<u8>())
-        .and_then(|block| ALLOCATOR.usable_size(block))
+        // SAFETY: the caller passes a live block, and pointers from elsewhere have no size.
+        .and_then(|block| unsafe { ALLOCATOR.usable_size(block) })
         .unwrap_or(0)
 }
 

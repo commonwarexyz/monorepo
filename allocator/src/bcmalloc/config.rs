@@ -9,9 +9,11 @@ pub enum Commit {
     /// Start-up is instant and the footprint follows the workload.
     #[default]
     Lazy,
-    /// Every page is backed before the region is returned and stays backed: idle memory is never
-    /// given back, so the allocator never takes a page fault. The whole capacity counts as
-    /// resident from the start.
+    /// Every page of the chunks, of the metadata that describes them and of the heap slots is
+    /// backed before the region is returned and stays backed: idle memory is never given back,
+    /// so an allocation never waits for a page fault. The bin slots of a heap, about 281 KiB,
+    /// are backed when a thread first claims the heap, so that heaps nobody uses cost nothing.
+    /// The whole capacity counts as resident from the start.
     Populate,
     /// As `Populate`, and the pages are also pinned in RAM so they are never swapped out, along
     /// with the allocator's metadata. This needs a high enough `RLIMIT_MEMLOCK`, and creating the
@@ -52,6 +54,9 @@ pub struct Config {
     numa: bool,
     commit: Commit,
     purge: Purge,
+    /// Whether the region commits its memory in steps, if a test says so. See
+    /// [`Config::commits_in_steps`].
+    stepped: Option<bool>,
 }
 
 impl Config {
@@ -65,6 +70,7 @@ impl Config {
             numa: true,
             commit: Commit::Lazy,
             purge: Purge::Inline,
+            stepped: None,
         }
     }
 
@@ -151,6 +157,25 @@ impl Config {
 
     pub(crate) const fn purge_mode(&self) -> Purge {
         self.purge
+    }
+
+    /// Whether the region is reserved as memory that cannot be used and committed in steps as
+    /// it is needed, which is what Linux does. A region that is backed up front has nothing left
+    /// to commit, and Miri has no memory protection.
+    pub(crate) const fn commits_in_steps(&self) -> bool {
+        let wanted = match self.stepped {
+            Some(stepped) => stepped,
+            None => cfg!(target_os = "linux"),
+        };
+        wanted && matches!(self.commit, Commit::Lazy) && !cfg!(miri)
+    }
+
+    /// Makes the region commit its memory in steps or not, whatever the system. Tests use this
+    /// to run the protocol of Linux elsewhere.
+    #[cfg(any(test, feature = "fuzz"))]
+    pub(crate) const fn stepped(mut self, stepped: bool) -> Self {
+        self.stepped = Some(stepped);
+        self
     }
 }
 

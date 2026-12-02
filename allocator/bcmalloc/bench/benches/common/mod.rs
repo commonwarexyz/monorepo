@@ -108,6 +108,7 @@ const WORKLOADS: &[Workload] = &[
         concurrent::shared_table(8, s)
     }),
     w("sharing", "thread lifecycle", concurrent::thread_lifecycle),
+    w("sharing", "worker start", concurrent::worker_start),
     w("false sharing", "cache scratch 8 threads", |s| {
         concurrent::cache_scratch(8, s)
     }),

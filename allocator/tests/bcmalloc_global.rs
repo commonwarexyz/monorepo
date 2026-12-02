@@ -11,12 +11,19 @@ use std::{
 };
 
 #[global_allocator]
-static GLOBAL: Bcmalloc = Bcmalloc::with_config(
-    Config::new()
+static GLOBAL: Bcmalloc = Bcmalloc::with_config(config());
+
+/// The region commits its memory in steps, as it does on Linux, wherever the test build can ask
+/// for that.
+const fn config() -> Config {
+    let config = Config::new()
         .capacity(16 << 30)
         .max_heaps(256)
-        .commit(Commit::Lazy),
-);
+        .commit(Commit::Lazy);
+    #[cfg(feature = "fuzz")]
+    let config = commonware_allocator::bcmalloc::testing::stepped(config, true);
+    config
+}
 
 /// A deterministic filler so that corrupted or mixed-up blocks are noticed.
 fn pattern(seed: usize, len: usize) -> Vec<u8> {

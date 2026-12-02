@@ -111,10 +111,14 @@
 //!
 //! - The capacity is a hard limit. Nothing grows the region after start-up, and an allocation that
 //!   does not fit fails. Through the global allocator, a failed allocation aborts the program.
-//! - The default region is 64 GiB of address space. Under strict overcommit
-//!   (`vm.overcommit_memory=2`), or with a limit on a process's data or address space, the kernel
-//!   counts all of it. The global allocator then retries with half the capacity until the
-//!   reservation fits, down to 256 MiB.
+//! - The default region is 64 GiB of address space. On Linux it is reserved as memory that cannot
+//!   be used and is made usable in steps as it is needed, so strict overcommit
+//!   (`vm.overcommit_memory=2`), a limit on the process's data, `mlockall` and core dumps only
+//!   see what the program has used, in steps of at least 4 MiB. Memory that was made usable stays
+//!   so, which means that the commit charge follows the peak of the heap. A limit on the address
+//!   space itself can still refuse the reservation, and the global allocator then retries with
+//!   half the capacity until it fits, down to 256 MiB. [`Stats::committed`] tells how much is
+//!   usable.
 //! - Alignments above 4 MiB are refused, and the allocation fails. A request aligned to more than
 //!   64 KiB takes a run of whole chunks of its own, at least 128 KiB, whatever its size.
 //! - Threads past `max_heaps` share a few spare heaps, one call at a time. They do not fail, but
@@ -156,6 +160,7 @@ mod allocator;
 mod cache;
 mod chunks;
 mod config;
+mod frontier;
 #[cfg(not(feature = "loom"))]
 mod global;
 mod heap;

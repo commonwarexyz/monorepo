@@ -200,7 +200,9 @@ impl Directory {
     ///
     /// # Safety
     ///
-    /// The calling thread must have published the directory, and `ptr` must lie in the region.
+    /// The calling thread must have published the directory, and `ptr` must lie in a chunk of the
+    /// region that is in use. The map entry of a chunk that was never used may be in memory that
+    /// was never committed, which cannot be read.
     #[inline(always)]
     unsafe fn entry(&self, ptr: *const u8) -> Entry {
         // SAFETY: forwarded.
@@ -211,11 +213,13 @@ impl Directory {
     ///
     /// # Safety
     ///
-    /// The calling thread must have published the directory.
+    /// The calling thread must have published the directory, and a pointer in the region must lie
+    /// in a chunk that is in use, as for [`entry`](Self::entry).
     #[inline(always)]
     unsafe fn entry_in_region(&self, ptr: *const u8) -> Option<Entry> {
         let offset = ptr.addr().wrapping_sub(self.base.load(Ordering::Relaxed));
-        // SAFETY: the offset shows that the pointer lies in the region.
+        // SAFETY: the offset shows that the pointer lies in the region, and the caller vouches
+        // for the chunk.
         (offset < self.span.load(Ordering::Relaxed)).then(|| unsafe { self.entry_at(offset) })
     }
 
@@ -223,10 +227,10 @@ impl Directory {
     ///
     /// # Safety
     ///
-    /// As for [`entry`](Self::entry), and the offset must be inside the managed memory.
+    /// As for [`entry`](Self::entry), and the offset must be inside a chunk that is in use.
     #[inline(always)]
     unsafe fn entry_at(&self, offset: usize) -> Entry {
-        // SAFETY: the offset is inside the region, whose map has an entry for every chunk.
+        // SAFETY: the offset is inside a chunk in use, whose map entry is committed.
         let slot = unsafe { &*self.map.load(Ordering::Relaxed).add(offset >> CHUNK_SHIFT) };
         Entry(slot.load(Ordering::Relaxed))
     }
@@ -284,8 +288,8 @@ impl Bcmalloc {
     }
 
     /// The layout of the whole block that `ptr` points to: its full usable size, and an alignment
-    /// of
-    /// 16. It is None if `ptr` is not in this allocator's region.
+    /// of 16. It is None if `ptr` is not in this allocator's region, or is in memory of it that
+    /// the allocator has never made usable.
     ///
     /// The answer is only meaningful when `ptr` is the start of a live block from this allocator.
     /// It is what a C interface needs to implement `free` and `malloc_usable_size`, which get no
@@ -368,10 +372,16 @@ impl Bcmalloc {
     }
 
     /// How many bytes the block that `ptr` points to holds, as C's `malloc_usable_size` tells, or
-    /// `None` if `ptr` is not in this allocator's region. The answer is only meaningful when `ptr`
-    /// is the start of a live block from this allocator.
+    /// `None` if `ptr` is not in this allocator's region. [`block_layout`](Self::block_layout)
+    /// answers the same for any pointer, at the cost of looking whether the pointer lies in memory
+    /// that the allocator has made usable.
+    ///
+    /// # Safety
+    ///
+    /// A pointer inside the region must be the start of a live block from this allocator. What
+    /// describes a block is only readable where blocks are.
     #[inline]
-    pub fn usable_size(&self, ptr: NonNull<u8>) -> Option<usize> {
+    pub unsafe fn usable_size(&self, ptr: NonNull<u8>) -> Option<usize> {
         self.thread_heap().map_or_else(
             || self.block_layout(ptr).map(|layout| layout.size()),
             |data| data.usable_size(ptr),
@@ -387,7 +397,8 @@ impl Bcmalloc {
     /// `ptr` must be the start of a live block from this allocator, and `new_size` must not be
     /// zero.
     pub unsafe fn realloc_unsized(&self, ptr: NonNull<u8>, new_size: usize) -> *mut u8 {
-        let Some(size) = self.usable_size(ptr) else {
+        // SAFETY: the caller vouches for the block.
+        let Some(size) = (unsafe { self.usable_size(ptr) }) else {
             return ptr::null_mut();
         };
         if Layout::from_size_align(new_size, MIN_ALIGN).is_err() {
@@ -653,7 +664,7 @@ impl Bcmalloc {
             return unsafe { data.alloc(layout) };
         }
         // SAFETY: the spare is borrowed for the call.
-        with_spare(region, |data| unsafe { data.alloc(layout) })
+        with_spare(region, |data| unsafe { data.alloc(layout) }).unwrap_or(ptr::null_mut())
     }
 
     /// Frees for a thread that has no heap yet.
@@ -700,6 +711,7 @@ impl Bcmalloc {
         with_spare(region, |data| unsafe {
             data.realloc(ptr, layout, new_size)
         })
+        .unwrap_or(ptr::null_mut())
     }
 }
 
@@ -711,13 +723,14 @@ impl Default for Bcmalloc {
 
 /// Runs `op` on a spare heap of `region`, for a thread that has no heap of its own. The thread
 /// asks for the spare it had last time, so that threads sharing the spares settle on different
-/// ones.
-fn with_spare<T>(region: &Region<'_>, op: impl FnOnce(&HeapData) -> T) -> T {
-    let (spare, data) = region.borrow_spare(tls::spare());
+/// ones. Returns None, without running `op`, if the operating system refuses the memory that a
+/// spare which was never used needs.
+fn with_spare<T>(region: &Region<'_>, op: impl FnOnce(&HeapData) -> T) -> Option<T> {
+    let (spare, data) = region.borrow_spare(tls::spare())?;
     tls::set_spare(spare);
     let result = op(data);
     data.release_claim();
-    result
+    Some(result)
 }
 
 // SAFETY: every method forwards to a heap or region of the allocator, which return blocks that
@@ -790,12 +803,14 @@ mod tests {
     use core::alloc::Layout;
     use std::{boxed::Box, vec::Vec};
 
-    /// An allocator over a small region, leaked so that it can be used as a static would be.
+    /// An allocator over a small region that commits its memory in steps, as on Linux, leaked so
+    /// that it can be used as a static would be.
     fn instance() -> &'static Bcmalloc {
         let config = Config::new()
             .capacity(1 << 28)
             .max_heaps(4)
-            .commit(Commit::Lazy);
+            .commit(Commit::Lazy)
+            .stepped(true);
         Box::leak(Box::new(Bcmalloc::with_config(config)))
     }
 
@@ -900,6 +915,18 @@ mod tests {
             .publish(Err(Error::OutOfAddressSpace))
             .expect("the region that is there");
         assert!(ptr::eq(region, allocator.existing().unwrap()));
+        // SAFETY: the block is live and freed once.
+        unsafe { allocator.free_unsized(block) };
+    }
+
+    #[test]
+    fn a_pointer_into_memory_that_was_never_used_has_no_layout() {
+        let allocator = instance();
+        let block = NonNull::new(allocator.malloc(16)).unwrap();
+        // In the region, far past anything that the allocator has handed out or made usable.
+        let unused = NonNull::new(block.as_ptr().wrapping_add(64 << 20)).unwrap();
+        assert!(allocator.stats().unwrap().committed < 64 << 20);
+        assert_eq!(allocator.block_layout(unused), None);
         // SAFETY: the block is live and freed once.
         unsafe { allocator.free_unsized(block) };
     }
@@ -1031,7 +1058,8 @@ mod tests {
     fn c_style_resizing_and_sizes_need_no_layout() {
         let allocator = instance();
         let block = NonNull::new(allocator.malloc(100)).unwrap();
-        assert_eq!(allocator.usable_size(block), Some(112));
+        // SAFETY: the block is live.
+        assert_eq!(unsafe { allocator.usable_size(block) }, Some(112));
         // SAFETY: the block holds 100 bytes.
         unsafe { block.as_ptr().write_bytes(7, 100) };
         // SAFETY: the block is live and the sizes are not zero.
@@ -1043,11 +1071,15 @@ mod tests {
         // SAFETY: the grown block holds the first 60 bytes of the old one.
         let kept = unsafe { core::slice::from_raw_parts(grown.as_ptr(), 60) };
         assert!(kept.iter().all(|&b| b == 7));
-        assert_eq!(allocator.usable_size(grown), Some(5 * (64 << 10)));
+        // SAFETY: the block is live.
+        let held = unsafe { allocator.usable_size(grown) };
+        assert_eq!(held, Some(5 * (64 << 10)));
         // SAFETY: as above.
         assert!(unsafe { allocator.realloc_unsized(grown, usize::MAX) }.is_null());
         let mut outside = 0_u8;
-        assert_eq!(allocator.usable_size(NonNull::from(&mut outside)), None);
+        // SAFETY: the pointer is outside the region.
+        let held = unsafe { allocator.usable_size(NonNull::from(&mut outside)) };
+        assert_eq!(held, None);
         // SAFETY: the block is live and freed once.
         unsafe { allocator.free_unsized(grown) };
     }

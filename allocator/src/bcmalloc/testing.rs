@@ -4,15 +4,23 @@
 //! of the allocator.
 
 use crate::bcmalloc::{
-    chunks::{CHUNK_SHIFT, Chunks},
-    config::Purge,
+    chunks::{CHUNK_SHIFT, Chunks, Shape, WORD},
+    config::{Config, Purge},
+    frontier::Backing,
     heap::{Heap, HeapData},
     region::{Parts, Region},
     size_class::BIN_SLOTS,
     slab::{Block, Slab},
     sync::AtomicU64,
 };
-use core::{alloc::Layout, cell::Cell, ptr, ptr::NonNull};
+use core::{
+    alloc::Layout,
+    cell::Cell,
+    ops::Range,
+    ptr,
+    ptr::NonNull,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 use std::{
     alloc::{alloc_zeroed, dealloc},
     boxed::Box,
@@ -59,13 +67,155 @@ pub const fn iterations(native: usize) -> usize {
     if cfg!(miri) { native / 100 + 1 } else { native }
 }
 
-/// Zeroed bitmap storage for a [`Chunks`] allocator.
+/// Makes `config` commit its region's memory in steps or not, whatever the system. Linux
+/// reserves a region as memory that cannot be used and commits it as it is needed, and this
+/// runs the same protocol elsewhere.
+#[must_use]
+pub const fn stepped(config: Config, stepped: bool) -> Config {
+    config.stepped(stepped)
+}
+
+/// What a test's memory would look like to the operating system, were it committed in steps: a
+/// record of the bitmap words whose memory has been committed, which every use of a bitmap word,
+/// a descriptor or a map entry is checked against.
+///
+/// The memory itself is ordinary memory, so a use of a word that was never committed does not
+/// fault as it would on Linux. It fails an assertion instead, on any system and under Miri. The
+/// record can also refuse commits, as the kernel does when a limit is reached.
+///
+/// Its atomics are the standard library's under loom too, where the record plays the kernel and
+/// not the allocator, except for the count of calls. A commit starts by counting itself, which
+/// is where loom may let another thread run, so the model also covers what other threads do
+/// between the moment a thread decides to commit and the moment the memory is there.
+#[derive(Debug)]
+pub struct Recorder {
+    committed: Box<[AtomicBool]>,
+    /// How many more words may be committed before a commit is refused.
+    budget: AtomicUsize,
+    /// How many more heap slots may be committed, with their bin slots, before one is refused.
+    slots: AtomicUsize,
+    refusals: AtomicUsize,
+    calls: crate::bcmalloc::sync::AtomicUsize,
+    eager: AtomicBool,
+    /// The bitmap word whose memory a step last looked at to see whether commits back memory,
+    /// or `usize::MAX` if none has looked.
+    probed: AtomicUsize,
+}
+
+impl Recorder {
+    /// A record of `words` bitmap words, none of them committed, with no limit.
+    pub(crate) fn new(words: usize) -> Self {
+        Self {
+            committed: (0..words).map(|_| AtomicBool::new(false)).collect(),
+            budget: AtomicUsize::new(usize::MAX),
+            slots: AtomicUsize::new(usize::MAX),
+            refusals: AtomicUsize::new(0),
+            calls: crate::bcmalloc::sync::AtomicUsize::new(0),
+            eager: AtomicBool::new(false),
+            probed: AtomicUsize::new(usize::MAX),
+        }
+    }
+
+    /// Takes `amount` from `budget` if it has that much, and returns whether it did.
+    fn spend(budget: &AtomicUsize, amount: usize) -> bool {
+        let mut has = budget.load(Ordering::SeqCst);
+        loop {
+            let Some(left) = has.checked_sub(amount) else {
+                return false;
+            };
+            match budget.compare_exchange(has, left, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return true,
+                Err(now) => has = now,
+            }
+        }
+    }
+
+    /// Commits the bitmap words in `words`, or refuses all of them if those that are not
+    /// committed yet are more than the limit allows.
+    pub(crate) fn commit(&self, words: &Range<usize>) -> bool {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let fresh = words.clone().filter(|&w| !self.is_committed(w)).count();
+        let granted = Self::spend(&self.budget, fresh);
+        if granted {
+            for w in words.clone() {
+                self.committed[w].store(true, Ordering::SeqCst);
+            }
+        } else {
+            self.refusals.fetch_add(1, Ordering::SeqCst);
+        }
+        granted
+    }
+
+    /// Commits `slots` heap slots with their bin slots, or the bin slots of that many spare
+    /// heaps, or refuses all of them if they are more than the limit allows.
+    pub(crate) fn commit_slots(&self, slots: usize) -> bool {
+        Self::spend(&self.slots, slots)
+    }
+
+    /// Lets `slots` more heap slots be committed with their bin slots, about 290 KiB each, and
+    /// has every commit of slots beyond that refused.
+    pub fn limit_slots(&self, slots: usize) {
+        self.slots.store(slots, Ordering::SeqCst);
+    }
+
+    /// Notes that a step looked at the memory of bitmap word `w` to see whether commits back
+    /// memory.
+    pub(crate) fn probe(&self, w: usize) {
+        self.probed.store(w, Ordering::SeqCst);
+    }
+
+    /// The bitmap word whose memory a step last looked at to see whether commits back memory.
+    pub fn probed(&self) -> Option<usize> {
+        Some(self.probed.load(Ordering::SeqCst)).filter(|&w| w != usize::MAX)
+    }
+
+    /// Whether bitmap word `w` has been committed.
+    pub(crate) fn is_committed(&self, w: usize) -> bool {
+        self.committed[w].load(Ordering::SeqCst)
+    }
+
+    /// Whether commits back memory at once, as the kernel does for a program that locked its
+    /// memory.
+    pub(crate) fn is_eager(&self) -> bool {
+        self.eager.load(Ordering::SeqCst)
+    }
+
+    /// Makes commits back memory at once from now on.
+    pub fn back_eagerly(&self) {
+        self.eager.store(true, Ordering::SeqCst);
+    }
+
+    /// Lets `words` more bitmap words be committed, each standing for 4 MiB of chunks, and has
+    /// every commit beyond that refused.
+    pub fn limit(&self, words: usize) {
+        self.budget.store(words, Ordering::SeqCst);
+    }
+
+    /// How many bitmap words have been committed.
+    pub fn committed(&self) -> usize {
+        (0..self.committed.len())
+            .filter(|&w| self.is_committed(w))
+            .count()
+    }
+
+    /// How many commits have been asked for.
+    pub fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    /// How many commits have been refused.
+    pub fn refusals(&self) -> usize {
+        self.refusals.load(Ordering::SeqCst)
+    }
+}
+
+/// Zeroed bitmap storage for a [`Chunks`] allocator, none of it committed.
 #[derive(Debug)]
 pub(crate) struct Bitmap {
     words: Vec<AtomicU64>,
     control: Vec<AtomicU64>,
-    len: usize,
-    granule: usize,
+    recorder: Box<Recorder>,
+    shape: Shape,
 }
 
 impl Bitmap {
@@ -77,18 +227,34 @@ impl Bitmap {
 
     /// Storage that tracks `len` chunks, all free, purged `granule` chunks at a time.
     pub(crate) fn with_granule(len: usize, granule: usize) -> Self {
+        Self::with_shape(Shape {
+            granule,
+            ..Shape::plain(len)
+        })
+    }
+
+    /// Storage that tracks free chunks of the given shape.
+    pub(crate) fn with_shape(shape: Shape) -> Self {
         let zeroed = |words| (0..words).map(|_| AtomicU64::new(0)).collect();
         Self {
-            words: zeroed(Chunks::storage_words(len)),
-            control: zeroed(Chunks::control_words(len)),
-            len,
-            granule,
+            words: zeroed(Chunks::storage_words(shape.len)),
+            control: zeroed(Chunks::control_words(shape.len, shape.parts)),
+            recorder: Box::new(Recorder::new(Chunks::words_for(shape.len))),
+            shape,
         }
     }
 
     /// The allocator over this storage.
     pub(crate) fn chunks(&self) -> Chunks<'_> {
-        Chunks::with_granule(&self.words, &self.control, self.len, self.granule)
+        let backing = Backing::Recorded(&raw const *self.recorder);
+        // SAFETY: the storage is zeroed, long enough for the shape and used through these chunks
+        // alone, and the record outlives them.
+        unsafe { Chunks::new(self.words.as_ptr(), &self.control, self.shape, backing) }
+    }
+
+    /// The record of what these chunks have committed.
+    pub(crate) fn recorder(&self) -> &Recorder {
+        &self.recorder
     }
 }
 
@@ -135,6 +301,7 @@ unsafe impl Sync for Buffer {}
 pub struct TestRegion {
     words: Box<[AtomicU64]>,
     control: Box<[AtomicU64]>,
+    recorder: Box<Recorder>,
     slabs: Box<[Slab]>,
     map: Box<[AtomicU64]>,
     heaps: Box<[HeapData]>,
@@ -160,7 +327,12 @@ impl TestRegion {
         unsafe {
             Self {
                 words: zeroed(Chunks::storage_words(chunks), || AtomicU64::new(0)),
-                control: zeroed(Chunks::control_words(chunks), || AtomicU64::new(0)),
+                // Room for the marks of as many parts as the chunks can be split into.
+                control: zeroed(
+                    Chunks::control_words(chunks, Chunks::words_for(chunks)),
+                    || AtomicU64::new(0),
+                ),
+                recorder: Box::new(Recorder::new(Chunks::words_for(chunks))),
                 slabs: zeroed(chunks, Slab::new),
                 map: zeroed(chunks, || AtomicU64::new(0)),
                 heaps: zeroed(heaps, HeapData::new),
@@ -219,24 +391,35 @@ impl TestRegion {
         }
     }
 
-    /// The region over this storage.
+    /// The record of what the region has committed, which can also refuse commits.
+    pub fn recorder(&self) -> &Recorder {
+        &self.recorder
+    }
+
+    /// The region over this storage. Its chunks and their metadata are ordinary memory, and the
+    /// region commits them in steps against a [`Recorder`], as it would on Linux.
     pub fn region(&self) -> Region<'_> {
-        // SAFETY: the buffer is 4 MiB aligned and `chunks` chunks long, and everything else was
-        // just created empty.
+        // SAFETY: the buffer is 4 MiB aligned and `chunks` chunks long, everything else was just
+        // created empty, and the record outlives the region.
         unsafe {
             Region::from_parts(Parts {
                 base: self.memory.as_ptr(),
-                words: &self.words,
+                bitmap: self.words.as_ptr(),
                 control: &self.control,
                 chunk_count: self.chunks,
-                slabs: &self.slabs,
-                map: &self.map,
-                heaps: &self.heaps,
+                slabs: self.slabs.as_ptr(),
+                map: self.map.as_ptr(),
+                heaps: self.heaps.as_ptr(),
+                heap_count: self.heaps.len(),
                 spare_heaps: self.spare_heaps,
                 bin_slots: self.bins.as_ptr().cast::<*mut Block>().cast_mut(),
+                bin_stride: BIN_SLOTS,
                 nodes: self.nodes,
                 huge_zone: self.huge_zone,
                 purge: self.purge,
+                backing: Backing::Recorded(&raw const *self.recorder),
+                steps: true,
+                prefault: false,
             })
         }
     }
@@ -601,21 +784,35 @@ pub fn random_traffic(region: &Region<'_>, seed: u64, steps: usize) {
 ///
 /// This is the body of the fuzz target. Every byte string is a valid program, so a fuzzer can
 /// mutate it freely. An operation cut short by the end of the input is dropped.
+///
+/// The region commits its memory in steps against a [`Recorder`]. An operation whose byte has
+/// its four high bits set first tells the record how many more bitmap words may be committed,
+/// from none to three, before it refuses, so that requests also fail for want of memory that
+/// the system will not give.
 pub fn run_ops(data: &[u8]) {
     let test = TestRegion::new(160, 4);
     let region = test.region();
     let mut harness = Harness::new(&region, 3);
     let _ = interpret(
         &mut harness,
+        test.recorder(),
         &mut data.iter().map(|&byte| usize::from(byte)),
     );
+    // Everything can be freed without new memory, and the check that follows needs none.
     harness.finish();
 }
 
 /// Runs operations read from `bytes` until they run out.
-fn interpret(harness: &mut Harness<'_>, bytes: &mut impl Iterator<Item = usize>) -> Option<()> {
+fn interpret(
+    harness: &mut Harness<'_>,
+    recorder: &Recorder,
+    bytes: &mut impl Iterator<Item = usize>,
+) -> Option<()> {
     for step in 0_usize.. {
         let (op, heap) = (bytes.next()?, bytes.next()?);
+        if op >> 4 == 0xf {
+            recorder.limit(heap >> 6);
+        }
         if step % 4 == 0 {
             harness.validate();
         }
@@ -656,6 +853,8 @@ fn interpret(harness: &mut Harness<'_>, bytes: &mut impl Iterator<Item = usize>)
 #[derive(Debug)]
 pub(crate) struct ChunkModel {
     bitmap: Bitmap,
+    /// How many chunks are tracked.
+    len: usize,
     taken: Vec<bool>,
     live: Vec<(usize, usize)>,
     /// Whether the chunk has ever been handed out, which is what makes it worth purging.
@@ -675,6 +874,7 @@ impl ChunkModel {
     pub(crate) fn with_granule(len: usize, granule: usize) -> Self {
         Self {
             bitmap: Bitmap::with_granule(len, granule),
+            len,
             taken: std::vec![false; len],
             live: Vec::new(),
             touched: std::vec![false; len],
@@ -691,14 +891,26 @@ impl ChunkModel {
         self.live.len()
     }
 
+    /// Lets `words` more bitmap words be committed before commits are refused.
+    pub(crate) fn limit(&self, words: usize) {
+        self.bitmap.recorder().limit(words);
+    }
+
     /// Allocates a run and checks the result. Returns whether it succeeded.
     pub(crate) fn alloc(&mut self, n: usize, align: usize, hint: usize) -> bool {
+        let refusals = self.bitmap.recorder().refusals();
         let found = self.bitmap.chunks().alloc(n, align, hint);
+        let refused = self.bitmap.recorder().refusals() > refusals;
         let succeeded = found.is_some();
         match found {
             Some(first) => {
                 assert_eq!(first % align, 0, "run is not aligned");
                 assert!(first + n <= self.taken.len(), "run is out of bounds");
+                assert!(
+                    (first / WORD..=(first + n - 1) / WORD)
+                        .all(|w| self.bitmap.recorder().is_committed(w)),
+                    "a run was handed out before its memory was committed"
+                );
                 assert!(
                     self.taken[first..first + n].iter().all(|taken| !taken),
                     "runs overlap"
@@ -720,8 +932,10 @@ impl ChunkModel {
                 );
                 self.purged[first..first + n].fill(false);
             }
+            // A request only fails if nothing fits, or if the commit of new memory was refused
+            // and nothing fits in the memory that is committed.
             None => assert!(
-                !self.has_room(n, align),
+                !self.has_room(n, align, refused),
                 "refused {n} chunks although they fit"
             ),
         }
@@ -796,13 +1010,18 @@ impl ChunkModel {
         expected
     }
 
-    /// Whether a run of `n` chunks could be placed. Runs of up to 64 chunks stay inside one
-    /// bitmap word and longer runs start on a word boundary.
-    fn has_room(&self, n: usize, align: usize) -> bool {
+    /// Whether a run of `n` chunks could be placed, in committed memory alone if `committed`.
+    /// Runs of up to 64 chunks stay inside one bitmap word and longer runs start on a word
+    /// boundary.
+    fn has_room(&self, n: usize, align: usize, committed: bool) -> bool {
         let step = if n > 64 { 64 } else { align };
-        (0..(self.taken.len() + 1).saturating_sub(n))
+        let record = self.bitmap.recorder();
+        (0..(self.len + 1).saturating_sub(n))
             .step_by(step)
             .filter(|start| n > 64 || start / 64 == (start + n - 1) / 64)
+            .filter(|&start| {
+                !committed || (start / 64..=(start + n - 1) / 64).all(|w| record.is_committed(w))
+            })
             .any(|start| self.taken[start..start + n].iter().all(|taken| !taken))
     }
 
@@ -827,10 +1046,17 @@ pub fn run_chunk_ops(data: &[u8]) {
     let _ = interpret_chunks(&mut model, &mut bytes);
 }
 
-/// Runs chunk operations read from `bytes` until they run out.
+/// Runs chunk operations read from `bytes` until they run out. The eight highest values of an
+/// operation's byte say instead how many more bitmap words may be committed before the commit of
+/// new memory is refused.
 fn interpret_chunks(model: &mut ChunkModel, bytes: &mut impl Iterator<Item = usize>) -> Option<()> {
     loop {
-        let op = bytes.next()? % 7;
+        let op = bytes.next()?;
+        if op >= 0xf8 {
+            model.limit(op & 7);
+            continue;
+        }
+        let op = op % 7;
         if op == 6 {
             let elapsed = bytes.next()? % 12;
             model.purge(elapsed as u64);
