@@ -27,7 +27,7 @@
 use crate::bcmalloc::{
     cache::CacheLine,
     chunks::{CHUNK_SHIFT, CHUNK_SIZE, Chunks, Shape, WORD},
-    config::{Commit, Config, Purge},
+    config::{Capacity, Commit, Config, Purge},
     frontier::{Backing, Table},
     heap::{Claim, Heap, HeapData},
     size_class::{BIN_SLOTS, Class, Request, classify},
@@ -69,6 +69,19 @@ const HUGE_PURGE_WAIT: u64 = 10;
 /// The chunks in one transparent huge page of 2 MiB.
 pub(crate) const HUGE_PAGE_CHUNKS: usize = (2 << 20) / CHUNK_SIZE;
 
+/// The most address space a region reserves when the program leaves the capacity to the
+/// allocator. On Linux a region of 16 TiB takes an eighth of the 47-bit address space of x86-64
+/// and has 160 GiB of address space for its descriptors, and no machine has that much memory
+/// to put in it. macOS takes about 0.65 ms to map each TiB and 1 ms to unmap it, whatever the
+/// protection, so the default there is 1 TiB.
+#[cfg(target_os = "linux")]
+const AUTO_CAPACITY: usize = 16 << 40;
+#[cfg(not(target_os = "linux"))]
+const AUTO_CAPACITY: usize = 1 << 40;
+
+/// The least such a region settles for when the system refuses more, 64 MiB.
+const AUTO_CAPACITY_MIN: usize = 64 << 20;
+
 /// How many passes over the spare heaps a borrower makes, pausing between them, before it yields
 /// to other threads.
 #[cfg(any(test, not(feature = "loom")))]
@@ -88,7 +101,8 @@ const TRIM_WAITS: u32 = 1 << 16;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     /// The capacity is smaller than one chunk or at least 128 TiB, there are no heaps or more
-    /// than 2^31, or the sizes overflow.
+    /// than 2^31, the sizes overflow, or a capacity that the allocator picks is combined with
+    /// backing the region up front.
     InvalidConfig,
     /// The operating system refused to reserve the address space.
     OutOfAddressSpace,
@@ -115,7 +129,8 @@ impl core::error::Error for Error {}
 /// A snapshot of a region's occupancy, in bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stats {
-    /// The size of the managed memory.
+    /// The size of the managed memory, which is the most the region can ever hand out. For
+    /// [`Capacity::Auto`] it is what the allocator settled on.
     pub capacity: usize,
     /// How much of it is not currently part of any slab or huge allocation. Memory inside slabs
     /// that is free but not yet returned is not counted.
@@ -1216,6 +1231,93 @@ impl Entry {
     }
 }
 
+/// The capacity a region asks for first when the program leaves it to the allocator.
+///
+/// On Linux it is an eighth of the address space the process has, which gives 16 TiB with the
+/// usual 47 bits and less on a system with fewer. Under a limit on the address space, the whole
+/// reservation of a region with `heaps` heap slots, its chunks, their metadata and the slots,
+/// takes no more than half of what the limit leaves, so that the program's own mappings and
+/// stacks still fit.
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        clippy::missing_const_for_fn,
+        reason = "only Linux asks the system here"
+    )
+)]
+fn auto_capacity(heaps: usize) -> usize {
+    // Miri backs every reservation with real memory.
+    if cfg!(miri) {
+        return AUTO_CAPACITY_MIN;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let space = 1_usize << sys::address_bits().min(usize::BITS - 1);
+        let capacity = AUTO_CAPACITY.min(space / 8);
+        #[cfg(not(miri))]
+        let capacity = sys::address_space_left().map_or(capacity, |left| {
+            capacity.min(capacity_within(left / 2, heaps, sys::page_size()))
+        });
+        capacity.max(AUTO_CAPACITY_MIN)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = heaps;
+        AUTO_CAPACITY
+    }
+}
+
+/// The most bytes of chunks that a region with `heaps` heap slots can have if all it reserves is
+/// to fit in `bytes`: every chunk comes with a descriptor, a map entry and its bits, and every
+/// heap slot with its bin slots, about 281 KiB.
+#[cfg(any(all(test, not(feature = "loom")), target_os = "linux"))]
+fn capacity_within(bytes: usize, heaps: usize, page: usize) -> usize {
+    // What a region of one chunk reserves, and room for the padding that aligns the chunks and
+    // the reservation.
+    let fixed = Geometry::new(1, heaps, 1, page).map_or(usize::MAX, |geometry| {
+        geometry.total.saturating_add(2 * SLAB_ALIGN)
+    });
+    let each = CHUNK_SIZE + mem::size_of::<Slab>() + mem::size_of::<AtomicU64>() + 1;
+    bytes.saturating_sub(fixed) / each * CHUNK_SIZE
+}
+
+/// How much more memory the process may lock, where the system says.
+#[cfg_attr(
+    not(all(target_os = "linux", not(miri))),
+    allow(
+        clippy::missing_const_for_fn,
+        reason = "only Linux asks the system here"
+    )
+)]
+fn lockable_left() -> Option<usize> {
+    #[cfg(all(target_os = "linux", not(miri)))]
+    {
+        sys::lockable_left()
+    }
+    #[cfg(not(all(target_os = "linux", not(miri))))]
+    {
+        None
+    }
+}
+
+/// The capacity to try after the operating system refused to reserve a region of `capacity`
+/// bytes with `errno`, or None once there is nothing smaller worth trying.
+///
+/// Half as much is tried each time. Linux answers `EAGAIN` when the program has asked for all
+/// its future memory to be locked and the reservation, which counts as locked in full although
+/// it holds no pages, is more than the program may lock. The next try is then at most half of
+/// what it may still lock, `lockable`, which leaves the other half for its stacks and mappings.
+fn smaller_capacity(capacity: usize, errno: libc::c_int, lockable: Option<usize>) -> Option<usize> {
+    let mut smaller = capacity / 2;
+    if errno == libc::EAGAIN
+        && let Some(lockable) = lockable
+    {
+        smaller = smaller.min(lockable / 2);
+    }
+    let smaller = smaller / CHUNK_SIZE * CHUNK_SIZE;
+    (smaller >= AUTO_CAPACITY_MIN).then_some(smaller)
+}
+
 /// The byte offsets of each part of a mapping.
 #[derive(Clone, Copy, Debug)]
 struct Geometry {
@@ -1274,9 +1376,9 @@ impl Geometry {
 /// The OS mapping behind a [`Region`]. Dropping it unmaps everything.
 ///
 /// ```
-/// use commonware_allocator::bcmalloc::{Config, Mapping};
+/// use commonware_allocator::bcmalloc::{Capacity, Config, Mapping};
 ///
-/// let mapping = Mapping::new(&Config::new().capacity(64 << 20).max_heaps(8))?;
+/// let mapping = Mapping::new(&Config::new().capacity(Capacity::Fixed(64 << 20)).max_heaps(8))?;
 /// let region = mapping.region();
 /// assert_eq!(region.stats().capacity, 64 << 20);
 /// # Ok::<(), commonware_allocator::bcmalloc::Error>(())
@@ -1312,18 +1414,45 @@ impl Mapping {
     /// [`Region::heap`] never hands out, for threads without a heap of their own to borrow. This
     /// touches only the header. The region is ready once [`back`](Self::back) has returned.
     pub(crate) fn reserve(config: &Config, spares: usize) -> Result<Self, Error> {
-        let chunks = config.capacity_bytes() / CHUNK_SIZE;
-        if chunks == 0 || config.heap_count() == 0 {
-            return Err(Error::InvalidConfig);
+        let mut capacity = match config.capacity_mode() {
+            Capacity::Fixed(bytes) => {
+                return Self::reserve_sized(config, spares, bytes).map_err(|(error, _)| error);
+            }
+            // A capacity nobody chose cannot be what a program asks to have backed in full.
+            Capacity::Auto if config.commit_mode() != Commit::Lazy => {
+                return Err(Error::InvalidConfig);
+            }
+            Capacity::Auto => auto_capacity(config.heap_count().saturating_add(spares)),
+        };
+        loop {
+            match Self::reserve_sized(config, spares, capacity) {
+                Err((Error::OutOfAddressSpace, errno)) => {
+                    capacity = smaller_capacity(capacity, errno, lockable_left())
+                        .ok_or(Error::OutOfAddressSpace)?;
+                }
+                result => return result.map_err(|(error, _)| error),
+            }
         }
-        let heaps = config
-            .heap_count()
-            .checked_add(spares)
-            .ok_or(Error::InvalidConfig)?;
+    }
+
+    /// Reserves a region of `capacity` bytes as described by the rest of `config`. A reservation
+    /// that the operating system refuses is reported with its `errno`, and other failures
+    /// with zero.
+    fn reserve_sized(
+        config: &Config,
+        spares: usize,
+        capacity: usize,
+    ) -> Result<Self, (Error, libc::c_int)> {
+        const INVALID: (Error, libc::c_int) = (Error::InvalidConfig, 0);
+        let chunks = capacity / CHUNK_SIZE;
+        if chunks == 0 || config.heap_count() == 0 {
+            return Err(INVALID);
+        }
+        let heaps = config.heap_count().checked_add(spares).ok_or(INVALID)?;
         // A chunk map entry keeps heap ids below the bit that marks huge blocks, and a huge
         // block's length in chunks in the bits below it. See `Entry::huge`.
         if heaps > Entry::HUGE_OWNER as usize || chunks >= Entry::HUGE_OWNER as usize {
-            return Err(Error::InvalidConfig);
+            return Err(INVALID);
         }
         let nodes = if config.wants_numa() {
             sys::numa_nodes()
@@ -1333,14 +1462,11 @@ impl Mapping {
         let huge_zone = config.wants_huge_pages() && cfg!(target_os = "linux");
         let (nodes, zones) = Region::split(chunks, nodes, huge_zone);
         let page = sys::page_size();
-        let geometry =
-            Geometry::new(chunks, heaps, nodes * zones, page).ok_or(Error::InvalidConfig)?;
-        let raw_len = geometry
-            .total
-            .checked_add(SLAB_ALIGN)
-            .ok_or(Error::InvalidConfig)?;
+        let geometry = Geometry::new(chunks, heaps, nodes * zones, page).ok_or(INVALID)?;
+        let raw_len = geometry.total.checked_add(SLAB_ALIGN).ok_or(INVALID)?;
         let steps = config.commits_in_steps();
-        let raw = sys::reserve(raw_len, !steps).map_err(|_| Error::OutOfAddressSpace)?;
+        let raw =
+            sys::reserve(raw_len, !steps).map_err(|errno| (Error::OutOfAddressSpace, errno))?;
 
         // The kernel only promises page alignment and slabs need more. The slack is never touched.
         let pad = raw.as_ptr().addr().wrapping_neg() & (SLAB_ALIGN - 1);
@@ -1361,7 +1487,7 @@ impl Mapping {
                     && (spares == 0 || sys::commit(at(spare_heaps), geometry.bins - spare_heaps))
             };
             if !committed {
-                return Err(Error::OutOfMemory);
+                return Err((Error::OutOfMemory, 0));
             }
         }
         let backing = if steps {
@@ -1569,7 +1695,10 @@ mod tests {
 
     /// A small region that commits its memory in steps, as on Linux, wherever it can.
     const fn config(capacity: usize) -> Config {
-        Config::new().capacity(capacity).max_heaps(4).stepped(true)
+        Config::new()
+            .capacity(Capacity::Fixed(capacity))
+            .max_heaps(4)
+            .stepped(true)
     }
 
     #[test]
@@ -2037,15 +2166,120 @@ mod tests {
     #[test]
     fn unusable_configurations_are_rejected() {
         let rejected = |config: Config| Mapping::new(&config).unwrap_err();
-        assert_eq!(rejected(Config::new().capacity(0)), Error::InvalidConfig);
-        assert_eq!(
-            rejected(Config::new().capacity(CHUNK_SIZE - 1)),
-            Error::InvalidConfig
-        );
+        assert_eq!(rejected(config(0)), Error::InvalidConfig);
+        assert_eq!(rejected(config(CHUNK_SIZE - 1)), Error::InvalidConfig);
         assert_eq!(rejected(config(MIB).max_heaps(0)), Error::InvalidConfig);
+        assert_eq!(rejected(config(usize::MAX)), Error::InvalidConfig);
+        // Nobody chose the capacity that the allocator picks, so it is not backed in full.
+        for commit in [Commit::Populate, Commit::Lock] {
+            assert_eq!(
+                rejected(Config::new().max_heaps(4).commit(commit)),
+                Error::InvalidConfig
+            );
+        }
+    }
+
+    #[test]
+    fn a_region_whose_capacity_nobody_chose_gets_more_than_a_program_can_use() {
+        let mapping = Mapping::new(&Config::new().max_heaps(4)).unwrap();
+        let region = mapping.region();
+        let capacity = region.stats().capacity;
+        assert!(capacity.is_multiple_of(CHUNK_SIZE));
+        if cfg!(miri) {
+            assert_eq!(capacity, AUTO_CAPACITY_MIN);
+        } else {
+            assert!(
+                (64 << 30..=AUTO_CAPACITY).contains(&capacity),
+                "{capacity} bytes"
+            );
+            assert_eq!(capacity, auto_capacity(4), "nothing limits this process");
+        }
+        let heap = region.heap().unwrap();
+        let layout = Layout::from_size_align(3 * MIB, 16).unwrap();
+        let block = heap.alloc(layout).unwrap();
+        // SAFETY: the block holds 3 MiB, is live with this layout and is freed once.
+        unsafe {
+            block.as_ptr().add(3 * MIB - 1).write(1);
+            heap.dealloc(block, layout);
+        }
+    }
+
+    #[test]
+    fn a_limit_on_the_address_space_bounds_all_that_a_region_reserves() {
+        let page = 4096;
+        for (bytes, heaps) in [
+            (1 << 30, 4),
+            (2 << 30, 4096),
+            (64 << 30, 5120),
+            (1 << 40, 64),
+        ] {
+            let capacity = capacity_within(bytes, heaps, page);
+            let reserved = |capacity: usize| {
+                let geometry = Geometry::new(capacity / CHUNK_SIZE, heaps, 2, page).unwrap();
+                geometry.total + SLAB_ALIGN
+            };
+            assert!(
+                reserved(capacity) <= bytes,
+                "{capacity} for {heaps} in {bytes}"
+            );
+            assert!(
+                reserved(capacity + (32 << 20)) > bytes,
+                "{capacity} for {heaps} in {bytes} leaves room"
+            );
+        }
+        // The bin slots of the default heaps alone do not fit in 1 GiB.
+        assert_eq!(capacity_within(1 << 30, 4096, page), 0);
+    }
+
+    #[test]
+    fn a_refused_reservation_is_tried_again_at_half_the_size_down_to_a_floor() {
+        const GIB: usize = 1 << 30;
         assert_eq!(
-            rejected(Config::new().capacity(usize::MAX)),
-            Error::InvalidConfig
+            smaller_capacity(16 * GIB, libc::ENOMEM, None),
+            Some(8 * GIB)
+        );
+        assert_eq!(
+            smaller_capacity(16 * GIB, libc::ENOMEM, Some(GIB)),
+            Some(8 * GIB),
+            "a limit on locked memory only matters when the system names it"
+        );
+        // A program that locks its future memory may map half of what it may still lock.
+        assert_eq!(
+            smaller_capacity(16 * GIB, libc::EAGAIN, Some(GIB)),
+            Some(GIB / 2)
+        );
+        assert_eq!(
+            smaller_capacity(GIB, libc::EAGAIN, Some(4 * GIB)),
+            Some(GIB / 2)
+        );
+        assert_eq!(
+            smaller_capacity(16 * GIB, libc::EAGAIN, None),
+            Some(8 * GIB)
+        );
+        // The result is a whole number of chunks, and too little is not worth a region.
+        assert_eq!(
+            smaller_capacity(GIB, libc::EAGAIN, Some(GIB / 2 + 2 * CHUNK_SIZE + 2)),
+            Some(GIB / 4 + CHUNK_SIZE)
+        );
+        assert_eq!(
+            smaller_capacity(2 * AUTO_CAPACITY_MIN, libc::ENOMEM, None),
+            Some(AUTO_CAPACITY_MIN)
+        );
+        assert_eq!(
+            smaller_capacity(2 * AUTO_CAPACITY_MIN - 1, libc::ENOMEM, None),
+            None
+        );
+        assert_eq!(smaller_capacity(16 * GIB, libc::EAGAIN, Some(MIB)), None);
+        // From the largest default, the floor is reached in a few tries.
+        let mut capacity = AUTO_CAPACITY;
+        let mut tries = 0;
+        while let Some(smaller) = smaller_capacity(capacity, libc::ENOMEM, None) {
+            capacity = smaller;
+            tries += 1;
+        }
+        assert!(
+            capacity == AUTO_CAPACITY_MIN && tries <= 18,
+            "{tries} tries"
         );
     }
 
@@ -2054,7 +2288,7 @@ mod tests {
         // The length of a huge block and the id of a heap each have 31 bits of a map entry.
         let limit = Entry::HUGE_OWNER as usize;
         assert_eq!(
-            Mapping::new(&Config::new().capacity(limit << CHUNK_SHIFT)).unwrap_err(),
+            Mapping::new(&config(limit << CHUNK_SHIFT)).unwrap_err(),
             Error::InvalidConfig
         );
         assert_eq!(
@@ -2069,7 +2303,7 @@ mod tests {
         // Nearly all of a 47-bit user address space, which the program itself is also in. Linux
         // on aarch64 has 48 bits, where every capacity the chunk map can record fits.
         assert_eq!(
-            Mapping::new(&Config::new().capacity(127 << 40)).unwrap_err(),
+            Mapping::new(&config(127 << 40)).unwrap_err(),
             Error::OutOfAddressSpace
         );
     }

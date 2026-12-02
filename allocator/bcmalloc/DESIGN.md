@@ -1,6 +1,6 @@
 # How bcmalloc works
 
-**Tldr.** bcmalloc is a global allocator for Rust programs that run for a long time, on many threads, and free memory on threads other than the one that allocated it. It reserves one region of address space when the program starts and carves everything out of it. A thread allocates by popping a pointer off a small stack for the size class, and frees by pushing it back, with no atomic instructions and without touching the block. Blocks freed by another thread travel home in batches of pointers, so neither thread walks or writes memory that the other core holds, and small blocks that fill whole cache lines are reused where they are freed. Idle memory goes back to the operating system on a clock. On Linux, heaps big enough to fill transparent huge pages get them, and give them back whole.
+**Tldr.** bcmalloc is a global allocator for Rust programs that run for a long time, on many threads, and free memory on threads other than the one that allocated it. It reserves one region of address space when the program starts and carves everything out of it. The program can size the region, which is then a hard ceiling on its memory, or leave it to the allocator, which reserves more than the program can use. A thread allocates by popping a pointer off a small stack for the size class, and frees by pushing it back, with no atomic instructions and without touching the block. Blocks freed by another thread travel home in batches of pointers, so neither thread walks or writes memory that the other core holds, and small blocks that fill whole cache lines are reused where they are freed. Idle memory goes back to the operating system on a clock. On Linux, heaps big enough to fill transparent huge pages get them, and give them back whole.
 
 This document explains the design, where each idea comes from, and what each choice costs. The measurements are in [BENCHMARKS.md](BENCHMARKS.md).
 
@@ -8,7 +8,7 @@ This document explains the design, where each idea comes from, and what each cho
 
 Most programs never think about their allocator, and that is the right default. A few programs live for months, run hundreds of threads, hand work from one thread to another, and care a great deal about what their memory does under load. A database, a network proxy and a consensus node all look like this. Their allocator needs three things.
 
-1. **A bound.** The program should know up front how much memory it can use, and running out should be a plain refusal and not a slow slide into the OOM killer. TigerBeetle takes this to its conclusion and allocates nothing after start-up[^tigerbeetle]. We want the same discipline while still serving an ordinary Rust program.
+1. **A bound, for the program that wants one.** A program should be able to know up front how much memory it can use, and running out should then be a plain refusal and not a slow slide into the OOM killer. TigerBeetle takes this to its conclusion and allocates nothing after start-up[^tigerbeetle]. We want the same discipline on offer while still serving an ordinary Rust program, which does not know how much memory it needs and should not have to guess.
 2. **No contention on the hot path.** Allocation should touch only memory that belongs to the calling thread. Freeing should be cheap even when the block was allocated somewhere else, because in a pipeline one thread allocates and another frees.
 3. **Memory that comes back.** A burst of one size should not strand memory that a later burst of another size needs, and memory that stays idle should go back to the system.
 
@@ -16,7 +16,9 @@ bcmalloc is built from techniques that other allocators have proven, put togethe
 
 | Idea                                                    | Where it comes from                                |
 | ------------------------------------------------------- | -------------------------------------------------- |
-| One reservation, sized up front, as a hard limit        | TigerBeetle's static allocation[^tigerbeetle]      |
+| One reservation, a hard limit when the program sizes it | TigerBeetle's static allocation[^tigerbeetle]      |
+| A reservation too large to matter, committed in steps   | scalloc[^scalloc], PartitionAlloc and Go           |
+| Purge passes that cost what there is to give back       | mimalloc's arena summaries[^mimalloc]              |
 | Chunks claimed with one atomic change to a bitmap word  | LLFree[^llfree]                                    |
 | Any empty slab can become any size class                | jwmalloc's uniform slab pool[^jwmalloc]            |
 | Size classes 8 bytes apart for small values             | TCMalloc[^tcmalloc] and mimalloc[^mimalloc]        |
@@ -49,7 +51,21 @@ The allocator is built in layers, from the thread down to the reservation.
 
 ## 3. The region
 
-At first use the allocator asks the operating system for one big mapping and never asks for address space again. Nothing in it is backed by a physical page until it is touched, so reserving 64 GiB costs address space and nothing else.
+At first use the allocator asks the operating system for one big mapping and never asks for address space again. Nothing in it is backed by a physical page until it is touched, so the reservation costs address space and nothing else.
+
+**Capacity.** How big the mapping is can be left to the allocator or chosen by the program, as mimalloc offers both arenas that grow on demand and memory reserved up front.
+
+| | `Capacity::Auto`, the default | `Capacity::Fixed(bytes)` |
+|---|---|---|
+| Who sizes the region | The allocator, from what the system allows. `Stats::capacity` tells the result | The program. It gets exactly that or an error |
+| What it means | No ceiling that a program reaches | A hard ceiling, where running out is a refused allocation |
+| Backing | Lazy only | Lazy, or all of it up front with `Commit::Populate` or `Commit::Lock` |
+| Linux | 16 TiB, or an eighth of the address space, or what makes the whole reservation half of what `RLIMIT_AS` leaves, whichever is least | As given |
+| macOS | 1 TiB | As given |
+
+Sixteen tebibytes is an eighth of the 47-bit address space of x86-64, and the allocator measures the address space it has, because Linux on aarch64 can be configured with as little as 39 bits. Reserving that much is safe only because untouched parts of the region cost nothing, which the next paragraphs make true on Linux and which holds on macOS as it is. macOS takes about 0.65 ms to map each tebibyte, so the default there is 1 TiB. If the system refuses the reservation, half is tried each time, down to 64 MiB. One refusal says more than the others: a program that has asked for all its future memory to be locked gets `EAGAIN` for a reservation larger than it may lock, pages or no pages, and the next try is then at most half of what it may still lock, which leaves the rest for its stacks.
+
+The alternative to one large reservation is what mimalloc, jemalloc and TCMalloc do, which is to map segments as they are needed and find a block's segment through a page map. That would give back address space and survive a tight limit on it, but it would put a table between a pointer and its metadata that has to be published without locks, and runs could not cross segments. It is worth its cost only where address space is scarce, which on the 64-bit systems this allocator supports it is not.
 
 One mapping is a choice, and it buys three things. A free finds its chunk map entry with a subtraction, a shift and one load, because the map is one array. A pointer that the allocator never handed out is told apart by one comparison against the range, with no load at all, which is what the C interface does with a foreign pointer. And the bitmap, the descriptors and the map stay plain arrays indexed by chunk number, with no table of segments to publish or look up. None of this needs the mapping to be small. It needs it to be one range, so the region grows inside its reservation and never by adding mappings.
 
@@ -330,13 +346,15 @@ The design spends a little memory and some bookkeeping to keep three things chea
 
 **Scattered frees stay cheap.** A free that lands in a cold part of memory costs a bitmap bit and not a write into the block, and a refill hands out a slab's free blocks in address order whatever order they came back in. Programs that free large structures in random order, and then build new ones, get memory that is laid out for them again.
 
-**Memory comes back.** Any empty slab can serve any class, idle chunks go back to the system on a clock, and in the huge-page zone they go back in whole huge pages that the placement rule keeps whole. The capacity is a hard limit, and with `Commit::Lock` the allocator never takes a page fault at all.
+**Memory comes back.** Any empty slab can serve any class, idle chunks go back to the system on a clock at a cost that follows what there is to give back, and in the huge-page zone they go back in whole huge pages that the placement rule keeps whole. A fixed capacity is a hard limit, and with `Commit::Lock` the allocator never takes a page fault at all.
+
+**The size of the address space is nobody's problem.** A program that does not size the region gets one that it cannot fill, and on Linux pays for it in neither commit charge, locked memory nor core dumps, because only what it has used is ever made accessible.
 
 **Locality is kept without asking.** Huge pages widen the reach of the TLB for heaps that fill them, blocks that the owner wrote go back to the owner, and on a machine with several NUMA nodes a heap takes its memory from its own node. None of it costs anything on the fast path.
 
 These are the costs.
 
-- **Metadata.** The free bitmaps make a slab descriptor 640 bytes, so metadata is about 1% of the managed memory instead of a fraction of that, and every heap slot reserves about 280 KiB of address space for bin slots, spare heaps included. All of it is address space until it is used, unless `Commit::Lock` pins the region, but a small region with the default 4096 heaps still reserves more for bins than for blocks, so small regions should set `max_heaps` to what they need.
+- **Metadata.** The free bitmaps make a slab descriptor 640 bytes, so metadata is about 1% of the managed memory instead of a fraction of that, and every heap slot reserves about 280 KiB of address space for bin slots, spare heaps included. All of it is address space until it is used, unless `Commit::Lock` pins the region, but a small region with the default 4096 heaps still reserves more for bins than for blocks, so small regions should set `max_heaps` to what they need. The summary of the purge pass is the one array whose size follows the capacity and that is usable from the start: 520 KiB for the 16 TiB default, of which a program touches the few pages its frees land in.
 - **Bursts larger than a bin.** A block that overflows a bin goes back to its slab and comes out again on the next refill, one bitmap operation each way, where a list would move a whole chain at once. Bins that keep overflowing grow to make this rare, within a budget.
 - **Most remote frees go home.** Except for small blocks that own their lines, the freeing thread cannot keep a block, so a producer and a consumer pay one message per batch, and blocks wait in an outbox until it fills, is needed for another destination, or is flushed.
 - **Per-thread caches hold memory.** A heap's bins and outboxes keep blocks that other threads cannot use until the heap flushes them, and a thread that goes quiet keeps them until it exits or calls `flush_thread`.
@@ -347,7 +365,8 @@ These are the costs.
 - Alignments above 4 MiB are refused. A request aligned to more than 64 KiB takes a run of whole chunks of its own, at least 128 KiB, whatever its size.
 - Threads past `max_heaps` share the spare heaps, four per online CPU and at most 1024, one call at a time. They do not fail, but each call costs a few times what it costs a thread with a heap of its own, and more of them allocating at once than there are spares wait on each other, so `max_heaps` should still cover the threads a program runs at once.
 - Allocations over 4 MiB claim several bitmap words and are obstruction-free, not lock-free.
-- The capacity is a hard limit. A purge pass makes the chunks of one bitmap word look allocated while it gives their pages back, so a request that needs those chunks waits for it to let them go. It does not fail.
+- The capacity is a hard limit, whoever chose it. A purge pass makes the chunks of one bitmap word look allocated while it gives their pages back, so a request that needs those chunks waits for it to let them go. It does not fail.
+- A program that locks the memory it already has, with `mlockall(MCL_CURRENT)`, under a finite limit on locked memory needs a fixed capacity below that limit. The kernel counts every mapping in full for that call, accessible or not, and no sizing by the allocator can know that the call is coming.
 - Address space is never returned, and on Linux neither is commit charge: memory that was committed stays committed, so under strict overcommit the charge follows the peak of the heap and not its current size. The pages themselves still go back.
 - The parts of the region are fixed fractions of it. Each NUMA node has a part, split in two zones on Linux, and a single block cannot be larger than what is free in a row, which is at most a zone and its neighbour's free end.
 - A heap holds blocks in its bins and outboxes until it needs them, fills a message, or is flushed. A thread that goes quiet keeps them until it exits or calls `flush_thread`. The bins of one heap hold at most their initial capacity plus 2 MiB.
@@ -358,6 +377,7 @@ These are the costs.
 - The NUMA parts are fixed when the region is created, and a heap keeps the node of the CPU its thread first ran on.
 - A fork is not announced to the allocator. The child of a program with other threads keeps their heaps taken, and if one of them was in a purge pass at that moment, the child's purge lock stays held: it gives no memory back from then on, a trim waits 65536 yields and does nothing, and a claim of chunks that fails while that pass held chunks waits for them without end. A child that calls `exec` is not affected. Handlers that the allocator registers for the fork would close this, and are not there yet.
 
+[^scalloc]: [Fast, multicore-scalable, low-fragmentation memory allocation through large virtual memory and global data structures](https://dl.acm.org/doi/10.1145/2814270.2814294) reserves a 32 TB arena and finds metadata by arithmetic on addresses.
 [^tigerbeetle]: [A Database Without Dynamic Memory Allocation](https://tigerbeetle.com/blog/2022-10-12-a-database-without-dynamic-memory/) explains why TigerBeetle sizes everything from fixed limits at start-up and what that buys.
 [^llfree]: [LLFree, scalable and optionally-persistent page-frame allocation](https://www.usenix.org/conference/atc23/presentation/wrenger) is a lock-free frame allocator whose every transaction is a single atomic change of a single cache line.
 [^jwmalloc]: [jwmalloc, a verified memory allocator for mobile devices](https://www.usenix.org/conference/osdi26/presentation/wang-jiawei) uses a uniform slab size with pooling so that an emptied slab is reusable by any size class.

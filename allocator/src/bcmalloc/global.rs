@@ -51,9 +51,6 @@ use core::{
     ptr::{self, NonNull},
 };
 
-/// The smallest region the lazy start-up settles for when the OS refuses a bigger one.
-const MIN_CAPACITY: usize = 256 << 20;
-
 /// How many spare heaps the region has for threads without a heap of their own, per online CPU.
 /// With one per CPU, the threads that run at once often found every spare held and had to yield,
 /// and 64 threads on 32 CPUs allocated six times slower than with four.
@@ -89,7 +86,7 @@ fn set_out_of_memory() {
     }
 }
 
-/// A global allocator that reserves its memory up front.
+/// A global allocator that keeps all its memory in one reservation.
 ///
 /// Declare one as the program's allocator and everything else follows.
 ///
@@ -103,18 +100,18 @@ fn set_out_of_memory() {
 /// assert_eq!(numbers.iter().sum::<u64>(), 499_500);
 /// ```
 ///
-/// The region is reserved on first use with the default [`Config`]. Use [`Bcmalloc::with_config`]
-/// to size it for the program. If the operating system refuses the reservation, the allocator
-/// retries with half the capacity, down to 256 MiB. Threads that start together may each reserve
+/// The region is reserved on first use with the default [`Config`], whose capacity the allocator
+/// picks so that the program does not run out of it. Use [`Bcmalloc::with_config`] to give the
+/// program a hard ceiling. Threads that start together may each reserve
 /// a region, of which one is kept, but a region that is backed up front with
 /// [`Commit::Populate`] or [`Commit::Lock`] is backed by one thread while the others wait.
 ///
 /// ```
-/// use commonware_allocator::bcmalloc::{Bcmalloc, Commit, Config};
+/// use commonware_allocator::bcmalloc::{Bcmalloc, Capacity, Config};
 ///
 /// #[global_allocator]
 /// static GLOBAL: Bcmalloc =
-///     Bcmalloc::with_config(Config::new().capacity(8 << 30).max_heaps(256).commit(Commit::Lazy));
+///     Bcmalloc::with_config(Config::new().capacity(Capacity::Fixed(8 << 30)).max_heaps(256));
 ///
 /// let text = String::from("allocated from an 8 GiB region");
 /// assert_eq!(GLOBAL.stats().unwrap().heaps_in_use, 1);
@@ -569,20 +566,12 @@ impl Bcmalloc {
         }
     }
 
-    /// Reserves a region for this allocator's configuration, with half the capacity each time
-    /// the operating system refuses, down to [`MIN_CAPACITY`].
+    /// Reserves a region for this allocator's configuration, with spare heaps for the threads
+    /// that find none of their own.
     fn reserve(&self) -> Result<Mapping, Error> {
-        let mut config = self.config;
         let spares =
             (SPARE_HEAPS_PER_CPU * sys::online_cpus()).clamp(MIN_SPARE_HEAPS, MAX_SPARE_HEAPS);
-        loop {
-            match Mapping::reserve(&config, spares) {
-                Err(Error::OutOfAddressSpace) if config.capacity_bytes() / 2 >= MIN_CAPACITY => {
-                    config = config.capacity(config.capacity_bytes() / 2);
-                }
-                result => return result,
-            }
-        }
+        Mapping::reserve(&self.config, spares)
     }
 
     /// This thread's heap, or `None` if it has not bound one or the fast lookup cannot tell.
@@ -799,7 +788,7 @@ unsafe impl GlobalAlloc for Bcmalloc {
 #[cfg(all(test, not(feature = "loom"), not(miri)))]
 mod tests {
     use super::*;
-    use crate::bcmalloc::config::Commit;
+    use crate::bcmalloc::config::{Capacity, Commit};
     use core::alloc::Layout;
     use std::{boxed::Box, vec::Vec};
 
@@ -807,7 +796,7 @@ mod tests {
     /// that it can be used as a static would be.
     fn instance() -> &'static Bcmalloc {
         let config = Config::new()
-            .capacity(1 << 28)
+            .capacity(Capacity::Fixed(1 << 28))
             .max_heaps(4)
             .commit(Commit::Lazy)
             .stepped(true);
@@ -856,7 +845,7 @@ mod tests {
         use std::sync::{Arc, Barrier};
         const THREADS: usize = 8;
         let config = Config::new()
-            .capacity(1 << 26)
+            .capacity(Capacity::Fixed(1 << 26))
             .max_heaps(THREADS)
             .commit(Commit::Populate);
         let allocator: &'static Bcmalloc = Box::leak(Box::new(Bcmalloc::with_config(config)));
@@ -889,7 +878,7 @@ mod tests {
     #[test]
     fn the_child_of_a_fork_takes_over_from_a_parent_that_was_backing_the_region() {
         let config = Config::new()
-            .capacity(1 << 26)
+            .capacity(Capacity::Fixed(1 << 26))
             .max_heaps(4)
             .commit(Commit::Populate);
         let allocator: &'static Bcmalloc = Box::leak(Box::new(Bcmalloc::with_config(config)));
@@ -932,8 +921,21 @@ mod tests {
     }
 
     #[test]
+    fn the_default_allocator_picks_its_own_capacity() {
+        let allocator: &'static Bcmalloc = Box::leak(Box::new(Bcmalloc::new()));
+        assert_eq!(allocator.config().capacity_mode(), Capacity::Auto);
+        let block = NonNull::new(allocator.malloc(100)).expect("memory from the default region");
+        let stats = allocator.stats().unwrap();
+        // Far more than any program uses, so that the capacity is never what it runs out of.
+        assert!(stats.capacity >= 64 << 30, "{stats:?}");
+        assert!(stats.committed <= stats.capacity);
+        // SAFETY: the block is live and freed once.
+        unsafe { allocator.free_unsized(block) };
+    }
+
+    #[test]
     fn a_refused_configuration_is_not_tried_again() {
-        let config = Config::new().capacity(1 << 26).max_heaps(0);
+        let config = Config::new().max_heaps(0);
         let allocator: &'static Bcmalloc = Box::leak(Box::new(Bcmalloc::with_config(config)));
         assert!(allocator.malloc(16).is_null());
         assert_eq!(allocator.creating.load(Ordering::Relaxed), REFUSED);

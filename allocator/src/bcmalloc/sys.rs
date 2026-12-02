@@ -431,6 +431,73 @@ pub(crate) fn monotonic_ns() -> u64 {
     }
 }
 
+/// How many bits the addresses that the system hands to this process have, judged from the
+/// address of a variable on the calling thread's stack. Linux places stacks and mappings at the
+/// top of the address space, which has 47 bits on x86-64 and from 39 to 48 on aarch64.
+#[cfg(target_os = "linux")]
+pub(crate) fn address_bits() -> u32 {
+    let probe = 0_u8;
+    usize::BITS - (&raw const probe).addr().leading_zeros()
+}
+
+/// How much more address space a limit on it leaves this process, or None if there is no limit.
+#[cfg(all(target_os = "linux", not(miri)))]
+pub(crate) fn address_space_left() -> Option<usize> {
+    let limit = soft_limit(libc::RLIMIT_AS)?;
+    // The first number of the file is the size of the address space in use, in pages.
+    let mut buffer = [0_u8; 32];
+    let read = read_file(c"/proc/self/statm", &mut buffer);
+    let used = first_number(&buffer[..read]).saturating_mul(page_size());
+    Some(limit.saturating_sub(used))
+}
+
+/// How much more memory this process may lock, or None if there is no limit. What it has locked
+/// is read from the first 2048 bytes of its status. A process in hundreds of groups has the line
+/// further down, and then counts as having locked nothing, which is at worst too much.
+#[cfg(all(target_os = "linux", not(miri)))]
+pub(crate) fn lockable_left() -> Option<usize> {
+    let limit = soft_limit(libc::RLIMIT_MEMLOCK)?;
+    let mut buffer = [0_u8; 2048];
+    let read = read_file(c"/proc/self/status", &mut buffer);
+    let locked = status_kilobytes(&buffer[..read], b"VmLck:").saturating_mul(1024);
+    Some(limit.saturating_sub(locked))
+}
+
+/// The soft limit on `resource` in bytes, or None if there is none.
+#[cfg(all(target_os = "linux", not(miri)))]
+fn soft_limit(resource: libc::__rlimit_resource_t) -> Option<usize> {
+    let mut limit = libc::rlimit {
+        rlim_cur: libc::RLIM_INFINITY,
+        rlim_max: libc::RLIM_INFINITY,
+    };
+    // SAFETY: the pointer is valid for the call.
+    let known = unsafe { libc::getrlimit(resource, &raw mut limit) } == 0;
+    (known && limit.rlim_cur != libc::RLIM_INFINITY)
+        .then(|| usize::try_from(limit.rlim_cur).unwrap_or(usize::MAX))
+}
+
+/// The number that `text` starts with, or zero if it starts with none.
+#[cfg(any(test, all(target_os = "linux", not(miri))))]
+fn first_number(text: &[u8]) -> usize {
+    text.iter()
+        .take_while(|byte| byte.is_ascii_digit())
+        .fold(0_usize, |number, digit| {
+            number
+                .saturating_mul(10)
+                .saturating_add(usize::from(digit - b'0'))
+        })
+}
+
+/// The number of kilobytes on the line of a `/proc/self/status` that starts with `key`, or zero
+/// if there is no such line.
+#[cfg(any(test, all(target_os = "linux", not(miri))))]
+fn status_kilobytes(status: &[u8], key: &[u8]) -> usize {
+    status
+        .split(|&byte| byte == b'\n')
+        .find_map(|line| line.strip_prefix(key))
+        .map_or(0, |value| first_number(value.trim_ascii_start()))
+}
+
 /// How many CPUs are online, or 1 if the system does not say. It reads no files and allocates
 /// nothing, so the allocator can ask while it sets itself up.
 #[cfg(not(feature = "loom"))]
@@ -582,6 +649,25 @@ mod tests {
         assert_eq!(parse_node_list(b"0-99999999999999999999"), 1);
         assert!(numa_nodes() >= 1);
         assert!(current_node() < 1024);
+    }
+
+    #[test]
+    fn the_files_that_tell_what_a_process_uses_are_parsed_conservatively() {
+        assert_eq!(first_number(b"26514 301 255 1 0 190 0\n"), 26514);
+        assert_eq!(first_number(b""), 0);
+        assert_eq!(first_number(b"kB"), 0);
+        assert_eq!(first_number(b"99999999999999999999999999"), usize::MAX);
+        let status = b"Name:\tcat\nVmPeak:\t    5820 kB\nVmLck:\t      64 kB\nVmPin:\t 0 kB\n";
+        assert_eq!(status_kilobytes(status, b"VmLck:"), 64);
+        assert_eq!(status_kilobytes(status, b"VmPeak:"), 5820);
+        assert_eq!(status_kilobytes(status, b"VmSwap:"), 0);
+        assert_eq!(status_kilobytes(b"VmLck:", b"VmLck:"), 0);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn addresses_are_as_wide_as_the_systems_user_space() {
+        assert!((39..=57).contains(&address_bits()), "{}", address_bits());
     }
 
     const LEN: usize = 1 << 20;

@@ -1,14 +1,15 @@
-//! A scalable global allocator that reserves its memory up front, for long-lived, highly
-//! concurrent programs.
+//! A scalable global allocator that keeps all its memory in one reservation, for long-lived,
+//! highly concurrent programs.
 //!
 //! bcmalloc is a global allocator for Rust programs that run for a long time on many threads. It
-//! reserves its address space once, at a size you choose, and never grows past it, so the program's
-//! memory has a hard ceiling, while the pages inside are only backed as they are used and go back
-//! to the operating system when they fall idle. Each thread allocates and frees through its own
+//! reserves its address space once and never maps more, while the pages inside are only backed
+//! as they are used and go back to the operating system when they fall idle. By default the
+//! reservation is so large that a program does not run out of it. A program that wants a hard
+//! ceiling on its memory picks the size with [`Capacity::Fixed`], and one that wants its memory
+//! resident for its whole run can also back or pin the whole region before its first allocation
+//! with [`Commit::Populate`] or [`Commit::Lock`]. Each thread allocates and frees through its own
 //! heap without atomic instructions, and blocks freed on another thread go home in batches, one
-//! compare-and-swap per batch. A program that wants its memory resident for its whole run can back
-//! or pin the whole region before its first allocation with [`Commit::Populate`] or
-//! [`Commit::Lock`]. [DESIGN.md] explains how it works, and [BENCHMARKS.md] has every
+//! compare-and-swap per batch. [DESIGN.md] explains how it works, and [BENCHMARKS.md] has every
 //! measurement.
 //!
 //! Declare it as the global allocator, and the region is reserved the first time anything
@@ -24,15 +25,18 @@
 //! assert_eq!(numbers.iter().sum::<u64>(), 499_500);
 //! ```
 //!
-//! To size the region for your program, pass a [`Config`]. Every method is `const`, so the
+//! To bound the region for your program, pass a [`Config`]. Every method is `const`, so the
 //! configuration sits in the static.
 //!
 //! ```
-//! use commonware_allocator::bcmalloc::{Bcmalloc, Commit, Config};
+//! use commonware_allocator::bcmalloc::{Bcmalloc, Capacity, Commit, Config};
 //!
 //! #[global_allocator]
 //! static GLOBAL: Bcmalloc = Bcmalloc::with_config(
-//!     Config::new().capacity(8 << 30).max_heaps(256).commit(Commit::Lazy),
+//!     Config::new()
+//!         .capacity(Capacity::Fixed(8 << 30))
+//!         .max_heaps(256)
+//!         .commit(Commit::Lazy),
 //! );
 //!
 //! let text = String::from("allocated from an 8 GiB region");
@@ -45,9 +49,9 @@
 //!
 //! ```
 //! use core::alloc::Layout;
-//! use commonware_allocator::bcmalloc::{Config, Mapping};
+//! use commonware_allocator::bcmalloc::{Capacity, Config, Mapping};
 //!
-//! let mapping = Mapping::new(&Config::new().capacity(64 << 20).max_heaps(4))?;
+//! let mapping = Mapping::new(&Config::new().capacity(Capacity::Fixed(64 << 20)).max_heaps(4))?;
 //! let heap = mapping.region().heap().expect("a free heap");
 //!
 //! let layout = Layout::new::<[u64; 8]>();
@@ -100,7 +104,7 @@
 //!
 //! | Option       | Default  | What it does                                                                     |
 //! | ------------ | -------- | -------------------------------------------------------------------------------- |
-//! | `capacity`   | 64 GiB   | Size of the region. It is address space until memory is touched.                 |
+//! | `capacity`   | `Auto`   | `Fixed` sets the size of the region, a hard limit on the program's memory.       |
 //! | `max_heaps`  | 4096     | How many threads get a heap of their own.                                        |
 //! | `commit`     | `Lazy`   | `Populate` backs every page now and `Lock` also pins them in RAM.                |
 //! | `purge`      | `Inline` | `Manual` leaves giving memory back to the program's calls of `maintain`.         |
@@ -111,14 +115,27 @@
 //!
 //! - The capacity is a hard limit. Nothing grows the region after start-up, and an allocation that
 //!   does not fit fails. Through the global allocator, a failed allocation aborts the program.
-//! - The default region is 64 GiB of address space. On Linux it is reserved as memory that cannot
-//!   be used and is made usable in steps as it is needed, so strict overcommit
-//!   (`vm.overcommit_memory=2`), a limit on the process's data, `mlockall` and core dumps only
-//!   see what the program has used, in steps of at least 4 MiB. Memory that was made usable stays
-//!   so, which means that the commit charge follows the peak of the heap. A limit on the address
-//!   space itself can still refuse the reservation, and the global allocator then retries with
-//!   half the capacity until it fits, down to 256 MiB. [`Stats::committed`] tells how much is
-//!   usable.
+//! - With [`Capacity::Auto`] the region is 16 TiB of address space on Linux and 1 TiB on macOS.
+//!   On Linux it is less where the process has less: an eighth of its address space, what makes
+//!   the whole reservation, with the slots of every heap, half of what a limit on the address
+//!   space (`RLIMIT_AS`) leaves, and half of what the program may still lock if it has asked
+//!   for its future memory to be locked. If the system still refuses,
+//!   half is tried each time down to 64 MiB. [`Stats::capacity`] tells what the region got. A
+//!   [`Capacity::Fixed`] region is the size it was asked to be or is not created at all. Under
+//!   a small limit on locked memory, lower `max_heaps` too: every heap slot reserves about
+//!   290 KiB for its slot and its bins, which the limit counts.
+//! - On Linux the region is reserved as memory that cannot be used and is made usable in steps as
+//!   it is needed, so strict overcommit (`vm.overcommit_memory=2`), a limit on the process's
+//!   data, `mlockall` and core dumps only see what the program has used, in steps of at least
+//!   4 MiB. Memory that was made usable stays so, which means that the commit charge follows the
+//!   peak of the heap, and address space is never returned. [`Stats::committed`] tells how much
+//!   is usable.
+//! - A program that locks the memory it has (`mlockall(MCL_CURRENT)`) under a finite
+//!   `RLIMIT_MEMLOCK` needs a [`Capacity::Fixed`] region below that limit, because the kernel
+//!   counts the whole reservation whether or not it holds pages.
+//! - The parts of the region are fixed fractions of it, one for each NUMA node and on Linux two
+//!   zones in each, so the largest single block is about a zone: 8 TiB of the default region on
+//!   a Linux machine with one node.
 //! - Alignments above 4 MiB are refused, and the allocation fails. A request aligned to more than
 //!   64 KiB takes a run of whole chunks of its own, at least 128 KiB, whatever its size.
 //! - Threads past `max_heaps` share a few spare heaps, one call at a time. They do not fail, but
@@ -176,7 +193,7 @@ pub mod testing;
 #[cfg(not(feature = "loom"))]
 mod tls;
 
-pub use config::{Commit, Config, Purge};
+pub use config::{Capacity, Commit, Config, Purge};
 #[cfg(not(feature = "loom"))]
 pub use global::Bcmalloc;
 pub use heap::Heap;

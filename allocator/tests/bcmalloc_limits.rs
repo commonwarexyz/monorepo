@@ -1,5 +1,5 @@
 //! Runs bcmalloc under limits that the operating system puts on a process. Limits are set for the
-//! whole process, so this is a test binary of its own with one test.
+//! whole process, so this is a test binary of its own, whose tests take turns.
 
 #![cfg(all(
     feature = "bcmalloc",
@@ -8,32 +8,125 @@
     not(miri)
 ))]
 
-use commonware_allocator::bcmalloc::{Config, Mapping};
+use commonware_allocator::bcmalloc::{Capacity, Config, Mapping};
 use core::alloc::Layout;
+use std::sync::Mutex;
 
 const MIB: usize = 1 << 20;
 
-/// Sets the soft limit on the size of the process's data, which counts every private writable
-/// mapping, and returns the limit it had.
-fn limit_data(bytes: libc::rlim_t) -> libc::rlim_t {
+/// Held by the test that has a limit set.
+static LIMITED: Mutex<()> = Mutex::new(());
+
+/// Sets the soft limit on `resource` and returns the limit it had.
+fn limit(resource: libc::__rlimit_resource_t, bytes: libc::rlim_t) -> libc::rlim_t {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
     };
     // SAFETY: the pointers are valid for the calls.
     unsafe {
-        assert_eq!(libc::getrlimit(libc::RLIMIT_DATA, &raw mut limit), 0);
+        assert_eq!(libc::getrlimit(resource, &raw mut limit), 0);
         let before = limit.rlim_cur;
         limit.rlim_cur = bytes.min(limit.rlim_max);
-        assert_eq!(libc::setrlimit(libc::RLIMIT_DATA, &raw const limit), 0);
+        assert_eq!(libc::setrlimit(resource, &raw const limit), 0);
         before
+    }
+}
+
+/// Sets the soft limit on the size of the process's data, which counts every private writable
+/// mapping, and returns the limit it had.
+fn limit_data(bytes: libc::rlim_t) -> libc::rlim_t {
+    limit(libc::RLIMIT_DATA, bytes)
+}
+
+#[test]
+fn a_limit_on_address_space_sizes_the_region_that_the_allocator_picks() {
+    let _turn = LIMITED.lock().unwrap();
+    // The limit counts what the process has mapped already, which is far less than this.
+    let before = limit(libc::RLIMIT_AS, 32 << 30);
+    let mapping = Mapping::new(&Config::new().max_heaps(4));
+    limit(libc::RLIMIT_AS, before);
+    let mapping = mapping.expect("a region that fits the limit");
+    let capacity = mapping.region().stats().capacity;
+    // Half of what the limit left, so that the program's own mappings still fit.
+    assert!(
+        (8 << 30..=16 << 30).contains(&capacity),
+        "{capacity} bytes under a 32 GiB limit"
+    );
+    let heap = mapping.region().heap().unwrap();
+    let layout = Layout::from_size_align(MIB, 16).unwrap();
+    let block = heap.alloc(layout).unwrap();
+    // SAFETY: the block is live with this layout and freed once.
+    unsafe { heap.dealloc(block, layout) };
+}
+
+/// How many bytes of address space the process has mapped now.
+fn address_space_now() -> libc::rlim_t {
+    let statm = std::fs::read_to_string("/proc/self/statm").unwrap();
+    let pages = statm.split_whitespace().next().unwrap();
+    // SAFETY: sysconf has no preconditions.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as libc::rlim_t;
+    pages.parse::<libc::rlim_t>().unwrap() * page
+}
+
+#[test]
+fn a_limit_on_address_space_bounds_the_whole_reservation_with_the_default_heaps() {
+    let _turn = LIMITED.lock().unwrap();
+    let left: libc::rlim_t = 4 << 30;
+    let before = limit(libc::RLIMIT_AS, address_space_now() + left);
+    let mapping = Mapping::new(&Config::new());
+    limit(libc::RLIMIT_AS, before);
+    let mapping = mapping.expect("a region that fits the limit");
+    let capacity = mapping.region().stats().capacity as libc::rlim_t;
+    // Every one of the 4096 heap slots of the default reserves 281 KiB for its bins, 1.1 GiB in
+    // all, and that comes out of the half of the limit that the region may take.
+    assert!(
+        (left / 8..left / 2 - (1 << 30)).contains(&capacity),
+        "{capacity} bytes of chunks under a limit that leaves {left}"
+    );
+}
+
+/// How many bytes of data the process has now, as the limit on it counts them.
+fn data_now() -> libc::rlim_t {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let line = status.lines().find(|line| line.starts_with("VmData:"));
+    let kilobytes = line
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap();
+    kilobytes.parse::<libc::rlim_t>().unwrap() * 1024
+}
+
+#[test]
+fn a_limit_on_data_leaves_room_for_one_heap_when_a_step_of_them_does_not_fit() {
+    let _turn = LIMITED.lock().unwrap();
+    let config = Config::new()
+        .capacity(Capacity::Fixed(1 << 30))
+        .max_heaps(512);
+    let mapping = Mapping::new(&config).unwrap();
+    let region = mapping.region();
+    let mut heaps: Vec<_> = (0..64).map(|_| region.heap().unwrap()).collect();
+    // The next step would commit 64 heap slots with their bins, about 18 MiB, and the limit
+    // has room for a dozen.
+    let before = limit_data(data_now() + 4 * MIB as libc::rlim_t);
+    let heap = region.heap();
+    limit_data(before);
+    heaps.push(heap.expect("the one heap slot that fits the limit"));
+    let layout = Layout::from_size_align(100, 8).unwrap();
+    for heap in &heaps[63..] {
+        let block = heap.alloc(layout).unwrap();
+        // SAFETY: the block is live with this layout and freed once.
+        unsafe { heap.dealloc(block, layout) };
     }
 }
 
 #[test]
 fn a_limit_on_data_bounds_what_is_committed_and_not_what_is_reserved() {
+    let _turn = LIMITED.lock().unwrap();
     // Far more address space than the limit lets the process use.
-    let mapping = Mapping::new(&Config::new().capacity(64 << 30).max_heaps(4)).unwrap();
+    let config = Config::new()
+        .capacity(Capacity::Fixed(64 << 30))
+        .max_heaps(4);
+    let mapping = Mapping::new(&config).unwrap();
     let region = mapping.region();
     let heap = region.heap().unwrap();
     let block = Layout::from_size_align(64 * MIB, 16).unwrap();

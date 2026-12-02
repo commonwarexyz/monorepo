@@ -2547,10 +2547,10 @@ impl HeapData {
 /// Blocks are not tied to the heap that allocated them. Any heap, or the region itself through
 /// [`Region::dealloc`], can free them.
 /// ```
-/// use commonware_allocator::bcmalloc::{Config, Mapping};
+/// use commonware_allocator::bcmalloc::{Capacity, Config, Mapping};
 /// use core::alloc::Layout;
 ///
-/// let mapping = Mapping::new(&Config::new().capacity(64 << 20).max_heaps(4))?;
+/// let mapping = Mapping::new(&Config::new().capacity(Capacity::Fixed(64 << 20)).max_heaps(4))?;
 /// let region = mapping.region();
 /// let heap = region.heap().expect("a free heap");
 ///

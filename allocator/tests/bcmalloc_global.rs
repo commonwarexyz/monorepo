@@ -3,7 +3,7 @@
 
 #![cfg(all(feature = "bcmalloc", not(feature = "loom"), not(miri)))]
 
-use commonware_allocator::bcmalloc::{Bcmalloc, Commit, Config};
+use commonware_allocator::bcmalloc::{Bcmalloc, Capacity, Commit, Config};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::mpsc,
@@ -17,7 +17,7 @@ static GLOBAL: Bcmalloc = Bcmalloc::with_config(config());
 /// for that.
 const fn config() -> Config {
     let config = Config::new()
-        .capacity(16 << 30)
+        .capacity(Capacity::Fixed(16 << 30))
         .max_heaps(256)
         .commit(Commit::Lazy);
     #[cfg(feature = "fuzz")]

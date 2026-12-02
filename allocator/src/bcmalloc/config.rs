@@ -1,7 +1,5 @@
 //! Configuration for a [`Region`](crate::bcmalloc::Region) and for the global allocator.
 
-use crate::bcmalloc::chunks::CHUNK_SIZE;
-
 /// How much of the reserved memory is backed by physical pages when the region is created.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Commit {
@@ -19,6 +17,26 @@ pub enum Commit {
     /// with the allocator's metadata. This needs a high enough `RLIMIT_MEMLOCK`, and creating the
     /// region fails without it.
     Lock,
+}
+
+/// How much address space a region manages, which is the most memory it can ever hand out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Capacity {
+    /// The allocator reserves so much that the capacity is not what a program runs out of: on
+    /// Linux 16 TiB, or less where the address space or a limit on it is smaller, and on macOS
+    /// 1 TiB. Address space that is never used costs nothing, so a program that does not know
+    /// how much memory it will need does not have to guess. [`Stats::capacity`] tells what the
+    /// region got. This is not allowed together with [`Commit::Populate`] or [`Commit::Lock`],
+    /// which back all of the capacity with memory.
+    ///
+    /// [`Stats::capacity`]: crate::bcmalloc::Stats::capacity
+    #[default]
+    Auto,
+    /// Exactly this many bytes, rounded down to a multiple of 64 KiB. Allocations fail once it
+    /// is used up, and creating the region fails if the system cannot reserve it. This is the
+    /// choice of a program that wants a hard ceiling on its memory, and the only one that can
+    /// be backed up front.
+    Fixed(usize),
 }
 
 /// Who gives idle memory back to the operating system.
@@ -40,15 +58,18 @@ pub enum Purge {
 /// Region settings. Every method is `const`, so a configuration can sit in a `static`.
 ///
 /// ```
-/// use commonware_allocator::bcmalloc::{Commit, Config};
+/// use commonware_allocator::bcmalloc::{Capacity, Commit, Config};
 ///
 /// // A fixed 256 MiB heap that is fully resident and pinned, so allocation never page faults.
-/// const CONFIG: Config = Config::new().capacity(256 << 20).max_heaps(64).commit(Commit::Lock);
-/// assert_eq!(CONFIG.capacity_bytes(), 256 << 20);
+/// const CONFIG: Config = Config::new()
+///     .capacity(Capacity::Fixed(256 << 20))
+///     .max_heaps(64)
+///     .commit(Commit::Lock);
+/// assert_eq!(CONFIG.capacity_mode(), Capacity::Fixed(256 << 20));
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
-    capacity: usize,
+    capacity: Capacity,
     max_heaps: usize,
     huge_pages: bool,
     numa: bool,
@@ -60,11 +81,11 @@ pub struct Config {
 }
 
 impl Config {
-    /// The defaults are 64 GiB of address space, 4096 heaps, lazy commit, idle memory given back
-    /// by the threads that allocate, and transparent huge pages on Linux.
+    /// The defaults are a capacity that the allocator picks, 4096 heaps, lazy commit, idle
+    /// memory given back by the threads that allocate, and transparent huge pages on Linux.
     pub const fn new() -> Self {
         Self {
-            capacity: 64 << 30,
+            capacity: Capacity::Auto,
             max_heaps: 4096,
             huge_pages: cfg!(target_os = "linux"),
             numa: true,
@@ -74,13 +95,10 @@ impl Config {
         }
     }
 
-    /// Sets the size of the managed region in bytes, rounded down to a multiple of 64 KiB.
-    ///
-    /// This is a hard limit and allocations fail once it is used up. It is only address space until
-    /// memory is touched, so a generous value costs little.
+    /// Sets how much address space the region manages. See [`Capacity`].
     #[must_use]
-    pub const fn capacity(mut self, bytes: usize) -> Self {
-        self.capacity = bytes / CHUNK_SIZE * CHUNK_SIZE;
+    pub const fn capacity(mut self, capacity: Capacity) -> Self {
+        self.capacity = capacity;
         self
     }
 
@@ -133,8 +151,8 @@ impl Config {
         self
     }
 
-    /// The configured region size in bytes.
-    pub const fn capacity_bytes(&self) -> usize {
+    /// The configured capacity.
+    pub const fn capacity_mode(&self) -> Capacity {
         self.capacity
     }
 
