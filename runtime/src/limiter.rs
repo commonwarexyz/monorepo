@@ -408,6 +408,8 @@ mod tests {
     fn test_backward_step_counts_as_zero_elapsed() {
         let clock = ManualClock::new(START + Duration::from_secs(900));
         let mut limiter = RateLimiter::new(Quota::per_second(NZU32!(10)), clock.clone());
+
+        // Move away from the creation time, so the first backward step stays after it.
         clock.advance(Duration::from_secs(100));
         for _ in 0..10 {
             limiter.check().unwrap();
