@@ -560,6 +560,7 @@ impl EngineDefinition for SingleDbEngine {
                 fetch_retry_delay: Duration::from_millis(100),
                 max_serve_ops: SYNC_BATCH_SIZE,
                 serve_timeout: NZDuration!(Duration::from_secs(1)),
+                max_concurrent_serves: NZUsize!(64),
                 priority_requests: false,
                 priority_responses: false,
             },
