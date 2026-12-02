@@ -130,7 +130,7 @@ stability_scope!(BETA {
         /// Recipients that exceed their rate limit will be filtered out. The
         /// returned [`CheckedSender`] will only send to non-limited recipients.
         ///
-        /// Checking neither reserves nor consumes quota. Quota is consumed when
+        /// Checking consumes no quota. Quota is consumed when
         /// [`CheckedSender::send`] submits a message to that recipient and the
         /// submission is accepted.
         ///
@@ -207,9 +207,10 @@ stability_scope!(BETA {
         /// check is skipped. The send proceeds with the remaining recipients; if all are
         /// skipped, it is rejected.
         ///
-        /// The [`UnlimitedSender`] that submits the message, and a destructor of `message` that
-        /// runs during the submission, must not call into a clone of the originating
-        /// [`LimitedSender`], because the send can hold a lock that all clones share.
+        /// Submission can hold a lock that all clones of the originating [`LimitedSender`] share.
+        /// The [`UnlimitedSender`] that submits the message, and a payload destructor that runs
+        /// during submission, must not call into those clones. This includes the destructor of a
+        /// payload from an earlier submission.
         ///
         /// # Offline Recipients
         ///
@@ -257,7 +258,8 @@ stability_scope!(BETA {
         /// # Rate Limiting
         ///
         /// Skips rate-limited recipients. The sender still attempts the remaining recipients. If
-        /// all are skipped, the returned list is empty.
+        /// all are skipped, the returned list is empty. The rule of
+        /// [`CheckedSender::send_with_receipt`] for payload destructors applies.
         ///
         /// # Panics
         ///

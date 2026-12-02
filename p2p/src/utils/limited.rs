@@ -441,7 +441,7 @@ mod tests {
 
             let peer = key(1);
 
-            // First check should succeed and consume the quota
+            // The first accepted send spends the peer's only cell
             let checked = limited.check(Recipients::One(peer.clone())).unwrap();
             checked.send(IoBuf::from(b"first"), false);
 
