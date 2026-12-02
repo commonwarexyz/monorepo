@@ -198,14 +198,13 @@ stability_scope!(BETA {
         /// [`CheckedSender::send_with_receipt`] to learn the recipients of the submission.
         fn recipients(&self) -> Vec<Self::PublicKey>;
 
-        /// Sends a message to the pre-checked recipients and reports to whom it was submitted.
+        /// Submits a message and returns the feedback and the recipients of the submission.
         ///
         /// # Rate Limiting
         ///
         /// The rate limit is shared with every clone of the originating [`LimitedSender`].
-        /// A pre-checked recipient whose rate limit was consumed through a clone since the
-        /// check is skipped. The send proceeds with the remaining recipients; if all are
-        /// skipped, it is rejected.
+        /// The sender checks quota again at submission. It skips recipients that are then
+        /// rate-limited and rejects the submission if it skips every recipient.
         ///
         /// Submission can hold a lock that all clones of the originating [`LimitedSender`] share.
         /// The [`UnlimitedSender`] that submits the message, and a payload destructor that runs
@@ -220,7 +219,8 @@ stability_scope!(BETA {
         ///
         /// # Panics
         ///
-        /// Panics if `message` exceeds the sender's configured maximum application payload size.
+        /// Panics if `message` reaches the transport and exceeds its configured maximum
+        /// application payload size.
         ///
         /// # Returns
         ///
@@ -234,9 +234,8 @@ stability_scope!(BETA {
             priority: bool,
         ) -> SendReceipt<Self::PublicKey>;
 
-        /// Sends a message to the pre-checked recipients.
-        ///
-        /// Behaves like [`CheckedSender::send_with_receipt`], returning only its feedback.
+        /// Submits a message like [`CheckedSender::send_with_receipt`] and returns only the
+        /// feedback.
         fn send(self, message: impl Into<IoBufs> + Send, priority: bool) -> Unreliable<Feedback>
         where
             Self: Sized,

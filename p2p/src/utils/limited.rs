@@ -36,9 +36,8 @@ pub trait Connected: Clone + Send + Sync + 'static {
 ///
 /// # Clones
 ///
-/// Clones share one rate limiter. If a clone consumes a recipient's quota between a check and its
-/// send, the send skips that recipient. If every checked recipient is skipped, the send is
-/// rejected.
+/// Clones share one rate limiter. A send checks quota again when it submits. It skips recipients
+/// that are then rate-limited, and it is rejected if it skips every recipient.
 ///
 /// The wrapped sender's send method, and a payload destructor that runs during the submission,
 /// must not call into a clone of this sender, because a send holds the lock that all clones share
@@ -54,7 +53,7 @@ where
     peers: P,
 }
 
-// Minimum number of tracked peers before the rate limiter is pruned
+// Smallest number of tracked peers at which an accepted send prunes the rate limiter
 const MIN_PRUNE_AT: usize = 64;
 
 struct State<P: PublicKey, E: Clock> {
@@ -64,7 +63,7 @@ struct State<P: PublicKey, E: Clock> {
     peer_subscription: ring::Receiver<Vec<P>>,
     // Snapshot used until the subscription yields a newer peer list
     known_peers: Vec<P>,
-    // Number of tracked peers at which the rate limiter is next pruned
+    // Number of tracked peers at which an accepted send next prunes the rate limiter
     prune_at: usize,
 }
 
@@ -109,9 +108,10 @@ impl<P: PublicKey, E: Clock> State<P, E> {
         }
     }
 
-    /// Prunes the rate limiter if it has grown enough since the last pass.
+    /// Prunes the rate limiter when it tracks at least `prune_at` peers.
     ///
-    /// Space out pruning passes by the number of keys retained by the last pass.
+    /// A pass sets `prune_at` to twice the number of peers it keeps, and to [`MIN_PRUNE_AT`] at
+    /// least.
     fn maybe_prune(&mut self) {
         if self.rate_limit.len() >= self.prune_at {
             self.prune();
@@ -181,7 +181,8 @@ where
     /// currently rate-limited. If _all_ recipients are rate-limited, returns
     /// the earliest instant at which all recipients will be available.
     ///
-    /// No quota is charged until the returned [`CheckedSender`] sends.
+    /// Checking charges no quota. Quota is charged when the returned [`CheckedSender`] submits a
+    /// message and the submission is accepted.
     pub fn check(
         &mut self,
         recipients: Recipients<S::PublicKey>,
@@ -500,24 +501,31 @@ mod tests {
         Runner::default().start(|context| async move {
             let sender = MockSender::new();
             let peers = MockPeers::new();
-            let mut limited = LimitedSender::new(sender, quota_per_second(1), context, peers);
+            let mut limited =
+                LimitedSender::new(sender, quota_per_second(1), context.child("limiter"), peers);
 
             let peer1 = key(1);
             let peer2 = key(2);
 
-            // Rate limit both peers
+            // Rate limit both peers, the second one later
             limited
                 .check(Recipients::One(peer1.clone()))
                 .unwrap()
                 .send(IoBuf::from(b"limit1"), false);
-
+            context.sleep(Duration::from_millis(250)).await;
             limited
                 .check(Recipients::One(peer2.clone()))
                 .unwrap()
                 .send(IoBuf::from(b"limit2"), false);
 
-            // With both peers rate limited, check should return an error with a retry time
-            assert!(limited.check(Recipients::Some(vec![peer1, peer2])).is_err());
+            // The retry time is when the last peer has quota again, in either order
+            let retry = context.current() + Duration::from_secs(1);
+            for recipients in [vec![peer1.clone(), peer2.clone()], vec![peer2, peer1]] {
+                assert_eq!(
+                    limited.check(Recipients::Some(recipients)).err(),
+                    Some(retry)
+                );
+            }
         });
     }
 
@@ -720,7 +728,7 @@ mod tests {
                 }
             }
 
-            // Every peer still has its full quota, and accepted overflow is charged
+            // Every peer still has its full quota. A submission accepted with backoff is charged.
             sender.set_feedback(Unreliable::new(Feedback::Backoff));
             let receipt = limited
                 .check(both.clone())

@@ -492,7 +492,8 @@ where
             return;
         }
 
-        // Keep future keys reachable even when every due key is unavailable.
+        // After a failed submission, scan again after the retry delay. A rejection spends no
+        // quota, so a zero delay uses the fallback.
         if failed_submission {
             let delay = if self.retry_delay.is_zero() {
                 ZERO_DELAY_FALLBACK
@@ -574,14 +575,14 @@ where
         self.add_pending(key, true, deadline);
     }
 
-    /// Returns the deadline for the next pending retry.
+    /// Returns the time at which the next scan of the pending queue is due. Returns `None` if
+    /// the queue is empty or the fetcher is parked.
     pub fn get_pending_deadline(&self) -> Option<SystemTime> {
         // Pending may be emptied by cancel/retain
         if self.pending.is_empty() {
             return None;
         }
 
-        // Return the greater of the waiter and the next pending deadline
         let pending_deadline = self.pending.peek().map(|(_, order)| order.deadline);
         match self.waiter {
             Waiter::Ready => pending_deadline,
@@ -1908,7 +1909,7 @@ mod tests {
             fetcher.clear_targets(&MockKey(1));
             fetcher.add_targets(MockKey(1), [blocked_peer]);
             fetcher.fetch(&mut sender);
-            assert!(!matches!(fetcher.waiter, Waiter::Ready));
+            assert!(matches!(fetcher.waiter, Waiter::Parked));
 
             // clear_targets should clear the waiter
             fetcher.clear_targets(&MockKey(1));
@@ -1938,7 +1939,7 @@ mod tests {
             fetcher.add_targets(MockKey(1), [missing_peer]);
             fetcher.add_ready(MockKey(1));
             fetcher.fetch(&mut sender);
-            assert!(!matches!(fetcher.waiter, Waiter::Ready));
+            assert!(matches!(fetcher.waiter, Waiter::Parked));
 
             // Fresh demand must wake the fetcher and progress while key 1 remains pending.
             fetcher.add_ready(MockKey(2));
@@ -1967,7 +1968,7 @@ mod tests {
 
             // With only key 1 pending, the queue parks until new demand arrives.
             fetcher.fetch(&mut sender);
-            assert!(!matches!(fetcher.waiter, Waiter::Ready));
+            assert!(matches!(fetcher.waiter, Waiter::Parked));
 
             // A missing response wakes the queue for key 1, but key 2 must still wait
             // for its own retry deadline.
@@ -2002,7 +2003,7 @@ mod tests {
                 if fetch_first {
                     let mut sender = WrappedSender::new(SuccessMockSender::default());
                     fetcher.fetch(&mut sender);
-                    assert!(!matches!(fetcher.waiter, Waiter::Ready));
+                    assert!(matches!(fetcher.waiter, Waiter::Parked));
                 }
 
                 // Expiry requeues key 2 and clears any waiter left by key 1.
@@ -2095,7 +2096,7 @@ mod tests {
             let mut sender = WrappedSender::new(SuccessMockSender::default());
 
             fetcher.fetch(&mut sender);
-            assert!(!matches!(fetcher.waiter, Waiter::Ready));
+            assert!(matches!(fetcher.waiter, Waiter::Parked));
 
             fetcher.add_targets(MockKey(1), [peer]);
             assert_eq!(fetcher.get_pending_deadline(), Some(context.current()));
@@ -2114,7 +2115,7 @@ mod tests {
             let mut sender = WrappedSender::new(SuccessMockSender::default());
 
             fetcher.fetch(&mut sender);
-            assert!(!matches!(fetcher.waiter, Waiter::Ready));
+            assert!(matches!(fetcher.waiter, Waiter::Parked));
 
             fetcher.clear_targets(&MockKey(1));
             assert_eq!(fetcher.get_pending_deadline(), Some(context.current()));
@@ -3342,15 +3343,25 @@ mod tests {
             }));
             let mut sender = WrappedSender::new(RecordingSender(state.clone()));
 
-            // The first key tries every peer. The later keys, one of them restricted to targets,
-            // skip the peers that already failed.
-            fetcher.add_targets(MockKey(2), peers[..2].iter().cloned());
+            // Each key tries only the peers that no earlier key tried. The first key tries its two
+            // targets, the second tries its one target that is left, and the third finds none.
+            fetcher.add_targets(MockKey(1), peers[..2].iter().cloned());
+            fetcher.add_targets(MockKey(2), peers[1..].iter().cloned());
             for key in 1..=3 {
                 fetcher.add_ready(MockKey(key));
             }
             fetcher.fetch(&mut sender);
             assert_eq!(fetcher.len_pending(), 3);
             assert_eq!(state.read().attempts.len(), peers.len());
+            assert_eq!(
+                state
+                    .read()
+                    .attempts
+                    .iter()
+                    .cloned()
+                    .collect::<AHashSet<_>>(),
+                peers.iter().cloned().collect()
+            );
         });
     }
 }
