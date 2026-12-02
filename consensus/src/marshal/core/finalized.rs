@@ -338,7 +338,7 @@ impl<C, B> Reader<C, B> {
     }
 }
 
-/// Counters for submitted requests. Every submitted request lands in exactly one.
+/// Counters for submitted requests. Every request the server finishes lands in exactly one.
 struct Metrics {
     served: Counter,
     missing: Counter,

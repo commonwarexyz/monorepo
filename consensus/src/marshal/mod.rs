@@ -159,10 +159,6 @@
 //!
 //! [`prefixed`]: commonware_p2p::utils::mux::prefixed
 //!
-//! The finalized block and certificate storage sit behind a fair read/write lock shared with a
-//! queued backfill server. The server is polled concurrently with the actor loop, so slow peer
-//! reads do not stall unrelated mailbox work. Both futures share the actor's cancellation lifetime.
-//!
 //! ## Storage
 //!
 //! The actor uses a combination of internal and external ([`store::Certificates`],
@@ -170,6 +166,10 @@
 //! on-disk caches) is used for data that is only needed for a short period of time, such as
 //! unverified blocks or notarizations. External storage (archive backends) is used to persist
 //! finalized blocks and certificates.
+//!
+//! The finalized block and certificate storage sit behind a fair read/write lock shared with a
+//! queued backfill server. The server is polled concurrently with the actor loop, so slow peer
+//! reads do not stall unrelated mailbox work. Both futures share the actor's cancellation lifetime.
 //!
 //! Marshal stores finalized blocks from a configurable starting height (or, floor) onward.
 //! This allows for state sync from a specific height rather than from genesis. The floor

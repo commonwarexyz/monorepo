@@ -11556,15 +11556,15 @@ mod tests {
     }
 
     /// A flood of backfill requests must not stall writes: every request
-    /// resolves, and a height finalized mid-flood is dispatched long before the
-    /// flood alone would finish. Drops on a full submission channel are covered at the module boundary
-    /// (see `core::finalized::tests`): the actor performs paced reads of its own
-    /// between forwards, so end-to-end the channel drains before it fills.
+    /// resolves or closes, and a height finalized mid-flood is dispatched long
+    /// before the flood alone would finish. The flood is three resolver batches,
+    /// forwarded before the server takes any, so the submission channel fills
+    /// and the last batch is dropped.
     #[test_traced("WARN")]
     fn test_standard_backfill_flood_preserves_write_liveness() {
         const READ_PACE: Duration = Duration::from_millis(100);
-        // The submission channel holds `max_repair` requests.
-        const CAPACITY: usize = 2;
+        // A resolver batch forwards up to `max_repair` requests.
+        const MAX_REPAIR: usize = 2;
         let runner = deterministic::Runner::timed(Duration::from_secs(60));
         runner.start(|mut context| async move {
             let Fixture { schemes, .. } =
@@ -11574,7 +11574,7 @@ mod tests {
                 ConstantProvider::new(schemes[0].clone()),
                 NZUsize!(1),
             );
-            config.max_repair = NZUsize!(CAPACITY);
+            config.max_repair = NZUsize!(MAX_REPAIR);
             let (finalizations_by_height, finalized_blocks) =
                 paced_finalized_stores(&context, "saturated-backfill", Duration::ZERO, READ_PACE)
                     .await;
@@ -11621,7 +11621,7 @@ mod tests {
             .await;
             context.sleep(READ_PACE * 4).await;
 
-            const FLOOD: usize = 6;
+            const FLOOD: usize = 3 * MAX_REPAIR;
             let mut responses = Vec::new();
             for _ in 0..FLOOD {
                 let (response, response_rx) = oneshot::channel();
@@ -11663,9 +11663,11 @@ mod tests {
                     answered += 1;
                 }
             }
-            assert!(answered >= 1, "no serve completed");
+            // The channel holds two batches and the third overflows.
+            assert_eq!(answered, 2 * MAX_REPAIR);
             let encoded = context.encode();
-            assert!(has_metric_value(&encoded, "served_total", answered));
+            assert!(has_metric_value(&encoded, "served_total", 2 * MAX_REPAIR));
+            assert!(has_metric_value(&encoded, "dropped_total", MAX_REPAIR));
         });
     }
 
