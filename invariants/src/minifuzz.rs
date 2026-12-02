@@ -93,6 +93,7 @@
 //! A sample is made without knowing the ranges that its bytes will be read into. A value drawn
 //! with `int_in_range` therefore takes the lowest value of its range often, but the highest
 //! often only if the range spans a power of two.
+//! [`Draw::int`](crate::draw::Draw::int) takes both often.
 
 use arbitrary::Unstructured;
 use commonware_formatting::{from_hex, hex};
@@ -764,6 +765,7 @@ pub fn test(s: impl FnMut(&mut arbitrary::Unstructured<'_>) -> Result<(), arbitr
 
 #[cfg(test)]
 mod tests {
+    use crate::draw::Draw as _;
     use arbitrary::{Arbitrary, Unstructured};
     use rstest::rstest;
     use std::{
@@ -1013,6 +1015,40 @@ mod tests {
         assert!(
             found.iter().all(|&found| found >= SEEDS * 3 / 4),
             "found with {found:?} of {SEEDS} seeds"
+        );
+    }
+
+    /// A value that must not be the highest of its range, which does not span a power of two.
+    ///
+    /// No run of bits makes `int_in_range` draw 65000 of `0..=65000`, and random bytes do once
+    /// in 65001 cases: what is measured is how often a value is the highest of its range.
+    #[test]
+    fn search_range_top() {
+        let found = found(64, |u| {
+            let _operation = u.int(0..=2u8)?;
+            assert_ne!(u.int(0..=65000u32)?, 65000);
+            Ok(())
+        });
+        assert!(
+            found >= SEEDS * 3 / 4,
+            "found with {found} of {SEEDS} seeds"
+        );
+    }
+
+    /// A signed value that must have an absolute value, which the lowest does not.
+    ///
+    /// What is measured is how often a value is the lowest of its range.
+    #[test]
+    fn search_signed_min() {
+        let found = found(64, |u| {
+            for _ in 0..4 {
+                assert!(u.int(i64::MIN..=i64::MAX)?.checked_abs().is_some());
+            }
+            Ok(())
+        });
+        assert!(
+            found >= SEEDS * 3 / 4,
+            "found with {found} of {SEEDS} seeds"
         );
     }
 
