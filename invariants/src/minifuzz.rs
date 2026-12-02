@@ -1052,6 +1052,150 @@ mod tests {
         );
     }
 
+    /// A length that must not be one of the sizes at which code goes another way.
+    ///
+    /// Random data draws 119 of `0..=1024` once in 1025 cases: what is measured is how soon a
+    /// value is one that its test says matters.
+    #[test]
+    fn search_marks() {
+        let found = found(16, |u| {
+            let _operation = u.choice(3)?;
+            assert_ne!(u.int_at(0..=1024usize, &[55, 64, 72, 119, 120])?, 119);
+            Ok(())
+        });
+        assert!(
+            found >= SEEDS * 3 / 4,
+            "found with {found} of {SEEDS} seeds"
+        );
+    }
+
+    /// A buffer that must not be read at its last position when it is as long as it gets.
+    ///
+    /// Random data makes the buffer that long about once in 10 cases and reads the last
+    /// position about as often: what is measured is whether two values that depend on each
+    /// other are both at an end.
+    #[test]
+    fn search_last_index() {
+        let found = found(64, |u| {
+            let len = u.int(1..=1000usize)?;
+            let at = u.index(len)?;
+            assert_ne!((len, at), (1000, 999));
+            Ok(())
+        });
+        assert!(
+            found >= SEEDS * 3 / 4,
+            "found with {found} of {SEEDS} seeds"
+        );
+    }
+
+    /// A buffer that must not be split to leave one item in its second part.
+    #[test]
+    fn search_split() {
+        let found = found(16, |u| {
+            let len = u.int(2..=1000usize)?;
+            assert_ne!(u.split(len)? + 1, len);
+            Ok(())
+        });
+        assert!(
+            found >= SEEDS * 3 / 4,
+            "found with {found} of {SEEDS} seeds"
+        );
+    }
+
+    /// A map that marks a removed key instead of forgetting it, and still finds it afterwards.
+    ///
+    /// It fails once a key is put in, removed and looked up, and random keys never recur: what
+    /// is measured is whether the keys of a sequence of operations do.
+    #[test]
+    fn search_recurring_keys() {
+        let found = found(64, |u| {
+            let mut keys: Vec<[u8; 32]> = Vec::new();
+            let mut map: Vec<([u8; 32], bool)> = Vec::new();
+            let mut model = HashSet::new();
+            for _ in 0..u.int(0..=16usize)? {
+                let key = u.recur(&keys, |u| u.arbitrary())?;
+                keys.push(key);
+                let entry = map.iter_mut().find(|entry| entry.0 == key);
+                match u.choice(3)? {
+                    0 => {
+                        match entry {
+                            Some(entry) => entry.1 = false,
+                            None => map.push((key, false)),
+                        }
+                        model.insert(key);
+                    }
+                    1 => {
+                        if let Some(entry) = entry {
+                            entry.1 = true;
+                        }
+                        model.remove(&key);
+                    }
+                    _ => assert_eq!(entry.is_some(), model.contains(&key)),
+                }
+            }
+            Ok(())
+        });
+        assert!(
+            found >= SEEDS * 3 / 4,
+            "found with {found} of {SEEDS} seeds"
+        );
+    }
+
+    /// A checksum that must not be fooled: it is the same for any message whose bytes are all
+    /// the same as for the empty one.
+    #[test]
+    fn search_shaped_bytes() {
+        let found = found(16, |u| {
+            let message = u.shaped_bytes(32)?;
+            let checksum = message
+                .windows(2)
+                .fold(0u8, |sum, pair| sum | (pair[0] ^ pair[1]));
+            assert!(checksum != 0 || message[0] == 0 || message[0] == u8::MAX);
+            Ok(())
+        });
+        assert!(
+            found >= SEEDS * 3 / 4,
+            "found with {found} of {SEEDS} seeds"
+        );
+    }
+
+    /// A batch of which all items but one must not be the same.
+    #[test]
+    fn search_items() {
+        let found = found(16, |u| {
+            let batch = u.items(8, |u| u.arbitrary::<u64>())?;
+            let same = batch.iter().filter(|&&item| item == batch[0]).count();
+            assert!(same != 1 && same != 7);
+            Ok(())
+        });
+        assert!(
+            found >= SEEDS * 3 / 4,
+            "found with {found} of {SEEDS} seeds"
+        );
+    }
+
+    #[derive(Arbitrary, Debug, PartialEq)]
+    struct Angle(u32);
+
+    impl crate::draw::Landmarks for Angle {
+        fn landmarks() -> Vec<Self> {
+            (0..8).map(|eighth| Self(eighth << 29)).collect()
+        }
+    }
+
+    /// An angle that must not be three quarters of a turn, which is one of its landmarks.
+    #[test]
+    fn search_special() {
+        let found = found(16, |u| {
+            assert_ne!(u.special::<Angle>()?, Angle(6 << 29));
+            Ok(())
+        });
+        assert!(
+            found >= SEEDS * 3 / 4,
+            "found with {found} of {SEEDS} seeds"
+        );
+    }
+
     /// One byte of those a test draws has to take one value: the first of a kilobyte, one in the
     /// middle, or the last.
     ///
