@@ -1177,7 +1177,7 @@ fn test_config_validation_before_startup() {
 
     let mut rounded = config().with_ring_size(3);
     rounded.validate();
-    assert_eq!(rounded.ring_size, 4);
+    assert_eq!(rounded.ring_size(), 4);
 
     // Rounding must not admit zero or exceed the configured ring-size limit.
     for size in [0, 32_769, u32::MAX] {

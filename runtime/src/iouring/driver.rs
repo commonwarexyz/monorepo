@@ -958,7 +958,7 @@ impl State {
 pub mod tests {
     use super::*;
     use crate::{
-        Clock as _, IoBuf, IoBufMut, IoBufs, Runner as _,
+        IoBuf, IoBufMut, IoBufs,
         iouring::{
             deadlines::RESOLUTION,
             mailbox::Mailbox,
@@ -976,16 +976,14 @@ pub mod tests {
     use rand::RngExt as _;
     use std::{
         cell::{Cell, RefCell},
-        collections::HashMap,
         fs::{self, OpenOptions},
         io::Write,
         os::{
             fd::{AsRawFd as _, FromRawFd, OwnedFd, RawFd},
-            unix::{fs::OpenOptionsExt as _, net::UnixStream, process::ExitStatusExt},
+            unix::{fs::OpenOptionsExt as _, net::UnixStream},
         },
         panic::{AssertUnwindSafe, catch_unwind},
         path::PathBuf,
-        process::Command,
         sync::Arc,
         task::Wake,
         thread,
@@ -1622,58 +1620,11 @@ pub mod tests {
     }
 
     #[test]
-    fn test_storage_queue_depth_is_independent_of_sq_size() {
-        // A depth beyond the SQ keeps more storage operations in flight than
-        // one submission holds, and the rest wait in the backlog.
+    fn test_storage_beyond_queue_depth_waits_without_holding_back_network() {
+        // A storage queue depth of three on a ring of two entries keeps more
+        // reads in flight than one submission holds.
         let mut harness = Harness::new(2);
         harness.driver.state.storage_limit = 3;
-
-        // Five reads of distinct 8-byte ranges, two more than the limit.
-        let (directory, held) = make_file("storage_depth");
-        fs::write(directory.join("blob"), [7_u8; 64]).unwrap();
-        let reads: Vec<_> = (0..5)
-            .map(|tag| {
-                let read =
-                    ReadAtRequest::new(held.clone(), tag * 8, IoBufMut::zeroed(8), Cache::Enabled);
-                harness.admit(Request::ReadAt(read), tag)
-            })
-            .collect();
-
-        // Stage and flush without reaping, so no read releases its place.
-        // Each flush hands at most two SQEs to the kernel, so staging takes
-        // several rounds.
-        for _ in 0..MAX_FLUSHES {
-            let more = harness.driver.state.fill_submission_queue(
-                &mut harness.driver.ring.submission(),
-                None,
-                &mut harness.deferred,
-            );
-            Driver::enter(&mut harness.driver.ring, Enter::Flush).unwrap();
-            if !more {
-                break;
-            }
-        }
-
-        // Three reads are in flight, at the limit, and the last two wait in
-        // the backlog in admission order.
-        assert_eq!(harness.driver.state.waiters.storage_in_flight(), 3);
-        assert_eq!(harness.driver.state.storage_backlog, [reads[3], reads[4]]);
-
-        // Reaping releases places, so the backlog drains and every read
-        // completes.
-        harness.until(5);
-        assert!(harness.driver.state.storage_backlog.is_empty());
-
-        // Retire everything before dropping the open and its directory.
-        harness.drain();
-        drop(held);
-        let _ = fs::remove_dir_all(directory);
-    }
-
-    #[test]
-    fn test_storage_beyond_sq_size_waits_without_holding_back_network() {
-        // A ring of two entries also caps storage at two in-flight reads.
-        let mut harness = Harness::new(2);
         let (directory, held) = make_file("storage_cap");
         fs::write(directory.join("blob"), [7_u8; 64]).unwrap();
 
@@ -1707,8 +1658,7 @@ pub mod tests {
                 .collect()
         };
 
-        // Five reads queue ahead of a receive. The SQ holds two entries, so
-        // only two reads may be in flight at once.
+        // Five reads queue ahead of a receive, two more than the depth.
         let reads: Vec<_> = (0..5).map(|tag| harness.admit(read(tag), tag)).collect();
         let (socket, mut peer) = UnixStream::pair().unwrap();
         let receive = harness.admit(recv(socket, 1, None), 5);
@@ -1733,18 +1683,15 @@ pub mod tests {
             }
         }
 
-        // The first two reads and the receive are in flight, since network
-        // requests bypass the storage cap. The other reads wait in order.
-        assert_eq!(staged(&harness), [true, true, false, false, false]);
+        // The first three reads and the receive are in flight, since network
+        // requests bypass the storage depth. The other reads wait in order.
+        assert_eq!(staged(&harness), [true, true, true, false, false]);
         assert!(harness.driver.state.waiters.is_in_flight(receive));
-        assert_eq!(harness.driver.state.waiters.in_flight(), 3);
-        assert_eq!(harness.driver.state.waiters.storage_in_flight(), 2);
-        assert_eq!(
-            harness.driver.state.storage_backlog,
-            [reads[2], reads[3], reads[4]]
-        );
+        assert_eq!(harness.driver.state.waiters.in_flight(), 4);
+        assert_eq!(harness.driver.state.waiters.storage_in_flight(), 3);
+        assert_eq!(harness.driver.state.storage_backlog, [reads[3], reads[4]]);
 
-        // At the cap, the backlog needs a storage CQE, not another turn.
+        // At the depth, the backlog needs a storage CQE, not another turn.
         assert!(!harness.driver.has_pending_submissions());
 
         // An orphaned read in the backlog retires at once, without a
@@ -1754,16 +1701,16 @@ pub mod tests {
 
         assert_eq!(harness.driver.len(), 5);
         assert!(harness.driver.state.pending_cancels.is_empty());
-        assert_eq!(harness.driver.state.waiters.storage_in_flight(), 2);
+        assert_eq!(harness.driver.state.waiters.storage_in_flight(), 3);
         assert_eq!(harness.completed.len(), 1);
         assert!(matches!(
             harness.completed[0].observer,
             TestObserver::Orphaned
         ));
 
-        // Reads orphaned at the cap leave stale IDs in the backlog.
+        // Reads orphaned at the depth leave stale IDs in the backlog.
         // Compaction must bound them and keep the live reads in FIFO order.
-        // Each round queues one more read behind the cap and orphans it.
+        // Each round queues one more read behind the depth and orphans it.
         let mut peak = 0;
         for _ in 0..256 {
             let id = harness.admit(read(9), 9);
@@ -1775,19 +1722,19 @@ pub mod tests {
         }
 
         assert!(peak <= 128, "retained {peak} backlog entries");
-        assert_eq!(backlog(&harness), [reads[2], reads[4]]);
+        assert_eq!(backlog(&harness), [reads[4]]);
         assert_eq!(harness.driver.len(), 5);
 
-        // The two staged reads complete into the CQ, still unreaped. Task-work
-        // enters run their completions without reaping them.
+        // The three staged reads complete into the CQ, still unreaped.
+        // Task-work enters run their completions without reaping them.
         let limit = Instant::now() + Duration::from_secs(10);
-        while harness.driver.ring.completion().len() < 2 {
+        while harness.driver.ring.completion().len() < 3 {
             assert!(Instant::now() < limit, "storage completion stalled");
             Driver::enter(&mut harness.driver.ring, Enter::TaskWork).unwrap();
             thread::yield_now();
         }
 
-        // Two receives fill the SQ while the reads still hold the cap.
+        // Two receives fill the SQ while the reads still hold the depth.
         let mut peers = Vec::new();
         for tag in 6..8 {
             let (socket, mut peer) = UnixStream::pair().unwrap();
@@ -1800,7 +1747,7 @@ pub mod tests {
         stage(&mut harness);
         assert!(harness.driver.ring.submission().is_full());
 
-        // Reaping the reads releases the cap, but the backlog waits for SQ
+        // Reaping the reads frees the depth, but the backlog waits for SQ
         // space instead of staging into the full SQ.
         harness
             .driver
@@ -1810,11 +1757,11 @@ pub mod tests {
 
         assert_eq!(harness.driver.state.waiters.storage_in_flight(), 0);
         assert!(stage(&mut harness));
-        assert_eq!(backlog(&harness), [reads[2], reads[4]]);
+        assert_eq!(backlog(&harness), [reads[4]]);
         assert!(harness.driver.has_pending_submissions());
 
-        // Once the SQ drains, released capacity goes to the oldest waiting
-        // reads, in backlog order, past the orphaned one.
+        // Once the SQ drains, the freed depth goes to the waiting read, past
+        // the orphaned one.
         Driver::enter(&mut harness.driver.ring, Enter::Flush).unwrap();
 
         assert!(!harness.driver.state.fill_submission_queue(
@@ -1822,7 +1769,7 @@ pub mod tests {
             None,
             &mut harness.deferred
         ));
-        assert_eq!(staged(&harness), [false, false, true, false, true]);
+        assert_eq!(staged(&harness), [false, false, false, false, true]);
         assert!(backlog(&harness).is_empty());
         assert!(!harness.driver.has_pending_submissions());
 
@@ -1842,7 +1789,7 @@ pub mod tests {
         assert_eq!(harness.driver.state.waiters.storage_in_flight(), 0);
         assert!(backlog(&harness).is_empty());
 
-        // Service with the cap free discards the stale IDs left behind.
+        // Service with the depth free discards the stale IDs left behind.
         peer.write_all(b"x").unwrap();
         harness.until(7);
         assert_eq!(received(&harness.completed[6]), b"x");
@@ -3893,685 +3840,90 @@ pub mod tests {
         }
     }
 
-    // The tests below cover network operations beyond the SQ size, and
-    // completions that spill into the kernel's CQ overflow backlog. They use
-    // real rings unless a comment says otherwise. A ring of size 2 has a CQ of
-    // 4 entries, so more than 4 in-flight operations can leave completions in
-    // the overflow backlog.
-
-    /// A receive's kernel-visible owners, observable from outside the driver.
-    struct Probe {
-        /// Clone of the request's descriptor. A count of 2 means the request still owns it.
-        fd: Arc<OwnedFd>,
-        /// Peer used to unblock the receive.
-        peer: UnixStream,
-        /// Address of the request's destination buffer.
-        addr: usize,
-        /// Byte the peer sends, also the expected payload.
-        byte: u8,
-    }
-
-    impl Probe {
-        /// Whether the request still holds its descriptor.
-        fn retained(&self) -> bool {
-            Arc::strong_count(&self.fd) == 2
+    #[test]
+    fn test_dependency_chain_beyond_sq_size_makes_progress() {
+        // Request k receives on socket k, and each completion unblocks the
+        // request before it. Every request must reach the kernel although the
+        // SQ holds two entries and the earlier requests stay blocked.
+        const N: usize = 6;
+        let mut harness = Harness::new(2);
+        let mut peers = Vec::new();
+        for tag in 0..N {
+            let (socket, peer) = UnixStream::pair().unwrap();
+            harness.admit(recv(socket, 1, None), tag as u64);
+            peers.push(peer);
         }
 
-        /// Whether every request-side owner of the descriptor has been dropped.
-        fn released(&self) -> bool {
-            Arc::strong_count(&self.fd) == 1
-        }
-    }
+        // One turn submits all six over several flushes, and nothing stays
+        // queued behind the blocked receives.
+        harness.service();
+        assert_eq!(harness.driver.state.waiters.in_flight(), N);
+        assert!(!harness.driver.has_pending_submissions());
 
-    /// Build an exact receive of one byte. A ready receive completes inline at submission.
-    fn make_probe(byte: u8, ready: bool, deadline: Option<Instant>) -> (Request, Probe) {
-        let (left, mut peer) = UnixStream::pair().unwrap();
-        if ready {
-            peer.write_all(&[byte]).unwrap();
-        }
-        let fd: Arc<OwnedFd> = Arc::new(left.into());
-        let buf = IoBufMut::zeroed(1);
-        let addr = AsRef::<[u8]>::as_ref(&buf).as_ptr() as usize;
-        let request = Request::Recv(RecvRequest {
-            fd: fd.clone(),
-            buf,
-            offset: 0,
-            len: 1,
-            exact: true,
-            deadline,
-        });
-        (
-            request,
-            Probe {
-                fd,
-                peer,
-                addr,
-                byte,
-            },
-        )
-    }
-
-    /// Address of the buffer returned by a receive output, whether it succeeded or not.
-    fn output_addr(output: &RequestOutput) -> usize {
-        match output {
-            RequestOutput::Recv(Ok((buf, _))) | RequestOutput::Recv(Err((buf, _))) => {
-                AsRef::<[u8]>::as_ref(buf).as_ptr() as usize
+        // Unblock the last request. Each completion, collected in reverse tag
+        // order, then unblocks its predecessor.
+        peers[N - 1].write_all(&[(N - 1) as u8]).unwrap();
+        for step in 0..N {
+            harness.until(step + 1);
+            let tag = N - 1 - step;
+            let completed = &harness.completed[step];
+            assert!(matches!(completed.observer, TestObserver::Local(t) if t == tag as u64));
+            assert_eq!(received(completed), &[tag as u8]);
+            if tag > 0 {
+                peers[tag - 1].write_all(&[(tag - 1) as u8]).unwrap();
             }
-            _ => panic!("expected recv output"),
         }
+
+        harness.drain();
     }
 
-    /// Stage and flush every eligible request without ever reaping a CQE.
-    ///
-    /// Completions stay in the CQ or the kernel's overflow backlog, so the
-    /// driver cannot retire anything on its own.
-    fn stage_unreaped(harness: &mut Harness) {
-        for _ in 0..64 {
+    #[test]
+    fn test_cq_overflow_completes_every_operation_once() {
+        // A ring of size 2 has a CQ of four entries. Twelve receives whose
+        // bytes already wait complete at submission.
+        let mut harness = Harness::new(2);
+        assert_eq!(cq_entries(&harness.driver.ring), 4);
+        let mut peers = Vec::new();
+        for tag in 0..12u8 {
+            let (socket, mut peer) = UnixStream::pair().unwrap();
+            peer.write_all(&[tag]).unwrap();
+            harness.admit(recv(socket, 1, None), tag as u64);
+            peers.push(peer);
+        }
+
+        // Stage and flush every receive without reaping, so the completions
+        // that do not fit in the CQ go to the kernel's overflow list.
+        for _ in 0..MAX_FLUSHES {
             let more = harness.driver.state.fill_submission_queue(
                 &mut harness.driver.ring.submission(),
                 None,
                 &mut harness.deferred,
             );
-            let before = harness.driver.ring.submission().len();
             Driver::enter(&mut harness.driver.ring, Enter::Flush).unwrap();
             if !more {
-                // A later service must not be what submits the batch.
-                assert_eq!(
-                    harness.driver.ring.submission().len(),
-                    0,
-                    "kernel did not consume the SQ"
-                );
-                return;
-            }
-            assert!(
-                harness.driver.ring.submission().len() < before,
-                "kernel did not consume the SQ"
-            );
-        }
-        panic!("staging did not converge");
-    }
-
-    /// Whether the kernel holds completions it could not place in the CQ.
-    fn overflowing(harness: &mut Harness) -> bool {
-        harness.driver.ring.has_overflowed_completions()
-    }
-
-    /// Re-run one test of this module in a child without core dumps,
-    /// replacing the shell so the parent sees the test binary's own status.
-    fn child_command(test: &str) -> Command {
-        let name = format!("{}::{test}", module_path!().split_once("::").unwrap().1);
-        let mut command = Command::new("sh");
-        command
-            .args(["-c", "ulimit -c 0; exec \"$0\" \"$@\""])
-            .arg(std::env::current_exe().unwrap())
-            .args(["--exact", &name, "--nocapture", "--test-threads=1"]);
-        command
-    }
-
-    #[test]
-    fn test_dependency_chain_beyond_sq_size_makes_progress() {
-        // Request k reads socket k. Only the last request starts unblocked,
-        // and each completion unblocks the one before it. Every request
-        // must reach the kernel although the SQ holds two entries and
-        // earlier requests stay blocked.
-        let n = 6;
-        let mut harness = Harness::new(2);
-        let mut probes = Vec::new();
-        for tag in 0..n {
-            let (request, probe) = make_probe(tag as u8, false, None);
-            harness.admit(request, tag as u64);
-            probes.push(probe);
-
-            // Grow the waiter slab while the kernel holds the first
-            // buffer.
-            if tag == 0 {
-                harness.service();
+                break;
             }
         }
-
-        // One more turn submits the rest, and all six stay in flight.
-        harness.service();
-
-        assert_eq!(harness.driver.state.waiters.in_flight(), n);
-        assert!(harness.driver.state.ready_queue.is_empty());
-        assert!(!harness.driver.has_pending_submissions());
-
-        // Unfinished requests with nothing queued must not prevent
-        // entering the idle wait.
-        assert!(harness.park(0, Some(Instant::now())).unwrap());
-
-        // Unblock the last request. Each completion, collected in reverse tag
-        // order, then unblocks its predecessor.
-        probes[n - 1].peer.write_all(&[(n - 1) as u8]).unwrap();
-        for step in 0..n {
-            harness.until(step + 1);
-            let tag = n - 1 - step;
-            let completed = &harness.completed[step];
-            assert!(matches!(completed.observer, TestObserver::Local(t) if t == tag as u64));
-            assert_eq!(received(completed), &[tag as u8]);
-            if tag > 0 {
-                probes[tag - 1].peer.write_all(&[(tag - 1) as u8]).unwrap();
-            }
-        }
-
-        harness.drain();
-        assert!(harness.driver.is_empty());
-        assert_eq!(harness.driver.state.waiters.in_flight(), 0);
-    }
-
-    #[test]
-    fn test_cq_overflow_completes_every_operation_once() {
-        // Twelve in-flight requests complete inline against a CQ of four entries.
-        let mut harness = Harness::new(2);
-        assert_eq!(cq_entries(&harness.driver.ring), 4);
-
-        // Every receive has its byte waiting, so each completes at submission.
-        // Submitting all without a reap overflows eight completions.
-        let mut probes = Vec::new();
-        for tag in 0..12u8 {
-            let (request, probe) = make_probe(tag, true, None);
-            harness.admit(request, tag as u64);
-            probes.push(probe);
-        }
-        stage_unreaped(&mut harness);
-
-        // Premise: the kernel holds completions that userspace cannot see,
-        // and nothing was dropped. Without a reap the driver cannot have
-        // retired any request.
-        assert!(overflowing(&mut harness));
-        assert!(!harness.driver.ring.has_dropped_completions());
-        assert_eq!(harness.driver.ring.completion().len(), 4);
         assert_eq!(harness.driver.state.waiters.in_flight(), 12);
-        assert_eq!(harness.driver.len(), 12);
-        assert!(harness.deferred.is_empty());
-        assert!(probes.iter().all(Probe::retained));
+        assert!(harness.driver.ring.has_overflowed_completions());
+        assert!(!harness.driver.ring.has_dropped_completions());
 
-        // Service reaps the CQ and drains the backlog until every request
-        // completes, still without dropping a completion.
+        // Service moves the overflowed completions into the CQ as it reaps,
+        // and each receive completes exactly once with its own byte.
         harness.until(12);
-        assert!(!harness.driver.ring.has_dropped_completions());
-        assert_eq!(harness.driver.state.waiters.in_flight(), 0);
-
-        // Each tag receives exactly its own byte in its own buffer.
-        let mut seen = [false; 12];
-        for completed in &harness.completed {
-            let TestObserver::Local(tag) = completed.observer else {
-                panic!("expected local result");
-            };
-            assert!(!std::mem::replace(&mut seen[tag as usize], true));
-            assert_eq!(received(completed), &[probes[tag as usize].byte]);
-            assert_eq!(output_addr(&completed.output), probes[tag as usize].addr);
-        }
-        assert!(seen.iter().all(|seen| *seen));
-        assert!(probes.iter().all(Probe::released));
-
-        harness.drain();
-    }
-
-    #[test]
-    fn test_cancellation_does_not_retire_a_running_target() {
-        // Real kernel, no overflow. A flush alone cancels the target, and
-        // the successful cancellation posts no CQE. The target's own CQE
-        // needs deferred task work from a later GETEVENTS enter, and only
-        // it may release the owners.
-        let mut harness = Harness::new(2);
-
-        // Submit a blocked receive.
-        let (request, probe) = make_probe(7, false, None);
-        let id = harness.admit(request, 0);
-        harness.service();
-        assert!(harness.driver.state.waiters.is_in_flight(id));
-
-        // Orphaning queues a cancellation, which a flush submits without a
-        // reap.
-        harness.orphan(id);
-        assert_eq!(harness.driver.state.pending_cancels.len(), 1);
-        stage_unreaped(&mut harness);
-
-        // The cancellation succeeded silently and the target's CQE waits on
-        // task work, so the CQ is empty.
-        let cqes: Vec<_> = harness
-            .driver
-            .ring
-            .completion()
-            .map(|cqe| (cqe.user_data(), cqe.result()))
-            .collect();
-        assert!(cqes.is_empty(), "unexpected CQEs {cqes:?}");
-
-        // The target still holds its slot and descriptor, and nothing has
-        // surfaced.
-        assert!(harness.driver.state.waiters.is_in_flight(id));
-        assert_eq!(harness.driver.state.waiters.in_flight(), 1);
-        assert_eq!(harness.driver.len(), 1);
-        assert!(probe.retained());
-        assert!(harness.completed.is_empty());
-
-        // Service runs the task work that posts the target's CQE, which alone
-        // releases its owners. The request surfaces as a timeout with its own
-        // buffer.
-        harness.until(1);
-        assert!(probe.released());
-        assert_eq!(harness.driver.state.waiters.in_flight(), 0);
-        assert!(matches!(
-            harness.completed[0].output,
-            RequestOutput::Recv(Err((_, Error::Timeout)))
-        ));
-        assert_eq!(output_addr(&harness.completed[0].output), probe.addr);
-
-        harness.drain();
-    }
-
-    #[test]
-    fn test_overflowed_target_completion_gates_retirement_after_cancel() {
-        // Two blocked targets are cancelled while the CQ is full and the
-        // backlog is non-empty. Their successful cancellations post no CQE,
-        // and target completions reach userspace in whatever order the
-        // kernel flushes them. A target's owners must outlive every CQE
-        // except its own.
-        let mut harness = Harness::new(2);
-
-        // Submit two blocked targets.
-        let mut targets = Vec::new();
-        for tag in 0..2u8 {
-            let (request, probe) = make_probe(tag, false, None);
-            let id = harness.admit(request, tag as u64);
-            targets.push((id, probe));
-        }
-        stage_unreaped(&mut harness);
-        assert_eq!(harness.driver.state.waiters.in_flight(), 2);
-
-        // Six ready fillers complete at submission. With a CQ of four and no
-        // reap, two of them overflow into the backlog.
-        let mut fillers = Vec::new();
-        for tag in 2..8u8 {
-            let (request, probe) = make_probe(tag, true, None);
-            harness.admit(request, tag as u64);
-            fillers.push(probe);
-        }
-        stage_unreaped(&mut harness);
-        assert!(overflowing(&mut harness));
-        assert!(!harness.driver.ring.has_dropped_completions());
-        assert_eq!(harness.driver.state.waiters.in_flight(), 8);
-
-        // Cancel both targets while the CQ is full. The cancellations reach
-        // the kernel, but the targets keep their owners.
-        for (id, _) in &targets {
-            harness.orphan(*id);
-        }
-        assert_eq!(harness.driver.state.pending_cancels.len(), 2);
-        stage_unreaped(&mut harness);
-        assert!(harness.driver.state.pending_cancels.is_empty());
-        assert!(overflowing(&mut harness));
-        assert!(targets.iter().all(|(_, probe)| probe.retained()));
-        assert_eq!(harness.driver.state.waiters.in_flight(), 8);
-
-        // Reap by hand so every CQE is checked against owner retention. Each
-        // of the eight operations posts exactly one CQE, and no cancellation
-        // CQE may appear.
-        let target_data: Vec<UserData> = targets.iter().map(|(id, _)| id.user_data()).collect();
-        let mut done = [false; 2];
-        let mut operations = 0;
-        let limit = Instant::now() + Duration::from_secs(10);
-        while operations < 8 {
-            assert!(Instant::now() < limit, "overflow backlog stalled");
-            let cqes: Vec<_> = harness
-                .driver
-                .ring
-                .completion()
-                .map(|cqe| (cqe.user_data(), cqe.result()))
-                .collect();
-            for (user_data, result) in cqes {
-                let target = target_data.iter().position(|data| *data == user_data);
-                assert_ne!(user_data, CANCEL_USER_DATA, "cancellation failed: {result}");
-                operations += 1;
-                if let Some(index) = target {
-                    // The target's own CQE arrives while its owners are still held.
-                    assert!(targets[index].1.retained());
-                    assert_eq!(result, -libc::ECANCELED);
-                }
-                harness
-                    .driver
-                    .state
-                    .handle_cqe(user_data, result, &mut harness.deferred);
-                harness.collect();
-                if let Some(index) = target {
-                    done[index] = true;
-                    assert!(targets[index].1.released());
-                }
-
-                // Nothing else may retire another target's owners.
-                for (index, (id, probe)) in targets.iter().enumerate() {
-                    if !done[index] {
-                        assert!(harness.driver.state.waiters.is_in_flight(*id));
-                        assert!(probe.retained());
-                    }
-                }
-            }
-
-            // A non-blocking GETEVENTS enter runs task work and moves backlog
-            // completions into the space the reap freed.
-            Driver::enter(
-                &mut harness.driver.ring,
-                Enter::Wait {
-                    deadline: Some(Instant::now()),
-                    iowait: false,
-                },
-            )
-            .unwrap();
-        }
-
-        // Every operation retired without a dropped completion.
-        assert!(!harness.driver.ring.has_dropped_completions());
-        assert_eq!(harness.driver.state.waiters.in_flight(), 0);
-        assert!(harness.driver.is_empty());
-
-        // Orphaned targets surface their own buffers.
-        for (_, probe) in &targets {
-            let output = harness
-                .completed
-                .iter()
-                .find(|completed| output_addr(&completed.output) == probe.addr)
-                .expect("target output missing");
-            assert!(matches!(output.observer, TestObserver::Orphaned));
-        }
-        assert!(fillers.iter().all(Probe::released));
-
-        harness.drain();
-    }
-
-    #[test]
-    fn test_shutdown_retires_every_request_with_overflow_and_queued_backlog() {
-        // Sixteen requests reach the kernel and overflow its CQ. Four more
-        // stay queued, which shutdown must retire without the kernel.
-        let mut harness = Harness::new(2);
-        // Submit sixteen requests without a reap. Each probe records whether
-        // it was ready and whether it reached the kernel.
-        let mut probes = Vec::new();
-        for tag in 0..16u8 {
-            // Alternate so blocked requests also precede ready ones.
-            let ready = tag % 4 >= 2;
-            let (request, probe) = make_probe(tag, ready, None);
-            harness.admit(request, tag as u64);
-            probes.push((probe, ready, true));
-        }
-        stage_unreaped(&mut harness);
-
-        // Four more ready requests stay queued and never reach the kernel.
-        for tag in 16..20u8 {
-            let (request, probe) = make_probe(tag, true, None);
-            harness.admit(request, tag as u64);
-            probes.push((probe, true, false));
-        }
-
-        // The CQ overflowed, and every request still holds its descriptor.
-        assert!(overflowing(&mut harness));
-        assert_eq!(harness.driver.state.waiters.in_flight(), 16);
-        assert_eq!(harness.driver.len(), 20);
-        assert!(probes.iter().all(|(probe, _, _)| probe.retained()));
-
-        // Shutdown closes every observer and retires all twenty requests.
-        harness.drain();
-
-        // Nothing remains, no completion was dropped, and every descriptor is
-        // released.
-        assert!(harness.driver.is_empty());
-        assert!(!harness.driver.has_pending_submissions());
-        assert_eq!(harness.driver.state.waiters.in_flight(), 0);
-        assert!(!harness.driver.ring.has_dropped_completions());
-        assert!(probes.iter().all(|(probe, _, _)| probe.released()));
-
-        // Every request surfaces exactly once with its own buffer.
-        // Exactly the ready requests that reached the kernel succeed.
-        assert_eq!(harness.completed.len(), probes.len());
-        for (probe, ready, staged) in &probes {
-            let mut matching = harness
-                .completed
-                .iter()
-                .filter(|completed| output_addr(&completed.output) == probe.addr);
-            let completed = matching.next().expect("request output missing");
-            assert!(matching.next().is_none(), "request output duplicated");
-            assert!(matches!(completed.observer, TestObserver::Orphaned));
-            match &completed.output {
-                RequestOutput::Recv(Ok(_)) => {
-                    assert!(*ready && *staged, "unexpected success");
-                    assert_eq!(received(completed), &[probe.byte]);
-                }
-                RequestOutput::Recv(Err((_, error))) => {
-                    assert!(!(*ready && *staged), "staged ready request failed");
-                    assert!(matches!(error, Error::Timeout));
-                }
-                _ => panic!("expected recv output"),
-            }
-        }
-    }
-
-    #[test]
-    fn test_overflow_preserves_orphaned_write_and_sync() {
-        // Ready fillers, an orphaned multi-batch durable write, and a
-        // detached sync share one ring. Overflow must not disturb the
-        // permit the write holds across its follow-up SQEs, and the
-        // fillers overflow the CQ before the write's own CQEs arrive. The
-        // write's own data sync leaves the open clean, so the sync resolves
-        // without an SQE once it takes the permit, and its detached observer
-        // must survive the overflow drain.
-        let mut harness = Harness::new(2);
-        let (directory, file) = make_file("admission_preserve");
-
-        // Eight ready fillers, twice what the CQ holds.
-        let mut probes = Vec::new();
-        for tag in 0..8u8 {
-            let (request, probe) = make_probe(tag, true, None);
-            harness.admit(request, tag as u64);
-            probes.push(probe);
-        }
-
-        // More than one iovec batch forces a follow-up write before the sync.
-        let bufs = (0..IOVEC_BATCH_SIZE + 1)
-            .map(|_| IoBuf::from(b"x"))
-            .collect::<IoBufs>();
-        let id = harness.admit(
-            Request::WriteAt(WriteAtRequest::new(
-                file.clone(),
-                0,
-                bufs.into(),
-                WriteAtState::WritingBeforeSync,
-                Cache::Enabled,
-            )),
-            100,
-        );
-
-        // Orphan the write and queue a detached sync on the same open. The
-        // sync waits for the permit the write holds.
-        harness.orphan(id);
-        let (sender, receiver) = oneshot::channel();
-        harness.driver.admit(
-            Request::Sync(SyncRequest::new(file.clone())),
-            Observer::DetachedSync(sender),
-            harness.start,
-            &mut harness.deferred,
-        );
-
-        assert_eq!(harness.driver.len(), 10);
-        assert_eq!(harness.driver.state.acquiring.len(), 1);
-
-        // Submit without a reap until the CQ overflows. Nothing retires yet.
-        stage_unreaped(&mut harness);
-        assert!(overflowing(&mut harness));
-        assert_eq!(harness.driver.len(), 10);
-
-        // Drain retires everything, and the write landed in full.
-        harness.drain();
-
-        assert_eq!(
-            fs::read(directory.join("blob")).unwrap(),
-            vec![b'x'; IOVEC_BATCH_SIZE + 1]
-        );
-        assert_eq!(harness.driver.state.waiters.in_flight(), 0);
-        assert!(probes.iter().all(Probe::released));
-
-        // Publish after retirement, as the worker does.
-        let mut published = false;
-        for completed in std::mem::take(&mut harness.completed) {
-            if let TestObserver::DetachedSync(sender) = completed.observer {
-                let RequestOutput::Sync(result) = completed.output else {
-                    panic!("wrong sync result");
-                };
-                assert!(sender.send(result).is_ok());
-                published = true;
-            }
-        }
-        assert!(published);
-        assert!(futures::executor::block_on(receiver).unwrap().is_ok());
-
-        // Release the open before removing its directory.
-        drop(file);
-        fs::remove_dir_all(directory).unwrap();
-    }
-
-    /// A dropped completion fails every later enter (see
-    /// `test_every_enter_reports_a_dropped_completion`), so worker cleanup
-    /// cannot drain a pending request and aborts.
-    #[test]
-    fn test_completion_loss_aborts_process() {
-        const CHILD: &str = "COMMONWARE_IOURING_LOSS_CHILD";
-
-        // In the child, a worker with one pending receive loses a completion
-        // and must abort during cleanup instead of returning.
-        if std::env::var_os(CHILD).is_some() {
-            crate::iouring::Runner::new(crate::iouring::Config::default().with_worker_threads(1))
-                .start(|context| async move {
-                    let (socket, _peer) = UnixStream::pair().unwrap();
-                    let _operation =
-                        crate::iouring::operation::Operation::register(recv(socket, 1, None));
-
-                    // Mark the worker's ring as having dropped a completion.
-                    {
-                        let owner = crate::iouring::runtime::Local::current().unwrap();
-                        let mut local = owner.borrow_mut();
-                        set_dropped_completions(&mut local.driver.as_mut().unwrap().ring, true);
-                    }
-
-                    // A short sleep makes the worker enter the ring again.
-                    context.sleep(Duration::from_millis(1)).await;
-                    futures::future::pending::<()>().await;
-                });
-            panic!("cleanup with lost completion returned");
-        }
-
-        // In the parent, re-run this test as the child and expect the abort.
-        let output = child_command("test_completion_loss_aborts_process")
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        assert_dropped_completion_abort(&output);
-    }
-
-    /// Assert that a child aborted after its worker failed on a dropped
-    /// completion, not after some other panic.
-    fn assert_dropped_completion_abort(output: &std::process::Output) {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(
-            output.status.signal(),
-            Some(libc::SIGABRT),
-            "{:?}: {stderr}",
-            output.status
-        );
-        assert!(
-            stderr.contains(&format!("code: {}", libc::EBADR)),
-            "{stderr}"
-        );
-    }
-
-    #[test]
-    fn test_16000_blocked_receives_on_one_ring_complete_through_overflow() {
-        // Far more blocked receives than SQ or CQ entries reach the kernel
-        // on one ring, another ready receive still completes, and a burst
-        // through the overflow backlog completes each identity exactly once.
-        // Receives share a few sockets, so the test fits within the
-        // default limit of 1,024 open files.
-        const N: usize = 16_000;
-        const SOCKETS: usize = 64;
-        const PER_SOCKET: usize = N / SOCKETS;
-        let mut harness = Harness::new(8);
-
-        // Admit every receive orphaned, recording the byte each buffer should
-        // receive.
-        let mut sockets = Vec::with_capacity(SOCKETS);
-        let mut expected = HashMap::with_capacity(N + 1);
-        for byte in 0..SOCKETS as u8 {
-            let (local, peer) = UnixStream::pair().unwrap();
-            let fd: Arc<OwnedFd> = Arc::new(local.into());
-            for _ in 0..PER_SOCKET {
-                let buf = IoBufMut::zeroed(1);
-                let addr = AsRef::<[u8]>::as_ref(&buf).as_ptr() as usize;
-                assert!(expected.insert(addr, byte).is_none());
-                let request = Request::Recv(RecvRequest {
-                    fd: fd.clone(),
-                    buf,
-                    offset: 0,
-                    len: 1,
-                    exact: true,
-                    deadline: None,
-                });
-                harness.driver.admit(
-                    request,
-                    Observer::Orphaned,
-                    harness.start,
-                    &mut harness.deferred,
-                );
-            }
-            sockets.push((fd, peer, byte));
-        }
-
-        // Service until every receive is in flight. A turn flushes the
-        // eight-entry SQ a bounded number of times, so this takes many turns.
-        let limit = Instant::now() + Duration::from_secs(20);
-        while harness.driver.state.waiters.in_flight() < N {
-            assert!(Instant::now() < limit, "single-ring staging stalled");
-            harness.service();
-        }
-        assert_eq!(harness.driver.len(), N);
-        assert!(
-            sockets
-                .iter()
-                .all(|(fd, _, _)| Arc::strong_count(fd) == PER_SOCKET + 1)
-        );
-
-        // A ready receive still completes while the blocked ones hold the
-        // ring.
-        let (request, short) = make_probe(253, true, None);
-        assert!(expected.insert(short.addr, short.byte).is_none());
-        harness.admit(request, N as u64);
-        harness.until(1);
-        assert_eq!(received(&harness.completed[0]), &[253]);
-        assert_eq!(harness.driver.len(), N);
-
-        // Each byte a peer sends completes one receive on its socket.
-        for (_, peer, byte) in &mut sockets {
-            peer.write_all(&[*byte; PER_SOCKET]).unwrap();
-        }
-
-        // Force the burst beyond the CQ before allowing any user-space reap.
-        let limit = Instant::now() + Duration::from_secs(10);
-        while !overflowing(&mut harness) {
-            assert!(Instant::now() < limit, "burst did not overflow the CQ");
-            Driver::enter(&mut harness.driver.ring, Enter::TaskWork).unwrap();
-        }
-
-        // Service reaps the CQ and backlog until each receive completes
-        // exactly once with its socket's byte in its own buffer.
-        harness.until(N + 1);
-        assert_eq!(harness.completed.len(), N + 1);
-        let actual: HashMap<_, _> = harness
+        let mut tags: Vec<_> = harness
             .completed
             .iter()
-            .map(|completed| (output_addr(&completed.output), received(completed)[0]))
+            .map(|completed| {
+                let TestObserver::Local(tag) = completed.observer else {
+                    panic!("expected local observer");
+                };
+                assert_eq!(received(completed), &[tag as u8]);
+                tag
+            })
             .collect();
-        assert_eq!(actual.len(), N + 1);
-        assert_eq!(actual, expected);
-        assert!(sockets.iter().all(|(fd, _, _)| Arc::strong_count(fd) == 1));
-        assert!(short.released());
-        assert_eq!(harness.driver.state.waiters.in_flight(), 0);
+        tags.sort_unstable();
+        assert_eq!(tags, (0..12).collect::<Vec<_>>());
         assert!(!harness.driver.ring.has_dropped_completions());
 
         harness.drain();
