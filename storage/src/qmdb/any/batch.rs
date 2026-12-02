@@ -151,8 +151,8 @@ impl<V> Slot<V> {
 
 /// Unresolved read slot paired with its original key.
 ///
-/// Implements [`Borrow<K>`] so slices of pending reads pass directly to database batch-read
-/// methods without collecting key references into a temporary vector.
+/// Implements [`Borrow<K>`] so a slice of pending reads can be passed to database batch-read
+/// methods as their keys.
 pub(crate) struct PendingRead<'a, K> {
     pub(crate) slot: usize,
     pub(crate) key: &'a K,
