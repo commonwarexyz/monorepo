@@ -1995,7 +1995,8 @@ where
     /// observes the completion, [`Self::try_dispatch_blocks`] will not
     /// dispatch at or above the lowest height a pending batch wrote. This
     /// preserves the durability barrier described there without blocking the
-    /// mailbox on a sync like [`Self::sync_finalized`].
+    /// mailbox on a sync like [`Self::sync_finalized`]. The next write to the
+    /// finalized stores waits for this sync to finish.
     ///
     /// Like [`Self::sync_finalized`], this must be called within the same
     /// `select_loop!` arm as the writes it covers, before yielding back to the
@@ -2643,7 +2644,7 @@ where
 
     /// Prunes finalized blocks below `height` and finalization certificates below the lower of
     /// `height` and the newest finalization at or below the processed height.
-    async fn prune_finalized_archives(self: Box<Self>, height: Height) -> Box<Self> {
+    async fn prune_finalized_archives(mut self: Box<Self>, height: Height) -> Box<Self> {
         // The newest finalization at or below the processed height stays queryable by height after
         // its block is pruned. Restart reads its round through [`Self::derive_cutoff`] to seed the
         // witnessed round and to raise the persisted round floor when it is missing or lower.

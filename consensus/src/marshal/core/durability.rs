@@ -2,20 +2,16 @@
 //! awaiting durable syncs, and the gate that defers application dispatch
 //! until finalized-archive writes are durable.
 //!
-//! A marshal write starts its fsync eagerly: the archive spawns the sync and returns a
-//! [`Handle`] that only observes completion. The storage layer already makes those handles
-//! safe to share and drop: every observer of a sync sees the same result, later operations
-//! on the same store wait for (and re-surface the failure of) an in-flight sync, and a
-//! duplicate put returns a handle that still covers the original write. What remains for
-//! marshal is the failure policy: a sync failure is fatal to local storage state and must
-//! never become a recoverable verdict.
+//! The archive starts the data sync before returning its completion handle. Marshal can share
+//! that completion between the dispatch gate and a later writer. A sync failure is fatal to
+//! local storage state.
 
 use crate::types::{Height, Round};
-use commonware_runtime::{Error, Handle};
+use commonware_runtime::Error;
 use std::{collections::BTreeMap, future::Future};
 use tracing::debug;
 
-/// Applies marshal's fatal policy when awaiting a durable-sync [`Handle`].
+/// Applies marshal's failure policy to a sync completion.
 pub(crate) trait Durable {
     /// Resolves `true` once the sync is durable. A real sync failure panics (annotated
     /// with `name` and `round`) rather than resolving: converting it into a `false`
@@ -26,7 +22,7 @@ pub(crate) trait Durable {
     fn durable(self, round: Round, name: &'static str) -> impl Future<Output = bool> + Send;
 }
 
-impl Durable for Handle<()> {
+impl<F: Future<Output = Result<(), Error>> + Send> Durable for F {
     #[tracing::instrument(
         name = "marshal.durable",
         level = "info",
@@ -111,7 +107,7 @@ impl DispatchGate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_runtime::{Runner as _, deterministic};
+    use commonware_runtime::{Handle, Runner as _, deterministic};
 
     #[test]
     fn test_durable_resolves_true_on_success() {
