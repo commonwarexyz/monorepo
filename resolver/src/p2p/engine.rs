@@ -137,6 +137,9 @@ where
     /// The actor will handle:
     /// - Fetching data from other peers and notifying the `Consumer`
     /// - Serving data to other peers by requesting it from the `Producer`
+    ///
+    /// If the sender accepts a fetch request addressed to one peer, it must include that peer in
+    /// the submission. The resolver accepts a response to that request only from that peer.
     pub fn start<NetS: Sender<PublicKey = P>, NetR: Receiver<PublicKey = P>>(
         mut self,
         network: (NetS, NetR),

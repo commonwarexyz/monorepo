@@ -35,8 +35,8 @@ enum Waiter {
     Ready,
     /// Scan no earlier than the deadline.
     Until(SystemTime),
-    /// The last scan failed at the clock ceiling with nothing later to wait for. Stay idle until
-    /// an external change makes the fetcher [Waiter::Ready].
+    /// The last scan found no time at which another scan can succeed. Stay idle until an
+    /// external change makes the fetcher [Waiter::Ready].
     Parked,
 }
 
@@ -241,8 +241,8 @@ where
     /// Next sequence number for pending requests.
     pending_sequence: u64,
 
-    /// If no peers are ready to handle a request (all filtered out or send failed), the waiter is set
-    /// to the next time to try the request.
+    /// When the next scan may run. A scan that sends nothing sets it, and a change to the queue
+    /// or the peers resets it to [Waiter::Ready].
     waiter: Waiter,
 
     /// Delay before retrying an unresolved fetch or a failed send.
@@ -389,7 +389,9 @@ where
     ///
     /// A call tries each peer at most once: a peer that is rate-limited or fails a send is
     /// skipped for every later key. A call that sends nothing makes at most one check and one
-    /// submission per peer, whatever the number of due keys.
+    /// submission per peer, whatever the number of due keys. A failed submission counts against
+    /// the peer, not the key, so a sender that rejects by message content can keep later keys
+    /// from reaching that peer.
     ///
     /// If no send succeeds, schedules the next scan for the earliest future key deadline,
     /// peer quota refill, or retry after a failed submission. A zero `retry_delay` uses 1ms
@@ -404,7 +406,7 @@ where
         // Track independent retry opportunities. Without a future deadline, rate-limited peer,
         // or failed submission, the queue waits for an external change.
         let now = self.context.current();
-        let mut next_deadline = SystemTime::limit();
+        let mut next_deadline: Option<SystemTime> = None;
         let mut failed_submission = false;
 
         // Detach the queue to leave skipped entries untouched and remove only the sent key.
@@ -416,7 +418,7 @@ where
             // wakeup and keep scanning: fresh keys precede retries, so later keys
             // may already be due.
             if *deadline > now {
-                next_deadline = next_deadline.min(*deadline);
+                next_deadline = Some(next_deadline.map_or(*deadline, |next| next.min(*deadline)));
                 continue;
             }
 
@@ -444,7 +446,8 @@ where
                     Ok(checked) => checked,
                     Err(not_until) => {
                         // Peer is rate-limited, track earliest retry time
-                        next_deadline = next_deadline.min(not_until);
+                        next_deadline =
+                            Some(next_deadline.map_or(not_until, |next| next.min(not_until)));
                         continue;
                     }
                 };
@@ -496,14 +499,18 @@ where
             } else {
                 self.retry_delay
             };
-            next_deadline = next_deadline.min(self.context.current().saturating_add_ext(delay));
+            let retry = self.context.current().saturating_add_ext(delay);
+            next_deadline = Some(next_deadline.map_or(retry, |next| next.min(retry)));
         }
-        // Time cannot advance past the ceiling, so a scan that fails there would be retried
-        // at once forever. Park until an external change clears the waiter.
-        self.waiter = if next_deadline == SystemTime::limit() && now >= SystemTime::limit() {
-            Waiter::Parked
-        } else {
-            Waiter::Until(next_deadline)
+
+        // Without a wake time, wait for an external change. Also park when the scan started at
+        // the clock limit and the only wake time is the limit: that time is already due and the
+        // clock cannot pass it, so the engine would scan again at once.
+        self.waiter = match next_deadline {
+            Some(deadline) if deadline < SystemTime::limit() || now < SystemTime::limit() => {
+                Waiter::Until(deadline)
+            }
+            _ => Waiter::Parked,
         };
     }
 
@@ -1886,11 +1893,9 @@ mod tests {
             fetcher.add_targets(MockKey(1), [blocked_peer.clone()]);
             fetcher.fetch(&mut sender);
 
-            // Waiter should be set to far future (no eligible peers at all)
-            let Waiter::Until(waiter_time) = fetcher.waiter else {
-                panic!("expected a deadline");
-            };
-            assert!(waiter_time > context.current() + Duration::from_secs(1000));
+            // No peer is eligible, so the fetcher parks without a deadline
+            assert!(matches!(fetcher.waiter, Waiter::Parked));
+            assert_eq!(fetcher.get_pending_deadline(), None);
 
             // Add targets should clear the waiter
             fetcher.add_targets(MockKey(1), [peer1]);
@@ -2143,7 +2148,7 @@ mod tests {
                 assert_eq!(fetcher.len_pending(), 1);
                 assert_eq!(fetcher.get_pending_deadline(), expected);
 
-                // Only a scan that fails at the ceiling parks the queue. A retry scheduled for the
+                // A scan that fails at the ceiling parks the queue. A retry scheduled for the
                 // ceiling from an earlier time stays an ordinary due deadline, and an external
                 // change wakes a parked queue.
                 assert_eq!(matches!(fetcher.waiter, Waiter::Parked), expected.is_none());
@@ -2533,11 +2538,9 @@ mod tests {
             assert_eq!(fetcher.len_pending(), 1);
             assert_eq!(fetcher.len_active(), 0);
 
-            // Waiter should be set to far future (no eligible peers at all)
-            let Waiter::Until(waiter_time) = fetcher.waiter else {
-                panic!("expected a deadline");
-            };
-            assert!(waiter_time > context.current() + Duration::from_secs(1000));
+            // No peer is eligible, so the fetcher parks without a deadline
+            assert!(matches!(fetcher.waiter, Waiter::Parked));
+            assert_eq!(fetcher.get_pending_deadline(), None);
         });
     }
 
