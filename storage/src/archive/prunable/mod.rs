@@ -768,7 +768,7 @@ mod tests {
     }
 
     #[test_traced]
-    fn test_put_start_sync_after_prune_drops_pruned_sync_requests() {
+    fn test_put_start_sync_after_prune() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let pending = PendingSyncs::default();
@@ -790,8 +790,7 @@ mod tests {
 
             let archive = archive.prune(2).await.expect("Failed to prune");
 
-            // If pruning left section 1 in the retained sync-request set, these calls would trip
-            // the journal's prune guard.
+            // Both syncs must succeed without requesting the pruned section again.
             let (archive, second) = archive
                 .put_start_sync(2, test_key("bbb"), &20)
                 .await
@@ -1656,6 +1655,191 @@ mod tests {
             // generation and surfaces the failure as a metadata error.
             fail_pending_syncs(&pending);
             assert!(matches!(archive.sync().await, Err(Error::Metadata(_))));
+        });
+    }
+
+    #[test_traced]
+    fn test_start_sync_retires_completed_sections_under_overlap() {
+        deterministic::Runner::default().start(|context| async move {
+            let pending = PendingSyncs::default();
+            let delayed = DelayedSyncContext {
+                inner: context.child("delayed"),
+                pending: pending.clone(),
+            };
+            let cfg = test_config("overlap", NZU64!(1), FourCap);
+            let mut archive = Archive::init(delayed.child("archive"), cfg.clone())
+                .await
+                .unwrap();
+            let mut previous = None;
+            for index in 0..16 {
+                let older = pending.lock().len();
+                let sync;
+                (archive, sync) = archive
+                    .put_start_sync(index, U64::new(index), &10)
+                    .await
+                    .unwrap();
+                release_next_pending_syncs(&pending, older);
+                if let Some(handle) = previous.replace(sync) {
+                    handle.await.unwrap();
+                }
+            }
+            let metrics = context.encode();
+            assert!(has_metric_value(
+                &metrics,
+                "oversized_index_synced_total",
+                16
+            ));
+            assert!(has_metric_value(
+                &metrics,
+                "oversized_values_synced_total",
+                16
+            ));
+
+            // Reopen the marker store with the last section's data sync still held.
+            drop(previous);
+            drop(archive);
+            let markers = Metadata::<_, U64, u64>::init(
+                context.child("markers"),
+                metadata::Config {
+                    partition: cfg.metadata_partition,
+                    codec_config: (),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(markers.get(&U64::new(0)), Some(&1));
+            assert_eq!(markers.get(&U64::new(15)), None);
+        });
+    }
+
+    #[test_traced]
+    fn test_start_sync_observes_dropped_batch_failure_before_submission() {
+        deterministic::Runner::default().start(|context| async move {
+            let pending = PendingSyncs::default();
+            let delayed = DelayedSyncContext {
+                inner: context,
+                pending: pending.clone(),
+            };
+            let archive = Archive::init(
+                delayed.child("archive"),
+                test_config("dropped", NZU64!(1), FourCap),
+            )
+            .await
+            .unwrap();
+            let (archive, first) = archive.put_start_sync(0, U64::new(0), &10).await.unwrap();
+            drop(first);
+            fail_pending_syncs(&pending);
+            let starts = pending.starts();
+            assert!(matches!(
+                archive.put_start_sync(1, U64::new(1), &20).await,
+                Err(Error::Journal(JournalError::Runtime(RError::Io(_))))
+            ));
+            assert_eq!(pending.starts(), starts);
+        });
+    }
+
+    #[test_traced]
+    fn test_start_sync_reports_later_failure_while_first_batch_is_held() {
+        deterministic::Runner::default().start(|context| async move {
+            let pending = PendingSyncs::default();
+            let delayed = DelayedSyncContext {
+                inner: context,
+                pending: pending.clone(),
+            };
+            let archive = Archive::init(
+                delayed.child("archive"),
+                test_config("held", NZU64!(1), FourCap),
+            )
+            .await
+            .unwrap();
+            let (archive, _first) = archive.put_start_sync(0, U64::new(0), &10).await.unwrap();
+            let (_archive, mut second) = archive.put_start_sync(1, U64::new(1), &20).await.unwrap();
+            pending
+                .lock()
+                .remove(2)
+                .release
+                .send(Err(RError::WriteFailed))
+                .unwrap();
+            assert!(matches!(
+                futures::poll!(&mut second),
+                std::task::Poll::Ready(Err(RError::WriteFailed))
+            ));
+        });
+    }
+
+    #[test_traced]
+    fn test_blocking_sync_checks_marker_after_all_covered_data() {
+        deterministic::Runner::default().start(|context| async move {
+            let pending = PendingSyncs::default();
+            let delayed = DelayedSyncContext {
+                inner: context,
+                pending: pending.clone(),
+            };
+            let archive = Archive::init(
+                delayed.child("archive"),
+                test_config("late-marker", NZU64!(1), FourCap),
+            )
+            .await
+            .unwrap();
+            let (archive, first) = archive.put_start_sync(0, U64::new(0), &10).await.unwrap();
+            release_pending_syncs(&pending);
+            first.await.unwrap();
+            let (archive, _held) = archive.put_start_sync(1, U64::new(1), &20).await.unwrap();
+            let archive = archive.put(2, U64::new(2), &30).await.unwrap();
+            let mut sync = std::pin::pin!(archive.sync());
+            assert!(futures::poll!(&mut sync).is_pending());
+            // Section 1's data and section 0's marker precede section 2's data.
+            for op in pending.lock().drain(3..) {
+                op.release.send(Ok(())).unwrap();
+            }
+            assert!(futures::poll!(&mut sync).is_pending());
+            pending
+                .lock()
+                .remove(2)
+                .release
+                .send(Err(RError::WriteFailed))
+                .unwrap();
+            release_pending_syncs(&pending);
+            assert!(matches!(
+                sync.await,
+                Err(Error::Metadata(metadata::Error::Runtime(
+                    RError::WriteFailed
+                )))
+            ));
+        });
+    }
+
+    #[test_traced]
+    fn test_start_sync_observes_marker_failure_at_data_completion() {
+        deterministic::Runner::default().start(|context| async move {
+            let pending = PendingSyncs::default();
+            let delayed = DelayedSyncContext {
+                inner: context,
+                pending: pending.clone(),
+            };
+            let cfg = test_config("marker-failure", NZU64!(1), FourCap);
+            let archive = Archive::init(delayed.child("archive"), cfg).await.unwrap();
+            let (archive, first) = archive
+                .put_start_sync(0, test_key("zero"), &10)
+                .await
+                .unwrap();
+            release_pending_syncs(&pending);
+            first.await.unwrap();
+
+            let (_archive, second) = archive
+                .put_start_sync(1, test_key("one"), &20)
+                .await
+                .unwrap();
+            // The index and value syncs start before the marker for the closed section.
+            assert_eq!(pending.lock().len(), 3);
+            pending
+                .lock()
+                .remove(2)
+                .release
+                .send(Err(RError::WriteFailed))
+                .unwrap();
+            release_pending_syncs(&pending);
+            assert!(matches!(second.await, Err(RError::WriteFailed)));
         });
     }
 

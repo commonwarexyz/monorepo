@@ -1,9 +1,9 @@
 use super::{Config, Translator};
 use crate::{
-    Context,
+    Context, SyncCompletion,
     archive::{Error, Identifier},
     journal::segmented::oversized::{
-        Config as OversizedConfig, Oversized, Record as OversizedRecord,
+        Config as OversizedConfig, Oversized, Record as OversizedRecord, TrackedSync,
     },
     rmap::RMap,
 };
@@ -12,7 +12,8 @@ use commonware_runtime::{
     BufMut, Handle,
     telemetry::metrics::{Counter, Gauge, GaugeExt, MetricsExt as _},
 };
-use commonware_utils::{Array, handles::Table};
+use commonware_utils::{Array, futures::try_join_all, handles::Table};
+use futures::FutureExt;
 use std::collections::{BTreeMap, BTreeSet};
 use tracing::debug;
 
@@ -293,21 +294,11 @@ struct Inner<T: Translator, E: Context, K: Array, V: CodecShared> {
     /// Combined index + value storage with crash recovery.
     oversized: Oversized<E, Record<K>, V>,
 
-    /// Sections with writes not yet included in any sync request. Moved into `requested` when a
-    /// sync is requested; the `syncs` metric counts only this set, so each section of writes is
-    /// counted once per request.
+    /// Sections written since the last sync request.
     pending: BTreeSet<u64>,
 
-    /// Sections included in a sync request by [crate::archive::Archive::start_sync], retained
-    /// until a full sync completes.
-    ///
-    /// Retention is load-bearing: a [crate::archive::Archive::start_sync] handle must cover
-    /// every previously accepted write, even when the call itself wrote nothing (e.g. a
-    /// duplicate put). Re-requesting these sections makes their buffers return the in-flight
-    /// sync's handle (a completed sync resolves immediately; no new I/O is issued). Pruned
-    /// sections must be removed from this set, or a later request would trip the journal's
-    /// prune guard.
-    requested: BTreeSet<u64>,
+    /// Data batches that a later sync must still cover.
+    outstanding: Vec<SyncCompletion>,
 
     /// Oldest allowed section to read from. Updated when `prune` is called.
     oldest_allowed: Option<u64>,
@@ -449,7 +440,7 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
             items_per_section,
             oversized,
             pending: BTreeSet::new(),
-            requested: BTreeSet::new(),
+            outstanding: Vec::new(),
             oldest_allowed: None,
             translator,
             keys,
@@ -611,7 +602,6 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
 
         // Discard synchronization state owned by pruned sections.
         self.pending = self.pending.split_off(&min);
-        self.requested = self.requested.split_off(&min);
 
         // Drop the pruned sections and retire their records from the key table. Each handle is
         // found by the hash of the translated key its section holds, so nothing is read.
@@ -657,36 +647,35 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
         }
     }
 
-    /// See [crate::archive::Archive::sync].
-    async fn sync(mut self: Box<Self>) -> Result<Box<Self>, Error> {
-        // Include each section once in the sync metric and retain prior pipelined requests until
-        // this blocking call observes their completion.
-        self.syncs.inc_by(self.pending.len() as u64);
-        let active = self.pending.clone();
-        self.requested.append(&mut self.pending);
-        self.oversized = self
-            .oversized
-            .sync_tracked(&self.requested, &active)
-            .await?;
-        self.requested.clear();
-        Ok(self)
-    }
+    /// Submit newly dirty sections and return a sync covering every accepted write.
+    async fn start_sync(mut self: Box<Self>) -> Result<(Box<Self>, TrackedSync), Error> {
+        for i in (0..self.outstanding.len()).rev() {
+            if let Some(result) = (&mut self.outstanding[i]).now_or_never() {
+                result.map_err(crate::journal::Error::Runtime)?;
+                drop(self.outstanding.swap_remove(i));
+            }
+        }
 
-    /// See [crate::archive::Archive::start_sync].
-    async fn start_sync(mut self: Box<Self>) -> Result<(Box<Self>, Handle<()>), Error> {
-        // Update metrics
-        self.syncs.inc_by(self.pending.len() as u64);
-
-        // Retain requested sections until a blocking sync observes their outstanding work.
-        let active = self.pending.clone();
-        self.requested.append(&mut self.pending);
-
-        let handle;
-        (self.oversized, handle) = self
-            .oversized
-            .start_sync_tracked(&self.requested, &active)
-            .await?;
-        Ok((self, handle))
+        let dirty = std::mem::take(&mut self.pending);
+        self.syncs.inc_by(dirty.len() as u64);
+        let mut sync;
+        (self.oversized, sync) = self.oversized.start_sync_tracked(&dirty).await?;
+        if !dirty.is_empty() {
+            self.outstanding.push(sync.data.clone());
+        }
+        // The journal's section barriers keep their original batch. Only the caller waits for
+        // all outstanding data, including when this request had no new writes.
+        match self.outstanding.as_slice() {
+            [] => {}
+            [only] => sync.data = only.clone(),
+            batches => {
+                let batches = batches.to_vec();
+                sync.data = async move { try_join_all(batches).await.map(|_| ()) }
+                    .boxed()
+                    .shared();
+            }
+        }
+        Ok((self, sync))
     }
 
     /// See [crate::archive::Archive::next_gap].
@@ -833,15 +822,16 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> crate::archive::Archiv
         self.0.has(identifier).await
     }
 
-    async fn sync(mut self) -> Result<Self, Error> {
-        self.0 = self.0.sync().await?;
-        Ok(self)
+    async fn sync(self) -> Result<Self, Error> {
+        let (mut archive, sync) = self.0.start_sync().await?;
+        archive.oversized = archive.oversized.finish_sync(sync).await?;
+        archive.outstanding.clear();
+        Ok(Self(archive))
     }
 
-    async fn start_sync(mut self) -> Result<(Self, Handle<()>), Error> {
-        let handle;
-        (self.0, handle) = self.0.start_sync().await?;
-        Ok((self, handle))
+    async fn start_sync(self) -> Result<(Self, Handle<()>), Error> {
+        let (archive, sync) = self.0.start_sync().await?;
+        Ok((Self(archive), sync.into_handle()))
     }
 
     fn next_gap(&self, index: u64) -> (Option<u64>, Option<u64>) {

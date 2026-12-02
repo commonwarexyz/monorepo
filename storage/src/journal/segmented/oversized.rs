@@ -113,6 +113,27 @@ pub struct Config<C> {
     pub codec_config: C,
 }
 
+/// Joint data durability and the recovery marker in flight when the sync started.
+pub(crate) struct TrackedSync {
+    /// Completes when both index and value data covered by this sync are durable.
+    pub(crate) data: SyncCompletion,
+    /// Marker flush checked for an already-visible failure after the data completes.
+    marker: Option<SyncCompletion>,
+}
+
+impl TrackedSync {
+    /// Report a ready marker failure at data completion without waiting for a trailing marker.
+    pub(crate) fn into_handle(self) -> Handle<()> {
+        Handle::from_future(async move {
+            self.data.await?;
+            if let Some(result) = self.marker.and_then(|marker| marker.now_or_never()) {
+                result?;
+            }
+            Ok(())
+        })
+    }
+}
+
 /// Durable recovery state for a journal that validates every uncommitted value during replay.
 struct Tracking<E: Context> {
     /// Per-section committed item counts, including staged updates awaiting marker persistence.
@@ -615,15 +636,10 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
     }
 
     /// Start a joint data sync and publish only previously completed tracked boundaries.
-    ///
-    /// The returned handle covers only the requested data syncs. Marker generations trail data
-    /// durability, and a marker failure surfaces as [Error::Metadata] when a later request
-    /// observes it.
     pub(crate) async fn start_sync_tracked(
         mut self,
         sections: &BTreeSet<u64>,
-        active: &BTreeSet<u64>,
-    ) -> Result<(Self, Handle<()>), Error> {
+    ) -> Result<(Self, TrackedSync), Error> {
         let mut tracking = self
             .tracking
             .take()
@@ -652,12 +668,12 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
         }
 
         // Do not mutate Metadata while its prior generation is in flight. Completed barriers stay
-        // as debt and are published when their section is no longer active, or on an empty flush.
+        // as debt and are published by a later sync that omits their section, or by an empty flush.
         if !marker_pending {
             let publish = tracking
                 .barriers
                 .iter_mut()
-                .filter(|(section, _)| !active.contains(section))
+                .filter(|(section, _)| !sections.contains(section))
                 .map(|(&section, barrier)| (section, barrier.boundary()))
                 .collect::<Vec<_>>();
             let mut metadata_dirty = false;
@@ -671,32 +687,31 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
             }
         }
 
+        let sync = TrackedSync {
+            data: completion,
+            marker: tracking.marker_sync_pending.clone(),
+        };
         self.tracking = Some(tracking);
-        Ok((self, Handle::from_future(completion)))
+        Ok((self, sync))
     }
 
-    /// Block until the selected data syncs are durable, surfacing any marker failure the
-    /// completed generation already exposed.
-    pub(crate) async fn sync_tracked(
-        self,
-        sections: &BTreeSet<u64>,
-        active: &BTreeSet<u64>,
-    ) -> Result<Self, Error> {
-        let (mut journal, handle) = self.start_sync_tracked(sections, active).await?;
-        handle.await?;
-        journal
-            .tracking
+    /// Block until the sync's data is durable, surfacing any marker failure the completed
+    /// generation already exposed.
+    pub(crate) async fn finish_sync(mut self, sync: TrackedSync) -> Result<Self, Error> {
+        sync.data.await?;
+        self.tracking
             .as_mut()
             .expect("tracking mode is preserved")
             .observe_marker_sync()?;
-        Ok(journal)
+        Ok(self)
     }
 
     /// Sync both journals for the given `sections`.
     pub async fn sync(mut self, sections: impl crate::Sections) -> Result<Self, Error> {
         if self.tracking.is_some() {
             let sections = sections.sections().collect::<BTreeSet<_>>();
-            return self.sync_tracked(&sections, &sections).await;
+            let (journal, sync) = self.start_sync_tracked(&sections).await?;
+            return journal.finish_sync(sync).await;
         }
 
         let sections = sections.sections().collect::<Vec<_>>();
@@ -707,16 +722,17 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
 
     /// Start syncing both journals for the given `sections`.
     ///
-    /// The returned handle completes once both journals' syncs complete, failing with the first
-    /// error encountered. An error reported by the returned [Handle] is fatal to the journal:
-    /// the caller must stop using the returned journal.
+    /// The returned [Handle] waits for both data syncs and propagates the first error.
+    /// After both succeed, a tracked journal also reports an already-failed recovery marker.
+    /// A pending marker may finish later. Any handle error is fatal to the returned journal.
     pub async fn start_sync(
         mut self,
         sections: impl crate::Sections,
     ) -> Result<(Self, Handle<()>), Error> {
         if self.tracking.is_some() {
             let sections = sections.sections().collect::<BTreeSet<_>>();
-            return self.start_sync_tracked(&sections, &sections).await;
+            let (journal, sync) = self.start_sync_tracked(&sections).await?;
+            return Ok((journal, sync.into_handle()));
         }
 
         let sections = sections.sections().collect::<Vec<_>>();
