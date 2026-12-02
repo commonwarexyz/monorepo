@@ -1987,7 +1987,7 @@ mod test {
 
         fn try_read_many_sync(
             &self,
-            positions: &[impl core::borrow::Borrow<u64>],
+            positions: &[impl core::borrow::Borrow<u64> + Sync],
         ) -> Vec<Option<Self::Item>> {
             self.inner.try_read_many_sync(positions)
         }

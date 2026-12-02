@@ -2048,7 +2048,7 @@ impl<E: Context, A: CodecFixedShared> super::Contiguous for Reader<'_, E, A> {
         item
     }
 
-    fn try_read_many_sync(&self, positions: &[impl Borrow<u64>]) -> Vec<Option<A>> {
+    fn try_read_many_sync(&self, positions: &[impl Borrow<u64> + Sync]) -> Vec<Option<A>> {
         self.probe_items(positions)
     }
 
@@ -2088,7 +2088,7 @@ impl<E: Context, A: CodecFixedShared> super::Contiguous for Journal<E, A> {
         self.0.reader().try_read_sync(pos)
     }
 
-    fn try_read_many_sync(&self, positions: &[impl Borrow<u64>]) -> Vec<Option<A>> {
+    fn try_read_many_sync(&self, positions: &[impl Borrow<u64> + Sync]) -> Vec<Option<A>> {
         self.0.reader().probe_items(positions)
     }
 

@@ -1064,7 +1064,7 @@ impl<E: Context, V: CodecShared> super::Contiguous for Reader<'_, E, V> {
         Some(item)
     }
 
-    fn try_read_many_sync(&self, positions: &[impl Borrow<u64>]) -> Vec<Option<V>> {
+    fn try_read_many_sync(&self, positions: &[impl Borrow<u64> + Sync]) -> Vec<Option<V>> {
         assert!(
             positions.is_sorted_by(|a, b| a.borrow() < b.borrow()),
             "positions must be strictly increasing"
@@ -2562,7 +2562,7 @@ impl<E: Context, V: CodecShared> Contiguous for Journal<E, V> {
         self.0.reader().try_read_sync(position)
     }
 
-    fn try_read_many_sync(&self, positions: &[impl Borrow<u64>]) -> Vec<Option<V>> {
+    fn try_read_many_sync(&self, positions: &[impl Borrow<u64> + Sync]) -> Vec<Option<V>> {
         self.0.reader().try_read_many_sync(positions)
     }
 

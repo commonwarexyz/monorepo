@@ -1242,7 +1242,7 @@ where
         self.journal.try_read_sync(position)
     }
 
-    fn try_read_many_sync(&self, positions: &[impl Borrow<u64>]) -> Vec<Option<C::Item>> {
+    fn try_read_many_sync(&self, positions: &[impl Borrow<u64> + Sync]) -> Vec<Option<C::Item>> {
         let mut items = self.journal.try_read_many_sync(positions);
         let start = self.bounds().start;
         for (position, item) in positions.iter().zip(&mut items) {
@@ -1528,7 +1528,7 @@ where
         self.journal.try_read_sync(position)
     }
 
-    fn try_read_many_sync(&self, positions: &[impl Borrow<u64>]) -> Vec<Option<R::Item>> {
+    fn try_read_many_sync(&self, positions: &[impl Borrow<u64> + Sync]) -> Vec<Option<R::Item>> {
         let mut items = self.journal.try_read_many_sync(positions);
         let start = self.bounds().start;
         for (position, item) in positions.iter().zip(&mut items) {
@@ -5142,6 +5142,21 @@ mod tests {
             .iter()
             .map(Encode::encode)
             .collect::<Vec<_>>();
+        let borrowed_positions: Vec<&u64> = positions.iter().collect();
+        assert_eq!(
+            snapshot
+                .read_many(&borrowed_positions)
+                .await
+                .unwrap()
+                .iter()
+                .map(Encode::encode)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            snapshot.try_read_many_sync(&borrowed_positions),
+            snapshot.try_read_many_sync(&positions)
+        );
         let replayed = replay_items(&snapshot, 0..*size, NZUsize!(7), ReadOptions::default())
             .await
             .unwrap()

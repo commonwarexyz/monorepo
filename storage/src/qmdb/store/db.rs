@@ -12,7 +12,9 @@ use crate::{
     qmdb::{
         IndexBuild,
         any::{
-            BITMAP_CHUNK_BYTES, read_many_map,
+            BITMAP_CHUNK_BYTES,
+            batch::PendingRead,
+            read_many_map,
             unordered::{Update, variable::Operation},
         },
         bitmap::fill_from,
@@ -47,6 +49,7 @@ struct ResolveCandidate {
 }
 
 impl Borrow<u64> for ResolveCandidate {
+    #[inline]
     fn borrow(&self) -> &u64 {
         self.loc.borrow()
     }
@@ -155,26 +158,31 @@ where
     ///
     /// Accepts slices of owned or borrowed keys and returns results in input order.
     pub async fn get_many(&self, keys: &[impl Borrow<K> + Sync]) -> Result<Vec<Option<V>>, Error> {
-        // Borrow and look up each key once, keeping the diff hit for the result mapping.
-        let mut lookups = Vec::with_capacity(keys.len());
-        let mut unmodified = Vec::new();
-        for key in keys {
-            let key = key.borrow();
-            let modified = self.diff.get(key);
-            if modified.is_none() {
-                unmodified.push(key);
-            }
-            lookups.push(modified);
+        if keys.is_empty() {
+            return Ok(Vec::new());
         }
-        let mut stored = self.db.get_many(&unmodified).await?.into_iter();
-        Ok(lookups
-            .into_iter()
-            .map(|modified| {
-                modified
-                    .cloned()
-                    .unwrap_or_else(|| stored.next().expect("one stored value per unmodified key"))
-            })
-            .collect())
+        if self.diff.is_empty() {
+            return self.db.get_many(keys).await;
+        }
+
+        // Borrow and look up each key once; unmodified slots fall through to the db in one batch.
+        let mut results = vec![None; keys.len()];
+        let mut unmodified = Vec::new();
+        for (slot, key) in keys.iter().enumerate() {
+            let key = key.borrow();
+            if let Some(modified) = self.diff.get(key) {
+                results[slot] = modified.clone();
+            } else {
+                unmodified.push(PendingRead { slot, key });
+            }
+        }
+        if !unmodified.is_empty() {
+            let stored = self.db.get_many(&unmodified).await?;
+            for (pending, value) in unmodified.into_iter().zip(stored) {
+                results[pending.slot] = value;
+            }
+        }
+        Ok(results)
     }
 
     /// Record a mutation. Use `Some(value)` for update/create, `None` for delete.

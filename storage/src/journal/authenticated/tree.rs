@@ -1236,7 +1236,7 @@ mod tests {
         }
         fn try_read_many_sync(
             &self,
-            positions: &[impl core::borrow::Borrow<u64>],
+            positions: &[impl core::borrow::Borrow<u64> + Sync],
         ) -> Vec<Option<u64>> {
             vec![None; positions.len()]
         }

@@ -1064,7 +1064,7 @@ pub(crate) mod test {
 
         fn try_read_many_sync(
             &self,
-            positions: &[impl core::borrow::Borrow<u64>],
+            positions: &[impl core::borrow::Borrow<u64> + Sync],
         ) -> Vec<Option<Self::Item>> {
             positions.iter().map(|_| None).collect()
         }
