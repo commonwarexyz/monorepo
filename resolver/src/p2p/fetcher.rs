@@ -191,9 +191,9 @@ pub struct Config<P: PublicKey> {
 /// The first attempt samples in proportion to throughput scores. After `r` unresolved requests,
 /// sampling uses those weights with probability `4 / (r + 4)` and is uniform otherwise. When a
 /// send fails or the selected peer is rate-limited, the fetcher tries another eligible peer until
-/// the request is sent or every eligible peer has been tried in this scan. Later scans can pick
-/// the same peer again. Local send failures and rate limits do not change scores or advance the
-/// retry count.
+/// the request is sent or every eligible peer has been tried. One call to `fetch` tries each peer
+/// at most once, for all due keys together. A later call can pick the same peer again. Local send
+/// failures and rate limits do not change scores or advance the retry count.
 ///
 /// # Targets
 ///
