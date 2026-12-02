@@ -387,7 +387,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stateful::db::{Publisher, Shared, p2p::max_payload_size};
+    use crate::stateful::db::{Publisher, p2p::max_payload_size};
     use bytes::Bytes;
     use commonware_actor::Feedback;
     use commonware_codec::{FixedSize as _, MaxEncodeSize as _, RangeCfg, util::max_items_size};
@@ -421,7 +421,7 @@ mod tests {
         channel::{mpsc, oneshot},
         probability,
         sequence::FixedBytes,
-        sync::Mutex,
+        sync::{AsyncRwLockReadGuard, AsyncRwLockWriteGuard, Mutex, TracedAsyncRwLock},
     };
     use futures::FutureExt as _;
     use std::{collections::BTreeMap, sync::Arc, time::Duration};
@@ -451,7 +451,56 @@ mod tests {
         TwoCap,
         Sequential,
     >;
-    type TestOp = <Shared<TestDb> as Source>::Op;
+    /// Controllable source whose storage calls can be held pending independently of the actor.
+    struct GatedSource<DB = TestDb>(Arc<TracedAsyncRwLock<Option<DB>>>);
+
+    impl<DB> Clone for GatedSource<DB> {
+        fn clone(&self) -> Self {
+            Self(self.0.clone())
+        }
+    }
+
+    impl<DB> GatedSource<DB> {
+        fn new(label: &'static str, db: DB) -> Self {
+            Self(Arc::new(TracedAsyncRwLock::new(label, Some(db))))
+        }
+
+        async fn read(&self) -> AsyncRwLockReadGuard<'_, DB> {
+            AsyncRwLockReadGuard::map(self.0.read().await, |db| db.as_ref().unwrap())
+        }
+
+        async fn write(&self) -> (SourceSlot<'_, DB>, DB) {
+            let mut guard = self.0.write().await;
+            let db = guard.take().unwrap();
+            (SourceSlot(guard), db)
+        }
+    }
+
+    struct SourceSlot<'a, DB>(AsyncRwLockWriteGuard<'a, Option<DB>>);
+
+    impl<DB> SourceSlot<'_, DB> {
+        fn put(mut self, db: DB) {
+            *self.0 = Some(db);
+        }
+    }
+
+    impl<DB> Source for GatedSource<DB>
+    where
+        DB: Source,
+        Arc<TracedAsyncRwLock<Option<DB>>>:
+            Source<Family = DB::Family, Digest = DB::Digest, Op = DB::Op>,
+    {
+        type Family = DB::Family;
+        type Digest = DB::Digest;
+        type Op = DB::Op;
+        type Error = <Arc<TracedAsyncRwLock<Option<DB>>> as Source>::Error;
+
+        async fn serve(&self, request: Request<DB::Family>) -> sync::source::Result<Self> {
+            self.0.serve(request).await
+        }
+    }
+
+    type TestOp = <GatedSource as Source>::Op;
 
     type TestBlocker = NoopBlocker<ed25519::PublicKey>;
     type TestActor = Actor<
@@ -460,8 +509,8 @@ mod tests {
         DummyProvider,
         TestBlocker,
         mmr::Family,
-        Shared<TestDb>,
-        Shared<TestDb>,
+        GatedSource,
+        GatedSource,
     >;
 
     type TestResponse = Response<mmr::Family, TestOp, sha256::Digest>;
@@ -589,9 +638,9 @@ mod tests {
 
     fn test_actor(
         context: deterministic::Context,
-        database: Option<Shared<TestDb>>,
-        config: Config<ed25519::PublicKey, DummyProvider, TestBlocker, Shared<TestDb>>,
-    ) -> (Publisher<Shared<TestDb>>, TestActor, LiveMailbox) {
+        database: Option<GatedSource>,
+        config: Config<ed25519::PublicKey, DummyProvider, TestBlocker, GatedSource>,
+    ) -> (Publisher<GatedSource>, TestActor, LiveMailbox) {
         let publication_context = context.child("publication");
         let (mut publisher, subscriber) = Publisher::new(&publication_context);
         if let Some(database) = database {
@@ -632,15 +681,15 @@ mod tests {
         }
     }
 
-    async fn init_db(context: deterministic::Context, suffix: &str) -> Shared<TestDb> {
+    async fn init_db(context: deterministic::Context, suffix: &str) -> GatedSource {
         let db = TestDb::init(context.child("db"), db_config(suffix), None)
             .await
             .expect("db init should succeed");
-        Shared::new("test", db)
+        GatedSource::new("test", db)
     }
 
     /// Create a database with one applied update.
-    async fn init_seeded_db(context: deterministic::Context, suffix: &str) -> Shared<TestDb> {
+    async fn init_seeded_db(context: deterministic::Context, suffix: &str) -> GatedSource {
         let db = TestDb::init(context.child("db"), db_config(suffix), None)
             .await
             .expect("db init should succeed");
@@ -653,10 +702,10 @@ mod tests {
             .await
             .expect("batch should merkleize");
         let db = db.apply_batch(batch).await.expect("batch should apply");
-        Shared::new("test", db)
+        GatedSource::new("test", db)
     }
 
-    type LiveMailbox = SyncMailbox<mmr::Family, Shared<TestDb>>;
+    type LiveMailbox = SyncMailbox<mmr::Family, GatedSource>;
     type VariableKey = FixedBytes<32>;
     type VariableDb = variable::Db<
         mmr::Family,
@@ -739,13 +788,13 @@ mod tests {
     /// Two connected resolver services with distinct databases, indexed by peer.
     struct LivePair<DB>
     where
-        Shared<DB>: Source<Family = mmr::Family>,
+        GatedSource<DB>: Source<Family = mmr::Family>,
     {
         /// Databases served by each peer.
-        databases: [Shared<DB>; 2],
-        publishers: [Publisher<Shared<DB>>; 2],
+        databases: [GatedSource<DB>; 2],
+        publishers: [Publisher<GatedSource<DB>>; 2],
         /// Mailboxes for requesting data from peers.
-        mailboxes: [SyncMailbox<mmr::Family, Shared<DB>>; 2],
+        mailboxes: [SyncMailbox<mmr::Family, GatedSource<DB>>; 2],
         /// Actor counters used to observe admission and cancellation.
         metrics: [ResolverMetrics; 2],
         /// Actor handles used to verify that shutdown releases their child tasks.
@@ -773,17 +822,17 @@ mod tests {
     /// one-second progress checks.
     async fn spawn_connected_pair<DB>(
         context: &deterministic::Context,
-        databases: [Shared<DB>; 2],
-        operation_codec_config: <Op<Shared<DB>> as Read>::Cfg,
+        databases: [GatedSource<DB>; 2],
+        operation_codec_config: <Op<GatedSource<DB>> as Read>::Cfg,
         max_operation_size: usize,
     ) -> LivePair<DB>
     where
         DB: Send + Sync + 'static,
-        Shared<DB>: Source<Family = mmr::Family>,
-        Op<Shared<DB>>: Codec + Send + Clone + 'static,
+        GatedSource<DB>: Source<Family = mmr::Family>,
+        Op<GatedSource<DB>>: Codec + Send + Clone + 'static,
     {
         let max_serve_ops = NZU64!(16);
-        let payload = max_payload_size::<mmr::Family, SnapshotRoot<Shared<DB>>>(
+        let payload = max_payload_size::<mmr::Family, SnapshotRoot<GatedSource<DB>>>(
             max_serve_ops,
             max_operation_size,
         );
@@ -933,7 +982,7 @@ mod tests {
     }
 
     /// Obtain the response directly from its database for comparison with the P2P result.
-    async fn expected_payload(db: &Shared<TestDb>, request: Request<mmr::Family>) -> Bytes {
+    async fn expected_payload(db: &GatedSource, request: Request<mmr::Family>) -> Bytes {
         db.serve(request).await.unwrap().0.encode()
     }
 
@@ -2147,7 +2196,10 @@ mod tests {
             .await;
             let pair = spawn_connected_pair(
                 &pair_context,
-                [Shared::new("client", client), Shared::new("source", source)],
+                [
+                    GatedSource::new("client", client),
+                    GatedSource::new("source", source),
+                ],
                 variable_codec_config(MAX_VALUE_SIZE),
                 max_variable_operation_size(MAX_VALUE_SIZE),
             )
@@ -2215,7 +2267,10 @@ mod tests {
             .await;
             let pair = spawn_connected_pair(
                 &pair_context,
-                [Shared::new("client", client), Shared::new("source", source)],
+                [
+                    GatedSource::new("client", client),
+                    GatedSource::new("source", source),
+                ],
                 variable_codec_config(MAX_VALUE_SIZE),
                 max_variable_operation_size(MAX_VALUE_SIZE + 1),
             )
@@ -2338,7 +2393,7 @@ mod tests {
                 .await
                 .unwrap();
             let publication_context = test_context.child("client_publication");
-            let (_publisher, subscriber) = Publisher::<Shared<TestDb>>::new(&publication_context);
+            let (_publisher, subscriber) = Publisher::<GatedSource>::new(&publication_context);
             let (actor, mailbox) = Actor::<_, _, _, _, mmr::Family, _, _>::new(
                 test_context.child("actor_2"),
                 Config {

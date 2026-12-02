@@ -15,11 +15,19 @@
 //! 3. Applied: [`ManagedDb::apply`] exposes the batch as a recoverable checkpoint.
 //!    [`ManagedDb::finalize`] then starts persisting it, and a [`Barrier`] observes completion.
 //!    A barrier covers the state applied before it was requested. Later batches may be applied
-//!    while it is pending.
+//!    while it is pending. Finalize also captures each database's serving snapshot, published
+//!    for resolver serving (see [`Subscriber`]).
 //!
 //! [`DatabaseSet`] groups one or more [`ManagedDb`] instances into one unit for execution and
-//! commit. [`Shared`] implements it for one database, and tuples of up to eight [`Shared`]
+//! commit. [`Single`] implements it for one database, and tuples of up to eight [`Single`]
 //! databases implement it for several.
+//!
+//! # Read access and mutation
+//!
+//! Each database sits in a cell with the set's sole [`Writer`] and
+//! cloneable [`Reader`]s. Batches hold a reader and take a [`ReadGuard`] per
+//! storage call. A batch handed to [`ManagedDb::apply`] must not read
+//! through its own reader, because that call holds the write side.
 //!
 //! # State Sync
 //!
@@ -93,10 +101,11 @@
 //! # Failures
 //!
 //! Database failures are fatal. [`DatabaseSet`] implementations panic when a database fails to
-//! open, apply, finalize, capture a snapshot, or prune, and [`Barrier::durable`] panics when a
-//! deferred sync fails. Cancelling a mutation can leave some databases usable, but the set and all
-//! its handles must still be discarded and recovered on restart (see [`DatabaseSet`]). A database
-//! that fails state sync is reported through the error returned by [`StateSyncSet::sync`].
+//! open, apply, capture a snapshot, finalize, or prune, and [`Barrier::durable`] panics when a
+//! deferred sync fails. These panics do not check for shutdown, unlike the application errors the
+//! actor handles. A mutation that is cancelled also loses its database until restart (see
+//! [`Writer`]). A database that fails state sync is reported through the error returned by
+//! [`StateSyncSet::sync`].
 
 use commonware_actor::mailbox::{self, Policy};
 use commonware_consensus::{
@@ -106,12 +115,10 @@ use commonware_consensus::{
 use commonware_cryptography::{Digest, Digested, Digestible};
 use commonware_macros::select;
 use commonware_runtime::{Error as RuntimeError, Handle, Metrics, Spawner};
-use commonware_storage::qmdb::sync::{Request, Source, source};
 use commonware_utils::{
     NZUsize,
     channel::{fallible::AsyncFallibleExt, mpsc, oneshot, ring},
     futures::try_join_all,
-    sync::{AsyncRwLockReadGuard, AsyncRwLockWriteGuard, TracedAsyncRwLock},
 };
 use futures::{
     future::{Either, pending},
@@ -122,12 +129,12 @@ use std::{
     fmt::Debug,
     future::Future,
     num::{NonZeroU64, NonZeroUsize},
-    ops::Deref,
     sync::Arc,
 };
 use tracing::debug;
 
 pub mod any;
+mod cell;
 mod compact;
 pub mod current;
 mod immutable;
@@ -136,187 +143,20 @@ pub mod p2p;
 pub mod qmdb;
 mod snapshot;
 
+pub use cell::{ReadGuard, Reader, Writer};
 pub use snapshot::{Publisher, Subscriber};
 
-/// A database shared across tasks.
-///
-/// By-value mutations take the database out with [`Self::write`] and restore it with
-/// [`WriteSlot::put`]. A mutation that fails, panics, or is cancelled before the put leaves the
-/// database _lost_: every later [`Self::read`] or [`Self::write`] panics, and only a restart
-/// recovers it.
-/// [`Source::serve`] on a lost database returns an error instead of panicking.
-pub struct Shared<DB>(Inner<DB>);
-
-/// The lock behind [`Shared`], for which storage implements [`Source`].
-type Inner<DB> = Arc<TracedAsyncRwLock<Option<DB>>>;
-
-impl<DB> Clone for Shared<DB> {
-    fn clone(&self) -> Self {
-        Self(self.0.clone())
-    }
-}
-
-const DB_LOST_MSG: &str =
-    "database was lost by an earlier failed or interrupted operation; restart to recover";
-
-impl<DB> Shared<DB> {
-    /// Creates a shared database identified by `label` in lock traces.
-    pub fn new(label: &'static str, db: DB) -> Self {
-        Self(Arc::new(TracedAsyncRwLock::new(label, Some(db))))
-    }
-
-    /// Acquires shared read access to the database.
-    ///
-    /// The lock is write-preferring: once a writer is queued, new readers wait
-    /// behind it. Holding a guard across an await that acquires this cell
-    /// again therefore deadlocks once a writer arrives in between.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the database was lost by an earlier failed or interrupted mutation.
-    pub async fn read(&self) -> ReadGuard<'_, DB> {
-        ReadGuard(AsyncRwLockReadGuard::map(self.0.read().await, |db| {
-            db.as_ref().expect(DB_LOST_MSG)
-        }))
-    }
-
-    /// Takes the database out for a by-value mutation.
-    ///
-    /// The returned [`WriteSlot`] holds the cell locked and empty until
-    /// [`WriteSlot::put`] restores the database. Dropping the slot without a put
-    /// leaves the database lost.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the database was lost by an earlier failed or interrupted mutation.
-    pub async fn write(&self) -> (WriteSlot<'_, DB>, DB) {
-        let mut guard = self.0.write().await;
-        let db = guard.take().expect(DB_LOST_MSG);
-        (WriteSlot(guard), db)
-    }
-
-    async fn read_locked(&self) -> ReadLocked<'_, DB> {
-        ReadLocked {
-            database: self.0.read().await,
-            shared: self,
-        }
-    }
-
-    #[cfg(test)]
-    async fn new_batch_for_test<E>(&self) -> <DB as ManagedDb<E>>::Unmerkleized
-    where
-        DB: ManagedDb<E>,
-    {
-        let database = self.read_locked().await;
-        DB::new_batch(database.batch_context())
-    }
-}
-
-/// Read-only access to a database managed by [`Stateful`](super::Stateful).
-///
-/// Unlike [`Shared`], this handle cannot acquire a write slot, construct or
-/// apply batches, finalize database state, or prune. Applications receive readers in
-/// [`Application::capture`](super::Application::capture) and
-/// [`Application::finalized`](super::Application::finalized) so observing
-/// finalized state cannot invalidate concurrent speculative batches.
-///
-/// ```compile_fail
-/// use commonware_glue::stateful::db::Reader;
-///
-/// async fn mutate<DB>(reader: Reader<DB>) {
-///     let _ = reader.write().await;
-/// }
-/// ```
-pub struct Reader<DB>(Shared<DB>);
-
-impl<DB> Reader<DB> {
-    /// Acquires shared read access to the database.
-    ///
-    /// The guard follows the same write-preferring lock discipline as
-    /// [`Shared::read`].
-    ///
-    /// # Panics
-    ///
-    /// Panics if the database was lost by an earlier failed or interrupted mutation.
-    pub async fn read(&self) -> ReadGuard<'_, DB> {
-        self.0.read().await
-    }
-}
-
-/// Shared read access to a [`Shared`] database.
-pub struct ReadGuard<'a, DB>(AsyncRwLockReadGuard<'a, DB>);
-
-impl<DB> Deref for ReadGuard<'_, DB> {
-    type Target = DB;
-
-    fn deref(&self) -> &DB {
-        &self.0
-    }
-}
-
-/// An exclusively locked [`Shared`] cell whose database has been taken out.
-pub struct WriteSlot<'a, DB>(AsyncRwLockWriteGuard<'a, Option<DB>>);
-
-impl<DB> WriteSlot<'_, DB> {
-    /// Restores the database and releases the write lock.
-    pub fn put(mut self, db: DB) {
-        *self.0 = Some(db);
-    }
-}
-
-/// Origin-bound read access used to construct a database batch.
-struct ReadLocked<'a, DB> {
-    database: AsyncRwLockReadGuard<'a, Option<DB>>,
-    shared: &'a Shared<DB>,
-}
-
-impl<DB> ReadLocked<'_, DB> {
-    fn batch_context(&self) -> BatchContext<'_, DB> {
-        BatchContext {
-            database: self.database.as_ref().expect(DB_LOST_MSG),
-            shared: Shared::clone(self.shared),
-        }
-    }
-}
-
-/// Origin-bound database access for synchronous batch construction.
-///
-/// Only the [`DatabaseSet`] implementations in this module construct it. Its borrow prevents a
-/// [`ManagedDb`] implementation from retaining the set's read lock in the returned batch.
-pub struct BatchContext<'a, DB> {
-    database: &'a DB,
-    shared: Shared<DB>,
-}
-
-impl<'a, DB> BatchContext<'a, DB> {
-    /// Splits the capability into the read-locked database and its [`Shared`] handle.
-    pub fn into_parts(self) -> (&'a DB, Shared<DB>) {
-        (self.database, self.shared)
-    }
-}
-
-impl<DB> Source for Shared<DB>
-where
-    DB: Send + Sync + 'static,
-    Inner<DB>: Source,
-{
-    type Family = <Inner<DB> as Source>::Family;
-    type Digest = <Inner<DB> as Source>::Digest;
-    type Op = <Inner<DB> as Source>::Op;
-    type Error = <Inner<DB> as Source>::Error;
-
-    fn serve(
-        &self,
-        request: Request<Self::Family>,
-    ) -> impl Future<Output = source::Result<Self>> + Send {
-        self.0.serve(request)
-    }
-}
-
-/// A batch of speculative mutations that has not been merkleized.
+/// Mutable batch state before merkleization.
 ///
 /// Concrete types expose reads and writes (`get`, `write`, `set`, `append`, and so on) as
-/// inherent methods.
+/// inherent methods. Batches carry a [`Reader`] to the database they were created from.
+///
+/// [`Stateful`](super::Stateful) never cancels a batch whose branch loses: it relies on the
+/// batch itself. Once a batch that is not an ancestor of this one is applied to the database, its
+/// reads and [`Self::merkleize`] must refuse, and the refusal must reach the application as an
+/// error it maps to [`ExecutionError::Stale`](super::ExecutionError::Stale) (the QMDB families
+/// return [`StaleRead`](commonware_storage::qmdb::Error::StaleRead) and
+/// [`StaleBatch`](commonware_storage::qmdb::Error::StaleBatch)).
 pub trait Unmerkleized: Sized + Send {
     /// The sealed batch returned by [`Self::merkleize`].
     type Merkleized: Merkleized;
@@ -325,16 +165,22 @@ pub trait Unmerkleized: Sized + Send {
     type Error: Send;
 
     /// Computes the state root over every mutation and seals the batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a batch that is not an ancestor of this one was applied since the
+    /// batch was created (see the trait docs), or if the batch is invalid for its inputs, such as
+    /// an inactivity floor that regresses or passes its commit.
     fn merkleize(self) -> impl Future<Output = Result<Self::Merkleized, Self::Error>> + Send;
 }
 
 /// A sealed batch with a computed state root.
-pub trait Merkleized: Sized + Send + Sync {
+pub trait Merkleized: Clone + Sized + Send + Sync {
     /// Digest type of the state root returned by [`Self::root`].
     type Digest: Digest;
 
     /// The child batch returned by [`Self::new_batch`].
-    type Unmerkleized: Unmerkleized;
+    type Unmerkleized: Send;
 
     /// Returns the state root of the database with this batch applied.
     fn root(&self) -> Self::Digest;
@@ -349,6 +195,9 @@ pub trait Merkleized: Sized + Send + Sync {
 /// Applying a batch and persisting it are separate steps: [`Self::apply`] exposes a batch as a
 /// recoverable checkpoint, and [`Self::finalize`] starts making applied checkpoints durable.
 ///
+/// Batches carry a [`Reader`] to their database. Reads acquire a short guard per call and fall
+/// back from pending batch state to applied state.
+///
 /// # Ownership
 ///
 /// Mutating methods take the database by value and return it on success. If a mutating method
@@ -356,12 +205,13 @@ pub trait Merkleized: Sized + Send + Sync {
 /// recoverable on restart. State that was not yet durable may or may not be recovered.
 pub trait ManagedDb<E>: Send + Sync + Sized {
     /// A batch of mutations that has not been merkleized.
-    type Unmerkleized: Unmerkleized;
+    type Unmerkleized: Unmerkleized<Merkleized = Self::Merkleized>;
 
     /// A merkleized batch that has not been applied.
     ///
-    /// Cloning must preserve the same sealed branch state and should be cheap.
-    type Merkleized: Clone + Merkleized<Unmerkleized = Self::Unmerkleized>;
+    /// Constrained so that [`Merkleized::new_batch`] produces the same
+    /// [`Unmerkleized`] type as [`ManagedDb::new_batch`](Self::new_batch).
+    type Merkleized: Merkleized<Unmerkleized = Self::Unmerkleized>;
 
     /// Error returned by [`Self::apply`], [`Self::finalize`], [`Self::snapshot`], and
     /// [`Self::prune`], and carried by [`InitError::Database`] from [`Self::init`].
@@ -393,11 +243,11 @@ pub trait ManagedDb<E>: Send + Sync + Sized {
     /// It must equal [`Self::sync_target`] after [`Self::init`] opens an empty partition.
     fn initial_sync_target() -> Self::SyncTarget;
 
-    /// Creates a batch over the applied state of `database`.
+    /// Creates a batch over the applied state of `db`.
     ///
-    /// The batch may keep the [`Shared`] handle from [`BatchContext::into_parts`] for later reads.
-    /// It cannot keep the borrowed database, so the batch never holds the set's read lock.
-    fn new_batch(database: BatchContext<'_, Self>) -> Self::Unmerkleized;
+    /// The batch keeps `db` and takes read access through it on every
+    /// read, so it stays valid across applies of compatible batches.
+    fn new_batch(db: Reader<Self>) -> impl Future<Output = Self::Unmerkleized> + Send;
 
     /// Returns whether applying `batch` yields a database whose [`Self::sync_target`] is
     /// `target`.
@@ -517,50 +367,29 @@ impl Barrier {
 
 /// A group of [`ManagedDb`] instances executed and committed as one unit.
 ///
-/// Read access may span several members at once, so a mutation must not hold one member's write
-/// access while waiting for another's.
-///
-/// # Mutation Safety
-///
-/// Calls to [`Self::apply`], [`Self::finalize`], [`Self::snapshot`], and [`Self::prune`] must not
-/// overlap.
-/// Cancelling a pending call may leave some members completed, others untouched, and others
-/// [lost](Shared). Discard the entire set and all handles to its members, including clones and
-/// readers, and recover on restart, even if every member remains accessible.
-///
-/// Implementations panic if a database mutation fails (see
-/// [Failures](crate::stateful::db#failures)).
-pub trait DatabaseSet<E>: Clone + Send + Sync + 'static {
+/// Every method treats a database error as fatal and panics. Deferred flush
+/// failures surface later, through [`Barrier`].
+pub trait DatabaseSet<E>: Send + Sync + Sized + 'static {
     /// One [`ManagedDb::Unmerkleized`] per database in the set.
     type Unmerkleized: Send;
 
     /// One [`ManagedDb::Merkleized`] per database in the set.
-    ///
-    /// Cloning must preserve the same sealed branch state and should be cheap.
     type Merkleized: Clone + Send + Sync;
 
-    /// Read-only handles for observing the applied database state.
-    ///
-    /// Implementations must not expose mutation capabilities through this
-    /// type. In particular, readers must not construct or apply batches,
-    /// finalize database state, or prune.
-    type Readers: Send;
+    /// One [`Reader`] per database.
+    type Readers: Clone + Send + Sync + 'static;
 
     /// One [`ManagedDb::Snapshot`] per database, shaped like [`Self::Unmerkleized`].
     type Snapshots: Clone + Send + Sync + 'static;
 
-    /// Configuration needed to construct every database in the set.
-    ///
-    /// - Single database sets use that database's [`ManagedDb::Config`].
-    /// - Multi-database tuple sets use a tuple of per-database configs
-    ///   `(Db1::Config, Db2::Config, ...)`.
+    /// Configuration needed to construct the database set.
     type Config: Send;
 
     /// Per-database sync targets carried by a finalized block.
     ///
     /// For a single-database set this is one target. For multi-database sets it is a tuple of
     /// targets, one per database.
-    type SyncTargets: Clone + PartialEq + Send + Sync;
+    type SyncTargets: Clone + Debug + PartialEq + Send + Sync;
 
     /// Opens every database in the set, each at its target in `expected` when supplied.
     ///
@@ -576,10 +405,14 @@ pub trait DatabaseSet<E>: Clone + Send + Sync + 'static {
     /// Returns the sync targets of a new, empty set.
     fn initial_sync_targets() -> Self::SyncTargets;
 
+    /// Returns read-only handles for every database in the set.
+    fn readers(&self) -> Self::Readers;
+
     /// Creates a batch over each database's applied state.
     ///
-    /// Implementations must release every read lock before returning.
-    fn new_batches(&self) -> impl Future<Output = Self::Unmerkleized> + Send;
+    /// Each member forks under its own read guard, so the members of a set can straddle an apply
+    /// that lands between them. Callers that need one consistent state re-check it afterwards.
+    fn new_batches(readers: &Self::Readers) -> impl Future<Output = Self::Unmerkleized> + Send;
 
     /// Creates child batches of a pending merkleized parent.
     ///
@@ -591,16 +424,14 @@ pub trait DatabaseSet<E>: Clone + Send + Sync + 'static {
     /// [`ManagedDb::matches_sync_target`]).
     fn matches_sync_targets(batches: &Self::Merkleized, targets: &Self::SyncTargets) -> bool;
 
-    /// Returns read-only handles for every database in the set.
-    fn readers(&self) -> Self::Readers;
+    /// Returns the targets of the latest applied checkpoints (which need not be durable yet).
+    fn committed_targets(&self) -> impl Future<Output = Self::SyncTargets> + Send;
 
     /// Applies each batch to its database.
     ///
     /// Returns once every database exposes its batch as an independently recoverable checkpoint.
     /// Durability starts separately with [`Self::finalize`].
-    ///
-    /// See [Mutation Safety](DatabaseSet#mutation-safety) for cancellation requirements.
-    fn apply(&self, batches: Self::Merkleized) -> impl Future<Output = ()> + Send;
+    fn apply(self, batches: Self::Merkleized) -> impl Future<Output = Self> + Send;
 
     /// Captures a snapshot of every checkpoint applied before this call and starts persisting
     /// them.
@@ -609,31 +440,121 @@ pub trait DatabaseSet<E>: Clone + Send + Sync + 'static {
     /// [`Barrier`] resolves once that state is durable in every database. Batches applied while
     /// it is pending are not covered and need a later finalization. The barrier must be awaited
     /// before finalizing again.
-    ///
-    /// See [Mutation Safety](DatabaseSet#mutation-safety) for cancellation requirements.
-    fn finalize(&self) -> impl Future<Output = (Self::Snapshots, Barrier)> + Send;
+    fn finalize(self) -> impl Future<Output = (Self, Self::Snapshots, Barrier)> + Send;
 
     /// Captures a snapshot of every database's current applied state.
     ///
     /// A snapshot can include state that is not yet durably persisted.
-    ///
-    /// See [Mutation Safety](DatabaseSet#mutation-safety) for cancellation requirements.
-    fn snapshot(&self) -> impl Future<Output = Self::Snapshots> + Send;
+    fn snapshot(self) -> impl Future<Output = (Self, Self::Snapshots)> + Send;
 
-    /// Prunes each database to its target in `targets`.
-    ///
-    /// The state represented by `targets` must already be durable, and no barrier may be pending.
-    /// Pruning effects must be durable before this returns.
-    ///
-    /// See [Mutation Safety](DatabaseSet#mutation-safety) for cancellation requirements.
-    fn prune(&self, targets: &Self::SyncTargets) -> impl Future<Output = ()> + Send;
-
-    /// Returns the targets of the latest applied checkpoints (which need not be durable yet).
-    fn committed_targets(&self) -> impl Future<Output = Self::SyncTargets> + Send;
+    /// Prunes each database to its target in `targets` (see [`ManagedDb::prune`] for the
+    /// durability contract).
+    fn prune(self, targets: &Self::SyncTargets) -> impl Future<Output = Self> + Send;
 }
 
 /// The snapshot set a [`DatabaseSet`] captures for publication.
 pub type SnapshotsOf<D, E> = <D as DatabaseSet<E>>::Snapshots;
+
+/// The readers of a [`DatabaseSet`].
+pub type ReadersOf<D, E> = <D as DatabaseSet<E>>::Readers;
+
+/// A one-database set.
+///
+/// The database lives in a cell. The set holds the sole [`Writer`] and derives
+/// [`Reader`]s from it.
+pub struct Single<T> {
+    writer: Writer<T>,
+}
+
+impl<T> From<T> for Single<T> {
+    fn from(database: T) -> Self {
+        Self::new("stateful.db", database)
+    }
+}
+
+impl<T> Single<T> {
+    /// Create a set whose cell is identified by `label` in lock traces.
+    fn new(label: &'static str, database: T) -> Self {
+        Self {
+            writer: Writer::new(label, database),
+        }
+    }
+
+    /// A reader over the set's database.
+    ///
+    /// Same reader as [`DatabaseSet::readers`], reachable without naming the
+    /// runtime the set is used with.
+    pub fn reader(&self) -> Reader<T> {
+        self.writer.reader()
+    }
+}
+
+impl<E, T> DatabaseSet<E> for Single<T>
+where
+    E: Send + Sync,
+    T: ManagedDb<E> + 'static,
+{
+    type Unmerkleized = T::Unmerkleized;
+    type Merkleized = T::Merkleized;
+    type Readers = Reader<T>;
+    type Snapshots = T::Snapshot;
+    type Config = T::Config;
+    type SyncTargets = T::SyncTarget;
+
+    async fn init(context: E, config: Self::Config, expected: Option<Self::SyncTargets>) -> Self {
+        match T::init(context, config, expected).await {
+            Ok(database) => Self::from(database),
+            Err(err) => panic!(
+                "database init failed (type {}): {err:?}",
+                core::any::type_name::<T>(),
+            ),
+        }
+    }
+
+    fn initial_sync_targets() -> Self::SyncTargets {
+        T::initial_sync_target()
+    }
+
+    fn readers(&self) -> Self::Readers {
+        self.reader()
+    }
+
+    async fn new_batches(readers: &Self::Readers) -> Self::Unmerkleized {
+        T::new_batch(readers.clone()).await
+    }
+
+    fn fork_batches(parent: &Self::Merkleized) -> Self::Unmerkleized {
+        parent.new_batch()
+    }
+
+    fn matches_sync_targets(batches: &Self::Merkleized, targets: &Self::SyncTargets) -> bool {
+        T::matches_sync_target(batches, targets)
+    }
+
+    async fn committed_targets(&self) -> Self::SyncTargets {
+        self.reader().read().await.sync_target()
+    }
+
+    async fn apply(self, batches: Self::Merkleized) -> Self {
+        apply(self, batches, None).await
+    }
+
+    async fn finalize(self) -> (Self, Self::Snapshots, Barrier) {
+        let (member, snapshot, handle) = finalize(self, None).await;
+        let barrier = Barrier {
+            syncs: vec![(core::any::type_name::<T>(), None, handle)],
+        };
+        (member, snapshot, barrier)
+    }
+
+    async fn snapshot(self) -> (Self, Self::Snapshots) {
+        snapshot(self, None).await
+    }
+
+    async fn prune(self, targets: &Self::SyncTargets) -> Self {
+        prune(self, targets, None).await
+    }
+}
 
 /// Parameters for a one-time state-sync pass.
 #[derive(Clone, Copy, Debug)]
@@ -818,73 +739,9 @@ where
     Ok(db)
 }
 
-impl<E: Send + Sync, T: ManagedDb<E> + 'static> DatabaseSet<E> for Shared<T> {
-    type Unmerkleized = T::Unmerkleized;
-    type Merkleized = T::Merkleized;
-    type Readers = Reader<T>;
-    type Snapshots = T::Snapshot;
-    type Config = T::Config;
-    type SyncTargets = T::SyncTarget;
-
-    async fn init(context: E, config: Self::Config, expected: Option<Self::SyncTargets>) -> Self {
-        let db = T::init(context, config, expected)
-            .await
-            .expect("database init failed");
-        Self::new("stateful.db", db)
-    }
-
-    fn initial_sync_targets() -> Self::SyncTargets {
-        T::initial_sync_target()
-    }
-
-    async fn new_batches(&self) -> Self::Unmerkleized {
-        let database = self.read_locked().await;
-        T::new_batch(database.batch_context())
-    }
-
-    fn fork_batches(parent: &Self::Merkleized) -> Self::Unmerkleized {
-        parent.new_batch()
-    }
-
-    fn matches_sync_targets(batches: &Self::Merkleized, targets: &Self::SyncTargets) -> bool {
-        T::matches_sync_target(batches, targets)
-    }
-
-    fn readers(&self) -> Self::Readers {
-        Reader(self.clone())
-    }
-
-    async fn apply(&self, batches: Self::Merkleized) {
-        apply_shared::<E, T>(self, batches, None).await;
-    }
-
-    async fn finalize(&self) -> (Self::Snapshots, Barrier) {
-        let (snapshot, handle) = finalize_shared::<E, T>(self, None).await;
-        (
-            snapshot,
-            Barrier {
-                syncs: vec![(core::any::type_name::<T>(), None, handle)],
-            },
-        )
-    }
-
-    async fn snapshot(&self) -> Self::Snapshots {
-        snapshot_shared::<E, T>(self, None).await
-    }
-
-    async fn prune(&self, target: &Self::SyncTargets) {
-        prune_shared::<E, T>(self, target, None).await;
-    }
-
-    async fn committed_targets(&self) -> Self::SyncTargets {
-        let database = self.read().await;
-        T::sync_target(&database)
-    }
-}
-
-impl<E, T, R> StateSyncSet<E, R> for Shared<T>
+impl<E, T, R> StateSyncSet<E, R> for Single<T>
 where
-    E: Metrics,
+    E: Send + Sync,
     T: StateSyncDb<E, R> + 'static,
     R: Send + 'static,
 {
@@ -981,7 +838,7 @@ where
             T::sync_target(&database) == converged_target,
             "state sync database target does not match the coordinator target",
         );
-        Ok((Self::new("stateful.db", database), converged_anchor))
+        Ok((Self::from(database), converged_anchor))
     }
 }
 
@@ -1036,7 +893,7 @@ where
 macro_rules! impl_database_set {
     ($($T:ident : $idx:tt),+) => {
         impl<E: Send + Sync + Metrics, $($T: ManagedDb<E> + 'static),+> DatabaseSet<E>
-            for ($(Shared<$T>,)+)
+            for ($(Single<$T>,)+)
         {
             type Unmerkleized = ($($T::Unmerkleized,)+);
             type Merkleized = ($($T::Merkleized,)+);
@@ -1045,14 +902,12 @@ macro_rules! impl_database_set {
             type Config = ($($T::Config,)+);
             type SyncTargets = ($($T::SyncTarget,)+);
 
-            async fn init(
-                context: E,
-                config: Self::Config,
-                expected: Option<Self::SyncTargets>,
-            ) -> Self {
-                let result = join!($(
+            async fn init(context: E, config: Self::Config, expected: Option<Self::SyncTargets>) -> Self {
+                join!($(
                     async {
-                        let db = $T::init(
+                        Single::new(
+                            concat!("stateful.db.", stringify!($idx)),
+                            $T::init(
                                 context.child(concat!("db_", stringify!($idx))),
                                 config.$idx,
                                 expected.as_ref().map(|targets| targets.$idx.clone()),
@@ -1064,20 +919,24 @@ macro_rules! impl_database_set {
                                 ", type ",
                                 stringify!($T),
                                 ")",
-                            ));
-                        Shared::new(concat!("stateful.db.", stringify!($idx)), db)
+                            )),
+                        )
                     },
-                )+);
-                result
+                )+)
             }
 
             fn initial_sync_targets() -> Self::SyncTargets {
                 ($($T::initial_sync_target(),)+)
             }
 
-            async fn new_batches(&self) -> Self::Unmerkleized {
-                let databases = join!($(self.$idx.read_locked(),)+);
-                ($($T::new_batch(databases.$idx.batch_context()),)+)
+            fn readers(&self) -> Self::Readers {
+                ($(self.$idx.reader(),)+)
+            }
+
+            async fn new_batches(readers: &Self::Readers) -> Self::Unmerkleized {
+                join!($(
+                    $T::new_batch(readers.$idx.clone()),
+                )+)
             }
 
             fn fork_batches(parent: &Self::Merkleized) -> Self::Unmerkleized {
@@ -1088,67 +947,53 @@ macro_rules! impl_database_set {
                 $($T::matches_sync_target(&batches.$idx, &targets.$idx))&&+
             }
 
-            fn readers(&self) -> Self::Readers {
-                ($(Reader(self.$idx.clone()),)+)
-            }
-
-            async fn apply(
-                &self,
-                batches: Self::Merkleized,
-            ) {
-                // Each member completes its own write-lock lifecycle. Holding
-                // a partial tuple of writers can deadlock cross-database reads.
-                join!($(apply_shared::<E, $T>(
-                    &self.$idx,
-                    batches.$idx,
-                    Some($idx),
-                ),)+);
-            }
-
-            async fn finalize(&self) -> (Self::Snapshots, Barrier) {
-                let results = join!($(finalize_shared::<E, $T>(
-                    &self.$idx,
-                    Some($idx),
-                ),)+);
-                let snapshots = ($(results.$idx.0,)+);
-                let barrier = Barrier {
-                    syncs: vec![$((
-                        core::any::type_name::<$T>(),
-                        Some($idx),
-                        results.$idx.1,
-                    ),)+],
-                };
-                (snapshots, barrier)
-            }
-
-            async fn snapshot(&self) -> Self::Snapshots {
-                join!($(snapshot_shared::<E, $T>(
-                    &self.$idx,
-                    Some($idx),
-                ),)+)
-            }
-
-            async fn prune(
-                &self,
-                targets: &Self::SyncTargets,
-            ) {
-                join!($(prune_shared::<E, $T>(
-                    &self.$idx,
-                    &targets.$idx,
-                    Some($idx),
-                ),)+);
-            }
-
             async fn committed_targets(&self) -> Self::SyncTargets {
-                let databases = join!($(self.$idx.read(),)+);
-                ($($T::sync_target(&databases.$idx),)+)
+                join!($(
+                    async { self.$idx.reader().read().await.sync_target() },
+                )+)
+            }
+
+            async fn apply(self, batches: Self::Merkleized) -> Self {
+                join!($(
+                    apply(self.$idx, batches.$idx, Some($idx)),
+                )+)
+            }
+
+            async fn finalize(self) -> (Self, Self::Snapshots, Barrier) {
+                // Every database captures at its own durability boundary inside this
+                // call, so the snapshots together describe the set's one applied state.
+                let results = join!($(
+                    finalize(self.$idx, Some($idx)),
+                )+);
+                let barrier = Barrier {
+                    syncs: vec![$(
+                        (core::any::type_name::<$T>(), Some($idx), results.$idx.2),
+                    )+],
+                };
+                (
+                    ($(results.$idx.0,)+),
+                    ($(results.$idx.1,)+),
+                    barrier,
+                )
+            }
+
+            async fn snapshot(self) -> (Self, Self::Snapshots) {
+                let results = join!($(
+                    snapshot(self.$idx, Some($idx)),
+                )+);
+                (($(results.$idx.0,)+), ($(results.$idx.1,)+))
+            }
+
+            async fn prune(self, targets: &Self::SyncTargets) -> Self {
+                join!($(
+                    prune(self.$idx, &targets.$idx, Some($idx)),
+                )+)
             }
 
         }
     };
 }
 
-impl_database_set!(DB1: 0);
 impl_database_set!(DB1: 0, DB2: 1);
 impl_database_set!(DB1: 0, DB2: 1, DB3: 2);
 impl_database_set!(DB1: 0, DB2: 1, DB3: 2, DB4: 3);
@@ -1213,7 +1058,7 @@ impl Policy for ReachedEvent {
 
 macro_rules! impl_state_sync_set {
     ($($T:ident : $R:ident : $idx:tt),+) => {
-        impl<E, $($T, $R),+> StateSyncSet<E, ($($R,)+)> for ($(Shared<$T>,)+)
+        impl<E, $($T, $R),+> StateSyncSet<E, ($($R,)+)> for ($(Single<$T>,)+)
         where
             E: Send + Sync + Spawner + Metrics + 'static,
             $(
@@ -1463,20 +1308,13 @@ macro_rules! impl_state_sync_set {
                                     }
                                 };
                                 let (sync_result, _) = join!(sync, forward_reached);
-                                let result = sync_result
-                                    .map(|database| {
-                                        Shared::new(
-                                            concat!("stateful.db.", stringify!($idx)),
-                                            database,
-                                        )
-                                    })
-                                    .map_err(|err| {
-                                        format!(
-                                            "state sync failed (index {}, db {}): {err:?}",
-                                            $idx,
-                                            core::any::type_name::<$T>(),
-                                        )
-                                    });
+                                let result = sync_result.map_err(|err| {
+                                    format!(
+                                        "state sync failed (index {}, db {}): {err:?}",
+                                        $idx,
+                                        core::any::type_name::<$T>(),
+                                    )
+                                });
                                 if let Err(err) = &result {
                                     let mut first = first_db_error.lock();
                                     if first.is_none() {
@@ -1507,13 +1345,13 @@ macro_rules! impl_state_sync_set {
                     return Err(err);
                 }
 
-                let synced = ($(synced.$idx?,)+);
+                let synced = ($(
+                    Single::new(concat!("stateful.db.", stringify!($idx)), synced.$idx?),
+                )+);
                 let Some((converged_anchor, converged_targets)) = converged_anchor else {
                     return Err("state sync coordinator did not report a converged anchor".into());
                 };
-                let committed_targets =
-                    <Self as DatabaseSet<E>>::committed_targets(&synced).await;
-                if committed_targets != converged_targets {
+                if <Self as DatabaseSet<E>>::committed_targets(&synced).await != converged_targets {
                     return Err(
                         "state sync database targets do not match the coordinator target set"
                             .into(),
@@ -1789,33 +1627,43 @@ impl<D: Digest, T: Clone> CoordinatorState<D, T> {
 }
 
 #[tracing::instrument(name = "stateful.db.apply", level = "info", skip_all, fields(index = index))]
-async fn apply<E, T: ManagedDb<E>>(database: T, batch: T::Merkleized, index: Option<usize>) -> T {
-    // Mutable apply failures are fatal because the batch may already have been
-    // applied to other databases in the same set, leaving partially applied state.
-    match database.apply(batch).await {
-        Ok(result) => result,
-        Err(err) => {
-            let index = index.map_or(String::new(), |i| format!("index {i}, "));
-            panic!(
-                "database apply failed ({index}type {}): {err:?}",
-                core::any::type_name::<T>(),
-            );
-        }
-    }
-}
-
-/// Applies `batch` to one database while holding only that database's write lock.
-async fn apply_shared<E, T: ManagedDb<E>>(
-    shared: &Shared<T>,
+async fn apply<E, T: ManagedDb<E>>(
+    member: Single<T>,
     batch: T::Merkleized,
     index: Option<usize>,
-) {
-    let (slot, database) = shared.write().await;
-    slot.put(apply(database, batch, index).await);
+) -> Single<T> {
+    // Mutable apply failures are fatal because the batch may already have been
+    // applied to other databases in the same set, leaving partially applied state.
+    let Single { writer } = member;
+    let (writer, ()) = writer
+        .mutate(|database| async move {
+            match database.apply(batch).await {
+                Ok(database) => (database, ()),
+                Err(err) => {
+                    let index = index.map_or(String::new(), |i| format!("index {i}, "));
+                    panic!(
+                        "database apply failed ({index}type {}): {err:?}",
+                        core::any::type_name::<T>(),
+                    );
+                }
+            }
+        })
+        .await;
+    Single { writer }
 }
 
 #[tracing::instrument(name = "stateful.db.snapshot", level = "info", skip_all, fields(index = index))]
-async fn snapshot<E, T: ManagedDb<E>>(database: T, index: Option<usize>) -> (T, T::Snapshot) {
+async fn snapshot<E, T: ManagedDb<E>>(
+    member: Single<T>,
+    index: Option<usize>,
+) -> (Single<T>, T::Snapshot) {
+    let Single { writer } = member;
+    let (writer, snapshot) = writer.mutate(|database| capture(database, index)).await;
+    (Single { writer }, snapshot)
+}
+
+/// Captures `database`'s applied state, panicking if the capture fails.
+async fn capture<E, T: ManagedDb<E>>(database: T, index: Option<usize>) -> (T, T::Snapshot) {
     match database.snapshot().await {
         Ok(result) => result,
         Err(err) => {
@@ -1829,80 +1677,65 @@ async fn snapshot<E, T: ManagedDb<E>>(database: T, index: Option<usize>) -> (T, 
 }
 
 #[tracing::instrument(name = "stateful.db.finalize", level = "info", skip_all, fields(index = index))]
-async fn finalize<E, T: ManagedDb<E>>(database: T, index: Option<usize>) -> (T, Handle<()>) {
-    match database.finalize().await {
-        Ok(result) => result,
-        Err(err) => {
-            let index = index.map_or(String::new(), |i| format!("index {i}, "));
-            panic!(
-                "database finalize failed ({index}type {}): {err:?}",
-                core::any::type_name::<T>(),
-            );
-        }
-    }
-}
-
-/// Captures one database's applied state and starts persisting it, returning the snapshot and the
-/// handle that resolves once that state is durable.
-async fn finalize_shared<E, T: ManagedDb<E>>(
-    shared: &Shared<T>,
+async fn finalize<E, T: ManagedDb<E>>(
+    member: Single<T>,
     index: Option<usize>,
-) -> (T::Snapshot, Handle<()>) {
-    let (slot, database) = shared.write().await;
-    // Capture before starting the sync: no sync is outstanding at a durability boundary, so the
-    // capture does not wait for one.
-    let (database, snapshot) = snapshot(database, index).await;
-    let (database, handle) = finalize(database, index).await;
-    slot.put(database);
-    (snapshot, handle)
-}
-
-/// Captures one database's applied state.
-async fn snapshot_shared<E, T: ManagedDb<E>>(
-    shared: &Shared<T>,
-    index: Option<usize>,
-) -> T::Snapshot {
-    let (slot, database) = shared.write().await;
-    let (database, snapshot) = snapshot(database, index).await;
-    slot.put(database);
-    snapshot
-}
-
-async fn prune_shared<E, T: ManagedDb<E>>(
-    shared: &Shared<T>,
-    target: &T::SyncTarget,
-    index: Option<usize>,
-) {
-    let (slot, database) = shared.write().await;
-    slot.put(prune(database, target, index).await);
+) -> (Single<T>, T::Snapshot, Handle<()>) {
+    let Single { writer } = member;
+    let (writer, (snapshot, handle)) = writer
+        .mutate(|database| async move {
+            // Capture before starting the sync: no sync is outstanding at a durability boundary,
+            // so the capture does not wait for one.
+            let (database, snapshot) = capture(database, index).await;
+            match database.finalize().await {
+                Ok((database, handle)) => (database, (snapshot, handle)),
+                Err(err) => {
+                    let index = index.map_or(String::new(), |i| format!("index {i}, "));
+                    panic!(
+                        "database finalize failed ({index}type {}): {err:?}",
+                        core::any::type_name::<T>(),
+                    );
+                }
+            }
+        })
+        .await;
+    (Single { writer }, snapshot, handle)
 }
 
 #[tracing::instrument(name = "stateful.db.prune", level = "info", skip_all, fields(index = index))]
-async fn prune<E, T: ManagedDb<E>>(database: T, target: &T::SyncTarget, index: Option<usize>) -> T {
+async fn prune<E, T: ManagedDb<E>>(
+    member: Single<T>,
+    target: &T::SyncTarget,
+    index: Option<usize>,
+) -> Single<T> {
     // Prune failures are fatal because pruning may already have discarded part
     // of the retained history before the error surfaced.
-    match database.prune(target).await {
-        Ok(database) => database,
-        Err(err) => {
-            let index = index.map_or(String::new(), |i| format!("index {i}, "));
-            panic!(
-                "database prune failed ({index}type {}): {err:?}",
-                core::any::type_name::<T>(),
-            );
-        }
-    }
+    let Single { writer } = member;
+    let (writer, ()) = writer
+        .mutate(|database| async move {
+            match database.prune(target).await {
+                Ok(database) => (database, ()),
+                Err(err) => {
+                    let index = index.map_or(String::new(), |i| format!("index {i}, "));
+                    panic!(
+                        "database prune failed ({index}type {}): {err:?}",
+                        core::any::type_name::<T>(),
+                    );
+                }
+            }
+        })
+        .await;
+    Single { writer }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        Anchor, Barrier, BatchContext, CoordinatorAction, CoordinatorState, DatabaseSet, InitError,
-        ManagedDb, ReachedEvent, Shared, StateSyncDb, StateSyncSet, SyncEngineConfig, TipUpdate,
-        dispatch_queued_tips, drain_generation_updates, mailbox,
+        Anchor, Barrier, CoordinatorAction, CoordinatorState, DatabaseSet, InitError, ManagedDb,
+        ReachedEvent, Reader, Single, StateSyncDb, StateSyncSet, SyncEngineConfig, TipUpdate,
+        cell::tests::split, dispatch_queued_tips, drain_generation_updates, mailbox,
     };
-    use crate::stateful::tests::mocks::{
-        FlushControl, TestDb as ObservedDb, TestMerkleized, TestUnmerkleized, anchor as mock_anchor,
-    };
+    use crate::stateful::tests::mocks::{TestMerkleized, TestUnmerkleized, anchor as mock_anchor};
     use commonware_cryptography::sha256;
     use commonware_macros::select;
     use commonware_runtime::{
@@ -1927,8 +1760,8 @@ mod tests {
     };
 
     mod managed_db_lifecycle {
-        use super::{ManagedDb, Shared};
-        use crate::stateful::db::Unmerkleized;
+        use super::{DatabaseSet, ManagedDb, Single, split};
+        use crate::stateful::{db::Unmerkleized, tests::mocks::apply_durably};
         use commonware_cryptography::{Sha256, sha256::Digest};
         use commonware_parallel::Sequential;
         use commonware_runtime::{
@@ -2228,24 +2061,18 @@ mod tests {
         async fn assert_initial_sync_target_and_apply<T>(context: Context, config: T::Config)
         where
             T: ManagedDb<Context> + 'static,
-            T::Unmerkleized: Unmerkleized<Merkleized = T::Merkleized>,
             <T::Unmerkleized as Unmerkleized>::Error: Debug,
         {
             let initial = T::initial_sync_target();
             let db = T::init(context, config, None).await.unwrap();
             assert_eq!(initial, db.sync_target());
-            let db = Shared::new("test", db);
-            let batch = db
-                .new_batch_for_test::<Context>()
+            let (writer, reader) = split(db);
+            let batch = T::new_batch(reader)
                 .await
                 .merkleize()
                 .await
                 .expect("empty batch must merkleize");
-            let (slot, database) = db.write().await;
-            let database = T::apply(database, batch).await.unwrap();
-            let (database, sync) = T::finalize(database).await.unwrap();
-            slot.put(database);
-            sync.await.expect("empty batch database sync failed");
+            let _writer = apply_durably(writer, batch).await;
         }
 
         #[rstest]
@@ -2273,31 +2100,59 @@ mod tests {
             deterministic::Runner::default().start(|context| async move {
                 let config = config("db");
                 let database = T::init(context.child("db"), config, None).await.unwrap();
-                let db = Shared::new("test", database);
-                let stale = db.new_batch_for_test::<Context>().await;
-                let winner = db
-                    .new_batch_for_test::<Context>()
+                let (writer, reader) = split(database);
+                let stale = T::new_batch(reader.clone()).await;
+                let winner = T::new_batch(reader.clone())
                     .await
                     .merkleize()
                     .await
                     .unwrap();
 
-                // Batch creation releases the read lock, permitting a sibling to be applied.
-                let (slot, database) = db.write().await;
-                let database = T::apply(database, winner).await.unwrap();
-                slot.put(database);
+                // Batch creation releases the read guard, permitting a sibling to be applied.
+                let (_writer, ()) = writer
+                    .mutate(
+                        |database| async move { (T::apply(database, winner).await.unwrap(), ()) },
+                    )
+                    .await;
 
+                let error = match stale.merkleize().await {
+                    Err(error) => error,
+                    Ok(_) => panic!("stale batch must refuse merkleization"),
+                };
+                assert!(matches!(error, commonware_storage::qmdb::Error::StaleBatch));
                 assert!(matches!(
-                    stale.merkleize().await,
-                    Err(commonware_storage::qmdb::Error::StaleBatch)
+                    crate::stateful::ExecutionError::from(error),
+                    crate::stateful::ExecutionError::Stale,
                 ));
-                assert!(
-                    db.new_batch_for_test::<Context>()
+                assert!(T::new_batch(reader).await.merkleize().await.is_ok());
+            });
+        }
+
+        /// A consuming apply that storage refuses, here with `StaleBatch` for a sibling of the
+        /// applied batch, panics instead of surfacing as a recoverable `Stale`.
+        #[test]
+        #[should_panic(expected = "database apply failed")]
+        fn refused_apply_panics_instead_of_going_stale() {
+            deterministic::Runner::default().start(|context| async move {
+                let config = any_fixed_config("db");
+                let database =
+                    <AnyFixed as ManagedDb<Context>>::init(context.child("db"), config, None)
                         .await
-                        .merkleize()
-                        .await
-                        .is_ok()
-                );
+                        .unwrap();
+                let set = Single::from(database);
+                let reader = DatabaseSet::<Context>::readers(&set);
+                let winner = <AnyFixed as ManagedDb<Context>>::new_batch(reader.clone())
+                    .await
+                    .merkleize()
+                    .await
+                    .unwrap();
+                let loser = <AnyFixed as ManagedDb<Context>>::new_batch(reader)
+                    .await
+                    .merkleize()
+                    .await
+                    .unwrap();
+                let set = DatabaseSet::<Context>::apply(set, winner).await;
+                let _ = DatabaseSet::<Context>::apply(set, loser).await;
             });
         }
 
@@ -2348,13 +2203,114 @@ mod tests {
             #[case] config: fn(&str) -> T::Config,
         ) where
             T: ManagedDb<Context> + 'static,
-            T::Unmerkleized: Unmerkleized<Merkleized = T::Merkleized>,
             <T::Unmerkleized as Unmerkleized>::Error: Debug,
             T::SyncTarget: Debug,
         {
             deterministic::Runner::default().start(|context| async move {
                 let config = config("db");
                 assert_initial_sync_target_and_apply::<T>(context.child("db"), config).await;
+            });
+        }
+
+        async fn assert_bounded_init_restores_finalized_target<T>(
+            context: Context,
+            config: T::Config,
+        ) where
+            T: ManagedDb<Context> + 'static,
+            <T::Unmerkleized as Unmerkleized>::Error: Debug,
+            T::Config: Clone,
+        {
+            let db = T::init(context.child("initial"), config.clone(), None)
+                .await
+                .unwrap();
+            let (writer, reader) = split(db);
+            let batch = T::new_batch(reader.clone())
+                .await
+                .merkleize()
+                .await
+                .expect("first batch must merkleize");
+            let writer = apply_durably(writer, batch).await;
+            let target = reader.read().await.sync_target();
+
+            let batch = T::new_batch(reader.clone())
+                .await
+                .merkleize()
+                .await
+                .expect("second batch must merkleize");
+            let writer = apply_durably(writer, batch).await;
+
+            drop(writer);
+            drop(reader);
+            let db = T::init(
+                context.child("bounded"),
+                config.clone(),
+                Some(target.clone()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(db.sync_target(), target);
+            drop(db);
+            let db = T::init(context.child("reopened"), config, None)
+                .await
+                .unwrap();
+            assert_eq!(db.sync_target(), target);
+        }
+
+        #[rstest]
+        #[case::any_fixed(PhantomData::<AnyFixed>, any_fixed_config)]
+        #[case::any_variable(PhantomData::<AnyVariable>, any_variable_config)]
+        #[case::current_unordered_fixed(
+            PhantomData::<CurrentUnorderedFixed>,
+            current_fixed_config
+        )]
+        #[case::current_ordered_fixed(
+            PhantomData::<CurrentOrderedFixed>,
+            current_fixed_config
+        )]
+        #[case::current_unordered_variable(
+            PhantomData::<CurrentUnorderedVariable>,
+            current_variable_config
+        )]
+        #[case::current_ordered_variable(
+            PhantomData::<CurrentOrderedVariable>,
+            current_variable_config
+        )]
+        #[case::immutable_fixed(PhantomData::<ImmutableFixed>, immutable_fixed_config)]
+        #[case::immutable_variable(
+            PhantomData::<ImmutableVariable>,
+            immutable_variable_config
+        )]
+        #[case::immutable_compact_fixed(
+            PhantomData::<ImmutableCompactFixed>,
+            immutable_compact_fixed_config
+        )]
+        #[case::immutable_compact_variable(
+            PhantomData::<ImmutableCompactVariable>,
+            immutable_compact_variable_config
+        )]
+        #[case::keyless_fixed(PhantomData::<KeylessFixed>, keyless_fixed_config)]
+        #[case::keyless_variable(PhantomData::<KeylessVariable>, keyless_variable_config)]
+        #[case::keyless_compact_fixed(
+            PhantomData::<KeylessCompactFixed>,
+            keyless_compact_fixed_config
+        )]
+        #[case::keyless_compact_variable(
+            PhantomData::<KeylessCompactVariable>,
+            keyless_compact_variable_config
+        )]
+        fn bounded_initialization_restores_earlier_finalized_sync_target<T>(
+            #[case] _db: PhantomData<T>,
+            #[case] config: fn(&str) -> T::Config,
+        ) where
+            T: ManagedDb<Context> + 'static,
+            <T::Unmerkleized as Unmerkleized>::Error: Debug,
+            T::SyncTarget: Debug,
+            T::Config: Clone,
+        {
+            deterministic::Runner::default().start(|context| async move {
+                let config = config("db");
+                assert_bounded_init_restores_finalized_target::<T>(context.child("db"), config)
+                    .await;
             });
         }
     }
@@ -2412,7 +2368,7 @@ mod tests {
             Ok(Self)
         }
 
-        fn new_batch(_database: BatchContext<'_, Self>) -> Self::Unmerkleized {
+        async fn new_batch(_reader: Reader<Self>) -> Self::Unmerkleized {
             TestUnmerkleized
         }
 
@@ -2452,7 +2408,7 @@ mod tests {
             })
         }
 
-        fn new_batch(_database: BatchContext<'_, Self>) -> Self::Unmerkleized {
+        async fn new_batch(_reader: Reader<Self>) -> Self::Unmerkleized {
             TestUnmerkleized
         }
 
@@ -2485,7 +2441,7 @@ mod tests {
             Ok(Self { prune_count })
         }
 
-        fn new_batch(_database: BatchContext<'_, Self>) -> Self::Unmerkleized {
+        async fn new_batch(_reader: Reader<Self>) -> Self::Unmerkleized {
             TestUnmerkleized
         }
 
@@ -2587,7 +2543,7 @@ mod tests {
             Ok(Self)
         }
 
-        fn new_batch(_database: BatchContext<'_, Self>) -> Self::Unmerkleized {
+        async fn new_batch(_reader: Reader<Self>) -> Self::Unmerkleized {
             TestUnmerkleized
         }
 
@@ -2640,7 +2596,7 @@ mod tests {
             Ok(Self(selected))
         }
 
-        fn new_batch(_database: BatchContext<'_, Self>) -> Self::Unmerkleized {
+        async fn new_batch(_reader: Reader<Self>) -> Self::Unmerkleized {
             TestUnmerkleized
         }
 
@@ -2655,10 +2611,53 @@ mod tests {
         }
     }
 
+    struct FailingSnapshotDb;
+
+    impl<E: Send> ManagedDb<E> for FailingSnapshotDb {
+        type Unmerkleized = TestUnmerkleized;
+        type Merkleized = TestMerkleized;
+        type Error = TestApplyError;
+        type Config = ();
+        type SyncTarget = ();
+        type Snapshot = ();
+
+        async fn snapshot(self) -> Result<(Self, Self::Snapshot), Self::Error> {
+            Err(TestApplyError)
+        }
+
+        fn initial_sync_target() -> Self::SyncTarget {}
+
+        async fn init(
+            _context: E,
+            _config: Self::Config,
+            _expected: Option<Self::SyncTarget>,
+        ) -> Result<Self, InitError<Self::Error, Self::SyncTarget>> {
+            Ok(Self)
+        }
+
+        async fn new_batch(_reader: Reader<Self>) -> Self::Unmerkleized {
+            TestUnmerkleized
+        }
+
+        fn matches_sync_target(_batch: &Self::Merkleized, _target: &Self::SyncTarget) -> bool {
+            true
+        }
+
+        async fn apply(self, _batch: Self::Merkleized) -> Result<Self, Self::Error> {
+            Ok(self)
+        }
+
+        async fn finalize(self) -> Result<(Self, Handle<()>), Self::Error> {
+            Ok((self, Handle::ready(Ok(()))))
+        }
+
+        fn sync_target(&self) -> Self::SyncTarget {}
+    }
+
     #[test]
     fn tuple_initialization_retries_partial_failure_and_rejects_behind() {
         deterministic::Runner::default().start(|context| async move {
-            type DbSet = (Shared<RecoverableStartupDb>, Shared<RecoverableStartupDb>);
+            type DbSet = (Single<RecoverableStartupDb>, Single<RecoverableStartupDb>);
             let left = Arc::new(AtomicU64::new(3));
             let right = Arc::new(AtomicU64::new(2));
             let result = std::panic::AssertUnwindSafe(<DbSet as DatabaseSet<_>>::init(
@@ -2677,8 +2676,8 @@ mod tests {
                 Some((1, 1)),
             )
             .await;
-            assert_eq!((*recovered.0.read().await).0, 1);
-            assert_eq!((*recovered.1.read().await).0, 1);
+            assert_eq!(recovered.0.reader().read().await.0, 1);
+            assert_eq!(recovered.1.reader().read().await.0, 1);
             drop(recovered);
             let result = std::panic::AssertUnwindSafe(<DbSet as DatabaseSet<_>>::init(
                 context.child("behind"),
@@ -2694,11 +2693,12 @@ mod tests {
     #[test]
     fn tuple_initialization_validates_ahead_and_aligned_databases() {
         deterministic::Runner::default().start(|context| async move {
-            type DbSet = (Shared<InitializationDb>, Shared<InitializationDb>);
+            type DbSet = (Single<InitializationDb>, Single<InitializationDb>);
             let (left, right) =
                 <DbSet as DatabaseSet<_>>::init(context, (2, 1), Some((1, 1))).await;
             for database in [left, right] {
-                let db = database.read().await;
+                let reader = database.reader();
+                let db = reader.read().await;
                 assert_eq!(db.current_target, 1);
             }
         });
@@ -2708,15 +2708,11 @@ mod tests {
     fn database_set_prune_calls_managed_db_prune() {
         deterministic::Runner::default().start(|_context| async move {
             let prune_count = Arc::new(AtomicUsize::new(0));
-            let database = Shared::new(
-                "test",
-                PruneCountingDb {
-                    prune_count: prune_count.clone(),
-                },
-            );
+            let database = Single::from(PruneCountingDb {
+                prune_count: prune_count.clone(),
+            });
 
-            <Shared<PruneCountingDb> as DatabaseSet<deterministic::Context>>::prune(&database, &())
-                .await;
+            let _database = DatabaseSet::<deterministic::Context>::prune(database, &()).await;
 
             assert_eq!(prune_count.load(Ordering::SeqCst), 1);
         });
@@ -2740,7 +2736,7 @@ mod tests {
             unreachable!("BlockingApplyDb is constructed directly in tests")
         }
 
-        fn new_batch(_database: BatchContext<'_, Self>) -> Self::Unmerkleized {
+        async fn new_batch(_reader: Reader<Self>) -> Self::Unmerkleized {
             TestUnmerkleized
         }
 
@@ -2785,7 +2781,7 @@ mod tests {
             unreachable!("SlowSyncDb is only constructed through state sync in tests")
         }
 
-        fn new_batch(_database: BatchContext<'_, Self>) -> Self::Unmerkleized {
+        async fn new_batch(_reader: Reader<Self>) -> Self::Unmerkleized {
             TestUnmerkleized
         }
 
@@ -2824,7 +2820,7 @@ mod tests {
             )
         }
 
-        fn new_batch(_database: BatchContext<'_, Self>) -> Self::Unmerkleized {
+        async fn new_batch(_reader: Reader<Self>) -> Self::Unmerkleized {
             TestUnmerkleized
         }
 
@@ -2859,7 +2855,7 @@ mod tests {
             unreachable!("FastSyncDb is only constructed through state sync in tests")
         }
 
-        fn new_batch(_database: BatchContext<'_, Self>) -> Self::Unmerkleized {
+        async fn new_batch(_reader: Reader<Self>) -> Self::Unmerkleized {
             TestUnmerkleized
         }
 
@@ -2894,7 +2890,7 @@ mod tests {
             unreachable!("FailingStateSyncDb is only constructed through state sync in tests")
         }
 
-        fn new_batch(_database: BatchContext<'_, Self>) -> Self::Unmerkleized {
+        async fn new_batch(_reader: Reader<Self>) -> Self::Unmerkleized {
             TestUnmerkleized
         }
 
@@ -2929,7 +2925,7 @@ mod tests {
             unreachable!("MismatchedTargetSyncDb is only constructed through state sync in tests")
         }
 
-        fn new_batch(_database: BatchContext<'_, Self>) -> Self::Unmerkleized {
+        async fn new_batch(_reader: Reader<Self>) -> Self::Unmerkleized {
             TestUnmerkleized
         }
 
@@ -2964,7 +2960,7 @@ mod tests {
             unreachable!("ImmediateStateSyncDb is only constructed through state sync in tests")
         }
 
-        fn new_batch(_database: BatchContext<'_, Self>) -> Self::Unmerkleized {
+        async fn new_batch(_reader: Reader<Self>) -> Self::Unmerkleized {
             TestUnmerkleized
         }
 
@@ -2999,7 +2995,7 @@ mod tests {
             unreachable!("FinishClosedSyncDb is only constructed through state sync in tests")
         }
 
-        fn new_batch(_database: BatchContext<'_, Self>) -> Self::Unmerkleized {
+        async fn new_batch(_reader: Reader<Self>) -> Self::Unmerkleized {
             TestUnmerkleized
         }
 
@@ -3034,7 +3030,7 @@ mod tests {
             unreachable!("ObservedSlowSyncDb is only constructed through state sync in tests")
         }
 
-        fn new_batch(_database: BatchContext<'_, Self>) -> Self::Unmerkleized {
+        async fn new_batch(_reader: Reader<Self>) -> Self::Unmerkleized {
             TestUnmerkleized
         }
 
@@ -3069,7 +3065,7 @@ mod tests {
             unreachable!("ObservedFastSyncDb is only constructed through state sync in tests")
         }
 
-        fn new_batch(_database: BatchContext<'_, Self>) -> Self::Unmerkleized {
+        async fn new_batch(_reader: Reader<Self>) -> Self::Unmerkleized {
             TestUnmerkleized
         }
 
@@ -3108,7 +3104,7 @@ mod tests {
             )
         }
 
-        fn new_batch(_database: BatchContext<'_, Self>) -> Self::Unmerkleized {
+        async fn new_batch(_reader: Reader<Self>) -> Self::Unmerkleized {
             TestUnmerkleized
         }
 
@@ -3253,7 +3249,7 @@ mod tests {
             unreachable!("StaleReachedSyncDb is only constructed through state sync in tests")
         }
 
-        fn new_batch(_database: BatchContext<'_, Self>) -> Self::Unmerkleized {
+        async fn new_batch(_reader: Reader<Self>) -> Self::Unmerkleized {
             TestUnmerkleized
         }
 
@@ -3681,73 +3677,22 @@ mod tests {
     }
 
     #[test]
-    fn tuple_new_batches_queues_reads_concurrently() {
-        deterministic::Runner::default().start(|_context| async move {
-            let db1 = Shared::new("test", TestDb);
-            let db2 = Shared::new("test", TestDb);
-            let databases = (db1.clone(), db2.clone());
-
-            let (slot1, taken1) = db1.write().await;
-            let (slot2, taken2) = db2.write().await;
-
-            let new_batches = <(Shared<TestDb>, Shared<TestDb>) as DatabaseSet<
-                deterministic::Context,
-            >>::new_batches(&databases);
-            pin_mut!(new_batches);
-            assert!(new_batches.as_mut().now_or_never().is_none());
-
-            slot2.put(taken2);
-            {
-                let writer2_again = db2.write();
-                pin_mut!(writer2_again);
-                assert!(
-                    writer2_again.as_mut().now_or_never().is_none(),
-                    "tuple new_batches should queue reads for all databases concurrently"
-                );
-            }
-
-            slot1.put(taken1);
-            let _ = new_batches.await;
-        });
-    }
-
-    #[test]
-    fn new_batches_releases_read_lock_before_returning() {
-        deterministic::Runner::default().start(|_context| async move {
-            let database = Shared::new("test", TestDb);
-            let _ = <Shared<TestDb> as DatabaseSet<deterministic::Context>>::new_batches(&database)
-                .await;
-
-            let writer = database.write();
-            pin_mut!(writer);
-            assert!(
-                writer.as_mut().now_or_never().is_some(),
-                "batch construction must release its read lock before returning",
-            );
-        });
-    }
-
-    #[test]
     fn tuple_apply_does_not_hold_ready_writer_while_waiting_for_reader() {
         deterministic::Runner::default().start(|_context| async move {
-            type DbSet = (Shared<TestDb>, Shared<TestDb>);
+            type DbSet = (Single<TestDb>, Single<TestDb>);
 
-            let db1 = Shared::new("test", TestDb);
-            let db2 = Shared::new("test", TestDb);
-            let databases = (db1.clone(), db2.clone());
-            let reader1 = db1.read().await;
+            let databases: DbSet = (Single::from(TestDb), Single::from(TestDb));
+            let readers = <DbSet as DatabaseSet<deterministic::Context>>::readers(&databases);
+            let reader1 = readers.0.read().await;
 
-            let apply = async {
-                <DbSet as DatabaseSet<deterministic::Context>>::apply(
-                    &databases,
-                    (TestMerkleized, TestMerkleized),
-                )
-                .await
-            };
+            let apply = <DbSet as DatabaseSet<deterministic::Context>>::apply(
+                databases,
+                (TestMerkleized, TestMerkleized),
+            );
             pin_mut!(apply);
             assert!(apply.as_mut().now_or_never().is_none());
 
-            let reader2 = db2.read();
+            let reader2 = readers.1.read();
             pin_mut!(reader2);
             assert!(
                 reader2.as_mut().now_or_never().is_some(),
@@ -3755,40 +3700,7 @@ mod tests {
             );
 
             drop(reader1);
-            apply.await;
-        });
-    }
-
-    #[test]
-    fn tuple_apply_cancellation_leaves_completed_and_untouched_members() {
-        deterministic::Runner::default().start(|_context| async move {
-            type DbSet = (Shared<ObservedDb>, Shared<ObservedDb>);
-
-            let first = FlushControl::default();
-            let second = FlushControl::default();
-            let databases = (
-                Shared::new("test", ObservedDb::gated(first.clone())),
-                Shared::new("test", ObservedDb::gated(second.clone())),
-            );
-            let readers = <DbSet as DatabaseSet<deterministic::Context>>::readers(&databases);
-            let reader2 = readers.1.read().await;
-
-            // The first member finishes while the second waits for `reader2` to be released.
-            let mut apply = Box::pin(<DbSet as DatabaseSet<deterministic::Context>>::apply(
-                &databases,
-                (TestMerkleized, TestMerkleized),
-            ));
-            assert!(apply.as_mut().now_or_never().is_none());
-
-            // Cancel the apply, then release the reader it was waiting behind.
-            drop(apply);
-            drop(reader2);
-
-            // Neither member was lost, yet only the first applied its batch.
-            assert!(readers.0.read().now_or_never().is_some());
-            assert!(readers.1.read().now_or_never().is_some());
-            assert_eq!(first.applied.load(Ordering::Relaxed), 1);
-            assert_eq!(second.applied.load(Ordering::Relaxed), 0);
+            let _databases = apply.await;
         });
     }
 
@@ -3801,13 +3713,14 @@ mod tests {
             let (release2_tx, release2_rx) = oneshot::channel();
 
             let databases = (
-                Shared::new("test", BlockingApplyDb::new(started1_tx, release1_rx)),
-                Shared::new("test", BlockingApplyDb::new(started2_tx, release2_rx)),
+                Single::from(BlockingApplyDb::new(started1_tx, release1_rx)),
+                Single::from(BlockingApplyDb::new(started2_tx, release2_rx)),
             );
 
-            let apply = <(Shared<BlockingApplyDb>, Shared<BlockingApplyDb>) as DatabaseSet<
-                deterministic::Context,
-            >>::apply(&databases, (TestMerkleized, TestMerkleized));
+            let apply = DatabaseSet::<deterministic::Context>::apply(
+                databases,
+                (TestMerkleized, TestMerkleized),
+            );
             pin_mut!(apply);
             assert!(apply.as_mut().now_or_never().is_none());
 
@@ -3833,14 +3746,23 @@ mod tests {
     )]
     fn tuple_apply_panic_identifies_failing_database() {
         deterministic::Runner::default().start(|_context| async move {
-            let databases = (
-                Shared::new("test", TestDb),
-                Shared::new("test", FailingApplyDb),
-            );
-            let _ = <(Shared<TestDb>, Shared<FailingApplyDb>) as DatabaseSet<
-                deterministic::Context,
-            >>::apply(&databases, (TestMerkleized, TestMerkleized))
+            let databases = (Single::from(TestDb), Single::from(FailingApplyDb));
+            let _ = DatabaseSet::<deterministic::Context>::apply(
+                databases,
+                (TestMerkleized, TestMerkleized),
+            )
             .await;
+        });
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "database snapshot capture failed (index 1, type commonware_glue::stateful::db::tests::FailingSnapshotDb)"
+    )]
+    fn tuple_snapshot_panic_identifies_failing_database() {
+        deterministic::Runner::default().start(|_context| async move {
+            let databases = (Single::from(TestDb), Single::from(FailingSnapshotDb));
+            let _ = DatabaseSet::<deterministic::Context>::snapshot(databases).await;
         });
     }
 
@@ -4088,7 +4010,7 @@ mod tests {
         deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
             let (tip_tx, tip_rx) = ring::channel(NonZeroUsize::new(1).unwrap());
             let (release, release_rx) = oneshot::channel();
-            let sync = <Shared<SlowSyncDb> as StateSyncSet<_, _>>::sync(
+            let sync = <Single<SlowSyncDb> as StateSyncSet<_, _>>::sync(
                 context.child("sync"),
                 (),
                 release_rx,
@@ -4122,7 +4044,7 @@ mod tests {
             let _ = tip_tx.send(TipUpdate::new(anchor(1), 1u64)).await;
 
             let result =
-                <Shared<FailingStateSyncDb> as StateSyncSet<deterministic::Context, ()>>::sync(
+                <Single<FailingStateSyncDb> as StateSyncSet<deterministic::Context, ()>>::sync(
                     context,
                     (),
                     (),
@@ -4150,7 +4072,7 @@ mod tests {
             let sync = context
                 .child("single_state_sync_ignores_backward_tip_updates")
                 .spawn(move |context| async move {
-                    <Shared<ObservedSlowSyncDb> as StateSyncSet<deterministic::Context, ()>>::sync(
+                    <Single<ObservedSlowSyncDb> as StateSyncSet<deterministic::Context, ()>>::sync(
                         context,
                         (),
                         source,
@@ -4172,7 +4094,7 @@ mod tests {
             drop(tip_tx);
 
             let (database, converged_anchor) = sync.await.expect("sync task should complete");
-            let final_target = database.read().await.final_target;
+            let final_target = database.reader().read().await.final_target;
             assert_eq!(
                 final_target, 2,
                 "single-db sync target must never move backward"
@@ -4190,7 +4112,7 @@ mod tests {
         deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
             let (tip_tx, tip_rx) = ring::channel(NonZeroUsize::new(4).unwrap());
             let (release, release_rx) = oneshot::channel();
-            let sync = <Shared<RejectDuplicateTargetSyncDb> as StateSyncSet<_, _>>::sync(
+            let sync = <Single<RejectDuplicateTargetSyncDb> as StateSyncSet<_, _>>::sync(
                 context.child("sync"),
                 (),
                 release_rx,
@@ -4221,7 +4143,7 @@ mod tests {
             release.send(()).unwrap();
             drop(tip_tx);
             let (database, converged_anchor) = sync.await.expect("sync should succeed");
-            assert_eq!(database.read().await.final_target, 7);
+            assert_eq!(database.reader().read().await.final_target, 7);
             assert_eq!(converged_anchor, anchor(9));
         });
     }
@@ -4235,7 +4157,7 @@ mod tests {
                 context
                     .child("single_state_sync_stale_reached")
                     .spawn(move |context| async move {
-                        <Shared<StaleReachedSyncDb> as StateSyncSet<
+                        <Single<StaleReachedSyncDb> as StateSyncSet<
                             deterministic::Context,
                             (),
                         >>::sync(
@@ -4258,7 +4180,7 @@ mod tests {
             let _ = tip_tx.send(TipUpdate::new(anchor(2), 2)).await;
 
             let (database, converged_anchor) = sync.await.expect("sync task should complete");
-            let final_target = database.read().await.final_target;
+            let final_target = database.reader().read().await.final_target;
             assert_eq!(
                 final_target, 2,
                 "single-db sync must not finish on a stale reached target",
@@ -4280,7 +4202,7 @@ mod tests {
             let sync = context
                 .child("tuple_state_sync")
                 .spawn(move |context| async move {
-                    <(Shared<SlowSyncDb>, Shared<FastSyncDb>) as StateSyncSet<
+                    <(Single<SlowSyncDb>, Single<FastSyncDb>) as StateSyncSet<
                         deterministic::Context,
                         (oneshot::Receiver<()>, oneshot::Sender<()>),
                     >>::sync(
@@ -4307,8 +4229,8 @@ mod tests {
             drop(tip_tx);
 
             let (synced, converged_anchor) = sync.await.expect("sync task should complete");
-            let slow_target = synced.0.read().await.final_target;
-            let fast_target = synced.1.read().await.final_target;
+            let slow_target = synced.0.reader().read().await.final_target;
+            let fast_target = synced.1.reader().read().await.final_target;
 
             assert_eq!(
                 slow_target, fast_target,
@@ -4331,7 +4253,7 @@ mod tests {
             let sync = context
                 .child("tuple_state_sync_ignores_backward_tip_updates")
                 .spawn(move |context| async move {
-                    <(Shared<SlowSyncDb>, Shared<FastSyncDb>) as StateSyncSet<
+                    <(Single<SlowSyncDb>, Single<FastSyncDb>) as StateSyncSet<
                         deterministic::Context,
                         (oneshot::Receiver<()>, oneshot::Sender<()>),
                     >>::sync(
@@ -4363,8 +4285,8 @@ mod tests {
             slow_release.send(()).unwrap();
 
             let (synced, converged_anchor) = sync.await.expect("sync task should complete");
-            let slow_target = synced.0.read().await.final_target;
-            let fast_target = synced.1.read().await.final_target;
+            let slow_target = synced.0.reader().read().await.final_target;
+            let fast_target = synced.1.reader().read().await.final_target;
             assert_eq!(
                 slow_target, 2,
                 "slow database target must never move backward"
@@ -4387,7 +4309,7 @@ mod tests {
             let (_tip_tx, tip_rx) = ring::channel(NonZeroUsize::new(1).unwrap());
             let (fast_done, _fast_started) = oneshot::channel();
 
-            let result = <(Shared<MismatchedTargetSyncDb>, Shared<FastSyncDb>) as StateSyncSet<
+            let result = <(Single<MismatchedTargetSyncDb>, Single<FastSyncDb>) as StateSyncSet<
                 deterministic::Context,
                 ((), oneshot::Sender<()>),
             >>::sync(
@@ -4422,7 +4344,7 @@ mod tests {
             let (_tip_tx, tip_rx) = ring::channel(NonZeroUsize::new(1).unwrap());
 
             let result =
-                <(Shared<ImmediateStateSyncDb>, Shared<FailingStateSyncDb>) as StateSyncSet<
+                <(Single<ImmediateStateSyncDb>, Single<FailingStateSyncDb>) as StateSyncSet<
                     deterministic::Context,
                     ((), ()),
                 >>::sync(
@@ -4462,7 +4384,7 @@ mod tests {
             let (release_tx, release) = oneshot::channel();
             release_tx.send(()).unwrap();
 
-            let result = <(Shared<SlowSyncDb>, Shared<FailingStateSyncDb>) as StateSyncSet<
+            let result = <(Single<SlowSyncDb>, Single<FailingStateSyncDb>) as StateSyncSet<
                 deterministic::Context,
                 (oneshot::Receiver<()>, ()),
             >>::sync(
@@ -4501,7 +4423,7 @@ mod tests {
             let (_tip_tx, tip_rx) = ring::channel(NonZeroUsize::new(1).unwrap());
 
             let result =
-                <(Shared<FinishClosedSyncDb>, Shared<FailingStateSyncDb>) as StateSyncSet<
+                <(Single<FinishClosedSyncDb>, Single<FailingStateSyncDb>) as StateSyncSet<
                     deterministic::Context,
                     ((), ()),
                 >>::sync(
@@ -4525,11 +4447,11 @@ mod tests {
             };
             assert!(
                 err.contains("state sync failed (index 1, db"),
-                "error should include failing database index, got: {err}",
+                "error should include failing database index: {err}"
             );
             assert!(
                 err.contains("FailingStateSyncDb"),
-                "error should include failing database type, got: {err}",
+                "error should include failing database type: {err}"
             );
         });
     }
@@ -4626,8 +4548,8 @@ mod tests {
             let sync = context.child("tuple_state_sync_algorithm").spawn(
                 move |context| async move {
                     <(
-                        Shared<ObservedSlowSyncDb>,
-                        Shared<ObservedFastSyncDb>,
+                        Single<ObservedSlowSyncDb>,
+                        Single<ObservedFastSyncDb>,
                     ) as StateSyncSet<
                         deterministic::Context,
                         ((), FastSyncObserver),
@@ -4657,8 +4579,8 @@ mod tests {
             drop(tip_tx);
 
             let (synced, converged_anchor) = sync.await.expect("sync task should complete");
-            let slow_target = synced.0.read().await.final_target;
-            let fast_target = synced.1.read().await.final_target;
+            let slow_target = synced.0.reader().read().await.final_target;
+            let fast_target = synced.1.reader().read().await.final_target;
 
             assert_eq!(
                 slow_target, fast_target,
@@ -4691,7 +4613,7 @@ mod tests {
                     update_count: fast_update_count.clone(),
                 };
                 move |context| async move {
-                    <(Shared<SlowSyncDb>, Shared<ObservedFastSyncDb>) as StateSyncSet<
+                    <(Single<SlowSyncDb>, Single<ObservedFastSyncDb>) as StateSyncSet<
                         deterministic::Context,
                         (oneshot::Receiver<()>, FastSyncObserver),
                     >>::sync(
@@ -4718,8 +4640,8 @@ mod tests {
             slow_release.send(()).unwrap();
 
             let (synced, converged_anchor) = sync.await.expect("sync task should complete");
-            let slow_target = synced.0.read().await.final_target;
-            let fast_target = synced.1.read().await.final_target;
+            let slow_target = synced.0.reader().read().await.final_target;
+            let fast_target = synced.1.reader().read().await.final_target;
 
             assert_eq!(slow_target, target);
             assert_eq!(fast_target, target);
@@ -4748,7 +4670,7 @@ mod tests {
                         update_count: fast_update_count.clone(),
                     };
                     move |context| async move {
-                        <(Shared<SlowSyncDb>, Shared<DistinctObservedFastSyncDb>) as StateSyncSet<
+                        <(Single<SlowSyncDb>, Single<DistinctObservedFastSyncDb>) as StateSyncSet<
                             deterministic::Context,
                             (oneshot::Receiver<()>, FastSyncObserver),
                         >>::sync(
@@ -4778,8 +4700,8 @@ mod tests {
             drop(tip_tx);
 
             let (synced, converged_anchor) = sync.await.expect("sync task should complete");
-            let slow_target = synced.0.read().await.final_target;
-            let fast_target = synced.1.read().await.final_target;
+            let slow_target = synced.0.reader().read().await.final_target;
+            let fast_target = synced.1.reader().read().await.final_target;
 
             assert_eq!(slow_target, 9);
             assert_eq!(fast_target, 7);
@@ -4797,7 +4719,7 @@ mod tests {
         deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
             let (mut tips, tip_rx) = ring::channel(NZUsize!(4));
             let (release, release_rx) = oneshot::channel();
-            let sync = <Shared<SlowSyncDb> as StateSyncSet<_, _>>::sync(
+            let sync = <Single<SlowSyncDb> as StateSyncSet<_, _>>::sync(
                 context.child("sync"),
                 (),
                 release_rx,
@@ -4825,7 +4747,7 @@ mod tests {
             release.send(()).unwrap();
             let (database, converged) = sync.await.unwrap();
             assert_eq!(converged, anchor(3));
-            assert_eq!(database.read().await.final_target, 3);
+            assert_eq!(database.reader().read().await.final_target, 3);
         });
     }
 
@@ -4888,7 +4810,7 @@ mod tests {
             unreachable!("LaggingReportSyncDb is only constructed through state sync in tests")
         }
 
-        fn new_batch(_database: BatchContext<'_, Self>) -> Self::Unmerkleized {
+        async fn new_batch(_reader: Reader<Self>) -> Self::Unmerkleized {
             TestUnmerkleized
         }
 
@@ -4960,10 +4882,10 @@ mod tests {
         context: deterministic::Context,
         tip_rx: ring::Receiver<TipUpdate<sha256::Digest, u64>>,
         report: mpsc::Receiver<()>,
-    ) -> Handle<(Shared<LaggingReportSyncDb>, Anchor<sha256::Digest>)> {
+    ) -> Handle<(Single<LaggingReportSyncDb>, Anchor<sha256::Digest>)> {
         let (started_tx, started_rx) = oneshot::channel();
         let sync = context.child("sync").spawn(move |context| async move {
-            <Shared<LaggingReportSyncDb> as StateSyncSet<_, _>>::sync(
+            <Single<LaggingReportSyncDb> as StateSyncSet<_, _>>::sync(
                 context,
                 (),
                 ReportGates {
@@ -5030,7 +4952,7 @@ mod tests {
             report_tx.try_send(()).unwrap();
             drop(tip_tx);
             let (database, converged) = sync.await.expect("sync task should complete");
-            assert_eq!(database.read().await.final_target, 12);
+            assert_eq!(database.reader().read().await.final_target, 12);
             assert_eq!(converged, anchor(12));
         });
     }
@@ -5056,7 +4978,7 @@ mod tests {
             // The database takes the tip's target and reports it, which finishes the sync there.
             report_tx.try_send(()).unwrap();
             let (database, converged) = sync.await.expect("sync task should complete");
-            assert_eq!(database.read().await.final_target, 1);
+            assert_eq!(database.reader().read().await.final_target, 1);
             assert_eq!(converged, anchor(1));
         });
     }
@@ -5075,7 +4997,7 @@ mod tests {
                     update_count: fast_update_count.clone(),
                 };
                 move |context| async move {
-                    <(Shared<SlowSyncDb>, Shared<ObservedFastSyncDb>) as StateSyncSet<
+                    <(Single<SlowSyncDb>, Single<ObservedFastSyncDb>) as StateSyncSet<
                         deterministic::Context,
                         (oneshot::Receiver<()>, FastSyncObserver),
                     >>::sync(
@@ -5113,8 +5035,8 @@ mod tests {
             // is regrouped to it once, and the set converges at the newest generation.
             slow_release.send(()).unwrap();
             let (synced, converged_anchor) = sync.await.expect("sync task should complete");
-            assert_eq!(synced.0.read().await.final_target, 3);
-            assert_eq!(synced.1.read().await.final_target, 3);
+            assert_eq!(synced.0.reader().read().await.final_target, 3);
+            assert_eq!(synced.1.reader().read().await.final_target, 3);
             assert_eq!(converged_anchor, anchor(3));
             assert_eq!(
                 fast_update_count.load(Ordering::SeqCst),
@@ -5174,7 +5096,7 @@ mod tests {
                     update_count: fast_update_count.clone(),
                 };
                 move |context| async move {
-                    <(Shared<StaleReachedSyncDb>, Shared<ObservedFastSyncDb>) as StateSyncSet<
+                    <(Single<StaleReachedSyncDb>, Single<ObservedFastSyncDb>) as StateSyncSet<
                         deterministic::Context,
                         ((), FastSyncObserver),
                     >>::sync(
@@ -5204,8 +5126,8 @@ mod tests {
             drop(tip_tx);
 
             let (synced, converged) = sync.await.expect("sync task should complete");
-            assert_eq!(synced.0.read().await.final_target, 1);
-            assert_eq!(synced.1.read().await.final_target, 1);
+            assert_eq!(synced.0.reader().read().await.final_target, 1);
+            assert_eq!(synced.1.reader().read().await.final_target, 1);
             assert_eq!(converged, anchor(1));
             assert_eq!(
                 fast_update_count.load(Ordering::SeqCst),
