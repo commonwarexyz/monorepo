@@ -247,7 +247,7 @@ pub mod tests {
         Blob as _, Clock as _, IoBufMut, IoBufs, ReadOptions, Runner as _, Storage as _,
         WriteOptions,
         iouring::{
-            Config, RingConfig, Runner,
+            Config, Runner,
             request::{RecvRequest, SendRequest},
             sleep::Sleep,
         },
@@ -418,7 +418,7 @@ pub mod tests {
     fn runner() -> Runner {
         Runner::new(
             Config::default()
-                .with_ring_config(RingConfig { size: 1 })
+                .with_ring_size(1)
                 .with_storage_queue_depth(1),
         )
     }

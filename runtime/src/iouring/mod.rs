@@ -64,13 +64,13 @@
 //! # I/O in Flight
 //!
 //! Workers never refuse I/O or limit how much network I/O is in flight. Every
-//! network request reaches the kernel and waits there, as a socket waits in
-//! epoll, so a receive waiting on its peer cannot hold back the send that
-//! answers it. Each worker keeps at most [`Config::with_storage_queue_depth`]
-//! storage requests in flight, and further ones wait on the worker in order.
-//! [`RingConfig::size`] only bounds how many requests one submission passes to
-//! the kernel. Completions that do not fit in the completion queue wait in the
-//! kernel, and a completion the kernel drops fails its worker.
+//! network request is submitted to the kernel and waits there for its socket,
+//! so a receive waiting on its peer cannot hold back the send that answers it.
+//! Each worker keeps at most [`Config::with_storage_queue_depth`] storage
+//! requests in flight, and further ones wait on the worker in order.
+//! [`Config::with_ring_size`] only bounds how many requests one submission
+//! passes to the kernel. Completions that do not fit in the completion queue
+//! wait in the kernel, and a completion the kernel drops fails its worker.
 //!
 //! # Shutdown
 //!
@@ -118,5 +118,5 @@ mod tasks;
 mod waiter;
 mod wheel;
 
-pub use runtime::{Config, Context, RingConfig, Runner};
+pub use runtime::{Config, Context, Runner};
 pub use spinner::Config as SpinnerConfig;

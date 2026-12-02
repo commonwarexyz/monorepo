@@ -286,35 +286,6 @@ pub const MAX_TIMEOUT: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
 /// task before it becomes a [`Task`](super::task::Task).
 type BoxedTask = Pin<Box<dyn Future<Output = ()> + Send>>;
 
-/// Configuration of each worker's io_uring instance.
-///
-/// The runtime requires Linux 7.0 or newer and always uses single-issuer mode
-/// with deferred task work. The same configuration applies to pool and
-/// dedicated workers.
-#[derive(Clone, Debug)]
-pub struct RingConfig {
-    /// SQ size, rounded up to a power of two.
-    ///
-    /// Must be nonzero and round to at most 32,768. Defaults to 128. The runtime
-    /// chooses 1024 for its production default and 128 when built for tests.
-    ///
-    /// This bounds the SQEs one submission passes to the kernel, not the
-    /// operations in flight. Network operations in flight are unbounded, like
-    /// the tasks that await them, and storage operations follow
-    /// [`Config::with_storage_queue_depth`]. The CQ has twice as many entries as
-    /// the SQ. Completions beyond its capacity use the kernel overflow backlog.
-    /// Each overflow entry is a small kernel allocation charged to the memory
-    /// cgroup. If allocation fails, the dropped completion fails the worker.
-    /// Cleanup aborts only if kernel-visible resources cannot be retired.
-    pub size: u32,
-}
-
-impl Default for RingConfig {
-    fn default() -> Self {
-        Self { size: 128 }
-    }
-}
-
 /// Configuration for the native io_uring runtime.
 ///
 /// A pool of [`Self::with_worker_threads`] workers polls ordinary tasks, the
@@ -328,8 +299,8 @@ pub struct Config {
     /// Every Nth poll of a busy pool worker looks at the global queue first,
     /// defaulting to 31.
     global_queue_interval: u32,
-    /// Per-worker io_uring ring capacity.
-    ring_config: RingConfig,
+    /// SQ entries of each worker's ring, defaulting to 1024, or 128 in tests.
+    ring_size: u32,
     /// Storage operations each worker keeps in flight, defaulting to 1024.
     storage_queue_depth: u32,
     /// Idle spinning policy, shared by all workers.
@@ -358,15 +329,12 @@ pub struct Config {
 impl Config {
     /// Return the default runtime configuration with a generated temporary directory.
     pub fn new() -> Self {
-        let ring_config = RingConfig {
-            size: if cfg!(test) { 128 } else { 1024 },
-        };
         let suffix = sys_rng().next_u64();
 
         Self {
             worker_threads: 2,
             global_queue_interval: 31,
-            ring_config,
+            ring_size: if cfg!(test) { 128 } else { 1024 },
             storage_queue_depth: 1024,
             idle_spinner: SpinnerConfig::default(),
             thread_stack_size: utils::thread::system_thread_stack_size(),
@@ -403,9 +371,19 @@ impl Config {
         self
     }
 
-    /// Set io_uring ring capacity. See [`RingConfig`].
-    pub const fn with_ring_config(mut self, config: RingConfig) -> Self {
-        self.ring_config = config;
+    /// Set the SQ size of each worker's io_uring ring, rounded up to a power of
+    /// two. Defaults to 1024.
+    ///
+    /// Must be nonzero and round to at most 32,768. This bounds the requests
+    /// one submission passes to the kernel, not the requests in flight.
+    /// Network requests in flight are unbounded, like the tasks that await
+    /// them, and storage requests follow [`Self::with_storage_queue_depth`].
+    /// The CQ has twice as many entries as the SQ. Completions beyond its
+    /// capacity wait in a kernel overflow list, whose entries are small
+    /// kernel allocations charged to the memory cgroup. If an allocation
+    /// fails, the kernel drops the completion and the worker fails.
+    pub const fn with_ring_size(mut self, size: u32) -> Self {
+        self.ring_size = size;
         self
     }
 
@@ -531,9 +509,9 @@ impl Config {
         self.global_queue_interval
     }
 
-    /// Return per-worker io_uring ring configuration.
-    pub const fn ring_config(&self) -> &RingConfig {
-        &self.ring_config
+    /// Return the SQ size of each worker's io_uring ring.
+    pub const fn ring_size(&self) -> u32 {
+        self.ring_size
     }
 
     /// Return how many storage operations each worker keeps in flight.
@@ -602,13 +580,12 @@ impl Config {
             self.global_queue_interval != 0,
             "global queue interval must be nonzero"
         );
-        assert!(self.ring_config.size != 0, "ring size must be nonzero");
-        self.ring_config.size = self
-            .ring_config
-            .size
+        assert!(self.ring_size != 0, "ring size must be nonzero");
+        self.ring_size = self
+            .ring_size
             .checked_next_power_of_two()
             .expect("ring size overflow");
-        assert!(self.ring_config.size <= 32_768, "ring size exceeds 32768");
+        assert!(self.ring_size <= 32_768, "ring size exceeds 32768");
         assert!(
             self.storage_queue_depth != 0,
             "storage queue depth must be nonzero"
@@ -1228,7 +1205,7 @@ impl Local {
         };
         let now = Instant::now();
         let driver = Driver::new(
-            &shared.cfg.ring_config,
+            shared.cfg.ring_size,
             shared.cfg.storage_queue_depth as usize,
             parker.unparker(),
             now,

@@ -70,9 +70,7 @@ fn run_iouring(cfg: &Config) -> Result<Report> {
     let mut runtime_cfg = iouring::Config::default()
         .with_worker_threads(cfg.worker_threads())
         .with_storage_directory(cfg.root.clone())
-        .with_ring_config(iouring::RingConfig {
-            size: cfg.effective_ring_size().unwrap(),
-        });
+        .with_ring_size(cfg.effective_ring_size().unwrap());
     if let Some(depth) = cfg.storage_queue_depth {
         runtime_cfg = runtime_cfg.with_storage_queue_depth(depth);
     }

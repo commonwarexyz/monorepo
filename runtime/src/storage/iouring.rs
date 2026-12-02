@@ -2180,7 +2180,7 @@ mod tests {
 
         iouring::Runner::new(
             iouring::Config::default()
-                .with_ring_config(iouring::RingConfig { size: 1 })
+                .with_ring_size(1)
                 .with_storage_queue_depth(1),
         )
         .start(|_| async {
@@ -2316,7 +2316,7 @@ mod tests {
     fn test_queued_write_and_start_sync_finish_through_shutdown() {
         let (blob, handle, directory) = iouring::Runner::new(
             iouring::Config::default()
-                .with_ring_config(iouring::RingConfig { size: 1 })
+                .with_ring_size(1)
                 .with_storage_queue_depth(1),
         )
         .start(|_| async {
@@ -3810,7 +3810,7 @@ mod tests {
     #[rstest::rstest]
     fn test_read_many_serves_more_ranges_than_the_ring_holds(#[values(1, 2, 128)] size: u32) {
         // Every ring size here holds fewer entries than the batch has ranges.
-        let config = iouring::Config::default().with_ring_config(iouring::RingConfig { size });
+        let config = iouring::Config::default().with_ring_size(size);
         iouring::Runner::new(config).start(|context| async move {
             // Sixteen 2048-byte chunks, read as 257 ranges cycling through them.
             let data: Vec<u8> = (0..16 * 2048).map(|i| (i % 251) as u8).collect();

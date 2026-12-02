@@ -1175,13 +1175,13 @@ fn test_config_validation_before_startup() {
     assert_eq!(defaults.storage_queue_depth(), 1024);
     defaults.validate();
 
-    let mut rounded = config().with_ring_config(RingConfig { size: 3 });
+    let mut rounded = config().with_ring_size(3);
     rounded.validate();
-    assert_eq!(rounded.ring_config.size, 4);
+    assert_eq!(rounded.ring_size, 4);
 
     // Rounding must not admit zero or exceed the configured ring-size limit.
     for size in [0, 32_769, u32::MAX] {
-        let mut invalid = config().with_ring_config(RingConfig { size });
+        let mut invalid = config().with_ring_size(size);
 
         assert!(catch_unwind(AssertUnwindSafe(|| invalid.validate())).is_err());
     }
@@ -4060,7 +4060,7 @@ fn test_remote_task_panic_respects_policy() {
 fn test_shutdown_drains_queued_writes_on_every_ring() {
     let cfg = config()
         .with_worker_threads(2)
-        .with_ring_config(RingConfig { size: 1 })
+        .with_ring_size(1)
         .with_storage_queue_depth(1);
     Runner::new(cfg.clone()).start(|context| async move {
         for actor in 0_u8..4 {
@@ -4733,10 +4733,11 @@ fn test_deadline_backlog_keeps_pace_with_long_polls() {
         // one-entry SQ, so they time out without the kernel. Otherwise every
         // request reaches the kernel, and each timeout needs a cancellation.
         let (cfg, fillers) = if queued {
-            (config().with_ring_config(RingConfig { size: 1 }), FILLERS)
+            (config().with_ring_size(1), FILLERS)
         } else {
-            (config().with_ring_config(RingConfig { size }), 0)
+            (config().with_ring_size(size), 0)
         };
+
         Runner::new(cfg).start(move |context| async move {
             // A task that requeues itself after polling for twice the slice.
             let polls = Arc::new(AtomicUsize::new(0));
@@ -4822,6 +4823,7 @@ fn test_deadline_backlog_keeps_pace_with_long_polls() {
             );
         });
     };
+
     storm(true, 1);
     for size in [8, 16, 128] {
         storm(false, size);
