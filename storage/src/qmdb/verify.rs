@@ -1,10 +1,9 @@
 //! Verification of Merkle proofs over QMDB operations through [ProofExt].
 
 use crate::{
-    merkle::{Error, Family, Location, Position, Proof, verification::ProofStore},
+    merkle::{Error, Family, Location, Position, Proof, WriteLeaf, verification::ProofStore},
     qmdb,
 };
-use bytes::Bytes;
 use commonware_codec::Encode;
 use commonware_cryptography::{Digest, DigestOf, Hasher};
 
@@ -88,11 +87,12 @@ pub trait ProofExt<F: Family, D: Digest>: sealed::Sealed<F, D> {
     ) -> bool;
 }
 
-/// Encode `ops` as the elements a Merkle proof authenticates.
-fn encode_ops<'a, O: Encode + 'a>(
+/// Wrap `ops` as [`WriteLeaf`] elements so proof verification encodes each operation into one
+/// reusable scratch buffer.
+fn leaf_ops<'a, O: Encode + 'a>(
     ops: impl IntoIterator<Item = &'a O, IntoIter: ExactSizeIterator>,
-) -> impl ExactSizeIterator<Item = Bytes> {
-    ops.into_iter().map(Encode::encode)
+) -> impl ExactSizeIterator<Item = WriteLeaf<'a, O>> {
+    ops.into_iter().map(WriteLeaf)
 }
 
 impl<F: Family, D: Digest> sealed::Sealed<F, D> for Proof<F, D> {}
@@ -104,7 +104,7 @@ impl<F: Family, D: Digest> ProofExt<F, D> for Proof<F, D> {
         ops: impl IntoIterator<Item = &'a O, IntoIter: ExactSizeIterator>,
         root: &D,
     ) -> bool {
-        self.verify_range_inclusion(&qmdb::hasher::<H>(), start_loc, encode_ops(ops), root)
+        self.verify_range_inclusion_leaves(&qmdb::hasher::<H>(), start_loc, leaf_ops(ops), root)
     }
 
     fn verify_with_pinned_nodes<'a, H: Hasher<Digest = D>, O: Encode + 'a>(
@@ -114,13 +114,14 @@ impl<F: Family, D: Digest> ProofExt<F, D> for Proof<F, D> {
         pinned_nodes: &[D],
         root: &D,
     ) -> bool {
-        self.verify_range_inclusion_with_pinned_nodes(
+        self.try_verify_range_inclusion_with_pinned_nodes(
             &qmdb::hasher::<H>(),
             start_loc,
-            encode_ops(ops),
+            leaf_ops(ops),
             pinned_nodes,
             root,
         )
+        .is_some()
     }
 
     fn verify_and_extract_digests<'a, H: Hasher<Digest = D>, O: Encode + 'a>(
@@ -129,10 +130,10 @@ impl<F: Family, D: Digest> ProofExt<F, D> for Proof<F, D> {
         ops: impl IntoIterator<Item = &'a O, IntoIter: ExactSizeIterator>,
         root: &D,
     ) -> Result<ExtractedDigests<F, H>, Error<F>> {
-        self.verify_range_inclusion_and_extract_digests(
+        self.verify_range_inclusion_and_extract_digests_leaves(
             &qmdb::hasher::<H>(),
             start_loc,
-            encode_ops(ops),
+            leaf_ops(ops),
             root,
         )
     }
@@ -143,7 +144,7 @@ impl<F: Family, D: Digest> ProofExt<F, D> for Proof<F, D> {
         ops: impl IntoIterator<Item = &'a O, IntoIter: ExactSizeIterator>,
         root: &D,
     ) -> Result<ProofStore<F, D>, Error<F>> {
-        ProofStore::new(&qmdb::hasher::<H>(), self, start_loc, encode_ops(ops), root)
+        ProofStore::new_leaves(&qmdb::hasher::<H>(), self, start_loc, leaf_ops(ops), root)
     }
 
     fn verify_multi<'a, H: Hasher<Digest = D>, O: Encode + 'a>(
@@ -151,11 +152,11 @@ impl<F: Family, D: Digest> ProofExt<F, D> for Proof<F, D> {
         ops: impl IntoIterator<Item = &'a (Location<F>, O)>,
         root: &D,
     ) -> bool {
-        let elements = ops
+        let elements: Vec<_> = ops
             .into_iter()
-            .map(|(loc, op)| (*loc, op.encode()))
-            .collect::<Vec<_>>();
-        self.verify_multi_inclusion(&qmdb::hasher::<H>(), &elements, root)
+            .map(|(loc, op)| (*loc, WriteLeaf(op)))
+            .collect();
+        self.verify_multi_inclusion_leaves(&qmdb::hasher::<H>(), &elements, root)
     }
 }
 
