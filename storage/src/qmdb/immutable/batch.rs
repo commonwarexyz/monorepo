@@ -105,8 +105,8 @@ pub struct MerkleizedBatch<F: Family, D: Digest, K: Key, V: ValueEncoding, S: St
     /// Authenticated journal batch (Merkle state + local and retained ancestor operations).
     ///
     /// Each non-empty chunk stores `Operation::Set` entries in strictly sorted key order
-    /// followed by one `Operation::Commit`, so reads binary-search the chunks directly and
-    /// `apply_batch` indexes unapplied chunks without a separate key-location diff.
+    /// followed by one `Operation::Commit`, so reads binary-search the chunks and `apply_batch`
+    /// indexes the unapplied ones.
     pub(super) journal_batch: JournalBatch<F, D, K, V, S>,
 
     /// The parent batch in the chain, if any.
@@ -192,7 +192,8 @@ where
         self
     }
 
-    /// Read through: mutations -> ancestor diffs -> database.
+    /// Read through this batch's pending mutations, then the operations its ancestor batches
+    /// retain, newest first, then the database.
     ///
     /// Only operations at or above the inactivity floor this batch builds on are read, so every
     /// database at the same commitment answers alike, however far it has pruned.
@@ -218,9 +219,7 @@ where
         }
         let floor = self.floor(&*db);
         if let Some(parent) = self.parent.as_ref()
-            && let Some(value) = parent
-                .read_chunks(db.bounds().end, floor)
-                .find_map(|(base, items)| lookup_active(base, items, key, floor))
+            && let Some(value) = parent.read_value(key, db.bounds().end, floor)
         {
             return Ok(Some(value.clone()));
         }
@@ -502,8 +501,9 @@ where
         self.chunks_above(*db_size)
     }
 
-    /// Lowest chunk end-location threshold a read consults in memory before falling back to a
-    /// compatible database at `db_size` with inactivity floor `floor`.
+    /// The exclusive lower bound on the end location of the chunks a read consults in memory
+    /// before falling back to a compatible database at `db_size` with inactivity floor `floor`. A
+    /// chunk is consulted only if it ends above this bound.
     ///
     /// The walk stops at the first ancestor that is both unreachable and applied (the database
     /// holds that layer and every older one) and skips chunks entirely below `floor`. A reachable
@@ -520,14 +520,33 @@ where
         min_end.max(*floor)
     }
 
-    /// Yield this batch's operation chunk, then the ancestor operation chunks a read consults
-    /// before a compatible database at `db_size` operations, newest first.
+    /// Yield the operation chunks a read consults before a compatible database at `db_size`
+    /// operations, newest first: this batch's own, then each ancestor's that ends above
+    /// [`Self::read_min_end`]. Chunks that end at or below `floor` hold only operations below it
+    /// and are left out. This batch's own chunk ends above the bound unless it is empty, so it
+    /// comes first whenever any chunk is yielded.
     pub(super) fn read_chunks(
         &self,
         db_size: Location<F>,
         floor: Location<F>,
     ) -> impl Iterator<Item = (u64, &[Operation<F, K, V>])> {
         self.chunks_above(self.read_min_end(db_size, floor))
+    }
+
+    /// The value set for `key` in the chunks of [`Self::read_chunks`], at or above `floor`.
+    ///
+    /// This batch's own chunk is searched before the ancestors are walked to find the bound for
+    /// the rest, so a key this batch sets costs no walk.
+    fn read_value(&self, key: &K, db_size: Location<F>, floor: Location<F>) -> Option<&V::Value> {
+        let (base, items) = self
+            .chunks()
+            .next()
+            .expect("a batch has its own operation chunk");
+        lookup_active(base, items, key, floor).or_else(|| {
+            self.read_chunks(db_size, floor)
+                .skip(1)
+                .find_map(|(base, items)| lookup_active(base, items, key, floor))
+        })
     }
 
     /// Iterate over ancestor batches (parent first, then grandparent, etc.).
@@ -540,7 +559,8 @@ where
         self.bounds.tip
     }
 
-    /// Read through: local diff -> ancestor diffs -> database.
+    /// Read through this batch's operations, then the operations its ancestor batches retain,
+    /// newest first, then the database.
     ///
     /// Only operations at or above this batch's inactivity floor are read, so every database at
     /// the same commitment answers alike, however far it has pruned.
@@ -562,10 +582,7 @@ where
     {
         let db = self.bounds.compatible(db, db.commitment())?;
         let floor = self.bounds.inactivity_floor;
-        if let Some(value) = self
-            .read_chunks(db.bounds().end, floor)
-            .find_map(|(base, items)| lookup_active(base, items, key, floor))
-        {
+        if let Some(value) = self.read_value(key, db.bounds().end, floor) {
             return Ok(Some(value.clone()));
         }
         db.get_from(key, floor).await
