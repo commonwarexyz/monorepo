@@ -487,6 +487,14 @@ where
                     if until_stopped(self.context.as_present(), pruned).await.is_none() {
                         return;
                     }
+                    // Served snapshots pin pruned storage. A needed barrier's capture republishes.
+                    if !durability.needs_barrier() {
+                        let published =
+                            verifications.drive(self.processor.publish_snapshot(), &mut actions);
+                        if until_stopped(self.context.as_present(), published).await.is_none() {
+                            return;
+                        }
+                    }
                 }
                 Step::Barrier(completion) => {
                     if !durability.complete(completion, self.context.stopped().now_or_never().is_some()) {
@@ -4706,7 +4714,9 @@ mod tests {
             control.pruned_at_least(1).await;
             assert_eq!(control.pruned.lock().clone(), vec![1]);
 
-            // The prune publishes fresh snapshots right away, after startup and block 1's sync.
+            // Block 2 is not yet durable, so the successor sync starts at once and its capture is
+            // the fresh publication. Startup, block 1's sync and block 2's successor sync publish,
+            // with no separate capture.
             while publications(&context) < 3 {
                 context.sleep(Duration::from_millis(10)).await;
             }
@@ -4716,11 +4726,11 @@ mod tests {
                 "the fresh snapshots must serve block 2's pruned state"
             );
 
-            // Block 2 is not yet durable, so the successor sync starts next and publishes too.
+            // The successor sync covers block 2's dirty suffix.
             let release = control.next_flush().await;
             let _ = release.send(Ok(()));
             waiter2.await.expect("block 2 acknowledgement");
-            assert_eq!(publications(&context), 4);
+            assert_eq!(publications(&context), 3);
         });
     }
 
@@ -5372,14 +5382,21 @@ mod tests {
         });
     }
 
-    /// A verification that has its block but is still waiting for the parent when the parent and
-    /// then the block finalize answers from the canonical chain instead of rejecting the block.
-    #[test]
-    fn verification_survives_finalization_during_parent_wait() {
+    /// A verification still waiting for its parent when finalization reaches its block's height
+    /// answers from the canonical block at that height, without the parent arriving.
+    #[rstest::rstest]
+    #[case::canonical(true)]
+    #[case::competing(false)]
+    fn finalization_answers_verification_waiting_on_parent(#[case] canonical: bool) {
         deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
             let genesis = TestBlock::new(0, 0);
             let parent = TestBlock::child(&genesis, 1);
-            let block = TestBlock::child(&parent, 2);
+            let finalized = TestBlock::child(&parent, 2);
+            let block = if canonical {
+                finalized.clone()
+            } else {
+                TestBlock::child(&parent, 3)
+            };
             let app = ReplayGatedApp::new(block.height(), []);
             let (mut mailbox, _, guards, actor) = spawn_replay_gated_processing(
                 &context,
@@ -5399,16 +5416,15 @@ mod tests {
             assert!(poll!(&mut verification).is_pending());
             processing_fence(&context, &mailbox).await;
 
-            // The parent and then the block finalize during the wait.
-            for finalized in [parent, block] {
+            // The parent and then a block at the verified height finalize while the parent stays
+            // withheld. The verification answers from the canonical block at its height.
+            for finalized in [parent, finalized] {
                 let (acknowledgement, receipt) = Exact::handle();
                 let _ = mailbox.report(Update::Block(digested(finalized), acknowledgement));
                 receipt.await.expect("finalized block must be acknowledged");
             }
-
-            // Once the parent arrives, the verification accepts the finalized block.
-            AncestryGate::open(&gate);
-            assert!(verification.await);
+            assert_eq!(verification.await, canonical);
+            drop(gate);
             actor.abort();
             drop(guards);
         });

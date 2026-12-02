@@ -15,6 +15,7 @@ use commonware_consensus::{
     },
 };
 use commonware_cryptography::{Digestible, certificate::Scheme};
+use commonware_macros::select;
 use commonware_runtime::{
     Clock, Spawner,
     telemetry::{metrics::histogram::Timer, traces::TracedExt as _},
@@ -70,7 +71,8 @@ where
     /// Ancestry that ends before known state leaves a verification pending, so it abstains, and
     /// makes recovery return [`PrepareBatchesError::Incomplete`]. Returns
     /// [`PrepareBatchesError::Stale`] if a finalization moves the branch anchor past what the
-    /// acquisition already checked, so the request acquires again.
+    /// acquisition already checked, or reaches the block's height while a verification waits on
+    /// ancestry, so the request acquires again.
     pub(in crate::stateful::actor) fn prepare<S, V>(
         &self,
         context: E,
@@ -150,17 +152,23 @@ where
 
             // A verification also acquires the block's parent and recovers state through it.
             // Recovery targets the first block itself: the parent a proposal builds on.
+            let height = block.height();
             let (parent, ancestry) = if verify {
-                let Some(parent) = ancestry.next().await else {
+                // A finalization during the wait may reach the block's height. The request then
+                // acquires again and is answered from the canonical chain.
+                let parent = select! {
+                    parent = ancestry.next() => parent,
+                    _ = execution.anchor_reaches(height) => return Err(PrepareBatchesError::Stale),
+                };
+                let Some(parent) = parent else {
                     debug!(
                         ?digest,
                         "verification waiting on incomplete parent ancestry"
                     );
-                    return pending().await;
+                    execution.anchor_reaches(height).await;
+                    return Err(PrepareBatchesError::Stale);
                 };
-                // A finalization during the wait may have reached the block's height. The
-                // request then acquires again and is answered from the canonical chain.
-                if block.height() <= execution.branch_anchor().height {
+                if height <= execution.branch_anchor().height {
                     return Err(PrepareBatchesError::Stale);
                 }
                 (
@@ -189,7 +197,8 @@ where
                             ?digest,
                             "verification waiting on incomplete recovery ancestry"
                         );
-                        return pending().await;
+                        execution.anchor_reaches(height).await;
+                        return Err(PrepareBatchesError::Stale);
                     }
                     Err(error) => return Err(error),
                 }

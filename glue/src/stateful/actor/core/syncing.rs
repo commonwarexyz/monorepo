@@ -343,7 +343,10 @@ where
             let Some(barrier) = until_stopped(context, processor.start_sync()).await else {
                 return;
             };
-            if !barrier.durable().await {
+            let Some(durable) = until_stopped(context, barrier.durable()).await else {
+                return;
+            };
+            if !durable {
                 // A barrier ends without durability only when the runtime shuts down.
                 assert!(
                     context.stopped().now_or_never().is_some(),
@@ -369,12 +372,20 @@ where
             return;
         }
         let _ = self.metrics.sync_done.try_set(1);
-        if let Some(prune) = pending_prune
-            && until_stopped(context, processor.prune(prune, &self.marshal))
+        if let Some(prune) = pending_prune {
+            if until_stopped(context, processor.prune(prune, &self.marshal))
                 .await
                 .is_none()
-        {
-            return;
+            {
+                return;
+            }
+            // Served snapshots pin the pruned storage, so publish afresh.
+            if until_stopped(context, processor.publish_snapshot())
+                .await
+                .is_none()
+            {
+                return;
+            }
         }
 
         for subscriber in self.database_subscribers.drain(..) {
@@ -1002,6 +1013,48 @@ mod tests {
                 SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), "syncing-test")
                     .await;
             assert_eq!(reopened.completed(), None);
+        });
+    }
+
+    /// Stopping while the handoff flush is pending ends the handoff. Marshal's acknowledgement is
+    /// cancelled and completion is not recorded.
+    #[test]
+    fn stopping_during_handoff_flush_cancels_ack() {
+        panicking_runner().start(|context| async move {
+            let (harness, mut artifact) =
+                TestHarness::new(context.child("harness"), anchor(7, 9)).await;
+            let control = FlushControl::default();
+            artifact.databases = Single::from(TestDb::gated(control.clone()));
+
+            let (acknowledgement, waiter) = Exact::handle();
+            let sync_done = harness.syncing.metrics.sync_done.clone();
+            let syncing = harness.syncing;
+            let transition = context.child("transition").spawn(move |_| {
+                syncing.transition(
+                    artifact,
+                    Some(FinalizedHandoff::Apply(
+                        digested(TestBlock::child(&TestBlock::new(7, 9), 10)),
+                        acknowledgement,
+                    )),
+                )
+            });
+            let _held = control.next_flush().await;
+
+            let stopper = context.child("stopper");
+            let stop = context.child("stop").spawn(|_| async move {
+                stopper.stop(0, None).await.expect("runtime should stop");
+            });
+            transition.await.expect("the handoff must end on stop");
+            assert!(
+                waiter.await.is_err(),
+                "a stopped handoff must cancel marshal's acknowledgement",
+            );
+            assert_eq!(
+                sync_done.get(),
+                0,
+                "a stopped handoff must not report completion",
+            );
+            stop.await.expect("stop task should finish");
         });
     }
 

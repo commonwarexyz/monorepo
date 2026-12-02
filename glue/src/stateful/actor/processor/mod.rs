@@ -45,7 +45,11 @@ use commonware_runtime::{
     signal::Signal,
     telemetry::metrics::{GaugeExt, histogram::Timer},
 };
-use commonware_utils::{Widen, channel::fallible::OneshotExt, sync::Mutex};
+use commonware_utils::{
+    Widen,
+    channel::{fallible::OneshotExt, watch},
+    sync::Mutex,
+};
 use futures::{
     FutureExt as _,
     future::{BoxFuture, Shared, WeakShared},
@@ -115,6 +119,8 @@ where
     flights: BTreeMap<BlockDigest<A, E>, WeakShared<BoxFuture<'static, FlightResult>>>,
     /// The branch anchor. During finalization its batch also stays in `pending`.
     branch: Anchor<BlockDigest<A, E>>,
+    /// The branch anchor's height, watched by requests waiting for finalization to reach a block.
+    anchor_height: watch::Sender<Height>,
 }
 
 impl<A, E> ExecutionState<A, E>
@@ -388,6 +394,7 @@ where
                     pending: BTreeMap::new(),
                     flights: BTreeMap::new(),
                     branch: anchor,
+                    anchor_height: watch::channel(anchor.height).0,
                 })),
                 metrics,
             },
@@ -417,8 +424,7 @@ where
         self.databases.take().expect(DATABASES_LOST)
     }
 
-    /// Prunes the databases and marshal to `prune`'s targets (see [`Prune::run`]), then publishes
-    /// fresh snapshots, since the served ones pin the pruned storage.
+    /// Prunes the databases and marshal to `prune`'s targets (see [`Prune::run`]).
     #[boxed]
     pub(super) async fn prune<S, V>(
         &mut self,
@@ -430,7 +436,6 @@ where
     {
         let databases = self.take_databases();
         self.databases = Some(prune.run(databases, marshal).await);
-        self.publish_snapshot().await;
     }
 
     /// Returns the current branch anchor.
@@ -866,6 +871,7 @@ where
                 merkleized: batch.clone(),
             });
         state.branch = anchor;
+        state.anchor_height.send_replace(anchor.height);
         let pending = state.speculative_len();
         drop(state);
         self.metrics.pruned_forks.inc_by(pruned as u64);
@@ -874,6 +880,15 @@ where
 
     fn pending_contains(&self, digest: &BlockDigest<A, E>) -> bool {
         self.state.lock().pending.contains_key(digest)
+    }
+
+    /// Resolves once the branch anchor reaches `height`.
+    fn anchor_reaches(&self, height: Height) -> impl Future<Output = ()> + Send + use<E, A> {
+        let mut anchor_height = self.state.lock().anchor_height.subscribe();
+        async move {
+            // The sender outlives this future, which holds an execution handle.
+            let _ = anchor_height.wait_for(|anchor| *anchor >= height).await;
+        }
     }
 
     /// Returns the ancestry the application reads while processing the newest of `blocks`:

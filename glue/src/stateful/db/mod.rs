@@ -2676,8 +2676,8 @@ mod tests {
                 Some((1, 1)),
             )
             .await;
-            assert_eq!((*recovered.0.reader().read().await).0, 1);
-            assert_eq!((*recovered.1.reader().read().await).0, 1);
+            assert_eq!(recovered.0.reader().read().await.0, 1);
+            assert_eq!(recovered.1.reader().read().await.0, 1);
             drop(recovered);
             let result = std::panic::AssertUnwindSafe(<DbSet as DatabaseSet<_>>::init(
                 context.child("behind"),

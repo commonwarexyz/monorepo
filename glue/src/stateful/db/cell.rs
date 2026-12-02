@@ -9,7 +9,7 @@ use std::{
     ops::Deref,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, Ordering, fence},
     },
 };
 
@@ -23,16 +23,30 @@ struct Cell<T> {
     /// Identifies this cell in lock traces and parking logs.
     label: &'static str,
     state: TracedAsyncRwLock<State<T>>,
-    /// Set when the writer drops. One-way, so a relaxed load suffices.
+    /// Set when the writer drops. One-way.
     closed: AtomicBool,
 }
 
 impl<T> Cell<T> {
+    /// Drops the database once the writer is gone and no read guard holds it. The writer's drop
+    /// and each guard release call this after their own write, and the fence makes the last one
+    /// see the other's.
+    fn reclaim(&self) {
+        fence(Ordering::SeqCst);
+        if !self.closed.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(mut guard) = self.state.try_write() {
+            *guard = State::Gone;
+        }
+    }
+
     async fn read(&self) -> ReadGuard<'_, T> {
         let guard = self.state.read().await;
         if self.closed.load(Ordering::Relaxed) {
             // The writer is gone. Park rather than serve frozen state.
             drop(guard);
+            self.reclaim();
             tracing::debug!(cell = self.label, "database cell closed, parking reader");
             return future::pending().await;
         }
@@ -40,7 +54,10 @@ impl<T> Cell<T> {
             State::Live(db) => Some(db),
             State::Gone => None,
         }) {
-            Ok(guard) => ReadGuard(guard),
+            Ok(guard) => ReadGuard {
+                guard: Some(guard),
+                cell: self,
+            },
             Err(guard) => {
                 // An interrupted mutation lost the database. Park until this task is dropped
                 // with the actor.
@@ -56,16 +73,13 @@ impl<T> Cell<T> {
 ///
 /// Not [`Clone`], so at most one exists. Dropping it closes the cell, and
 /// later reads park rather than serve frozen state. The drop also drops the
-/// database unless a read guard is held at that moment, in which case the
-/// remaining [`Reader`]s keep it alive.
+/// database, or the last read guard held at that moment does when it drops.
 pub struct Writer<T>(Arc<Cell<T>>);
 
 impl<T> Drop for Writer<T> {
     fn drop(&mut self) {
         self.0.closed.store(true, Ordering::Relaxed);
-        if let Some(mut guard) = self.0.state.try_write() {
-            *guard = State::Gone;
-        }
+        self.0.reclaim();
     }
 }
 
@@ -137,13 +151,26 @@ impl<T> Reader<T> {
 /// Must cover exactly one storage call, never an application await, so a waiting mutation is
 /// delayed by at most one call. A merkleize counts as one call and holds its guard for the whole
 /// merkleization.
-pub struct ReadGuard<'a, T>(AsyncRwLockReadGuard<'a, T>);
+pub struct ReadGuard<'a, T> {
+    /// Taken only by the drop, which releases it before reclaiming.
+    guard: Option<AsyncRwLockReadGuard<'a, T>>,
+    cell: &'a Cell<T>,
+}
 
 impl<T> Deref for ReadGuard<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        &self.0
+        self.guard
+            .as_ref()
+            .expect("a read guard holds its lock until it drops")
+    }
+}
+
+impl<T> Drop for ReadGuard<'_, T> {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        self.cell.reclaim();
     }
 }
 
@@ -275,37 +302,34 @@ pub(crate) mod tests {
         });
     }
 
-    /// A guard held when the writer drops leaves the database to the
-    /// remaining readers, which drop it last.
+    /// A guard held when the writer drops reclaims the database when it drops, even though
+    /// idle readers remain.
     #[test]
-    fn guard_held_at_writer_drop_defers_reclaim_to_readers() {
+    fn last_guard_reclaims_database_after_writer_drop() {
         deterministic::Runner::default().start(|_context| async move {
             let drops = Arc::new(AtomicUsize::new(0));
             let (writer, reader) = split(DropCounter(drops.clone()));
             let second = reader.clone();
-            let guard = reader.read().await;
+            let first_guard = reader.read().await;
+            let second_guard = second.read().await;
             drop(writer);
-            drop(guard);
-
-            // The database is still in the cell, but the closed writer parks later reads.
-            {
-                let read = second.read();
-                futures::pin_mut!(read);
-                assert!(
-                    read.as_mut().now_or_never().is_none(),
-                    "a read after the writer drops must park, not serve frozen state",
-                );
-            }
-
-            drop(reader);
             assert_eq!(drops.load(Ordering::SeqCst), 0);
-            drop(second);
+            drop(first_guard);
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+            drop(second_guard);
             assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+            let read = second.read();
+            futures::pin_mut!(read);
+            assert!(
+                read.as_mut().now_or_never().is_none(),
+                "a read after the writer drops must park, not serve frozen state",
+            );
         });
     }
 
     /// Dropping a mutation still queued behind a read guard closes the cell without taking the
-    /// database, frees the lock once the guard drops, and parks later reads.
+    /// database. The guard's drop frees the lock and the database, and later reads park.
     #[test]
     fn queued_mutation_dropped_closes_cell() {
         deterministic::Runner::default().start(|_context| async move {
@@ -320,7 +344,17 @@ pub(crate) mod tests {
                 "the mutation queues behind the guard"
             );
             drop(mutation);
+            assert_eq!(
+                drops.load(Ordering::SeqCst),
+                0,
+                "the guard keeps the database"
+            );
             drop(guard);
+            assert_eq!(
+                drops.load(Ordering::SeqCst),
+                1,
+                "the last guard frees the database"
+            );
             assert!(
                 second.0.state.try_write().is_some(),
                 "the dropped mutation must not hold the lock"
@@ -335,11 +369,6 @@ pub(crate) mod tests {
             }
 
             drop(reader);
-            assert_eq!(
-                drops.load(Ordering::SeqCst),
-                0,
-                "the database stays in the cell"
-            );
             drop(second);
             assert_eq!(drops.load(Ordering::SeqCst), 1);
         });
