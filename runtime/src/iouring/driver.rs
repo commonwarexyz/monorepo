@@ -135,18 +135,19 @@ pub struct Driver {
     state: State,
 }
 
-/// Requests waiting for SQ space, in FIFO order.
+/// Requests waiting to stage: a FIFO queue, and a FIFO backlog of storage
+/// requests served before it while the storage queue depth has room.
 ///
-/// Every queued request has exactly one ID here, in the queue or the backlog.
-/// Cancelled and expired requests leave their IDs behind until staging or
-/// compaction drops them. A storage request that reaches the front while
+/// Every queued request has exactly one ID here, in the queue or the backlog,
+/// except durability requests still awaiting their open's permit. Cancelled and
+/// expired requests leave their IDs behind until staging or compaction drops
+/// them. A storage request that reaches the front of the queue while
 /// `storage_limit` storage operations are in flight moves to the backlog, so it
-/// does not hold back the network requests behind it. The backlog stages first,
-/// in its own order, once the storage queue depth has room.
+/// does not hold back the network requests behind it.
 struct ReadyQueue {
-    /// FIFO of initial and follow-up operation SQEs.
+    /// IDs of requests awaiting an initial or follow-up SQE.
     queue: VecDeque<WaiterId>,
-    /// Storage requests set aside at the storage queue depth, in FIFO order.
+    /// Storage requests waiting for the storage queue depth to have room.
     backlog: VecDeque<WaiterId>,
     /// Maximum storage operation SQEs in flight at once.
     storage_limit: usize,
@@ -164,13 +165,13 @@ impl ReadyQueue {
     }
 
     /// Whether the storage queue depth has room for another operation.
-    const fn storage_has_room(&self, waiters: &Waiters) -> bool {
+    const fn storage_ready(&self, waiters: &Waiters) -> bool {
         waiters.storage_in_flight() < self.storage_limit
     }
 
     /// Whether a request may be ready to stage now.
-    fn has_stageable(&self, waiters: &Waiters) -> bool {
-        !self.queue.is_empty() || (!self.backlog.is_empty() && self.storage_has_room(waiters))
+    fn ready(&self, waiters: &Waiters) -> bool {
+        !self.queue.is_empty() || (!self.backlog.is_empty() && self.storage_ready(waiters))
     }
 
     /// Queue `id` behind every request already queued.
@@ -185,7 +186,7 @@ impl ReadyQueue {
     fn dequeue(&mut self, waiters: &Waiters) -> Option<WaiterId> {
         // The backlog goes first while the depth has room, in the order its
         // requests arrived.
-        if self.storage_has_room(waiters) {
+        if self.storage_ready(waiters) {
             while let Some(id) = self.backlog.pop_front() {
                 if waiters.is_pending(id) {
                     return Some(id);
@@ -201,7 +202,7 @@ impl ReadyQueue {
 
             // A storage request beyond the depth waits in the backlog for a
             // storage CQE, letting the requests behind it stage.
-            if !self.storage_has_room(waiters) && waiters.is_storage(id) {
+            if !self.storage_ready(waiters) && waiters.is_storage(id) {
                 self.backlog.push_back(id);
                 continue;
             }
@@ -212,13 +213,20 @@ impl ReadyQueue {
         None
     }
 
-    /// Return `id`, which [`Self::dequeue`] just removed, to its place.
+    /// Return `id`, which [`Self::dequeue`] just removed, to the front of the
+    /// staging order. Must directly follow that dequeue.
     ///
-    /// A storage request goes to the front of the backlog. One that came from
-    /// the queue was only returned because the backlog held no live request,
-    /// so it keeps its place there too.
+    /// A storage request goes to the front of the backlog. [`Self::dequeue`]
+    /// returns one only while the storage queue depth has room, and one taken
+    /// from the queue left the backlog empty. Only staging takes that room, so
+    /// the backlog is served first at the next dequeue and the request still
+    /// stages ahead of everything that was behind it.
     fn restore(&mut self, waiters: &Waiters, id: WaiterId) {
         if waiters.is_storage(id) {
+            assert!(
+                self.storage_ready(waiters),
+                "storage request restored beyond the storage queue depth"
+            );
             self.backlog.push_front(id);
         } else {
             self.queue.push_front(id);
@@ -249,7 +257,7 @@ impl ReadyQueue {
 struct State {
     /// Queued requests, in-flight requests, and unconsumed local results.
     waiters: Waiters,
-    /// Requests waiting for SQ space.
+    /// Requests waiting to stage.
     ready_queue: ReadyQueue,
     /// Accepted durability requests awaiting their open's permit, absent from the FIFO.
     acquiring: FuturesUnordered<BoxFuture<'static, (WaiterId, OwnedAsyncMutexGuard<()>)>>,
@@ -397,7 +405,7 @@ impl Driver {
 
     /// Whether actionable staging or deadline registration must run before parking.
     pub fn has_pending_submissions(&self) -> bool {
-        self.state.ready_queue.has_stageable(&self.state.waiters)
+        self.state.ready_queue.ready(&self.state.waiters)
             || !self.state.pending_deadlines.is_empty()
             || !self.state.pending_cancels.is_empty()
     }
@@ -859,8 +867,7 @@ impl State {
         while let Some(id) = self.ready_queue.dequeue(&self.waiters) {
             // Time spent queued can exhaust the deadline, so a due request
             // finishes here, as at admission, and never reaches the kernel.
-            // The queue is in admission order, so the requests behind it
-            // still stage.
+            // The requests behind it still stage.
             if latest_due.is_some_and(|latest_due| {
                 self.waiters
                     .deadline(id)
@@ -870,8 +877,8 @@ impl State {
                 continue;
             }
 
-            // A full SQ needs a flush before this request can stage. It goes
-            // back to its place at the front meanwhile.
+            // A full SQ needs a flush before this request can stage. It returns
+            // to the front of the staging order meanwhile.
             if submission_queue.is_full() {
                 self.ready_queue.restore(&self.waiters, id);
                 return true;
@@ -1000,7 +1007,7 @@ impl State {
 pub mod tests {
     use super::*;
     use crate::{
-        IoBuf, IoBufMut, IoBufs,
+        Clock as _, IoBuf, IoBufMut, IoBufs, Runner as _,
         iouring::{
             deadlines::RESOLUTION,
             mailbox::Mailbox,
@@ -1663,6 +1670,63 @@ pub mod tests {
     }
 
     #[test]
+    fn test_restore_returns_a_storage_request_to_the_front() {
+        // A one-entry SQ holds a receive, so the read behind it finds the SQ
+        // full while the storage queue depth has room.
+        let mut harness = Harness::new(1);
+        let (directory, held) = make_file("storage_restore");
+        fs::write(directory.join("blob"), [7_u8; 8]).unwrap();
+        let (first, mut first_peer) = UnixStream::pair().unwrap();
+        let (second, mut second_peer) = UnixStream::pair().unwrap();
+        first_peer.write_all(b"a").unwrap();
+        second_peer.write_all(b"b").unwrap();
+        harness.admit(recv(first, 1, None), 0);
+        let read = harness.admit(
+            Request::ReadAt(ReadAtRequest::new(
+                held.clone(),
+                0,
+                IoBufMut::zeroed(8),
+                Cache::Enabled,
+            )),
+            1,
+        );
+        let receive = harness.admit(recv(second, 1, None), 2);
+
+        // The full SQ returns the read to the front of the backlog, ahead of
+        // the receive still in the queue.
+        assert!(harness.driver.state.stage_ready_requests(
+            &mut harness.driver.ring.submission(),
+            None,
+            &mut harness.deferred,
+        ));
+        assert_eq!(harness.driver.state.ready_queue.backlog, [read]);
+        assert_eq!(harness.driver.state.ready_queue.queue, [receive]);
+
+        // The restored read keeps the worker from parking, since the depth has
+        // room for it.
+        assert!(harness.driver.has_pending_submissions());
+
+        // After a flush, the read stages before the receive behind it.
+        Driver::enter(&mut harness.driver.ring, Enter::Flush).unwrap();
+        assert!(harness.driver.state.stage_ready_requests(
+            &mut harness.driver.ring.submission(),
+            None,
+            &mut harness.deferred,
+        ));
+        assert!(harness.driver.state.waiters.is_in_flight(read));
+        assert!(!harness.driver.state.waiters.is_in_flight(receive));
+
+        // Every request completes.
+        harness.until(3);
+
+        // Drop the ring before the open and its directory.
+        harness.drain();
+        drop(harness);
+        drop(held);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
     fn test_storage_beyond_queue_depth_waits_without_holding_back_network() {
         // A storage queue depth of three on a ring of two entries keeps more
         // reads in flight than one submission holds.
@@ -1702,10 +1766,10 @@ pub mod tests {
                 .collect()
         };
 
-        // Five reads queue ahead of a receive, two more than the depth.
-        let reads: Vec<_> = (0..5).map(|tag| harness.admit(read(tag), tag)).collect();
+        // Eight reads queue ahead of a receive, five more than the depth.
+        let reads: Vec<_> = (0..8).map(|tag| harness.admit(read(tag), tag)).collect();
         let (socket, mut peer) = UnixStream::pair().unwrap();
-        let receive = harness.admit(recv(socket, 1, None), 5);
+        let receive = harness.admit(recv(socket, 1, None), 8);
         let staged = |harness: &Harness| -> Vec<bool> {
             reads
                 .iter()
@@ -1714,9 +1778,10 @@ pub mod tests {
         };
 
         // Stage and flush without reaping, so no read can release capacity.
-        // Each flush submits at most two SQEs, and eight rounds are enough.
+        // Each flush submits at most two SQEs.
+        let mut more = true;
         for _ in 0..8 {
-            let more = harness.driver.state.fill_submission_queue(
+            more = harness.driver.state.fill_submission_queue(
                 &mut harness.driver.ring.submission(),
                 None,
                 &mut harness.deferred,
@@ -1726,17 +1791,18 @@ pub mod tests {
                 break;
             }
         }
+        assert!(!more, "staging did not converge");
 
         // The first three reads and the receive are in flight, since network
         // requests bypass the storage depth. The other reads wait in order.
-        assert_eq!(staged(&harness), [true, true, true, false, false]);
+        assert_eq!(
+            staged(&harness),
+            [true, true, true, false, false, false, false, false]
+        );
         assert!(harness.driver.state.waiters.is_in_flight(receive));
         assert_eq!(harness.driver.state.waiters.in_flight(), 4);
         assert_eq!(harness.driver.state.waiters.storage_in_flight(), 3);
-        assert_eq!(
-            harness.driver.state.ready_queue.backlog,
-            [reads[3], reads[4]]
-        );
+        assert_eq!(harness.driver.state.ready_queue.backlog, &reads[3..]);
 
         // At the depth, the backlog needs a storage CQE, not another turn.
         assert!(!harness.driver.has_pending_submissions());
@@ -1744,9 +1810,9 @@ pub mod tests {
         // An orphaned read in the backlog retires at once, without a
         // cancellation SQE or a change to the storage count, and its output
         // surfaces without an observer.
-        harness.orphan(reads[3]);
+        harness.orphan(reads[4]);
 
-        assert_eq!(harness.driver.len(), 5);
+        assert_eq!(harness.driver.len(), 8);
         assert!(harness.driver.state.pending_cancels.is_empty());
         assert_eq!(harness.driver.state.waiters.storage_in_flight(), 3);
         assert_eq!(harness.completed.len(), 1);
@@ -1769,8 +1835,8 @@ pub mod tests {
         }
 
         assert!(peak <= 128, "retained {peak} backlog entries");
-        assert_eq!(backlog(&harness), [reads[4]]);
-        assert_eq!(harness.driver.len(), 5);
+        assert_eq!(backlog(&harness), [reads[3], reads[5], reads[6], reads[7]]);
+        assert_eq!(harness.driver.len(), 8);
 
         // The three staged reads complete into the CQ, still unreaped.
         // Task-work enters run their completions without reaping them.
@@ -1783,7 +1849,7 @@ pub mod tests {
 
         // Two receives fill the SQ while the reads still hold the depth.
         let mut peers = Vec::new();
-        for tag in 6..8 {
+        for tag in 10..12 {
             let (socket, mut peer) = UnixStream::pair().unwrap();
             peer.write_all(b"x").unwrap();
             harness.admit(recv(socket, 1, None), tag);
@@ -1795,7 +1861,7 @@ pub mod tests {
         assert!(harness.driver.ring.submission().is_full());
 
         // Reaping the reads frees the depth, but the backlog waits for SQ
-        // space instead of staging into the full SQ.
+        // space instead of staging into the full SQ, keeping its order.
         harness
             .driver
             .state
@@ -1804,25 +1870,29 @@ pub mod tests {
 
         assert_eq!(harness.driver.state.waiters.storage_in_flight(), 0);
         assert!(stage(&mut harness));
-        assert_eq!(backlog(&harness), [reads[4]]);
+        assert_eq!(backlog(&harness), [reads[3], reads[5], reads[6], reads[7]]);
         assert!(harness.driver.has_pending_submissions());
 
-        // Once the SQ drains, the freed depth goes to the waiting read, past
-        // the orphaned one.
+        // Once the SQ drains, the freed depth goes to the oldest waiting reads,
+        // past the orphaned one. Two fit per flush, and the last waits for a
+        // storage CQE with the stale IDs still queued behind it.
         Driver::enter(&mut harness.driver.ring, Enter::Flush).unwrap();
+        assert!(stage(&mut harness));
+        Driver::enter(&mut harness.driver.ring, Enter::Flush).unwrap();
+        assert!(!stage(&mut harness));
 
-        assert!(!harness.driver.state.fill_submission_queue(
-            &mut harness.driver.ring.submission(),
-            None,
-            &mut harness.deferred
-        ));
-        assert_eq!(staged(&harness), [false, false, false, false, true]);
-        assert!(backlog(&harness).is_empty());
+        assert_eq!(
+            staged(&harness),
+            [false, false, false, true, false, true, true, false]
+        );
+        assert_eq!(backlog(&harness), [reads[7]]);
+        assert!(harness.driver.state.ready_queue.backlog.len() > 1);
         assert!(!harness.driver.has_pending_submissions());
 
-        // The four live reads and the two ready receives complete. The first
-        // receive stays blocked and the orphaned read already surfaced.
-        harness.until(6);
+        // The seven live reads and the two ready receives complete. The first
+        // receive stays blocked and the orphaned read already surfaced. Once
+        // the depth frees, staging the last read drops the stale IDs.
+        harness.until(9);
         let mut tags: Vec<_> = harness
             .completed
             .iter()
@@ -1832,15 +1902,14 @@ pub mod tests {
             })
             .collect();
         tags.sort_unstable();
-        assert_eq!(tags, [0, 1, 2, 4, 6, 7]);
+        assert_eq!(tags, [0, 1, 2, 3, 5, 6, 7, 10, 11]);
         assert_eq!(harness.driver.state.waiters.storage_in_flight(), 0);
-        assert!(backlog(&harness).is_empty());
-
-        // Service with the depth free discards the stale IDs left behind.
-        peer.write_all(b"x").unwrap();
-        harness.until(7);
-        assert_eq!(received(&harness.completed[6]), b"x");
         assert!(harness.driver.state.ready_queue.backlog.is_empty());
+
+        // The blocked receive still completes once its peer writes.
+        peer.write_all(b"x").unwrap();
+        harness.until(10);
+        assert_eq!(received(&harness.completed[9]), b"x");
 
         // Drop the ring before the open and its directory.
         harness.drain();
@@ -3736,6 +3805,63 @@ pub mod tests {
         harness.drain();
     }
 
+    #[test]
+    fn test_dropped_completion_aborts_worker_cleanup() {
+        // A dropped completion fails every later enter, so worker cleanup
+        // cannot retire the request whose completion was lost, and must abort
+        // rather than free buffers the kernel may still write. The abort runs
+        // in a child process, the test binary re-run on this test alone.
+        const CHILD: &str = "COMMONWARE_IOURING_DROPPED_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            crate::iouring::Runner::new(crate::iouring::Config::default().with_worker_threads(1))
+                .start(|context| async move {
+                    // Keep a receive pending, then mark the worker's ring as
+                    // having dropped a completion.
+                    let (socket, _peer) = UnixStream::pair().unwrap();
+                    let _operation =
+                        crate::iouring::operation::Operation::register(recv(socket, 1, None));
+                    {
+                        let owner = crate::iouring::runtime::Local::current().unwrap();
+                        let mut local = owner.borrow_mut();
+                        set_dropped_completions(&mut local.driver.as_mut().unwrap().ring, true);
+                    }
+
+                    // A short sleep makes the worker enter the ring again.
+                    context.sleep(Duration::from_millis(1)).await;
+                    futures::future::pending::<()>().await;
+                });
+            panic!("worker cleanup returned after a dropped completion");
+        }
+
+        // Re-run this test in a child without core dumps, replacing the shell
+        // so the parent sees the test binary's own status.
+        let name = format!(
+            "{}::test_dropped_completion_aborts_worker_cleanup",
+            module_path!().split_once("::").unwrap().1
+        );
+        let output = std::process::Command::new("sh")
+            .args(["-c", "ulimit -c 0; exec \"$0\" \"$@\""])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+
+        // The child aborted after its worker failed on the dropped completion,
+        // not after some other panic.
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&output.status),
+            Some(libc::SIGABRT),
+            "{:?}: {stderr}",
+            output.status
+        );
+        assert!(
+            stderr.contains(&format!("code: {}", libc::EBADR)),
+            "{stderr}"
+        );
+    }
+
     /// A blocking wait counts as iowait only while a storage operation is in
     /// flight, including a cancelled one whose operation CQE has not arrived.
     #[test]
@@ -3908,13 +4034,20 @@ pub mod tests {
             let (socket, peer) = UnixStream::pair().unwrap();
             harness.admit(recv(socket, 1, None), tag as u64);
             peers.push(peer);
+
+            // Grow the waiter slab while the kernel holds the first request.
+            if tag == 0 {
+                harness.service();
+            }
         }
 
-        // One turn submits all six over several flushes, and nothing stays
-        // queued behind the blocked receives.
+        // One turn submits the rest over several flushes, and nothing stays
+        // queued behind the blocked receives, so the worker may park with
+        // more requests in flight than the SQ holds.
         harness.service();
         assert_eq!(harness.driver.state.waiters.in_flight(), N);
         assert!(!harness.driver.has_pending_submissions());
+        assert!(harness.park(0, Some(Instant::now())).unwrap());
 
         // Unblock the last request. Each completion, collected in reverse tag
         // order, then unblocks its predecessor.
@@ -3935,10 +4068,25 @@ pub mod tests {
 
     #[test]
     fn test_cq_overflow_completes_every_operation_once() {
-        // A ring of size 2 has a CQ of four entries. Twelve receives whose
-        // bytes already wait complete at submission.
+        // A ring of size 2 has a CQ of four entries. Two receives stay
+        // blocked, and twelve whose bytes already wait complete at
+        // submission.
         let mut harness = Harness::new(2);
         assert_eq!(cq_entries(&harness.driver.ring), 4);
+        let mut targets = Vec::new();
+        for tag in 100..102 {
+            let (socket, peer) = UnixStream::pair().unwrap();
+            let fd: Arc<OwnedFd> = Arc::new(socket.into());
+            let request = Request::Recv(RecvRequest {
+                fd: fd.clone(),
+                buf: IoBufMut::zeroed(1),
+                offset: 0,
+                len: 1,
+                exact: true,
+                deadline: None,
+            });
+            targets.push((harness.admit(request, tag), fd, peer));
+        }
         let mut peers = Vec::new();
         for tag in 0..12u8 {
             let (socket, mut peer) = UnixStream::pair().unwrap();
@@ -3949,8 +4097,9 @@ pub mod tests {
 
         // Stage and flush every receive without reaping, so the completions
         // that do not fit in the CQ go to the kernel's overflow list.
-        for _ in 0..MAX_FLUSHES {
-            let more = harness.driver.state.fill_submission_queue(
+        let mut more = true;
+        for _ in 0..16 {
+            more = harness.driver.state.fill_submission_queue(
                 &mut harness.driver.ring.submission(),
                 None,
                 &mut harness.deferred,
@@ -3960,26 +4109,72 @@ pub mod tests {
                 break;
             }
         }
-        assert_eq!(harness.driver.state.waiters.in_flight(), 12);
+        assert!(!more, "staging did not converge");
+        assert!(harness.driver.ring.submission().is_empty());
+        assert_eq!(harness.driver.state.waiters.in_flight(), 14);
         assert!(harness.driver.ring.has_overflowed_completions());
         assert!(!harness.driver.ring.has_dropped_completions());
 
-        // Service moves the overflowed completions into the CQ as it reaps,
-        // and each receive completes exactly once with its own byte.
-        harness.until(12);
-        let mut tags: Vec<_> = harness
-            .completed
-            .iter()
-            .map(|completed| {
-                let TestObserver::Local(tag) = completed.observer else {
-                    panic!("expected local observer");
-                };
-                assert_eq!(received(completed), &[tag as u8]);
-                tag
-            })
-            .collect();
+        // Cancel the blocked receives while unrelated completions wait in the
+        // overflow list. A successful cancellation posts no CQE of its own,
+        // so each target must keep its descriptor until its own CQE, however
+        // the completions around it arrive. Reap by hand to check each target
+        // just before its CQE is handled.
+        for (id, _, _) in &targets {
+            harness.orphan(*id);
+        }
+        let mut retired = 0;
+        let limit = Instant::now() + Duration::from_secs(10);
+        while retired < targets.len() {
+            assert!(Instant::now() < limit, "cancelled receive never completed");
+            harness.driver.state.fill_submission_queue(
+                &mut harness.driver.ring.submission(),
+                None,
+                &mut harness.deferred,
+            );
+            Driver::enter(&mut harness.driver.ring, Enter::Flush).unwrap();
+            Driver::enter(&mut harness.driver.ring, Enter::TaskWork).unwrap();
+
+            let cqes: Vec<_> = harness
+                .driver
+                .ring
+                .completion()
+                .map(|cqe| (cqe.user_data(), cqe.result()))
+                .collect();
+            for (user_data, result) in cqes {
+                if let Some((_, fd, _)) = targets.iter().find(|t| t.0.user_data() == user_data) {
+                    assert_eq!(Arc::strong_count(fd), 2, "released before its own CQE");
+                    retired += 1;
+                }
+                harness
+                    .driver
+                    .state
+                    .handle_cqe(user_data, result, &mut harness.deferred);
+            }
+            harness.collect();
+        }
+        harness.until(14);
+
+        // Each receive completes exactly once, the ready ones with their own
+        // byte and the cancelled ones without an observer.
+        let mut tags = Vec::new();
+        let mut orphaned = 0;
+        for completed in &harness.completed {
+            match completed.observer {
+                TestObserver::Local(tag) => {
+                    assert_eq!(received(completed), &[tag as u8]);
+                    tags.push(tag);
+                }
+                TestObserver::Orphaned => orphaned += 1,
+                _ => panic!("unexpected observer"),
+            }
+        }
         tags.sort_unstable();
         assert_eq!(tags, (0..12).collect::<Vec<_>>());
+        assert_eq!(orphaned, 2);
+        for (_, fd, _) in &targets {
+            assert_eq!(Arc::strong_count(fd), 1);
+        }
         assert!(!harness.driver.ring.has_dropped_completions());
 
         harness.drain();
