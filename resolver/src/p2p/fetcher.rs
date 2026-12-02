@@ -191,8 +191,9 @@ pub struct Config<P: PublicKey> {
 /// The first attempt samples in proportion to throughput scores. After `r` unresolved requests,
 /// sampling uses those weights with probability `4 / (r + 4)` and is uniform otherwise. When a
 /// send fails or the selected peer is rate-limited, the fetcher tries another eligible peer until
-/// the request is sent or every eligible peer has been tried. Later retries can pick the same peer
-/// again. Local send failures and rate limits do not change scores or advance the retry count.
+/// the request is sent or every eligible peer has been tried in this scan. Later scans can pick
+/// the same peer again. Local send failures and rate limits do not change scores or advance the
+/// retry count.
 ///
 /// # Targets
 ///
@@ -386,6 +387,10 @@ where
     /// eligible peers in selection order. On success, the key moves from pending
     /// to active. On failure, the key remains pending for retry.
     ///
+    /// A call tries each peer at most once: a peer that is rate-limited or fails a send is
+    /// skipped for every later key. A call that sends nothing makes at most one check and one
+    /// submission per peer, whatever the number of due keys.
+    ///
     /// If no send succeeds, schedules the next scan for the earliest future key deadline,
     /// peer quota refill, or retry after a failed submission. A zero `retry_delay` uses 1ms
     /// because rejected submissions spend no quota. Without a future wakeup, the queue
@@ -405,6 +410,7 @@ where
         // Detach the queue to leave skipped entries untouched and remove only the sent key.
         let pending = mem::replace(&mut self.pending, PrioritySet::new());
         let mut sent = None;
+        let mut tried = AHashSet::new();
         for (key, Order { deadline, .. }) in pending.iter() {
             // Each key must wait for its own deadline. Preserve the earliest future
             // wakeup and keep scanning: fresh keys precede retries, so later keys
@@ -426,6 +432,11 @@ where
             // If sending fails, try another eligible peer until one accepts the request.
             let mut selection = candidates.select(&mut self.participants.weights);
             while let Some(index) = selection.next(&mut self.context, retries) {
+                // A peer tried for an earlier key was rate-limited or failed a send, because an
+                // accepted send ends the scan.
+                if !tried.insert(index) {
+                    continue;
+                }
                 let peer = self.participants.peers[index].0.clone();
 
                 // Check availability; an accepted send spends quota.
@@ -3311,5 +3322,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A failed scan tries each peer once, whatever the number of due keys.
+    #[test]
+    fn test_failed_scan_tries_each_peer_once() {
+        Runner::default().start(|context| async move {
+            let mut fetcher = create_test_fetcher(context.child("fetcher"));
+            let peers: Vec<_> = (1..=3)
+                .map(|seed| PrivateKey::from_seed(seed).public_key())
+                .collect();
+            fetcher.reconcile(&peers);
+            let state = Arc::new(RwLock::new(SendState {
+                ready: AHashSet::new(),
+                attempts: Vec::new(),
+                closed: false,
+            }));
+            let mut sender = WrappedSender::new(RecordingSender(state.clone()));
+
+            // The first key tries every peer. The later keys, one of them restricted to targets,
+            // skip the peers that already failed.
+            fetcher.add_targets(MockKey(2), peers[..2].iter().cloned());
+            for key in 1..=3 {
+                fetcher.add_ready(MockKey(key));
+            }
+            fetcher.fetch(&mut sender);
+            assert_eq!(fetcher.len_pending(), 3);
+            assert_eq!(state.read().attempts.len(), peers.len());
+        });
     }
 }
