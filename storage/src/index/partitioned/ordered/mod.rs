@@ -133,11 +133,7 @@ impl<T: Translator, V: Send + Sync, const P: usize> Index<T, V, P> {
         const {
             assert!(P > 0 && P <= 3, "P must be in 1..=3");
         }
-        let count = 1usize << (P * 8);
-        let partitions = (0..count)
-            .map(|_| Partition::default())
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
+        let partitions = Partition::new_table(1usize << (P * 8));
         Self {
             translator,
             partitions,
@@ -383,10 +379,7 @@ impl<T: Translator, V: Send + Sync + 'static, const P: usize> Partitioned for In
     /// after every [WORKER_METRICS_BATCH] updates, so concurrent workers update the shared metrics
     /// once per batch.
     fn new_range(&self, offset: usize, count: usize) -> RangeIndex<T, V, P> {
-        let partitions = (0..count)
-            .map(|_| Partition::default())
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
+        let partitions = Partition::new_table(count);
         RangeIndex {
             index: Index {
                 translator: self.translator.clone(),
@@ -421,7 +414,12 @@ impl<T: Translator, V: Send + Sync + 'static, const P: usize> Partitioned for In
                 self.partitions[global].is_empty(),
                 "install target range must be empty"
             );
-            self.partitions[global] = std::mem::take(partition);
+            // The swap hands any allocation the empty target still owns to the worker, which frees
+            // it. Swapping two all-zero entries changes nothing, so skipping it leaves both
+            // tables' zeroed pages unwritten where the range is sparse.
+            if !(partition.is_zeroed() && self.partitions[global].is_zeroed()) {
+                std::mem::swap(&mut self.partitions[global], partition);
+            }
         }
 
         // Drain only the partitions that actually spilled (remapping local -> global), rather than
