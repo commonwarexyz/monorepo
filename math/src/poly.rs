@@ -566,6 +566,7 @@ impl<I: Clone + Ord, F: crate::algebra::FieldNTT> Interpolator<I, F> {
 mod impl_arbitrary {
     use super::*;
     use arbitrary::Arbitrary;
+    use commonware_invariants::draw::Landmarks;
 
     impl<'a, F: Arbitrary<'a>> Arbitrary<'a> for Poly<F> {
         fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
@@ -574,6 +575,18 @@ mod impl_arbitrary {
             let mut coeffs = NonEmptyVec::new(first);
             coeffs.extend(rest);
             Ok(Self { coeffs })
+        }
+    }
+
+    /// The constant polynomials of the landmarks of the coefficients.
+    impl<F: Landmarks> Landmarks for Poly<F> {
+        fn landmarks() -> Vec<Self> {
+            F::landmarks()
+                .into_iter()
+                .map(|constant| Self {
+                    coeffs: NonEmptyVec::new(constant),
+                })
+                .collect()
         }
     }
 }

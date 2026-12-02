@@ -260,6 +260,13 @@ impl arbitrary::Arbitrary<'_> for F {
     }
 }
 
+#[cfg(any(test, feature = "arbitrary"))]
+impl commonware_invariants::draw::Landmarks for F {
+    fn landmarks() -> Vec<Self> {
+        commonware_math::algebra::test_suites::ring_landmarks()
+    }
+}
+
 /// The Bandersnatch twisted Edwards `a` coefficient, `-5`, in Montgomery form.
 const A: Scalar = Scalar(blst_fr {
     l: [
