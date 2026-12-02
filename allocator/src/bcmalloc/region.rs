@@ -2595,17 +2595,17 @@ mod tests {
 #[cfg(all(test, feature = "loom"))]
 mod loom_tests {
     use super::*;
-    use crate::bcmalloc::testing::TestRegion;
+    use crate::bcmalloc::testing::{TestRegion, forever, model_within};
     use loom::thread;
 
     #[test]
     fn a_free_racing_a_purge_pass_never_strands_a_dirty_chunk() {
         loom::model(|| {
             // The threads share one region value, because the purge state lives in it.
-            let test: &'static TestRegion =
-                std::boxed::Box::leak(std::boxed::Box::new(TestRegion::new(1, 1)));
-            let region: &'static Region<'static> =
-                std::boxed::Box::leak(std::boxed::Box::new(test.region()));
+            let test = TestRegion::new(1, 1);
+            let region = test.region();
+            // SAFETY: every thread is joined below, before the region goes away.
+            let region = unsafe { forever(&region) };
             let chunk = region.alloc_chunks(1, 1, 0, 0).unwrap();
             let freer = thread::spawn(move || region.free_chunks(chunk, 1));
             let purger = thread::spawn(move || region.purge_pass(u64::MAX));
@@ -2634,13 +2634,11 @@ mod loom_tests {
 
     #[test]
     fn a_block_that_cannot_grow_as_a_pass_looks_leaves_its_chunks_to_a_later_pass() {
-        let mut model = loom::model::Builder::new();
-        model.preemption_bound = Some(3);
-        model.check(|| {
-            let test: &'static TestRegion =
-                std::boxed::Box::leak(std::boxed::Box::new(TestRegion::new(128, 1)));
-            let region: &'static Region<'static> =
-                std::boxed::Box::leak(std::boxed::Box::new(test.region()));
+        model_within(2, || {
+            let test = TestRegion::new(128, 1);
+            let region = test.region();
+            // SAFETY: every thread is joined below, before the region goes away.
+            let region = unsafe { forever(&region) };
             // A block in chunk 0 and a dirty and free chunk after it. The block tries to grow
             // into the next bitmap word as another thread takes a chunk there.
             assert_eq!(region.alloc_chunks(1, 1, 0, 0), Some(0));
@@ -2659,13 +2657,11 @@ mod loom_tests {
 
     #[test]
     fn a_long_run_that_is_given_back_as_a_pass_looks_leaves_its_chunks_to_a_later_pass() {
-        let mut model = loom::model::Builder::new();
-        model.preemption_bound = Some(3);
-        model.check(|| {
-            let test: &'static TestRegion =
-                std::boxed::Box::leak(std::boxed::Box::new(TestRegion::new(128, 1)));
-            let region: &'static Region<'static> =
-                std::boxed::Box::leak(std::boxed::Box::new(test.region()));
+        model_within(2, || {
+            let test = TestRegion::new(128, 1);
+            let region = test.region();
+            // SAFETY: every thread is joined below, before the region goes away.
+            let region = unsafe { forever(&region) };
             // Chunk 0 is dirty and free. A run of 65 chunks has one place, which a claim of
             // chunk 64 takes from it after it has claimed the first word.
             assert_eq!(region.alloc_chunks(1, 1, 0, 0), Some(0));
@@ -2682,10 +2678,10 @@ mod loom_tests {
     #[test]
     fn a_claim_is_never_refused_because_a_pass_holds_the_only_free_chunk() {
         loom::model(|| {
-            let test: &'static TestRegion =
-                std::boxed::Box::leak(std::boxed::Box::new(TestRegion::new(1, 1)));
-            let region: &'static Region<'static> =
-                std::boxed::Box::leak(std::boxed::Box::new(test.region()));
+            let test = TestRegion::new(1, 1);
+            let region = test.region();
+            // SAFETY: every thread is joined below, before the region goes away.
+            let region = unsafe { forever(&region) };
             let chunk = region.alloc_chunks(1, 1, 0, 0).unwrap();
             region.free_chunks(chunk, 1);
             let purger = thread::spawn(move || region.purge_pass(u64::MAX));

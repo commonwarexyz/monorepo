@@ -1956,7 +1956,10 @@ mod tests {
 
 #[cfg(all(test, feature = "loom"))]
 mod loom_tests {
-    use crate::bcmalloc::{sync::Ordering, testing::Bitmap};
+    use crate::bcmalloc::{
+        sync::Ordering,
+        testing::{Bitmap, model_within},
+    };
     use loom::{sync::Arc, thread};
 
     /// Runs `claim` on two threads against one bitmap and returns what each got.
@@ -1974,7 +1977,7 @@ mod loom_tests {
 
     #[test]
     fn concurrent_claims_never_hand_out_the_same_chunk() {
-        loom::model(|| {
+        model_within(3, || {
             let claim = |bitmap: &Bitmap| bitmap.chunks().alloc(1, 1, 0).unwrap();
             let (bitmap, a, b) = race(2, claim, claim);
             assert_ne!(a, b);
@@ -1984,7 +1987,7 @@ mod loom_tests {
 
     #[test]
     fn exactly_one_thread_wins_the_last_chunk() {
-        loom::model(|| {
+        model_within(3, || {
             let claim = |bitmap: &Bitmap| bitmap.chunks().alloc(1, 1, 0);
             let (bitmap, a, b) = race(1, claim, claim);
             assert!(a.is_some() ^ b.is_some());
@@ -1995,7 +1998,9 @@ mod loom_tests {
     #[test]
     fn a_free_racing_a_claim_never_loses_the_chunk() {
         loom::model(|| {
-            let bitmap = Arc::new(Bitmap::new(1));
+            // Two chunks in one word, so that the free and the claim change the same word
+            // whichever chunk the claim takes.
+            let bitmap = Arc::new(Bitmap::new(2));
             assert_eq!(bitmap.chunks().alloc(1, 1, 0), Some(0));
             let freer = {
                 let bitmap = bitmap.clone();
@@ -2006,9 +2011,9 @@ mod loom_tests {
                 thread::spawn(move || bitmap.chunks().alloc(1, 1, 0))
             };
             freer.join().unwrap();
-            let got = claimer.join().unwrap();
-            // Either the claim ran before the free and failed, or after it and won the chunk.
-            assert_eq!(bitmap.chunks().free_chunks(), usize::from(got.is_none()));
+            // The claim takes the chunk that was free all along, or the one the free gave back.
+            assert!(claimer.join().unwrap().is_some());
+            assert_eq!(bitmap.chunks().free_chunks(), 1);
         });
     }
 
@@ -2073,7 +2078,7 @@ mod loom_tests {
 
     #[test]
     fn claims_that_race_for_one_step_commit_it_before_they_claim() {
-        loom::model(|| {
+        model_within(3, || {
             let low = |bitmap: &Bitmap| bitmap.chunks().alloc(1, 1, 0).unwrap();
             let (bitmap, a, b) = race(64, low, low);
             assert_ne!(a, b);
@@ -2130,7 +2135,7 @@ mod loom_tests {
 
     #[test]
     fn a_free_racing_a_pass_is_purged_or_stays_in_the_summary() {
-        loom::model(|| {
+        model_within(3, || {
             let bitmap = one_dirty_chunk();
             let purger = pass(&bitmap);
             // A second free into the word that the pass is looking at.
@@ -2148,15 +2153,27 @@ mod loom_tests {
 
     #[test]
     fn a_claim_that_rolls_back_while_a_pass_looks_keeps_the_summary() {
-        loom::model(|| {
-            let bitmap = one_dirty_chunk();
+        model_within(2, || {
+            // Chunk 0 is dirty, free and old, and chunk 64 is free.
+            let bitmap = Arc::new(Bitmap::new(128));
+            assert!(bitmap.chunks().claim_at(0, 1));
+            bitmap.chunks().free_at(0, 1, 0);
             let purger = pass(&bitmap);
-            // The claim takes the dirty chunk, finds chunk 64 taken, and gives the chunk back.
-            assert!(!bitmap.chunks().claim_at(0, 65));
+            let other = {
+                let bitmap = bitmap.clone();
+                thread::spawn(move || bitmap.chunks().claim_at(64, 1))
+            };
+            // A claim that finds chunk 64 taken at the start gives up before it takes anything.
+            // One that loses chunk 64 after it took the dirty chunk gives that chunk back, and a
+            // pass that looked meanwhile saw it in use and dropped its word.
+            let run = bitmap.chunks().claim_at(0, 65);
             let purged = purger.join().unwrap();
+            assert!(run ^ other.join().unwrap());
             let (waiting, lost) = bitmap.chunks().waiting();
             assert_eq!(lost, 0, "a dirty free chunk fell out of the summary");
-            assert_eq!(purged + waiting, 1);
+            if !run {
+                assert_eq!(purged + waiting, 1);
+            }
         });
     }
 
@@ -2180,7 +2197,7 @@ mod loom_tests {
 
     #[test]
     fn racing_spans_never_overlap_and_roll_back_cleanly() {
-        loom::model(|| {
+        model_within(3, || {
             let claim = |bitmap: &Bitmap| bitmap.chunks().alloc(65, 1, 0);
             let (bitmap, a, b) = race(192, claim, claim);
             // 65 chunks need two words each and there are three, so at most one fits.

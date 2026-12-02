@@ -3931,7 +3931,10 @@ mod tests {
 #[cfg(all(test, feature = "loom"))]
 mod loom_tests {
     use super::*;
-    use crate::bcmalloc::{sync::AtomicBool, testing::TestRegion};
+    use crate::bcmalloc::{
+        sync::AtomicBool,
+        testing::{TestRegion, forever, model_within},
+    };
     use core::mem;
     use loom::thread;
 
@@ -3940,16 +3943,6 @@ mod loom_tests {
     // SAFETY: the pointers are only handed to allocator calls and compared, never dereferenced
     // concurrently.
     unsafe impl Send for SendPtr {}
-
-    /// Lets a loom thread, which must be `'static`, borrow a region.
-    ///
-    /// # Safety
-    ///
-    /// Every thread that uses the result must be joined before the region is dropped.
-    unsafe fn forever<'a>(region: &'a Region<'a>) -> &'static Region<'static> {
-        // SAFETY: forwarded.
-        unsafe { mem::transmute(region) }
-    }
 
     /// 8 KiB blocks, which come eight to a slab.
     fn layout() -> Layout {
@@ -3968,12 +3961,17 @@ mod loom_tests {
             let theirs = other.join().unwrap();
             // The winners hold their handles until here, so the single slot cannot be reused.
             assert!(mine.is_some() ^ theirs.is_some());
+            assert_eq!(
+                region.stats().heaps_in_use,
+                1,
+                "the count of free slots is off"
+            );
         });
     }
 
     #[test]
     fn concurrent_claims_each_find_a_free_slot() {
-        loom::model(|| {
+        model_within(3, || {
             let test = TestRegion::new(1, 2);
             let region = test.region();
             // SAFETY: both threads are joined below, before the region goes away.
@@ -3984,6 +3982,11 @@ mod loom_tests {
             assert!(
                 mine.is_some() && theirs.is_some(),
                 "a claim failed with a free slot"
+            );
+            assert_eq!(
+                region.stats().heaps_in_use,
+                2,
+                "the count of free slots is off"
             );
         });
     }

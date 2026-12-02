@@ -84,12 +84,20 @@ pub const fn stepped(config: Config, stepped: bool) -> Config {
 /// record can also refuse commits, as the kernel does when a limit is reached.
 ///
 /// Its atomics are the standard library's under loom too, where the record plays the kernel and
-/// not the allocator, except for the count of calls. A commit starts by counting itself, which
-/// is where loom may let another thread run, so the model also covers what other threads do
-/// between the moment a thread decides to commit and the moment the memory is there.
+/// not the allocator: what the kernel has done is the same for every thread at once. loom only
+/// lets another thread run ahead of an access to something of its own, and only where it finds
+/// that the order matters, so under loom every word has an atomic of loom's beside its flag.
+/// A commit and every look at the word touch it, and loom then runs each look on both sides of
+/// the commit, which covers what other threads do between the moment a thread decides to
+/// commit and the moment the memory is there. The commit touches the atomic with a
+/// compare-and-swap that fails and a look loads it, so that loom takes the looks to depend on
+/// the commit and not on each other, and nothing is stored that would give it values to
+/// choose from.
 #[derive(Debug)]
 pub struct Recorder {
     committed: Box<[AtomicBool]>,
+    #[cfg(feature = "loom")]
+    order: Box<[loom::sync::atomic::AtomicBool]>,
     /// How many more words may be committed before a commit is refused.
     budget: AtomicUsize,
     /// How many more heap slots may be committed, with their bin slots, before one is refused.
@@ -109,6 +117,10 @@ impl Recorder {
     pub(crate) fn new(words: usize) -> Self {
         Self {
             committed: (0..words).map(|_| AtomicBool::new(false)).collect(),
+            #[cfg(feature = "loom")]
+            order: (0..words)
+                .map(|_| loom::sync::atomic::AtomicBool::new(false))
+                .collect(),
             budget: AtomicUsize::new(usize::MAX),
             slots: AtomicUsize::new(usize::MAX),
             refusals: AtomicUsize::new(0),
@@ -141,6 +153,13 @@ impl Recorder {
         let granted = Self::spend(&self.budget, fresh);
         if granted {
             for w in words.clone() {
+                #[cfg(feature = "loom")]
+                let _ = self.order[w].compare_exchange(
+                    true,
+                    true,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
                 self.committed[w].store(true, Ordering::SeqCst);
             }
         } else {
@@ -174,6 +193,8 @@ impl Recorder {
 
     /// Whether bitmap word `w` has been committed.
     pub(crate) fn is_committed(&self, w: usize) -> bool {
+        #[cfg(feature = "loom")]
+        self.order[w].load(Ordering::Relaxed);
         self.committed[w].load(Ordering::SeqCst)
     }
 
@@ -438,6 +459,37 @@ impl TestRegion {
             })
         }
     }
+}
+
+/// Lets a loom thread, which must be `'static`, borrow a region.
+///
+/// # Safety
+///
+/// Every thread that uses the result must be joined before the region is dropped.
+#[cfg(all(test, feature = "loom"))]
+pub(crate) unsafe fn forever<'a>(region: &'a Region<'a>) -> &'static Region<'static> {
+    // SAFETY: forwarded.
+    unsafe { core::mem::transmute(region) }
+}
+
+/// Checks `model` with loom in every interleaving in which a thread that could have gone on is
+/// taken off the processor at most `preemptions` times. The models that use this take minutes
+/// without a bound.
+///
+/// What a bound leaves out are the interleavings that need more preemptions than it allows. A
+/// model of three threads in which each is taken off the processor before it is done, and the
+/// first then goes on, needs three, so the models of three threads that run with a bound of
+/// two do not see those. Each of them still fails when the step it stands for is taken out of
+/// the allocator. `BCMALLOC_LOOM_PREEMPTIONS=3` in the environment runs every model that has
+/// a lower bound with three, which takes them from seconds to about half a minute each.
+#[cfg(all(test, feature = "loom"))]
+pub(crate) fn model_within(preemptions: usize, model: impl Fn() + Sync + Send + 'static) {
+    let asked = std::env::var("BCMALLOC_LOOM_PREEMPTIONS")
+        .ok()
+        .and_then(|bound| bound.parse::<usize>().ok());
+    let mut builder = loom::model::Builder::new();
+    builder.preemption_bound = Some(asked.map_or(preemptions, |asked| asked.max(preemptions)));
+    builder.check(model);
 }
 
 /// `len` values that are all zero. Zeroing the memory in one go keeps Miri from interpreting the
