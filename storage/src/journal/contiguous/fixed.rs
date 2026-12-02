@@ -156,6 +156,7 @@ use commonware_runtime::{
 use commonware_utils::{Cached, futures::try_join_all};
 use futures::{FutureExt as _, Stream};
 use std::{
+    borrow::Borrow,
     collections::{BTreeMap, btree_map::Entry},
     future::Future,
     marker::PhantomData,
@@ -1831,14 +1832,20 @@ impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
 
     /// Resolve a blob-sharing group of positions to its blob number, replacing the contents of
     /// `offsets` with each position's byte offset within the blob.
-    fn locate_group(&self, group: &[u64], offsets: &mut Vec<u64>) -> Result<u64, Error> {
+    fn locate_group(
+        &self,
+        group: &[impl Borrow<u64>],
+        offsets: &mut Vec<u64>,
+    ) -> Result<u64, Error> {
         let items_per_blob = self.items_per_blob.get();
-        let blob = super::position_to_blob(group[0], items_per_blob);
+        let blob = super::position_to_blob(*group[0].borrow(), items_per_blob);
         let first_position = first_in_blob(self.bounds.start, blob, items_per_blob)?;
         offsets.clear();
         offsets.reserve(group.len());
-        for &pos in group {
-            offsets.push(Inner::<E, A>::items_to_bytes(pos - first_position)?);
+        for pos in group {
+            offsets.push(Inner::<E, A>::items_to_bytes(
+                *pos.borrow() - first_position,
+            )?);
         }
         Ok(blob)
     }
@@ -1846,16 +1853,19 @@ impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
     /// Shared body of [`super::Contiguous::read_many`] and the variable journal's offsets
     /// reads; the callers record the batch-read metrics, so routing them through `read_many`
     /// would count every batch twice.
-    pub(super) async fn read_many_inner(&self, positions: &[u64]) -> Result<Vec<A>, Error> {
+    pub(super) async fn read_many_inner(
+        &self,
+        positions: &[impl Borrow<u64> + Sync],
+    ) -> Result<Vec<A>, Error> {
         if positions.is_empty() {
             return Ok(Vec::new());
         }
         assert!(
-            positions.is_sorted_by(|a, b| a < b),
+            positions.is_sorted_by(|a, b| a.borrow() < b.borrow()),
             "positions must be strictly increasing"
         );
-        for &pos in positions {
-            self.validate_readable(pos)?;
+        for pos in positions {
+            self.validate_readable(*pos.borrow())?;
         }
 
         let items_per_blob = self.items_per_blob.get();
@@ -1872,8 +1882,8 @@ impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
         let mut reads = Vec::new();
         let mut remaining_buf = buf.as_mut_slice();
         for group in positions.chunk_by(|a, b| {
-            super::position_to_blob(*a, items_per_blob)
-                == super::position_to_blob(*b, items_per_blob)
+            super::position_to_blob(*a.borrow(), items_per_blob)
+                == super::position_to_blob(*b.borrow(), items_per_blob)
         }) {
             let mut blob_offsets = Vec::with_capacity(group.len());
             let blob_num = self.locate_group(group, &mut blob_offsets)?;
@@ -1936,9 +1946,9 @@ impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
     /// Probe `positions` (strictly increasing) against the page cache, returning one slot per
     /// position: `Some(item)` for sync hits and `None` for positions that require I/O, fail to
     /// decode, or fall outside `bounds()`.
-    pub(super) fn probe_items(&self, positions: &[u64]) -> Vec<Option<A>> {
+    pub(super) fn probe_items(&self, positions: &[impl Borrow<u64>]) -> Vec<Option<A>> {
         assert!(
-            positions.is_sorted_by(|a, b| a < b),
+            positions.is_sorted_by(|a, b| a.borrow() < b.borrow()),
             "positions must be strictly increasing"
         );
         let mut out: Vec<Option<A>> = (0..positions.len()).map(|_| None).collect();
@@ -1946,8 +1956,8 @@ impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
         // Sorted positions put pruned ones in a prefix and out-of-range ones in a suffix, so
         // validation trims the batch instead of poisoning a blob group that also holds valid
         // positions.
-        let start = positions.partition_point(|&pos| pos < self.bounds.start);
-        let end = positions.partition_point(|&pos| pos < self.bounds.end);
+        let start = positions.partition_point(|pos| *pos.borrow() < self.bounds.start);
+        let end = positions.partition_point(|pos| *pos.borrow() < self.bounds.end);
         let valid = &positions[start..end];
         if valid.is_empty() {
             return out;
@@ -1967,8 +1977,8 @@ impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
         let mut hits = 0u64;
         let mut group_base = start;
         for group in valid.chunk_by(|a, b| {
-            super::position_to_blob(*a, items_per_blob)
-                == super::position_to_blob(*b, items_per_blob)
+            super::position_to_blob(*a.borrow(), items_per_blob)
+                == super::position_to_blob(*b.borrow(), items_per_blob)
         }) {
             let base = group_base;
             group_base += group.len();
@@ -2019,7 +2029,7 @@ impl<E: Context, A: CodecFixedShared> super::Contiguous for Reader<'_, E, A> {
         self.read_miss(pos).await
     }
 
-    async fn read_many(&self, positions: &[u64]) -> Result<Vec<A>, Error> {
+    async fn read_many(&self, positions: &[impl Borrow<u64> + Sync]) -> Result<Vec<A>, Error> {
         if positions.is_empty() {
             return Ok(Vec::new());
         }
@@ -2038,7 +2048,7 @@ impl<E: Context, A: CodecFixedShared> super::Contiguous for Reader<'_, E, A> {
         item
     }
 
-    fn try_read_many_sync(&self, positions: &[u64]) -> Vec<Option<A>> {
+    fn try_read_many_sync(&self, positions: &[impl Borrow<u64>]) -> Vec<Option<A>> {
         self.probe_items(positions)
     }
 
@@ -2070,7 +2080,7 @@ impl<E: Context, A: CodecFixedShared> super::Contiguous for Journal<E, A> {
         self.0.reader().read(pos).await
     }
 
-    async fn read_many(&self, positions: &[u64]) -> Result<Vec<A>, Error> {
+    async fn read_many(&self, positions: &[impl Borrow<u64> + Sync]) -> Result<Vec<A>, Error> {
         self.0.reader().read_many(positions).await
     }
 
@@ -2078,7 +2088,7 @@ impl<E: Context, A: CodecFixedShared> super::Contiguous for Journal<E, A> {
         self.0.reader().try_read_sync(pos)
     }
 
-    fn try_read_many_sync(&self, positions: &[u64]) -> Vec<Option<A>> {
+    fn try_read_many_sync(&self, positions: &[impl Borrow<u64>]) -> Vec<Option<A>> {
         self.0.reader().probe_items(positions)
     }
 
@@ -8081,7 +8091,7 @@ mod tests {
                 .unwrap();
 
             let (journal, reader) = journal.snapshot().await.unwrap();
-            let items = reader.read_many(&[]).await.unwrap();
+            let items = reader.read_many(&[] as &[u64]).await.unwrap();
             assert!(items.is_empty());
 
             journal.destroy().await.unwrap();

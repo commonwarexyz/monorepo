@@ -1011,8 +1011,7 @@ where
         // position order.
         let (committed, in_memory) =
             locations.split_at(locations.partition_point(|loc| *loc < self.db_state.size));
-        let positions: Vec<u64> = committed.iter().map(|loc| **loc).collect();
-        let mut ops = reader.read_many(&positions).await?;
+        let mut ops = reader.read_many(committed).await?;
 
         // The remaining locations lie in reachable ancestors and resolve in memory. Appending their
         // operations keeps the result in input order.
@@ -1111,8 +1110,7 @@ where
 
         // Read the committed candidates in one batch.
         let split = candidates.partition_point(|loc| *loc < self.db_state.size);
-        let positions: Vec<u64> = candidates[..split].iter().map(|loc| **loc).collect();
-        let committed = log.read_many_sharded(&positions).await?;
+        let committed = log.read_many_sharded(&candidates[..split]).await?;
         Ok(Round {
             candidates,
             committed,

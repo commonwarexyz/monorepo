@@ -60,6 +60,7 @@ use commonware_parallel::Strategy;
 use commonware_runtime::{Handle, ReadOptions, Spawner};
 use commonware_utils::{NZU64, channel::mpsc};
 use core::{
+    borrow::Borrow,
     num::{NonZeroU64, NonZeroUsize},
     ops::Range,
 };
@@ -504,9 +505,9 @@ where
     /// assembles its own hits while they are still cache-hot on the probing worker, so bulk
     /// callers that can consume partitioned results (e.g. the floor raise, which classifies
     /// candidates in chunks) skip the serial reassembly a flat result would require.
-    pub(crate) async fn read_many_sharded(
+    pub(crate) async fn read_many_sharded<P: Borrow<u64> + Sync>(
         &self,
-        positions: &[u64],
+        positions: &[P],
     ) -> Result<Vec<Vec<C::Item>>, JournalError> {
         if positions.is_empty() {
             return Ok(Vec::new());
@@ -519,18 +520,19 @@ where
         // violations deterministic: past it, a non-increasing batch would only trip per-shard
         // validation when an inversion lands inside a single shard.
         assert!(
-            positions.is_sorted_by(|a, b| a < b),
+            positions.is_sorted_by(|a, b| a.borrow() < b.borrow()),
             "positions must be strictly increasing"
         );
-        if positions[0] < self.bounds().start {
-            return Err(JournalError::ItemPruned(positions[0]));
+        let first = *positions[0].borrow();
+        if first < self.bounds().start {
+            return Err(JournalError::ItemPruned(first));
         }
         let strategy = self.strategy();
         let journal = &self.journal;
 
         // Each shard yields its hits densely plus the shard-local indices it declined. Collecting
         // the hits out of the probe's own vector lets them reuse its buffer.
-        let probe = |positions: &[u64]| -> (Vec<C::Item>, Vec<usize>) {
+        let probe = |positions: &[P]| -> (Vec<C::Item>, Vec<usize>) {
             let probed = journal.try_read_many_sync(positions);
             let mut missed =
                 Vec::with_capacity(probed.iter().filter(|item| item.is_none()).count());
@@ -558,7 +560,7 @@ where
         let mut misses: Vec<u64> = Vec::with_capacity(miss_count);
         let mut offset = 0;
         for (hits, missed) in &shards {
-            misses.extend(missed.iter().map(|idx| positions[offset + idx]));
+            misses.extend(missed.iter().map(|idx| *positions[offset + idx].borrow()));
             offset += hits.len() + missed.len();
         }
         if misses.is_empty() {
@@ -1218,7 +1220,10 @@ where
         self.journal.read(position).await
     }
 
-    async fn read_many(&self, positions: &[u64]) -> Result<Vec<C::Item>, JournalError> {
+    async fn read_many(
+        &self,
+        positions: &[impl Borrow<u64> + Sync],
+    ) -> Result<Vec<C::Item>, JournalError> {
         let mut shards = self.read_many_sharded(positions).await?;
         if shards.len() == 1 {
             return Ok(shards.pop().expect("length checked"));
@@ -1237,11 +1242,11 @@ where
         self.journal.try_read_sync(position)
     }
 
-    fn try_read_many_sync(&self, positions: &[u64]) -> Vec<Option<C::Item>> {
+    fn try_read_many_sync(&self, positions: &[impl Borrow<u64>]) -> Vec<Option<C::Item>> {
         let mut items = self.journal.try_read_many_sync(positions);
         let start = self.bounds().start;
         for (position, item) in positions.iter().zip(&mut items) {
-            if *position >= start {
+            if *position.borrow() >= start {
                 break;
             }
             *item = None;
@@ -1503,11 +1508,15 @@ where
         self.journal.read(position).await
     }
 
-    async fn read_many(&self, positions: &[u64]) -> Result<Vec<R::Item>, JournalError> {
-        if let Some(&position) = positions.first()
-            && position < self.bounds().start
-        {
-            return Err(JournalError::ItemPruned(position));
+    async fn read_many(
+        &self,
+        positions: &[impl Borrow<u64> + Sync],
+    ) -> Result<Vec<R::Item>, JournalError> {
+        if let Some(position) = positions.first() {
+            let position = *position.borrow();
+            if position < self.bounds().start {
+                return Err(JournalError::ItemPruned(position));
+            }
         }
         self.journal.read_many(positions).await
     }
@@ -1519,11 +1528,11 @@ where
         self.journal.try_read_sync(position)
     }
 
-    fn try_read_many_sync(&self, positions: &[u64]) -> Vec<Option<R::Item>> {
+    fn try_read_many_sync(&self, positions: &[impl Borrow<u64>]) -> Vec<Option<R::Item>> {
         let mut items = self.journal.try_read_many_sync(positions);
         let start = self.bounds().start;
         for (position, item) in positions.iter().zip(&mut items) {
-            if *position >= start {
+            if *position.borrow() >= start {
                 break;
             }
             *item = None;
@@ -2001,7 +2010,7 @@ mod tests {
 
             // An empty batch is a no-op, even with a multi-threaded strategy.
             assert!(
-                Contiguous::read_many(&journal, &[])
+                Contiguous::read_many(&journal, &[] as &[u64])
                     .await
                     .unwrap()
                     .is_empty()
