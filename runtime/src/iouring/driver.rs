@@ -35,9 +35,8 @@
 //! SQE and must await their operation CQE. Writes, syncs, and resizes continue through
 //! all follow-up SQEs after their observers are dropped.
 //!
-//! Cancellations stage first, followed by operations in FIFO order.
-//! Cancellation and ring wait SQEs do not count against the storage cap. A
-//! full SQ needs a flush.
+//! Cancellations stage first, followed by operations in FIFO order. A full SQ
+//! needs a flush.
 //!
 //! # Service and Parking
 //!
