@@ -1114,7 +1114,7 @@ pub mod tests {
             park::tests::{handles, unpark_when_armed, wait_until_armed, wake},
             request::{
                 Cache, DIRECT_ALIGN, IOVEC_BATCH_SIZE, ReadAtRequest, RecvRequest, RequestOutput,
-                ResizeRequest, SyncRequest, WriteAtRequest, WriteAtState,
+                ResizeRequest, SyncRequest, WriteAtRequest, WriteIntent,
             },
             sys::tests::{cq_entries, fail_next_enter, last_enter, set_dropped_completions},
             wheel::BUDGET,
@@ -2640,7 +2640,7 @@ pub mod tests {
     #[test]
     fn test_cancelled_direct_reads_retain_their_owners_until_completion() {
         let (directory, file) = make_file("direct_cancel");
-        let fd = file.set_direct(
+        file.set_direct(
             OpenOptions::new()
                 .read(true)
                 .open(directory.join("blob"))
@@ -2655,8 +2655,8 @@ pub mod tests {
         // blocks. An output returns its request's buffer, so the buffer's address ties the two.
         let len = 3 * DIRECT_ALIGN - 200;
         let request = || {
-            let mut request = ReadAtRequest::direct(file.clone(), fd, 0, len).unwrap();
-            let target = request.buf.as_mut_ptr();
+            let mut request = ReadAtRequest::direct(file.clone(), 0, len).unwrap();
+            let target = request.buffer_ptr();
             (Request::ReadAt(request), target)
         };
         let returned = |completed: &mut Completed| match &mut completed.output {
@@ -2785,14 +2785,14 @@ pub mod tests {
         let (directory, file) = make_file("direct_forwarded");
         let data: Vec<u8> = (0..2 * DIRECT_ALIGN).map(|i| (i % 251) as u8).collect();
         fs::write(directory.join("blob"), &data).unwrap();
-        let fd = file.set_direct(
+        file.set_direct(
             OpenOptions::new()
                 .read(true)
                 .open(directory.join("blob"))
                 .unwrap(),
         );
         let request =
-            Request::ReadAt(ReadAtRequest::direct(file.clone(), fd, 100, DIRECT_ALIGN).unwrap());
+            Request::ReadAt(ReadAtRequest::direct(file.clone(), 100, DIRECT_ALIGN).unwrap());
 
         // Forward the observer of a staged read, then simulate a rejection of its direct read.
         // The request switches to a buffered read and requeues, so it stays in the driver and the
@@ -2839,7 +2839,7 @@ pub mod tests {
             .map(|i| (i % 251) as u8)
             .collect();
         fs::write(directory.join("data"), &data).unwrap();
-        let fd = file.set_direct(
+        file.set_direct(
             OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_DIRECT)
@@ -2852,7 +2852,7 @@ pub mod tests {
         // short and unaligned.
         let mut harness = Harness::new(1);
         for (offset, len) in [(100, 5000), (2 * DIRECT_ALIGN + 10, DIRECT_ALIGN - 60)] {
-            let request = ReadAtRequest::direct(file.clone(), fd, offset as u64, len).unwrap();
+            let request = ReadAtRequest::direct(file.clone(), offset as u64, len).unwrap();
             harness.admit(Request::ReadAt(request), 0);
             harness.until(1);
             let RequestOutput::ReadAt(Ok(buf)) = harness.completed.remove(0).output else {
@@ -3516,7 +3516,7 @@ pub mod tests {
                     held.clone(),
                     0,
                     IoBufs::from(IoBuf::from(b"new")).into(),
-                    WriteAtState::WritingBeforeSync,
+                    WriteIntent::Durable,
                     Cache::Enabled,
                 ))
             } else {
@@ -3608,7 +3608,7 @@ pub mod tests {
                     file.clone(),
                     0,
                     bufs.into(),
-                    WriteAtState::WritingBeforeSync,
+                    WriteIntent::Durable,
                     Cache::Disabled,
                 )),
                 Observer::Local(None),
@@ -3837,7 +3837,7 @@ pub mod tests {
                 held.clone(),
                 0,
                 bufs.into(),
-                WriteAtState::WritingBeforeSync,
+                WriteIntent::Durable,
                 Cache::Enabled,
             )),
             0,
