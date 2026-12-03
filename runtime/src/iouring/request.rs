@@ -10,11 +10,7 @@
 //! A cancellation CQE never retires resources. Once an operation SQE is
 //! in flight, only its CQE establishes that the kernel has stopped accessing them.
 
-use super::{
-    sockaddr::SockAddr,
-    sys::SqueueEntry,
-    waiter::{WaiterId, WaiterState},
-};
+use super::{sockaddr::SockAddr, sys::SqueueEntry};
 use crate::{BLOB_PAGE_SIZE, Error, IoBuf, IoBufMut, IoBufs, storage::iouring::Shared};
 use bytes::Buf as _;
 use commonware_utils::{NZUsize, sync::AsyncMutex};
@@ -171,6 +167,18 @@ fn fill_iovecs(bufs: &IoBufs, chunk: usize, offset: usize, iovecs: &mut [libc::i
     count
 }
 
+/// Lifecycle state of a tracked request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WaiterState {
+    /// Request is still tracked and has not transitioned to cancellation.
+    Active,
+    /// Cancellation was requested.
+    ///
+    /// The driver completes queued requests locally and schedules async cancel
+    /// for in-flight requests. In-flight resources stay owned until the operation CQE.
+    CancelRequested,
+}
+
 /// In-flight request state machine stored in the waiter table.
 ///
 /// Each variant owns all buffers and FDs needed by the kernel, and progress
@@ -247,9 +255,9 @@ impl Request {
         }
     }
 
-    /// Build the next SQE for this request, tagged with `waiter_id`.
-    pub fn build_sqe(&mut self, waiter_id: WaiterId) -> SqueueEntry {
-        let sqe = match self {
+    /// Build the next SQE for this request with unset `user_data`.
+    pub fn build_sqe(&mut self) -> SqueueEntry {
+        match self {
             Self::Send(s) => s.build_sqe(),
             Self::Recv(r) => r.build_sqe(),
             Self::ReadAt(r) => r.build_sqe(),
@@ -258,8 +266,7 @@ impl Request {
             Self::Resize(t) => t.build_sqe(),
             Self::Connect(r) => r.build_sqe(),
             Self::Poll(r) => r.build_sqe(),
-        };
-        sqe.with_user_data(waiter_id.user_data())
+        }
     }
 
     /// Evaluate a CQE result against this request's progress and state.
@@ -269,7 +276,7 @@ impl Request {
     /// it in the pending request. When this returns `None` for a waiter in
     /// [`WaiterState::CancelRequested`], the waiter table completes the request
     /// with a timeout instead of requeueing it.
-    pub fn on_cqe(&mut self, state: WaiterState, result: i32) -> Option<Result<(), Error>> {
+    pub(super) fn on_cqe(&mut self, state: WaiterState, result: i32) -> Option<Result<(), Error>> {
         match self {
             Self::Send(s) => s.on_cqe(state, result),
             Self::Recv(r) => r.on_cqe(state, result),
@@ -1115,7 +1122,7 @@ impl PollRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{iouring::waiter::tests::waiter_id, storage::hold::Hold};
+    use crate::storage::hold::Hold;
     use bytes::Bytes;
     use std::{
         fs::File,
@@ -1482,8 +1489,7 @@ mod tests {
     }
 
     #[test]
-    fn test_request_metadata_and_sqe_tags() {
-        let id = waiter_id(3, 7);
+    fn test_request_metadata_and_untagged_sqes() {
         for deadline in [None, Some(Instant::now())] {
             let mut send = make_send_request();
             send.deadline = deadline;
@@ -1494,7 +1500,7 @@ mod tests {
             let mut poll = make_poll_request();
             poll.deadline = deadline;
 
-            // Every request tags its SQE. Only network requests have deadlines,
+            // Requests build untagged SQEs. Only network requests have deadlines,
             // and only storage mutations continue after their observer disappears.
             let requests = [
                 (Request::Send(send), SqueueEntry::SEND, deadline, false),
@@ -1534,9 +1540,9 @@ mod tests {
             for (mut request, opcode, deadline, retained) in requests {
                 assert_eq!(request.deadline(), deadline);
                 assert_eq!(request.retains_on_orphan(), retained);
-                let sqe = request.build_sqe(id);
+                let sqe = request.build_sqe();
                 assert_eq!(sqe.opcode(), opcode);
-                assert_eq!(sqe.user_data(), id.user_data());
+                assert_eq!(sqe.user_data(), 0);
             }
         }
     }
