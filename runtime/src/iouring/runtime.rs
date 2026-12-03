@@ -105,8 +105,8 @@
 //! services I/O and timers, and applies a bounded batch of mailbox messages.
 //! Deferred callbacks run between these phases. A turn observes its worker's
 //! word after the polls and before it checks any source of work. While the
-//! latest service pass left due sleeps, request deadlines, or cancellations
-//! behind, a pool worker ends its batch once it has polled for
+//! latest service pass left due sleeps, request deadlines, cancellations, or
+//! kernel task work behind, a pool worker ends its batch once it has polled for
 //! [`BACKLOG_SLICE`] and its run queue has room. A pool worker's service also
 //! expires the due timers of a peer stalled in a long poll (see
 //! [`super::sleep`]).
@@ -381,7 +381,9 @@ impl Config {
     /// The CQ has twice as many entries as the SQ. Completions beyond its
     /// capacity wait in a kernel overflow list, whose entries are small
     /// kernel allocations charged to the memory cgroup. If an allocation
-    /// fails, the kernel drops the completion and the worker fails.
+    /// fails, the kernel drops the completion and the worker fails. Cleanup
+    /// cannot then retire the requests still in flight, so the process
+    /// aborts rather than free memory the kernel may still write.
     pub const fn with_ring_size(mut self, size: u32) -> Self {
         self.ring_size = size;
         self
@@ -1626,16 +1628,17 @@ pub struct Worker {
     /// can fire as a result.
     rescue_at: Instant,
     /// Whether the latest service pass left due sleeps or request deadlines
-    /// behind because its expiry ran out of budget or of fires, or left
-    /// cancellations queued because its flushes ran out. While set, the
+    /// behind because its expiry ran out of budget or of fires, left
+    /// cancellations queued because its flushes ran out, or stopped draining
+    /// the kernel's task work at its budget. While set, the
     /// next polling batch also ends once it has polled for [`BACKLOG_SLICE`]
     /// and the run queue has room, so the remaining due timers get their next
     /// budgeted pass without waiting for a full batch of long polls. A pool
     /// worker fires no more sleeps per pass than its run queue has room for,
     /// so a saturated worker stays behind while it fires sleeps only as fast
     /// as that queue takes them, in the wheel's order. Refiles and request
-    /// deadlines keep a full budget. Cleared by a pass that reaches every due
-    /// deadline. A pass that runs out of budget while draining a detached
+    /// deadlines keep a full budget. Cleared by a pass that leaves none of
+    /// these behind. A pass that runs out of budget while draining a detached
     /// wheel bucket can leave its bound at or below its time with only later
     /// deadlines left to refile (see [`Wheel::bound`]), which sets this for a
     /// few more passes.
@@ -2124,7 +2127,8 @@ impl Worker {
             || driver
                 .next_deadline()
                 .is_some_and(|deadline| deadline <= *now)
-            || driver.has_pending_cancels();
+            || driver.has_pending_cancels()
+            || driver.has_task_work_left();
 
         // A peer stalled in a long poll cannot serve its own timers. A closing
         // worker runs no more tasks, so it leaves them to the others.

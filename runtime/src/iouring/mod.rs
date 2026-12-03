@@ -70,7 +70,8 @@
 //! requests in flight, and further ones wait on the worker in order.
 //! [`Config::with_ring_size`] only bounds how many requests one submission
 //! passes to the kernel. Completions that do not fit in the completion queue
-//! wait in the kernel, and a completion the kernel drops fails its worker.
+//! wait in the kernel. A completion the kernel drops fails its worker, and the
+//! process aborts, since cleanup cannot retire the requests still in flight.
 //!
 //! # Shutdown
 //!

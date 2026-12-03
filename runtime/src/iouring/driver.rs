@@ -133,6 +133,9 @@ pub struct Driver {
     ring: IoUring,
     /// Kept separately to allow batching SQ access while updating request state.
     state: State,
+    /// Whether the latest service turn stopped draining the kernel's task work
+    /// at its budget while more seemed to wait.
+    task_work_left: bool,
 }
 
 /// Requests waiting to stage: a FIFO queue, and a FIFO backlog of storage
@@ -337,6 +340,7 @@ impl Driver {
                 unparker,
                 ring_wait_needed: true,
             },
+            task_work_left: false,
         })
     }
 
@@ -413,6 +417,12 @@ impl Driver {
     /// Whether cancellations of in-flight requests wait for SQ space.
     pub fn has_pending_cancels(&self) -> bool {
         !self.state.pending_cancels.is_empty()
+    }
+
+    /// Whether the latest service turn stopped draining the kernel's task work
+    /// at its budget while more seemed to wait.
+    pub const fn has_task_work_left(&self) -> bool {
+        self.task_work_left
     }
 
     /// Earliest firing time of an installed request deadline, or a time never
@@ -513,6 +523,7 @@ impl Driver {
 
         // New CQEs can complete requests or end the ring futex wait, which the
         // next blocking park then queues again.
+        self.task_work_left = false;
         if service_kernel {
             // Each enter runs at most one batch of the kernel's deferred task
             // work, and cancelled requests need that task work to post their
@@ -533,8 +544,14 @@ impl Driver {
                 let more = batch >= TASK_WORK_BATCH
                     || (batch != 0 && self.ring.has_overflowed_completions());
 
-                // Bound the work of one turn so tasks run again soon.
-                if !more || reaped >= BUDGET as usize || self.is_empty() {
+                if !more || self.is_empty() {
+                    break;
+                }
+
+                // Bound the work of one turn so tasks run again soon. The
+                // worker then keeps its turns short until the rest is reaped.
+                if reaped >= BUDGET as usize {
+                    self.task_work_left = true;
                     break;
                 }
             }
@@ -1233,7 +1250,8 @@ pub mod tests {
     }
 
     impl Harness {
-        /// Create a real ring with the default admission limit.
+        /// Create a real ring with an SQ of `size` entries and the same
+        /// storage queue depth.
         fn new(size: u32) -> Self {
             let start = Instant::now();
             let parker = Parker::new();
@@ -1351,7 +1369,7 @@ pub mod tests {
             self.service_at(Instant::now(), false);
         }
 
-        /// Fill the one-slot SQ with a control SQE that uses no operation slot.
+        /// Fill the one-entry SQ with a control SQE, which carries no request.
         fn fill_with_control(&mut self) {
             let nop = SqueueEntry::nop().with_user_data(CANCEL_USER_DATA);
 
@@ -2037,7 +2055,7 @@ pub mod tests {
         for with_pending in [false, true] {
             let mut harness = Harness::new(1);
 
-            // A control SQE fills the SQ without using an operation slot.
+            // A control SQE, which carries no request, fills the SQ.
             harness.fill_with_control();
 
             assert!(harness.driver.ring.submission().is_full());

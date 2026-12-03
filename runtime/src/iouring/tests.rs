@@ -12,7 +12,7 @@ use super::{
         operation::{Operation, start_sync},
         park::{Unparker, tests::waiting},
         queue::CAPACITY,
-        request::{RecvRequest, Request, SyncRequest},
+        request::{RecvRequest, Request, RequestOutput, SyncRequest},
         slab::Id,
         sleep,
         task::{Task, tests::cancelled},
@@ -4827,6 +4827,128 @@ fn test_deadline_backlog_keeps_pace_with_long_polls() {
     storm(true, 1);
     for size in [8, 16, 128] {
         storm(false, size);
+    }
+}
+
+/// A deadline storm of in-flight receives, as in
+/// [`test_deadline_backlog_keeps_pace_with_long_polls`], whose cancelled
+/// completions share the kernel's task work with unrelated ready receives.
+/// After the last deadline expires and every cancellation is submitted, the
+/// turn that stops at its budget leaves completions in the kernel. The next
+/// pass must still follow a slice, not a full batch of long polls.
+#[test]
+fn test_deadline_backlog_keeps_pace_with_extra_completions() {
+    /// Requests in the storm, three budgets.
+    const REQUESTS: usize = 3 * BUDGET as usize;
+
+    /// Unrelated receives made ready as the storm begins to time out.
+    const EXTRA: usize = 40;
+
+    /// Time from the storm's setup to its deadline.
+    const LEAD: Duration = Duration::from_millis(200);
+
+    for size in [128, 1024] {
+        Runner::new(config().with_ring_size(size)).start(move |context| async move {
+            // A task that requeues itself after polling for twice the slice.
+            let polls = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let spinner = context.child("spinner").spawn({
+                let polls = polls.clone();
+                let stop = stop.clone();
+                move |_| async move {
+                    while !stop.load(Ordering::Relaxed) {
+                        let began = Instant::now();
+                        while began.elapsed() < 2 * BACKLOG_SLICE {
+                            std::hint::spin_loop();
+                        }
+                        polls.fetch_add(1, Ordering::Relaxed);
+                        reschedule().await;
+                    }
+                }
+            });
+
+            // Build a receive of one byte on `fd`.
+            let receive = |fd: Arc<OwnedFd>, deadline| {
+                Operation::register(Request::Recv(RecvRequest {
+                    fd,
+                    buf: IoBufMut::zeroed(1),
+                    offset: 0,
+                    len: 1,
+                    exact: true,
+                    deadline,
+                }))
+            };
+
+            // The storm, run beside the spinner.
+            let storm = context.child("storm").spawn({
+                let polls = polls.clone();
+                move |_| async move {
+                    // The storm's receives share a socket that never has data.
+                    let (socket, _peer) = UnixStream::pair().unwrap();
+                    let fd: Arc<OwnedFd> = Arc::new(socket.into());
+                    let deadline = Instant::now() + LEAD;
+                    let requests: Vec<_> = (0..REQUESTS)
+                        .map(|_| receive(fd.clone(), Some(deadline)))
+                        .collect();
+
+                    // Unrelated receives, each on its own socket.
+                    let mut peers = Vec::new();
+                    let mut extra = Vec::new();
+                    for _ in 0..EXTRA {
+                        let (socket, peer) = UnixStream::pair().unwrap();
+                        extra.push(receive(Arc::new(socket.into()), None));
+                        peers.push(peer);
+                    }
+
+                    // Every request reaches the kernel before the deadline.
+                    let in_flight = || {
+                        let local = Local::current().unwrap();
+                        let local = local.borrow();
+                        in_flight(local.driver.as_ref().unwrap())
+                    };
+                    while in_flight() < REQUESTS + EXTRA {
+                        assert!(Instant::now() < deadline, "the storm missed its deadline");
+                        reschedule().await;
+                    }
+
+                    // Report the long polls counted when the first request timed
+                    // out and when the last one did. Once the first times out,
+                    // make the unrelated receives ready.
+                    let mut first = None;
+                    for request in requests {
+                        assert!(matches!(
+                            request.await,
+                            Ok(RequestOutput::Recv(Err((_, Error::Timeout))))
+                        ));
+                        if first.is_none() {
+                            first = Some(polls.load(Ordering::Relaxed));
+                            for peer in &mut peers {
+                                peer.write_all(b"x").unwrap();
+                            }
+                        }
+                    }
+
+                    // The unrelated receives complete with their bytes.
+                    for request in extra {
+                        assert!(matches!(request.await, Ok(RequestOutput::Recv(Ok(_)))));
+                    }
+
+                    (first.unwrap(), polls.load(Ordering::Relaxed))
+                }
+            });
+
+            // Wait for the storm, then stop the spinner.
+            let (first, last) = storm.await.unwrap();
+            stop.store(true, Ordering::Relaxed);
+            spinner.await.unwrap();
+
+            // Every pass after the first followed a slice, not a full batch.
+            assert!(
+                last - first < BATCH_SIZE,
+                "the storm (size: {size}) spanned {} long polls",
+                last - first
+            );
+        });
     }
 }
 
