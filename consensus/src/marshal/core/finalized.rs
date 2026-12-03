@@ -443,6 +443,12 @@ where
     let (finalization, block) = {
         let guard = reader.read().await;
         let (finalizations, blocks) = &*guard;
+        // A block recovered by walking back has no certificate, so skip its read.
+        if matches!(finalizations.has(height).await, Ok(false)) {
+            metrics.missing.inc();
+            debug!(%height, "finalization missing on serve");
+            return;
+        }
         futures::join!(
             finalizations.get(ArchiveID::Index(height.get())),
             blocks.get(ArchiveID::Index(height.get())),
