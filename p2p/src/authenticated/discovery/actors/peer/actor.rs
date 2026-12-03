@@ -374,7 +374,7 @@ mod tests {
                         context,
                         STREAM_NAMESPACE,
                         MAX_MESSAGE_SIZE,
-                        |_| async { true },
+                        |_| async { Some(()) },
                         remote_stream,
                         remote_sink,
                     )
@@ -387,6 +387,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     public_keys[1].clone(),
+                    (),
                     local_stream,
                     local_sink,
                 )
@@ -505,7 +506,7 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { true },
+                            |_| async { Some(()) },
                             remote_stream,
                             remote_sink,
                         )
@@ -523,6 +524,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
+                    (),
                     local_stream,
                     local_sink,
                 )
@@ -612,7 +614,7 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { true },
+                            |_| async { Some(()) },
                             remote_stream,
                             remote_sink,
                         )
@@ -630,6 +632,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
+                    (),
                     local_stream,
                     local_sink,
                 )
@@ -726,7 +729,7 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { true },
+                            |_| async { Some(()) },
                             remote_stream,
                             remote_sink,
                         )
@@ -744,6 +747,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
+                    (),
                     local_stream,
                     local_sink,
                 )
@@ -838,7 +842,7 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { true },
+                            |_| async { Some(()) },
                             remote_stream,
                             remote_sink,
                         )
@@ -856,6 +860,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
+                    (),
                     local_stream,
                     local_sink,
                 )
@@ -985,7 +990,7 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { true },
+                            |_| async { Some(()) },
                             remote_stream,
                             remote_sink,
                         )
@@ -999,6 +1004,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
+                    (),
                     local_stream,
                     local_sink,
                 )

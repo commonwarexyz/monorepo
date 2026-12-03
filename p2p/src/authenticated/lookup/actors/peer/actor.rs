@@ -294,7 +294,7 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { true },
+                            |_| async { Some(()) },
                             remote_stream,
                             remote_sink,
                         )
@@ -312,6 +312,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
+                    (),
                     local_stream,
                     local_sink,
                 )
@@ -424,7 +425,7 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { true },
+                            |_| async { Some(()) },
                             remote_stream,
                             CountingSink::new(remote_sink, sends),
                         )
@@ -442,6 +443,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
+                    (),
                     local_stream,
                     local_sink,
                 )
@@ -575,7 +577,7 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { true },
+                            |_| async { Some(()) },
                             remote_stream,
                             remote_sink,
                         )
@@ -589,6 +591,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk,
+                    (),
                     local_stream,
                     local_sink,
                 )

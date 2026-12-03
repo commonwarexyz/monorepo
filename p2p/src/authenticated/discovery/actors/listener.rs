@@ -49,7 +49,7 @@ pub struct Actor<E: Spawner + Clock + Network + CryptoRng + Metrics, U: Upgrader
     handshakes_subnet_rate_limited: Counter,
 }
 
-impl<E: Spawner + Clock + Network + CryptoRng + Metrics, U: Upgrader> Actor<E, U>
+impl<E: Spawner + Clock + Network + CryptoRng + Metrics, U: Upgrader<Suite = ()>> Actor<E, U>
 where
     U::PublicKey: PublicKey,
 {
@@ -104,7 +104,12 @@ where
             >,
         >,
     ) {
-        let attempt = stream.listen(context, |peer| tracker.acceptable(peer), raw_stream, sink);
+        let attempt = stream.listen(
+            context,
+            |peer| async { tracker.acceptable(peer).await.then_some(()) },
+            raw_stream,
+            sink,
+        );
         let (peer, send, recv) = match attempt.await {
             Ok(x) => x,
             Err(err) => {

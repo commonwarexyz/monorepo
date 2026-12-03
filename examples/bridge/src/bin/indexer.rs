@@ -268,7 +268,7 @@ fn main() {
                     INDEXER_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     |peer| {
-                        let out = validators.position(&peer).is_some();
+                        let out = validators.position(&peer).map(|_| ());
                         async move { out }
                     },
                     stream,

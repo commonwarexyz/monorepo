@@ -238,7 +238,7 @@ mod tests {
                         context,
                         STREAM_NAMESPACE,
                         MAX_MESSAGE_SIZE,
-                        |_| async { true },
+                        |_| async { Some(()) },
                         local_stream,
                         local_sink,
                     )
@@ -256,6 +256,7 @@ mod tests {
                 STREAM_NAMESPACE,
                 MAX_MESSAGE_SIZE,
                 local,
+                (),
                 peer_stream,
                 peer_sink,
             )

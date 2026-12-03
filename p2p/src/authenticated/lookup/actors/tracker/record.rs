@@ -12,12 +12,12 @@ use std::{
 
 /// Represents information known about a peer's address.
 #[derive(Clone, Debug)]
-pub enum Address {
+pub enum Address<S> {
     /// Peer is the local node.
     Myself,
 
-    /// Address is provided when peer is tracked.
-    Known(types::Address),
+    /// Address and suite are provided when peer is tracked.
+    Known(types::Address, S),
 }
 
 /// Represents the connection status of a peer.
@@ -38,14 +38,15 @@ pub enum Status {
 
 /// Represents a record of a peer's address and associated information.
 #[derive(Clone, Debug)]
-pub struct Record {
+pub struct Record<S> {
     /// Address state of the peer.
-    address: Address,
+    address: Address<S>,
 
     /// Connection status of the peer.
     status: Status,
 
-    /// If `true`, the reserved or active connection state was created before the latest address.
+    /// If `true`, the reserved or active connection state was created before the latest address
+    /// or suite.
     stale_connection: bool,
 
     /// Number of primary peer sets this peer is part of.
@@ -64,11 +65,11 @@ pub struct Record {
     next_dial_at: SystemTime,
 }
 
-impl Record {
-    /// Create a new record with a known address.
-    pub const fn known(addr: types::Address) -> Self {
+impl<S: Clone + PartialEq> Record<S> {
+    /// Create a new record with a known address and suite.
+    pub const fn known(addr: types::Address, suite: S) -> Self {
         Self {
-            address: Address::Known(addr),
+            address: Address::Known(addr, suite),
             status: Status::Inert,
             stale_connection: false,
             primary_sets: 0,
@@ -93,23 +94,32 @@ impl Record {
         }
     }
 
-    /// Update the record with a new address.
+    /// Update the record with a new address and suite.
+    ///
+    /// Returns `true` if either was changed, `false` if both are unchanged or self.
+    pub fn update(&mut self, addr: types::Address, suite: S) -> bool {
+        let Address::Known(existing_addr, existing_suite) = &mut self.address else {
+            return false;
+        };
+        if *existing_addr == addr && *existing_suite == suite {
+            return false;
+        }
+        *existing_addr = addr;
+        *existing_suite = suite;
+        if self.is_reserved_or_connected() {
+            self.stale_connection = true;
+        }
+        true
+    }
+
+    /// Update the record with a new address, keeping its suite.
     ///
     /// Returns `true` if the address was changed, `false` if unchanged or self.
-    pub fn update(&mut self, addr: types::Address) -> bool {
-        match &mut self.address {
-            Address::Myself => false,
-            Address::Known(existing) => {
-                if *existing == addr {
-                    return false;
-                }
-                *existing = addr;
-                if self.is_reserved_or_connected() {
-                    self.stale_connection = true;
-                }
-                true
-            }
-        }
+    pub fn readdress(&mut self, addr: types::Address) -> bool {
+        let Some(suite) = self.suite().cloned() else {
+            return false;
+        };
+        self.update(addr, suite)
     }
 
     /// Increase the count of primary peer sets this peer is part of.
@@ -160,7 +170,7 @@ impl Record {
     ///
     /// The peer must have the status [Status::Reserved].
     ///
-    /// Returns `false` if the reservation was invalidated by an address change.
+    /// Returns `false` if the reservation was invalidated by an address or suite change.
     pub fn connect(&mut self) -> bool {
         assert!(matches!(self.status, Status::Reserved));
         if self.stale_connection {
@@ -229,7 +239,7 @@ impl Record {
             return DialStatus::Unavailable;
         }
         let ingress = match &self.address {
-            Address::Known(addr) => addr.ingress(),
+            Address::Known(addr, _) => addr.ingress(),
             Address::Myself => return DialStatus::Unavailable,
         };
         if !ingress.is_valid(allow_private_ips, allow_dns) {
@@ -256,7 +266,7 @@ impl Record {
             return true;
         }
         match &self.address {
-            Address::Known(addr) => addr.egress_ip() == source_ip,
+            Address::Known(addr, _) => addr.egress_ip() == source_ip,
             Address::Myself => false,
         }
     }
@@ -265,7 +275,15 @@ impl Record {
     pub fn ingress(&self) -> Option<Ingress> {
         match &self.address {
             Address::Myself => None,
-            Address::Known(addr) => Some(addr.ingress()),
+            Address::Known(addr, _) => Some(addr.ingress()),
+        }
+    }
+
+    /// Return the suite to connect with, if known.
+    pub const fn suite(&self) -> Option<&S> {
+        match &self.address {
+            Address::Myself => None,
+            Address::Known(_, suite) => Some(suite),
         }
     }
 
@@ -273,7 +291,7 @@ impl Record {
     pub const fn egress_ip(&self) -> Option<IpAddr> {
         match &self.address {
             Address::Myself => None,
-            Address::Known(addr) => Some(addr.egress_ip()),
+            Address::Known(addr, _) => Some(addr.egress_ip()),
         }
     }
 
@@ -294,7 +312,7 @@ impl Record {
     pub const fn eligible(&self) -> bool {
         match &self.address {
             Address::Myself => false,
-            Address::Known(_) => {
+            Address::Known(..) => {
                 self.primary_sets > 0 || self.secondary_sets > 0 || self.persistent
             }
         }
@@ -316,7 +334,7 @@ mod tests {
 
     #[test]
     fn test_myself_initial_state() {
-        let record = Record::myself();
+        let record = Record::<()>::myself();
         assert!(matches!(record.address, Address::Myself));
         assert_eq!(record.status, Status::Inert);
         assert_eq!(record.primary_sets, 0);
@@ -330,8 +348,8 @@ mod tests {
 
     #[test]
     fn test_known_initial_state() {
-        let record = Record::known(test_address());
-        assert!(matches!(record.address, Address::Known(_)));
+        let record = Record::known(test_address(), ());
+        assert!(matches!(record.address, Address::Known(..)));
         assert_eq!(record.status, Status::Inert);
         assert_eq!(record.primary_sets, 0);
         assert!(!record.persistent);
@@ -344,24 +362,24 @@ mod tests {
     #[test]
     fn test_is_blockable() {
         // Myself is not blockable
-        let record_myself = Record::myself();
+        let record_myself = Record::<()>::myself();
         assert!(!record_myself.is_blockable());
 
         // Known peers are blockable
-        let record_known = Record::known(test_address());
+        let record_known = Record::known(test_address(), ());
         assert!(record_known.is_blockable());
     }
 
     #[test]
     fn test_increment_decrement_and_deletable() {
-        let mut record_known = Record::known(test_address());
+        let mut record_known = Record::known(test_address(), ());
         assert!(record_known.deletable());
         record_known.increment_primary();
         assert!(!record_known.deletable());
         record_known.decrement_primary();
         assert!(record_known.deletable());
 
-        let mut record_myself = Record::myself();
+        let mut record_myself = Record::<()>::myself();
         assert!(!record_myself.deletable());
         record_myself.increment_primary();
         assert!(!record_myself.deletable());
@@ -372,7 +390,7 @@ mod tests {
     #[test]
     #[should_panic]
     fn test_decrement_panics_at_zero() {
-        let mut record = Record::known(test_address());
+        let mut record = Record::known(test_address(), ());
         assert_eq!(record.primary_sets, 0);
         record.decrement_primary();
     }
@@ -380,7 +398,7 @@ mod tests {
     #[test]
     fn test_status_transitions_reserve_connect_release() {
         deterministic::Runner::default().start(|mut context| async move {
-            let mut record = Record::known(test_address());
+            let mut record = Record::known(test_address(), ());
 
             assert_eq!(record.status, Status::Inert);
             assert_eq!(
@@ -422,7 +440,7 @@ mod tests {
     #[test]
     fn test_needs_teardown_after_losing_eligibility() {
         deterministic::Runner::default().start(|mut context| async move {
-            let mut record = Record::known(test_address());
+            let mut record = Record::known(test_address(), ());
             record.increment_primary();
 
             assert!(!record.needs_teardown());
@@ -451,17 +469,17 @@ mod tests {
     #[test]
     fn test_reserved_connect_rejected_after_address_change() {
         deterministic::Runner::default().start(|mut context| async move {
-            let mut record = Record::known(test_address());
+            let mut record = Record::known(test_address(), ());
             record.increment_primary();
             assert_eq!(
                 record.reserve(&mut context, Duration::ZERO),
                 ReserveResult::Reserved
             );
 
-            assert!(record.update(types::Address::Symmetric(SocketAddr::from((
-                [54, 12, 1, 10],
-                8081,
-            )))));
+            assert!(record.update(
+                types::Address::Symmetric(SocketAddr::from(([54, 12, 1, 10], 8081,))),
+                ()
+            ));
             assert!(record.needs_teardown());
             assert!(!record.connect());
             assert_eq!(record.status, Status::Reserved);
@@ -474,7 +492,7 @@ mod tests {
     #[test]
     #[should_panic]
     fn test_connect_when_not_reserved_panics_from_inert() {
-        let mut record = Record::known(test_address());
+        let mut record = Record::known(test_address(), ());
         record.connect();
     }
 
@@ -482,7 +500,7 @@ mod tests {
     #[should_panic]
     fn test_connect_when_active_panics() {
         deterministic::Runner::default().start(|mut context| async move {
-            let mut record = Record::known(test_address());
+            let mut record = Record::known(test_address(), ());
             assert_eq!(
                 record.reserve(&mut context, Duration::ZERO),
                 ReserveResult::Reserved
@@ -495,16 +513,16 @@ mod tests {
     #[test]
     #[should_panic]
     fn test_release_when_inert_panics() {
-        let mut record = Record::known(test_address());
+        let mut record = Record::known(test_address(), ());
         record.release();
     }
 
     #[test]
     fn test_deletable_logic_detailed() {
         deterministic::Runner::default().start(|mut context| async move {
-            assert!(!Record::myself().deletable());
+            assert!(!Record::<()>::myself().deletable());
 
-            let mut record = Record::known(test_address());
+            let mut record = Record::known(test_address(), ());
             assert_eq!(record.primary_sets, 0);
             assert_eq!(record.status, Status::Inert);
             assert!(record.deletable());
@@ -532,10 +550,10 @@ mod tests {
     #[test]
     fn test_eligible_logic() {
         // Myself is never eligible
-        assert!(!Record::myself().eligible());
+        assert!(!Record::<()>::myself().eligible());
 
         // Known records are only eligible when in a peer set
-        let mut record_known = Record::known(test_address());
+        let mut record_known = Record::known(test_address(), ());
         assert!(!record_known.eligible(), "Not eligible when sets=0");
         record_known.increment_primary();
         assert!(record_known.eligible(), "Eligible when sets>0");
@@ -552,20 +570,20 @@ mod tests {
             let wrong_ip: IpAddr = [1, 2, 3, 4].into();
             let public_socket = SocketAddr::from(([8, 8, 8, 8], 8080));
 
-            let mut record = Record::known(types::Address::Symmetric(public_socket));
+            let mut record = Record::known(types::Address::Symmetric(public_socket), ());
             record.increment_primary();
             assert!(record.acceptable(egress_ip, false));
             assert!(!record.acceptable(wrong_ip, false));
 
-            let record_not_eligible = Record::known(types::Address::Symmetric(public_socket));
+            let record_not_eligible = Record::known(types::Address::Symmetric(public_socket), ());
             assert!(!record_not_eligible.acceptable(egress_ip, false));
 
-            let mut record_reserved = Record::known(types::Address::Symmetric(public_socket));
+            let mut record_reserved = Record::known(types::Address::Symmetric(public_socket), ());
             record_reserved.increment_primary();
             record_reserved.reserve(&mut context, Duration::ZERO);
             assert!(!record_reserved.acceptable(egress_ip, false));
 
-            let mut record_connected = Record::known(types::Address::Symmetric(public_socket));
+            let mut record_connected = Record::known(types::Address::Symmetric(public_socket), ());
             record_connected.increment_primary();
             record_connected.reserve(&mut context, Duration::ZERO);
             record_connected.connect();
@@ -582,32 +600,32 @@ mod tests {
             let wrong_ip: IpAddr = [1, 2, 3, 4].into();
             let public_socket = SocketAddr::from(([8, 8, 8, 8], 8080));
 
-            let mut record = Record::known(types::Address::Symmetric(public_socket));
+            let mut record = Record::known(types::Address::Symmetric(public_socket), ());
             record.increment_primary();
             assert!(record.acceptable(wrong_ip, true));
 
-            let record_not_eligible = Record::known(types::Address::Symmetric(public_socket));
+            let record_not_eligible = Record::known(types::Address::Symmetric(public_socket), ());
             assert!(!record_not_eligible.acceptable(egress_ip, true));
 
-            let mut record_reserved = Record::known(types::Address::Symmetric(public_socket));
+            let mut record_reserved = Record::known(types::Address::Symmetric(public_socket), ());
             record_reserved.increment_primary();
             record_reserved.reserve(&mut context, Duration::ZERO);
             assert!(!record_reserved.acceptable(egress_ip, true));
 
-            let mut record_connected = Record::known(types::Address::Symmetric(public_socket));
+            let mut record_connected = Record::known(types::Address::Symmetric(public_socket), ());
             record_connected.increment_primary();
             record_connected.reserve(&mut context, Duration::ZERO);
             record_connected.connect();
             assert!(!record_connected.acceptable(egress_ip, true));
 
-            assert!(!Record::myself().acceptable(egress_ip, true));
+            assert!(!Record::<()>::myself().acceptable(egress_ip, true));
         });
     }
 
     #[test]
     fn test_reserve_sets_next_dial() {
         deterministic::Runner::default().start(|mut context| async move {
-            let mut record = Record::known(test_address());
+            let mut record = Record::known(test_address(), ());
             record.increment_primary();
             let now = context.current();
             assert_eq!(record.dialable(now, true, true), DialStatus::Now);
@@ -634,7 +652,7 @@ mod tests {
     #[test]
     fn test_reserve_rate_limited() {
         deterministic::Runner::default().start(|mut context| async move {
-            let mut record = Record::known(test_address());
+            let mut record = Record::known(test_address(), ());
             let interval = Duration::from_secs(5);
 
             assert_eq!(
@@ -667,7 +685,7 @@ mod tests {
 
         // Public ingress, public egress - dialable
         let public_socket = SocketAddr::from(([8, 8, 8, 8], 8080));
-        let mut record_public = Record::known(types::Address::Symmetric(public_socket));
+        let mut record_public = Record::known(types::Address::Symmetric(public_socket), ());
         record_public.increment_primary();
         assert_eq!(record_public.dialable(now, false, true), DialStatus::Now);
 
@@ -679,7 +697,7 @@ mod tests {
             ingress: Ingress::Socket(private_ingress),
             egress: public_egress,
         };
-        let mut record_private_ingress = Record::known(asymmetric_private_ingress);
+        let mut record_private_ingress = Record::known(asymmetric_private_ingress, ());
         record_private_ingress.increment_primary();
         assert_eq!(
             record_private_ingress.dialable(now, false, true),
@@ -698,7 +716,7 @@ mod tests {
             ingress: Ingress::Socket(public_ingress),
             egress: private_egress,
         };
-        let mut record_private_egress = Record::known(asymmetric_private_egress);
+        let mut record_private_egress = Record::known(asymmetric_private_egress, ());
         record_private_egress.increment_primary();
         assert_eq!(
             record_private_egress.dialable(now, false, true),
@@ -713,7 +731,7 @@ mod tests {
             },
             egress: public_egress,
         };
-        let mut record_dns = Record::known(dns_ingress);
+        let mut record_dns = Record::known(dns_ingress, ());
         record_dns.increment_primary();
         assert_eq!(record_dns.dialable(now, false, true), DialStatus::Now);
         assert_eq!(
@@ -725,7 +743,7 @@ mod tests {
     #[test]
     fn test_reserve_with_unbounded_cooldown_does_not_panic() {
         deterministic::Runner::default().start(|mut context| async move {
-            let mut record = Record::known(test_address());
+            let mut record = Record::known(test_address(), ());
 
             // An effectively unbounded cooldown must saturate the dial deadline too.
             assert_eq!(

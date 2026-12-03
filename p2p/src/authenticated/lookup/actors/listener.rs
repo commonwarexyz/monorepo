@@ -2,7 +2,10 @@
 
 use crate::authenticated::{
     Mailbox as SpawnerMailbox,
-    lookup::actors::{spawner, tracker},
+    lookup::actors::{
+        spawner,
+        tracker::{self, Suite},
+    },
     stream::Config as StreamConfig,
 };
 use commonware_actor::Feedback;
@@ -89,6 +92,7 @@ pub struct Actor<E: Spawner + Clock + Network + CryptoRng + Metrics, U: Upgrader
 impl<E: Spawner + Clock + Network + CryptoRng + Metrics, U: Upgrader> Actor<E, U>
 where
     U::PublicKey: PublicKey,
+    U::Suite: Suite,
 {
     pub fn new(context: E, cfg: Config<U>, updates: Updates) -> Self {
         // Create metrics
@@ -135,7 +139,7 @@ where
         stream: Arc<StreamConfig<U>>,
         sink: SinkOf<E>,
         raw_stream: StreamOf<E>,
-        tracker: tracker::Mailbox<U::PublicKey>,
+        tracker: tracker::Mailbox<U::PublicKey, U::Suite>,
         mut supervisor: SpawnerMailbox<
             spawner::Message<
                 U::Sender<StreamOf<E>, SinkOf<E>>,
@@ -144,12 +148,16 @@ where
             >,
         >,
     ) {
-        // Perform handshake
+        // Perform handshake under the suite registered for the claimed peer
         let source_ip = address.ip();
+        let mut admitted = None;
         let connection = stream
             .listen(
                 context,
-                |peer| tracker.acceptable(peer, source_ip),
+                |peer| async {
+                    admitted = tracker.acceptable(peer, source_ip).await;
+                    admitted.clone()
+                },
                 raw_stream,
                 sink,
             )
@@ -161,10 +169,15 @@ where
                 return;
             }
         };
+        let Some(suite) = admitted else {
+            debug!(?peer, ?address, "handshake completed without admission");
+            return;
+        };
         debug!(?peer, ?address, "completed handshake");
 
-        // Attempt to claim the connection
-        let Some(reservation) = tracker.listen(peer.clone(), source_ip).await else {
+        // Attempt to claim the connection. The tracker refuses if the peer's suite changed
+        // during the handshake.
+        let Some(reservation) = tracker.listen(peer.clone(), source_ip, suite).await else {
             debug!(?peer, ?address, "unable to reserve connection to peer");
             return;
         };
@@ -177,7 +190,7 @@ where
     #[allow(clippy::type_complexity)]
     pub fn start(
         mut self,
-        tracker: tracker::Mailbox<U::PublicKey>,
+        tracker: tracker::Mailbox<U::PublicKey, U::Suite>,
         supervisor: SpawnerMailbox<
             spawner::Message<
                 U::Sender<StreamOf<E>, SinkOf<E>>,
@@ -192,7 +205,7 @@ where
     #[allow(clippy::type_complexity)]
     async fn run(
         mut self,
-        tracker: tracker::Mailbox<U::PublicKey>,
+        tracker: tracker::Mailbox<U::PublicKey, U::Suite>,
         supervisor: SpawnerMailbox<
             spawner::Message<
                 U::Sender<StreamOf<E>, SinkOf<E>>,
@@ -407,7 +420,7 @@ mod tests {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
                         tracker::Message::Acceptable { responder, .. } => {
-                            let _ = responder.send(true);
+                            let _ = responder.send(Some(()));
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);
@@ -577,7 +590,7 @@ mod tests {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
                         tracker::Message::Acceptable { responder, .. } => {
-                            let _ = responder.send(true);
+                            let _ = responder.send(Some(()));
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);
@@ -668,7 +681,7 @@ mod tests {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
                         tracker::Message::Acceptable { responder, .. } => {
-                            let _ = responder.send(true);
+                            let _ = responder.send(Some(()));
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);
@@ -764,7 +777,7 @@ mod tests {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
                         tracker::Message::Acceptable { responder, .. } => {
-                            let _ = responder.send(true);
+                            let _ = responder.send(Some(()));
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);

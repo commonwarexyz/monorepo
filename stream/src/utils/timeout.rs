@@ -62,6 +62,7 @@ impl<U: Upgrader> Upgrader for Timeout<U> {
     const MAX_SIZE: u32 = U::MAX_SIZE;
 
     type PublicKey = U::PublicKey;
+    type Suite = U::Suite;
     type Error = TimeoutError<U::Error>;
     type Sender<I: Stream, O: Sink> = U::Sender<I, O>;
     type Receiver<I: Stream, O: Sink> = U::Receiver<I, O>;
@@ -76,6 +77,7 @@ impl<U: Upgrader> Upgrader for Timeout<U> {
         namespace: &[u8],
         max_message_size: u32,
         peer: Self::PublicKey,
+        suite: Self::Suite,
         stream: I,
         sink: O,
     ) -> impl Future<Output = Result<(Self::Sender<I, O>, Self::Receiver<I, O>), Self::Error>> + Send
@@ -84,11 +86,17 @@ impl<U: Upgrader> Upgrader for Timeout<U> {
         I: Stream,
         O: Sink,
     {
-        // Construct the attempt before wrapping it so it can consume a non-Send peer.
+        // Construct the attempt before wrapping it so it can consume a non-Send peer or suite.
         let timeout = context.sleep(self.timeout);
-        let attempt = self
-            .upgrader
-            .dial(context, namespace, max_message_size, peer, stream, sink);
+        let attempt = self.upgrader.dial(
+            context,
+            namespace,
+            max_message_size,
+            peer,
+            suite,
+            stream,
+            sink,
+        );
         async move {
             select! {
                 result = attempt => result.map_err(TimeoutError::Upgrade),
@@ -113,7 +121,7 @@ impl<U: Upgrader> Upgrader for Timeout<U> {
         I: Stream,
         O: Sink,
         B: FnOnce(Self::PublicKey) -> F + Send,
-        F: Future<Output = bool> + Send,
+        F: Future<Output = Option<Self::Suite>> + Send,
     {
         let timeout = context.sleep(self.timeout);
         let attempt =

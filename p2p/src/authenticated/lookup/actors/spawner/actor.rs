@@ -59,11 +59,19 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, C: Public
         )
     }
 
-    pub fn start(mut self, tracker: tracker::Mailbox<C>, router: router::Mailbox<C>) -> Handle<()> {
+    pub fn start<T: tracker::Suite>(
+        mut self,
+        tracker: tracker::Mailbox<C, T>,
+        router: router::Mailbox<C>,
+    ) -> Handle<()> {
         spawn_cell!(self.context, self.run(tracker, router))
     }
 
-    async fn run(mut self, tracker: tracker::Mailbox<C>, router: router::Mailbox<C>) {
+    async fn run<T: tracker::Suite>(
+        mut self,
+        tracker: tracker::Mailbox<C, T>,
+        router: router::Mailbox<C>,
+    ) {
         select_loop! {
             self.context,
             on_stopped => {

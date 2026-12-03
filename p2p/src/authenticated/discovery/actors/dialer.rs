@@ -74,7 +74,8 @@ where
     attempts: CounterFamily<metrics::Peer<U::PublicKey>>,
 }
 
-impl<E: Spawner + Clock + Network + Resolver + CryptoRng + Metrics, U: Upgrader> Actor<E, U>
+impl<E: Spawner + Clock + Network + Resolver + CryptoRng + Metrics, U: Upgrader<Suite = ()>>
+    Actor<E, U>
 where
     U::PublicKey: PublicKey,
 {
@@ -137,7 +138,9 @@ where
                     debug!(?peer, ?ingress, "dialed peer");
 
                     // Upgrade connection
-                    let connection = stream.dial(context, peer.clone(), raw_stream, sink).await;
+                    let connection = stream
+                        .dial(context, peer.clone(), (), raw_stream, sink)
+                        .await;
                     let connection = match connection {
                         Ok(connection) => connection,
                         Err(err) => {

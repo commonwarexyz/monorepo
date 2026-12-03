@@ -94,7 +94,7 @@ fn exchange(seed: u64, sake: sake::Version, cups: cups::Version) -> Vec<u8> {
                     context,
                     NAMESPACE,
                     MAX_MESSAGE_SIZE,
-                    |_| async { true },
+                    |_| async { Some(()) },
                     listener_stream,
                     listener_sink,
                 )
@@ -115,6 +115,7 @@ fn exchange(seed: u64, sake: sake::Version, cups: cups::Version) -> Vec<u8> {
             NAMESPACE,
             MAX_MESSAGE_SIZE,
             listener.public_key(),
+            (),
             dialer_stream,
             dialer_sink,
         )

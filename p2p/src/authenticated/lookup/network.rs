@@ -1,7 +1,10 @@
 //! Implementation of an `authenticated` network.
 
 use super::{
-    actors::{dialer, listener, spawner, tracker},
+    actors::{
+        dialer, listener, spawner,
+        tracker::{self, Suite},
+    },
     config::Config,
 };
 use crate::{
@@ -38,14 +41,15 @@ where
     max_frame_size: u32,
 
     channels: Channels<U::PublicKey>,
-    tracker: tracker::Actor<E, U::PublicKey>,
-    tracker_mailbox: tracker::Mailbox<U::PublicKey>,
+    tracker: tracker::Actor<E, U::PublicKey, U::Suite>,
+    tracker_mailbox: tracker::Mailbox<U::PublicKey, U::Suite>,
     listener: listener::Updates,
 }
 
 impl<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics, U: Upgrader> Network<E, U>
 where
     U::PublicKey: PublicKey,
+    U::Suite: Suite,
 {
     /// Create a new instance of an `authenticated` network.
     ///
@@ -61,7 +65,7 @@ where
     /// # Panics
     ///
     /// Panics if the configured frame size exceeds the stream limit or capacity arithmetic overflows.
-    pub fn new(context: E, cfg: Config<U>) -> (Self, tracker::Oracle<U::PublicKey>) {
+    pub fn new(context: E, cfg: Config<U>) -> (Self, tracker::Oracle<U::PublicKey, U::Suite>) {
         // `max_size` subtracts framing overhead from `U::MAX_SIZE`, so this bound guarantees
         // that adding the overhead back cannot overflow.
         assert!(

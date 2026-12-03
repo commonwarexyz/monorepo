@@ -37,6 +37,22 @@
 //!   the peer set composition stays the same. Peers not in the directory (or unchanged) are silently skipped (so the application doesn't
 //!   need to remember what their last submitted peer set was).
 //!
+//! An upgrader with more than one way to connect names a
+//! [`Suite`](commonware_stream::Upgrader::Suite) for each peer. [`Oracle::track_suites`]
+//! registers it with the peer's address, so two peers agree on how to connect without negotiating:
+//!
+//! ```text
+//!   dialer                                   listener
+//!     | suite = set[listener]                   |
+//!     |-- claimed identity ------------------->| suite = set[claimed identity]
+//!     |<------- handshake under the suite ---->|
+//! ```
+//!
+//! Both peers must register the same suite for each other, or the handshake fails. A peer whose
+//! suite changes in a new peer set is disconnected and reconnects under the new suite. Addresses
+//! registered through [`AddressableManager::track`](crate::AddressableManager::track) carry the
+//! default suite.
+//!
 //! Secondary peers remain visible in [`PeerSetUpdate`](crate::PeerSetUpdate)
 //! notifications, are accepted for inbound connections, and may receive
 //! `Recipients::All` traffic on established connections, but outbound dialing
@@ -217,7 +233,7 @@ pub use crate::authenticated::{
     channels::{Error, Receiver, Sender},
     max_size,
 };
-pub use actors::tracker::Oracle;
+pub use actors::tracker::{Oracle, Suite};
 pub use config::Config;
 pub use network::Network;
 
@@ -2351,6 +2367,7 @@ mod tests {
         const MAX_SIZE: u32 = MAX_SIZE;
 
         type PublicKey = ed25519::PublicKey;
+        type Suite = ();
         type Error = TestHandshakeError;
         type Sender<I: Stream, O: Sink> =
             TestSender<<SakeCups<ed25519::PrivateKey, ChaCha20Poly1305> as Upgrader>::Sender<I, O>>;
@@ -2368,6 +2385,7 @@ mod tests {
             namespace: &[u8],
             max_message_size: u32,
             expected_peer: ed25519::PublicKey,
+            _suite: Self::Suite,
             stream: I,
             sink: O,
         ) -> Result<(Self::Sender<I, O>, Self::Receiver<I, O>), Self::Error>
@@ -2404,6 +2422,7 @@ mod tests {
                 namespace,
                 max_message_size,
                 transport_peer,
+                (),
                 stream,
                 sink,
             )
@@ -2429,7 +2448,7 @@ mod tests {
             I: Stream,
             O: Sink,
             B: FnOnce(ed25519::PublicKey) -> F + Send,
-            F: Future<Output = bool> + Send,
+            F: Future<Output = Option<Self::Suite>> + Send,
         {
             assert!(
                 max_message_size <= Self::MAX_SIZE,
@@ -2452,13 +2471,10 @@ mod tests {
                 namespace,
                 max_message_size,
                 move |transport_peer| async move {
-                    let Some(application_peer) =
-                        handshake.transport_to_application.get(&transport_peer)
-                    else {
-                        return false;
-                    };
+                    let application_peer =
+                        handshake.transport_to_application.get(&transport_peer)?;
                     let acceptable = bouncer(application_peer.clone()).await;
-                    if !acceptable
+                    if acceptable.is_none()
                         || handshake
                             .observations
                             .reject_inbound
@@ -2468,9 +2484,9 @@ mod tests {
                             .observations
                             .rejections
                             .fetch_add(1, Ordering::Relaxed);
-                        return false;
+                        return None;
                     }
-                    handshake.authenticate().await.is_ok()
+                    handshake.authenticate().await.ok()
                 },
                 stream,
                 sink,

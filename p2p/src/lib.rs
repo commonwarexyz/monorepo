@@ -300,26 +300,37 @@ stability_scope!(BETA {
     ///
     /// The same public key may appear in both maps. [`AddressableManager::track`]
     /// deduplicates overlapping keys, storing them as primary only.
+    ///
+    /// `A` is what is registered for each peer. It is an [Address] unless a network asks for
+    /// more.
     #[derive(Clone, Debug)]
-    pub struct AddressableTrackedPeers<P: PublicKey> {
+    pub struct AddressableTrackedPeers<P: PublicKey, A = Address> {
         /// Addresses for peers eligible for primary-only policies.
-        pub primary: Map<P, Address>,
+        pub primary: Map<P, A>,
         /// Addresses for peers eligible for secondary-only policies.
-        pub secondary: Map<P, Address>,
+        pub secondary: Map<P, A>,
     }
 
-    impl<P: PublicKey> AddressableTrackedPeers<P> {
-        pub const fn new(primary: Map<P, Address>, secondary: Map<P, Address>) -> Self {
+    impl<P: PublicKey, A> AddressableTrackedPeers<P, A> {
+        pub const fn new(primary: Map<P, A>, secondary: Map<P, A>) -> Self {
             Self { primary, secondary }
         }
 
-        pub fn primary(primary: Map<P, Address>) -> Self {
+        pub fn primary(primary: Map<P, A>) -> Self {
             Self::new(primary, Map::default())
+        }
+
+        /// Replaces what is registered for each peer with the result of `f`.
+        pub(crate) fn map<B>(self, mut f: impl FnMut(A) -> B) -> AddressableTrackedPeers<P, B> {
+            AddressableTrackedPeers::new(
+                self.primary.map_values_into(|_, value| f(value)),
+                self.secondary.map_values_into(|_, value| f(value)),
+            )
         }
     }
 
-    impl<P: PublicKey> From<Map<P, Address>> for AddressableTrackedPeers<P> {
-        fn from(primary: Map<P, Address>) -> Self {
+    impl<P: PublicKey, A> From<Map<P, A>> for AddressableTrackedPeers<P, A> {
+        fn from(primary: Map<P, A>) -> Self {
             Self::primary(primary)
         }
     }

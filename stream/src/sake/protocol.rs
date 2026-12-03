@@ -248,6 +248,7 @@ mod test {
                 NAMESPACE,
                 MAX_MESSAGE_SIZE,
                 PrivateKey::from_seed(1).public_key(),
+                (),
                 stream,
                 sink,
             )
@@ -283,6 +284,7 @@ mod test {
                                     NAMESPACE,
                                     max_message_size,
                                     PrivateKey::from_seed(1).public_key(),
+                                    (),
                                     stream,
                                     sink,
                                 )
@@ -294,7 +296,7 @@ mod test {
                                     context.child("listener"),
                                     NAMESPACE,
                                     max_message_size,
-                                    |_| async { true },
+                                    |_| async { Some(()) },
                                     stream,
                                     sink,
                                 )
@@ -419,7 +421,7 @@ mod test {
                                     context,
                                     NAMESPACE,
                                     max_message_size,
-                                    |_| async { true },
+                                    |_| async { Some(()) },
                                     listener_stream,
                                     listener_sink,
                                 )
@@ -433,6 +435,7 @@ mod test {
                                 NAMESPACE,
                                 max_message_size,
                                 listener_signer.public_key(),
+                                (),
                                 dialer_stream,
                                 dialer_sink,
                             )
@@ -495,7 +498,7 @@ mod test {
                         context,
                         NAMESPACE,
                         MAX_MESSAGE_SIZE,
-                        |_| async { true },
+                        |_| async { Some(()) },
                         listener_stream,
                         listener_sink,
                     )
@@ -509,6 +512,7 @@ mod test {
                         NAMESPACE,
                         MAX_MESSAGE_SIZE,
                         listener_public_key,
+                        (),
                         dialer_stream,
                         dialer_sink,
                     )
@@ -601,7 +605,7 @@ mod test {
                             context,
                             NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { true },
+                            |_| async { Some(()) },
                             listener_stream,
                             listener_sink,
                         )
@@ -615,6 +619,7 @@ mod test {
                             NAMESPACE,
                             MAX_MESSAGE_SIZE,
                             listener_signer.public_key(),
+                            (),
                             dialer_stream,
                             dialer_sink,
                         )
@@ -669,7 +674,7 @@ mod test {
                             context,
                             NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { true },
+                            |_| async { Some(()) },
                             listener_stream,
                             listener_sink,
                         )
@@ -683,6 +688,7 @@ mod test {
                             NAMESPACE,
                             MAX_MESSAGE_SIZE,
                             listener_signer.public_key(),
+                            (),
                             dialer_stream,
                             CountingSink::new(dialer_sink, sends.clone(), chunk_counts.clone()),
                         )
@@ -748,7 +754,7 @@ mod test {
                             context,
                             NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { true },
+                            |_| async { Some(()) },
                             listener_stream,
                             listener_sink,
                         )
@@ -762,6 +768,7 @@ mod test {
                             NAMESPACE,
                             MAX_MESSAGE_SIZE,
                             listener_signer.public_key(),
+                            (),
                             dialer_stream,
                             CountingSink::new(dialer_sink, sends.clone(), chunk_counts.clone()),
                         )
@@ -832,7 +839,7 @@ mod test {
                     context,
                     NAMESPACE,
                     max_message_size,
-                    |_| async { true },
+                    |_| async { Some(()) },
                     listener_stream,
                     listener_sink,
                 )
@@ -898,6 +905,7 @@ mod test {
                     NAMESPACE,
                     max_message_size,
                     listener_public_key,
+                    (),
                     dialer_stream,
                     dialer_sink,
                 )

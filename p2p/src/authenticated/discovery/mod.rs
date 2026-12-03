@@ -289,7 +289,10 @@ impl<S: Signer, K: Kem> Handshake for Sake<S, K> {
 }
 
 /// Authenticates connections and signs discovery gossip under the same local identity.
-pub trait Upgrader: commonware_stream::Upgrader<PublicKey: PublicKey> {
+///
+/// Discovery registers peers by name alone, with no suite, so the upgrader must have one way to
+/// connect.
+pub trait Upgrader: commonware_stream::Upgrader<PublicKey: PublicKey, Suite = ()> {
     /// Signs a namespaced message with the identity returned by
     /// [`public_key`](commonware_stream::Upgrader::public_key).
     fn sign(&self, namespace: &[u8], message: &[u8]) -> <Self::PublicKey as Verifier>::Signature;

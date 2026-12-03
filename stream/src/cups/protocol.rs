@@ -226,6 +226,7 @@ impl<H: Handshake, C: Cipher> Upgrader for Cups<H, C> {
     const MAX_SIZE: u32 = max_size::<C>();
 
     type PublicKey = H::PublicKey;
+    type Suite = ();
     type Error = H::Error;
     type Sender<I: Stream, O: Sink> = Sender<C, O>;
     type Receiver<I: Stream, O: Sink> = Receiver<C, I>;
@@ -240,6 +241,7 @@ impl<H: Handshake, C: Cipher> Upgrader for Cups<H, C> {
         namespace: &[u8],
         max_message_size: u32,
         peer: Self::PublicKey,
+        _suite: Self::Suite,
         mut stream: I,
         mut sink: O,
     ) -> Result<(Self::Sender<I, O>, Self::Receiver<I, O>), Self::Error>
@@ -282,13 +284,17 @@ impl<H: Handshake, C: Cipher> Upgrader for Cups<H, C> {
         I: Stream,
         O: Sink,
         B: FnOnce(Self::PublicKey) -> F + Send,
-        F: Future<Output = bool> + Send,
+        F: Future<Output = Option<Self::Suite>> + Send,
     {
         assert!(
             max_message_size <= Self::MAX_SIZE,
             "maximum message size exceeds stream limit"
         );
         let version = self.version;
+        let bouncer = |peer| {
+            let admitted = bouncer(peer);
+            async move { admitted.await.is_some() }
+        };
         let (peer, transcript) = self
             .handshake
             .listen(context, namespace, bouncer, &mut stream, &mut sink)
@@ -682,6 +688,7 @@ mod test {
                             b"application",
                             64,
                             (),
+                            (),
                             dial_stream,
                             dial_sink,
                         )
@@ -692,7 +699,7 @@ mod test {
                             context.child("listen"),
                             b"application",
                             64,
-                            |_| async { true },
+                            |_| async { Some(()) },
                             listen_stream,
                             listen_sink,
                         )
@@ -720,7 +727,15 @@ mod test {
                 let (sink, stream) = mocks::Channel::init();
                 assert!(
                     cups.clone()
-                        .dial(context.child("dial"), b"application", 1, (), stream, sink)
+                        .dial(
+                            context.child("dial"),
+                            b"application",
+                            1,
+                            (),
+                            (),
+                            stream,
+                            sink
+                        )
                         .await
                         .is_err()
                 );
@@ -732,7 +747,7 @@ mod test {
                         context.child("listen"),
                         b"application",
                         1,
-                        |_| async { true },
+                        |_| async { Some(()) },
                         stream,
                         sink
                     )

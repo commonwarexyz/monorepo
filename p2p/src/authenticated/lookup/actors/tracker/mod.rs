@@ -2,7 +2,7 @@
 
 use crate::authenticated::lookup::actors::listener;
 use commonware_cryptography::PublicKey;
-use std::{num::NonZeroUsize, time::Duration};
+use std::{fmt::Debug, num::NonZeroUsize, time::Duration};
 
 pub mod actor;
 mod directory;
@@ -18,6 +18,15 @@ pub(crate) use ingress::Message;
 pub use ingress::{Mailbox, Oracle};
 pub use metadata::Metadata;
 pub use reservation::Reservation;
+
+/// What the tracker stores for each peer beside its address: the
+/// [Upgrader::Suite](commonware_stream::Upgrader::Suite) to connect to that peer under.
+///
+/// A changed suite is treated like a changed address. The connection made under the old one is
+/// closed.
+pub trait Suite: Clone + Debug + PartialEq + Send + Sync + 'static {}
+
+impl<S: Clone + Debug + PartialEq + Send + Sync + 'static> Suite for S {}
 
 #[derive(Clone, Debug)]
 pub struct Config<C: PublicKey> {

@@ -36,12 +36,13 @@ impl<U: Upgrader> Config<U> {
         }
     }
 
-    /// Authenticates an outbound connection to `peer`.
+    /// Authenticates an outbound connection to `peer` under `suite`.
     #[allow(clippy::type_complexity)]
     pub(crate) fn dial<C, I, O>(
         &self,
         context: C,
         peer: U::PublicKey,
+        suite: U::Suite,
         stream: I,
         sink: O,
     ) -> impl Future<Output = Result<(U::Sender<I, O>, U::Receiver<I, O>), U::Error>> + Send
@@ -55,12 +56,13 @@ impl<U: Upgrader> Config<U> {
             &self.namespace,
             self.max_message_size,
             peer,
+            suite,
             stream,
             sink,
         )
     }
 
-    /// Authenticates an inbound connection accepted by `bouncer`.
+    /// Authenticates an inbound connection under the suite `bouncer` returns.
     ///
     /// The bouncer may receive an unverified identity claim. Only a successful handshake
     /// authenticates the returned peer.
@@ -77,7 +79,7 @@ impl<U: Upgrader> Config<U> {
         I: Stream,
         O: Sink,
         B: FnOnce(U::PublicKey) -> F + Send,
-        F: Future<Output = bool> + Send,
+        F: Future<Output = Option<U::Suite>> + Send,
     {
         self.upgrader.clone().listen(
             context,
@@ -149,7 +151,7 @@ mod tests {
                         context,
                         NAMESPACE,
                         LIMIT,
-                        |_| async { true },
+                        |_| async { Some(()) },
                         listener_stream,
                         listener_sink,
                     )
@@ -158,6 +160,7 @@ mod tests {
                     .dial(
                         context.child("dialer"),
                         listener_key,
+                        (),
                         dialer_stream,
                         dialer_sink,
                     )

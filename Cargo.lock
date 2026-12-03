@@ -2299,6 +2299,7 @@ name = "commonware-p2p"
 version = "2026.11.0"
 dependencies = [
  "arbitrary",
+ "aws-lc-rs",
  "commonware-actor",
  "commonware-codec",
  "commonware-conformance",
@@ -2320,6 +2321,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]
