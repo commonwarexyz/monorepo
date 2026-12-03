@@ -140,7 +140,7 @@ fn fuzz(input: FuzzInput) {
                         context,
                         &listener_namespace,
                         max_message_size,
-                        |_| async { Some(()) },
+                        |_| async { vec![()] },
                         listener_stream,
                         listener_sink,
                     )
@@ -161,7 +161,7 @@ fn fuzz(input: FuzzInput) {
             .await
             .unwrap();
 
-        let (listener_peer, mut listener_sender, mut listener_receiver) =
+        let (listener_peer, _, mut listener_sender, mut listener_receiver) =
             listener_handle.await.unwrap().unwrap();
         assert_eq!(listener_peer, dialer_signer.public_key());
 

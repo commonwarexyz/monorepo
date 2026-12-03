@@ -114,14 +114,22 @@ impl<U: Upgrader> Upgrader for Timeout<U> {
         stream: I,
         sink: O,
     ) -> impl Future<
-        Output = Result<(Self::PublicKey, Self::Sender<I, O>, Self::Receiver<I, O>), Self::Error>,
+        Output = Result<
+            (
+                Self::PublicKey,
+                Self::Suite,
+                Self::Sender<I, O>,
+                Self::Receiver<I, O>,
+            ),
+            Self::Error,
+        >,
     > + Send
     where
         C: Clock + CryptoRng,
         I: Stream,
         O: Sink,
         B: FnOnce(Self::PublicKey) -> F + Send,
-        F: Future<Output = Option<Self::Suite>> + Send,
+        F: Future<Output = Vec<Self::Suite>> + Send,
     {
         let timeout = context.sleep(self.timeout);
         let attempt =

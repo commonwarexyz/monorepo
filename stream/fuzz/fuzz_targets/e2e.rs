@@ -165,7 +165,7 @@ fn fuzz(input: FuzzInput) {
                     context,
                     NAMESPACE,
                     MAX_MESSAGE_SIZE,
-                    |_| async { Some(()) },
+                    |_| async { vec![()] },
                     listener_stream,
                     listener_sink,
                 )
@@ -249,7 +249,7 @@ fn fuzz(input: FuzzInput) {
             return;
         }
         let (mut d_sender, mut d_receiver) = d_res.unwrap();
-        let (_, mut l_sender, mut l_receiver) = l_res.unwrap();
+        let (_, _, mut l_sender, mut l_receiver) = l_res.unwrap();
         let (
             sent_corrupted_data,
             mut adversary_d_stream,

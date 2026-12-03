@@ -238,12 +238,12 @@ mod tests {
                         context,
                         STREAM_NAMESPACE,
                         MAX_MESSAGE_SIZE,
-                        |_| async { Some(()) },
+                        |_| async { vec![()] },
                         local_stream,
                         local_sink,
                     )
                     .await
-                    .map(|(connected_peer, sender, receiver)| {
+                    .map(|(connected_peer, _, sender, receiver)| {
                         assert_eq!(connected_peer, expected);
                         (sender, receiver)
                     })

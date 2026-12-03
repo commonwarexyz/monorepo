@@ -87,8 +87,9 @@ pub enum Message<C: PublicKey, S = ()> {
         /// The IP address the peer connected from.
         source_ip: IpAddr,
 
-        /// The sender to respond with the suite to accept the peer under, if it is acceptable.
-        responder: oneshot::Sender<Option<S>>,
+        /// The sender to respond with the suites to accept the peer under, or none if it is not
+        /// acceptable.
+        responder: oneshot::Sender<Vec<S>>,
     },
 
     /// Request a reservation for a particular peer.
@@ -162,16 +163,16 @@ impl<C: PublicKey, S: Suite> Mailbox<C, S> {
 
     /// Send an `Acceptable` message to the tracker.
     ///
-    /// Returns the suite to accept the peer under, or `None` if the peer is not acceptable or the
-    /// tracker is shut down.
-    pub(crate) async fn acceptable(&self, public_key: C, source_ip: IpAddr) -> Option<S> {
+    /// Returns the suites to accept the peer under, from its latest peer set to its oldest, or
+    /// none if the peer is not acceptable or the tracker is shut down.
+    pub(crate) async fn acceptable(&self, public_key: C, source_ip: IpAddr) -> Vec<S> {
         let (responder, receiver) = oneshot::channel();
         let _ = self.0.enqueue(Message::Acceptable {
             public_key,
             source_ip,
             responder,
         });
-        receiver.await.ok().flatten()
+        receiver.await.unwrap_or_default()
     }
 
     /// Send a `Listen` message to the tracker for a peer authenticated under `suite`.
@@ -269,9 +270,17 @@ impl<C: PublicKey, S: Suite> Oracle<C, S> {
     /// [`AddressableManager::track`](crate::AddressableManager::track), with the address of each
     /// peer and the suite to connect to it under.
     ///
-    /// A peer connects only to peers that registered the same suite for it. A peer whose suite
-    /// differs from the one last registered is disconnected and reconnects under the new suite,
-    /// as a peer whose address changed does.
+    /// Each tracked peer set keeps the suite it registers for a peer until the set is evicted:
+    ///
+    /// ```text
+    ///   tracked sets       set 5: P -> A      set 6: P -> B
+    ///   dial P             under B, the suite of the latest set that names P
+    ///   P dials            accepted under B or A
+    ///   set 5 evicted      a connection made under A is closed
+    /// ```
+    ///
+    /// Two peers that register a new suite at different times therefore stay connected: the one
+    /// that is behind still dials under a suite the other accepts.
     ///
     /// # Panics
     ///
@@ -283,6 +292,13 @@ impl<C: PublicKey, S: Suite> Oracle<C, S> {
         let peers = peers.into();
         self.assert_peer_set_size(&peers);
         self.sender.enqueue(Message::Register { index, peers })
+    }
+
+    /// Updates addresses like
+    /// [`AddressableManager::overwrite`](crate::AddressableManager::overwrite). Each peer keeps
+    /// its suites.
+    pub fn overwrite(&mut self, peers: Map<C, Address>) -> Feedback {
+        self.sender.enqueue(Message::Overwrite { peers })
     }
 }
 
@@ -318,7 +334,7 @@ impl<C: PublicKey, S: Suite + Default> crate::AddressableManager for Oracle<C, S
     }
 
     fn overwrite(&mut self, peers: Map<Self::PublicKey, Address>) -> Feedback {
-        self.sender.enqueue(Message::Overwrite { peers })
+        Self::overwrite(self, peers)
     }
 }
 

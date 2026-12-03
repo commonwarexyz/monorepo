@@ -296,7 +296,7 @@ mod test {
                                     context.child("listener"),
                                     NAMESPACE,
                                     max_message_size,
-                                    |_| async { Some(()) },
+                                    |_| async { vec![()] },
                                     stream,
                                     sink,
                                 )
@@ -421,7 +421,7 @@ mod test {
                                     context,
                                     NAMESPACE,
                                     max_message_size,
-                                    |_| async { Some(()) },
+                                    |_| async { vec![()] },
                                     listener_stream,
                                     listener_sink,
                                 )
@@ -441,7 +441,7 @@ mod test {
                             )
                             .await?;
 
-                    let (listener_peer, mut listener_sender, mut listener_receiver) =
+                    let (listener_peer, _, mut listener_sender, mut listener_receiver) =
                         listener_handle.await.unwrap()?;
                     assert_eq!(listener_peer, dialer_signer.public_key());
 
@@ -498,7 +498,7 @@ mod test {
                         context,
                         NAMESPACE,
                         MAX_MESSAGE_SIZE,
-                        |_| async { Some(()) },
+                        |_| async { vec![()] },
                         listener_stream,
                         listener_sink,
                     )
@@ -520,7 +520,7 @@ mod test {
             });
 
             // The listener verifies the first signed message, so its error is the informative one.
-            let (peer, mut listener_sender, mut listener_receiver) =
+            let (peer, _, mut listener_sender, mut listener_receiver) =
                 listener_handle.await.unwrap()?;
             assert_eq!(peer, dialer_signer.public_key());
             let (mut dialer_sender, mut dialer_receiver) = dialer_handle.await.unwrap()?;
@@ -605,7 +605,7 @@ mod test {
                             context,
                             NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { Some(()) },
+                            |_| async { vec![()] },
                             listener_stream,
                             listener_sink,
                         )
@@ -625,7 +625,7 @@ mod test {
                         )
                         .await?;
 
-                let (_, _, mut listener_receiver) = listener_handle.await.unwrap()?;
+                let (_, _, _, mut listener_receiver) = listener_handle.await.unwrap()?;
 
                 // Buffer both records so V0 also exercises in-place decryption of a frame sliced
                 // past its length prefix.
@@ -674,7 +674,7 @@ mod test {
                             context,
                             NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { Some(()) },
+                            |_| async { vec![()] },
                             listener_stream,
                             listener_sink,
                         )
@@ -694,7 +694,7 @@ mod test {
                         )
                         .await?;
 
-                let (_listener_peer, _listener_sender, mut listener_receiver) =
+                let (_listener_peer, _, _listener_sender, mut listener_receiver) =
                     listener_handle.await.unwrap()?;
 
                 // Send batches of zero through nine 60,000-byte messages, so the largest batches
@@ -754,7 +754,7 @@ mod test {
                             context,
                             NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { Some(()) },
+                            |_| async { vec![()] },
                             listener_stream,
                             listener_sink,
                         )
@@ -774,7 +774,7 @@ mod test {
                         )
                         .await?;
 
-                let (_listener_peer, _listener_sender, mut listener_receiver) =
+                let (_listener_peer, _, _listener_sender, mut listener_receiver) =
                     listener_handle.await.unwrap()?;
 
                 // Discard the counts from the handshake frames.
@@ -839,7 +839,7 @@ mod test {
                     context,
                     NAMESPACE,
                     max_message_size,
-                    |_| async { Some(()) },
+                    |_| async { vec![()] },
                     listener_stream,
                     listener_sink,
                 )

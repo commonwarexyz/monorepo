@@ -94,7 +94,7 @@ fn exchange(seed: u64, sake: sake::Version, cups: cups::Version) -> Vec<u8> {
                     context,
                     NAMESPACE,
                     MAX_MESSAGE_SIZE,
-                    |_| async { Some(()) },
+                    |_| async { vec![()] },
                     listener_stream,
                     listener_sink,
                 )
@@ -121,7 +121,7 @@ fn exchange(seed: u64, sake: sake::Version, cups: cups::Version) -> Vec<u8> {
         )
         .await
         .unwrap();
-        let (_, mut listener_tx, mut listener_rx) = handle.await.unwrap().unwrap();
+        let (_, _, mut listener_tx, mut listener_rx) = handle.await.unwrap().unwrap();
 
         // Send one record of each length class in each direction.
         for lengths in LENGTHS {

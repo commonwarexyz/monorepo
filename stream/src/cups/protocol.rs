@@ -278,13 +278,21 @@ impl<H: Handshake, C: Cipher> Upgrader for Cups<H, C> {
         bouncer: B,
         mut stream: I,
         mut sink: O,
-    ) -> Result<(Self::PublicKey, Self::Sender<I, O>, Self::Receiver<I, O>), Self::Error>
+    ) -> Result<
+        (
+            Self::PublicKey,
+            Self::Suite,
+            Self::Sender<I, O>,
+            Self::Receiver<I, O>,
+        ),
+        Self::Error,
+    >
     where
         E: Clock + CryptoRng,
         I: Stream,
         O: Sink,
         B: FnOnce(Self::PublicKey) -> F + Send,
-        F: Future<Output = Option<Self::Suite>> + Send,
+        F: Future<Output = Vec<Self::Suite>> + Send,
     {
         assert!(
             max_message_size <= Self::MAX_SIZE,
@@ -293,7 +301,7 @@ impl<H: Handshake, C: Cipher> Upgrader for Cups<H, C> {
         let version = self.version;
         let bouncer = |peer| {
             let admitted = bouncer(peer);
-            async move { admitted.await.is_some() }
+            async move { !admitted.await.is_empty() }
         };
         let (peer, transcript) = self
             .handshake
@@ -301,7 +309,7 @@ impl<H: Handshake, C: Cipher> Upgrader for Cups<H, C> {
             .await?;
         let (send, recv) = Self::ciphers(transcript, version);
         let (sender, receiver) = Self::split(version, send, recv, stream, sink, max_message_size);
-        Ok((peer, sender, receiver))
+        Ok((peer, (), sender, receiver))
     }
 }
 
@@ -694,12 +702,12 @@ mod test {
                         )
                         .await
                         .unwrap();
-                    let (_, mut listen_sender, mut listen_receiver) = cups
+                    let (_, _, mut listen_sender, mut listen_receiver) = cups
                         .listen(
                             context.child("listen"),
                             b"application",
                             64,
-                            |_| async { Some(()) },
+                            |_| async { vec![()] },
                             listen_stream,
                             listen_sink,
                         )
@@ -747,7 +755,7 @@ mod test {
                         context.child("listen"),
                         b"application",
                         1,
-                        |_| async { Some(()) },
+                        |_| async { vec![()] },
                         stream,
                         sink
                     )

@@ -19,11 +19,11 @@ pub use ingress::{Mailbox, Oracle};
 pub use metadata::Metadata;
 pub use reservation::Reservation;
 
-/// What the tracker stores for each peer beside its address: the
+/// What a tracked peer set registers for each peer beside its address: the
 /// [Upgrader::Suite](commonware_stream::Upgrader::Suite) to connect to that peer under.
 ///
-/// A changed suite is treated like a changed address. The connection made under the old one is
-/// closed.
+/// The tracker compares suites to tell which ones a peer is accepted under and which connections
+/// an evicted peer set leaves without one.
 pub trait Suite: Clone + Debug + PartialEq + Send + Sync + 'static {}
 
 impl<S: Clone + Debug + PartialEq + Send + Sync + 'static> Suite for S {}

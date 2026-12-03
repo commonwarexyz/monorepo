@@ -374,7 +374,7 @@ mod tests {
                         context,
                         STREAM_NAMESPACE,
                         MAX_MESSAGE_SIZE,
-                        |_| async { Some(()) },
+                        |_| async { vec![()] },
                         remote_stream,
                         remote_sink,
                     )
@@ -393,7 +393,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let (authenticated, remote_sender, remote_receiver) = listener.await.unwrap();
+            let (authenticated, _, remote_sender, remote_receiver) = listener.await.unwrap();
             assert_eq!(authenticated, public_keys[0]);
 
             // Queue application data before startup so greeting ordering is exercised too.
@@ -506,12 +506,12 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { Some(()) },
+                            |_| async { vec![()] },
                             remote_stream,
                             remote_sink,
                         )
                         .await
-                        .map(|(pk, sender, receiver)| {
+                        .map(|(pk, _, sender, receiver)| {
                             assert_eq!(pk, local_pk_clone);
                             (sender, receiver)
                         })
@@ -614,12 +614,12 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { Some(()) },
+                            |_| async { vec![()] },
                             remote_stream,
                             remote_sink,
                         )
                         .await
-                        .map(|(pk, sender, receiver)| {
+                        .map(|(pk, _, sender, receiver)| {
                             assert_eq!(pk, local_pk_clone);
                             (sender, receiver)
                         })
@@ -729,12 +729,12 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { Some(()) },
+                            |_| async { vec![()] },
                             remote_stream,
                             remote_sink,
                         )
                         .await
-                        .map(|(pk, sender, receiver)| {
+                        .map(|(pk, _, sender, receiver)| {
                             assert_eq!(pk, local_pk_clone);
                             (sender, receiver)
                         })
@@ -842,12 +842,12 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { Some(()) },
+                            |_| async { vec![()] },
                             remote_stream,
                             remote_sink,
                         )
                         .await
-                        .map(|(pk, sender, receiver)| {
+                        .map(|(pk, _, sender, receiver)| {
                             assert_eq!(pk, local_pk_clone);
                             (sender, receiver)
                         })
@@ -990,12 +990,12 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { Some(()) },
+                            |_| async { vec![()] },
                             remote_stream,
                             remote_sink,
                         )
                         .await
-                        .map(|(_, sender, receiver)| (sender, receiver))
+                        .map(|(_, _, sender, receiver)| (sender, receiver))
                 }
             });
             let (mut local_sender, _local_receiver) = local_handshake

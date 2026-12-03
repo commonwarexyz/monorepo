@@ -62,7 +62,7 @@ impl<U: Upgrader> Config<U> {
         )
     }
 
-    /// Authenticates an inbound connection under the suite `bouncer` returns.
+    /// Authenticates an inbound connection under one of the suites `bouncer` returns.
     ///
     /// The bouncer may receive an unverified identity claim. Only a successful handshake
     /// authenticates the returned peer.
@@ -73,13 +73,15 @@ impl<U: Upgrader> Config<U> {
         bouncer: B,
         stream: I,
         sink: O,
-    ) -> impl Future<Output = Result<(U::PublicKey, U::Sender<I, O>, U::Receiver<I, O>), U::Error>> + Send
+    ) -> impl Future<
+        Output = Result<(U::PublicKey, U::Suite, U::Sender<I, O>, U::Receiver<I, O>), U::Error>,
+    > + Send
     where
         C: Clock + CryptoRng,
         I: Stream,
         O: Sink,
         B: FnOnce(U::PublicKey) -> F + Send,
-        F: Future<Output = Option<U::Suite>> + Send,
+        F: Future<Output = Vec<U::Suite>> + Send,
     {
         self.upgrader.clone().listen(
             context,
@@ -151,7 +153,7 @@ mod tests {
                         context,
                         NAMESPACE,
                         LIMIT,
-                        |_| async { Some(()) },
+                        |_| async { vec![()] },
                         listener_stream,
                         listener_sink,
                     )
@@ -165,7 +167,7 @@ mod tests {
                         dialer_sink,
                     )
                     .await?;
-                let (_, _, mut receiver) = listen.await??;
+                let (_, _, _, mut receiver) = listen.await??;
 
                 // A message at the forwarded limit reaches the listener.
                 sender.send(vec![0; LIMIT as usize]).await?;

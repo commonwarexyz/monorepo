@@ -106,11 +106,11 @@ where
     ) {
         let attempt = stream.listen(
             context,
-            |peer| async { tracker.acceptable(peer).await.then_some(()) },
+            |peer| async { Vec::from_iter(tracker.acceptable(peer).await.then_some(())) },
             raw_stream,
             sink,
         );
-        let (peer, send, recv) = match attempt.await {
+        let (peer, (), send, recv) = match attempt.await {
             Ok(x) => x,
             Err(err) => {
                 debug!(?err, "failed to complete handshake");

@@ -261,14 +261,14 @@ fn main() {
                 continue;
             };
 
-            let (peer, mut sender, mut receiver) = match upgrader
+            let (peer, _, mut sender, mut receiver) = match upgrader
                 .clone()
                 .listen(
                     context.child("listener"),
                     INDEXER_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     |peer| {
-                        let out = validators.position(&peer).map(|_| ());
+                        let out = Vec::from_iter(validators.position(&peer).map(|_| ()));
                         async move { out }
                     },
                     stream,

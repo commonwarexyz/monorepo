@@ -18,17 +18,21 @@
 //! registers an ML-DSA key. A peer that never had an Ed25519 key is named by the hash of its
 //! ML-DSA key.
 //!
-//! The dialer looks up the suite of the peer it dials. The listener reads the dialer's name from
-//! the first frame, as it does today, and looks up the suite of that name:
+//! The dialer uses the suite its latest peer set registers for the peer it dials. The listener
+//! reads the dialer's name from the first frame, as it does today, and accepts any suite a peer
+//! set it still tracks registers for that name. It finds the one the dialer used from the Syn:
 //!
 //! ```text
 //!   dialer                                   listener
-//!     | suite = set[listener]                   |
-//!     |-- name ------------------------------->| suite = set[name]
-//!     |-- Syn -------------------------------->|
+//!     | suite = latest set[listener]            |
+//!     |-- name ------------------------------->| suites = tracked sets[name]
+//!     |-- Syn -------------------------------->| suite = first the Syn verifies under
 //!     |<------------------------------ SynAck --|
 //!     |-- Ack -------------------------------->|
 //! ```
+//!
+//! Two peers that register a new suite at different times therefore stay connected. The one that
+//! is behind still dials under a suite the other accepts.
 //!
 //! Each peer registers a peer set once. A peer on the stock upgrader registers addresses alone. A
 //! peer on [Rollout] registers an address and a [Suite] for each peer.
@@ -46,8 +50,8 @@ use commonware_codec::{
 use commonware_cryptography::{
     ChaCha20Poly1305, Hasher, Kem, PublicKey, Secret, Sha256, Signature, Signer, Verifier, ed25519,
     handshake::sake::{
-        Ack, Context, Error as HandshakeError, Syn, SynAck, dial_end, dial_start, listen_end,
-        listen_start,
+        Ack, Context, Error as HandshakeError, ListenState, Syn, SynAck, dial_end, dial_start,
+        listen_end, listen_start,
     },
     transcript::Transcript,
 };
@@ -57,8 +61,8 @@ use commonware_p2p::{
     authenticated::lookup::{self, Config, Network, Oracle},
 };
 use commonware_runtime::{
-    BufMut, Clock, Handle, Quota, Runner as _, Sink, Spawner as _, Stream, Supervisor as _,
-    deterministic, mocks,
+    BufMut, Clock, Handle, IoBuf, IoBufs, Quota, Runner as _, Sink, Spawner as _, Stream,
+    Supervisor as _, deterministic, mocks,
 };
 use commonware_stream::{
     Handshake, Receiver as _, SakeCups, Sender as _, Upgrader,
@@ -80,6 +84,7 @@ use std::{
     fmt::{self, Debug, Display},
     future::Future,
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    num::NonZeroUsize,
     ops::Deref,
     sync::{
         Arc,
@@ -322,6 +327,15 @@ impl Suite {
         }
     }
 
+    /// Returns the size of the first SAKE message under this suite.
+    const fn syn_size(&self) -> u32 {
+        let size = match self {
+            Self::Legacy | Self::Current => Syn::<ed25519::Signature, sake::X25519>::SIZE,
+            Self::PostQuantum(_) => Syn::<MlDsaSignature, MlKem768>::SIZE,
+        };
+        size as u32
+    }
+
     const fn cups(&self) -> cups::Version {
         match self {
             Self::Legacy => cups::Version::V0,
@@ -339,6 +353,8 @@ enum Error {
     MissingKey,
     #[error("peer rejected: {0}")]
     Rejected(Name),
+    #[error("handshake matches no registered suite")]
+    Unrecognized,
     #[error(transparent)]
     Frame(#[from] FrameError),
     #[error("unable to decode: {0}")]
@@ -386,33 +402,95 @@ async fn sake_dial<S: Signer, K: Kem>(
     Ok(transcript)
 }
 
-/// Runs the listener's side of SAKE after the name frame.
-async fn sake_listen<S: Signer, K: Kem>(
+/// Starts the listener's side of SAKE if `syn` is a Syn of this suite that verifies under its
+/// keys. Returns the listener state and the encoded SynAck, or `None` if the dialer used another
+/// suite.
+fn sake_accept<S: Signer, K: Kem>(
     rng: impl CryptoRng,
     sake: Context<S, S::PublicKey, K>,
-    stream: &mut impl Stream,
-    sink: &mut impl Sink,
-) -> Result<Transcript, Error> {
-    let syn = recv::<Syn<S::Signature, K>>(stream).await?;
-    let (state, syn_ack) = listen_start(rng, sake, syn)?;
-    send(sink, syn_ack).await?;
-    let ack = recv::<Ack>(stream).await?;
-    Ok(listen_end(state, ack)?)
+    syn: &IoBuf,
+) -> Option<(ListenState, IoBufs)> {
+    if syn.len() != Syn::<S::Signature, K>::SIZE {
+        return None;
+    }
+    let syn = Syn::<S::Signature, K>::decode(IoBufs::from(syn.clone())).ok()?;
+    let (state, syn_ack) = listen_start(rng, sake, syn).ok()?;
+    Some((state, syn_ack.encode().into()))
 }
 
-/// Handshake for one connection, after its [Suite] is known.
+/// Handshake that already ran. It hands [Cups] the transcript, so the stream is framed under the
+/// CUPS version of the suite the handshake used.
 #[derive(Clone)]
-struct Auth {
+struct Agreed {
     name: Name,
+    /// The peer and the transcript, taken by the one dial or listen that follows.
+    outcome: Arc<Mutex<Option<(Name, Transcript)>>>,
+}
+
+impl Agreed {
+    fn take(&self) -> (Name, Transcript) {
+        self.outcome
+            .lock()
+            .take()
+            .expect("handshake should be used once")
+    }
+}
+
+impl Handshake for Agreed {
+    type PublicKey = Name;
+    type Error = Error;
+
+    fn public_key(&self) -> Name {
+        self.name.clone()
+    }
+
+    async fn dial<E, I, O>(
+        self,
+        _: E,
+        _: &[u8],
+        _: Name,
+        _: &mut I,
+        _: &mut O,
+    ) -> Result<Transcript, Error>
+    where
+        E: Clock + CryptoRng,
+        I: Stream,
+        O: Sink,
+    {
+        Ok(self.take().1)
+    }
+
+    async fn listen<E, I, O, B, F>(
+        self,
+        _: E,
+        _: &[u8],
+        _: B,
+        _: &mut I,
+        _: &mut O,
+    ) -> Result<(Name, Transcript), Error>
+    where
+        E: Clock + CryptoRng,
+        I: Stream,
+        O: Sink,
+        B: FnOnce(Name) -> F + Send,
+        F: Future<Output = bool> + Send,
+    {
+        Ok(self.take())
+    }
+}
+
+/// Upgrader that dials each peer under the [Suite] registered for it and accepts a peer under any
+/// of the suites registered for it.
+#[derive(Clone)]
+struct Rollout {
+    name: Name,
+    /// `None` for a peer that never had an Ed25519 key.
     ed25519: Option<ed25519::PrivateKey>,
     key: Option<MlDsaPrivateKey>,
-    suite: Suite,
-    /// Name the dialer sent in the first frame, on the listening side. [Rollout] reads it to find
-    /// the suite, so the handshake starts after it.
-    claimed: Option<Name>,
+    used: Used,
 }
 
-impl Auth {
+impl Rollout {
     /// Returns the SAKE context for a handshake that starts now.
     fn context<S, P, K: Kem>(
         clock: &impl Clock,
@@ -438,118 +516,24 @@ impl Auth {
         namespace.extend_from_slice(listener);
         namespace
     }
-}
 
-impl Handshake for Auth {
-    type PublicKey = Name;
-    type Error = Error;
-
-    fn public_key(&self) -> Name {
-        self.name.clone()
-    }
-
-    async fn dial<E, I, O>(
-        self,
-        context: E,
-        namespace: &[u8],
+    /// Returns the upgrader that frames the stream of a finished handshake with `peer`.
+    fn cups(
+        &self,
+        suite: &Suite,
         peer: Name,
-        stream: &mut I,
-        sink: &mut O,
-    ) -> Result<Transcript, Error>
-    where
-        E: Clock + CryptoRng,
-        I: Stream,
-        O: Sink,
-    {
-        // Send the local name in the frame where the stock handshake sends its key.
-        send(sink, self.name.clone()).await?;
-
-        // Run SAKE with the keys the suite names. An Ed25519 suite reads each name as a key.
-        let version = self.suite.sake();
-        match self.suite {
-            Suite::Legacy | Suite::Current => {
-                let signer = self.ed25519.ok_or(Error::MissingKey)?;
-                let peer = ed25519::PublicKey::decode(peer.encode())?;
-                let sake = Self::context(&context, namespace, signer, peer, sake::X25519, version);
-                sake_dial(context, sake, stream, sink).await
-            }
-            Suite::PostQuantum(key) => {
-                let signer = self.key.ok_or(Error::MissingKey)?;
-                let key = Arc::unwrap_or_clone(key);
-                let namespace = Self::named(namespace, &self.name, &peer);
-                let sake = Self::context(&context, &namespace, signer, key, MlKem768, version);
-                sake_dial(context, sake, stream, sink).await
-            }
-        }
-    }
-
-    async fn listen<E, I, O, B, F>(
-        self,
-        context: E,
-        namespace: &[u8],
-        _: B,
-        stream: &mut I,
-        sink: &mut O,
-    ) -> Result<(Name, Transcript), Error>
-    where
-        E: Clock + CryptoRng,
-        I: Stream,
-        O: Sink,
-        B: FnOnce(Name) -> F + Send,
-        F: Future<Output = bool> + Send,
-    {
-        // Run SAKE with the keys the suite names. An Ed25519 suite reads each name as a key.
-        let dialer = self
-            .claimed
-            .expect("listener should read the dialer's name");
-        let version = self.suite.sake();
-        let transcript = match self.suite {
-            Suite::Legacy | Suite::Current => {
-                let signer = self.ed25519.ok_or(Error::MissingKey)?;
-                let peer = ed25519::PublicKey::decode(dialer.encode())?;
-                let sake = Self::context(&context, namespace, signer, peer, sake::X25519, version);
-                sake_listen(context, sake, stream, sink).await?
-            }
-            Suite::PostQuantum(key) => {
-                let signer = self.key.ok_or(Error::MissingKey)?;
-                let key = Arc::unwrap_or_clone(key);
-                let namespace = Self::named(namespace, &dialer, &self.name);
-                let sake = Self::context(&context, &namespace, signer, key, MlKem768, version);
-                sake_listen(context, sake, stream, sink).await?
-            }
+        transcript: Transcript,
+    ) -> Cups<Agreed, ChaCha20Poly1305> {
+        let agreed = Agreed {
+            name: self.name.clone(),
+            outcome: Arc::new(Mutex::new(Some((peer, transcript)))),
         };
-        Ok((dialer, transcript))
-    }
-}
-
-/// Upgrader that runs, for each connection, the [Suite] registered for the peer.
-#[derive(Clone)]
-struct Rollout {
-    name: Name,
-    /// `None` for a peer that never had an Ed25519 key.
-    ed25519: Option<ed25519::PrivateKey>,
-    key: Option<MlDsaPrivateKey>,
-    used: Used,
-}
-
-impl Rollout {
-    fn cups(&self, suite: Suite, claimed: Option<Name>) -> Cups<Auth, ChaCha20Poly1305> {
-        let version = suite.cups();
-        Cups::new(
-            Auth {
-                name: self.name.clone(),
-                ed25519: self.ed25519.clone(),
-                key: self.key.clone(),
-                suite,
-                claimed,
-            },
-            version,
-        )
+        Cups::new(agreed, suite.cups())
     }
 }
 
 impl Upgrader for Rollout {
-    const MAX_SIZE: u32 = <Cups<Auth, ChaCha20Poly1305> as Upgrader>::MAX_SIZE;
+    const MAX_SIZE: u32 = <Cups<Agreed, ChaCha20Poly1305> as Upgrader>::MAX_SIZE;
 
     type PublicKey = Name;
     type Suite = Suite;
@@ -563,21 +547,43 @@ impl Upgrader for Rollout {
 
     async fn dial<C, I, O>(
         self,
-        context: C,
+        mut context: C,
         namespace: &[u8],
         max_message_size: u32,
         peer: Name,
         suite: Suite,
-        stream: I,
-        sink: O,
+        mut stream: I,
+        mut sink: O,
     ) -> Result<(Self::Sender<I, O>, Self::Receiver<I, O>), Error>
     where
         C: Clock + CryptoRng,
         I: Stream,
         O: Sink,
     {
+        // Send the local name in the frame where the stock handshake sends its key.
+        send(&mut sink, self.name.clone()).await?;
+
+        // Run SAKE with the keys the suite names. An Ed25519 suite reads each name as a key.
+        let version = suite.sake();
+        let transcript = match &suite {
+            Suite::Legacy | Suite::Current => {
+                let signer = self.ed25519.clone().ok_or(Error::MissingKey)?;
+                let key = ed25519::PublicKey::decode(peer.encode())?;
+                let sake = Self::context(&context, namespace, signer, key, sake::X25519, version);
+                sake_dial(&mut context, sake, &mut stream, &mut sink).await?
+            }
+            Suite::PostQuantum(key) => {
+                let signer = self.key.clone().ok_or(Error::MissingKey)?;
+                let key = MlDsaPublicKey::clone(key);
+                let named = Self::named(namespace, &self.name, &peer);
+                let sake = Self::context(&context, &named, signer, key, MlKem768, version);
+                sake_dial(&mut context, sake, &mut stream, &mut sink).await?
+            }
+        };
+
+        // Frame the stream under the CUPS version of the suite.
         let connection = self
-            .cups(suite.clone(), None)
+            .cups(&suite, peer.clone(), transcript)
             .dial(
                 context,
                 namespace,
@@ -594,42 +600,83 @@ impl Upgrader for Rollout {
 
     async fn listen<C, I, O, B, F>(
         self,
-        context: C,
+        mut context: C,
         namespace: &[u8],
         max_message_size: u32,
         bouncer: B,
         mut stream: I,
-        sink: O,
-    ) -> Result<(Name, Self::Sender<I, O>, Self::Receiver<I, O>), Error>
+        mut sink: O,
+    ) -> Result<(Name, Suite, Self::Sender<I, O>, Self::Receiver<I, O>), Error>
     where
         C: Clock + CryptoRng,
         I: Stream,
         O: Sink,
         B: FnOnce(Name) -> F + Send,
-        F: Future<Output = Option<Suite>> + Send,
+        F: Future<Output = Vec<Suite>> + Send,
     {
-        // Read the dialer's name and ask the bouncer for the suite registered for it.
-        let claimed = recv::<Name>(&mut stream).await?;
-        let Some(suite) = bouncer(claimed.clone()).await else {
-            return Err(Error::Rejected(claimed));
+        // Read the dialer's name and ask the bouncer which suites it is accepted under.
+        let dialer = recv::<Name>(&mut stream).await?;
+        let suites = bouncer(dialer.clone()).await;
+        let Some(largest) = suites.iter().map(Suite::syn_size).max() else {
+            return Err(Error::Rejected(dialer));
         };
 
-        // Run that suite's handshake, which starts after the name.
-        let (peer, sender, receiver) = self
-            .cups(suite.clone(), Some(claimed))
+        // The dialer used one of them without saying which. Read its Syn and start SAKE under
+        // the first suite the Syn verifies under.
+        let syn = recv_frame(&mut stream, largest).await?.coalesce();
+        let mut started = None;
+        for suite in suites {
+            let version = suite.sake();
+            let reply = match &suite {
+                Suite::Legacy | Suite::Current => {
+                    let Some(signer) = self.ed25519.clone() else {
+                        continue;
+                    };
+                    let Ok(key) = ed25519::PublicKey::decode(dialer.encode()) else {
+                        continue;
+                    };
+                    let sake =
+                        Self::context(&context, namespace, signer, key, sake::X25519, version);
+                    sake_accept(&mut context, sake, &syn)
+                }
+                Suite::PostQuantum(key) => {
+                    let Some(signer) = self.key.clone() else {
+                        continue;
+                    };
+                    let key = MlDsaPublicKey::clone(key);
+                    let named = Self::named(namespace, &dialer, &self.name);
+                    let sake = Self::context(&context, &named, signer, key, MlKem768, version);
+                    sake_accept(&mut context, sake, &syn)
+                }
+            };
+            if let Some(reply) = reply {
+                started = Some((suite, reply));
+                break;
+            }
+        }
+        let (suite, (state, syn_ack)) = started.ok_or(Error::Unrecognized)?;
+
+        // Finish SAKE under that suite.
+        send_frame(&mut sink, syn_ack, u32::MAX).await?;
+        let ack = recv::<Ack>(&mut stream).await?;
+        let transcript = listen_end(state, ack)?;
+
+        // Frame the stream under the CUPS version of the suite.
+        let (peer, (), sender, receiver) = self
+            .cups(&suite, dialer, transcript)
             .listen(
                 context,
                 namespace,
                 max_message_size,
-                |_| async { Some(()) },
+                |_| async { vec![()] },
                 stream,
                 sink,
             )
             .await?;
         self.used
             .lock()
-            .push((self.name.clone(), peer.clone(), suite));
-        Ok((peer, sender, receiver))
+            .push((self.name.clone(), peer.clone(), suite.clone()));
+        Ok((peer, suite, sender, receiver))
     }
 }
 
@@ -725,6 +772,8 @@ struct World {
     /// Deliveries as (stage, sender, recipient).
     delivered: Arc<Mutex<HashSet<(u8, Name, Name)>>>,
     used: Used,
+    /// Number of peer sets each peer tracks, if not the default.
+    tracked: Option<NonZeroUsize>,
 }
 
 /// Returns the port a peer listens on after peer set `set`.
@@ -764,6 +813,9 @@ where
     config.allowed_handshake_rate_per_ip = Quota::per_second(NZU32!(128));
     config.allowed_handshake_rate_per_subnet = Quota::per_second(NZU32!(256));
     config.dial_frequency = Duration::from_millis(200);
+    if let Some(tracked) = world.tracked {
+        config.tracked_peer_sets = tracked;
+    }
     let (mut network, oracle) = Network::new(context.child("network"), config);
     let (mut sender, mut receiver) = network.register(0, Quota::per_second(NZU32!(100)));
     let network = network.start();
@@ -823,37 +875,42 @@ fn start(context: &deterministic::Context, world: &World, peer: &mut Peer, set: 
     peer.node = Some(node);
 }
 
-/// Registers peer set `set` with every peer. Each peer registers the peers it shares a suite
+/// Registers peer set `set` with the peer at `index`. It registers the peers it shares a suite
 /// with: an address alone on the stock upgrader, an address and a suite on [Rollout].
+fn register(peers: &mut [Peer], index: usize, set: u64) {
+    let reachable: Vec<_> = peers
+        .iter()
+        .filter_map(|other| Some((other, peers[index].suite(other)?)))
+        .map(|(other, suite)| {
+            let ed25519 = other.ed25519.as_ref().map(|key| key.public_key());
+            (other.name(), ed25519, other.address(), suite)
+        })
+        .collect();
+    let node = peers[index].node.as_mut().expect("peer should be running");
+    match &mut node.manager {
+        Manager::Stock(oracle) => {
+            let peers: Vec<_> = reachable
+                .into_iter()
+                .map(|(_, ed25519, address, _)| {
+                    (ed25519.expect("stock peers reach Ed25519 keys"), address)
+                })
+                .collect();
+            let _ = oracle.track(set, Map::try_from(peers).unwrap());
+        }
+        Manager::Rollout(oracle) => {
+            let peers: Vec<_> = reachable
+                .into_iter()
+                .map(|(name, _, address, suite)| (name, (address, suite)))
+                .collect();
+            let _ = oracle.track_suites(set, Map::try_from(peers).unwrap());
+        }
+    }
+}
+
+/// Registers peer set `set` with every peer.
 fn track(peers: &mut [Peer], set: u64) {
     for index in 0..peers.len() {
-        let reachable: Vec<_> = peers
-            .iter()
-            .filter_map(|other| Some((other, peers[index].suite(other)?)))
-            .map(|(other, suite)| {
-                let ed25519 = other.ed25519.as_ref().map(|key| key.public_key());
-                (other.name(), ed25519, other.address(), suite)
-            })
-            .collect();
-        let node = peers[index].node.as_mut().expect("peer should be running");
-        match &mut node.manager {
-            Manager::Stock(oracle) => {
-                let peers: Vec<_> = reachable
-                    .into_iter()
-                    .map(|(_, ed25519, address, _)| {
-                        (ed25519.expect("stock peers reach Ed25519 keys"), address)
-                    })
-                    .collect();
-                let _ = oracle.track(set, Map::try_from(peers).unwrap());
-            }
-            Manager::Rollout(oracle) => {
-                let peers: Vec<_> = reachable
-                    .into_iter()
-                    .map(|(name, _, address, suite)| (name, (address, suite)))
-                    .collect();
-                let _ = oracle.track_suites(set, Map::try_from(peers).unwrap());
-            }
-        }
+        register(peers, index, set);
     }
 }
 
@@ -1046,13 +1103,17 @@ fn staged_rollout_keeps_peers_connected() {
     });
 }
 
-/// Checks that two running peers move to a new suite when both register it, without a restart.
-/// The connection made under the old suite closes and the peers reconnect under the new one.
+/// Checks two running peers that register a new suite at different times. The peer that is ahead
+/// accepts the other under the old suite, the connection survives until both evict the peer set
+/// that registered the old suite, and the peers then reconnect under the new one.
 #[test]
-fn suite_change_reconnects_running_peers() {
-    deterministic::Runner::timed(Duration::from_secs(60)).start(|context| async move {
-        // Connect two peers under the Ed25519 suite at V1.
-        let world = World::default();
+fn peers_change_suite_without_losing_each_other() {
+    deterministic::Runner::timed(Duration::from_secs(120)).start(|context| async move {
+        // Start two peers that each track two peer sets.
+        let world = World {
+            tracked: Some(NZUsize!(2)),
+            ..Default::default()
+        };
         let mut peers: Vec<Peer> = (0..2)
             .map(|index| Peer {
                 ed25519: Some(ed25519::PrivateKey::from_seed(index as u64)),
@@ -1065,17 +1126,37 @@ fn suite_change_reconnects_running_peers() {
         for (index, peer) in peers.iter_mut().enumerate() {
             start(&context, &world, peer, 0, index);
         }
-        track(&mut peers, 0);
-        settle(&context, &world, &peers, 0).await;
-        check(&world, &peers, 0, &[0, 1]);
+        let current =
+            |from: usize, to: usize| (peers[from].name(), peers[to].name(), Suite::Current);
+        let current = [current(0, 1), current(1, 0)];
 
-        // Register ML-DSA keys in a new peer set and wait for both peers to complete a handshake
-        // under them.
-        let since = world.used.lock().len();
+        // Both register the Ed25519 suite. Peer 0 alone goes on to register ML-DSA keys, so it
+        // dials under a suite peer 1 does not know. Peer 1 still reaches it under the old one.
+        track(&mut peers, 0);
         for peer in peers.iter_mut() {
             peer.level = Level::PostQuantum;
         }
-        track(&mut peers, 1);
+        register(&mut peers, 0, 1);
+        settle(&context, &world, &peers, 0).await;
+        assert!(
+            world
+                .used
+                .lock()
+                .iter()
+                .all(|entry| current.contains(entry))
+        );
+
+        // Peer 1 catches up. Both still track the set that registered the old suite, so the
+        // connection made under it stays.
+        let since = world.used.lock().len();
+        register(&mut peers, 1, 1);
+        settle(&context, &world, &peers, 1).await;
+        context.sleep(Duration::from_secs(5)).await;
+        assert_eq!(world.used.lock().len(), since);
+
+        // The next peer set evicts the first. The old connection closes and the peers reconnect
+        // under ML-DSA.
+        track(&mut peers, 2);
         let post_quantum = |from: usize, to: usize| {
             let entry = (
                 peers[from].name(),
@@ -1087,23 +1168,21 @@ fn suite_change_reconnects_running_peers() {
         while !(post_quantum(0, 1) && post_quantum(1, 0)) {
             context.sleep(Duration::from_millis(100)).await;
         }
-
-        // The peers exchange messages over the new connection, and no handshake since the new
-        // peer set ran under the old suite.
-        settle(&context, &world, &peers, 1).await;
+        settle(&context, &world, &peers, 2).await;
         check(&world, &peers, since, &[]);
     });
 }
 
-/// Runs one handshake where `dialer` dials under its suite and `listener` admits any claim under
-/// its suite. Each side is given as its upgrader, its suite, and the name of the other side.
-/// Returns whether the dial and the listen succeeded. When both do, also checks the name the
-/// listener authenticated and that a message arrives in each direction.
+/// Runs one handshake where `dialer` dials under its suite and `listener` accepts any claim under
+/// its suites. Each side is given as its upgrader, its suite or suites, and the name of the other
+/// side. Returns whether the dial succeeded and the suite the listener authenticated, if it did.
+/// When both succeed, also checks the name the listener authenticated and that a message arrives
+/// in each direction.
 async fn handshake<D, L>(
     context: deterministic::Context,
     (dialer, dialer_suite, listener_name): (D, D::Suite, D::PublicKey),
-    (listener, listener_suite, dialer_name): (L, L::Suite, L::PublicKey),
-) -> (bool, bool)
+    (listener, listener_suites, dialer_name): (L, Vec<L::Suite>, L::PublicKey),
+) -> (bool, Option<L::Suite>)
 where
     D: Upgrader,
     L: Upgrader,
@@ -1120,7 +1199,7 @@ where
                 context,
                 NAMESPACE,
                 MAX_MESSAGE_SIZE,
-                |_| async move { Some(listener_suite) },
+                |_| async move { listener_suites },
                 listener_stream,
                 listener_sink,
             )
@@ -1140,10 +1219,10 @@ where
     let listened = listening.await.expect("listener should not panic");
     let (dialed, listened) = match (dialed, listened) {
         (Ok(dialed), Ok(listened)) => (dialed, listened),
-        (dialed, listened) => return (dialed.is_ok(), listened.is_ok()),
+        (dialed, listened) => return (dialed.is_ok(), listened.ok().map(|listened| listened.1)),
     };
     let (mut dialer_sender, mut dialer_receiver) = dialed;
-    let (peer, mut listener_sender, mut listener_receiver) = listened;
+    let (peer, suite, mut listener_sender, mut listener_receiver) = listened;
     assert_eq!(peer, dialer_name);
 
     // Exchange a message in each direction.
@@ -1156,7 +1235,7 @@ where
         .unwrap();
     let message = dialer_receiver.recv().await.unwrap().coalesce();
     assert_eq!(message.as_ref(), b"from listener");
-    (true, true)
+    (true, Some(suite))
 }
 
 /// Suite one peer of a two-peer handshake registers for the other.
@@ -1171,9 +1250,11 @@ enum Registered {
 }
 
 /// Runs one handshake between two [Rollout] peers where the dialer registered `dialer` for the
-/// listener and the listener registered `listener` for the dialer. Both peers hold ML-DSA keys,
-/// and Ed25519 keys only if `ed25519` is set. Returns whether the dial and the listen succeeded.
-fn connect(dialer: Registered, listener: Registered, ed25519: bool) -> (bool, bool) {
+/// listener and the listener registered each of `listener` for the dialer, latest first. Both
+/// peers hold ML-DSA keys, and Ed25519 keys only if `ed25519` is set. Returns whether the dial
+/// succeeded and the position in `listener` of the suite the listener authenticated, if it did.
+fn connect(dialer: Registered, listener: &[Registered], ed25519: bool) -> (bool, Option<usize>) {
+    let listener = listener.to_vec();
     deterministic::Runner::timed(Duration::from_secs(30)).start(|context| async move {
         // Give each peer its keys and its name.
         let keys = [0, 1].map(MlDsaPrivateKey::from_seed);
@@ -1191,19 +1272,25 @@ fn connect(dialer: Registered, listener: Registered, ed25519: bool) -> (bool, bo
             used: Used::default(),
         };
 
-        // Resolve the suite each peer registered for the other, then connect them.
+        // Resolve the suites each peer registered for the other, then connect them.
         let suite = |registered: Registered, peer: usize| match registered {
             Registered::Legacy => Suite::Legacy,
             Registered::Current => Suite::Current,
             Registered::PostQuantum => Suite::post_quantum(keys[peer].public_key()),
             Registered::WrongKey => Suite::post_quantum(MlDsaPrivateKey::from_seed(2).public_key()),
         };
-        Box::pin(handshake(
+        let suites: Vec<_> = listener
+            .into_iter()
+            .map(|registered| suite(registered, 0))
+            .collect();
+        let (dialed, used) = Box::pin(handshake(
             context,
             (rollout(0), suite(dialer, 1), names[1].clone()),
-            (rollout(1), suite(listener, 0), names[0].clone()),
+            (rollout(1), suites.clone(), names[0].clone()),
         ))
-        .await
+        .await;
+        let used = used.map(|used| suites.iter().position(|suite| *suite == used).unwrap());
+        (dialed, used)
     })
 }
 
@@ -1214,12 +1301,27 @@ fn connect(dialer: Registered, listener: Registered, ed25519: bool) -> (bool, bo
 #[case::current(Registered::Current)]
 #[case::post_quantum(Registered::PostQuantum)]
 fn matching_suites_connect(#[case] suite: Registered) {
-    assert_eq!(connect(suite, suite, true), (true, true));
+    assert_eq!(connect(suite, &[suite], true), (true, Some(0)));
 }
 
-/// Checks that a handshake fails on both sides when the peers registered different suites for
-/// each other. A peer registered with an ML-DSA key therefore cannot be reached or impersonated
-/// with its Ed25519 key alone.
+/// Checks that a listener that registered several suites for a peer finds the one the dialer
+/// used, wherever it sits in the list.
+#[rstest]
+#[case::latest(Registered::PostQuantum, 0)]
+#[case::older(Registered::Current, 1)]
+#[case::oldest(Registered::Legacy, 2)]
+fn listener_finds_the_suite_the_dialer_used(#[case] dialer: Registered, #[case] position: usize) {
+    let registered = [
+        Registered::PostQuantum,
+        Registered::Current,
+        Registered::Legacy,
+    ];
+    assert_eq!(connect(dialer, &registered, true), (true, Some(position)));
+}
+
+/// Checks that a handshake fails on both sides when the listener registered no suite that the
+/// dialer used. A peer registered with only an ML-DSA key therefore cannot be reached or
+/// impersonated with its Ed25519 key alone.
 #[rstest]
 #[case::legacy_and_current(Registered::Legacy, Registered::Current)]
 #[case::current_and_legacy(Registered::Current, Registered::Legacy)]
@@ -1228,7 +1330,7 @@ fn matching_suites_connect(#[case] suite: Registered) {
 #[case::wrong_key_and_post_quantum(Registered::WrongKey, Registered::PostQuantum)]
 #[case::post_quantum_and_wrong_key(Registered::PostQuantum, Registered::WrongKey)]
 fn mismatched_suites_fail(#[case] dialer: Registered, #[case] listener: Registered) {
-    assert_eq!(connect(dialer, listener, true), (false, false));
+    assert_eq!(connect(dialer, &[listener], true), (false, None));
 }
 
 /// Checks that peers with no Ed25519 keys, named by the hashes of their ML-DSA keys, connect on
@@ -1238,7 +1340,8 @@ fn mismatched_suites_fail(#[case] dialer: Registered, #[case] listener: Register
 #[case::current(Registered::Current, false)]
 #[case::legacy(Registered::Legacy, false)]
 fn peers_without_ed25519_keys(#[case] suite: Registered, #[case] connects: bool) {
-    assert_eq!(connect(suite, suite, false), (connects, connects));
+    let connected = connect(suite, &[suite], false);
+    assert_eq!(connected, (connects, connects.then_some(0)));
 }
 
 /// Checks that [Rollout] and the stock upgrader connect on both Ed25519 suites, whichever side
@@ -1260,13 +1363,18 @@ fn rollout_connects_to_stock(
                 key: None,
                 used: Used::default(),
             };
-            let rollout = (rollout, suite.clone(), Name::from(keys[1].clone()));
-            let stock = (stock(signers[1].clone(), &suite), (), keys[0].clone());
+            let stock = stock(signers[1].clone(), &suite);
             if rollout_dials {
-                Box::pin(handshake(context, rollout, stock)).await
+                let dialer = (rollout, suite, Name::from(keys[1].clone()));
+                let listener = (stock, vec![()], keys[0].clone());
+                let (dialed, used) = Box::pin(handshake(context, dialer, listener)).await;
+                dialed && used.is_some()
             } else {
-                Box::pin(handshake(context, stock, rollout)).await
+                let dialer = (stock, (), keys[0].clone());
+                let listener = (rollout, vec![suite], Name::from(keys[1].clone()));
+                let (dialed, used) = Box::pin(handshake(context, dialer, listener)).await;
+                dialed && used.is_some()
             }
         });
-    assert_eq!(connected, (true, true));
+    assert!(connected);
 }

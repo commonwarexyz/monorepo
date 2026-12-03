@@ -43,15 +43,17 @@
 //!
 //! ```text
 //!   dialer                                   listener
-//!     | suite = set[listener]                   |
-//!     |-- claimed identity ------------------->| suite = set[claimed identity]
-//!     |<------- handshake under the suite ---->|
+//!     | suite = latest set[listener]            |
+//!     |-- claimed identity ------------------->| suites = tracked sets[claimed identity]
+//!     |<------- handshake under the suite ---->| finds the suite the dialer used
 //! ```
 //!
-//! Both peers must register the same suite for each other, or the handshake fails. A peer whose
-//! suite changes in a new peer set is disconnected and reconnects under the new suite. Addresses
-//! registered through [`AddressableManager::track`](crate::AddressableManager::track) carry the
-//! default suite.
+//! A peer set keeps the suite it registers for a peer until the set is evicted. A peer is dialed
+//! under the suite of the latest set that names it and accepted under the suite of any tracked
+//! set, so two peers that register a new suite at different times stay connected. A connection
+//! closes once no tracked set registers its suite, and the peers reconnect under the latest.
+//! Addresses registered through [`AddressableManager::track`](crate::AddressableManager::track)
+//! carry the default suite.
 //!
 //! Secondary peers remain visible in [`PeerSetUpdate`](crate::PeerSetUpdate)
 //! notifications, are accepted for inbound connections, and may receive
@@ -2442,13 +2444,21 @@ mod tests {
             bouncer: B,
             stream: I,
             sink: O,
-        ) -> Result<(ed25519::PublicKey, Self::Sender<I, O>, Self::Receiver<I, O>), Self::Error>
+        ) -> Result<
+            (
+                ed25519::PublicKey,
+                Self::Suite,
+                Self::Sender<I, O>,
+                Self::Receiver<I, O>,
+            ),
+            Self::Error,
+        >
         where
             C: Clock + CryptoRng,
             I: Stream,
             O: Sink,
             B: FnOnce(ed25519::PublicKey) -> F + Send,
-            F: Future<Output = Option<Self::Suite>> + Send,
+            F: Future<Output = Vec<Self::Suite>> + Send,
         {
             assert!(
                 max_message_size <= Self::MAX_SIZE,
@@ -2456,7 +2466,7 @@ mod tests {
             );
             self.observations.listens.fetch_add(1, Ordering::Relaxed);
             let handshake = self.clone();
-            let (transport_peer, sender, receiver) = Cups::<_, ChaCha20Poly1305>::new(
+            let (transport_peer, _, sender, receiver) = Cups::<_, ChaCha20Poly1305>::new(
                 Sake {
                     signer: self.transport_signer.clone(),
                     kem: sake::X25519,
@@ -2471,10 +2481,13 @@ mod tests {
                 namespace,
                 max_message_size,
                 move |transport_peer| async move {
-                    let application_peer =
-                        handshake.transport_to_application.get(&transport_peer)?;
+                    let Some(application_peer) =
+                        handshake.transport_to_application.get(&transport_peer)
+                    else {
+                        return Vec::new();
+                    };
                     let acceptable = bouncer(application_peer.clone()).await;
-                    if acceptable.is_none()
+                    if acceptable.is_empty()
                         || handshake
                             .observations
                             .reject_inbound
@@ -2484,9 +2497,9 @@ mod tests {
                             .observations
                             .rejections
                             .fetch_add(1, Ordering::Relaxed);
-                        return None;
+                        return Vec::new();
                     }
-                    handshake.authenticate().await.ok()
+                    Vec::from_iter(handshake.authenticate().await.ok())
                 },
                 stream,
                 sink,
@@ -2502,6 +2515,7 @@ mod tests {
 
             Ok((
                 application_peer,
+                (),
                 TestSender { inner: sender },
                 TestReceiver { inner: receiver },
             ))

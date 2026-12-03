@@ -28,8 +28,8 @@ commonware_macros::stability_scope!(BETA {
     /// application namespace, both peer identities, and both message directions to the established
     /// session. The returned sender and receiver must preserve message boundaries and protect message
     /// integrity. Confidentiality depends on the implementation. A successful dial must authenticate
-    /// the expected peer under the supplied suite. A listen may succeed only if the bouncer returns
-    /// a suite for the same authenticated peer that is returned, and only under that suite.
+    /// the expected peer under the supplied suite. A listen may succeed only under a suite the
+    /// bouncer returns for the same authenticated peer that is returned.
     ///
     /// `max_message_size` sets the plaintext message limit for the returned streams. Callers must
     /// supply a limit no greater than [`Self::MAX_SIZE`]. Implementations must reject larger outbound
@@ -49,9 +49,10 @@ commonware_macros::stability_scope!(BETA {
         /// How to connect to one peer, fixed by the caller before any connection.
         ///
         /// A caller learns a peer's suite out of band, for example with the peer's address. The
-        /// dialer supplies the suite of the peer it dials. The listener's bouncer returns the suite
-        /// of the peer that claims to dial. Nothing is negotiated on the connection. An upgrader
-        /// with one way to connect uses `()`.
+        /// dialer supplies the suite of the peer it dials. The listener's bouncer returns every suite
+        /// it accepts from the peer that claims to dial, and the listener recognizes which one the
+        /// dialer used. Nothing is negotiated on the connection. An upgrader with one way to
+        /// connect uses `()`.
         type Suite;
 
         /// Error returned when authentication or stream setup fails.
@@ -89,11 +90,13 @@ commonware_macros::stability_scope!(BETA {
             I: Stream,
             O: Sink;
 
-        /// Authenticates an inbound connection accepted by `bouncer`.
+        /// Authenticates an inbound connection accepted by `bouncer` and returns the peer with the
+        /// suite it was authenticated under.
         ///
         /// The bouncer may receive an unverified identity claim before authentication completes.
-        /// Returning a suite permits authentication to continue under that suite. Returning `None`
-        /// rejects the claim. Only a successful listen proves the returned peer's identity.
+        /// It returns the suites accepted from that peer, most preferred first, and an empty list
+        /// rejects the claim. Authentication continues under the one the dialer used. Only a
+        /// successful listen proves the returned peer's identity.
         ///
         /// # Panics
         ///
@@ -109,7 +112,12 @@ commonware_macros::stability_scope!(BETA {
             sink: O,
         ) -> impl Future<
             Output = Result<
-                (Self::PublicKey, Self::Sender<I, O>, Self::Receiver<I, O>),
+                (
+                    Self::PublicKey,
+                    Self::Suite,
+                    Self::Sender<I, O>,
+                    Self::Receiver<I, O>,
+                ),
                 Self::Error,
             >,
         > + Send
@@ -118,7 +126,7 @@ commonware_macros::stability_scope!(BETA {
             I: Stream,
             O: Sink,
             B: FnOnce(Self::PublicKey) -> F + Send,
-            F: Future<Output = Option<Self::Suite>> + Send;
+            F: Future<Output = Vec<Self::Suite>> + Send;
     }
 
     /// Sends ordered, authenticated messages on an established connection.
@@ -377,7 +385,12 @@ commonware_macros::stability_scope!(BETA {
                 sink: O,
             ) -> impl Future<
                 Output = Result<
-                    (Self::PublicKey, Self::Sender<I, O>, Self::Receiver<I, O>),
+                    (
+                        Self::PublicKey,
+                        Self::Suite,
+                        Self::Sender<I, O>,
+                        Self::Receiver<I, O>,
+                    ),
                     Self::Error,
                 >,
             > + Send
@@ -386,7 +399,7 @@ commonware_macros::stability_scope!(BETA {
                 I: Stream,
                 O: Sink,
                 B: FnOnce(Self::PublicKey) -> F + Send,
-                F: Future<Output = Option<Self::Suite>> + Send,
+                F: Future<Output = Vec<Self::Suite>> + Send,
             {
                 self.received.lock().push(HandshakeParameters {
                     namespace: namespace.to_vec(),
@@ -394,11 +407,16 @@ commonware_macros::stability_scope!(BETA {
                 });
                 let accepted = bouncer(self.public_key());
                 async move {
-                    if accepted.await.is_none() {
+                    if accepted.await.is_empty() {
                         return Err(Rejected);
                     }
                     let (sender, receiver) = self.establish(stream, sink).await?;
-                    Ok((OpaqueIdentity(PhantomData), sender, receiver))
+                    Ok((
+                        OpaqueIdentity(PhantomData),
+                        OpaqueIdentity(PhantomData),
+                        sender,
+                        receiver,
+                    ))
                 }
             }
         }
@@ -437,7 +455,7 @@ commonware_macros::stability_scope!(BETA {
                             context.child("listener"),
                             &namespace,
                             max_message_size,
-                            |_| async { Some(OpaqueIdentity(PhantomData)) },
+                            |_| async { vec![OpaqueIdentity(PhantomData)] },
                             stream,
                             sink,
                         ));
@@ -480,11 +498,11 @@ commonware_macros::stability_scope!(BETA {
                                     context.child("handshake"),
                                     b"timeout",
                                     1,
-                                    |_| async { Some(OpaqueIdentity(PhantomData)) },
+                                    |_| async { vec![OpaqueIdentity(PhantomData)] },
                                     stream,
                                     sink,
                                 )
-                                .map(|result| result.map(|(_, sender, receiver)| (sender, receiver))),
+                                .map(|result| result.map(|(_, _, sender, receiver)| (sender, receiver))),
                         )
                     };
                     let mut attempt = Box::pin(attempt);
@@ -531,12 +549,12 @@ commonware_macros::stability_scope!(BETA {
                                             context.child("handshake"),
                                             b"timeout",
                                             1,
-                                            |_| async { Some(OpaqueIdentity(PhantomData)) },
+                                            |_| async { vec![OpaqueIdentity(PhantomData)] },
                                             stream,
                                             sink,
                                         )
                                         .await
-                                        .map(|(_, sender, receiver)| (sender, receiver))
+                                        .map(|(_, _, sender, receiver)| (sender, receiver))
                                 };
                                 match outcome {
                                     Outcome::Success => assert!(result.is_ok()),
@@ -587,7 +605,7 @@ commonware_macros::stability_scope!(BETA {
                         |_| async move {
                             future::pending::<()>().await;
                             drop(admission);
-                            Some(OpaqueIdentity(PhantomData))
+                            vec![OpaqueIdentity(PhantomData)]
                         },
                         stream,
                         sink,

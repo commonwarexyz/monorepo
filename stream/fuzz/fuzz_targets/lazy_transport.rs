@@ -71,7 +71,7 @@ fn connect(sake: sake::Version, cups: cups::Version) -> TransportPair {
                     context,
                     NAMESPACE,
                     MAX_MESSAGE_SIZE,
-                    |_| async { Some(()) },
+                    |_| async { vec![()] },
                     listener_stream,
                     listener_sink,
                 )
@@ -91,7 +91,7 @@ fn connect(sake: sake::Version, cups: cups::Version) -> TransportPair {
             .await
             .unwrap();
 
-        let (listener_peer, _, listener_receiver) = listener_handle.await.unwrap().unwrap();
+        let (listener_peer, _, _, listener_receiver) = listener_handle.await.unwrap().unwrap();
         assert_eq!(listener_peer, dialer_signer.public_key());
 
         TransportPair {

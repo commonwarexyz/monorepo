@@ -148,35 +148,27 @@ where
             >,
         >,
     ) {
-        // Perform handshake under the suite registered for the claimed peer
+        // Perform handshake under one of the suites registered for the claimed peer
         let source_ip = address.ip();
-        let mut admitted = None;
         let connection = stream
             .listen(
                 context,
-                |peer| async {
-                    admitted = tracker.acceptable(peer, source_ip).await;
-                    admitted.clone()
-                },
+                |peer| tracker.acceptable(peer, source_ip),
                 raw_stream,
                 sink,
             )
             .await;
-        let (peer, send, recv) = match connection {
+        let (peer, suite, send, recv) = match connection {
             Ok(connection) => connection,
             Err(err) => {
                 debug!(?err, ?address, "failed to upgrade connection");
                 return;
             }
         };
-        let Some(suite) = admitted else {
-            debug!(?peer, ?address, "handshake completed without admission");
-            return;
-        };
         debug!(?peer, ?address, "completed handshake");
 
-        // Attempt to claim the connection. The tracker refuses if the peer's suite changed
-        // during the handshake.
+        // Attempt to claim the connection. The tracker refuses a suite that no tracked peer set
+        // registers for the peer.
         let Some(reservation) = tracker.listen(peer.clone(), source_ip, suite).await else {
             debug!(?peer, ?address, "unable to reserve connection to peer");
             return;
@@ -420,7 +412,7 @@ mod tests {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
                         tracker::Message::Acceptable { responder, .. } => {
-                            let _ = responder.send(Some(()));
+                            let _ = responder.send(vec![()]);
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);
@@ -590,7 +582,7 @@ mod tests {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
                         tracker::Message::Acceptable { responder, .. } => {
-                            let _ = responder.send(Some(()));
+                            let _ = responder.send(vec![()]);
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);
@@ -681,7 +673,7 @@ mod tests {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
                         tracker::Message::Acceptable { responder, .. } => {
-                            let _ = responder.send(Some(()));
+                            let _ = responder.send(vec![()]);
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);
@@ -777,7 +769,7 @@ mod tests {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
                         tracker::Message::Acceptable { responder, .. } => {
-                            let _ = responder.send(Some(()));
+                            let _ = responder.send(vec![()]);
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);
