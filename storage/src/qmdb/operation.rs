@@ -27,10 +27,11 @@ pub const APPEND_CONTEXT: u8 = 4;
 /// A QMDB key, indexed by its `AsRef<[u8]>` bytes.
 ///
 /// For any two keys, `a.cmp(b)` must equal `a.as_ref().cmp(b.as_ref())`. This implies
-/// that two keys are equal exactly when their index bytes are equal.
+/// that two keys are equal exactly when their `as_ref()` bytes are equal.
 ///
-/// A key type whose encodings all have one size (see [EncodeSize::fixed_encode_size]) must have
-/// index bytes of that size. Rebuilding the index of a database whose key type breaks this panics.
+/// If the key type encodes to a fixed size (see [EncodeSize::fixed_encode_size]), `as_ref()` must
+/// return that many bytes for every key. Initializing or syncing a database whose keys break this
+/// panics.
 pub trait Key: CodecShared + Clone + 'static + Ord + Hash + AsRef<[u8]> + Debug {}
 
 impl<T> Key for T where T: CodecShared + Clone + 'static + Ord + Hash + AsRef<[u8]> + Debug {}
