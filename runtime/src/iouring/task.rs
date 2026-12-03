@@ -70,10 +70,11 @@
 //! can send it to the global queue, and another worker can steal it.
 
 use super::{
+    deferred::Panics,
     mailbox::{Mailbox, Message},
     pool::Pool,
     queue,
-    runtime::{Local, Panics},
+    runtime::Local,
     sync::UnsafeCell,
     tasks::{Links, Tasks},
 };

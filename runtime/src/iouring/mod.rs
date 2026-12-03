@@ -100,6 +100,7 @@
 //! ```
 
 mod deadlines;
+mod deferred;
 mod driver;
 mod idle;
 mod mailbox;

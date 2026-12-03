@@ -177,12 +177,12 @@
 //! thread-local destruction on dedicated threads can follow registration release.
 
 use super::{
+    deferred::{Deferred, Panic, Panics},
     driver::Driver,
     idle::Searcher,
     mailbox::{Mailbox, Message},
     park::Parker,
     pool::{MAX_WORKERS, Pool, Threads},
-    request::{RequestOutput, RetiredResources},
     slab::Id,
     sleep::{RESCUE_INTERVAL, Sleep, Timers},
     spinner::{Config as SpinnerConfig, Spinner},
@@ -216,14 +216,12 @@ use crate::{
 use commonware_macros::select;
 use commonware_parallel::{Rayon, rayon::ThreadPoolBuilder};
 use commonware_utils::{
-    channel::oneshot,
     sync::{Condvar, Mutex},
     sys_rng,
 };
 use governor::clock::{Clock as GClock, ReasonablyRealtime};
 use rand_core::{Rng, TryCryptoRng, TryRng};
 use std::{
-    any::Any,
     cell::RefCell,
     convert::Infallible,
     env,
@@ -1065,15 +1063,6 @@ impl crate::Storage for Context {
     }
 }
 
-/// Sync completion notification published outside Local.
-type Completion = (oneshot::Sender<Result<(), Error>>, Result<(), Error>);
-
-/// I/O result forwarded to another thread, including any returned buffers or descriptors.
-type OperationResult = (
-    oneshot::Sender<Result<RequestOutput, Error>>,
-    Result<RequestOutput, Error>,
-);
-
 /// Which work a worker thread runs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Role {
@@ -1452,76 +1441,6 @@ impl Drop for Scope {
     }
 }
 
-/// Panic payload reported after mandatory worker cleanup.
-pub type Panic = Box<dyn Any + Send + 'static>;
-
-/// Retain the first panic while allowing the remaining cleanup to run.
-///
-/// Later payloads are leaked because their destructors may panic. An unclaimed
-/// first payload is also leaked when this accumulator is dropped, including
-/// during an existing unwind.
-#[derive(Default)]
-pub struct Panics {
-    /// First failure, held until the worker can report it.
-    first: Option<Panic>,
-}
-
-impl Panics {
-    /// Run a task poll or destructor, returning `None` if it panics.
-    ///
-    /// Cancellation can destroy the user future during polling, so both paths need
-    /// this boundary. The caller must release worker borrows before invoking it.
-    pub fn contain<T>(f: impl FnOnce() -> T) -> Option<T> {
-        cfg_if::cfg_if! {
-            if #[cfg(feature = "loom")] {
-                // Loom reports a violation by panicking, and containing that
-                // panic would hide it, so loom builds let every panic through.
-                let result: std::thread::Result<T> = Ok(f());
-            } else {
-                let result = catch_unwind(AssertUnwindSafe(f));
-            }
-        }
-        match result {
-            Ok(output) => Some(output),
-            Err(panic) => {
-                // Payload destruction can also run user code. A secondary panic
-                // cannot escape this task boundary or replace a worker failure.
-                if let Err(secondary) = catch_unwind(AssertUnwindSafe(|| drop(panic))) {
-                    mem::forget(secondary);
-                }
-                None
-            }
-        }
-    }
-
-    /// Run a callback without letting its panic interrupt cleanup.
-    fn run(&mut self, f: impl FnOnce()) {
-        if let Err(panic) = catch_unwind(AssertUnwindSafe(f)) {
-            self.retain(panic);
-        }
-    }
-
-    /// Retain the first payload and leak any later ones.
-    fn retain(&mut self, panic: Panic) {
-        if self.first.is_none() {
-            self.first = Some(panic);
-        } else {
-            mem::forget(panic);
-        }
-    }
-
-    /// Take the retained panic.
-    fn take(&mut self) -> Option<Panic> {
-        self.first.take()
-    }
-}
-
-impl Drop for Panics {
-    fn drop(&mut self) {
-        mem::forget(self.first.take());
-    }
-}
-
 /// Abort if cleanup exits before kernel-visible resources can be released.
 /// Forget this guard only after all outstanding operations have retired.
 struct RetirementGuard;
@@ -1529,67 +1448,6 @@ struct RetirementGuard;
 impl Drop for RetirementGuard {
     fn drop(&mut self) {
         std::process::abort();
-    }
-}
-
-/// Callbacks and resources detached from Local before running user code.
-///
-/// A worker alternates two batches so callbacks can append to Local without
-/// borrowing the batch currently being drained. Each vector retains its capacity.
-#[derive(Default)]
-pub struct Deferred {
-    /// Notifications of I/O completion, timer expiry, or worker closure.
-    pub wakes: Vec<Waker>,
-    /// Wakers whose registrations were replaced or cancelled.
-    pub drops: Vec<Waker>,
-    /// Results whose observation has ended.
-    pub outputs: Vec<RequestOutput>,
-    /// Buffers and descriptors no longer used by the kernel.
-    pub resources: Vec<RetiredResources>,
-    /// Detached sync notifications without I/O output.
-    pub completions: Vec<Completion>,
-    /// Forwarded I/O output or worker-closure errors.
-    pub results: Vec<OperationResult>,
-}
-
-impl Deferred {
-    /// Whether the batch contains no callbacks or owners to release.
-    pub const fn is_empty(&self) -> bool {
-        self.wakes.is_empty()
-            && self.drops.is_empty()
-            && self.outputs.is_empty()
-            && self.resources.is_empty()
-            && self.completions.is_empty()
-            && self.results.is_empty()
-    }
-
-    /// Run each callback independently, retaining failures until cleanup finishes.
-    /// The caller must release all Local borrows before invoking this method.
-    fn run(&mut self, panics: &mut Panics) {
-        for waker in self.wakes.drain(..) {
-            panics.run(|| waker.wake());
-        }
-        for waker in self.drops.drain(..) {
-            panics.run(|| drop(waker));
-        }
-        for output in self.outputs.drain(..) {
-            panics.run(|| drop(output));
-        }
-        for resources in self.resources.drain(..) {
-            panics.run(|| drop(resources));
-        }
-
-        // Publish results after releasing the completed requests' owners.
-        for (sender, output) in self.completions.drain(..) {
-            panics.run(|| {
-                let _ = sender.send(output);
-            });
-        }
-        for (sender, output) in self.results.drain(..) {
-            panics.run(|| {
-                let _ = sender.send(output);
-            });
-        }
     }
 }
 
@@ -2264,7 +2122,7 @@ impl Worker {
         let _root = RootWaker::install(root_waker);
 
         loop {
-            if self.panics.first.is_some() {
+            if self.panics.failed() {
                 return None;
             }
 
@@ -2341,7 +2199,7 @@ impl Worker {
             // deciding whether kernel service can wait until parking. Reentrant
             // work remains visible to the complete readiness checks below.
             self.callbacks(searcher.as_mut());
-            if self.panics.first.is_some() {
+            if self.panics.failed() {
                 return None;
             }
 
@@ -2363,7 +2221,7 @@ impl Worker {
             // through them. The callback batch returns it before running.
             self.messages(&mailbox);
             self.callbacks(searcher.as_mut());
-            if self.panics.first.is_some() {
+            if self.panics.failed() {
                 return None;
             }
 

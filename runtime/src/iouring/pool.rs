@@ -155,11 +155,12 @@
 //! once the pool is joined. Only the first failure is delivered.
 
 use super::{
+    deferred::Panic,
     idle::Idle,
     mailbox::{Mailbox, Message},
     park::Parker,
     queue::{self, CAPACITY, Overflow, Push, STEALABLE},
-    runtime::{Panic, Role, Shared, Worker},
+    runtime::{Role, Shared, Worker},
     sleep::Timers,
     task::{Ready, Runnable},
 };
