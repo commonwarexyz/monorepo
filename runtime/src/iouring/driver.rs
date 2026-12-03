@@ -84,7 +84,7 @@ use super::{
     deferred::Deferred,
     park::{Parker, Unparker},
     request::{Request, RequestOutput},
-    sys::{CompletionQueue, IoUring, SqueueEntry, SqueueFlags, SubmissionQueue},
+    sys::{CompletionQueue, IoUring, SubmissionQueue},
     waiter::{
         CANCEL, CompletionOutcome, Observation, Observer, RESERVED_INDEX, RING_WAIT, UserData,
         WaiterId, Waiters,
@@ -93,6 +93,7 @@ use super::{
 };
 use crate::Error;
 use commonware_utils::{channel::oneshot, sync::OwnedAsyncMutexGuard};
+use control::Control;
 use futures::{Stream, future::BoxFuture, stream::FuturesUnordered};
 use std::{
     collections::VecDeque,
@@ -103,6 +104,8 @@ use std::{
     time::Instant,
 };
 use tracing::warn;
+
+mod control;
 
 // Slot indices become deadline wheel keys, so the index Waiters never
 // allocates must be the wheel's null link.
@@ -941,16 +944,7 @@ impl State {
                 continue;
             }
 
-            // Only the target's CQE can retire it, so a successful
-            // cancellation posts no CQE. The kernel still posts a failure.
-            let cancel = SqueueEntry::async_cancel(id.user_data())
-                .with_flags(SqueueFlags::SKIP_SUCCESS)
-                .with_user_data(CANCEL);
-
-            // SAFETY: AsyncCancel carries only the stable user_data identity.
-            // Its target's waiter retains every kernel-visible owner, and the
-            // loop checked SQ capacity before taking this queued identity.
-            unsafe { submission_queue.push(&cancel) };
+            Control::cancel(id).push(submission_queue);
         }
 
         !self.pending_cancels.is_empty()
@@ -1386,12 +1380,7 @@ pub mod tests {
 
         /// Fill the one-entry SQ with a control SQE, which carries no request.
         fn fill_with_control(&mut self) {
-            let nop = SqueueEntry::nop().with_user_data(CANCEL);
-
-            // SAFETY: Nop references no memory that the kernel could access.
-            unsafe {
-                self.driver.ring.submission().push(&nop);
-            }
+            Control::nop().push(&mut self.driver.ring.submission());
         }
 
         /// Park the driver as the worker would, against `seen`.
@@ -4021,10 +4010,7 @@ pub mod tests {
         // Return whether an unbounded park passed NO_IOWAIT. A NOP the park
         // submits ends its wait, so the check depends on no deadline.
         let no_iowait = |harness: &mut Harness| {
-            let nop = SqueueEntry::nop().with_user_data(CANCEL);
-
-            // SAFETY: A NOP references no memory.
-            unsafe { harness.driver.ring.submission().push(&nop) };
+            Control::nop().push(&mut harness.driver.ring.submission());
             assert!(harness.park(0, None).unwrap());
             let enter = last_enter().unwrap();
             assert_eq!(enter.min_complete, 1);
@@ -4365,9 +4351,7 @@ pub mod tests {
         // holds leaves a completion in the kernel's overflow list. Until then,
         // a flush only submits.
         for _ in 0..=cq_entries {
-            let nop = SqueueEntry::nop().with_user_data(CANCEL);
-            // SAFETY: A NOP references no memory.
-            unsafe { harness.driver.ring.submission().push(&nop) };
+            Control::nop().push(&mut harness.driver.ring.submission());
             Driver::enter(&mut harness.driver.ring, Enter::Flush).unwrap();
             assert!(!last_enter().unwrap().getevents);
         }
