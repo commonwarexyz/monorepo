@@ -6592,7 +6592,7 @@ mod tests {
                     states.push(ReplayState::<_, u64> {
                         blob,
                         replay: Blob::Writer(writer)
-                            .replay_from(0, NZUsize!(4096), ReadOptions::default())
+                            .replay_range(0..u64::MAX, NZUsize!(4096), ReadOptions::default())
                             .unwrap(),
                         budget,
                         pos: blob * 100,
