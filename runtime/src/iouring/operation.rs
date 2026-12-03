@@ -187,7 +187,7 @@ impl Future for Operation {
             Observation::Pending => (Poll::Pending, Some(waker)),
             Observation::Refresh => (Poll::Pending, driver.set_waker(id, waker)),
         };
-        local.deferred.drops.extend(unused);
+        local.deferred.extend_drops(unused);
         poll
     }
 }
