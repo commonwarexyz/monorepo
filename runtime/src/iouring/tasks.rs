@@ -24,7 +24,8 @@
 
 use super::{
     pool::Pool,
-    task::{Header, Task, UnsafeCell},
+    sync::UnsafeCell,
+    task::{Header, Task},
 };
 use commonware_utils::GOLDEN_RATIO;
 use crossbeam_utils::CachePadded;
