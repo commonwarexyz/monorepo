@@ -243,7 +243,8 @@
 //! output.
 
 use super::{
-    runtime::{Deferred, Local, MAX_TIMEOUT},
+    deferred::Deferred,
+    runtime::{Local, MAX_TIMEOUT},
     slab::{Id, Slab},
     task::{RootWaker, Task},
     wheel::{BUDGET, InstantExt as _, Wheel},

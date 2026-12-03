@@ -100,10 +100,12 @@
 //! ```
 
 mod deadlines;
+mod deferred;
 mod driver;
 mod idle;
 mod mailbox;
 pub(crate) mod operation;
+mod panics;
 mod park;
 mod pool;
 mod queue;
