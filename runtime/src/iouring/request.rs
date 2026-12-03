@@ -211,7 +211,7 @@ pub enum Request {
 
 impl Request {
     /// Return the deadline for this request, if any.
-    pub const fn deadline(&self) -> Option<Instant> {
+    pub(super) const fn deadline(&self) -> Option<Instant> {
         match self {
             Self::Send(r) => r.deadline,
             Self::Recv(r) => r.deadline,
@@ -225,12 +225,12 @@ impl Request {
     ///
     /// Storage mutations retain the same detached-work contract as blocking
     /// storage. Cancellation of reads and network requests stops follow-up SQEs.
-    pub const fn retains_on_orphan(&self) -> bool {
+    pub(super) const fn retains_on_orphan(&self) -> bool {
         matches!(self, Self::WriteAt(_) | Self::Sync(_) | Self::Resize(_))
     }
 
     /// Return whether this request reads, writes, syncs or resizes a file.
-    pub const fn is_storage(&self) -> bool {
+    pub(super) const fn is_storage(&self) -> bool {
         match self {
             Self::ReadAt(_) | Self::WriteAt(_) | Self::Sync(_) | Self::Resize(_) => true,
             Self::Send(_) | Self::Recv(_) | Self::Connect(_) | Self::Poll(_) => false,
@@ -238,7 +238,7 @@ impl Request {
     }
 
     /// Gate shared by every durability operation on this open.
-    pub fn durability(&self) -> Option<&Arc<AsyncMutex<()>>> {
+    pub(super) fn durability(&self) -> Option<&Arc<AsyncMutex<()>>> {
         match self {
             Self::Sync(r) => Some(r.file.gate()),
             Self::WriteAt(r) if r.state != WriteAtState::Writing => Some(r.file.gate()),
@@ -247,7 +247,7 @@ impl Request {
     }
 
     /// Resolve a durability request that needs no SQE, with its permit held.
-    pub fn prepare_durability(&self) -> Option<Result<(), Error>> {
+    pub(super) fn prepare_durability(&self) -> Option<Result<(), Error>> {
         match self {
             Self::Sync(r) => match r.file.needs_sync() {
                 Ok(true) => None,
@@ -298,7 +298,7 @@ impl Request {
     /// The driver calls this only when no operation SQE is in flight. Both
     /// returned values must leave the local borrow before they can be destroyed
     /// or delivered to an observer.
-    pub fn complete(self, result: Result<(), Error>) -> (RequestOutput, RetiredResources) {
+    pub(super) fn complete(self, result: Result<(), Error>) -> (RequestOutput, RetiredResources) {
         match self {
             Self::Send(r) => (
                 RequestOutput::Send(result),
@@ -415,7 +415,7 @@ pub enum RequestOutput {
 /// Owners detached at terminal completion.
 ///
 /// The driver drops them after releasing its local borrow.
-pub enum RetiredResources {
+pub(in crate::iouring) enum RetiredResources {
     /// Listener used by a readiness observation.
     Listener {
         /// Shared listener to release outside the worker borrow.
@@ -617,15 +617,15 @@ impl RecvRequest {
 /// the range.
 pub struct ReadAtRequest {
     /// Open whose file the current read SQE uses.
-    pub file: Arc<Shared>,
+    file: Arc<Shared>,
     /// Starting file offset for the logical read, or for the superset of a direct read.
-    pub offset: u64,
+    offset: u64,
     /// Bytes already read into `buf`.
-    pub read: usize,
+    read: usize,
     /// Fixed-length destination buffer owned by the request.
-    pub buf: IoBufMut,
+    buf: IoBufMut,
     /// Page-cache policy for this request.
-    pub cache: Cache,
+    cache: Cache,
     /// Direct descriptor and range position in `buf` while the request reads with direct I/O.
     direct: Option<Direct>,
 }
@@ -633,8 +633,9 @@ pub struct ReadAtRequest {
 /// Direct phase of a [ReadAtRequest].
 #[derive(Clone, Copy)]
 struct Direct {
-    /// The open's direct descriptor. The request retains the open, and the open sets the
-    /// descriptor at most once and never takes it, so the descriptor outlives the request.
+    /// The open's direct descriptor. The request retains the open, which never
+    /// removes the descriptor, so the descriptor stays valid until the request
+    /// is retired.
     fd: RawFd,
     /// Bytes of `buf` before the range.
     skip: usize,
@@ -655,15 +656,17 @@ impl ReadAtRequest {
         }
     }
 
-    /// Read the `len` bytes at physical `offset` through the open's direct descriptor `fd` into an
-    /// exact-size buffer that holds their [DIRECT_ALIGN]-aligned superset.
+    /// Build a direct read of the `len` bytes at physical `offset` into an exact-size buffer that
+    /// holds their [DIRECT_ALIGN]-aligned superset.
     ///
-    /// Returns `None` when the range is empty, its superset overflows or ends past the largest file
-    /// offset, or the superset's aligned buffer has no allocation layout.
-    pub fn direct(file: Arc<Shared>, fd: RawFd, offset: u64, len: usize) -> Option<Self> {
+    /// Returns `None` if the direct descriptor is not open, the range is empty, its superset
+    /// overflows or ends past the largest file offset, or its buffer has no allocation layout.
+    pub fn direct(file: Arc<Shared>, offset: u64, len: usize) -> Option<Self> {
         if len == 0 {
             return None;
         }
+
+        let fd = file.direct_file()?.as_raw_fd();
 
         // The superset spans the aligned blocks that hold the range and must end within the
         // largest file offset.
@@ -838,9 +841,17 @@ impl Cache {
     }
 }
 
+/// Durability requested for a positioned write.
+pub enum WriteIntent {
+    /// Write the bytes without syncing.
+    Plain,
+    /// Sync the file's data after writing all bytes.
+    Durable,
+}
+
 /// Progress and durability policy for one positioned write request.
 #[derive(Eq, PartialEq)]
-pub enum WriteAtState {
+enum WriteAtState {
     /// Submit plain writes with no data sync.
     Writing,
     /// Submit plain writes, then issue one whole-file data sync.
@@ -869,29 +880,34 @@ fn on_status_cqe(state: WaiterState, result: i32) -> Option<Result<(), Error>> {
 /// Logical positioned file write request and its in-loop state.
 pub struct WriteAtRequest {
     /// Open whose file the current write SQE uses.
-    pub file: Arc<Shared>,
+    file: Arc<Shared>,
     /// File offset for the next write SQE.
-    pub offset: u64,
+    offset: u64,
     /// Write cursor and buffers that still need to be written.
-    pub write: WriteBuffers,
+    write: WriteBuffers,
     /// Current write and durability phase.
-    pub state: WriteAtState,
+    state: WriteAtState,
     /// Page-cache policy for this request.
-    pub cache: Cache,
+    cache: Cache,
     /// Completed mutations that preceded this request, which its whole-file sync covers.
     seen: u64,
 }
 
 impl WriteAtRequest {
-    /// Record the mutation frontier the whole-file sync can cover before ring submission.
+    /// Build a write and snapshot the completed mutations that a durable
+    /// write's data sync can cover.
     pub fn new(
         file: Arc<Shared>,
         offset: u64,
         write: WriteBuffers,
-        state: WriteAtState,
+        intent: WriteIntent,
         cache: Cache,
     ) -> Self {
         let seen = file.begin_sync();
+        let state = match intent {
+            WriteIntent::Plain => WriteAtState::Writing,
+            WriteIntent::Durable => WriteAtState::WritingBeforeSync,
+        };
         Self {
             file,
             offset,
@@ -970,7 +986,7 @@ impl WriteAtRequest {
 /// Logical fsync request and its in-loop state.
 pub struct SyncRequest {
     /// Open whose file the fsync SQE uses.
-    pub file: Arc<Shared>,
+    file: Arc<Shared>,
     /// Completed mutations that preceded this request's construction.
     seen: u64,
 }
@@ -997,7 +1013,7 @@ impl SyncRequest {
 /// Logical file resize request and its in-loop state.
 pub struct ResizeRequest {
     /// Open whose file the ftruncate SQE uses.
-    pub file: Arc<Shared>,
+    file: Arc<Shared>,
     /// Physical length the file takes.
     len: u64,
 }
@@ -1107,6 +1123,13 @@ mod tests {
     /// Waiter state before any deadline or orphan cancellation.
     const ACTIVE: WaiterState = WaiterState::Active;
 
+    impl ReadAtRequest {
+        /// Return the destination address to check ownership across completion.
+        pub(in crate::iouring) const fn buffer_ptr(&mut self) -> *mut u8 {
+            self.buf.as_mut_ptr()
+        }
+    }
+
     /// Create a socket owner for SQE construction without submitting kernel I/O.
     fn make_socket_fd() -> Arc<OwnedFd> {
         let (left, _right) = UnixStream::pair().expect("failed to create unix socket pair");
@@ -1156,13 +1179,14 @@ mod tests {
         ReadAtRequest::new(file, 0, IoBufMut::zeroed(5), cache)
     }
 
-    /// Create a five-byte positioned write with no durability requirement.
-    fn make_write_request(file: Arc<Shared>, cache: Cache) -> WriteAtRequest {
+    /// Create a five-byte positioned write with the given durability and cache
+    /// policy.
+    fn make_write_request(file: Arc<Shared>, intent: WriteIntent, cache: Cache) -> WriteAtRequest {
         WriteAtRequest::new(
             file,
             0,
             IoBufs::from(IoBuf::from(b"hello")).into(),
-            WriteAtState::Writing,
+            intent,
             cache,
         )
     }
@@ -1192,18 +1216,18 @@ mod tests {
         output
     }
 
-    /// Create a simulated open with its direct descriptor set, and return both.
-    fn make_direct_file() -> (Arc<Shared>, RawFd) {
+    /// Create a simulated open with its direct descriptor set.
+    fn make_direct_file() -> Arc<Shared> {
         let file = make_file();
         let (direct, _peer) = UnixStream::pair().expect("failed to create unix socket pair");
-        let fd = file.set_direct(File::from(OwnedFd::from(direct)));
-        (file, fd)
+        file.set_direct(File::from(OwnedFd::from(direct)));
+        file
     }
 
     /// Create a direct read of the 4096 bytes at physical offset 4196. Its aligned superset is the
     /// 8192 bytes at offset 4096.
-    fn make_direct_request(file: Arc<Shared>, fd: RawFd) -> ReadAtRequest {
-        ReadAtRequest::direct(file, fd, 4196, 4096).unwrap()
+    fn make_direct_request(file: Arc<Shared>) -> ReadAtRequest {
+        ReadAtRequest::direct(file, 4196, 4096).unwrap()
     }
 
     /// Positioned read fields of an SQE: opcode, descriptor, offset, address, length and RWF
@@ -1488,7 +1512,11 @@ mod tests {
                     false,
                 ),
                 (
-                    Request::WriteAt(make_write_request(make_file(), Cache::Enabled)),
+                    Request::WriteAt(make_write_request(
+                        make_file(),
+                        WriteIntent::Plain,
+                        Cache::Enabled,
+                    )),
                     SqueueEntry::WRITE,
                     None,
                     true,
@@ -1712,7 +1740,7 @@ mod tests {
         assert_eq!(read.cache.rw_flag(&file), 0);
 
         // Capability loss is shared in both directions across sibling requests.
-        let mut sibling_write = make_write_request(file, Cache::Disabled);
+        let mut sibling_write = make_write_request(file, WriteIntent::Plain, Cache::Disabled);
         assert_eq!(read_fields(&sibling_write.build_sqe()).5, 0);
 
         // A vectored write carries the hint as a single-buffer write does.
@@ -1722,14 +1750,14 @@ mod tests {
             make_file(),
             0,
             bufs.into(),
-            WriteAtState::Writing,
+            WriteIntent::Plain,
             Cache::Disabled,
         );
         let (opcode, _, _, _, _, flags) = read_fields(&vectored.build_sqe());
         assert_eq!((opcode, flags), (SqueueEntry::WRITEV, libc::RWF_DONTCACHE));
 
         let file = make_file();
-        let mut write = make_write_request(file.clone(), Cache::Disabled);
+        let mut write = make_write_request(file.clone(), WriteIntent::Plain, Cache::Disabled);
         assert_eq!(read_fields(&write.build_sqe()).5, libc::RWF_DONTCACHE);
         assert!(write.on_cqe(ACTIVE, -libc::EOPNOTSUPP).is_none());
         let mut sibling_read = make_read_request(file.clone(), Cache::Disabled);
@@ -1765,7 +1793,11 @@ mod tests {
     #[commonware_macros::test_group("miri")]
     #[test]
     fn test_direct_read_covers_the_aligned_superset() {
-        let (file, fd) = make_direct_file();
+        // The caller must have opened the direct descriptor first.
+        assert!(ReadAtRequest::direct(make_file(), 4096, 10).is_none());
+
+        let file = make_direct_file();
+        let fd = file.direct_file().unwrap().as_raw_fd();
 
         // The superset of each (offset, len), as (offset, skip, length). The last ends at the
         // largest aligned file offset.
@@ -1780,7 +1812,7 @@ mod tests {
         ] {
             // The request starts at the superset, in an exact-size aligned buffer, and records
             // where the range lies in it.
-            let mut read = ReadAtRequest::direct(file.clone(), fd, offset, len).unwrap();
+            let mut read = ReadAtRequest::direct(file.clone(), offset, len).unwrap();
             assert_eq!((read.offset, read.read), (aligned_offset, 0));
             assert_eq!(
                 (read.buf.len(), read.buf.capacity()),
@@ -1817,7 +1849,7 @@ mod tests {
             (top + DIRECT_ALIGN as u64, 1),
         ] {
             assert!(
-                ReadAtRequest::direct(file.clone(), fd, offset, len).is_none(),
+                ReadAtRequest::direct(file.clone(), offset, len).is_none(),
                 "{offset} {len}"
             );
         }
@@ -1834,12 +1866,12 @@ mod tests {
         // The kernel caps one read at i32::MAX rounded down to its page size, for 4, 16 and 64 KiB
         // pages. The superset's buffer stays demand-paged because simulated completions write
         // nothing.
-        let (file, fd) = make_direct_file();
+        let file = make_direct_file();
         for page in [4096usize, 16 << 10, 64 << 10] {
             let kernel_cap = i32::MAX as usize & !(page - 1);
             for skip in [0, 100] {
                 let len = DIRECT_CHUNK + 1 - skip;
-                let mut read = ReadAtRequest::direct(file.clone(), fd, skip as u64, len).unwrap();
+                let mut read = ReadAtRequest::direct(file.clone(), skip as u64, len).unwrap();
                 assert_eq!(read.buf.len(), DIRECT_CHUNK + DIRECT_ALIGN);
 
                 let mut chunks = 0;
@@ -1932,8 +1964,8 @@ mod tests {
             completions: &[i32],
             cancel_from: usize,
         ) -> (Served, Option<Vec<u8>>) {
-            let (file, fd) = make_direct_file();
-            let mut read = ReadAtRequest::direct(file.clone(), fd, offset, len).unwrap();
+            let file = make_direct_file();
+            let mut read = ReadAtRequest::direct(file.clone(), offset, len).unwrap();
             if let Some(seed) = seed {
                 // SAFETY: The buffer holds `buf.len()` bytes.
                 unsafe { std::ptr::write_bytes(read.buf.as_mut_ptr(), seed, read.buf.len()) };
@@ -2080,9 +2112,9 @@ mod tests {
 
         // A completion longer than its submission panics, both for the first chunk and after
         // aligned progress.
-        let (file, fd) = make_direct_file();
+        let file = make_direct_file();
         for (prefix, result) in [(0, 8193), (4096, 4097)] {
-            let mut read = make_direct_request(file.clone(), fd);
+            let mut read = make_direct_request(file.clone());
             if prefix > 0 {
                 assert!(read.on_cqe(ACTIVE, prefix).is_none());
             }
@@ -2096,9 +2128,9 @@ mod tests {
     #[commonware_macros::test_group("miri")]
     #[test]
     fn test_direct_fallback_rereads_the_range_and_keeps_buffered_progress() {
-        let (file, fd) = make_direct_file();
+        let file = make_direct_file();
         let buffered_fd = file.as_raw_fd();
-        let mut read = make_direct_request(file.clone(), fd);
+        let mut read = make_direct_request(file.clone());
         let base = read.buf.as_mut_ptr() as u64;
 
         // A direct prefix, then a rejected direct read, switches to a buffered read of the
@@ -2140,13 +2172,13 @@ mod tests {
         // Simulated CQEs advance cursors without reading the large payload.
         let len = u32::MAX as usize + 1;
         let buf = IoBuf::from(vec![0; len]);
-        for state in [WriteAtState::Writing, WriteAtState::WritingBeforeSync] {
-            let durable = state == WriteAtState::WritingBeforeSync;
+        for intent in [WriteIntent::Plain, WriteIntent::Durable] {
+            let durable = matches!(intent, WriteIntent::Durable);
             let mut write = WriteAtRequest::new(
                 make_file(),
                 17,
                 IoBufs::from(buf.clone()).into(),
-                state,
+                intent,
                 Cache::Enabled,
             );
 
@@ -2180,7 +2212,7 @@ mod tests {
 
     #[test]
     fn test_active_write_at_paths() {
-        let mut write = make_write_request(make_file(), Cache::Enabled);
+        let mut write = make_write_request(make_file(), WriteIntent::Plain, Cache::Enabled);
         assert_eq!(read_fields(&write.build_sqe()).5, 0);
         let mut request = Request::WriteAt(write);
         assert!(request.on_cqe(ACTIVE, -libc::EAGAIN).is_none());
@@ -2193,7 +2225,7 @@ mod tests {
         ));
 
         // The same completion path handles progress spanning several chunks.
-        let mut write = make_write_request(make_file(), Cache::Enabled);
+        let mut write = make_write_request(make_file(), WriteIntent::Plain, Cache::Enabled);
         let mut bufs = IoBufs::from(IoBuf::from(b"abc"));
         bufs.append(IoBuf::from(b"de"));
         write.write = bufs.into();
@@ -2205,7 +2237,11 @@ mod tests {
         ));
 
         for result in [0, -libc::EIO, -libc::ECANCELED] {
-            let request = Request::WriteAt(make_write_request(make_file(), Cache::Enabled));
+            let request = Request::WriteAt(make_write_request(
+                make_file(),
+                WriteIntent::Plain,
+                Cache::Enabled,
+            ));
             assert!(matches!(
                 complete(request, ACTIVE, result),
                 RequestOutput::WriteAt(Err(Error::WriteFailed))
@@ -2214,8 +2250,7 @@ mod tests {
 
         // A durable write that fails before its sync returns the kernel's error and poisons the
         // open under the name later durability requests report.
-        let mut write = make_write_request(make_file(), Cache::Enabled);
-        write.state = WriteAtState::WritingBeforeSync;
+        let write = make_write_request(make_file(), WriteIntent::Durable, Cache::Enabled);
         let file = write.file.clone();
         assert!(matches!(
             complete(Request::WriteAt(write), ACTIVE, -libc::EIO),
@@ -2233,8 +2268,7 @@ mod tests {
             (ACTIVE, 0),
             (WaiterState::CancelRequested, -libc::ECANCELED),
         ] {
-            let mut write = make_write_request(make_file(), Cache::Enabled);
-            write.state = WriteAtState::WritingBeforeSync;
+            let write = make_write_request(make_file(), WriteIntent::Durable, Cache::Enabled);
             let file = write.file.clone();
             assert!(matches!(
                 complete(Request::WriteAt(write), state, result),
@@ -2246,8 +2280,8 @@ mod tests {
 
         // A failed sync retains the kernel errno and poisons the open.
         for code in [libc::EINVAL, libc::ECANCELED] {
-            let mut write = make_write_request(make_file(), Cache::Enabled);
-            write.state = WriteAtState::Syncing;
+            let mut write = make_write_request(make_file(), WriteIntent::Durable, Cache::Enabled);
+            assert!(write.on_cqe(ACTIVE, 5).is_none());
             let file = write.file.clone();
             assert!(matches!(
                 complete(Request::WriteAt(write), ACTIVE, -code),
@@ -2269,7 +2303,7 @@ mod tests {
             make_file(),
             0,
             IoBufs::from(IoBuf::from(b"hello")).into(),
-            WriteAtState::WritingBeforeSync,
+            WriteIntent::Durable,
             Cache::Disabled,
         );
 
@@ -2358,7 +2392,7 @@ mod tests {
                             file.clone(),
                             0,
                             IoBufs::from(IoBuf::from(b"hello")).into(),
-                            WriteAtState::WritingBeforeSync,
+                            WriteIntent::Durable,
                             Cache::Enabled,
                         ))
                     } else {
@@ -2395,7 +2429,7 @@ mod tests {
                         file.clone(),
                         0,
                         IoBufs::from(IoBuf::from(b"hello")).into(),
-                        WriteAtState::WritingBeforeSync,
+                        WriteIntent::Durable,
                         Cache::Enabled,
                     ))
                 } else {
@@ -2486,7 +2520,11 @@ mod tests {
         assert_eq!(buf.capacity(), capacity);
         drop(retired);
 
-        let request = Request::WriteAt(make_write_request(make_file(), Cache::Enabled));
+        let request = Request::WriteAt(make_write_request(
+            make_file(),
+            WriteIntent::Plain,
+            Cache::Enabled,
+        ));
         let (output, retired) = request.complete(Err(Error::Timeout));
         assert!(matches!(
             output,
