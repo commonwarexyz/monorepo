@@ -378,9 +378,12 @@ where
         let strategy = self.strategy.clone();
         let mut actor = Box::new(self);
         spawn_cell!(actor.context, async move {
+            // Biased toward the actor, so ready mailbox work runs before queued serves.
             select! {
                 _ = actor.run(application, buffer, resolver) => {},
-                _ = finalized::run::<V, _, _>(server, strategy) => {},
+                _ = finalized::run::<V, _, _>(server, strategy) => {
+                    warn!("backfill server stopped while the actor was running");
+                },
             }
         })
     }

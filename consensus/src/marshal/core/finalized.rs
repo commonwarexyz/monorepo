@@ -41,6 +41,7 @@ use commonware_runtime::{
         metrics::{Counter, MetricsExt as _},
         traces::TracedExt as _,
     },
+    utils::reschedule,
 };
 use commonware_storage::archive::Identifier as ArchiveID;
 use commonware_utils::{
@@ -53,6 +54,9 @@ use tracing::{Instrument as _, Span, debug, debug_span, warn};
 
 /// A mutation panicked mid-write, destroying the stores.
 const POISONED: &str = "finalized stores poisoned";
+
+/// The largest capacity [mpsc::channel] accepts.
+const MAX_CAPACITY: usize = usize::MAX >> 3;
 
 /// A peer's request for a finalized block.
 struct Request {
@@ -532,8 +536,8 @@ where
     C: Certificates<BlockDigest = <V::Block as Digestible>::Digest, Commitment = V::Commitment>,
     B: Blocks<Block = V::StoredBlock>,
 {
-    let (submission_tx, submission_rx) = mpsc::channel(capacity.get());
-    let (local_tx, local_rx) = mpsc::channel(local_capacity.get());
+    let (submission_tx, submission_rx) = mpsc::channel(capacity.get().min(MAX_CAPACITY));
+    let (local_tx, local_rx) = mpsc::channel(local_capacity.get().min(MAX_CAPACITY));
     let inner = Arc::new(TracedAsyncRwLock::new(
         "marshal.finalized",
         Some((finalizations, blocks)),
@@ -626,7 +630,7 @@ pub(super) async fn run<V, C, B>(
             }
             // Let peer reads progress even if every local read is immediately ready.
             if !local_rx.is_empty() {
-                commonware_runtime::reschedule().await;
+                reschedule().await;
             }
         }
     };
@@ -635,6 +639,8 @@ pub(super) async fn run<V, C, B>(
         _ = async {
             while let Some(request) = submission_rx.recv().await {
                 serve::<V, _, _>(&reader, request, &metrics).await;
+                // A serve that never suspends must not delay the actor's next poll.
+                reschedule().await;
             }
         } => {},
     }
@@ -685,10 +691,18 @@ where
         let guard = reader.read().await;
         let (finalizations, blocks) = &*guard;
         // A block recovered by walking back has no certificate, so skip its read.
-        if matches!(finalizations.has(height).await, Ok(false)) {
-            metrics.missing.inc();
-            debug!(%height, "finalization missing on serve");
-            return;
+        match finalizations.has(height).await {
+            Ok(true) => {}
+            Ok(false) => {
+                metrics.missing.inc();
+                debug!(%height, "finalization missing on serve");
+                return;
+            }
+            Err(err) => {
+                metrics.failed.inc();
+                warn!(%height, ?err, "failed to read finalization");
+                return;
+            }
         }
         futures::join!(
             finalizations.get(ArchiveID::Index(height.get())),
@@ -696,36 +710,35 @@ where
         )
     };
 
-    let finalization = match finalization {
-        Ok(Some(finalization)) => finalization,
-        Ok(None) => {
-            metrics.missing.inc();
-            debug!(%height, "finalization missing on serve");
-            return;
-        }
-        Err(err) => {
+    // A read error takes precedence over a miss so it is never counted as one.
+    let (finalization, stored) = match (finalization, block) {
+        (Ok(Some(finalization)), Ok(Some(stored))) => (finalization, stored),
+        (Err(err), _) => {
             metrics.failed.inc();
             warn!(%height, ?err, "failed to read finalization");
             return;
         }
-    };
-    let block = match block {
-        // The block at a height is stored under the digest its finalization commits to.
-        Ok(Some(stored)) => V::restore(
-            stored,
-            V::commitment_to_inner(finalization.proposal.payload),
-        ),
-        Ok(None) => {
-            metrics.missing.inc();
-            debug!(%height, "finalized block missing on serve");
-            return;
-        }
-        Err(err) => {
+        (_, Err(err)) => {
             metrics.failed.inc();
             warn!(%height, ?err, "failed to read finalized block");
             return;
         }
+        (Ok(None), _) => {
+            metrics.missing.inc();
+            debug!(%height, "finalization missing on serve");
+            return;
+        }
+        (_, Ok(None)) => {
+            metrics.missing.inc();
+            debug!(%height, "finalized block missing on serve");
+            return;
+        }
     };
+    // The block at a height is stored under the digest its finalization commits to.
+    let block = V::restore(
+        stored,
+        V::commitment_to_inner(finalization.proposal.payload),
+    );
 
     if response_tx.send_lossy((finalization, V::into_shared(block)).encode()) {
         metrics.served.inc();
