@@ -11648,9 +11648,10 @@ mod tests {
             StandardHarness::report_finalization(&mut mailbox, finalization2).await;
             wait_until(
                 &context,
-                // Liveness bound: the write and its dispatch reads interleave between
-                // serves, each of which costs READ_PACE (its two reads run joined).
-                READ_PACE * 8,
+                // Liveness bound: the write waits behind at most the serve in flight, and
+                // dispatch then reads the block. Each costs READ_PACE. The flood alone takes
+                // READ_PACE * 4, so a write that waited for all of it would miss this bound.
+                READ_PACE * 3,
                 "height 2 dispatched during the flood",
                 || application.blocks().contains_key(&Height::new(2)),
             )
