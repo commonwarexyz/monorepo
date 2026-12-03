@@ -15,9 +15,9 @@
 //! to [`Deferred`]. The worker invokes callbacks after releasing its local borrow.
 
 use super::{
+    deferred::Deferred,
     operation::Observation,
     request::{Request, RequestOutput},
-    runtime::Deferred,
     slab::{Id, Slab},
     sys::SqueueEntry,
 };

@@ -157,9 +157,10 @@
 use super::{
     idle::Idle,
     mailbox::{Mailbox, Message},
+    panics::Panic,
     park::Parker,
     queue::{self, CAPACITY, Overflow, Push, STEALABLE},
-    runtime::{Panic, Role, Shared, Worker},
+    runtime::{Role, Shared, Worker},
     sleep::Timers,
     task::{Ready, Runnable},
 };

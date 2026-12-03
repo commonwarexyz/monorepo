@@ -71,9 +71,10 @@
 
 use super::{
     mailbox::{Mailbox, Message},
+    panics::Panics,
     pool::Pool,
     queue,
-    runtime::{Local, Panics},
+    runtime::Local,
     sync::UnsafeCell,
     tasks::{Links, Tasks},
 };
