@@ -16,7 +16,6 @@
 
 use super::{
     deferred::Deferred,
-    operation::Observation,
     request::{Request, RequestOutput},
     slab::{Id, Slab},
     sys::SqueueEntry,
@@ -113,6 +112,16 @@ pub enum CompletionOutcome {
     Requeue(WaiterId),
     /// Terminal status the driver must pass to [`Waiters::finish`] for this ID.
     Complete(WaiterId, Result<(), Error>),
+}
+
+/// Inspection without cloning or invoking the observer's waker.
+pub enum Observation {
+    /// The request has completed and relinquished its output.
+    Ready(RequestOutput),
+    /// The installed waker already matches the current task.
+    Pending,
+    /// A new waker must be cloned outside the worker borrow.
+    Refresh,
 }
 
 /// Tracks logical requests and the state needed to complete them.

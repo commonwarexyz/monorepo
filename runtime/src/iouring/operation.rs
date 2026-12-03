@@ -18,7 +18,7 @@ use super::{
     mailbox::{Mailbox, Message},
     request::{Request, RequestOutput, SyncRequest},
     runtime::Local,
-    waiter::{Observer, WaiterId},
+    waiter::{Observation, Observer, WaiterId},
 };
 use crate::Error;
 use commonware_utils::channel::oneshot;
@@ -29,16 +29,6 @@ use std::{
     sync::{Arc, Weak},
     task::{Context, Poll},
 };
-
-/// Inspection without cloning or invoking the observer's waker.
-pub enum Observation {
-    /// The request has completed and relinquished its output.
-    Ready(RequestOutput),
-    /// The installed waker already matches the current task.
-    Pending,
-    /// A new waker must be cloned outside the worker borrow.
-    Refresh,
-}
 
 /// Ownership retained between polls.
 enum State {
