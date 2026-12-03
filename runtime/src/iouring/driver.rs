@@ -1159,7 +1159,7 @@ pub mod tests {
         state: &State,
         deferred: &Deferred,
     ) -> io::Result<()> {
-        if !deferred.resources.is_empty() && take_fault(ring, Fault::AfterCompletion) {
+        if !deferred.resources().is_empty() && take_fault(ring, Fault::AfterCompletion) {
             return Err(io::Error::other(
                 "injected service failure after completion",
             ));
@@ -1307,14 +1307,14 @@ pub mod tests {
 
         /// Collect deferred outputs and consume local results in wake order.
         fn collect(&mut self) {
-            for output in self.deferred.outputs.drain(..) {
+            for output in self.deferred.outputs_mut().drain(..) {
                 self.completed.push(Completed {
                     observer: TestObserver::Orphaned,
                     output,
                 });
             }
 
-            for waker in self.deferred.wakes.drain(..) {
+            for waker in self.deferred.wakes_mut().drain(..) {
                 // Match by observer identity to preserve completion order even
                 // when earlier requests have already vacated and reused slots.
                 let index = self
@@ -1334,7 +1334,7 @@ pub mod tests {
             }
 
             // Orphaned observers leave a waker to discard without consuming a result.
-            for waker in self.deferred.drops.drain(..) {
+            for waker in self.deferred.drops_mut().drain(..) {
                 if let Some(index) = self
                     .tracked
                     .iter()
@@ -1343,10 +1343,10 @@ pub mod tests {
                     self.tracked.swap_remove(index);
                 }
             }
-            self.deferred.resources.clear();
+            self.deferred.resources_mut().clear();
 
             // Let tests delay detached publication until after the driver drains.
-            for (sender, output) in self.deferred.completions.drain(..) {
+            for (sender, output) in self.deferred.completions_mut().drain(..) {
                 self.completed.push(Completed {
                     observer: TestObserver::DetachedSync(sender),
                     output: RequestOutput::Sync(output),
@@ -1414,7 +1414,7 @@ pub mod tests {
         /// Notify observers of closure without trying to consume retained results.
         fn close(&mut self) {
             self.driver.close(&mut self.deferred);
-            for waker in self.deferred.wakes.drain(..) {
+            for waker in self.deferred.wakes_mut().drain(..) {
                 waker.wake();
             }
             self.tracked.clear();
@@ -2744,10 +2744,10 @@ pub mod tests {
             assert!(Instant::now() < limit, "the buffered read must finish");
             harness.service();
         }
-        assert_eq!(harness.deferred.results.len(), 1);
+        assert_eq!(harness.deferred.results_mut().len(), 1);
 
         // Publishing the result delivers the range's bytes to the forwarded observer.
-        for (sender, output) in harness.deferred.results.drain(..) {
+        for (sender, output) in harness.deferred.results_mut().drain(..) {
             let _ = sender.send(output);
         }
         let Ok(Ok(RequestOutput::ReadAt(Ok(buf)))) = receiver.try_recv() else {
@@ -3732,8 +3732,8 @@ pub mod tests {
             .handle_cqe(cqe.user_data(), cqe.result(), &mut deferred);
         driver.service(Instant::now(), true, &mut deferred).unwrap();
         assert!(driver.is_empty());
-        assert_eq!(deferred.completions.len(), 1);
-        let (sender, result) = deferred.completions.pop().unwrap();
+        assert_eq!(deferred.completions_mut().len(), 1);
+        let (sender, result) = deferred.completions_mut().pop().unwrap();
         assert!(result.is_ok());
         assert!(sender.send(result).is_err());
         drop(deferred);
