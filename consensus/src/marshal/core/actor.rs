@@ -174,10 +174,16 @@ where
 {
     /// Create a new application actor.
     ///
-    /// Every record that `finalizations_by_height` and `finalized_blocks` serve must be durable
-    /// when they are passed in, so sync a store that has buffered writes first. The actor reads
-    /// the highest stored finalization when it starts and can deliver blocks at or below it
-    /// before it syncs either store.
+    /// Sync both stores before passing them in. When the actor starts, it trusts what they hold.
+    /// It takes the highest finalization in `finalizations_by_height` as the tip and can deliver
+    /// blocks up to it without syncing first, so a write that was never synced can be lost after
+    /// the application has already processed a block that relied on it.
+    ///
+    /// ```text
+    ///  caller   put finalization 9, no sync --> init
+    ///  actor    tip = 9 --> deliver block 9 --> application processes it
+    ///  crash    finalization 9 is lost, and block 9 was processed without one on disk
+    /// ```
     #[boxed]
     pub async fn init(
         context: E,
@@ -1912,8 +1918,8 @@ where
     /// still call [`Self::sync_finalized`] or [`Self::start_finalized_sync`]
     /// before yielding to the `select_loop!` so the freeze is released.
     ///
-    /// A block is also dispatched only once a finalization at or above its
-    /// height is durable. Dispatch stops at the highest stored finalization,
+    /// Dispatch also waits until a finalization at the block's height or
+    /// above is durable. Dispatch stops at the highest stored finalization,
     /// and when [`Self::store_finalization`] stores a higher one, it freezes
     /// dispatch above the previous one until a sync covers the write. At
     /// startup, [`Self::restore_finalization`] can store a cached
