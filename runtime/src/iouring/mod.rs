@@ -113,6 +113,7 @@ mod slab;
 mod sleep;
 pub(crate) mod sockaddr;
 mod spinner;
+mod sync;
 mod sys;
 mod task;
 mod tasks;
