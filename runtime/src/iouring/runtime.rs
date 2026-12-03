@@ -190,7 +190,7 @@ use super::{
     task::{AfterPoll, Ready, RootWaker, Runnable},
     tasks::Tasks,
     waiter::WaiterId,
-    wheel::BUDGET,
+    wheel::{BUDGET, MAX_TIMEOUT},
 };
 #[cfg(feature = "external")]
 use crate::Pacer;
@@ -276,10 +276,6 @@ const BATCH_SIZE: usize = 64;
 /// drains. A batch still ends earlier at [`BATCH_SIZE`] polls or an empty
 /// queue.
 const BACKLOG_SLICE: Duration = Duration::from_micros(50);
-
-/// Largest network timeout and sleep, 30 years of 365 days, which keeps every
-/// request and sleep deadline representable. A longer sleep is clamped to it.
-pub const MAX_TIMEOUT: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
 
 /// Pinned future polled as a dedicated worker's root, or the runner's service
 /// task before it becomes a [`Task`](super::task::Task).
