@@ -4,6 +4,7 @@ use crate::Clock;
 use commonware_utils::{DurationExt as _, SystemTimeExt as _, time::NANOS_PER_SEC};
 use std::{
     collections::HashMap,
+    fmt,
     future::pending,
     hash::Hash,
     num::NonZeroU32,
@@ -175,6 +176,8 @@ impl<C: Clock> RateLimiter<C> {
 
     /// Waits until one cell can be admitted and charges it.
     ///
+    /// This future is cancellation-safe: dropping it before it completes charges nothing.
+    ///
     /// A backward clock step between checking admission and registering the sleep can delay
     /// the wake. The limiter checks the quota again after waking.
     ///
@@ -191,6 +194,12 @@ impl<C: Clock> RateLimiter<C> {
     }
 }
 
+impl<C: Clock> fmt::Debug for RateLimiter<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RateLimiter").finish_non_exhaustive()
+    }
+}
+
 /// A rate limiter that tracks each key independently.
 ///
 /// Each new key gets its own allowance of [Quota::burst_size] cells. The refill and clock
@@ -204,6 +213,14 @@ pub struct KeyedRateLimiter<K, C: Clock> {
     /// Theoretical arrival time for each tracked key.
     /// A key without an entry has its full allowance.
     tats: HashMap<K, u128>,
+}
+
+impl<K, C: Clock> fmt::Debug for KeyedRateLimiter<K, C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeyedRateLimiter")
+            .field("keys", &self.tats.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<K: Hash + Eq + Clone, C: Clock> KeyedRateLimiter<K, C> {
@@ -234,7 +251,7 @@ impl<K: Hash + Eq + Clone, C: Clock> KeyedRateLimiter<K, C> {
 
     /// Returns what [KeyedRateLimiter::check_key] would return for `key` now, without charging.
     /// Records the clock reading so the next check measures elapsed time from this one.
-    pub fn check_key_available(&mut self, key: &K) -> Result<(), SystemTime> {
+    pub fn peek_key(&mut self, key: &K) -> Result<(), SystemTime> {
         let now = self.gcra.now();
         let tat = self.tats.get(key).copied().unwrap_or(0);
         match self.gcra.admit(tat, now) {
@@ -515,18 +532,18 @@ mod tests {
     }
 
     #[test]
-    fn test_keyed_available_does_not_charge() {
+    fn test_keyed_peek_does_not_charge() {
         let clock = ManualClock::new(START);
         let mut limiter = KeyedRateLimiter::new(Quota::per_second(NZU32!(1)), clock.clone());
-        limiter.check_key_available(&1u32).unwrap();
-        limiter.check_key_available(&1).unwrap();
+        limiter.peek_key(&1u32).unwrap();
+        limiter.peek_key(&1).unwrap();
         assert!(limiter.is_empty());
         limiter.check_key(&1).unwrap();
         let earliest = START + Duration::from_secs(1);
-        assert_eq!(limiter.check_key_available(&1), Err(earliest));
+        assert_eq!(limiter.peek_key(&1), Err(earliest));
         assert_eq!(limiter.check_key(&1), Err(earliest));
         clock.advance(Duration::from_secs(1));
-        limiter.check_key_available(&1).unwrap();
+        limiter.peek_key(&1).unwrap();
 
         // A cell that the peek reported stays available after a backward step.
         clock.rewind(Duration::from_secs(1));
