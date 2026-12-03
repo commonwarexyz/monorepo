@@ -82,11 +82,14 @@
 use super::{
     deadlines::Deadlines,
     deferred::Deferred,
-    park::{Parker, RING_WAIT_USER_DATA, Unparker},
+    park::{Parker, Unparker},
     request::{Request, RequestOutput},
     sys::{CompletionQueue, IoUring, SqueueEntry, SqueueFlags, SubmissionQueue},
-    waiter::{CompletionOutcome, Observation, Observer, UserData, WaiterId, Waiters},
-    wheel::BUDGET,
+    waiter::{
+        CANCEL, CompletionOutcome, Observation, Observer, RESERVED_INDEX, RING_WAIT, UserData,
+        WaiterId, Waiters,
+    },
+    wheel::{self, BUDGET},
 };
 use crate::Error;
 use commonware_utils::{channel::oneshot, sync::OwnedAsyncMutexGuard};
@@ -101,11 +104,9 @@ use std::{
 };
 use tracing::warn;
 
-/// Shared user data of cancellation SQEs, which post CQEs only on failure.
-///
-/// Like the ring wait token, this uses the slot index reserved by
-/// [`Waiters::insert`].
-const CANCEL_USER_DATA: UserData = u32::MAX as UserData;
+// Slot indices become deadline wheel keys, so the index Waiters never allocates
+// must be the wheel's null link.
+const _: () = assert!(RESERVED_INDEX == wheel::NIL);
 
 /// Most SQ flushes one service turn performs, bounding the turn's staging work
 /// to this many full SQs while requests remain queued.
@@ -727,7 +728,7 @@ impl Drop for Driver {
         }
 
         loop {
-            let result = self.ring.register_sync_cancel(RING_WAIT_USER_DATA);
+            let result = self.ring.register_sync_cancel(RING_WAIT);
             #[cfg(test)]
             let result = tests::cancel_failure(&self.ring).map_or(result, Err);
             match result {
@@ -944,7 +945,7 @@ impl State {
             // cancellation posts no CQE. The kernel still posts a failure.
             let cancel = SqueueEntry::async_cancel(id.user_data())
                 .with_flags(SqueueFlags::SKIP_SUCCESS)
-                .with_user_data(CANCEL_USER_DATA);
+                .with_user_data(CANCEL);
 
             // SAFETY: AsyncCancel carries only the stable user_data identity.
             // Its target's waiter retains every kernel-visible owner, and the
@@ -991,7 +992,7 @@ impl State {
         // wake, a changed word, or cancellation ends the one-shot ring futex
         // wait, and the next blocking park queues another, even after
         // service's final reap.
-        if user_data == RING_WAIT_USER_DATA {
+        if user_data == RING_WAIT {
             // The kernel allocates the wait without blocking, so memory
             // pressure can fail it with ENOMEM. That ends the wait like the
             // others, and the next blocking park installs another. Anything
@@ -1010,7 +1011,7 @@ impl State {
         // Only the target operation's CQE can retire its resource owners.
         // SKIP_SUCCESS suppresses a successful cancellation's CQE, so this
         // token arrives only with a failure.
-        if user_data == CANCEL_USER_DATA {
+        if user_data == CANCEL {
             if result == -libc::EALREADY {
                 // Cancellation is no longer possible at this stage. The target
                 // operation CQE should follow shortly.
@@ -1385,7 +1386,7 @@ pub mod tests {
 
         /// Fill the one-entry SQ with a control SQE, which carries no request.
         fn fill_with_control(&mut self) {
-            let nop = SqueueEntry::nop().with_user_data(CANCEL_USER_DATA);
+            let nop = SqueueEntry::nop().with_user_data(CANCEL);
 
             // SAFETY: Nop references no memory that the kernel could access.
             unsafe {
@@ -1407,7 +1408,7 @@ pub mod tests {
                 .completion()
                 .next()
                 .expect("missing ring wait CQE");
-            assert_eq!(cqe.user_data(), RING_WAIT_USER_DATA);
+            assert_eq!(cqe.user_data(), RING_WAIT);
             self.driver
                 .state
                 .handle_cqe(cqe.user_data(), cqe.result(), &mut self.deferred);
@@ -2264,7 +2265,7 @@ pub mod tests {
             harness
                 .driver
                 .state
-                .handle_cqe(CANCEL_USER_DATA, result, &mut harness.deferred);
+                .handle_cqe(CANCEL, result, &mut harness.deferred);
 
             assert_eq!(harness.driver.state.waiters.in_flight(), 1);
             assert!(harness.driver.state.waiters.is_pending(id));
@@ -2288,7 +2289,7 @@ pub mod tests {
         harness
             .driver
             .state
-            .handle_cqe(CANCEL_USER_DATA, -libc::ENOENT, &mut harness.deferred);
+            .handle_cqe(CANCEL, -libc::ENOENT, &mut harness.deferred);
         assert_eq!(harness.driver.state.waiters.in_flight(), 0);
 
         harness.collect();
@@ -2343,9 +2344,9 @@ pub mod tests {
     #[test]
     fn test_cancellation_cqe_invariants() {
         // Both control tokens use the index that Waiters refuses to allocate.
-        assert_ne!(CANCEL_USER_DATA, RING_WAIT_USER_DATA);
-        for token in [CANCEL_USER_DATA, RING_WAIT_USER_DATA] {
-            assert_eq!(token as u32, u32::MAX);
+        assert_ne!(CANCEL, RING_WAIT);
+        for token in [CANCEL, RING_WAIT] {
+            assert_eq!(token as u32, RESERVED_INDEX);
         }
 
         let mut harness = Harness::new(1);
@@ -2353,11 +2354,10 @@ pub mod tests {
         // EINVAL rejects the cancellation SQE itself, regardless of slot reuse.
         assert!(
             catch_unwind(AssertUnwindSafe(|| {
-                harness.driver.state.handle_cqe(
-                    CANCEL_USER_DATA,
-                    -libc::EINVAL,
-                    &mut harness.deferred,
-                );
+                harness
+                    .driver
+                    .state
+                    .handle_cqe(CANCEL, -libc::EINVAL, &mut harness.deferred);
             }))
             .is_err()
         );
@@ -2443,7 +2443,7 @@ pub mod tests {
                         .completion()
                         .map(|cqe| (cqe.user_data(), cqe.result()))
                         .collect();
-                    assert_eq!(cqes, [(CANCEL_USER_DATA, -libc::ENOENT)]);
+                    assert_eq!(cqes, [(CANCEL, -libc::ENOENT)]);
                 } else {
                     assert_eq!(harness.driver.ring.submission().len(), 1);
                 }
@@ -2633,7 +2633,7 @@ pub mod tests {
                     }
                     if cancel_failed {
                         harness.driver.state.handle_cqe(
-                            CANCEL_USER_DATA,
+                            CANCEL,
                             -libc::EALREADY,
                             &mut harness.deferred,
                         );
@@ -3216,7 +3216,7 @@ pub mod tests {
             harness
                 .driver
                 .state
-                .handle_cqe(RING_WAIT_USER_DATA, result, &mut harness.deferred);
+                .handle_cqe(RING_WAIT, result, &mut harness.deferred);
             assert!(harness.driver.state.ring_wait_needed, "result {result}");
         }
     }
@@ -3231,7 +3231,7 @@ pub mod tests {
         harness
             .driver
             .state
-            .handle_cqe(RING_WAIT_USER_DATA, -libc::EINVAL, &mut harness.deferred);
+            .handle_cqe(RING_WAIT, -libc::EINVAL, &mut harness.deferred);
     }
 
     /// Dropping a driver cancels its submitted ring wait, so no waiter remains
@@ -3737,7 +3737,7 @@ pub mod tests {
             .completion()
             .next()
             .expect("permit release did not wake the ring");
-        assert_eq!(cqe.user_data(), RING_WAIT_USER_DATA);
+        assert_eq!(cqe.user_data(), RING_WAIT);
         assert!(parker.moved(seen));
         driver
             .state
@@ -4021,7 +4021,7 @@ pub mod tests {
         // Return whether an unbounded park passed NO_IOWAIT. A NOP the park
         // submits ends its wait, so the check depends on no deadline.
         let no_iowait = |harness: &mut Harness| {
-            let nop = SqueueEntry::nop().with_user_data(CANCEL_USER_DATA);
+            let nop = SqueueEntry::nop().with_user_data(CANCEL);
 
             // SAFETY: A NOP references no memory.
             unsafe { harness.driver.ring.submission().push(&nop) };
@@ -4060,7 +4060,7 @@ pub mod tests {
         harness
             .driver
             .state
-            .handle_cqe(CANCEL_USER_DATA, -libc::EALREADY, &mut harness.deferred);
+            .handle_cqe(CANCEL, -libc::EALREADY, &mut harness.deferred);
         assert_eq!(harness.driver.state.waiters.storage_in_flight(), 1);
         assert!(!no_iowait(&mut harness));
 
@@ -4365,7 +4365,7 @@ pub mod tests {
         // holds leaves a completion in the kernel's overflow list. Until then,
         // a flush only submits.
         for _ in 0..=cq_entries {
-            let nop = SqueueEntry::nop().with_user_data(CANCEL_USER_DATA);
+            let nop = SqueueEntry::nop().with_user_data(CANCEL);
             // SAFETY: A NOP references no memory.
             unsafe { harness.driver.ring.submission().push(&nop) };
             Driver::enter(&mut harness.driver.ring, Enter::Flush).unwrap();
