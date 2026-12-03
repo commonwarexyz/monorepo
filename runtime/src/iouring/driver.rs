@@ -633,8 +633,28 @@ impl Driver {
         // inside a park armed with the same word and otherwise fails it with
         // EAGAIN.
         if self.state.ring_wait.needed() {
-            arm.install(&mut self.ring.submission());
-            self.state.ring_wait.needed = false;
+            #[cfg(not(feature = "loom"))]
+            {
+                let target = arm.ring_target();
+                let wait = super::sys::SqueueEntry::futex_wait(
+                    target.word(),
+                    target.expected(),
+                    target.bitset(),
+                    target.flags(),
+                )
+                .with_user_data(RING_WAIT);
+
+                // SAFETY: The entry unparks(parker) assertion and the arm from that
+                // parker establish that the SQE points at RingWait's word.
+                // RingWait retains its unparker. A transient enter can leave
+                // the SQE unsubmitted, so the word stays alive through later
+                // enters on this ring, which only this driver enters. The
+                // kernel reads the word while queuing the wait and then uses
+                // its futex key. Drop cancels the wait on this ring or leaks
+                // the keepalive before the ring drops.
+                unsafe { self.ring.submission().push(&wait) };
+            }
+            self.state.ring_wait.staged();
         }
 
         let iowait = self.state.waiters.storage_in_flight() != 0;
@@ -738,6 +758,12 @@ impl RingWait {
     #[inline]
     const fn needed(&self) -> bool {
         self.needed
+    }
+
+    /// Record that a wait is staged for the next enter.
+    #[inline]
+    const fn staged(&mut self) {
+        self.needed = false;
     }
 
     /// Record that the live wait ended and validate its completion.
@@ -3212,7 +3238,7 @@ pub mod tests {
     fn test_ring_wait_completion_results() {
         let mut harness = Harness::new(1);
         for result in [0, -libc::EAGAIN, -libc::ECANCELED, -libc::ENOMEM] {
-            harness.driver.state.ring_wait.needed = false;
+            harness.driver.state.ring_wait.staged();
             harness
                 .driver
                 .state
@@ -3227,7 +3253,7 @@ pub mod tests {
     #[should_panic(expected = "ring futex wait failed")]
     fn test_ring_wait_rejected_by_the_kernel_panics() {
         let mut harness = Harness::new(1);
-        harness.driver.state.ring_wait.needed = false;
+        harness.driver.state.ring_wait.staged();
         harness
             .driver
             .state
