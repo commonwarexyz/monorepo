@@ -191,11 +191,11 @@ where
 }
 
 impl<S: Signer, K: Kem, N: Array> crate::Handshake for Sake<S, K, N> {
-    type PublicKey = N;
+    type Name = N;
     type Suite = Suite<S::PublicKey>;
     type Error = Error;
 
-    fn public_key(&self) -> Self::PublicKey {
+    fn name(&self) -> Self::Name {
         self.name.clone()
     }
 
@@ -1234,7 +1234,7 @@ mod test {
             let listener_context = listener_handshake.handshake.clone().context(
                 &context,
                 NAMESPACE,
-                dialer_handshake.public_key(),
+                dialer_handshake.name(),
                 sake::Version::V1,
             );
             let (_, syn) = dial_start(context.child("dialer"), dialer_context);

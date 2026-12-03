@@ -339,8 +339,8 @@ impl Suite {
 type Used<U = Rollout> = Arc<
     Mutex<
         Vec<(
-            <U as Upgrader>::PublicKey,
-            <U as Upgrader>::PublicKey,
+            <U as Upgrader>::Name,
+            <U as Upgrader>::Name,
             <U as Upgrader>::Suite,
         )>,
     >,
@@ -351,8 +351,8 @@ type Used<U = Rollout> = Arc<
 type Closed<U = Rollout> = Arc<
     Mutex<
         Vec<(
-            <U as Upgrader>::PublicKey,
-            <U as Upgrader>::PublicKey,
+            <U as Upgrader>::Name,
+            <U as Upgrader>::Name,
             <U as Upgrader>::Suite,
             usize,
         )>,
@@ -362,18 +362,18 @@ type Closed<U = Rollout> = Arc<
 /// Sending half of a connection of upgrader `U` that records when it is dropped.
 struct Watched<U: Upgrader, T>
 where
-    U::PublicKey: Clone,
+    U::Name: Clone,
     U::Suite: Clone,
 {
     inner: T,
-    connection: (U::PublicKey, U::PublicKey, U::Suite),
+    connection: (U::Name, U::Name, U::Suite),
     used: Used<U>,
     closed: Closed<U>,
 }
 
 impl<U: Upgrader, T> Drop for Watched<U, T>
 where
-    U::PublicKey: Clone,
+    U::Name: Clone,
     U::Suite: Clone,
 {
     fn drop(&mut self) {
@@ -385,7 +385,7 @@ where
 
 impl<U: Upgrader, T: StreamSender> StreamSender for Watched<U, T>
 where
-    U::PublicKey: Clone + Send + Sync + 'static,
+    U::Name: Clone + Send + Sync + 'static,
     U::Suite: Clone + Send + Sync + 'static,
 {
     type Error = T::Error;
@@ -418,15 +418,11 @@ struct Recorded<U: Upgrader> {
 
 impl<U: Upgrader> Recorded<U>
 where
-    U::PublicKey: Clone,
+    U::Name: Clone,
     U::Suite: Clone,
 {
     /// Records the completed handshake of a connection and watches its sending half.
-    fn watch<T>(
-        &self,
-        connection: (U::PublicKey, U::PublicKey, U::Suite),
-        inner: T,
-    ) -> Watched<U, T> {
+    fn watch<T>(&self, connection: (U::Name, U::Name, U::Suite), inner: T) -> Watched<U, T> {
         self.used.lock().push(connection.clone());
         Watched {
             inner,
@@ -439,19 +435,19 @@ where
 
 impl<U: Upgrader> Upgrader for Recorded<U>
 where
-    U::PublicKey: Clone + Send + Sync + 'static,
+    U::Name: Clone + Send + Sync + 'static,
     U::Suite: Clone + Send + Sync + 'static,
 {
     const MAX_SIZE: u32 = U::MAX_SIZE;
 
-    type PublicKey = U::PublicKey;
+    type Name = U::Name;
     type Suite = U::Suite;
     type Error = U::Error;
     type Sender<I: Stream, O: Sink> = Watched<U, U::Sender<I, O>>;
     type Receiver<I: Stream, O: Sink> = U::Receiver<I, O>;
 
-    fn public_key(&self) -> U::PublicKey {
-        self.inner.public_key()
+    fn name(&self) -> U::Name {
+        self.inner.name()
     }
 
     async fn dial<C, I, O>(
@@ -459,7 +455,7 @@ where
         context: C,
         namespace: &[u8],
         max_message_size: u32,
-        peer: U::PublicKey,
+        peer: U::Name,
         suite: U::Suite,
         stream: I,
         sink: O,
@@ -469,7 +465,7 @@ where
         I: Stream,
         O: Sink,
     {
-        let local = self.inner.public_key();
+        let local = self.inner.name();
         let (sender, receiver) = self
             .inner
             .clone()
@@ -494,23 +490,15 @@ where
         bouncer: B,
         stream: I,
         sink: O,
-    ) -> Result<
-        (
-            U::PublicKey,
-            U::Suite,
-            Self::Sender<I, O>,
-            Self::Receiver<I, O>,
-        ),
-        U::Error,
-    >
+    ) -> Result<(U::Name, U::Suite, Self::Sender<I, O>, Self::Receiver<I, O>), U::Error>
     where
         C: Clock + CryptoRng,
         I: Stream,
         O: Sink,
-        B: FnOnce(U::PublicKey) -> F + Send,
+        B: FnOnce(U::Name) -> F + Send,
         F: Future<Output = Vec<U::Suite>> + Send,
     {
-        let local = self.inner.public_key();
+        let local = self.inner.name();
         let (peer, suite, sender, receiver) = self
             .inner
             .clone()
@@ -611,11 +599,11 @@ impl Agreed {
 }
 
 impl Handshake for Agreed {
-    type PublicKey = Name;
+    type Name = Name;
     type Suite = ();
     type Error = Error;
 
-    fn public_key(&self) -> Name {
+    fn name(&self) -> Name {
         self.name.clone()
     }
 
@@ -714,13 +702,13 @@ impl Rollout {
 impl Upgrader for Rollout {
     const MAX_SIZE: u32 = <Cups<Agreed, ChaCha20Poly1305> as Upgrader>::MAX_SIZE;
 
-    type PublicKey = Name;
+    type Name = Name;
     type Suite = Suite;
     type Error = Error;
     type Sender<I: Stream, O: Sink> = cups::Sender<ChaCha20Poly1305, O>;
     type Receiver<I: Stream, O: Sink> = cups::Receiver<ChaCha20Poly1305, I>;
 
-    fn public_key(&self) -> Name {
+    fn name(&self) -> Name {
         self.name.clone()
     }
 
@@ -969,7 +957,7 @@ fn port(set: u64, index: usize) -> u16 {
 }
 
 /// Handle that registers peer sets with a network on upgrader `U`.
-type OracleOf<U> = Oracle<<U as Upgrader>::PublicKey, <U as Upgrader>::Suite>;
+type OracleOf<U> = Oracle<<U as Upgrader>::Name, <U as Upgrader>::Suite>;
 
 /// Starts a `lookup` network on `upgrader` that broadcasts the current stage and records every
 /// delivery.
@@ -981,11 +969,11 @@ fn launch<U>(
 ) -> (OracleOf<U>, Vec<Handle<()>>)
 where
     U: Upgrader,
-    U::PublicKey: Array + Into<Name>,
+    U::Name: Array + Into<Name>,
     U::Suite: lookup::Suite,
 {
     // Start the network.
-    let name: Name = upgrader.public_key().into();
+    let name: Name = upgrader.name().into();
     let mut config = Config::local(
         upgrader,
         NAMESPACE,
@@ -1621,13 +1609,13 @@ fn stock_peer_changes_key_and_keeps_name() {
 /// in each direction.
 async fn handshake<D, L>(
     context: deterministic::Context,
-    (dialer, dialer_suite, listener_name): (D, D::Suite, D::PublicKey),
-    (listener, listener_suites, dialer_name): (L, Vec<L::Suite>, L::PublicKey),
+    (dialer, dialer_suite, listener_name): (D, D::Suite, D::Name),
+    (listener, listener_suites, dialer_name): (L, Vec<L::Suite>, L::Name),
 ) -> (bool, Option<L::Suite>)
 where
     D: Upgrader,
     L: Upgrader,
-    L::PublicKey: Debug + PartialEq + Send + 'static,
+    L::Name: Debug + PartialEq + Send + 'static,
     L::Suite: Send + 'static,
 {
     // Run both sides of the handshake.

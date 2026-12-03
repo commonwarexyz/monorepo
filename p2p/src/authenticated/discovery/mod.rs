@@ -295,10 +295,10 @@ pub use config::{Bootstrapper, Config};
 pub use network::Network;
 
 /// Authenticates connections under an identity that can also sign.
-pub trait Handshake: commonware_stream::Handshake<PublicKey: PublicKey> {
+pub trait Handshake: commonware_stream::Handshake<Name: PublicKey> {
     /// Signs a namespaced message with the identity returned by
-    /// [`public_key`](commonware_stream::Handshake::public_key).
-    fn sign(&self, namespace: &[u8], message: &[u8]) -> <Self::PublicKey as Verifier>::Signature;
+    /// [`name`](commonware_stream::Handshake::name).
+    fn sign(&self, namespace: &[u8], message: &[u8]) -> <Self::Name as Verifier>::Signature;
 }
 
 /// Gossip is verified under a peer's name, so the name must be the signer's public key.
@@ -309,17 +309,17 @@ impl<S: Signer, K: Kem> Handshake for Sake<S, K> {
 }
 
 /// Authenticates connections and signs discovery gossip under the same local identity.
-pub trait Upgrader: commonware_stream::Upgrader<PublicKey: PublicKey> {
+pub trait Upgrader: commonware_stream::Upgrader<Name: PublicKey> {
     /// Signs a namespaced message with the identity returned by
-    /// [`public_key`](commonware_stream::Upgrader::public_key).
-    fn sign(&self, namespace: &[u8], message: &[u8]) -> <Self::PublicKey as Verifier>::Signature;
+    /// [`name`](commonware_stream::Upgrader::name).
+    fn sign(&self, namespace: &[u8], message: &[u8]) -> <Self::Name as Verifier>::Signature;
 }
 
 impl<H: Handshake, C: Cipher> Upgrader for Cups<H, C>
 where
     H::Suite: Clone + PartialEq + Send,
 {
-    fn sign(&self, namespace: &[u8], message: &[u8]) -> <H::PublicKey as Verifier>::Signature {
+    fn sign(&self, namespace: &[u8], message: &[u8]) -> <H::Name as Verifier>::Signature {
         self.handshake.sign(namespace, message)
     }
 }

@@ -2408,7 +2408,7 @@ mod tests {
     impl<const MAX_SIZE: u32> Upgrader for TestHandshake<MAX_SIZE> {
         const MAX_SIZE: u32 = MAX_SIZE;
 
-        type PublicKey = ed25519::PublicKey;
+        type Name = ed25519::PublicKey;
         type Suite = ();
         type Error = TestHandshakeError;
         type Sender<I: Stream, O: Sink> =
@@ -2417,7 +2417,7 @@ mod tests {
             <SakeCups<ed25519::PrivateKey, ChaCha20Poly1305> as Upgrader>::Receiver<I, O>,
         >;
 
-        fn public_key(&self) -> Self::PublicKey {
+        fn name(&self) -> Self::Name {
             self.application_key.clone()
         }
 
@@ -2661,8 +2661,8 @@ mod tests {
         listener_handshake: TestHandshake,
         dialer_handshake: TestHandshake,
     ) -> Pair {
-        let listener_key = listener_handshake.public_key();
-        let dialer_key = dialer_handshake.public_key();
+        let listener_key = listener_handshake.name();
+        let dialer_key = dialer_handshake.name();
         let listener_address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base_port);
         let dialer_address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base_port + 1);
         let (mut listener_network, mut listener_oracle) = Network::new(
@@ -2890,9 +2890,9 @@ mod tests {
             .stall_next
             .store(true, Ordering::Relaxed);
 
-        let central_key = central_handshake.public_key();
-        let blocked_key = blocked_handshake.public_key();
-        let healthy_key = healthy_handshake.public_key();
+        let central_key = central_handshake.name();
+        let blocked_key = blocked_handshake.name();
+        let healthy_key = healthy_handshake.name();
         let central_address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5_300);
         let blocked_address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5_301);
         let healthy_address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5_302);

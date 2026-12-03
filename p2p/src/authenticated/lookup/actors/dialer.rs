@@ -31,7 +31,7 @@ type SupervisorMailbox<E, U> = Mailbox<
     spawner::Message<
         <U as Upgrader>::Sender<StreamOf<E>, SinkOf<E>>,
         <U as Upgrader>::Receiver<StreamOf<E>, SinkOf<E>>,
-        <U as Upgrader>::PublicKey,
+        <U as Upgrader>::Name,
     >,
 >;
 
@@ -59,12 +59,12 @@ pub struct Config<U: Upgrader> {
 /// Actor responsible for dialing peers and establishing outgoing connections.
 pub struct Actor<E: Spawner + Clock + Network + Resolver + Metrics, U: Upgrader>
 where
-    U::PublicKey: Array,
+    U::Name: Array,
 {
     context: ContextCell<E>,
 
     /// The list of peers to dial.
-    queue: Vec<U::PublicKey>,
+    queue: Vec<U::Name>,
 
     stream: Arc<StreamConfig<U>>,
     dial_timeout: Duration,
@@ -73,12 +73,12 @@ where
     allow_private_ips: bool,
 
     /// The number of dial attempts made to each peer.
-    attempts: CounterFamily<metrics::Peer<U::PublicKey>>,
+    attempts: CounterFamily<metrics::Peer<U::Name>>,
 }
 
 impl<E: Spawner + Clock + Network + Resolver + CryptoRng + Metrics, U: Upgrader> Actor<E, U>
 where
-    U::PublicKey: Array,
+    U::Name: Array,
     U::Suite: Suite,
 {
     pub fn new(context: E, cfg: Config<U>) -> Self {
@@ -98,7 +98,7 @@ where
     /// Dial a peer for which we have a reservation, under the suite registered for it.
     fn dial_peer(
         &mut self,
-        reservation: Reservation<U::PublicKey>,
+        reservation: Reservation<U::Name>,
         ingress: Ingress,
         suite: U::Suite,
         supervisor: &mut SupervisorMailbox<E, U>,
@@ -171,7 +171,7 @@ where
     /// Start the dialer actor.
     pub fn start(
         mut self,
-        tracker: tracker::Mailbox<U::PublicKey, U::Suite>,
+        tracker: tracker::Mailbox<U::Name, U::Suite>,
         supervisor: SupervisorMailbox<E, U>,
     ) -> Handle<()> {
         spawn_cell!(self.context, self.run(tracker, supervisor))
@@ -179,7 +179,7 @@ where
 
     async fn run(
         mut self,
-        tracker: tracker::Mailbox<U::PublicKey, U::Suite>,
+        tracker: tracker::Mailbox<U::Name, U::Suite>,
         mut supervisor: SupervisorMailbox<E, U>,
     ) {
         let mut dial_deadline = self.context.current();
