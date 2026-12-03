@@ -194,21 +194,6 @@ impl Layout {
         &data[self.key_span(data, at)]
     }
 
-    /// The smallest and largest key prefix (see [key_prefix]) among the records in `data`, whole
-    /// records, or `(u64::MAX, 0)` if it holds none.
-    fn prefixes(&self, data: &[u8]) -> (u64, u64) {
-        let (mut min, mut max) = (u64::MAX, 0);
-        let mut at = 0;
-        while at < data.len() {
-            let key = self.key_span(data, at);
-            at = key.end;
-            let prefix = key_prefix(&data[key]);
-            min = min.min(prefix);
-            max = max.max(prefix);
-        }
-        (min, max)
-    }
-
     /// The bytes of the leading records of `data`, whole records, that fit in `room` bytes.
     fn fitting(&self, data: &[u8], room: usize) -> usize {
         if data.len() <= room {
@@ -227,9 +212,11 @@ impl Layout {
 
 /// The first eight bytes of `key` as an integer that orders as they do, padded with zeros.
 fn key_prefix(key: &[u8]) -> u64 {
+    if let Some(first) = key.first_chunk() {
+        return u64::from_be_bytes(*first);
+    }
     let mut prefix = [0u8; 8];
-    let shared = key.len().min(prefix.len());
-    prefix[..shared].copy_from_slice(&key[..shared]);
+    prefix[..key.len()].copy_from_slice(key);
     u64::from_be_bytes(prefix)
 }
 
@@ -565,39 +552,60 @@ struct Bucket<R> {
     range: Option<R>,
 }
 
+/// The records a decoder gathers for one bucket before moving them into it.
+struct Stage {
+    records: Vec<u8>,
+    /// The smallest and largest key prefix (see [key_prefix]) among `records`, or
+    /// `(u64::MAX, 0)` if there are none.
+    prefixes: (u64, u64),
+}
+
+impl Stage {
+    /// An empty stage.
+    fn new() -> Self {
+        Self {
+            records: Vec::with_capacity(STAGE_BYTES),
+            prefixes: (u64::MAX, 0),
+        }
+    }
+
+    /// Add the record of an operation on `key` with tagged location `tagged`.
+    fn push(&mut self, layout: Layout, key: &[u8], tagged: Tagged) {
+        layout.encode(&mut self.records, key, tagged);
+        let prefix = key_prefix(key);
+        self.prefixes = (self.prefixes.0.min(prefix), self.prefixes.1.max(prefix));
+    }
+}
+
 /// The buckets of a build, shared by its tasks.
 struct Buckets<R> {
     layout: Layout,
     buckets: Vec<Mutex<Bucket<R>>>,
-    /// Sets of empty staging buffers, one buffer per bucket, that decoders pass between them.
-    spare: Mutex<Vec<Vec<Vec<u8>>>>,
+    /// Sets of empty stages, one stage per bucket, that decoders pass between them.
+    spare: Mutex<Vec<Vec<Stage>>>,
 }
 
 impl<R> Buckets<R> {
-    /// Take a set of empty staging buffers, one per bucket.
-    fn stage(&self) -> Vec<Vec<u8>> {
+    /// Take a set of empty stages, one per bucket.
+    fn stage(&self) -> Vec<Stage> {
         let spare = self.spare.lock().pop();
-        spare.unwrap_or_else(|| {
-            (0..self.buckets.len())
-                .map(|_| Vec::with_capacity(STAGE_BYTES))
-                .collect()
-        })
+        spare.unwrap_or_else(|| (0..self.buckets.len()).map(|_| Stage::new()).collect())
     }
 
-    /// Return a set of staging buffers, now empty, for another decoder to take.
-    fn unstage(&self, staged: Vec<Vec<u8>>) {
+    /// Return a set of stages, now empty, for another decoder to take.
+    fn unstage(&self, staged: Vec<Stage>) {
         self.spare.lock().push(staged);
     }
 
-    /// Move the records in `staged`, whole records, into `bucket`, leaving `staged` empty. As many
+    /// Move the records in `stage`, whole records, into `bucket`, leaving `stage` empty. As many
     /// leading records as fit whole fill the room left in the bucket's last block, and the rest
     /// start a new block.
-    fn append(&self, bucket: usize, staged: &mut Vec<u8>) {
-        let (min, max) = self.layout.prefixes(staged);
+    fn append(&self, bucket: usize, stage: &mut Stage) {
+        let (min, max) = core::mem::replace(&mut stage.prefixes, (u64::MAX, 0));
         let mut bucket = self.buckets[bucket].lock();
         let records = &mut bucket.records;
         records.prefixes = (records.prefixes.0.min(min), records.prefixes.1.max(max));
-        let mut rest = staged.as_slice();
+        let mut rest = stage.records.as_slice();
         if let Some(block) = records.blocks.last_mut() {
             let (fits, more) =
                 rest.split_at(self.layout.fitting(rest, block.capacity() - block.len()));
@@ -609,7 +617,7 @@ impl<R> Buckets<R> {
             block.extend_from_slice(rest);
             records.blocks.push(block);
         }
-        staged.clear();
+        stage.records.clear();
     }
 
     /// Take `bucket`'s partitions and its records. A bucket can be taken once.
@@ -776,16 +784,16 @@ where
             // The bytes a lookup probes the index with.
             let key: &[u8] = key.as_ref();
             let bucket = (layout.partition_of)(key) / layout.per_bucket;
-            let staged = &mut staged[bucket];
-            layout.encode(staged, key, layout.tag(loc, op.is_delete()));
-            if staged.len() >= STAGE_BYTES {
-                buckets.append(bucket, staged);
+            let stage = &mut staged[bucket];
+            stage.push(layout, key, layout.tag(loc, op.is_delete()));
+            if stage.records.len() >= STAGE_BYTES {
+                buckets.append(bucket, stage);
             }
         }
     }
-    for (bucket, staged) in staged.iter_mut().enumerate() {
-        if !staged.is_empty() {
-            buckets.append(bucket, staged);
+    for (bucket, stage) in staged.iter_mut().enumerate() {
+        if !stage.records.is_empty() {
+            buckets.append(bucket, stage);
         }
     }
     buckets.unstage(staged);
@@ -1627,6 +1635,19 @@ mod tests {
     }
 
     #[test]
+    fn test_key_prefix_pads_short_keys() {
+        // Keys of eight bytes or more and shorter keys padded with zeros give the same prefix as
+        // their first eight bytes would, so prefixes order as keys do.
+        let bytes: Vec<u8> = (1..=12).collect();
+        for len in 0..=bytes.len() {
+            let mut padded = [0u8; 8];
+            let shared = len.min(8);
+            padded[..shared].copy_from_slice(&bytes[..shared]);
+            assert_eq!(key_prefix(&bytes[..len]), u64::from_be_bytes(padded));
+        }
+    }
+
+    #[test]
     fn test_bucket_blocks_hold_whole_records() {
         // Appends fill the room left in a bucket's last block with as many leading records as fit
         // whole and start another block with the rest, and a batch larger than a block starts one
@@ -1650,16 +1671,17 @@ mod tests {
         let mut rng = test_rng();
         let (mut appended, mut prefixes) = (Vec::new(), (u64::MAX, 0));
         for records in [20, 30, 10, BLOCK_BYTES, 3, 1] {
-            let mut staged = Vec::new();
+            let mut stage = Stage::new();
             for _ in 0..records {
                 let key = vec![rng.random(); rng.random_range(0..12)];
-                layout.encode(&mut staged, &key, Tagged(rng.random_range(0..256)));
+                stage.push(layout, &key, Tagged(rng.random_range(0..256)));
                 let prefix = key_prefix(&key);
                 prefixes = (prefixes.0.min(prefix), prefixes.1.max(prefix));
             }
-            appended.extend_from_slice(&staged);
-            buckets.append(0, &mut staged);
-            assert!(staged.is_empty());
+            appended.extend_from_slice(&stage.records);
+            buckets.append(0, &mut stage);
+            assert!(stage.records.is_empty());
+            assert_eq!(stage.prefixes, (u64::MAX, 0));
         }
         let ((), records) = buckets.take(0);
         assert!(records.blocks.len() > 2);
