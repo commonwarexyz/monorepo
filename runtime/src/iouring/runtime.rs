@@ -2065,22 +2065,14 @@ impl Worker {
         }
 
         #[cfg(test)]
-        tests::at_park(
-            searcher.pool(),
-            searcher.index(),
-            tests::ParkPoint::BeforeIdle,
-        );
+        tests::at_park(tests::ParkPoint::BeforeIdle);
 
         if searcher.publish_and_look(self.local.borrow_mut().ready_mut()) {
             return true;
         }
 
         #[cfg(test)]
-        tests::at_park(
-            searcher.pool(),
-            searcher.index(),
-            tests::ParkPoint::BeforeWait,
-        );
+        tests::at_park(tests::ParkPoint::BeforeWait);
 
         false
     }
@@ -2112,7 +2104,7 @@ impl Worker {
         // A pool worker's part in searching and waking. Dropped on every
         // return and unwind of this loop, it withdraws a live idle publication
         // and returns a held search count before the caller destroys the root.
-        let mut searcher = index.map(|index| Searcher::new(&shared.pool, index));
+        let mut searcher = index.map(|index| shared.pool.searcher(index));
 
         // Calibrate with the spin's own condition: a spin ends once any
         // notification moves the worker's word.
@@ -2236,9 +2228,7 @@ impl Worker {
             }
 
             #[cfg(test)]
-            if let (Some(pool), Some(index)) = (pool, index) {
-                tests::at_park(pool, index, tests::ParkPoint::AfterMessages);
-            }
+            tests::at_park(tests::ParkPoint::AfterMessages);
 
             // Callbacks and messages can submit I/O or make tasks runnable, so
             // the pre-service idle decision alone is not enough to permit parking.
