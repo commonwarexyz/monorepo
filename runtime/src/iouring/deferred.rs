@@ -103,17 +103,17 @@ impl Drop for Panics {
 #[derive(Default)]
 pub struct Deferred {
     /// Notifications of I/O completion, timer expiry, or worker closure.
-    pub wakes: Vec<Waker>,
+    wakes: Vec<Waker>,
     /// Wakers whose registrations were replaced or cancelled.
-    pub drops: Vec<Waker>,
+    drops: Vec<Waker>,
     /// Results whose observation has ended.
-    pub outputs: Vec<RequestOutput>,
+    outputs: Vec<RequestOutput>,
     /// Buffers and descriptors no longer used by the kernel.
-    pub resources: Vec<RetiredResources>,
+    resources: Vec<RetiredResources>,
     /// Detached sync notifications without I/O output.
-    pub completions: Vec<Completion>,
+    completions: Vec<Completion>,
     /// Forwarded I/O output or worker-closure errors.
-    pub results: Vec<OperationResult>,
+    results: Vec<OperationResult>,
 }
 
 impl Deferred {
@@ -125,6 +125,61 @@ impl Deferred {
             && self.resources.is_empty()
             && self.completions.is_empty()
             && self.results.is_empty()
+    }
+
+    /// Defer the wake of `waker`.
+    #[inline]
+    pub fn push_wake(&mut self, waker: Waker) {
+        self.wakes.push(waker);
+    }
+
+    /// Defer the wakes of `wakers`.
+    #[inline]
+    pub fn extend_wakes(&mut self, wakers: impl IntoIterator<Item = Waker>) {
+        self.wakes.extend(wakers);
+    }
+
+    /// Defer the destruction of `waker`.
+    #[inline]
+    pub fn push_drop(&mut self, waker: Waker) {
+        self.drops.push(waker);
+    }
+
+    /// Defer the destruction of `wakers`.
+    #[inline]
+    pub fn extend_drops(&mut self, wakers: impl IntoIterator<Item = Waker>) {
+        self.drops.extend(wakers);
+    }
+
+    /// Reserve room for at least `additional` more deferred destructions of
+    /// wakers, so that deferring that many does not reallocate.
+    #[inline]
+    pub fn reserve_drops(&mut self, additional: usize) {
+        self.drops.reserve(additional);
+    }
+
+    /// Defer the destruction of `output`, whose observation has ended.
+    #[inline]
+    pub fn push_output(&mut self, output: RequestOutput) {
+        self.outputs.push(output);
+    }
+
+    /// Defer the destruction of `resources`, which the kernel no longer uses.
+    #[inline]
+    pub fn push_resources(&mut self, resources: RetiredResources) {
+        self.resources.push(resources);
+    }
+
+    /// Defer the publication of a detached sync's completion.
+    #[inline]
+    pub fn push_completion(&mut self, completion: Completion) {
+        self.completions.push(completion);
+    }
+
+    /// Defer the publication of a forwarded I/O result.
+    #[inline]
+    pub fn push_result(&mut self, result: OperationResult) {
+        self.results.push(result);
     }
 
     /// Run each callback independently, retaining failures until cleanup finishes.
@@ -153,6 +208,49 @@ impl Deferred {
             panics.run(|| {
                 let _ = sender.send(output);
             });
+        }
+    }
+}
+
+/// Lane accessors for tests that inspect a batch.
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    impl Deferred {
+        /// Deferred wakes.
+        pub const fn wakes_mut(&mut self) -> &mut Vec<Waker> {
+            &mut self.wakes
+        }
+
+        /// Deferred waker destructions.
+        pub const fn drops_mut(&mut self) -> &mut Vec<Waker> {
+            &mut self.drops
+        }
+
+        /// Deferred output destructions.
+        pub const fn outputs_mut(&mut self) -> &mut Vec<RequestOutput> {
+            &mut self.outputs
+        }
+
+        /// Deferred resource destructions, read through a shared batch.
+        pub const fn resources(&self) -> &[RetiredResources] {
+            self.resources.as_slice()
+        }
+
+        /// Deferred resource destructions.
+        pub const fn resources_mut(&mut self) -> &mut Vec<RetiredResources> {
+            &mut self.resources
+        }
+
+        /// Deferred sync completions.
+        pub const fn completions_mut(&mut self) -> &mut Vec<Completion> {
+            &mut self.completions
+        }
+
+        /// Deferred forwarded results.
+        pub const fn results_mut(&mut self) -> &mut Vec<OperationResult> {
+            &mut self.results
         }
     }
 }

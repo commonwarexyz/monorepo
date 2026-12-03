@@ -395,8 +395,9 @@ impl Registrations {
 /// within the critical section of the caller of [`Timers::end`], which holds
 /// the lock throughout.
 struct Ending<'a> {
-    /// Wakes of the ended registrations, run after the lock is released.
-    wakes: &'a mut Vec<Waker>,
+    /// Batch that receives the wakes of the ended registrations, run after the
+    /// lock is released.
+    deferred: &'a mut Deferred,
     /// Whether any registration ended.
     ended: bool,
 }
@@ -405,7 +406,7 @@ impl Ending<'_> {
     /// Record that a waiting registration ended, deferring the wake of
     /// `waker`, the one it stored.
     fn end(&mut self, waker: Waker) {
-        self.wakes.push(waker);
+        self.deferred.push_wake(waker);
         self.ended = true;
     }
 }
@@ -521,7 +522,7 @@ impl Timers {
         pass: impl FnOnce(&mut Registrations, &mut Ending<'_>),
     ) {
         let mut ending = Ending {
-            wakes: &mut deferred.wakes,
+            deferred,
             ended: false,
         };
 
@@ -715,7 +716,7 @@ impl Timers {
 
             // Each identity releases at most one waker, so no push under the
             // lock reallocates, and the reservation never exceeds one budget.
-            deferred.drops.reserve(dropped.len() - rest);
+            deferred.reserve_drops(dropped.len() - rest);
             let mut registrations = self.lock();
             let Registrations { entries, wheel, .. } = &mut *registrations;
 
@@ -724,7 +725,7 @@ impl Timers {
                 // later registration in its slot has another generation.
                 if let Some(waker) = entries.remove(id) {
                     wheel.remove(id.index);
-                    deferred.drops.push(waker);
+                    deferred.push_drop(waker);
                 }
             }
 
@@ -998,7 +999,7 @@ impl Sleeper {
 
         // A worker destroys it in its next callback batch, outside the access.
         if let Some(removed) = removed {
-            local.deferred.drops.push(removed);
+            local.deferred.push_drop(removed);
         }
 
         None
@@ -1017,7 +1018,7 @@ impl Sleeper {
         // callback batch, and a thread without one drops it after the access.
         let waker = Local::with_current(|local| match local {
             Some(local) => {
-                local.deferred.drops.push(waker);
+                local.deferred.push_drop(waker);
                 None
             }
             None => Some(waker),
@@ -1388,11 +1389,11 @@ pub mod tests {
 
     /// Run a callback batch as a worker would, outside the timers' lock.
     fn run(deferred: &mut Deferred) {
-        for waker in deferred.wakes.drain(..) {
+        for waker in deferred.wakes_mut().drain(..) {
             waker.wake();
         }
 
-        deferred.drops.clear();
+        deferred.drops_mut().clear();
     }
 
     /// A deadline one second after the timers' origin, in nanoseconds, which
@@ -2424,7 +2425,7 @@ mod loom_tests {
             }
         }
 
-        for waker in deferred.wakes.drain(..) {
+        for waker in deferred.wakes_mut().drain(..) {
             waker.wake();
         }
     }
