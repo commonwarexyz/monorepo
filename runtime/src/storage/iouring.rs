@@ -78,7 +78,7 @@ use crate::{
         operation::{self, Operation},
         request::{
             Cache, ReadAtRequest, Request, RequestOutput, ResizeRequest, SyncRequest,
-            WriteAtRequest, WriteAtState,
+            WriteAtRequest, WriteIntent,
         },
     },
 };
@@ -95,7 +95,6 @@ use std::{
     future::Future,
     io::{Error as IoError, ErrorKind},
     ops::RangeInclusive,
-    os::fd::{AsRawFd as _, RawFd},
     path::PathBuf,
     pin::Pin,
     sync::Arc,
@@ -412,38 +411,31 @@ impl Blob {
             .collect()
     }
 
-    /// Return the direct descriptor for an uncached read that has bytes to read, opening it on
-    /// first use.
+    /// Open the direct descriptor on first use for a nonempty uncached read.
     ///
-    /// `None` for any other read, when the filesystem rejected direct I/O for this open, or when
-    /// opening the descriptor failed.
-    fn direct_fd(&self, options: ReadOptions, reads_bytes: bool) -> Option<RawFd> {
-        (reads_bytes && options.contains(ReadOptions::DONT_CACHE))
-            .then(|| self.shared.open_direct())
-            .flatten()
-            .map(|direct| direct.as_raw_fd())
+    /// Returns whether this read can use the descriptor. Filesystem rejection or any other
+    /// failure to open the descriptor selects buffered I/O for this read.
+    fn prepare_direct_read(&self, options: ReadOptions, reads_bytes: bool) -> bool {
+        reads_bytes
+            && options.contains(ReadOptions::DONT_CACHE)
+            && self.shared.open_direct().is_some()
     }
 
     /// Register a read of the `len` bytes at physical `offset` on the current worker.
     ///
     /// An empty range succeeds without a request, because a read of no bytes completes with 0
-    /// and a read reports 0 as the end of the blob. Given the direct descriptor `fd`, a range
-    /// whose aligned superset is representable is read directly. Any other range is read
-    /// buffered into a new buffer, with the `RWF_DONTCACHE` hint when uncached and while the
-    /// open supports it.
-    fn register(
-        &self,
-        fd: Option<RawFd>,
-        offset: u64,
-        len: usize,
-        options: ReadOptions,
-    ) -> RangeRead {
+    /// and a read reports 0 as the end of the blob. When `direct` is set, a range with a
+    /// representable aligned superset uses the open's direct descriptor. Other ranges use a
+    /// buffered read into a new buffer, with the `RWF_DONTCACHE` hint when uncached and while
+    /// the open supports it.
+    fn register(&self, direct: bool, offset: u64, len: usize, options: ReadOptions) -> RangeRead {
         if len == 0 {
             return RangeRead::Ready(Some(Ok(IoBufsMut::default())));
         }
 
-        let request = fd
-            .and_then(|fd| ReadAtRequest::direct(self.shared.clone(), fd, offset, len))
+        let request = direct
+            .then(|| ReadAtRequest::direct(self.shared.clone(), offset, len))
+            .flatten()
             .unwrap_or_else(|| {
                 let (buf, _) = Self::read_buffers(IoBufMut::with_capacity(len).into(), len);
                 let cache = if options.contains(ReadOptions::DONT_CACHE) {
@@ -464,10 +456,10 @@ impl Blob {
     fn register_all(&self, ranges: &[(u64, usize)], options: ReadOptions) -> Vec<RangeRead> {
         // An uncached batch opens the direct descriptor at most once, and only when it has a
         // range to read.
-        let fd = self.direct_fd(options, ranges.iter().any(|&(_, len)| len > 0));
+        let direct = self.prepare_direct_read(options, ranges.iter().any(|&(_, len)| len > 0));
         ranges
             .iter()
-            .map(|&(offset, len)| self.register(fd, offset, len, options))
+            .map(|&(offset, len)| self.register(direct, offset, len, options))
             .collect()
     }
 }
@@ -508,8 +500,8 @@ impl crate::Blob for Blob {
         // The registered read's own buffer is returned, so an uncached direct read hands out its
         // aligned buffer narrowed to the range without a copy.
         let offset = self.physical_offset(offset, len)?;
-        let fd = self.direct_fd(options, len > 0);
-        self.register(fd, offset, len, options).await
+        let direct = self.prepare_direct_read(options, len > 0);
+        self.register(direct, offset, len, options).await
     }
 
     async fn read_at_buf(
@@ -535,8 +527,9 @@ impl crate::Blob for Blob {
         // into the caller's buffers. Any other read fills the caller's buffers through the open's
         // file, with the RWF_DONTCACHE hint when uncached.
         let direct = self
-            .direct_fd(options, true)
-            .and_then(|fd| ReadAtRequest::direct(self.shared.clone(), fd, offset, len));
+            .prepare_direct_read(options, true)
+            .then(|| ReadAtRequest::direct(self.shared.clone(), offset, len))
+            .flatten();
         let (request, original_bufs) = match direct {
             Some(request) => (request, Some(bufs)),
             None => {
@@ -640,10 +633,10 @@ impl crate::Blob for Blob {
         if sync && let Some(error) = self.shared.retained_failure() {
             return Err(error);
         }
-        let state = if sync {
-            WriteAtState::WritingBeforeSync
+        let intent = if sync {
+            WriteIntent::Durable
         } else {
-            WriteAtState::Writing
+            WriteIntent::Plain
         };
 
         // A plain write records its mutation before submission. The ring settles the debt at
@@ -656,7 +649,7 @@ impl crate::Blob for Blob {
             self.shared.clone(),
             offset,
             bufs.into(),
-            state,
+            intent,
             cache,
         )))
         .await
@@ -752,7 +745,7 @@ mod tests {
         ffi::OsString,
         io::IoSlice,
         os::{
-            fd::OwnedFd,
+            fd::{AsRawFd as _, OwnedFd},
             unix::{
                 ffi::OsStringExt,
                 fs::{FileExt as _, OpenOptionsExt as _},

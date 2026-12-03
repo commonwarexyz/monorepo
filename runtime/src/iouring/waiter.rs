@@ -570,7 +570,7 @@ pub mod tests {
         iouring::{
             request::{
                 Cache, ConnectRequest, PollRequest, ReadAtRequest, RecvRequest, ResizeRequest,
-                SendRequest, SyncRequest, WriteAtRequest, WriteAtState,
+                SendRequest, SyncRequest, WriteAtRequest, WriteIntent,
             },
             slab::tests::set_generation,
         },
@@ -690,7 +690,7 @@ pub mod tests {
             make_file(File::from(make_socket_fd())),
             0,
             IoBufs::from(IoBuf::from(b"hello")).into(),
-            WriteAtState::Writing,
+            WriteIntent::Plain,
             Cache::Enabled,
         ))
     }

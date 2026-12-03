@@ -22,7 +22,10 @@
 //! every later durability request and for the next open.
 //!
 //! The open also holds the lazily opened `O_DIRECT` descriptor and the flag
-//! that records whether the cache bypass hint is still worth submitting.
+//! that records whether the cache bypass hint is still worth submitting. The
+//! adapter opens the descriptor ([`Shared::open_direct`]), and a direct read
+//! takes it from the open that it retains ([`Shared::direct_file`]), so the
+//! descriptor outlives the read.
 //!
 //! This module imports nothing from `crate::iouring`, so the engine's
 //! requests use it without the engine and the storage adapter importing each
@@ -275,6 +278,11 @@ impl Shared {
     pub(super) fn open_direct(&self) -> Option<&File> {
         open_direct(&self.direct, &self.file)
     }
+
+    /// Return the direct descriptor if it is already open.
+    pub(crate) fn direct_file(&self) -> Option<&File> {
+        self.direct.get().and_then(Option::as_ref)
+    }
 }
 
 impl Deref for Shared {
@@ -288,7 +296,6 @@ impl Deref for Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::fd::{AsRawFd as _, RawFd};
 
     impl Shared {
         /// Retain a file and directory hold for requests issued outside any open.
@@ -340,19 +347,12 @@ mod tests {
             assert!(self.direct.set(result).is_ok());
         }
 
-        /// Use `file` as the direct descriptor, returning its raw descriptor.
-        pub(crate) fn set_direct(&self, file: File) -> RawFd {
-            let fd = file.as_raw_fd();
+        /// Use `file` as the direct descriptor.
+        pub(crate) fn set_direct(&self, file: File) {
             assert!(
                 self.direct.set(Some(file)).is_ok(),
                 "the direct descriptor must not be set yet"
             );
-            fd
-        }
-
-        /// Return the direct descriptor if it is open, without opening it.
-        pub(crate) fn direct_file(&self) -> Option<&File> {
-            self.direct.get().and_then(Option::as_ref)
         }
     }
 }
