@@ -117,7 +117,10 @@ pub(super) const MAX_FLUSHES: usize = 8;
 /// GETEVENTS enter that does not wait runs one pass, or two when it first
 /// submits every staged SQE. A batch of fewer completions suggests the pass
 /// finished its list, which assumes each item posts one CQE, as the task work
-/// of a cancelled or completed request does.
+/// of a cancelled or completed request does. Items that post none, such as
+/// wakeups that find no data and rearm their polls, can end a turn's drain
+/// early, and later turns run the rest. The kernel's TASKRUN flag would tell
+/// exactly, but reading it every turn cost measurable CPU.
 const TASK_WORK_BATCH: usize = 20;
 
 /// Ring and request state accessed exclusively by the owning worker.
@@ -662,8 +665,8 @@ impl Driver {
             // events, so the kernel moves its overflow backlog into the CQ.
             Enter::Flush => ring.submit(),
             // Submit the staged SQEs, then run a batch of deferred task work
-            // without waiting. The kernel skips the task work if it submits
-            // fewer SQEs than staged, and a later turn runs it.
+            // without waiting. If the kernel submits fewer SQEs than staged,
+            // the ring runs the task work in a second enter.
             Enter::TaskWork => ring.submit_and_get_events(),
             // Submit the staged SQEs, then sleep until a completion is posted
             // or the timeout passes.
@@ -2865,12 +2868,77 @@ pub mod tests {
     }
 
     #[test]
+    fn test_task_work_that_posts_no_completion_delays_the_drain() {
+        // Receives whose wakeups find no data rearm their polls without
+        // posting a CQE, yet each still counts against the kernel's batch of
+        // 20 task-work items per enter. Enough of them fill a whole batch.
+        const SPURIOUS: usize = 20;
+        const COUNT: usize = BUDGET as usize + 64;
+        let mut harness = Harness::new(512);
+
+        // Blocked receives on their own sockets. Keep a second handle on each
+        // spurious socket so the test can take its byte before the kernel.
+        let mut spurious = Vec::new();
+        for tag in 0..SPURIOUS {
+            let (socket, peer) = UnixStream::pair().unwrap();
+            let thief = socket.try_clone().unwrap();
+            harness.admit(recv(socket, 1, None), tag as u64);
+            spurious.push((thief, peer));
+        }
+
+        // Then more ready-to-be receives than one budget.
+        let mut peers = Vec::new();
+        for tag in SPURIOUS..SPURIOUS + COUNT {
+            let (socket, peer) = UnixStream::pair().unwrap();
+            harness.admit(recv(socket, 1, None), tag as u64);
+            peers.push(peer);
+        }
+
+        // Submit every receive.
+        while harness.driver.has_pending_submissions() {
+            harness.service();
+        }
+        assert_eq!(harness.driver.state.waiters.in_flight(), SPURIOUS + COUNT);
+
+        // Wake the spurious receives first, so their task work leads the
+        // kernel's list, and drain each byte before the receive can see it.
+        for (thief, peer) in &mut spurious {
+            peer.write_all(b"x").unwrap();
+            let mut byte = [0u8; 1];
+            std::io::Read::read_exact(thief, &mut byte).unwrap();
+        }
+
+        // Then make every other receive ready.
+        for peer in &mut peers {
+            peer.write_all(b"x").unwrap();
+        }
+
+        // The first enter of the next busy turn runs only the spurious task
+        // work and posts nothing, which ends that turn's drain.
+        harness.service();
+        assert_eq!(harness.driver.len(), SPURIOUS + COUNT);
+
+        // Later turns run the rest of the task work and retire every ready
+        // receive.
+        harness.until(COUNT);
+        assert_eq!(harness.driver.len(), SPURIOUS);
+
+        // Unblock the spurious receives so the driver can drain.
+        for (_, peer) in &mut spurious {
+            peer.write_all(b"x").unwrap();
+        }
+        harness.until(SPURIOUS + COUNT);
+
+        harness.drain();
+    }
+
+    #[test]
     fn test_service_drains_one_budget_of_task_work() {
         // More ready in-flight receives than one budget.
         const COUNT: usize = BUDGET as usize + 64;
 
         // A ring of size 8 has a CQ smaller than one kernel batch of task
-        // work, so its turns rely on the overflow flag to keep draining.
+        // work, so its completions also overflow while the turn drains.
         for size in [512, 8] {
             let mut harness = Harness::new(size);
 
