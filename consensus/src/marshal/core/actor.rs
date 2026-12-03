@@ -173,6 +173,11 @@ where
     A: Acknowledgement,
 {
     /// Create a new application actor.
+    ///
+    /// Every record that `finalizations_by_height` and `finalized_blocks` serve must be durable
+    /// when they are passed in, so sync a store that has buffered writes first. The actor reads
+    /// the highest stored finalization when it starts and can deliver blocks at or below it
+    /// before it syncs either store.
     #[boxed]
     pub async fn init(
         context: E,
