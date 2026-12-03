@@ -16,7 +16,7 @@
 //! never before it, and one expiry pass spends at most one [`BUDGET`] on
 //! firing and refiling slots.
 //!
-//! [`MAX_TIMEOUT`]: super::runtime::MAX_TIMEOUT
+//! [`MAX_TIMEOUT`]: super::wheel::MAX_TIMEOUT
 
 use super::wheel::{BUDGET, InstantExt as _, Wheel};
 use std::time::{Duration, Instant};

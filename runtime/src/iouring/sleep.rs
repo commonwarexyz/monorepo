@@ -244,10 +244,10 @@
 
 use super::{
     deferred::Deferred,
-    runtime::{Local, MAX_TIMEOUT},
+    runtime::Local,
     slab::{Id, Slab},
     task::{RootWaker, Task},
-    wheel::{BUDGET, InstantExt as _, Wheel},
+    wheel::{BUDGET, InstantExt as _, MAX_TIMEOUT, Wheel},
 };
 use crossbeam_utils::CachePadded;
 use std::{
