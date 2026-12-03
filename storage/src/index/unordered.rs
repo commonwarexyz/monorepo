@@ -390,7 +390,7 @@ mod tests {
                 );
             }
 
-            // An empty index loaded out of order takes the same path as one that holds entries.
+            // Loading an empty index out of order matches inserts.
             let mut loaded = Index::new(context.child("loaded_unordered"), OneCap);
             let mut inserted = Index::new(context.child("inserted_unordered"), OneCap);
             let entries: [(&[u8], u64); 5] = [

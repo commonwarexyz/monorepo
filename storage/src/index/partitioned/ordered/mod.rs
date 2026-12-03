@@ -56,7 +56,7 @@ use crate::{
 };
 use commonware_runtime::{
     Metrics,
-    telemetry::metrics::{Batched, Counter, Gauge, MetricsExt as _, raw},
+    telemetry::metrics::{Batched, Counter, Gauge, GaugeValue, MetricsExt as _, raw},
 };
 use commonware_utils::{NZU32, prefetch};
 use std::{
@@ -404,8 +404,8 @@ impl<T: Translator, V: Send + Sync, const P: usize, G: GaugeHandle, C: CounterHa
         }
         let items = keys.len();
         let distinct = self.partitions[i].fill(keys, vals);
-        self.keys.inc_by(distinct as i64);
-        self.items.inc_by(items as i64);
+        self.keys.inc_by(distinct as GaugeValue);
+        self.items.inc_by(items as GaugeValue);
         self.maybe_spill(i);
     }
 }
@@ -502,7 +502,11 @@ impl<T: Translator, V: Send + Sync, const P: usize> PartitionRange for RangeInde
         let (i, _) = partition_index_and_sub_key::<P>(first);
         self.index.load_slot(
             i - self.offset,
-            entries.map(|(key, value)| (partition_index_and_sub_key::<P>(key).1, value)),
+            entries.map(|(key, value)| {
+                let (partition, sub_key) = partition_index_and_sub_key::<P>(key);
+                debug_assert_eq!(partition, i);
+                (sub_key, value)
+            }),
         );
     }
 }
@@ -1247,6 +1251,7 @@ mod tests {
             assert_eq!(loaded.items(), inserted.items());
             assert_eq!(loaded.spilled_count(), inserted.spilled_count());
             assert_eq!(loaded.spilled_count(), 1);
+            assert_eq!(loaded.spills(), inserted.spills());
             for &(key, _) in loads.iter().copied().flatten() {
                 assert_eq!(
                     loaded.get(key).collect::<Vec<_>>(),

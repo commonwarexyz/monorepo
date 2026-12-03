@@ -100,8 +100,11 @@ impl<T: Translator, V: Send + Sync, const P: usize> PartitionRange for RangeInde
             return;
         };
         let (i, _) = partition_index_and_sub_key::<P>(first);
-        self.partitions[i - self.offset]
-            .load(entries.map(|(key, value)| (partition_index_and_sub_key::<P>(key).1, value)));
+        self.partitions[i - self.offset].load(entries.map(|(key, value)| {
+            let (partition, sub_key) = partition_index_and_sub_key::<P>(key);
+            debug_assert_eq!(partition, i);
+            (sub_key, value)
+        }));
     }
 }
 

@@ -39,8 +39,8 @@ pub trait EncodeSize {
     /// Returns the encoded size of this value (in bytes).
     fn encode_size(&self) -> usize;
 
-    /// Returns the encoded size (in bytes) that every value of this type has, or `None` if values
-    /// may differ. [FixedSize] types return `Some(SIZE)`.
+    /// Returns the encoded size (in bytes) that every value of this type has, or `None` if no
+    /// fixed size is known statically. [FixedSize] types return `Some(SIZE)`.
     #[inline]
     fn fixed_encode_size() -> Option<usize>
     where

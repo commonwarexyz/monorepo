@@ -19,7 +19,7 @@ use crate::{
         delete_known_loc,
         floor::{Action, Entry, Limits, Policy, Proportional, Walk},
         metrics::Metrics,
-        operation::{Committable as _, Key, Operation as _},
+        operation::{Committable as _, Key, Operation as _, assert_key_size},
         selection_error, update_known_loc, validate_initialization_bound,
         validate_initialization_commit,
         value::{VariableEncoding, VariableValue},
@@ -168,6 +168,7 @@ where
     ///
     /// If the same key is written multiple times within a batch, the last value wins.
     pub fn write(mut self, key: K, value: Option<V>) -> Self {
+        assert_key_size(&key);
         self.diff.insert(key, value);
         self
     }

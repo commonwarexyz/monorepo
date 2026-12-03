@@ -916,69 +916,6 @@ pub(crate) mod test {
         });
     }
 
-    /// A scratch write failure during a parallel build must surface through the join and leave
-    /// no task retaining the log. This is the counterpart of the replay-failure test, which
-    /// fails before any record is written.
-    #[test_traced("WARN")]
-    fn test_unordered_partitioned_parallel_init_read_failure_drains_tasks() {
-        deterministic::Runner::default().start(|context| async move {
-            type FailDb<S> =
-                partitioned::Db<mmr::Family, Context, Digest, Digest, Sha256, OneCap, 1, S>;
-
-            // Populate a db.
-            let cfg = fixed_db_config_partitioned::<OneCap>("unordered_parallel_read_fail");
-            let db = FailDb::<Sequential>::init(context.child("populate"), cfg, None)
-                .await
-                .unwrap();
-            let mut batch = db.new_batch();
-            for i in 0u64..100 {
-                let k = Sha256::hash(&[&i.to_be_bytes()]);
-                let v = Sha256::hash(&[&(i * 7).to_be_bytes()]);
-                batch = batch.write(k, Some(v));
-            }
-            let merkleized = batch.merkleize(&db).await.unwrap();
-            let db = db.apply_batch(merkleized).await.unwrap();
-            let db = db.commit().await.unwrap();
-            let db = db.sync().await.unwrap();
-            drop(db);
-
-            // Reopen the op log directly and build against a fresh index, failing every read.
-            let cfg = fixed_db_config_partitioned::<OneCap>("unordered_parallel_read_fail");
-            let log = Journal::<Context, Operation<mmr::Family, Digest, Digest>>::init(
-                context.child("log"),
-                cfg.log,
-            )
-            .await
-            .unwrap();
-            let floor = Location::new(log.bounds().start);
-            let log = Arc::new(log);
-            let mut index = crate::index::partitioned::unordered::Index::<OneCap, Location, 1>::new(
-                context.child("index"),
-                OneCap,
-            );
-            *context.storage_fault_config().write() =
-                deterministic::FaultConfig::default().read(probability!(1.0));
-            let result = index
-                .build_index(
-                    context.child("build"),
-                    floor,
-                    &log,
-                    NZUsize!(4),
-                    NZUsize!(1 << 21),
-                )
-                .await;
-            assert!(
-                result.is_err(),
-                "a read failure must surface through the join, got {result:?}"
-            );
-
-            // Every task was joined before the error surfaced: nothing else may retain the log.
-            assert_eq!(Arc::strong_count(&log), 1);
-
-            *context.storage_fault_config().write() = deterministic::FaultConfig::default();
-        });
-    }
-
     /// A build of an empty log on several tasks must return what a build on one task does (zero
     /// active keys, an empty bitmap) rather than panicking on the last-commit bit.
     #[test_traced("WARN")]

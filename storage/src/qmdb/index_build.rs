@@ -24,7 +24,7 @@ use crate::{
     translator::Translator,
 };
 use commonware_codec::{Encode, EncodeSize};
-use commonware_runtime::{Handle, ReadOptions, Spawner};
+use commonware_runtime::{Handle, ReadOptions, Spawner, reschedule};
 use commonware_utils::{
     bitmap::{Atomic, BitMap},
     sync::Mutex,
@@ -44,8 +44,9 @@ const DECODE_CHUNK: u64 = 1 << 17;
 #[cfg(test)]
 const DECODE_CHUNK: u64 = 64;
 
-/// Bytes of records per bucket in a build. A task sorts one bucket at a time, so this bounds the
-/// records a task holds while it sorts. Small in tests so ordinary logs fill several buckets.
+/// Target bytes of records per bucket in a build. A partitioned index splits into buckets of
+/// about this size, whereas an unpartitioned index sorts all records in one bucket. Small in
+/// tests so ordinary logs fill several buckets.
 #[cfg(not(test))]
 const BUCKET_BYTES: u64 = 128 << 20;
 #[cfg(test)]
@@ -281,14 +282,15 @@ struct Piece {
     block: usize,
     start: usize,
     end: usize,
+    count: usize,
 }
 
 /// Fill `records` with the newest record of each key among those that `pieces`, the pieces of one
 /// group, hold in `blocks`, in ascending key order.
 fn sort_group(blocks: &[Vec<u8>], pieces: &[Piece], layout: Layout, records: &mut Vec<Record>) {
     records.clear();
-    let bytes: usize = pieces.iter().map(|piece| piece.end - piece.start).sum();
-    records.reserve(bytes / layout.record_bytes + 1);
+    let count: usize = pieces.iter().map(|piece| piece.count).sum();
+    records.reserve(count);
     for piece in pieces {
         let block = &blocks[piece.block];
         let mut at = piece.start;
@@ -381,6 +383,8 @@ struct Sorter {
     chunks: Vec<u8>,
     /// Bytes gathered in each group's buffer.
     fill: Vec<usize>,
+    /// Records gathered in each group's buffer.
+    counts: Vec<usize>,
     /// The pieces of the bucket being sorted.
     pieces: Vec<Piece>,
     /// The kept records of the group being sorted (see [sort_group]).
@@ -400,6 +404,8 @@ impl Sorter {
         }
         self.fill.clear();
         self.fill.resize(count, 0);
+        self.counts.clear();
+        self.counts.resize(count, 0);
         self.pieces.clear();
         for (index, block) in blocks.iter_mut().enumerate() {
             // Records are read at `read` and written back at `write`. The bytes between them were
@@ -419,6 +425,7 @@ impl Sorter {
                         block: index,
                         start: write,
                         end: write + len,
+                        count: 1,
                     });
                     write += len;
                 } else {
@@ -429,6 +436,7 @@ impl Sorter {
                     self.chunks[group * CHUNK_BYTES + fill..][..len]
                         .copy_from_slice(&block[read..read + len]);
                     self.fill[group] = fill + len;
+                    self.counts[group] += 1;
                 }
                 read += len;
             }
@@ -445,12 +453,14 @@ impl Sorter {
     /// `write`, as a piece. Returns where the next piece starts.
     fn flush(&mut self, block: &mut [u8], index: usize, group: usize, write: usize) -> usize {
         let fill = core::mem::take(&mut self.fill[group]);
+        let count = core::mem::take(&mut self.counts[group]);
         block[write..write + fill].copy_from_slice(&self.chunks[group * CHUNK_BYTES..][..fill]);
         self.pieces.push(Piece {
             group,
             block: index,
             start: write,
             end: write + fill,
+            count,
         });
         write + fill
     }
@@ -793,6 +803,7 @@ where
                 continue;
             }
             let Some(key) = op.key() else { continue };
+            debug_assert_eq!(op.is_update(), !op.is_delete());
 
             // The bytes a lookup probes the index with.
             let key: &[u8] = key.as_ref();
@@ -940,10 +951,26 @@ where
     routed
 }
 
+/// Capacity (in bytes) of a bucket's first block: its share of `bytes` across `count` of
+/// `partitions` partitions plus a sixteenth for uneven shares, capped at [BUCKET_BYTES] plus the
+/// same sixteenth. Larger buckets grow in [BLOCK_BYTES] blocks, which bounds speculative
+/// reservations on commit-heavy or single-bucket builds and keeps block offsets within
+/// [Record::OFFSET_BITS].
+fn first_block_bytes(bytes: u64, count: usize, partitions: usize) -> usize {
+    let share = u128::from(bytes) * count as u128 / partitions as u128;
+    let cap = u128::from(BUCKET_BYTES) + u128::from(BUCKET_BYTES) / 16;
+    (share + share / 16).min(cap) as usize
+}
+
 /// Sort buckets claimed from `next` and insert their surviving keys, until no bucket is left.
-/// Sets the activity bit of every survivor in `active`, which is indexed from the floor. Returns
-/// the filled partitions and the number of keys in them.
-fn sort_and_load<F, R>(buckets: &Buckets<R>, next: &AtomicUsize, active: &Atomic) -> (Vec<R>, usize)
+/// Sets the activity bit of every survivor in `active`, which is indexed from the floor. Yields
+/// between buckets so an abort stops the sorter before it claims another one. Returns the filled
+/// partitions and the number of keys in them.
+async fn sort_and_load<F, R>(
+    buckets: &Buckets<R>,
+    next: &AtomicUsize,
+    active: &Atomic,
+) -> (Vec<R>, usize)
 where
     F: Family,
     R: PartitionRange<Value = Location<F>>,
@@ -961,6 +988,10 @@ where
         active_keys +=
             sorter.sort_bucket::<F, _>(&mut range, records, layout, |offset| active.set(offset));
         filled.push(range);
+        if bucket + 1 >= buckets.buckets.len() {
+            return (filled, active_keys);
+        }
+        reschedule().await;
     }
 }
 
@@ -1023,13 +1054,6 @@ where
     let per_bucket = partitions.div_ceil(buckets);
     let buckets = partitions.div_ceil(per_bucket);
 
-    // A bucket's first block is sized for its share of the records, plus a sixteenth for shares
-    // that vary a little. Room a block never fills is never touched.
-    let first_block = |count: usize| {
-        let share = u128::from(bytes) * count as u128 / partitions as u128;
-        (share + share / 16) as usize
-    };
-
     let shared = Arc::new(Buckets {
         layout: Layout {
             key_size,
@@ -1045,7 +1069,9 @@ where
                 let count = per_bucket.min(partitions - lo);
                 Mutex::new(Bucket {
                     records: Records {
-                        blocks: vec![Vec::with_capacity(first_block(count))],
+                        blocks: vec![Vec::with_capacity(first_block_bytes(
+                            bytes, count, partitions,
+                        ))],
                         ..Records::default()
                     },
                     range: Some(index.new_range(lo, count)),
@@ -1083,11 +1109,12 @@ where
     let active = Arc::new(Atomic::zeroes(ops));
     let sorters = tasks.min(buckets);
     let next = Arc::new(AtomicUsize::new(0));
-    let filled = if sorters <= 1 {
-        vec![sort_and_load::<F, _>(&shared, &next, &active)]
+    let filled = if tasks <= 1 {
+        vec![sort_and_load::<F, _>(&shared, &next, &active).await]
     } else {
         // A sorter fills the partitions of the buckets it claims, so the order the sorters
-        // finish in does not matter.
+        // finish in does not matter. Even a single bucket runs on a dedicated task when
+        // concurrency is above 1 so sorting does not block the caller's executor worker.
         let running = Tasks(FuturesUnordered::new());
         for sorter in 0..sorters {
             let next = next.clone();
@@ -1098,7 +1125,7 @@ where
                 .with_attribute("sorter", sorter)
                 .dedicated()
                 .spawn(move |_| async move {
-                    Ok::<_, Error<F>>(sort_and_load::<F, _>(&shared, &next, &active))
+                    Ok::<_, Error<F>>(sort_and_load::<F, _>(&shared, &next, &active).await)
                 });
             running.0.push(handle);
         }
@@ -1109,12 +1136,12 @@ where
         .into_bitmap();
 
     // Install each bucket's partitions into the index and fold its active-key count in.
-    let mut total_items = 0;
+    let mut active_keys = 0;
     for (ranges, keys) in filled {
         for range in ranges {
             index.install_range(range);
         }
-        total_items += keys;
+        active_keys += keys;
     }
 
     // The last operation is the final commit (a log always ends with one), which stays active.
@@ -1125,7 +1152,7 @@ where
         active.set(last_commit - floor, true);
     }
 
-    Ok((total_items, active))
+    Ok((active_keys, active))
 }
 
 /// Configures index rebuilding during QMDB initialization.
@@ -1252,7 +1279,7 @@ mod tests {
         translator::{EightCap, OneCap},
     };
     use commonware_runtime::{
-        Clock as _, Error as RuntimeError, Runner as _, Supervisor as _, deterministic, reschedule,
+        Clock as _, Error as RuntimeError, Runner as _, Supervisor as _, deterministic,
     };
     use commonware_utils::{NZUsize, TestRng, sequence::FixedBytes, test_rng};
     use core::{ops::Range, time::Duration};
@@ -1466,6 +1493,7 @@ mod tests {
     async fn check_build<I, K: Key>(
         context: deterministic::Context,
         mut index: I,
+        mut reference: I,
         log: Vec<TestOp<K>>,
         floor: u64,
         tasks: usize,
@@ -1518,12 +1546,18 @@ mod tests {
         assert_eq!(active_keys, expected.len());
         assert_eq!(index.items(), expected.len());
         for (key, loc) in &expected {
+            reference.insert(key.as_ref(), Location::new(*loc));
             assert!(index.get(key.as_ref()).any(|found| **found == *loc));
         }
+        assert_eq!(index.keys(), reference.keys());
 
         // The current operation of every active key is active, and so is the last commit.
         let mut ones: Vec<u64> = expected.values().map(|loc| loc - floor).collect();
-        ones.push(end - 1 - floor);
+        if let Some(last) = end.checked_sub(1)
+            && last >= floor
+        {
+            ones.push(last - floor);
+        }
         ones.sort_unstable();
         assert_eq!(active.len(), end - floor);
         assert_eq!(
@@ -1549,6 +1583,10 @@ mod tests {
                     check_build(
                         context.child("unordered_one"),
                         partitioned::unordered::Index::<_, _, 1>::new(context.child("a"), OneCap),
+                        partitioned::unordered::Index::<_, _, 1>::new(
+                            context.child("ref_a"),
+                            OneCap,
+                        ),
                         log.clone(),
                         floor,
                         tasks,
@@ -1558,6 +1596,10 @@ mod tests {
                     check_build(
                         context.child("unordered_eight"),
                         partitioned::unordered::Index::<_, _, 1>::new(context.child("b"), EightCap),
+                        partitioned::unordered::Index::<_, _, 1>::new(
+                            context.child("ref_b"),
+                            EightCap,
+                        ),
                         log.clone(),
                         floor,
                         tasks,
@@ -1567,6 +1609,7 @@ mod tests {
                     check_build(
                         context.child("ordered_one"),
                         partitioned::ordered::Index::<_, _, 1>::new(context.child("c"), OneCap),
+                        partitioned::ordered::Index::<_, _, 1>::new(context.child("ref_c"), OneCap),
                         log.clone(),
                         floor,
                         tasks,
@@ -1576,6 +1619,10 @@ mod tests {
                     check_build(
                         context.child("ordered_eight"),
                         partitioned::ordered::Index::<_, _, 2>::new(context.child("d"), EightCap),
+                        partitioned::ordered::Index::<_, _, 2>::new(
+                            context.child("ref_d"),
+                            EightCap,
+                        ),
                         log.clone(),
                         floor,
                         tasks,
@@ -1585,6 +1632,7 @@ mod tests {
                     check_build(
                         context.child("flat_unordered"),
                         unordered::Index::new(context.child("e"), EightCap),
+                        unordered::Index::new(context.child("ref_e"), EightCap),
                         log.clone(),
                         floor,
                         tasks,
@@ -1594,6 +1642,7 @@ mod tests {
                     check_build(
                         context.child("flat_ordered"),
                         ordered::Index::new(context.child("f"), OneCap),
+                        ordered::Index::new(context.child("ref_f"), OneCap),
                         log.clone(),
                         floor,
                         tasks,
@@ -2049,8 +2098,23 @@ mod tests {
 
     #[test]
     fn test_build_without_keys() {
+        check_builds::<Vec<u8>>(vec![]);
         check_builds::<Vec<u8>>(vec![TestOp::Commit]);
         check_builds::<Vec<u8>>(vec![TestOp::Commit; 300]);
+    }
+
+    #[test]
+    fn test_build_all_deleted_keys() {
+        // Multi-block keyed log where every key's newest operation is a delete.
+        let mut log = Vec::new();
+        for i in 0u16..600 {
+            let mut key = vec![0u8; 24];
+            key[..2].copy_from_slice(&i.to_be_bytes());
+            log.push(TestOp::Update(key.clone()));
+            log.push(TestOp::Delete(key));
+        }
+        log.push(TestOp::Commit);
+        check_builds(log);
     }
 
     /// The layout the sorter tests encode records with: three bytes of tagged location, one
@@ -2159,19 +2223,23 @@ mod tests {
                 assert_eq!(at, block.len());
             }
 
-            // Each piece holds whole records of its group, and together they hold every record.
+            // Each piece holds whole records of its group, its recorded count matches them,
+            // and together they hold every record.
             let mut found = Vec::new();
             for piece in &pieces {
                 let block = &blocks[piece.block];
                 let mut at = piece.start;
+                let mut count = 0;
                 while at < piece.end {
                     let (tagged, key_at, key_len) = SORTER_LAYOUT.decode(block, at);
                     let key = &block[key_at..key_at + key_len];
                     assert_eq!(groups.of(key_prefix(key)), piece.group);
                     found.push((key.to_vec(), tagged.0));
                     at = key_at + key_len;
+                    count += 1;
                 }
                 assert_eq!(at, piece.end);
+                assert_eq!(count, piece.count);
             }
             found.sort_unstable();
             let mut expected = ops.clone();
@@ -2392,5 +2460,92 @@ mod tests {
         offsets.sort_unstable();
         activated.sort_unstable();
         assert_eq!(activated, offsets);
+    }
+
+    #[test]
+    fn test_first_block_bytes_is_capped() {
+        let cap = (BUCKET_BYTES + BUCKET_BYTES / 16) as usize;
+
+        // Small shares stay below the cap and keep the sixteenth slack.
+        assert_eq!(first_block_bytes(1024, 1, 4), 256 + 16);
+
+        // A commit-heavy or single-bucket estimate is capped instead of overflowing or
+        // requesting gigabytes up front.
+        assert_eq!(first_block_bytes(2_097_152 * 1027, 1, 1), cap);
+        assert_eq!(first_block_bytes(u64::MAX, 1, 1), cap);
+        assert_eq!(first_block_bytes(u64::MAX, 16, 256), cap);
+    }
+
+    #[test]
+    fn test_sort_group_reserves_exact_record_count() {
+        // Long variable keys sharing an 8-byte prefix land in one group. Reserving from piece
+        // counts allocates for the actual records rather than dividing total bytes by the small
+        // record-size estimate.
+        let mut ops = Vec::new();
+        for i in 0u64..16 {
+            let mut key = vec![0xAAu8; 4096];
+            key[4095] = i as u8;
+            ops.push((key, i * 2));
+        }
+        let mut blocks = blocks_of(&ops, 4, SORTER_LAYOUT);
+        let bytes = blocks.iter().map(Vec::len).sum();
+        let groups = Groups::new(bytes, prefixes_of(&ops));
+        let mut sorter = Sorter::default();
+        sorter.distribute(&mut blocks, groups, SORTER_LAYOUT);
+        sorter.pieces.sort_unstable_by_key(|piece| piece.group);
+
+        let mut records = Vec::new();
+        sort_group(&blocks, &sorter.pieces, SORTER_LAYOUT, &mut records);
+        assert_eq!(records.len(), ops.len());
+        assert!(
+            records.capacity() <= ops.len() * 2,
+            "unexpected over-reservation: capacity={} for {} records",
+            records.capacity(),
+            ops.len()
+        );
+    }
+
+    #[test]
+    fn test_sort_and_load_stops_on_abort() {
+        // Aborting a sorter stops it at the yield between buckets so unclaimed buckets remain
+        // untouched.
+        deterministic::Runner::default().start(|context| async move {
+            let buckets = Arc::new(Buckets {
+                layout: SORTER_LAYOUT,
+                buckets: (0..8)
+                    .map(|_| {
+                        Mutex::new(Bucket {
+                            records: Records::default(),
+                            range: Some(Loads::default()),
+                        })
+                    })
+                    .collect(),
+                spare: Mutex::new(Vec::new()),
+            });
+            let next = Arc::new(AtomicUsize::new(0));
+            let active = Arc::new(Atomic::zeroes(1));
+
+            let handle = {
+                let buckets = buckets.clone();
+                let next = next.clone();
+                let active = active.clone();
+                context.child("sorter").spawn(move |_| async move {
+                    sort_and_load::<mmr::Family, _>(&buckets, &next, &active).await
+                })
+            };
+
+            // One yield runs the sorter through bucket 0 up to its between-bucket reschedule.
+            reschedule().await;
+            assert_eq!(next.load(Ordering::Relaxed), 1);
+            handle.abort();
+            assert!(handle.await.is_err());
+
+            // Remaining buckets were never claimed.
+            assert_eq!(next.load(Ordering::Relaxed), 1);
+            assert!(buckets.buckets[0].lock().range.is_none());
+            for bucket in &buckets.buckets[1..] {
+                assert!(bucket.lock().range.is_some());
+            }
+        });
     }
 }

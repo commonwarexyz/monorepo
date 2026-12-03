@@ -14,7 +14,7 @@ use crate::{
 };
 use commonware_runtime::{
     Metrics,
-    telemetry::metrics::{Counter, Gauge, MetricsExt as _},
+    telemetry::metrics::{Counter, Gauge, GaugeValue, MetricsExt as _},
 };
 use std::{
     collections::{
@@ -147,8 +147,8 @@ impl<T: Translator, V: Send + Sync> Index<T, V> {
                 }
             }
         }
-        self.keys.inc_by(keys as i64);
-        self.items.inc_by(items as i64);
+        self.keys.inc_by(keys as GaugeValue);
+        self.items.inc_by(items as GaugeValue);
     }
 
     /// Returns an iterator over the values associated with the translated key `k`, given that
