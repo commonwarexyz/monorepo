@@ -907,9 +907,21 @@ impl State {
             // until its operation CQE.
             let sqe = self.waiters.stage(id);
 
-            // SAFETY: The waiter retains every referenced descriptor and buffer
-            // until its operation CQE. The SQ has capacity, and no callback can
-            // retire the waiter between constructing and pushing this SQE.
+            // SAFETY: The waiter retains everything this SQE references until
+            // the SQE's own operation CQE is reaped. Buffers, the boxed iovec
+            // scratch and the boxed socket address are allocations of their
+            // own, so growing the waiter table moves none of them. Each request
+            // encodes extents inside its own buffers, iovec scratch or socket
+            // address, and until that CQE nothing in Rust accesses a buffer the
+            // kernel writes or writes memory it reads, since no second SQE is
+            // built while one is in flight and a request gives up its owners
+            // only when it finishes with no SQE in flight. An SQE that a short
+            // or transient enter leaves in the SQ, and a CQE that the kernel
+            // holds in its overflow list, do not end that. A partial completion
+            // can leave the request queued for another SQE. The same Driver
+            // owns this ring and the waiter table, and cleanup takes the driver
+            // only once no request remains. The SQ has room, and no callback
+            // runs between staging and pushing.
             unsafe { submission_queue.push(&sqe) };
         }
 
