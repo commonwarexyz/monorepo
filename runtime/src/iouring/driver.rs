@@ -35,8 +35,9 @@
 //! SQE and must await their operation CQE. Writes, syncs, and resizes continue through
 //! all follow-up SQEs after their observers are dropped.
 //!
-//! Cancellations stage first, followed by operations in FIFO order. A full SQ
-//! needs a flush.
+//! Cancellations stage first. Operations follow in FIFO order within two
+//! lanes: storage requests that waited for the storage queue depth stage
+//! first while it has room, then the ready queue. A full SQ needs a flush.
 //!
 //! # Service and Parking
 //!
@@ -92,6 +93,8 @@ use super::{
     },
     wheel::{self, BUDGET},
 };
+#[cfg(not(feature = "loom"))]
+use super::{park::RingTarget, sys::SqueueEntry};
 use crate::Error;
 use commonware_utils::{channel::oneshot, sync::OwnedAsyncMutexGuard};
 use control::Control;
@@ -542,12 +545,12 @@ impl Driver {
         // next blocking park then queues again.
         self.task_work_left = false;
         if service_kernel {
-            // Each enter runs at most one batch of the kernel's deferred task
-            // work, and cancelled requests need that task work to post their
-            // completions. A storm of them, such as many receives timing out
-            // together, would otherwise retire one batch per turn. Run further
-            // batches until the turn has reaped one budget of completions or
-            // no request remains.
+            // Each enter runs a bounded amount of the kernel's deferred task
+            // work (see `TASK_WORK_BATCH`), and cancelled requests need that
+            // task work to post their completions. A storm of them, such as
+            // many receives timing out together, would otherwise retire about
+            // one batch per turn. Run further batches until the turn has
+            // reaped one budget of completions or no request remains.
             let mut reaped = 0;
             loop {
                 Self::enter(&mut self.ring, Enter::TaskWork)?;
@@ -634,8 +637,21 @@ impl Driver {
         // inside a park armed with the same word and otherwise fails it with
         // EAGAIN.
         if self.state.ring_wait.needed() {
-            arm.install(&mut self.ring.submission());
-            self.state.ring_wait.needed = false;
+            #[cfg(not(feature = "loom"))]
+            {
+                let wait = ring_wait_entry(&arm.ring_target());
+
+                // SAFETY: The `unparks(parker)` assertion at the top of this
+                // function and the arm made from that parker show that the SQE
+                // points at the word whose unparker RingWait retains. A
+                // transient enter can leave the SQE unsubmitted, so the word
+                // stays alive through later enters on this ring, which only
+                // this driver enters. The kernel reads the word while queuing
+                // the wait and then uses its futex key. Drop cancels the wait
+                // on this ring or leaks the keepalive before the ring drops.
+                unsafe { self.ring.submission().push(&wait) };
+            }
+            self.state.ring_wait.staged();
         }
 
         let iowait = self.state.waiters.storage_in_flight() != 0;
@@ -728,6 +744,21 @@ impl Drop for Driver {
     }
 }
 
+/// The entry of a ring futex wait: a one-shot wait on the word and armed
+/// snapshot that `target` captured, with its bitset and flags, tagged with
+/// [`RING_WAIT`]. The driver stages it in [`Driver::park`], and the park tests
+/// stage the same entry on rings of their own.
+#[cfg(not(feature = "loom"))]
+pub(super) fn ring_wait_entry(target: &RingTarget<'_>) -> SqueueEntry {
+    SqueueEntry::futex_wait(
+        target.word(),
+        target.expected(),
+        target.bitset(),
+        target.flags(),
+    )
+    .with_user_data(RING_WAIT)
+}
+
 impl RingWait {
     /// Whether this wait uses the given parker's word.
     #[inline]
@@ -739,6 +770,12 @@ impl RingWait {
     #[inline]
     const fn needed(&self) -> bool {
         self.needed
+    }
+
+    /// Record that a wait is staged for the next enter.
+    #[inline]
+    const fn staged(&mut self) {
+        self.needed = false;
     }
 
     /// Record that the live wait ended and validate its completion.
@@ -3232,7 +3269,7 @@ pub mod tests {
     fn test_ring_wait_completion_results() {
         let mut harness = Harness::new(1);
         for result in [0, -libc::EAGAIN, -libc::ECANCELED, -libc::ENOMEM] {
-            harness.driver.state.ring_wait.needed = false;
+            harness.driver.state.ring_wait.staged();
             harness
                 .driver
                 .state
@@ -3247,7 +3284,7 @@ pub mod tests {
     #[should_panic(expected = "ring futex wait failed")]
     fn test_ring_wait_rejected_by_the_kernel_panics() {
         let mut harness = Harness::new(1);
-        harness.driver.state.ring_wait.needed = false;
+        harness.driver.state.ring_wait.staged();
         harness
             .driver
             .state
