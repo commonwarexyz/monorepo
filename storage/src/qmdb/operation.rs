@@ -80,6 +80,18 @@ pub trait Operation<F: Family>: Committable<F> {
     fn is_delete(&self) -> bool;
 }
 
+/// An [Operation] whose key can be read from its encoding without decoding the rest of it.
+pub trait ReadKey<F: Family>: Operation<F> + Read {
+    /// Read the key of the operation `encoded` holds, and whether the operation deletes it, with
+    /// the configuration the operation decodes with. Returns `None` for an operation without a
+    /// key. Fails if `encoded` does not begin with an operation's tag and key, and may succeed
+    /// even if the rest of `encoded` does not decode.
+    fn read_key(
+        encoded: &[u8],
+        cfg: &<Self as Read>::Cfg,
+    ) -> Result<Option<(Self::Key, bool)>, CodecError>;
+}
+
 /// Unpadded size of a fixed-encoded commit operation, context byte included.
 pub(crate) const fn commit_fixed_operation_size<V: FixedSize>() -> usize {
     1 + 1 + V::SIZE + u64::SIZE

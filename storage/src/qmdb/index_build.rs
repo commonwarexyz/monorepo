@@ -16,13 +16,14 @@ use crate::{
         partitioned::{PartitionRange, Partitioned},
     },
     journal::{
+        Error as JournalError,
         authenticated::{Chunk, ChunkHasher, LeafSink},
         contiguous::Contiguous,
     },
     merkle::{self, Family, Location, hasher::Hasher as MerkleHasher},
-    qmdb::operation::Operation,
+    qmdb::operation::{Operation, ReadKey},
 };
-use commonware_codec::{Encode, EncodeSize};
+use commonware_codec::{Encode, EncodeSize, Read};
 use commonware_runtime::{Error as RuntimeError, Handle, ReadOptions, Spawner, reschedule};
 use commonware_utils::{
     bitmap::{Atomic, BitMap},
@@ -660,6 +661,9 @@ trait ChunkVisitor<F: Family, Item>: Send + 'static {
     /// See the chunk's next operation, in position order.
     fn visit(&mut self, item: &Item);
 
+    /// See the chunk's next operation as its encoding, in position order.
+    fn visit_encoded(&mut self, encoded: &[u8]);
+
     /// The chunk's result, once every operation in it has been visited.
     fn finish(self) -> Result<Self::Output, merkle::Error<F>>;
 }
@@ -668,6 +672,8 @@ impl<F: Family, Item> ChunkVisitor<F, Item> for () {
     type Output = ();
 
     fn visit(&mut self, _: &Item) {}
+
+    fn visit_encoded(&mut self, _: &[u8]) {}
 
     fn finish(self) -> Result<(), merkle::Error<F>> {
         Ok(())
@@ -681,6 +687,10 @@ impl<F: Family, H: MerkleHasher<F> + 'static, Item: Encode> ChunkVisitor<F, Item
 
     fn visit(&mut self, item: &Item) {
         Self::push(self, item);
+    }
+
+    fn visit_encoded(&mut self, encoded: &[u8]) {
+        Self::push_encoded(self, encoded);
     }
 
     fn finish(self) -> Result<Self::Output, merkle::Error<F>> {
@@ -711,6 +721,19 @@ trait Scan<F: Family, Item>: Send + Sync {
         &self,
         output: <Self::Visitor as ChunkVisitor<F, Item>>::Output,
     ) -> impl Future<Output = bool> + Send;
+
+    /// Replay `chunk` of `log` into `buckets`, showing `visitor` every operation (see [route]).
+    fn route<C, R>(
+        log: &C,
+        chunk: Range<u64>,
+        init_buffer: NonZeroUsize,
+        buckets: &Buckets<R>,
+        visitor: &mut Self::Visitor,
+    ) -> impl Future<Output = Result<(), Error<F>>> + Send
+    where
+        C: Contiguous<Item = Item>,
+        Item: Operation<F>,
+        R: Send;
 }
 
 /// A build that only routes, decoding from the floor.
@@ -743,10 +766,29 @@ impl<F: Family, Item> Scan<F, Item> for IndexOnly {
     async fn send(&self, _: ()) -> bool {
         true
     }
+
+    async fn route<C, R>(
+        log: &C,
+        chunk: Range<u64>,
+        init_buffer: NonZeroUsize,
+        buckets: &Buckets<R>,
+        visitor: &mut (),
+    ) -> Result<(), Error<F>>
+    where
+        C: Contiguous<Item = Item>,
+        Item: Operation<F>,
+        R: Send,
+    {
+        route(log, chunk, init_buffer, buckets, visitor).await
+    }
 }
 
 /// A build that also hashes every operation from the journal's boundary, in the journal's chunks.
-impl<F: Family, H: MerkleHasher<F> + 'static, Item: Encode> Scan<F, Item> for LeafSink<F, H> {
+/// It replays encodings where the journal shares its codec configuration, so that it hashes the
+/// bytes it reads and decodes only the keys.
+impl<F: Family, H: MerkleHasher<F> + 'static, Item: ReadKey<F> + Encode> Scan<F, Item>
+    for LeafSink<F, H>
+{
     type Visitor = ChunkHasher<F, H>;
 
     // Starts at the journal's pruning boundary, which initialization keeps at or before the floor.
@@ -765,6 +807,24 @@ impl<F: Family, H: MerkleHasher<F> + 'static, Item: Encode> Scan<F, Item> for Le
 
     async fn send(&self, chunk: Chunk<F, H::Digest>) -> bool {
         Self::send(self, chunk).await
+    }
+
+    async fn route<C, R>(
+        log: &C,
+        chunk: Range<u64>,
+        init_buffer: NonZeroUsize,
+        buckets: &Buckets<R>,
+        visitor: &mut ChunkHasher<F, H>,
+    ) -> Result<(), Error<F>>
+    where
+        C: Contiguous<Item = Item>,
+        Item: Operation<F>,
+        R: Send,
+    {
+        match log.codec_config() {
+            Some(cfg) => route_encoded(log, cfg, chunk, init_buffer, buckets, visitor).await,
+            None => route(log, chunk, init_buffer, buckets, visitor).await,
+        }
     }
 }
 
@@ -809,6 +869,62 @@ where
             let bucket = (layout.partition_of)(key) / layout.per_bucket;
             let stage = &mut staged[bucket];
             stage.push(layout, key, layout.tag(loc, op.is_delete()));
+            if stage.records.len() >= STAGE_BYTES {
+                buckets.append(bucket, stage);
+            }
+        }
+    }
+    for (bucket, stage) in staged.iter_mut().enumerate() {
+        if !stage.records.is_empty() {
+            buckets.append(bucket, stage);
+        }
+    }
+    buckets.unstage(staged);
+    Ok(())
+}
+
+/// Like [route], but replays each operation's encoding (see [Contiguous::replay_raw]), which
+/// `visitor` sees, and reads only its key with `cfg` (see [ReadKey]).
+async fn route_encoded<F, C, R, V>(
+    log: &C,
+    cfg: &<C::Item as Read>::Cfg,
+    chunk: Range<u64>,
+    init_buffer: NonZeroUsize,
+    buckets: &Buckets<R>,
+    visitor: &mut V,
+) -> Result<(), Error<F>>
+where
+    F: Family,
+    C: Contiguous<Item: ReadKey<F> + Encode>,
+    R: Send,
+    V: ChunkVisitor<F, C::Item>,
+{
+    let layout = buckets.layout;
+    let mut staged = buckets.stage();
+
+    // Init reads every operation once, so the replayed pages are not kept in the OS page cache.
+    let stream = log
+        .replay_raw(chunk, init_buffer, ReadOptions::DONT_CACHE)
+        .await?;
+    pin_mut!(stream);
+    while let Some(batch) = stream.next().await {
+        let batch = batch?;
+        for (loc, encoded) in (batch.start..).zip(&batch.items) {
+            visitor.visit_encoded(encoded);
+            if loc < layout.floor {
+                continue;
+            }
+            let Some((key, is_delete)) =
+                C::Item::read_key(encoded, cfg).map_err(JournalError::Codec)?
+            else {
+                continue;
+            };
+
+            // The bytes a lookup probes the index with.
+            let key: &[u8] = key.as_ref();
+            let bucket = (layout.partition_of)(key) / layout.per_bucket;
+            let stage = &mut staged[bucket];
+            stage.push(layout, key, layout.tag(loc, is_delete));
             if stage.records.len() >= STAGE_BYTES {
                 buckets.append(bucket, stage);
             }
@@ -891,7 +1007,7 @@ where
     if decoders <= 1 {
         for chunk in chunks {
             let mut visitor = scan.visitor(chunk.clone());
-            route(&**log, chunk, init_buffer, buckets, &mut visitor).await?;
+            S::route(&**log, chunk, init_buffer, buckets, &mut visitor).await?;
             if !scan.send(visitor.finish()?).await {
                 return Ok(false);
             }
@@ -921,7 +1037,7 @@ where
                         .child("index_decoder")
                         .dedicated()
                         .spawn(move |_| async move {
-                            route(&*log, chunk, init_buffer, &buckets, &mut visitor).await?;
+                            S::route(&*log, chunk, init_buffer, &buckets, &mut visitor).await?;
                             Ok::<_, Error<F>>((index, visitor.finish()?))
                         });
                 running.0.push(decoder);
@@ -1209,7 +1325,7 @@ pub(super) trait Rebuild<F: Family>: Partitioned<Value = Location<F>> + Sized {
     ) -> impl Future<Output = Result<(usize, BitMap), Error<F>>> + Send
     where
         E: Spawner + crate::Context,
-        C: Contiguous<Item: Operation<F> + Encode> + 'static,
+        C: Contiguous<Item: ReadKey<F> + Encode> + 'static,
         H: MerkleHasher<F> + 'static,
     {
         build(
@@ -1233,13 +1349,23 @@ mod tests {
     use super::*;
     use crate::{
         index::{Factory, ordered, partitioned, unordered},
-        journal::{Error as JournalError, contiguous::Batch},
+        journal::{
+            Error as JournalError,
+            contiguous::{Batch, variable},
+        },
         merkle::mmr,
-        qmdb::operation::{Committable, Key},
+        qmdb::{
+            any::operation::{Unordered as AnyUnordered, update},
+            operation::{Committable, Key},
+            value::VariableEncoding,
+        },
         translator::{EightCap, OneCap},
     };
-    use commonware_runtime::{Clock as _, Runner as _, Supervisor as _, deterministic};
-    use commonware_utils::{NZUsize, TestRng, sequence::FixedBytes, test_rng};
+    use commonware_codec::RangeCfg;
+    use commonware_runtime::{
+        Clock as _, Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
+    };
+    use commonware_utils::{NZU16, NZU64, NZUsize, TestRng, sequence::FixedBytes, test_rng};
     use core::{ops::Range, time::Duration};
     use futures::{
         Stream,
@@ -1425,6 +1551,10 @@ mod tests {
             self.1 += 1;
         }
 
+        fn visit_encoded(&mut self, _: &[u8]) {
+            self.1 += 1;
+        }
+
         fn finish(self) -> Result<Self::Output, merkle::Error<mmr::Family>> {
             Ok((self.0, self.1))
         }
@@ -1468,6 +1598,21 @@ mod tests {
             let mut passed = self.passed.lock();
             passed.push(output);
             passed.len() < self.limit
+        }
+
+        async fn route<C, R>(
+            log: &C,
+            chunk: Range<u64>,
+            init_buffer: NonZeroUsize,
+            buckets: &Buckets<R>,
+            visitor: &mut Counter,
+        ) -> Result<(), Error<mmr::Family>>
+        where
+            C: Contiguous<Item = TestOp<K>>,
+            TestOp<K>: Operation<mmr::Family>,
+            R: Send,
+        {
+            route(log, chunk, init_buffer, buckets, visitor).await
         }
     }
 
@@ -1784,6 +1929,104 @@ mod tests {
         }
         assert_eq!(records.blocks.concat(), appended);
         assert_eq!(records.prefixes, prefixes);
+    }
+
+    /// Records the encoding of each operation it sees.
+    struct Seen(Vec<Vec<u8>>);
+
+    impl<Item: Encode> ChunkVisitor<mmr::Family, Item> for Seen {
+        type Output = Vec<Vec<u8>>;
+
+        fn visit(&mut self, item: &Item) {
+            self.0.push(item.encode().to_vec());
+        }
+
+        fn visit_encoded(&mut self, encoded: &[u8]) {
+            self.0.push(encoded.to_vec());
+        }
+
+        fn finish(self) -> Result<Self::Output, merkle::Error<mmr::Family>> {
+            Ok(self.0)
+        }
+    }
+
+    #[test]
+    fn test_route_encoded_matches_route() {
+        // Routing a journal's encodings and reading only their keys stages the records that
+        // decoding every operation does, and shows the visitor the same bytes, across blobs, many
+        // batches, and a floor inside the chunk.
+        type Op = AnyUnordered<mmr::Family, Vec<u8>, VariableEncoding<Vec<u8>>>;
+        deterministic::Runner::default().start(|context| async move {
+            let cfg = variable::Config {
+                partition: "route-encoded".into(),
+                items_per_section: NZU64!(7),
+                compression: None,
+                codec_config: ((RangeCfg::from(..), ()), (RangeCfg::from(..), ())),
+                page_cache: CacheRef::new(NZU16!(64), NZUsize!(8)),
+                write_buffer: NZUsize!(256),
+                replay_buffer: NZUsize!(256),
+            };
+            let mut journal = variable::Journal::<_, Op>::init(context.child("journal"), cfg)
+                .await
+                .unwrap();
+            let mut rng = test_rng();
+            for i in 0..300u64 {
+                let key = vec![rng.random_range(0..40u8); rng.random_range(1..20)];
+                let op = match i % 10 {
+                    9 => Op::Commit(None, Location::new(0)),
+                    7 => Op::Delete(key),
+                    _ => Op::Update(update::Unordered(key, vec![0xAB; rng.random_range(0..50)])),
+                };
+                (journal, _) = journal.append(&op).await.unwrap();
+            }
+            let end = journal.bounds().end;
+            let codec_config = journal
+                .codec_config()
+                .expect("journal shares its configuration");
+
+            let layout = Layout {
+                key_size: None,
+                partition_of: |_| 0,
+                per_bucket: 1,
+                floor: 20,
+                loc_bytes: 2,
+                record_bytes: 24,
+            };
+            let new_buckets = || Buckets {
+                layout,
+                buckets: vec![Mutex::new(Bucket {
+                    records: Records::default(),
+                    range: Some(()),
+                })],
+                spare: Mutex::new(Vec::new()),
+            };
+            let (decoded, encoded) = (new_buckets(), new_buckets());
+            let mut seen_decoded = Seen(Vec::new());
+            let mut seen_encoded = Seen(Vec::new());
+            route(&journal, 0..end, NZUsize!(64), &decoded, &mut seen_decoded)
+                .await
+                .unwrap();
+            route_encoded(
+                &journal,
+                codec_config,
+                0..end,
+                NZUsize!(64),
+                &encoded,
+                &mut seen_encoded,
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(seen_decoded.0.len(), 300);
+            assert_eq!(seen_encoded.0, seen_decoded.0);
+            let ((), decoded) = decoded.take(0);
+            let ((), encoded) = encoded.take(0);
+            assert!(!decoded.blocks.concat().is_empty());
+            assert_eq!(encoded.blocks.concat(), decoded.blocks.concat());
+            assert_eq!(encoded.prefixes, decoded.prefixes);
+
+            journal.destroy().await.unwrap();
+        });
     }
 
     #[test]

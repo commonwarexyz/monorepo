@@ -134,7 +134,7 @@
 //! The `replay` method supports fast reading of all unpruned items into memory.
 
 use super::{
-    Batch, Decoded,
+    Batch, Decoded, Decoding, Encoded,
     blobs::{Blob, Blobs, Partition, Replay as BlobReplay, Writable},
     checkpoint::Checkpoint,
 };
@@ -184,20 +184,57 @@ fn first_in_blob(pruning_boundary: u64, blob: u64, items_per_blob: u64) -> Resul
     Ok(pruning_boundary.max(start))
 }
 
-/// Build a replay batch stream over the retained blob range.
+/// What a replay yields for each item of a blob.
+trait Yield<A: CodecFixedShared>: Send + Sync + 'static {
+    /// The item yielded for a stored item.
+    type Item: Send + Sync;
+
+    /// Take the next item from `page`, a view of whole buffered items.
+    fn from_page(page: &mut Bytes) -> Result<Self::Item, Error>;
+
+    /// Take the next item from `replay`, where it straddles a page or read boundary.
+    fn from_replay<B: RBlob>(replay: &mut BlobReplay<'_, B>) -> Result<Self::Item, Error>;
+}
+
+impl<A: CodecFixedShared> Yield<A> for Decoding {
+    type Item = A;
+
+    fn from_page(page: &mut Bytes) -> Result<A, Error> {
+        A::read(page).map_err(Error::Codec)
+    }
+
+    fn from_replay<B: RBlob>(replay: &mut BlobReplay<'_, B>) -> Result<A, Error> {
+        replay.read::<A>().map_err(Error::Codec)
+    }
+}
+
+// A stored item is its encoding.
+impl<A: CodecFixedShared> Yield<A> for Encoded {
+    type Item = Bytes;
+
+    fn from_page(page: &mut Bytes) -> Result<Bytes, Error> {
+        Ok(page.split_to(A::SIZE))
+    }
+
+    fn from_replay<B: RBlob>(replay: &mut BlobReplay<'_, B>) -> Result<Bytes, Error> {
+        replay.raw(A::SIZE, false)
+    }
+}
+
+/// Build a replay batch stream over the retained blob range, yielding what `Y` takes.
 ///
 /// The stream is split into one state per blob so replay can start at a mid-blob pruning boundary,
 /// stop at the journal's logical end, and avoid reading across blob files. Each state reads no
 /// page of its blob past the one that holds the end of `range`'s last item there. `buffer` is a
 /// byte budget for each blob replay, not an item count.
-fn replay_stream<'a, B: RBlob, A: CodecFixedShared>(
+fn replay_stream<'a, B: RBlob, A: CodecFixedShared, Y: Yield<A>>(
     blobs: &Blobs<'a, B>,
     bounds: Range<u64>,
     items_per_blob: NonZeroU64,
     range: Range<u64>,
     buffer: NonZeroUsize,
     read_options: ReadOptions,
-) -> Result<impl Stream<Item = Result<Batch<A>, Error>> + Send + use<'a, B, A>, Error> {
+) -> Result<impl Stream<Item = Result<Batch<Y::Item>, Error>> + Send + use<'a, B, A, Y>, Error> {
     if range.start > range.end || range.end > bounds.end {
         return Err(Error::ItemOutOfRange(if range.start > range.end {
             range.start
@@ -237,7 +274,7 @@ fn replay_stream<'a, B: RBlob, A: CodecFixedShared>(
                 .get(blob)
                 .expect("positions in bounds map to a retained blob");
 
-            states.push(FixedReplayState::<B, A> {
+            states.push(FixedReplayState::<B, A, Y> {
                 replay: blob.replay_range(offset..end, buffer, read_options)?,
                 pos: first_pos,
                 end_pos: blob_end,
@@ -250,8 +287,8 @@ fn replay_stream<'a, B: RBlob, A: CodecFixedShared>(
     Ok(super::replay_stream_from_states(states))
 }
 
-/// Replay state for one fixed-size blob.
-struct FixedReplayState<'a, B: RBlob, A> {
+/// Replay state for one fixed-size blob. `Y` chooses what it yields for each item.
+struct FixedReplayState<'a, B: RBlob, A, Y = Decoding> {
     /// Sequential logical bytes for this blob.
     replay: BlobReplay<'a, B>,
     /// Next position to yield.
@@ -260,14 +297,16 @@ struct FixedReplayState<'a, B: RBlob, A> {
     end_pos: u64,
     /// Maximum number of items decoded per batch.
     items_per_batch: usize,
-    _marker: PhantomData<A>,
+    _marker: PhantomData<(A, Y)>,
 }
 
-impl<B: RBlob, A: CodecFixedShared> super::BatchDecoder for FixedReplayState<'_, B, A> {
-    type Item = A;
+impl<B: RBlob, A: CodecFixedShared, Y: Yield<A>> super::BatchDecoder
+    for FixedReplayState<'_, B, A, Y>
+{
+    type Item = Y::Item;
 
     /// Decode the next batch of fixed-size items from this blob.
-    async fn next(mut self) -> Option<(Decoded<A>, Self)> {
+    async fn next(mut self) -> Option<(Decoded<Y::Item>, Self)> {
         if self.pos == self.end_pos {
             return None;
         }
@@ -305,19 +344,19 @@ impl<B: RBlob, A: CodecFixedShared> super::BatchDecoder for FixedReplayState<'_,
             if n > 0 {
                 let mut page = self.replay.copy_to_bytes(n * A::SIZE);
                 for _ in 0..n {
-                    match A::read(&mut page) {
+                    match Y::from_page(&mut page) {
                         Ok(item) => items.push(item),
                         Err(err) => {
-                            let decoded = Decoded::failed(start, items, Error::Codec(err));
+                            let decoded = Decoded::failed(start, items, err);
                             return Some((decoded, self));
                         }
                     }
                 }
             } else {
-                match self.replay.read::<A>() {
+                match Y::from_replay(&mut self.replay) {
                     Ok(item) => items.push(item),
                     Err(err) => {
-                        let decoded = Decoded::failed(start, items, Error::Codec(err));
+                        let decoded = Decoded::failed(start, items, err);
                         return Some((decoded, self));
                     }
                 }
@@ -2052,7 +2091,7 @@ impl<E: Context, A: CodecFixedShared> super::Contiguous for Reader<'_, E, A> {
         buffer: NonZeroUsize,
         read_options: ReadOptions,
     ) -> Result<impl Stream<Item = Result<Batch<A>, Error>> + Send, Error> {
-        replay_stream(
+        replay_stream::<_, A, Decoding>(
             &self.blobs,
             self.bounds.clone(),
             self.items_per_blob,
@@ -2060,6 +2099,26 @@ impl<E: Context, A: CodecFixedShared> super::Contiguous for Reader<'_, E, A> {
             buffer,
             read_options,
         )
+    }
+
+    async fn replay_raw(
+        &self,
+        range: Range<u64>,
+        buffer: NonZeroUsize,
+        read_options: ReadOptions,
+    ) -> Result<impl Stream<Item = Result<Batch<Bytes>, Error>> + Send, Error> {
+        replay_stream::<_, A, Encoded>(
+            &self.blobs,
+            self.bounds.clone(),
+            self.items_per_blob,
+            range,
+            buffer,
+            read_options,
+        )
+    }
+
+    fn codec_config(&self) -> Option<&()> {
+        Some(&())
     }
 }
 
@@ -2093,7 +2152,7 @@ impl<E: Context, A: CodecFixedShared> super::Contiguous for Journal<E, A> {
         read_options: ReadOptions,
     ) -> Result<impl Stream<Item = Result<Batch<A>, Error>> + Send, Error> {
         let blobs = self.0.blobs.reader();
-        replay_stream(
+        replay_stream::<_, A, Decoding>(
             &blobs,
             self.0.bounds.clone(),
             self.0.items_per_blob,
@@ -2101,6 +2160,27 @@ impl<E: Context, A: CodecFixedShared> super::Contiguous for Journal<E, A> {
             buffer,
             read_options,
         )
+    }
+
+    async fn replay_raw(
+        &self,
+        range: Range<u64>,
+        buffer: NonZeroUsize,
+        read_options: ReadOptions,
+    ) -> Result<impl Stream<Item = Result<Batch<Bytes>, Error>> + Send, Error> {
+        let blobs = self.0.blobs.reader();
+        replay_stream::<_, A, Encoded>(
+            &blobs,
+            self.0.bounds.clone(),
+            self.0.items_per_blob,
+            range,
+            buffer,
+            read_options,
+        )
+    }
+
+    fn codec_config(&self) -> Option<&()> {
+        Some(&())
     }
 }
 
