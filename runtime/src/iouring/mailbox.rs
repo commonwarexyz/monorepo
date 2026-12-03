@@ -16,8 +16,8 @@
 //!
 //! A mailbox notifies its worker through an [`Unparker`] of the worker's word,
 //! whose [`Parker`](super::park::Parker) the worker owns. The pool's idle state
-//! unparks a selected worker through the same unparker, without a message. See
-//! [`super::idle`] for parking order.
+//! holds another unparker of the same word and unparks a selected worker
+//! through it, without a message. See [`super::idle`] for parking order.
 
 use super::{park::Unparker, request::RequestOutput, waiter::WaiterId};
 use crate::Error;
@@ -62,8 +62,8 @@ struct Inbox {
 /// A worker's shared entry point: its inbox and the unparker of its word.
 pub struct Mailbox {
     /// Unparks the worker after a send that starts a batch. Owned here so
-    /// producers can unpark after unlocking. The pool unparks the worker
-    /// through it, without a message.
+    /// producers can unpark after unlocking. The pool's idle state holds its
+    /// own unparker of the same word.
     pub unparker: Unparker,
     /// Whether the inbox holds a batch. Written only under the inbox lock and
     /// read without it.

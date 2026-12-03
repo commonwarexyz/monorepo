@@ -10,8 +10,8 @@
 //! [`Idle`] decides whether to wake a pool worker, and which one, on a kick
 //! through [`Idle::kick`] and on a push into the global queue through
 //! [`Idle::notify_global`]. A successful claim clears that worker's idle bit
-//! and transfers a reserved search count, then unparks the worker through its
-//! mailbox's [`Unparker`].
+//! and transfers a reserved search count, then unparks the worker through the
+//! [`Unparker`] of its word that [`Idle`] holds.
 //!
 //! The unpark advances the sequence of the worker's futex word, which its next
 //! wait compares against, and wakes an armed worker unless another
@@ -140,8 +140,6 @@
 //! look, and a worker it claims, cannot then observe queue states older than
 //! those updates.
 //!
-//! [`MAX_WORKERS`]: super::pool::MAX_WORKERS
-//!
 //! # Search cap
 //!
 //! A worker with nothing to run searches the other run queues before it parks,
@@ -151,8 +149,8 @@
 //! soft. Workers that check at once can all pass it, and wakes reserve counts
 //! without this cap, so the search count can exceed half the worker count.
 
-use super::{mailbox::Mailbox, pool::Pool, queues::Ready};
-use std::{mem, sync::Arc, thread};
+use super::{park::Unparker, pool::Pool, queues::Ready};
+use std::{mem, thread};
 
 cfg_if::cfg_if! {
     if #[cfg(feature = "loom")] {
@@ -162,7 +160,13 @@ cfg_if::cfg_if! {
     }
 }
 
-/// The idle set and search count of a pool, kept on one cache line.
+/// Maximum number of workers in one pool, since the idle set gives each worker
+/// one bit of a `u64`.
+pub const MAX_WORKERS: usize = 64;
+
+/// The idle set and search count of a pool, kept on one cache line, with the
+/// slice of the unparkers of the workers it wakes. Each unparker is a handle to
+/// the same word as the unparker in that worker's mailbox.
 pub struct Idle {
     /// Bit `i` is set while worker `i` is published as parked or about to
     /// park and no wake has claimed it. A wake clears the bit to claim the
@@ -172,35 +176,50 @@ pub struct Idle {
     /// A successful claim transfers its reservation to the worker. A kick
     /// wakes nobody while any count is held.
     searching: AtomicUsize,
+    /// The unparker of each pool worker's word, indexed by worker, through
+    /// which a claim wakes the worker. All exist before any worker starts, so a
+    /// push can wake any worker from the first spawn on.
+    unparkers: Box<[Unparker]>,
 }
 
+// In native 64-bit x86_64 and aarch64 builds, the set, count and boxed slice
+// handle occupy 32 bytes before the pool's cache padding.
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    target_pointer_width = "64",
+    not(feature = "loom")
+))]
+const _: () = assert!(mem::size_of::<Idle>() == 32);
+
 impl Idle {
-    /// The idle state of a pool with no worker published and no count held.
+    /// The idle state of a pool with no worker published and no count held,
+    /// waking its workers through `unparkers`, in worker order.
     // Loom's atomics have no const constructor.
     #[allow(clippy::missing_const_for_fn)]
-    pub fn new() -> Self {
+    pub fn new(unparkers: Box<[Unparker]>) -> Self {
         Self {
             set: AtomicU64::new(0),
             searching: AtomicUsize::new(0),
+            unparkers,
         }
     }
 
     /// Wake a parked worker for a run queue's backlog, unless a worker holding
     /// or reserving a search count will find it or hand the duty on. The caller
-    /// has published work or returned the last search count. `mailboxes` are
-    /// the pool's, in worker order.
-    pub fn kick(&self, mailboxes: &[Arc<Mailbox>]) {
+    /// has published work or returned the last search count.
+    pub fn kick(&self) {
         // Pairs with the fence in `Searcher::prepare_park`. Either the loads in
         // `Self::kick_fenced` see the worker's bit, or its last look sees what
         // the caller published before this fence: the run queue's new tail or
         // the return of the last search count.
         fence(Ordering::SeqCst);
-        self.kick_fenced(mailboxes);
+        self.kick_fenced(&self.unparkers);
     }
 
-    /// The wake of [`Self::kick`] after its fence. The caller has fenced after
+    /// The wake of [`Self::kick`] after its fence, through `targets`, the
+    /// workers' unparkers in worker order. The caller has fenced after
     /// publishing work or returning the last search count.
-    fn kick_fenced(&self, mailboxes: &[Arc<Mailbox>]) {
+    fn kick_fenced(&self, targets: &[Unparker]) {
         loop {
             // A worker holding a count either finds the backlog or hands the
             // duty on when it returns the last count. The caller's fence
@@ -233,7 +252,7 @@ impl Idle {
 
             // A claimed worker wakes holding the reserved count, so the search
             // for the backlog becomes its duty.
-            if self.claim(idle, mailboxes) {
+            if self.claim(idle, targets) {
                 return;
             }
 
@@ -248,8 +267,8 @@ impl Idle {
     /// Wake a parked worker for a push into the global queue, even while
     /// another worker searches. Each push can wake one while idle bits remain.
     /// The claimed worker inherits a count, as with [`Self::kick`]. The caller
-    /// has published the push. `mailboxes` are the pool's, in worker order.
-    pub fn notify_global(&self, mailboxes: &[Arc<Mailbox>]) {
+    /// has published the push.
+    pub fn notify_global(&self) {
         // Pairs with the fence in `Searcher::prepare_park`, which a worker puts
         // between publishing its bit and its last look. Either the loads in
         // `Self::notify_global_fenced` see the bit, or that look sees the
@@ -257,12 +276,13 @@ impl Idle {
         // other's store, so the loads that follow need no ordering of their
         // own.
         fence(Ordering::SeqCst);
-        self.notify_global_fenced(mailboxes);
+        self.notify_global_fenced(&self.unparkers);
     }
 
-    /// The wake of [`Self::notify_global`] after its fence. The caller has
-    /// published the push and fenced.
-    fn notify_global_fenced(&self, mailboxes: &[Arc<Mailbox>]) {
+    /// The wake of [`Self::notify_global`] after its fence, through `targets`,
+    /// the workers' unparkers in worker order. The caller has published the
+    /// push and fenced.
+    fn notify_global_fenced(&self, targets: &[Unparker]) {
         loop {
             // The caller's fence orders this load, and the reservation reaches
             // the claimed worker through the claim's release, so both are
@@ -279,7 +299,7 @@ impl Idle {
             self.searching.fetch_add(1, Ordering::Relaxed);
 
             // A claimed worker wakes holding the reserved count.
-            if self.claim(idle, mailboxes) {
+            if self.claim(idle, targets) {
                 return;
             }
 
@@ -321,11 +341,11 @@ impl Idle {
     }
 
     /// Claim the lowest worker in the idle set, starting from `idle`, and wake
-    /// it through its mailbox. `mailboxes` are the pool's, in worker order. The
+    /// it through its unparker in `targets`, which are in worker order. The
     /// caller has reserved one search count. Success transfers it to the
     /// claimed worker, while failure leaves the caller obliged to return it
     /// through [`Self::undo_claim`].
-    fn claim(&self, mut idle: u64, mailboxes: &[Arc<Mailbox>]) -> bool {
+    fn claim(&self, mut idle: u64, targets: &[Unparker]) -> bool {
         #[cfg(test)]
         tests::at_wake_point(tests::WakePoint::BeforeClaim);
 
@@ -357,7 +377,7 @@ impl Idle {
                     // An unpark before the worker blocks moves the sequence
                     // its wait compares against, so the claimed worker wakes
                     // either way.
-                    mailboxes[index as usize].unparker.unpark();
+                    targets[index as usize].unpark();
                     return true;
                 }
                 Err(actual) => idle = actual,
@@ -1532,7 +1552,7 @@ pub mod tests {
 
         // A push's wake claims worker one and runs the hook before it notifies.
         let before = notifications(unparker);
-        pool.idle().notify_global_fenced(pool.mailboxes());
+        pool.idle().notify_global_fenced(&pool.idle().unparkers);
 
         // The push's notification follows the hook's independent wake and
         // reaches the new publication, which no wake claimed.
@@ -1550,7 +1570,7 @@ pub mod tests {
 
         // A fresh claim notifies once and brings one count.
         let before = notifications(unparker);
-        pool.idle().notify_global_fenced(pool.mailboxes());
+        pool.idle().notify_global_fenced(&pool.idle().unparkers);
         assert_eq!(notifications(unparker), before + 1);
         let (searcher, _, _) = &mut *parts[1].borrow_mut();
         searcher.finish_park();
@@ -1576,7 +1596,7 @@ mod loom_tests {
         tasks::Tasks,
     };
     use loom::{cell::Cell, thread};
-    use std::rc::Rc;
+    use std::{rc::Rc, sync::Arc};
 
     /// A pool of `workers` workers with no runner, and the parker of worker
     /// `index`. The other parkers are dropped, so only that worker waits.
