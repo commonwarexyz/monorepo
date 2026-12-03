@@ -1060,17 +1060,9 @@ mod tests {
     }
 
     #[test_traced("WARN")]
-    fn test_standard_restart_restores_delivered_finalization_after_interrupted_sync() {
-        harness::restart_restores_delivered_finalization_after_interrupted_sync::<InlineHarness>();
-        harness::restart_restores_delivered_finalization_after_interrupted_sync::<DeferredHarness>(
-        );
-    }
-
-    #[test_traced("WARN")]
-    fn test_standard_restart_restores_delivered_finalization_above_missing_ancestors() {
-        harness::restart_restores_delivered_finalization_above_missing_ancestors::<InlineHarness>();
-        harness::restart_restores_delivered_finalization_above_missing_ancestors::<DeferredHarness>(
-        );
+    fn test_standard_restart_holds_block_until_delivered_finalization_is_stored() {
+        harness::restart_holds_block_until_delivered_finalization_is_stored::<InlineHarness>();
+        harness::restart_holds_block_until_delivered_finalization_is_stored::<DeferredHarness>();
     }
 
     #[test_traced("WARN")]
@@ -1085,33 +1077,10 @@ mod tests {
         harness::restart_delivers_cached_block_below_uncached_block::<DeferredHarness>();
     }
 
-    #[rstest]
-    // Blocks one to eight arrive before the lost block, so their finalizations are cached.
-    #[case::lower_blocks_first(true)]
-    // The lost block arrives first, so no finalization below it is cached.
-    #[case::lost_block_first(false)]
-    #[test_traced("WARN")]
-    fn test_standard_restart_restores_delivered_finalization_below_lost_block(
-        #[case] lower_blocks_first: bool,
-    ) {
-        harness::restart_restores_delivered_finalization_below_lost_block::<InlineHarness>(
-            lower_blocks_first,
-        );
-        harness::restart_restores_delivered_finalization_below_lost_block::<DeferredHarness>(
-            lower_blocks_first,
-        );
-    }
-
     #[test_traced("WARN")]
     fn test_standard_restart_holds_block_below_lost_finalized_block() {
         harness::restart_holds_block_below_lost_finalized_block::<InlineHarness>();
         harness::restart_holds_block_below_lost_finalized_block::<DeferredHarness>();
-    }
-
-    #[test_traced("WARN")]
-    fn test_standard_restart_restores_finalization_delivered_for_held_block() {
-        harness::restart_restores_finalization_delivered_for_held_block::<InlineHarness>();
-        harness::restart_restores_finalization_delivered_for_held_block::<DeferredHarness>();
     }
 
     #[test_traced("WARN")]
@@ -6363,15 +6332,9 @@ mod tests {
     }
 
     #[test_traced("WARN")]
-    fn test_standard_delivered_finalization_sync_precedes_block_write() {
-        harness::delivered_finalization_sync_precedes_block_write::<InlineHarness>();
-        harness::delivered_finalization_sync_precedes_block_write::<DeferredHarness>();
-    }
-
-    #[test_traced("WARN")]
-    fn test_standard_delivered_finalization_at_or_below_tip_skips_cache() {
-        harness::delivered_finalization_at_or_below_tip_skips_cache::<InlineHarness>();
-        harness::delivered_finalization_at_or_below_tip_skips_cache::<DeferredHarness>();
+    fn test_standard_delivered_finalization_skips_cache() {
+        harness::delivered_finalization_skips_cache::<InlineHarness>();
+        harness::delivered_finalization_skips_cache::<DeferredHarness>();
     }
 
     // Twin of `test_mailbox_verified_sync_failure_panics` for the certify barrier:

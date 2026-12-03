@@ -1414,13 +1414,8 @@ mod tests {
     }
 
     #[test_traced("WARN")]
-    fn test_coding_restart_restores_delivered_finalization_after_interrupted_sync() {
-        harness::restart_restores_delivered_finalization_after_interrupted_sync::<CodingHarness>();
-    }
-
-    #[test_traced("WARN")]
-    fn test_coding_restart_restores_delivered_finalization_above_missing_ancestors() {
-        harness::restart_restores_delivered_finalization_above_missing_ancestors::<CodingHarness>();
+    fn test_coding_restart_holds_block_until_delivered_finalization_is_stored() {
+        harness::restart_holds_block_until_delivered_finalization_is_stored::<CodingHarness>();
     }
 
     #[test_traced("WARN")]
@@ -1433,28 +1428,9 @@ mod tests {
         harness::restart_delivers_cached_block_below_uncached_block::<CodingHarness>();
     }
 
-    #[rstest]
-    // Blocks one to eight arrive before the lost block, so their finalizations are cached.
-    #[case::lower_blocks_first(true)]
-    // The lost block arrives first, so no finalization below it is cached.
-    #[case::lost_block_first(false)]
-    #[test_traced("WARN")]
-    fn test_coding_restart_restores_delivered_finalization_below_lost_block(
-        #[case] lower_blocks_first: bool,
-    ) {
-        harness::restart_restores_delivered_finalization_below_lost_block::<CodingHarness>(
-            lower_blocks_first,
-        );
-    }
-
     #[test_traced("WARN")]
     fn test_coding_restart_holds_block_below_lost_finalized_block() {
         harness::restart_holds_block_below_lost_finalized_block::<CodingHarness>();
-    }
-
-    #[test_traced("WARN")]
-    fn test_coding_restart_restores_finalization_delivered_for_held_block() {
-        harness::restart_restores_finalization_delivered_for_held_block::<CodingHarness>();
     }
 
     #[test_traced("WARN")]
@@ -1512,13 +1488,8 @@ mod tests {
     }
 
     #[test_traced("WARN")]
-    fn test_coding_delivered_finalization_sync_precedes_block_write() {
-        harness::delivered_finalization_sync_precedes_block_write::<CodingHarness>();
-    }
-
-    #[test_traced("WARN")]
-    fn test_coding_delivered_finalization_at_or_below_tip_skips_cache() {
-        harness::delivered_finalization_at_or_below_tip_skips_cache::<CodingHarness>();
+    fn test_coding_delivered_finalization_skips_cache() {
+        harness::delivered_finalization_skips_cache::<CodingHarness>();
     }
 
     /// The cache finds a finalization by block digest, and one digest can have several coding
