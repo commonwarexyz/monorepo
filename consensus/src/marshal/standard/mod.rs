@@ -11997,7 +11997,8 @@ mod tests {
             tracing::info!(?second_dispatched, "second block dispatched");
             assert!(
                 second_dispatched >= PACE * 2,
-                "block dispatched before its sync completed: {second_dispatched:?}"
+                "second write did not wait for the first sync, or its block was dispatched \
+                 before its own sync completed: {second_dispatched:?}"
             );
         });
     }

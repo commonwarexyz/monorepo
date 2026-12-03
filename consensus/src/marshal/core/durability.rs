@@ -2,9 +2,9 @@
 //! awaiting durable syncs, and the gate that defers application dispatch
 //! until finalized-archive writes are durable.
 //!
-//! The archive starts the data sync before returning its completion handle. Marshal can share
-//! that completion between the dispatch gate and a later writer. A sync failure is fatal to
-//! local storage state.
+//! The archive starts the data sync before returning its completion handle. Marshal awaits
+//! that completion in two places: the pooled sync that releases held dispatch, and the next
+//! writer to the same store. A sync failure is fatal to local storage state.
 
 use crate::types::{Height, Round};
 use commonware_runtime::Error;

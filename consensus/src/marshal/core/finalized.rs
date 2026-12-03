@@ -627,7 +627,12 @@ mod tests {
                 storage.put_finalization(next.height(), next.digest(), proof(2, next.digest()));
             let mut writer = std::pin::pin!(AssertUnwindSafe(writer).catch_unwind());
             assert!(futures::poll!(&mut writer).is_pending());
-            assert!(pending.entered() > 0);
+            // The writer waits for the held flush before it buffers its certificate.
+            assert!(has_metric_value(
+                &context.encode(),
+                "certificates_items_tracked",
+                1
+            ));
             assert!(read.await.is_ok());
 
             // The failed prerequisite must stop the writer before it buffers the second certificate.
