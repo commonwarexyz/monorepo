@@ -10,7 +10,7 @@
 //! each on a thread of its own, and joins them at shutdown.
 //!
 //! [`Idle`] tracks idle publications and search responsibility, and selects
-//! pool workers to wake. The unparkers in their mailboxes deliver the
+//! pool workers to wake, holding the unparkers that deliver the
 //! notifications. [`super::idle`] describes the parking sequence and wake
 //! policy.
 //!
@@ -149,7 +149,7 @@
 //! and the last finish.
 
 use super::{
-    idle::Idle,
+    idle::{Idle, MAX_WORKERS},
     mailbox::{Mailbox, Message},
     park::Parker,
     queue::{Overflow, Push, STEALABLE},
@@ -167,10 +167,6 @@ cfg_if::cfg_if! {
         use commonware_utils::sync::{Condvar, Mutex, MutexGuard};
     }
 }
-
-/// Maximum number of workers in one pool, since the idle set gives each worker
-/// one bit of a `u64`.
-pub const MAX_WORKERS: usize = 64;
 
 /// Progress of the pool's shutdown, guarded by its own lock and signaled
 /// through the pool's `progress` condition variable.
@@ -193,8 +189,7 @@ pub struct Pool {
     /// before the other fields drop. Padded, like the global queue and its
     /// length, so parks, pushes, and takes do not contend for one cache line.
     idle: CachePadded<Idle>,
-    /// Every pool worker's mailbox, indexed by worker. All exist before any
-    /// worker starts, so a push can wake any worker from the first spawn on.
+    /// Every pool worker's mailbox, indexed by worker.
     mailboxes: Box<[Arc<Mailbox>]>,
     /// The global queue and the shared end of every pool worker's run queue.
     queues: Queues,
@@ -239,7 +234,7 @@ impl Pool {
         let origin = Instant::now();
 
         let pool = Self {
-            idle: CachePadded::new(Idle::new()),
+            idle: CachePadded::new(Idle::new(parkers.iter().map(Parker::unparker).collect())),
             mailboxes,
             queues: Queues::new(workers),
             timers: (0..workers)
@@ -333,7 +328,7 @@ impl Pool {
     /// discard.
     fn push_batch<I: Iterator<Item = Runnable>>(&self, runnables: I) -> Result<(), I> {
         self.queues.global().push(runnables)?;
-        self.idle.notify_global(&self.mailboxes);
+        self.idle.notify_global();
         Ok(())
     }
 
@@ -404,7 +399,7 @@ impl Pool {
     /// suppresses the request. See [`super::idle`] for the wake policy.
     #[inline]
     pub fn kick(&self) {
-        self.idle.kick(&self.mailboxes);
+        self.idle.kick();
     }
 
     /// Whether a run queue other than worker `index`'s holds an unclaimed
@@ -603,11 +598,6 @@ pub mod tests {
         /// Whether the global queue has closed.
         pub fn is_closed(&self) -> bool {
             self.queues.global().is_closed()
-        }
-
-        /// Every pool worker's mailbox, indexed by worker.
-        pub fn mailboxes(&self) -> &[Arc<Mailbox>] {
-            &self.mailboxes
         }
     }
 

@@ -189,10 +189,10 @@
 use super::{
     deferred::{Deferred, Panic, Panics},
     driver::Driver,
-    idle::Searcher,
+    idle::{MAX_WORKERS, Searcher},
     mailbox::{Mailbox, Message},
     park::Parker,
-    pool::{MAX_WORKERS, Pool},
+    pool::Pool,
     queues::Ready,
     slab::Id,
     sleep::{RESCUE_INTERVAL, Sleep, Timers},
