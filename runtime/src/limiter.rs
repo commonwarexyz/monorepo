@@ -176,8 +176,8 @@ impl<C: Clock> RateLimiter<C> {
 
     /// Waits until one cell can be admitted and charges it.
     ///
-    /// A backward clock step delays the wake by the size of the step. The limiter checks the
-    /// quota again after waking.
+    /// After a backward clock step, refill resumes when the clock passes its highest reading.
+    /// The limiter checks the quota again after waking.
     ///
     /// If no cell is available and the clock has read its limit, this future stays pending.
     pub async fn until_ready(&mut self) {
@@ -233,7 +233,7 @@ impl<K: Hash + Eq + Clone, C: Clock> KeyedRateLimiter<K, C> {
     }
 
     /// Returns what [KeyedRateLimiter::check_key] would return for `key` now, without charging.
-    /// Records the clock reading, so a later check sees at least the time that this call saw.
+    /// Updates the highest clock reading without charging the key.
     pub fn check_key_available(&mut self, key: &K) -> Result<(), SystemTime> {
         let now = self.gcra.now();
         let tat = self.tats.get(key).copied().unwrap_or(0);
