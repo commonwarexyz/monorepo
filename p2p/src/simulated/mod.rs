@@ -202,8 +202,8 @@ pub use network::{
 mod tests {
     use super::*;
     use crate::{
-        Address, AddressableManager, AddressableTrackedPeers, Blocker as _, CheckedSender as _,
-        Ingress, LimitedSender as _, Manager, Provider, Receiver, Recipients, Sender, TrackedPeers,
+        Address, AddressableManager, AddressableTrackedPeers, Blocker as _, Ingress,
+        LimitedSender as _, Manager, Provider, Receiver, Recipients, Sender, TrackedPeers,
     };
     use commonware_cryptography::{
         Signer as _,
@@ -2955,7 +2955,7 @@ mod tests {
 
     /// Returns the peers `sender` would reach with [`Recipients::All`].
     fn all_recipients(
-        sender: &mut impl crate::LimitedSender<PublicKey = PublicKey>,
+        sender: &mut super::Sender<PublicKey, deterministic::Context>,
     ) -> Vec<PublicKey> {
         sender.check(Recipients::All).unwrap().recipients()
     }

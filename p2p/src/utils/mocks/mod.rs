@@ -93,10 +93,6 @@ impl<P: PublicKey> LimitedSender for InertSender<P> {
 impl<P: PublicKey> CheckedSender for InertCheckedSender<P> {
     type PublicKey = P;
 
-    fn recipients(&self) -> Vec<Self::PublicKey> {
-        self.recipients.clone()
-    }
-
     fn send_with_receipt(
         self,
         _: impl Into<IoBufs> + Send,
@@ -188,10 +184,6 @@ mod tests {
 
     impl<P: PublicKey> CheckedSender for RejectingSender<P> {
         type PublicKey = P;
-
-        fn recipients(&self) -> Vec<Self::PublicKey> {
-            vec![self.peer.clone()]
-        }
 
         fn send_with_receipt(
             self,

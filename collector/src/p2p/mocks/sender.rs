@@ -42,10 +42,6 @@ pub struct CheckedFailing<P: PublicKey> {
 impl<P: PublicKey> CheckedSender for CheckedFailing<P> {
     type PublicKey = P;
 
-    fn recipients(&self) -> Vec<Self::PublicKey> {
-        Vec::new()
-    }
-
     fn send_with_receipt(
         self,
         _message: impl Into<IoBufs> + Send,
@@ -94,20 +90,16 @@ pub struct CheckedRecording<P: PublicKey> {
 impl<P: PublicKey> CheckedSender for CheckedRecording<P> {
     type PublicKey = P;
 
-    fn recipients(&self) -> Vec<Self::PublicKey> {
-        match &self.recipients {
-            Recipients::All => Vec::new(),
-            Recipients::Some(peers) => peers.clone(),
-            Recipients::One(peer) => vec![peer.clone()],
-        }
-    }
-
     fn send_with_receipt(
         self,
         message: impl Into<IoBufs> + Send,
         priority: bool,
     ) -> SendReceipt<Self::PublicKey> {
-        let recipients = self.recipients();
+        let recipients = match &self.recipients {
+            Recipients::All => Vec::new(),
+            Recipients::Some(peers) => peers.clone(),
+            Recipients::One(peer) => vec![peer.clone()],
+        };
         let mut payload: IoBufs = message.into();
         let first = u8::read(&mut payload).expect("a payload must not be empty");
         self.sent.lock().push((self.recipients, first, priority));

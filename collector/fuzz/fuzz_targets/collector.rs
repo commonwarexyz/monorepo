@@ -224,10 +224,6 @@ struct CheckedMuted<C>(C);
 impl<C: CheckedSender> CheckedSender for CheckedMuted<C> {
     type PublicKey = C::PublicKey;
 
-    fn recipients(&self) -> Vec<Self::PublicKey> {
-        self.0.recipients()
-    }
-
     fn send_with_receipt(
         self,
         message: impl Into<IoBufs> + Send,

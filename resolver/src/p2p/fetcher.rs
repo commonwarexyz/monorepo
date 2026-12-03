@@ -1,6 +1,5 @@
 use crate::p2p::{score::Score, wire};
 use ahash::{AHashMap, AHashSet};
-use commonware_actor::{Feedback, Unreliable};
 use commonware_cryptography::PublicKey;
 use commonware_p2p::{Recipients, Sender, utils::codec::WrappedSender};
 use commonware_runtime::{
@@ -434,8 +433,8 @@ where
             // If sending fails, try another eligible peer until one accepts the request.
             let mut selection = candidates.select(&mut self.participants.weights);
             while let Some(index) = selection.next(&mut self.context, retries) {
-                // A peer tried for an earlier key was rate-limited or failed a send, because an
-                // accepted send ends the scan.
+                // A peer tried for an earlier key was rate-limited or its submission failed,
+                // because a submission that includes the selected peer ends the scan.
                 if !tried.insert(index) {
                     continue;
                 }
@@ -459,21 +458,21 @@ where
                     id,
                     payload: wire::Payload::Request(key.clone()),
                 };
-                match checked.send(message, self.priority_requests) {
-                    Unreliable::Outcome(Feedback::Ok | Feedback::Backoff) => {
-                        // Accepted locally (including backoff), so move from pending to active
-                        self.requests_sent.inc(Status::Success);
-                        let now = self.context.current();
-                        sent = Some((key.clone(), id, peer, now));
-                        break;
-                    }
-                    feedback @ (Unreliable::Rejected | Unreliable::Outcome(Feedback::Closed)) => {
-                        // Send was not handled, try next peer
-                        self.requests_sent.inc(Status::Dropped);
-                        failed_submission = true;
-                        debug!(?peer, ?feedback, "send failed");
-                    }
+                // A receipt lists recipients only for an accepted submission. If it does not
+                // include the selected peer, no response from that peer can arrive.
+                let receipt = checked.send_with_receipt(message, self.priority_requests);
+                if receipt.recipients().contains(&peer) {
+                    // Accepted locally (including backoff), so move from pending to active
+                    self.requests_sent.inc(Status::Success);
+                    let now = self.context.current();
+                    sent = Some((key.clone(), id, peer, now));
+                    break;
                 }
+
+                // Send was not handled, try next peer
+                self.requests_sent.inc(Status::Dropped);
+                failed_submission = true;
+                debug!(?peer, feedback = ?receipt.feedback(), "send failed");
             }
             if sent.is_some() {
                 break;
@@ -789,7 +788,7 @@ where
 mod tests {
     use super::*;
     use crate::p2p::mocks::Key as MockKey;
-    use commonware_actor::Unreliable;
+    use commonware_actor::{Feedback, Unreliable};
     use commonware_cryptography::{
         Signer,
         ed25519::{PrivateKey, PublicKey},
@@ -823,20 +822,16 @@ mod tests {
     impl<'a, S: UnlimitedSender> commonware_p2p::CheckedSender for CheckedSender<'a, S> {
         type PublicKey = S::PublicKey;
 
-        fn recipients(&self) -> Vec<Self::PublicKey> {
-            match &self.recipients {
-                Recipients::All => Vec::new(),
-                Recipients::Some(peers) => peers.clone(),
-                Recipients::One(peer) => vec![peer.clone()],
-            }
-        }
-
         fn send_with_receipt(
             self,
             message: impl Into<IoBufs> + Send,
             priority: bool,
         ) -> commonware_p2p::SendReceipt<Self::PublicKey> {
-            let recipients = self.recipients();
+            let recipients = match &self.recipients {
+                Recipients::All => Vec::new(),
+                Recipients::Some(peers) => peers.clone(),
+                Recipients::One(peer) => vec![peer.clone()],
+            };
             let feedback = self.sender.send(self.recipients, message, priority);
             commonware_p2p::SendReceipt::new(feedback, recipients)
         }
@@ -3362,6 +3357,60 @@ mod tests {
                     .collect::<AHashSet<_>>(),
                 peers.iter().cloned().collect()
             );
+        });
+    }
+
+    // Mock sender that accepts every request and submits it to one fixed peer
+    #[derive(Clone, Debug)]
+    struct RedirectMockSender(PublicKey);
+
+    #[derive(Debug)]
+    struct Redirected(PublicKey);
+
+    impl commonware_p2p::CheckedSender for Redirected {
+        type PublicKey = PublicKey;
+
+        fn send_with_receipt(
+            self,
+            _message: impl Into<IoBufs> + Send,
+            _priority: bool,
+        ) -> commonware_p2p::SendReceipt<Self::PublicKey> {
+            commonware_p2p::SendReceipt::new(Unreliable::new(Feedback::Ok), vec![self.0])
+        }
+    }
+
+    impl LimitedSender for RedirectMockSender {
+        type PublicKey = PublicKey;
+        type Checked<'a> = Redirected;
+
+        fn check(
+            &mut self,
+            _recipients: Recipients<Self::PublicKey>,
+        ) -> Result<Self::Checked<'_>, SystemTime> {
+            Ok(Redirected(self.0.clone()))
+        }
+    }
+
+    /// An accepted submission that does not include the selected peer is a failed submission.
+    #[test]
+    fn test_accepted_submission_without_selected_peer_fails() {
+        Runner::default().start(|context| async move {
+            let mut fetcher = create_test_fetcher(context.child("fetcher"));
+            let peer = PrivateKey::from_seed(1).public_key();
+            let other = PrivateKey::from_seed(2).public_key();
+            fetcher.reconcile(slice::from_ref(&peer));
+            let before = peer_weight(&fetcher, &peer);
+            let mut sender = WrappedSender::new(RedirectMockSender(other));
+
+            fetcher.add_ready(MockKey(1));
+            fetcher.fetch(&mut sender);
+            assert_eq!(fetcher.len_active(), 0);
+            assert_eq!(fetcher.len_pending(), 1);
+            assert_eq!(
+                fetcher.get_pending_deadline(),
+                Some(context.current() + fetcher.retry_delay)
+            );
+            assert_eq!(peer_weight(&fetcher, &peer), before);
         });
     }
 }

@@ -138,8 +138,9 @@ where
     /// - Fetching data from other peers and notifying the `Consumer`
     /// - Serving data to other peers by requesting it from the `Producer`
     ///
-    /// If the sender accepts a fetch request addressed to one peer, it must include that peer in
-    /// the submission. The resolver accepts a response to that request only from that peer.
+    /// The resolver treats an accepted submission that does not include the selected peer as a
+    /// failed submission. It accepts a response only from the peer that the request was submitted
+    /// to.
     pub fn start<NetS: Sender<PublicKey = P>, NetR: Receiver<PublicKey = P>>(
         mut self,
         network: (NetS, NetR),

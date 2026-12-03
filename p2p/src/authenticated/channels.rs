@@ -71,7 +71,8 @@ impl<P: PublicKey> crate::UnlimitedSender for UnlimitedSender<P> {
 ///
 /// The channel's quota is shared across clones and enforced independently for each recipient.
 /// All registered channels share one outbound router mailbox. Each channel contributes one quota
-/// burst for every configured peer, but does not reserve that capacity exclusively.
+/// burst for every configured peer, but does not reserve that capacity exclusively. Sends follow
+/// the rules of [`LimitedSender`].
 pub struct Sender<P: PublicKey, C: Clock> {
     limited_sender: LimitedSender<C, UnlimitedSender<P>, Messenger<P>>,
 }

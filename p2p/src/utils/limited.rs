@@ -39,9 +39,14 @@ pub trait Connected: Clone + Send + Sync + 'static {
 /// Clones share one rate limiter. A send checks quota again when it submits. It skips recipients
 /// that are then rate-limited, and it is rejected if it skips every recipient.
 ///
+/// A send that is rejected because every recipient was skipped reports no retry time. If every
+/// recipient is still rate-limited when the caller checks again, the check returns the current
+/// retry time.
+///
 /// The wrapped sender's send method, and a payload destructor that runs during the submission,
 /// must not call into a clone of this sender, because a send holds the lock that all clones share
-/// while it submits. The wrapped sender's send method must return without blocking.
+/// while it submits. This includes the destructor of a payload from an earlier submission. The
+/// wrapped sender's send method must return without blocking.
 pub struct LimitedSender<E, S, P>
 where
     E: Clock,
@@ -84,7 +89,7 @@ impl<P: PublicKey, E: Clock> State<P, E> {
     fn available(&mut self, recipients: Recipients<P>) -> Result<Recipients<P>, SystemTime> {
         let (allowed, max_retry) = match recipients {
             Recipients::One(peer) => {
-                self.rate_limit.check_key_available(&peer)?;
+                self.rate_limit.peek_key(&peer)?;
                 return Ok(Recipients::One(peer));
             }
             Recipients::Some(peers) => filter_rate_limited(peers.iter(), &mut self.rate_limit),
@@ -213,7 +218,7 @@ where
         if !seen.insert(peer) {
             continue;
         }
-        match rate_limit.check_key_available(peer) {
+        match rate_limit.peek_key(peer) {
             Ok(()) => allowed.push(peer.clone()),
             Err(retry) => {
                 max_retry = Some(max_retry.map_or(retry, |current| cmp::max(current, retry)));
@@ -242,6 +247,16 @@ impl<S: UnlimitedSender, E: Clock> fmt::Debug for CheckedSender<'_, S, E> {
 }
 
 impl<S: UnlimitedSender, E: Clock> CheckedSender<'_, S, E> {
+    /// Returns the recipients that passed the check.
+    #[cfg(test)]
+    pub(crate) fn recipients(&self) -> Vec<S::PublicKey> {
+        match &self.recipients {
+            Recipients::All => Vec::new(),
+            Recipients::Some(peers) => peers.clone(),
+            Recipients::One(peer) => vec![peer.clone()],
+        }
+    }
+
     /// Sends a message to `recipients` instead of the checked recipients.
     ///
     /// The rate limit is applied to `recipients` exactly as it is to the checked recipients in
@@ -279,14 +294,6 @@ impl<S: UnlimitedSender, E: Clock> CheckedSender<'_, S, E> {
 
 impl<S: UnlimitedSender, E: Clock> crate::CheckedSender for CheckedSender<'_, S, E> {
     type PublicKey = S::PublicKey;
-
-    fn recipients(&self) -> Vec<Self::PublicKey> {
-        match &self.recipients {
-            Recipients::All => Vec::new(),
-            Recipients::Some(peers) => peers.clone(),
-            Recipients::One(peer) => vec![peer.clone()],
-        }
-    }
 
     fn send_with_receipt(
         mut self,
@@ -558,7 +565,7 @@ mod tests {
 
             // No known peers yet
             let checked = limited.check(Recipients::All).unwrap();
-            assert!(crate::CheckedSender::recipients(&checked).is_empty());
+            assert!(checked.recipients().is_empty());
             checked.send(IoBuf::from(b"empty"), false);
 
             // Verify that the sender received the message with empty Recipients::Some.
@@ -632,10 +639,10 @@ mod tests {
             updates.send(vec![updated.clone()]).await.unwrap();
 
             let checked = limited2.check(Recipients::All).unwrap();
-            assert_eq!(crate::CheckedSender::recipients(&checked), vec![updated]);
+            assert_eq!(checked.recipients(), vec![updated]);
 
             let checked = limited1.check(Recipients::All).unwrap();
-            assert_eq!(crate::CheckedSender::recipients(&checked), vec![key(2)]);
+            assert_eq!(checked.recipients(), vec![key(2)]);
         });
     }
 

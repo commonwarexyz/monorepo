@@ -136,7 +136,7 @@ stability_scope!(BETA {
         ///
         /// # Returns
         ///
-        /// A [`CheckedSender`] containing only the recipients that are not
+        /// A [`CheckedSender`] for the recipients that are not
         /// currently rate-limited, or an error with the earliest instant at which
         /// all recipients will be available if all are rate-limited.
         fn check(
@@ -192,24 +192,16 @@ stability_scope!(BETA {
         /// Public key type used to identify [`Recipients`].
         type PublicKey: PublicKey;
 
-        /// Returns the recipients retained by the check.
-        ///
-        /// A send may reach fewer or different recipients. Use
-        /// [`CheckedSender::send_with_receipt`] to learn the recipients of the submission.
-        fn recipients(&self) -> Vec<Self::PublicKey>;
-
         /// Submits a message and returns the feedback and the recipients of the submission.
         ///
         /// # Rate Limiting
         ///
-        /// The rate limit is shared with every clone of the originating [`LimitedSender`].
-        /// The sender checks quota again at submission. It skips recipients that are then
-        /// rate-limited and rejects the submission if it skips every recipient.
+        /// The submission can include fewer or different recipients than those that passed the
+        /// check. The receipt lists the recipients of the accepted submission.
         ///
-        /// Submission can hold a lock that all clones of the originating [`LimitedSender`] share.
-        /// The [`UnlimitedSender`] that submits the message, and a payload destructor that runs
-        /// during submission, must not call into those clones. This includes the destructor of a
-        /// payload from an earlier submission.
+        /// A payload destructor that runs during submission, including one from an earlier
+        /// submission, must not call into the sender or its clones. An implementation can hold a
+        /// lock while it submits.
         ///
         /// # Offline Recipients
         ///
@@ -257,8 +249,8 @@ stability_scope!(BETA {
         /// # Rate Limiting
         ///
         /// Skips rate-limited recipients. The sender still attempts the remaining recipients. If
-        /// all are skipped, the returned list is empty. The rule of
-        /// [`CheckedSender::send_with_receipt`] for payload destructors applies.
+        /// all are skipped, the returned list is empty. The destructor rule of
+        /// [`CheckedSender::send_with_receipt`] applies.
         ///
         /// # Panics
         ///

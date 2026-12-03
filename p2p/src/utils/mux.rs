@@ -367,10 +367,6 @@ impl<'a, S: Sender> CheckedGlobalSender<'a, S> {
 impl<'a, S: Sender> CheckedSender for CheckedGlobalSender<'a, S> {
     type PublicKey = S::PublicKey;
 
-    fn recipients(&self) -> Vec<Self::PublicKey> {
-        self.inner.recipients()
-    }
-
     fn send_with_receipt(
         self,
         message: impl Into<IoBufs> + Send,
@@ -725,10 +721,6 @@ mod tests {
     impl CheckedSender for UnusedCheckedSender {
         type PublicKey = PublicKey;
 
-        fn recipients(&self) -> Vec<Self::PublicKey> {
-            unreachable!("rate-limited sender should not produce a checked sender");
-        }
-
         fn send_with_receipt(
             self,
             _: impl Into<IoBufs> + Send,
@@ -1014,8 +1006,10 @@ mod tests {
             assert_eq!(subchannel, 1);
             assert_eq!(from, pk1);
             let checked = global_sender2.check(Recipients::One(pk1.clone())).unwrap();
-            assert_eq!(checked.recipients(), vec![pk1]);
-            checked.with_subchannel(subchannel).send(b"TEST", true);
+            let receipt = checked
+                .with_subchannel(subchannel)
+                .send_with_receipt(b"TEST", true);
+            assert_eq!(receipt.recipients(), [pk1]);
 
             // Receive the response with pk1's receiver.
             let (from, bytes) = rx1.recv().await.unwrap();

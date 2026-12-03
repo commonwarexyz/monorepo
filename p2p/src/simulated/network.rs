@@ -1131,7 +1131,7 @@ impl<P: PublicKey, E: Clock> crate::UnlimitedSender for UnlimitedSender<P, E> {
 /// Implementation of a [crate::Sender] for the simulated network.
 ///
 /// Also implements [crate::LimitedSender] to support rate-limit checking
-/// before sending messages.
+/// before sending messages. Sends follow the rules of [`LimitedSender`].
 pub struct Sender<P: PublicKey, E: Clock> {
     limited_sender: LimitedSender<E, UnlimitedSender<P, E>, ConnectedPeerProvider<P, E>>,
 }
@@ -1269,10 +1269,6 @@ impl<'a, P: PublicKey, E: Clock, F: SplitForwarder<P>> crate::CheckedSender
     for SplitCheckedSender<'a, P, E, F>
 {
     type PublicKey = P;
-
-    fn recipients(&self) -> Vec<Self::PublicKey> {
-        crate::CheckedSender::recipients(&self.checked)
-    }
 
     fn send_with_receipt(
         self,
@@ -2346,9 +2342,11 @@ mod tests {
             assert_eq!(payload, b"forwarded");
 
             // Only peer_a was charged
-            let checked = twin_primary_sender.check(both).unwrap();
-            assert_eq!(checked.recipients(), vec![peer_b.clone()]);
-            drop(checked);
+            assert!(
+                twin_primary_sender
+                    .check(Recipients::One(peer_b.clone()))
+                    .is_ok()
+            );
             assert!(
                 twin_secondary_sender
                     .check(Recipients::One(peer_a.clone()))
@@ -2885,7 +2883,7 @@ mod tests {
 
             let msg = vec![42u8; 10];
             let checked = sender1.check(Recipients::All).unwrap();
-            let sent_to = crate::CheckedSender::recipients(&checked);
+            let sent_to = checked.recipients();
             checked.send(msg.clone(), true);
 
             let pk2_count = sent_to.iter().filter(|pk| *pk == &pk2).count();

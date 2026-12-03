@@ -1,6 +1,6 @@
 //! Codec wrapper for [Sender] and [Receiver].
 
-use crate::{Blocker, CheckedSender, Receiver, Recipients, Sender};
+use crate::{Blocker, CheckedSender, Receiver, Recipients, SendReceipt, Sender};
 use commonware_actor::{Feedback, Unreliable, mailbox};
 use commonware_codec::{Codec, Decode, Encode, Error};
 use commonware_cryptography::PublicKey;
@@ -93,10 +93,6 @@ pub struct CheckedWrappedSender<'a, S: Sender, V: Encode> {
 }
 
 impl<'a, S: Sender, V: Encode> CheckedWrappedSender<'a, S, V> {
-    pub fn recipients(&self) -> Vec<S::PublicKey> {
-        self.sender.recipients()
-    }
-
     pub fn send(self, message: V, priority: bool) -> Unreliable<Feedback> {
         self.send_ref(&message, priority)
     }
@@ -104,6 +100,12 @@ impl<'a, S: Sender, V: Encode> CheckedWrappedSender<'a, S, V> {
     pub fn send_ref(self, message: &V, priority: bool) -> Unreliable<Feedback> {
         let encoded = message.encode_iobufs();
         self.sender.send(encoded, priority)
+    }
+
+    /// Encodes and submits a message. Returns the feedback and the recipients of the submission.
+    pub fn send_with_receipt(self, message: V, priority: bool) -> SendReceipt<S::PublicKey> {
+        self.sender
+            .send_with_receipt(message.encode_iobufs(), priority)
     }
 }
 
