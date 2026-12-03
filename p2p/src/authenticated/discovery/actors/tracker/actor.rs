@@ -6,7 +6,7 @@ use super::{
 use crate::{
     PeerSetUpdate,
     authenticated::{
-        Suite,
+        Named,
         dialing::ConnectResult,
         discovery::actors::{peer, tracker::ingress::Releaser},
     },
@@ -58,7 +58,7 @@ pub struct Actor<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S = ()
     blocked_subscribers: Vec<ring::Sender<Set<C>>>,
 }
 
-impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Suite + Default> Actor<E, C, S> {
+impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Named<C>> Actor<E, C, S> {
     /// Create a new tracker [Actor] from the given `context` and `cfg`.
     pub fn new(context: E, cfg: Config<C>) -> (Self, Mailbox<C, S>, Oracle<C, S>) {
         let public_key = cfg.myself.public_key.clone();
@@ -1514,7 +1514,7 @@ mod tests {
 
     /// Checks that a peer registered under different suites by two tracked peer sets is accepted
     /// under either, latest first, that a suite two sets repeat is listed once, and that a set
-    /// of names alone registers the default suite.
+    /// of names alone registers the suite that follows from each name.
     #[test]
     fn test_peer_is_accepted_under_every_tracked_suite() {
         let executor = deterministic::Runner::default();
@@ -1536,7 +1536,7 @@ mod tests {
             assert_eq!(mailbox.acceptable(pk.clone()).await, [2, 1]);
             assert!(mailbox.listen(pk.clone(), 1).await.is_some());
 
-            // A set of names alone registers the default suite.
+            // A set of names alone registers the suite that follows from each name.
             oracle.track(3, Set::try_from([local, pk.clone()]).unwrap());
             context.sleep(Duration::from_millis(10)).await;
             assert_eq!(mailbox.acceptable(pk).await, [0, 2]);
@@ -1625,10 +1625,10 @@ mod tests {
         });
     }
 
-    /// Checks that a bootstrapper is reached under the default suite until a tracked peer set
-    /// names it, and under that set's suite afterwards.
+    /// Checks that a bootstrapper is reached under the suite that follows from its name until a
+    /// tracked peer set names it, and under that set's suite afterwards.
     #[test]
-    fn test_bootstrapper_uses_default_suite_until_a_peer_set_names_it() {
+    fn test_bootstrapper_uses_named_suite_until_a_peer_set_names_it() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let (signer, local) = new_signer_and_pk(0);

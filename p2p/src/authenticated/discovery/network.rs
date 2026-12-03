@@ -8,7 +8,7 @@ use super::{
 use crate::{
     Channel,
     authenticated::{
-        MAX_PAYLOAD_OVERHEAD, Suite,
+        MAX_PAYLOAD_OVERHEAD, Named,
         channels::{self, Channels},
         discovery::types::{Info, InfoVerifier},
         max_size, router,
@@ -50,7 +50,7 @@ pub struct Network<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metric
 
 impl<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics, U: Upgrader> Network<E, U>
 where
-    U::Suite: Suite + Default,
+    U::Suite: Named<U::PublicKey>,
 {
     /// Create a new instance of an `authenticated` network.
     ///
@@ -344,6 +344,7 @@ mod tests {
             let cfg = Config::local(
                 Cups::<_, ChaCha20Poly1305>::new(
                     Sake {
+                        name: signer.public_key(),
                         signer: signer.clone(),
                         kem: sake::X25519,
                         synchrony_bound: Duration::from_secs(5),
@@ -385,7 +386,7 @@ mod tests {
             oracle.track(0, Set::try_from([local.clone(), peer.clone()]).unwrap());
             let _reservation = network
                 .tracker_mailbox
-                .listen(peer.clone(), (None, None))
+                .listen(peer.clone(), peer.clone().into())
                 .await
                 .unwrap();
             let (mailbox, _receiver) = peer::Mailbox::new(context.child("peer"), NZUsize!(1));

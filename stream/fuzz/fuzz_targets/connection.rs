@@ -110,6 +110,7 @@ fn fuzz(input: FuzzInput) {
 
         let dialer_handshake = Cups::<_, ChaCha20Poly1305>::new(
             Sake {
+                name: dialer_signer.public_key(),
                 signer: dialer_signer.clone(),
                 kem: X25519,
                 synchrony_bound,
@@ -122,6 +123,7 @@ fn fuzz(input: FuzzInput) {
 
         let listener_handshake = Cups::<_, ChaCha20Poly1305>::new(
             Sake {
+                name: listener_signer.public_key(),
                 signer: listener_signer.clone(),
                 kem: X25519,
                 synchrony_bound,
@@ -140,7 +142,7 @@ fn fuzz(input: FuzzInput) {
                         context,
                         &listener_namespace,
                         max_message_size,
-                        |_| async { vec![(None, None)] },
+                        |peer| async move { vec![peer.into()] },
                         listener_stream,
                         listener_sink,
                     )
@@ -154,7 +156,7 @@ fn fuzz(input: FuzzInput) {
                 &input.namespace,
                 max_message_size,
                 listener_signer.public_key(),
-                (None, None),
+                listener_signer.public_key().into(),
                 dialer_stream,
                 dialer_sink,
             )

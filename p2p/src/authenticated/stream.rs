@@ -108,6 +108,7 @@ mod tests {
     fn upgrader(seed: u64) -> SakeCups<PrivateKey, ChaCha20Poly1305> {
         Cups::<_, ChaCha20Poly1305>::new(
             Sake {
+                name: PrivateKey::from_seed(seed).public_key(),
                 signer: PrivateKey::from_seed(seed),
                 kem: sake::X25519,
                 synchrony_bound: Duration::from_secs(5),
@@ -153,7 +154,7 @@ mod tests {
                         context,
                         NAMESPACE,
                         LIMIT,
-                        |_| async { vec![(None, None)] },
+                        |peer| async move { vec![peer.into()] },
                         listener_stream,
                         listener_sink,
                     )
@@ -161,8 +162,8 @@ mod tests {
                 let (mut sender, _) = config
                     .dial(
                         context.child("dialer"),
-                        listener_key,
-                        (None, None),
+                        listener_key.clone(),
+                        listener_key.into(),
                         dialer_stream,
                         dialer_sink,
                     )

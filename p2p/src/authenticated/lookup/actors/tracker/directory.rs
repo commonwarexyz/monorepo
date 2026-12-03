@@ -609,7 +609,7 @@ mod tests {
     fn primary(
         map: Map<ed25519::PublicKey, Address>,
     ) -> AddressableTrackedPeers<ed25519::PublicKey, (Address, ())> {
-        AddressableTrackedPeers::from(map).map(|address| (address, ()))
+        AddressableTrackedPeers::from(map).map(|_, address| (address, ()))
     }
 
     /// Returns peer sets that register every address under the unit suite.
@@ -617,7 +617,7 @@ mod tests {
         primary: Map<ed25519::PublicKey, Address>,
         secondary: Map<ed25519::PublicKey, Address>,
     ) -> AddressableTrackedPeers<ed25519::PublicKey, (Address, ())> {
-        AddressableTrackedPeers::new(primary, secondary).map(|address| (address, ()))
+        AddressableTrackedPeers::new(primary, secondary).map(|_, address| (address, ()))
     }
 
     fn metric_value(metrics: &str, name: &str, peer: &str) -> Option<i64> {

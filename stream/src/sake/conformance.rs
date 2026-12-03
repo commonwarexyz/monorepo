@@ -80,6 +80,7 @@ fn exchange(seed: u64, sake: sake::Version, cups: cups::Version) -> Vec<u8> {
         // Complete the handshake.
         let listener_handshake = Cups::<_, ChaCha20Poly1305>::new(
             Sake {
+                name: listener.public_key(),
                 signer: listener.clone(),
                 kem: X25519,
                 synchrony_bound: Duration::from_secs(5),
@@ -94,7 +95,7 @@ fn exchange(seed: u64, sake: sake::Version, cups: cups::Version) -> Vec<u8> {
                     context,
                     NAMESPACE,
                     MAX_MESSAGE_SIZE,
-                    |_| async { vec![(None, None)] },
+                    |peer| async move { vec![peer.into()] },
                     listener_stream,
                     listener_sink,
                 )
@@ -102,6 +103,7 @@ fn exchange(seed: u64, sake: sake::Version, cups: cups::Version) -> Vec<u8> {
         });
         let (mut dialer_tx, mut dialer_rx) = Cups::<_, ChaCha20Poly1305>::new(
             Sake {
+                name: dialer.public_key(),
                 signer: dialer,
                 kem: X25519,
                 synchrony_bound: Duration::from_secs(5),
@@ -115,7 +117,7 @@ fn exchange(seed: u64, sake: sake::Version, cups: cups::Version) -> Vec<u8> {
             NAMESPACE,
             MAX_MESSAGE_SIZE,
             listener.public_key(),
-            (None, None),
+            listener.public_key().into(),
             dialer_stream,
             dialer_sink,
         )

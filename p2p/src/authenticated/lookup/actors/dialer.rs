@@ -269,6 +269,7 @@ mod tests {
                         Timeout::new(
                             Cups::<_, ChaCha20Poly1305>::new(
                                 Sake {
+                                    name: signer.public_key(),
                                     signer,
                                     kem: sake::X25519,
                                     synchrony_bound: Duration::from_secs(5),
@@ -301,7 +302,7 @@ mod tests {
                 );
 
             let start = context.current();
-            dialer.dial_peer(reservation, ingress, (None, None), &mut supervisor);
+            dialer.dial_peer(reservation, ingress, peer.clone().into(), &mut supervisor);
 
             // The outer dial timeout must cancel the pending handshake and drop its reservation
             // before the much longer handshake timeout can fire.
@@ -334,6 +335,7 @@ mod tests {
                     Timeout::new(
                         Cups::<_, ChaCha20Poly1305>::new(
                             Sake {
+                                name: signer.public_key(),
                                 signer,
                                 kem: sake::X25519,
                                 synchrony_bound: Duration::from_secs(5),
@@ -401,11 +403,12 @@ mod tests {
                             reservation,
                         }) => {
                             dial_count += 1;
+                            let suite = public_key.clone().into();
                             let metadata = Metadata::Dialer(public_key);
                             let res = tracker::Reservation::new(metadata, 0, releaser.clone());
                             let ingress: Ingress =
                                 SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8000).into();
-                            let _ = reservation.send(Some((res, ingress, (None, None))));
+                            let _ = reservation.send(Some((res, ingress, suite)));
                         }
                         _ => {}
                     },
@@ -437,6 +440,7 @@ mod tests {
                         Timeout::new(
                             Cups::<_, ChaCha20Poly1305>::new(
                                 Sake {
+                                    name: signer.public_key(),
                                     signer,
                                     kem: sake::X25519,
                                     synchrony_bound: Duration::from_secs(5),
@@ -513,6 +517,7 @@ mod tests {
                         Timeout::new(
                             Cups::<_, ChaCha20Poly1305>::new(
                                 Sake {
+                                    name: signer.public_key(),
                                     signer,
                                     kem: sake::X25519,
                                     synchrony_bound: Duration::from_secs(5),
@@ -574,11 +579,12 @@ mod tests {
                             reservation,
                         }) => {
                             dial_count += 1;
+                            let suite = public_key.clone().into();
                             let metadata = Metadata::Dialer(public_key);
                             let res = tracker::Reservation::new(metadata, 0, releaser.clone());
                             let ingress: Ingress =
                                 SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8000).into();
-                            let _ = reservation.send(Some((res, ingress, (None, None))));
+                            let _ = reservation.send(Some((res, ingress, suite)));
                         }
                         _ => {}
                     },
@@ -608,6 +614,7 @@ mod tests {
                         Timeout::new(
                             Cups::<_, ChaCha20Poly1305>::new(
                                 Sake {
+                                    name: signer.public_key(),
                                     signer,
                                     kem: sake::X25519,
                                     synchrony_bound: Duration::from_secs(5),
@@ -682,6 +689,7 @@ mod tests {
                         Timeout::new(
                             Cups::<_, ChaCha20Poly1305>::new(
                                 Sake {
+                                    name: signer.public_key(),
                                     signer,
                                     kem: sake::X25519,
                                     synchrony_bound: Duration::from_secs(5),

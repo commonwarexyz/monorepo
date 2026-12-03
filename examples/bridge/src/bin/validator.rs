@@ -169,6 +169,7 @@ fn main() {
     let indexer_upgrader = Timeout::new(
         Cups::<_, ChaCha20Poly1305>::new(
             Sake {
+                name: signer.public_key(),
                 signer: signer.clone(),
                 kem: sake::X25519,
                 synchrony_bound: Duration::from_secs(1),
@@ -188,6 +189,7 @@ fn main() {
     let p2p_cfg = authenticated::discovery::Config::local(
         Cups::<_, ChaCha20Poly1305>::new(
             Sake {
+                name: signer.public_key(),
                 signer,
                 kem: sake::X25519,
                 synchrony_bound: Duration::from_secs(5),
@@ -212,18 +214,17 @@ fn main() {
             .dial(indexer_address)
             .await
             .expect("Failed to dial indexer");
-        let indexer = indexer_upgrader
-            .dial(
-                context.child("dialer"),
-                INDEXER_NAMESPACE,
-                MAX_MESSAGE_SIZE,
-                indexer,
-                (None, None),
-                stream,
-                sink,
-            )
-            .await
-            .expect("Failed to upgrade connection with indexer");
+        let indexer = Box::pin(indexer_upgrader.dial(
+            context.child("dialer"),
+            INDEXER_NAMESPACE,
+            MAX_MESSAGE_SIZE,
+            indexer.clone(),
+            indexer.into(),
+            stream,
+            sink,
+        ))
+        .await
+        .expect("Failed to upgrade connection with indexer");
 
         // Setup p2p
         let (mut network, mut oracle) =

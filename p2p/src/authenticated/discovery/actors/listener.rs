@@ -1,7 +1,7 @@
 //! Listener
 
 use crate::authenticated::{
-    Mailbox, Suite,
+    Mailbox, Named,
     discovery::actors::{spawner, tracker},
     stream::Config as StreamConfig,
 };
@@ -52,7 +52,7 @@ pub struct Actor<E: Spawner + Clock + Network + CryptoRng + Metrics, U: Upgrader
 impl<E: Spawner + Clock + Network + CryptoRng + Metrics, U: Upgrader> Actor<E, U>
 where
     U::PublicKey: PublicKey,
-    U::Suite: Suite + Default,
+    U::Suite: Named<U::PublicKey>,
 {
     pub fn new(context: E, cfg: Config<U>) -> Self {
         // Create metrics
@@ -295,6 +295,7 @@ mod tests {
             let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30_001);
             let handshake = Cups::<_, ChaCha20Poly1305>::new(
                 Sake {
+                    name: PrivateKey::from_seed(1).public_key(),
                     signer: PrivateKey::from_seed(1),
                     kem: sake::X25519,
                     synchrony_bound: Duration::from_secs(1),
@@ -327,8 +328,12 @@ mod tests {
             let tracker_task = context.child("tracker").spawn(|_| async move {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
-                        tracker::Message::Acceptable { responder, .. } => {
-                            let _ = responder.send(vec![(None, None)]);
+                        tracker::Message::Acceptable {
+                            public_key,
+                            responder,
+                            ..
+                        } => {
+                            let _ = responder.send(vec![public_key.into()]);
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);
@@ -447,6 +452,7 @@ mod tests {
             let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30_001);
             let handshake = Cups::<_, ChaCha20Poly1305>::new(
                 Sake {
+                    name: PrivateKey::from_seed(1).public_key(),
                     signer: PrivateKey::from_seed(1),
                     kem: sake::X25519,
                     synchrony_bound: Duration::from_secs(1),
@@ -479,8 +485,12 @@ mod tests {
             let tracker_task = context.child("tracker").spawn(|_| async move {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
-                        tracker::Message::Acceptable { responder, .. } => {
-                            let _ = responder.send(vec![(None, None)]);
+                        tracker::Message::Acceptable {
+                            public_key,
+                            responder,
+                            ..
+                        } => {
+                            let _ = responder.send(vec![public_key.into()]);
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);

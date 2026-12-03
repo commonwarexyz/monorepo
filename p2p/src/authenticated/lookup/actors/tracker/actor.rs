@@ -1577,7 +1577,7 @@ mod tests {
     }
 
     /// Checks that the dialer and the listener each receive the suite registered for a peer, and
-    /// that an address registered alone carries the default suite.
+    /// that an address registered alone carries the suite that follows from the peer's name.
     #[test]
     fn test_tracked_suite_reaches_dial_and_acceptable() {
         let executor = deterministic::Runner::default();

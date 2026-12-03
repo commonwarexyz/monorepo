@@ -2,7 +2,7 @@ use super::{Metadata, Reservation, bit_set::BitSet, metrics::Metrics, record::Re
 use crate::{
     AddressableTrackedPeers, Ingress, PeerSetUpdate, TrackedPeers,
     authenticated::{
-        Suite,
+        Named,
         dialing::{ConnectResult, DialStatus, Dialable, ReserveResult, Status, earliest},
         discovery::{
             actors::tracker::ingress::Releaser,
@@ -94,12 +94,11 @@ pub struct Directory<E: Rng + Clock + RuntimeMetrics, C: PublicKey, S> {
     metrics: Metrics<C>,
 }
 
-impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Suite + Default>
-    Directory<E, C, S>
-{
+impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Named<C>> Directory<E, C, S> {
     /// Create a new set of records using the given bootstrappers and local node information.
     ///
-    /// A bootstrapper is reached under the default suite while no tracked peer set names it.
+    /// A bootstrapper is reached under the suite that follows from its name while no tracked
+    /// peer set names it.
     pub fn init(
         context: E,
         bootstrappers: Vec<(C, Ingress)>,
@@ -110,7 +109,8 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Suite + Default
         // Create the list of peers and add the bootstrappers.
         let mut peers = HashMap::new();
         for (peer, ingress) in bootstrappers {
-            peers.insert(peer, Record::bootstrapper(ingress, S::default()));
+            let suite = S::named(&peer);
+            peers.insert(peer, Record::bootstrapper(ingress, suite));
         }
 
         // Add myself to the list of peers.

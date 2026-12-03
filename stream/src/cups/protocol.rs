@@ -115,12 +115,22 @@ impl From<Version> for Mode {
     }
 }
 
+/// How to run [Cups] with one peer: the suite of its handshake and the record version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Suite<H> {
+    /// Suite of the handshake to run with the peer.
+    pub handshake: H,
+
+    /// Record version to run with the peer, or `None` for the configured version.
+    pub version: Option<Version>,
+}
+
 /// [Upgrader] that runs handshake `H`, then exchanges records of one [Version] sealed by `C`.
 ///
-/// Its [Suite](Upgrader::Suite) pairs the handshake's suite with the record version to run with
-/// one peer, or `None` for the configured version. A listener cannot tell apart two accepted
-/// suites that share a handshake suite, so it runs the record version of the more preferred one.
-/// Change the record version of a peer together with its handshake suite.
+/// Its [Suite] pairs the handshake's suite with the record version to run with one peer. A
+/// listener cannot tell apart two accepted suites that share a handshake suite, so it runs the
+/// record version of the more preferred one. Change the record version of a peer together with
+/// its handshake suite.
 pub struct Cups<H, C> {
     /// Handshake used to authenticate peers and agree on a secret transcript.
     pub handshake: H,
@@ -234,7 +244,7 @@ where
     const MAX_SIZE: u32 = max_size::<C>();
 
     type PublicKey = H::PublicKey;
-    type Suite = (H::Suite, Option<Version>);
+    type Suite = Suite<H::Suite>;
     type Error = H::Error;
     type Sender<I: Stream, O: Sink> = Sender<C, O>;
     type Receiver<I: Stream, O: Sink> = Receiver<C, I>;
@@ -262,10 +272,17 @@ where
             max_message_size <= Self::MAX_SIZE,
             "maximum message size exceeds stream limit"
         );
-        let version = suite.1.unwrap_or(self.version);
+        let version = suite.version.unwrap_or(self.version);
         let transcript = self
             .handshake
-            .dial(context, namespace, peer, suite.0, &mut stream, &mut sink)
+            .dial(
+                context,
+                namespace,
+                peer,
+                suite.handshake,
+                &mut stream,
+                &mut sink,
+            )
             .await?;
         let (recv, send) = Self::ciphers(transcript, version);
         Ok(Self::split(
@@ -312,11 +329,11 @@ where
         let accepted = Arc::new(Mutex::new(Vec::new()));
         let offered = accepted.clone();
         let bouncer = move |peer| async move {
-            let accepted = bouncer(peer).await;
+            let accepted: Vec<Self::Suite> = bouncer(peer).await;
             let mut suites = Vec::new();
-            for (suite, _) in &accepted {
-                if !suites.contains(suite) {
-                    suites.push(suite.clone());
+            for suite in &accepted {
+                if !suites.contains(&suite.handshake) {
+                    suites.push(suite.handshake.clone());
                 }
             }
             *offered.lock() = accepted;
@@ -332,9 +349,9 @@ where
         let accepted = mem::take(&mut *accepted.lock());
         let suite = accepted
             .into_iter()
-            .find(|(suite, _)| *suite == used)
+            .find(|suite| suite.handshake == used)
             .expect("handshake should authenticate under an accepted suite");
-        let version = suite.1.unwrap_or(configured);
+        let version = suite.version.unwrap_or(configured);
         let (send, recv) = Self::ciphers(transcript, version);
         let (sender, receiver) = Self::split(version, send, recv, stream, sink, max_message_size);
         Ok((peer, suite, sender, receiver))
@@ -726,7 +743,10 @@ mod test {
                             b"application",
                             64,
                             (),
-                            ((), None),
+                            Suite {
+                                handshake: (),
+                                version: None,
+                            },
                             dial_stream,
                             dial_sink,
                         )
@@ -737,7 +757,12 @@ mod test {
                             context.child("listen"),
                             b"application",
                             64,
-                            |_| async { vec![((), None)] },
+                            |_| async {
+                                vec![Suite {
+                                    handshake: (),
+                                    version: None,
+                                }]
+                            },
                             listen_stream,
                             listen_sink,
                         )
@@ -770,7 +795,10 @@ mod test {
                             b"application",
                             1,
                             (),
-                            ((), None),
+                            Suite {
+                                handshake: (),
+                                version: None
+                            },
                             stream,
                             sink
                         )
@@ -785,7 +813,12 @@ mod test {
                         context.child("listen"),
                         b"application",
                         1,
-                        |_| async { vec![((), None)] },
+                        |_| async {
+                            vec![Suite {
+                                handshake: (),
+                                version: None,
+                            }]
+                        },
                         stream,
                         sink
                     )

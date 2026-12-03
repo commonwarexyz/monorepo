@@ -2,7 +2,7 @@ use super::Reservation;
 use crate::{
     AddressableTrackedPeers, BlockedSubscription, PeerSetSubscription, TrackedPeers,
     authenticated::{
-        Suite,
+        Named, Suite,
         dialing::Dialable,
         discovery::{
             actors::{peer, tracker::Metadata},
@@ -294,12 +294,14 @@ impl<C: PublicKey> Releaser<C> {
 /// will be blocked by commonware-p2p.
 ///
 /// `S` is the [Upgrader::Suite](commonware_stream::Upgrader::Suite) of the network's handshake.
-/// [`Manager::track`](crate::Manager::track) registers every peer under the default suite.
+/// [`Manager::track`](crate::Manager::track) registers every peer under the suite that follows
+/// from its name ([`Named`]).
 /// [`Self::track_suites`] names the suite of each peer.
 ///
-/// `S` defaults to the suite of [SakeCups](commonware_stream::SakeCups).
+/// `S` defaults to the suite of a [SakeCups](commonware_stream::SakeCups) network whose peers are
+/// named by their keys.
 #[derive(Debug, Clone)]
-pub struct Oracle<C: PublicKey, S = SakeCupsSuite> {
+pub struct Oracle<C: PublicKey, S = SakeCupsSuite<C>> {
     sender: mailbox::Sender<Message<C, S>>,
     local: C,
     max_peers_per_set: usize,
@@ -345,7 +347,8 @@ impl<C: PublicKey, S: Suite> Oracle<C, S> {
     ///   set 5 evicted      a connection made under A is closed
     /// ```
     ///
-    /// A bootstrapper is reached under the default suite while no tracked peer set names it.
+    /// A bootstrapper is reached under the suite that follows from its name while no tracked
+    /// peer set names it.
     ///
     /// # Panics
     ///
@@ -382,12 +385,13 @@ impl<C: PublicKey, S: Suite> crate::Provider for Oracle<C, S> {
     }
 }
 
-impl<C: PublicKey, S: Suite + Default> crate::Manager for Oracle<C, S> {
+impl<C: PublicKey, S: Named<C>> crate::Manager for Oracle<C, S> {
     fn track<R>(&mut self, index: u64, peers: R) -> Feedback
     where
         R: Into<TrackedPeers<Self::PublicKey>> + Send,
     {
         let peers: TrackedPeers<C> = peers.into();
+        let peers = AddressableTrackedPeers::from(peers).map(|peer, ()| S::named(peer));
         self.track_suites(index, peers)
     }
 }

@@ -58,4 +58,4 @@
 //! connection.
 
 mod protocol;
-pub use protocol::{Cups, Error, Receiver, Sender, Version};
+pub use protocol::{Cups, Error, Receiver, Sender, Suite, Version};

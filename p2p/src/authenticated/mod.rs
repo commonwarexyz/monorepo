@@ -7,6 +7,7 @@
 //! [lookup] operates under the assumption that peer addresses are known in advance,
 //! and that they can be looked up by their identifiers.
 
+use commonware_stream::SakeCupsSuite;
 use std::fmt::Debug;
 
 mod channels;
@@ -32,3 +33,33 @@ mod throttle;
 pub trait Suite: Clone + Debug + PartialEq + Send + Sync + 'static {}
 
 impl<S: Clone + Debug + PartialEq + Send + Sync + 'static> Suite for S {}
+
+/// A [Suite] that follows from a peer's name, so a peer set may register the peer without one.
+///
+/// `track` registers this suite for every peer, and `discovery` uses it for a bootstrapper
+/// that no tracked peer set names. A suite that needs more than the name, such as a key the
+/// name does not contain, does not implement this. Its peers are registered with `track_suites`.
+pub trait Named<N>: Suite {
+    /// Returns the suite of the peer named `name`.
+    fn named(name: &N) -> Self;
+}
+
+/// An upgrader with one way to connect uses the unit suite for every peer.
+impl<N> Named<N> for () {
+    fn named(_: &N) -> Self {}
+}
+
+/// A peer named by its own key holds that key and runs the configured versions.
+impl<P: Clone + Debug + PartialEq + Send + Sync + 'static> Named<P> for SakeCupsSuite<P> {
+    fn named(name: &P) -> Self {
+        name.clone().into()
+    }
+}
+
+/// Test suites are small integers that do not depend on the name.
+#[cfg(test)]
+impl<N> Named<N> for u8 {
+    fn named(_: &N) -> Self {
+        0
+    }
+}

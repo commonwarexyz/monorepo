@@ -321,10 +321,13 @@ stability_scope!(BETA {
         }
 
         /// Replaces what is registered for each peer with the result of `f`.
-        pub(crate) fn map<B>(self, mut f: impl FnMut(A) -> B) -> AddressableTrackedPeers<P, B> {
+        pub(crate) fn map<B>(
+            self,
+            mut f: impl FnMut(&P, A) -> B,
+        ) -> AddressableTrackedPeers<P, B> {
             AddressableTrackedPeers::new(
-                self.primary.map_values_into(|_, value| f(value)),
-                self.secondary.map_values_into(|_, value| f(value)),
+                self.primary.map_values_into(&mut f),
+                self.secondary.map_values_into(&mut f),
             )
         }
     }
@@ -335,14 +338,14 @@ stability_scope!(BETA {
         }
     }
 
-    impl<P: Array, A: Default> From<TrackedPeers<P>> for AddressableTrackedPeers<P, A> {
-        /// Registers the default value for each peer.
+    impl<P: Array> From<TrackedPeers<P>> for AddressableTrackedPeers<P, ()> {
+        /// Registers nothing for each peer.
         fn from(peers: TrackedPeers<P>) -> Self {
-            let defaults = |peers: Set<P>| {
-                let values = peers.iter().map(|_| A::default()).collect();
+            let unit = |peers: Set<P>| {
+                let values = vec![(); peers.len()];
                 Map::from_parts(peers, values).expect("one value per peer")
             };
-            Self::new(defaults(peers.primary), defaults(peers.secondary))
+            Self::new(unit(peers.primary), unit(peers.secondary))
         }
     }
 

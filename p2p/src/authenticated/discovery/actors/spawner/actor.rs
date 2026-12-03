@@ -199,6 +199,7 @@ mod tests {
     fn handshake(signer: PrivateKey) -> Timeout<SakeCups<PrivateKey, ChaCha20Poly1305>> {
         let handshake = Cups::<_, ChaCha20Poly1305>::new(
             Sake {
+                name: signer.public_key(),
                 signer,
                 kem: sake::X25519,
                 synchrony_bound: Duration::from_secs(10),
@@ -245,7 +246,7 @@ mod tests {
                         context,
                         STREAM_NAMESPACE,
                         MAX_MESSAGE_SIZE,
-                        |_| async { vec![(None, None)] },
+                        |peer| async move { vec![peer.into()] },
                         local_stream,
                         local_sink,
                     )
@@ -262,8 +263,8 @@ mod tests {
                 context.child("dialer"),
                 STREAM_NAMESPACE,
                 MAX_MESSAGE_SIZE,
-                local,
-                (None, None),
+                local.clone(),
+                local.into(),
                 peer_stream,
                 peer_sink,
             )
@@ -326,7 +327,7 @@ mod tests {
             let peer = peer_signer.public_key();
             let local = signer.public_key();
             let ((_, mut peer_receiver), spawner_connection) =
-                connections(&context, peer_signer, signer).await;
+                Box::pin(connections(&context, peer_signer, signer)).await;
             let (mut spawner, mut tracker_receiver, _router_receiver, releaser, _handle) =
                 setup(context.child("setup"), local);
             let reservation =
@@ -370,7 +371,7 @@ mod tests {
             let peer = peer_signer.public_key();
             let local = signer.public_key();
             let ((_, mut peer_receiver), spawner_connection) =
-                connections(&context, peer_signer, signer.clone()).await;
+                Box::pin(connections(&context, peer_signer, signer.clone())).await;
             let (mut spawner, mut tracker_receiver, mut router_receiver, releaser, _handle) =
                 setup(context.child("setup"), local);
             let reservation =

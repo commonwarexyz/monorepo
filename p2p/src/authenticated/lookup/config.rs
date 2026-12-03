@@ -214,6 +214,7 @@ impl<C: Signer> Config<SakeCups<C, ChaCha20Poly1305>> {
         let mut config = Self::local(
             Cups::<_, ChaCha20Poly1305>::new(
                 Sake {
+                    name: signer.public_key(),
                     signer,
                     kem: sake::X25519,
                     synchrony_bound: Duration::from_secs(5),

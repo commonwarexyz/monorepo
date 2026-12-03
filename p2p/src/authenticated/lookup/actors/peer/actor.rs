@@ -246,6 +246,7 @@ mod tests {
     fn handshake<S: Signer>(signer: S) -> Timeout<SakeCups<S, ChaCha20Poly1305>> {
         let handshake = Cups::<_, ChaCha20Poly1305>::new(
             Sake {
+                name: signer.public_key(),
                 signer,
                 kem: sake::X25519,
                 synchrony_bound: Duration::from_secs(10),
@@ -293,7 +294,7 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { vec![(None, None)] },
+                            |peer| async move { vec![peer.into()] },
                             remote_stream,
                             remote_sink,
                         )
@@ -311,7 +312,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
-                    (None, None),
+                    remote_pk.clone().into(),
                     local_stream,
                     local_sink,
                 )
@@ -424,7 +425,7 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { vec![(None, None)] },
+                            |peer| async move { vec![peer.into()] },
                             remote_stream,
                             CountingSink::new(remote_sink, sends),
                         )
@@ -442,7 +443,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
-                    (None, None),
+                    remote_pk.clone().into(),
                     local_stream,
                     local_sink,
                 )
@@ -576,7 +577,7 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { vec![(None, None)] },
+                            |peer| async move { vec![peer.into()] },
                             remote_stream,
                             remote_sink,
                         )
@@ -589,8 +590,8 @@ mod tests {
                     context.child("dialer"),
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
-                    remote_pk,
-                    (None, None),
+                    remote_pk.clone(),
+                    remote_pk.into(),
                     local_stream,
                     local_sink,
                 )
