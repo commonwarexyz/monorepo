@@ -101,6 +101,7 @@
 //! });
 //! ```
 
+mod ccd;
 mod deadlines;
 mod driver;
 mod idle;
