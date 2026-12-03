@@ -851,9 +851,7 @@ impl Runnable {
             self.discard();
             return;
         };
-        if let Err(runnable) = pool.push(self) {
-            runnable.discard();
-        }
+        pool.inject(self);
     }
 
     /// Poll the task, containing panics.
