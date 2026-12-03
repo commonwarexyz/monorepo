@@ -2,12 +2,14 @@ use crate::{
     merkle::Family,
     qmdb::{
         keyless::operation::{APPEND_CONTEXT, COMMIT_CONTEXT, Operation, OperationCodec},
-        operation::{commit_fixed_operation_size, read_commit_fixed, write_commit_fixed},
+        operation::{
+            BufSink, Encoded, FixedFloor, commit_fixed_operation_size, frame, read_commit_fixed,
+        },
         value::{FixedEncoding, FixedValue},
     },
 };
 use commonware_codec::{
-    Buf, Error as CodecError, FixedSize, ReadExt as _, Write,
+    Buf, Error as CodecError, FixedSize, ReadExt as _,
     util::{at_least, ensure_zeros},
 };
 use commonware_runtime::BufMut;
@@ -22,18 +24,16 @@ impl<V: FixedValue> OperationCodec for FixedEncoding<V> {
     type ReadCfg = ();
 
     fn write_operation<F: Family>(op: &Operation<F, Self>, buf: &mut impl BufMut) {
-        let total = op_size::<V>();
+        let sink = &mut BufSink(buf);
         match op {
-            Operation::Append(value) => {
-                APPEND_CONTEXT.write(buf);
-                value.write(buf);
-                // Pad to uniform size: 1 byte (option-tag gap) + u64::SIZE (floor gap).
-                buf.put_bytes(0, total - 1 - V::SIZE);
-            }
-            Operation::Commit(metadata, floor) => {
-                COMMIT_CONTEXT.write(buf);
-                write_commit_fixed(metadata, *floor, buf);
-            }
+            // Padded to the size of a commit: the option byte and the floor.
+            Operation::Append(value) => frame::append_fixed(sink, &Encoded(value)),
+            Operation::Commit(metadata, floor) => frame::commit_fixed(
+                sink,
+                metadata.as_ref().map(Encoded).as_ref(),
+                V::SIZE,
+                &FixedFloor(floor.as_u64()),
+            ),
         }
     }
 

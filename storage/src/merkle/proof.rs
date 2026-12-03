@@ -12,7 +12,11 @@ use commonware_codec::{
     varint::UInt,
 };
 use commonware_cryptography::Digest;
-use core::ops::Range;
+use core::{marker::PhantomData, ops::Range};
+
+pub(crate) mod element;
+pub(crate) mod multi;
+pub(crate) mod range;
 
 /// Errors that can occur when reconstructing a digest from a proof due to invalid input.
 #[derive(thiserror::Error, Debug)]
@@ -219,48 +223,22 @@ impl<F: Family, D: Digest> Proof<F, D> {
         if positions.len() != self.digests.len() {
             return false;
         }
-        let witness = |pos: Position<F>| {
-            positions
-                .binary_search(&pos)
-                .ok()
-                .map(|index| self.digests[index])
+        let locations: Vec<u64> = locations.iter().map(|loc| **loc).collect();
+        let positions: Vec<u64> = positions.iter().map(|pos| **pos).collect();
+        let selected: Vec<&[u8]> = elements.iter().map(|(_, element)| element.as_ref()).collect();
+        let inputs = multi::Multi {
+            locations: &locations,
+            elements: &selected,
+            positions: &positions,
+            digests: &self.digests,
         };
-
-        // Compute the digest of each peak that holds selected elements, and take the other peaks'
-        // digests from the proof. If a peak holds only some of the selected elements, its digest is
-        // also in the proof and must equal the computed one.
-        let Ok(size) = Position::try_from(self.leaves) else {
-            return false;
-        };
-        let mut peaks = Vec::new();
-        let mut remaining = elements;
-        let mut leaf_start = Location::new(0);
-        for (pos, height) in F::peaks(size) {
-            let peak = Subtree {
-                pos,
-                height,
-                leaf_start,
-            };
-            leaf_start = peak.leaf_end();
-            let (selected, rest) =
-                remaining.split_at(remaining.partition_point(|(loc, _)| *loc < leaf_start));
-            remaining = rest;
-            let digest = if selected.is_empty() {
-                witness(pos)
-            } else {
-                peak.reconstruct_multi(hasher, selected, &witness)
-                    .filter(|digest| {
-                        selected.len() == elements.len() || witness(pos) == Some(*digest)
-                    })
-            };
-            let Some(digest) = digest else {
-                return false;
-            };
-            peaks.push(digest);
-        }
-        hasher
-            .root(self.leaves, self.inactive_peaks, peaks.iter())
-            .is_ok_and(|reconstructed| reconstructed == *root)
+        multi::multi_root(
+            &FamilyNodes::new(hasher),
+            *self.leaves,
+            self.inactive_peaks,
+            &inputs,
+        )
+        .is_some_and(|reconstructed| reconstructed == *root)
     }
 
     /// Reconstruct the root digest from this proof and `elements` using the bagging carried by
@@ -506,8 +484,6 @@ impl<F: Family, D: Digest> Proof<F, D> {
     {
         let mut elements = elements.into_iter();
         let elements_len = elements.len();
-        let bagging = hasher.root_bagging();
-        let mut collected = collected;
         if elements_len == 0 {
             if elements.next().is_some() {
                 return Err(ReconstructionError::ExtraDigests);
@@ -538,73 +514,108 @@ impl<F: Family, D: Digest> Proof<F, D> {
         if end_loc > self.leaves {
             return Err(ReconstructionError::InvalidEndLoc);
         }
-        let range = start_loc..end_loc;
-
-        let bp = Blueprint::new(self.leaves, self.inactive_peaks, bagging, range)
-            .map_err(|_| ReconstructionError::InvalidSize)?;
-
-        let proof_digests = bp.split_proof_digests(&self.digests)?;
-
-        // Collect all peak digests to provide to hasher.root().
-        let mut peak_digests = Vec::new();
-        if let Some(&digest) = proof_digests.fold_prefix {
-            peak_digests.push(digest);
+        // Every range, a single element included, takes the formally verified path in `range.rs`.
+        let items: Vec<E> = elements.take(elements_len.saturating_add(1)).collect();
+        let mut nodes = Vec::new();
+        let root = range::range_root(
+            &FamilyNodes::<F, H>::new(hasher),
+            *self.leaves,
+            self.inactive_peaks,
+            *start_loc,
+            elements_len as u64,
+            &items,
+            &self.digests,
+            collected.is_some(),
+            &mut nodes,
+        )
+        .map_err(element_error)?;
+        if let Some(collected) = collected {
+            collected.extend(
+                nodes
+                    .into_iter()
+                    .map(|(position, digest)| (Position::new(position), digest)),
+            );
         }
-        for (sub, &digest) in bp
-            .prefix_active_peaks
-            .iter()
-            .zip(proof_digests.prefix_active_peaks)
-        {
-            peak_digests.push(digest);
-            if let Some(ref mut cd) = collected {
-                cd.push((sub.pos, digest));
-            }
-        }
+        Ok(root)
+    }
+}
 
-        let mut sibling_cursor = 0usize;
-        for peak in &bp.range_peaks {
-            let peak_digest = peak.reconstruct_digest(
-                hasher,
-                &bp.range,
-                &mut elements,
-                proof_digests.siblings,
-                &mut sibling_cursor,
-                collected.as_deref_mut(),
-            )?;
-            if let Some(ref mut cd) = collected {
-                cd.push((peak.pos, peak_digest));
-            }
-            peak_digests.push(peak_digest);
-        }
+/// The reconstruction error for an error of `element.rs` or `range.rs`.
+const fn element_error(error: element::Error) -> ReconstructionError {
+    match error {
+        element::Error::InvalidSize => ReconstructionError::InvalidSize,
+        element::Error::MissingDigests => ReconstructionError::MissingDigests,
+        element::Error::ExtraDigests => ReconstructionError::ExtraDigests,
+        element::Error::MissingElements => ReconstructionError::MissingElements,
+        element::Error::Outside | element::Error::InvalidProof => ReconstructionError::InvalidProof,
+    }
+}
 
-        for (&after_peak_pos, &digest) in bp.after_peaks.iter().zip(proof_digests.after_peaks) {
-            if let Some(ref mut cd) = collected {
-                cd.push((after_peak_pos, digest));
-            }
-            peak_digests.push(digest);
-        }
-        if let Some(&digest) = proof_digests.suffix_acc {
-            peak_digests.push(digest);
-        }
+/// The nodes of family `F`, hashed by `H`, for the single-element reconstruction in `element.rs`.
+pub(crate) struct FamilyNodes<'a, F: Family, H: Hasher<F>> {
+    hasher: &'a H,
+    family: PhantomData<F>,
+}
 
-        // Verify all elements were consumed.
-        if elements.next().is_some() {
-            return Err(ReconstructionError::ExtraDigests);
+impl<'a, F: Family, H: Hasher<F>> FamilyNodes<'a, F, H> {
+    pub(crate) const fn new(hasher: &'a H) -> Self {
+        Self {
+            hasher,
+            family: PhantomData,
         }
+    }
+}
 
-        // Verify all siblings were consumed.
-        if sibling_cursor != proof_digests.siblings.len() {
-            return Err(ReconstructionError::ExtraDigests);
+impl<F: Family, H: Hasher<F>> element::Nodes for FamilyNodes<'_, F, H> {
+    type Digest = H::Digest;
+
+    fn children(&self, position: u64, height: u32) -> (u64, u64) {
+        let (left, right) = F::children(Position::new(position), height);
+        (*left, *right)
+    }
+
+    fn leaf_digest(&self, position: u64, element: &[u8]) -> H::Digest {
+        self.hasher.leaf_digest(Position::new(position), element)
+    }
+
+    fn node_digest(&self, position: u64, left: &H::Digest, right: &H::Digest) -> H::Digest {
+        self.hasher
+            .node_digest(Position::new(position), left, right)
+    }
+
+    fn layout(&self, leaves: u64, inactive: usize, location: u64) -> Option<element::Layout> {
+        range::single_layout(self, leaves, inactive, location)
+    }
+
+    fn fold(&self, acc: &H::Digest, peak: &H::Digest) -> H::Digest {
+        self.hasher.fold(acc, peak)
+    }
+
+    fn commit(&self, leaves: u64, inactive: usize, folded: &H::Digest) -> H::Digest {
+        // One accumulator folds to itself, so this is the root's commitment to `leaves`,
+        // `inactive` and `folded`.
+        self.hasher
+            .root_with_folded_peaks(Location::new(leaves), 1, inactive, core::iter::once(folded))
+            .expect("one peak always folds")
+    }
+
+    fn backward(&self) -> bool {
+        self.hasher.root_bagging() == Bagging::BackwardFold
+    }
+
+    fn peaks(&self, leaves: u64) -> Option<Vec<element::Peak>> {
+        let size = Position::<F>::try_from(Location::<F>::new(leaves)).ok()?;
+        let mut start = 0u64;
+        let mut peaks = Vec::new();
+        for (position, height) in F::peaks(size) {
+            peaks.push(element::Peak {
+                position: *position,
+                height,
+                start,
+            });
+            start += 1u64 << height;
         }
-
-        hasher
-            .root_with_folded_peaks(
-                self.leaves,
-                bp.inactive_peaks_after_prefix_fold(self.inactive_peaks),
-                self.inactive_peaks,
-                peak_digests.iter(),
-            )
-            .ok_or(ReconstructionError::InvalidProof)
+        Some(peaks)
     }
 }
 
@@ -699,47 +710,6 @@ impl<F: Family> Subtree<F> {
         }
     }
 
-    /// Compute the digest of this subtree's root from its selected `elements` and the proof digests
-    /// that `witness` looks up by position. `elements` must be in strictly ascending location
-    /// order. Returns `None` if a needed digest is missing or does not match the computed one.
-    fn reconstruct_multi<H, E>(
-        &self,
-        hasher: &H,
-        elements: &[(Location<F>, E)],
-        witness: &impl Fn(Position<F>) -> Option<H::Digest>,
-    ) -> Option<H::Digest>
-    where
-        H: Hasher<F>,
-        E: AsRef<[u8]>,
-    {
-        if self.height == 0 {
-            let [(_, element)] = elements else {
-                return None;
-            };
-            return Some(hasher.leaf_digest(self.pos, element.as_ref()));
-        }
-
-        // A child's digest comes from the proof if it holds no selected elements, and is computed
-        // otherwise. If both children hold selected elements, their digests are also in the proof
-        // and must equal the computed ones.
-        let (left, right) = self.children();
-        let (left_elements, right_elements) =
-            elements.split_at(elements.partition_point(|(loc, _)| *loc < right.leaf_start));
-        let child = |node: Self, selected: &[(Location<F>, E)], sibling_selected: bool| {
-            if selected.is_empty() {
-                return witness(node.pos);
-            }
-            let digest = node.reconstruct_multi(hasher, selected, witness)?;
-            if sibling_selected && witness(node.pos)? != digest {
-                return None;
-            }
-            Some(digest)
-        };
-        let left_digest = child(left, left_elements, !right_elements.is_empty())?;
-        let right_digest = child(right, right_elements, !left_elements.is_empty())?;
-        Some(hasher.node_digest(self.pos, &left_digest, &right_digest))
-    }
-
     /// Collect sibling subtrees that lie wholly before the proven range, in the same
     /// left-first DFS order as [`collect_siblings`](Self::collect_siblings).
     ///
@@ -785,73 +755,6 @@ impl<F: Family> Subtree<F> {
         let left_d = left.reconstruct_from_pins(hasher, pinned_map)?;
         let right_d = right.reconstruct_from_pins(hasher, pinned_map)?;
         Some(hasher.node_digest(self.pos, &left_d, &right_d))
-    }
-
-    /// Reconstruct the digest of this subtree from a range of elements and sibling digests,
-    /// consuming both in left-first DFS order.
-    ///
-    /// At each node:
-    /// - If the subtree is entirely outside the range: consume a sibling digest.
-    /// - If it's a leaf in the range: hash the next element.
-    /// - Otherwise: recurse into children via [`Family::children`] and compute the node digest.
-    ///
-    /// If `collected` is `Some`, every child `(position, digest)` pair encountered during
-    /// reconstruction is appended to the vector.
-    fn reconstruct_digest<H, E>(
-        &self,
-        hasher: &H,
-        range: &Range<Location<F>>,
-        elements: &mut E,
-        siblings: &[H::Digest],
-        cursor: &mut usize,
-        mut collected: Option<&mut Vec<(Position<F>, H::Digest)>>,
-    ) -> Result<H::Digest, ReconstructionError>
-    where
-        H: Hasher<F>,
-        E: Iterator<Item: AsRef<[u8]>>,
-    {
-        // Entirely outside the range: consume a sibling digest.
-        if self.is_outside(range) {
-            let Some(digest) = siblings.get(*cursor).copied() else {
-                return Err(ReconstructionError::MissingDigests);
-            };
-            *cursor += 1;
-            return Ok(digest);
-        }
-
-        // Leaf in range: hash the next element.
-        if self.height == 0 {
-            let elem = elements
-                .next()
-                .ok_or(ReconstructionError::MissingElements)?;
-            return Ok(hasher.leaf_digest(self.pos, elem.as_ref()));
-        }
-
-        // Recurse into children.
-        let (left, right) = self.children();
-        let left_d = left.reconstruct_digest(
-            hasher,
-            range,
-            elements,
-            siblings,
-            cursor,
-            collected.as_deref_mut(),
-        )?;
-        let right_d = right.reconstruct_digest(
-            hasher,
-            range,
-            elements,
-            siblings,
-            cursor,
-            collected.as_deref_mut(),
-        )?;
-
-        if let Some(ref mut cd) = collected {
-            cd.push((left.pos, left_d));
-            cd.push((right.pos, right_d));
-        }
-
-        Ok(hasher.node_digest(self.pos, &left_d, &right_d))
     }
 }
 
@@ -1047,10 +950,7 @@ pub(crate) struct Blueprint<F: Family> {
 
 pub(crate) struct ProofDigestLayout<'a, D> {
     pub(crate) fold_prefix: Option<&'a D>,
-    pub(crate) prefix_active_peaks: &'a [D],
-    pub(crate) after_peaks: &'a [D],
     pub(crate) suffix_acc: Option<&'a D>,
-    pub(crate) siblings: &'a [D],
 }
 
 impl<F: Family> Blueprint<F> {
@@ -1157,9 +1057,7 @@ impl<F: Family> Blueprint<F> {
     ) -> Result<ProofDigestLayout<'a, D>, ReconstructionError> {
         let fold_count = usize::from(!self.fold_prefix.is_empty());
         let suffix_count = usize::from(!self.suffix_peaks.is_empty());
-        let prefix_start = fold_count;
-        let after_start = prefix_start + self.prefix_active_peaks.len();
-        let suffix_start = after_start + self.after_peaks.len();
+        let suffix_start = fold_count + self.prefix_active_peaks.len() + self.after_peaks.len();
         let suffix_end = suffix_start + suffix_count;
         let required = suffix_end + self.siblings.len();
         if digests.len() < required {
@@ -1171,24 +1069,8 @@ impl<F: Family> Blueprint<F> {
 
         Ok(ProofDigestLayout {
             fold_prefix: (!self.fold_prefix.is_empty()).then(|| &digests[0]),
-            prefix_active_peaks: &digests[prefix_start..after_start],
-            after_peaks: &digests[after_start..suffix_start],
             suffix_acc: (!self.suffix_peaks.is_empty()).then(|| &digests[suffix_start]),
-            siblings: &digests[suffix_end..],
         })
-    }
-
-    /// Map the original `inactive_peaks` count to the count for the reconstructed peak list,
-    /// where `fold_prefix.len()` peaks have been collapsed into one leading accumulator entry.
-    ///
-    /// The accumulator counts as 1 inactive peak; any inactive peaks beyond `fold_prefix.len()`
-    /// remain unfolded after it. Under `ForwardFold` the accumulator may absorb active peaks too
-    /// (`fold_prefix.len() > inactive_peaks`); `saturating_sub` clamps and the result is 1.
-    const fn inactive_peaks_after_prefix_fold(&self, inactive_peaks: usize) -> usize {
-        if self.fold_prefix.is_empty() {
-            return inactive_peaks;
-        }
-        inactive_peaks.saturating_sub(self.fold_prefix.len()) + 1
     }
 
     /// Build a range proof from this blueprint and a node-fetching closure.

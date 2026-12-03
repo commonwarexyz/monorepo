@@ -1,0 +1,10 @@
+name = "commonware_merkle"
+defaultTargets = ["CommonwareMerkle"]
+
+[[require]]
+name = "aeneas"
+git = { url = "https://github.com/AeneasVerif/aeneas", subDir = "backends/lean" }
+rev = "8f4466db9f0d59267b8e76b54473a21a005cf7be"
+
+[[lean_lib]]
+name = "CommonwareMerkle"

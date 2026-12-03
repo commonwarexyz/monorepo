@@ -579,9 +579,9 @@ where
         // the operations they made inactive.
         let tip = Location::new(*start_loc + Widen::widen(ops.len()));
         let Limits { entries, skips } = policy.limits(made_inactive);
-        let mut walk = Walk::new(self.inactivity_floor_loc, tip, entries, skips);
+        let mut walk = Walk::new(*self.inactivity_floor_loc, *tip, entries, skips);
         self.walk(&mut walk, policy, &mut ops).await?;
-        self.inactivity_floor_loc = walk.floor;
+        self.inactivity_floor_loc = Location::new(walk.floor);
 
         // The writes or the policy's evictions may leave the store empty.
         if self.is_empty() {
@@ -685,7 +685,7 @@ where
     /// with the previous commit inactive.
     async fn walk<P>(
         &mut self,
-        walk: &mut Walk<crate::mmr::Family>,
+        walk: &mut Walk,
         policy: &mut P,
         ops: &mut Vec<Operation<crate::mmr::Family, K, V>>,
     ) -> Result<(), Error>
@@ -701,8 +701,8 @@ where
         let mut candidates = Vec::<u64>::with_capacity(walk.entries.min(self.active_keys));
         fill_from(
             &self.bitmap,
-            *walk.floor,
-            *walk.end,
+            walk.floor,
+            walk.end,
             walk.entries,
             &mut candidates,
         );
@@ -721,7 +721,7 @@ where
         // way the candidate's own location becomes inactive. A stop leaves the update active at
         // the floor, where a later walk starts.
         for &loc in &candidates[..reachable] {
-            let reached = walk.reach(Location::new(loc));
+            let reached = walk.reach(loc);
             assert!(reached, "candidate within the walk's reach");
             let op = if loc < start {
                 reads.next().expect("one read per logged candidate")
@@ -758,7 +758,7 @@ where
         // remaining skips. Without one, the window holds no further active update.
         match candidates.get(reachable) {
             Some(&beyond) => {
-                let reached = walk.reach(Location::new(beyond));
+                let reached = walk.reach(beyond);
                 assert!(!reached, "candidate beyond the walk's reach");
             }
             None if walk.entries > 0 => walk.exhaust(),

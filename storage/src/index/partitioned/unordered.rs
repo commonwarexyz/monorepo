@@ -212,7 +212,7 @@ impl<T: Translator, V: Send + Sync, const P: usize> UnorderedTrait for Index<T, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{index::Cursor as _, translator::OneCap};
+    use crate::translator::OneCap;
     use commonware_macros::test_traced;
     use commonware_runtime::{
         Runner as _, Supervisor as _, deterministic, telemetry::metrics::metric_samples,

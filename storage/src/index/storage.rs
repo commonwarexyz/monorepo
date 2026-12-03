@@ -1,5 +1,7 @@
 //! Shared structures and functionality for [crate::index] types.
 
+pub(super) use super::chain::IndexEntry;
+use super::chain::{self, OverflowMap, Tally};
 use crate::index::Cursor as CursorTrait;
 use commonware_runtime::telemetry::metrics::{Counter, Gauge};
 use std::{
@@ -33,321 +35,126 @@ pub(super) fn push_displaced<K: Hash + Eq, V, S: BuildHasher>(
     overflow.entry(key).or_default().push(old);
 }
 
-/// Identifies one value in the chain of values associated with a translated key.
+
+impl<K: Hash + Eq, V, S: BuildHasher> OverflowMap<K, V> for Overflow<K, V, S> {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        Self::is_empty(self)
+    }
+
+    #[inline]
+    fn take(&mut self, key: &K) -> Vec<V> {
+        self.remove(key).unwrap_or_default()
+    }
+
+    #[inline]
+    fn put(&mut self, key: K, chain: Vec<V>) {
+        self.insert(key, chain);
+    }
+
+    #[inline]
+    fn chain(&self, key: &K) -> &[V] {
+        self.get(key).map_or(&[][..], Vec::as_slice)
+    }
+}
+
+/// The index metrics a [Cursor] updates.
 #[derive(Clone, Copy)]
-enum Position {
-    /// The value stored inline in the index's map.
-    Head,
-    /// The value at this index of the key's overflow vector. Iteration visits overflow values
-    /// from the highest index down to 0.
-    Overflow(usize),
-}
-
-/// An occupied entry in an index's map, abstracting over the hash- and tree-map entry types so
-/// the shared [Cursor] can operate on either.
-pub trait IndexEntry<V: Send + Sync>: Send + Sync {
-    /// The translated key type of the entry.
-    type Key;
-
-    /// Returns the entry's translated key.
-    fn key(&self) -> &Self::Key;
-
-    /// Returns a mutable reference to the entry's inline value.
-    fn get_mut(&mut self) -> &mut V;
-
-    /// Removes the entry from the map.
-    fn remove(self);
-}
-
-/// Panic message shown when `next()` is not called after [Cursor] creation or after `insert()` or
-/// `delete()`.
-const MUST_CALL_NEXT: &str = "must call Cursor::next()";
-
-/// Panic message shown when `update()` or `delete()` is called after [Cursor] has returned `None`.
-const NO_ACTIVE_ITEM: &str = "no active item in Cursor";
-
-/// Position of the [Cursor] within the chain of values owned by its entry.
-#[derive(Clone, Copy)]
-enum State {
-    /// Before first `next()` call, or immediately after `insert()`/`delete()`.
-    ///
-    /// `from` is the position the next `next()` will step from; `None` means start at the head.
-    NeedNext { from: Option<Position> },
-    /// `next()` returned the value at `pos`; `update()`/`delete()`/`insert()` are valid.
-    Active { pos: Position },
-    /// `next()` returned `None`; only `insert()` (which appends) is valid.
-    Done,
-    /// The sole element was deleted; the entry will be removed on Drop.
-    EntryRemoved,
-}
-
-/// A cursor that traverses and mutates the chain of values associated with a translated key: the
-/// entry's inline value followed by the key's overflow values in reverse order.
-///
-/// The first cursor operation that needs the key's overflow values removes them from the overflow
-/// map and operates on them directly, avoiding a map probe per operation. Any remaining values
-/// are reinstalled when the cursor is dropped. Operations that never advance past the inline
-/// value (e.g. find-then-update) never touch the overflow map.
-///
-/// Invariants:
-/// - `entry` holds the inline value and keeps it exclusively borrowed for the cursor's lifetime.
-/// - Any [`Position::Overflow`] index stored in `state` is within bounds of the taken `chain`
-///   (a position past the head is only reachable after the chain is taken; [`State::NeedNext`]
-///   may hold the index of a just-deleted slot, which is only ever stepped down from, never
-///   read).
-/// - [`State::EntryRemoved`] implies the chain was taken and is empty.
-pub struct Cursor<
-    'a,
-    K: Hash + Eq + Copy,
-    V: Send + Sync,
-    E: IndexEntry<V, Key = K>,
-    S: BuildHasher,
-> {
-    // The occupied index entry holding the inline value (and its key) while the cursor exists.
-    entry: Option<E>,
-    // The overflow values for all keys in the index, used to take and reinstall `chain`.
-    overflow: &'a mut Overflow<K, V, S>,
-    // The key's overflow values; `None` until first needed.
-    chain: Option<Vec<V>>,
-    // The current position/state of the cursor.
-    state: State,
-
-    // Metrics.
+pub struct Metrics<'a> {
     keys: &'a Gauge,
     items: &'a Gauge,
     pruned: &'a Counter,
 }
 
-impl<'a, K: Hash + Eq + Copy, V: Send + Sync, E: IndexEntry<V, Key = K>, S: BuildHasher>
-    Cursor<'a, K, V, E, S>
-{
-    /// Creates a new [Cursor] from an occupied index entry.
+impl Tally for Metrics<'_> {
     #[inline]
-    pub(super) const fn new(
-        entry: E,
-        overflow: &'a mut Overflow<K, V, S>,
-        keys: &'a Gauge,
-        items: &'a Gauge,
-        pruned: &'a Counter,
-    ) -> Self {
-        Self {
-            entry: Some(entry),
-            overflow,
-            chain: None,
-            state: State::NeedNext { from: None },
-            keys,
-            items,
-            pruned,
-        }
+    fn item_added(&self) {
+        self.items.inc();
     }
 
     #[inline]
-    fn head_mut(&mut self) -> &mut V {
-        self.entry.as_mut().unwrap().get_mut()
+    fn item_removed(&self) {
+        self.pruned.inc();
+        self.items.dec();
     }
 
-    /// Returns the key's overflow chain, taking it from the overflow map on first use.
-    fn chain_mut(&mut self) -> &mut Vec<V> {
-        let key = self.entry.as_ref().unwrap().key();
-        let overflow = &mut self.overflow;
-        self.chain.get_or_insert_with(|| {
-            if overflow.is_empty() {
-                Vec::new()
-            } else {
-                overflow.remove(key).unwrap_or_default()
-            }
-        })
+    #[inline]
+    fn key_removed(&self) {
+        self.keys.dec();
     }
 }
 
-impl<
-    K: Hash + Eq + Copy + Send + Sync,
-    V: Send + Sync,
+/// A cursor that traverses and mutates the chain of values associated with a translated key; see
+/// [`chain::Cursor`]. Dropping it writes its changes back to the index.
+pub type Cursor<'a, K, V, E, S> = chain::Cursor<'a, V, E, Overflow<K, V, S>, Metrics<'a>>;
+
+/// Creates a [Cursor] from an occupied index entry.
+#[inline]
+pub(super) const fn cursor<'a, K: Hash + Eq + Copy, V: Send + Sync, E, S: BuildHasher>(
+    entry: E,
+    overflow: &'a mut Overflow<K, V, S>,
+    keys: &'a Gauge,
+    items: &'a Gauge,
+    pruned: &'a Counter,
+) -> Cursor<'a, K, V, E, S>
+where
     E: IndexEntry<V, Key = K>,
-    S: BuildHasher + Send + Sync,
-> CursorTrait for Cursor<'_, K, V, E, S>
+{
+    chain::Cursor::new(
+        entry,
+        overflow,
+        Metrics {
+            keys,
+            items,
+            pruned,
+        },
+    )
+}
+
+impl<V: Send + Sync, E: IndexEntry<V>, O: OverflowMap<E::Key, V> + Send + Sync, M: Tally + Send + Sync>
+    CursorTrait for chain::Cursor<'_, V, E, O, M>
 {
     type Value = V;
 
     #[inline]
     fn next(&mut self) -> Option<&V> {
-        let from = match self.state {
-            State::Done | State::EntryRemoved => return None,
-            State::NeedNext { from } => from,
-            State::Active { pos } => Some(pos),
-        };
-
-        // Derive the next position from `from`, or start at the head when `from` is `None`.
-        let next = match from {
-            None => Position::Head,
-            Some(Position::Head) => match self.chain_mut().len() {
-                0 => {
-                    self.state = State::Done;
-                    return None;
-                }
-                len => Position::Overflow(len - 1),
-            },
-            Some(Position::Overflow(0)) => {
-                self.state = State::Done;
-                return None;
-            }
-            Some(Position::Overflow(i)) => Position::Overflow(i - 1),
-        };
-
-        self.state = State::Active { pos: next };
-        Some(match next {
-            Position::Head => self.head_mut(),
-            Position::Overflow(i) => &self.chain.as_ref().unwrap()[i],
-        })
+        Self::next(self)
     }
 
     #[inline]
     fn update(&mut self, v: V) {
-        match self.state {
-            State::NeedNext { .. } => panic!("{MUST_CALL_NEXT}"),
-            State::Done | State::EntryRemoved => panic!("{NO_ACTIVE_ITEM}"),
-            State::Active {
-                pos: Position::Head,
-            } => *self.head_mut() = v,
-            State::Active {
-                pos: Position::Overflow(i),
-            } => self.chain.as_mut().unwrap()[i] = v,
-        }
+        Self::update(self, v);
     }
 
+    #[inline]
     fn insert(&mut self, v: V) {
-        match self.state {
-            State::NeedNext { .. } => panic!("{MUST_CALL_NEXT}"),
-            State::Active { pos } => {
-                self.items.inc();
-                // Insert immediately after the current position in iteration order. Iteration
-                // visits overflow values from the highest index down, so the slot after the head
-                // is the end of the vector, and the slot after `Overflow(i)` is index `i` (which
-                // shifts the current value up by one).
-                let chain = self.chain_mut();
-                let at = match pos {
-                    Position::Head => chain.len(),
-                    Position::Overflow(i) => i,
-                };
-                chain.insert(at, v);
-                // Step from the inserted value so next() returns the element after it.
-                self.state = State::NeedNext {
-                    from: Some(Position::Overflow(at)),
-                };
-            }
-            State::EntryRemoved => {
-                // Re-populate the entry that was emptied by delete.
-                self.items.inc();
-                *self.head_mut() = v;
-                self.state = State::Done;
-            }
-            State::Done => {
-                // Append to the end of the iteration order (index 0 of the overflow vector).
-                self.items.inc();
-                self.chain_mut().insert(0, v);
-            }
-        }
+        Self::insert(self, v);
     }
 
+    #[inline]
     fn delete(&mut self) {
-        let pos = match self.state {
-            State::NeedNext { .. } => panic!("{MUST_CALL_NEXT}"),
-            State::Done | State::EntryRemoved => panic!("{NO_ACTIVE_ITEM}"),
-            State::Active { pos } => pos,
-        };
-        self.pruned.inc();
-        self.items.dec();
-
-        match pos {
-            Position::Head => {
-                if let Some(promoted) = self.chain_mut().pop() {
-                    // Promote the newest overflow value (the next value in iteration order) into
-                    // the head position, so the following next() revisits the head.
-                    *self.head_mut() = promoted;
-                    self.state = State::NeedNext { from: None };
-                } else {
-                    // Sole element deleted.
-                    self.state = State::EntryRemoved;
-                }
-            }
-            Position::Overflow(i) => {
-                self.chain.as_mut().unwrap().remove(i);
-                // Step from the deleted slot so next() returns the element after it.
-                self.state = State::NeedNext {
-                    from: Some(Position::Overflow(i)),
-                };
-            }
-        }
+        Self::delete(self);
     }
 }
 
-impl<K: Hash + Eq + Copy, V: Send + Sync, E: IndexEntry<V, Key = K>, S: BuildHasher> Drop
-    for Cursor<'_, K, V, E, S>
+impl<V: Send + Sync, E: IndexEntry<V>, O: OverflowMap<E::Key, V>, M: Tally> Drop
+    for chain::Cursor<'_, V, E, O, M>
 {
     #[inline]
     fn drop(&mut self) {
-        if matches!(self.state, State::EntryRemoved) {
-            self.keys.dec();
-            self.entry.take().unwrap().remove();
-        } else if let Some(chain) = self.chain.take() {
-            // Reinstall the key's remaining overflow values.
-            if !chain.is_empty() {
-                let key = *self.entry.as_ref().unwrap().key();
-                self.overflow.insert(key, chain);
-            }
-        }
+        self.finish();
     }
 }
 
-/// Iterates over all values associated with a translated key, newest first: the inline head
-/// value, then any overflow values in reverse insertion order.
-///
-/// The overflow map is probed lazily, only when iteration advances past the head value. Callers
-/// that consume just the first value (e.g. existence checks) never touch the overflow map.
-pub struct Values<'a, K: Hash + Eq, V, S: BuildHasher> {
-    head: Option<&'a V>,
-    overflow: OverflowValues<'a, K, V, S>,
-}
+/// Iterates over all values associated with a translated key, newest first; see
+/// [`chain::Values`].
+pub type Values<'a, K, V, S> = chain::Values<'a, K, V, Overflow<K, V, S>>;
 
-/// The overflow portion of a [Values] iterator.
-enum OverflowValues<'a, K: Hash + Eq, V, S: BuildHasher> {
-    /// The overflow map has not been probed yet.
-    Pending {
-        overflow: &'a Overflow<K, V, S>,
-        key: K,
-    },
-    /// Iterating the key's overflow values (an empty iterator when the key has none).
-    Iter(std::iter::Rev<std::slice::Iter<'a, V>>),
-}
-
-impl<'a, K: Hash + Eq, V, S: BuildHasher> Values<'a, K, V, S> {
-    /// Creates a [Values] iterator from a key's optional inline value and the index's overflow
-    /// map. If `head` is `None` (the key is absent), the iterator is empty and the overflow map
-    /// is never probed.
-    pub(super) fn new(head: Option<&'a V>, overflow: &'a Overflow<K, V, S>, key: K) -> Self {
-        let overflow = match head {
-            Some(_) => OverflowValues::Pending { overflow, key },
-            None => OverflowValues::Iter([].iter().rev()),
-        };
-        Self { head, overflow }
-    }
-}
-
-impl<'a, K: Hash + Eq, V, S: BuildHasher> Iterator for Values<'a, K, V, S> {
+impl<'a, K, V, O: OverflowMap<K, V>> Iterator for chain::Values<'a, K, V, O> {
     type Item = &'a V;
 
+    #[inline]
     fn next(&mut self) -> Option<&'a V> {
-        if let Some(head) = self.head.take() {
-            return Some(head);
-        }
-        loop {
-            match &mut self.overflow {
-                OverflowValues::Pending { overflow, key } => {
-                    let values = overflow.get(key).map_or(&[][..], Vec::as_slice);
-                    self.overflow = OverflowValues::Iter(values.iter().rev());
-                }
-                OverflowValues::Iter(values) => return values.next(),
-            }
-        }
+        self.next_value()
     }
 }

@@ -5,7 +5,7 @@
 use crate::{
     index::{
         Cursor as CursorTrait, Unordered,
-        storage::{Cursor as CursorImpl, IndexEntry, Overflow, Values, push_displaced},
+        storage::{self, IndexEntry, Overflow, Values, push_displaced},
     },
     translator::Translator,
 };
@@ -19,11 +19,15 @@ use std::collections::{
 };
 
 /// Implementation of [IndexEntry] for [OccupiedEntry].
-impl<K: Send + Sync, V: Send + Sync> IndexEntry<V> for OccupiedEntry<'_, K, V> {
+impl<K: Copy + Send + Sync, V: Send + Sync> IndexEntry<V> for OccupiedEntry<'_, K, V> {
     type Key = K;
 
-    fn key(&self) -> &K {
-        OccupiedEntry::key(self)
+    fn key(&self) -> K {
+        *OccupiedEntry::key(self)
+    }
+
+    fn get(&self) -> &V {
+        OccupiedEntry::get(self)
     }
 
     fn get_mut(&mut self) -> &mut V {
@@ -36,7 +40,7 @@ impl<K: Send + Sync, V: Send + Sync> IndexEntry<V> for OccupiedEntry<'_, K, V> {
 }
 
 /// A [crate::index::Cursor] over the values associated with a translated key.
-pub type Cursor<'a, K, V, S> = CursorImpl<'a, K, V, OccupiedEntry<'a, K, V>, S>;
+pub type Cursor<'a, K, V, S> = storage::Cursor<'a, K, V, OccupiedEntry<'a, K, V>, S>;
 
 /// A memory-efficient index that uses an unordered map internally to map translated keys to
 /// arbitrary values.
@@ -142,7 +146,7 @@ impl<T: Translator, V: Send + Sync> Unordered for Index<T, V> {
     fn get_mut<'a>(&'a mut self, key: &[u8]) -> Option<Self::Cursor<'a>> {
         let k = self.translator.transform(key);
         match self.map.entry(k) {
-            Entry::Occupied(entry) => Some(Cursor::<'_, T::Key, V, T>::new(
+            Entry::Occupied(entry) => Some(storage::cursor(
                 entry,
                 &mut self.overflow,
                 &self.keys,
@@ -156,7 +160,7 @@ impl<T: Translator, V: Send + Sync> Unordered for Index<T, V> {
     fn get_mut_or_insert<'a>(&'a mut self, key: &[u8], value: V) -> Option<Self::Cursor<'a>> {
         let k = self.translator.transform(key);
         match self.map.entry(k) {
-            Entry::Occupied(entry) => Some(Cursor::<'_, T::Key, V, T>::new(
+            Entry::Occupied(entry) => Some(storage::cursor(
                 entry,
                 &mut self.overflow,
                 &self.keys,
@@ -223,7 +227,7 @@ impl<T: Translator, V: Send + Sync> Unordered for Index<T, V> {
                 }
 
                 // Slow path: the key has conflicting values; walk them with a cursor.
-                let mut cursor = Cursor::<'_, T::Key, V, T>::new(
+                let mut cursor = storage::cursor(
                     entry,
                     &mut self.overflow,
                     &self.keys,

@@ -1,0 +1,13 @@
+[package]
+name = "commonware-verification-merkle"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Formal statements about Merkle single-element proof verification, proved in Lean."
+
+# Outside the Commonware workspace: Charon builds this crate with its own nightly.
+[workspace]
+
+[features]
+# Mirrors `commonware-storage`'s feature so `spec.rs` compiles here; never enabled.
+fuzzing = []

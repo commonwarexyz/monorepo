@@ -137,6 +137,8 @@ pub mod store;
 pub mod sync;
 pub mod value;
 pub mod verify;
+#[cfg(feature = "fuzzing")]
+pub mod spec;
 
 pub use index_build::IndexBuild;
 pub use verify::ProofExt;

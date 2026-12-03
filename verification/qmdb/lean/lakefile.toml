@@ -1,0 +1,15 @@
+name = "commonware_qmdb"
+defaultTargets = ["CommonwareQmdb"]
+
+[[require]]
+name = "aeneas"
+git = { url = "https://github.com/AeneasVerif/aeneas", subDir = "backends/lean" }
+rev = "8f4466db9f0d59267b8e76b54473a21a005cf7be"
+
+# The generic claim check and the result-monad prelude, shared with the Merkle verification.
+[[require]]
+name = "commonware_merkle"
+path = "../../merkle/lean"
+
+[[lean_lib]]
+name = "CommonwareQmdb"

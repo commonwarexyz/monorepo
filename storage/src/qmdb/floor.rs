@@ -35,8 +35,12 @@
 //! candidates in memory at once.
 
 use crate::merkle::{Family, Location};
-use commonware_utils::Widen;
 use core::marker::PhantomData;
+
+#[cfg(test)]
+mod spec;
+mod walk;
+pub(crate) use walk::Walk;
 
 /// How far a walk advances the floor: it decides at most `entries` active updates and passes at
 /// most `skips` inactive locations. Skips left once `entries` updates are decided go unspent, and
@@ -221,83 +225,6 @@ pub(crate) enum Action<V> {
     Evict,
 }
 
-/// A floor walk's position and remaining limits. The floor it reaches depends only on which
-/// locations hold active updates, not on how they were read.
-pub(crate) struct Walk<F: Family> {
-    /// Every location below it is inactive or decided.
-    pub(crate) floor: Location<F>,
-    /// The walk reads and decides nothing at or past it.
-    pub(crate) end: Location<F>,
-    /// Active updates left to decide.
-    pub(crate) entries: usize,
-    /// Inactive locations left to pass.
-    skips: u64,
-}
-
-impl<F: Family> Walk<F> {
-    /// Start a walk at `floor` that ends at `tip` or where `skips` and `entries` run out,
-    /// whichever comes first.
-    pub(crate) fn new(floor: Location<F>, tip: Location<F>, entries: usize, skips: u64) -> Self {
-        let reach = (*floor)
-            .saturating_add(skips)
-            .saturating_add(Widen::widen(entries));
-        Self {
-            floor,
-            end: Location::new(reach).min(tip),
-            entries,
-            skips,
-        }
-    }
-
-    /// Move the floor to the active update at `loc`, spending the inactive gap in skips. When the
-    /// gap exceeds the remaining skips, the floor advances by them instead and the walk ends.
-    pub(crate) fn reach(&mut self, loc: Location<F>) -> bool {
-        let gap = *loc - *self.floor;
-        if gap > self.skips {
-            self.floor += self.skips;
-            self.skips = 0;
-            return false;
-        }
-        self.skips -= gap;
-        self.floor = loc;
-        true
-    }
-
-    /// Spend an entry on the update at the floor and move the floor past it.
-    pub(crate) fn decide(&mut self) {
-        self.entries -= 1;
-        self.floor += 1;
-    }
-
-    /// The number of leading `candidates`, the ascending locations of active updates, that the
-    /// walk's remaining entries and skips let it reach. A policy may stop the walk before it
-    /// decides them all.
-    pub(crate) fn reachable(&self, candidates: &[u64]) -> usize {
-        let (mut floor, mut skips) = (*self.floor, self.skips);
-        candidates
-            .iter()
-            .take(self.entries)
-            .take_while(|&&loc| {
-                let gap = loc - floor;
-                if gap > skips {
-                    return false;
-                }
-                skips -= gap;
-                floor = loc + 1;
-                true
-            })
-            .count()
-    }
-
-    /// No active update remains below `end`: the floor moves there if the remaining skips reach
-    /// it, and by them otherwise.
-    pub(crate) fn exhaust(&mut self) {
-        let gap = (*self.end - *self.floor).min(self.skips);
-        self.floor += gap;
-        self.skips -= gap;
-    }
-}
-
 /// Advances the floor in proportion to the operations a batch makes inactive.
 ///
 /// Each update a batch supersedes, each delete it appends, and its previous commit become
@@ -397,10 +324,9 @@ impl<F: Family, K, V> Policy<F, K, V> for Bounded {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mmr;
 
-    fn at(n: u64) -> Location<mmr::Family> {
-        Location::new(n)
+    const fn at(n: u64) -> u64 {
+        n
     }
 
     /// The window ends at the tip or where the limits run out, whichever comes first, and
@@ -462,5 +388,33 @@ mod tests {
         assert_eq!(Walk::new(at(0), at(100), 2, 0).reachable(&[1]), 0);
         assert_eq!(Walk::new(at(0), at(100), 0, 10).reachable(&[0]), 0);
         assert_eq!(Walk::new(at(0), at(100), 2, 0).reachable(&[]), 0);
+    }
+
+    /// The floor-walk claim that Lean proves holds on every small walk: every floor, tip, limit,
+    /// set of active updates and stopping pattern within a window of six locations, and the
+    /// saturating limits.
+    #[test]
+    fn floor_walk_claim_holds_on_small_walks() {
+        for floor in 0..4u64 {
+            for tip in floor..floor + 6 {
+                let window = tip - floor;
+                for mask in 0u64..1 << window {
+                    let active: Vec<u64> = (floor..tip)
+                        .filter(|loc| mask >> (loc - floor) & 1 == 1)
+                        .collect();
+                    for stop in 0u64..1 << active.len() {
+                        let stops: Vec<bool> =
+                            (0..active.len()).map(|i| stop >> i & 1 == 1).collect();
+                        for entries in [0, 1, 2, 3, usize::MAX] {
+                            for skips in [0, 1, 2, u64::MAX] {
+                                assert!(spec::claims::floor_walk(
+                                    floor, tip, entries, skips, &active, &stops
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

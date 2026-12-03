@@ -16,6 +16,9 @@
 use crate::translator::Translator;
 use commonware_runtime::Metrics;
 
+mod chain;
+#[cfg(test)]
+mod spec;
 mod storage;
 
 pub mod immutable;
