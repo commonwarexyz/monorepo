@@ -1684,16 +1684,6 @@ mod tests {
                 }
             }
             let metrics = context.encode();
-            assert!(has_metric_value(
-                &metrics,
-                "oversized_index_synced_total",
-                16
-            ));
-            assert!(has_metric_value(
-                &metrics,
-                "oversized_values_synced_total",
-                16
-            ));
 
             // Reopen the marker store with the last section's data sync still held.
             drop(previous);
@@ -1709,6 +1699,18 @@ mod tests {
             .unwrap();
             assert_eq!(markers.get(&U64::new(0)), Some(&1));
             assert_eq!(markers.get(&U64::new(15)), None);
+
+            // Each section was submitted once.
+            assert!(has_metric_value(
+                &metrics,
+                "oversized_index_synced_total",
+                16
+            ));
+            assert!(has_metric_value(
+                &metrics,
+                "oversized_values_synced_total",
+                16
+            ));
         });
     }
 
@@ -1734,6 +1736,7 @@ mod tests {
                 archive.put_start_sync(1, U64::new(1), &20).await,
                 Err(Error::Journal(JournalError::Runtime(RError::Io(_))))
             ));
+            // The put ran first, but the call started no new sync.
             assert_eq!(pending.starts(), starts);
         });
     }
