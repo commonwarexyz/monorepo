@@ -2,6 +2,7 @@
 
 use crate::aws::{
     Error, InstanceConfig, deployer_directory,
+    instance_profile::InstanceProfile,
     utils::{MAX_SDK_ATTEMPTS, SDK_INITIAL_BACKOFF, SDK_MAX_BACKOFF},
 };
 use aws_config::BehaviorVersion;
@@ -9,7 +10,8 @@ pub use aws_config::Region;
 use aws_sdk_s3::{
     Client as S3Client,
     config::retry::ReconnectMode,
-    operation::head_object::HeadObjectError,
+    error::{ProvideErrorMetadata as _, SdkError},
+    operation::{RequestId as _, head_object::HeadObjectError, put_object::PutObjectError},
     presigning::PresigningConfig,
     primitives::ByteStream,
     types::{BucketLocationConstraint, CreateBucketConfiguration, Delete, ObjectIdentifier},
@@ -19,11 +21,12 @@ use commonware_utils::futures::try_join_all;
 use futures::stream::{self, StreamExt, TryStreamExt};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    fmt::Write as _,
     io::Read,
     path::Path,
     time::Duration,
 };
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 /// File name for the bucket config (stores the S3 bucket name).
 const BUCKET_CONFIG_FILE: &str = "bucket";
@@ -101,6 +104,209 @@ pub const PRESIGN_DURATION: Duration = Duration::from_secs(6 * 60 * 60);
 /// - 503: Service Unavailable
 /// - 504: Gateway Timeout
 pub const WGET: &str = "wget -q --tries=10 --retry-connrefused --retry-on-http-error=404,408,429,500,502,503,504 --waitretry=5";
+
+/// Shell lines that wait for every download a script started in the background, recording each
+/// job's PID with `pids="$pids $!"`, and exit 1 if any failed.
+///
+/// A bare `wait` succeeds whatever its jobs returned, and `wget -O` creates its file before the
+/// response arrives, so a failed download can leave an empty or partial file that passes a
+/// presence check. Every job is reaped before the script exits.
+pub(crate) const WAIT_FOR_DOWNLOADS: &str = r#"failed=0
+for pid in $pids; do
+    wait "$pid" || failed=1
+done
+if [ "$failed" -ne 0 ]; then
+    echo "ERROR: Failed to download files from S3" >&2
+    exit 1
+fi"#;
+
+/// Shell function that downloads an object with the instance role's credentials.
+///
+/// `s3_download <path> <url>` reads the credentials of the instance profile's role from IMDSv2
+/// and signs a GET for `<url>` (a virtual-hosted-style regional S3 URL) with curl's SigV4
+/// support. Credentials reach curl on stdin (`-K -`), never on a command line, and every curl
+/// call starts with `-q` so a `~/.curlrc` (for example one enabling `trace`) cannot log them.
+/// Like [WGET], it makes up to 10 attempts 5 seconds apart, retrying connection failures, stalled
+/// transfers (under 1 byte/s for 300 seconds), and HTTP 404, 408, 429, 500, 502, 503, and 504.
+/// Missing role credentials are retried too, since they can appear only after an instance boots.
+/// Errors report the HTTP status and S3's error code but never the response body, which can
+/// echo the request's credentials. On failure it leaves no file at `<path>` and returns 1.
+///
+/// The credential values are written into curl's config syntax unescaped, which is safe because
+/// AWS access keys, secret keys, and session tokens contain no quotes or backslashes.
+const S3_DOWNLOAD_FUNCTION: &str = r#"
+s3_download() {
+    local path="$1" url="$2"
+    local imds=http://169.254.169.254/latest
+    local host="${url#https://}"
+    host="${host%%/*}"
+    local region="${host#*.s3.}"
+    region="${region%.amazonaws.com}"
+    local attempt=1 reason token role creds key_id secret session status code
+    while :; do
+        rm -f "$path"
+        if ! token=$(curl -q -sf --noproxy '*' --connect-timeout 2 --max-time 10 -X PUT \
+            -H 'X-aws-ec2-metadata-token-ttl-seconds: 300' "$imds/api/token"); then
+            reason="IMDSv2 did not issue a session token"
+        elif ! role=$(printf 'header = "X-aws-ec2-metadata-token: %s"\n' "$token" |
+            curl -q -sf --noproxy '*' --connect-timeout 2 --max-time 10 -K - \
+                "$imds/meta-data/iam/security-credentials/") || [ -z "$role" ]; then
+            reason="IMDSv2 has no IAM role credentials (is the instance profile attached?)"
+        elif ! creds=$(printf 'header = "X-aws-ec2-metadata-token: %s"\n' "$token" |
+            curl -q -sf --noproxy '*' --connect-timeout 2 --max-time 10 -K - \
+                "$imds/meta-data/iam/security-credentials/$role"); then
+            reason="IMDSv2 did not return credentials for role $role"
+        else
+            key_id=$(printf '%s\n' "$creds" | sed -n 's/.*"AccessKeyId"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+            secret=$(printf '%s\n' "$creds" | sed -n 's/.*"SecretAccessKey"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+            session=$(printf '%s\n' "$creds" | sed -n 's/.*"Token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+            if [ -z "$key_id" ] || [ -z "$secret" ] || [ -z "$session" ]; then
+                reason="IMDSv2 returned incomplete credentials for role $role"
+            elif status=$(printf 'user = "%s:%s"\nheader = "x-amz-security-token: %s"\n' \
+                "$key_id" "$secret" "$session" |
+                curl -q -sS -K - --aws-sigv4 "aws:amz:$region:s3" \
+                    --connect-timeout 10 --speed-limit 1 --speed-time 300 \
+                    -H 'x-amz-content-sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855' \
+                    -o "$path" -w '%{http_code}' "$url"); then
+                if [ "$status" = 200 ]; then
+                    return 0
+                fi
+                # Error bodies can echo the request's credentials, so only S3's error code is shown.
+                code=$(head -c 4096 "$path" 2>/dev/null | tr -d '\n' |
+                    sed -n 's:.*<Code>\([A-Za-z]*\)</Code>.*:\1:p')
+                rm -f "$path"
+                case "$status" in
+                    404 | 408 | 429 | 500 | 502 | 503 | 504) reason="HTTP $status${code:+ ($code)}" ;;
+                    *)
+                        echo "s3_download: failed to download $url: HTTP $status${code:+ ($code)}" >&2
+                        return 1
+                        ;;
+                esac
+            else
+                reason="request failed (curl exit code $?)"
+            fi
+        fi
+        rm -f "$path"
+        if [ "$attempt" -ge 10 ]; then
+            echo "s3_download: failed to download $url after $attempt attempts: $reason" >&2
+            return 1
+        fi
+        echo "s3_download: attempt $attempt for $url failed ($reason), retrying in 5s" >&2
+        attempt=$((attempt + 1))
+        sleep 5
+    done
+}
+"#;
+
+/// How instances authenticate their downloads from the deployer's bucket
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectAccess {
+    /// The deployer pre-signs each URL with its own credentials for [PRESIGN_DURATION], and
+    /// instances fetch it with [WGET].
+    Presigned,
+    /// The deployer hands out plain object URLs, and each instance signs its requests with the
+    /// credentials of its instance profile's role (see [super::Config::instance_profile]).
+    InstanceProfile,
+}
+
+impl ObjectAccess {
+    /// Returns the access mode of a deployment whose instances were launched with
+    /// `instance_profile`, or without one.
+    pub(crate) const fn for_instance_profile(instance_profile: Option<&InstanceProfile>) -> Self {
+        if instance_profile.is_some() {
+            Self::InstanceProfile
+        } else {
+            Self::Presigned
+        }
+    }
+
+    /// Returns the URL an instance downloads `key` from.
+    pub async fn url(self, client: &S3Client, bucket: &str, key: &str) -> Result<String, Error> {
+        match self {
+            Self::Presigned => presign_url(client, bucket, key, PRESIGN_DURATION).await,
+            Self::InstanceProfile => Ok(object_url(bucket, client_region(client), key)),
+        }
+    }
+
+    /// Checks the bucket's region against the region instances sign their downloads for.
+    ///
+    /// In [Self::InstanceProfile] mode, instances sign each request for the region in its URL,
+    /// which is `client`'s region, so the bucket must be in that region. Pre-signed URLs carry
+    /// their own signature, so [Self::Presigned] mode checks nothing.
+    pub async fn check_bucket(self, client: &S3Client, bucket: &str) -> Result<(), Error> {
+        if self == Self::Presigned {
+            return Ok(());
+        }
+        let bucket_region = match client.head_bucket().bucket(bucket).send().await {
+            Ok(output) => output.bucket_region().map(str::to_string),
+            Err(e) => {
+                // S3 names the bucket's region even when it rejects a request sent to another.
+                let region = e
+                    .raw_response()
+                    .and_then(|response| response.headers().get("x-amz-bucket-region"))
+                    .map(str::to_string);
+                let Some(region) = region else {
+                    return Err(Error::AwsS3 {
+                        bucket: bucket.to_string(),
+                        operation: super::S3Operation::HeadBucket,
+                        source: Box::new(aws_sdk_s3::Error::from(e.into_service_error())),
+                    });
+                };
+                Some(region)
+            }
+        };
+        let client_region = client_region(client);
+        match bucket_region {
+            Some(bucket_region) if bucket_region != client_region => {
+                Err(Error::BucketRegionMismatch {
+                    bucket: bucket.to_string(),
+                    bucket_region,
+                    client_region: client_region.to_string(),
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Returns the shell command that, followed by `<path> '<url>'`, downloads the URL to the path.
+    pub(crate) fn download_command(self) -> String {
+        match self {
+            Self::Presigned => format!("{WGET} -O"),
+            Self::InstanceProfile => "s3_download".to_string(),
+        }
+    }
+
+    /// Returns the shell definitions a script needs before its first [Self::download_command].
+    pub(crate) const fn download_setup(self) -> &'static str {
+        match self {
+            Self::Presigned => "",
+            Self::InstanceProfile => S3_DOWNLOAD_FUNCTION,
+        }
+    }
+}
+
+/// Returns the region a deployer S3 client sends requests to.
+fn client_region(client: &S3Client) -> &str {
+    client
+        .config()
+        .region()
+        .expect("deployer S3 clients are created with a region")
+        .as_ref()
+}
+
+/// Returns the virtual-hosted-style URL of an object, with the key percent-encoded as SigV4
+/// canonicalizes S3 paths (every byte except unreserved characters and `/`).
+fn object_url(bucket: &str, region: &str, key: &str) -> String {
+    let mut url = format!("https://{bucket}.s3.{region}.amazonaws.com/");
+    for byte in key.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+            url.push(char::from(byte));
+        } else {
+            write!(url, "%{byte:02X}").expect("writing to a String cannot fail");
+        }
+    }
+    url
+}
 
 /// Creates an S3 client for the specified AWS region
 pub async fn create_client(region: Region) -> S3Client {
@@ -213,33 +419,26 @@ pub async fn object_exists(client: &S3Client, bucket: &str, key: &str) -> Result
     }
 }
 
-/// Uploads a ByteStream to S3 with unlimited retries for transient failures.
-/// Takes a closure that produces the ByteStream, allowing re-creation on retry.
-async fn upload_with_retry<F, Fut>(client: &S3Client, bucket: &str, key: &str, make_body: F)
+/// Uploads a ByteStream to S3, retrying transient failures without limit.
+///
+/// Takes a closure that produces the ByteStream, allowing re-creation on retry. Connection
+/// failures, timeouts, throttling (`429`, `503 SlowDown`), and other `5xx` responses are
+/// retried. Any other refusal (such as `AccessDenied`, `SignatureDoesNotMatch`, or a checksum
+/// mismatch) cannot succeed on retry, so it is returned.
+async fn upload_with_retry<F, Fut>(
+    client: &S3Client,
+    bucket: &str,
+    key: &str,
+    make_body: F,
+) -> Result<(), Error>
 where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = Result<ByteStream, Error>>,
 {
     let mut attempt = 0u32;
     loop {
-        let body = match make_body().await {
-            Ok(b) => b,
-            Err(e) => {
-                debug!(
-                    bucket = bucket,
-                    key = key,
-                    attempt = attempt + 1,
-                    error = %e,
-                    "failed to create body, retrying"
-                );
-                attempt = attempt.saturating_add(1);
-                let backoff = Duration::from_millis(500 * (1 << attempt.min(10)));
-                tokio::time::sleep(backoff).await;
-                continue;
-            }
-        };
-
-        match client
+        let body = make_body().await?;
+        let error = match client
             .put_object()
             .bucket(bucket)
             .key(key)
@@ -249,21 +448,103 @@ where
         {
             Ok(_) => {
                 debug!(bucket = bucket, key = key, "uploaded to S3");
-                return;
+                return Ok(());
             }
-            Err(e) => {
-                debug!(
-                    bucket = bucket,
-                    key = key,
-                    attempt = attempt + 1,
-                    error = %e,
-                    "upload failed, retrying"
-                );
-                attempt = attempt.saturating_add(1);
-                let backoff = Duration::from_millis(500 * (1 << attempt.min(10)));
-                tokio::time::sleep(backoff).await;
-            }
+            Err(e) => e,
+        };
+        if !is_retryable_upload_error(&error) {
+            // Like the other S3 operations, keep only the modeled error (code, message, and
+            // request IDs); the raw response, which can echo the request, is dropped.
+            return Err(Error::AwsS3 {
+                bucket: bucket.to_string(),
+                operation: super::S3Operation::PutObject,
+                source: Box::new(aws_sdk_s3::Error::from(error.into_service_error())),
+            });
         }
+        attempt = attempt.saturating_add(1);
+        let backoff = Duration::from_millis(500 * (1 << attempt.min(10)));
+        warn!(
+            bucket = bucket,
+            key = key,
+            attempt,
+            ?backoff,
+            error = %describe_upload_error(&error),
+            "upload failed, retrying"
+        );
+        tokio::time::sleep(backoff).await;
+    }
+}
+
+/// S3 error codes for refusals that may succeed if the upload is sent again
+///
+/// `ExpiredToken` is among them because the credential provider refreshes expired credentials.
+const RETRYABLE_UPLOAD_ERROR_CODES: &[&str] = &[
+    "RequestTimeout",
+    "RequestTimeoutException",
+    "OperationAborted",
+    "SlowDown",
+    "Throttling",
+    "ThrottlingException",
+    "InternalError",
+    "ExpiredToken",
+];
+
+/// Returns whether a failed PutObject may succeed if sent again.
+fn is_retryable_upload_error(error: &SdkError<PutObjectError>) -> bool {
+    match error {
+        SdkError::DispatchFailure(_) | SdkError::TimeoutError(_) | SdkError::ResponseError(_) => {
+            true
+        }
+        SdkError::ServiceError(context) => {
+            let status = context.raw().status();
+            status.is_server_error()
+                || status.as_u16() == 429
+                || context
+                    .err()
+                    .code()
+                    .is_some_and(|code| RETRYABLE_UPLOAD_ERROR_CODES.contains(&code))
+        }
+        _ => false,
+    }
+}
+
+/// Describes a failed upload for logs.
+///
+/// The full error (its `Display` with context, or its `Debug`) includes the raw response, whose
+/// body can echo the request's credentials, and the server's message is free text. This keeps the
+/// failure's category, the HTTP status, and S3's error code and request ID when they are plain
+/// identifiers.
+fn describe_upload_error(error: &SdkError<PutObjectError>) -> String {
+    match error {
+        SdkError::ConstructionFailure(_) => "request construction failed".to_string(),
+        SdkError::DispatchFailure(_) => "request dispatch failed".to_string(),
+        SdkError::TimeoutError(_) => "request timed out".to_string(),
+        SdkError::ResponseError(context) => {
+            format!(
+                "unreadable response (HTTP {})",
+                context.raw().status().as_u16()
+            )
+        }
+        SdkError::ServiceError(context) => {
+            let mut description = format!("HTTP {}", context.raw().status().as_u16());
+            let code = context
+                .err()
+                .code()
+                .filter(|code| !code.is_empty() && code.bytes().all(|b| b.is_ascii_alphabetic()));
+            if let Some(code) = code {
+                write!(description, " {code}").expect("writing to a String cannot fail");
+            }
+            let request_id = context
+                .err()
+                .request_id()
+                .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()));
+            if let Some(request_id) = request_id {
+                write!(description, " (request ID {request_id})")
+                    .expect("writing to a String cannot fail");
+            }
+            description
+        }
+        _ => "unknown failure".to_string(),
     }
 }
 
@@ -273,14 +554,14 @@ pub enum UploadSource<'a> {
     Static(&'static [u8]),
 }
 
-/// Caches content to S3 if it doesn't exist, then returns a pre-signed URL
-#[must_use = "the pre-signed URL should be used to download the content"]
-pub async fn cache_and_presign(
+/// Caches content to S3 if it doesn't exist, then returns the URL instances download it from
+#[must_use = "the URL should be used to download the content"]
+pub async fn cache_and_url(
     client: &S3Client,
     bucket: &str,
     key: &str,
     source: UploadSource<'_>,
-    expires_in: Duration,
+    access: ObjectAccess,
 ) -> Result<String, Error> {
     if !object_exists(client, bucket, key).await? {
         debug!(key = key, "not in S3, uploading");
@@ -295,17 +576,17 @@ pub async fn cache_and_presign(
                             .map_err(|e| Error::Io(std::io::Error::other(e)))
                     }
                 })
-                .await;
+                .await?;
             }
             UploadSource::Static(content) => {
                 upload_with_retry(client, bucket, key, || async {
                     Ok(ByteStream::from_static(content))
                 })
-                .await;
+                .await?;
             }
         }
     }
-    presign_url(client, bucket, key, expires_in).await
+    access.url(client, bucket, key).await
 }
 
 /// Computes the SHA256 hash of a file and returns it as a hex string.
@@ -467,9 +748,9 @@ pub fn is_no_such_bucket_error(error: &Error) -> bool {
 
 /// Result of uploading instance files to S3
 pub struct InstanceFileUrls {
-    /// Map from instance name to binary pre-signed URL
+    /// Map from instance name to binary download URL
     pub binary_urls: HashMap<String, String>,
-    /// Map from instance name to config pre-signed URL
+    /// Map from instance name to config download URL
     pub config_urls: HashMap<String, String>,
 }
 
@@ -479,7 +760,7 @@ pub struct InstanceFileUrls {
 /// 1. Collects unique binary and config paths across all instances
 /// 2. Computes SHA256 digests for deduplication
 /// 3. Uploads unique files to S3 concurrently
-/// 4. Returns pre-signed URLs mapped by instance name
+/// 4. Returns download URLs (see [ObjectAccess]) mapped by instance name
 ///
 /// Files with identical content are uploaded only once, reducing bandwidth and storage.
 pub async fn upload_instance_files(
@@ -487,6 +768,7 @@ pub async fn upload_instance_files(
     bucket: &str,
     tag: &str,
     instances: &[InstanceConfig],
+    access: ObjectAccess,
 ) -> Result<InstanceFileUrls, Error> {
     // Collect unique binary and config paths (dedup before hashing)
     let mut unique_binary_paths: BTreeSet<String> = BTreeSet::new();
@@ -535,12 +817,12 @@ pub async fn upload_instance_files(
                     let key = super::services::binary_s3_key(tag, &digest);
                     let path = path.clone();
                     async move {
-                        let url = cache_and_presign(
+                        let url = cache_and_url(
                             &client,
                             &bucket,
                             &key,
                             UploadSource::File(path.as_ref()),
-                            PRESIGN_DURATION,
+                            access,
                         )
                         .await?;
                         Ok::<_, Error>((digest, url))
@@ -560,12 +842,12 @@ pub async fn upload_instance_files(
                     let key = super::services::config_s3_key(tag, &digest);
                     let path = path.clone();
                     async move {
-                        let url = cache_and_presign(
+                        let url = cache_and_url(
                             &client,
                             &bucket,
                             &key,
                             UploadSource::File(path.as_ref()),
-                            PRESIGN_DURATION,
+                            access,
                         )
                         .await?;
                         Ok::<_, Error>((digest, url))
@@ -598,4 +880,534 @@ pub async fn upload_instance_files(
         binary_urls,
         config_urls,
     })
+}
+
+/// Runs generated download scripts against fake downloaders.
+#[cfg(test)]
+pub(crate) mod fake_downloads {
+    use std::{fs, path::PathBuf, process::Command};
+
+    /// Stands in for `sudo`, `sleep`, `wget`, and `curl` (IMDSv2 and S3). A URL containing
+    /// `fail-empty` leaves an empty file and fails as `wget` does on an HTTP error (exit 8), one
+    /// containing `fail-partial` leaves a partial file and fails as on a dropped connection (wget
+    /// exit 4, curl exit 18), and one containing `empty` downloads an empty object.
+    const FAKES: &str = r#"
+sudo() { :; }
+sleep() { :; }
+fetch() {
+    case "$2" in
+        *fail-empty*) : >"$1"; return 8 ;;
+        *fail-partial*) printf partial >"$1"; return 4 ;;
+        *empty*) : >"$1" ;;
+        *) printf 'contents of %s' "$2" >"$1" ;;
+    esac
+}
+wget() {
+    local arg prev= out=
+    for arg in "$@"; do
+        [ "$prev" = -O ] && out="$arg"
+        prev="$arg"
+    done
+    fetch "$out" "$arg"
+}
+curl() {
+    local arg prev= out=
+    for arg in "$@"; do
+        [ "$prev" = -o ] && out="$arg"
+        prev="$arg"
+    done
+    case "$arg" in
+        */api/token) echo imds-token ;;
+        */security-credentials/) echo role ;;
+        */security-credentials/role)
+            printf '{"AccessKeyId" : "ASIAKEY", "SecretAccessKey" : "secret", "Token" : "token"}\n' ;;
+        *)
+            cat >/dev/null
+            fetch "$out" "$arg"
+            case $? in
+                0) printf 200 ;;
+                *) return 18 ;;
+            esac ;;
+    esac
+}
+"#;
+
+    /// Result of running a script
+    pub(crate) struct Run {
+        pub(crate) success: bool,
+        pub(crate) stderr: String,
+        /// Directory that stood in for `/home/ubuntu`
+        pub(crate) home: PathBuf,
+    }
+
+    /// Runs `script` with the fakes, with `/home/ubuntu` replaced by a fresh directory.
+    pub(crate) fn run(name: &str, script: &str) -> Run {
+        let home = std::env::temp_dir().join(format!(
+            "commonware-deployer-fake-downloads-{}-{name}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+        let script = script.replace("/home/ubuntu", home.to_str().unwrap());
+        let output = Command::new("bash")
+            .args(["-c", &format!("{FAKES}{script}")])
+            .output()
+            .unwrap();
+        Run {
+            success: output.status.success(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            home,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ByteStream, ObjectAccess, S3_DOWNLOAD_FUNCTION, S3Client, object_url, upload_with_retry,
+    };
+    use crate::aws::{Error, S3Operation};
+    use aws_config::{BehaviorVersion, Region, retry::RetryConfig};
+    use aws_sdk_s3::{config::Credentials, error::DisplayErrorContext};
+    use aws_smithy_runtime_api::{
+        client::{
+            http::{HttpConnector, HttpConnectorFuture, SharedHttpConnector, http_client_fn},
+            orchestrator::{HttpRequest, HttpResponse},
+        },
+        http::StatusCode,
+    };
+    use commonware_utils::sync::Mutex;
+    use std::{
+        fs,
+        path::PathBuf,
+        process::Command,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    const BUCKET: &str = "commonware-deployer-0123456789abcdef";
+    const KEY: &str = "deployments/tag/binaries/abc123";
+
+    fn config() -> aws_sdk_s3::config::Builder {
+        aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::v2026_01_12())
+            .region(Region::new("us-east-1"))
+            .credentials_provider(Credentials::new(
+                "access-key",
+                "secret-key",
+                None,
+                None,
+                "test",
+            ))
+    }
+
+    fn client() -> S3Client {
+        S3Client::from_conf(config().build())
+    }
+
+    /// Answers every request with `status` and an `x-amz-bucket-region` header, as S3 answers
+    /// HeadBucket.
+    #[derive(Clone, Debug)]
+    struct BucketRegion {
+        status: u16,
+        region: &'static str,
+    }
+
+    impl HttpConnector for BucketRegion {
+        fn call(&self, _request: HttpRequest) -> HttpConnectorFuture {
+            let mut response =
+                HttpResponse::new(StatusCode::try_from(self.status).unwrap(), "".into());
+            response
+                .headers_mut()
+                .insert("x-amz-bucket-region", self.region);
+            HttpConnectorFuture::new(async move { Ok(response) })
+        }
+    }
+
+    async fn check_bucket(
+        access: ObjectAccess,
+        status: u16,
+        region: &'static str,
+    ) -> Result<(), Error> {
+        let connector = BucketRegion { status, region };
+        let http_client = http_client_fn(move |_, _| SharedHttpConnector::new(connector.clone()));
+        let client = S3Client::from_conf(config().http_client(http_client).build());
+        access.check_bucket(&client, BUCKET).await
+    }
+
+    /// Answers requests with `statuses` in order and counts them.
+    #[derive(Clone, Debug)]
+    struct Replay {
+        statuses: Arc<Vec<(u16, &'static str)>>,
+        requests: Arc<AtomicUsize>,
+    }
+
+    impl HttpConnector for Replay {
+        fn call(&self, _request: HttpRequest) -> HttpConnectorFuture {
+            let index = self.requests.fetch_add(1, Ordering::Relaxed);
+            let (status, body) = self.statuses[index];
+            let response = HttpResponse::new(StatusCode::try_from(status).unwrap(), body.into());
+            HttpConnectorFuture::new(async move { Ok(response) })
+        }
+    }
+
+    async fn upload(statuses: Vec<(u16, &'static str)>) -> (Result<(), Error>, usize) {
+        let connector = Replay {
+            statuses: Arc::new(statuses),
+            requests: Arc::new(AtomicUsize::new(0)),
+        };
+        let http_client = http_client_fn({
+            let connector = connector.clone();
+            move |_, _| SharedHttpConnector::new(connector.clone())
+        });
+        let client = S3Client::from_conf(
+            config()
+                .http_client(http_client)
+                .retry_config(RetryConfig::disabled())
+                .build(),
+        );
+        let result = upload_with_retry(&client, BUCKET, KEY, || async {
+            Ok(ByteStream::from_static(b"object bytes"))
+        })
+        .await;
+        (result, connector.requests.load(Ordering::Relaxed))
+    }
+
+    /// Appears only in raw error bodies, outside the parsed code and message.
+    const BODY_MARKER: &str = "BODYMARKER";
+
+    const REQUEST_TIMEOUT: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Error><Code>RequestTimeout</Code><Message>Your socket connection to the server was not read from or written to within the timeout period.</Message></Error>"#;
+    const OPERATION_ABORTED: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Error><Code>OperationAborted</Code><Message>A conflicting conditional operation is currently in progress against this resource.</Message></Error>"#;
+    const ACCESS_DENIED: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>"#;
+    const INTERNAL_ERROR_WITH_MARKER: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Error><Code>InternalError</Code><Message>We encountered an internal error.</Message><CanonicalRequest>BODYMARKER</CanonicalRequest><RequestId>REQ123</RequestId></Error>"#;
+    const SIGNATURE_ERROR_WITH_MARKER: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Error><Code>SignatureDoesNotMatch</Code><Message>The request signature we calculated does not match the signature you provided.</Message><CanonicalRequest>BODYMARKER</CanonicalRequest></Error>"#;
+
+    const CHECKSUM_MISMATCH: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Error><Code>XAmzContentChecksumMismatch</Code><Message>The provided 'x-amz-checksum' header does not match what was computed.</Message></Error>"#;
+    const INTERNAL_ERROR: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Error><Code>InternalError</Code><Message>We encountered an internal error.</Message></Error>"#;
+
+    #[tokio::test]
+    async fn upload_returns_refusals_without_retrying() {
+        let (result, requests) = upload(vec![(400, CHECKSUM_MISMATCH)]).await;
+        let error = result.unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                Error::AwsS3 { operation: S3Operation::PutObject, bucket, .. } if bucket == BUCKET
+            ),
+            "{error}"
+        );
+        assert!(
+            format!("{}", DisplayErrorContext(&error)).contains("XAmzContentChecksumMismatch"),
+            "{}",
+            DisplayErrorContext(&error)
+        );
+        assert_eq!(requests, 1);
+    }
+
+    #[tokio::test]
+    async fn upload_retries_server_errors() {
+        let (result, requests) = upload(vec![(500, INTERNAL_ERROR), (200, "")]).await;
+        result.unwrap();
+        assert_eq!(requests, 2);
+    }
+
+    #[tokio::test]
+    async fn upload_retries_transient_error_codes() {
+        for body in [REQUEST_TIMEOUT, OPERATION_ABORTED] {
+            let status = if body == REQUEST_TIMEOUT { 400 } else { 409 };
+            let (result, requests) = upload(vec![(status, body), (200, "")]).await;
+            result.unwrap();
+            assert_eq!(requests, 2);
+        }
+
+        let (result, requests) = upload(vec![(403, ACCESS_DENIED)]).await;
+        assert!(matches!(
+            result.unwrap_err(),
+            Error::AwsS3 {
+                operation: S3Operation::PutObject,
+                ..
+            }
+        ));
+        assert_eq!(requests, 1);
+    }
+
+    /// Collects formatted log lines.
+    #[derive(Clone, Default)]
+    struct Logs(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Logs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_errors_omit_response_bodies() {
+        let logs = Logs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer({
+                let logs = logs.clone();
+                move || logs.clone()
+            })
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let (result, requests) = upload(vec![
+            (500, INTERNAL_ERROR_WITH_MARKER),
+            (400, SIGNATURE_ERROR_WITH_MARKER),
+        ])
+        .await;
+        assert_eq!(requests, 2);
+
+        // The retried 500 is logged by status, code, and request ID only.
+        let logs = String::from_utf8(logs.0.lock().clone()).unwrap();
+        assert!(logs.contains("upload failed, retrying"), "{logs}");
+        assert!(logs.contains("HTTP 500 InternalError"), "{logs}");
+        assert!(!logs.contains(BODY_MARKER), "{logs}");
+        assert!(!logs.contains("internal error"), "{logs}");
+
+        // The returned 400 carries S3's code but not the raw body, however it is printed.
+        let error = result.unwrap_err();
+        for printed in [
+            format!("{error:?}"),
+            format!("{error}"),
+            format!("{}", DisplayErrorContext(&error)),
+        ] {
+            assert!(!printed.contains(BODY_MARKER), "{printed}");
+        }
+        assert!(
+            format!("{error:?}").contains("SignatureDoesNotMatch"),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn instance_profile_requires_the_bucket_in_the_signing_region() {
+        check_bucket(ObjectAccess::InstanceProfile, 200, "us-east-1")
+            .await
+            .unwrap();
+
+        // HeadBucket reports the bucket's region on success and on a wrong-region redirect.
+        for status in [200, 301] {
+            let error = check_bucket(ObjectAccess::InstanceProfile, status, "eu-west-1")
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    Error::BucketRegionMismatch { bucket_region, client_region, .. }
+                        if bucket_region == "eu-west-1" && client_region == "us-east-1"
+                ),
+                "{error}"
+            );
+        }
+
+        // Pre-signed downloads are left as they were.
+        check_bucket(ObjectAccess::Presigned, 301, "eu-west-1")
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn object_url_encodes_keys_like_sigv4() {
+        assert_eq!(
+            object_url(BUCKET, "us-east-1", KEY),
+            format!("https://{BUCKET}.s3.us-east-1.amazonaws.com/{KEY}")
+        );
+        assert_eq!(
+            object_url("bucket", "eu-west-1", "a b/c+d~e_f.g-h"),
+            "https://bucket.s3.eu-west-1.amazonaws.com/a%20b/c%2Bd~e_f.g-h"
+        );
+    }
+
+    #[tokio::test]
+    async fn instance_profile_urls_are_not_presigned() {
+        let client = client();
+
+        let url = ObjectAccess::InstanceProfile
+            .url(&client, BUCKET, KEY)
+            .await
+            .unwrap();
+        assert_eq!(
+            url,
+            format!("https://{BUCKET}.s3.us-east-1.amazonaws.com/{KEY}")
+        );
+
+        let url = ObjectAccess::Presigned
+            .url(&client, BUCKET, KEY)
+            .await
+            .unwrap();
+        assert!(url.contains("X-Amz-Signature="), "{url}");
+        assert!(url.contains("X-Amz-Expires=21600"), "{url}");
+    }
+
+    /// Stands in for curl in [run_download]: serves IMDSv2 (role credentials appear after
+    /// `$ROLE_AFTER` lookups) and answers the S3 request with `$STATUS` and `$BODY`. It records
+    /// every command line in `$DIR/argv`, the S3 request's stdin in `$DIR/stdin`, and counts
+    /// calls.
+    const FAKE_CURL: &str = r#"
+sleep() { :; }
+count() { local n; n=$(( $(cat "$DIR/$1" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$DIR/$1"; echo "$n"; }
+curl() {
+    local arg prev= out= url=
+    for arg in "$@"; do
+        [ "$prev" = -o ] && out="$arg"
+        prev="$arg"
+        url="$arg"
+    done
+    printf '%s\n' "$*" >>"$DIR/argv"
+    case "$url" in
+        */api/token) echo imds-token ;;
+        */security-credentials/)
+            [ "$(count role)" -gt "$ROLE_AFTER" ] || return 22
+            echo role ;;
+        */security-credentials/role)
+            printf '{\n  "Code" : "Success",\n  "AccessKeyId" : "ASIAKEY",\n  "SecretAccessKey" : "secret/key+",\n  "Token" : "session-token",\n  "Expiration" : "2026-12-03T00:00:00Z"\n}\n' ;;
+        *)
+            count s3 >/dev/null
+            cat >"$DIR/stdin"
+            printf '%s' "$BODY" >"$out"
+            printf '%s' "$STATUS" ;;
+    esac
+}
+"#;
+
+    struct Download {
+        success: bool,
+        stderr: String,
+        dir: PathBuf,
+    }
+
+    impl Download {
+        fn read(&self, name: &str) -> String {
+            fs::read_to_string(self.dir.join(name)).unwrap_or_default()
+        }
+    }
+
+    /// Runs the generated download helper against [FAKE_CURL].
+    fn run_download(name: &str, role_after: u32, status: u16, body: &str) -> Download {
+        let dir = std::env::temp_dir().join(format!(
+            "commonware-deployer-s3-download-{}-{name}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let script = format!(
+            "{FAKE_CURL}{S3_DOWNLOAD_FUNCTION}\ns3_download \"$DIR/out\" 'https://{BUCKET}.s3.us-east-1.amazonaws.com/{KEY}'\n"
+        );
+        let output = Command::new("bash")
+            .args(["-c", &script])
+            .env("DIR", &dir)
+            .env("ROLE_AFTER", role_after.to_string())
+            .env("STATUS", status.to_string())
+            .env("BODY", body)
+            .output()
+            .unwrap();
+        Download {
+            success: output.status.success(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            dir,
+        }
+    }
+
+    #[test]
+    fn download_waits_for_role_credentials_and_keeps_them_off_command_lines() {
+        let download = run_download("late", 2, 200, "object bytes");
+        assert!(download.success, "{}", download.stderr);
+        assert_eq!(download.read("out"), "object bytes");
+        assert_eq!(download.read("role"), "3\n");
+        assert_eq!(download.read("s3"), "1\n");
+        assert!(download.stderr.contains("no IAM role credentials"));
+
+        // The request is signed for the bucket's region with the role's session credentials,
+        // which reach curl on stdin rather than on a command line.
+        let stdin = download.read("stdin");
+        assert!(stdin.contains("user = \"ASIAKEY:secret/key+\""), "{stdin}");
+        assert!(stdin.contains("header = \"x-amz-security-token: session-token\""));
+        let argv = download.read("argv");
+        assert!(argv.contains("--aws-sigv4 aws:amz:us-east-1:s3"), "{argv}");
+        assert!(argv.contains(
+            "x-amz-content-sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        ));
+        for secret in ["imds-token", "secret/key+", "session-token"] {
+            assert!(!argv.contains(secret), "{argv}");
+        }
+
+        // A `~/.curlrc` (for example one enabling `trace`) is never read.
+        for line in argv.lines() {
+            assert!(line.starts_with("-q "), "{line}");
+        }
+    }
+
+    #[test]
+    fn download_retries_missing_objects_then_fails() {
+        let body =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>NoSuchKey</Code></Error>";
+        let download = run_download("missing", 0, 404, body);
+        assert!(!download.success);
+        assert_eq!(download.read("s3"), "10\n");
+        assert!(!download.dir.join("out").exists());
+        assert!(
+            download
+                .stderr
+                .contains("after 10 attempts: HTTP 404 (NoSuchKey)"),
+            "{}",
+            download.stderr
+        );
+    }
+
+    /// An S3 `SignatureDoesNotMatch` body echoes the access key and the canonical request,
+    /// including the session token.
+    const SIGNATURE_ERROR: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Error><Code>SignatureDoesNotMatch</Code><Message>The request signature we calculated does not match the signature you provided.</Message><AWSAccessKeyId>ASIAKEY</AWSAccessKeyId><CanonicalRequest>GET
+/deployments/tag/binaries/abc123
+
+host:bucket.s3.us-east-1.amazonaws.com
+x-amz-security-token:session-token
+</CanonicalRequest><RequestId>REQUESTID</RequestId></Error>"#;
+
+    #[test]
+    fn download_fails_fast_without_printing_error_bodies() {
+        let download = run_download("denied", 0, 403, SIGNATURE_ERROR);
+        assert!(!download.success);
+        assert_eq!(download.read("s3"), "1\n");
+        assert!(!download.dir.join("out").exists());
+        assert!(
+            download.stderr.contains("HTTP 403 (SignatureDoesNotMatch)"),
+            "{}",
+            download.stderr
+        );
+        for secret in ["ASIAKEY", "session-token", "calculated", "REQUESTID"] {
+            assert!(!download.stderr.contains(secret), "{}", download.stderr);
+        }
+
+        // An error code that is not a plain word is dropped rather than echoed.
+        let body = SIGNATURE_ERROR.replace(
+            "<Code>SignatureDoesNotMatch</Code>",
+            "<Code>Denied ASIAKEY</Code>",
+        );
+        let download = run_download("odd-code", 0, 403, &body);
+        assert!(!download.success);
+        assert!(
+            download.stderr.ends_with(": HTTP 403\n"),
+            "{}",
+            download.stderr
+        );
+        assert!(!download.stderr.contains("ASIAKEY"), "{}", download.stderr);
+    }
 }
