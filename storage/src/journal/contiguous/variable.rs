@@ -274,8 +274,7 @@ impl<B: RBlob, V: CodecShared> super::BatchDecoder for ReplayState<'_, B, V> {
         // A blob's items are of similar sizes, so a batch starts with room for as many as the
         // previous batch's items would number in a full budget, and a sixteenth more for batches
         // that vary a little, rather than growing as it fills. The count rounds up because a
-        // batch ends with the frame that reaches the budget. A previous batch cut short by a
-        // buffer about to run dry still predicts a full one.
+        // batch ends with the frame that reaches the budget.
         let left = usize::try_from(self.end_pos - self.pos).unwrap_or(usize::MAX);
         let expected = if self.last_bytes == 0 {
             0
