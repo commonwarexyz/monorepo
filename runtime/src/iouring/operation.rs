@@ -241,7 +241,7 @@ pub mod tests {
             request::{RecvRequest, SendRequest},
             sleep::Sleep,
         },
-        storage::{hold::Hold, iouring::Shared},
+        storage::{hold::Hold, iouring::open::Shared},
         utils::{extract_panic_message, reschedule},
     };
     use commonware_utils::sync::Mutex;
@@ -875,7 +875,7 @@ pub mod tests {
         let shared = Shared::detached(file, hold);
 
         let (operation, release) = runner().start(|_| async {
-            let gate = shared.durability.clone();
+            let gate = shared.gate().clone();
             let mailbox = Local::current().unwrap().borrow().mailbox.clone();
             let (acquired, ready) = mpsc::channel();
             let release = thread::spawn(move || {
@@ -1223,7 +1223,7 @@ pub mod tests {
 
         let outcome = runner().start(|_| async move {
             // Hold the open's permit so the sync waits for it in the driver.
-            let permit = shared.durability.clone().try_lock_owned().unwrap();
+            let permit = shared.gate().clone().try_lock_owned().unwrap();
             let mut sync = Operation::register(Request::Sync(SyncRequest::new(shared.clone())));
             assert!(poll!(&mut sync).is_pending());
 

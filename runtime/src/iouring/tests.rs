@@ -3435,7 +3435,7 @@ fn test_cleanup_runs_released_wakers_before_waiting_for_retained_io() {
     // or the watchdog releases it.
     let (directory, file) = make_file("cleanup_released_wakers");
     let permit = Arc::new(Mutex::new(Some(
-        file.durability.clone().try_lock_owned().unwrap(),
+        file.gate().clone().try_lock_owned().unwrap(),
     )));
     let released = Arc::new(AtomicBool::new(false));
     let waited = Runner::new(config().with_worker_threads(1)).start(|_| async {
@@ -5238,7 +5238,7 @@ fn test_claim_without_mail_takes_nothing_and_keeps_kernel_service_deferred() {
 #[test]
 fn test_permit_released_after_drive_service_is_polled_before_waiting() {
     let (directory, file) = make_file("drive_permit");
-    let permit = file.durability.clone().try_lock_owned().unwrap();
+    let permit = file.gate().clone().try_lock_owned().unwrap();
     let rescued = Arc::new(AtomicBool::new(false));
     Runner::new(config()).start({
         let rescued = rescued.clone();
@@ -5281,7 +5281,7 @@ fn test_permit_released_after_drive_service_is_polled_before_waiting() {
 #[test]
 fn test_permit_released_after_cleanup_service_is_polled_before_waiting() {
     let (directory, file) = make_file("cleanup_permit");
-    let permit = file.durability.clone().try_lock_owned().unwrap();
+    let permit = file.gate().clone().try_lock_owned().unwrap();
     let rescued = Arc::new(AtomicBool::new(false));
     let (stopped, progress) = mpsc::channel();
     let watchdog = Arc::new(Mutex::new(None));
