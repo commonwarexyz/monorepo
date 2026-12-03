@@ -186,6 +186,7 @@
 //! once the pool is joined. Only the first failure is delivered.
 
 use super::{
+    ccd::Domains,
     idle::Idle,
     mailbox::{Mailbox, Message},
     park::Parker,
@@ -285,6 +286,9 @@ pub struct Pool {
     /// before the other fields drop. Padded, like the global queue and its
     /// length, so parks, pushes, and takes do not contend for one cache line.
     idle: CachePadded<Idle>,
+    /// The workers' last published cache domains, which only order the
+    /// claims of idle workers.
+    domains: Domains,
     /// Every pool worker's mailbox, indexed by worker. All exist before any
     /// worker starts, so a push can wake any worker from the first spawn on.
     mailboxes: Box<[Arc<Mailbox>]>,
@@ -337,6 +341,7 @@ impl Pool {
 
         let pool = Self {
             idle: CachePadded::new(Idle::new()),
+            domains: Domains::new(workers),
             mailboxes,
             queues: (0..workers).map(|_| queue()).collect(),
             timers: (0..workers)
@@ -366,6 +371,11 @@ impl Pool {
     /// its pushes and kicks wake them.
     pub fn idle(&self) -> &Idle {
         &self.idle
+    }
+
+    /// The workers' last published cache domains.
+    pub const fn domains(&self) -> &Domains {
+        &self.domains
     }
 
     /// Mailbox of worker `index`. Panics if the index is outside the pool.
@@ -454,7 +464,8 @@ impl Pool {
         // stored above. The pair alone forbids both sides missing the other's
         // store, so the loads that follow need no ordering of their own.
         fence(Ordering::SeqCst);
-        self.idle.notify_global(&self.mailboxes);
+        self.idle
+            .notify_global(&self.mailboxes, || self.domains.near());
         Ok(())
     }
 
@@ -628,7 +639,8 @@ impl Pool {
         // the caller published before this fence: the run queue's new tail or
         // the return of the last search count.
         fence(Ordering::SeqCst);
-        self.idle.notify(&self.mailboxes, || true);
+        self.idle
+            .notify(&self.mailboxes, || true, || self.domains.near());
     }
 
     /// Hand on the search duty of the last returned count as [`Self::kick`]
@@ -658,9 +670,11 @@ impl Pool {
         // the share queued by the take that emptied the queue, and of every
         // earlier take. Read after the run queues, a zero could follow a stale
         // tail and miss that share. A nonzero length wakes a worker anyway.
-        self.idle.notify(&self.mailboxes, || {
-            self.has_global() || self.queues.iter().any(LocalQueue::is_stealable)
-        });
+        self.idle.notify(
+            &self.mailboxes,
+            || self.has_global() || self.queues.iter().any(LocalQueue::is_stealable),
+            || self.domains.near(),
+        );
     }
 
     /// Whether a run queue other than worker `index`'s holds an unclaimed
@@ -937,7 +951,7 @@ fn run(
 pub mod tests {
     use super::*;
     use crate::iouring::{
-        idle::Searcher,
+        idle::{Park, Searcher},
         park::tests::notifications,
         task::{
             Task,
@@ -1005,6 +1019,91 @@ pub mod tests {
         let (task, runnable) = task(set);
         assert!(pool.push(runnable).is_ok());
         task
+    }
+
+    /// A kick looks up the kicker's cache domain only once it finds a parked
+    /// worker to claim.
+    #[test]
+    fn test_kick_without_idle_workers_skips_topology_lookup() {
+        let pool = pool(2);
+        for _ in 0..8 {
+            pool.kick();
+        }
+        assert_eq!(pool.domains.near_calls(), 0);
+
+        let ready = ready(&pool, 1);
+        let mut parked = Searcher::new(&pool, 1);
+        assert_eq!(parked.prepare_park(&ready), Park::Wait);
+        pool.kick();
+        assert_eq!(pool.domains.near_calls(), 1);
+        assert!(!pool.idle().is_idle(1));
+        parked.finish_park();
+        parked.leave_search();
+    }
+
+    /// A check for work that finds none skips the cache domain lookup, though
+    /// a parked worker could be claimed.
+    #[test]
+    fn test_kick_for_no_work_skips_topology_lookup() {
+        let pool = pool(2);
+        let ready = ready(&pool, 1);
+        let mut parked = Searcher::new(&pool, 1);
+        assert_eq!(parked.prepare_park(&ready), Park::Wait);
+        pool.kick_for_work();
+        assert_eq!(pool.domains.near_calls(), 0);
+        assert!(pool.idle().is_idle(1));
+        parked.finish_park();
+    }
+
+    /// A push into the global queue that finds no parked worker skips the
+    /// cache domain lookup.
+    #[test]
+    fn test_global_push_without_idle_workers_skips_topology_lookup() {
+        let pool = pool(2);
+        let set = Tasks::new(1);
+        let task = push(&pool, &set);
+        assert_eq!(pool.domains.near_calls(), 0);
+        pool.pop().unwrap().discard();
+        task.clear();
+    }
+
+    /// A kick claims the parked worker last seen in the kicker's cache domain
+    /// ahead of a lower one seen elsewhere.
+    #[commonware_macros::test_group("miri")]
+    #[test]
+    fn test_kick_prefers_a_parked_worker_in_the_kickers_domain() {
+        let mut pool = pool(4);
+        pool.domains = Domains::for_test(4, 0);
+        pool.domains.set(1, Some(1));
+        pool.domains.set(3, Some(0));
+        let readies: Vec<Ready> = (0..4).map(|index| ready(&pool, index)).collect();
+        let mut parked: Vec<Searcher<'_>> = [1, 3]
+            .into_iter()
+            .map(|index| Searcher::new(&pool, index))
+            .collect();
+        for (searcher, index) in parked.iter_mut().zip([1, 3]) {
+            assert_eq!(searcher.prepare_park(&readies[index]), Park::Wait);
+        }
+        pool.kick();
+        assert!(pool.idle().is_idle(1));
+        assert!(!pool.idle().is_idle(3));
+        for searcher in &mut parked {
+            searcher.finish_park();
+            searcher.leave_search();
+        }
+    }
+
+    /// A search publishes the searcher's cache domain.
+    #[test]
+    fn test_search_publishes_the_searchers_domain() {
+        let mut pool = pool(2);
+        pool.domains = Domains::for_test(2, 1);
+        assert_eq!(pool.domains.near(), 0);
+        let mut ready = ready(&pool, 1);
+        let mut searcher = Searcher::new(&pool, 1);
+        assert!(searcher.search(&mut ready).is_none());
+        searcher.leave_search();
+        assert_eq!(pool.domains.near(), 0b10);
     }
 
     /// A take preserves FIFO order and bounds its share, including the returned runnable.
