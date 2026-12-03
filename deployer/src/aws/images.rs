@@ -1,11 +1,11 @@
 //! Caches container images as gzipped `docker save` tarballs in S3.
 //!
-//! Instances download these tarballs via pre-signed URLs and `docker load` them, so they never
-//! authenticate against a registry (no piped token, no IAM role, no credential helper).
+//! Instances download these tarballs from S3 (see [ObjectAccess]) and `docker load` them, so they
+//! never authenticate against a registry (no piped token, no credential helper).
 
 use crate::aws::{
     Architecture, Error,
-    s3::{PRESIGN_DURATION, UploadSource, cache_and_presign, object_exists, presign_url},
+    s3::{ObjectAccess, UploadSource, cache_and_url, object_exists},
     services::{image_s3_key, sanitize_image},
 };
 use aws_sdk_s3::Client as S3Client;
@@ -13,19 +13,20 @@ use std::{path::Path, process::Stdio};
 use tokio::process::Command;
 use tracing::info;
 
-/// Caches a single image (for one architecture) as a gzipped tarball in S3 and returns a
-/// pre-signed download URL. Skips the `docker save` work if the tarball is already cached.
+/// Caches a single image (for one architecture) as a gzipped tarball in S3 and returns its
+/// download URL. Skips the `docker save` work if the tarball is already cached.
 pub(crate) async fn cache_image(
     s3_client: &S3Client,
     bucket: &str,
     tag_directory: &Path,
     image: &'static str,
     architecture: Architecture,
+    access: ObjectAccess,
 ) -> Result<String, Error> {
     let key = image_s3_key(image, architecture);
     if object_exists(s3_client, bucket, &key).await? {
         info!(image, architecture = %architecture, "image already cached in S3");
-        return presign_url(s3_client, bucket, &key, PRESIGN_DURATION).await;
+        return access.url(s3_client, bucket, &key).await;
     }
 
     info!(image, architecture = %architecture, "caching image to S3");
@@ -57,12 +58,12 @@ pub(crate) async fn cache_image(
     // `gzip -f` replaces the tar with `{tar}.gz` (== gz_path).
     run_command("gzip", &["-f", tar_str.as_str()]).await?;
 
-    let url = cache_and_presign(
+    let url = cache_and_url(
         s3_client,
         bucket,
         &key,
         UploadSource::File(&gz_path),
-        PRESIGN_DURATION,
+        access,
     )
     .await?;
     let _ = std::fs::remove_file(&gz_path);
