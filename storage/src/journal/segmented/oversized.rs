@@ -113,7 +113,8 @@ pub struct Config<C> {
     pub codec_config: C,
 }
 
-/// Joint data durability and the recovery marker in flight when the sync started.
+/// Joint data durability and the recovery marker in flight once the sync is submitted. The
+/// sync may have started that marker itself.
 pub(crate) struct TrackedSync {
     /// Completes when both index and value data covered by this sync are durable.
     pub(crate) data: SyncCompletion,

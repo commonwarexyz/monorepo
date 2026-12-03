@@ -649,6 +649,7 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
 
     /// Submit newly dirty sections and return a sync covering every accepted write.
     async fn start_sync(mut self: Box<Self>) -> Result<(Box<Self>, TrackedSync), Error> {
+        // Return the error of a batch that failed, and forget the batches that finished.
         for i in (0..self.outstanding.len()).rev() {
             if let Some(result) = (&mut self.outstanding[i]).now_or_never() {
                 result.map_err(crate::journal::Error::Runtime)?;
