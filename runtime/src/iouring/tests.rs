@@ -1,6 +1,6 @@
 //! Runtime configuration, task placement, worker reservations, pool, search
 //! and park, and cleanup tests, with hooks that pause a pool worker at a point
-//! of its park or at an overflow of its run queue.
+//! of its park.
 
 use super::{
     super::{
@@ -11,6 +11,7 @@ use super::{
         idle::tests::{WakePoint, on_wake_point},
         operation::{Operation, start_sync},
         park::{Unparker, tests::waiting},
+        pool::tests::on_next_overflow,
         queue::CAPACITY,
         request::{RecvRequest, Request, RequestOutput, SyncRequest},
         slab::Id,
@@ -490,47 +491,6 @@ thread_local! {
     /// Callback run once by this thread's runner after the pool has closed and
     /// before the supervision tree is aborted.
     static BEFORE_ABORT: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
-}
-
-/// A callback for a pool's next run queue overflow, keyed by the pool's
-/// address.
-type OverflowHook = (usize, Box<dyn FnOnce() + Send>);
-
-/// Whether an overflow hook was ever installed, so overflows otherwise skip
-/// the lock.
-static OVERFLOW_HOOKS_ARMED: AtomicBool = AtomicBool::new(false);
-
-/// Callbacks each run once by the worker whose run queue overflows next.
-static OVERFLOW_HOOKS: Mutex<Vec<OverflowHook>> = Mutex::new(Vec::new());
-
-/// Run `hook` when a run queue of `pool` next overflows, after it hands over
-/// its newest half and before the batch reaches the global queue. The hook runs
-/// on the overflowing worker's thread once the hook list is unlocked, but while
-/// that worker's local state is borrowed, so it must not reach that state.
-fn on_next_overflow(pool: &Pool, hook: impl FnOnce() + Send + 'static) {
-    OVERFLOW_HOOKS
-        .lock()
-        .push((ptr::from_ref(pool).addr(), Box::new(hook)));
-    OVERFLOW_HOOKS_ARMED.store(true, Ordering::Release);
-}
-
-/// Remove the hook installed for this pool's next overflow, if any, and run it
-/// once the hook list is unlocked.
-pub fn before_overflow(pool: &Pool) {
-    if !OVERFLOW_HOOKS_ARMED.load(Ordering::Acquire) {
-        return;
-    }
-    let key = ptr::from_ref(pool).addr();
-    let hook = {
-        let mut hooks = OVERFLOW_HOOKS.lock();
-        hooks
-            .iter()
-            .position(|hook| hook.0 == key)
-            .map(|at| hooks.swap_remove(at).1)
-    };
-    if let Some(hook) = hook {
-        hook();
-    }
 }
 
 /// Whether worker `index` of `pool` is published idle and waits for a wake,
