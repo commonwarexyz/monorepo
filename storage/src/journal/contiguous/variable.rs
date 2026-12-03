@@ -246,8 +246,10 @@ struct ReplayState<'a, B: RBlob, V: Codec> {
     pos: u64,
     /// Exclusive end position within this blob.
     end_pos: u64,
-    /// Items in the last batch this state yielded, which sizes the next one.
+    /// Items in the last batch this state yielded and the bytes they were encoded in, which size
+    /// the next one.
     last_items: usize,
+    last_bytes: u64,
     /// Byte offset of the next frame in this blob.
     offset: u64,
     /// Codec configuration for decoded items.
@@ -268,10 +270,19 @@ impl<B: RBlob, V: CodecShared> super::BatchDecoder for ReplayState<'_, B, V> {
 
         let start = self.pos;
 
-        // Batches of one blob hold similar numbers of items, so a batch starts with room for as
-        // many as the last one held rather than growing as it fills.
+        // A blob's items are of similar sizes, so a batch starts with room for as many as the
+        // previous batch's items would number in a full budget, and a sixteenth more for batches
+        // that vary a little, rather than growing as it fills. The count rounds up because a
+        // batch ends with the frame that reaches the budget. A previous batch cut short by a
+        // buffer about to run dry still predicts a full one.
         let left = usize::try_from(self.end_pos - self.pos).unwrap_or(usize::MAX);
-        let mut items = Vec::with_capacity(self.last_items.min(left));
+        let expected = if self.last_bytes == 0 {
+            0
+        } else {
+            let scaled = self.last_items as u128 * u128::from(self.budget);
+            usize::try_from(scaled.div_ceil(u128::from(self.last_bytes))).unwrap_or(usize::MAX)
+        };
+        let mut items = Vec::with_capacity(expected.saturating_add(expected / 16).min(left));
         let start_offset = self.offset;
         loop {
             if self.pos == self.end_pos {
@@ -379,6 +390,7 @@ impl<B: RBlob, V: CodecShared> super::BatchDecoder for ReplayState<'_, B, V> {
         }
 
         self.last_items = items.len();
+        self.last_bytes = self.offset - start_offset;
         Some((
             Decoded {
                 batch: Batch { start, items },
@@ -644,6 +656,7 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
                     pos: first_pos,
                     end_pos,
                     last_items: 0,
+                    last_bytes: 0,
                     offset,
                     codec_config: self.codec_config.clone(),
                     compressed: self.compressed,
@@ -6500,6 +6513,7 @@ mod tests {
                         pos: blob * 10,
                         end_pos: (blob + 1) * 10,
                         last_items: 0,
+                        last_bytes: 0,
                         offset: 0,
                         codec_config: (),
                         compressed: false,
@@ -6534,9 +6548,11 @@ mod tests {
 
     #[test_traced]
     fn test_variable_replay_batches_start_sized() {
-        // Every frame is a one-byte length and an eight-byte item, and the budget holds nine, so
-        // every full batch has nine items. The first batch of a blob grows as it fills, and each
-        // later batch starts with room for exactly its items, the last one of a blob included.
+        // Every frame is a one-byte length and an eight-byte item. A batch ends with the frame
+        // that reaches the budget, so a budget of 33 frames yields batches of 33 and a budget of
+        // 80 bytes yields batches of 9. The first batch of a blob grows as it fills. Each later
+        // batch starts with room for a full batch and a sixteenth more, capped at the items the
+        // blob has left.
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let cfg = Config {
@@ -6570,44 +6586,48 @@ mod tests {
                         .unwrap(),
                 );
             }
-            let mut states = Vec::new();
-            for (blob_index, writer) in writers.iter().enumerate() {
-                let blob = blob_index as u64;
-                states.push(ReplayState::<_, u64> {
-                    blob,
-                    replay: Blob::Writer(writer)
-                        .replay_from(0, NZUsize!(4096), ReadOptions::default())
-                        .unwrap(),
-                    budget: 9 * 9,
-                    pos: blob * 100,
-                    end_pos: ((blob + 1) * 100).min(250),
-                    last_items: 0,
-                    offset: 0,
-                    codec_config: (),
-                    compressed: false,
-                    _marker: PhantomData,
-                });
-            }
+            for (budget, full) in [(33 * 9, 33usize), (80, 9)] {
+                let mut states = Vec::new();
+                for (blob_index, writer) in writers.iter().enumerate() {
+                    let blob = blob_index as u64;
+                    states.push(ReplayState::<_, u64> {
+                        blob,
+                        replay: Blob::Writer(writer)
+                            .replay_from(0, NZUsize!(4096), ReadOptions::default())
+                            .unwrap(),
+                        budget,
+                        pos: blob * 100,
+                        end_pos: ((blob + 1) * 100).min(250),
+                        last_items: 0,
+                        last_bytes: 0,
+                        offset: 0,
+                        codec_config: (),
+                        compressed: false,
+                        _marker: PhantomData,
+                    });
+                }
 
-            let stream = crate::journal::contiguous::replay_stream_from_states(states);
-            futures::pin_mut!(stream);
-            let mut next = 0u64;
-            while let Some(batch) = stream.next().await {
-                let batch = batch.unwrap();
-                assert_eq!(batch.start, next);
-                let (len, capacity) = (batch.items.len(), batch.items.capacity());
-                if batch.start % 100 == 0 {
-                    assert_eq!(len, 9);
-                    assert!(capacity > len);
-                } else {
-                    assert_eq!(capacity, len);
+                let stream = crate::journal::contiguous::replay_stream_from_states(states);
+                futures::pin_mut!(stream);
+                let mut next = 0u64;
+                while let Some(batch) = stream.next().await {
+                    let batch = batch.unwrap();
+                    assert_eq!(batch.start, next);
+                    let left = (((batch.start / 100 + 1) * 100).min(250) - batch.start) as usize;
+                    let (len, capacity) = (batch.items.len(), batch.items.capacity());
+                    assert_eq!(len, full.min(left));
+                    if batch.start % 100 == 0 {
+                        assert!(capacity > len);
+                    } else {
+                        assert_eq!(capacity, (full + full / 16).min(left));
+                    }
+                    for (position, item) in batch {
+                        assert_eq!(item, position);
+                        next = position + 1;
+                    }
                 }
-                for (position, item) in batch {
-                    assert_eq!(item, position);
-                    next = position + 1;
-                }
+                assert_eq!(next, 250);
             }
-            assert_eq!(next, 250);
         });
     }
 
