@@ -13,7 +13,7 @@
 //! before the read. The mailbox skips local reads while a prune or floor is pending. The server
 //! polls one local read and one peer read independently, so either can progress during the other.
 //!
-//! Writers wait for a store's previous data sync before requesting the write lock. Even a
+//! A write waits for its store's previous data sync before requesting the write lock. Even a
 //! queued writer would block later readers. Split data syncs can finish outside the lock.
 //! Stores with a blocking `start_sync` still flush under it.
 //!
@@ -134,6 +134,7 @@ impl<S: Scheme, V: Variant> LocalReads<S, V> {
 
 /// Stop before reusing a store whose sync failed.
 async fn settle(pending: &mut Option<Shared<Handle<()>>>) {
+    // Kept until the wait succeeds, so a dropped future leaves it for the next writer.
     if let Some(sync) = pending.clone() {
         sync.await
             .unwrap_or_else(|e| panic!("failed to sync finalized store: {e}"));
@@ -306,6 +307,7 @@ where
     }
 
     async fn flush(&mut self) -> (Handle<()>, Handle<()>) {
+        // No wait here. A store with new data has no flush running, since its write waited.
         self.mutate(|finalizations, blocks| async move {
             let ((blocks, blocks_handle), (finalizations, finalizations_handle)) = futures::join!(
                 async {
