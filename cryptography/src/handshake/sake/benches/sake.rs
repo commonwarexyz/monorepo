@@ -1,7 +1,9 @@
 use commonware_cryptography::{
     Signer,
     ed25519::PrivateKey,
-    handshake::sake::{Context, Error, Version, dial_end, dial_start, listen_end, listen_start},
+    handshake::sake::{
+        Context, Error, Version, X25519, dial_end, dial_start, listen_end, listen_start,
+    },
     transcript::Transcript,
 };
 use commonware_math::algebra::Random;
@@ -21,6 +23,7 @@ fn connect() -> Result<(Transcript, Transcript), Error> {
             0..1,
             dialer_crypto.clone(),
             listener_crypto.public_key(),
+            X25519,
             Version::V1,
         ),
     );
@@ -32,6 +35,7 @@ fn connect() -> Result<(Transcript, Transcript), Error> {
             0..1,
             listener_crypto,
             dialer_crypto.public_key(),
+            X25519,
             Version::V1,
         ),
         msg1,

@@ -565,6 +565,57 @@ commonware_macros::stability_scope!(BETA {
         })
     }
 
+    /// A key encapsulation mechanism (KEM) for an authenticated key exchange.
+    ///
+    /// ```text
+    /// Initiator                                     Responder
+    ///   | (dk, ek) = generate()                        |
+    ///   |-- ek --------------------------------------->|
+    ///   |               (ct, secret) = encapsulate(ek) |
+    ///   |<--------------------------------------- ct --|
+    ///   | secret = decapsulate(dk, ct)                 |
+    /// ```
+    ///
+    /// The enclosing protocol must authenticate `ek` and `ct` and must confirm the shared secret
+    /// before using it. A rejected key or ciphertext returns `None`. A mechanism with implicit
+    /// rejection returns an unrelated secret for an invalid ciphertext, which only that
+    /// confirmation detects.
+    ///
+    /// All randomness comes from the supplied RNG, so a deterministic RNG reproduces every
+    /// output. Decapsulation keys and shared secrets zeroize on drop.
+    pub trait Kem: Clone + core::fmt::Debug + Send + Sync + 'static {
+        /// Secret key used to decapsulate a single exchange.
+        type DecapsulationKey: zeroize::ZeroizeOnDrop + Send + 'static;
+
+        /// Public key, with a validated fixed-size encoding.
+        type EncapsulationKey: Clone + core::fmt::Debug + Eq + Send + Sync
+            + commonware_codec::CodecFixed<Cfg = ()>;
+
+        /// Encapsulated shared secret, with a fixed-size encoding.
+        type Ciphertext: Clone + core::fmt::Debug + Eq + Send + Sync
+            + commonware_codec::CodecFixed<Cfg = ()>;
+
+        /// Flat secret bytes without pointers, protected by [Secret].
+        type SharedSecret: AsRef<[u8]> + Send + 'static;
+
+        /// Generates a fresh decapsulation key and its public encapsulation key.
+        fn generate(&self, rng: impl CryptoRng) -> (Self::DecapsulationKey, Self::EncapsulationKey);
+
+        /// Encapsulates a fresh shared secret for `ek`, or returns `None` if the key is rejected.
+        fn encapsulate(
+            &self,
+            rng: impl CryptoRng,
+            ek: &Self::EncapsulationKey,
+        ) -> Option<(Self::Ciphertext, Secret<Self::SharedSecret>)>;
+
+        /// Consumes `dk` to decapsulate `ct`, or returns `None` if the ciphertext is rejected.
+        fn decapsulate(
+            &self,
+            dk: Self::DecapsulationKey,
+            ct: &Self::Ciphertext,
+        ) -> Option<Secret<Self::SharedSecret>>;
+    }
+
     /// Authenticated encryption of an ordered sequence of messages.
     ///
     /// Every message is encrypted and authenticated with its associated data. The nth call to

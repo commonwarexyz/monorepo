@@ -266,6 +266,7 @@ mod tests {
                         Timeout::new(
                             Cups::<_, ChaCha20Poly1305>::new(
                                 Sake {
+                                    kem: sake::X25519,
                                     signer,
                                     synchrony_bound: Duration::from_secs(5),
                                     max_handshake_age: Duration::from_secs(10),
@@ -330,6 +331,7 @@ mod tests {
                     Timeout::new(
                         Cups::<_, ChaCha20Poly1305>::new(
                             Sake {
+                                kem: sake::X25519,
                                 signer,
                                 synchrony_bound: Duration::from_secs(5),
                                 max_handshake_age: Duration::from_secs(10),
@@ -432,6 +434,7 @@ mod tests {
                         Timeout::new(
                             Cups::<_, ChaCha20Poly1305>::new(
                                 Sake {
+                                    kem: sake::X25519,
                                     signer,
                                     synchrony_bound: Duration::from_secs(5),
                                     max_handshake_age: Duration::from_secs(10),
@@ -507,6 +510,7 @@ mod tests {
                         Timeout::new(
                             Cups::<_, ChaCha20Poly1305>::new(
                                 Sake {
+                                    kem: sake::X25519,
                                     signer,
                                     synchrony_bound: Duration::from_secs(5),
                                     max_handshake_age: Duration::from_secs(10),
@@ -601,6 +605,7 @@ mod tests {
                         Timeout::new(
                             Cups::<_, ChaCha20Poly1305>::new(
                                 Sake {
+                                    kem: sake::X25519,
                                     signer,
                                     synchrony_bound: Duration::from_secs(5),
                                     max_handshake_age: Duration::from_secs(10),
@@ -675,6 +680,7 @@ mod tests {
                             Cups::<_, ChaCha20Poly1305>::new(
                                 Sake {
                                     signer,
+                                    kem: sake::X25519,
                                     synchrony_bound: Duration::from_secs(5),
                                     max_handshake_age: Duration::from_secs(10),
                                     version: sake::Version::V1,
