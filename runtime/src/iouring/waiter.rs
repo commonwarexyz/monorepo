@@ -11,8 +11,17 @@
 //! even though their IDs still resolve in the slab. Outstanding storage SQEs
 //! are also counted on their own.
 //!
-//! Observer wakers, detached publications, and owners ready for destruction are handed
-//! to [`Deferred`]. The worker invokes callbacks after releasing its local borrow.
+//! This module also owns the kernel's `user_data` tags. An operation SQE
+//! carries its waiter's ID, the slot index in the low 32 bits and the low 32
+//! bits of the generation above them, which [`Waiters::stage`] applies once
+//! the request has built the SQE. No slot uses [`RESERVED_INDEX`], which the
+//! two control tags share: [`CANCEL`] for cancellation SQEs and
+//! [`RING_WAIT`] for the ring's futex wait. The driver matches both before it
+//! looks up a waiter.
+//!
+//! Observer wakers, detached publications, and owners ready for destruction
+//! are handed to [`Deferred`]. The worker invokes callbacks after releasing
+//! its local borrow.
 
 use super::{
     deferred::Deferred,
@@ -27,13 +36,30 @@ use std::{mem, task::Waker, time::Instant};
 /// Kernel completion identity packed into an SQE's `user_data` field.
 pub type UserData = u64;
 
+/// Slot index reserved for control completions.
+pub const RESERVED_INDEX: u32 = u32::MAX;
+
+/// Completion tag for control SQEs: cancellations, which post CQEs only on
+/// failure, and the test-only NOP.
+pub const CANCEL: UserData = RESERVED_INDEX as UserData;
+
+/// Completion tag for the ring futex wait.
+pub const RING_WAIT: UserData = UserData::MAX;
+
+// Both control tags carry the index that no waiter slot uses, so no operation
+// CQE can carry either, and they differ, so the driver tells them apart.
+const _: () = assert!(CANCEL as u32 == RESERVED_INDEX);
+const _: () = assert!(RING_WAIT as u32 == RESERVED_INDEX);
+const _: () = assert!(CANCEL != RING_WAIT);
+
 /// Slab identity used for operation SQE/CQE `user_data`.
 ///
 /// Userspace retains the full generation. Kernel `user_data` packs the index in
 /// the low 32 bits and the low 32 generation bits in the high 32 bits.
 /// An operation CQE cannot be stale because its slot cannot recycle before it
 /// arrives, so completion lookup recovers the full identity from the live slot.
-/// Cancellation CQEs use a separate token handled by the driver.
+/// Control completions use the reserved tags [`CANCEL`] and [`RING_WAIT`],
+/// which the driver handles.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WaiterId(pub Id);
 
@@ -165,7 +191,7 @@ impl Waiters {
     pub fn insert(&mut self, request: Request, observer: Observer) -> WaiterId {
         let id = self.entries.insert_with(|id| {
             // Reserve the maximum index for cancellation and ring wait tokens.
-            assert!(id.index < u32::MAX, "waiter slot index overflow");
+            assert!(id.index < RESERVED_INDEX, "waiter slot index overflow");
             Entry::Pending(Waiter {
                 state: WaiterState::Active,
                 in_flight: false,
