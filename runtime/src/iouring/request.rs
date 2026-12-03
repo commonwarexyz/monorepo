@@ -62,15 +62,22 @@ pub enum WriteBuffers {
         /// Number of bytes left across all chunks.
         remaining: usize,
         /// Kernel-visible iovec array with stable backing storage.
-        iovecs: Box<[libc::iovec]>,
+        iovecs: Iovecs,
     },
 }
 
-// SAFETY: `WriteBuffers` owns both the immutable byte owners and the boxed iovec
-// array. Scratch pointers are never dereferenced by Rust and are refreshed from
-// those owners before submission. Moving this owner does not move either backing
-// allocation. Only its owning worker accesses it while a submission is active.
-unsafe impl Send for WriteBuffers {}
+/// Scratch iovecs for one vectored submission, in an allocation of their own,
+/// so the kernel's pointer to them stays valid while their request moves. The
+/// wrapper confines the `Send` impl to this array of raw pointers.
+pub struct Iovecs(Box<[libc::iovec]>);
+
+// SAFETY: The entries are raw pointers that Rust never dereferences in
+// production. Moving the scratch array's owner does not move the array.
+// WriteBuffers retains the immutable byte owners and rebuilds the active
+// entries before each submission. While an operation is in flight only the
+// kernel reads the scratch, and the waiter keeps Rust from rebuilding or
+// freeing it until the operation's CQE.
+unsafe impl Send for Iovecs {}
 
 impl From<IoBufs> for WriteBuffers {
     /// Normalize caller-provided buffers into either a single-buffer fast path
@@ -93,7 +100,7 @@ impl From<IoBufs> for WriteBuffers {
                     bufs,
                     chunk: 0,
                     offset: 0,
-                    iovecs,
+                    iovecs: Iovecs(iovecs),
                 }
             }
         }
@@ -548,12 +555,12 @@ impl SendRequest {
                 iovecs,
                 ..
             } => {
-                let iovecs_len = fill_iovecs(bufs, *chunk, *offset, iovecs);
+                let iovecs_len = fill_iovecs(bufs, *chunk, *offset, &mut iovecs.0);
 
                 // Network sends only need ordered byte delivery, so this
                 // layer needs no sendmsg ancillary data or zerocopy completion
                 // management.
-                SqueueEntry::send_vectored(fd, iovecs.as_ptr(), iovecs_len)
+                SqueueEntry::send_vectored(fd, iovecs.0.as_ptr(), iovecs_len)
             }
         }
     }
@@ -951,9 +958,9 @@ impl WriteAtRequest {
                 iovecs,
                 ..
             } => {
-                let iovecs_len = fill_iovecs(bufs, *chunk, *offset, iovecs);
+                let iovecs_len = fill_iovecs(bufs, *chunk, *offset, &mut iovecs.0);
 
-                SqueueEntry::writev(fd, iovecs.as_ptr(), iovecs_len, self.offset, rw_flags)
+                SqueueEntry::writev(fd, iovecs.0.as_ptr(), iovecs_len, self.offset, rw_flags)
             }
         }
     }
@@ -1291,12 +1298,15 @@ mod tests {
             else {
                 panic!("expected vectored buffers");
             };
-            assert_eq!(fill_iovecs(bufs, *chunk, *offset, iovecs), expected_count);
-            assert_eq!(iovecs[0].iov_len, expected.len());
+            assert_eq!(
+                fill_iovecs(bufs, *chunk, *offset, &mut iovecs.0),
+                expected_count
+            );
+            assert_eq!(iovecs.0[0].iov_len, expected.len());
             // SAFETY: scratch points into `bufs`, retained and immutably borrowed
             // throughout this inspection. Its length describes initialized bytes.
             let first = unsafe {
-                std::slice::from_raw_parts(iovecs[0].iov_base.cast::<u8>(), iovecs[0].iov_len)
+                std::slice::from_raw_parts(iovecs.0[0].iov_base.cast::<u8>(), iovecs.0[0].iov_len)
             };
             assert_eq!(first, expected);
         };
