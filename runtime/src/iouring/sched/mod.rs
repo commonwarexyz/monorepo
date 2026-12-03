@@ -41,6 +41,11 @@
 //! timers and installed request deadlines limits an idle wait. [`timers`]
 //! describes registration, expiry and rescue.
 
+// The worker tests opt out of the cache domain preference.
+#[cfg(not(test))]
+mod ccd;
+#[cfg(test)]
+pub(super) mod ccd;
 pub(super) mod idle;
 pub(super) mod local;
 pub(super) mod pool;

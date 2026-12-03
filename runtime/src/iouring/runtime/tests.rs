@@ -18,6 +18,7 @@ use super::{
         },
         operation::{Operation, start_sync},
         sched::{
+            ccd::claim_lowest_first,
             idle::tests::{WakePoint, on_wake_point},
             pool::tests::on_next_overflow,
             queue::CAPACITY,
@@ -1066,7 +1067,7 @@ fn catch_up_callback_after_the_count_returns(catch_up: CatchUp) {
                 }
             }
         });
-        pool.idle().kick_with_targets(&targets);
+        pool.idle().kick_with_targets(&targets, 1 << 1);
         spin_until(
             || {
                 if reached.load(Ordering::SeqCst) {
@@ -6147,6 +6148,7 @@ fn test_callback_waiting_for_a_stolen_task_makes_progress() {
         });
     }
 
+    claim_lowest_first();
     Runner::new(config().with_worker_threads(3)).start(|context| async move {
         let pool = context.shared.pool.clone();
 
@@ -6217,6 +6219,7 @@ fn test_callback_waiting_for_a_stolen_task_makes_progress() {
 /// worker zero.
 #[test]
 fn test_task_poll_returns_an_inherited_count() {
+    claim_lowest_first();
     Runner::new(config().with_worker_threads(3)).start(|context| async move {
         let pool = context.shared.pool.clone();
         let woken = Recorded::spawn(&context, 2);
@@ -6258,6 +6261,7 @@ fn test_task_poll_returns_an_inherited_count() {
 /// run one.
 #[test]
 fn test_root_poll_returns_an_inherited_count() {
+    claim_lowest_first();
     Runner::new(config().with_worker_threads(2)).start(|context| async move {
         let pool = context.shared.pool.clone();
         let woken = Recorded::spawn(&context, 2);
@@ -6955,6 +6959,7 @@ fn test_callback_waiting_for_the_task_its_worker_stole_makes_progress() {
         }
     }
 
+    claim_lowest_first();
     Runner::new(config().with_worker_threads(3)).start(|context| async move {
         let pool = context.shared.pool.clone();
         let ran = Arc::new(AtomicBool::new(false));

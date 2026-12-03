@@ -2379,6 +2379,11 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
         }
     }
 });
+
+commonware_macros::stability_scope!(ALPHA, cfg(any(feature = "std", test)) {
+    pub use topology::{cache_domain_count, current_cache_domain};
+});
+
 commonware_macros::stability_scope!(ALPHA, cfg(any(feature = "test-utils", test)) {
     pub mod mocks;
 });

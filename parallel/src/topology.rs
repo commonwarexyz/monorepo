@@ -274,7 +274,9 @@ cfg_if::cfg_if! {
         /// or `Topology::from_lists` rejects the lists.
         pub(crate) fn topology() -> Option<&'static Topology> {
             static TOPOLOGY: OnceLock<Option<Topology>> = OnceLock::new();
-            TOPOLOGY.get_or_init(Topology::from_sysfs).as_ref()
+            TOPOLOGY
+                .get_or_init(|| Topology::from_sysfs(std::path::Path::new("/sys/devices/system/cpu")))
+                .as_ref()
         }
 
         /// The host's last-level cache domains.
@@ -403,11 +405,11 @@ cfg_if::cfg_if! {
                 best.map(|(_, list)| list)
             }
 
-            /// Builds the tables from each CPU's discovered LLC sharing list. Returns `None` if
-            /// nothing was readable or `from_lists` rejects the lists.
-            fn from_sysfs() -> Option<Self> {
+            /// Builds the tables from the LLC sharing list of each CPU under `root`, the sysfs CPU
+            /// directory. Returns `None` if nothing was readable or `from_lists` rejects the lists.
+            fn from_sysfs(root: &std::path::Path) -> Option<Self> {
                 let mut lists: Vec<(usize, String)> = Vec::new();
-                let entries = std::fs::read_dir("/sys/devices/system/cpu").ok()?;
+                let entries = std::fs::read_dir(root).ok()?;
                 for entry in entries.flatten() {
                     let name = entry.file_name();
                     let name = name.to_string_lossy();
@@ -514,6 +516,48 @@ cfg_if::cfg_if! {
 /// A guard that leaves the caller's affinity unchanged.
 #[cfg(not(all(target_os = "linux", not(miri))))]
 pub(crate) struct Restore;
+
+/// Returns the number of last-level cache domains on the host, or zero when they are unknown.
+///
+/// Domains are numbered from zero, and [`current_cache_domain`] reports them in that numbering.
+/// The first call of either function reads the topology from sysfs, and it does not change after.
+/// This returns zero on platforms other than Linux, under Miri, and when sysfs is unreadable, lists
+/// a single domain, or lists a CPU an affinity mask cannot hold.
+#[commonware_macros::stability(ALPHA)]
+#[allow(
+    clippy::missing_const_for_fn,
+    reason = "const only where no topology exists"
+)]
+pub fn cache_domain_count() -> usize {
+    #[cfg(all(target_os = "linux", not(miri)))]
+    {
+        topology().map_or(0, |topology| topology.domains.len())
+    }
+    #[cfg(not(all(target_os = "linux", not(miri))))]
+    {
+        0
+    }
+}
+
+/// Returns the last-level cache domain of the CPU the calling thread runs on, below
+/// [`cache_domain_count`], or `None` when it is unknown.
+///
+/// The answer is advisory because the thread may migrate immediately after.
+#[commonware_macros::stability(ALPHA)]
+#[allow(
+    clippy::missing_const_for_fn,
+    reason = "const only where no topology exists"
+)]
+pub fn current_cache_domain() -> Option<usize> {
+    #[cfg(all(target_os = "linux", not(miri)))]
+    {
+        topology()?.current_domain().map(usize::from)
+    }
+    #[cfg(not(all(target_os = "linux", not(miri))))]
+    {
+        None
+    }
+}
 
 #[cfg(test)]
 std::thread_local! {
@@ -1784,6 +1828,13 @@ mod tests {
         }
     }
 
+    /// The calling thread's domain, when known, is one of the counted domains.
+    #[test]
+    fn current_cache_domain_is_counted() {
+        let domains = cache_domain_count();
+        assert!(current_cache_domain().is_none_or(|domain| domain < domains));
+    }
+
     #[cfg(all(target_os = "linux", not(miri)))]
     mod linux {
         use super::*;
@@ -1796,6 +1847,100 @@ mod tests {
                 mask.set(cpu);
             }
             mask
+        }
+
+        /// Discovery takes each CPU's highest-level Data or Unified cache as its last-level cache,
+        /// whatever its leaf index, and skips CPUs and entries it cannot read. A missing directory
+        /// or a single domain yields no topology.
+        #[test]
+        fn sysfs_discovers_last_level_caches() {
+            let root = std::env::temp_dir().join(format!(
+                "commonware_parallel_topology_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+
+            // Each leaf's CPU, index, level, type, and sharing list, if any.
+            let leaves = [
+                // CPUs 0 and 4 share an L3 behind private L1 and L2 caches. Their L3 leaves have
+                // different indices and are written first for CPU 0 and last for CPU 4.
+                (0, 3, "3\n", "Unified\n", Some("0,4\n")),
+                (0, 0, "1", "Data", Some("0")),
+                (0, 1, "1", "Instruction", Some("0")),
+                (0, 2, "2", "Unified", Some("0")),
+                (4, 0, "1", "Data", Some("4")),
+                (4, 2, "2", "Unified", Some("4")),
+                (4, 7, "3\n", "Unified\n", Some("0,4\n")),
+                // CPU 9 has its own L3.
+                (9, 3, "3", "Unified", Some("9")),
+                // CPU 5's last Data cache is its L2. The L3 Instruction cache it shares with CPUs
+                // 0 and 4 does not count.
+                (5, 0, "2", "Data", Some("5")),
+                (5, 1, "3", "Instruction", Some("0,4")),
+                // CPU 2 lacks a sharing list, CPU 6 lists no CPUs, and CPU 7's level is not a
+                // number.
+                (2, 3, "3", "Unified", None),
+                (6, 3, "3", "Unified", Some("\n")),
+                (7, 3, "L3", "Unified", Some("7")),
+            ];
+            for (cpu, index, level, kind, list) in leaves {
+                let leaf = root.join(format!("cpu{cpu}/cache/index{index}"));
+                std::fs::create_dir_all(&leaf).unwrap();
+                std::fs::write(leaf.join("level"), level).unwrap();
+                std::fs::write(leaf.join("type"), kind).unwrap();
+                if let Some(list) = list {
+                    std::fs::write(leaf.join("shared_cpu_list"), list).unwrap();
+                }
+            }
+
+            // CPU 3 has no cache directory, and other entries are not CPUs.
+            std::fs::create_dir_all(root.join("cpu3")).unwrap();
+            std::fs::create_dir_all(root.join("cpufreq/cache/index0")).unwrap();
+            std::fs::write(root.join("online"), "0-9").unwrap();
+
+            let topology = Topology::from_sysfs(&root).expect("three domains must be found");
+            assert_eq!(topology.domains.len(), 3);
+            assert_eq!(topology.domain_of(0), topology.domain_of(4));
+            let [a, b, c] =
+                [0, 5, 9].map(|cpu| topology.domain_of(cpu).expect("cpu must be found"));
+            assert!(a != b && b != c && a != c);
+            for cpu in [1, 2, 3, 6, 7, 8, 10, 1 << 20] {
+                assert_eq!(
+                    topology.domain_of(cpu),
+                    None,
+                    "cpu {cpu} must have no domain"
+                );
+            }
+
+            // Without the other domains, CPUs 0 and 4 form one domain, which is no topology.
+            for cpu in [5, 9] {
+                std::fs::remove_dir_all(root.join(format!("cpu{cpu}"))).unwrap();
+            }
+            assert!(Topology::from_sysfs(&root).is_none());
+            assert!(Topology::from_sysfs(&root.join("missing")).is_none());
+            std::fs::remove_dir_all(root).unwrap();
+        }
+
+        /// The calling thread's domain follows the CPU it runs on, numbered as the process-wide
+        /// topology numbers it.
+        #[test]
+        fn current_cache_domain_follows_the_cpu() {
+            let Some(topology) = topology() else {
+                assert_eq!(cache_domain_count(), 0);
+                assert_eq!(current_cache_domain(), None);
+                return;
+            };
+            assert_eq!(cache_domain_count(), topology.domains.len());
+            let inherited = thread_affinity().expect("affinity mask must be readable");
+            for cpu in allowed_cpus() {
+                restrict_to(&[cpu]);
+                assert_eq!(
+                    current_cache_domain(),
+                    topology.domain_of(cpu).map(usize::from),
+                    "cpu {cpu}"
+                );
+            }
+            assert!(set_thread_affinity(&inherited), "the mask must be restored");
         }
 
         /// A home reserves every allowed CPU of its domain, including those beyond its group's

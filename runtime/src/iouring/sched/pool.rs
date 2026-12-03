@@ -727,7 +727,8 @@ pub mod tests {
     use crate::iouring::{
         engine::park::tests::notifications,
         sched::{
-            idle::Searcher,
+            ccd::Domains,
+            idle::{Park, Searcher},
             queue::CAPACITY,
             queues::HALF,
             task::{
@@ -824,6 +825,12 @@ pub mod tests {
             &self.idle
         }
 
+        /// The workers' last published cache domains, as the pool's idle
+        /// state holds them.
+        pub fn domains(&self) -> &Domains {
+            self.idle.domains()
+        }
+
         /// Steal from the other run queues into worker `index`'s, as
         /// [`Queues::steal`] does.
         pub fn steal(
@@ -863,6 +870,108 @@ pub mod tests {
         let (task, runnable) = task(set);
         assert!(pool.push(runnable).is_ok());
         task
+    }
+
+    /// A kick looks up the kicker's cache domain only once it finds a parked
+    /// worker to claim.
+    #[test]
+    fn test_kick_without_idle_workers_skips_topology_lookup() {
+        let pool = pool(2);
+        for _ in 0..8 {
+            pool.idle().kick();
+        }
+        assert_eq!(pool.domains().near_calls(), 0);
+
+        let ready = ready(&pool, 1);
+        let mut parked = Searcher::new(&pool, 1);
+        assert_eq!(parked.prepare_park(&ready), Park::Wait);
+        pool.idle().kick();
+        assert_eq!(pool.domains().near_calls(), 1);
+        assert!(!pool.idle().is_idle(1));
+        parked.finish_park();
+        parked.leave_search();
+    }
+
+    /// A check for work that finds none skips the cache domain lookup, though
+    /// a parked worker could be claimed.
+    ///
+    /// Worker zero steals worker two's lone spawn, which leaves nothing
+    /// queued, and returns the last count, so its return checks for work,
+    /// finds none, and leaves worker one parked.
+    #[test]
+    fn test_kick_for_no_work_skips_topology_lookup() {
+        let pool = pool(3);
+        let set = Tasks::new(1);
+        let (mut zero, one, mut two) = (ready(&pool, 0), ready(&pool, 1), ready(&pool, 2));
+        let mut parked = Searcher::new(&pool, 1);
+        assert_eq!(parked.prepare_park(&one), Park::Wait);
+
+        // A lone spawn wakes no one.
+        let (task, runnable) = task(&set);
+        pool.enqueue_spawned(&mut two, runnable);
+        assert_eq!(pool.domains().near_calls(), 0);
+
+        let mut thief = Searcher::new(&pool, 0);
+        let stolen = thief.search(&mut zero).expect("worker zero steals");
+        assert!(zero.is_empty() && two.is_empty());
+        thief.leave_search();
+        assert_eq!(pool.domains().near_calls(), 0);
+        assert!(pool.idle().is_idle(1));
+
+        stolen.discard();
+        parked.finish_park();
+        task.clear();
+    }
+
+    /// A push into the global queue that finds no parked worker skips the
+    /// cache domain lookup.
+    #[test]
+    fn test_global_push_without_idle_workers_skips_topology_lookup() {
+        let pool = pool(2);
+        let set = Tasks::new(1);
+        let task = push(&pool, &set);
+        assert_eq!(pool.domains().near_calls(), 0);
+        pool.pop().unwrap().discard();
+        task.clear();
+    }
+
+    /// A kick claims the parked worker last seen in the kicker's cache domain
+    /// ahead of a lower one seen elsewhere.
+    #[commonware_macros::test_group("miri")]
+    #[test]
+    fn test_kick_prefers_a_parked_worker_in_the_kickers_domain() {
+        let mut pool = pool(4);
+        pool.idle.set_domains(Domains::for_test(4, 0));
+        pool.domains().set(1, Some(1));
+        pool.domains().set(3, Some(0));
+        let readies: Vec<Ready> = (0..4).map(|index| ready(&pool, index)).collect();
+        let mut parked: Vec<Searcher<'_>> = [1, 3]
+            .into_iter()
+            .map(|index| Searcher::new(&pool, index))
+            .collect();
+        for (searcher, index) in parked.iter_mut().zip([1, 3]) {
+            assert_eq!(searcher.prepare_park(&readies[index]), Park::Wait);
+        }
+        pool.idle().kick();
+        assert!(pool.idle().is_idle(1));
+        assert!(!pool.idle().is_idle(3));
+        for searcher in &mut parked {
+            searcher.finish_park();
+            searcher.leave_search();
+        }
+    }
+
+    /// A search publishes the searcher's cache domain.
+    #[test]
+    fn test_search_publishes_the_searchers_domain() {
+        let mut pool = pool(2);
+        pool.idle.set_domains(Domains::for_test(2, 1));
+        assert_eq!(pool.domains().near(), 0);
+        let mut ready = ready(&pool, 1);
+        let mut searcher = Searcher::new(&pool, 1);
+        assert!(searcher.search(&mut ready).is_none());
+        searcher.leave_search();
+        assert_eq!(pool.domains().near(), 0b10);
     }
 
     /// A take preserves FIFO order and bounds its share, including the returned runnable.
