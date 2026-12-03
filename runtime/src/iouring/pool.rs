@@ -317,17 +317,29 @@ impl Pool {
         }
     }
 
-    /// Queue `runnable` for any worker and wake a parked one. Once the queue
-    /// has closed, returns the runnable for the caller to discard. The task
-    /// set closed first, so teardown clears its task or already has.
-    pub fn push(&self, runnable: Runnable) -> Result<(), Runnable> {
-        self.push_batch(iter::once(runnable))
-            .map_err(|mut refused| refused.next().unwrap())
+    /// Queue `runnable` for any worker and wake a parked one, or discard it
+    /// once the queue has closed. The task set closed first, so teardown
+    /// clears its task or already has.
+    #[inline]
+    pub fn inject(&self, runnable: Runnable) {
+        self.inject_batch(iter::once(runnable));
+    }
+
+    /// Queue `runnables` for any worker under one lock and wake a parked
+    /// worker, or discard them once the queue has closed, as
+    /// [`Self::inject`] does.
+    fn inject_batch<I: Iterator<Item = Runnable>>(&self, runnables: I) {
+        // Discarded after the lock is released.
+        if let Err(refused) = self.push_batch(runnables) {
+            for runnable in refused {
+                runnable.discard();
+            }
+        }
     }
 
     /// Queue `runnables` for any worker under one lock and wake a parked
     /// worker. Once the queue has closed, returns them for the caller to
-    /// discard, as [`Self::push`] does.
+    /// discard.
     fn push_batch<I: Iterator<Item = Runnable>>(&self, runnables: I) -> Result<(), I> {
         self.queues.global().push(runnables)?;
 
@@ -342,7 +354,7 @@ impl Pool {
     }
 
     /// Whether the global queue holds runnables, read without the lock. After
-    /// a worker publishes itself idle, the fence pairing with [`Self::push`]
+    /// a worker publishes itself idle, the fence pairing with [`Self::inject`]
     /// ensures that a push it misses here leaves some worker, not necessarily
     /// this one, woken or running to take it.
     pub fn has_global(&self) -> bool {
@@ -379,11 +391,7 @@ impl Pool {
                 }
             }
             Push::Overflow(batch, runnable) => self.overflow(batch, runnable),
-            Push::Claimed(runnable) => {
-                if let Err(runnable) = self.push(runnable) {
-                    runnable.discard();
-                }
-            }
+            Push::Claimed(runnable) => self.inject(runnable),
         }
     }
 
@@ -394,11 +402,7 @@ impl Pool {
     fn overflow(&self, batch: Overflow<'_, Runnable>, runnable: Runnable) {
         #[cfg(test)]
         tests::before_overflow(self);
-        if let Err(refused) = self.push_batch(batch.chain(iter::once(runnable))) {
-            for runnable in refused {
-                runnable.discard();
-            }
-        }
+        self.inject_batch(batch.chain(iter::once(runnable)));
     }
 
     /// Scan every run queue but worker `index`'s once, from `start`, and steal
@@ -600,6 +604,13 @@ pub mod tests {
     }
 
     impl Pool {
+        /// Queue `runnable` for any worker and wake a parked one, as
+        /// [`Pool::inject`] does, but return it once the queue has closed.
+        pub fn push(&self, runnable: Runnable) -> Result<(), Runnable> {
+            self.push_batch(iter::once(runnable))
+                .map_err(|mut refused| refused.next().unwrap())
+        }
+
         /// Take the oldest runnable from the global queue.
         #[must_use]
         pub fn pop(&self) -> Option<Runnable> {
