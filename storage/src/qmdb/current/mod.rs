@@ -369,6 +369,9 @@ pub mod unordered;
 use self::db::Metrics;
 
 /// Configuration for a `Current` authenticated db.
+///
+/// Initialization holds the key and location of every keyed operation above the inactivity floor
+/// in memory while it rebuilds the index.
 #[derive(Clone)]
 pub struct Config<T: Translator, J, S: Strategy> {
     /// Configuration for the Merkle structure backing the authenticated journal.
@@ -383,17 +386,6 @@ pub struct Config<T: Translator, J, S: Strategy> {
     /// The translator used by the compressed index. Ordered databases require an
     /// [OrderedTranslator](crate::translator::OrderedTranslator).
     pub translator: T,
-
-    /// The partition init keeps temporary data in when it rebuilds the index from more operations
-    /// than it holds in memory. Init removes that data before it returns, along with any an
-    /// interrupted init left behind. The partition must not be shared with another database or
-    /// used for anything else.
-    pub init_scratch_partition: String,
-
-    /// Size (in bytes) of the operation records init holds in memory while it rebuilds the index.
-    /// Once it holds more, it starts writing them to `init_scratch_partition`. A larger buffer
-    /// trades memory for scratch I/O.
-    pub init_record_buffer: NonZeroUsize,
 
     /// Size (in bytes) of the read buffer used to replay the log during init.
     pub init_buffer: NonZeroUsize,
@@ -411,8 +403,6 @@ impl<T: Translator, J, S: Strategy> From<Config<T, J, S>> for AnyConfig<T, J, S>
             merkle: cfg.merkle,
             log: cfg.log,
             translator: cfg.translator,
-            init_scratch_partition: cfg.init_scratch_partition,
-            init_record_buffer: cfg.init_record_buffer,
             init_buffer: cfg.init_buffer,
             init_concurrency: cfg.init_concurrency,
         }
@@ -895,8 +885,6 @@ pub mod tests {
             },
             grafted_metadata_partition: format!("{partition_prefix}-grafted-metadata-partition"),
             translator: T::default(),
-            init_scratch_partition: format!("{partition_prefix}-scratch-partition"),
-            init_record_buffer: NZUsize!(1024),
             init_buffer: NZUsize!(1 << 21),
             init_concurrency,
         }
@@ -933,8 +921,6 @@ pub mod tests {
             },
             grafted_metadata_partition: format!("{partition_prefix}-grafted-metadata-partition"),
             translator: T::default(),
-            init_scratch_partition: format!("{partition_prefix}-scratch-partition"),
-            init_record_buffer: NZUsize!(1024),
             init_buffer: NZUsize!(1 << 21),
             init_concurrency,
         }
@@ -2060,8 +2046,6 @@ pub mod tests {
                 },
                 grafted_metadata_partition: "forged-exclusion-grafted".to_string(),
                 translator: OneCap,
-                init_scratch_partition: "forged-exclusion-log-scratch".to_string(),
-                init_record_buffer: NZUsize!(1024),
                 init_buffer: NZUsize!(1 << 21),
                 init_concurrency: NZUsize!(1),
             };

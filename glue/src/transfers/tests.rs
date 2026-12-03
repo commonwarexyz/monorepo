@@ -761,8 +761,6 @@ fn any_config(suffix: &str) -> any::Config<TwoCap, FixedJournalConfig, Sequentia
             replay_buffer: NZUsize!(1024),
         },
         translator: TwoCap,
-        init_scratch_partition: format!("transfers-scratch-{suffix}"),
-        init_record_buffer: NZUsize!(64 << 20),
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: NZUsize!(2),
     }
@@ -775,8 +773,6 @@ fn current_config(suffix: &str) -> current::Config<TwoCap, FixedJournalConfig, S
         log: any.log,
         grafted_metadata_partition: format!("transfers-grafted-{suffix}"),
         translator: TwoCap,
-        init_scratch_partition: any.init_scratch_partition,
-        init_record_buffer: any.init_record_buffer,
         init_buffer: any.init_buffer,
         init_concurrency: NZUsize!(2),
     }
@@ -796,8 +792,6 @@ fn variable_config(suffix: &str) -> any::unordered::variable::Config<TwoCap, (()
             replay_buffer: NZUsize!(1024),
         },
         translator: TwoCap,
-        init_scratch_partition: any.init_scratch_partition,
-        init_record_buffer: any.init_record_buffer,
         init_buffer: any.init_buffer,
         init_concurrency: NZUsize!(2),
     }

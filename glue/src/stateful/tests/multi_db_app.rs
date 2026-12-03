@@ -105,8 +105,6 @@ pub(super) fn qmdb_config(
             replay_buffer: IO_BUFFER_SIZE,
         },
         translator: TwoCap,
-        init_scratch_partition: format!("{prefix}-qmdb-a-log-journal-scratch"),
-        init_record_buffer: NZUsize!(64 << 20),
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: NZUsize!(2),
     };

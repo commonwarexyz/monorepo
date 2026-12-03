@@ -41,6 +41,9 @@ use tracing::{debug, warn};
 type Error = crate::qmdb::Error<crate::mmr::Family>;
 
 /// Configuration for initializing a [Db].
+///
+/// Initialization holds the key and location of every keyed operation above the inactivity floor
+/// in memory while it rebuilds the index.
 #[derive(Clone)]
 pub struct Config<T: Translator, C, S: Strategy> {
     /// Configuration for the variable-size operations log journal.
@@ -48,17 +51,6 @@ pub struct Config<T: Translator, C, S: Strategy> {
 
     /// The translator used by the compressed index.
     pub translator: T,
-
-    /// The partition init keeps temporary data in when it rebuilds the index from more operations
-    /// than it holds in memory. Init removes that data before it returns, along with any an
-    /// interrupted init left behind. The partition must not be shared with another database or
-    /// used for anything else.
-    pub init_scratch_partition: String,
-
-    /// Size (in bytes) of the operation records init holds in memory while it rebuilds the index.
-    /// Once it holds more, it starts writing them to `init_scratch_partition`. A larger buffer
-    /// trades memory for scratch I/O.
-    pub init_record_buffer: NonZeroUsize,
 
     /// Size (in bytes) of the read buffer used to replay the log during init.
     pub init_buffer: NonZeroUsize,
@@ -463,8 +455,6 @@ where
                 &log,
                 cfg.init_concurrency,
                 cfg.init_buffer,
-                cfg.init_record_buffer,
-                &cfg.init_scratch_partition,
             )
             .await?;
         let log = Arc::into_inner(log).expect("index build retained a log reference");
@@ -882,8 +872,6 @@ mod test {
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
             },
             translator: TwoCap,
-            init_scratch_partition: "journal-scratch".into(),
-            init_record_buffer: NZUsize!(1024),
             init_buffer: NZUsize!(1 << 21),
             strategy: Sequential,
             init_concurrency: NZUsize!(1),
@@ -1176,8 +1164,6 @@ mod test {
                 page_cache: CacheRef::new(NZU16!(1024), NZUsize!(8)),
             },
             translator: TwoCap,
-            init_scratch_partition: format!("scratch-{suffix}"),
-            init_record_buffer: NZUsize!(1024),
             init_buffer: NZUsize!(1 << 21),
             strategy: Sequential,
             init_concurrency: NZUsize!(1),
@@ -2457,8 +2443,6 @@ mod test {
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
                 },
                 translator: TwoCap,
-                init_scratch_partition: "journal-scratch".into(),
-                init_record_buffer: NZUsize!(1024),
                 init_buffer: NZUsize!(1 << 21),
                 strategy: Sequential,
                 init_concurrency: NZUsize!(1),
@@ -2514,8 +2498,6 @@ mod test {
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
             },
             translator: OneCap,
-            init_scratch_partition: format!("{partition}-scratch"),
-            init_record_buffer: NZUsize!(1024),
             init_buffer: NZUsize!(1 << 21),
             strategy: Sequential,
             init_concurrency: NZUsize!(1),
@@ -2668,8 +2650,6 @@ mod test {
                 Config {
                     log: cfg.log,
                     translator: CountingTranslator(lookups.clone()),
-                    init_scratch_partition: cfg.init_scratch_partition,
-                    init_record_buffer: cfg.init_record_buffer,
                     init_buffer: cfg.init_buffer,
                     strategy: cfg.strategy,
                     init_concurrency: cfg.init_concurrency,

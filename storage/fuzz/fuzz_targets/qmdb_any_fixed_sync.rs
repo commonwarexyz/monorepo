@@ -105,8 +105,6 @@ fn test_config(test_name: &str) -> Config<TwoCap, Sequential> {
             page_cache,
         },
         translator: TwoCap,
-        init_scratch_partition: format!("{test_name}-log-scratch"),
-        init_record_buffer: NZUsize!(64 << 20),
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: NZUsize!(2),
     }

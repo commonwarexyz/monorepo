@@ -905,8 +905,6 @@ pub(crate) mod test {
                     &log,
                     NZUsize!(4),
                     NZUsize!(1 << 21),
-                    cfg.init_record_buffer,
-                    &cfg.init_scratch_partition,
                 )
                 .await;
             assert!(result.is_err(), "replay must fail under read faults");
@@ -922,13 +920,13 @@ pub(crate) mod test {
     /// no task retaining the log. This is the counterpart of the replay-failure test, which
     /// fails before any record is written.
     #[test_traced("WARN")]
-    fn test_unordered_partitioned_parallel_init_scratch_failure_drains_tasks() {
+    fn test_unordered_partitioned_parallel_init_read_failure_drains_tasks() {
         deterministic::Runner::default().start(|context| async move {
             type FailDb<S> =
                 partitioned::Db<mmr::Family, Context, Digest, Digest, Sha256, OneCap, 1, S>;
 
-            // Populate a db with more operations than a build holds in memory.
-            let cfg = fixed_db_config_partitioned::<OneCap>("unordered_parallel_scratch_fail");
+            // Populate a db.
+            let cfg = fixed_db_config_partitioned::<OneCap>("unordered_parallel_read_fail");
             let db = FailDb::<Sequential>::init(context.child("populate"), cfg, None)
                 .await
                 .unwrap();
@@ -944,8 +942,8 @@ pub(crate) mod test {
             let db = db.sync().await.unwrap();
             drop(db);
 
-            // Reopen the op log directly and build against a fresh index, failing every write.
-            let cfg = fixed_db_config_partitioned::<OneCap>("unordered_parallel_scratch_fail");
+            // Reopen the op log directly and build against a fresh index, failing every read.
+            let cfg = fixed_db_config_partitioned::<OneCap>("unordered_parallel_read_fail");
             let log = Journal::<Context, Operation<mmr::Family, Digest, Digest>>::init(
                 context.child("log"),
                 cfg.log,
@@ -958,11 +956,8 @@ pub(crate) mod test {
                 context.child("index"),
                 OneCap,
             );
-            context.storage_fault_config().write().write_rate = Some(deterministic::WriteConfig {
-                failure_rate: probability!(1.0),
-                retention_rate: probability!(0.0),
-                mode: deterministic::PartialWriteMode::Prefix,
-            });
+            *context.storage_fault_config().write() =
+                deterministic::FaultConfig::default().read(probability!(1.0));
             let result = index
                 .build_index(
                     context.child("build"),
@@ -970,19 +965,17 @@ pub(crate) mod test {
                     &log,
                     NZUsize!(4),
                     NZUsize!(1 << 21),
-                    cfg.init_record_buffer,
-                    &cfg.init_scratch_partition,
                 )
                 .await;
             assert!(
-                matches!(result, Err(Error::Runtime(_))),
-                "scratch write failure must surface through the join, got {result:?}"
+                result.is_err(),
+                "a read failure must surface through the join, got {result:?}"
             );
 
             // Every task was joined before the error surfaced: nothing else may retain the log.
             assert_eq!(Arc::strong_count(&log), 1);
 
-            context.storage_fault_config().write().write_rate = None;
+            *context.storage_fault_config().write() = deterministic::FaultConfig::default();
         });
     }
 
@@ -1019,8 +1012,6 @@ pub(crate) mod test {
                         &log,
                         NonZeroUsize::new(concurrency).unwrap(),
                         NZUsize!(1 << 21),
-                        cfg.init_record_buffer,
-                        &cfg.init_scratch_partition,
                     )
                     .await
                     .unwrap();
