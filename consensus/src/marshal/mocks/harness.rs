@@ -7944,9 +7944,12 @@ pub fn delivered_finalization_skips_cache<H: TestHarness>() {
         // finalization by height and delivers the block, and the cache still does not sync.
         let height = H::height(&three.0);
         hint_and_deliver_finalization(&context, &marshal, peer, &three).await;
-        wait_until(&context, Duration::from_secs(5), "block three processed", || {
-            parse_processed_height(&context.encode()) == Some(height.get())
-        })
+        wait_until(
+            &context,
+            Duration::from_secs(5),
+            "block three processed",
+            || parse_processed_height(&context.encode()) == Some(height.get()),
+        )
         .await;
         assert_eq!(
             marshal.mailbox.get_finalization(height).await,
