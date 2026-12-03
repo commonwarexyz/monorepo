@@ -471,7 +471,7 @@ impl Pool {
     #[inline(never)]
     fn overflow(&self, batch: Overflow<'_, Runnable>, runnable: Runnable) {
         #[cfg(test)]
-        super::runtime::tests::before_overflow(self);
+        tests::before_overflow(self);
         if let Err(refused) = self.push_batch(batch.chain(iter::once(runnable))) {
             for runnable in refused {
                 runnable.discard();
@@ -615,7 +615,8 @@ impl Pool {
     }
 }
 
-/// Pool fixtures and tests of queueing, stealing, and shutdown.
+/// Pool fixtures, the hook that pauses a run queue at its overflow, and tests
+/// of queueing, stealing, and shutdown.
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -628,10 +629,12 @@ pub mod tests {
         },
         tasks::Tasks,
     };
+    use commonware_utils::sync::Mutex;
     use std::{
         future::pending,
         panic::{AssertUnwindSafe, catch_unwind},
-        sync::{Weak, mpsc},
+        ptr,
+        sync::{Weak, atomic::AtomicBool, mpsc},
         thread,
         time::Duration,
     };
@@ -641,6 +644,48 @@ pub mod tests {
 
     /// How long a test watches for a thread that must stay blocked.
     const BLOCKED: Duration = Duration::from_millis(20);
+
+    /// A callback for a pool's next run queue overflow, keyed by the pool's
+    /// address.
+    type OverflowHook = (usize, Box<dyn FnOnce() + Send>);
+
+    /// Whether an overflow hook was ever installed, so overflows otherwise skip
+    /// the lock.
+    static OVERFLOW_HOOKS_ARMED: AtomicBool = AtomicBool::new(false);
+
+    /// Callbacks each run once by the worker whose run queue overflows next.
+    static OVERFLOW_HOOKS: Mutex<Vec<OverflowHook>> = Mutex::new(Vec::new());
+
+    /// Run `hook` when a run queue of `pool` next overflows, after it hands
+    /// over its newest half and before the batch reaches the global queue. The
+    /// hook runs on the overflowing worker's thread once the hook list is
+    /// unlocked, but while that worker's local state is borrowed, so it must
+    /// not reach that state.
+    pub fn on_next_overflow(pool: &Pool, hook: impl FnOnce() + Send + 'static) {
+        OVERFLOW_HOOKS
+            .lock()
+            .push((ptr::from_ref(pool).addr(), Box::new(hook)));
+        OVERFLOW_HOOKS_ARMED.store(true, Ordering::Release);
+    }
+
+    /// Remove the hook installed for this pool's next overflow, if any, and run
+    /// it once the hook list is unlocked.
+    pub(super) fn before_overflow(pool: &Pool) {
+        if !OVERFLOW_HOOKS_ARMED.load(Ordering::Acquire) {
+            return;
+        }
+        let key = ptr::from_ref(pool).addr();
+        let hook = {
+            let mut hooks = OVERFLOW_HOOKS.lock();
+            hooks
+                .iter()
+                .position(|hook| hook.0 == key)
+                .map(|at| hooks.swap_remove(at).1)
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
 
     impl Pool {
         /// Take the oldest runnable from the global queue.
