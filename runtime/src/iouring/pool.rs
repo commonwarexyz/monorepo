@@ -167,13 +167,9 @@ use std::{iter, sync::Arc, time::Instant};
 
 cfg_if::cfg_if! {
     if #[cfg(feature = "loom")] {
-        use loom::sync::{
-            Condvar, Mutex, MutexGuard,
-            atomic::{Ordering, fence},
-        };
+        use loom::sync::{Condvar, Mutex, MutexGuard};
     } else {
         use commonware_utils::sync::{Condvar, Mutex, MutexGuard};
-        use std::sync::atomic::{Ordering, fence};
     }
 }
 
@@ -342,13 +338,6 @@ impl Pool {
     /// discard.
     fn push_batch<I: Iterator<Item = Runnable>>(&self, runnables: I) -> Result<(), I> {
         self.queues.global().push(runnables)?;
-
-        // Pairs with the fence in `Searcher::prepare_park`, which a worker
-        // puts between publishing its bit and its last look. Either the loads
-        // in `Idle::notify_global` see the bit, or that look sees the length
-        // the push stored. The pair alone forbids both sides missing the other's
-        // store, so the loads that follow need no ordering of their own.
-        fence(Ordering::SeqCst);
         self.idle.notify_global(&self.mailboxes);
         Ok(())
     }
@@ -415,17 +404,12 @@ impl Pool {
         self.queues.steal(index, start, ready)
     }
 
-    /// Ask [`Idle::notify`] to wake a parked worker for a run queue's backlog
+    /// Ask [`Idle::kick`] to wake a parked worker for a run queue's backlog
     /// or to carry on the last returned count's search. A held search count
     /// suppresses the request. See [`super::idle`] for the wake policy.
     #[inline]
     pub fn kick(&self) {
-        // Pairs with the fence in `Searcher::prepare_park`. Either the loads
-        // in `Idle::notify` see the worker's bit, or its last look sees what
-        // the caller published before this fence: the run queue's new tail or
-        // the return of the last search count.
-        fence(Ordering::SeqCst);
-        self.idle.notify(&self.mailboxes);
+        self.idle.kick(&self.mailboxes);
     }
 
     /// Whether a run queue other than worker `index`'s holds an unclaimed
@@ -550,7 +534,11 @@ pub mod tests {
         future::pending,
         panic::{AssertUnwindSafe, catch_unwind},
         ptr,
-        sync::{Weak, atomic::AtomicBool, mpsc},
+        sync::{
+            Weak,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
         thread,
         time::Duration,
     };
