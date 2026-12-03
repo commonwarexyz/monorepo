@@ -73,7 +73,6 @@ use super::{
     deferred::Panics,
     mailbox::{Mailbox, Message},
     pool::Pool,
-    queue,
     runtime::Local,
     sync::UnsafeCell,
     tasks::{Links, Tasks},
@@ -1136,33 +1135,16 @@ impl Wake for RootWaker {
     }
 }
 
-/// One pool worker's run queue, the [`queue::Owner`] of a bounded
-/// [`LocalQueue`] in the pool. Only that worker pushes into it and pops from
-/// it, and the pool's other workers steal from it.
-///
-/// [`LocalQueue`]: super::pool::LocalQueue
-pub type Ready = queue::Owner<Runnable>;
-
-impl Ready {
-    /// Discard every unclaimed runnable at teardown. One under a thief's claim
-    /// is left to the thief.
-    ///
-    /// The task set is closed, so teardown clears each runnable's task or
-    /// already has. Releasing these references runs no user code.
-    pub fn discard(&mut self) {
-        while let Some(runnable) = self.pop() {
-            runnable.discard();
-        }
-    }
-}
-
 /// Task lifecycle, reference, layout, and destruction contracts, also run by Miri.
 #[cfg(test)]
 #[commonware_macros::test_group("miri")]
 pub mod tests {
     use super::*;
     use crate::{
-        iouring::{pool::LocalQueue, queue::Push},
+        iouring::{
+            queue::Push,
+            queues::{LocalQueue, Ready},
+        },
         utils::extract_panic_message,
     };
     use commonware_utils::sync::Mutex;
@@ -2066,7 +2048,7 @@ pub mod tests {
 #[cfg(all(test, feature = "loom"))]
 mod loom_tests {
     use super::{
-        AfterPending, AfterPoll, Panics, Pool, REF_ONE, REFS, Ready, Runnable, State, Task, Tasks,
+        AfterPending, AfterPoll, Panics, Pool, REF_ONE, REFS, Runnable, State, Task, Tasks,
         tests::queue,
     };
     use crate::iouring::{
@@ -2076,6 +2058,7 @@ mod loom_tests {
         },
         park::Parker,
         queue::{CAPACITY, STEALABLE},
+        queues::Ready,
     };
     use loom::{
         sync::{

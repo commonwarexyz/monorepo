@@ -152,10 +152,10 @@ use super::{
     idle::Idle,
     mailbox::{Mailbox, Message},
     park::Parker,
-    queue::{self, Overflow, Push, STEALABLE},
-    queues::Global,
+    queue::{Overflow, Push, STEALABLE},
+    queues::{LocalQueue, Queues, Ready},
     sleep::Timers,
-    task::{Ready, Runnable},
+    task::Runnable,
 };
 use crossbeam_utils::CachePadded;
 use std::{iter, sync::Arc, time::Instant};
@@ -175,11 +175,6 @@ cfg_if::cfg_if! {
 /// Maximum number of workers in one pool, since the idle set gives each worker
 /// one bit of a `u64`.
 pub const MAX_WORKERS: usize = 64;
-
-/// A pool worker's run queue as the pool holds it: the shared end that the
-/// other workers steal through. The worker takes its [`queue::Owner`] when it
-/// starts.
-pub type LocalQueue = queue::Queue<Runnable>;
 
 /// Progress of the pool's shutdown, guarded by its own lock and signaled
 /// through the pool's `progress` condition variable.
@@ -205,13 +200,10 @@ pub struct Pool {
     /// Every pool worker's mailbox, indexed by worker. All exist before any
     /// worker starts, so a push can wake any worker from the first spawn on.
     mailboxes: Box<[Arc<Mailbox>]>,
-    /// The shared end of every pool worker's run queue, indexed by worker.
-    /// Each worker takes its owner when it starts.
-    queues: Box<[LocalQueue]>,
+    /// The global queue and the shared end of every pool worker's run queue.
+    queues: Queues,
     /// Every pool worker's sleep timers, indexed by worker.
     timers: Box<[Arc<Timers>]>,
-    /// The global queue and the mirror of its length.
-    global: Global,
     /// Shutdown progress, which workers wait on through `progress`.
     closing: Mutex<Closing>,
     /// Signaled when the pool closes and when the last active worker
@@ -219,14 +211,15 @@ pub struct Pool {
     progress: Condvar,
 }
 
-// The layout of the pool on the native 64-bit targets: four padded slots,
-// for the idle state, the mirror, the global queue's lock and the rest.
+// The layout of the pool on the native 64-bit targets: five padded slots,
+// for the idle state, the global queue's mirror, its lock, the run queues
+// and the rest.
 #[cfg(all(
     any(target_arch = "x86_64", target_arch = "aarch64"),
     target_pointer_width = "64",
     not(feature = "loom")
 ))]
-const _: () = assert!(std::mem::size_of::<Pool>() == 512);
+const _: () = assert!(std::mem::size_of::<Pool>() == 640);
 
 impl Pool {
     /// The state for a pool of `workers` workers, with a mailbox and an empty
@@ -245,16 +238,6 @@ impl Pool {
             .map(|parker| Arc::new(Mailbox::new(parker.unparker())))
             .collect();
 
-        // A worker reads another's run queue only to steal from it, and a pool
-        // of one worker has no other worker, so its run queue is exclusive.
-        let queue = || {
-            if workers == 1 {
-                LocalQueue::exclusive()
-            } else {
-                LocalQueue::shared()
-            }
-        };
-
         // Every worker's timers count from one origin, so that a peer
         // converts its time once to check all of them.
         let origin = Instant::now();
@@ -262,11 +245,10 @@ impl Pool {
         let pool = Self {
             idle: CachePadded::new(Idle::new()),
             mailboxes,
-            queues: (0..workers).map(|_| queue()).collect(),
+            queues: Queues::new(workers),
             timers: (0..workers)
                 .map(|_| Arc::new(Timers::new(origin)))
                 .collect(),
-            global: Global::new(),
             closing: Mutex::new(Closing {
                 closed: false,
                 stopped: false,
@@ -296,7 +278,7 @@ impl Pool {
     /// Shared end of worker `index`'s run queue, whose owner the worker takes
     /// when it starts. Panics if the index is outside the pool.
     pub fn queue(&self, index: u32) -> &LocalQueue {
-        &self.queues[index as usize]
+        self.queues.local(index)
     }
 
     /// Every pool worker's sleep timers, in worker order.
@@ -342,7 +324,7 @@ impl Pool {
     /// worker. Once the queue has closed, returns them for the caller to
     /// discard, as [`Self::push`] does.
     fn push_batch<I: Iterator<Item = Runnable>>(&self, runnables: I) -> Result<(), I> {
-        self.global.push(runnables)?;
+        self.queues.global().push(runnables)?;
 
         // Pairs with the fence in `Searcher::prepare_park`, which a worker
         // puts between publishing its bit and its last look. Either the loads
@@ -359,17 +341,19 @@ impl Pool {
     /// ensures that a push it misses here leaves some worker, not necessarily
     /// this one, woken or running to take it.
     pub fn has_global(&self) -> bool {
-        !self.global.is_empty()
+        !self.queues.global().is_empty()
     }
 
     /// Take a share of the global queue: one runnable more than an even split
     /// between the workers, as [`Global::take`] describes. The caller owns
     /// `ready` for a worker in this pool and must poll or discard the returned
     /// runnable.
+    ///
+    /// [`Global::take`]: super::queues::Global::take
     #[inline]
     #[must_use]
     pub fn take(&self, ready: &mut Ready) -> Option<Runnable> {
-        self.global.take(ready, || self.workers())
+        self.queues.global().take(ready, || self.workers())
     }
 
     /// Queue `runnable` in a pool worker's run queue `ready`, offering a
@@ -419,11 +403,7 @@ impl Pool {
     /// can leave insufficient room even in an empty destination.
     #[inline]
     pub fn steal(&self, index: u32, start: usize, ready: &mut Ready) -> bool {
-        let workers = self.workers();
-        (0..workers)
-            .map(|offset| (start + offset) % workers)
-            .filter(|&victim| victim != index as usize)
-            .any(|victim| self.queues[victim].steal_into(ready) > 0)
+        self.queues.steal(index, start, ready)
     }
 
     /// Ask [`Idle::notify`] to wake a parked worker for a run queue's backlog
@@ -444,10 +424,7 @@ impl Pool {
     /// another worker can pop or claim the backlog before a later steal.
     #[inline]
     pub fn has_stealable(&self, index: u32) -> bool {
-        self.queues
-            .iter()
-            .enumerate()
-            .any(|(other, queue)| other != index as usize && queue.is_stealable())
+        self.queues.has_stealable(index)
     }
 
     /// Count one more pool worker that shutdown waits for. Each worker enters
@@ -464,7 +441,7 @@ impl Pool {
     pub fn close(&self) {
         // Refuse later pushes and take what is queued under one lock, so every
         // runnable is either discarded here or handed back to its pusher.
-        let runnables = self.global.close();
+        let runnables = self.queues.global().close();
 
         // Releasing references runs no user code, since each task is still
         // retained for teardown or its future is already gone.
@@ -621,12 +598,12 @@ pub mod tests {
         /// Take the oldest runnable from the global queue.
         #[must_use]
         pub fn pop(&self) -> Option<Runnable> {
-            self.global.pop()
+            self.queues.global().pop()
         }
 
         /// Whether the global queue has closed.
         pub fn is_closed(&self) -> bool {
-            self.global.is_closed()
+            self.queues.global().is_closed()
         }
 
         /// Every pool worker's mailbox, indexed by worker.
