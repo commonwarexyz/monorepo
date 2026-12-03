@@ -12,10 +12,9 @@ use commonware_actor::{
     Feedback,
     mailbox::{self, Policy},
 };
-use commonware_cryptography::PublicKey;
 use commonware_stream::SakeCupsSuite;
 use commonware_utils::{
-    NZUsize,
+    Array, NZUsize,
     channel::{mpsc, oneshot, ring},
     ordered::{Map, Set},
 };
@@ -23,7 +22,7 @@ use std::{collections::VecDeque, fmt, net::IpAddr, sync::Arc};
 
 /// Messages that can be sent to the tracker actor.
 #[derive(Debug)]
-pub enum Message<C: PublicKey, S = ()> {
+pub enum Message<C: Array, S = ()> {
     /// Register a peer set at a given index.
     Register {
         index: u64,
@@ -119,7 +118,7 @@ pub enum Message<C: PublicKey, S = ()> {
     },
 }
 
-impl<C: PublicKey, S> Policy for Message<C, S> {
+impl<C: Array, S> Policy for Message<C, S> {
     type Overflow = VecDeque<Self>;
 
     fn handle(overflow: &mut Self::Overflow, message: Self) {
@@ -129,9 +128,9 @@ impl<C: PublicKey, S> Policy for Message<C, S> {
 
 /// Mailbox for sending messages to the tracker actor.
 #[derive(Clone, Debug)]
-pub struct Mailbox<C: PublicKey, S = ()>(mailbox::Sender<Message<C, S>>);
+pub struct Mailbox<C: Array, S = ()>(mailbox::Sender<Message<C, S>>);
 
-impl<C: PublicKey, S: Suite> Mailbox<C, S> {
+impl<C: Array, S: Suite> Mailbox<C, S> {
     pub(crate) const fn new(sender: mailbox::Sender<Message<C, S>>) -> Self {
         Self(sender)
     }
@@ -200,17 +199,17 @@ impl<C: PublicKey, S: Suite> Mailbox<C, S> {
 ///
 /// The tracker's suite type is erased so a reservation names only its peer.
 #[derive(Clone)]
-pub struct Releaser<C: PublicKey> {
+pub struct Releaser<C: Array> {
     release: Arc<dyn Fn(Metadata<C>) -> Feedback + Send + Sync>,
 }
 
-impl<C: PublicKey> fmt::Debug for Releaser<C> {
+impl<C: Array> fmt::Debug for Releaser<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Releaser").finish_non_exhaustive()
     }
 }
 
-impl<C: PublicKey> Releaser<C> {
+impl<C: Array> Releaser<C> {
     /// Create a new releaser.
     pub(crate) fn new<S: Suite>(sender: mailbox::Sender<Message<C, S>>) -> Self {
         Self {
@@ -235,13 +234,13 @@ impl<C: PublicKey> Releaser<C> {
 ///
 /// `S` defaults to the suite of [SakeCups](commonware_stream::SakeCups).
 #[derive(Debug, Clone)]
-pub struct Oracle<C: PublicKey, S = SakeCupsSuite> {
+pub struct Oracle<C: Array, S = SakeCupsSuite> {
     sender: mailbox::Sender<Message<C, S>>,
     local: C,
     max_peers_per_set: usize,
 }
 
-impl<C: PublicKey, S: Suite> Oracle<C, S> {
+impl<C: Array, S: Suite> Oracle<C, S> {
     pub(super) const fn new(
         sender: mailbox::Sender<Message<C, S>>,
         local: C,
@@ -305,7 +304,7 @@ impl<C: PublicKey, S: Suite> Oracle<C, S> {
     }
 }
 
-impl<C: PublicKey, S: Suite> crate::Provider for Oracle<C, S> {
+impl<C: Array, S: Suite> crate::Provider for Oracle<C, S> {
     type PublicKey = C;
 
     async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Self::PublicKey>> {
@@ -327,7 +326,7 @@ impl<C: PublicKey, S: Suite> crate::Provider for Oracle<C, S> {
     }
 }
 
-impl<C: PublicKey, S: Suite + Default> crate::AddressableManager for Oracle<C, S> {
+impl<C: Array, S: Suite + Default> crate::AddressableManager for Oracle<C, S> {
     fn track<R>(&mut self, index: u64, peers: R) -> Feedback
     where
         R: Into<AddressableTrackedPeers<Self::PublicKey>> + Send,
@@ -341,7 +340,7 @@ impl<C: PublicKey, S: Suite + Default> crate::AddressableManager for Oracle<C, S
     }
 }
 
-impl<C: PublicKey, S: Suite> crate::Blocker for Oracle<C, S> {
+impl<C: Array, S: Suite> crate::Blocker for Oracle<C, S> {
     type PublicKey = C;
 
     fn block(&mut self, public_key: Self::PublicKey) -> Feedback {

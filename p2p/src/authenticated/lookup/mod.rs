@@ -1,7 +1,7 @@
 //! Communicate with a fixed set of authenticated peers with known addresses.
 //!
 //! `lookup` provides multiplexed communication between fully-connected peers
-//! identified by a developer-specified cryptographic identity (i.e. BLS, ed25519, etc.).
+//! identified by a developer-specified name, usually a public key (i.e. BLS, ed25519, etc.).
 //! Unlike `discovery`, peers in `lookup` don't use a discovery mechanism to find each other;
 //! each peer's address is supplied by the application layer.
 //!
@@ -16,7 +16,21 @@
 //!
 //! [`Config`] and [`Network`] are generic over [`commonware_stream::Upgrader`], which
 //! authenticates peers and supplies their message streams. The upgrader defines the
-//! public key type and supplies the local identity.
+//! type that names a peer and supplies the local identity.
+//!
+//! A name is how the application addresses a peer, what a peer set maps to an address and a
+//! suite, and what a dialer claims before it authenticates:
+//!
+//! ```text
+//!   name --(tracked peer sets)--> address, suites --(upgrader)--> authenticated connection
+//! ```
+//!
+//! `lookup` only compares, orders, and encodes a name, so any fixed-size byte string
+//! ([`Array`](commonware_utils::Array)) can be one. With
+//! [`SakeCups`](commonware_stream::SakeCups) the name is the peer's public key and the suite only
+//! selects versions. An upgrader whose suite carries the key can keep a peer's name while its key
+//! changes. The peer sets are then the only source of the key for a name, so every peer must
+//! register the same one. Peers that register different keys for a name fail to connect.
 //!
 //! ## Discovery
 //!

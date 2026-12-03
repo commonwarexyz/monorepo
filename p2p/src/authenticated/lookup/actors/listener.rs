@@ -9,7 +9,6 @@ use crate::authenticated::{
     stream::Config as StreamConfig,
 };
 use commonware_actor::Feedback;
-use commonware_cryptography::PublicKey;
 use commonware_macros::select_loop;
 use commonware_runtime::{
     Clock, ContextCell, Handle, KeyedRateLimiter, Listener, Metrics, Network, Quota, SinkOf,
@@ -17,7 +16,9 @@ use commonware_runtime::{
     telemetry::metrics::{Counter, MetricsExt as _},
 };
 use commonware_stream::Upgrader;
-use commonware_utils::{IpAddrExt, NZUsize, channel::ring, concurrency::Limiter, net::SubnetMask};
+use commonware_utils::{
+    Array, IpAddrExt, NZUsize, channel::ring, concurrency::Limiter, net::SubnetMask,
+};
 use rand_core::CryptoRng;
 use std::{
     collections::HashSet,
@@ -91,7 +92,7 @@ pub struct Actor<E: Spawner + Clock + Network + CryptoRng + Metrics, U: Upgrader
 
 impl<E: Spawner + Clock + Network + CryptoRng + Metrics, U: Upgrader> Actor<E, U>
 where
-    U::PublicKey: PublicKey,
+    U::PublicKey: Array,
     U::Suite: Suite,
 {
     pub fn new(context: E, cfg: Config<U>, updates: Updates) -> Self {

@@ -8,9 +8,8 @@ use crate::{
     types::Address,
     utils::PeerSetsAtIndex as PeerSetsAtIndexBase,
 };
-use commonware_cryptography::PublicKey;
 use commonware_runtime::{Clock, Metrics as RuntimeMetrics, Spawner, telemetry::metrics::GaugeExt};
-use commonware_utils::{IpAddrExt, PrioritySet, SystemTimeExt, ordered::Set};
+use commonware_utils::{Array, IpAddrExt, PrioritySet, SystemTimeExt, ordered::Set};
 use rand_core::Rng;
 use std::{
     collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
@@ -45,7 +44,7 @@ pub struct Config {
 }
 
 /// Represents a collection of records for all peers.
-pub struct Directory<E: Rng + Clock + RuntimeMetrics, C: PublicKey, S> {
+pub struct Directory<E: Rng + Clock + RuntimeMetrics, C: Array, S> {
     context: E,
 
     /// The maximum number of peer sets to track.
@@ -83,7 +82,7 @@ pub struct Directory<E: Rng + Clock + RuntimeMetrics, C: PublicKey, S> {
     metrics: Metrics<C>,
 }
 
-impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Suite> Directory<E, C, S> {
+impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: Array, S: Suite> Directory<E, C, S> {
     /// Create a new set of records using the given local node information.
     pub fn init(context: E, myself: C, cfg: Config, releaser: Releaser<C>) -> Self {
         // Create the list of peers and add myself.

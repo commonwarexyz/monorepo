@@ -14,14 +14,13 @@ use crate::{
         stream::Config as StreamConfig,
     },
 };
-use commonware_cryptography::PublicKey;
 use commonware_macros::{select, select_loop};
 use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics, Network, Resolver, SinkOf, Spawner, StreamOf, spawn_cell,
     telemetry::metrics::{CounterFamily, MetricsExt as _},
 };
 use commonware_stream::Upgrader;
-use commonware_utils::SystemTimeExt;
+use commonware_utils::{Array, SystemTimeExt};
 use rand::seq::{IndexedRandom, SliceRandom};
 use rand_core::CryptoRng;
 use std::{sync::Arc, time::Duration};
@@ -60,7 +59,7 @@ pub struct Config<U: Upgrader> {
 /// Actor responsible for dialing peers and establishing outgoing connections.
 pub struct Actor<E: Spawner + Clock + Network + Resolver + Metrics, U: Upgrader>
 where
-    U::PublicKey: PublicKey,
+    U::PublicKey: Array,
 {
     context: ContextCell<E>,
 
@@ -79,7 +78,7 @@ where
 
 impl<E: Spawner + Clock + Network + Resolver + CryptoRng + Metrics, U: Upgrader> Actor<E, U>
 where
-    U::PublicKey: PublicKey,
+    U::PublicKey: Array,
     U::Suite: Suite,
 {
     pub fn new(context: E, cfg: Config<U>) -> Self {

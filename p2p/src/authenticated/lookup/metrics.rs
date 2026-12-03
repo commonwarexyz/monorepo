@@ -1,11 +1,11 @@
 use crate::{Channel, authenticated::connection::Label};
-use commonware_cryptography::PublicKey;
 use commonware_runtime::telemetry::metrics::EncodeStruct;
+use commonware_utils::Array;
 use std::fmt;
 
 /// Per-peer label.
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeStruct)]
-pub struct Peer<P: PublicKey> {
+pub struct Peer<P: Array> {
     pub peer: P,
 }
 
@@ -28,12 +28,12 @@ impl fmt::Display for MessageType {
 
 /// Per-peer, per-message-type label.
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeStruct)]
-pub struct Message<P: PublicKey> {
+pub struct Message<P: Array> {
     pub peer: P,
     pub message: MessageType,
 }
 
-impl<P: PublicKey> Message<P> {
+impl<P: Array> Message<P> {
     fn new(peer: &P, message: MessageType) -> Self {
         Self {
             peer: peer.clone(),
@@ -51,7 +51,7 @@ impl<P: PublicKey> Message<P> {
     }
 }
 
-impl<P: PublicKey> Label<P> for Message<P> {
+impl<P: Array> Label<P> for Message<P> {
     fn data(peer: &P, channel: Channel) -> Self {
         Self::new_data(peer, channel)
     }

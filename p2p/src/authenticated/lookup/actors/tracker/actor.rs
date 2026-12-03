@@ -8,12 +8,12 @@ use crate::{
     authenticated::lookup::actors::{listener, peer, tracker::ingress::Releaser},
 };
 use commonware_actor::mailbox;
-use commonware_cryptography::PublicKey;
 use commonware_macros::select_loop;
 use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics as RuntimeMetrics, Spawner, spawn_cell,
 };
 use commonware_utils::{
+    Array,
     channel::{fallible::FallibleExt, mpsc, ring},
     ordered::Set,
 };
@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use tracing::debug;
 
 /// The tracker actor that manages peer discovery and connection reservations.
-pub struct Actor<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S = ()> {
+pub struct Actor<E: Spawner + Rng + Clock + RuntimeMetrics, C: Array, S = ()> {
     context: ContextCell<E>,
 
     /// The mailbox for the actor.
@@ -48,7 +48,7 @@ pub struct Actor<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S = ()
     blocked_subscribers: Vec<ring::Sender<Set<C>>>,
 }
 
-impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Suite> Actor<E, C, S> {
+impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: Array, S: Suite> Actor<E, C, S> {
     /// Create a new tracker [Actor] from the given `context` and `cfg`.
     pub fn new(context: E, cfg: Config<C>) -> (Self, Mailbox<C, S>, Oracle<C, S>) {
         // General initialization

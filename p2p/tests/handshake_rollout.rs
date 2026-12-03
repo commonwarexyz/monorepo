@@ -293,17 +293,6 @@ impl From<ed25519::PublicKey> for Name {
     }
 }
 
-// `lookup` asks that a peer be named by a key. It never verifies with one.
-impl Verifier for Name {
-    type Signature = ed25519::Signature;
-
-    fn verify(&self, _: &[u8], _: &[u8], _: &ed25519::Signature) -> bool {
-        unreachable!("a name verifies nothing")
-    }
-}
-
-impl PublicKey for Name {}
-
 /// Handshake a peer set assigns to one peer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Suite {
@@ -895,7 +884,7 @@ fn launch<U>(
 ) -> (OracleOf<U>, Vec<Handle<()>>)
 where
     U: Upgrader,
-    U::PublicKey: PublicKey + Into<Name>,
+    U::PublicKey: Array + Into<Name>,
     U::Suite: lookup::Suite,
 {
     // Start the network.
