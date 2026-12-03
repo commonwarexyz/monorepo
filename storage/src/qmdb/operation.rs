@@ -28,6 +28,9 @@ pub const APPEND_CONTEXT: u8 = 4;
 ///
 /// For any two keys, `a.cmp(b)` must equal `a.as_ref().cmp(b.as_ref())`. This implies
 /// that two keys are equal exactly when their index bytes are equal.
+///
+/// A key type whose encodings all have one size (see [EncodeSize::fixed_encode_size]) must have
+/// index bytes of that size. Rebuilding the index of a database whose key type breaks this panics.
 pub trait Key: CodecShared + Clone + 'static + Ord + Hash + AsRef<[u8]> + Debug {}
 
 impl<T> Key for T where T: CodecShared + Clone + 'static + Ord + Hash + AsRef<[u8]> + Debug {}

@@ -23,7 +23,7 @@ use crate::{
     qmdb::operation::Operation,
     translator::Translator,
 };
-use commonware_codec::Encode;
+use commonware_codec::{Encode, EncodeSize};
 use commonware_runtime::{Handle, ReadOptions, Spawner};
 use commonware_utils::{
     bitmap::{Atomic, BitMap},
@@ -125,9 +125,11 @@ impl Tagged {
 /// A record is the key's length, the operation's [Tagged] location in `loc_bytes` little-endian
 /// bytes, then the key's bytes, which identify it (see [Key](crate::qmdb::operation::Key)). A
 /// length below 255 takes one byte, and a longer key writes 255 followed by its length in four
-/// little-endian bytes.
+/// little-endian bytes. A key type of one size writes no length.
 #[derive(Clone, Copy)]
 struct Layout {
+    /// Bytes of every key, if the key type has one size.
+    key_size: Option<usize>,
     /// Maps a key to its index partition.
     partition_of: fn(&[u8]) -> usize,
     /// Partitions per bucket: bucket = `partition_of(key) / per_bucket`.
@@ -147,13 +149,21 @@ impl Layout {
     }
 
     /// Append the record of an operation on `key` to `buf`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the key type has one size and `key` has another.
     fn encode(&self, buf: &mut Vec<u8>, key: &[u8], tagged: Tagged) {
-        match u8::try_from(key.len()) {
-            Ok(len) if len < u8::MAX => buf.push(len),
-            _ => {
-                let len = u32::try_from(key.len()).expect("key too long");
-                buf.push(u8::MAX);
-                buf.extend_from_slice(&len.to_le_bytes());
+        if let Some(size) = self.key_size {
+            assert_eq!(key.len(), size, "key bytes differ from the key type's size");
+        } else {
+            match u8::try_from(key.len()) {
+                Ok(len) if len < u8::MAX => buf.push(len),
+                _ => {
+                    let len = u32::try_from(key.len()).expect("key too long");
+                    buf.push(u8::MAX);
+                    buf.extend_from_slice(&len.to_le_bytes());
+                }
             }
         }
         buf.extend_from_slice(&tagged.0.to_le_bytes()[..self.loc_bytes]);
@@ -162,7 +172,10 @@ impl Layout {
 
     /// Read the key length of the record at `at` in `data`. Returns the length and where the
     /// record's tagged location starts.
-    fn key_len(data: &[u8], at: usize) -> (usize, usize) {
+    fn key_len(&self, data: &[u8], at: usize) -> (usize, usize) {
+        if let Some(size) = self.key_size {
+            return (size, at);
+        }
         match data[at] {
             u8::MAX => {
                 let len = u32::from_le_bytes(data[at + 1..at + 5].try_into().expect("4 bytes"));
@@ -175,7 +188,7 @@ impl Layout {
     /// Read the record at `at` in `data`. Returns its tagged location, where its key starts and
     /// the key's length. The next record follows the key.
     fn decode(&self, data: &[u8], at: usize) -> (Tagged, usize, usize) {
-        let (len, at) = Self::key_len(data, at);
+        let (len, at) = self.key_len(data, at);
         let mut tagged = [0u8; 8];
         tagged[..self.loc_bytes].copy_from_slice(&data[at..at + self.loc_bytes]);
         (Tagged(u64::from_le_bytes(tagged)), at + self.loc_bytes, len)
@@ -184,7 +197,7 @@ impl Layout {
     /// Where the key of the record at `at` in `data` starts and ends. The next record follows
     /// the key.
     fn key_span(&self, data: &[u8], at: usize) -> Range<usize> {
-        let (len, at) = Self::key_len(data, at);
+        let (len, at) = self.key_len(data, at);
         let key = at + self.loc_bytes;
         key..key + len
     }
@@ -993,9 +1006,11 @@ where
     assert!(ops < 1 << 63, "too many operations to replay");
     let loc_bytes = (u64::BITS - ops.leading_zeros() + 1).div_ceil(8) as usize;
 
-    // The bytes of records to expect, taking a key to be as large as its type. Keys of variable
-    // length can be larger, which makes buckets larger than planned.
-    let record_bytes = 1 + loc_bytes + core::mem::size_of::<<C::Item as Operation<F>>::Key>();
+    // The bytes of records to expect, taking a key of variable length to be as large as its type.
+    // Such keys can be larger, which makes buckets larger than planned.
+    let key_size = <<C::Item as Operation<F>>::Key as EncodeSize>::fixed_encode_size();
+    let record_bytes =
+        loc_bytes + key_size.unwrap_or(1 + core::mem::size_of::<<C::Item as Operation<F>>::Key>());
     let bytes = ops.saturating_mul(record_bytes as u64);
 
     // Split the partitions into buckets of whole partitions, enough of them to bound each
@@ -1017,6 +1032,7 @@ where
 
     let shared = Arc::new(Buckets {
         layout: Layout {
+            key_size,
             partition_of: I::partition_of,
             per_bucket,
             floor,
@@ -1232,13 +1248,13 @@ mod tests {
         index::{ordered, partitioned, unordered},
         journal::{Error as JournalError, contiguous::Batch},
         merkle::mmr,
-        qmdb::operation::Committable,
+        qmdb::operation::{Committable, Key},
         translator::{EightCap, OneCap},
     };
     use commonware_runtime::{
         Clock as _, Error as RuntimeError, Runner as _, Supervisor as _, deterministic, reschedule,
     };
-    use commonware_utils::{NZUsize, TestRng, test_rng};
+    use commonware_utils::{NZUsize, TestRng, sequence::FixedBytes, test_rng};
     use core::{ops::Range, time::Duration};
     use futures::{
         Stream,
@@ -1250,13 +1266,13 @@ mod tests {
 
     /// An operation of a log held in memory.
     #[derive(Clone)]
-    enum TestOp {
-        Update(Vec<u8>),
-        Delete(Vec<u8>),
+    enum TestOp<K = Vec<u8>> {
+        Update(K),
+        Delete(K),
         Commit,
     }
 
-    impl Committable<mmr::Family> for TestOp {
+    impl<K> Committable<mmr::Family> for TestOp<K> {
         fn inactivity_floor(&self) -> Option<Location<mmr::Family>> {
             matches!(self, Self::Commit).then(|| Location::new(0))
         }
@@ -1266,17 +1282,17 @@ mod tests {
         }
     }
 
-    impl Operation<mmr::Family> for TestOp {
-        type Key = Vec<u8>;
+    impl<K: Key> Operation<mmr::Family> for TestOp<K> {
+        type Key = K;
 
-        fn key(&self) -> Option<&Vec<u8>> {
+        fn key(&self) -> Option<&K> {
             match self {
                 Self::Update(key) | Self::Delete(key) => Some(key),
                 Self::Commit => None,
             }
         }
 
-        fn into_key(self) -> Option<Vec<u8>> {
+        fn into_key(self) -> Option<K> {
             match self {
                 Self::Update(key) | Self::Delete(key) => Some(key),
                 Self::Commit => None,
@@ -1293,10 +1309,10 @@ mod tests {
     }
 
     /// A log held in memory, replayed a few operations at a time.
-    struct MemoryLog(Vec<TestOp>);
+    struct MemoryLog<K = Vec<u8>>(Vec<TestOp<K>>);
 
-    impl Contiguous for MemoryLog {
-        type Item = TestOp;
+    impl<K: Key> Contiguous for MemoryLog<K> {
+        type Item = TestOp<K>;
 
         fn bounds(&self) -> Range<u64> {
             0..self.0.len() as u64
@@ -1382,10 +1398,10 @@ mod tests {
     /// Counts the operations of a chunk.
     struct Counter(Range<u64>, u64);
 
-    impl ChunkVisitor<mmr::Family, TestOp> for Counter {
+    impl<K> ChunkVisitor<mmr::Family, TestOp<K>> for Counter {
         type Output = (Range<u64>, u64);
 
-        fn visit(&mut self, _: &TestOp) {
+        fn visit(&mut self, _: &TestOp<K>) {
             self.1 += 1;
         }
 
@@ -1402,7 +1418,7 @@ mod tests {
         limit: usize,
     }
 
-    impl Scan<mmr::Family, TestOp> for Recorder {
+    impl<K: Key> Scan<mmr::Family, TestOp<K>> for Recorder {
         type Visitor = Counter;
 
         fn chunks(
@@ -1447,10 +1463,10 @@ mod tests {
     /// Build `index` from `log`, starting at `floor`, on `tasks` tasks, and check the index, the
     /// active-key count and the activity bitmap against the operations applied in order. A build
     /// that replays the whole log must also pass every chunk on once, in order.
-    async fn check_build<I>(
+    async fn check_build<I, K: Key>(
         context: deterministic::Context,
         mut index: I,
-        log: Vec<TestOp>,
+        log: Vec<TestOp<K>>,
         floor: u64,
         tasks: usize,
         replay: Replay,
@@ -1502,7 +1518,7 @@ mod tests {
         assert_eq!(active_keys, expected.len());
         assert_eq!(index.items(), expected.len());
         for (key, loc) in &expected {
-            assert!(index.get(key).any(|found| **found == *loc));
+            assert!(index.get(key.as_ref()).any(|found| **found == *loc));
         }
 
         // The current operation of every active key is active, and so is the last commit.
@@ -1521,7 +1537,7 @@ mod tests {
     /// Run [check_build] on `log` for every index type, with translators that do and do
     /// not make keys collide, from the start of the log and from part way in, inline and on
     /// several tasks, replaying from the floor and from the start of the log.
-    fn check_builds(log: Vec<TestOp>) {
+    fn check_builds<K: Key>(log: Vec<TestOp<K>>) {
         deterministic::Runner::default().start(|context| async move {
             let mut case = 0;
             let floors = [0, log.len() as u64 / 3];
@@ -1589,25 +1605,64 @@ mod tests {
         });
     }
 
-    #[test]
-    fn test_build_spread_keys() {
-        // Keys spread over every partition, each written a few times.
-        check_builds(test_log(4000, |rng| {
+    /// A log of 32-byte keys spread over every partition, each written a few times.
+    fn spread_log() -> Vec<TestOp> {
+        test_log(4000, |rng| {
             let mut key = vec![0u8; 32];
             key[..2].copy_from_slice(&rng.random_range(0u16..1500).to_be_bytes());
             key[0] = key[0].wrapping_mul(97).wrapping_add(key[1]);
             key
-        }));
+        })
+    }
+
+    /// A log of 32-byte keys that share their first three bytes, so one bucket receives all of
+    /// the records.
+    fn crowded_log() -> Vec<TestOp> {
+        test_log(4000, |rng| {
+            let mut key = vec![7u8; 32];
+            key[3..5].copy_from_slice(&rng.random_range(0u16..1500).to_be_bytes());
+            key
+        })
+    }
+
+    #[test]
+    fn test_build_spread_keys() {
+        check_builds(spread_log());
     }
 
     #[test]
     fn test_build_crowded_keys() {
-        // Every key shares its first three bytes, so one bucket receives all of the records.
-        check_builds(test_log(4000, |rng| {
-            let mut key = vec![7u8; 32];
-            key[3..5].copy_from_slice(&rng.random_range(0u16..1500).to_be_bytes());
-            key
-        }));
+        check_builds(crowded_log());
+    }
+
+    #[test]
+    fn test_build_fixed_size_keys() {
+        // Keys of a type with one size, whose records hold no key length.
+        for log in [spread_log(), crowded_log()] {
+            let log: Vec<TestOp<FixedBytes<32>>> = log
+                .into_iter()
+                .map(|op| match op {
+                    TestOp::Update(key) => TestOp::Update(FixedBytes::new(key.try_into().unwrap())),
+                    TestOp::Delete(key) => TestOp::Delete(FixedBytes::new(key.try_into().unwrap())),
+                    TestOp::Commit => TestOp::Commit,
+                })
+                .collect();
+            check_builds(log);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "key bytes differ from the key type's size")]
+    fn test_fixed_size_layout_rejects_other_key_sizes() {
+        let layout = Layout {
+            key_size: Some(32),
+            partition_of: |_| 0,
+            per_bucket: 1,
+            floor: 0,
+            loc_bytes: 1,
+            record_bytes: 33,
+        };
+        layout.encode(&mut Vec::new(), &[0u8; 31], Tagged(0));
     }
 
     #[test]
@@ -1654,6 +1709,7 @@ mod tests {
         // of its own size. The blocks give back every record in the order it was appended, each
         // within one block, and the bucket keeps the smallest and largest key prefix.
         let layout = Layout {
+            key_size: None,
             partition_of: |_| 0,
             per_bucket: 1,
             floor: 0,
@@ -1993,13 +2049,14 @@ mod tests {
 
     #[test]
     fn test_build_without_keys() {
-        check_builds(vec![TestOp::Commit]);
-        check_builds(vec![TestOp::Commit; 300]);
+        check_builds::<Vec<u8>>(vec![TestOp::Commit]);
+        check_builds::<Vec<u8>>(vec![TestOp::Commit; 300]);
     }
 
     /// The layout the sorter tests encode records with: three bytes of tagged location, one
     /// partition.
     const SORTER_LAYOUT: Layout = Layout {
+        key_size: None,
         partition_of: |_| 0,
         per_bucket: 1,
         floor: 0,
@@ -2277,6 +2334,7 @@ mod tests {
         // group does, so groups hold keys of two partitions and partitions span groups and blocks.
         // Each partition is still loaded in one call, with its surviving keys in ascending order.
         let layout = Layout {
+            key_size: None,
             partition_of: partition_by_300,
             per_bucket: 4,
             floor: 10,
