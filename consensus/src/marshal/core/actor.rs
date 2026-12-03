@@ -248,9 +248,10 @@ where
             last_processed_height.map(|height| Self::processed(&finalized_blocks, height));
 
         // Put both stores behind the lock and prepare the backfill server. A resolver batch
-        // forwards at most `max_repair` requests, and the actor does not wait for the server to
-        // drain, so the channel holds two batches. Under sustained backfill load the overflow
-        // drops honest requests, and one peer within its rate limit can crowd out the others.
+        // forwards at most `max_repair` requests, and the channel holds two batches. The actor
+        // can forward several batches before the server runs, so a backlog of more than two
+        // batches overflows even when the server is idle. The overflow drops honest requests,
+        // and one peer within its rate limit can crowd out the others.
         let storage = finalized::new::<_, V, _, _>(
             context.child("storage"),
             finalizations_by_height,
