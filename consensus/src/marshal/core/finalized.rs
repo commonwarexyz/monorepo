@@ -52,9 +52,10 @@ struct Request {
 
 /// Stop before reusing a store whose sync failed.
 async fn settle(pending: &mut Option<Shared<Handle<()>>>) {
-    if let Some(sync) = pending.take() {
+    if let Some(sync) = pending.clone() {
         sync.await
             .unwrap_or_else(|e| panic!("failed to sync finalized store: {e}"));
+        *pending = None;
     }
 }
 
@@ -216,7 +217,6 @@ where
     }
 
     async fn flush(&mut self) -> (Handle<()>, Handle<()>) {
-        self.settle_both().await;
         self.mutate(|finalizations, blocks| async move {
             let ((blocks, blocks_handle), (finalizations, finalizations_handle)) = futures::join!(
                 async {
@@ -610,10 +610,17 @@ mod tests {
             let (_certificate_sync, block_sync) = storage.start_sync().await;
             block_sync.await.unwrap();
 
+            // A block-only write and its flush do not wait for the held certificate flush.
+            let next = harness::make_raw_block(digest, Height::new(2), 2);
+            storage
+                .put(next.height(), next.digest(), Arc::new(next.clone()), None)
+                .await;
+            let (_held_certificate_sync, block_sync) = storage.start_sync().await;
+            block_sync.await.unwrap();
+
             // Queue a peer read before the writer borrows the storage.
             let (response, read) = oneshot::channel();
             storage.serve(height, response);
-            let next = harness::make_raw_block(digest, Height::new(2), 2);
             let writer =
                 storage.put_finalization(next.height(), next.digest(), proof(2, next.digest()));
             let mut writer = std::pin::pin!(AssertUnwindSafe(writer).catch_unwind());
