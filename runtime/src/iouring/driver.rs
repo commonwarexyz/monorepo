@@ -1439,17 +1439,9 @@ pub mod tests {
         ///
         /// This models the completion status and byte count without writing data.
         fn simulated_completion(&mut self, id: WaiterId, result: i32) {
-            match self
-                .driver
+            self.driver
                 .state
-                .waiters
-                .on_completion(id.user_data(), result)
-            {
-                CompletionOutcome::Complete(id, result) => {
-                    self.driver.state.complete(id, result, &mut self.deferred)
-                }
-                CompletionOutcome::Requeue(id) => self.driver.state.ready_queue.enqueue(id),
-            }
+                .handle_cqe(id.user_data(), result, &mut self.deferred);
             self.collect();
         }
     }
@@ -2261,24 +2253,26 @@ pub mod tests {
         }
 
         // Complete without collecting the result, leaving it in its waiter slot.
-        let CompletionOutcome::Complete(current, result) = harness
-            .driver
-            .state
-            .waiters
-            .on_completion(id.user_data(), 5)
-        else {
-            panic!("expected terminal completion");
-        };
-        assert_eq!(current, id);
         harness
             .driver
             .state
-            .complete(id, result, &mut harness.deferred);
+            .handle_cqe(id.user_data(), 5, &mut harness.deferred);
 
+        // The completion was for this waiter: its request is finished, and its
+        // slot retains the result under the same identity.
+        let retained = |harness: &Harness| {
+            let waiters = &harness.driver.state.waiters;
+            !waiters.is_pending(id) && waiters.id_at(id.0.index) == Some(id)
+        };
+        assert!(retained(&harness));
+        assert_eq!(harness.driver.state.waiters.in_flight(), 0);
+
+        // A late failed cancellation leaves the retained result alone.
         harness
             .driver
             .state
             .handle_cqe(CANCEL, -libc::ENOENT, &mut harness.deferred);
+        assert!(retained(&harness));
         assert_eq!(harness.driver.state.waiters.in_flight(), 0);
 
         harness.collect();
