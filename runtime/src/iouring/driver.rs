@@ -62,8 +62,9 @@
 //! Without a live ring futex wait, it reserves an SQ slot before arming and
 //! queues one against the exact post-arm state, so an unpark that lands before
 //! the kernel queues the wait fails its compare. A wait stays live across parks
-//! until its CQE is reaped. See [`super::idle`] for how pool worker
-//! selection fits with this wait.
+//! until its CQE is reaped, which [`RingWait`] tracks together with the
+//! keepalive of the word. See [`super::idle`] for how pool
+//! worker selection fits with this wait.
 //!
 //! A park counts as iowait while storage requests are in flight. Otherwise it
 //! passes NO_IOWAIT, so waiting only on network requests is not iowait. A
@@ -281,13 +282,21 @@ struct State {
     /// Slots whose deadlines the latest expiry pass detached, kept for the
     /// allocation.
     expired: Vec<u32>,
+    /// State of the one-shot ring futex wait.
+    ring_wait: RingWait,
+}
+
+/// One ring futex wait and the keepalive for its word.
+struct RingWait {
     /// Unparker of the worker's word, the word every ring wait waits on. It
     /// keeps the word allocated while a ring wait can still be queued at its
     /// address, and the driver's drop leaks it if that wait cannot be
     /// cancelled.
     unparker: Unparker,
-    /// Whether no ring futex wait is live, so the next blocking park queues one.
-    ring_wait_needed: bool,
+    /// Whether the next blocking park must stage a wait. False from staging
+    /// until the wait's CQE is reaped, which covers an SQE not yet submitted
+    /// and a wait that has ended with its CQE not yet reaped.
+    needed: bool,
 }
 
 /// What [`Driver::enter`] asks of the kernel after submitting queued SQEs.
@@ -343,8 +352,10 @@ impl Driver {
                 pending_cancels: VecDeque::with_capacity(size),
                 deadlines: Deadlines::new(now),
                 expired: Vec::new(),
-                unparker,
-                ring_wait_needed: true,
+                ring_wait: RingWait {
+                    unparker,
+                    needed: true,
+                },
             },
             task_work_left: false,
         })
@@ -587,7 +598,7 @@ impl Driver {
         deadline: Option<Instant>,
     ) -> io::Result<bool> {
         assert!(
-            self.state.unparker.unparks(parker),
+            self.state.ring_wait.unparks(parker),
             "a driver must park on the word it was created with"
         );
         if self.has_pending_submissions() {
@@ -598,7 +609,7 @@ impl Driver {
         // post-arm state rejects a wake that lands before the kernel queues the
         // wait. A transient flush can leave the SQ full, in which case service
         // must run before trying again.
-        if self.state.ring_wait_needed && self.ring.submission().is_full() {
+        if self.state.ring_wait.needed() && self.ring.submission().is_full() {
             Self::enter(&mut self.ring, Enter::Flush)?;
             if self.ring.submission().is_full() {
                 return Ok(false);
@@ -622,9 +633,9 @@ impl Driver {
         // snapshot carries the ring bit, so a later enter queues it only
         // inside a park armed with the same word and otherwise fails it with
         // EAGAIN.
-        if self.state.ring_wait_needed {
+        if self.state.ring_wait.needed() {
             arm.install(&mut self.ring.submission());
-            self.state.ring_wait_needed = false;
+            self.state.ring_wait.needed = false;
         }
 
         let iowait = self.state.waiters.storage_in_flight() != 0;
@@ -713,6 +724,43 @@ impl Driver {
 
 impl Drop for Driver {
     fn drop(&mut self) {
+        self.state.ring_wait.cancel(&self.ring);
+    }
+}
+
+impl RingWait {
+    /// Whether this wait uses the given parker's word.
+    #[inline]
+    fn unparks(&self, parker: &Parker) -> bool {
+        self.unparker.unparks(parker)
+    }
+
+    /// Whether the next park must stage a wait.
+    #[inline]
+    const fn needed(&self) -> bool {
+        self.needed
+    }
+
+    /// Record that the live wait ended and validate its completion.
+    fn on_cqe(&mut self, result: i32) {
+        // The kernel allocates the wait without blocking, so memory
+        // pressure can fail it with ENOMEM. That ends the wait like the
+        // others, and the next blocking park installs another. Anything
+        // else breaks an invariant, such as EINVAL from a kernel without
+        // IORING_OP_FUTEX_WAIT. The wait ended whatever its result, so it
+        // is recorded before the check, and a panic leaves no live wait
+        // behind for cleanup's parks and the drop's cancel.
+        self.needed = true;
+        assert!(
+            matches!(-result, 0 | libc::EAGAIN | libc::ECANCELED | libc::ENOMEM),
+            "ring futex wait failed: {result}"
+        );
+    }
+
+    /// Cancel a live wait synchronously before the driver drops its ring. If
+    /// the cancel fails in a way that can leave the wait queued, keep the
+    /// word allocated for good and warn.
+    fn cancel(&self, ring: &IoUring) {
         // A queued ring wait never reads or writes the word again, since wakes
         // and cancellations find it through its futex key (the address space
         // and the word's address) and kernel-owned nodes. Freeing the word
@@ -726,14 +774,14 @@ impl Drop for Driver {
         //
         // No wait is live once its completion was reaped. The ring's own drop
         // then releases its registered slot.
-        if self.state.ring_wait_needed {
+        if self.needed {
             return;
         }
 
         loop {
-            let result = self.ring.register_sync_cancel(RING_WAIT);
+            let result = ring.register_sync_cancel(RING_WAIT);
             #[cfg(test)]
-            let result = tests::cancel_failure(&self.ring).map_or(result, Err);
+            let result = tests::cancel_failure(ring).map_or(result, Err);
             match result {
                 Ok(()) => return,
                 Err(error) => match error.raw_os_error() {
@@ -748,7 +796,7 @@ impl Drop for Driver {
                         // The wait may still be queued at the word's address,
                         // so keep the word allocated. Keep it before the
                         // warning, whose subscriber can panic.
-                        mem::forget(self.state.unparker.clone());
+                        mem::forget(self.unparker.clone());
                         warn!(%error, "failed to cancel the ring futex wait");
                         return;
                     }
@@ -987,18 +1035,7 @@ impl State {
         // wait, and the next blocking park queues another, even after
         // service's final reap.
         if user_data == RING_WAIT {
-            // The kernel allocates the wait without blocking, so memory
-            // pressure can fail it with ENOMEM. That ends the wait like the
-            // others, and the next blocking park installs another. Anything
-            // else breaks an invariant, such as EINVAL from a kernel without
-            // IORING_OP_FUTEX_WAIT. The wait ended whatever its result, so it
-            // is recorded before the check, and a panic leaves no live wait
-            // behind for cleanup's parks and the drop's cancel.
-            self.ring_wait_needed = true;
-            assert!(
-                matches!(-result, 0 | libc::EAGAIN | libc::ECANCELED | libc::ENOMEM),
-                "ring futex wait failed: {result}"
-            );
+            self.ring_wait.on_cqe(result);
             return;
         }
 
@@ -3166,7 +3203,7 @@ pub mod tests {
 
         assert!(harness.driver.is_empty());
         assert!(!harness.driver.has_pending_submissions());
-        assert!(!harness.driver.state.ring_wait_needed);
+        assert!(!harness.driver.state.ring_wait.needed());
 
         harness.drain();
     }
@@ -3181,7 +3218,7 @@ pub mod tests {
 
         // A notification prevents parking, so the deferred GETEVENTS enter
         // must still happen through service before the next busy turn.
-        harness.driver.state.unparker.unpark();
+        harness.driver.state.ring_wait.unparker.unpark();
         assert!(!harness.park(0, None).unwrap());
         assert!(!harness.driver.is_empty());
         harness.until(1);
@@ -3195,12 +3232,12 @@ pub mod tests {
     fn test_ring_wait_completion_results() {
         let mut harness = Harness::new(1);
         for result in [0, -libc::EAGAIN, -libc::ECANCELED, -libc::ENOMEM] {
-            harness.driver.state.ring_wait_needed = false;
+            harness.driver.state.ring_wait.needed = false;
             harness
                 .driver
                 .state
                 .handle_cqe(RING_WAIT, result, &mut harness.deferred);
-            assert!(harness.driver.state.ring_wait_needed, "result {result}");
+            assert!(harness.driver.state.ring_wait.needed(), "result {result}");
         }
     }
 
@@ -3210,7 +3247,7 @@ pub mod tests {
     #[should_panic(expected = "ring futex wait failed")]
     fn test_ring_wait_rejected_by_the_kernel_panics() {
         let mut harness = Harness::new(1);
-        harness.driver.state.ring_wait_needed = false;
+        harness.driver.state.ring_wait.needed = false;
         harness
             .driver
             .state
@@ -3322,31 +3359,32 @@ pub mod tests {
             ));
             assert!(harness.driver.ring.submission().is_full());
             assert!(harness.driver.state.waiters.is_in_flight(id));
-            assert!(harness.driver.state.ring_wait_needed);
+            assert!(harness.driver.state.ring_wait.needed());
 
             let _fault = stalled.then(|| inject(&harness.driver, Fault::StallFlush));
             if stalled {
                 // An unchanged SQ has no slot for the ring wait. Park must
                 // return to service with the request and the wait still needed.
                 assert!(!harness.park(0, Some(Instant::now())).unwrap());
-                assert!(harness.driver.state.ring_wait_needed);
+                assert!(harness.driver.state.ring_wait.needed());
                 assert!(!harness.driver.is_empty());
                 assert!(harness.driver.ring.submission().is_full());
                 harness.service();
 
                 // Service submits the receive but leaves the wait to park.
-                assert!(harness.driver.state.ring_wait_needed);
+                assert!(harness.driver.state.ring_wait.needed());
             }
 
             // Keep the receive blocked. Only a notification after arming can
             // produce a CQE during this bounded wait.
             let deadline = Instant::now() + Duration::from_secs(10);
-            let producer = unpark_when_armed(harness.driver.state.unparker.clone(), deadline);
+            let producer =
+                unpark_when_armed(harness.driver.state.ring_wait.unparker.clone(), deadline);
             assert!(harness.park(0, Some(deadline)).unwrap());
             producer.join().unwrap();
 
             assert!(harness.parker.moved(0));
-            assert!(!harness.driver.state.ring_wait_needed);
+            assert!(!harness.driver.state.ring_wait.needed());
 
             // Reap directly so the wait's own CQE carries the wake. The receive
             // must still be in flight.
@@ -3877,14 +3915,14 @@ pub mod tests {
             &mut harness.deferred
         ));
         assert!(harness.driver.ring.submission().is_full());
-        assert!(harness.driver.state.ring_wait_needed);
+        assert!(harness.driver.state.ring_wait.needed());
         set_dropped_completions(&mut harness.driver.ring, true);
         let error = harness.park(0, Some(Instant::now())).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EBADR));
 
         // The flush failed before installing the ring wait, not a later enter
         // in this park.
-        assert!(harness.driver.state.ring_wait_needed);
+        assert!(harness.driver.state.ring_wait.needed());
         set_dropped_completions(&mut harness.driver.ring, false);
         harness.drain();
 
