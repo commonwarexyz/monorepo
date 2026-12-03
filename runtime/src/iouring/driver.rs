@@ -2625,7 +2625,7 @@ pub mod tests {
         let len = 3 * DIRECT_ALIGN - 200;
         let request = || {
             let mut request = ReadAtRequest::direct(file.clone(), fd, 0, len).unwrap();
-            let target = request.buf.as_mut_ptr();
+            let target = request.buffer_ptr();
             (Request::ReadAt(request), target)
         };
         let returned = |completed: &mut Completed| match &mut completed.output {

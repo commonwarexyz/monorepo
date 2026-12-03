@@ -614,15 +614,15 @@ impl RecvRequest {
 /// the range.
 pub struct ReadAtRequest {
     /// Open whose file the current read SQE uses.
-    pub file: Arc<Shared>,
+    file: Arc<Shared>,
     /// Starting file offset for the logical read, or for the superset of a direct read.
-    pub offset: u64,
+    offset: u64,
     /// Bytes already read into `buf`.
-    pub read: usize,
+    read: usize,
     /// Fixed-length destination buffer owned by the request.
-    pub buf: IoBufMut,
+    buf: IoBufMut,
     /// Page-cache policy for this request.
-    pub cache: Cache,
+    cache: Cache,
     /// Direct descriptor and range position in `buf` while the request reads with direct I/O.
     direct: Option<Direct>,
 }
@@ -640,6 +640,12 @@ struct Direct {
 }
 
 impl ReadAtRequest {
+    /// Return the destination address to check ownership across completion.
+    #[cfg(test)]
+    pub const fn buffer_ptr(&mut self) -> *mut u8 {
+        self.buf.as_mut_ptr()
+    }
+
     /// Read `buf.len()` bytes at `offset` through the open's file.
     pub const fn new(file: Arc<Shared>, offset: u64, buf: IoBufMut, cache: Cache) -> Self {
         Self {
@@ -866,15 +872,15 @@ fn on_status_cqe(state: WaiterState, result: i32) -> Option<Result<(), Error>> {
 /// Logical positioned file write request and its in-loop state.
 pub struct WriteAtRequest {
     /// Open whose file the current write SQE uses.
-    pub file: Arc<Shared>,
+    file: Arc<Shared>,
     /// File offset for the next write SQE.
-    pub offset: u64,
+    offset: u64,
     /// Write cursor and buffers that still need to be written.
-    pub write: WriteBuffers,
+    write: WriteBuffers,
     /// Current write and durability phase.
-    pub state: WriteAtState,
+    state: WriteAtState,
     /// Page-cache policy for this request.
-    pub cache: Cache,
+    cache: Cache,
     /// Completed mutations that preceded this request, which its whole-file sync covers.
     seen: u64,
 }
@@ -967,7 +973,7 @@ impl WriteAtRequest {
 /// Logical fsync request and its in-loop state.
 pub struct SyncRequest {
     /// Open whose file the fsync SQE uses.
-    pub file: Arc<Shared>,
+    file: Arc<Shared>,
     /// Completed mutations that preceded this request's construction.
     seen: u64,
 }
@@ -994,7 +1000,7 @@ impl SyncRequest {
 /// Logical file resize request and its in-loop state.
 pub struct ResizeRequest {
     /// Open whose file the ftruncate SQE uses.
-    pub file: Arc<Shared>,
+    file: Arc<Shared>,
     /// Physical length the file takes.
     len: u64,
 }
