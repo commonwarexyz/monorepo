@@ -10865,16 +10865,59 @@ mod tests {
         });
     }
 
+    /// Holds [PacedStore] reads while closed, so a test can act while a read is in flight.
+    #[derive(Clone, Default)]
+    struct ReadGate(Arc<Mutex<GateState>>);
+
+    #[derive(Default)]
+    struct GateState {
+        closed: bool,
+        waiters: Vec<oneshot::Sender<()>>,
+    }
+
+    impl ReadGate {
+        fn close(&self) {
+            self.0.lock().closed = true;
+        }
+
+        fn open(&self) {
+            let mut state = self.0.lock();
+            state.closed = false;
+            for waiter in state.waiters.drain(..) {
+                let _ = waiter.send(());
+            }
+        }
+
+        /// Reads currently held at the gate.
+        fn held(&self) -> usize {
+            self.0.lock().waiters.len()
+        }
+
+        async fn pass(&self) {
+            let released = {
+                let mut state = self.0.lock();
+                if !state.closed {
+                    return;
+                }
+                let (waiter, released) = oneshot::channel();
+                state.waiters.push(waiter);
+                released
+            };
+            let _ = released.await;
+        }
+    }
+
     /// A finalized-store wrapper that delays operations by deterministic time
     /// to model a slow store: `sync` blocks the caller for `sync_pace`,
     /// `start_sync` returns immediately with a handle that completes after it
     /// (like an archive with a non-blocking sync path, e.g.
-    /// [`prunable::Archive`]), and every `get` sleeps `read_pace`.
+    /// [`prunable::Archive`]), and every `get` waits at `gate`, then sleeps `read_pace`.
     struct PacedStore<T> {
         inner: T,
         context: deterministic::Context,
         sync_pace: Duration,
         read_pace: Duration,
+        gate: ReadGate,
     }
 
     impl<T: crate::marshal::store::Blocks> crate::marshal::store::Blocks for PacedStore<T> {
@@ -10915,6 +10958,7 @@ mod tests {
             &self,
             id: commonware_storage::archive::Identifier<'_, <Self::Block as Digestible>::Digest>,
         ) -> Result<Option<Self::Block>, Self::Error> {
+            self.gate.pass().await;
             if !self.read_pace.is_zero() {
                 self.context.sleep(self.read_pace).await;
             }
@@ -10980,6 +11024,7 @@ mod tests {
             &self,
             id: commonware_storage::archive::Identifier<'_, Self::BlockDigest>,
         ) -> Result<Option<Finalization<Self::Scheme, Self::Commitment>>, Self::Error> {
+            self.gate.pass().await;
             if !self.read_pace.is_zero() {
                 self.context.sleep(self.read_pace).await;
             }
@@ -11059,21 +11104,41 @@ mod tests {
         sync_pace: Duration,
         read_pace: Duration,
     ) -> (PacedStore<Finalizations>, PacedStore<FinalizedBlocks>) {
+        let (finalizations_by_height, finalized_blocks, _) =
+            gated_finalized_stores(context, partition_prefix, sync_pace, read_pace).await;
+        (finalizations_by_height, finalized_blocks)
+    }
+
+    /// Paced stores whose reads share one [ReadGate].
+    async fn gated_finalized_stores(
+        context: &deterministic::Context,
+        partition_prefix: &str,
+        sync_pace: Duration,
+        read_pace: Duration,
+    ) -> (
+        PacedStore<Finalizations>,
+        PacedStore<FinalizedBlocks>,
+        ReadGate,
+    ) {
         let (finalizations_by_height, finalized_blocks) =
             prunable_finalized_stores(context, partition_prefix).await;
+        let gate = ReadGate::default();
         (
             PacedStore {
                 inner: finalizations_by_height,
                 context: context.child("finalizations_pacer"),
                 sync_pace,
                 read_pace,
+                gate: gate.clone(),
             },
             PacedStore {
                 inner: finalized_blocks,
                 context: context.child("blocks_pacer"),
                 sync_pace,
                 read_pace,
+                gate: gate.clone(),
             },
+            gate,
         )
     }
 
@@ -11461,8 +11526,8 @@ mod tests {
                 );
 
                 // Syncs are instant, but every store read sleeps READ_PACE.
-                let (finalizations_by_height, finalized_blocks) =
-                    paced_finalized_stores(&context, "paced-serve", Duration::ZERO, READ_PACE)
+                let (finalizations_by_height, finalized_blocks, gate) =
+                    gated_finalized_stores(&context, "paced-serve", Duration::ZERO, READ_PACE)
                         .await;
                 let (actor, mut mailbox, _) = Actor::init(
                     context.child("actor"),
@@ -11507,8 +11572,9 @@ mod tests {
                 .await;
                 context.sleep(READ_PACE * 4).await;
 
-                // Ask for it: the backfill server's two reads run joined, costing READ_PACE.
-                // Meanwhile marshal must keep answering from its (unpaced) cache.
+                // Ask for it and hold both of the serve's reads at the gate, under the read
+                // guard. Meanwhile marshal must keep answering from its cache.
+                gate.close();
                 let (response, response_rx) = oneshot::channel();
                 resolver.enqueue(handler::Message::Produce {
                     key: handler::Key::Finalized {
@@ -11516,21 +11582,22 @@ mod tests {
                     },
                     response,
                 });
-                context.sleep(Duration::from_millis(1)).await;
-                let requested_at = context.current();
-                let verified = mailbox.get_verified(round).await;
-                let elapsed = context
-                    .current()
-                    .duration_since(requested_at)
-                    .expect("time went backwards");
-                assert_eq!(
-                    verified.expect("verified block missing").digest(),
-                    block.digest()
-                );
-                assert!(
-                    elapsed < READ_PACE,
-                    "get_verified queued behind the backfill read: took {elapsed:?}"
-                );
+                wait_until(&context, Duration::from_secs(5), "serve reads held", || {
+                    gate.held() == 2
+                })
+                .await;
+                select! {
+                    verified = mailbox.get_verified(round) => {
+                        assert_eq!(
+                            verified.expect("verified block missing").digest(),
+                            block.digest()
+                        );
+                    },
+                    _ = context.sleep(Duration::from_secs(5)) => {
+                        panic!("get_verified queued behind the held serve");
+                    },
+                }
+                gate.open();
 
                 // The serve itself completes with the identical wire encoding.
                 let served = response_rx.await.expect("finalized height must be served");
@@ -11538,7 +11605,8 @@ mod tests {
                 let encoded = context.encode();
                 assert!(has_metric_value(&encoded, "served_total", 1));
 
-                // Aborting marshal must release the stores even during a paced serve.
+                // Aborting marshal must release the stores even during a held serve.
+                gate.close();
                 let (response, response_rx) = oneshot::channel();
                 resolver.enqueue(handler::Message::Produce {
                     key: handler::Key::Finalized {
@@ -11546,7 +11614,10 @@ mod tests {
                     },
                     response,
                 });
-                context.sleep(Duration::from_millis(1)).await;
+                wait_until(&context, Duration::from_secs(5), "serve reads held", || {
+                    gate.held() == 2
+                })
+                .await;
                 actor_handle.abort();
                 let _ = actor_handle.await;
                 let _reopened = prunable_finalized_stores::<Arc<B>>(&context, "paced-serve").await;
@@ -11575,8 +11646,8 @@ mod tests {
                 NZUsize!(1),
             );
             config.max_repair = NZUsize!(MAX_REPAIR);
-            let (finalizations_by_height, finalized_blocks) =
-                paced_finalized_stores(&context, "saturated-backfill", Duration::ZERO, READ_PACE)
+            let (finalizations_by_height, finalized_blocks, gate) =
+                gated_finalized_stores(&context, "saturated-backfill", Duration::ZERO, READ_PACE)
                     .await;
             let (actor, mut mailbox, _) = Actor::init(
                 context.child("actor"),
@@ -11622,6 +11693,7 @@ mod tests {
             context.sleep(READ_PACE * 4).await;
 
             const FLOOD: usize = 3 * MAX_REPAIR;
+            gate.close();
             let mut responses = Vec::new();
             for _ in 0..FLOOD {
                 let (response, response_rx) = oneshot::channel();
@@ -11634,9 +11706,13 @@ mod tests {
                 responses.push(response_rx);
             }
 
-            // While the flood drains (each serve costs READ_PACE, its reads joined),
-            // finalize another height. The write waits behind at most the serve in flight,
-            // so it must complete and dispatch without waiting for the whole flood.
+            // With the first serve's reads held at the gate, finalize another height. The
+            // write waits behind at most the serve in flight, so it must complete and dispatch
+            // without waiting for the whole flood (each serve costs READ_PACE, its reads joined).
+            wait_until(&context, Duration::from_secs(5), "serve reads held", || {
+                gate.held() == 2
+            })
+            .await;
             let round2 = Round::new(Epoch::zero(), View::new(2));
             let block2 = ready(make_raw_block(block.digest(), Height::new(2), 200));
             assert!(mailbox.verified(round2, block2.clone()).await);
@@ -11646,6 +11722,9 @@ mod tests {
                 QUORUM,
             );
             StandardHarness::report_finalization(&mut mailbox, finalization2).await;
+            // Let the actor queue its write behind the held serve, then release it.
+            context.sleep(READ_PACE).await;
+            gate.open();
             wait_until(
                 &context,
                 // Liveness bound: the write waits behind at most the serve in flight, and
