@@ -27,6 +27,19 @@ use std::{mem, task::Waker, time::Instant};
 /// Kernel completion identity packed into an SQE's `user_data` field.
 pub type UserData = u64;
 
+/// Slot index reserved for control completions.
+pub const RESERVED_INDEX: u32 = u32::MAX;
+
+/// Completion tag for cancellation SQEs, which post CQEs only on failure.
+pub const CANCEL: UserData = RESERVED_INDEX as UserData;
+
+/// Completion tag for the ring futex wait.
+pub const RING_WAIT: UserData = UserData::MAX;
+
+const _: () = assert!(CANCEL as u32 == RESERVED_INDEX);
+const _: () = assert!(RING_WAIT as u32 == RESERVED_INDEX);
+const _: () = assert!(CANCEL != RING_WAIT);
+
 /// Slab identity used for operation SQE/CQE `user_data`.
 ///
 /// Userspace retains the full generation. Kernel `user_data` packs the index in
@@ -165,7 +178,7 @@ impl Waiters {
     pub fn insert(&mut self, request: Request, observer: Observer) -> WaiterId {
         let id = self.entries.insert_with(|id| {
             // Reserve the maximum index for cancellation and ring wait tokens.
-            assert!(id.index < u32::MAX, "waiter slot index overflow");
+            assert!(id.index < RESERVED_INDEX, "waiter slot index overflow");
             Entry::Pending(Waiter {
                 state: WaiterState::Active,
                 in_flight: false,

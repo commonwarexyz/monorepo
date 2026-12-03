@@ -87,7 +87,7 @@ const DUE: usize = WHEEL_BUCKETS;
 const BUCKETS: usize = WHEEL_BUCKETS + 1;
 
 /// Null link.
-const NIL: u32 = u32::MAX;
+pub(super) const NIL: u32 = u32::MAX;
 
 /// Bucket tag of a slot that is not resident, and the absent pending bucket.
 const NONE: u16 = u16::MAX;
