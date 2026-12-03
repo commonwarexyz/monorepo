@@ -1433,17 +1433,9 @@ pub mod tests {
         ///
         /// This models the completion status and byte count without writing data.
         fn simulated_completion(&mut self, id: WaiterId, result: i32) {
-            match self
-                .driver
+            self.driver
                 .state
-                .waiters
-                .on_completion(id.user_data(), result)
-            {
-                CompletionOutcome::Complete(id, result) => {
-                    self.driver.state.complete(id, result, &mut self.deferred)
-                }
-                CompletionOutcome::Requeue(id) => self.driver.state.ready_queue.enqueue(id),
-            }
+                .handle_cqe(id.user_data(), result, &mut self.deferred);
             self.collect();
         }
     }
@@ -2255,19 +2247,10 @@ pub mod tests {
         }
 
         // Complete without collecting the result, leaving it in its waiter slot.
-        let CompletionOutcome::Complete(current, result) = harness
-            .driver
-            .state
-            .waiters
-            .on_completion(id.user_data(), 5)
-        else {
-            panic!("expected terminal completion");
-        };
-        assert_eq!(current, id);
         harness
             .driver
             .state
-            .complete(id, result, &mut harness.deferred);
+            .handle_cqe(id.user_data(), 5, &mut harness.deferred);
 
         harness
             .driver
