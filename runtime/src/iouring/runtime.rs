@@ -13,9 +13,11 @@
 //!   +-- Shared (Arc) <-------------------------- Local.shared
 //!   |     +-- Config, metrics, stop/panic signals
 //!   |     +-- Network, Storage
-//!   |     +-- Pool (each pool worker's mailbox, run queue, and timers,
-//!   |     |       global queue, idle state, shutdown barrier)
-//!   |     |       ^-- task headers (Weak)
+//!   |     +-- Pool <--------------------------- task headers (Weak)
+//!   |     |     +-- each pool worker's mailbox and timers
+//!   |     |     +-- Queues (global queue, shared ends of the run queues)
+//!   |     |     +-- Idle (idle set, search count, unparkers)
+//!   |     |     `-- shutdown barrier
 //!   |     +-- Tasks (every live ordinary task, for teardown)
 //!   |     `-- Workers <------------------------ ActiveWorker
 //!   `-- supervision tree
@@ -189,11 +191,11 @@
 use super::{
     deferred::Deferred,
     driver::Driver,
-    idle::Searcher,
+    idle::{MAX_WORKERS, Searcher},
     mailbox::{Mailbox, Message},
     panics::{Panic, Panics},
     park::Parker,
-    pool::{MAX_WORKERS, Pool},
+    pool::Pool,
     queues::Ready,
     slab::Id,
     sleep::{RESCUE_INTERVAL, Sleep, Timers},
@@ -2655,8 +2657,9 @@ impl crate::Runner for Runner {
         );
         let (panicker, tasks) = Panicker::new(self.cfg.catch_panics);
 
-        // Every pool worker's mailbox exists before any worker starts, so a
-        // push can wake any of them from the first spawn on. Each worker
+        // Pool::new creates every pool worker's parker, its mailbox, and the
+        // unparker the idle state wakes it through before any worker starts,
+        // so a push can wake any of them from the first spawn on. Each worker
         // starts with the parker the pool created for it.
         let (pool, parkers) = Pool::new(self.cfg.worker_threads);
         let workers = pool.workers();
