@@ -2506,13 +2506,13 @@ mod tests {
     }
 
     #[test]
-    fn test_sort_and_load_stops_on_abort() {
-        // Aborting a sorter stops it at the yield between buckets so unclaimed buckets remain
-        // untouched.
-        deterministic::Runner::default().start(|context| async move {
-            let buckets = Arc::new(Buckets {
+    fn test_sort_and_load_yields_between_buckets() {
+        // Each poll claims and sorts one bucket and yields before claiming the next, so an
+        // aborted or dropped sorter leaves the remaining buckets untouched.
+        deterministic::Runner::default().start(|_| async move {
+            let buckets = Buckets {
                 layout: SORTER_LAYOUT,
-                buckets: (0..8)
+                buckets: (0..4)
                     .map(|_| {
                         Mutex::new(Bucket {
                             records: Records::default(),
@@ -2521,26 +2521,18 @@ mod tests {
                     })
                     .collect(),
                 spare: Mutex::new(Vec::new()),
-            });
-            let next = Arc::new(AtomicUsize::new(0));
-            let active = Arc::new(Atomic::zeroes(1));
-
-            let handle = {
-                let buckets = buckets.clone();
-                let next = next.clone();
-                let active = active.clone();
-                context.child("sorter").spawn(move |_| async move {
-                    sort_and_load::<mmr::Family, _>(&buckets, &next, &active).await
-                })
             };
+            let next = AtomicUsize::new(0);
+            let active = Atomic::zeroes(1);
 
-            // One yield runs the sorter through bucket 0 up to its between-bucket reschedule.
-            reschedule().await;
-            assert_eq!(next.load(Ordering::Relaxed), 1);
-            handle.abort();
-            assert!(handle.await.is_err());
+            {
+                let fut = sort_and_load::<mmr::Family, _>(&buckets, &next, &active);
+                pin_mut!(fut);
+                assert!(futures::poll!(&mut fut).is_pending());
+                assert_eq!(next.load(Ordering::Relaxed), 1);
+            }
 
-            // Remaining buckets were never claimed.
+            // Dropping the future at the yield leaves the remaining buckets unclaimed.
             assert_eq!(next.load(Ordering::Relaxed), 1);
             assert!(buckets.buckets[0].lock().range.is_none());
             for bucket in &buckets.buckets[1..] {
