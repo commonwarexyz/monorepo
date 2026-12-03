@@ -383,7 +383,7 @@ mod tests {
     use commonware_cryptography::{Hasher as _, Sha256, Signer as _, ed25519, sha256};
     use commonware_macros::select;
     use commonware_p2p::{
-        Provider, TrackedPeers,
+        Manager as _, Provider, TrackedPeers,
         simulated::{Link, Network, Oracle},
         utils::mocks::NoopBlocker,
     };
@@ -404,6 +404,7 @@ mod tests {
     use commonware_utils::{
         NZDuration, NZU16, NZU32, NZU64, NZUsize,
         channel::{mpsc, oneshot},
+        ordered::Set,
         probability,
         sequence::FixedBytes,
         sync::Mutex,
@@ -1999,6 +2000,8 @@ mod tests {
             let bad = peers[0].clone();
             let good = peers[1].clone();
             let client = peers[2].clone();
+            // Start with only `bad` in the peer set so the first fetch is guaranteed to
+            // hit `bad` regardless of RNG state; `good` joins once `bad` is blocked.
             let (network, oracle) = Network::new_with_peers(
                 test_context.child("network"),
                 commonware_p2p::simulated::Config {
@@ -2007,7 +2010,7 @@ mod tests {
                     disconnect_on_block: true,
                     tracked_peer_sets: NZUsize!(1),
                 },
-                peers,
+                [bad.clone(), client.clone()],
             )
             .await;
             network.start();
@@ -2094,6 +2097,18 @@ mod tests {
             let metrics = actor.metrics.clone();
             handles.push(actor.start(net));
 
+            let add_good = test_context.child("add_good").spawn({
+                let oracle = oracle.clone();
+                let mut manager = oracle.manager();
+                let good_set = Set::from_iter_dedup([bad.clone(), good.clone(), client.clone()]);
+                move |ctx| async move {
+                    while oracle.blocked().await.unwrap().is_empty() {
+                        ctx.sleep(Duration::from_millis(5)).await;
+                    }
+                    manager.track(1, good_set);
+                }
+            });
+
             let synced: TestDb = select! {
                 result = sync::sync(sync::Config {
                     context: test_context.child("destination"),
@@ -2111,6 +2126,7 @@ mod tests {
                     panic!("sync waited for the rejected peer's full request timeout");
                 },
             };
+            add_good.await.unwrap();
             assert_eq!(synced.root(), target.root);
             assert_eq!(oracle.blocked().await.unwrap(), vec![(client, bad)]);
             assert_eq!(metrics.fetch_requests.get(), 1);
