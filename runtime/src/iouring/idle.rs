@@ -699,10 +699,11 @@ pub mod tests {
     use crate::iouring::{
         park::{Parker, tests::notifications},
         pool::{
-            HALF, Pool,
+            Pool,
             tests::{pool, push, ready, task},
         },
         queue::{CAPACITY, STEALABLE},
+        queues::HALF,
         task::{Task, tests::queue},
         tasks::Tasks,
     };

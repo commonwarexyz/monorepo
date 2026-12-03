@@ -59,12 +59,16 @@
 //! an overflow could send it back. A run queue already half full gets none,
 //! and the take moves only the runnable the caller polls next.
 //!
+//! [`CAPACITY`]: super::queue::CAPACITY
+//!
 //! # Global queue
 //!
 //! The global queue is a [`VecDeque`] behind one pool-wide mutex, with its
 //! length mirrored in an atomic. Workers read the mirror to decide whether
 //! there is anything to take, so observing zero, the common case, avoids the
 //! lock. A nonzero observation can be stale by the time the lock is acquired.
+//!
+//! [`VecDeque`]: std::collections::VecDeque
 //!
 //! A take moves a share into the taking worker's run queue under one lock. The
 //! share is one runnable more than an even split between the workers, within
@@ -150,27 +154,25 @@ use super::{
     idle::Idle,
     mailbox::{Mailbox, Message},
     park::Parker,
-    queue::{self, CAPACITY, Overflow, Push, STEALABLE},
+    queue::{self, Overflow, Push, STEALABLE},
+    queues::Global,
     sleep::Timers,
     task::{Ready, Runnable},
 };
 use crossbeam_utils::CachePadded;
-use std::{collections::VecDeque, iter, mem, sync::Arc, time::Instant};
+use std::{iter, sync::Arc, time::Instant};
 
 cfg_if::cfg_if! {
     if #[cfg(feature = "loom")] {
         use loom::sync::{
             Condvar, Mutex, MutexGuard,
-            atomic::{AtomicUsize, Ordering, fence},
+            atomic::{Ordering, fence},
         };
     } else {
         use commonware_utils::sync::{Condvar, Mutex, MutexGuard};
-        use std::sync::atomic::{AtomicUsize, Ordering, fence};
+        use std::sync::atomic::{Ordering, fence};
     }
 }
-
-/// Half a run queue: what an overflow keeps and what a take may fill one to.
-pub const HALF: usize = CAPACITY / 2;
 
 /// Maximum number of workers in one pool, since the idle set gives each worker
 /// one bit of a `u64`.
@@ -180,15 +182,6 @@ pub const MAX_WORKERS: usize = 64;
 /// other workers steal through. The worker takes its [`queue::Owner`] when it
 /// starts.
 pub type LocalQueue = queue::Queue<Runnable>;
-
-/// The global queue's contents, guarded by the pool-wide lock.
-struct GlobalQueue {
-    /// Whether pushes are still accepted. Shutdown clears it, after which a
-    /// push hands its runnables back to the caller.
-    open: bool,
-    /// Runnables waiting for any worker, oldest first.
-    runnables: VecDeque<Runnable>,
-}
 
 /// Progress of the pool's shutdown, guarded by its own lock and signaled
 /// through the pool's `progress` condition variable.
@@ -219,16 +212,23 @@ pub struct Pool {
     queues: Box<[LocalQueue]>,
     /// Every pool worker's sleep timers, indexed by worker.
     timers: Box<[Arc<Timers>]>,
-    /// The global queue's length, stored under its lock and read without it.
-    global_len: CachePadded<AtomicUsize>,
-    /// The global queue.
-    global: CachePadded<Mutex<GlobalQueue>>,
+    /// The global queue and the mirror of its length.
+    global: Global,
     /// Shutdown progress, which workers wait on through `progress`.
     closing: Mutex<Closing>,
     /// Signaled when the pool closes and when the last active worker
     /// finishes.
     progress: Condvar,
 }
+
+// The layout of the pool on the native 64-bit targets: four padded slots,
+// for the idle state, the mirror, the global queue's lock and the rest.
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    target_pointer_width = "64",
+    not(feature = "loom")
+))]
+const _: () = assert!(std::mem::size_of::<Pool>() == 512);
 
 impl Pool {
     /// The state for a pool of `workers` workers, with a mailbox and an empty
@@ -268,11 +268,7 @@ impl Pool {
             timers: (0..workers)
                 .map(|_| Arc::new(Timers::new(origin)))
                 .collect(),
-            global_len: CachePadded::new(AtomicUsize::new(0)),
-            global: CachePadded::new(Mutex::new(GlobalQueue {
-                open: true,
-                runnables: VecDeque::new(),
-            })),
+            global: Global::new(),
             closing: Mutex::new(Closing {
                 closed: false,
                 stopped: false,
@@ -308,19 +304,6 @@ impl Pool {
     /// Every pool worker's sleep timers, in worker order.
     pub fn timers(&self) -> &[Arc<Timers>] {
         &self.timers
-    }
-
-    /// Lock the global queue.
-    fn global(&self) -> MutexGuard<'_, GlobalQueue> {
-        // Loom's mutex reports poisoning, the standard build's does not.
-        cfg_if::cfg_if! {
-            if #[cfg(feature = "loom")] {
-                let queue = self.global.lock().unwrap();
-            } else {
-                let queue = self.global.lock();
-            }
-        }
-        queue
     }
 
     /// Lock the shutdown progress.
@@ -361,23 +344,12 @@ impl Pool {
     /// worker. Once the queue has closed, returns them for the caller to
     /// discard, as [`Self::push`] does.
     fn push_batch<I: Iterator<Item = Runnable>>(&self, runnables: I) -> Result<(), I> {
-        {
-            let mut queue = self.global();
-            if !queue.open {
-                return Err(runnables);
-            }
-            queue.runnables.extend(runnables);
-
-            // Under the lock, so the mirror's stores follow the queue's own
-            // order.
-            self.global_len
-                .store(queue.runnables.len(), Ordering::Release);
-        }
+        self.global.push(runnables)?;
 
         // Pairs with the fence in `Searcher::prepare_park`, which a worker
         // puts between publishing its bit and its last look. Either the loads
         // in `Idle::notify_global` see the bit, or that look sees the length
-        // stored above. The pair alone forbids both sides missing the other's
+        // the push stored. The pair alone forbids both sides missing the other's
         // store, so the loads that follow need no ordering of their own.
         fence(Ordering::SeqCst);
         self.idle.notify_global(&self.mailboxes);
@@ -389,54 +361,17 @@ impl Pool {
     /// ensures that a push it misses here leaves some worker, not necessarily
     /// this one, woken or running to take it.
     pub fn has_global(&self) -> bool {
-        self.global_len.load(Ordering::Acquire) != 0
+        !self.global.is_empty()
     }
 
     /// Take a share of the global queue: one runnable more than an even split
-    /// between the workers. Returns the oldest and queues the rest in `ready`,
-    /// no more than it has room for and no more than would fill it to half, so
-    /// a take into a run queue already half full returns only the oldest.
-    ///
-    /// The caller owns `ready` for a worker in this pool and must poll or
-    /// discard the returned runnable. Returns `None` if the mirrored length
-    /// is zero or another take or the close has emptied the queue before it
-    /// is locked.
+    /// between the workers, as [`Global::take`] describes. The caller owns
+    /// `ready` for a worker in this pool and must poll or discard the returned
+    /// runnable.
+    #[inline]
     #[must_use]
     pub fn take(&self, ready: &mut Ready) -> Option<Runnable> {
-        // The queue is usually empty, so the mirrored length answers that
-        // without the lock.
-        if !self.has_global() {
-            return None;
-        }
-        let mut queue = self.global();
-
-        // One more than an even split, so a lone runnable still moves and a
-        // burst spreads over the workers that look. Another take may have
-        // emptied the queue since the check above, so the share never exceeds
-        // what is left.
-        let len = queue.runnables.len();
-        let share = (len / self.workers() + 1).min(len);
-
-        // The caller polls the first runnable next, and the run queue takes the
-        // rest. Filling at most its oldest half keeps every taken runnable out
-        // of the half an overflow exports and bounds the work under the lock.
-        // The room read here only grows before the pushes below.
-        let admitted = ready.room().min(HALF.saturating_sub(ready.len()));
-        let count = share.min(admitted + 1);
-
-        // The rest join the tail of the run queue, behind the work already
-        // there, published with one tail store before the length below, so a
-        // worker that reads that length also sees them.
-        let mut taken = queue.runnables.drain(..count);
-        let first = taken.next();
-        ready.push_batch(taken);
-
-        // Store the new length before unlocking, so the mirror's stores follow
-        // the queue's own order and a stale length never overwrites a newer
-        // one.
-        self.global_len
-            .store(queue.runnables.len(), Ordering::Release);
-        first
+        self.global.take(ready, || self.workers())
     }
 
     /// Queue `runnable` in a pool worker's run queue `ready`, offering a
@@ -531,12 +466,7 @@ impl Pool {
     pub fn close(&self) {
         // Refuse later pushes and take what is queued under one lock, so every
         // runnable is either discarded here or handed back to its pusher.
-        let runnables = {
-            let mut queue = self.global();
-            queue.open = false;
-            self.global_len.store(0, Ordering::Release);
-            mem::take(&mut queue.runnables)
-        };
+        let runnables = self.global.close();
 
         // Releasing references runs no user code, since each task is still
         // retained for teardown or its future is already gone.
@@ -623,6 +553,8 @@ pub mod tests {
     use crate::iouring::{
         idle::Searcher,
         park::tests::notifications,
+        queue::CAPACITY,
+        queues::HALF,
         task::{
             Task,
             tests::{queue, refs, task_of},
@@ -691,19 +623,12 @@ pub mod tests {
         /// Take the oldest runnable from the global queue.
         #[must_use]
         pub fn pop(&self) -> Option<Runnable> {
-            if !self.has_global() {
-                return None;
-            }
-            let mut queue = self.global();
-            let runnable = queue.runnables.pop_front();
-            self.global_len
-                .store(queue.runnables.len(), Ordering::Release);
-            runnable
+            self.global.pop()
         }
 
         /// Whether the global queue has closed.
         pub fn is_closed(&self) -> bool {
-            !self.global().open
+            self.global.is_closed()
         }
 
         /// Every pool worker's mailbox, indexed by worker.
