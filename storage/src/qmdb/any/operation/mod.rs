@@ -32,6 +32,10 @@ pub trait OperationCodec<F: Family, S: Update<ValueEncoding = Self>>:
         buf: &mut impl Buf,
         cfg: &Self::ReadCfg,
     ) -> Result<Operation<F, S>, CodecError>;
+
+    /// Read the key of the operation `encoded` holds (see
+    /// [ReadKey::read_key](crate::qmdb::operation::ReadKey::read_key)).
+    fn read_key(encoded: &[u8], cfg: &Self::ReadCfg) -> Result<Option<(S::Key, bool)>, CodecError>;
 }
 
 #[derive(Clone, Eq, PartialEq, Debug)]
@@ -100,6 +104,19 @@ impl<F: Family, S: Update> Committable<F> for Operation<F, S> {
     }
 }
 
+// Both value encodings write the tag and then the key first, so each reads the key and stops.
+impl<F: Family, S: Update> crate::qmdb::operation::ReadKey<F> for Operation<F, S>
+where
+    S::ValueEncoding: OperationCodec<F, S>,
+{
+    fn read_key(
+        encoded: &[u8],
+        cfg: &<Self as Read>::Cfg,
+    ) -> Result<Option<(S::Key, bool)>, CodecError> {
+        S::ValueEncoding::read_key(encoded, cfg)
+    }
+}
+
 // Blanket Write via delegation.
 impl<F: Family, S: Update> Write for Operation<F, S>
 where
@@ -141,7 +158,10 @@ impl<F: Family, S: Update> fmt::Display for Operation<F, S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::qmdb::value::{FixedEncoding, VariableEncoding};
+    use crate::qmdb::{
+        operation::{Operation as OperationTrait, ReadKey},
+        value::{FixedEncoding, VariableEncoding},
+    };
     use commonware_codec::{Codec, Decode, FixedSize, RangeCfg, Read};
     use commonware_utils::sequence::FixedBytes;
 
@@ -156,6 +176,18 @@ mod tests {
         assert_eq!(decoded, *value);
         let encoded2 = decoded.encode();
         assert_eq!(encoded, encoded2);
+    }
+
+    /// Assert that reading the key from `op`'s encoding gives `op`'s key and whether it deletes
+    /// it, or `None` for an operation without a key.
+    fn assert_read_key<S: Update>(op: &Operation<F, S>, cfg: &<Operation<F, S> as Read>::Cfg)
+    where
+        Operation<F, S>: Codec + ReadKey<F>,
+    {
+        let encoded = op.encode();
+        let read = <Operation<F, S> as ReadKey<F>>::read_key(&encoded, cfg).expect("read_key");
+        let expected = OperationTrait::<F>::key(op).map(|key| (key.clone(), op.is_delete()));
+        assert_eq!(read, expected);
     }
 
     #[test]
@@ -177,6 +209,9 @@ mod tests {
         roundtrip(&update, &());
         roundtrip(&commit_some, &());
         roundtrip(&commit_none, &());
+        for op in [&delete, &update, &commit_some, &commit_none] {
+            assert_read_key(op, &());
+        }
     }
 
     #[test]
@@ -192,6 +227,9 @@ mod tests {
         roundtrip(&delete, &());
         roundtrip(&update, &());
         roundtrip(&commit, &());
+        for op in [&delete, &update, &commit] {
+            assert_read_key(op, &());
+        }
     }
 
     #[test]
@@ -242,6 +280,9 @@ mod tests {
         roundtrip(&update, &cfg);
         roundtrip(&commit_some, &cfg);
         roundtrip(&commit_none, &cfg);
+        for op in [&delete, &update, &commit_some, &commit_none] {
+            assert_read_key(op, &cfg);
+        }
     }
 
     #[test]
@@ -261,6 +302,55 @@ mod tests {
         roundtrip(&delete, &cfg);
         roundtrip(&update, &cfg);
         roundtrip(&commit, &cfg);
+        for op in [&delete, &update, &commit] {
+            assert_read_key(op, &cfg);
+        }
+    }
+
+    #[test]
+    fn read_key_reads_variable_length_keys() {
+        type V = Vec<u8>;
+        let cfg = ((RangeCfg::from(..), ()), (RangeCfg::from(..), ()));
+
+        type UnorderedOp = Unordered<F, Vec<u8>, VariableEncoding<V>>;
+        let delete = UnorderedOp::Delete(vec![1, 2, 3]);
+        let update = UnorderedOp::Update(update::Unordered(vec![4; 40], vec![5, 6]));
+        for op in [&delete, &update] {
+            roundtrip(op, &cfg);
+            assert_read_key(op, &cfg);
+        }
+
+        type OrderedOp = Ordered<F, Vec<u8>, VariableEncoding<V>>;
+        let update = OrderedOp::Update(update::Ordered {
+            key: vec![7; 300],
+            value: vec![8],
+            next_key: vec![9],
+        });
+        roundtrip(&update, &cfg);
+        assert_read_key(&update, &cfg);
+    }
+
+    #[test]
+    fn read_key_rejects_malformed_encodings() {
+        type FixedOp = Unordered<F, FixedBytes<4>, FixedEncoding<u64>>;
+        type VarOp = Unordered<F, Vec<u8>, VariableEncoding<Vec<u8>>>;
+        let var_cfg = ((RangeCfg::from(..=8), ()), (RangeCfg::from(..), ()));
+
+        // An unknown tag.
+        assert!(FixedOp::read_key(&[9; 32], &()).is_err());
+        assert!(VarOp::read_key(&[9, 0], &var_cfg).is_err());
+
+        // A fixed encoding shorter than every operation.
+        let update = FixedOp::Update(update::Unordered(FixedBytes::from([1, 2, 3, 4]), 7));
+        let encoded = update.encode();
+        assert!(FixedOp::read_key(&encoded[..encoded.len() - 1], &()).is_err());
+
+        // A truncated key, and a key longer than its configuration allows.
+        let delete = VarOp::Delete(vec![1, 2, 3]);
+        let encoded = delete.encode();
+        assert!(VarOp::read_key(&encoded[..encoded.len() - 1], &var_cfg).is_err());
+        let delete = VarOp::Delete(vec![1; 9]);
+        assert!(VarOp::read_key(&delete.encode(), &var_cfg).is_err());
     }
 
     #[cfg(feature = "arbitrary")]

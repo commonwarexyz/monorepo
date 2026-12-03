@@ -10,7 +10,7 @@ use crate::{
     },
 };
 use commonware_codec::{
-    Buf, CodecFixed, Error as CodecError, FixedSize, ReadExt as _, Write,
+    Buf, CodecFixed, Copying, Error as CodecError, FixedSize, ReadExt as _, Write,
     util::{at_least, ensure_zeros},
 };
 use commonware_runtime::BufMut;
@@ -89,6 +89,17 @@ where
                 ensure_zeros(buf, total - commit_fixed_operation_size::<V>())?;
                 Ok(Operation::Commit(metadata, floor_loc))
             }
+            e => Err(CodecError::InvalidEnum(e)),
+        }
+    }
+
+    fn read_key(encoded: &[u8], _: &Self::ReadCfg) -> Result<Option<(S::Key, bool)>, CodecError> {
+        let mut buf = Copying(encoded);
+        at_least(&mut buf, total_op_size::<S::Key, V, S>())?;
+        match u8::read(&mut buf)? {
+            DELETE_CONTEXT => Ok(Some((S::Key::read(&mut buf)?, true))),
+            UPDATE_CONTEXT => Ok(Some((S::Key::read(&mut buf)?, false))),
+            COMMIT_CONTEXT => Ok(None),
             e => Err(CodecError::InvalidEnum(e)),
         }
     }

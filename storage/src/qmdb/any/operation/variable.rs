@@ -11,7 +11,7 @@ use crate::{
         value::{VariableEncoding, VariableValue},
     },
 };
-use commonware_codec::{Buf, EncodeSize, Error as CodecError, Read, ReadExt as _, Write};
+use commonware_codec::{Buf, Copying, EncodeSize, Error as CodecError, Read, ReadExt as _, Write};
 use commonware_runtime::BufMut;
 
 impl<F, V, S> OperationCodec<F, S> for VariableEncoding<V>
@@ -58,6 +58,16 @@ where
                 let (metadata, floor_loc) = read_commit_variable(buf, &cfg.1)?;
                 Ok(Operation::Commit(metadata, floor_loc))
             }
+            e => Err(CodecError::InvalidEnum(e)),
+        }
+    }
+
+    fn read_key(encoded: &[u8], cfg: &Self::ReadCfg) -> Result<Option<(S::Key, bool)>, CodecError> {
+        let mut buf = Copying(encoded);
+        match u8::read(&mut buf)? {
+            DELETE_CONTEXT => Ok(Some((S::Key::read_cfg(&mut buf, &cfg.0)?, true))),
+            UPDATE_CONTEXT => Ok(Some((S::Key::read_cfg(&mut buf, &cfg.0)?, false))),
+            COMMIT_CONTEXT => Ok(None),
             e => Err(CodecError::InvalidEnum(e)),
         }
     }
