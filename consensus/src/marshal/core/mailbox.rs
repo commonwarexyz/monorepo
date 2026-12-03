@@ -757,8 +757,11 @@ impl Drop for RemovalGuard {
 /// A mailbox for sending messages to the marshal [Actor](super::Actor).
 ///
 /// Height lookups try the finalized archives directly unless a prune or floor is pending.
-/// A miss goes through the actor in mailbox order. Buffered writes can be read before they
-/// are durable. [`Update::Block`](crate::marshal::Update::Block) signals durable block delivery.
+/// A lookup reflects every prune and floor requested before it is first polled. One requested
+/// while the lookup is in flight may or may not be reflected. A lookup that finds its value
+/// does not wait for messages sent before it. A miss goes through the actor, behind the
+/// messages already sent. Buffered writes can be read before they are durable.
+/// [`Update::Block`](crate::marshal::Update::Block) signals durable block delivery.
 #[derive(Clone)]
 pub struct Mailbox<S: Scheme, V: Variant> {
     sender: Sender<Message<S, V>>,

@@ -170,8 +170,9 @@
 //! The finalized block and certificate storage sit behind a fair read/write lock shared with a
 //! queued backfill server, which answers peer requests for a finalized height. The server is
 //! polled concurrently with the actor loop, so those reads do not stall unrelated mailbox work.
-//! Other peer requests are still answered on the loop. Both futures share the actor's
-//! cancellation lifetime.
+//! Other peer requests are still answered on the loop. The server also answers lookups by height
+//! from the mailbox, so a caller that reads stored data does not wait for the loop. Both futures
+//! share the actor's cancellation lifetime.
 //!
 //! Marshal stores finalized blocks from a configurable starting height (or, floor) onward.
 //! This allows for state sync from a specific height rather than from genesis. The floor
@@ -188,7 +189,8 @@
 //!
 //! Marshal stores finalized blocks in [`store::Blocks`] and their finalizations in
 //! [`store::Certificates`]. After it writes a block and its finalization, it syncs both stores
-//! before it delivers the block in an [`Update::Block`].
+//! before it delivers the block in an [`Update::Block`]. A lookup by height can return a block
+//! or a finalization before its sync completes.
 //!
 //! The two syncs run concurrently, so a process that stops between them can leave one store
 //! holding a height that the other lacks. A restart can then find either of two states:

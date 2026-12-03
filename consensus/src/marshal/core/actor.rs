@@ -671,12 +671,9 @@ where
                         .get_block_by_digest(digest)
                         .await
                         .map(|b| (b.height(), digest)),
-                    BlockID::Height(height) => self
-                        .storage
-                        .reader
-                        .info::<V>(height, &self.strategy)
-                        .await
-                        .unwrap_or_else(|e| panic!("{e}")),
+                    BlockID::Height(height) => {
+                        self.storage.get_info::<V>(height, &self.strategy).await
+                    }
                     BlockID::Latest => self.get_latest().await.map(|(h, d, _)| (h, d)),
                 };
                 response.send_lossy(info);
@@ -902,12 +899,10 @@ where
                     response.send_lossy(result);
                 }
                 BlockID::Height(height) => {
-                    let result = self
-                        .storage
-                        .reader
-                        .block::<V>(height, &self.strategy)
-                        .await
-                        .unwrap_or_else(|e| panic!("failed to get finalized block: {e}"));
+                    let result = match self.get_finalized_block(height).await {
+                        Some(stored) => Some(V::restore_across(stored, &self.strategy).await),
+                        None => None,
+                    };
                     response.send_lossy(result);
                 }
                 BlockID::Latest => {
@@ -2065,11 +2060,7 @@ where
 
     /// Get a finalized block by height in its stored form.
     async fn get_finalized_block(&self, height: Height) -> Option<V::StoredBlock> {
-        self.storage
-            .reader
-            .stored_block(height)
-            .await
-            .unwrap_or_else(|e| panic!("failed to get finalized block: {e}"))
+        self.storage.get_block(height).await
     }
 
     /// Check whether a finalized block is stored at `height` without fetching it.
@@ -2082,11 +2073,7 @@ where
         &self,
         height: Height,
     ) -> Option<Finalization<P::Scheme, V::Commitment>> {
-        self.storage
-            .reader
-            .finalization(height)
-            .await
-            .unwrap_or_else(|e| panic!("failed to get finalization: {e}"))
+        self.storage.get_finalization(height).await
     }
 
     /// Check whether a finalization is stored at `height` without fetching it.

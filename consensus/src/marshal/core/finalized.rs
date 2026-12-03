@@ -9,8 +9,8 @@
 //! The server also answers [LocalRead]s, the height lookups of the [Mailbox](super::Mailbox), so
 //! a caller reading stored data does not queue behind the actor's messages. The two share one
 //! task, so a read still waits while the actor runs synchronous work. A local miss
-//! answers `None`, and the caller retries through the actor, which handles every message sent
-//! before the read. The mailbox skips local reads while a prune or floor is pending. The server
+//! answers `None`, and the caller retries through the actor's mailbox, behind the messages
+//! already sent. The mailbox skips local reads while a prune or floor is pending. The server
 //! polls one local read and one peer read independently, so either can progress during the other.
 //!
 //! A write waits for its store's previous data sync before requesting the write lock. Even a
@@ -128,6 +128,11 @@ impl<S: Scheme, V: Variant> LocalReads<S, V> {
             height,
             reply: reply(response),
         });
+        // A send that lands after the server has dropped its receiver is never taken, and this
+        // handle keeps the channel open, so the answer would never arrive.
+        if self.tx.is_closed() {
+            return None;
+        }
         receiver.await.ok().flatten()
     }
 }
@@ -145,7 +150,7 @@ async fn settle(pending: &mut Option<Shared<Handle<()>>>) {
 /// The certificate and block stores behind one lock.
 pub(super) struct Storage<C, B, L> {
     /// Shared access to the certificate and block stores.
-    pub(super) reader: Reader<C, B>,
+    reader: Reader<C, B>,
     /// Pooled flush the next certificate mutation must await before taking the write lock.
     certificate_sync: Option<Shared<Handle<()>>>,
     /// Pooled flush the next block mutation must await before taking the write lock.
@@ -349,6 +354,37 @@ where
             (finalizations, blocks, ())
         })
         .await
+    }
+
+    /// The finalized block at `height` in its stored form.
+    pub async fn get_block(&self, height: Height) -> Option<B::Block> {
+        self.reader
+            .stored_block(height)
+            .await
+            .unwrap_or_else(|e| panic!("failed to get finalized block: {e}"))
+    }
+
+    /// The certificate at `height`.
+    pub async fn get_finalization(
+        &self,
+        height: Height,
+    ) -> Option<Finalization<C::Scheme, C::Commitment>> {
+        self.reader
+            .finalization(height)
+            .await
+            .unwrap_or_else(|e| panic!("failed to get finalization: {e}"))
+    }
+
+    /// The height and digest of the finalized block at `height`.
+    pub async fn get_info<V: Variant<StoredBlock = B::Block, Commitment = C::Commitment>>(
+        &self,
+        height: Height,
+        strategy: &impl Strategy,
+    ) -> Option<(Height, <V::Block as Digestible>::Digest)> {
+        self.reader
+            .info::<V>(height, strategy)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// The finalized block with `digest`.
@@ -751,7 +787,7 @@ mod tests {
     }
 
     #[test_traced("ERROR")]
-    fn local_read_during_overlapping_certificate_sync() {
+    fn test_reads_during_overlapping_certificate_sync() {
         fn config(partition: &str) -> prunable::Config<EightCap, ()> {
             prunable::Config {
                 translator: EightCap,
@@ -833,6 +869,9 @@ mod tests {
             let (_held_certificate_sync, block_sync) = storage.start_sync().await;
             block_sync.await.unwrap();
 
+            // Queue a peer read before the writer borrows the storage.
+            let (response, peer_read) = oneshot::channel();
+            storage.serve(height, response);
             let writer =
                 storage.put_finalization(next.height(), next.digest(), proof(2, next.digest()));
             let mut writer = std::pin::pin!(AssertUnwindSafe(writer).catch_unwind());
@@ -843,6 +882,7 @@ mod tests {
                 "certificates_items_tracked",
                 1
             ));
+            assert!(peer_read.await.is_ok());
             assert_eq!(
                 reads
                     .submit(Span::none(), height, LocalReply::Block)
@@ -939,6 +979,23 @@ mod tests {
                     .await
                     .is_none()
             );
+        });
+    }
+
+    #[test_traced("ERROR")]
+    fn test_local_read_misses_when_server_exits_after_reserve() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let (storage, _, local_rx) = storage(&context, 1);
+            let reads = storage.local_reads();
+
+            // The reply is built between the reservation and the send, so dropping the
+            // receiver there stands in for a server that exits in that window.
+            let read = reads.submit(Span::none(), Height::new(1), move |response| {
+                drop(local_rx);
+                LocalReply::Block(response)
+            });
+            assert!(matches!(read.now_or_never(), Some(None)));
         });
     }
 
