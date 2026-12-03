@@ -161,8 +161,6 @@ fn any_fixed_config(prefix: &str) -> any::Config<OneCap, FConfig, Sequential> {
         merkle: merkle_config(prefix),
         log: fixed_log_config(prefix, pc),
         translator: OneCap,
-        init_scratch_partition: format!("{prefix}-scratch"),
-        init_record_buffer: NZUsize!(1024),
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: NZUsize!(2),
     }
@@ -174,8 +172,6 @@ fn any_variable_config(prefix: &str) -> any::Config<OneCap, VConfig<((), ())>, S
         merkle: merkle_config(prefix),
         log: variable_log_config(prefix, pc, ((), ())),
         translator: OneCap,
-        init_scratch_partition: format!("{prefix}-scratch"),
-        init_record_buffer: NZUsize!(1024),
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: NZUsize!(2),
     }
@@ -188,8 +184,6 @@ fn current_fixed_config(prefix: &str) -> current::Config<OneCap, FConfig, Sequen
         log: fixed_log_config(prefix, pc),
         grafted_metadata_partition: format!("{prefix}-graft"),
         translator: OneCap,
-        init_scratch_partition: format!("{prefix}-scratch"),
-        init_record_buffer: NZUsize!(1024),
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: NZUsize!(2),
     }
@@ -202,8 +196,6 @@ fn current_variable_config(prefix: &str) -> current::Config<OneCap, VConfig<((),
         log: variable_log_config(prefix, pc, ((), ())),
         grafted_metadata_partition: format!("{prefix}-graft"),
         translator: OneCap,
-        init_scratch_partition: format!("{prefix}-scratch"),
-        init_record_buffer: NZUsize!(1024),
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: NZUsize!(2),
     }
@@ -365,8 +357,6 @@ mod tests {
         store::Config {
             log: variable_log_config(prefix, pc, ((), ())),
             translator: OneCap,
-            init_scratch_partition: format!("{prefix}-scratch"),
-            init_record_buffer: NZUsize!(1024),
             init_buffer: NZUsize!(1 << 21),
             strategy: Sequential,
             init_concurrency: NZUsize!(1),

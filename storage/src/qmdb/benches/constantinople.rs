@@ -485,8 +485,6 @@ fn main() {
                     log: journal_config,
                     grafted_metadata_partition: "constantinople-grafted-metadata".into(),
                     translator: EightCap,
-                    init_scratch_partition: "constantinople-scratch".into(),
-                    init_record_buffer: NZUsize!(64 << 20),
                     init_buffer: NZUsize!(1 << 21),
                     init_concurrency: threads,
                 };
@@ -504,8 +502,6 @@ fn main() {
                     log: journal_config,
                     grafted_metadata_partition: "constantinople-grafted-metadata".into(),
                     translator: EightCap,
-                    init_scratch_partition: "constantinople-scratch".into(),
-                    init_record_buffer: NZUsize!(64 << 20),
                     init_buffer: NZUsize!(1 << 21),
                     init_concurrency: threads,
                 };
@@ -525,8 +521,6 @@ fn main() {
                     log: var_journal_config,
                     grafted_metadata_partition: "constantinople-grafted-metadata".into(),
                     translator: EightCap,
-                    init_scratch_partition: "constantinople-var-scratch".into(),
-                    init_record_buffer: NZUsize!(64 << 20),
                     init_buffer: NZUsize!(1 << 21),
                     init_concurrency: threads,
                 };
@@ -545,8 +539,6 @@ fn main() {
                     merkle: merkle_config,
                     log: journal_config,
                     translator: EightCap,
-                    init_scratch_partition: "constantinople-scratch".into(),
-                    init_record_buffer: NZUsize!(64 << 20),
                     init_buffer: NZUsize!(1 << 21),
                     init_concurrency: threads,
                 };
@@ -560,8 +552,6 @@ fn main() {
                     merkle: merkle_config,
                     log: var_journal_config,
                     translator: EightCap,
-                    init_scratch_partition: "constantinople-var-scratch".into(),
-                    init_record_buffer: NZUsize!(64 << 20),
                     init_buffer: NZUsize!(1 << 21),
                     init_concurrency: threads,
                 };
@@ -573,8 +563,6 @@ fn main() {
                     merkle: merkle_config,
                     log: journal_config,
                     translator: EightCap,
-                    init_scratch_partition: "constantinople-var-scratch".into(),
-                    init_record_buffer: NZUsize!(64 << 20),
                     init_buffer: NZUsize!(1 << 21),
                     init_concurrency: threads,
                 };

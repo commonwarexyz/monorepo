@@ -278,8 +278,6 @@ fn config_for<O: commonware_cryptography::PublicKey>(
             log: log(name.to_string()),
             grafted_metadata_partition: format!("{name}-grafted-metadata"),
             translator: EightCap,
-            init_scratch_partition: format!("{name}-scratch"),
-            init_record_buffer: NZUsize!(64 << 20),
             init_buffer: NZUsize!(1024),
             init_concurrency: NZUsize!(2),
         },

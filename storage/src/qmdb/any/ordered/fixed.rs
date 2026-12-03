@@ -798,8 +798,6 @@ pub(crate) mod test {
                     &log,
                     NZUsize!(4),
                     NZUsize!(1 << 21),
-                    cfg.init_record_buffer,
-                    &cfg.init_scratch_partition,
                 )
                 .await;
             assert!(result.is_err(), "replay must fail under read faults");
@@ -844,8 +842,6 @@ pub(crate) mod test {
                         &log,
                         core::num::NonZeroUsize::new(concurrency).unwrap(),
                         NZUsize!(1 << 21),
-                        cfg.init_record_buffer,
-                        &cfg.init_scratch_partition,
                     )
                     .await
                     .unwrap();
@@ -911,8 +907,6 @@ pub(crate) mod test {
                             &log,
                             core::num::NonZeroUsize::new(concurrency).unwrap(),
                             NZUsize!(1 << 21),
-                            cfg.init_record_buffer,
-                            &cfg.init_scratch_partition,
                         )
                         .await
                         .unwrap();

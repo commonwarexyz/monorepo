@@ -140,8 +140,6 @@ fn test_config(name: &str) -> Config<OneCap, Sequential> {
             page_cache,
         },
         translator: OneCap,
-        init_scratch_partition: format!("{name}-log-scratch"),
-        init_record_buffer: NZUsize!(64 << 20),
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: NZUsize!(2),
     }

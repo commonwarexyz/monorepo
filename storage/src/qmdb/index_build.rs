@@ -3,21 +3,11 @@
 //! A build has two phases. It first replays the log, writing a small record for every keyed
 //! operation into the bucket that owns the key's partition. It then sorts each bucket by key and
 //! location, which puts the operations of one key side by side with the newest last, and loads
-//! the keys whose newest operation is not a delete. Buckets of a build too large to hold in
-//! memory live in a scratch blob until they are sorted.
+//! the keys whose newest operation is not a delete. A build holds the record of every keyed
+//! operation above the floor in memory until its bucket is sorted.
 //!
 //! The tasks that replay the log can also hash its operations for the journal's Merkle structure,
 //! so that initialization reads the log once.
-//!
-//! # Scratch blob
-//!
-//! The scratch blob is a sequence of runs with no header and no index. A run is whole records
-//! (see [Layout]) of one bucket, and the runs of different buckets are interleaved in the order
-//! tasks claimed their space, which a task does by advancing the blob's end. Each bucket keeps
-//! the offset and length of its runs in memory. A bucket that is sorted in pieces writes its
-//! sorted pieces and merged runs to the same blob, and nothing is reclaimed until the build
-//! removes the blob. Only the build that wrote a blob knows where its runs are, so the blob is
-//! never synced, and one left by an interrupted build is removed without being read.
 
 use super::Error;
 use crate::{
@@ -33,25 +23,19 @@ use crate::{
     qmdb::operation::Operation,
     translator::Translator,
 };
-use bytes::{BufMut as _, Bytes};
 use commonware_codec::Encode;
-use commonware_runtime::{
-    Blob, Error as RuntimeError, Handle, IoBufMut, ReadOptions, Spawner, Storage, WriteOptions,
-};
+use commonware_runtime::{Handle, ReadOptions, Spawner};
 use commonware_utils::{
     bitmap::{Atomic, BitMap},
-    sync::{AsyncMutex, Mutex},
+    sync::Mutex,
 };
 use core::{
     num::NonZeroUsize,
     ops::Range,
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 use futures::{StreamExt as _, pin_mut, stream::FuturesUnordered};
-use std::{
-    collections::{BTreeMap, VecDeque},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 /// Operations per chunk of the log that a build task replays at a time, unless the journal
 /// chooses the chunks (see [Scan]). Small in tests so ordinary logs span several chunks.
@@ -82,64 +66,13 @@ const STAGE_BYTES: usize = 8 * 1024;
 #[cfg(test)]
 const STAGE_BYTES: usize = 64;
 
-/// Bytes of records a bucket collects before it writes them to the scratch blob, once the build
-/// holds more records than its record buffer allows. A bucket with fewer keeps them in memory, so
-/// a build with many buckets holds up to this much for each. Small writes are costly: in
-/// benchmarks, a build that wrote 256 KiB at a time took 19% longer. Small in tests so ordinary
-/// logs write several times.
+/// Bytes of a block a bucket adds once its first block, sized for its expected share of the
+/// records, is full. A bucket grows a block at a time, so it never copies the records it holds.
+/// Small in tests so ordinary logs fill several.
 #[cfg(not(test))]
-const SPILL_BYTES: usize = 4 << 20;
+const BLOCK_BYTES: usize = 1 << 20;
 #[cfg(test)]
-const SPILL_BYTES: usize = 256;
-
-/// Bytes of a bucket's runs read back from the scratch blob at a time. A run larger than this
-/// is read on its own.
-#[cfg(not(test))]
-const READ_BYTES: usize = 8 << 20;
-#[cfg(test)]
-const READ_BYTES: usize = 512;
-
-/// Name of a build's blob in its scratch partition.
-const SCRATCH_BLOB: &[u8] = b"records";
-
-/// Bytes of a bucket's records in the scratch blob above which the bucket is sorted in pieces
-/// that are then merged, rather than all at once. It bounds what a sorting task reads back, so
-/// the records a bucket still holds in memory do not count. Buckets of the expected size stay
-/// below it. A bucket exceeds it when keys crowd into few partitions or are rewritten many
-/// times. Small in tests so ordinary logs merge.
-#[cfg(not(test))]
-const MERGE_BYTES: usize = 256 << 20;
-#[cfg(test)]
-const MERGE_BYTES: usize = 6144;
-
-/// Bytes of records per piece of a bucket that is sorted in pieces, and the most a bucket writes
-/// to the scratch blob as one run, so that a run fits in a piece. Small in tests so a merged
-/// bucket has several.
-#[cfg(not(test))]
-const PIECE_BYTES: usize = 128 << 20;
-#[cfg(test)]
-const PIECE_BYTES: usize = 2048;
-
-/// Sorted runs merged at a time, each of which holds one block in memory. A bucket with more
-/// runs is merged in several passes. Small in tests so a merged bucket takes several.
-#[cfg(not(test))]
-const MERGE_RUNS: usize = 64;
-#[cfg(test)]
-const MERGE_RUNS: usize = 3;
-
-/// Keys a merged bucket loads into one partition at a time. Small in tests so a partition is
-/// loaded several times.
-#[cfg(not(test))]
-const LOAD_KEYS: usize = 1 << 16;
-#[cfg(test)]
-const LOAD_KEYS: usize = 8;
-
-/// Bytes of keys a merged bucket holds before it loads them, however few keys that is. A key
-/// larger than this is loaded on its own. Small in tests so long keys are loaded a few at a time.
-#[cfg(not(test))]
-const LOAD_BYTES: usize = 4 << 20;
-#[cfg(test)]
-const LOAD_BYTES: usize = 512;
+const BLOCK_BYTES: usize = 256;
 
 /// Where an operation sits in the replayed log and whether it deletes its key: the operation's
 /// offset from the floor shifted left by one, with the low bit set for a delete. The tagged
@@ -229,29 +162,6 @@ impl Layout {
     fn key<'a>(&self, data: &'a [u8], at: usize) -> &'a [u8] {
         let (len, at) = Self::key_len(data, at);
         &data[at + self.loc_bytes..][..len]
-    }
-
-    /// Split `data`, whole records, into ranges of whole records. A range holds at most `limit`
-    /// bytes, unless it is one record that is larger.
-    fn pieces(&self, data: &[u8], limit: usize) -> Vec<Range<usize>> {
-        let mut pieces = Vec::with_capacity(data.len() / limit + 1);
-        let mut start = 0;
-
-        // Records that fit one range are not walked.
-        if data.len() > limit {
-            let mut at = 0;
-            while at < data.len() {
-                let (_, key_at, key_len) = self.decode(data, at);
-                let next = key_at + key_len;
-                if next - start > limit && at > start {
-                    pieces.push(start..at);
-                    start = at;
-                }
-                at = next;
-            }
-        }
-        pieces.push(start..data.len());
-        pieces
     }
 }
 
@@ -360,249 +270,26 @@ where
     records.len()
 }
 
-/// A sorted run of a bucket being merged, read from the scratch blob a block at a time. Each
-/// block holds whole records.
-struct Run {
-    /// The run's blocks that are yet to be read.
-    blocks: std::vec::IntoIter<(u64, usize)>,
-    /// The block being read, in the buffer it was read into.
-    block: IoBufMut,
-
-    /// The current record: its key's first eight bytes, its tagged location, and where its key
-    /// sits in `block`.
-    prefix: u64,
-    tagged: Tagged,
-    key_at: usize,
-    key_len: usize,
-}
-
-impl Run {
-    /// A run over `blocks`, positioned before its first record.
-    fn new(blocks: Vec<(u64, usize)>) -> Self {
-        Self {
-            blocks: blocks.into_iter(),
-            block: IoBufMut::default(),
-            prefix: 0,
-            tagged: Tagged::new(0, false),
-            key_at: 0,
-            key_len: 0,
-        }
-    }
-
-    /// The current record's key.
-    fn key(&self) -> &[u8] {
-        &self.block.as_ref()[self.key_at..][..self.key_len]
-    }
-
-    /// Whether the current record sorts before `other`'s: by key, then oldest first.
-    fn precedes(&self, other: &Self) -> bool {
-        self.prefix
-            .cmp(&other.prefix)
-            .then_with(|| self.key().cmp(other.key()))
-            .then_with(|| self.tagged.cmp(&other.tagged))
-            .is_lt()
-    }
-
-    /// Move to the next record. Returns false once the run has none left.
-    async fn advance(&mut self, blob: &impl Blob, layout: Layout) -> Result<bool, RuntimeError> {
-        let mut at = self.key_at + self.key_len;
-        if at == self.block.len() {
-            let Some((offset, len)) = self.blocks.next() else {
-                *self = Self::new(Vec::new());
-                return Ok(false);
-            };
-            self.block = blob
-                .read_at(offset, len, ReadOptions::DONT_CACHE)
-                .await?
-                .coalesce();
-            at = 0;
-        }
-        (self.tagged, self.key_at, self.key_len) = layout.decode(self.block.as_ref(), at);
-        self.prefix = key_prefix(self.key());
-        Ok(true)
-    }
-}
-
-/// Restore the heap order of `heap`, indices into `runs` with the run whose record sorts first
-/// on top, after the entry at `at` moved to a later record.
-fn sift_down(heap: &mut [usize], mut at: usize, runs: &[Run]) {
-    loop {
-        let mut first = at;
-        for child in [2 * at + 1, 2 * at + 2] {
-            if child < heap.len() && runs[heap[child]].precedes(&runs[heap[first]]) {
-                first = child;
-            }
-        }
-        if first == at {
-            return;
-        }
-        heap.swap(at, first);
-        at = first;
-    }
-}
-
-/// A merge of sorted runs that yields the newest record of each key, in ascending key order.
-struct Merge {
-    runs: Vec<Run>,
-    /// The runs that have records left, as indices into `runs` in heap order with the run whose
-    /// record sorts first on top.
-    heap: Vec<usize>,
-    /// The key last returned by [Self::next].
-    key: Vec<u8>,
-}
-
-impl Merge {
-    /// Start a merge of `runs`, reading the first block of each.
-    async fn new(
-        blob: &impl Blob,
-        layout: Layout,
-        mut runs: Vec<Run>,
-    ) -> Result<Self, RuntimeError> {
-        let mut heap = Vec::with_capacity(runs.len());
-        for (run, state) in runs.iter_mut().enumerate() {
-            if state.advance(blob, layout).await? {
-                heap.push(run);
-            }
-        }
-        for at in (0..heap.len() / 2).rev() {
-            sift_down(&mut heap, at, &runs);
-        }
-        Ok(Self {
-            runs,
-            heap,
-            key: Vec::new(),
-        })
-    }
-
-    /// Move to the next key, leaving it in `self.key`, and return the tagged location of its
-    /// newest record. Returns `None` once every run is exhausted.
-    async fn next(
-        &mut self,
-        blob: &impl Blob,
-        layout: Layout,
-    ) -> Result<Option<Tagged>, RuntimeError> {
-        let Some(&top) = self.heap.first() else {
-            return Ok(None);
-        };
-        self.key.clear();
-        self.key.extend_from_slice(self.runs[top].key());
-        loop {
-            // The top run holds the oldest unread record of the key. Read past it, dropping the
-            // run once it has no record left.
-            let top = self.heap[0];
-            let newest = self.runs[top].tagged;
-            if !self.runs[top].advance(blob, layout).await? {
-                self.heap.swap_remove(0);
-            }
-            sift_down(&mut self.heap, 0, &self.runs);
-            match self.heap.first() {
-                Some(&next) if self.runs[next].key() == self.key.as_slice() => {}
-                _ => return Ok(Some(newest)),
-            }
-        }
-    }
-}
-
-/// A sorted run being written to the scratch blob in blocks of whole records.
-#[derive(Default)]
-struct RunWriter {
-    /// The block being filled.
-    block: Vec<u8>,
-    /// Offset and length of each block written.
-    blocks: Vec<(u64, usize)>,
-}
-
 /// One bucket of a build: the records of the operations whose keys fall in a contiguous
 /// range of partitions, and those partitions.
 struct Bucket<R> {
-    /// Records not yet written to the scratch blob.
-    buf: Vec<u8>,
-    /// Offset and length of each run of records written to the scratch blob.
-    runs: Vec<(u64, usize)>,
+    /// The bucket's records, in the order decoders moved them in: a first block sized for the
+    /// bucket's expected share, then blocks of at least [BLOCK_BYTES] if it outgrows that. A record
+    /// can continue from one block into the next.
+    blocks: Vec<Vec<u8>>,
     /// The bucket's partitions, taken by the task that fills them.
     range: Option<R>,
 }
 
-/// The number of leading `runs` whose lengths total at most `limit` bytes, and at least one if
-/// there are any.
-const fn leading_runs(runs: &[(u64, usize)], limit: usize) -> usize {
-    let mut bytes = 0;
-    let mut count = 0;
-    while count < runs.len() && (count == 0 || bytes + runs[count].1 <= limit) {
-        bytes += runs[count].1;
-        count += 1;
-    }
-    count
-}
-
 /// The buckets of a build, shared by its tasks.
-struct Buckets<B, R> {
+struct Buckets<R> {
     layout: Layout,
     buckets: Vec<Mutex<Bucket<R>>>,
-    /// Bytes of records the buckets hold in memory, and of those a bucket is writing to the
-    /// scratch blob.
-    held: AtomicU64,
-    /// Bytes of records the buckets hold in memory before they start writing theirs to the
-    /// scratch blob. A build that never holds more creates no blob. The records are counted as
-    /// they arrive, so the bound holds whatever size the keys are. A larger buffer trades memory
-    /// for scratch I/O: in benchmarks on a fast disk, a build that held every record in memory
-    /// was 6% faster and used 56 GiB more.
-    record_buffer: u64,
     /// Sets of empty staging buffers, one buffer per bucket, that decoders pass between them.
     spare: Mutex<Vec<Vec<Vec<u8>>>>,
-
-    /// The partition of the scratch blob.
-    scratch: String,
-    /// The scratch blob, opened by the first write to it. Storage allows one open handle to a
-    /// blob, so the lock is held while it opens. The blob is never synced, so it must stay open
-    /// until its records are read back.
-    blob: AsyncMutex<Option<Arc<B>>>,
-    /// The scratch blob's next free offset.
-    end: AtomicU64,
 }
 
-impl<B: Blob, R> Buckets<B, R> {
-    /// Write `records` to the scratch blob and return their offset and length.
-    async fn write(
-        &self,
-        context: &impl Storage<Blob = B>,
-        records: impl Into<Bytes> + Send,
-    ) -> Result<(u64, usize), RuntimeError> {
-        let records = records.into();
-        let blob = {
-            let mut opened = self.blob.lock().await;
-            match &*opened {
-                Some(blob) => blob.clone(),
-                None => {
-                    let (blob, _) = context.open(&self.scratch, SCRATCH_BLOB).await?;
-                    opened.insert(Arc::new(blob)).clone()
-                }
-            }
-        };
-        let len = records.len();
-        let offset = self.end.fetch_add(len as u64, Ordering::Relaxed);
-        blob.write_at(offset, records, WriteOptions::DONT_CACHE)
-            .await?;
-        Ok((offset, len))
-    }
-
-    /// Append the records of `runs` to `data`, in whatever order their reads finish.
-    async fn read(&self, runs: &[(u64, usize)], data: &mut Vec<u8>) -> Result<(), RuntimeError> {
-        let blob = self.blob.lock().await.clone().expect("runs were written");
-        let mut rest = runs;
-        while !rest.is_empty() {
-            let (batch, later) = rest.split_at(leading_runs(rest, READ_BYTES));
-            rest = later;
-            let reads = blob.read_many(batch, ReadOptions::DONT_CACHE);
-            pin_mut!(reads);
-            while let Some(read) = reads.next().await {
-                let (_, run) = read?;
-                data.put(run);
-            }
-        }
-        Ok(())
-    }
-
+impl<R> Buckets<R> {
     /// Take a set of empty staging buffers, one per bucket.
     fn stage(&self) -> Vec<Vec<u8>> {
         let spare = self.spare.lock().pop();
@@ -618,181 +305,45 @@ impl<B: Blob, R> Buckets<B, R> {
         self.spare.lock().push(staged);
     }
 
-    /// Move the records in `staged` into `bucket`, leaving `staged` empty. Once the build holds
-    /// more records in memory than its record buffer allows, a bucket that has collected enough
-    /// of them writes them to the scratch blob.
-    async fn append(
-        &self,
-        context: &impl Storage<Blob = B>,
-        bucket: usize,
-        staged: &mut Vec<u8>,
-    ) -> Result<(), RuntimeError> {
-        let records = {
-            let mut bucket = self.buckets[bucket].lock();
-            bucket.buf.extend_from_slice(staged);
-            let added = staged.len() as u64;
-            staged.clear();
-            let held = self.held.fetch_add(added, Ordering::Relaxed) + added;
-            if held <= self.record_buffer || bucket.buf.len() < SPILL_BYTES {
-                return Ok(());
-            }
-            core::mem::replace(
-                &mut bucket.buf,
-                Vec::with_capacity(SPILL_BYTES + STAGE_BYTES),
-            )
-        };
-
-        // The records are written a piece at a time, so a bucket that is sorted in pieces reads
-        // each run back whole. They count as held until they are written, so buckets go on
-        // writing while memory holds more than the record buffer allows. Buckets are read back
-        // only after every decoder is done, so a run can be recorded once its write completes.
-        let records = Bytes::from(records);
-        for piece in self.layout.pieces(&records, PIECE_BYTES) {
-            let run = self.write(context, records.slice(piece)).await?;
-            self.held.fetch_sub(run.1 as u64, Ordering::Relaxed);
-            self.buckets[bucket].lock().runs.push(run);
+    /// Move the records in `staged` into `bucket`, leaving `staged` empty. They fill the room left
+    /// in the bucket's last block and start a new block with the rest.
+    fn append(&self, bucket: usize, staged: &mut Vec<u8>) {
+        let mut bucket = self.buckets[bucket].lock();
+        let mut rest = staged.as_slice();
+        if let Some(block) = bucket.blocks.last_mut() {
+            let (fits, more) = rest.split_at(rest.len().min(block.capacity() - block.len()));
+            block.extend_from_slice(fits);
+            rest = more;
         }
-        Ok(())
+        if !rest.is_empty() {
+            let mut block = Vec::with_capacity(BLOCK_BYTES.max(rest.len()));
+            block.extend_from_slice(rest);
+            bucket.blocks.push(block);
+        }
+        staged.clear();
     }
 
-    /// Take `bucket`'s partitions, the records it holds in memory and its runs in the scratch
-    /// blob. A bucket can be taken once.
-    fn take(&self, bucket: usize) -> (R, Vec<u8>, Vec<(u64, usize)>) {
+    /// Take `bucket`'s partitions and the blocks of its records. A bucket can be taken once.
+    fn take(&self, bucket: usize) -> (R, Vec<Vec<u8>>) {
         let mut bucket = self.buckets[bucket].lock();
         (
             bucket.range.take().expect("bucket taken twice"),
-            core::mem::take(&mut bucket.buf),
-            core::mem::take(&mut bucket.runs),
+            core::mem::take(&mut bucket.blocks),
         )
     }
+}
 
-    /// Append the record of an operation on `key` to `run`, writing a block that has filled.
-    async fn push(
-        &self,
-        context: &impl Storage<Blob = B>,
-        run: &mut RunWriter,
-        key: &[u8],
-        tagged: Tagged,
-    ) -> Result<(), RuntimeError> {
-        self.layout.encode(&mut run.block, key, tagged);
-        if run.block.len() >= SPILL_BYTES {
-            let full = core::mem::replace(
-                &mut run.block,
-                Vec::with_capacity(SPILL_BYTES + STAGE_BYTES),
-            );
-            run.blocks.push(self.write(context, full).await?);
-        }
-        Ok(())
+/// The records of `blocks`, back to back. Each block is released once it is copied, so the records
+/// are never held twice.
+fn join(mut blocks: Vec<Vec<u8>>) -> Vec<u8> {
+    if blocks.len() <= 1 {
+        return blocks.pop().unwrap_or_default();
     }
-
-    /// Write what `run` still holds and return the run for reading.
-    async fn finish(
-        &self,
-        context: &impl Storage<Blob = B>,
-        run: RunWriter,
-    ) -> Result<Run, RuntimeError> {
-        let RunWriter { block, mut blocks } = run;
-        if !block.is_empty() {
-            blocks.push(self.write(context, block).await?);
-        }
-        Ok(Run::new(blocks))
+    let mut records = Vec::with_capacity(blocks.iter().map(Vec::len).sum());
+    for block in blocks {
+        records.extend_from_slice(&block);
     }
-
-    /// Insert the keys that survive a bucket into `index`, where `buf` and `runs` hold the
-    /// bucket's records and `runs` hold too many to read back at once. Calls `activate` with each
-    /// survivor's offset from the floor and returns their number.
-    ///
-    /// The records are sorted a piece at a time. Each piece keeps the newest record of each of
-    /// its keys and returns to the scratch blob as a sorted run. Merging runs brings every
-    /// key's remaining records together, oldest first. At most [MERGE_RUNS] runs are merged at
-    /// a time, into a longer run while more remain, so memory holds that many blocks however
-    /// many records the bucket has.
-    async fn merge<F>(
-        &self,
-        context: &impl Storage<Blob = B>,
-        index: &mut R,
-        buf: Vec<u8>,
-        runs: Vec<(u64, usize)>,
-        mut activate: impl FnMut(u64) + Send,
-    ) -> Result<usize, RuntimeError>
-    where
-        F: Family,
-        R: PartitionRange<Value = Location<F>> + Send,
-    {
-        let layout = self.layout;
-        let mut sorted = VecDeque::new();
-        let mut unsorted = runs.as_slice();
-        let mut buf = Some(buf);
-        while buf.is_some() {
-            // A piece is as many runs as fit, and at least one. The last piece starts from the
-            // records still in memory, so it is sized once for both.
-            let (piece, rest) = unsorted.split_at(leading_runs(unsorted, PIECE_BYTES));
-            unsorted = rest;
-            let mut data = if unsorted.is_empty() {
-                buf.take().expect("records in memory join once")
-            } else {
-                Vec::new()
-            };
-            data.reserve_exact(piece.iter().map(|(_, len)| len).sum());
-            self.read(piece, &mut data).await?;
-            let mut run = RunWriter::default();
-            for record in sort_records(&data, layout) {
-                self.push(context, &mut run, record.key(&data, layout), record.tagged)
-                    .await?;
-            }
-            sorted.push_back(self.finish(context, run).await?);
-        }
-        let blob = self.blob.lock().await.clone().expect("runs were written");
-        let blob = &*blob;
-
-        // Merge the oldest runs into one longer run until few enough remain to merge at once.
-        // A merged run keeps deletes, which still decide against records in other runs.
-        while sorted.len() > MERGE_RUNS {
-            let mut merge = Merge::new(blob, layout, sorted.drain(..MERGE_RUNS).collect()).await?;
-            let mut run = RunWriter::default();
-            while let Some(tagged) = merge.next(blob, layout).await? {
-                self.push(context, &mut run, &merge.key, tagged).await?;
-            }
-            sorted.push_back(self.finish(context, run).await?);
-        }
-
-        // The survivors of one partition that are waiting to be loaded: their keys back to back,
-        // and each one's place among the keys with its offset from the floor.
-        let mut partition = 0;
-        let mut keys = Vec::new();
-        let mut entries: Vec<(usize, usize, u64)> = Vec::new();
-        let mut load = |keys: &mut Vec<u8>, entries: &mut Vec<(usize, usize, u64)>| {
-            index.load(entries.iter().map(|&(at, len, offset)| {
-                (&keys[at..at + len], Location::new(layout.floor + offset))
-            }));
-            keys.clear();
-            entries.clear();
-        };
-        let mut merge = Merge::new(blob, layout, sorted.into()).await?;
-        let mut survivors = 0;
-        while let Some(tagged) = merge.next(blob, layout).await? {
-            if tagged.is_delete() {
-                continue;
-            }
-            let of = (layout.partition_of)(&merge.key);
-            if !entries.is_empty()
-                && (of != partition
-                    || entries.len() >= LOAD_KEYS
-                    || keys.len() + merge.key.len() > LOAD_BYTES)
-            {
-                load(&mut keys, &mut entries);
-            }
-            partition = of;
-            entries.push((keys.len(), merge.key.len(), tagged.offset()));
-            keys.extend_from_slice(&merge.key);
-            activate(tagged.offset());
-            survivors += 1;
-        }
-        if !entries.is_empty() {
-            load(&mut keys, &mut entries);
-        }
-        Ok(survivors)
-    }
+    records
 }
 
 /// What a build's decoder does with each operation of its chunk besides routing it.
@@ -914,17 +465,15 @@ impl<F: Family, H: MerkleHasher<F> + 'static, Item: Encode> Scan<F, Item> for Le
 /// Replay `chunk` of the log, appending the record of every keyed operation at or after the floor
 /// to the bucket that owns its key. `visitor` sees every replayed operation, including those
 /// before the floor.
-async fn route<F, E, C, R, V>(
-    context: &E,
+async fn route<F, C, R, V>(
     log: &C,
     chunk: Range<u64>,
     init_buffer: NonZeroUsize,
-    buckets: &Buckets<E::Blob, R>,
+    buckets: &Buckets<R>,
     visitor: &mut V,
 ) -> Result<(), Error<F>>
 where
     F: Family,
-    E: Storage,
     C: Contiguous<Item: Operation<F>>,
     R: Send,
     V: ChunkVisitor<F, C::Item>,
@@ -954,13 +503,13 @@ where
             let staged = &mut staged[bucket];
             layout.encode(staged, key, layout.tag(loc, op.is_delete()));
             if staged.len() >= STAGE_BYTES {
-                buckets.append(context, bucket, staged).await?;
+                buckets.append(bucket, staged);
             }
         }
     }
     for (bucket, staged) in staged.iter_mut().enumerate() {
         if !staged.is_empty() {
-            buckets.append(context, bucket, staged).await?;
+            buckets.append(bucket, staged);
         }
     }
     buckets.unstage(staged);
@@ -1022,7 +571,7 @@ async fn route_chunks<F, E, C, R, S>(
     end: u64,
     tasks: usize,
     init_buffer: NonZeroUsize,
-    buckets: &Arc<Buckets<E::Blob, R>>,
+    buckets: &Arc<Buckets<R>>,
 ) -> Result<bool, Error<F>>
 where
     F: Family,
@@ -1037,7 +586,7 @@ where
     if decoders <= 1 {
         for chunk in chunks {
             let mut visitor = scan.visitor(chunk.clone());
-            route(context, &**log, chunk, init_buffer, buckets, &mut visitor).await?;
+            route(&**log, chunk, init_buffer, buckets, &mut visitor).await?;
             if !scan.send(visitor.finish()?).await {
                 return Ok(false);
             }
@@ -1054,39 +603,39 @@ where
     let mut running = Tasks(FuturesUnordered::new());
     let mut waiting = BTreeMap::new();
     let (mut started, mut passed) = (0, 0);
-    let routed =
-        async {
-            loop {
-                while running.0.len() < decoders && started - passed < window {
-                    let Some((index, chunk)) = chunks.next() else {
-                        break;
-                    };
-                    let mut visitor = scan.visitor(chunk.clone());
-                    let (log, buckets) = (log.clone(), buckets.clone());
-                    let decoder = context.child("index_decoder").dedicated().spawn(
-                        move |context| async move {
-                            route(&context, &*log, chunk, init_buffer, &buckets, &mut visitor)
-                                .await?;
-                            Ok::<_, Error<F>>((index, visitor.finish()?))
-                        },
-                    );
-                    running.0.push(decoder);
-                    started += 1;
-                }
-                let Some(output) = running.0.next().await else {
-                    return Ok(true);
+    let routed = async {
+        loop {
+            while running.0.len() < decoders && started - passed < window {
+                let Some((index, chunk)) = chunks.next() else {
+                    break;
                 };
-                let (index, output) = output??;
-                waiting.insert(index, output);
-                while let Some(output) = waiting.remove(&passed) {
-                    if !scan.send(output).await {
-                        return Ok(false);
-                    }
-                    passed += 1;
+                let mut visitor = scan.visitor(chunk.clone());
+                let (log, buckets) = (log.clone(), buckets.clone());
+                let decoder =
+                    context
+                        .child("index_decoder")
+                        .dedicated()
+                        .spawn(move |_| async move {
+                            route(&*log, chunk, init_buffer, &buckets, &mut visitor).await?;
+                            Ok::<_, Error<F>>((index, visitor.finish()?))
+                        });
+                running.0.push(decoder);
+                started += 1;
+            }
+            let Some(output) = running.0.next().await else {
+                return Ok(true);
+            };
+            let (index, output) = output??;
+            waiting.insert(index, output);
+            while let Some(output) = waiting.remove(&passed) {
+                if !scan.send(output).await {
+                    return Ok(false);
                 }
+                passed += 1;
             }
         }
-        .await;
+    }
+    .await;
 
     // Decoders are still running if one failed or the scan stopped the build. Abort them, and
     // wait for each to end so that none outlives the build.
@@ -1097,86 +646,27 @@ where
 /// Sort buckets claimed from `next` and insert their surviving keys, until no bucket is left.
 /// Sets the activity bit of every survivor in `active`, which is indexed from the floor. Returns
 /// the filled partitions and the number of keys in them.
-async fn sort_and_load<F, E, R>(
-    context: &E,
-    buckets: &Buckets<E::Blob, R>,
-    next: &AtomicUsize,
-    active: &Atomic,
-) -> Result<(Vec<R>, usize), Error<F>>
+fn sort_and_load<F, R>(buckets: &Buckets<R>, next: &AtomicUsize, active: &Atomic) -> (Vec<R>, usize)
 where
     F: Family,
-    E: Storage,
-    R: PartitionRange<Value = Location<F>> + Send,
+    R: PartitionRange<Value = Location<F>>,
 {
     let mut filled = Vec::new();
     let mut active_keys = 0;
     loop {
         let bucket = next.fetch_add(1, Ordering::Relaxed);
         if bucket >= buckets.buckets.len() {
-            return Ok((filled, active_keys));
+            return (filled, active_keys);
         }
-        let (mut range, buf, runs) = buckets.take(bucket);
 
-        // The records a bucket keeps in the scratch blob can exceed what a narrow address space
-        // counts, and such a bucket is merged, so they are counted in 64 bits. The records it
-        // still holds in memory are sorted where they are, so they do not count against
-        // [MERGE_BYTES].
-        let stored: u64 = runs.iter().map(|&(_, len)| len as u64).sum();
-        let activate = |offset| active.set(offset);
-        active_keys += if runs.is_empty() {
-            load_bucket::<F, _>(&mut range, &buf, buckets.layout, activate)
-        } else if stored <= MERGE_BYTES as u64 {
-            let mut data = buf;
-            data.reserve_exact(stored as usize);
-            buckets.read(&runs, &mut data).await?;
-            load_bucket::<F, _>(&mut range, &data, buckets.layout, activate)
-        } else {
-            buckets
-                .merge::<F>(context, &mut range, buf, runs, activate)
-                .await?
-        };
+        // The bucket's records are joined to be sorted, and released once its keys are loaded.
+        let (mut range, blocks) = buckets.take(bucket);
+        let records = join(blocks);
+        active_keys += load_bucket::<F, _>(&mut range, &records, buckets.layout, |offset| {
+            active.set(offset)
+        });
         filled.push(range);
     }
-}
-
-/// Remove a build's blob from the `scratch` partition, and the partition with it unless
-/// something else is kept there. Neither has to exist, and storage is left untouched if neither
-/// does.
-async fn remove_scratch(context: &impl Storage, scratch: &str) -> Result<(), RuntimeError> {
-    let blobs = match context.scan(scratch).await {
-        Ok(blobs) => blobs,
-        Err(RuntimeError::PartitionMissing(_)) => return Ok(()),
-        Err(err) => return Err(err),
-    };
-    let ours = blobs.iter().any(|blob| blob == SCRATCH_BLOB);
-    if ours {
-        context.remove(scratch, Some(SCRATCH_BLOB)).await?;
-    }
-    if blobs.len() == usize::from(ours) {
-        match context.remove(scratch, None).await {
-            Ok(()) | Err(RuntimeError::PartitionMissing(_)) => {}
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(())
-}
-
-/// Drop a build's `buckets`, which closes its scratch blob, and remove the blob if the build
-/// wrote one. Every task that shared the buckets must have ended.
-async fn close_scratch<B, R>(
-    context: &impl Storage,
-    buckets: Arc<Buckets<B, R>>,
-    scratch: &str,
-) -> Result<(), RuntimeError> {
-    let spilled = Arc::into_inner(buckets)
-        .expect("tasks were joined")
-        .blob
-        .into_inner()
-        .is_some();
-    if spilled {
-        remove_scratch(context, scratch).await?;
-    }
-    Ok(())
 }
 
 /// Build `index` from `log` in two phases, each on up to `init_concurrency` tasks.
@@ -1188,9 +678,9 @@ async fn close_scratch<B, R>(
 /// task. The order operations arrive in does not matter, because a key's operations are
 /// compared directly.
 ///
-/// Once a build holds more than `init_record_buffer` bytes of records, a bucket that has collected
-/// [SPILL_BYTES] of them writes them to a blob of the `scratch` partition. Returns the number
-/// of active keys and the activity bitmap (see [Rebuild::build_index]).
+/// Every record stays in memory until its bucket is sorted, so a build holds about one record
+/// (see [Layout]) per keyed operation above the floor. Returns the number of active keys and the
+/// activity bitmap (see [Rebuild::build_index]).
 ///
 /// `scan` chooses the chunks of the first phase and sees each one's operations (see [Scan]). If
 /// it stops the build, nothing is sorted and the result is unspecified.
@@ -1202,8 +692,6 @@ async fn build<F, E, C, I, S>(
     log: &Arc<C>,
     init_concurrency: NonZeroUsize,
     init_buffer: NonZeroUsize,
-    init_record_buffer: NonZeroUsize,
-    scratch: &str,
     scan: S,
 ) -> Result<(usize, BitMap), Error<F>>
 where
@@ -1223,8 +711,7 @@ where
     let loc_bytes = (u64::BITS - ops.leading_zeros() + 1).div_ceil(8) as usize;
 
     // The bytes of records to expect, taking a key to be as large as its type. Keys of variable
-    // length can be larger, which makes buckets larger than planned. A bucket that outgrows
-    // [MERGE_BYTES] is merged, so the estimate affects speed and not what memory holds.
+    // length can be larger, which makes buckets larger than planned.
     let record_bytes = 1 + loc_bytes + core::mem::size_of::<<C::Item as Operation<F>>::Key>();
     let bytes = ops.saturating_mul(record_bytes as u64);
 
@@ -1238,14 +725,13 @@ where
     let per_bucket = partitions.div_ceil(buckets);
     let buckets = partitions.div_ceil(per_bucket);
 
-    // A bucket's buffer is sized up front for its share of the records the record buffer lets the
-    // build hold, so it is not copied to a larger one as it fills while its bucket is locked.
-    let in_memory = bytes.min(init_record_buffer.get() as u64);
-    let reserve =
-        |count: usize| (u128::from(in_memory) * count as u128 / partitions as u128) as usize;
+    // A bucket's first block is sized for its share of the records, plus a sixteenth for shares
+    // that vary a little. Room a block never fills is never touched.
+    let first_block = |count: usize| {
+        let share = u128::from(bytes) * count as u128 / partitions as u128;
+        (share + share / 16) as usize
+    };
 
-    // Records left by an interrupted build are never read.
-    remove_scratch(&context, scratch).await?;
     let shared = Arc::new(Buckets {
         layout: Layout {
             partition_of: I::partition_of,
@@ -1259,80 +745,62 @@ where
                 let lo = bucket * per_bucket;
                 let count = per_bucket.min(partitions - lo);
                 Mutex::new(Bucket {
-                    buf: Vec::with_capacity(reserve(count)),
-                    runs: Vec::new(),
+                    blocks: vec![Vec::with_capacity(first_block(count))],
                     range: Some(index.new_range(lo, count)),
                 })
             })
             .collect(),
-        held: AtomicU64::new(0),
-        record_buffer: init_record_buffer.get() as u64,
         spare: Mutex::new(Vec::new()),
-        scratch: scratch.to_string(),
-        blob: AsyncMutex::new(None),
-        end: AtomicU64::new(0),
     });
 
-    // Run the steps that can fail together, so that the build's records are removed however it
-    // ends.
-    let sorted = async {
-        // Fill the buckets. The scan has seen every chunk once this returns, so it is released
-        // before the buckets are sorted.
-        let routed = route_chunks(
-            &context,
-            log,
-            &scan,
-            floor,
-            end,
-            tasks,
-            init_buffer,
-            &shared,
-        )
-        .await?;
-        drop(scan);
-        if !routed {
-            return Ok(None);
-        }
-
-        // All sorters share one atomic bitmap to track the activity bits. Keys are partitioned
-        // across buckets, so every bit has a single writer.
-        let active = Arc::new(Atomic::zeroes(ops));
-        let sorters = tasks.min(buckets);
-        let next = Arc::new(AtomicUsize::new(0));
-        let filled = if sorters <= 1 {
-            vec![sort_and_load::<F, _, _>(&context, &shared, &next, &active).await?]
-        } else {
-            // A sorter fills the partitions of the buckets it claims, so the order the sorters
-            // finish in does not matter.
-            let running = Tasks(FuturesUnordered::new());
-            for sorter in 0..sorters {
-                let next = next.clone();
-                let shared = shared.clone();
-                let active = active.clone();
-                let handle = context
-                    .child("index_sorter")
-                    .with_attribute("sorter", sorter)
-                    .dedicated()
-                    .spawn(move |context| async move {
-                        sort_and_load::<F, _, _>(&context, &shared, &next, &active).await
-                    });
-                running.0.push(handle);
-            }
-            running.join().await?
-        };
-        Ok::<_, Error<F>>(Some((filled, active)))
-    }
-    .await;
-
-    // Every task has ended whether or not the build failed, so the joins reclaimed exclusive
-    // ownership of the buckets and the bitmap. A build that failed returns its own error over
-    // one from removing its records.
-    let closed = close_scratch(&context, shared, scratch).await;
-    let sorted = sorted?;
-    closed?;
-    let Some((filled, active)) = sorted else {
+    // Fill the buckets. The scan has seen every chunk once this returns, so it is released before
+    // the buckets are sorted.
+    let routed = route_chunks(
+        &context,
+        log,
+        &scan,
+        floor,
+        end,
+        tasks,
+        init_buffer,
+        &shared,
+    )
+    .await?;
+    drop(scan);
+    if !routed {
         // The scan reports why it stopped the build, and its caller discards the result.
         return Ok((0, BitMap::new()));
+    }
+
+    // Every decoder has ended, so their staging buffers are empty and are released before the
+    // buckets are sorted.
+    shared.spare.lock().clear();
+
+    // All sorters share one atomic bitmap to track the activity bits. Keys are partitioned
+    // across buckets, so every bit has a single writer.
+    let active = Arc::new(Atomic::zeroes(ops));
+    let sorters = tasks.min(buckets);
+    let next = Arc::new(AtomicUsize::new(0));
+    let filled = if sorters <= 1 {
+        vec![sort_and_load::<F, _>(&shared, &next, &active)]
+    } else {
+        // A sorter fills the partitions of the buckets it claims, so the order the sorters
+        // finish in does not matter.
+        let running = Tasks(FuturesUnordered::new());
+        for sorter in 0..sorters {
+            let next = next.clone();
+            let shared = shared.clone();
+            let active = active.clone();
+            let handle = context
+                .child("index_sorter")
+                .with_attribute("sorter", sorter)
+                .dedicated()
+                .spawn(move |_| async move {
+                    Ok::<_, Error<F>>(sort_and_load::<F, _>(&shared, &next, &active))
+                });
+            running.0.push(handle);
+        }
+        running.join().await?
     };
     let mut active = Arc::into_inner(active)
         .expect("tasks were joined")
@@ -1375,10 +843,7 @@ pub(super) trait Rebuild<F: Family>: Index<Value = Location<F>> + Sized {
     /// replayed location, in location order: a location's bit is set iff it holds the current
     /// operation of an active key or is the last commit.
     ///
-    /// `init_buffer` sizes the replay read buffer (in bytes). `scratch` names a partition the
-    /// build may keep temporary data in, which it removes before returning, including on error.
-    /// It starts writing records there once it holds more than `init_record_buffer` bytes of them
-    /// in memory.
+    /// `init_buffer` sizes the replay read buffer (in bytes).
     #[allow(clippy::too_many_arguments)]
     fn build_index<E, C>(
         &mut self,
@@ -1387,8 +852,6 @@ pub(super) trait Rebuild<F: Family>: Index<Value = Location<F>> + Sized {
         log: &Arc<C>,
         init_concurrency: NonZeroUsize,
         init_buffer: NonZeroUsize,
-        init_record_buffer: NonZeroUsize,
-        scratch: &str,
     ) -> impl Future<Output = Result<(usize, BitMap), Error<F>>> + Send
     where
         E: Spawner + crate::Context,
@@ -1405,8 +868,6 @@ pub(super) trait Rebuild<F: Family>: Index<Value = Location<F>> + Sized {
         log: &Arc<C>,
         init_concurrency: NonZeroUsize,
         init_buffer: NonZeroUsize,
-        init_record_buffer: NonZeroUsize,
-        scratch: &str,
         leaves: LeafSink<F, H>,
     ) -> impl Future<Output = Result<(usize, BitMap), Error<F>>> + Send
     where
@@ -1434,8 +895,6 @@ impl<F: Family, I: Partitioned<Value = Location<F>>> Rebuild<F> for I {
         log: &Arc<C>,
         init_concurrency: NonZeroUsize,
         init_buffer: NonZeroUsize,
-        init_record_buffer: NonZeroUsize,
-        scratch: &str,
     ) -> Result<(usize, BitMap), Error<F>>
     where
         E: Spawner + crate::Context,
@@ -1448,8 +907,6 @@ impl<F: Family, I: Partitioned<Value = Location<F>>> Rebuild<F> for I {
             log,
             init_concurrency,
             init_buffer,
-            init_record_buffer,
-            scratch,
             IndexOnly,
         )
         .await
@@ -1462,8 +919,6 @@ impl<F: Family, I: Partitioned<Value = Location<F>>> Rebuild<F> for I {
         log: &Arc<C>,
         init_concurrency: NonZeroUsize,
         init_buffer: NonZeroUsize,
-        init_record_buffer: NonZeroUsize,
-        scratch: &str,
         leaves: LeafSink<F, H>,
     ) -> Result<(usize, BitMap), Error<F>>
     where
@@ -1478,8 +933,6 @@ impl<F: Family, I: Partitioned<Value = Location<F>>> Rebuild<F> for I {
             log,
             init_concurrency,
             init_buffer,
-            init_record_buffer,
-            scratch,
             leaves,
         )
         .await
@@ -1497,9 +950,9 @@ mod tests {
         translator::{EightCap, OneCap},
     };
     use commonware_runtime::{
-        BlobVersion, Clock as _, Runner as _, Supervisor as _, deterministic, reschedule,
+        Clock as _, Error as RuntimeError, Runner as _, Supervisor as _, deterministic, reschedule,
     };
-    use commonware_utils::{NZUsize, TestRng, probability, test_rng};
+    use commonware_utils::{NZUsize, TestRng, test_rng};
     use core::{ops::Range, time::Duration};
     use futures::{
         Stream,
@@ -1508,9 +961,6 @@ mod tests {
     };
     use rand::RngExt as _;
     use std::collections::HashMap;
-
-    /// A record buffer small enough that ordinary logs write records to scratch.
-    const RECORD_BUFFER: NonZeroUsize = NZUsize!(1024);
 
     /// An operation of a log held in memory.
     #[derive(Clone)]
@@ -1708,32 +1158,16 @@ mod tests {
         Log,
     }
 
-    /// [check_build_with] the [RECORD_BUFFER].
+    /// Build `index` from `log`, starting at `floor`, on `tasks` tasks, and check the index, the
+    /// active-key count and the activity bitmap against the operations applied in order. A build
+    /// that replays the whole log must also pass every chunk on once, in order.
     async fn check_build<I>(
-        context: deterministic::Context,
-        index: I,
-        log: Vec<TestOp>,
-        floor: u64,
-        tasks: usize,
-        replay: Replay,
-    ) where
-        I: Partitioned + Index<Value = Location<mmr::Family>>,
-    {
-        check_build_with(context, index, log, floor, tasks, replay, RECORD_BUFFER).await;
-    }
-
-    /// Build `index` from `log`, starting at `floor`, on `tasks` tasks that hold up to
-    /// `record_buffer` bytes of records in memory, and check the index, the active-key count and
-    /// the activity bitmap against the operations applied in order. A build that replays the
-    /// whole log must also pass every chunk on once, in order.
-    async fn check_build_with<I>(
         context: deterministic::Context,
         mut index: I,
         log: Vec<TestOp>,
         floor: u64,
         tasks: usize,
         replay: Replay,
-        record_buffer: NonZeroUsize,
     ) where
         I: Partitioned + Index<Value = Location<mmr::Family>>,
     {
@@ -1757,18 +1191,7 @@ mod tests {
         let (active_keys, active) = match replay {
             Replay::Floor => {
                 let scan = IndexOnly;
-                build(
-                    &mut index,
-                    build_context,
-                    start,
-                    &log,
-                    tasks,
-                    buffer,
-                    record_buffer,
-                    "scratch",
-                    scan,
-                )
-                .await
+                build(&mut index, build_context, start, &log, tasks, buffer, scan).await
             }
             Replay::Log => {
                 let scan = Recorder {
@@ -1776,18 +1199,7 @@ mod tests {
                     passed: passed.clone(),
                     limit: usize::MAX,
                 };
-                build(
-                    &mut index,
-                    build_context,
-                    start,
-                    &log,
-                    tasks,
-                    buffer,
-                    record_buffer,
-                    "scratch",
-                    scan,
-                )
-                .await
+                build(&mut index, build_context, start, &log, tasks, buffer, scan).await
             }
         }
         .unwrap();
@@ -1801,10 +1213,6 @@ mod tests {
             assert_eq!(next, end);
         }
         assert_eq!(Arc::strong_count(&log), 1);
-        assert!(matches!(
-            context.scan("scratch").await,
-            Err(RuntimeError::PartitionMissing(_))
-        ));
         assert_eq!(active_keys, expected.len());
         assert_eq!(index.items(), expected.len());
         for (key, loc) in &expected {
@@ -1909,7 +1317,7 @@ mod tests {
     #[test]
     fn test_build_crowded_keys() {
         // Every key shares its first three bytes, so one bucket receives all of the records and
-        // is sorted in pieces.
+        // is sorted at once.
         check_builds(test_log(4000, |rng| {
             let mut key = vec![7u8; 32];
             key[3..5].copy_from_slice(&rng.random_range(0u16..1500).to_be_bytes());
@@ -1926,8 +1334,8 @@ mod tests {
     #[test]
     fn test_build_key_lengths() {
         // Keys from empty to longer than a one-byte length holds, many of them prefixes of
-        // others. Half crowd into a few partitions, whose bucket is sorted in pieces. The rest
-        // are short and spread over every partition.
+        // others. Half crowd into a few partitions, which one bucket holds. The rest are short and
+        // spread over every partition.
         check_builds(test_log(3000, |rng| {
             if rng.random_range(0..2) == 0 {
                 return vec![rng.random(); rng.random_range(0..10)];
@@ -1942,396 +1350,47 @@ mod tests {
     }
 
     #[test]
-    fn test_build_removes_leftover_scratch() {
-        // A build that was interrupted leaves its scratch blob behind. The next build must not
-        // read it and must remove it.
-        deterministic::Runner::default().start(|context| async move {
-            let (blob, _) = context.open("scratch", SCRATCH_BLOB).await.unwrap();
-            blob.write_at(0, vec![0xFF; 4096], WriteOptions::default())
-                .await
-                .unwrap();
-            blob.sync().await.unwrap();
-            drop(blob);
-            for (case, ops) in [10, 4000].into_iter().enumerate() {
-                let context = context.child("run").with_attribute("case", case);
-                check_build(
-                    context.child("build"),
-                    partitioned::unordered::Index::<_, _, 1>::new(context.child("index"), EightCap),
-                    test_log(ops, |rng| vec![rng.random(); 32]),
-                    0,
-                    3,
-                    Replay::Floor,
-                )
-                .await;
-            }
-        });
-    }
-
-    /// A storage whose opens yield once before they run, so that two tasks can both be opening
-    /// a blob at the same time.
-    struct SlowOpen(deterministic::Context);
-
-    impl Storage for SlowOpen {
-        type Blob = <deterministic::Context as Storage>::Blob;
-
-        async fn open_versioned(
-            &self,
-            partition: &str,
-            name: &[u8],
-            versions: core::ops::RangeInclusive<BlobVersion>,
-        ) -> Result<(Self::Blob, u64, BlobVersion), RuntimeError> {
-            reschedule().await;
-            self.0.open_versioned(partition, name, versions).await
-        }
-
-        async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), RuntimeError> {
-            self.0.remove(partition, name).await
-        }
-
-        async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, RuntimeError> {
-            self.0.scan(partition).await
-        }
-    }
-
-    #[test]
-    fn test_build_opens_scratch_once() {
-        // Tasks whose first writes to scratch overlap must end up sharing one handle to the
-        // blob, which storage allows to be open only once.
-        deterministic::Runner::default().start(|context| async move {
-            let storage = SlowOpen(context.child("storage"));
-            let buckets = Buckets::<_, ()> {
-                layout: Layout {
-                    partition_of: |_| 0,
-                    per_bucket: 1,
-                    floor: 0,
-                    loc_bytes: 1,
-                    record_bytes: 1,
-                },
-                buckets: Vec::new(),
-                held: AtomicU64::new(0),
-                record_buffer: 0,
-                spare: Default::default(),
-                scratch: "scratch".to_string(),
-                blob: Default::default(),
-                end: AtomicU64::new(0),
-            };
-            let (first, second) = futures::join!(
-                buckets.write(&storage, vec![1; 100]),
-                buckets.write(&storage, vec![2; 100]),
-            );
-            let runs = [first.unwrap(), second.unwrap()];
-            assert_ne!(runs[0].0, runs[1].0);
-            let mut data = Vec::new();
-            buckets.read(&runs, &mut data).await.unwrap();
-            data.sort_unstable();
-            assert_eq!(data, [vec![1; 100], vec![2; 100]].concat());
-        });
-    }
-
-    #[test]
-    fn test_build_spills_long_keys() {
-        // Few operations on keys much longer than their type suggests. The build must count the
-        // records it actually holds, so it has to write these to scratch, which a build that
-        // cannot write shows by failing.
-        deterministic::Runner::default().start(|context| async move {
-            let log = test_log(20, |rng| vec![rng.random(); 500]);
-            for faulty in [false, true] {
-                let context = context.child("case").with_attribute("faulty", faulty);
-                if !faulty {
-                    check_build(
-                        context.child("build"),
-                        unordered::Index::new(context.child("index"), EightCap),
-                        log.clone(),
-                        0,
-                        1,
-                        Replay::Floor,
-                    )
-                    .await;
-                    continue;
-                }
-                context.storage_fault_config().write().write_rate =
-                    Some(deterministic::WriteConfig {
-                        failure_rate: probability!(1.0),
-                        retention_rate: probability!(0.0),
-                        mode: deterministic::PartialWriteMode::Prefix,
-                    });
-                let mut index = unordered::Index::new(context.child("index"), EightCap);
-                let result = build(
-                    &mut index,
-                    context.child("build"),
-                    Location::<mmr::Family>::new(0),
-                    &Arc::new(MemoryLog(log.clone())),
-                    NonZeroUsize::MIN,
-                    NZUsize!(1024),
-                    RECORD_BUFFER,
-                    "scratch",
-                    IndexOnly,
-                )
-                .await;
-                assert!(matches!(result, Err(Error::Runtime(_))));
-                context.storage_fault_config().write().write_rate = None;
-            }
-        });
-    }
-
-    #[test]
-    fn test_build_within_record_buffer_writes_no_scratch() {
-        // A build that cannot write to scratch succeeds only when its record buffer holds every
-        // record, because only then does it write nothing there.
-        deterministic::Runner::default().start(|context| async move {
-            let ops = test_log(4000, |rng| vec![rng.random(); 32]);
-            context.storage_fault_config().write().write_rate = Some(deterministic::WriteConfig {
-                failure_rate: probability!(1.0),
-                retention_rate: probability!(0.0),
-                mode: deterministic::PartialWriteMode::Prefix,
-            });
-            for (record_buffer, fits) in [(NZUsize!(1 << 20), true), (RECORD_BUFFER, false)] {
-                let context = context.child("case").with_attribute("fits", fits);
-                let mut index =
-                    partitioned::unordered::Index::<_, _, 1>::new(context.child("index"), EightCap);
-                let result = build(
-                    &mut index,
-                    context.child("build"),
-                    Location::<mmr::Family>::new(0),
-                    &Arc::new(MemoryLog(ops.clone())),
-                    NZUsize!(3),
-                    NZUsize!(1024),
-                    record_buffer,
-                    "scratch",
-                    IndexOnly,
-                )
-                .await;
-                if fits {
-                    let (active_keys, _) = result.unwrap();
-                    assert!(active_keys > 0);
-                    assert_eq!(index.items(), active_keys);
-                } else {
-                    assert!(matches!(result, Err(Error::Runtime(_))));
-                }
-                assert!(matches!(
-                    context.scan("scratch").await,
-                    Err(RuntimeError::PartitionMissing(_))
-                ));
-            }
-            context.storage_fault_config().write().write_rate = None;
-        });
-    }
-
-    #[test]
-    fn test_build_sorts_one_bucket_in_memory() {
-        // An unpartitioned index has one bucket, however many records the build replays. A build
-        // that holds them all in memory sorts them at once and writes nothing to scratch, which
-        // a build that cannot write shows by succeeding.
-        deterministic::Runner::default().start(|context| async move {
-            let ops = test_log(4000, |rng| vec![rng.random(); 32]);
-            context.storage_fault_config().write().write_rate = Some(deterministic::WriteConfig {
-                failure_rate: probability!(1.0),
-                retention_rate: probability!(0.0),
-                mode: deterministic::PartialWriteMode::Prefix,
-            });
-            let mut index = unordered::Index::new(context.child("index"), EightCap);
-            let (active_keys, _) = build(
-                &mut index,
-                context.child("build"),
-                Location::<mmr::Family>::new(0),
-                &Arc::new(MemoryLog(ops)),
-                NZUsize!(3),
-                NZUsize!(1024),
-                NZUsize!(1 << 20),
-                "scratch",
-                IndexOnly,
-            )
-            .await
-            .unwrap();
-            context.storage_fault_config().write().write_rate = None;
-            assert!(active_keys > 0);
-            assert_eq!(index.items(), active_keys);
-        });
-    }
-
-    #[test]
-    fn test_build_overflows_large_record_buffer() {
-        // One bucket that fills a record buffer larger than a piece writes it out as several
-        // runs and goes on. The build then sorts the runs in pieces, the last of them with the
-        // records still in memory.
-        deterministic::Runner::default().start(|context| async move {
-            for tasks in [1, 3] {
-                let context = context.child("case").with_attribute("tasks", tasks);
-                check_build_with(
-                    context.child("build"),
-                    unordered::Index::new(context.child("index"), EightCap),
-                    test_log(4000, |rng| vec![rng.random(); 32]),
-                    0,
-                    tasks,
-                    Replay::Floor,
-                    NZUsize!(10 * PIECE_BYTES),
-                )
-                .await;
-            }
-        });
-    }
-
-    /// One empty bucket of a build whose records go to the `scratch` partition once it holds more
-    /// than `record_buffer` bytes of them.
-    fn one_bucket<B, R>(layout: Layout, record_buffer: u64, range: Option<R>) -> Buckets<B, R> {
-        Buckets {
-            layout,
-            buckets: vec![Mutex::new(Bucket {
-                buf: Vec::new(),
-                runs: Vec::new(),
-                range,
-            })],
-            held: AtomicU64::new(0),
-            record_buffer,
-            spare: Default::default(),
-            scratch: "scratch".to_string(),
-            blob: Default::default(),
-            end: AtomicU64::new(0),
-        }
-    }
-
-    /// A layout that puts every key in one partition, and records of uneven sizes that fill
-    /// several pieces.
-    fn several_pieces() -> (Layout, Vec<u8>) {
-        let layout = Layout {
-            partition_of: |_| 0,
-            per_bucket: 1,
-            floor: 0,
-            loc_bytes: 2,
-            record_bytes: 24,
-        };
-        let mut rng = test_rng();
-        let mut records = Vec::new();
-        let mut loc = 0;
-        while records.len() <= 5 * PIECE_BYTES {
-            let key = vec![rng.random::<u8>(); rng.random_range(0..40)];
-            layout.encode(&mut records, &key, layout.tag(loc, false));
-            loc += 1;
-        }
-        (layout, records)
-    }
-
-    #[test]
-    fn test_spilled_records_stay_held_until_written() {
-        // Records a bucket is writing to scratch still count against the record buffer, so the
-        // build goes on writing while they are in memory. The write here waits to open the blob,
-        // which lets the count be read while the records are on their way out.
-        deterministic::Runner::default().start(|context| async move {
-            let storage = SlowOpen(context.child("storage"));
-            let (layout, mut staged) = several_pieces();
-            let appended = staged.len() as u64;
-            let buckets = one_bucket::<_, ()>(layout, PIECE_BYTES as u64, None);
-            let (written, held) = futures::join!(buckets.append(&storage, 0, &mut staged), async {
-                buckets.held.load(Ordering::Relaxed)
-            },);
-            written.unwrap();
-            assert_eq!(held, appended);
-            assert_eq!(buckets.held.load(Ordering::Relaxed), 0);
-        });
-    }
-
-    #[test]
-    fn test_large_spill_is_written_in_pieces() {
-        // A bucket that holds more than a piece when the build runs out of room writes its
-        // records as several runs, each of whole records and no larger than a piece.
-        deterministic::Runner::default().start(|context| async move {
-            let (layout, appended) = several_pieces();
-            let buckets = one_bucket::<_, ()>(layout, PIECE_BYTES as u64, None);
-            buckets
-                .append(&context, 0, &mut appended.clone())
-                .await
-                .unwrap();
-            let runs = buckets.buckets[0].lock().runs.clone();
-            assert!(buckets.buckets[0].lock().buf.is_empty());
-            assert!(runs.len() > 1);
-
-            // The runs hold the appended records in order, and each ends where a record ends.
-            let mut written = Vec::new();
-            for run in &runs {
-                assert!(run.1 <= PIECE_BYTES);
-                let mut data = Vec::new();
-                buckets
-                    .read(core::slice::from_ref(run), &mut data)
-                    .await
-                    .unwrap();
-                let mut at = 0;
-                while at < data.len() {
-                    let (_, key_at, key_len) = layout.decode(&data, at);
-                    at = key_at + key_len;
-                }
-                assert_eq!(at, data.len());
-                written.extend_from_slice(&data);
-            }
-            assert_eq!(written, appended);
-        });
-    }
-
-    #[test]
-    fn test_bucket_mostly_in_memory_sorts_at_once() {
-        // A bucket is sorted at once when it reads little back from scratch, however many records
-        // it still holds in memory. Sorting it in pieces would write sorted runs to scratch.
-        deterministic::Runner::default().start(|context| async move {
-            type TestIndex = unordered::Index<EightCap, Location<mmr::Family>>;
-            let mut index = TestIndex::new(context.child("index"), EightCap);
-            let layout = Layout {
-                partition_of: <TestIndex as Partitioned>::partition_of,
+    fn test_bucket_blocks_keep_records_in_order() {
+        // Appends fill the room left in a bucket's last block before starting another, and a batch
+        // larger than a block starts one of its own size. Joining the blocks gives back every byte
+        // in the order it was appended.
+        let buckets = Buckets {
+            layout: Layout {
+                partition_of: |_| 0,
                 per_bucket: 1,
                 floor: 0,
-                loc_bytes: 2,
-                record_bytes: 11,
-            };
-            let buckets = one_bucket(layout, u64::MAX, Some(index.new_range(0, 1)));
-
-            // Keep more records in memory than a bucket reads back to sort at once, and write a
-            // few to scratch.
-            let (mut held, mut stored) = (Vec::new(), Vec::new());
-            let mut ops = 0u64;
-            while held.len() <= 2 * MERGE_BYTES {
-                let records = if ops.is_multiple_of(64) {
-                    &mut stored
-                } else {
-                    &mut held
-                };
-                layout.encode(records, &ops.to_be_bytes(), layout.tag(ops, false));
-                ops += 1;
-            }
-            let run = buckets.write(&context, stored).await.unwrap();
-            assert!(run.1 <= MERGE_BYTES);
-            {
-                let mut bucket = buckets.buckets[0].lock();
-                bucket.buf = held;
-                bucket.runs.push(run);
-            }
-
-            let active = Atomic::zeroes(ops);
-            let (filled, active_keys) = sort_and_load::<mmr::Family, _, _>(
-                &context,
-                &buckets,
-                &AtomicUsize::new(0),
-                &active,
-            )
-            .await
-            .unwrap();
-            assert_eq!(
-                buckets.end.load(Ordering::Relaxed),
-                run.1 as u64,
-                "the bucket must not write sorted runs"
-            );
-            assert_eq!(active_keys as u64, ops);
-            for range in filled {
-                index.install_range(range);
-            }
-            assert_eq!(index.items() as u64, ops);
-            for key in [0, ops / 2, ops - 1] {
-                assert!(index.get(&key.to_be_bytes()).any(|loc| **loc == key));
-            }
-        });
+                loc_bytes: 1,
+                record_bytes: 2,
+            },
+            buckets: vec![Mutex::new(Bucket {
+                blocks: Vec::new(),
+                range: Some(()),
+            })],
+            spare: Mutex::new(Vec::new()),
+        };
+        let mut appended = Vec::new();
+        for (fill, len) in (0u8..).zip([100, 100, 100, 3 * BLOCK_BYTES, 7, 1]) {
+            let mut staged = vec![fill; len];
+            appended.extend_from_slice(&staged);
+            buckets.append(0, &mut staged);
+            assert!(staged.is_empty());
+        }
+        {
+            let bucket = buckets.buckets[0].lock();
+            assert!(bucket.blocks.len() > 2);
+            let (last, full) = bucket.blocks.split_last().unwrap();
+            assert!(full.iter().all(|block| block.len() == block.capacity()));
+            assert!(!last.is_empty());
+        }
+        let ((), blocks) = buckets.take(0);
+        assert_eq!(join(blocks), appended);
+        assert!(join(Vec::new()).is_empty());
     }
 
     #[test]
     fn test_build_stops_with_its_scan() {
         // A scan that stops accepting chunks ends the build without an error of its own, since
-        // the scan reports why. Every task must have ended and nothing may be left in scratch.
+        // the scan reports why. Every task must have ended.
         deterministic::Runner::default().start(|context| async move {
             let ops = test_log(4000, |rng| vec![rng.random(); 32]);
             for tasks in [1, 3] {
@@ -2352,65 +1411,12 @@ mod tests {
                     &log,
                     NZUsize!(tasks),
                     NZUsize!(1024),
-                    RECORD_BUFFER,
-                    "scratch",
                     scan,
                 )
                 .await
                 .unwrap();
                 assert_eq!(passed.lock().len(), 5);
                 assert_eq!(Arc::strong_count(&log), 1);
-                assert!(matches!(
-                    context.scan("scratch").await,
-                    Err(RuntimeError::PartitionMissing(_))
-                ));
-            }
-        });
-    }
-
-    #[test]
-    fn test_build_removes_scratch_on_failure() {
-        // A build that fails must remove the records it wrote, whether it fails writing them or
-        // reading them back, inline or on several tasks.
-        deterministic::Runner::default().start(|context| async move {
-            let ops = test_log(4000, |rng| vec![rng.random(); 32]);
-            for (tasks, fail_reads) in [(1, false), (1, true), (3, false), (3, true)] {
-                let context = context
-                    .child("case")
-                    .with_attribute("tasks", tasks)
-                    .with_attribute("fail_reads", fail_reads);
-                let mut index =
-                    partitioned::unordered::Index::<_, _, 1>::new(context.child("index"), EightCap);
-
-                // The log is held in memory, so the build reads only its own records.
-                let faults = deterministic::FaultConfig::default();
-                *context.storage_fault_config().write() = if fail_reads {
-                    faults.read(probability!(1.0))
-                } else {
-                    faults.write(deterministic::WriteConfig {
-                        failure_rate: probability!(1.0),
-                        retention_rate: probability!(0.0),
-                        mode: deterministic::PartialWriteMode::Prefix,
-                    })
-                };
-                let result = build(
-                    &mut index,
-                    context.child("build"),
-                    Location::<mmr::Family>::new(0),
-                    &Arc::new(MemoryLog(ops.clone())),
-                    NZUsize!(tasks),
-                    NZUsize!(1024),
-                    RECORD_BUFFER,
-                    "scratch",
-                    IndexOnly,
-                )
-                .await;
-                *context.storage_fault_config().write() = deterministic::FaultConfig::default();
-                assert!(matches!(result, Err(Error::Runtime(_))));
-                assert!(matches!(
-                    context.scan("scratch").await,
-                    Err(RuntimeError::PartitionMissing(_))
-                ));
             }
         });
     }
@@ -2501,8 +1507,6 @@ mod tests {
                             &log,
                             NZUsize!(3),
                             NZUsize!(1024),
-                            RECORD_BUFFER,
-                            "scratch",
                             scan,
                         )
                         .await
@@ -2604,8 +1608,6 @@ mod tests {
                     &log,
                     NZUsize!(tasks),
                     NZUsize!(1024),
-                    RECORD_BUFFER,
-                    "scratch",
                     IndexOnly,
                 )
                 .await

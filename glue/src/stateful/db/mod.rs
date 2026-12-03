@@ -2087,8 +2087,6 @@ mod tests {
                 merkle: merkle_config(suffix),
                 log: fixed_journal_config(suffix),
                 translator: TwoCap,
-                init_scratch_partition: format!("initial-target-scratch-{suffix}"),
-                init_record_buffer: NZUsize!(64 << 20),
                 init_buffer: NZUsize!(1 << 21),
                 init_concurrency: NZUsize!(2),
             }
@@ -2101,8 +2099,6 @@ mod tests {
                 merkle: merkle_config(suffix),
                 log: variable_journal_config(suffix, ((), ())),
                 translator: TwoCap,
-                init_scratch_partition: format!("initial-target-scratch-{suffix}"),
-                init_record_buffer: NZUsize!(64 << 20),
                 init_buffer: NZUsize!(1 << 21),
                 init_concurrency: NZUsize!(2),
             }
@@ -2116,8 +2112,6 @@ mod tests {
                 log: fixed_journal_config(suffix),
                 grafted_metadata_partition: format!("initial-target-grafted-metadata-{suffix}"),
                 translator: TwoCap,
-                init_scratch_partition: format!("initial-target-scratch-{suffix}"),
-                init_record_buffer: NZUsize!(64 << 20),
                 init_buffer: NZUsize!(1 << 21),
                 init_concurrency: NZUsize!(2),
             }
@@ -2131,8 +2125,6 @@ mod tests {
                 log: variable_journal_config(suffix, ((), ())),
                 grafted_metadata_partition: format!("initial-target-grafted-metadata-{suffix}"),
                 translator: TwoCap,
-                init_scratch_partition: format!("initial-target-scratch-{suffix}"),
-                init_record_buffer: NZUsize!(64 << 20),
                 init_buffer: NZUsize!(1 << 21),
                 init_concurrency: NZUsize!(2),
             }

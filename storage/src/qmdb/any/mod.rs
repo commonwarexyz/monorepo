@@ -176,6 +176,9 @@ where
 pub(crate) const BITMAP_CHUNK_BYTES: usize = 64;
 
 /// Configuration for an `Any` authenticated db.
+///
+/// Initialization holds the key and location of every keyed operation above the inactivity floor
+/// in memory while it rebuilds the index.
 #[derive(Clone)]
 pub struct Config<T: Translator, J, S: Strategy> {
     /// Configuration for the Merkle structure backing the authenticated journal.
@@ -187,17 +190,6 @@ pub struct Config<T: Translator, J, S: Strategy> {
     /// The translator used by the compressed index. Ordered databases require an
     /// [OrderedTranslator](crate::translator::OrderedTranslator).
     pub translator: T,
-
-    /// The partition init keeps temporary data in when it rebuilds the index from more operations
-    /// than it holds in memory. Init removes that data before it returns, along with any an
-    /// interrupted init left behind. The partition must not be shared with another database or
-    /// used for anything else.
-    pub init_scratch_partition: String,
-
-    /// Size (in bytes) of the operation records init holds in memory while it rebuilds the index.
-    /// Once it holds more, it starts writing them to `init_scratch_partition`. A larger buffer
-    /// trades memory for scratch I/O.
-    pub init_record_buffer: NonZeroUsize,
 
     /// Size (in bytes) of the read buffer used to replay the log during init.
     pub init_buffer: NonZeroUsize,
@@ -318,8 +310,6 @@ where
         let index_context = context.child("index_build");
         let metrics = Metrics::new(context);
         let (concurrency, buffer) = (cfg.init_concurrency, cfg.init_buffer);
-        let record_buffer = cfg.init_record_buffer;
-        let scratch = cfg.init_scratch_partition;
 
         // A build on several tasks hashes the journal's operations as it replays them, so the log
         // is read once. A build on one task spawns nothing, and the journal replays the log
@@ -335,8 +325,6 @@ where
                             &journal,
                             concurrency,
                             buffer,
-                            record_buffer,
-                            &scratch,
                             leaves,
                         )
                         .await?;
@@ -348,15 +336,7 @@ where
                 .finish_with(concurrency, |journal| async move {
                     let mut index = index;
                     let (active_keys, activity) = index
-                        .build_index(
-                            index_context,
-                            floor,
-                            &journal,
-                            concurrency,
-                            buffer,
-                            record_buffer,
-                            &scratch,
-                        )
+                        .build_index(index_context, floor, &journal, concurrency, buffer)
                         .await?;
                     Ok::<_, QmdbError<F>>((index, active_keys, activity))
                 })
@@ -383,8 +363,6 @@ where
         bitmap,
         cfg.init_concurrency,
         cfg.init_buffer,
-        cfg.init_record_buffer,
-        &cfg.init_scratch_partition,
         metrics,
     )
     .await
@@ -470,8 +448,6 @@ pub(crate) mod test {
                 replay_buffer: NZUsize!(1024),
             },
             translator: T::default(),
-            init_scratch_partition: format!("scratch-{suffix}"),
-            init_record_buffer: NZUsize!(1024),
             init_buffer: NZUsize!(1 << 21),
             init_concurrency,
         }
@@ -521,8 +497,6 @@ pub(crate) mod test {
                 replay_buffer: NZUsize!(1024),
             },
             translator: T::default(),
-            init_scratch_partition: format!("scratch-{suffix}"),
-            init_record_buffer: NZUsize!(1024),
             init_buffer: NZUsize!(1 << 21),
             init_concurrency,
         }
