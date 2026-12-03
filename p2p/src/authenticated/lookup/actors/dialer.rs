@@ -302,7 +302,7 @@ mod tests {
                 );
 
             let start = context.current();
-            dialer.dial_peer(reservation, ingress, (), &mut supervisor);
+            dialer.dial_peer(reservation, ingress, (None, None), &mut supervisor);
 
             // The outer dial timeout must cancel the pending handshake and drop its reservation
             // before the much longer handshake timeout can fire.
@@ -356,7 +356,7 @@ mod tests {
 
             let dialer = Actor::new(context.child("dialer"), dialer_cfg);
 
-            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey>>(
+            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, _>>(
                 context.child("tracker_mailbox"),
                 NZUsize!(1024),
             );
@@ -406,7 +406,7 @@ mod tests {
                             let res = tracker::Reservation::new(metadata, releaser.clone());
                             let ingress: Ingress =
                                 SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8000).into();
-                            let _ = reservation.send(Some((res, ingress, ())));
+                            let _ = reservation.send(Some((res, ingress, (None, None))));
                         }
                         _ => {}
                     },
@@ -458,7 +458,7 @@ mod tests {
                 },
             );
 
-            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey>>(
+            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, _>>(
                 context.child("tracker_mailbox"),
                 NZUsize!(1024),
             );
@@ -534,7 +534,7 @@ mod tests {
                 },
             );
 
-            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey>>(
+            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, _>>(
                 context.child("tracker_mailbox"),
                 NZUsize!(1024),
             );
@@ -579,7 +579,7 @@ mod tests {
                             let res = tracker::Reservation::new(metadata, releaser.clone());
                             let ingress: Ingress =
                                 SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8000).into();
-                            let _ = reservation.send(Some((res, ingress, ())));
+                            let _ = reservation.send(Some((res, ingress, (None, None))));
                         }
                         _ => {}
                     },
@@ -629,7 +629,7 @@ mod tests {
                 },
             );
 
-            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey>>(
+            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, _>>(
                 context.child("tracker_mailbox"),
                 NZUsize!(1024),
             );
@@ -703,7 +703,7 @@ mod tests {
                 },
             );
 
-            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey>>(
+            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, _>>(
                 context.child("tracker_mailbox"),
                 NZUsize!(1024),
             );

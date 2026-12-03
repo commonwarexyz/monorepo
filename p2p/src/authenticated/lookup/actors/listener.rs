@@ -404,7 +404,7 @@ mod tests {
             allowed.insert(IpAddr::V4(Ipv4Addr::LOCALHOST));
             assert_eq!(updates_tx.set(allowed), Feedback::Ok);
 
-            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey>>(
+            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, _>>(
                 context.child("tracker_mailbox"),
                 NZUsize!(1024),
             );
@@ -412,7 +412,7 @@ mod tests {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
                         tracker::Message::Acceptable { responder, .. } => {
-                            let _ = responder.send(vec![()]);
+                            let _ = responder.send(vec![(None, None)]);
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);
@@ -574,7 +574,7 @@ mod tests {
                 updates_rx,
             );
 
-            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey>>(
+            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, _>>(
                 context.child("tracker_mailbox"),
                 NZUsize!(1024),
             );
@@ -582,7 +582,7 @@ mod tests {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
                         tracker::Message::Acceptable { responder, .. } => {
-                            let _ = responder.send(vec![()]);
+                            let _ = responder.send(vec![(None, None)]);
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);
@@ -665,7 +665,7 @@ mod tests {
                 updates_rx,
             );
 
-            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey>>(
+            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, _>>(
                 context.child("tracker_mailbox"),
                 NZUsize!(1024),
             );
@@ -673,7 +673,7 @@ mod tests {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
                         tracker::Message::Acceptable { responder, .. } => {
-                            let _ = responder.send(vec![()]);
+                            let _ = responder.send(vec![(None, None)]);
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);
@@ -761,7 +761,7 @@ mod tests {
             allowed.insert(IpAddr::V4(Ipv4Addr::LOCALHOST));
             assert_eq!(updates_tx.set(allowed), Feedback::Ok);
 
-            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey>>(
+            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, _>>(
                 context.child("tracker_mailbox"),
                 NZUsize!(1024),
             );
@@ -769,7 +769,7 @@ mod tests {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
                         tracker::Message::Acceptable { responder, .. } => {
-                            let _ = responder.send(vec![()]);
+                            let _ = responder.send(vec![(None, None)]);
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);

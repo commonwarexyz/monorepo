@@ -1,5 +1,6 @@
 use super::{Config, Error, Mailbox, Message};
 use crate::authenticated::{
+    Suite,
     channels::Channels,
     connection::{self, Inbox, Outbox},
     data::EncodedData,
@@ -99,12 +100,12 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, C: PublicKey> Actor<E, C> {
         )
     }
 
-    pub async fn run<S: Sender, R: Receiver>(
+    pub async fn run<S: Sender, R: Receiver, T: Suite>(
         self,
         peer: C,
         greeting: types::Info<C>,
         (mut conn_sender, mut conn_receiver): (S, R),
-        tracker: tracker::Mailbox<C>,
+        tracker: tracker::Mailbox<C, T>,
         channels: Channels<C>,
     ) -> Result<(), Error<S::Error, R::Error>> {
         // Create per-connection counters and rate limiters
@@ -374,7 +375,7 @@ mod tests {
                         context,
                         STREAM_NAMESPACE,
                         MAX_MESSAGE_SIZE,
-                        |_| async { vec![()] },
+                        |_| async { vec![(None, None)] },
                         remote_stream,
                         remote_sink,
                     )
@@ -387,7 +388,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     public_keys[1].clone(),
-                    (),
+                    (None, None),
                     local_stream,
                     local_sink,
                 )
@@ -506,7 +507,7 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { vec![()] },
+                            |_| async { vec![(None, None)] },
                             remote_stream,
                             remote_sink,
                         )
@@ -524,7 +525,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
-                    (),
+                    (None, None),
                     local_stream,
                     local_sink,
                 )
@@ -614,7 +615,7 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { vec![()] },
+                            |_| async { vec![(None, None)] },
                             remote_stream,
                             remote_sink,
                         )
@@ -632,7 +633,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
-                    (),
+                    (None, None),
                     local_stream,
                     local_sink,
                 )
@@ -729,7 +730,7 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { vec![()] },
+                            |_| async { vec![(None, None)] },
                             remote_stream,
                             remote_sink,
                         )
@@ -747,7 +748,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
-                    (),
+                    (None, None),
                     local_stream,
                     local_sink,
                 )
@@ -842,7 +843,7 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { vec![()] },
+                            |_| async { vec![(None, None)] },
                             remote_stream,
                             remote_sink,
                         )
@@ -860,7 +861,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
-                    (),
+                    (None, None),
                     local_stream,
                     local_sink,
                 )
@@ -990,7 +991,7 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { vec![()] },
+                            |_| async { vec![(None, None)] },
                             remote_stream,
                             remote_sink,
                         )
@@ -1004,7 +1005,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
-                    (),
+                    (None, None),
                     local_stream,
                     local_sink,
                 )

@@ -294,7 +294,7 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { vec![()] },
+                            |_| async { vec![(None, None)] },
                             remote_stream,
                             remote_sink,
                         )
@@ -312,7 +312,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
-                    (),
+                    (None, None),
                     local_stream,
                     local_sink,
                 )
@@ -425,7 +425,7 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { vec![()] },
+                            |_| async { vec![(None, None)] },
                             remote_stream,
                             CountingSink::new(remote_sink, sends),
                         )
@@ -443,7 +443,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
-                    (),
+                    (None, None),
                     local_stream,
                     local_sink,
                 )
@@ -577,7 +577,7 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { vec![()] },
+                            |_| async { vec![(None, None)] },
                             remote_stream,
                             remote_sink,
                         )
@@ -591,7 +591,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk,
-                    (),
+                    (None, None),
                     local_stream,
                     local_sink,
                 )

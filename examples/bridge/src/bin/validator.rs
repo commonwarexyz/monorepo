@@ -218,7 +218,7 @@ fn main() {
                 INDEXER_NAMESPACE,
                 MAX_MESSAGE_SIZE,
                 indexer,
-                (),
+                (None, None),
                 stream,
                 sink,
             )

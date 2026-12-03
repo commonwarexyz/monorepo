@@ -335,6 +335,17 @@ stability_scope!(BETA {
         }
     }
 
+    impl<P: PublicKey, A: Default> From<TrackedPeers<P>> for AddressableTrackedPeers<P, A> {
+        /// Registers the default value for each peer.
+        fn from(peers: TrackedPeers<P>) -> Self {
+            let defaults = |peers: Set<P>| {
+                let values = peers.iter().map(|_| A::default()).collect();
+                Map::from_parts(peers, values).expect("one value per peer")
+            };
+            Self::new(defaults(peers.primary), defaults(peers.secondary))
+        }
+    }
+
     /// Interface for reading peer set information.
     pub trait Provider: Debug + Clone + Send + 'static {
         /// Public key type used to identify peers.

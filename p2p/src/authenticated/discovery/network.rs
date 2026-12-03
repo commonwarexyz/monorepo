@@ -8,7 +8,7 @@ use super::{
 use crate::{
     Channel,
     authenticated::{
-        MAX_PAYLOAD_OVERHEAD,
+        MAX_PAYLOAD_OVERHEAD, Suite,
         channels::{self, Channels},
         discovery::types::{Info, InfoVerifier},
         max_size, router,
@@ -43,12 +43,15 @@ pub struct Network<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metric
     max_peer_set_size: u64,
 
     channels: Channels<U::PublicKey>,
-    tracker: tracker::Actor<E, U::PublicKey>,
-    tracker_mailbox: tracker::Mailbox<U::PublicKey>,
+    tracker: tracker::Actor<E, U::PublicKey, U::Suite>,
+    tracker_mailbox: tracker::Mailbox<U::PublicKey, U::Suite>,
     info_verifier: InfoVerifier<U::PublicKey>,
 }
 
-impl<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics, U: Upgrader> Network<E, U> {
+impl<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics, U: Upgrader> Network<E, U>
+where
+    U::Suite: Suite + Default,
+{
     /// Create a new instance of an `authenticated` network.
     ///
     /// # Parameters
@@ -64,7 +67,7 @@ impl<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics, U: Upgrader
     ///
     /// Panics if the configured payload limit or the peer discovery message bound exceeds the
     /// stream limit, or if capacity arithmetic overflows.
-    pub fn new(context: E, cfg: Config<U>) -> (Self, tracker::Oracle<U::PublicKey>) {
+    pub fn new(context: E, cfg: Config<U>) -> (Self, tracker::Oracle<U::PublicKey, U::Suite>) {
         // `max_size` subtracts framing overhead from `U::MAX_SIZE`, so this bound guarantees
         // that adding the overhead back cannot overflow.
         assert!(
@@ -380,7 +383,11 @@ mod tests {
             // Check that the greeting uses the upgrader's identity and the gossip namespace.
             network.tracker.start();
             oracle.track(0, Set::try_from([local.clone(), peer.clone()]).unwrap());
-            let _reservation = network.tracker_mailbox.listen(peer.clone()).await.unwrap();
+            let _reservation = network
+                .tracker_mailbox
+                .listen(peer.clone(), (None, None))
+                .await
+                .unwrap();
             let (mailbox, _receiver) = peer::Mailbox::new(context.child("peer"), NZUsize!(1));
             let greeting = network
                 .tracker_mailbox

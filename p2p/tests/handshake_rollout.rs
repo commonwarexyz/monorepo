@@ -344,8 +344,106 @@ impl Suite {
     }
 }
 
-/// Completed handshakes as (local name, peer name, suite).
-type Used = Arc<Mutex<Vec<(Name, Name, Suite)>>>;
+/// Completed handshakes of upgrader `U` as (local name, peer name, suite).
+type Used<U = Rollout> = Arc<
+    Mutex<
+        Vec<(
+            <U as Upgrader>::PublicKey,
+            <U as Upgrader>::PublicKey,
+            <U as Upgrader>::Suite,
+        )>,
+    >,
+>;
+
+/// Upgrader that records the suite of each connection `inner` completes.
+#[derive(Clone)]
+struct Recorded<U: Upgrader> {
+    inner: U,
+    used: Used<U>,
+}
+
+impl<U: Upgrader> Upgrader for Recorded<U>
+where
+    U::PublicKey: Clone + Send + Sync + 'static,
+    U::Suite: Clone + Send + Sync + 'static,
+{
+    const MAX_SIZE: u32 = U::MAX_SIZE;
+
+    type PublicKey = U::PublicKey;
+    type Suite = U::Suite;
+    type Error = U::Error;
+    type Sender<I: Stream, O: Sink> = U::Sender<I, O>;
+    type Receiver<I: Stream, O: Sink> = U::Receiver<I, O>;
+
+    fn public_key(&self) -> U::PublicKey {
+        self.inner.public_key()
+    }
+
+    async fn dial<C, I, O>(
+        self,
+        context: C,
+        namespace: &[u8],
+        max_message_size: u32,
+        peer: U::PublicKey,
+        suite: U::Suite,
+        stream: I,
+        sink: O,
+    ) -> Result<(Self::Sender<I, O>, Self::Receiver<I, O>), U::Error>
+    where
+        C: Clock + CryptoRng,
+        I: Stream,
+        O: Sink,
+    {
+        let local = self.inner.public_key();
+        let connection = self
+            .inner
+            .dial(
+                context,
+                namespace,
+                max_message_size,
+                peer.clone(),
+                suite.clone(),
+                stream,
+                sink,
+            )
+            .await?;
+        self.used.lock().push((local, peer, suite));
+        Ok(connection)
+    }
+
+    async fn listen<C, I, O, B, F>(
+        self,
+        context: C,
+        namespace: &[u8],
+        max_message_size: u32,
+        bouncer: B,
+        stream: I,
+        sink: O,
+    ) -> Result<
+        (
+            U::PublicKey,
+            U::Suite,
+            Self::Sender<I, O>,
+            Self::Receiver<I, O>,
+        ),
+        U::Error,
+    >
+    where
+        C: Clock + CryptoRng,
+        I: Stream,
+        O: Sink,
+        B: FnOnce(U::PublicKey) -> F + Send,
+        F: Future<Output = Vec<U::Suite>> + Send,
+    {
+        let local = self.inner.public_key();
+        let (peer, suite, sender, receiver) = self
+            .inner
+            .listen(context, namespace, max_message_size, bouncer, stream, sink)
+            .await?;
+        self.used.lock().push((local, peer.clone(), suite.clone()));
+        Ok((peer, suite, sender, receiver))
+    }
+}
 
 #[derive(Debug, Error)]
 enum Error {
@@ -438,6 +536,7 @@ impl Agreed {
 
 impl Handshake for Agreed {
     type PublicKey = Name;
+    type Suite = ();
     type Error = Error;
 
     fn public_key(&self) -> Name {
@@ -449,6 +548,7 @@ impl Handshake for Agreed {
         _: E,
         _: &[u8],
         _: Name,
+        (): (),
         _: &mut I,
         _: &mut O,
     ) -> Result<Transcript, Error>
@@ -464,18 +564,22 @@ impl Handshake for Agreed {
         self,
         _: E,
         _: &[u8],
-        _: B,
+        bouncer: B,
         _: &mut I,
         _: &mut O,
-    ) -> Result<(Name, Transcript), Error>
+    ) -> Result<(Name, (), Transcript), Error>
     where
         E: Clock + CryptoRng,
         I: Stream,
         O: Sink,
         B: FnOnce(Name) -> F + Send,
-        F: Future<Output = bool> + Send,
+        F: Future<Output = Vec<()>> + Send,
     {
-        Ok(self.take())
+        let (peer, transcript) = self.take();
+        if bouncer(peer.clone()).await.is_empty() {
+            return Err(Error::Rejected(peer));
+        }
+        Ok((peer, (), transcript))
     }
 }
 
@@ -487,7 +591,6 @@ struct Rollout {
     /// `None` for a peer that never had an Ed25519 key.
     ed25519: Option<ed25519::PrivateKey>,
     key: Option<MlDsaPrivateKey>,
-    used: Used,
 }
 
 impl Rollout {
@@ -588,13 +691,12 @@ impl Upgrader for Rollout {
                 context,
                 namespace,
                 max_message_size,
-                peer.clone(),
-                (),
+                peer,
+                ((), None),
                 stream,
                 sink,
             )
             .await?;
-        self.used.lock().push((self.name.clone(), peer, suite));
         Ok(connection)
     }
 
@@ -662,29 +764,26 @@ impl Upgrader for Rollout {
         let transcript = listen_end(state, ack)?;
 
         // Frame the stream under the CUPS version of the suite.
-        let (peer, (), sender, receiver) = self
+        let (peer, _, sender, receiver) = self
             .cups(&suite, dialer, transcript)
             .listen(
                 context,
                 namespace,
                 max_message_size,
-                |_| async { vec![()] },
+                |_| async { vec![((), None)] },
                 stream,
                 sink,
             )
             .await?;
-        self.used
-            .lock()
-            .push((self.name.clone(), peer.clone(), suite.clone()));
         Ok((peer, suite, sender, receiver))
     }
 }
 
-/// Returns the stock upgrader at the versions of an Ed25519 `suite`.
-const fn stock(
-    signer: ed25519::PrivateKey,
-    suite: &Suite,
-) -> SakeCups<ed25519::PrivateKey, ChaCha20Poly1305> {
+/// Stock upgrader over Ed25519.
+type Stock = SakeCups<ed25519::PrivateKey, ChaCha20Poly1305>;
+
+/// Returns the stock upgrader configured at the versions of an Ed25519 `suite`.
+const fn stock(signer: ed25519::PrivateKey, suite: &Suite) -> Stock {
     Cups::new(
         Sake {
             signer,
@@ -707,9 +806,9 @@ enum Level {
 
 /// Handle that registers peer sets with one running peer.
 enum Manager {
-    /// Stock upgrader. It names peers by Ed25519 key and knows nothing about suites.
-    Stock(Oracle<ed25519::PublicKey>),
-    Rollout(Oracle<Name, Suite>),
+    /// Stock upgrader. It names peers by Ed25519 key and runs its configured versions.
+    Stock(OracleOf<Stock>),
+    Rollout(OracleOf<Rollout>),
 }
 
 /// Running network of one peer.
@@ -860,10 +959,12 @@ fn start(context: &deterministic::Context, world: &World, peer: &mut Peer, set: 
             tasks,
         }
     } else {
-        let upgrader = Rollout {
-            name: peer.name(),
-            ed25519: peer.ed25519.clone(),
-            key: Some(peer.key.clone()),
+        let upgrader = Recorded {
+            inner: Rollout {
+                name: peer.name(),
+                ed25519: peer.ed25519.clone(),
+                key: Some(peer.key.clone()),
+            },
             used: world.used.clone(),
         };
         let (oracle, tasks) = launch(context, world, upgrader, peer.port);
@@ -1173,6 +1274,108 @@ fn peers_change_suite_without_losing_each_other() {
     });
 }
 
+/// Starts broadcasting `stage` and waits until each of `names` has received it from every other.
+async fn exchange(context: &deterministic::Context, world: &World, names: &[Name], stage: u8) {
+    world.stage.store(stage, Ordering::Relaxed);
+    loop {
+        let complete = {
+            let delivered = world.delivered.lock();
+            names.iter().all(|from| {
+                names
+                    .iter()
+                    .all(|to| from == to || delivered.contains(&(stage, from.clone(), to.clone())))
+            })
+        };
+        if complete {
+            return;
+        }
+        context.sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Checks that stock upgraders move part of a running network from V0 to V1. Peers 1 and 2
+/// register the new versions for each other while peer 0 keeps registering addresses alone.
+/// Every peer stays connected, and peers 1 and 2 reconnect at V1 once they evict the peer set
+/// that registered V0.
+#[test]
+fn stock_peers_move_to_new_versions() {
+    deterministic::Runner::timed(Duration::from_secs(120)).start(|context| async move {
+        // Start three stock peers configured at V0 that each track two peer sets.
+        let world = World {
+            tracked: Some(NZUsize!(2)),
+            ..Default::default()
+        };
+        let used = Used::<Stock>::default();
+        let keys = [0, 1, 2].map(|seed| ed25519::PrivateKey::from_seed(seed).public_key());
+        let names = keys.clone().map(Name::from);
+        let mut nodes = Vec::new();
+        for index in 0..keys.len() {
+            let upgrader = Recorded {
+                inner: stock(ed25519::PrivateKey::from_seed(index as u64), &Suite::Legacy),
+                used: used.clone(),
+            };
+            let context = context.child("peer").with_attribute("index", index);
+            nodes.push(launch(context, &world, upgrader, port(0, index)));
+        }
+        let address = |index: usize| {
+            Address::Symmetric(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                port(0, index),
+            ))
+        };
+        let addresses: Vec<_> = (0..keys.len())
+            .map(|index| (keys[index].clone(), address(index)))
+            .collect();
+
+        // Every peer registers addresses alone, which stand for the configured versions.
+        for (oracle, _) in nodes.iter_mut() {
+            let _ = oracle.track(0, Map::try_from(addresses.clone()).unwrap());
+        }
+        exchange(&context, &world, &names, 0).await;
+
+        // Peers 1 and 2 register V1 for each other. Every peer still tracks the first peer set,
+        // so no connection changes.
+        let since = used.lock().len();
+        let v1 = (Some(sake::Version::V1), Some(cups::Version::V1));
+        let upgraded: Vec<_> = (0..keys.len())
+            .map(|index| {
+                let suite = if index == 0 { (None, None) } else { v1 };
+                (keys[index].clone(), (address(index), suite))
+            })
+            .collect();
+        let mut register = |set: u64| {
+            for (index, (oracle, _)) in nodes.iter_mut().enumerate() {
+                let _ = if index == 0 {
+                    oracle.track(set, Map::try_from(addresses.clone()).unwrap())
+                } else {
+                    oracle.track_suites(set, Map::try_from(upgraded.clone()).unwrap())
+                };
+            }
+        };
+        register(1);
+        exchange(&context, &world, &names, 1).await;
+        context.sleep(Duration::from_secs(5)).await;
+        assert_eq!(used.lock().len(), since);
+
+        // The next peer set evicts the first. Peers 1 and 2 reconnect at V1, and no connection
+        // with peer 0 changes.
+        register(2);
+        let reconnected = |from: usize, to: usize| {
+            let entry = (keys[from].clone(), keys[to].clone(), v1);
+            used.lock()[since..].contains(&entry)
+        };
+        while !(reconnected(1, 2) && reconnected(2, 1)) {
+            context.sleep(Duration::from_millis(100)).await;
+        }
+        exchange(&context, &world, &names, 2).await;
+        assert!(
+            used.lock()[since..].iter().all(|(local, peer, suite)| {
+                *suite == v1 && *local != keys[0] && *peer != keys[0]
+            })
+        );
+    });
+}
+
 /// Runs one handshake where `dialer` dials under its suite and `listener` accepts any claim under
 /// its suites. Each side is given as its upgrader, its suite or suites, and the name of the other
 /// side. Returns whether the dial succeeded and the suite the listener authenticated, if it did.
@@ -1269,7 +1472,6 @@ fn connect(dialer: Registered, listener: &[Registered], ed25519: bool) -> (bool,
             name: names[local].clone(),
             ed25519: signers[local].clone(),
             key: Some(keys[local].clone()),
-            used: Used::default(),
         };
 
         // Resolve the suites each peer registered for the other, then connect them.
@@ -1361,16 +1563,15 @@ fn rollout_connects_to_stock(
                 name: Name::from(keys[0].clone()),
                 ed25519: Some(signers[0].clone()),
                 key: None,
-                used: Used::default(),
             };
             let stock = stock(signers[1].clone(), &suite);
             if rollout_dials {
                 let dialer = (rollout, suite, Name::from(keys[1].clone()));
-                let listener = (stock, vec![()], keys[0].clone());
+                let listener = (stock, vec![(None, None)], keys[0].clone());
                 let (dialed, used) = Box::pin(handshake(context, dialer, listener)).await;
                 dialed && used.is_some()
             } else {
-                let dialer = (stock, (), keys[0].clone());
+                let dialer = (stock, (None, None), keys[0].clone());
                 let listener = (rollout, vec![suite], Name::from(keys[1].clone()));
                 let (dialed, used) = Box::pin(handshake(context, dialer, listener)).await;
                 dialed && used.is_some()

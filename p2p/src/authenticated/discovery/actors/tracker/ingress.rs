@@ -1,7 +1,8 @@
 use super::Reservation;
 use crate::{
-    BlockedSubscription, PeerSetSubscription, TrackedPeers,
+    AddressableTrackedPeers, BlockedSubscription, PeerSetSubscription, TrackedPeers,
     authenticated::{
+        Suite,
         dialing::Dialable,
         discovery::{
             actors::{peer, tracker::Metadata},
@@ -15,18 +16,22 @@ use commonware_actor::{
     mailbox::{self, Policy},
 };
 use commonware_cryptography::PublicKey;
+use commonware_stream::SakeCupsSuite;
 use commonware_utils::{
     NZUsize,
     channel::{mpsc, oneshot, ring},
     ordered::Set,
 };
-use std::collections::VecDeque;
+use std::{collections::VecDeque, fmt, sync::Arc};
 
 /// Messages that can be sent to the tracker actor.
 #[derive(Debug)]
-pub enum Message<C: PublicKey> {
+pub enum Message<C: PublicKey, S = ()> {
     /// Register a peer set at a given index.
-    Register { index: u64, peers: TrackedPeers<C> },
+    Register {
+        index: u64,
+        peers: AddressableTrackedPeers<C, S>,
+    },
 
     /// Fetch primary and secondary peers for a given ID.
     PeerSet {
@@ -102,15 +107,15 @@ pub enum Message<C: PublicKey> {
 
     /// Request a reservation for a particular peer to dial.
     ///
-    /// The tracker will respond with an [`Option<Reservation<C>>`], which will be `None` if the
-    /// reservation cannot be granted (e.g., if the peer is already connected, blocked or already
-    /// has an active reservation).
+    /// The tracker will respond with an [`Option<(Reservation<C>, S)>`], which will be `None` if
+    /// the reservation cannot be granted (e.g., if the peer is already connected, blocked or
+    /// already has an active reservation).
     Dial {
         /// The public key of the peer to reserve.
         public_key: C,
 
-        /// sender to respond with the reservation.
-        reservation: oneshot::Sender<Option<Reservation<C>>>,
+        /// sender to respond with the reservation and the suite to dial under.
+        reservation: oneshot::Sender<Option<(Reservation<C>, S)>>,
     },
 
     /// Check if a peer is acceptable (can accept an incoming connection from them).
@@ -118,8 +123,9 @@ pub enum Message<C: PublicKey> {
         /// The public key of the peer to check.
         public_key: C,
 
-        /// The sender to respond with whether the peer is acceptable.
-        responder: oneshot::Sender<bool>,
+        /// The sender to respond with the suites to accept the peer under, or none if it is not
+        /// acceptable.
+        responder: oneshot::Sender<Vec<S>>,
     },
 
     /// Request a reservation for a particular peer.
@@ -130,6 +136,9 @@ pub enum Message<C: PublicKey> {
     Listen {
         /// The public key of the peer to reserve.
         public_key: C,
+
+        /// The suite the peer was authenticated under.
+        suite: S,
 
         /// The sender to respond with the reservation.
         reservation: oneshot::Sender<Option<Reservation<C>>>,
@@ -142,7 +151,7 @@ pub enum Message<C: PublicKey> {
     },
 }
 
-impl<C: PublicKey> Policy for Message<C> {
+impl<C: PublicKey, S> Policy for Message<C, S> {
     type Overflow = VecDeque<Self>;
 
     fn handle(overflow: &mut Self::Overflow, message: Self) {
@@ -152,10 +161,10 @@ impl<C: PublicKey> Policy for Message<C> {
 
 /// Mailbox for sending messages to the tracker actor.
 #[derive(Clone, Debug)]
-pub struct Mailbox<C: PublicKey>(mailbox::Sender<Message<C>>);
+pub struct Mailbox<C: PublicKey, S = ()>(mailbox::Sender<Message<C, S>>);
 
-impl<C: PublicKey> Mailbox<C> {
-    pub(crate) const fn new(sender: mailbox::Sender<Message<C>>) -> Self {
+impl<C: PublicKey, S: Suite> Mailbox<C, S> {
+    pub(crate) const fn new(sender: mailbox::Sender<Message<C, S>>) -> Self {
         Self(sender)
     }
 
@@ -209,7 +218,7 @@ impl<C: PublicKey> Mailbox<C> {
     /// Send a `Dial` message to the tracker.
     ///
     /// Returns `None` if the tracker is shut down.
-    pub(crate) async fn dial(&self, public_key: C) -> Option<Reservation<C>> {
+    pub(crate) async fn dial(&self, public_key: C) -> Option<(Reservation<C>, S)> {
         let (reservation, receiver) = oneshot::channel();
         let _ = self.0.enqueue(Message::Dial {
             public_key,
@@ -220,23 +229,25 @@ impl<C: PublicKey> Mailbox<C> {
 
     /// Send an `Acceptable` message to the tracker.
     ///
-    /// Returns `false` if the tracker is shut down.
-    pub(crate) async fn acceptable(&self, public_key: C) -> bool {
+    /// Returns the suites to accept the peer under, from its latest peer set to its oldest, or
+    /// none if the peer is not acceptable or the tracker is shut down.
+    pub(crate) async fn acceptable(&self, public_key: C) -> Vec<S> {
         let (responder, receiver) = oneshot::channel();
         let _ = self.0.enqueue(Message::Acceptable {
             public_key,
             responder,
         });
-        receiver.await.unwrap_or(false)
+        receiver.await.unwrap_or_default()
     }
 
-    /// Send a `Listen` message to the tracker.
+    /// Send a `Listen` message to the tracker for a peer authenticated under `suite`.
     ///
     /// Returns `None` if the tracker is shut down.
-    pub(crate) async fn listen(&self, public_key: C) -> Option<Reservation<C>> {
+    pub(crate) async fn listen(&self, public_key: C, suite: S) -> Option<Reservation<C>> {
         let (reservation, receiver) = oneshot::channel();
         let _ = self.0.enqueue(Message::Listen {
             public_key,
+            suite,
             reservation,
         });
         receiver.await.ok().flatten()
@@ -244,20 +255,30 @@ impl<C: PublicKey> Mailbox<C> {
 }
 
 /// Allows releasing reservations
-#[derive(Clone, Debug)]
+///
+/// The tracker's suite type is erased so a reservation names only its peer.
+#[derive(Clone)]
 pub struct Releaser<C: PublicKey> {
-    sender: mailbox::Sender<Message<C>>,
+    release: Arc<dyn Fn(Metadata<C>) -> Feedback + Send + Sync>,
+}
+
+impl<C: PublicKey> fmt::Debug for Releaser<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Releaser").finish_non_exhaustive()
+    }
 }
 
 impl<C: PublicKey> Releaser<C> {
     /// Create a new releaser.
-    pub(crate) const fn new(sender: mailbox::Sender<Message<C>>) -> Self {
-        Self { sender }
+    pub(crate) fn new<S: Suite>(sender: mailbox::Sender<Message<C, S>>) -> Self {
+        Self {
+            release: Arc::new(move |metadata| sender.enqueue(Message::Release { metadata })),
+        }
     }
 
     /// Release a reservation.
     pub fn release(&mut self, metadata: Metadata<C>) -> Feedback {
-        self.sender.enqueue(Message::Release { metadata })
+        (self.release)(metadata)
     }
 }
 
@@ -265,16 +286,22 @@ impl<C: PublicKey> Releaser<C> {
 ///
 /// Peers that are not explicitly authorized
 /// will be blocked by commonware-p2p.
+///
+/// `S` is the [Upgrader::Suite](commonware_stream::Upgrader::Suite) of the network's handshake.
+/// [`Manager::track`](crate::Manager::track) registers every peer under the default suite.
+/// [`Self::track_suites`] names the suite of each peer.
+///
+/// `S` defaults to the suite of [SakeCups](commonware_stream::SakeCups).
 #[derive(Debug, Clone)]
-pub struct Oracle<C: PublicKey> {
-    sender: mailbox::Sender<Message<C>>,
+pub struct Oracle<C: PublicKey, S = SakeCupsSuite> {
+    sender: mailbox::Sender<Message<C, S>>,
     local: C,
     max_peers_per_set: usize,
 }
 
-impl<C: PublicKey> Oracle<C> {
+impl<C: PublicKey, S: Suite> Oracle<C, S> {
     pub(super) const fn new(
-        sender: mailbox::Sender<Message<C>>,
+        sender: mailbox::Sender<Message<C, S>>,
         local: C,
         max_peers_per_set: usize,
     ) -> Self {
@@ -287,10 +314,10 @@ impl<C: PublicKey> Oracle<C> {
 
     /// The bounded channel capacities are derived from `max_peers_per_set`, so enforce the bound
     /// before enqueueing an update that would violate that sizing invariant.
-    fn assert_peer_set_size(&self, peers: &TrackedPeers<C>) {
+    fn assert_peer_set_size(&self, peers: &AddressableTrackedPeers<C, S>) {
         let peer_count = peer_set_size(
-            peers.primary.iter(),
-            peers.secondary.iter(),
+            peers.primary.keys().iter(),
+            peers.secondary.keys().iter(),
             Some(&self.local),
         );
         assert!(
@@ -299,9 +326,35 @@ impl<C: PublicKey> Oracle<C> {
             self.max_peers_per_set
         );
     }
+
+    /// Tracks a primary peer set and secondary peers like [`Manager::track`](crate::Manager::track),
+    /// with the suite to connect to each peer under.
+    ///
+    /// Each tracked peer set keeps the suite it registers for a peer until the set is evicted:
+    ///
+    /// ```text
+    ///   tracked sets       set 5: P -> A      set 6: P -> B
+    ///   dial P             under B, the suite of the latest set that names P
+    ///   P dials            accepted under B or A
+    ///   set 5 evicted      a connection made under A is closed
+    /// ```
+    ///
+    /// A bootstrapper is reached under the default suite while no tracked peer set names it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the peer set exceeds the configured maximum number of peers per set.
+    pub fn track_suites<R>(&mut self, index: u64, peers: R) -> Feedback
+    where
+        R: Into<AddressableTrackedPeers<C, S>> + Send,
+    {
+        let peers = peers.into();
+        self.assert_peer_set_size(&peers);
+        self.sender.enqueue(Message::Register { index, peers })
+    }
 }
 
-impl<C: PublicKey> crate::Provider for Oracle<C> {
+impl<C: PublicKey, S: Suite> crate::Provider for Oracle<C, S> {
     type PublicKey = C;
 
     async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Self::PublicKey>> {
@@ -323,18 +376,17 @@ impl<C: PublicKey> crate::Provider for Oracle<C> {
     }
 }
 
-impl<C: PublicKey> crate::Manager for Oracle<C> {
+impl<C: PublicKey, S: Suite + Default> crate::Manager for Oracle<C, S> {
     fn track<R>(&mut self, index: u64, peers: R) -> Feedback
     where
         R: Into<TrackedPeers<Self::PublicKey>> + Send,
     {
-        let peers = peers.into();
-        self.assert_peer_set_size(&peers);
-        self.sender.enqueue(Message::Register { index, peers })
+        let peers: TrackedPeers<C> = peers.into();
+        self.track_suites(index, peers)
     }
 }
 
-impl<C: PublicKey> crate::Blocker for Oracle<C> {
+impl<C: PublicKey, S: Suite> crate::Blocker for Oracle<C, S> {
     type PublicKey = C;
 
     fn block(&mut self, public_key: Self::PublicKey) -> Feedback {
@@ -361,7 +413,7 @@ mod tests {
     fn oracle(
         local: PublicKey,
         max_peers_per_set: usize,
-    ) -> (Oracle<PublicKey>, mailbox::Receiver<Message<PublicKey>>) {
+    ) -> (Oracle<PublicKey, ()>, mailbox::Receiver<Message<PublicKey>>) {
         let (sender, receiver) =
             mailbox::new::<Message<PublicKey>>(crate::utils::mocks::Metrics, NZUsize!(1));
         (Oracle::new(sender, local, max_peers_per_set), receiver)

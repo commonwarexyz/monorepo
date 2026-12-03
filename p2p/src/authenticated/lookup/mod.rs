@@ -232,10 +232,11 @@ mod network;
 mod types;
 
 pub use crate::authenticated::{
+    Suite,
     channels::{Error, Receiver, Sender},
     max_size,
 };
-pub use actors::tracker::{Oracle, Suite};
+pub use actors::tracker::Oracle;
 pub use config::Config;
 pub use network::Network;
 
@@ -1585,7 +1586,7 @@ mod tests {
             // Track senders/receivers/oracles/handles across restarts
             let mut senders: Vec<Option<channels::Sender<_, _>>> = (0..n).map(|_| None).collect();
             let mut receivers: Vec<Option<channels::Receiver<_>>> = (0..n).map(|_| None).collect();
-            let mut oracles: Vec<Option<Oracle<_>>> = (0..n).map(|_| None).collect();
+            let mut oracles: Vec<Option<Oracle<_, _>>> = (0..n).map(|_| None).collect();
             let mut handles: Vec<Option<commonware_runtime::Handle<()>>> =
                 (0..n).map(|_| None).collect();
 
@@ -1806,7 +1807,7 @@ mod tests {
             // Track senders/receivers/oracles/handles across restarts
             let mut senders: Vec<Option<channels::Sender<_, _>>> = (0..n).map(|_| None).collect();
             let mut receivers: Vec<Option<channels::Receiver<_>>> = (0..n).map(|_| None).collect();
-            let mut oracles: Vec<Option<Oracle<_>>> = (0..n).map(|_| None).collect();
+            let mut oracles: Vec<Option<Oracle<_, _>>> = (0..n).map(|_| None).collect();
             let mut handles: Vec<Option<commonware_runtime::Handle<()>>> =
                 (0..n).map(|_| None).collect();
 
@@ -2424,7 +2425,7 @@ mod tests {
                 namespace,
                 max_message_size,
                 transport_peer,
-                (),
+                (None, None),
                 stream,
                 sink,
             )
@@ -2499,7 +2500,7 @@ mod tests {
                             .fetch_add(1, Ordering::Relaxed);
                         return Vec::new();
                     }
-                    Vec::from_iter(handshake.authenticate().await.ok())
+                    Vec::from_iter(handshake.authenticate().await.ok().map(|()| (None, None)))
                 },
                 stream,
                 sink,

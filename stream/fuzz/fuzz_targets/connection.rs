@@ -140,7 +140,7 @@ fn fuzz(input: FuzzInput) {
                         context,
                         &listener_namespace,
                         max_message_size,
-                        |_| async { vec![()] },
+                        |_| async { vec![(None, None)] },
                         listener_stream,
                         listener_sink,
                     )
@@ -154,7 +154,7 @@ fn fuzz(input: FuzzInput) {
                 &input.namespace,
                 max_message_size,
                 listener_signer.public_key(),
-                (),
+                (None, None),
                 dialer_stream,
                 dialer_sink,
             )

@@ -5,7 +5,10 @@ use super::{
 };
 use crate::{
     PeerSetUpdate,
-    authenticated::discovery::actors::{peer, tracker::ingress::Releaser},
+    authenticated::{
+        Suite,
+        discovery::actors::{peer, tracker::ingress::Releaser},
+    },
 };
 use commonware_actor::mailbox;
 use commonware_cryptography::PublicKey;
@@ -22,7 +25,7 @@ use std::collections::HashMap;
 use tracing::debug;
 
 /// The tracker actor that manages peer discovery and connection reservations.
-pub struct Actor<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> {
+pub struct Actor<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S = ()> {
     context: ContextCell<E>,
 
     /// The local identity advertised in greetings.
@@ -35,10 +38,10 @@ pub struct Actor<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> {
     ///
     /// We use this to support sending a [`Message::Release`] message to the actor
     /// during [`Drop`].
-    receiver: mailbox::Receiver<Message<C>>,
+    receiver: mailbox::Receiver<Message<C, S>>,
 
     /// Tracks peer sets and peer connectivity information.
-    directory: Directory<E, C>,
+    directory: Directory<E, C, S>,
 
     /// Set when a peer connects and cleared when it is killed or released.
     mailboxes: HashMap<C, peer::Mailbox<C>>,
@@ -50,9 +53,9 @@ pub struct Actor<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> {
     blocked_subscribers: Vec<ring::Sender<Set<C>>>,
 }
 
-impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Actor<E, C> {
+impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Suite + Default> Actor<E, C, S> {
     /// Create a new tracker [Actor] from the given `context` and `cfg`.
-    pub fn new(context: E, cfg: Config<C>) -> (Self, Mailbox<C>, Oracle<C>) {
+    pub fn new(context: E, cfg: Config<C>) -> (Self, Mailbox<C, S>, Oracle<C, S>) {
         let public_key = cfg.myself.public_key.clone();
 
         // General initialization
@@ -127,7 +130,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Actor<E, C> {
     }
 
     /// Handle a [`Message`].
-    fn handle_msg(&mut self, msg: Message<C>) {
+    fn handle_msg(&mut self, msg: Message<C, S>) {
         match msg {
             Message::Register { index, peers } => {
                 // Attempt to update peer set membership.
@@ -173,8 +176,11 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Actor<E, C> {
                     return;
                 }
 
-                // Mark the record as connected
-                self.directory.connect(&public_key, dialer);
+                // Mark the record as connected. Drop the responder if the peer is no longer
+                // accepted under the suite of its reservation.
+                if !self.directory.connect(&public_key, dialer) {
+                    return;
+                }
                 self.mailboxes.insert(public_key, peer);
 
                 // Return greeting with our own info
@@ -246,9 +252,10 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Actor<E, C> {
             }
             Message::Listen {
                 public_key,
+                suite,
                 reservation,
             } => {
-                let _ = reservation.send(self.directory.listen(&public_key));
+                let _ = reservation.send(self.directory.listen(&public_key, suite));
             }
             Message::Block { public_key } => {
                 // Block the peer
@@ -299,7 +306,11 @@ mod tests {
         ed25519::{PrivateKey, PublicKey, Signature},
     };
     use commonware_runtime::{Clock, Runner, Supervisor as _, deterministic};
-    use commonware_utils::{NZUsize, SystemTimeExt, bitmap::BitMap, ordered::Set};
+    use commonware_utils::{
+        NZUsize, SystemTimeExt,
+        bitmap::BitMap,
+        ordered::{Map, Set},
+    };
     use futures::{FutureExt, StreamExt, future::Either};
     use std::{
         collections::HashSet,
@@ -391,7 +402,7 @@ mod tests {
         peer_mailbox: peer::Mailbox<PublicKey>,
     ) -> tracker::Reservation<PublicKey> {
         let res = mailbox
-            .listen(peer.clone())
+            .listen(peer.clone(), ())
             .await
             .expect("reservation failed");
         let dialer = false;
@@ -406,7 +417,7 @@ mod tests {
     // Test Harness
     struct TestHarness {
         mailbox: Mailbox<PublicKey>,
-        oracle: Oracle<PublicKey>,
+        oracle: Oracle<PublicKey, ()>,
         ip_namespace: Vec<u8>,
         tracker_pk: PublicKey,
         cfg: Config<PublicKey>,
@@ -479,7 +490,7 @@ mod tests {
             );
             context.sleep(Duration::from_millis(10)).await;
 
-            let _res = mailbox.listen(auth_pk.clone()).await.unwrap();
+            let _res = mailbox.listen(auth_pk.clone(), ()).await.unwrap();
             let tracker_info = mailbox
                 .connect(auth_pk.clone(), new_peer_mailbox(), false)
                 .await
@@ -661,7 +672,7 @@ mod tests {
             context.sleep(Duration::from_millis(10)).await;
 
             let reservation = mailbox
-                .listen(peer1_pk.clone())
+                .listen(peer1_pk.clone(), ())
                 .await
                 .expect("peer should reserve");
             assert_eq!(reservation.metadata().public_key(), &peer1_pk);
@@ -1064,9 +1075,9 @@ mod tests {
             } = setup_actor(context.child("actor"), cfg_initial);
 
             // None listenable because not registered
-            assert!(!mailbox.acceptable(peer_pk.clone()).await);
-            assert!(!mailbox.acceptable(peer_pk2.clone()).await);
-            assert!(!mailbox.acceptable(peer_pk3.clone()).await);
+            assert!(mailbox.acceptable(peer_pk.clone()).await.is_empty());
+            assert!(mailbox.acceptable(peer_pk2.clone()).await.is_empty());
+            assert!(mailbox.acceptable(peer_pk3.clone()).await.is_empty());
 
             oracle.track(
                 0,
@@ -1075,11 +1086,11 @@ mod tests {
             context.sleep(Duration::from_millis(10)).await;
 
             // Not listenable because self
-            assert!(!mailbox.acceptable(peer_pk).await);
+            assert!(mailbox.acceptable(peer_pk).await.is_empty());
             // Listenable because registered
-            assert!(mailbox.acceptable(peer_pk2).await);
+            assert!(!mailbox.acceptable(peer_pk2).await.is_empty());
             // Not listenable because not registered
-            assert!(!mailbox.acceptable(peer_pk3).await);
+            assert!(mailbox.acceptable(peer_pk3).await.is_empty());
         });
     }
 
@@ -1096,26 +1107,26 @@ mod tests {
 
             let (_peer_signer, peer_pk) = new_signer_and_pk(1);
 
-            let reservation = mailbox.listen(peer_pk.clone()).await;
+            let reservation = mailbox.listen(peer_pk.clone(), ()).await;
             assert!(reservation.is_none());
 
             oracle.track(0, Set::try_from([peer_pk.clone()]).unwrap());
             context.sleep(Duration::from_millis(10)).await; // Allow register to process
 
-            assert!(mailbox.acceptable(peer_pk.clone()).await);
+            assert!(!mailbox.acceptable(peer_pk.clone()).await.is_empty());
 
-            let reservation = mailbox.listen(peer_pk.clone()).await;
+            let reservation = mailbox.listen(peer_pk.clone(), ()).await;
             assert!(reservation.is_some());
 
-            assert!(!mailbox.acceptable(peer_pk.clone()).await);
+            assert!(mailbox.acceptable(peer_pk.clone()).await.is_empty());
 
-            let failed_reservation = mailbox.listen(peer_pk.clone()).await;
+            let failed_reservation = mailbox.listen(peer_pk.clone(), ()).await;
             assert!(failed_reservation.is_none());
 
             drop(reservation.unwrap());
             context.sleep(Duration::from_millis(1_010)).await; // Allow release and rate limit to pass
 
-            let reservation_after_release = mailbox.listen(peer_pk.clone()).await;
+            let reservation_after_release = mailbox.listen(peer_pk.clone(), ()).await;
             assert!(reservation_after_release.is_some());
         });
     }
@@ -1177,7 +1188,7 @@ mod tests {
                 update.all.secondary,
                 Set::try_from([secondary_pk.clone()]).unwrap()
             );
-            assert!(mailbox.acceptable(secondary_pk.clone()).await);
+            assert!(!mailbox.acceptable(secondary_pk.clone()).await.is_empty());
 
             let secondary_info = new_peer_info(
                 &mut secondary_signer,
@@ -1231,7 +1242,7 @@ mod tests {
                 update.all.secondary.is_empty(),
                 "aggregate secondary excludes keys that are primary"
             );
-            assert!(mailbox.acceptable(pk).await);
+            assert!(!mailbox.acceptable(pk).await.is_empty());
         });
     }
 
@@ -1251,7 +1262,7 @@ mod tests {
 
             let reservation = mailbox.dial(boot_pk.clone()).await;
             assert!(reservation.is_some());
-            if let Some(res) = reservation {
+            if let Some((res, ())) = reservation {
                 match res.metadata() {
                     crate::authenticated::discovery::actors::tracker::Metadata::Dialer(
                         pk,
@@ -1442,6 +1453,168 @@ mod tests {
             assert!(indices.contains(&1));
             assert!(indices.contains(&2));
             assert_eq!(indices.len(), 2);
+        });
+    }
+
+    /// Starts a tracker whose peers each carry a `u8` suite and that tracks two peer sets.
+    fn setup_suites(
+        context: deterministic::Context,
+        cfg: Config<PublicKey>,
+    ) -> (Mailbox<PublicKey, u8>, Oracle<PublicKey, u8>) {
+        let (actor, mailbox, oracle) = Actor::new(context, cfg);
+        actor.start();
+        (mailbox, oracle)
+    }
+
+    /// Returns a peer set that registers the local peer and `peer` under `suite`.
+    fn suited(local: &PublicKey, peer: &PublicKey, suite: u8) -> Map<PublicKey, u8> {
+        Map::try_from([(local.clone(), suite), (peer.clone(), suite)]).unwrap()
+    }
+
+    /// Checks that a peer registered under different suites by two tracked peer sets is accepted
+    /// under either, latest first, that a suite two sets repeat is listed once, and that a set
+    /// of names alone registers the default suite.
+    #[test]
+    fn test_peer_is_accepted_under_every_tracked_suite() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let (signer, local) = new_signer_and_pk(0);
+            let cfg = default_test_config(&context, signer, Vec::new());
+            let (mailbox, mut oracle) = setup_suites(context.child("actor"), cfg);
+            let pk = new_signer_and_pk(1).1;
+
+            // Two sets that repeat a suite list it once.
+            oracle.track_suites(0, suited(&local, &pk, 1));
+            oracle.track_suites(1, suited(&local, &pk, 1));
+            context.sleep(Duration::from_millis(10)).await;
+            assert_eq!(mailbox.acceptable(pk.clone()).await, [1]);
+
+            // A set with a new suite evicts the first set and leaves both suites registered.
+            oracle.track_suites(2, suited(&local, &pk, 2));
+            context.sleep(Duration::from_millis(10)).await;
+            assert_eq!(mailbox.acceptable(pk.clone()).await, [2, 1]);
+            assert!(mailbox.listen(pk.clone(), 1).await.is_some());
+
+            // A set of names alone registers the default suite.
+            oracle.track(3, Set::try_from([local, pk.clone()]).unwrap());
+            context.sleep(Duration::from_millis(10)).await;
+            assert_eq!(mailbox.acceptable(pk).await, [0, 2]);
+        });
+    }
+
+    /// Checks that a connection survives a new peer set that registers a different suite, and
+    /// closes once the set that registered its own suite is evicted.
+    #[test]
+    fn test_connection_closes_when_its_suite_is_evicted() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let (signer, local) = new_signer_and_pk(0);
+            let cfg = default_test_config(&context, signer, Vec::new());
+            let (mailbox, mut oracle) = setup_suites(context.child("actor"), cfg);
+            let pk = new_signer_and_pk(1).1;
+
+            // Connect to the peer under its first suite.
+            oracle.track_suites(0, suited(&local, &pk, 1));
+            context.sleep(Duration::from_millis(10)).await;
+            let _reservation = mailbox
+                .listen(pk.clone(), 1)
+                .await
+                .expect("peer should reserve");
+            let (peer_mailbox, mut peer_receiver) =
+                peer::Mailbox::new(context.child("peer_mailbox"), NZUsize!(1));
+            assert!(
+                mailbox
+                    .connect(pk.clone(), peer_mailbox, false)
+                    .await
+                    .is_some()
+            );
+
+            // A set that registers a new suite keeps the connection.
+            oracle.track_suites(1, suited(&local, &pk, 2));
+            context.sleep(Duration::from_millis(10)).await;
+            assert!(peer_receiver.recv().now_or_never().is_none());
+
+            // The next set evicts the one that registered the connection's suite.
+            oracle.track_suites(2, suited(&local, &pk, 2));
+            assert!(matches!(
+                peer_receiver.recv().await,
+                Some(peer::Message::Kill)
+            ));
+        });
+    }
+
+    /// Checks that a reservation made under a suite cannot connect once the peer set that
+    /// registered the suite is evicted, and that the evicted suite is refused afterwards.
+    #[test]
+    fn test_evicted_suite_cannot_connect_or_reserve() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let (signer, local) = new_signer_and_pk(0);
+            let cfg = default_test_config(&context, signer, Vec::new());
+            let (mailbox, mut oracle) = setup_suites(context.child("actor"), cfg);
+            let pk = new_signer_and_pk(1).1;
+
+            // Reserve the peer under the first suite.
+            oracle.track_suites(0, suited(&local, &pk, 1));
+            context.sleep(Duration::from_millis(10)).await;
+            let reservation = mailbox
+                .listen(pk.clone(), 1)
+                .await
+                .expect("peer should reserve");
+
+            // Evict the suite before the reservation connects.
+            oracle.track_suites(1, suited(&local, &pk, 2));
+            oracle.track_suites(2, suited(&local, &pk, 2));
+            context.sleep(Duration::from_millis(10)).await;
+            let (peer_mailbox, _peer_receiver) =
+                peer::Mailbox::new(context.child("peer_mailbox"), NZUsize!(1));
+            assert!(
+                mailbox
+                    .connect(pk.clone(), peer_mailbox, false)
+                    .await
+                    .is_none(),
+                "discovery connect rejection is signaled by a missing greeting"
+            );
+
+            // The evicted suite is refused and the remaining one accepted.
+            drop(reservation);
+            context.sleep(Duration::from_millis(400)).await;
+            assert!(mailbox.listen(pk.clone(), 1).await.is_none());
+            assert!(mailbox.listen(pk, 2).await.is_some());
+        });
+    }
+
+    /// Checks that a bootstrapper is reached under the default suite until a tracked peer set
+    /// names it, and under that set's suite afterwards.
+    #[test]
+    fn test_bootstrapper_uses_default_suite_until_a_peer_set_names_it() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let (signer, local) = new_signer_and_pk(0);
+            let boot_pk = new_signer_and_pk(99).1;
+            let boot_addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 9000);
+            let cfg =
+                default_test_config(&context, signer, vec![(boot_pk.clone(), boot_addr.into())]);
+            let (mailbox, mut oracle) = setup_suites(context.child("actor"), cfg);
+
+            // No peer set names the bootstrapper.
+            assert_eq!(mailbox.acceptable(boot_pk.clone()).await, [0]);
+            let (reservation, suite) = mailbox
+                .dial(boot_pk.clone())
+                .await
+                .expect("bootstrapper should reserve");
+            assert_eq!(suite, 0);
+            drop(reservation);
+
+            // A peer set names it.
+            oracle.track_suites(0, suited(&local, &boot_pk, 7));
+            context.sleep(Duration::from_millis(400)).await;
+            assert_eq!(mailbox.acceptable(boot_pk.clone()).await, [7]);
+            let (_reservation, suite) = mailbox
+                .dial(boot_pk)
+                .await
+                .expect("bootstrapper should reserve");
+            assert_eq!(suite, 7);
         });
     }
 }

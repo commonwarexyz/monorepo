@@ -311,7 +311,7 @@ mod tests {
     // Test Harness
     struct TestHarness {
         mailbox: Mailbox<PublicKey>,
-        oracle: Oracle<PublicKey>,
+        oracle: Oracle<PublicKey, ()>,
     }
 
     fn setup_actor(

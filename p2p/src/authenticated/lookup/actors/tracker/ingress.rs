@@ -13,6 +13,7 @@ use commonware_actor::{
     mailbox::{self, Policy},
 };
 use commonware_cryptography::PublicKey;
+use commonware_stream::SakeCupsSuite;
 use commonware_utils::{
     NZUsize,
     channel::{mpsc, oneshot, ring},
@@ -231,8 +232,10 @@ impl<C: PublicKey> Releaser<C> {
 /// `S` is the [Upgrader::Suite](commonware_stream::Upgrader::Suite) of the network's handshake.
 /// [`AddressableManager::track`](crate::AddressableManager::track) registers every peer under the
 /// default suite. [`Self::track_suites`] names the suite of each peer.
+///
+/// `S` defaults to the suite of [SakeCups](commonware_stream::SakeCups).
 #[derive(Debug, Clone)]
-pub struct Oracle<C: PublicKey, S = ()> {
+pub struct Oracle<C: PublicKey, S = SakeCupsSuite> {
     sender: mailbox::Sender<Message<C, S>>,
     local: C,
     max_peers_per_set: usize,

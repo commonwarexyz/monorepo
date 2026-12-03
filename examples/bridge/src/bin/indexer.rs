@@ -268,7 +268,7 @@ fn main() {
                     INDEXER_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     |peer| {
-                        let out = Vec::from_iter(validators.position(&peer).map(|_| ()));
+                        let out = Vec::from_iter(validators.position(&peer).map(|_| (None, None)));
                         async move { out }
                     },
                     stream,

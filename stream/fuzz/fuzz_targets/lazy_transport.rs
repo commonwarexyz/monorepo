@@ -71,7 +71,7 @@ fn connect(sake: sake::Version, cups: cups::Version) -> TransportPair {
                     context,
                     NAMESPACE,
                     MAX_MESSAGE_SIZE,
-                    |_| async { vec![()] },
+                    |_| async { vec![(None, None)] },
                     listener_stream,
                     listener_sink,
                 )
@@ -84,7 +84,7 @@ fn connect(sake: sake::Version, cups: cups::Version) -> TransportPair {
                 NAMESPACE,
                 MAX_MESSAGE_SIZE,
                 listener_signer.public_key(),
-                (),
+                (None, None),
                 dialer_stream,
                 dialer_sink,
             )

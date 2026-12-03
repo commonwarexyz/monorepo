@@ -153,7 +153,7 @@ mod tests {
                         context,
                         NAMESPACE,
                         LIMIT,
-                        |_| async { vec![()] },
+                        |_| async { vec![(None, None)] },
                         listener_stream,
                         listener_sink,
                     )
@@ -162,7 +162,7 @@ mod tests {
                     .dial(
                         context.child("dialer"),
                         listener_key,
-                        (),
+                        (None, None),
                         dialer_stream,
                         dialer_sink,
                     )

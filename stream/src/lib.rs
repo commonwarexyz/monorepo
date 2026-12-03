@@ -22,6 +22,10 @@ commonware_macros::stability_scope!(BETA {
     /// [CUPS](cups::Cups) with cipher `C` running a [SAKE](sake::Sake) handshake with KEM `K`.
     pub type SakeCups<S, C, K = sake::X25519> = cups::Cups<sake::Sake<S, K>, C>;
 
+    /// [Suite](Upgrader::Suite) of [SakeCups]: the SAKE and CUPS versions to run with one peer.
+    /// `None` stands for the configured version.
+    pub type SakeCupsSuite = (Option<sake::Version>, Option<cups::Version>);
+
     /// Authenticates a raw connection and upgrades it to an ordered message stream.
     ///
     /// Implementations must authenticate each peer's declared identity and bind the supplied
@@ -183,14 +187,19 @@ commonware_macros::stability_scope!(BETA {
     /// 2. `T` is fresh for each handshake and unpredictable to any party other than `D` and `L`.
     /// 3. Each peer returns `T` only after verifying that the other peer holds `T`.
     ///
-    /// A dial to `peer` succeeds only if `L` is `peer`. A listen succeeds only if `bouncer`
-    /// returns `true` for `D`, and returns `D`.
+    /// A dial to `peer` succeeds only if `L` is `peer`. A listen succeeds only under a suite that
+    /// `bouncer` returns for `D`, and returns `D` with that suite.
     ///
     /// Implementations must not read from `stream` beyond the final handshake message. Callers
     /// must enforce a deadline. Dropping the returned future cancels the attempt.
     pub trait Handshake: Clone + Send + Sync + 'static {
         /// Public key identifying an authenticated peer.
         type PublicKey: Send;
+
+        /// How to authenticate one peer, fixed by the caller before any connection.
+        ///
+        /// This is the handshake's part of an [Upgrader::Suite].
+        type Suite;
 
         /// Error returned when authentication fails.
         type Error: Error + Send + Sync + 'static;
@@ -200,12 +209,14 @@ commonware_macros::stability_scope!(BETA {
         /// The identity must remain stable across attempts and clones of this handshake.
         fn public_key(&self) -> Self::PublicKey;
 
-        /// Authenticates an outbound connection to `peer` and returns its secret transcript.
+        /// Authenticates an outbound connection to `peer` under `suite` and returns its secret
+        /// transcript.
         fn dial<E, I, O>(
             self,
             context: E,
             namespace: &[u8],
             peer: Self::PublicKey,
+            suite: Self::Suite,
             stream: &mut I,
             sink: &mut O,
         ) -> impl Future<Output = Result<Transcript, Self::Error>> + Send
@@ -214,12 +225,13 @@ commonware_macros::stability_scope!(BETA {
             I: Stream,
             O: Sink;
 
-        /// Authenticates an inbound connection accepted by `bouncer` and returns the peer with the
-        /// secret transcript.
+        /// Authenticates an inbound connection accepted by `bouncer` and returns the peer, the
+        /// suite it was authenticated under, and the secret transcript.
         ///
         /// The bouncer may receive an unverified identity claim before authentication completes.
-        /// Accepting this claim permits authentication to continue. Only a successful handshake
-        /// proves the returned peer's identity.
+        /// It returns the suites accepted from that peer, most preferred first, and an empty list
+        /// rejects the claim. Authentication continues under the one the dialer used. Only a
+        /// successful handshake proves the returned peer's identity.
         fn listen<E, I, O, B, F>(
             self,
             context: E,
@@ -227,13 +239,13 @@ commonware_macros::stability_scope!(BETA {
             bouncer: B,
             stream: &mut I,
             sink: &mut O,
-        ) -> impl Future<Output = Result<(Self::PublicKey, Transcript), Self::Error>> + Send
+        ) -> impl Future<Output = Result<(Self::PublicKey, Self::Suite, Transcript), Self::Error>> + Send
         where
             E: Clock + CryptoRng,
             I: Stream,
             O: Sink,
             B: FnOnce(Self::PublicKey) -> F + Send,
-            F: Future<Output = bool> + Send;
+            F: Future<Output = Vec<Self::Suite>> + Send;
     }
 
     #[cfg(test)]
