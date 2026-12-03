@@ -88,35 +88,36 @@ struct Gcra<C: Clock> {
     interval: u128,
     /// Nanoseconds to replenish a full burst.
     capacity: u128,
-    /// Last [Clock::current] read.
-    last: SystemTime,
-    /// Nanoseconds accumulated over forward steps between reads.
+    /// Highest [Clock::current] read.
+    high: SystemTime,
+    /// Nanoseconds from creation to `high`.
     elapsed: u128,
 }
 
 impl<C: Clock> Gcra<C> {
     fn new(quota: Quota, clock: C) -> Self {
         let interval = quota.interval.as_nanos();
-        let last = clock.current();
+        let high = clock.current();
         Self {
             clock,
             interval,
             // The interval is below 2^64 * 10^9 nanoseconds and the burst is below 2^32.
             // Their product fits in u128.
             capacity: interval * quota.burst.get() as u128,
-            last,
+            high,
             elapsed: 0,
         }
     }
 
-    /// Samples the clock and returns the nanoseconds accumulated over forward steps.
-    /// A backward step adds nothing.
+    /// Samples the clock and returns the nanoseconds from creation to the highest read.
+    /// A read below the highest read changes nothing.
     fn now(&mut self) -> u128 {
         let current = self.clock.current();
-        if let Ok(step) = current.duration_since(self.last) {
-            self.elapsed = self.elapsed.saturating_add(step.as_nanos());
+        if let Ok(step) = current.duration_since(self.high) {
+            // The sum is the time from creation to `current`, which fits in u128.
+            self.elapsed += step.as_nanos();
+            self.high = current;
         }
-        self.last = current;
         self.elapsed
     }
 
@@ -131,9 +132,10 @@ impl<C: Clock> Gcra<C> {
         Err(Duration::from_nanos_saturating(next - allowed))
     }
 
-    /// Converts a wait from the last clock read to a retry time, saturating at the clock limit.
+    /// Converts a wait from the highest clock read to a retry time, saturating at the clock
+    /// limit.
     fn not_until(&self, wait: Duration) -> SystemTime {
-        self.last.saturating_add_ext(wait)
+        self.high.saturating_add_ext(wait)
     }
 }
 
@@ -142,13 +144,12 @@ impl<C: Clock> Gcra<C> {
 /// A new limiter can admit up to [Quota::burst_size] cells immediately. The allowance refills
 /// by one cell every [Quota::replenish_interval], up to the burst size.
 ///
-/// The limiter counts only forward steps between [Clock::current] reads. After a backward
-/// step, refill resumes from the new reading. If the clock moves back and forth, the same
-/// time span can refill quota more than once. The available allowance never exceeds the
-/// burst size.
+/// The limiter measures time up to the highest [Clock::current] read, so no time span refills
+/// quota more than once. After a backward step, refill stops until the clock passes its
+/// earlier reading. The available allowance never exceeds the burst size.
 pub struct RateLimiter<C: Clock> {
     gcra: Gcra<C>,
-    /// Theoretical arrival time (TAT), in accumulated forward nanoseconds.
+    /// Theoretical arrival time (TAT), in nanoseconds from creation.
     tat: u128,
 }
 
@@ -175,15 +176,14 @@ impl<C: Clock> RateLimiter<C> {
 
     /// Waits until one cell can be admitted and charges it.
     ///
-    /// A backward clock step between checking admission and registering the sleep can delay
-    /// the wake. The limiter checks the quota again after waking.
+    /// After a backward clock step, refill resumes when the clock passes its highest reading.
+    /// The limiter checks the quota again after waking.
     ///
-    /// If no cell is available at the clock limit, this future stays pending.
-    /// To check again after a clock correction, drop the future and call this method again.
+    /// If no cell is available and the clock has read its limit, this future stays pending.
     pub async fn until_ready(&mut self) {
         while let Err(deadline) = self.check() {
             // At the clock limit, no later wake time exists.
-            if deadline == self.gcra.last {
+            if deadline == self.gcra.high {
                 return pending().await;
             }
             self.gcra.clock.sleep_until(deadline).await;
@@ -233,7 +233,7 @@ impl<K: Hash + Eq + Clone, C: Clock> KeyedRateLimiter<K, C> {
     }
 
     /// Returns what [KeyedRateLimiter::check_key] would return for `key` now, without charging.
-    /// Records the clock reading so the next check measures elapsed time from this one.
+    /// Updates the highest clock reading without charging the key.
     pub fn check_key_available(&mut self, key: &K) -> Result<(), SystemTime> {
         let now = self.gcra.now();
         let tat = self.tats.get(key).copied().unwrap_or(0);
@@ -415,30 +415,34 @@ mod tests {
     }
 
     #[test]
-    fn test_backward_step_counts_as_zero_elapsed() {
+    fn test_backward_step_stops_refill_until_clock_recovers() {
         let clock = ManualClock::new(START + Duration::from_secs(900));
         let mut limiter = RateLimiter::new(Quota::per_second(NZU32!(10)), clock.clone());
 
         // Move away from the creation time, so the first backward step stays after it.
         clock.advance(Duration::from_secs(100));
+        let high = clock.current();
         for _ in 0..10 {
             limiter.check().unwrap();
         }
-        limiter.check().unwrap_err();
+        let earliest = high + Duration::from_millis(100);
+        assert_eq!(limiter.check(), Err(earliest));
 
-        // A backward step adds no quota. Refill resumes from the new clock reading.
-        clock.rewind(Duration::from_secs(60));
-        let stepped = START + Duration::from_secs(940);
-        assert_eq!(limiter.check(), Err(stepped + Duration::from_millis(100)));
-        clock.advance(Duration::from_millis(100));
+        // Time below the highest read refills nothing, also before the creation time and when
+        // the clock moves back and forth.
+        for low in [START + Duration::from_secs(940), START] {
+            clock.set(low);
+            assert_eq!(limiter.check(), Err(earliest));
+            clock.advance(Duration::from_secs(30));
+            assert_eq!(limiter.check(), Err(earliest));
+            clock.set(high);
+            assert_eq!(limiter.check(), Err(earliest));
+        }
+
+        // Refill resumes when the clock passes the highest read.
+        clock.set(earliest);
         limiter.check().unwrap();
         limiter.check().unwrap_err();
-
-        // The same rule applies if the clock moves back before the limiter was created.
-        clock.set(START);
-        assert_eq!(limiter.check(), Err(START + Duration::from_millis(100)));
-        clock.advance(Duration::from_millis(100));
-        limiter.check().unwrap();
     }
 
     #[test]
@@ -638,6 +642,7 @@ mod tests {
         let clock = ManualClock::new(ceiling - Duration::from_nanos(3));
         let mut limiter = RateLimiter::new(Quota::with_period(period).unwrap(), clock.clone());
         limiter.check().unwrap();
+        let tat = limiter.tat;
         assert_eq!(limiter.check(), Err(ceiling));
 
         // The test clock advances to the deadline on the first poll. It will panic if the
@@ -653,11 +658,7 @@ mod tests {
         }
 
         // Dropping the pending wait leaves only the original charge in place.
-        assert_eq!(limiter.check(), Err(ceiling));
-        clock.rewind(Duration::from_nanos(2));
-        limiter.check().unwrap_err();
-        clock.set(ceiling);
-        limiter.check().unwrap();
+        assert_eq!(limiter.tat, tat);
         assert_eq!(limiter.check(), Err(ceiling));
     }
 }
