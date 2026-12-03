@@ -164,6 +164,7 @@ mod tests {
     use rstest::rstest;
     use std::{
         collections::BTreeMap,
+        marker::PhantomData,
         num::{NonZeroU32, NonZeroU64, NonZeroUsize},
         sync::{
             Arc, Weak,
@@ -1041,82 +1042,136 @@ mod tests {
         });
     }
 
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
     #[test_traced("WARN")]
-    fn test_standard_restart_surfaces_block_without_finalization() {
-        harness::restart_surfaces_block_without_finalization::<InlineHarness>();
-        harness::restart_surfaces_block_without_finalization::<DeferredHarness>();
+    fn test_standard_restart_surfaces_block_without_finalization<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::restart_surfaces_block_without_finalization::<H>();
     }
 
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
     #[test_traced("WARN")]
-    fn test_standard_restart_reads_cached_finalization() {
-        harness::restart_reads_cached_finalization::<InlineHarness>();
-        harness::restart_reads_cached_finalization::<DeferredHarness>();
+    fn test_standard_restart_reads_cached_finalization<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::restart_reads_cached_finalization::<H>();
     }
 
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
     #[test_traced("WARN")]
-    fn test_standard_restart_restores_reported_finalization_after_interrupted_sync() {
-        harness::restart_restores_reported_finalization_after_interrupted_sync::<InlineHarness>();
-        harness::restart_restores_reported_finalization_after_interrupted_sync::<DeferredHarness>();
+    fn test_standard_restart_restores_reported_finalization_after_interrupted_sync<
+        H: TestHarness,
+    >(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::restart_restores_reported_finalization_after_interrupted_sync::<H>();
     }
 
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
     #[test_traced("WARN")]
-    fn test_standard_restart_holds_block_until_delivered_finalization_is_stored() {
-        harness::restart_holds_block_until_delivered_finalization_is_stored::<InlineHarness>();
-        harness::restart_holds_block_until_delivered_finalization_is_stored::<DeferredHarness>();
+    fn test_standard_restart_holds_block_until_delivered_finalization_is_stored<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::restart_holds_block_until_delivered_finalization_is_stored::<H>();
     }
 
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
     #[test_traced("WARN")]
-    fn test_standard_restart_dispatches_through_highest_cached_finalization() {
-        harness::restart_dispatches_through_highest_cached_finalization::<InlineHarness>();
-        harness::restart_dispatches_through_highest_cached_finalization::<DeferredHarness>();
+    fn test_standard_restart_dispatches_through_highest_cached_finalization<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::restart_dispatches_through_highest_cached_finalization::<H>();
     }
 
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
     #[test_traced("WARN")]
-    fn test_standard_restart_delivers_cached_block_below_uncached_block() {
-        harness::restart_delivers_cached_block_below_uncached_block::<InlineHarness>();
-        harness::restart_delivers_cached_block_below_uncached_block::<DeferredHarness>();
+    fn test_standard_restart_delivers_cached_block_below_uncached_block<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::restart_delivers_cached_block_below_uncached_block::<H>();
     }
 
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
     #[test_traced("WARN")]
-    fn test_standard_restart_holds_block_below_lost_finalized_block() {
-        harness::restart_holds_block_below_lost_finalized_block::<InlineHarness>();
-        harness::restart_holds_block_below_lost_finalized_block::<DeferredHarness>();
+    fn test_standard_restart_holds_block_below_lost_finalized_block<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::restart_holds_block_below_lost_finalized_block::<H>();
     }
 
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
     #[test_traced("WARN")]
-    fn test_standard_restart_holds_block_while_restored_finalization_syncs() {
-        harness::restart_holds_block_while_restored_finalization_syncs::<InlineHarness>();
-        harness::restart_holds_block_while_restored_finalization_syncs::<DeferredHarness>();
+    fn test_standard_restart_holds_block_while_restored_finalization_syncs<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::restart_holds_block_while_restored_finalization_syncs::<H>();
     }
 
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
     #[test_traced("WARN")]
-    fn test_standard_restart_keeps_processed_height_above_archived_tip() {
-        harness::restart_keeps_processed_height_above_archived_tip::<InlineHarness>();
-        harness::restart_keeps_processed_height_above_archived_tip::<DeferredHarness>();
+    fn test_standard_restart_keeps_processed_height_above_archived_tip<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::restart_keeps_processed_height_above_archived_tip::<H>();
     }
 
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
     #[test_traced("WARN")]
-    fn test_standard_restart_delivers_covered_block_below_gap() {
-        harness::restart_delivers_covered_block_below_gap::<InlineHarness>();
-        harness::restart_delivers_covered_block_below_gap::<DeferredHarness>();
+    fn test_standard_restart_delivers_covered_block_below_gap<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::restart_delivers_covered_block_below_gap::<H>();
     }
 
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
     #[test_traced("WARN")]
-    fn test_standard_restart_restores_cached_finalization_above_gap() {
-        harness::restart_restores_cached_finalization_above_gap::<InlineHarness>();
-        harness::restart_restores_cached_finalization_above_gap::<DeferredHarness>();
+    fn test_standard_restart_restores_cached_finalization_above_gap<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::restart_restores_cached_finalization_above_gap::<H>();
     }
 
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
     #[test_traced("WARN")]
-    fn test_standard_restart_skips_empty_heights_above_tip() {
-        harness::restart_skips_empty_heights_above_tip::<InlineHarness>();
-        harness::restart_skips_empty_heights_above_tip::<DeferredHarness>();
+    fn test_standard_restart_skips_empty_heights_above_tip<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::restart_skips_empty_heights_above_tip::<H>();
     }
 
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
     #[test_traced("WARN")]
-    fn test_standard_restart_restores_finalization_below_gap_before_floor() {
-        harness::restart_restores_finalization_below_gap_before_floor::<InlineHarness>();
-        harness::restart_restores_finalization_below_gap_before_floor::<DeferredHarness>();
+    fn test_standard_restart_restores_finalization_below_gap_before_floor<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::restart_restores_finalization_below_gap_before_floor::<H>();
     }
 
     #[rstest]
@@ -1136,10 +1191,14 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
     #[test_traced("WARN")]
-    fn test_standard_block_waits_for_durable_finalization_above_it() {
-        harness::block_waits_for_durable_finalization_above_it::<InlineHarness>();
-        harness::block_waits_for_durable_finalization_above_it::<DeferredHarness>();
+    fn test_standard_block_waits_for_durable_finalization_above_it<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::block_waits_for_durable_finalization_above_it::<H>();
     }
 
     /// Walkback repair can store the ancestors of a finalized block without their finalizations. A
@@ -6325,16 +6384,24 @@ mod tests {
         });
     }
 
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
     #[test_traced("WARN")]
-    fn test_standard_reported_finalization_sync_precedes_block_write() {
-        harness::reported_finalization_sync_precedes_block_write::<InlineHarness>();
-        harness::reported_finalization_sync_precedes_block_write::<DeferredHarness>();
+    fn test_standard_reported_finalization_sync_precedes_block_write<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::reported_finalization_sync_precedes_block_write::<H>();
     }
 
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
     #[test_traced("WARN")]
-    fn test_standard_delivered_finalization_skips_cache() {
-        harness::delivered_finalization_skips_cache::<InlineHarness>();
-        harness::delivered_finalization_skips_cache::<DeferredHarness>();
+    fn test_standard_delivered_finalization_skips_cache<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::delivered_finalization_skips_cache::<H>();
     }
 
     // Twin of `test_mailbox_verified_sync_failure_panics` for the certify barrier:
