@@ -192,7 +192,7 @@
 //! the thread is already unwinding. These drops do not destroy unread values,
 //! which may leak.
 
-use super::task::UnsafeCell;
+use super::sync::UnsafeCell;
 use commonware_utils::Widen;
 use crossbeam_utils::CachePadded;
 use std::{cell::Cell, marker::PhantomData, mem::MaybeUninit, thread};
