@@ -2,6 +2,7 @@
 
 use super::{Batch, Contiguous, Many, fixed, variable};
 use crate::journal::{Error, contiguous::Mutable};
+use commonware_codec::Encode;
 use commonware_macros::boxed;
 use commonware_runtime::{
     Blob as _, ReadOptions, Runner as _, Spawner as _, Storage as _, Supervisor as _, WriteOptions,
@@ -429,6 +430,8 @@ where
 /// Drain `journal.replay(range)` with `buffer`, checking that the batches tile `range` in
 /// position order, hold `expected(position)`, never cross a boundary between blobs of
 /// `items_per_blob` items, and exceed `buffer` by less than one item of `item_len` stored bytes.
+/// Then check that `journal.replay_raw(range)` tiles it in the same batches, holding each item's
+/// encoding.
 pub(super) async fn check_replay_batches<J>(
     journal: &J,
     range: Range<u64>,
@@ -437,7 +440,7 @@ pub(super) async fn check_replay_batches<J>(
     item_len: usize,
     expected: impl Fn(u64) -> J::Item,
 ) where
-    J: Contiguous<Item: PartialEq + Debug>,
+    J: Contiguous<Item: PartialEq + Debug + Encode>,
 {
     let stream = journal
         .replay(range.clone(), NZUsize!(buffer), ReadOptions::default())
@@ -446,6 +449,7 @@ pub(super) async fn check_replay_batches<J>(
     futures::pin_mut!(stream);
 
     let mut next = range.start;
+    let mut tiles = Vec::new();
     while let Some(batch) = stream.next().await {
         let Batch { start, items } = batch.unwrap();
         assert_eq!(start, next, "range {range:?} buffer {buffer}");
@@ -462,12 +466,29 @@ pub(super) async fn check_replay_batches<J>(
             (end - 1) / items_per_blob,
             "batch {start}..{end} crossed a blob boundary"
         );
+        tiles.push((start, items.len()));
         for (i, item) in items.into_iter().enumerate() {
             assert_eq!(item, expected(start + i as u64));
         }
         next = end;
     }
     assert_eq!(next, range.end, "range {range:?} buffer {buffer}");
+
+    let stream = journal
+        .replay_raw(range.clone(), NZUsize!(buffer), ReadOptions::default())
+        .await
+        .unwrap();
+    futures::pin_mut!(stream);
+    let mut raw_tiles = Vec::new();
+    while let Some(batch) = stream.next().await {
+        let Batch { start, items } = batch.unwrap();
+        raw_tiles.push((start, items.len()));
+        for (i, encoded) in items.into_iter().enumerate() {
+            let position = start + i as u64;
+            assert_eq!(encoded, expected(position).encode(), "raw item {position}");
+        }
+    }
+    assert_eq!(raw_tiles, tiles, "raw range {range:?} buffer {buffer}");
 }
 
 /// Test that replay tiles a range contiguously, stops at blob boundaries, and rejects ranges

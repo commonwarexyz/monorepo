@@ -355,6 +355,15 @@ impl<F: Family, H: Hasher<F>> ChunkHasher<F, H> {
         self.leaves.push(digest);
     }
 
+    /// Hash the chunk's next operation, given as its encoding, into its leaf.
+    pub(crate) fn push_encoded(&mut self, encoded: &[u8]) {
+        let loc = Location::new(self.chunk.start + self.leaves.len() as u64);
+        let digest = self
+            .hasher
+            .leaf_digest(F::location_to_position(loc), encoded);
+        self.leaves.push(digest);
+    }
+
     /// The chunk's digests, once every operation in it has been pushed.
     pub(crate) fn finish(self) -> Result<Chunk<F, H::Digest>, merkle::Error<F>> {
         if self.leaves.len() as u64 != self.chunk.end - self.chunk.start {
