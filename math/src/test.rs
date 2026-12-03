@@ -143,6 +143,13 @@ impl arbitrary::Arbitrary<'_> for F {
     }
 }
 
+#[cfg(any(test, feature = "arbitrary"))]
+impl commonware_invariants::draw::Landmarks for F {
+    fn landmarks() -> Vec<Self> {
+        crate::algebra::test_suites::ring_landmarks()
+    }
+}
+
 /// A prime group of order `p`.
 ///
 /// This is constructed as a subgroup of the units in `F_q`.
@@ -251,6 +258,13 @@ impl CryptoGroup for G {
 impl arbitrary::Arbitrary<'_> for G {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
         Ok(Self::generator() * &u.arbitrary::<F>()?)
+    }
+}
+
+#[cfg(any(test, feature = "arbitrary"))]
+impl commonware_invariants::draw::Landmarks for G {
+    fn landmarks() -> Vec<Self> {
+        vec![Self::zero(), Self::generator(), -Self::generator()]
     }
 }
 

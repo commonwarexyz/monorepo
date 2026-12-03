@@ -463,8 +463,20 @@ pub mod test_suites {
     //! # use commonware_math::fields::goldilocks::F;
     //! commonware_invariants::minifuzz::test(|u| fuzz_field::<F>(u));
     //! ```
+    //!
+    //! The values that the laws are checked on are drawn with
+    //! [`special`](commonware_invariants::draw::Draw::special), so a type says which of its
+    //! values a law is the most likely to fail on by implementing [`Landmarks`]:
+    //! [`ring_landmarks`] gives those that every ring has.
     use super::*;
     use arbitrary::{Arbitrary, Unstructured};
+    use commonware_invariants::draw::{Draw as _, Landmarks};
+
+    /// The values of a ring that its laws single out: zero, one, and minus one, which is the
+    /// largest value of a prime field.
+    pub fn ring_landmarks<T: Ring>() -> Vec<T> {
+        vec![T::zero(), T::one(), -T::one()]
+    }
 
     fn check_add_assign<T: Additive>(a: T, b: T) {
         let mut acc = a.clone();
@@ -502,12 +514,12 @@ pub mod test_suites {
     /// Fuzz the [`Additive`] trait properties.
     ///
     /// Takes arbitrary data and checks that algebraic laws hold.
-    pub fn fuzz_additive<T: Additive + for<'a> Arbitrary<'a>>(
+    pub fn fuzz_additive<T: Additive + Landmarks + for<'a> Arbitrary<'a>>(
         u: &mut Unstructured<'_>,
     ) -> arbitrary::Result<()> {
-        let a: T = u.arbitrary()?;
-        let b: T = u.arbitrary()?;
-        let c: T = u.arbitrary()?;
+        let a: T = u.special()?;
+        let b: T = u.special()?;
+        let c: T = u.special()?;
         check_add_assign(a.clone(), b.clone());
         check_add_commutes(a.clone(), b.clone());
         check_add_associates(a.clone(), b.clone(), c);
@@ -535,12 +547,12 @@ pub mod test_suites {
     /// Fuzz the [`Multiplicative`] trait properties.
     ///
     /// Takes arbitrary data and checks that algebraic laws hold.
-    pub fn fuzz_multiplicative<T: Multiplicative + for<'a> Arbitrary<'a>>(
+    pub fn fuzz_multiplicative<T: Multiplicative + Landmarks + for<'a> Arbitrary<'a>>(
         u: &mut Unstructured<'_>,
     ) -> arbitrary::Result<()> {
-        let a: T = u.arbitrary()?;
-        let b: T = u.arbitrary()?;
-        let c: T = u.arbitrary()?;
+        let a: T = u.special()?;
+        let b: T = u.special()?;
+        let c: T = u.special()?;
         check_mul_assign(a.clone(), b.clone());
         check_mul_commutes(a.clone(), b.clone());
         check_mul_associative(a, b, c);
@@ -563,14 +575,14 @@ pub mod test_suites {
     ///
     /// Takes arbitrary data and checks that algebraic laws hold.
     /// This also checks [`Additive`] and [`Multiplicative`] properties.
-    pub fn fuzz_ring<T: Ring + for<'a> Arbitrary<'a>>(
+    pub fn fuzz_ring<T: Ring + Landmarks + for<'a> Arbitrary<'a>>(
         u: &mut Unstructured<'_>,
     ) -> arbitrary::Result<()> {
         fuzz_additive::<T>(u)?;
         fuzz_multiplicative::<T>(u)?;
-        let a: T = u.arbitrary()?;
-        let b: T = u.arbitrary()?;
-        let c: T = u.arbitrary()?;
+        let a: T = u.special()?;
+        let b: T = u.special()?;
+        let c: T = u.special()?;
         check_mul_one(a.clone());
         check_mul_distributes(a, b, c);
         Ok(())
@@ -588,11 +600,11 @@ pub mod test_suites {
     ///
     /// Takes arbitrary data and checks that algebraic laws hold.
     /// This also checks [`Ring`] properties.
-    pub fn fuzz_field<T: Field + for<'a> Arbitrary<'a>>(
+    pub fn fuzz_field<T: Field + Landmarks + for<'a> Arbitrary<'a>>(
         u: &mut Unstructured<'_>,
     ) -> arbitrary::Result<()> {
         fuzz_ring::<T>(u)?;
-        let a: T = u.arbitrary()?;
+        let a: T = u.special()?;
         check_inv(a);
         Ok(())
     }
@@ -618,21 +630,24 @@ pub mod test_suites {
     /// Fuzz the [`Space`] trait properties, assuming nothing about the scalar `R`.
     ///
     /// Takes arbitrary data and checks that algebraic laws hold.
-    pub fn fuzz_space<R: Debug + for<'a> Arbitrary<'a>, K: Space<R> + for<'a> Arbitrary<'a>>(
+    pub fn fuzz_space<
+        R: Debug + Landmarks + for<'a> Arbitrary<'a>,
+        K: Space<R> + Landmarks + for<'a> Arbitrary<'a>,
+    >(
         u: &mut Unstructured<'_>,
     ) -> arbitrary::Result<()> {
-        let a: K = u.arbitrary()?;
-        let b: K = u.arbitrary()?;
-        let x: R = u.arbitrary()?;
+        let a: K = u.special()?;
+        let b: K = u.special()?;
+        let x: R = u.special()?;
         check_scale_distributes(a.clone(), b, x);
-        let c: R = u.arbitrary()?;
+        let c: R = u.special()?;
         check_scale_assign(a, c);
-        let len: usize = u.int_in_range(0..=16)?;
+        let len: usize = u.int(0..=16)?;
         let points: Vec<K> = (0..len)
-            .map(|_| u.arbitrary())
+            .map(|_| u.special())
             .collect::<arbitrary::Result<_>>()?;
         let scalars: Vec<R> = (0..len)
-            .map(|_| u.arbitrary())
+            .map(|_| u.special())
             .collect::<arbitrary::Result<_>>()?;
         check_msm_eq_naive(&points, &scalars);
         Ok(())
@@ -647,15 +662,15 @@ pub mod test_suites {
     /// Takes arbitrary data and checks that algebraic laws hold.
     /// This also checks base [`Space`] properties plus compatibility with multiplication.
     pub fn fuzz_space_multiplicative<
-        R: Multiplicative + for<'a> Arbitrary<'a>,
-        K: Space<R> + for<'a> Arbitrary<'a>,
+        R: Multiplicative + Landmarks + for<'a> Arbitrary<'a>,
+        K: Space<R> + Landmarks + for<'a> Arbitrary<'a>,
     >(
         u: &mut Unstructured<'_>,
     ) -> arbitrary::Result<()> {
         fuzz_space::<R, K>(u)?;
-        let a: K = u.arbitrary()?;
-        let b: R = u.arbitrary()?;
-        let c: R = u.arbitrary()?;
+        let a: K = u.special()?;
+        let b: R = u.special()?;
+        let c: R = u.special()?;
         check_scale_compat(a, b, c);
         Ok(())
     }
@@ -673,11 +688,14 @@ pub mod test_suites {
     /// Takes arbitrary data and checks that algebraic laws hold.
     /// This also checks [`fuzz_space_multiplicative`] properties plus compatibility
     /// with [`Ring::one()`] and [`Additive::zero()`].
-    pub fn fuzz_space_ring<R: Ring + for<'a> Arbitrary<'a>, K: Space<R> + for<'a> Arbitrary<'a>>(
+    pub fn fuzz_space_ring<
+        R: Ring + Landmarks + for<'a> Arbitrary<'a>,
+        K: Space<R> + Landmarks + for<'a> Arbitrary<'a>,
+    >(
         u: &mut Unstructured<'_>,
     ) -> arbitrary::Result<()> {
         fuzz_space_multiplicative::<R, K>(u)?;
-        let a: K = u.arbitrary()?;
+        let a: K = u.special()?;
         check_scale_one::<R, K>(a.clone());
         check_scale_zero::<R, K>(a);
         Ok(())
@@ -770,22 +788,22 @@ pub mod test_suites {
     /// Run the test suite for the [`FieldNTT`] trait.
     ///
     /// This will also run [`fuzz_field`].
-    pub fn fuzz_field_ntt<T: FieldNTT + for<'a> Arbitrary<'a>>(
+    pub fn fuzz_field_ntt<T: FieldNTT + Landmarks + for<'a> Arbitrary<'a>>(
         u: &mut Unstructured<'_>,
     ) -> arbitrary::Result<()> {
         fuzz_field::<T>(u)?;
 
         // Biased choice towards div_2 checks
-        match u.int_in_range(0u8..=9)? {
+        match u.weighted(&[1, 1, 8])? {
             0 => {
                 check_coset_shift_inv::<T>();
             }
             1 => {
-                let lg = u.int_in_range(0..=T::MAX_LG_ROOT_ORDER + 1)?;
+                let lg = u.int(0..=T::MAX_LG_ROOT_ORDER + 1)?;
                 check_root_of_unity_order::<T>(lg);
             }
             _ => {
-                check_div_2(T::arbitrary(u)?);
+                check_div_2(u.special::<T>()?);
             }
         }
         Ok(())

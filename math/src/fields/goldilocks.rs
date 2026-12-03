@@ -48,6 +48,13 @@ impl arbitrary::Arbitrary<'_> for F {
     }
 }
 
+#[cfg(any(test, feature = "arbitrary"))]
+impl commonware_invariants::draw::Landmarks for F {
+    fn landmarks() -> Vec<Self> {
+        crate::algebra::test_suites::ring_landmarks()
+    }
+}
+
 impl F {
     // The following constants are not randomly chosen, but computed in a specific
     // way. They could be computed at compile time, with each definition actually
@@ -429,13 +436,17 @@ pub mod fuzz {
     use crate::algebra::test_suites;
     use arbitrary::{Arbitrary, Unstructured};
     use commonware_codec::{Encode as _, ReadExt as _};
+    use commonware_invariants::draw::Draw as _;
 
+    /// A value that is not the encoding of any element: the modulus and the largest value
+    /// often, since those are the ones that a check of the range is the most likely to let
+    /// through.
     #[derive(Debug)]
     pub struct NonCanonicalU64(pub u64);
 
     impl Arbitrary<'_> for NonCanonicalU64 {
         fn arbitrary(u: &mut Unstructured<'_>) -> arbitrary::Result<Self> {
-            Ok(Self(u.int_in_range(P..=u64::MAX)?))
+            Ok(Self(u.int(P..=u64::MAX)?))
         }
     }
 

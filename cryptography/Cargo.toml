@@ -24,6 +24,7 @@ bytes.workspace = true
 cfg-if.workspace = true
 commonware-codec.workspace = true
 commonware-formatting.workspace = true
+commonware-invariants = { workspace = true, optional = true }
 commonware-macros.workspace = true
 commonware-math.workspace = true
 commonware-parallel.workspace = true
@@ -97,6 +98,7 @@ arbitrary = [
 	"commonware-utils/arbitrary",
 	"dep:anyhow",
 	"dep:arbitrary",
+	"dep:commonware-invariants",
 	"std",
 ]
 fuzz = [ "arbitrary", "std" ]

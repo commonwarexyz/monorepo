@@ -249,6 +249,13 @@ impl<'a, F: Space<F>, G: Space<F>> Mul<&'a F> for Synthetic<F, G> {
 impl<F: Space<F>, G: Space<F>> Space<F> for Synthetic<F, G> {}
 
 #[cfg(any(test, feature = "arbitrary"))]
+impl<F: Additive, G: Space<F>> commonware_invariants::draw::Landmarks for Synthetic<F, G> {
+    fn landmarks() -> Vec<Self> {
+        vec![Self::zero()]
+    }
+}
+
+#[cfg(any(test, feature = "arbitrary"))]
 impl<'a, F: arbitrary::Arbitrary<'a>, G: arbitrary::Arbitrary<'a>> arbitrary::Arbitrary<'a>
     for Synthetic<F, G>
 {

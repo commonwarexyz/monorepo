@@ -12,7 +12,7 @@ use commonware_storage::journal::{
         fixed::{Config as JournalConfig, Journal},
     },
 };
-use commonware_storage_fuzz::bounded_buffer;
+use commonware_storage_fuzz::{Position, bounded_buffer};
 use commonware_utils::{NZU16, NZU64, NZUsize};
 use futures::{StreamExt, pin_mut};
 use libfuzzer_sys::fuzz_target;
@@ -27,9 +27,9 @@ fn bounded_append_count(u: &mut Unstructured<'_>) -> Result<u8> {
     u.int_in_range(0..=MAX_APPEND_MANY)
 }
 
-fn bounded_positions(u: &mut Unstructured<'_>) -> Result<Vec<u64>> {
+fn bounded_positions(u: &mut Unstructured<'_>) -> Result<Vec<Position>> {
     let len = u.int_in_range(0..=MAX_READ_MANY)?;
-    (0..len).map(|_| u64::arbitrary(u)).collect()
+    (0..len).map(|_| Position::arbitrary(u)).collect()
 }
 
 /// Generate a size for `init_at_size`, biased toward the `u64` boundary so the fuzzer reliably
@@ -51,27 +51,27 @@ enum JournalOperation {
         value: u64,
     },
     Read {
-        pos: u64,
+        pos: Position,
     },
     Size,
     Sync,
     ReopenAtMost {
-        size: u64,
+        size: Position,
     },
     Bounds,
     Prune {
-        min_pos: u64,
+        min_pos: Position,
     },
     Replay {
         #[arbitrary(with = bounded_buffer)]
         buffer: usize,
-        start_pos: u64,
+        start_pos: Position,
     },
     Restart,
     Destroy,
     ReadMany {
         #[arbitrary(with = bounded_positions)]
-        positions: Vec<u64>,
+        positions: Vec<Position>,
     },
     AppendMany {
         #[arbitrary(with = bounded_append_count)]
@@ -88,7 +88,7 @@ enum JournalOperation {
     },
     MultipleSync,
     TryReadSync {
-        pos: u64,
+        pos: Position,
     },
     PruningBoundary,
     InitAtSize {
@@ -184,24 +184,20 @@ fn fuzz(input: FuzzInput) {
 
                 JournalOperation::Read { pos } => {
                     let bounds = journal.bounds();
-                    if bounds.contains(pos) {
-                        journal.read(*pos).await.unwrap();
+                    let pos = pos.resolve(&bounds);
+                    if bounds.contains(&pos) {
+                        journal.read(pos).await.unwrap();
                     }
                     journal
                 }
 
                 JournalOperation::ReadMany { positions } => {
                     let bounds = journal.bounds();
-                    // Map fuzz positions into valid, sorted, deduplicated positions
+                    // Keep the positions that the journal holds, sorted and deduplicated
                     let mut mapped: Vec<u64> = positions
                         .iter()
-                        .filter_map(|p| {
-                            if bounds.is_empty() {
-                                return None;
-                            }
-                            let len = bounds.end - bounds.start;
-                            Some(bounds.start + (*p % len))
-                        })
+                        .map(|p| p.resolve(&bounds))
+                        .filter(|p| bounds.contains(p))
                         .collect();
                     mapped.sort_unstable();
                     mapped.dedup();
@@ -225,17 +221,18 @@ fn fuzz(input: FuzzInput) {
                 JournalOperation::Sync => journal.sync().await.unwrap(),
 
                 JournalOperation::ReopenAtMost { size } => {
-                    if *size <= journal_size && *size >= oldest_retained_pos {
+                    let size = size.resolve(&journal.bounds());
+                    if size <= journal_size && size >= oldest_retained_pos {
                         _ = journal.sync().await.unwrap();
                         let journal = Journal::init_at_most(
                             context.child("capped").with_attribute("instance", restarts),
                             cfg.clone(),
-                            *size,
+                            size,
                         )
                         .await
                         .unwrap();
                         restarts += 1;
-                        journal_size = *size;
+                        journal_size = size;
                         oldest_retained_pos = journal.bounds().start;
                         journal
                     } else {
@@ -249,8 +246,9 @@ fn fuzz(input: FuzzInput) {
                 }
 
                 JournalOperation::Prune { min_pos } => {
-                    if *min_pos <= journal_size {
-                        let (journal, _) = journal.prune(*min_pos).await.unwrap();
+                    let min_pos = min_pos.resolve(&journal.bounds());
+                    if min_pos <= journal_size {
+                        let (journal, _) = journal.prune(min_pos).await.unwrap();
                         oldest_retained_pos = journal.bounds().start;
                         journal
                     } else {
@@ -260,7 +258,7 @@ fn fuzz(input: FuzzInput) {
 
                 JournalOperation::Replay { buffer, start_pos } => {
                     let bounds = journal.bounds();
-                    let start_pos = bounds.start + (*start_pos % (bounds.end - bounds.start + 1));
+                    let start_pos = start_pos.resolve(&bounds).clamp(bounds.start, bounds.end);
                     match journal
                         .replay(
                             start_pos..bounds.end,
@@ -412,10 +410,11 @@ fn fuzz(input: FuzzInput) {
 
                 JournalOperation::TryReadSync { pos } => {
                     let bounds = journal.bounds();
-                    if bounds.contains(pos) {
+                    let pos = pos.resolve(&bounds);
+                    if bounds.contains(&pos) {
                         // Cross-check: sync result must match async result
-                        if let Some(sync_val) = journal.try_read_sync(*pos) {
-                            let async_val = journal.read(*pos).await.unwrap();
+                        if let Some(sync_val) = journal.try_read_sync(pos) {
+                            let async_val = journal.read(pos).await.unwrap();
                             assert_eq!(sync_val, async_val);
                         }
                     }

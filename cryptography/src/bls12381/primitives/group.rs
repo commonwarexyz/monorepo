@@ -217,6 +217,13 @@ impl arbitrary::Arbitrary<'_> for Scalar {
     }
 }
 
+#[cfg(any(test, feature = "arbitrary"))]
+impl commonware_invariants::draw::Landmarks for Scalar {
+    fn landmarks() -> Vec<Self> {
+        commonware_math::algebra::test_suites::ring_landmarks()
+    }
+}
+
 /// Number of bytes required to encode a scalar in its canonical
 /// big-endian form (`32 * 8 = 256 bits`).
 ///
@@ -410,6 +417,13 @@ impl arbitrary::Arbitrary<'_> for G1 {
     }
 }
 
+#[cfg(any(test, feature = "arbitrary"))]
+impl commonware_invariants::draw::Landmarks for G1 {
+    fn landmarks() -> Vec<Self> {
+        vec![Self::zero(), Self::generator(), -Self::generator()]
+    }
+}
+
 /// A point on the BLS12-381 G2 curve.
 #[derive(Clone, Copy, Eq, PartialEq, FixedArray)]
 #[repr(transparent)]
@@ -433,6 +447,13 @@ pub const G2_MESSAGE: DST = b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
 impl arbitrary::Arbitrary<'_> for G2 {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
         Ok(Self::generator() * &u.arbitrary::<Scalar>()?)
+    }
+}
+
+#[cfg(any(test, feature = "arbitrary"))]
+impl commonware_invariants::draw::Landmarks for G2 {
+    fn landmarks() -> Vec<Self> {
+        vec![Self::zero(), Self::generator(), -Self::generator()]
     }
 }
 

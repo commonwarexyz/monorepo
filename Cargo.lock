@@ -2538,6 +2538,7 @@ dependencies = [
  "arbitrary",
  "commonware-codec",
  "commonware-cryptography",
+ "commonware-invariants",
  "commonware-parallel",
  "commonware-runtime",
  "commonware-storage",

@@ -9,6 +9,7 @@
 
 use crate::Hasher;
 use arbitrary::{Arbitrary, Unstructured};
+use commonware_invariants::draw::Draw as _;
 use commonware_parallel::{Sequential, Strategy};
 use core::{fmt::Debug, marker::PhantomData};
 
@@ -17,35 +18,12 @@ use core::{fmt::Debug, marker::PhantomData};
 /// two-block fixed path limit at 119 bytes), which are harmless biases for
 /// other hashers.
 fn arbitrary_len(u: &mut Unstructured<'_>) -> arbitrary::Result<usize> {
-    Ok(match u.int_in_range(0..=6)? {
-        0 => 55,
-        1 => 64,
-        2 => 72,
-        3 => 119,
-        4 => 120,
-        5 => 1024,
-        _ => u.int_in_range(0..=1024)?,
-    })
+    u.int_at(0..=1024, &[55, 64, 72, 119, 120])
 }
 
 /// Pick a batch message length while keeping the complete plan bounded.
 fn arbitrary_batch_len(u: &mut Unstructured<'_>) -> arbitrary::Result<usize> {
-    Ok(match u.int_in_range(0..=13)? {
-        0 => 0,
-        1 => 55,
-        2 => 56,
-        3 => 63,
-        4 => 64,
-        5 => 65,
-        6 => 72,
-        7 => 119,
-        8 => 120,
-        9 => 127,
-        10 => 128,
-        11 => 129,
-        12 => 256,
-        _ => u.int_in_range(0..=256)?,
-    })
+    u.int_at(0..=256, &[55, 56, 63, 64, 65, 72, 119, 120, 127, 128, 129])
 }
 
 /// Generate a message as parts: either one of the fixed merkle shapes that
@@ -55,14 +33,14 @@ fn arbitrary_message(u: &mut Unstructured<'_>) -> arbitrary::Result<Vec<Vec<u8>>
     fn part(u: &mut Unstructured<'_>, len: usize) -> arbitrary::Result<Vec<u8>> {
         Ok(u.bytes(len)?.to_vec())
     }
-    match u.int_in_range(0..=4)? {
+    match u.choice(5)? {
         0 => Ok(vec![part(u, 8)?, part(u, 32)?, part(u, 32)?]),
         1 => Ok(vec![part(u, 32)?, part(u, 32)?]),
         2 => Ok(vec![part(u, 8)?, part(u, 32)?]),
         3 => Ok(vec![part(u, 4)?, part(u, 32)?]),
         _ => {
             let len = arbitrary_len(u)?;
-            let split = u.int_in_range(0..=len)?;
+            let split = u.split(len)?;
             let data = part(u, len)?;
             Ok(vec![data[..split].to_vec(), data[split..].to_vec()])
         }
@@ -163,7 +141,7 @@ impl<H: Hasher> Debug for BatchPlan<H> {
 
 impl<H: Hasher> Arbitrary<'_> for BatchPlan<H> {
     fn arbitrary(u: &mut Unstructured<'_>) -> arbitrary::Result<Self> {
-        let count = u.int_in_range(0..=40)?;
+        let count = u.int(0..=40)?;
         let equal_lengths = u.arbitrary::<bool>()?;
         let common_len = arbitrary_batch_len(u)?;
         let mut messages = Vec::with_capacity(count);

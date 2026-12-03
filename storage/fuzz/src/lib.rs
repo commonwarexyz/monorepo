@@ -1,7 +1,8 @@
 //! Shared input generators, model checks, crash-recovery flows, and raw-image oracles for
 //! storage fuzz targets.
 
-use arbitrary::Unstructured;
+use arbitrary::{Arbitrary, Unstructured};
+use commonware_invariants::draw::Draw as _;
 use commonware_runtime::{
     deterministic::{self, PartialWriteMode},
     mocks::PendingSyncs,
@@ -10,9 +11,64 @@ use commonware_storage::journal::authenticated::ResidentHeight;
 use commonware_utils::{Probability, probability};
 use futures::future::poll_immediate;
 use rand::{Rng, RngExt as _};
-use std::{fmt::Debug, future::Future};
+use std::{fmt::Debug, future::Future, ops::Range};
 
 pub mod floor;
+
+/// A position in a log whose bounds are not known when the position is drawn.
+///
+/// The operations of a plan are all drawn before any of them runs, so a position drawn as a
+/// number has nothing to do with what the log holds by the time it is used: a random `u64` all
+/// but never lies in a log of a few items, and an operation on it does nothing. A `Position` is
+/// drawn as where to look instead, and [resolved](Self::resolve) against the bounds of the log
+/// when its operation runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Position {
+    /// The first position that the log holds.
+    First,
+    /// The last position that the log holds.
+    Last,
+    /// The position after the last, where the next item goes.
+    End,
+    /// The position before the first, which the log no longer holds.
+    BeforeFirst,
+    /// A position that the log holds.
+    Inside(u64),
+    /// This position, whatever the log holds.
+    Anywhere(u64),
+}
+
+impl Arbitrary<'_> for Position {
+    fn arbitrary(u: &mut Unstructured<'_>) -> arbitrary::Result<Self> {
+        Ok(match u.weighted(&[2, 2, 2, 1, 6, 3])? {
+            0 => Self::First,
+            1 => Self::Last,
+            2 => Self::End,
+            3 => Self::BeforeFirst,
+            4 => Self::Inside(u.arbitrary()?),
+            _ => Self::Anywhere(u.arbitrary()?),
+        })
+    }
+}
+
+impl Position {
+    /// Returns the position in a log that holds the positions in `bounds`.
+    ///
+    /// In an empty log, where nothing is first, last or inside, those are all the position where
+    /// the first item goes. Before the first position of a log that starts at 0 is 0.
+    pub const fn resolve(self, bounds: &Range<u64>) -> u64 {
+        let len = bounds.end.saturating_sub(bounds.start);
+        match self {
+            Self::First | Self::Last | Self::Inside(_) if len == 0 => bounds.start,
+            Self::First => bounds.start,
+            Self::Last => bounds.end - 1,
+            Self::End => bounds.end,
+            Self::BeforeFirst => bounds.start.saturating_sub(1),
+            Self::Inside(at) => bounds.start + at % len,
+            Self::Anywhere(at) => at,
+        }
+    }
+}
 
 /// Check strict, non-wrapping neighbors against the model's live keys.
 pub fn assert_ordered_neighbors<K: Ord + Debug>(
@@ -197,4 +253,58 @@ pub fn bounded_buffer(u: &mut Unstructured<'_>) -> arbitrary::Result<usize> {
 pub fn bounded_nonzero_rate(u: &mut Unstructured<'_>) -> arbitrary::Result<Probability> {
     let percent: u8 = u.int_in_range(1..=100)?;
     Ok(probability!(u64::from(percent), 100))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonware_invariants::minifuzz;
+
+    #[test]
+    fn position_resolves_against_bounds() {
+        let held = 3..8;
+        assert_eq!(Position::First.resolve(&held), 3);
+        assert_eq!(Position::Last.resolve(&held), 7);
+        assert_eq!(Position::End.resolve(&held), 8);
+        assert_eq!(Position::BeforeFirst.resolve(&held), 2);
+        assert_eq!(Position::Inside(u64::MAX).resolve(&held), 3);
+        assert_eq!(Position::Inside(9).resolve(&held), 7);
+        assert_eq!(Position::Anywhere(42).resolve(&held), 42);
+
+        let empty = 5..5;
+        for position in [
+            Position::First,
+            Position::Last,
+            Position::End,
+            Position::Inside(7),
+        ] {
+            assert_eq!(position.resolve(&empty), 5);
+        }
+        assert_eq!(Position::BeforeFirst.resolve(&(0..4)), 0);
+    }
+
+    /// A position should lie in a log about as often as not, and at each of its edges in some
+    /// case, whatever the log holds by the time it is resolved.
+    #[test]
+    fn position_is_held_and_at_every_edge() {
+        let (mut held, mut cases) = (0u32, 0u32);
+        let mut edges = [false; 4];
+        minifuzz::Builder::default()
+            .with_seed(0)
+            .with_search_limit(64)
+            .test(|u| {
+                let start = u.int(0..=1000u64)?;
+                let bounds = start..start + u.int(1..=1000u64)?;
+                let position = u.arbitrary::<Position>()?.resolve(&bounds);
+                cases += 1;
+                held += u32::from(bounds.contains(&position));
+                edges[0] |= position == bounds.start;
+                edges[1] |= position == bounds.end - 1;
+                edges[2] |= position == bounds.end;
+                edges[3] |= position.checked_add(1) == Some(bounds.start);
+                Ok(())
+            });
+        assert!(held >= cases / 3, "held {held} of {cases}");
+        assert_eq!(edges, [true; 4]);
+    }
 }

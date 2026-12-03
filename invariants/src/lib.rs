@@ -9,4 +9,5 @@
     html_favicon_url = "https://commonware.xyz/favicon.ico"
 )]
 
+commonware_macros::stability_mod!(ALPHA, pub mod draw);
 commonware_macros::stability_mod!(ALPHA, pub mod minifuzz);
