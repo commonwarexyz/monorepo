@@ -1775,6 +1775,11 @@ mod tests {
         harness::broadcast_caches_block::<CodingHarness>();
     }
 
+    #[test_traced("WARN")]
+    fn test_coding_scheme_change() {
+        harness::scheme_change::<CodingHarness>();
+    }
+
     /// Test that certifying a lower-view block after a higher-view block succeeds.
     ///
     /// This is a critical test for crash recovery scenarios where a validator may need
