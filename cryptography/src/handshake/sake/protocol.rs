@@ -441,6 +441,7 @@ mod test {
         AffinePoint, FieldBytes, ProjectivePoint, Scalar,
         elliptic_curve::{ops::Reduce, sec1::ToSec1Point as _},
     };
+    use rstest::rstest;
     use sha2::{Digest, Sha256};
 
     const VERSIONS: [Version; 2] = [Version::V0, Version::V1];
@@ -454,6 +455,7 @@ mod test {
     struct Suffixed<const N: usize>(EphemeralPublicKey);
 
     impl<const N: usize> Suffixed<N> {
+        /// Value of every tag byte.
         const TAG: u8 = 0xA5;
     }
 
@@ -481,7 +483,7 @@ mod test {
     }
 
     /// A KEM whose encapsulation key and ciphertext differ in size from each other and from
-    /// [X25519]'s. It checks that SAKE takes its encodings from the KEM.
+    /// [X25519]'s. Tests use it to check that SAKE takes its encodings from the KEM.
     ///
     /// ```text
     /// encapsulation key  [ X25519 key (32) | tag (1) ]
@@ -523,6 +525,7 @@ mod test {
     /// KEM's.
     #[test]
     fn test_messages_follow_kem() {
+        // Each message's size is its fixed fields plus the KEM's encoding.
         type Signature = ed25519::Signature;
         let fixed = u64::SIZE + Signature::SIZE;
         assert_eq!(Syn::<Signature>::SIZE, fixed + 32);
@@ -533,6 +536,7 @@ mod test {
             fixed + 34 + Summary::SIZE
         );
 
+        // An X25519 `Syn` is one byte short of a `Tagged` `Syn` and fails to decode as one.
         let mut rng = test_rng();
         let dialer = PrivateKey::random(&mut rng);
         let listener = PrivateKey::random(&mut rng);
@@ -553,7 +557,7 @@ mod test {
 
     /// Completes a handshake under each [Version] and checks that both peers return the same
     /// transcript.
-    #[rstest::rstest]
+    #[rstest]
     #[case(X25519)]
     #[case(Tagged)]
     fn test_can_setup<K: Kem + PartialEq>(#[case] kem: K) -> Result<(), Error> {
@@ -600,7 +604,7 @@ mod test {
     }
 
     /// Rejects a [SynAck] or [Ack] whose confirmation does not match the transcript.
-    #[rstest::rstest]
+    #[rstest]
     #[case(X25519)]
     #[case(Tagged)]
     fn test_mismatched_confirmation_fails<K: Kem>(#[case] kem: K) {
@@ -659,7 +663,7 @@ mod test {
     }
 
     /// Rejects a [Syn] signed under a different application namespace.
-    #[rstest::rstest]
+    #[rstest]
     #[case(X25519)]
     #[case(Tagged)]
     fn test_mismatched_namespace_fails<K: Kem>(#[case] kem: K) {
@@ -700,7 +704,7 @@ mod test {
     }
 
     /// Rejects a [Syn] from a dialer running a different [Version].
-    #[rstest::rstest]
+    #[rstest]
     #[case(X25519)]
     #[case(Tagged)]
     fn test_mismatched_version_fails<K: Kem>(#[case] kem: K) {
@@ -743,7 +747,7 @@ mod test {
     }
 
     /// Rejects a [Syn] when the listener expects a different dialer identity.
-    #[rstest::rstest]
+    #[rstest]
     #[case(X25519)]
     #[case(Tagged)]
     fn test_mismatched_dialer_identity_fails<K: Kem>(#[case] kem: K) {
@@ -785,7 +789,7 @@ mod test {
     }
 
     /// Reconstructs the transcript a listener verifies a [Syn] against, with the dialer identity
-    /// included or omitted before the ephemeral key.
+    /// included or omitted before the encapsulation key.
     fn syn_transcript<P: PublicKey, K: Kem>(
         version: Version,
         syn: &Syn<P::Signature, K>,
@@ -839,8 +843,9 @@ mod test {
         }
     }
 
-    /// A signed ciphertext still requires confirmation of the decapsulated secret.
-    #[rstest::rstest]
+    /// Rejects a [SynAck] whose ciphertext is altered and re-signed, because the secret the dialer
+    /// decapsulates does not match the listener's confirmation.
+    #[rstest]
     #[case(X25519)]
     #[case(Tagged)]
     fn test_changed_ciphertext_confirmation<K: Kem>(#[case] kem: K) {
@@ -860,6 +865,8 @@ mod test {
                     version,
                 ),
             );
+
+            // Rebuild the transcript the listener holds before it signs its timestamp.
             let mut signed = syn_transcript(
                 version,
                 &syn,
@@ -885,6 +892,8 @@ mod test {
                 syn,
             )
             .unwrap();
+
+            // Flip a ciphertext bit and sign the result with the listener's key.
             let mut bytes = syn_ack.ct.encode().to_vec();
             bytes[0] ^= 1;
             syn_ack.ct = K::Ciphertext::decode(bytes).unwrap();

@@ -169,8 +169,8 @@ fn main() {
     let indexer_upgrader = Timeout::new(
         Cups::<_, ChaCha20Poly1305>::new(
             Sake {
-                kem: sake::X25519,
                 signer: signer.clone(),
+                kem: sake::X25519,
                 synchrony_bound: Duration::from_secs(1),
                 max_handshake_age: Duration::from_secs(60),
                 version: sake::Version::V1,
@@ -188,8 +188,8 @@ fn main() {
     let p2p_cfg = authenticated::discovery::Config::local(
         Cups::<_, ChaCha20Poly1305>::new(
             Sake {
-                kem: sake::X25519,
                 signer,
+                kem: sake::X25519,
                 synchrony_bound: Duration::from_secs(5),
                 max_handshake_age: Duration::from_secs(10),
                 version: sake::Version::V1,

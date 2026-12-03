@@ -1,8 +1,8 @@
 //! Simple Authenticated Key Exchange (SAKE).
 //!
 //! SAKE establishes a shared secret [Transcript](crate::transcript::Transcript) from a signed
-//! ephemeral key exchange. The exchange is any key encapsulation mechanism ([Kem](crate::Kem))
-//! and defaults to [X25519]. SAKE uses BLAKE3 and identity signatures from any
+//! ephemeral key exchange. Any key encapsulation mechanism ([Kem](crate::Kem)) can perform the
+//! exchange, and [X25519] is the default. SAKE uses BLAKE3 and identity signatures from any
 //! [Signer](crate::Signer).
 //!
 //! _This construction is unrelated to [EAP-SAKE] or the [symmetric-key SAKE] protocol._
@@ -23,7 +23,7 @@
 //!
 //! 1. [dial_start] generates `X` and signs the initial transcript to produce [Syn].
 //! 2. [listen_start] checks `t_D` against the accepted range and verifies `sig_D` before
-//!    encapsulating a fresh secret to `X` as `Y` and signing the extended transcript. It fails
+//!    encapsulating a fresh secret for `X` as `Y` and signing the extended transcript. It fails
 //!    if the KEM rejects `X`. Otherwise it commits the shared secret and returns [SynAck] with
 //!    its key confirmation.
 //! 3. [dial_end] checks `t_L`, verifies `sig_L`, and decapsulates `Y`. It fails if the KEM
@@ -52,8 +52,8 @@
 //!
 //! # Versions
 //!
-//! Both peers must use the same KEM and [Version]. Versions have identical message encodings but
-//! different signatures and secret transcripts. A version mismatch fails signature verification.
+//! Both peers must use the same [Version]. Versions have identical message encodings but
+//! different signatures and secret transcripts. A mismatch fails signature verification.
 //!
 //! - [Version::V0] uses `_COMMONWARE_CRYPTOGRAPHY_HANDSHAKE` and
 //!   [transcript::Version::V0](crate::transcript::Version::V0). Its fixed packet schema makes
@@ -73,9 +73,9 @@
 //!
 //! Fresh ephemeral secrets provide forward secrecy against later compromise of the identity
 //! signing keys, provided the ephemeral secrets and secret transcript state have been erased.
-//! A KEM with implicit rejection yields an unrelated secret for an invalid ciphertext, which the
-//! confirmation rejects. Protecting application messages requires a record protocol using keys
-//! derived from the transcript.
+//! With a KEM that uses implicit rejection, an invalid `Y` yields an unrelated secret and the
+//! dialer rejects the listener's confirmation. Protecting application messages requires a record
+//! protocol using keys derived from the transcript.
 //!
 //! The construction does not hide identities or provide 0-RTT data or resumption. The transcript
 //! does not bind the KEM, a cipher, or a record format. Peers must agree on them out of band.

@@ -5,7 +5,7 @@ use commonware_runtime::{Runner, Spawner, Supervisor as _, deterministic, mocks}
 use commonware_stream::{
     SakeCups, Upgrader as StreamUpgrader,
     cups::{self, Cups},
-    sake::{self, Sake},
+    sake::{self, Sake, X25519},
     utils::Timeout,
 };
 use futures::executor::block_on;
@@ -43,8 +43,8 @@ fn connect(sake: sake::Version, cups: cups::Version) -> TransportPair {
 
         let dialer_handshake = Cups::<_, ChaCha20Poly1305>::new(
             Sake {
-                kem: commonware_cryptography::handshake::sake::X25519,
                 signer: dialer_signer.clone(),
+                kem: X25519,
                 synchrony_bound: Duration::from_secs(3),
                 max_handshake_age: Duration::from_secs(5),
                 version: sake,
@@ -55,8 +55,8 @@ fn connect(sake: sake::Version, cups: cups::Version) -> TransportPair {
 
         let listener_handshake = Cups::<_, ChaCha20Poly1305>::new(
             Sake {
-                kem: commonware_cryptography::handshake::sake::X25519,
                 signer: listener_signer.clone(),
+                kem: X25519,
                 synchrony_bound: Duration::from_secs(3),
                 max_handshake_age: Duration::from_secs(5),
                 version: sake,

@@ -77,7 +77,7 @@ commonware_macros::stability_scope!(ALPHA {
 commonware_macros::stability_scope!(BETA {
     #[cfg(not(feature = "std"))]
     use alloc::{sync::Arc, vec::Vec};
-    use commonware_codec::{BufsMut, Encode, EncodeSize, ReadExt, Write};
+    use commonware_codec::{BufsMut, CodecFixed, Encode, EncodeSize, ReadExt, Write};
     use commonware_math::algebra::Random;
     use commonware_parallel::Strategy;
     use commonware_utils::Array;
@@ -86,6 +86,7 @@ commonware_macros::stability_scope!(BETA {
     use rand_core::{CryptoRng, SeedableRng as _};
     #[cfg(feature = "std")]
     use std::{sync::Arc, vec::Vec};
+    use zeroize::ZeroizeOnDrop;
 
     pub mod secret;
     pub use crate::secret::Secret;
@@ -577,25 +578,24 @@ commonware_macros::stability_scope!(BETA {
     /// ```
     ///
     /// The enclosing protocol must authenticate `ek` and `ct` and must confirm the shared secret
-    /// before using it. A rejected key or ciphertext returns `None`. A mechanism with implicit
-    /// rejection returns an unrelated secret for an invalid ciphertext, which only that
-    /// confirmation detects.
+    /// before using it. Methods return `None` for a rejected key or ciphertext. A mechanism with
+    /// implicit rejection returns an unrelated secret for an invalid ciphertext, and only that
+    /// confirmation detects it.
     ///
-    /// All randomness comes from the supplied RNG, so a deterministic RNG reproduces every
-    /// output. Decapsulation keys and shared secrets zeroize on drop.
-    pub trait Kem: Clone + core::fmt::Debug + Send + Sync + 'static {
-        /// Secret key used to decapsulate a single exchange.
-        type DecapsulationKey: zeroize::ZeroizeOnDrop + Send + 'static;
+    /// Implementations draw all randomness from the supplied RNG, so a deterministic RNG
+    /// reproduces every output. Decapsulation keys and shared secrets zeroize on drop.
+    pub trait Kem: Clone + fmt::Debug + Send + Sync + 'static {
+        /// Secret key that decapsulates one exchange.
+        type DecapsulationKey: ZeroizeOnDrop + Send + 'static;
 
-        /// Public key, with a validated fixed-size encoding.
-        type EncapsulationKey: Clone + core::fmt::Debug + Eq + Send + Sync
-            + commonware_codec::CodecFixed<Cfg = ()>;
+        /// Public key sent by the initiator. Its encoding has a fixed size.
+        type EncapsulationKey: Clone + fmt::Debug + Eq + Send + Sync + CodecFixed<Cfg = ()>;
 
-        /// Encapsulated shared secret, with a fixed-size encoding.
-        type Ciphertext: Clone + core::fmt::Debug + Eq + Send + Sync
-            + commonware_codec::CodecFixed<Cfg = ()>;
+        /// Encapsulated shared secret sent by the responder. Its encoding has a fixed size.
+        type Ciphertext: Clone + fmt::Debug + Eq + Send + Sync + CodecFixed<Cfg = ()>;
 
-        /// Flat secret bytes without pointers, protected by [Secret].
+        /// Shared secret bytes. The type must hold them inline without pointers so [Secret] can
+        /// zeroize them.
         type SharedSecret: AsRef<[u8]> + Send + 'static;
 
         /// Generates a fresh decapsulation key and its public encapsulation key.

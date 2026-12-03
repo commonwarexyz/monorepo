@@ -213,8 +213,8 @@
 //! let p2p_cfg = discovery::Config::local(
 //!     Cups::<_, ChaCha20Poly1305>::new(
 //!         Sake {
-//!             kem: sake::X25519,
 //!             signer: signer.clone(),
+//!             kem: sake::X25519,
 //!             synchrony_bound: Duration::from_secs(5),
 //!             max_handshake_age: Duration::from_secs(10),
 //!             version: sake::Version::V1,
@@ -258,7 +258,7 @@
 //! });
 //! ```
 
-use commonware_cryptography::{Cipher, PublicKey, Signer, Verifier};
+use commonware_cryptography::{Cipher, Kem, PublicKey, Signer, Verifier};
 use commonware_stream::{cups::Cups, sake::Sake};
 
 mod actors;
@@ -282,7 +282,7 @@ pub trait Handshake: commonware_stream::Handshake<PublicKey: PublicKey> {
     fn sign(&self, namespace: &[u8], message: &[u8]) -> <Self::PublicKey as Verifier>::Signature;
 }
 
-impl<S: Signer, K: commonware_cryptography::Kem> Handshake for Sake<S, K> {
+impl<S: Signer, K: Kem> Handshake for Sake<S, K> {
     fn sign(&self, namespace: &[u8], message: &[u8]) -> S::Signature {
         self.signer.sign(namespace, message)
     }

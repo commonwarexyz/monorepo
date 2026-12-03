@@ -337,8 +337,8 @@ mod tests {
     fn handshake<S: Signer>(signer: S) -> Timeout<SakeCups<S, ChaCha20Poly1305>> {
         let handshake = Cups::<_, ChaCha20Poly1305>::new(
             Sake {
-                kem: sake::X25519,
                 signer,
+                kem: sake::X25519,
                 synchrony_bound: Duration::from_secs(10),
                 max_handshake_age: Duration::from_secs(10),
                 version: sake::Version::V1,

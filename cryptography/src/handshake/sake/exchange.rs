@@ -1,8 +1,9 @@
 use crate::{Kem, Secret};
 use commonware_codec::{Buf, FixedSize, Read, ReadExt, Write};
 use rand_core::CryptoRng;
+use zeroize::ZeroizeOnDrop;
 
-/// A shared secret derived from X25519 key exchange, zeroized on drop.
+/// A shared secret derived from X25519 key exchange.
 pub(crate) type SharedSecret = Secret<x25519_dalek::SharedSecret>;
 
 /// An ephemeral X25519 public key used during SAKE.
@@ -48,12 +49,13 @@ pub struct SecretKey {
     inner: Secret<x25519_dalek::EphemeralSecret>,
 }
 
-impl zeroize::ZeroizeOnDrop for SecretKey {}
+// The inner `Secret` zeroizes the key on drop.
+impl ZeroizeOnDrop for SecretKey {}
 
-/// Ephemeral X25519 key encapsulation.
+/// Ephemeral X25519 Diffie-Hellman as a key encapsulation mechanism.
 ///
-/// Non-contributory exchanges are rejected during encapsulation and decapsulation.
-/// Encapsulation keys and ciphertexts must be authenticated by the enclosing protocol.
+/// The ciphertext is the responder's ephemeral public key. Encapsulation and decapsulation reject
+/// a peer key that yields a non-contributory shared secret.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct X25519;
 
@@ -128,7 +130,7 @@ mod conformance {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_codec::DecodeExt;
+    use commonware_codec::{Copying, DecodeExt};
     use commonware_utils::test_rng;
 
     /// Checks that [X25519] rejects a peer key that yields a non-contributory secret.
@@ -140,8 +142,7 @@ mod tests {
             one[0] = 1;
             one
         }] {
-            let invalid =
-                EphemeralPublicKey::decode(commonware_codec::Copying(bytes.as_slice())).unwrap();
+            let invalid = EphemeralPublicKey::decode(Copying(bytes.as_slice())).unwrap();
             assert!(X25519.encapsulate(&mut rng, &invalid).is_none());
             let (dk, _) = X25519.generate(&mut rng);
             assert!(X25519.decapsulate(dk, &invalid).is_none());

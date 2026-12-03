@@ -367,8 +367,8 @@ mod tests {
             let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30_101);
             let handshake = Cups::<_, ChaCha20Poly1305>::new(
                 Sake {
-                    kem: sake::X25519,
                     signer: PrivateKey::from_seed(1),
+                    kem: sake::X25519,
                     synchrony_bound: Duration::from_secs(1),
                     max_handshake_age: Duration::from_secs(1),
                     version: sake::Version::V1,
@@ -541,8 +541,8 @@ mod tests {
             let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30_101);
             let handshake = Cups::<_, ChaCha20Poly1305>::new(
                 Sake {
-                    kem: sake::X25519,
                     signer: PrivateKey::from_seed(1),
+                    kem: sake::X25519,
                     synchrony_bound: Duration::from_secs(1),
                     max_handshake_age: Duration::from_secs(1),
                     version: sake::Version::V1,
@@ -632,8 +632,8 @@ mod tests {
             let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30_101);
             let handshake = Cups::<_, ChaCha20Poly1305>::new(
                 Sake {
-                    kem: sake::X25519,
                     signer: PrivateKey::from_seed(1),
+                    kem: sake::X25519,
                     synchrony_bound: Duration::from_secs(1),
                     max_handshake_age: Duration::from_secs(1),
                     version: sake::Version::V1,
@@ -723,8 +723,8 @@ mod tests {
             let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30_101);
             let handshake = Cups::<_, ChaCha20Poly1305>::new(
                 Sake {
-                    kem: sake::X25519,
                     signer: PrivateKey::from_seed(1),
+                    kem: sake::X25519,
                     synchrony_bound: Duration::from_secs(1),
                     max_handshake_age: Duration::from_secs(1),
                     version: sake::Version::V1,

@@ -5,7 +5,7 @@ use commonware_runtime::{Runner, Spawner, Supervisor as _, deterministic, mocks}
 use commonware_stream::{
     Upgrader as _,
     cups::{self, Cups},
-    sake::{self, Sake},
+    sake::{self, Sake, X25519},
     utils::Timeout,
 };
 use libfuzzer_sys::fuzz_target;
@@ -33,8 +33,8 @@ fn fuzz(input: FuzzInput) {
 
         let dialer_handshake = Cups::<_, ChaCha20Poly1305>::new(
             Sake {
-                kem: commonware_cryptography::handshake::sake::X25519,
                 signer: dialer_signer.clone(),
+                kem: X25519,
                 synchrony_bound: Duration::from_secs(1),
                 max_handshake_age: Duration::from_secs(1),
                 version: sake,
@@ -45,8 +45,8 @@ fn fuzz(input: FuzzInput) {
 
         let listener_handshake = Cups::<_, ChaCha20Poly1305>::new(
             Sake {
-                kem: commonware_cryptography::handshake::sake::X25519,
                 signer: listener_signer.clone(),
+                kem: X25519,
                 synchrony_bound: Duration::from_secs(1),
                 max_handshake_age: Duration::from_secs(1),
                 version: sake,
