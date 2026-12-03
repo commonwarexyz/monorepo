@@ -561,7 +561,7 @@ pub mod tests {
             },
             slab::tests::set_generation,
         },
-        storage::{hold::Hold, iouring::Shared},
+        storage::{hold::Hold, iouring::open::Shared},
     };
     use commonware_utils::channel::oneshot::error::TryRecvError;
     use std::{
@@ -633,8 +633,8 @@ pub mod tests {
     /// exercise slot lifecycle without submitting kernel work.
     fn make_sync_request() -> Request {
         let file = make_file(File::from(make_socket_fd()));
-        file.tracker.write();
-        file.tracker.complete();
+        file.record_mutation();
+        file.complete_mutation();
         Request::Sync(SyncRequest::new(file))
     }
 
@@ -927,7 +927,7 @@ pub mod tests {
         let mut waiters = Waiters::new(5);
         let mut deferred = Deferred::default();
         let file = make_file(File::from(make_socket_fd()));
-        file.tracker.write();
+        file.record_mutation();
 
         let read = waiters.insert(make_read_request(), observer());
         let write = waiters.insert(make_write_request(), observer());

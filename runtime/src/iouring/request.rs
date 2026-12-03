@@ -11,16 +11,13 @@
 //! in flight, only its CQE establishes that the kernel has stopped accessing them.
 
 use super::{sockaddr::SockAddr, sys::SqueueEntry};
-use crate::{BLOB_PAGE_SIZE, Error, IoBuf, IoBufMut, IoBufs, storage::iouring::Shared};
+use crate::{BLOB_PAGE_SIZE, Error, IoBuf, IoBufMut, IoBufs, storage::iouring::open::Shared};
 use bytes::Buf as _;
 use commonware_utils::{NZUsize, sync::AsyncMutex};
 use std::{
     net::TcpListener,
     os::fd::{AsRawFd, OwnedFd, RawFd},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::Instant,
 };
 
@@ -240,8 +237,8 @@ impl Request {
     /// Gate shared by every durability operation on this open.
     pub fn durability(&self) -> Option<&Arc<AsyncMutex<()>>> {
         match self {
-            Self::Sync(r) => Some(&r.file.durability),
-            Self::WriteAt(r) if r.state != WriteAtState::Writing => Some(&r.file.durability),
+            Self::Sync(r) => Some(r.file.gate()),
+            Self::WriteAt(r) if r.state != WriteAtState::Writing => Some(r.file.gate()),
             _ => None,
         }
     }
@@ -254,7 +251,7 @@ impl Request {
                 Ok(false) => Some(Ok(())),
                 Err(error) => Some(Err(error)),
             },
-            Self::WriteAt(r) => r.file.tracker.failure().map(Err),
+            Self::WriteAt(r) => r.file.retained_failure().map(Err),
             _ => unreachable!("durability permit for another request kind"),
         }
     }
@@ -339,31 +336,13 @@ impl Request {
                 // Settle here so a caller that stopped waiting still leaves the open's debt
                 // correct.
                 let result = match (&r.state, result) {
-                    // A plain write recorded its mutation before submission.
-                    (WriteAtState::Writing, Ok(())) => {
-                        r.file.tracker.complete();
-                        Ok(())
-                    }
-                    (WriteAtState::Writing, Err(error)) => Err(error),
-                    // The data sync also covers the mutations completed before the request.
-                    // Credit them before the durability permit is released.
-                    (WriteAtState::Syncing, Ok(())) => r.file.tracker.end_sync(r.seen),
+                    (WriteAtState::Writing, result) => r.file.settle_write(result),
+                    (WriteAtState::Syncing, result) => r.file.settle_durable_write(r.seen, result),
                     (WriteAtState::WritingBeforeSync, Ok(())) => {
                         unreachable!("durable write finished before its data sync")
                     }
-                    // A durable write covers itself, so a failure records a mutation. Either
-                    // phase may have consumed the kernel's writeback error: the data sync, and
-                    // also a write when the filesystem syncs within it, as on a synchronous file
-                    // or mount. The open retains either failure, and the caller of a failed
-                    // write gets the kernel's error as is.
                     (WriteAtState::WritingBeforeSync, Err(error)) => {
-                        r.file.tracker.write();
-                        r.file.sync_failed(&error);
-                        Err(error)
-                    }
-                    (WriteAtState::Syncing, Err(error)) => {
-                        r.file.tracker.write();
-                        Err(r.file.sync_failed(&error))
+                        r.file.settle_durable_write_error(error)
                     }
                 };
                 (
@@ -375,10 +354,7 @@ impl Request {
                 )
             }
             Self::Sync(r) => {
-                let result = match result {
-                    Ok(()) => r.file.tracker.end_sync(r.seen),
-                    Err(error) => Err(r.file.sync_failed(&error)),
-                };
+                let result = r.file.settle_sync(r.seen, result);
                 (
                     RequestOutput::Sync(result),
                     RetiredResources::File {
@@ -388,13 +364,7 @@ impl Request {
                 )
             }
             Self::Resize(r) => {
-                // Settle here so a caller that stopped waiting still leaves the open's debt
-                // correct. A failure leaves the mutation uncovered, as after a failed plain
-                // write. A truncation cannot consume the kernel's writeback error, so it does
-                // not poison the open.
-                if result.is_ok() {
-                    r.file.tracker.complete();
-                }
+                r.file.settle_resize(&result);
                 (
                     RequestOutput::Resize(result),
                     RetiredResources::File {
@@ -749,7 +719,7 @@ impl ReadAtRequest {
         }
 
         // A buffered read submits its unread suffix with the request's cache policy.
-        let rw_flags = self.cache.rw_flag(&self.file.dont_cache_supported);
+        let rw_flags = self.cache.rw_flag(&self.file);
         SqueueEntry::read(fd, ptr, remaining, offset, rw_flags)
     }
 
@@ -805,11 +775,7 @@ impl ReadAtRequest {
         // the kernel rejects it.
         match CqeResult::from_raw(result, state) {
             CqeResult::Retry => None,
-            CqeResult::Error(code)
-                if self.cache.fallback(&self.file.dont_cache_supported, code) =>
-            {
-                None
-            }
+            CqeResult::Error(code) if self.cache.fallback(&self.file, code) => None,
             CqeResult::Cancelled | CqeResult::Error(_) => Some(Err(Error::ReadFailed)),
             CqeResult::Zero => Some(Err(Error::BlobInsufficientLength)),
             CqeResult::Positive(n) => {
@@ -840,9 +806,9 @@ pub enum Cache {
 impl Cache {
     /// Return the flag for this request, falling back to normal caching if another request has
     /// already found the hint unsupported.
-    fn rw_flag(&mut self, supported: &AtomicBool) -> i32 {
+    fn rw_flag(&mut self, file: &Shared) -> i32 {
         match self {
-            Self::Disabled if supported.load(Ordering::Relaxed) => libc::RWF_DONTCACHE,
+            Self::Disabled if file.cache_hint_supported() => libc::RWF_DONTCACHE,
             Self::Disabled => {
                 *self = Self::Enabled;
                 0
@@ -852,7 +818,7 @@ impl Cache {
     }
 
     /// Retry without cache bypass if the kernel rejected the hint.
-    fn fallback(&mut self, supported: &AtomicBool, code: i32) -> bool {
+    fn fallback(&mut self, file: &Shared, code: i32) -> bool {
         if code != -libc::EOPNOTSUPP {
             return false;
         }
@@ -861,7 +827,7 @@ impl Cache {
         // has already updated the shared capability flag.
         match std::mem::replace(self, Self::Enabled) {
             Self::Disabled => {
-                supported.store(false, Ordering::Relaxed);
+                file.reject_cache_hint();
                 true
             }
             Self::Enabled => false,
@@ -922,7 +888,7 @@ impl WriteAtRequest {
         state: WriteAtState,
         cache: Cache,
     ) -> Self {
-        let seen = file.tracker.begin_sync();
+        let seen = file.begin_sync();
         Self {
             file,
             offset,
@@ -941,7 +907,7 @@ impl WriteAtRequest {
 
         // Durability comes from the data sync, so writes carry only the cache hint.
         let fd = self.file.as_raw_fd();
-        let rw_flags = self.cache.rw_flag(&self.file.dont_cache_supported);
+        let rw_flags = self.cache.rw_flag(&self.file);
         match &mut self.write {
             WriteBuffers::Single { buf, offset } => {
                 let bytes = &buf.as_ref()[*offset..];
@@ -971,11 +937,7 @@ impl WriteAtRequest {
 
         match CqeResult::from_raw(result, state) {
             CqeResult::Retry => None,
-            CqeResult::Error(code)
-                if self.cache.fallback(&self.file.dont_cache_supported, code) =>
-            {
-                None
-            }
+            CqeResult::Error(code) if self.cache.fallback(&self.file, code) => None,
             // A failed durable write poisons the open, which retains the kernel's error.
             CqeResult::Error(code) if self.state == WriteAtState::WritingBeforeSync => Some(Err(
                 Error::Io(std::io::Error::from_raw_os_error(-code).into()),
@@ -1013,7 +975,7 @@ pub struct SyncRequest {
 impl SyncRequest {
     /// Record the mutation frontier this sync can cover before ring submission.
     pub fn new(file: Arc<Shared>) -> Self {
-        let seen = file.tracker.begin_sync();
+        let seen = file.begin_sync();
         Self { file, seen }
     }
 
@@ -1133,7 +1095,10 @@ mod tests {
         net::SocketAddr,
         os::unix::net::UnixStream,
         panic::{AssertUnwindSafe, catch_unwind},
-        sync::{OnceLock, atomic::AtomicUsize},
+        sync::{
+            OnceLock,
+            atomic::{AtomicUsize, Ordering},
+        },
     };
 
     /// Waiter state before any deadline or orphan cancellation.
@@ -1732,21 +1697,15 @@ mod tests {
         let mut read = make_read_request(file.clone(), Cache::Disabled);
 
         // Preserve completed bytes while retrying without the rejected cache hint.
-        assert_eq!(
-            read.cache.rw_flag(&file.dont_cache_supported),
-            libc::RWF_DONTCACHE
-        );
+        assert_eq!(read.cache.rw_flag(&file), libc::RWF_DONTCACHE);
         assert!(read.on_cqe(ACTIVE, 2).is_none());
         assert_eq!(read.read, 2);
-        assert_eq!(
-            read.cache.rw_flag(&file.dont_cache_supported),
-            libc::RWF_DONTCACHE
-        );
+        assert_eq!(read.cache.rw_flag(&file), libc::RWF_DONTCACHE);
 
         assert!(read.on_cqe(ACTIVE, -libc::EOPNOTSUPP).is_none());
         assert_eq!(read.read, 2);
-        assert!(!file.dont_cache_supported.load(Ordering::Relaxed));
-        assert_eq!(read.cache.rw_flag(&file.dont_cache_supported), 0);
+        assert!(!file.cache_hint_supported());
+        assert_eq!(read.cache.rw_flag(&file), 0);
 
         // Capability loss is shared in both directions across sibling requests.
         let mut sibling_write = make_write_request(file, Cache::Disabled);
@@ -1770,17 +1729,14 @@ mod tests {
         assert_eq!(read_fields(&write.build_sqe()).5, libc::RWF_DONTCACHE);
         assert!(write.on_cqe(ACTIVE, -libc::EOPNOTSUPP).is_none());
         let mut sibling_read = make_read_request(file.clone(), Cache::Disabled);
-        assert_eq!(sibling_read.cache.rw_flag(&file.dont_cache_supported), 0);
+        assert_eq!(sibling_read.cache.rw_flag(&file), 0);
 
         // Unrelated I/O failures must not disable the hint for future requests.
         let file = make_file();
         let mut failing_read = make_read_request(file.clone(), Cache::Disabled);
-        assert_eq!(
-            failing_read.cache.rw_flag(&file.dont_cache_supported),
-            libc::RWF_DONTCACHE
-        );
+        assert_eq!(failing_read.cache.rw_flag(&file), libc::RWF_DONTCACHE);
         let result = failing_read.on_cqe(ACTIVE, -libc::EIO);
-        assert!(file.dont_cache_supported.load(Ordering::Relaxed));
+        assert!(file.cache_hint_supported());
         assert!(matches!(result, Some(Err(Error::ReadFailed))));
     }
 
@@ -1791,19 +1747,13 @@ mod tests {
         let mut second = make_read_request(file.clone(), Cache::Disabled);
 
         // Requests queued before the shared downgrade must each requeue without the hint.
-        assert_eq!(
-            first.cache.rw_flag(&file.dont_cache_supported),
-            libc::RWF_DONTCACHE
-        );
-        assert_eq!(
-            second.cache.rw_flag(&file.dont_cache_supported),
-            libc::RWF_DONTCACHE
-        );
+        assert_eq!(first.cache.rw_flag(&file), libc::RWF_DONTCACHE);
+        assert_eq!(second.cache.rw_flag(&file), libc::RWF_DONTCACHE);
         assert!(first.on_cqe(ACTIVE, -libc::EOPNOTSUPP).is_none());
         assert!(second.on_cqe(ACTIVE, -libc::EOPNOTSUPP).is_none());
-        assert!(!file.dont_cache_supported.load(Ordering::Relaxed));
-        assert_eq!(first.cache.rw_flag(&file.dont_cache_supported), 0);
-        assert_eq!(second.cache.rw_flag(&file.dont_cache_supported), 0);
+        assert!(!file.cache_hint_supported());
+        assert_eq!(first.cache.rw_flag(&file), 0);
+        assert_eq!(second.cache.rw_flag(&file), 0);
     }
 
     /// A direct read covers the aligned superset of its range with an exact-size aligned buffer,
@@ -1998,7 +1948,7 @@ mod tests {
 
                 // No direct completion changes the open's RWF_DONTCACHE support.
                 let outcome = read.on_cqe(state, result);
-                assert!(file.dont_cache_supported.load(Ordering::Relaxed));
+                assert!(file.cache_hint_supported());
 
                 match outcome {
                     Some(Ok(())) => {
@@ -2168,7 +2118,7 @@ mod tests {
         assert!(read.on_cqe(ACTIVE, 3).is_none());
         assert_eq!(read_fields(&read.build_sqe()).2, 4199);
         assert!(read.on_cqe(ACTIVE, -libc::EOPNOTSUPP).is_none());
-        assert!(!file.dont_cache_supported.load(Ordering::Relaxed));
+        assert!(!file.cache_hint_supported());
         assert_eq!(read.read, 3);
         assert_eq!(
             read_fields(&read.build_sqe()),
@@ -2268,9 +2218,9 @@ mod tests {
             RequestOutput::WriteAt(Err(Error::Io(error)))
                 if error.raw_os_error() == Some(libc::EIO)
         ));
-        assert!(file.tracker.is_dirty());
+        assert!(file.is_dirty());
         assert!(matches!(
-            file.tracker.failure(),
+            file.retained_failure(),
             Some(Error::BlobSyncFailed(_, _, error)) if error.raw_os_error() == Some(libc::EIO)
         ));
 
@@ -2286,8 +2236,8 @@ mod tests {
                 complete(Request::WriteAt(write), state, result),
                 RequestOutput::WriteAt(Err(Error::WriteFailed))
             ));
-            assert!(file.tracker.is_dirty());
-            assert!(matches!(file.tracker.failure(), Some(Error::WriteFailed)));
+            assert!(file.is_dirty());
+            assert!(matches!(file.retained_failure(), Some(Error::WriteFailed)));
         }
 
         // A failed sync retains the kernel errno and poisons the open.
@@ -2300,9 +2250,9 @@ mod tests {
                 RequestOutput::WriteAt(Err(Error::BlobSyncFailed(_, _, error)))
                     if error.raw_os_error() == Some(code)
             ));
-            assert!(file.tracker.is_dirty());
+            assert!(file.is_dirty());
             assert!(matches!(
-                file.tracker.failure(),
+                file.retained_failure(),
                 Some(Error::BlobSyncFailed(_, _, error))
                     if error.raw_os_error() == Some(code)
             ));
@@ -2321,14 +2271,10 @@ mod tests {
 
         assert_eq!(read_fields(&request.build_sqe()).5, libc::RWF_DONTCACHE);
         assert!(request.on_cqe(ACTIVE, -libc::EOPNOTSUPP).is_none());
-        assert!(!request.file.dont_cache_supported.load(Ordering::Relaxed));
+        assert!(!request.file.cache_hint_supported());
         request.cache = Cache::Disabled;
         assert_eq!(read_fields(&request.build_sqe()).5, 0);
-        assert!(
-            !request
-                .cache
-                .fallback(&request.file.dont_cache_supported, -libc::EOPNOTSUPP)
-        );
+        assert!(!request.cache.fallback(&request.file, -libc::EOPNOTSUPP));
     }
 
     #[test]
@@ -2365,7 +2311,7 @@ mod tests {
         // A resize exposes the kernel error code, including unsolicited ECANCELED.
         for code in [libc::ECANCELED, libc::EIO] {
             let file = make_file();
-            file.tracker.write();
+            file.record_mutation();
             let request = Request::Resize(ResizeRequest::new(file.clone(), 0));
             let RequestOutput::Resize(Err(Error::Io(error))) = complete(request, ACTIVE, -code)
             else {
@@ -2375,22 +2321,22 @@ mod tests {
 
             // The failure is settled at completion: the mutation stays uncovered, and the open
             // is not poisoned.
-            assert!(file.tracker.is_dirty());
-            assert_eq!(file.tracker.begin_sync(), 0);
-            assert!(file.tracker.failure().is_none());
+            assert!(file.is_dirty());
+            assert_eq!(file.begin_sync(), 0);
+            assert!(file.retained_failure().is_none());
         }
 
         // Success settles the mutation at completion without poisoning.
         let file = make_file();
-        file.tracker.write();
-        assert_eq!(file.tracker.begin_sync(), 0);
+        file.record_mutation();
+        assert_eq!(file.begin_sync(), 0);
         let request = Request::Resize(ResizeRequest::new(file.clone(), 0));
         assert!(matches!(
             complete(request, ACTIVE, 0),
             RequestOutput::Resize(Ok(()))
         ));
-        assert_eq!(file.tracker.begin_sync(), 1);
-        assert!(file.tracker.failure().is_none());
+        assert_eq!(file.begin_sync(), 1);
+        assert!(file.retained_failure().is_none());
     }
 
     #[test]
@@ -2399,8 +2345,8 @@ mod tests {
             for success in [false, true] {
                 for later_write in [false, true] {
                     let file = make_file();
-                    file.tracker.write();
-                    file.tracker.complete();
+                    file.record_mutation();
+                    file.complete_mutation();
 
                     // A durable write reaches its data sync after its last write.
                     let mut request = if write {
@@ -2420,13 +2366,13 @@ mod tests {
 
                     // A write completing during the barrier stays dirty.
                     if later_write {
-                        file.tracker.write();
-                        file.tracker.complete();
+                        file.record_mutation();
+                        file.complete_mutation();
                     }
                     let result = if success { Ok(()) } else { Err(Error::Timeout) };
                     let (_, retired) = request.complete(result);
                     drop(retired);
-                    assert_eq!(file.tracker.is_dirty(), !success || later_write);
+                    assert_eq!(file.is_dirty(), !success || later_write);
                 }
             }
         }
@@ -2437,8 +2383,8 @@ mod tests {
         for write in [false, true] {
             for failure_first in [false, true] {
                 let file = make_file();
-                file.tracker.write();
-                file.tracker.complete();
+                file.record_mutation();
+                file.complete_mutation();
                 let mut failed = Request::Sync(SyncRequest::new(file.clone()));
                 let mut successful = if write {
                     Request::WriteAt(WriteAtRequest::new(
@@ -2465,7 +2411,7 @@ mod tests {
                         RequestOutput::Sync(Err(Error::BlobSyncFailed(..)))
                     ));
                     assert!(matches!(
-                        file.tracker.failure(),
+                        file.retained_failure(),
                         Some(Error::BlobSyncFailed(_, _, error))
                             if error.raw_os_error() == Some(libc::EIO)
                     ));
@@ -2484,12 +2430,12 @@ mod tests {
                                 if error.raw_os_error() == Some(libc::EIO)),
                             "acknowledged after a retained failure: {result:?}"
                         );
-                        assert!(file.tracker.is_dirty());
+                        assert!(file.is_dirty());
                     } else {
                         result.unwrap();
 
                         // The whole-file sync credits the write completed before the request.
-                        assert!(!file.tracker.is_dirty());
+                        assert!(!file.is_dirty());
                     }
                     drop(retired);
                 };
