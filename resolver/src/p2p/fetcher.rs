@@ -458,8 +458,8 @@ where
                     id,
                     payload: wire::Payload::Request(key.clone()),
                 };
-                // A receipt lists recipients only for an accepted submission. If it does not
-                // include the selected peer, no response from that peer can arrive.
+                // A receipt lists recipients only for an accepted submission. Track the request
+                // only if the receipt includes the selected peer.
                 let receipt = checked.send_with_receipt(message, self.priority_requests);
                 if receipt.recipients().contains(&peer) {
                     // Accepted locally (including backoff), so move from pending to active
@@ -469,10 +469,10 @@ where
                     break;
                 }
 
-                // Send was not handled, try next peer
+                // The submission failed or did not include the peer, so try the next peer
                 self.requests_sent.inc(Status::Dropped);
                 failed_submission = true;
-                debug!(?peer, feedback = ?receipt.feedback(), "send failed");
+                debug!(?peer, feedback = ?receipt.feedback(), "request not submitted to peer");
             }
             if sent.is_some() {
                 break;
