@@ -82,11 +82,10 @@
 use super::{
     deadlines::Deadlines,
     deferred::Deferred,
-    operation::Observation,
     park::{Parker, RING_WAIT_USER_DATA, Unparker},
     request::{Request, RequestOutput},
     sys::{CompletionQueue, IoUring, SqueueEntry, SqueueFlags, SubmissionQueue},
-    waiter::{CompletionOutcome, Observer, UserData, WaiterId, Waiters},
+    waiter::{CompletionOutcome, Observation, Observer, UserData, WaiterId, Waiters},
     wheel::BUDGET,
 };
 use crate::Error;
