@@ -60,11 +60,8 @@ impl<K: Key, V: ValueEncoding> UpdateTrait for Update<K, V> {
         self.value
     }
 
-    fn cached<'a>(update: impl FnOnce() -> &'a Self) -> K
-    where
-        Self: 'a,
-    {
-        update().next_key.clone()
+    fn cached(&self) -> K {
+        self.next_key.clone()
     }
 
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

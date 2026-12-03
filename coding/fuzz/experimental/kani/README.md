@@ -32,7 +32,7 @@ without any libFuzzer target:
 List the harnesses of this package:
 
 ```bash
-RUSTFLAGS="--cap-lints=warn" cargo kani --manifest-path coding/fuzz/experimental/kani/Cargo.toml list
+RUSTFLAGS="--cap-lints=warn --cfg commonware_stability_WIP" cargo kani --manifest-path coding/fuzz/experimental/kani/Cargo.toml list
 ```
 
 ## Installing Kani
@@ -52,7 +52,7 @@ cargo kani setup
 Run from the repository root and pass the manifest:
 
 ```bash
-RUSTFLAGS="--cap-lints=warn" cargo kani --manifest-path coding/fuzz/experimental/kani/Cargo.toml
+RUSTFLAGS="--cap-lints=warn --cfg commonware_stability_WIP" cargo kani --manifest-path coding/fuzz/experimental/kani/Cargo.toml
 ```
 
 `RUSTFLAGS="--cap-lints=warn"` is required. The repository workspace denies warnings, and
@@ -62,10 +62,15 @@ is not local to the crate). Without the flag the build stops with "trailing semi
 used in expression position". The flag only turns lints of the code under proof into
 warnings; it does not change what Kani checks.
 
+`--cfg commonware_stability_WIP` is required too. `cargo kani` sets the compiler flags itself, so
+Cargo drops the stability flag that the repository's `.cargo/config.toml` sets, and the build
+of `commonware-macros` then stops with "a stability cfg must be set when building in the
+monorepo".
+
 To check one harness, name it with its module and pass `--exact`:
 
 ```bash
-RUSTFLAGS="--cap-lints=warn" cargo kani --manifest-path coding/fuzz/experimental/kani/Cargo.toml \
+RUSTFLAGS="--cap-lints=warn --cfg commonware_stability_WIP" cargo kani --manifest-path coding/fuzz/experimental/kani/Cargo.toml \
     --harness p6_chunk_reencode::kani_chunk_reencode --exact
 ```
 

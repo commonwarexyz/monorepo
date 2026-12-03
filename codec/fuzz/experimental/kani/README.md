@@ -34,7 +34,7 @@ find . -mindepth 5 -maxdepth 6 -path '*/fuzz/experimental/kani/Cargo.toml' \
 List the harnesses of this one:
 
 ```bash
-cargo kani --manifest-path codec/fuzz/experimental/kani/Cargo.toml list
+RUSTFLAGS="--cfg commonware_stability_WIP" cargo kani --manifest-path codec/fuzz/experimental/kani/Cargo.toml list
 ```
 
 ## Installing Kani
@@ -54,8 +54,13 @@ cargo kani setup
 Run from the repository root and pass the manifest:
 
 ```bash
-cargo kani --manifest-path codec/fuzz/experimental/kani/Cargo.toml -j 4 --output-format terse
+RUSTFLAGS="--cfg commonware_stability_WIP" cargo kani --manifest-path codec/fuzz/experimental/kani/Cargo.toml -j 4 --output-format terse
 ```
+
+`--cfg commonware_stability_WIP` is required. `cargo kani` sets the compiler flags itself, so
+Cargo drops the stability flag that the repository's `.cargo/config.toml` sets, and the build
+of `commonware-macros` then stops with "a stability cfg must be set when building in the
+monorepo".
 
 A passing run exits with status 0 and ends with:
 

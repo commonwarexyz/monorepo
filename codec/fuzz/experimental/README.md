@@ -78,8 +78,8 @@ find . -mindepth 5 -maxdepth 6 -path '*/fuzz/experimental/kani/Cargo.toml' \
 List the harnesses of this one, and run them:
 
 ```bash
-cargo kani --manifest-path codec/fuzz/experimental/kani/Cargo.toml list
-cargo kani --manifest-path codec/fuzz/experimental/kani/Cargo.toml -j 4 --output-format terse
+RUSTFLAGS="--cfg commonware_stability_WIP" cargo kani --manifest-path codec/fuzz/experimental/kani/Cargo.toml list
+RUSTFLAGS="--cfg commonware_stability_WIP" cargo kani --manifest-path codec/fuzz/experimental/kani/Cargo.toml -j 4 --output-format terse
 ```
 
 How to install Kani, what a passing run looks like and what each harness

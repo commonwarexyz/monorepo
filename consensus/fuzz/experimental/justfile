@@ -26,6 +26,8 @@ default:
 build *packages='':
     #!/usr/bin/env bash
     set -euo pipefail
+    # cargo-fuzz sets RUSTFLAGS itself, which takes precedence over .cargo/config.toml.
+    export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cfg commonware_stability_WIP"
     # `features` replaces the default features of each package, as in the root
     # `fuzz` recipe, so name only packages that define them: `just features=twins build simplex`.
     packages="{{packages}}"
@@ -40,6 +42,8 @@ build *packages='':
 run target *args:
     #!/usr/bin/env bash
     set -euo pipefail
+    # cargo-fuzz sets RUSTFLAGS itself, which takes precedence over .cargo/config.toml.
+    export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cfg commonware_stability_WIP"
     # Extra arguments go to `cargo fuzz run`: a crash file or corpus directory to
     # replay, or libFuzzer flags after `--`, as in `-- -max_total_time=60`.
     target="$1"

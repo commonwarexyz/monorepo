@@ -23,7 +23,7 @@ As in `codec/fuzz/experimental/kani/README.md`: the package is
 List the harnesses:
 
 ```bash
-RUSTFLAGS="--cap-lints=warn" cargo kani --manifest-path utils/fuzz/experimental/kani/Cargo.toml list
+RUSTFLAGS="--cap-lints=warn --cfg commonware_stability_WIP" cargo kani --manifest-path utils/fuzz/experimental/kani/Cargo.toml list
 ```
 
 ## Installing Kani
@@ -40,13 +40,18 @@ cargo kani setup
 Run from the repository root and pass the manifest:
 
 ```bash
-RUSTFLAGS="--cap-lints=warn" cargo kani --manifest-path utils/fuzz/experimental/kani/Cargo.toml
+RUSTFLAGS="--cap-lints=warn --cfg commonware_stability_WIP" cargo kani --manifest-path utils/fuzz/experimental/kani/Cargo.toml
 ```
 
 `--cap-lints=warn` is needed: the repository denies warnings, and under Kani's standard
 library `commonware-utils` gets a future-incompatibility lint (`assert!` is no longer a
 macro local to the crate). The flag lowers lints of the code under proof to warnings; it does
 not change what Kani checks.
+
+`--cfg commonware_stability_WIP` is required too. `cargo kani` sets the compiler flags itself, so
+Cargo drops the stability flag that the repository's `.cargo/config.toml` sets, and the build
+of `commonware-macros` then stops with "a stability cfg must be set when building in the
+monorepo".
 
 A passing run exits with status 0 and ends with:
 

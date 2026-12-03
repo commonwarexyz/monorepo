@@ -29,7 +29,7 @@ without any libFuzzer target:
 List the harnesses of this package:
 
 ```bash
-RUSTFLAGS="--cap-lints=warn" cargo kani --manifest-path storage/fuzz/experimental/kani/Cargo.toml list
+RUSTFLAGS="--cap-lints=warn --cfg commonware_stability_WIP" cargo kani --manifest-path storage/fuzz/experimental/kani/Cargo.toml list
 ```
 
 ## Installing Kani
@@ -47,7 +47,7 @@ cargo kani setup
 Run from the repository root and pass the manifest:
 
 ```bash
-RUSTFLAGS="--cap-lints=warn" cargo kani --manifest-path storage/fuzz/experimental/kani/Cargo.toml
+RUSTFLAGS="--cap-lints=warn --cfg commonware_stability_WIP" cargo kani --manifest-path storage/fuzz/experimental/kani/Cargo.toml
 ```
 
 `RUSTFLAGS="--cap-lints=warn"` is required. The repository denies warnings, and under Kani's
@@ -55,6 +55,11 @@ compiler `commonware-utils`, a dependency of `commonware-storage`, gets the lint
 `semicolon_in_expressions_from_non_local_macros` (Kani's standard library defines its own
 `assert!`), so the build fails without it. The flag only turns lints into warnings; it does
 not change what Kani checks.
+
+`--cfg commonware_stability_WIP` is required too. `cargo kani` sets the compiler flags itself, so
+Cargo drops the stability flag that the repository's `.cargo/config.toml` sets, and the build
+of `commonware-macros` then stops with "a stability cfg must be set when building in the
+monorepo".
 
 A full run, one harness at a time, took about 61 minutes of verification time on a 16-core
 laptop (2026-11-24). Five harnesses take over 5 minutes each: the peaks proofs (9 and 17

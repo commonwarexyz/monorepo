@@ -23,7 +23,7 @@ starts with `kani_`.
 List the harnesses:
 
 ```bash
-RUSTFLAGS="--cap-lints=warn" cargo kani --manifest-path p2p/fuzz/experimental/kani/Cargo.toml list
+RUSTFLAGS="--cap-lints=warn --cfg commonware_stability_WIP" cargo kani --manifest-path p2p/fuzz/experimental/kani/Cargo.toml list
 ```
 
 ## Installing Kani
@@ -40,7 +40,7 @@ cargo kani setup
 Run from the repository root and pass the manifest:
 
 ```bash
-RUSTFLAGS="--cap-lints=warn" cargo kani --manifest-path p2p/fuzz/experimental/kani/Cargo.toml
+RUSTFLAGS="--cap-lints=warn --cfg commonware_stability_WIP" cargo kani --manifest-path p2p/fuzz/experimental/kani/Cargo.toml
 ```
 
 `RUSTFLAGS="--cap-lints=warn"` is required. The repository denies warnings, and under Kani's
@@ -48,6 +48,11 @@ compiler `commonware-utils` (a dependency of `commonware-p2p`) raises the lint
 `semicolon_in_expressions_from_non_local_macros`, because Kani's standard library defines its
 own `assert!`. The flag turns lints of the dependencies into warnings. It does not change what
 Kani checks.
+
+`--cfg commonware_stability_WIP` is required too. `cargo kani` sets the compiler flags itself, so
+Cargo drops the stability flag that the repository's `.cargo/config.toml` sets, and the build
+of `commonware-macros` then stops with "a stability cfg must be set when building in the
+monorepo".
 
 A passing run exits with status 0 and ends with:
 
