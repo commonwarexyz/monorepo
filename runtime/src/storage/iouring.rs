@@ -71,11 +71,7 @@
 //! This implementation is only available on Linux systems that support io_uring.
 //! It requires Linux kernel 7.0 or newer. See [crate::iouring] for details.
 
-use super::{
-    Generation, Layout, Pending, Sender, Tracker, create_header,
-    hold::{Held, Hold},
-    resolve_header, sync_dir,
-};
+use super::{Generation, Layout, Pending, create_header, hold::Hold, resolve_header, sync_dir};
 use crate::{
     BlobVersion, Buf, Error, Handle, IoBufMut, IoBufs, IoBufsMut, ReadOptions, WriteOptions,
     iouring::{
@@ -87,27 +83,26 @@ use crate::{
     },
 };
 use commonware_formatting::{from_hex, hex};
-use commonware_utils::{
-    Widen,
-    sync::{AsyncMutex, Mutex},
-};
+use commonware_utils::{Widen, sync::Mutex};
 use futures::{
     FutureExt as _, Stream, StreamExt as _,
     stream::{self, FuturesUnordered},
 };
-use once_cell::sync::OnceCell;
+use open::Shared;
 use std::{
     alloc,
     fs::{self, File},
     future::Future,
     io::{Error as IoError, ErrorKind},
-    ops::{Deref, RangeInclusive},
+    ops::RangeInclusive,
     os::fd::{AsRawFd as _, RawFd},
     path::PathBuf,
     pin::Pin,
-    sync::{Arc, OnceLock, atomic::AtomicBool},
+    sync::Arc,
     task::{Context, Poll},
 };
+
+pub(crate) mod open;
 
 /// Configuration for a [Storage].
 #[derive(Clone, Debug)]
@@ -329,138 +324,11 @@ pub struct Blob {
     data_offset: u64,
 }
 
-/// A blob's file with the writes no completed sync covers.
-///
-/// Every request issued through the open retains it, so it carries the directory hold into the
-/// ring and keeps the open's settlement pending until the kernel has finished with the file.
-/// Dropping the last reference performs no I/O: it records what the open left unflushed for the
-/// next open of the blob to establish before that open returns.
-pub(crate) struct Shared {
-    /// The `O_DIRECT` descriptor on `file`'s inode, memoized by [super::open_direct]. Empty until
-    /// an open succeeds or is rejected, and `None` once the filesystem rejected direct I/O for this
-    /// open. Declared before `file` so both descriptors close before the directory hold is
-    /// released.
-    direct: OnceCell<Option<File>>,
-    file: Held,
-    pub(crate) tracker: Tracker,
-    /// Serializes kernel durability operations through terminal accounting.
-    /// Only driver-owned futures may wait on this mutex. Permits are released while
-    /// the worker is borrowed, so their wakers must not borrow the worker again.
-    pub(crate) durability: Arc<AsyncMutex<()>>,
-    pending: Arc<Pending>,
-    key: (String, Vec<u8>),
-    /// Settles the open once its last handle dropped and every request finished.
-    promise: OnceLock<Sender>,
-    /// Whether the kernel and filesystem may support `RWF_DONTCACHE`.
-    /// Cleared on the first EOPNOTSUPP to avoid probing on every hinted I/O operation.
-    pub(crate) dont_cache_supported: AtomicBool,
-}
-
-impl Drop for Shared {
-    fn drop(&mut self) {
-        let Some(sender) = self.promise.take() else {
-            return;
-        };
-        self.pending.settle(
-            &self.key,
-            sender,
-            self.tracker.is_dirty(),
-            self.tracker.failure(),
-        );
-    }
-}
-
-impl Shared {
-    /// Check whether this open needs a full-file barrier, rejecting retained failures.
-    pub(crate) fn needs_sync(&self) -> Result<bool, Error> {
-        if let Some(error) = self.tracker.failure() {
-            return Err(error);
-        }
-        let dirty = self.tracker.is_dirty();
-        #[cfg(test)]
-        if !dirty {
-            self.tracker.skip_sync();
-        } else if let Some(error) = self.pending.take_flush_failure() {
-            self.tracker.poison(&error);
-            return Err(error);
-        }
-        Ok(dirty)
-    }
-
-    /// Retain a durability failure, naming its kernel error [Error::BlobSyncFailed], and return
-    /// the retained error.
-    pub(crate) fn sync_failed(&self, error: &Error) -> Error {
-        let (partition, name) = &self.key;
-        let error = match error {
-            Error::Io(error) => Error::BlobSyncFailed(partition.clone(), hex(name), error.clone()),
-            error => error.clone(),
-        };
-        self.tracker.poison(&error);
-        error
-    }
-
-    /// Establish a settled predecessor's debt through this open's file.
-    ///
-    /// This runs on the calling worker: the predecessor already finished, so no ring request
-    /// can be lost to a dropped open or rejected by a closing worker.
-    fn complete(&self) -> Result<(), Error> {
-        #[cfg(test)]
-        self.pending.before_complete();
-        let (partition, name) = &self.key;
-        let result = self
-            .file
-            .sync_data()
-            .map_err(|e| Error::BlobSyncFailed(partition.clone(), hex(name), e.into()));
-        #[cfg(test)]
-        let result = self.pending.take_flush_failure().map_or(result, Err);
-
-        // Poison this open so its settlement carries the flush failure to later opens.
-        if let Err(error) = &result {
-            self.tracker.poison(error);
-        }
-        #[cfg(test)]
-        if result.is_ok() {
-            self.pending.completed();
-        }
-        result
-    }
-
-    /// Return the direct descriptor, opening it with [super::open_direct] on first use.
-    fn open_direct(&self) -> Option<&File> {
-        super::open_direct(&self.direct, &self.file)
-    }
-}
-
-impl Deref for Shared {
-    type Target = File;
-
-    fn deref(&self) -> &File {
-        &self.file
-    }
-}
-
-#[cfg(test)]
-impl Shared {
-    /// Retain a file and directory hold for requests issued outside any open.
-    pub(crate) fn detached(file: File, hold: Arc<Hold>) -> Arc<Self> {
-        Arc::new(Self {
-            direct: OnceCell::new(),
-            file: Held::new(file, hold),
-            tracker: Tracker::default(),
-            durability: Arc::new(AsyncMutex::new(())),
-            pending: Arc::new(Pending::default()),
-            key: (String::new(), Vec::new()),
-            promise: OnceLock::new(),
-            dont_cache_supported: AtomicBool::new(true),
-        })
-    }
-}
-
 impl Drop for Blob {
     fn drop(&mut self) {
         // Register settlement before releasing the file and namespace identity.
         if let Some(sender) = self.generation.release() {
-            let _ = self.shared.promise.set(sender);
+            self.shared.set_promise(sender);
         }
     }
 }
@@ -468,16 +336,7 @@ impl Drop for Blob {
 impl Blob {
     /// Construct a blob handle that retains its file and storage directory hold.
     fn new(file: File, hold: Arc<Hold>, data_offset: u64, generation: Arc<Generation>) -> Self {
-        let shared = Arc::new(Shared {
-            direct: OnceCell::new(),
-            file: Held::new(file, hold),
-            tracker: Tracker::default(),
-            durability: Arc::new(AsyncMutex::new(())),
-            pending: generation.pending.clone(),
-            key: generation.key.clone(),
-            promise: OnceLock::new(),
-            dont_cache_supported: AtomicBool::new(true),
-        });
+        let shared = Shared::new(file, hold, &generation);
         Self {
             shared,
             generation,
@@ -490,11 +349,7 @@ impl Blob {
     fn complete(&self) -> Result<u64, Error> {
         let shared = &self.shared;
         let identity = Arc::downgrade(&self.generation);
-        if shared.pending.debt(&shared.key, &identity)? {
-            let result = shared.complete();
-            shared.pending.clear(&shared.key, &identity, &result);
-            result?;
-        }
+        shared.settle_predecessor(&identity)?;
         shared
             .metadata()
             .map(|metadata| metadata.len() - self.data_offset)
@@ -782,7 +637,7 @@ impl crate::Blob for Blob {
         };
 
         let sync = options.contains(WriteOptions::SYNC);
-        if sync && let Some(error) = self.shared.tracker.failure() {
+        if sync && let Some(error) = self.shared.retained_failure() {
             return Err(error);
         }
         let state = if sync {
@@ -795,7 +650,7 @@ impl crate::Blob for Blob {
         // completion, and credits a successful sync while the request holds the open's durability
         // permit, so a caller that stops waiting changes nothing.
         if !sync {
-            self.shared.tracker.write();
+            self.shared.record_mutation();
         }
         match Operation::register(Request::WriteAt(WriteAtRequest::new(
             self.shared.clone(),
@@ -821,7 +676,7 @@ impl crate::Blob for Blob {
 
         // Record the mutation before submission. The ring settles it at completion, including
         // when this future is dropped, so a caller that stops waiting changes nothing.
-        self.shared.tracker.write();
+        self.shared.record_mutation();
         let result = Operation::register(Request::Resize(ResizeRequest::new(
             self.shared.clone(),
             len,
@@ -838,7 +693,7 @@ impl crate::Blob for Blob {
         // that accepted it settles the mutation at the CQE during shutdown. Report every failure
         // as `BlobResizeFailed`, keeping the kernel's errno when there is one.
         result.map_err(|error| {
-            let (partition, name) = &self.shared.key;
+            let (partition, name) = self.shared.key();
             let error = match error {
                 Error::Io(error) => error,
                 error => IoError::other(error).into(),
@@ -851,7 +706,7 @@ impl crate::Blob for Blob {
         let Some(request) = self.barrier()? else {
             return Ok(());
         };
-        let (partition, name) = &self.shared.key;
+        let (partition, name) = self.shared.key();
         let output = Operation::register(Request::Sync(request))
             .await
             .map_err(|error| {
@@ -897,7 +752,7 @@ mod tests {
         ffi::OsString,
         io::IoSlice,
         os::{
-            fd::{OwnedFd, RawFd},
+            fd::OwnedFd,
             unix::{
                 ffi::OsStringExt,
                 fs::{FileExt as _, OpenOptionsExt as _},
@@ -909,23 +764,6 @@ mod tests {
         thread,
         time::Duration,
     };
-
-    impl Shared {
-        /// Use `file` as the direct descriptor, returning its raw descriptor.
-        pub(crate) fn set_direct(&self, file: File) -> RawFd {
-            let fd = file.as_raw_fd();
-            assert!(
-                self.direct.set(Some(file)).is_ok(),
-                "the direct descriptor must not be set yet"
-            );
-            fd
-        }
-
-        /// Return the direct descriptor if it is open, without opening it.
-        pub(crate) fn direct_file(&self) -> Option<&File> {
-            self.direct.get().and_then(Option::as_ref)
-        }
-    }
 
     /// Distinguish temporary directories created within one test process.
     static NEXT_STORAGE_TEST_DIR: AtomicU64 = AtomicU64::new(0);
@@ -1928,8 +1766,8 @@ mod tests {
                             ),
                             "physical={physical} chunks={chunks} options={options:?}"
                         );
-                        assert!(!blob.shared.tracker.is_dirty());
-                        assert!(blob.shared.tracker.failure().is_none());
+                        assert!(!blob.shared.is_dirty());
+                        assert!(blob.shared.retained_failure().is_none());
                     }
 
                     drop(blob);
@@ -1980,7 +1818,7 @@ mod tests {
             );
 
             // No uncached read opened the direct descriptor.
-            assert!(blob.shared.direct.get().is_none());
+            assert!(blob.shared.direct_slot_empty());
 
             drop(blob);
             drop(storage);
@@ -2076,7 +1914,7 @@ mod tests {
             for len in [limit + 1, u64::MAX] {
                 assert!(matches!(blob.resize(len).await, Err(Error::OffsetOverflow)));
             }
-            assert!(!blob.shared.tracker.is_dirty());
+            assert!(!blob.shared.is_dirty());
 
             // Truncating a socket-backed file descriptor fails in the kernel, including at the
             // largest representable length, letting the wrapper expose `BlobResizeFailed`.
@@ -2095,7 +1933,7 @@ mod tests {
                         if error.raw_os_error() == Some(libc::EINVAL)
                 ));
             }
-            assert!(blob.shared.tracker.is_dirty());
+            assert!(blob.shared.is_dirty());
 
             let _ = std::fs::remove_dir_all(&storage_directory);
         });
@@ -2117,12 +1955,12 @@ mod tests {
                 Err(Error::BlobResizeFailed(_, _, error))
                     if error.raw_os_error() == Some(libc::EINVAL)
             ));
-            assert!(blob.shared.tracker.is_dirty());
-            assert!(blob.shared.tracker.failure().is_none());
+            assert!(blob.shared.is_dirty());
+            assert!(blob.shared.retained_failure().is_none());
             blob.sync().await.unwrap();
             blob.start_sync().await.await.unwrap();
-            assert_eq!(blob.shared.tracker.skipped(), 0);
-            assert!(blob.shared.tracker.is_dirty());
+            assert_eq!(blob.shared.skipped_syncs(), 0);
+            assert!(blob.shared.is_dirty());
             drop(blob);
             let _ = std::fs::remove_dir_all(&directory);
         });
@@ -2154,9 +1992,9 @@ mod tests {
                 Err(Error::BlobResizeFailed(..))
             ));
             assert_eq!(fs::metadata(&path).unwrap().len(), raw);
-            assert!(blob.shared.tracker.is_dirty());
-            assert_eq!(blob.shared.tracker.begin_sync(), 0);
-            assert!(blob.shared.tracker.failure().is_none());
+            assert!(blob.shared.is_dirty());
+            assert_eq!(blob.shared.begin_sync(), 0);
+            assert!(blob.shared.retained_failure().is_none());
             drop(blob);
             drop(storage);
             fs::remove_dir_all(directory).unwrap();
@@ -2229,23 +2067,23 @@ mod tests {
             assert_eq!(fs::metadata(&path).unwrap().len(), raw + (5 << 30));
 
             // A completed resize is covered by the next barrier, which is not skipped.
-            assert!(blob.shared.tracker.is_dirty());
+            assert!(blob.shared.is_dirty());
             blob.sync().await.unwrap();
-            assert!(!blob.shared.tracker.is_dirty());
-            assert_eq!(blob.shared.tracker.skipped(), 0);
+            assert!(!blob.shared.is_dirty());
+            assert_eq!(blob.shared.skipped_syncs(), 0);
 
             // A barrier issued while a resize is registered but uncompleted cannot credit it.
             let (resized, synced) = futures::join!(blob.resize(20), blob.sync());
             resized.unwrap();
             synced.unwrap();
-            assert!(blob.shared.tracker.is_dirty());
+            assert!(blob.shared.is_dirty());
             blob.sync().await.unwrap();
-            assert!(!blob.shared.tracker.is_dirty());
-            assert_eq!(blob.shared.tracker.skipped(), 0);
+            assert!(!blob.shared.is_dirty());
+            assert_eq!(blob.shared.skipped_syncs(), 0);
 
             // Clean again, so the next barrier is skipped.
             blob.sync().await.unwrap();
-            assert_eq!(blob.shared.tracker.skipped(), 1);
+            assert_eq!(blob.shared.skipped_syncs(), 1);
             drop(blob);
             drop(storage);
             fs::remove_dir_all(directory).unwrap();
@@ -2271,7 +2109,7 @@ mod tests {
                     );
 
                 // Record an uncovered mutation so the sync reaches the ring.
-                blob.shared.tracker.write();
+                blob.shared.record_mutation();
                 let mut sync = Box::pin(async move { syncer.sync().await });
                 let mut resize = Box::pin(async move { resizer.resize(5).await });
 
@@ -2306,8 +2144,8 @@ mod tests {
         // failures the callers saw poisoned nothing.
         let path = directory.join("partition").join(hex(b"closed"));
         assert_eq!(fs::metadata(path).unwrap().len(), blob.data_offset + 5);
-        assert_eq!(blob.shared.tracker.begin_sync(), 2);
-        assert!(blob.shared.tracker.failure().is_none());
+        assert_eq!(blob.shared.begin_sync(), 2);
+        assert!(blob.shared.retained_failure().is_none());
         drop(blob);
         std::fs::remove_dir_all(directory).unwrap();
     }
@@ -2366,7 +2204,7 @@ mod tests {
 
                 // A clean open skips the sync, so record an uncovered mutation first. Syncing
                 // a socket then reaches the kernel and fails through the adapter.
-                blob.shared.tracker.write();
+                blob.shared.record_mutation();
                 let result = if detached {
                     blob.start_sync().await.await
                 } else {
@@ -2770,7 +2608,7 @@ mod tests {
                 blob.write_at(0, b"prefix", WriteOptions::default())
                     .await
                     .unwrap();
-                assert!(blob.shared.tracker.is_dirty());
+                assert!(blob.shared.is_dirty());
 
                 // Submit the write, then wait for the request to retire its file reference. An
                 // orphaned caller stops waiting once the write is queued, and the other is not
@@ -2780,7 +2618,7 @@ mod tests {
                 if orphan {
                     drop(write);
                     retired(&blob).await;
-                    assert!(!blob.shared.tracker.is_dirty());
+                    assert!(!blob.shared.is_dirty());
 
                     // The orphaned write leaves nothing for the next open to flush.
                     drop(blob);
@@ -2791,11 +2629,11 @@ mod tests {
                     assert_eq!(storage.pending.completions(), completions);
                 } else {
                     retired(&blob).await;
-                    assert!(!blob.shared.tracker.is_dirty());
+                    assert!(!blob.shared.is_dirty());
 
                     // A later barrier's failure does not fail the finished write. Later
                     // durability claims still observe it.
-                    blob.shared.tracker.poison(&Error::Closed);
+                    blob.shared.poison(&Error::Closed);
                     write.await.unwrap();
                     assert!(matches!(blob.sync().await, Err(Error::Closed)));
                     drop(blob);
@@ -2972,19 +2810,19 @@ mod tests {
             let (blob, _) = storage.open("partition", b"clean").await.unwrap();
             blob.sync().await.unwrap();
             blob.start_sync().await.await.unwrap();
-            assert_eq!(blob.shared.tracker.skipped(), 2);
+            assert_eq!(blob.shared.skipped_syncs(), 2);
 
             // A mutation makes the next sync real, and only the next one.
             blob.write_at(0, b"hello", WriteOptions::default())
                 .await
                 .unwrap();
             blob.sync().await.unwrap();
-            assert_eq!(blob.shared.tracker.skipped(), 2);
+            assert_eq!(blob.shared.skipped_syncs(), 2);
             blob.sync().await.unwrap();
             blob.resize(3).await.unwrap();
             blob.start_sync().await.await.unwrap();
             blob.start_sync().await.await.unwrap();
-            assert_eq!(blob.shared.tracker.skipped(), 4);
+            assert_eq!(blob.shared.skipped_syncs(), 4);
             drop(blob);
             settle(&storage.pending).await;
             assert!(!storage.pending.owes("partition", b"clean"));
@@ -2999,12 +2837,12 @@ mod tests {
             let (storage, directory) = create_test_storage();
             let (blob, _) = storage.open("gate", b"first").await.unwrap();
             let (unrelated, _) = storage.open("gate", b"second").await.unwrap();
-            let permit = blob.shared.durability.try_lock().unwrap();
+            let permit = blob.shared.gate().try_lock().unwrap();
 
-            // A durable write leaves the tracker clean until its terminal result.
+            // A durable write leaves the open clean until its terminal result.
             let mut durable = Box::pin(blob.write_at(0, b"durable", WriteOptions::SYNC));
             assert!(futures::poll!(durable.as_mut()).is_pending());
-            assert!(!blob.shared.tracker.is_dirty());
+            assert!(!blob.shared.is_dirty());
 
             // Clean syncs owe no barrier for the unfinished durable write.
             let mut clean = Box::pin(async {
@@ -3021,7 +2859,7 @@ mod tests {
             blob.write_at(7, b"plain", WriteOptions::default())
                 .await
                 .unwrap();
-            assert!(blob.shared.tracker.is_dirty());
+            assert!(blob.shared.is_dirty());
 
             // start_sync must transfer ownership on its first poll, even while
             // another durability decision for this open owns the permit.
@@ -3059,17 +2897,14 @@ mod tests {
             let (storage, directory) = create_test_storage();
             for remove_name in [true, false] {
                 let (old, _) = storage.open("recreated_gate", b"blob").await.unwrap();
-                let permit = old.shared.durability.try_lock().unwrap();
+                let permit = old.shared.gate().try_lock().unwrap();
                 storage
                     .remove("recreated_gate", remove_name.then_some(b"blob".as_slice()))
                     .await
                     .unwrap();
                 let (current, len) = storage.open("recreated_gate", b"blob").await.unwrap();
                 assert_eq!(len, 0);
-                assert!(!Arc::ptr_eq(
-                    &old.shared.durability,
-                    &current.shared.durability
-                ));
+                assert!(!Arc::ptr_eq(old.shared.gate(), current.shared.gate()));
                 current
                     .write_at(0, b"new", WriteOptions::SYNC)
                     .await
@@ -3128,9 +2963,12 @@ mod tests {
                 .unwrap();
 
             *storage.pending.test.fail_flush.lock() = Some(Error::WriteFailed);
-            assert!(matches!(blob.shared.complete(), Err(Error::WriteFailed)));
             assert!(matches!(
-                blob.shared.tracker.failure(),
+                blob.shared.complete_for_test(),
+                Err(Error::WriteFailed)
+            ));
+            assert!(matches!(
+                blob.shared.retained_failure(),
                 Some(Error::WriteFailed)
             ));
             assert!(matches!(blob.sync().await, Err(Error::WriteFailed)));
@@ -3680,7 +3518,7 @@ mod tests {
             // Simulate the filesystem rejecting direct I/O after a stream was constructed. That
             // stream reads buffered too.
             let early = blob.read_many(&ranges, ReadOptions::DONT_CACHE);
-            assert!(blob.shared.direct.set(None).is_ok());
+            blob.shared.set_direct_slot(None);
             check_indexed(&data, &ranges, early.try_collect().await.unwrap());
 
             // Later batches read buffered too, and never open a direct descriptor.
@@ -3769,7 +3607,7 @@ mod tests {
                 blob.write_at(0, data.clone(), WriteOptions::default())
                     .await
                     .unwrap();
-                assert!(blob.shared.direct.set(direct).is_ok());
+                blob.shared.set_direct_slot(direct);
 
                 // read_at and read_at_buf return the open's own bytes, in the caller's buffer
                 // for read_at_buf.

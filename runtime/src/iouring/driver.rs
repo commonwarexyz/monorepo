@@ -1119,7 +1119,7 @@ pub mod tests {
             sys::tests::{cq_entries, fail_next_enter, last_enter, set_dropped_completions},
             wheel::BUDGET,
         },
-        storage::{hold::Hold, iouring::Shared},
+        storage::{hold::Hold, iouring::open::Shared},
     };
     use commonware_utils::{TestRng, channel::oneshot};
     use rand::RngExt as _;
@@ -3505,8 +3505,8 @@ pub mod tests {
     fn test_same_open_sync_waits_for_failure_accounting() {
         for write in [false, true] {
             let (directory, held) = make_file("sync_order");
-            held.tracker.write();
-            held.tracker.complete();
+            held.record_mutation();
+            held.complete_mutation();
 
             // Both barriers are accepted while staging capacity remains available.
             let mut harness = Harness::new(2);
@@ -3543,7 +3543,7 @@ pub mod tests {
                 .state
                 .handle_cqe(first.user_data(), -libc::EIO, &mut harness.deferred);
             assert!(matches!(
-                held.tracker.failure(),
+                held.retained_failure(),
                 Some(Error::BlobSyncFailed(_, _, error))
                     if error.raw_os_error() == Some(libc::EIO)
             ));
@@ -3581,8 +3581,8 @@ pub mod tests {
     fn test_durable_write_keeps_permit_through_follow_up_sqes() {
         for multibatch in [false, true] {
             let (directory, file) = make_file("durable_follow_up");
-            file.tracker.write();
-            file.tracker.complete();
+            file.record_mutation();
+            file.complete_mutation();
             let mut harness = Harness::new(2);
             let (bufs, completions) = if !multibatch {
                 (
@@ -3640,7 +3640,7 @@ pub mod tests {
                 if index + 1 < completions.len() {
                     assert_eq!(harness.driver.state.acquiring.len(), 1);
                     assert!(!harness.driver.state.ready_queue.queue.contains(&second));
-                    assert!(file.durability.try_lock().is_err());
+                    assert!(file.gate().try_lock().is_err());
                 }
             }
 
@@ -3663,7 +3663,7 @@ pub mod tests {
                 completion.output,
                 RequestOutput::WriteAt(Ok(())) | RequestOutput::Sync(Ok(()))
             )));
-            assert!(!file.tracker.is_dirty());
+            assert!(!file.is_dirty());
             harness.drain();
             drop(harness);
             drop(file);
@@ -3674,9 +3674,9 @@ pub mod tests {
     #[test]
     fn test_blocked_durability_does_not_count_as_ready_during_compaction() {
         let (directory, file) = make_file("blocked_compaction");
-        file.tracker.write();
-        file.tracker.complete();
-        let permit = file.durability.clone().try_lock_owned().unwrap();
+        file.record_mutation();
+        file.complete_mutation();
+        let permit = file.gate().clone().try_lock_owned().unwrap();
         let mut harness = Harness::new(1);
         let (active, mut active_peer) = UnixStream::pair().unwrap();
         harness.admit(recv(active, 1, None), 0);
@@ -3722,7 +3722,7 @@ pub mod tests {
     #[tokio::test]
     async fn test_durability_admitted_after_service_registers_its_wait() {
         let (directory, file) = make_file("admission_poll");
-        let permit = file.durability.clone().try_lock_owned().unwrap();
+        let permit = file.gate().clone().try_lock_owned().unwrap();
         let mut harness = Harness::new(2);
         harness.service();
 
@@ -3736,7 +3736,7 @@ pub mod tests {
         harness.admit(Request::Sync(SyncRequest::new(file.clone())), 0);
         drop(permit);
         assert!(
-            file.durability.try_lock().is_err(),
+            file.gate().try_lock().is_err(),
             "accepted wait did not reserve the released permit"
         );
         harness.until(1);
@@ -3756,7 +3756,7 @@ pub mod tests {
     #[test]
     fn test_foreign_durability_release_wakes_closed_worker_park() {
         let (directory, file) = make_file("closed_permit_wake");
-        let permit = file.durability.clone().try_lock_owned().unwrap();
+        let permit = file.gate().clone().try_lock_owned().unwrap();
         let parker = Parker::new();
         let mailbox = Arc::new(Mailbox::new(parker.unparker()));
         let mut driver = Driver::new(2, 2, mailbox.unparker.clone(), Instant::now()).unwrap();
@@ -4124,7 +4124,7 @@ pub mod tests {
         assert!(no_iowait(&mut harness));
 
         // A resize counts as storage until its operation CQE.
-        file.tracker.write();
+        file.record_mutation();
         let resize = harness.stage(Request::Resize(ResizeRequest::new(file, 0)), None, 2);
         assert!(!no_iowait(&mut harness));
 
