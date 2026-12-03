@@ -1,4 +1,5 @@
-//! The pool's global queue, which any worker takes from.
+//! The pool's queues: the global queue, which any worker takes from, and the
+//! shared ends of the workers' run queues, which other workers steal from.
 //!
 //! [`Global`] owns the queue and the atomic mirror of its length, so every
 //! store of the mirror is one of its methods, made under the queue's lock. It
@@ -6,10 +7,18 @@
 //! [pool](super::pool) fences and wakes after a push and discards what a closed
 //! queue refuses or a close takes. See the pool's documentation of the global
 //! queue for the protocol.
+//!
+//! [`Queues`] holds the global queue with the shared end of every worker's run
+//! queue, a [`LocalQueue`]. Each worker takes the owner's end of its own, its
+//! [`Ready`], when it starts, and only it pushes and pops there. The other
+//! workers steal through the shared ends ([`Queues::steal`]), and a parking
+//! worker's last look asks [`Queues::has_stealable`]. A pool of one worker gets
+//! an exclusive run queue, since it has no thief. [`HALF`] is what an overflow
+//! keeps and what a take may fill a run queue to.
 
 use super::{
-    queue::CAPACITY,
-    task::{Ready, Runnable},
+    queue::{self, CAPACITY},
+    task::Runnable,
 };
 use crossbeam_utils::CachePadded;
 use std::{collections::VecDeque, mem};
@@ -28,6 +37,29 @@ cfg_if::cfg_if! {
 
 /// Half a run queue: what an overflow keeps and what a take may fill one to.
 pub const HALF: usize = CAPACITY / 2;
+
+/// A pool worker's run queue as the pool holds it: the shared end that the
+/// other workers steal through. The worker takes its [`queue::Owner`] when it
+/// starts.
+pub type LocalQueue = queue::Queue<Runnable>;
+
+/// One pool worker's run queue, the [`queue::Owner`] of a bounded
+/// [`LocalQueue`] in the pool. Only that worker pushes into it and pops from
+/// it, and the pool's other workers steal from it.
+pub type Ready = queue::Owner<Runnable>;
+
+impl Ready {
+    /// Discard every unclaimed runnable at teardown. One under a thief's claim
+    /// is left to the thief.
+    ///
+    /// The task set is closed, so teardown clears each runnable's task or
+    /// already has. Releasing these references runs no user code.
+    pub fn discard(&mut self) {
+        while let Some(runnable) = self.pop() {
+            runnable.discard();
+        }
+    }
+}
 
 /// The global queue's contents, guarded by the pool-wide lock.
 struct State {
@@ -164,6 +196,74 @@ impl Global {
         queue.open = false;
         self.len.store(0, Ordering::Release);
         mem::take(&mut queue.runnables)
+    }
+}
+
+/// The global queue and the shared end of every pool worker's run queue.
+pub struct Queues {
+    /// The global queue and the mirror of its length.
+    global: Global,
+    /// The shared end of every pool worker's run queue, indexed by worker.
+    /// Each worker takes its owner when it starts.
+    locals: Box<[LocalQueue]>,
+}
+
+impl Queues {
+    /// An open, empty global queue and an empty run queue for each of `workers`
+    /// workers.
+    pub fn new(workers: usize) -> Self {
+        // A worker reads another's run queue only to steal from it, and a pool
+        // of one worker has no other worker, so its run queue is exclusive.
+        let queue = || {
+            if workers == 1 {
+                LocalQueue::exclusive()
+            } else {
+                LocalQueue::shared()
+            }
+        };
+
+        Self {
+            global: Global::new(),
+            locals: (0..workers).map(|_| queue()).collect(),
+        }
+    }
+
+    /// The global queue.
+    #[inline]
+    pub const fn global(&self) -> &Global {
+        &self.global
+    }
+
+    /// Shared end of worker `index`'s run queue. Panics if the index is outside
+    /// the pool.
+    #[inline]
+    pub fn local(&self, index: u32) -> &LocalQueue {
+        &self.locals[index as usize]
+    }
+
+    /// Scan every run queue but worker `index`'s once, from `start`, and steal
+    /// half of the first backlog found into `ready`. Returns whether a steal
+    /// moved any runnable. The caller holds a search count and supplies worker
+    /// `index`'s empty run queue, with `start` inside the pool. A pending claim
+    /// can leave insufficient room even in an empty destination.
+    #[inline]
+    pub fn steal(&self, index: u32, start: usize, ready: &mut Ready) -> bool {
+        let workers = self.locals.len();
+        (0..workers)
+            .map(|offset| (start + offset) % workers)
+            .filter(|&victim| victim != index as usize)
+            .any(|victim| self.locals[victim].steal_into(ready) > 0)
+    }
+
+    /// Whether a run queue other than worker `index`'s holds an unclaimed
+    /// backlog that a steal would take from. The answer is a snapshot, and
+    /// another worker can pop or claim the backlog before a later steal.
+    #[inline]
+    pub fn has_stealable(&self, index: u32) -> bool {
+        self.locals
+            .iter()
+            .enumerate()
+            .any(|(other, queue)| other != index as usize && queue.is_stealable())
     }
 }
 

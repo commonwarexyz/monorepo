@@ -2397,7 +2397,8 @@ mod loom_tests {
         mailbox::{Mailbox, Message},
         park::Parker,
         pool::Pool,
-        task::{AfterPoll, Ready},
+        queues::Ready,
+        task::AfterPoll,
         tasks::Tasks,
     };
     use loom::{
