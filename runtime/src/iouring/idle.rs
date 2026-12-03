@@ -8,7 +8,7 @@
 //! # Idle state and parker
 //!
 //! [`Idle`] decides whether to wake a pool worker, and which one, on a kick
-//! through [`Idle::notify`] and on a push into the global queue through
+//! through [`Idle::kick`] and on a push into the global queue through
 //! [`Idle::notify_global`]. A successful claim clears that worker's idle bit
 //! and transfers a reserved search count, then unparks the worker through its
 //! mailbox's [`Unparker`].
@@ -187,9 +187,20 @@ impl Idle {
 
     /// Wake a parked worker for a run queue's backlog, unless a worker holding
     /// or reserving a search count will find it or hand the duty on. The caller
-    /// has fenced after publishing work or returning the last search count.
-    /// `mailboxes` are the pool's, in worker order.
-    pub fn notify(&self, mailboxes: &[Arc<Mailbox>]) {
+    /// has published work or returned the last search count. `mailboxes` are
+    /// the pool's, in worker order.
+    pub fn kick(&self, mailboxes: &[Arc<Mailbox>]) {
+        // Pairs with the fence in `Searcher::prepare_park`. Either the loads
+        // in `Self::kick_fenced` see the worker's bit, or its last look sees
+        // what the caller published before this fence: the run queue's new
+        // tail or the return of the last search count.
+        fence(Ordering::SeqCst);
+        self.kick_fenced(mailboxes);
+    }
+
+    /// The wake of [`Self::kick`] after its fence. The caller has fenced after
+    /// publishing work or returning the last search count.
+    fn kick_fenced(&self, mailboxes: &[Arc<Mailbox>]) {
         loop {
             // A worker holding a count either finds the backlog or hands the
             // duty on when it returns the last count. The caller's fence
@@ -236,14 +247,27 @@ impl Idle {
 
     /// Wake a parked worker for a push into the global queue, even while
     /// another worker searches. Each push can wake one while idle bits remain.
-    /// The claimed worker inherits a count, as with [`Self::notify`]. The
-    /// caller has published the push and fenced. `mailboxes` are the pool's,
-    /// in worker order.
+    /// The claimed worker inherits a count, as with [`Self::kick`]. The
+    /// caller has published the push. `mailboxes` are the pool's, in worker
+    /// order.
     pub fn notify_global(&self, mailboxes: &[Arc<Mailbox>]) {
+        // Pairs with the fence in `Searcher::prepare_park`, which a worker
+        // puts between publishing its bit and its last look. Either the loads
+        // in `Self::notify_global_fenced` see the bit, or that look sees the
+        // length the push stored. The pair alone forbids both sides missing
+        // the other's store, so the loads that follow need no ordering of
+        // their own.
+        fence(Ordering::SeqCst);
+        self.notify_global_fenced(mailboxes);
+    }
+
+    /// The wake of [`Self::notify_global`] after its fence. The caller has
+    /// published the push and fenced.
+    fn notify_global_fenced(&self, mailboxes: &[Arc<Mailbox>]) {
         loop {
             // The caller's fence orders this load, and the reservation reaches
             // the claimed worker through the claim's release, so both are
-            // relaxed, as in `notify`.
+            // relaxed, as in `kick_fenced`.
             let idle = self.set.load(Ordering::Relaxed);
             if idle == 0 {
                 return;
@@ -260,7 +284,7 @@ impl Idle {
                 return;
             }
 
-            // No bit was left to claim. Return the count, as `notify` does.
+            // No bit was left to claim. Return the count, as `kick_fenced` does.
             if !self.undo_claim() {
                 return;
             }
@@ -504,7 +528,7 @@ impl<'a> Searcher<'a> {
         // tail before this worker can enter user code. Every count modification
         // is an RMW, so a later last return reads this release sequence and its
         // following fence acquires both queue updates. That fence can be in
-        // `Pool::kick`, `Idle::undo_claim`, or `Searcher::prepare_park`. If
+        // `Idle::kick`, `Idle::undo_claim`, or `Searcher::prepare_park`. If
         // this is the last return, both updates already precede the kick's
         // fence in this thread.
         if pool.idle().searching.fetch_sub(1, Ordering::Release) == 1 {
@@ -547,7 +571,7 @@ impl<'a> Searcher<'a> {
         let last = mem::take(&mut self.searching)
             && pool.idle().searching.fetch_sub(1, Ordering::Relaxed) == 1;
 
-        // Pairs with the fences in `Pool::push_batch`, `Pool::kick`, and
+        // Pairs with the fences in `Idle::notify_global`, `Idle::kick`, and
         // `Idle::undo_claim`. Either the loads after their fence see the bit
         // published above, or the look below sees what they published: the
         // global queue's length, a run queue's tail, or the return of a count.
@@ -1508,7 +1532,7 @@ pub mod tests {
 
         // A push's wake claims worker one and runs the hook before it notifies.
         let before = notifications(unparker);
-        pool.idle().notify_global(pool.mailboxes());
+        pool.idle().notify_global_fenced(pool.mailboxes());
 
         // The push's notification follows the hook's independent wake and
         // reaches the new publication, which no wake claimed.
@@ -1526,7 +1550,7 @@ pub mod tests {
 
         // A fresh claim notifies once and brings one count.
         let before = notifications(unparker);
-        pool.idle().notify_global(pool.mailboxes());
+        pool.idle().notify_global_fenced(pool.mailboxes());
         assert_eq!(notifications(unparker), before + 1);
         let (searcher, _, _) = &mut *parts[1].borrow_mut();
         searcher.finish_park();

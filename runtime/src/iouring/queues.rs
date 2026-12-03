@@ -5,9 +5,10 @@
 //! [`Global`] owns the queue and the atomic mirror of its length, so every
 //! store of the mirror is one of its methods, made under the queue's lock. It
 //! neither wakes workers nor decides where a runnable goes: the
-//! [pool](super::pool) fences and wakes after a push and discards what a
-//! closed queue refuses or a close takes. See the pool's documentation of the
-//! global queue for the protocol.
+//! [pool](super::pool) wakes a worker after a push, through
+//! [`Idle::notify_global`](super::idle::Idle::notify_global), which fences
+//! first, and discards what a closed queue refuses or a close takes. See the
+//! pool's documentation of the global queue for the protocol.
 
 use super::{
     queue::{self, CAPACITY},
