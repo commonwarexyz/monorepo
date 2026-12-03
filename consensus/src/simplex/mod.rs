@@ -420,8 +420,8 @@
 //! where [`Verifier::is_batchable()`](commonware_cryptography::certificate::Verifier::is_batchable) returns `true`
 //! (such as [scheme::ed25519], [scheme::bls12381_multisig] and [scheme::bls12381_threshold]), `simplex` lazily
 //! verifies messages (only when a quorum is met), enabling efficient batch verification. For schemes where
-//! `is_batchable()` returns `false` (such as [scheme::secp256r1]), signatures are verified eagerly as they
-//! arrive since there is no batching benefit.
+//! `is_batchable()` returns `false` (such as [scheme::secp256r1] and `scheme::ml_dsa`), signatures are verified
+//! eagerly as they arrive since there is no batching benefit.
 //!
 //! When buffered votes of one kind reach quorum, the `Batcher` asks the scheme to construct an
 //! authenticated certificate using
@@ -546,6 +546,13 @@
 //! supported by commercial HSMs and hardware security modules. Unlike [commonware_cryptography::ed25519], Secp256r1 does not
 //! benefit from batch verification, so signatures are verified individually. Certificates grow linearly with quorum size
 //! (similar to ed25519).
+//!
+//! ### `scheme::ml_dsa`
+//!
+//! `commonware_cryptography::ml_dsa` signatures are ML-DSA-65 ([FIPS 204](https://csrc.nist.gov/pubs/fips/204/final)),
+//! a post-quantum scheme with 1952 byte public keys and 3309 byte signatures. Like Secp256r1, it does not benefit from
+//! batch verification, and certificates grow linearly with quorum size: 34 signers take about 112 KB. It is available
+//! on x86_64 and aarch64.
 //!
 //! ### [scheme::bls12381_threshold]
 //!
@@ -927,6 +934,8 @@ pub(crate) fn quorum(n: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    use crate::simplex::scheme::ml_dsa;
     use crate::{
         Handoff, Monitor, Viewable,
         simplex::{
@@ -1574,6 +1583,15 @@ mod tests {
     }
 
     test_for_all_fixtures!(all_online, |_| Sequential);
+
+    /// Runs consensus with every validator online on ML-DSA-65, which the fixtures above leave
+    /// out.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test_group("slow")]
+    #[test_traced]
+    fn test_all_online_ml_dsa() {
+        all_online::<_, _, RoundRobin, _>(ml_dsa::fixture, RoundRobin::default(), |_| Sequential);
+    }
 
     #[test_group("slow")]
     #[test_traced]

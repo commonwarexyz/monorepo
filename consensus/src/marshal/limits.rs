@@ -40,6 +40,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    use crate::simplex::scheme::ml_dsa;
     use crate::{
         marshal::{
             coding::{
@@ -190,8 +192,8 @@ mod tests {
 
     #[test]
     fn variable_certificate_overhead() {
-        // These certificates carry a signer bitmap sized by the committee, and ed25519 and
-        // secp256r1 add one signature per signer.
+        // These certificates carry a signer bitmap sized by the committee, and ed25519,
+        // secp256r1 and ML-DSA-65 add one signature per signer.
         let mut rng = test_rng();
         for participants in [4, 128] {
             check_encoding::<StandardVariant, _>(
@@ -200,6 +202,8 @@ mod tests {
             );
         }
         check_encoding::<StandardVariant, _>(secp256r1::fixture(&mut rng, NAMESPACE, 4), 0);
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        check_encoding::<StandardVariant, _>(ml_dsa::fixture(&mut rng, NAMESPACE, 4), 0);
         check_encoding::<StandardVariant, _>(
             bls12381_multisig::fixture::<MinSig, _>(&mut rng, NAMESPACE, 4),
             0,

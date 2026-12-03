@@ -23,6 +23,8 @@ pub fn max_payload_size<S: Scheme<D>, D: Digest>(participants: u32) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    use crate::simplex::scheme::ml_dsa;
     use crate::{
         simplex::{
             scheme::{bls12381_multisig, bls12381_threshold, ed25519, secp256r1},
@@ -148,6 +150,14 @@ mod tests {
     fn widest_encodings_secp256r1() {
         for participants in PARTICIPANTS {
             check(secp256r1::fixture(&mut test_rng(), NAMESPACE, participants));
+        }
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn widest_encodings_ml_dsa() {
+        for participants in PARTICIPANTS {
+            check(ml_dsa::fixture(&mut test_rng(), NAMESPACE, participants));
         }
     }
 

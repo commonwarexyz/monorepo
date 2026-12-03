@@ -45,6 +45,18 @@ pub mod certificate;
     commonware_stability_RESERVED
 )))] // BETA
 pub mod ed25519;
+#[cfg(all(
+    feature = "std",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    not(any(
+        commonware_stability_BETA,
+        commonware_stability_GAMMA,
+        commonware_stability_DELTA,
+        commonware_stability_EPSILON,
+        commonware_stability_RESERVED
+    ))
+))] // ALPHA
+pub mod ml_dsa;
 #[cfg(not(any(
     commonware_stability_BETA,
     commonware_stability_GAMMA,
@@ -71,8 +83,6 @@ commonware_macros::stability_scope!(ALPHA {
 
     #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
     mod aws_lc;
-    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
-    pub mod ml_dsa;
     #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
     pub mod ml_kem;
 
