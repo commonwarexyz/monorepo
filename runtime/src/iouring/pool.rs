@@ -149,7 +149,7 @@
 //! and the last finish.
 
 use super::{
-    idle::{Idle, MAX_WORKERS},
+    idle::{Idle, MAX_WORKERS, Searcher},
     mailbox::{Mailbox, Message},
     park::Parker,
     queue::{Overflow, Push, STEALABLE},
@@ -255,10 +255,11 @@ impl Pool {
         self.mailboxes.len()
     }
 
-    /// The pool's idle state, through which its workers park and search and
-    /// its pushes and kicks wake them.
-    pub fn idle(&self) -> &Idle {
-        &self.idle
+    /// The part of worker `index` in searching and waking, unpublished and
+    /// holding no count. Panics if `index` is outside the pool. The caller
+    /// must not create a second live searcher for the same worker.
+    pub fn searcher(&self, index: u32) -> Searcher<'_> {
+        Searcher::for_worker(&self.idle, &self.queues, index)
     }
 
     /// Mailbox of worker `index`. Panics if the index is outside the pool.
@@ -366,7 +367,7 @@ impl Pool {
         match ready.push(runnable) {
             Push::Pushed(len) => {
                 if len >= STEALABLE && self.workers() > 1 {
-                    self.kick();
+                    self.idle.kick();
                 }
             }
             Push::Overflow(batch, runnable) => self.overflow(batch, runnable),
@@ -382,32 +383,6 @@ impl Pool {
         #[cfg(test)]
         tests::before_overflow(self);
         self.inject_batch(batch.chain(iter::once(runnable)));
-    }
-
-    /// Scan every run queue but worker `index`'s once, from `start`, and steal
-    /// half of the first backlog found into `ready`. Returns whether a steal
-    /// moved any runnable. The caller holds a search count and supplies worker
-    /// `index`'s empty run queue, with `start` inside the pool. A pending claim
-    /// can leave insufficient room even in an empty destination.
-    #[inline]
-    pub fn steal(&self, index: u32, start: usize, ready: &mut Ready) -> bool {
-        self.queues.steal(index, start, ready)
-    }
-
-    /// Ask [`Idle::kick`] to wake a parked worker for a run queue's backlog
-    /// or to carry on the last returned count's search. A held search count
-    /// suppresses the request. See [`super::idle`] for the wake policy.
-    #[inline]
-    pub fn kick(&self) {
-        self.idle.kick();
-    }
-
-    /// Whether a run queue other than worker `index`'s holds an unclaimed
-    /// backlog that a steal would take from. The answer is a snapshot, and
-    /// another worker can pop or claim the backlog before a later steal.
-    #[inline]
-    pub fn has_stealable(&self, index: u32) -> bool {
-        self.queues.has_stealable(index)
     }
 
     /// Count one more pool worker that shutdown waits for. Each worker enters
@@ -598,6 +573,19 @@ pub mod tests {
         /// Whether the global queue has closed.
         pub fn is_closed(&self) -> bool {
             self.queues.global().is_closed()
+        }
+
+        /// The pool's idle state, through which its workers park and search
+        /// and its pushes and kicks wake them.
+        pub fn idle(&self) -> &Idle {
+            &self.idle
+        }
+
+        /// Steal from the other run queues into worker `index`'s, as
+        /// [`Queues::steal`] does.
+        #[cfg(feature = "loom")]
+        pub fn steal(&self, index: u32, start: usize, ready: &mut Ready) -> bool {
+            self.queues.steal(index, start, ready)
         }
     }
 
