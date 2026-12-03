@@ -597,9 +597,6 @@ pub(super) async fn run<V, C, B>(
         _ = async {
             while let Some(request) = submission_rx.recv().await {
                 serve::<V, _, _>(&reader, request, &metrics).await;
-                if !submission_rx.is_empty() {
-                    commonware_runtime::reschedule().await;
-                }
             }
         } => {},
     }
