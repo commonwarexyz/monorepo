@@ -44,8 +44,8 @@ const DECODE_CHUNK: u64 = 1 << 17;
 #[cfg(test)]
 const DECODE_CHUNK: u64 = 64;
 
-/// Bytes of records per bucket in a build. A bucket is sorted in memory, so this bounds
-/// the working set of the task sorting it. Small in tests so ordinary logs fill several buckets.
+/// Bytes of records per bucket in a build. A task sorts one bucket at a time, so this bounds the
+/// records a task holds while it sorts. Small in tests so ordinary logs fill several buckets.
 #[cfg(not(test))]
 const BUCKET_BYTES: u64 = 128 << 20;
 #[cfg(test)]
@@ -75,12 +75,27 @@ const BLOCK_BYTES: usize = 1 << 20;
 const BLOCK_BYTES: usize = 256;
 
 /// Bytes of records sorted at a time. A bucket's records are first split by key into groups of
-/// about this size, so that sorting a group and loading its keys stays within a processor's
-/// cache. Small in tests so ordinary buckets split into several groups.
+/// about this size, so that sorting a group stays within a processor's cache. Small in tests so
+/// ordinary buckets split into several groups.
 #[cfg(not(test))]
 const GROUP_BYTES: usize = 256 << 10;
 #[cfg(test)]
 const GROUP_BYTES: usize = 256;
+
+/// Most groups a bucket is split into, a power of two. It bounds the buffers that splitting a
+/// bucket takes (see [CHUNK_BYTES]). Small in tests so that ordinary buckets reach it.
+#[cfg(not(test))]
+const MAX_GROUPS: usize = 1024;
+#[cfg(test)]
+const MAX_GROUPS: usize = 8;
+
+/// Bytes of records gathered for one group before they are written back into the block they came
+/// from, as one piece (see [Sorter::distribute]). Small in tests so that records longer than it
+/// occur.
+#[cfg(not(test))]
+const CHUNK_BYTES: usize = 4 << 10;
+#[cfg(test)]
+const CHUNK_BYTES: usize = 64;
 
 /// Where an operation sits in the replayed log and whether it deletes its key: the operation's
 /// offset from the floor shifted left by one, with the low bit set for a delete. The tagged
@@ -225,48 +240,84 @@ struct Record {
     prefix: u64,
     /// The operation's tagged location, which orders a key's operations oldest first.
     tagged: Tagged,
-    /// Where the record starts in the records being sorted. The key and its length are read
-    /// from there, so any number of records can be sorted at once.
-    at: usize,
+    /// Where the record starts among the bucket's blocks (see [Record::at]). The key and its
+    /// length are read from there.
+    at: u64,
 }
 
 impl Record {
-    /// The record's key in `data`, the records it was parsed from.
-    fn key<'a>(&self, data: &'a [u8], layout: Layout) -> &'a [u8] {
-        layout.key(data, self.at)
+    /// Bits of a record's address that hold its offset in its block. The rest hold the block.
+    const OFFSET_BITS: u32 = 40;
+
+    /// The address of the record at `offset` in the bucket's `block`th block.
+    fn at(block: usize, offset: usize) -> u64 {
+        let (block, offset) = (block as u64, offset as u64);
+        assert!(
+            block >> (u64::BITS - Self::OFFSET_BITS) == 0 && offset >> Self::OFFSET_BITS == 0,
+            "bucket too large to sort"
+        );
+        (block << Self::OFFSET_BITS) | offset
+    }
+
+    /// The block and the offset in it of the record at `at`.
+    const fn place(at: u64) -> (usize, usize) {
+        (
+            (at >> Self::OFFSET_BITS) as usize,
+            (at & ((1 << Self::OFFSET_BITS) - 1)) as usize,
+        )
+    }
+
+    /// The record's key in `blocks`, the blocks of its bucket.
+    fn key<'a>(&self, blocks: &'a [Vec<u8>], layout: Layout) -> &'a [u8] {
+        let (block, offset) = Self::place(self.at);
+        layout.key(&blocks[block], offset)
     }
 }
 
-/// Fill `records` with the newest record of each key in `data`, records in any order, in
-/// ascending key order.
-fn sort_records(data: &[u8], layout: Layout, records: &mut Vec<Record>) {
+/// A run of whole records of one group in a block of a bucket being sorted.
+#[derive(Clone, Copy)]
+struct Piece {
+    group: usize,
+    block: usize,
+    start: usize,
+    end: usize,
+}
+
+/// Fill `records` with the newest record of each key among those that `pieces`, the pieces of one
+/// group, hold in `blocks`, in ascending key order.
+fn sort_group(blocks: &[Vec<u8>], pieces: &[Piece], layout: Layout, records: &mut Vec<Record>) {
     records.clear();
-    records.reserve(data.len() / layout.record_bytes + 1);
-    let mut at = 0;
-    while at < data.len() {
-        let (tagged, key_at, key_len) = layout.decode(data, at);
-        records.push(Record {
-            prefix: key_prefix(&data[key_at..key_at + key_len]),
-            tagged,
-            at,
-        });
-        at = key_at + key_len;
+    let bytes: usize = pieces.iter().map(|piece| piece.end - piece.start).sum();
+    records.reserve(bytes / layout.record_bytes + 1);
+    for piece in pieces {
+        let block = &blocks[piece.block];
+        let mut at = piece.start;
+        while at < piece.end {
+            let (tagged, key_at, key_len) = layout.decode(block, at);
+            records.push(Record {
+                prefix: key_prefix(&block[key_at..key_at + key_len]),
+                tagged,
+                at: Record::at(piece.block, at),
+            });
+            at = key_at + key_len;
+        }
     }
 
     // Operations of one key end up adjacent, oldest first. Keys are compared in full, so keys
     // that share a translated key stay apart.
+    let key = |record: &Record| record.key(blocks, layout);
     records.sort_unstable_by(|a, b| {
         a.prefix
             .cmp(&b.prefix)
-            .then_with(|| a.key(data, layout).cmp(b.key(data, layout)))
+            .then_with(|| key(a).cmp(key(b)))
             .then_with(|| a.tagged.cmp(&b.tagged))
     });
     let mut kept = 0;
     for i in 0..records.len() {
         let record = records[i];
-        let newest = records.get(i + 1).is_none_or(|next| {
-            next.prefix != record.prefix || next.key(data, layout) != record.key(data, layout)
-        });
+        let newest = records
+            .get(i + 1)
+            .is_none_or(|next| next.prefix != record.prefix || key(next) != key(&record));
         if newest {
             records[kept] = record;
             kept += 1;
@@ -276,8 +327,8 @@ fn sort_records(data: &[u8], layout: Layout, records: &mut Vec<Record>) {
 }
 
 /// How a bucket's records are split into groups by key. A key belongs to the group at its prefix
-/// (see [key_prefix]) less `base`, shifted right by `shift`, or to the last group if that is
-/// past it.
+/// (see [key_prefix]) less `base`, shifted right by `shift`, the first group if its prefix is
+/// below `base`, and the last group if the result is past it.
 #[derive(Clone, Copy)]
 struct Groups {
     base: u64,
@@ -286,16 +337,18 @@ struct Groups {
 }
 
 impl Groups {
-    /// The groups of `bytes` of records whose key prefixes span `prefixes`, their smallest and
-    /// largest.
+    /// The groups of `bytes` of records whose key prefixes span from `min` to `max`. There are
+    /// at most [MAX_GROUPS].
     fn new(bytes: usize, (min, max): (u64, u64)) -> Self {
+        const { assert!(MAX_GROUPS.is_power_of_two() && MAX_GROUPS >= 2) };
+
         // Groups cover equal ranges of prefixes, a power of two wide, so keys that crowd into
         // part of the span leave groups larger than intended. Those still sort correctly.
         let span = max.saturating_sub(min);
         let bits = u64::BITS - span.leading_zeros();
         let wanted = bytes
             .div_ceil(GROUP_BYTES)
-            .max(1)
+            .clamp(1, MAX_GROUPS)
             .next_power_of_two()
             .trailing_zeros();
         let shift = bits.saturating_sub(wanted).min(u64::BITS - 1);
@@ -315,116 +368,155 @@ impl Groups {
     }
 }
 
-/// The memory a task sorts records in, kept from one bucket to the next.
+/// The memory a task sorts buckets in, kept from one bucket to the next.
 ///
-/// A bucket's records are split by key into groups (see [GROUP_BYTES]) before any are sorted.
-/// Every key of a group sorts before every key of the next, so sorting the groups in turn visits
-/// the keys in ascending order.
+/// A bucket's records are distributed by key into groups (see [GROUP_BYTES]) before any are
+/// sorted. Every key of a group sorts before every key of the next, so sorting the groups in turn
+/// visits the keys in ascending order. Distributing rewrites the bucket's blocks in place, so a
+/// bucket's records are never held twice.
 #[derive(Default)]
 struct Sorter {
-    /// The records of the bucket being sorted, each group's after those of the group before. It
-    /// can be longer than the bucket's records, and the bytes after them mean nothing.
-    split: Vec<u8>,
-    /// Where each group's records start in `split`, followed by where the last group's end.
-    bounds: Vec<usize>,
-    /// The kept records of the group being sorted (see [sort_records]).
+    /// One buffer of [CHUNK_BYTES] per group, back to back, in which a group's records gather
+    /// before they are written back.
+    chunks: Vec<u8>,
+    /// Bytes gathered in each group's buffer.
+    fill: Vec<usize>,
+    /// The pieces of the bucket being sorted.
+    pieces: Vec<Piece>,
+    /// The kept records of the group being sorted (see [sort_group]).
     records: Vec<Record>,
-    /// The survivors of one partition that wait to be loaded into it: where each one's record
-    /// starts in `split`, and its operation's offset from the floor.
-    pending: Vec<(usize, u64)>,
+    /// The addresses (see [Record::at]) of the survivors of one partition that wait to be loaded
+    /// into it.
+    pending: Vec<u64>,
 }
 
 impl Sorter {
-    /// Split `records`, one bucket's, into groups. Each block is released once its records are
-    /// copied.
-    fn split(&mut self, records: Records, layout: Layout) {
-        let Records { blocks, prefixes } = records;
+    /// Rewrite each of `blocks`, which hold whole records, in place as pieces of records of one
+    /// group each, and keep the pieces.
+    fn distribute(&mut self, blocks: &mut [Vec<u8>], groups: Groups, layout: Layout) {
+        let count = groups.last + 1;
+        if self.chunks.len() < count * CHUNK_BYTES {
+            self.chunks.resize(count * CHUNK_BYTES, 0);
+        }
+        self.fill.clear();
+        self.fill.resize(count, 0);
+        self.pieces.clear();
+        for (index, block) in blocks.iter_mut().enumerate() {
+            // Records are read at `read` and written back at `write`. The bytes between them were
+            // read and wait in the group buffers, so `write` plus the bytes those buffers hold is
+            // `read`, and writing back never reaches a record that has not been read.
+            let (mut write, mut read) = (0, 0);
+            while read < block.len() {
+                let key = layout.key_span(block, read);
+                let len = key.end - read;
+                let group = groups.of(key_prefix(&block[key]));
+                if len > CHUNK_BYTES {
+                    // A record larger than a group's buffer moves to `write` as a piece of its
+                    // own.
+                    block.copy_within(read..read + len, write);
+                    self.pieces.push(Piece {
+                        group,
+                        block: index,
+                        start: write,
+                        end: write + len,
+                    });
+                    write += len;
+                } else {
+                    if self.fill[group] + len > CHUNK_BYTES {
+                        write = self.flush(block, index, group, write);
+                    }
+                    let fill = self.fill[group];
+                    self.chunks[group * CHUNK_BYTES + fill..][..len]
+                        .copy_from_slice(&block[read..read + len]);
+                    self.fill[group] = fill + len;
+                }
+                read += len;
+            }
+            for group in 0..count {
+                if self.fill[group] > 0 {
+                    write = self.flush(block, index, group, write);
+                }
+            }
+            assert_eq!(write, block.len());
+        }
+    }
+
+    /// Write the records gathered for `group` back into `block`, the bucket's `index`th, at
+    /// `write`, as a piece. Returns where the next piece starts.
+    fn flush(&mut self, block: &mut [u8], index: usize, group: usize, write: usize) -> usize {
+        let fill = core::mem::take(&mut self.fill[group]);
+        block[write..write + fill].copy_from_slice(&self.chunks[group * CHUNK_BYTES..][..fill]);
+        self.pieces.push(Piece {
+            group,
+            block: index,
+            start: write,
+            end: write + fill,
+        });
+        write + fill
+    }
+
+    /// Sort `records`, one bucket's, and insert the keys that survive into `index` in ascending
+    /// key order. A key survives if its newest operation is not a delete. Calls `activate` with
+    /// each survivor's offset from the floor and returns their number.
+    fn sort_bucket<F, R>(
+        &mut self,
+        index: &mut R,
+        records: Records,
+        layout: Layout,
+        mut activate: impl FnMut(u64),
+    ) -> usize
+    where
+        F: Family,
+        R: PartitionRange<Value = Location<F>>,
+    {
+        let Records {
+            mut blocks,
+            prefixes,
+        } = records;
         let bytes = blocks.iter().map(Vec::len).sum();
-        let groups = Groups::new(bytes, prefixes);
+        self.distribute(&mut blocks, Groups::new(bytes, prefixes), layout);
+        self.pieces.sort_unstable_by_key(|piece| piece.group);
 
-        // Count the bytes of each group, so that each group's records can follow those of the
-        // groups before it with no room between them.
-        self.bounds.clear();
-        self.bounds.resize(groups.last + 2, 0);
-        for block in &blocks {
-            let mut at = 0;
-            while at < block.len() {
-                let key = layout.key_span(block, at);
-                self.bounds[groups.of(key_prefix(&block[key.clone()])) + 1] += key.end - at;
-                at = key.end;
+        let Self {
+            pieces,
+            records,
+            pending,
+            ..
+        } = self;
+        let mut partition = None;
+        let mut survivors = 0;
+        for group in pieces.chunk_by(|a, b| a.group == b.group) {
+            sort_group(&blocks, group, layout, records);
+            for record in records.iter().filter(|record| !record.tagged.is_delete()) {
+                // Survivors are distinct keys in ascending order, and a partition's keys are
+                // contiguous in that order but can span groups, so a partition is loaded once a
+                // key of the next one arrives. A key's partition depends only on its first eight
+                // bytes, which the prefix holds, followed by zeros when the key is shorter.
+                let of = (layout.partition_of)(&record.prefix.to_be_bytes());
+                if partition != Some(of) {
+                    load_pending::<F, _>(index, &blocks, pending, layout);
+                    partition = Some(of);
+                }
+                activate(record.tagged.offset());
+                pending.push(record.at);
+                survivors += 1;
             }
         }
-        for group in 1..self.bounds.len() {
-            self.bounds[group] += self.bounds[group - 1];
-        }
+        load_pending::<F, _>(index, &blocks, pending, layout);
 
-        // A buffer too small for these records is released before a larger one is allocated.
-        if self.split.len() < bytes {
-            self.split = Vec::new();
-            self.split = vec![0; bytes];
-        }
-        let mut next = self.bounds[..=groups.last].to_vec();
-        for block in blocks {
-            let mut at = 0;
-            while at < block.len() {
-                let key = layout.key_span(&block, at);
-                let to = &mut next[groups.of(key_prefix(&block[key.clone()]))];
-                let record = &block[at..key.end];
-                self.split[*to..*to + record.len()].copy_from_slice(record);
-                *to += record.len();
-                at = key.end;
-            }
-        }
+        // A bucket larger than planned can leave these larger than the next bucket needs.
+        records.clear();
+        records.shrink_to(4 * GROUP_BYTES / layout.record_bytes);
+        pieces.clear();
+        pieces.shrink_to(4 * BUCKET_BYTES as usize / CHUNK_BYTES);
+        pending.shrink_to(GROUP_BYTES / size_of::<u64>());
+        survivors
     }
 }
 
-/// Insert the keys that survive the records split in `sorter`, one bucket's, into `index` in
-/// ascending key order. A key survives if its newest operation is not a delete. Calls `activate`
-/// with each survivor's offset from the floor and returns their number.
-fn load_bucket<F, R>(
-    index: &mut R,
-    sorter: &mut Sorter,
-    layout: Layout,
-    mut activate: impl FnMut(u64),
-) -> usize
-where
-    F: Family,
-    R: PartitionRange<Value = Location<F>>,
-{
-    let Sorter {
-        split,
-        bounds,
-        records,
-        pending,
-    } = sorter;
-    let mut partition = None;
-    let mut survivors = 0;
-    for group in bounds.windows(2) {
-        let start = group[0];
-        sort_records(&split[start..group[1]], layout, records);
-        for record in records.iter().filter(|record| !record.tagged.is_delete()) {
-            // Survivors are distinct keys in ascending order, and a partition's keys are
-            // contiguous in that order but can span groups, so a partition is loaded once a key
-            // of the next one arrives. A key's partition depends only on its first eight bytes,
-            // which the prefix holds, followed by zeros when the key is shorter.
-            let of = (layout.partition_of)(&record.prefix.to_be_bytes());
-            if partition != Some(of) {
-                load_pending::<F, _>(index, split, pending, layout);
-                partition = Some(of);
-            }
-            let offset = record.tagged.offset();
-            activate(offset);
-            pending.push((start + record.at, offset));
-            survivors += 1;
-        }
-    }
-    load_pending::<F, _>(index, split, pending, layout);
-    survivors
-}
-
-/// Load the survivors in `pending`, which share a partition, from the records in `split` into
+/// Load the survivors that `pending` addresses in `blocks`, which share a partition, into
 /// `index`, and clear them.
-fn load_pending<F, R>(index: &mut R, split: &[u8], pending: &mut Vec<(usize, u64)>, layout: Layout)
+fn load_pending<F, R>(index: &mut R, blocks: &[Vec<u8>], pending: &mut Vec<u64>, layout: Layout)
 where
     F: Family,
     R: PartitionRange<Value = Location<F>>,
@@ -432,11 +524,15 @@ where
     if pending.is_empty() {
         return;
     }
-    index.load(
-        pending
-            .iter()
-            .map(|&(at, offset)| (layout.key(split, at), Location::new(layout.floor + offset))),
-    );
+    index.load(pending.iter().map(|&at| {
+        let (block, offset) = Record::place(at);
+        let block = &blocks[block];
+        let (tagged, key_at, key_len) = layout.decode(block, offset);
+        (
+            &block[key_at..key_at + key_len],
+            Location::new(layout.floor + tagged.offset()),
+        )
+    }));
     pending.clear();
 }
 
@@ -493,9 +589,9 @@ impl<R> Buckets<R> {
         self.spare.lock().push(staged);
     }
 
-    /// Move the records in `staged`, whole records, into `bucket`, leaving `staged` empty. Those
-    /// that fit whole fill the room left in the bucket's last block, and the rest start a new
-    /// block.
+    /// Move the records in `staged`, whole records, into `bucket`, leaving `staged` empty. As many
+    /// leading records as fit whole fill the room left in the bucket's last block, and the rest
+    /// start a new block.
     fn append(&self, bucket: usize, staged: &mut Vec<u8>) {
         let (min, max) = self.layout.prefixes(staged);
         let mut bucket = self.buckets[bucket].lock();
@@ -841,9 +937,8 @@ where
             return (filled, active_keys);
         }
         let (mut range, records) = buckets.take(bucket);
-        sorter.split(records, layout);
         active_keys +=
-            load_bucket::<F, _>(&mut range, &mut sorter, layout, |offset| active.set(offset));
+            sorter.sort_bucket::<F, _>(&mut range, records, layout, |offset| active.set(offset));
         filled.push(range);
     }
 }
@@ -858,8 +953,8 @@ where
 /// compared directly.
 ///
 /// Every record stays in memory until its bucket is sorted, so a build holds about one record
-/// (see [Layout]) per keyed operation above the floor. A task sorting a bucket copies its records
-/// into groups (see [Sorter]), in memory it keeps for the next bucket. Returns the number of
+/// (see [Layout]) per keyed operation above the floor. A task sorts a bucket's records where they
+/// are (see [Sorter]), and releases them once the bucket's keys are loaded. Returns the number of
 /// active keys and the activity bitmap (see [Rebuild::build_index]).
 ///
 /// `scan` chooses the chunks of the first phase and sees each one's operations (see [Scan]). If
@@ -906,12 +1001,9 @@ where
     let buckets = partitions.div_ceil(per_bucket);
 
     // A bucket's first block is sized for its share of the records, plus a sixteenth for shares
-    // that vary a little. Room a block never fills is never touched. A bucket larger than planned,
-    // because the index has too few partitions for smaller ones, sizes it as if it were not, so
-    // most of its records go to later blocks that the task sorting it releases as it goes.
+    // that vary a little. Room a block never fills is never touched.
     let first_block = |count: usize| {
         let share = u128::from(bytes) * count as u128 / partitions as u128;
-        let share = share.min(u128::from(BUCKET_BYTES));
         (share + share / 16) as usize
     };
 
@@ -1536,10 +1628,10 @@ mod tests {
 
     #[test]
     fn test_bucket_blocks_hold_whole_records() {
-        // Appends fill the room left in a bucket's last block with the records that fit whole and
-        // start another block with the rest, and a batch larger than a block starts one of its
-        // own size. The blocks give back every record in the order it was appended, each within
-        // one block, and the bucket keeps the smallest and largest key prefix.
+        // Appends fill the room left in a bucket's last block with as many leading records as fit
+        // whole and start another block with the rest, and a batch larger than a block starts one
+        // of its own size. The blocks give back every record in the order it was appended, each
+        // within one block, and the bucket keeps the smallest and largest key prefix.
         let layout = Layout {
             partition_of: |_| 0,
             per_bucket: 1,
@@ -1577,6 +1669,12 @@ mod tests {
                 at = layout.key_span(block, at).end;
             }
             assert_eq!(at, block.len());
+        }
+
+        // A block was given up only when the next record did not fit in the room it had left.
+        for pair in records.blocks.windows(2) {
+            let first = layout.key_span(&pair[1], 0).end;
+            assert!(pair[0].capacity() - pair[0].len() < first);
         }
         assert_eq!(records.blocks.concat(), appended);
         assert_eq!(records.prefixes, prefixes);
@@ -1877,25 +1975,20 @@ mod tests {
         check_builds(vec![TestOp::Commit; 300]);
     }
 
-    /// Split the records of `ops`, each a key and a tagged location, through `sorter`, appended
-    /// to a bucket `piece` at a time whose key prefixes are said to span `prefixes`, and check
-    /// that sorting its groups in turn yields the newest record of every key in ascending key
-    /// order.
-    fn check_sorter(
-        sorter: &mut Sorter,
-        ops: &[(Vec<u8>, u64)],
-        prefixes: (u64, u64),
-        piece: usize,
-    ) {
-        let layout = Layout {
-            partition_of: |_| 0,
-            per_bucket: 1,
-            floor: 0,
-            loc_bytes: 3,
-            record_bytes: 12,
-        };
-        let blocks = ops
-            .chunks(piece)
+    /// The layout the sorter tests encode records with: three bytes of tagged location, one
+    /// partition.
+    const SORTER_LAYOUT: Layout = Layout {
+        partition_of: |_| 0,
+        per_bucket: 1,
+        floor: 0,
+        loc_bytes: 3,
+        record_bytes: 12,
+    };
+
+    /// The blocks of a bucket holding the records of `ops`, each a key and a tagged location,
+    /// `per_block` records to a block.
+    fn blocks_of(ops: &[(Vec<u8>, u64)], per_block: usize, layout: Layout) -> Vec<Vec<u8>> {
+        ops.chunks(per_block)
             .map(|chunk| {
                 let mut block = Vec::new();
                 for (key, tagged) in chunk {
@@ -1903,25 +1996,46 @@ mod tests {
                 }
                 block
             })
-            .collect();
-        sorter.split(Records { blocks, prefixes }, layout);
-        let mut sorted = Vec::new();
-        for group in sorter.bounds.windows(2) {
-            let data = &sorter.split[group[0]..group[1]];
-            sort_records(data, layout, &mut sorter.records);
-            sorted.extend(
-                sorter
-                    .records
-                    .iter()
-                    .map(|r| (r.key(data, layout).to_vec(), r.tagged.0)),
-            );
-        }
+            .collect()
+    }
+
+    /// Sort the records of `ops`, each a key and a tagged location, as one bucket whose key
+    /// prefixes are said to span `prefixes`, `per_block` records to a block, through `sorter`.
+    /// Check that the one partition is loaded once with the newest operation of every key whose
+    /// newest operation is not a delete, in ascending key order.
+    fn check_sorter(
+        sorter: &mut Sorter,
+        ops: &[(Vec<u8>, u64)],
+        prefixes: (u64, u64),
+        per_block: usize,
+    ) {
+        let blocks = blocks_of(ops, per_block, SORTER_LAYOUT);
+        let mut loads = Loads::default();
+        let mut activated = Vec::new();
+        let survivors = sorter.sort_bucket::<mmr::Family, _>(
+            &mut loads,
+            Records { blocks, prefixes },
+            SORTER_LAYOUT,
+            |offset| activated.push(offset),
+        );
+
         let mut newest = BTreeMap::new();
         for (key, tagged) in ops {
             let entry = newest.entry(key.clone()).or_insert(*tagged);
             *entry = (*entry).max(*tagged);
         }
-        assert_eq!(sorted, newest.into_iter().collect::<Vec<_>>());
+        let expected: Vec<_> = newest
+            .into_iter()
+            .filter(|(_, tagged)| !Tagged(*tagged).is_delete())
+            .map(|(key, tagged)| (key, Tagged(tagged).offset()))
+            .collect();
+        assert_eq!(survivors, expected.len());
+        assert!(loads.0.len() <= 1);
+        assert_eq!(loads.0.concat(), expected);
+        let mut offsets: Vec<_> = expected.iter().map(|(_, offset)| *offset).collect();
+        offsets.sort_unstable();
+        activated.sort_unstable();
+        assert_eq!(activated, offsets);
     }
 
     /// The smallest and largest key prefix among `ops`.
@@ -1930,6 +2044,61 @@ mod tests {
             let prefix = key_prefix(key);
             (min.min(prefix), max.max(prefix))
         })
+    }
+
+    #[test]
+    fn test_distribute_in_place() {
+        // Keys of every length around the prefix's eight bytes and a one-byte length's limit,
+        // records exactly a chunk long and longer than one, over a span that fills every group.
+        let mut rng = test_rng();
+        let chunk_key = CHUNK_BYTES - 1 - SORTER_LAYOUT.loc_bytes;
+        let lengths = [0, 1, 7, 8, 9, 20, chunk_key, chunk_key + 1, 254, 255, 600];
+        let mut ops = Vec::new();
+        for tagged in 0..1500u64 {
+            let len = lengths[rng.random_range(0..lengths.len())];
+            let mut key = vec![0u8; len];
+            rng.fill(&mut key[..]);
+            ops.push((key, tagged));
+        }
+        for per_block in [1, 13, 1500] {
+            let mut blocks = blocks_of(&ops, per_block, SORTER_LAYOUT);
+            let bytes = blocks.iter().map(Vec::len).sum();
+            let groups = Groups::new(bytes, prefixes_of(&ops));
+            assert_eq!(groups.last + 1, MAX_GROUPS);
+            let mut sorter = Sorter::default();
+            sorter.distribute(&mut blocks, groups, SORTER_LAYOUT);
+
+            // The pieces of each block cover it, one after another.
+            let mut pieces = sorter.pieces.clone();
+            pieces.sort_unstable_by_key(|piece| (piece.block, piece.start));
+            for (index, block) in blocks.iter().enumerate() {
+                let mut at = 0;
+                for piece in pieces.iter().filter(|piece| piece.block == index) {
+                    assert_eq!(piece.start, at);
+                    at = piece.end;
+                }
+                assert_eq!(at, block.len());
+            }
+
+            // Each piece holds whole records of its group, and together they hold every record.
+            let mut found = Vec::new();
+            for piece in &pieces {
+                let block = &blocks[piece.block];
+                let mut at = piece.start;
+                while at < piece.end {
+                    let (tagged, key_at, key_len) = SORTER_LAYOUT.decode(block, at);
+                    let key = &block[key_at..key_at + key_len];
+                    assert_eq!(groups.of(key_prefix(key)), piece.group);
+                    found.push((key.to_vec(), tagged.0));
+                    at = key_at + key_len;
+                }
+                assert_eq!(at, piece.end);
+            }
+            found.sort_unstable();
+            let mut expected = ops.clone();
+            expected.sort_unstable();
+            assert_eq!(found, expected);
+        }
     }
 
     #[test]
@@ -1949,23 +2118,27 @@ mod tests {
         }
         check_sorter(&mut sorter, &narrow, prefixes_of(&narrow), 100);
 
-        // Keys spread over every prefix, each rewritten a few times, in more records than the
+        // Keys spread over every prefix, most written more than once, in more records than the
         // sorter held before. The sorter keeps its memory from one bucket to the next, so the
-        // later rounds and the bucket with nothing to sort split into memory that held other
-        // records.
+        // later buckets and the bucket with nothing to sort reuse memory that held others.
         let mut spread = Vec::new();
         for tagged in 0..2000u64 {
             let mut key = vec![0u8; 9];
             key[0] = rng.random();
-            key[1] = rng.random();
             key[8] = rng.random::<u8>() % 3;
             spread.push((key, tagged));
         }
-        for piece in [1, 7, 2000] {
-            check_sorter(&mut sorter, &spread, prefixes_of(&spread), piece);
+        for per_block in [1, 7, 2000] {
+            check_sorter(&mut sorter, &spread, prefixes_of(&spread), per_block);
         }
         check_sorter(&mut sorter, &narrow, prefixes_of(&narrow), 3);
         check_sorter(&mut sorter, &[], (u64::MAX, 0), 1);
+
+        // Two keys at either end of the widest span, too few bytes for more than one group, so
+        // the groups are as wide as a shift allows.
+        let ends = [(vec![0u8; 8], 0), (vec![0xFFu8; 8], 2)];
+        assert_eq!(prefixes_of(&ends), (0, u64::MAX));
+        check_sorter(&mut sorter, &ends, (0, u64::MAX), 1);
     }
 
     #[test]
@@ -1985,7 +2158,7 @@ mod tests {
         // Most keys crowd at one end of a span that the rest stretch to its widest.
         let mut lopsided = crowded.clone();
         lopsided.push((vec![0u8; 8], 5000));
-        lopsided.push((vec![0xFFu8; 8], 5001));
+        lopsided.push((vec![0xFFu8; 8], 5002));
         check_sorter(
             &mut Sorter::default(),
             &lopsided,
@@ -2017,6 +2190,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_groups_stay_bounded_and_ordered() {
+        // However many bytes a bucket holds, it splits into at most MAX_GROUPS groups, and a
+        // larger prefix never falls in an earlier group.
+        let groups = Groups::new(usize::MAX / 2, (0, u64::MAX));
+        assert_eq!(groups.last + 1, MAX_GROUPS);
+        let mut last = 0;
+        for step in 0..=1024u64 {
+            let group = groups.of(step.wrapping_mul(u64::MAX / 1024));
+            assert!(group >= last);
+            last = group;
+        }
+        assert_eq!(last, groups.last);
+    }
+
+    #[test]
+    fn test_sorter_memory_is_bounded() {
+        // A bucket far larger than planned, every key crowded into one group, leaves the sorter
+        // no larger than its bounds once it is sorted.
+        let mut rng = test_rng();
+        let mut crowded = Vec::new();
+        for tagged in 0..8000u64 {
+            let mut key = vec![5u8; 12];
+            key[10] = rng.random();
+            key[11] = rng.random();
+            crowded.push((key, tagged * 2));
+        }
+        let mut sorter = Sorter::default();
+        check_sorter(&mut sorter, &crowded, prefixes_of(&crowded), 50);
+        assert!(sorter.chunks.len() <= MAX_GROUPS * CHUNK_BYTES);
+        assert!(sorter.records.capacity() <= 4 * GROUP_BYTES / SORTER_LAYOUT.record_bytes);
+        assert!(sorter.pieces.capacity() <= 4 * BUCKET_BYTES as usize / CHUNK_BYTES);
+        assert!(sorter.pending.capacity() <= GROUP_BYTES / size_of::<u64>());
+    }
+
     /// The loads a test makes into a range of partitions, each with its entries.
     #[derive(Default)]
     struct Loads(Vec<Vec<(Vec<u8>, u64)>>);
@@ -2032,50 +2240,72 @@ mod tests {
         }
     }
 
+    /// The partition of a key in [test_sort_bucket_loads_each_partition_once]: its first two
+    /// bytes, as if zero bytes followed a shorter key, divided by 300.
+    fn partition_by_300(key: &[u8]) -> usize {
+        let mut first = [0u8; 2];
+        let shared = key.len().min(2);
+        first[..shared].copy_from_slice(&key[..shared]);
+        usize::from(u16::from_be_bytes(first)) / 300
+    }
+
     #[test]
-    fn test_load_bucket_loads_each_partition_once() {
-        // A key's partition is its first byte, and every partition holds far more records than a
-        // group does, so each one's keys span several groups. Each partition is still loaded in
-        // one call, with its surviving keys in ascending order.
+    fn test_sort_bucket_loads_each_partition_once() {
+        // Partition boundaries fall inside groups, and a partition holds far more records than a
+        // group does, so groups hold keys of two partitions and partitions span groups and blocks.
+        // Each partition is still loaded in one call, with its surviving keys in ascending order.
         let layout = Layout {
-            partition_of: |key| usize::from(key.first().copied().unwrap_or(0)),
+            partition_of: partition_by_300,
             per_bucket: 4,
             floor: 10,
             loc_bytes: 2,
             record_bytes: 5,
         };
         let mut rng = test_rng();
-        let mut block = Vec::new();
+        let mut ops = Vec::new();
         let mut newest = BTreeMap::new();
         for offset in 0..3000u64 {
-            let key = vec![rng.random_range(0u8..4), rng.random_range(0u8..200)];
+            let key = vec![rng.random_range(0u8..4), rng.random()];
             let tagged = Tagged::new(offset, rng.random_range(0..4) == 0);
-            layout.encode(&mut block, &key, tagged);
-            newest.insert(key, tagged);
+            newest.insert(key.clone(), tagged);
+            ops.push((key, tagged.0));
         }
-        let records = Records {
-            prefixes: layout.prefixes(&block),
-            blocks: vec![block],
-        };
-        let mut sorter = Sorter::default();
-        sorter.split(records, layout);
-        assert!(sorter.bounds.len() > 4 * 4);
+        let blocks = blocks_of(&ops, 97, layout);
+        let bytes = blocks.iter().map(Vec::len).sum();
+        let prefixes = prefixes_of(&ops);
+        let groups = Groups::new(bytes, prefixes);
+        assert!(ops.iter().any(|(key, _)| ops.iter().any(|(other, _)| {
+            groups.of(key_prefix(key)) == groups.of(key_prefix(other))
+                && partition_by_300(key) != partition_by_300(other)
+        })));
 
         let mut loads = Loads::default();
         let mut activated = Vec::new();
-        let survivors = load_bucket::<mmr::Family, _>(&mut loads, &mut sorter, layout, |offset| {
-            activated.push(offset)
-        });
+        let survivors = Sorter::default().sort_bucket::<mmr::Family, _>(
+            &mut loads,
+            Records { blocks, prefixes },
+            layout,
+            |offset| activated.push(offset),
+        );
         let expected: Vec<_> = newest
             .into_iter()
             .filter(|(_, tagged)| !tagged.is_delete())
             .map(|(key, tagged)| (key, layout.floor + tagged.offset()))
             .collect();
         assert_eq!(survivors, expected.len());
-        let partitions: Vec<_> = loads.0.iter().map(|entries| entries[0].0[0]).collect();
+        let partitions: Vec<_> = loads
+            .0
+            .iter()
+            .map(|entries| partition_by_300(&entries[0].0))
+            .collect();
         assert_eq!(partitions, [0, 1, 2, 3]);
         for entries in &loads.0 {
-            assert!(entries.iter().all(|(key, _)| key[0] == entries[0].0[0]));
+            let partition = partition_by_300(&entries[0].0);
+            assert!(
+                entries
+                    .iter()
+                    .all(|(key, _)| partition_by_300(key) == partition)
+            );
         }
         assert_eq!(loads.0.concat(), expected);
         let mut offsets: Vec<_> = expected.iter().map(|(_, loc)| loc - layout.floor).collect();
