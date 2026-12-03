@@ -10,7 +10,7 @@ use crate::{
         any::batch::lookup_sorted,
         chain::{self, Bounds, Commitment, Compatible},
         immutable::operation::Operation,
-        operation::Key,
+        operation::{Key, assert_key_size},
         value::ValueEncoding,
     },
     translator::Translator,
@@ -180,6 +180,7 @@ where
     ///
     /// The key must not already be set in the database history or in any ancestor batch.
     pub fn set(mut self, key: K, value: V::Value) -> Self {
+        assert_key_size(&key);
         self.mutations.insert(key, value);
         self
     }

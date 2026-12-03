@@ -2051,7 +2051,7 @@ mod tests {
 
         fn merkle_config(suffix: &str) -> MerkleConfig<Sequential> {
             MerkleConfig {
-                partition: format!("initial-target-merkle-metadata-{suffix}"),
+                partition: format!("initial-target-{suffix}-merkle-metadata"),
                 replay_buffer: NZUsize!(1024),
                 strategy: Sequential,
                 resident_height: Default::default(),
@@ -2060,7 +2060,7 @@ mod tests {
 
         fn fixed_journal_config(suffix: &str) -> FixedJournalConfig {
             FixedJournalConfig {
-                partition: format!("initial-target-log-{suffix}"),
+                partition: format!("initial-target-{suffix}-log"),
                 items_per_blob: NZU64!(7),
                 page_cache: page_cache(),
                 write_buffer: NZUsize!(1024),
@@ -2070,7 +2070,7 @@ mod tests {
 
         fn variable_journal_config<C>(suffix: &str, codec_config: C) -> VariableJournalConfig<C> {
             VariableJournalConfig {
-                partition: format!("initial-target-log-{suffix}"),
+                partition: format!("initial-target-{suffix}-log"),
                 items_per_section: NZU64!(7),
                 compression: None,
                 codec_config,
@@ -2110,7 +2110,7 @@ mod tests {
             storage_current::Config {
                 merkle: merkle_config(suffix),
                 log: fixed_journal_config(suffix),
-                grafted_metadata_partition: format!("initial-target-grafted-metadata-{suffix}"),
+                grafted_metadata_partition: format!("initial-target-{suffix}-grafted-metadata"),
                 translator: TwoCap,
                 init_buffer: NZUsize!(1 << 21),
                 init_concurrency: NZUsize!(2),
@@ -2123,7 +2123,7 @@ mod tests {
             storage_current::Config {
                 merkle: merkle_config(suffix),
                 log: variable_journal_config(suffix, ((), ())),
-                grafted_metadata_partition: format!("initial-target-grafted-metadata-{suffix}"),
+                grafted_metadata_partition: format!("initial-target-{suffix}-grafted-metadata"),
                 translator: TwoCap,
                 init_buffer: NZUsize!(1 << 21),
                 init_concurrency: NZUsize!(2),
