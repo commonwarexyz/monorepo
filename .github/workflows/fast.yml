@@ -605,17 +605,15 @@ jobs:
       uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
     - name: Configure swap
       uses: ./.github/actions/swap
-    - name: Clear disk space
-      uses: ./.github/actions/disk
     - name: Run setup
       uses: ./.github/actions/setup
       with:
-        kache-r2-bucket: ${{ secrets.SCCACHE_R2_BUCKET }}
-        kache-r2-endpoint: ${{ secrets.SCCACHE_R2_ENDPOINT }}
-        kache-r2-access-key-id: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}
-        kache-r2-secret-access-key: ${{ secrets.SCCACHE_R2_SECRET_ACCESS_KEY }}
-    - name: Build entire workspace
-      run: cargo build --workspace --all-targets
+        rust-cache-enabled: false
+    # This branch has too many fuzz targets to build on one runner disk. Cargo updates
+    # Cargo.lock when it resolves the workspace, before it compiles anything, so this job
+    # resolves the workspace and builds nothing.
+    - name: Resolve entire workspace
+      run: cargo metadata --format-version 1 > /dev/null
     - name: Check Cargo.lock unchanged
       run: |
         if ! git diff --exit-code Cargo.lock; then
