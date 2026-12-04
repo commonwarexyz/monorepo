@@ -29,8 +29,10 @@ storage-differential = []
 storage-faults = []
 shared-reads = []
 iobuf = []
+iobuf-ops = []
 runtime-all = [
 	"iobuf",
+	"iobuf-ops",
 	"shared-reads",
 	"storage-differential",
 	"storage-faults",
@@ -86,3 +88,11 @@ path = "fuzz_targets/iobuf.rs"
 required-features = ["iobuf"]
 test = false
 doc = false
+
+[[bin]]
+name = "iobuf_ops"
+path = "fuzz_targets/iobuf_ops.rs"
+required-features = ["iobuf-ops"]
+test = false
+doc = false
+bench = false

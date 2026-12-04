@@ -1,13 +1,16 @@
-# Runtime fuzz harness: storage differential, storage faults, iobuf and shared reads
+# Runtime fuzz harness: storage differential, storage faults, iobuf, iobuf ops and shared reads
 
-Status: `storage_differential`, `iobuf` and `storage_faults` are implemented in
-`runtime/fuzz/fuzz_targets/storage_differential.rs`, `runtime/fuzz/fuzz_targets/iobuf.rs` and
-`runtime/fuzz/fuzz_targets/storage_faults.rs`. Divergences found so far are in
-`runtime/fuzz/FINDINGS.md`. `storage_faults` is specified in
+Status: `storage_differential`, `iobuf`, `storage_faults` and `shared_reads` are implemented in
+`runtime/fuzz/fuzz_targets/storage_differential.rs`, `runtime/fuzz/fuzz_targets/iobuf.rs`,
+`runtime/fuzz/fuzz_targets/storage_faults.rs` and `runtime/fuzz/fuzz_targets/shared_reads.rs`.
+Divergences found so far are in `runtime/fuzz/FINDINGS.md`. `storage_faults` is specified in
 [Target `storage_faults`](#target-storage_faults); its input is the intents file
 `runtime/fuzz/INTENTS-storage-faults.md`. `shared_reads` is specified in
 [Target `shared_reads`](#target-shared_reads); its input is the intents file
-`runtime/fuzz/INTENTS-shared-reads.md`.
+`runtime/fuzz/INTENTS-shared-reads.md`. `iobuf_ops` is implemented in
+`runtime/fuzz/fuzz_targets/iobuf_ops.rs` and `runtime/fuzz/src/iobuf_ops.rs`, as
+[Target `iobuf_ops`](#target-iobuf_ops) says; its input is the intents file
+`runtime/fuzz/INTENTS-iobuf-ops.md`.
 
 ## Goals
 
@@ -39,6 +42,13 @@ A fourth target is for the concurrent readers of the page cache (Future work row
   for one poll, so that readers join the page reads of others and some cancel a pending read.
   Its goals are SR-G1 to SR-G3 in [Target `shared_reads`](#target-shared_reads).
 
+A fifth target is for the public behaviour of `runtime/src/iobuf/` that `iobuf` does not run:
+
+- `iobuf_ops`: run the operations of `iobuf` and new ones against the same model: the
+  `bytes::Buf` cursor of `IoBufMut`, `BufMut` writes over several chunks of `IoBufsMut`, the codec
+  takes from `IoBufs`, the codec encoding and decoding of `IoBuf`, conversions, comparisons and
+  `Debug`. Its goals are IB-G1 to IB-G3 in [Target `iobuf_ops`](#target-iobuf_ops).
+
 ## Non-goals for this iteration
 
 - The `iouring` runtime, its storage and network, and its internal state machines.
@@ -59,7 +69,7 @@ Every choice that narrows coverage is listed, with a way to lift it, in [Future 
 
 ## Placement and build
 
-All four targets live in `runtime/fuzz` next to `buffer`, `blob_integrity` and `blob_creation`.
+All five targets live in `runtime/fuzz` next to `buffer`, `blob_integrity` and `blob_creation`.
 
 slow.yml fuzzes every `runtime/fuzz` target whose `required-features` are on by default
 (`.github/scripts/fuzz_targets.py`). The new targets run on fuzzcorp only, so each is gated by a
@@ -72,7 +82,8 @@ storage-differential = []
 storage-faults = []
 shared-reads = []
 iobuf = []
-runtime-all = [ "iobuf", "shared-reads", "storage-differential", "storage-faults" ]
+iobuf-ops = []
+runtime-all = [ "iobuf", "iobuf-ops", "shared-reads", "storage-differential", "storage-faults" ]
 
 [[bin]]
 name = "storage_differential"
@@ -103,9 +114,17 @@ path = "fuzz_targets/iobuf.rs"
 required-features = ["iobuf"]
 test = false
 doc = false
+
+[[bin]]
+name = "iobuf_ops"
+path = "fuzz_targets/iobuf_ops.rs"
+required-features = ["iobuf-ops"]
+test = false
+doc = false
+bench = false
 ```
 
-The `shared-reads` feature and the `shared_reads` entry are added when the target is built.
+The `iobuf-ops` feature and the `iobuf_ops` entry are added when the target is built.
 
 Build and run (toolchain pin read from `nightly` under `[tools]` in `.github/toolchains.toml`,
 currently `nightly-2026-11-12`):
@@ -116,7 +135,14 @@ cargo +nightly-2026-11-12 fuzz run --fuzz-dir runtime/fuzz --features runtime-al
 cargo +nightly-2026-11-12 fuzz run --fuzz-dir runtime/fuzz --features runtime-all storage_faults
 cargo +nightly-2026-11-12 fuzz run --fuzz-dir runtime/fuzz --features runtime-all shared_reads
 cargo +nightly-2026-11-12 fuzz run --fuzz-dir runtime/fuzz --features runtime-all iobuf
+cargo +nightly-2026-11-12 fuzz run --fuzz-dir runtime/fuzz --features runtime-all iobuf_ops
 ```
+
+Run these commands with `--cfg commonware_stability_WIP` in `RUSTFLAGS`, for example after
+`export RUSTFLAGS="--cfg commonware_stability_WIP"`. cargo-fuzz sets `RUSTFLAGS`, which replaces
+the flags of `.cargo/config.toml`, and without the cfg the build stops with "a stability cfg must
+be set when building in the monorepo". The `fuzz` recipe of the justfile adds the cfg the same
+way. The cfg selects the stability level and relaxes no lint.
 
 A build without features must keep producing only the three existing targets.
 
@@ -132,9 +158,9 @@ Environment:
   The harness also assumes the usual 255-byte limit per path component. A filesystem with a
   smaller limit (eCryptfs allows 143) gives the same false reports for the long-but-valid names.
 
-`storage_faults` and `shared_reads` use no environment variable and no file system.
+`storage_faults`, `shared_reads` and `iobuf_ops` use no environment variable and no file system.
 
-Platforms: all four targets build and smoke-run on macOS. Campaigns run on Linux through fuzzcorp,
+Platforms: all five targets build and smoke-run on macOS. Campaigns run on Linux through fuzzcorp,
 deployed by the maintainer. Hangs are left to libFuzzer's `-timeout`.
 
 ## Shared input decoding
@@ -1451,6 +1477,10 @@ real disk, tokio under faults, or the absence of every bug. In addition:
 
 ## Target `iobuf`
 
+After the move of IB-R1, the harness and the model of this target are in
+`runtime/fuzz/src/iobuf.rs`, and `runtime/fuzz/fuzz_targets/iobuf.rs` holds only its entry. The
+operations below are the base operations of [Target `iobuf_ops`](#target-iobuf_ops).
+
 ### Execution
 
 The operations run inside the root task of `deterministic::Runner`, which is required for every
@@ -1540,6 +1570,546 @@ check, never on data:
 | `try_into_mut_success_non_native` | `try_into_mut` succeeded on a `Bytes` view or a non-empty static view |
 | `try_into_mut_refused` | `try_into_mut` failed on an ownerless empty view or the only handle to a native allocation |
 | `bufsmut_freeze_unmapped` | A frozen chunk lies outside the allocations its `IoBufsMut` was built from |
+
+## Target `iobuf_ops`
+
+Status: implemented in `runtime/fuzz/fuzz_targets/iobuf_ops.rs` and `runtime/fuzz/src/iobuf_ops.rs`. The input is the intents file `runtime/fuzz/INTENTS-iobuf-ops.md`,
+with the line coverage of `runtime/src/iobuf/` in the FuzzCorp campaign at commit `909a549fce`
+that it names. In this part a number in square brackets, such as [3], names a decision of that
+file. Ids in this part: `IB-G` goals, `IB-R` requirements, `IB-I` invariants, `IB-B` behaviours
+the reach check needs, `IB-X` cases left out, `IB-C` choices this spec makes where the intents
+file leaves one open, `IB-V` verification steps.
+
+### Definitions
+
+| Term | Meaning |
+|---|---|
+| Base commit | `909a549fce8a6705d313661a23b11ecaa1cc72f6`: the commit before the move of IB-R1 |
+| Module | `runtime/fuzz/src/iobuf.rs`, the library module that holds the harness of `iobuf` after the move |
+| Base operation | One value of the enum `Op` of the module: an operation of [Target `iobuf`](#target-iobuf) |
+| Extension operation | One value of the enum `ExtOp` of `runtime/fuzz/src/iobuf_ops.rs` (IB-R9) |
+| Model | The model of `iobuf`: for every live object its content, capacity and provenance (Objects of `iobuf`) |
+| Base checks | The checks `iobuf` runs after every operation: every live object against its model, and the regions (Oracle of `iobuf`) |
+| Fixed inputs | The empty input and the 256 inputs of 8 bytes that hold `i` as a little-endian `u64`, for `i` from 0 to 255 |
+| Front chunk | The first readable chunk of an `IoBufs`, `chunk_at(0)`. A container in canonical form keeps no empty chunk |
+| Fill order | The order in which a `BufMut` write fills an `IoBufsMut`: the chunks in order, each from the end of its readable bytes to its capacity. A chunk with no spare capacity is passed over (`runtime/src/iobuf/bufs.rs`, `advance_mut_in_chunks`). The docs of `IoBufsMut` state the same order ("Capacity retention": a write fills a drained chunk's tail before later readable bytes), and the base model of `iobuf` uses it for `BufMut` writes |
+| Initialized tail | Of one chunk of an `IoBufsMut`: the bytes right after its readable bytes that the harness wrote and then cut off with `truncate`. The harness knows their values. They are at most the chunk's spare capacity |
+| Tail record | What `NewBufsMutInit` (IB-R16) keeps for the container it builds: the initialized tail of each chunk, in chunk order |
+| Request | The length an extension operation reads or takes. It fits when it is at most the readable length, and it is over when it is larger |
+| Length prefix | The codec encoding of a `usize` length: the Protocol Buffers varint of the value, 7 bits of value per byte, low bits first (`codec/src/varint.rs`, the module docs; `codec/src/types/primitives.rs`, `impl Write for usize`) |
+| Measured | An invariant is measured in a run when the condition of its "Measured when" cell occurred, and its check ran and passed |
+
+### Goals
+
+- **IB-G1.** Check, one operation at a time and against the model, the public behaviour of
+  `runtime/src/iobuf/` that no fuzz target ran at the base commit: the `bytes::Buf` cursor of
+  `IoBufMut`, `BufMut` writes that span the chunks of an `IoBufsMut`, `chunk_mut` of a full
+  container, the codec takes of a prefix of an `IoBufs` (`Buf::take_owned`, `take_spanning`), the
+  codec encoding and decoding of an `IoBuf`, the conversions, the comparisons with byte slices
+  and arrays, and the `Debug` text [1]. The campaign at the base commit left 200 lines of
+  `buf.rs`, `bufs.rs`, `owner.rs` and `mod.rs` uncovered. 131 of them are this behaviour.
+  IB-X1 to IB-X4 give the reasons for the other 69 [4].
+- **IB-G2.** Keep the meaning of the corpus that FuzzCorp holds for `iobuf`: after the change,
+  every input decodes to the same operations and gives the same run [3].
+- **IB-G3.** Every failure replays: a fixed input gives the same end every time.
+
+### Structure and build
+
+- **IB-R1.** The harness and the model of `iobuf` MUST move from
+  `runtime/fuzz/fuzz_targets/iobuf.rs` into the module, unchanged [3]. Everything moves except the
+  crate attribute `#![no_main]` and the `fuzz_target!` entry: the constants, the samplers, the
+  enums, `Op`, `FuzzInput` and its `Arbitrary`, `pattern`, `describe`, the model types, the
+  `checks!` macro and its use, `Harness`, `static_slice`, `chunks_of` and `fuzz`. After the move,
+  `runtime/fuzz/fuzz_targets/iobuf.rs` holds only `#![no_main]`, imports and
+  `fuzz_target!(|input: FuzzInput| { fuzz(input); });`. `runtime/fuzz/src/lib.rs` declares the
+  module as `pub mod iobuf`.
+- **IB-R2.** The move MUST NOT change `iobuf` (IB-G2, [3]). Item 2 is the proof for every
+  stored input. It shows that the code of `iobuf` is the same after the move, line for line apart
+  from white space and comments, except for one import and the visibility keywords it lists.
+  `crate::decode` names the same function as `commonware_runtime_fuzz::decode`, because the module
+  is part of that crate. A visibility keyword decides only which paths may name an item: inside
+  the module every item was visible before and after the move, and the entry of `iobuf` names
+  only `FuzzInput` and `fuzz`. So no stored input decodes or runs another way. Items 1, 3 and 4
+  check the build on inputs. Four checks, all required:
+  1. Decoding. For every fixed input, the SHA-256 of the `Debug` text of the decoded
+     `FuzzInput` is the same before and after the move. The input decodes as libFuzzer's entry
+     decodes it, with `FuzzInput::arbitrary_take_rest(Unstructured::new(bytes))`. The digests
+     from before the move are taken once, with the pin script of IB-V5, in a disposable
+     worktree at the base commit, and kept in `runtime/fuzz/tests/iobuf_move_pin.inc`.
+  2. The same code, in order. The move script of IB-V6 reads the old target file at the base
+     commit and the two new files. It removes blank lines, comment lines and leading white
+     space, and takes each `use` statement as one unit:
+     - Imports. The new `fuzz_targets/iobuf.rs` MUST hold exactly two imports:
+       `use commonware_runtime_fuzz::iobuf::{FuzzInput, fuzz};` and
+       `use libfuzzer_sys::fuzz_target;`. The module MUST hold exactly the imports of the old
+       file, without `use libfuzzer_sys::fuzz_target;` and with
+       `use commonware_runtime_fuzz::decode;` written as `use crate::decode;`. Their order is
+       free, because rustfmt sorts them.
+     - The other lines. The old lines MUST be an exact interleaving of the lines of the two new
+       files: every old line has its place in one of them, and each new file keeps the old order.
+       A line of the module MAY differ from its old line only by a leading `pub` or `pub(crate)`,
+       and only when a row of the visibility table of the script gives that old line, that
+       keyword, and the number of such lines in the module. The table is empty in this spec. The
+       build adds one row per visibility change to the script block of IB-V6, in the same change
+       as the build, and the build report names, for each row, what in `iobuf_ops` or in a test
+       needs it (IB-R3). The script refuses any other keyword.
+     - Controls. Each of three changes, made to the module in memory, MUST make the check fail:
+       one of the three identical lines `model.chunks = None;` deleted; the import
+       `use commonware_codec::BufsMut as _;` replaced by `use commonware_codec::Buf as _;`; and
+       `pub` put before the first `fn`, `struct`, `enum`, `const` or `static` line that no row
+       lists.
+  3. The same end. The `iobuf` binary built at the base commit and the one built after the move
+     run every fixed input. For every input both pass, or both fail with the same `[class]` tag
+     (the script of IB-V8). When a copy of the stored corpus of `iobuf` is at hand, the script
+     runs those inputs too.
+  4. A 10-minute smoke run of `iobuf` from an empty corpus after the move: no failure class that
+     `iobuf` did not report before.
+- **IB-R3.** Items of the module that `iobuf_ops` or the tests use MAY become `pub` or
+  `pub(crate)`. Nothing else in the module changes. The tests need `pub` on `FuzzInput`, `fuzz`,
+  `Op`, `Amount`, `Put`, `Slice`, `Collect`, `BufSource`, `MutSource` and `MutChunk`. A lint
+  that the library raises and the target did not is allowed on the `pub mod iobuf` line of
+  `runtime/fuzz/src/lib.rs`, as the lint of `storage_model` is, so the module needs no new line.
+- **IB-R4.** `iobuf_ops` is a new target [3]. `runtime/fuzz/fuzz_targets/iobuf_ops.rs` MUST hold only
+  `#![no_main]`, imports and `fuzz_target!(|input: FuzzInput| { fuzz(input); });`. The new
+  library module `runtime/fuzz/src/iobuf_ops.rs` (declared `pub mod iobuf_ops`) holds the rest.
+  It MUST use the module for the base operations, the model, the base checks and the samplers,
+  and MUST NOT copy them.
+- **IB-R5.** The feature `iobuf-ops` and the bin entry of Placement and build gate the target.
+  `runtime-all` holds the feature. `iobuf` keeps its feature and its entry.
+- **IB-R6.** `runtime/fuzz/tests/iobuf_replay.rs` follows the move. It calls
+  `commonware_runtime_fuzz::iobuf::fuzz` and does not include the target file. It replays its
+  seeds through `iobuf` and through `iobuf_ops`, the files of `IOBUF_REPLAY_DIR` through `iobuf`,
+  and the files of `IOBUF_OPS_REPLAY_DIR` through `iobuf_ops`.
+
+### Input
+
+- **IB-R7.** `pub struct FuzzInput { pub start: Start, pub first: ExtOp, pub ops: Vec<AnyOp>,
+  pub entropy: Entropy }`, with `Arbitrary` written by hand as in `iobuf`: the shared decoder
+  (Shared input decoding), then `start`, then `first`, then `int_in_range(0..=MAX_OPS - 1)`
+  further operations, each drawn with `u.arbitrary()`, with `MAX_OPS` of the module. So every
+  input, the empty one included, decodes to a baseline and at least one extension operation,
+  as the fuzzing guide asks (Empty Corpus Requirements). `pub enum AnyOp { Base(Op), Ext(ExtOp) }`
+  derives `Arbitrary` and `Debug`.
+- **IB-R7a.** The baseline. Before `first`, `run` applies four base operations built from
+  `start`, as operations 0 to 3:
+  1. `NewMut(MutSource::Vec { len: mut_len, spare: mut_spare })`;
+  2. `NewBuf(BufSource::Copy { len: buf_len })`;
+  3. `NewBufs { sources: [Copy { len: bufs_front }, Copy { len: bufs_back }], collect: Vec }`;
+  4. `NewBufsMut { chunks: [New { source: WithCapacity { cap: cap_front }, fill },
+     New { source: WithCapacity { cap: cap_back }, fill }], collect: Vec }`.
+
+  These four constructors of `iobuf` always place their object. So after operation 3 the
+  harness holds exactly one object of each of the four types, and none of them has been read.
+  `first` is operation 4, and `ops` follow.
+- **IB-R7b.** `first` is never skipped. Every extension operation builds a new object or acts on
+  an object of one of the four types, and with one live object of a type, `pick` selects it.
+  So `first` always measures the invariant this table gives:
+
+  | `first` | Measures |
+  |---|---|
+  | `ReadSlice`, a request that fits | IB-I1 |
+  | `ReadSlice` or `BufsTakeOwned`, an over request | IB-I2 |
+  | `MutPutBuf` | IB-I3 |
+  | `NewMutFrom` | IB-I4 |
+  | `NewBufsFrom` | IB-I5 |
+  | `NewBufsMutFrom`, `NewBufsMutInit` | IB-I6 |
+  | `BufsMutAdvanceMut` | IB-I7 |
+  | `BufsMutChunkMut` | IB-I8 |
+  | `BufsTakeOwned`, a request that fits | IB-I9 |
+  | `BufCodec` | IB-I10 |
+  | `Eq` | IB-I12 |
+  | `Debug` | IB-I13 |
+  | `BufSliceExcluded` | IB-I14 |
+- **IB-R8.** The enums and samplers of the module are used unchanged. A new choice gets a new
+  enum that only `iobuf_ops` uses (IB-C2). The new types derive `Arbitrary`, `Clone`, `Debug`
+  and are `pub` with `pub` fields. `size` marks a field drawn with the sampler `size` of the
+  module, `buf_sources` and `mut_chunks` a list drawn with those samplers, and `init_chunks` a
+  list of 1 to `MAX_CHUNKS` items:
+
+  | Type | Values |
+  |---|---|
+  | `Start` | a struct `{ mut_len: size, mut_spare: size, buf_len: size, bufs_front: size, bufs_back: size, cap_front: size, cap_back: size, fill: Amount }`: the baseline of IB-R7a |
+  | `ExtOp` | the 13 operations of IB-R9, with the fields given there |
+  | `Reader` | `Mut` (a live `IoBufMut`), `Buf` (a live `IoBuf`) |
+  | `Request` | `Fits(Amount)`: the length `a.resolve(len)`; `Over(u8)`: the length `len + 1 + k`. `len` is the readable length |
+  | `Owned` | `IoBuf`, `Bytes`: the type a take builds |
+  | `ArrayLen` | `L0`, `L1`, `L4`, `L16`, `L64`: an array length `N` of 0, 1, 4, 16 or 64 |
+  | `Share` | `Unique`, `Cloned`, `Static`: how the `Bytes` of `MutFrom::Bytes` is held (IB-R12) |
+  | `MutFrom` | `Array(ArrayLen)`, `ArrayRef(ArrayLen)`, `BytesMut { len: size, spare: size, skip: Amount, split: Option<Amount> }`, `Bytes { len: size, spare: size, skip: Amount, share: Share }` |
+  | `BufsFrom` | `BytesMut { len: size, spare: size }`, `Array { sources: buf_sources }`, `Static { start: u16, n: ArrayLen }` |
+  | `BufsMutFrom` | `Vec { len: size, spare: size }`, `BytesMut { len: size, spare: size, skip: Amount, split: Option<Amount> }`, `Array { chunks: mut_chunks }`, `Bytes(ArrayLen)` |
+  | `InitChunk` | a struct `{ source: MutSource, keep: Amount }` |
+  | `DecodeInput` | `Bufs`, `Buf`, `Bytes`, `Mut`, `BufsMut`: the input type of a decode (IB-R19) |
+  | `Tamper` | `None`, `Cut(Amount)`, `Extra(u8)` (IB-R19) |
+
+  Wherever a `spare` builds an allocation, it is clamped to `MAX_SIZE - len`, as the base
+  sources do.
+
+### Run
+
+- **IB-R9.** `ExtOp` has these operations. `pick` selects a live object as `iobuf` does. An
+  operation with no such object is skipped, and so is an operation on an `IoBufsMut` that has
+  been read, as in `iobuf` (Objects of `iobuf`). The baseline keeps `first` from being skipped
+  (IB-R7b). Each one is specified in the requirement named:
+
+  | Operation | Fields | Requirement |
+  |---|---|---|
+  | `ReadSlice` | `target: Reader, pick: u8, request: Request, fallible: bool` | IB-R10 |
+  | `MutPutBuf` | `pick: u8, from: u8, len: Amount` | IB-R11 |
+  | `NewMutFrom` | `MutFrom` | IB-R12 |
+  | `NewBufsFrom` | `BufsFrom` | IB-R13 |
+  | `NewBufsMutFrom` | `BufsMutFrom` | IB-R14 |
+  | `NewBufsMutInit` | `chunks: init_chunks, collect: Collect` | IB-R15 |
+  | `BufsMutAdvanceMut` | `pick: u8, cnt: Amount` | IB-R16 |
+  | `BufsMutChunkMut` | `pick: u8` | IB-R17 |
+  | `BufsTakeOwned` | `pick: u8, request: Request, owned: Owned, fallible: bool` | IB-R18 |
+  | `BufCodec` | `pick: u8, input: DecodeInput, tamper: Tamper` | IB-R19 |
+  | `Eq` | `target: Reader, pick: u8, flip: Option<u16>` | IB-R20 |
+  | `Debug` | `target: Reader, pick: u8` | IB-R20 |
+  | `BufSliceExcluded` | `pick: u8, start: Amount, end: Amount, inclusive: bool` | IB-R21 |
+
+  A new object is placed as `iobuf` places one, and an operation that makes it from a picked
+  object does not place it in that object's slot. "Check `X` with id" below means: run the
+  base check of that object type (`check_mut`, `check_buf`, `check_bufs`, `check_bufs_mut`) at
+  once, with a description that starts with the invariant id, so the message of a failure starts
+  with that id.
+- **IB-R10.** `ReadSlice`. Let `n` be the length of the request. With an over request, or with
+  `fallible`, call `try_copy_to_slice` on a destination of `n` bytes, else `copy_to_slice`. An
+  over request MUST return `Err(TryGetError { requested: n, available: len })` and leave the
+  object as it was (IB-I2). A request that fits MUST succeed; then the destination holds the
+  model's first `n` bytes (IB-I1), and the model advances by `n`: the content loses its first
+  `n` bytes, the view start moves by `n`, and an `IoBufMut` also loses `n` bytes of capacity
+  (`runtime/src/iobuf/buf.rs`, `impl bytes::Buf for IoBufMut`, `advance`). Then check the object
+  with id IB-I1.
+- **IB-R11.** `MutPutBuf`. The source is a clone of the live `IoBufs` that `from` picks, or, when
+  there is none, `IoBufs::from(Bytes::from(p))` with `p` a new pattern of the handle's spare
+  capacity. Let `n = len.resolve(min(spare, source length))`. Call `put` with
+  `bytes::Buf::take(source, n)`. The model appends the first `n` bytes of the source. The source
+  MUST have no byte left, and the handle MUST equal the model: check it with id IB-I3.
+- **IB-R12.** `NewMutFrom` builds an `IoBufMut` and checks it (IB-I4):
+  - `Array(N)` and `ArrayRef(N)`: `IoBufMut::from` an array of `N` pattern bytes, by value or by
+    reference. The capacity MUST be `N` (`From<&[u8]>` calls `with_capacity`, whose capacity is
+    exact).
+  - `BytesMut`: a `BytesMut::with_capacity(len + spare)` holding `len` pattern bytes; `base` is
+    its address. It advances by `skip.resolve(len)`. With `split: Some(a)` it splits off
+    `bytes.split_off(r + a.resolve(c - r))`, with `r` the readable length and `c` the capacity,
+    and that half stays alive until the conversion ends. Then `IoBufMut::from(bytes)`. The
+    capacity MUST be at least `bytes.capacity()` read before the conversion. Without a split and
+    with a capacity above 0, the buffer MUST start at `base`: a handle that no other handle
+    shares reuses the allocation and moves the readable bytes to its front
+    (`impl From<BytesMut> for IoBufMut`).
+  - `Bytes`: `Unique` is `Bytes::from(v)` with `v` a `Vec::with_capacity(len + spare)` holding
+    `len` pattern bytes; `base` and `vcap` are the address and capacity of `v`. `Cloned` is the
+    same, with a clone of the `Bytes` alive until the conversion ends. `Static` is
+    `Bytes::from_static` of the first `min(len, POOL_LEN)` bytes of `POOL`. The `Bytes` advances
+    by `skip.resolve` of its length, then `IoBufMut::from(bytes)`. `Unique` with `vcap` above 0
+    MUST start at `base` with capacity `vcap`, and with `vcap` 0 MUST have capacity 0. `Cloned`
+    and `Static` MUST have a capacity of exactly the readable length (`impl From<Bytes> for
+    IoBufMut`).
+
+  For every source the content MUST equal the readable bytes. The model is a new native
+  allocation at the buffer's address with its capacity, as `iobuf` models an adopted buffer.
+- **IB-R13.** `NewBufsFrom` builds an `IoBufs` and checks it with id IB-I5:
+  - `BytesMut`: `IoBufs::from` a `BytesMut` as `BufSource::BytesMut` builds it. The model is the
+    model of that source: one external view at the `BytesMut`'s address, none when empty.
+  - `Array`: the sources built as `NewBufs` builds them, then `IoBufs::from([b0, .., bk])`. The
+    model is the model `NewBufs` gives.
+  - `Static`: `IoBufs::from(a)`, with `a` the `&'static [u8; N]` at `POOL[s..s + N]`,
+    `s = start % (POOL_LEN - N + 1)`. The model is one static view at that address, none when `N`
+    is 0.
+- **IB-R14.** `NewBufsMutFrom` builds an `IoBufsMut` and checks it with id IB-I6:
+  - `Vec`: a `Vec::with_capacity(len + spare)` holding `len` pattern bytes, with `base` and
+    `vcap`, then `IoBufsMut::from(v)`. With `vcap` above 0 its one chunk MUST start at `base`
+    with capacity `vcap` ("Adopts the vec's allocation and capacity").
+  - `BytesMut`: as `MutFrom::BytesMut`, then `IoBufsMut::from(bytes)`, with the same capacity and
+    address rules for its one chunk.
+  - `Array`: the chunks built as `NewBufsMut` builds them, then `IoBufsMut::from([c0, .., ck])`
+    with as many chunks as were built (0 to 5). The model is the model `NewBufsMut` gives.
+  - `Bytes(N)`: `IoBufsMut::from` an array of `N` pattern bytes: one chunk of capacity `N`.
+
+  The model keeps a chunk only when its capacity is above 0, as `NewBufsMut` does.
+- **IB-R15.** `NewBufsMutInit` builds an `IoBufsMut` whose chunks have known initialized tails.
+  For each `InitChunk`: build the chunk from `source` as `NewMut` does, write a new pattern over
+  all its spare capacity with `put_slice`, and `truncate` it to `keep.resolve(length)`. The bytes
+  cut off are its initialized tail. A `Zeroed` source has no spare capacity, so its tail is the
+  zeros cut off. Collect the chunks with `collect`, place the container, and keep the tail
+  record of its chunks with capacity above 0. Check it with id IB-I6.
+- **IB-R16.** The tail record. Only `BufsMutAdvanceMut` keeps it. Every other operation, base or
+  extension, discards it before it runs. `BufsMutAdvanceMut` acts on the container of the record
+  when there is one, and ignores `pick`. Without a record it acts on the picked `IoBufsMut`,
+  whose initialized tails are all empty. Every tail of a record fills its chunk's spare
+  capacity (IB-R15), so `avail` is `remaining_mut()` with a record and 0 without one. Let
+  `n = cnt.resolve(avail)`. Call
+  `advance_mut(n)`. The model gives each chunk in fill order the first `min(spare, left)` bytes of
+  its tail as readable bytes, until `n` bytes are given, and removes them from the record. Check
+  the container with id IB-I7. The call is `unsafe`. Its `// SAFETY:` comment states that the `n`
+  bytes are initialized tail bytes.
+- **IB-R17.** `BufsMutChunkMut` calls `chunk_mut()` and reads the length and the start of the
+  slice. When no chunk has spare capacity (`remaining_mut()` is 0), the slice MUST be empty.
+  Otherwise it MUST NOT be empty, MUST start at the write position of the first chunk with spare
+  capacity in fill order (that chunk's address plus its readable length), and MUST be no longer
+  than that chunk's spare capacity: a longer slice would cover memory that the chunk does not
+  own (IB-I8). The trait allows a slice shorter than the rest of the buffer, so a shorter slice
+  is no violation. Nothing is written. The base checks after the operation show that the call
+  changed nothing.
+- **IB-R18.** `BufsTakeOwned`. Let `n` be the length of the request and `front` the address of the
+  front chunk before the call. With an over request, or with `fallible`, call `try_take_owned`,
+  else `take_owned` (`commonware_codec::Buf`), with `T` as `owned` says.
+  - An over request MUST return `Err(TryGetError { requested: n, available: len })` and leave the
+    container as it was (IB-I2). A request that fits MUST succeed.
+  - The model takes the prefix with `BufsModel::split_to(n)`. The result MUST hold the prefix's
+    bytes. When `n` is above 0 and the front chunk holds at least `n` bytes, the result MUST
+    start at `front`, for both types: the take is a view of the front chunk
+    (`impl Buf for IoBufs`, `take_owned`), and `Bytes::from` an `IoBuf` converts "without copying
+    readable data" (`impl From<IoBuf> for Bytes`) (IB-I9).
+  - An `IoBuf` result is modelled and placed as `BufsCoalesce` models and places its result, from
+    the prefix model: a single chunk is the chunk's model, several chunks are one new native
+    allocation (`take_spanning` copies once with `coalesce`). A `Bytes` result is dropped.
+  - Check the container with id IB-I9 against the model of the rest.
+- **IB-R19.** `BufCodec` encodes and decodes the picked `IoBuf`. Let `c` be its content and `p`
+  the length prefix of `c.len()`:
+  - Encoding (IB-I10). `encode_size()` MUST be `p.len() + c.len()`, and `encode_inline_size()`
+    MUST be `p.len()`. `encode()` MUST hold `p` then `c`. `encode_iobufs()`
+    (`commonware_runtime::iobuf::EncodeExt`) MUST hold the same bytes, and when `c` is not empty
+    it MUST have two chunks: `p`, then a chunk that starts at the buffer's address
+    (`impl Write for IoBuf`, `write_bufs`, pushes the buffer itself).
+  - The input. `Tamper::Cut(a)` removes `1 + a.resolve(t - 1)` bytes from the end of the
+    encoding, with `t` the encoded length. `Tamper::Extra(e)` adds `e + 1` pattern bytes at the
+    end. The result is the tampered bytes. `Bufs` is the `encode_iobufs()` container, cut with
+    `split_to` or extended with `append`. `Buf` is the `coalesce()` of that container. `Bytes`
+    is `encode()` without tampering, and `Bytes::from` the tampered bytes with it. `Mut` is
+    `IoBufMut::from` the tampered bytes. `BufsMut` is an `IoBufsMut` of two chunks:
+    `IoBufMut::from` the first `min(p.len(), u)` tampered bytes and `IoBufMut::from` the rest,
+    with `u` the tampered length.
+  - Decoding (IB-I11). `IoBuf::decode_cfg(input, &(..).into())`. Without tampering it MUST return
+    `Ok` with content `c`, and when `c` is not empty its start MUST be: the buffer's address for
+    `Bufs`; the input's start plus `p.len()` for `Buf`, `Bytes` and `Mut`; the start of the second
+    chunk for `BufsMut`. A decode of an owned input takes a view, not a copy (`codec/src/buf.rs`,
+    the docs of `Buf`). A cut MUST return `Err(Error::EndOfBuffer)`. Extra bytes MUST return
+    `Err(Error::ExtraData(e + 1))` (`Decode::decode_cfg`). The decoded buffer is dropped (IB-C6).
+- **IB-R20.** `Eq` and `Debug` read the picked `IoBuf` or `IoBufMut`.
+  - `Eq` builds a probe from the model content `c`. `None` keeps `c`. `Some(k)` flips the lowest
+    bit of byte `k % c.len()`, or, when `c` is empty, makes the probe one zero byte. Let `q` be
+    the first 4 bytes of the probe, filled up with zeros. The four comparisons
+    `PartialEq<[u8]>` and `PartialEq<&[u8]>` with the probe, and `PartialEq<[u8; 4]>` and
+    `PartialEq<&[u8; 4]>` with `q`, MUST return `c == probe` and `c == q` (IB-I12).
+  - `Debug` MUST give `IoBuf { len: L }` and `IoBufMut { len: L, cap: C }` with the model's length
+    and capacity (IB-I13). This text is implementation behaviour: a comment in the source says only that
+    `Debug` omits the data pointer, because addresses differ across runs with the same seed.
+- **IB-R21.** `BufSliceExcluded` slices the picked `IoBuf` with an excluded start bound, which
+  `Slice` of `iobuf` cannot give. With `len` the length, `a = start.resolve(len)` and
+  `b = a + end.resolve(len - a)`. The start bound is `Bound::Excluded(a - 1)`, or
+  `Bound::Unbounded` when `a` is 0. The end bound is `Bound::Included(b - 1)` when `inclusive` and
+  `b > a`, else `Bound::Excluded(b)`. The model is the model `BufSlice` gives for `a..b`. Place
+  the slice and check it with id IB-I14.
+- **IB-R22.** `pub fn run(input: &FuzzInput, seam: Seam) -> Measured` runs the input as `fuzz` of
+  `iobuf` does: the root task of a `deterministic::Runner` built from
+  `deterministic::Config::new().with_rng(FuzzRng::from(entropy))`, one harness, and for every
+  operation of the baseline, `first` and `ops`, in this order: the operation index and the
+  context `op <index> <operation Debug>`, the
+  operation (a base operation through the harness of the module), the base checks, then the
+  checks of IB-I15. A violation panics through its class function and ends the run. `Measured`
+  is the set of the ids IB-I1 to IB-I15 that the run measured. `pub fn fuzz(input: FuzzInput)`
+  is `run(&input, Seam::default())`.
+- **IB-R23.** The seam is for the negative controls only. `Seam::default()` changes nothing.
+  `Seam::corrupt(id)` changes the first measurement of invariant `id` in the run as the table of
+  IB-R26 says, and no other measurement.
+- **IB-R24.** Determinism. For every input, two runs give the same `Measured` set and the same
+  end: no violation, or a violation with the same `[class]` tag and invariant id. The harness
+  MUST NOT read the wall clock or OS randomness. Messages may hold addresses, so a test compares
+  the tag and the id, not the whole message.
+
+### Invariants
+
+Each row is one check. A violation message starts with the row's `[class]` tag, as in
+`iobuf`, and the text after the context starts with the row's id.
+
+| Id | What must hold | Measured when | Source | Class |
+|---|---|---|---|---|
+| IB-I1 | A read into a slice gives the model's first `n` bytes, and the object then equals the model advanced by `n` | every `ReadSlice` with a request that fits | `bytes::Buf::copy_to_slice`; `impl bytes::Buf for IoBufMut` and `for IoBuf` (`runtime/src/iobuf/buf.rs`) | `conversion_content`, and the classes of the object check |
+| IB-I2 | An over request returns exactly `Err(TryGetError { requested: n, available: len })` and changes nothing: the length, the capacity of an `IoBufMut`, the start address and the content of the object or container are as before. A request that fits with `fallible` returns `Ok` | every `ReadSlice` and `BufsTakeOwned` with an over request or `fallible` | the docs of `bytes::Buf::try_copy_to_slice` ("Returns `Err(TryGetError)` when there are not enough remaining bytes", and the example that keeps the remaining count); `commonware_codec::Buf::try_take_owned` ("leaves the buffer unchanged") | `try_get_error` |
+| IB-I3 | `put` of a `bytes::Buf` source appends exactly the source's bytes and consumes it | every `MutPutBuf` | `bytes::BufMut::put` | `len_or_capacity` (source not consumed), and the classes of the object check |
+| IB-I4 | A conversion into `IoBufMut` holds the readable bytes of its source, with the capacity and start that IB-R12 gives | every `NewMutFrom` | the docs of each `From` impl for `IoBufMut` | `conversion_content`, `len_or_capacity`, `pointer_identity` |
+| IB-I5 | A conversion into `IoBufs` equals its model: chunks, chunk addresses, length | every `NewBufsFrom` | the docs of `From<BytesMut>`, `From<[IoBuf; N]>` and `From<&'static [u8; N]>` for `IoBufs` ("Zero-copy") | the classes of the object check |
+| IB-I6 | A new `IoBufsMut` equals its model, with the capacity and start that IB-R14 gives | every `NewBufsMutFrom` and `NewBufsMutInit` | the docs of each `From` impl for `IoBufsMut` | the classes of the object check, `len_or_capacity`, `pointer_identity` |
+| IB-I7 | `advance_mut(n)` makes the next `n` initialized bytes in fill order readable, chunk by chunk, and keeps the capacity | every `BufsMutAdvanceMut` | `bytes::BufMut::advance_mut`; `unsafe impl BufMut for IoBufsMut` | the classes of the object check |
+| IB-I8 | `chunk_mut()` returns an empty slice exactly when no chunk has spare capacity. Otherwise it returns a slice that starts at the write position of the first chunk with spare capacity and ends within that chunk's spare capacity | every `BufsMutChunkMut` | `bytes::BufMut::chunk_mut` ("between 0 and `remaining_mut()`" bytes, empty "if and only if `remaining_mut()` returns 0"); the fill order | `len_or_capacity`, `pointer_identity` |
+| IB-I9 | A take returns the model prefix, as a view of the front chunk when the front chunk holds it, and leaves the container equal to the model rest | every `BufsTakeOwned` with a request that fits | `commonware_codec::Buf::take_owned`; `impl Buf for IoBufs` | `conversion_content`, `pointer_identity`, and the classes of the object check |
+| IB-I10 | The encoding of an `IoBuf` is the length prefix then the content, its sizes are as IB-R19 gives, and `encode_iobufs` pushes the buffer without a copy | every `BufCodec` | `impl Write for IoBuf`, `impl EncodeSize for IoBuf`, `EncodeExt::encode_iobufs` | `conversion_content`, `len_or_capacity`, `chunk_shape`, `pointer_identity` |
+| IB-I11 | Decoding gives the content back as a view of the input, a cut input gives `EndOfBuffer`, and extra bytes give `ExtraData` with their count | every `BufCodec` | `impl Read for IoBuf`; `Decode::decode_cfg`; the docs of `commonware_codec::Buf` | `decode_result`, `conversion_content`, `pointer_identity` |
+| IB-I12 | The comparisons with a byte slice and a byte array give the answer of the model | every `Eq` | `impl PartialEq<[u8]>`, `<&[u8]>`, `<[u8; N]>` and `<&[u8; N]>` for `IoBuf` and `IoBufMut` | `eq_result` |
+| IB-I13 | The `Debug` text is `IoBuf { len: L }` or `IoBufMut { len: L, cap: C }` with the model's values | every `Debug` | `impl Debug for IoBuf` and `for IoBufMut` (implementation behaviour, IB-R20) | `debug_text` |
+| IB-I14 | A slice with an excluded start bound equals the model sub-range | every `BufSliceExcluded` | `IoBuf::slice` ("Panics if the range is out of bounds", which IB-R21 never asks for) | the classes of the object check |
+| IB-I15 | For every live `IoBufs` and `IoBufsMut`, `chunks_vectored` into an empty destination returns 0. For every live `IoBufMut`, `IoBuf`, `IoBufs` and `IoBufsMut`, `has_remaining()` is true exactly when the model length is above 0 | after every operation | `bytes::Buf::chunks_vectored`, `bytes::Buf::has_remaining` | `chunk_shape`, `len_or_capacity` |
+| IB-I16 | No panic, abort or sanitizer report outside the oracle | the whole run | the fuzzing guide: every operation stays inside the documented preconditions | none (the panic itself) |
+
+"The classes of the object check" are the classes the base checks give: `content_mismatch`,
+`len_or_capacity`, `chunk_shape` and `pointer_identity`. The base checks keep their classes and
+messages, with no id.
+
+### Failure classes
+
+`iobuf_ops` reports the classes of `iobuf` and four new ones. A new class panics from a
+`#[cold] #[inline(never)]` function of the same name under `iobuf_ops::oracle`, with the message
+form of `iobuf`. The class depends only on the check that fired.
+
+| Class | Meaning | Invariants |
+|---|---|---|
+| `try_get_error` | An over request returned another result than the exact `TryGetError`, or changed the object; or a request that fits returned an error | IB-I2 |
+| `decode_result` | A decode returned `Ok` for a tampered input, an error for an intact one, or another error than IB-R19 gives | IB-I11 |
+| `eq_result` | A comparison with a byte slice or array gave another answer than the model | IB-I12 |
+| `debug_text` | The `Debug` text differs from the text IB-R20 gives | IB-I13 |
+
+### Files and interfaces
+
+| File | Role |
+|---|---|
+| `runtime/fuzz/fuzz_targets/iobuf.rs` | Changed. After the move only `#![no_main]`, imports and the typed entry (IB-R1) |
+| `runtime/fuzz/src/iobuf.rs` | New. The moved harness and model of `iobuf` (IB-R1, IB-R3) |
+| `runtime/fuzz/fuzz_targets/iobuf_ops.rs` | New. Only `#![no_main]`, imports and the typed entry (IB-R4) |
+| `runtime/fuzz/src/iobuf_ops.rs` | New. Input, extension operations, tail record, seam, `run`, the new classes |
+| `runtime/fuzz/src/lib.rs` | Declares the two modules. The shared `decode` is used unchanged |
+| `runtime/fuzz/tests/iobuf_replay.rs` | Changed as IB-R6 says |
+| `runtime/fuzz/tests/iobuf_move_pin.inc` | New. The 257 digests of IB-R2 item 1, as the pin script of IB-V5 writes them |
+| `runtime/fuzz/tests/iobuf_ops_acceptance.rs` | New. The regression suite of IB-R25 |
+| `runtime/fuzz/Cargo.toml` | The feature and the bin entry of Placement and build |
+| `runtime/src/iobuf/{buf,bufs,owner,mod}.rs` | Code under test, unchanged [5] |
+| `codec/src/buf.rs`, `codec/src/codec.rs` | The codec traits the codec operations call, unchanged |
+
+`runtime/fuzz/src/iobuf_ops.rs` MUST export, besides the types of IB-R8 (`Start` among them): `FuzzInput`, `AnyOp`,
+`ExtOp`, `run`, `fuzz`, `Seam` with `Seam::default()` and `Seam::corrupt(Invariant)`, `Invariant`
+with one value per row IB-I1 to IB-I16, and `Measured`, a `BTreeSet<Invariant>` that holds only
+IB-I1 to IB-I15.
+
+### Regression suite
+
+- **IB-R25.** The suite is a set of `#[test]` functions in
+  `runtime/fuzz/tests/iobuf_ops_acceptance.rs`, written from this spec. It MUST hold:
+  1. Every fixed input decodes and runs through `run` with no violation. The union of the
+     `Measured` sets of the fixed inputs holds IB-I1 to IB-I15. This union is a prediction from
+     reading; the build measures it, and a missing id is a finding against this spec.
+  2. Replay: every fixed input run twice gives equal `Measured` sets (IB-R24).
+  3. The pins of IB-R2 item 1: for every fixed input, the SHA-256 of the `Debug` text of the
+     decoded `iobuf` `FuzzInput` equals its pin in `iobuf_move_pin.inc`, in the order of the
+     fixed inputs.
+  4. For every invariant, the negative control of IB-R26: the run panics, and the first line of
+     the panic message holds the row's class tag and the row's id. For IB-I16 the panic has no
+     class tag.
+  5. The test `advance_mut_runs_clean`: the input of the IB-I7 control runs with
+     `Seam::default()` and no violation, and measures IB-I7. IB-V9 runs it under Miri.
+  6. The empty input and the 256 inputs of one byte decode, run with no violation, and each
+     run measures IB-I15 and the id that IB-R7b gives for its `first`.
+- **IB-R26.** Negative controls. Every input is a hand-written `FuzzInput` with the entropy of
+  the empty fixed input. Its `start` has every size 0 and `fill: Zero`, except the fields the row
+  gives. Its `ops` are empty unless the row gives them, as `AnyOp::Ext`. `pick` and `from` are 0
+  everywhere, so they select the baseline object of their type:
+
+  | Id | `start`, `first`, `ops` | `Seam::corrupt` changes | Class |
+  |---|---|---|---|
+  | IB-I1 | `mut_len: 8`; `ReadSlice { target: Mut, request: Fits(All), fallible: false }` | the first byte of the destination, before the check | `conversion_content` |
+  | IB-I2 | `mut_len: 8`; `ReadSlice { target: Mut, request: Over(0), fallible: true }` | the expected `available`, to 9 | `try_get_error` |
+  | IB-I3 | `mut_spare: 16, bufs_front: 4, bufs_back: 4`; `MutPutBuf { len: All }` | the first appended byte of the model | `content_mismatch` |
+  | IB-I4 | `NewMutFrom(Array(L4))` | the expected capacity, to 5 | `len_or_capacity` |
+  | IB-I5 | `NewBufsFrom(Static { start: 0, n: L4 })` | the first byte of the model chunk | `content_mismatch` |
+  | IB-I6 | `NewBufsMutFrom(Bytes(L4))` | the first byte of the model's content | `content_mismatch` |
+  | IB-I7 | `NewBufsMutInit { chunks: [{ WithCapacity { cap: 4 }, Zero }, { WithCapacity { cap: 4 }, Zero }], collect: Vec }`; ops `[BufsMutAdvanceMut { cnt: All }]` | the last byte the model makes readable | `content_mismatch` |
+  | IB-I8 | `cap_front: 4, cap_back: 4`; `BufsMutChunkMut` | the expected start, to one byte later | `pointer_identity` |
+  | IB-I9 | `bufs_front: 4, bufs_back: 4`; `BufsTakeOwned { request: Fits(All), owned: IoBuf, fallible: false }` | the first byte of the model prefix | `conversion_content` |
+  | IB-I10 | `buf_len: 4`; `BufCodec { input: Bufs, tamper: None }` | the expected `encode_size`, to 6 | `len_or_capacity` |
+  | IB-I11 | `buf_len: 4`; `BufCodec { input: Bufs, tamper: Extra(0) }` | the expected error, to `ExtraData(2)` | `decode_result` |
+  | IB-I12 | `buf_len: 4`; `Eq { target: Buf, flip: None }` | the expected answer of the `[u8]` comparison, to false | `eq_result` |
+  | IB-I13 | `mut_spare: 4`; `Debug { target: Mut }` | the expected length, to 1 | `debug_text` |
+  | IB-I14 | `buf_len: 8`; `BufSliceExcluded { start: Few(2), end: Few(3), inclusive: true }` | the first byte of the model slice | `content_mismatch` |
+  | IB-I15 | `Debug { target: Mut }` | the first expected `has_remaining`, negated | `len_or_capacity` |
+  | IB-I16 | `mut_len: 8`; `ReadSlice { target: Mut, request: Over(0), fallible: true }` | the call, to `copy_to_slice`: the code under test panics on the over request | none |
+
+  The IB-I7 input advances 8 bytes over two chunks of 4, so it also runs the span of IB-B4.
+
+### Reach
+
+- **IB-R27.** A 300-second run of `iobuf_ops` from an empty corpus MUST reach every behaviour of
+  the table below. IB-V10 measures this by line coverage: its script finds each line by text, so
+  it holds no line numbers. When a text is missing or occurs more than once, the script stops,
+  and its table must be written again from the current source. A behaviour not reached is a
+  finding against this spec.
+
+  | Id | Behaviour | Item |
+  |---|---|---|
+  | IB-B1 | A read into a slice that fits, on an `IoBufMut` | `buf.rs`, `impl bytes::Buf for IoBufMut`, `try_copy_to_slice` |
+  | IB-B2 | An over request on an `IoBufMut` | the same, its error return |
+  | IB-B3 | `copy_to_slice` on an `IoBufMut` | `impl bytes::Buf for IoBufMut`, `copy_to_slice` |
+  | IB-B4 | `advance_mut` that spans two chunks | `bufs.rs`, `advance_mut_in_chunks` |
+  | IB-B5 | `advance_mut(0)` on a container of several chunks | the same, its zero return |
+  | IB-B6 | `chunk_mut` on a full pair, triple and chunked container | `unsafe impl BufMut for IoBufsMut`, `chunk_mut` |
+  | IB-B7 | A take that the front chunk of a pair or triple holds | `IoBufs::split_front` |
+  | IB-B8 | A take of a whole front chunk of a pair or triple | `IoBufs::remove_front` |
+  | IB-B9 | A spanning take as `IoBuf` | `IoBufs::take_spanning` |
+  | IB-B10 | A spanning take as `Bytes` | the same |
+  | IB-B11 | A take the front chunk does not hold | `impl Buf for IoBufs`, `take_owned` |
+  | IB-B12 | Encoding and sizes of an `IoBuf` | `impl Write for IoBuf`, `impl EncodeSize for IoBuf` |
+  | IB-B13 | A decode of an `IoBuf` from `Bytes` | `impl OwnedBytes for IoBuf`, `from_bytes` |
+  | IB-B14 | The `Debug` text of both types | `impl Debug for IoBuf` and `for IoBufMut` |
+  | IB-B15 | The eight comparisons | the `PartialEq` impls of `IoBuf` and `IoBufMut` |
+  | IB-B16 | The conversions into `IoBufMut`, a shared `BytesMut` included | `From<[u8; N]>`, `From<&[u8; N]>`, `From<BytesMut>`, `From<Bytes>` |
+  | IB-B17 | The conversions into `IoBufs` | `From<BytesMut>`, `From<[IoBuf; N]>`, `From<&'static [u8; N]>` |
+  | IB-B18 | The conversions into `IoBufsMut` | `From<Vec<u8>>`, `From<BytesMut>`, `From<[IoBufMut; N]>`, `From<[u8; N]>` |
+  | IB-B19 | An excluded start bound | `buf.rs`, `resolve_range` |
+  | IB-B20 | `has_remaining` of an `IoBufsMut` | `impl bytes::Buf for IoBufsMut` |
+  | IB-B21 | `chunks_vectored` into an empty destination | `impl bytes::Buf for IoBufs` and `for IoBufsMut` |
+
+### Cases left out
+
+The campaign at the base commit left 69 lines of `runtime/src/iobuf/` uncovered that this target
+does not try to reach.
+
+| Id | Not covered | Reason |
+|---|---|---|
+| IB-X1 | Documented panics and calls that break a precondition [4]: `panic_advance`, `panic_split_to`, `panic_try_get`, the out-of-bounds arms of `advance`, `copy_to_slice`, `split_to`, `put_slice`, `put_bytes`, `put` and `advance_mut`, a drain of more bytes than remain in `copy_to_bytes_chunked`, and the end of `advance_mut_in_chunks` that only an advance past `remaining_mut` reaches | A fuzz run reports a panic as a crash, so the target stays inside every precondition (fuzzing guide). The second slice of the chunk deque is never used: an `IoBufsMut` is built in one piece and later only loses chunks at the front, so the deque does not wrap. 21 lines |
+| IB-X2 | Branches for a container that is not in canonical form [4]: the `Single` arm of `IoBufs::canonicalize` and `IoBufs::remove_front`, the empty-chunk branches of `IoBufs::for_each_chunk`, the arms of `IoBufs::chunk` after the first chunk, and the `Single` arm of `IoBufsMut::canonicalize` | Canonical form keeps no empty chunk in a pair, triple or chunked container. A broken form already fails the base checks: `chunk_count` counts stored chunks and the model counts non-empty ones, so they differ (`chunk_shape`). 18 lines |
+| IB-X3 | `owner.rs` [4]: `Format::bits`, the overflow arms of `Format::pack` and `Descriptor::new`, `native_record`, the failed compare-exchange of `OwnerCell::promote`, `Owner::discard`, the shared-drop race of `drop_unless_unique` and `drop_shared_race_final`, and the refcount-overflow abort of `clone_shared` | `bits` runs at compile time. The overflow arms need an allocation of 1 TiB or more. The race paths need two threads (Future work 18). The abort needs more than `MAX_REFCOUNT` handles. 25 lines |
+| IB-X4 | `impl Arbitrary for IoBuf` [4] | A test utility that equals `IoBuf::from(Vec<u8>)`, which `iobuf` already covers. Its result has no model of its own, so a check would be a tautology. 5 lines |
+| IB-X5 | A `bytes::Buf` source whose `remaining()` is smaller than its chunks, given to `IoBufMut::put` | The guard for it ends in a panic (IB-X1). A source that fits writes an amount that depends on the source, which no contract gives |
+| IB-X6 | io_uring | Out of scope for all runtime fuzzing [2] |
+
+### Choices made
+
+| Id | Choice | Reason | What it costs |
+|---|---|---|---|
+| IB-C1 | Decision, 2026-12-04, within [3]: a new typed target `iobuf_ops` runs the old operations and the new ones. The harness and the model of `iobuf` move into a library module that both thin targets use. A pinned test proves that every fixed input decodes and runs the same in `iobuf` before and after the move. `tests/iobuf_replay.rs` follows the move | New operations change the corpus of the target that gets them. `derive(Arbitrary)` picks an enum variant from a `u32` scaled by the number of variants, so a new variant, even at the end, maps old bytes to other operations. [3] keeps an existing target unchanged and puts new operations in a new target. The move is the exception [3] allows, because IB-R2 proves that the old target decodes and runs the same | Two targets share one harness. `iobuf_ops` starts from an empty corpus. This narrows nothing: the baseline reaches the code from an empty corpus (IB-R7a), and `iobuf` keeps its own corpus |
+| IB-C2 | New choices get new enums. The enums of `iobuf` stay as they are, `Slice` without an excluded start bound included | The same reason as IB-C1 [3]: a new variant in a shared enum would change how `iobuf` decodes | Two operations slice an `IoBuf` (`BufSlice`, `BufSliceExcluded`) |
+| IB-C3 | `iobuf_ops` has its own feature `iobuf-ops` in `runtime-all`, and runs on FuzzCorp only | The rule this spec has for the other new targets (SF-C8, SR-C1) | It does not run in `slow.yml` |
+| IB-C4 | `AnyOp` draws a base operation in half of the draws | `derive(Arbitrary)` splits the draws evenly over the two variants | A base operation is drawn half as often as in `iobuf` |
+| IB-C5 | The tail record lives until the next operation that is not `BufsMutAdvanceMut` (IB-R16) | A record that outlives other operations needs a model of each chunk's spare bytes in every base operation, which would change the module | `advance_mut` past the readable bytes runs only right after `NewBufsMutInit`. Writes, reads and other operations between the two are not explored |
+| IB-C6 | The decoded `IoBuf` of `BufCodec` and the `Bytes` result of `BufsTakeOwned` are dropped at the end of the operation | Placing them needs a model of their owners, as an external view of the encoded bytes | Their effect on later `try_into_mut` is not explored. An `IoBuf` take is placed (IB-R18), so a view that a take keeps alive is explored |
+| IB-C7 | Array lengths are 0, 1, 4, 16 and 64. Comparisons with an array use 4 bytes | The code of a `const N` impl is the same for every `N`; 0 and 1 are the edges | Other lengths are not explored |
+| IB-C8 | No planted fault in `runtime/src`. The negative controls change the measured value at the seam (IB-R23) | Every invariant of this part compares one returned value with the model, and the seam changes that value. A plant needs a run in a disposable worktree for each fault before it can be specified | The proof that the target finds a fault in `runtime/src/iobuf` within a set time is not given (Future work 48) |
+| IB-C9 | The `Debug` text is checked exactly (IB-R20) | The text has no address, so it is stable, and the model knows its fields | A change of the text format fails the target. That change is then a decision for this spec |
+| IB-C10 | Every run starts with a baseline of four objects and one extension operation (IB-R7a, IB-R7b) | The fuzzing guide asks that the empty and the shortest inputs reach the code under test, and an extension operation with no object to act on is skipped | Four of the eight slots are taken at the start. The base operations can still drop or consume those objects, so no state of `runtime/src` is lost |
+
+### Expected findings
+
+None. Reading the source gave no violation. The base target passes every fixed input at the base
+commit.
+
+### Limits of the proof
+
+What the steps of IB-V do not show:
+
+- The negative controls show that each invariant can fire and names itself, at the seam
+  (IB-C8). No fault in `runtime/src` is planted.
+- The reach of IB-R27 is measured on one short run. It shows that each behaviour occurs, not how
+  often.
+- IB-R2 item 2 proves the move for every stored input from the code, on the condition that the
+  compiler builds the same code the same way. Items 1 and 3 check that condition on the fixed
+  inputs, and on the stored corpus only when a copy is at hand. A later change to the module is
+  not judged by the move script.
+- Real-thread races in `owner.rs` (IB-X3), 32-bit builds (Future work 16), and states that only
+  a broken canonical form reaches (IB-X2).
+- The base checks have no negative control of their own. The controls of IB-R26 run four of
+  their classes through new ids.
+- ASan does not see a read of uninitialized memory. The tail record keeps `advance_mut` on
+  initialized bytes, and the Miri replay of IB-V9 checks this for the seeds only.
+- A clean smoke run does not show the absence of faults.
 
 ## Target `shared_reads`
 
@@ -2350,6 +2920,414 @@ echo "PLANT $ID OK"
 What these steps do not show is in the limits of `shared_reads` (Limits of the proof, under
 Target `shared_reads`).
 
+### End-to-end verification of `iobuf` and `iobuf_ops`
+
+All steps below make the acceptance of [Target `iobuf_ops`](#target-iobuf_ops). `N` stands for
+the pinned nightly, currently `nightly-2026-11-12`; IB-V10 also needs its `llvm-tools-preview`
+component, and IB-V9 its `miri` component. Commands run from the repo root. Every `cargo fuzz`
+command runs with `--cfg commonware_stability_WIP` in `RUSTFLAGS` (Placement and build). The
+scripts add it themselves.
+
+| # | Command or check | Result to see | Proves |
+|---|---|---|---|
+| IB-V1 | At acceptance, with the build uncommitted: `git status --short runtime/src` and `git diff --stat 909a549fce8a6705d313661a23b11ecaa1cc72f6 -- runtime/src` | Both print nothing: no change under `runtime/src` since the base commit | Non-goals, [5] |
+| IB-V2 | Read `runtime/fuzz/fuzz_targets/iobuf.rs`, `runtime/fuzz/fuzz_targets/iobuf_ops.rs` and the items of `runtime/fuzz/src/iobuf_ops.rs` | The two target files hold only `#![no_main]`, imports and the typed `fuzz_target!` entry. `iobuf_ops.rs` takes the base operations, the model, the base checks and the samplers from the module and defines none of them | IB-R1, IB-R4 |
+| IB-V3 | `cargo +N fuzz build --fuzz-dir runtime/fuzz --features runtime-all`, then the same without `--features` | Both succeed. The second builds only `buffer`, `blob_integrity` and `blob_creation` | IB-R5, IB-C3 |
+| IB-V4 | Clippy with `-D warnings` on `runtime/fuzz/Cargo.toml` with `--all-targets --features runtime-all`, and `rustfmt --check` on the changed files, both with the pins of `.github/toolchains.toml` | Clean | fuzzing guide |
+| IB-V5 | Before the build: the pin script below, `bash <file> N` | `PINS OK` and exit 0. `runtime/fuzz/tests/iobuf_move_pin.inc` holds 257 digests, one per fixed input, the empty input first | IB-R2 item 1 |
+| IB-V6 | The move script below: `bash <file>` reads the move from the work tree, `bash <file> <commit>` from the commit that holds it | `MOVE OK` and `CONTROL OK` and exit 0. Each row of the visibility table is named in the build report with what needs it | IB-R2 item 2, IB-R3 |
+| IB-V7 | `cargo +N test --manifest-path runtime/fuzz/Cargo.toml --test iobuf_ops_acceptance --test iobuf_replay` | The suite of IB-R25 passes: the fixed inputs run clean and together measure IB-I1 to IB-I15, each fixed input run twice gives equal sets, the pins match, every negative control names its invariant, the IB-I7 input runs clean, and the empty and one-byte inputs each measure IB-I15 and the id of their `first`. The replay test runs its seeds through both targets | IB-I1 to IB-I16, IB-R2 item 1, IB-R6, IB-R7 to IB-R7b, IB-R24, IB-R25, IB-R26 |
+| IB-V8 | The same-end script below, `bash <file> N`, or `bash <file> N <dir>` with a copy of the stored corpus of `iobuf` in `<dir>` | `SAME OK` and exit 0. The script prints how many inputs end in each way | IB-R2 item 3 |
+| IB-V9 | `MIRIFLAGS=-Zmiri-disable-isolation cargo +N miri test --manifest-path runtime/fuzz/Cargo.toml --test iobuf_replay`, then the same with `--test iobuf_ops_acceptance advance_mut_runs_clean` | Both pass with no undefined behaviour. The times go into the build report | IB-I16 for the seeds, IB-R16 |
+| IB-V10 | The reach script below, `bash <file> N` | `REACH OK` and exit 0: from an empty corpus, a 300-second run reaches IB-B1 to IB-B21. The script prints the covered and instrumented lines of `buf.rs` and `bufs.rs` and the line and hit count of every row, which go into the evidence | IB-R27, IB-G1 |
+| IB-V11 | `cargo +N fuzz run --fuzz-dir runtime/fuzz --features runtime-all iobuf_ops "$(mktemp -d)" -- -max_total_time=600 -timeout=60` | From an empty corpus: no crash, no hang, no out-of-memory, no invariant fires. The executions per second are reported | IB-I1 to IB-I16 |
+| IB-V12 | `cargo +N fuzz run --fuzz-dir runtime/fuzz --features runtime-all iobuf "$(mktemp -d)" -- -max_total_time=600 -timeout=60` | From an empty corpus: no failure class that `iobuf` did not report before the move. The executions per second are reported | IB-R2 item 4 |
+| IB-V13 | IB-V3 passed and `iobuf_ops` is in `runtime-all` | The target is ready for the next FuzzCorp bundle. Uploading is a separate, manual step | IB-C3 |
+
+The pin script of IB-V5. Copy the block into a file and run the file with `bash` from the repo
+root, once, before the build. It builds a test at the base commit in a disposable worktree and
+writes the digests into the repository tree. On any end it removes the worktree and its
+temporary directory.
+
+```bash
+set -euo pipefail          # a file, run from the repo root: bash <file> <pinned nightly>
+N="$1"; BASE=909a549fce8a6705d313661a23b11ecaa1cc72f6
+T="$(mktemp -d)"; W="$T/base"
+cleanup() { [ ! -e "$W" ] || git worktree remove --force "$W"; rm -rf "$T"; }
+trap cleanup EXIT
+trap 'echo "IB-V5 FAILED at line $LINENO"' ERR
+git worktree add --detach "$W" "$BASE"
+# A throwaway test at the base commit. It includes the old target file, as tests/iobuf_replay.rs does there.
+cat > "$W/runtime/fuzz/tests/iobuf_pin_gen.rs" <<'EOF'
+#[allow(unused_attributes)]
+#[path = "../fuzz_targets/iobuf.rs"]
+mod target;
+
+use arbitrary::{Arbitrary as _, Unstructured};
+use commonware_cryptography::{Hasher as _, Sha256};
+
+#[test]
+fn print_pins() {
+    let mut inputs = vec![Vec::new()];
+    inputs.extend((0u64..256).map(|i| i.to_le_bytes().to_vec()));
+    let mut out = String::from("[\n");
+    for bytes in &inputs {
+        let input = target::FuzzInput::arbitrary_take_rest(Unstructured::new(bytes))
+            .expect("a fixed input decodes");
+        let text = format!("{input:?}");
+        out.push_str(&format!("    \"{}\",\n", Sha256::hash(&[text.as_bytes()])));
+    }
+    out.push_str("]\n");
+    std::fs::write(std::env::var("PIN_OUT").expect("PIN_OUT is set"), out).expect("writable");
+}
+EOF
+PIN_OUT="$T/pins.inc" cargo "+$N" test --manifest-path "$W/runtime/fuzz/Cargo.toml" --test iobuf_pin_gen
+test "$(grep -c '^    "[0-9a-f]\{64\}",$' "$T/pins.inc")" = 257                  # one digest per fixed input
+test "$(grep -c "" "$T/pins.inc")" = 259
+cp "$T/pins.inc" runtime/fuzz/tests/iobuf_move_pin.inc
+echo "PINS OK"
+```
+
+The move script of IB-V6. Copy the block into a file and run the file with `bash` from the repo
+root. It removes blank lines, comment lines and leading white space from the old target file of
+the base commit and from the two new files. It compares the imports of each new file, as whole
+statements, with those IB-R2 item 2 gives. Then it checks that the other old lines are an
+interleaving of the new ones, in order, with only the visibility keywords its table lists. The
+three controls change the module in memory, and each must make the check fail.
+
+```bash
+set -euo pipefail                  # a file, run from the repo root: bash <file> [<commit that holds the move>]
+BASE=909a549fce8a6705d313661a23b11ecaa1cc72f6
+T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+git show "${BASE}:runtime/fuzz/fuzz_targets/iobuf.rs" > "$T/old.rs"
+if [ "$#" -ge 1 ]; then                                      # the move, read from its commit
+    git show "$1:runtime/fuzz/fuzz_targets/iobuf.rs" > "$T/stay.rs"
+    git show "$1:runtime/fuzz/src/iobuf.rs" > "$T/moved.rs"
+else                                                         # the move, read from the work tree
+    cp runtime/fuzz/fuzz_targets/iobuf.rs "$T/stay.rs"
+    cp runtime/fuzz/src/iobuf.rs "$T/moved.rs"
+fi
+# IB-R2 item 2, visibility table: one row per line of the module that gained a visibility keyword.
+# A row is: the count, a tab, `pub` or `pub(crate)`, a tab, the old line without leading white space.
+# The table is empty in the spec; the build adds its rows here, in the same change as the build.
+cat > "$T/visibility.tsv" <<'EOF'
+1	pub	enum Amount {
+1	pub	enum Put {
+1	pub	enum Slice {
+1	pub	enum Collect {
+1	pub	enum BufSource {
+1	pub	enum MutSource {
+1	pub	enum MutChunk {
+1	pub	enum Op {
+1	pub(crate)	const MAX_OBJECTS: usize = 8;
+1	pub(crate)	const MAX_OPS: usize = 64;
+1	pub(crate)	const MAX_CHUNKS: usize = 5;
+1	pub(crate)	const MAX_SIZE: usize = 256 * 1024;
+1	pub(crate)	const POOL_LEN: usize = 4096;
+1	pub(crate)	static POOL: [u8; POOL_LEN] = {
+1	pub(crate)	fn size(u: &mut Unstructured<'_>) -> arbitrary::Result<usize> {
+1	pub(crate)	fn buf_sources(u: &mut Unstructured<'_>) -> arbitrary::Result<Vec<BufSource>> {
+1	pub(crate)	fn mut_chunks(u: &mut Unstructured<'_>) -> arbitrary::Result<Vec<MutChunk>> {
+1	pub(crate)	fn resolve(self, max: usize) -> usize {
+1	pub(crate)	enum Kind {
+1	pub(crate)	struct Group {
+1	pub(crate)	base: usize,
+1	pub(crate)	struct BufModel {
+3	pub(crate)	content: Vec<u8>,
+1	pub(crate)	const fn detached() -> Self {
+1	pub(crate)	fn view(content: Vec<u8>, group: usize, off: usize) -> Self {
+2	pub(crate)	fn advance(&mut self, n: usize) {
+1	pub(crate)	fn sub(&self, start: usize, end: usize) -> Self {
+1	pub(crate)	struct MutModel {
+1	pub(crate)	cap: usize,
+1	pub(crate)	alloc: Option<(usize, usize)>,
+1	pub(crate)	fn spare(&self) -> usize {
+1	pub(crate)	struct BufsModel {
+1	pub(crate)	chunks: Vec<BufModel>,
+1	pub(crate)	fn new(chunks: impl IntoIterator<Item = BufModel>) -> Self {
+1	pub(crate)	fn content(&self) -> Vec<u8> {
+1	pub(crate)	fn len(&self) -> usize {
+1	pub(crate)	fn split_to(&mut self, at: usize) -> Self {
+1	pub(crate)	struct BufsMutModel {
+1	pub(crate)	chunks: Option<Vec<MutModel>>,
+1	pub(crate)	groups: Vec<usize>,
+1	pub(crate)	fn sync_content(&mut self) {
+1	pub(crate)	struct BuilderModel {
+1	pub(crate)	enum Obj {
+1	pub(crate)	enum Tag {
+1	pub(crate)	enum Check {
+1	pub(crate)	struct Harness {
+1	pub(crate)	slots: [Option<Obj>; MAX_OBJECTS],
+1	pub(crate)	groups: Vec<Group>,
+1	pub(crate)	index: usize,
+1	pub(crate)	ctx: String,
+1	pub(crate)	fn new() -> Self {
+1	pub(crate)	fn fail(&self, check: Check, msg: impl Display) -> ! {
+1	pub(crate)	fn pattern(&mut self, len: usize) -> Vec<u8> {
+1	pub(crate)	fn group(
+1	pub(crate)	fn find(&self, tag: Option<Tag>, pick: u8) -> Option<usize> {
+1	pub(crate)	fn take(&mut self, tag: Tag, pick: u8) -> Option<(usize, Obj)> {
+1	pub(crate)	fn place(&mut self, obj: Obj, avoid: Option<usize>) {
+1	pub(crate)	fn adopt_mut(&mut self, buf: &IoBufMut, content: Vec<u8>) -> MutModel {
+1	pub(crate)	fn new_mut(&mut self, source: MutSource) -> (IoBufMut, MutModel) {
+1	pub(crate)	fn new_buf(&mut self, source: BufSource) -> (IoBuf, BufModel) {
+1	pub(crate)	fn apply(&mut self, op: &Op) {
+1	pub(crate)	fn single(
+1	pub(crate)	fn check_bytes(&self, check: Check, what: &str, model: &[u8], actual: &[u8]) {
+1	pub(crate)	fn check_buf(&self, what: &str, buf: &IoBuf, model: &BufModel) {
+1	pub(crate)	fn check_mut(&self, what: &str, buf: &IoBufMut, model: &MutModel) {
+1	pub(crate)	fn check_bufs(&self, what: &str, bufs: &IoBufs, model: &BufsModel) {
+1	pub(crate)	fn check_bufs_mut(&self, what: &str, bufs: &IoBufsMut, model: &BufsMutModel) {
+1	pub(crate)	fn check_all(&self) {
+1	pub(crate)	fn chunks_of(bufs: &IoBufs) -> Vec<Vec<u8>> {
+EOF
+cat > "$T/move_check.py" <<'EOF'
+import re, sys
+from collections import Counter
+
+# The imports the thin target holds, and the one import the module rewrites.
+STAY_IMPORTS = Counter(['use commonware_runtime_fuzz::iobuf::{FuzzInput, fuzz};',
+                        'use libfuzzer_sys::fuzz_target;'])
+MOVED_TO_STAY = 'use libfuzzer_sys::fuzz_target;'
+REWRITE = ('use commonware_runtime_fuzz::decode;', 'use crate::decode;')
+
+def read(path, control=None):
+    lines = open(path).read().splitlines()
+    if control == 'delete':      # one of three identical lines is lost
+        at = [i for i, l in enumerate(lines) if l.strip() == 'model.chunks = None;']
+        assert len(at) == 3, 'the control needs three `model.chunks = None;` lines'
+        del lines[at[0]]
+    elif control == 'import':    # another trait in scope can change which method a call resolves to
+        at = [i for i, l in enumerate(lines) if l.strip() == 'use commonware_codec::BufsMut as _;']
+        assert len(at) == 1, 'the control needs the `BufsMut as _` import'
+        lines[at[0]] = 'use commonware_codec::Buf as _;'
+    elif control == 'visibility':  # a visibility keyword on a line that no row lists
+        listed = {old for _, _, old in vis}
+        at = [i for i, l in enumerate(lines)
+              if re.match(r'(fn|struct|enum|const|static) ', l.strip()) and l.strip() not in listed]
+        assert at, 'the control needs a private item that no row lists'
+        lines[at[0]] = re.sub(r'^(\s*)', r'\1pub ', lines[at[0]], count=1)
+    return lines
+
+def norm(lines):
+    imports, body, stmt = Counter(), [], None
+    for line in lines:
+        line = line.strip()
+        if stmt is not None or line.startswith('use '):
+            stmt = line if stmt is None else stmt + ' ' + line
+            if stmt.endswith(';'):
+                stmt = re.sub(r'\s+', ' ', stmt)
+                imports[re.sub(r',? \}', '}', re.sub(r'\{ ', '{', stmt))] += 1
+                stmt = None
+        elif line and not line.startswith('//'):
+            body.append(line)
+    assert stmt is None, 'an import has no end'
+    return imports, body
+
+vis = []
+for row in open(sys.argv[4]):
+    if row.strip():
+        count, prefix, old = row.rstrip('\n').split('\t')
+        assert prefix in ('pub', 'pub(crate)'), f'not a visibility keyword: {prefix}'
+        vis.append((int(count), prefix, old))
+control = sys.argv[5] if len(sys.argv) > 5 else None
+old_imports, old = norm(read(sys.argv[1]))
+stay_imports, stay = norm(read(sys.argv[2]))
+moved_imports, moved = norm(read(sys.argv[3], control))
+ok = True
+want = old_imports.copy()
+want[MOVED_TO_STAY] -= 1
+want[REWRITE[0]] -= 1
+want[REWRITE[1]] += 1
+want = +want
+for name, have, need in (('stay', stay_imports, STAY_IMPORTS), ('moved', moved_imports, want)):
+    for stmt in sorted(set(have) | set(need)):
+        if have[stmt] != need[stmt]:
+            print(f'{name}: import held {have[stmt]} times, expected {need[stmt]}: {stmt}')
+            ok = False
+pairs = {(old_line, f'{prefix} {old_line}') for _, prefix, old_line in vis}
+for count, prefix, old_line in vis:
+    seen = moved.count(f'{prefix} {old_line}')
+    if seen != count:
+        print(f'moved: {seen} of {count} times: {prefix} {old_line}')
+        ok = False
+match = lambda o, m: o == m or (o, m) in pairs
+if ok and len(old) == len(stay) + len(moved):
+    reach = {0}
+    for i, line in enumerate(old):
+        reach = {j + 1 for j in reach if j < len(stay) and stay[j] == line} | \
+                {j for j in reach if i - j < len(moved) and match(line, moved[i - j])}
+        if not reach:
+            print(f'first old line with no place: {i + 1}: {line}')
+            break
+    ok = bool(reach)
+else:
+    ok = False
+print('MOVE OK' if ok else f'MOVE BROKEN: old {len(old)} lines, stay {len(stay)}, moved {len(moved)}')
+sys.exit(0 if ok else 1)
+EOF
+CHECK=(python3 -I "$T/move_check.py" "$T/old.rs" "$T/stay.rs" "$T/moved.rs" "$T/visibility.tsv")
+"${CHECK[@]}"
+# Controls: each change below, made to the module in memory, must break the check.
+for control in delete import visibility; do
+    if "${CHECK[@]}" "$control" > "$T/control.log"; then echo "CONTROL $control BROKEN"; exit 1; fi
+    grep -q '^MOVE BROKEN' "$T/control.log"
+done
+echo "CONTROL OK"
+```
+
+The same-end script of IB-V8. Copy the block into a file and run the file with `bash` from the
+repo root. It builds `iobuf` at the base commit in a disposable worktree and in the repository
+tree, runs every fixed input through both binaries, and compares the ends: pass, the first
+`[class]` tag of the failure, or `crash` for a failure with no tag. With a second argument it
+also runs every file of that directory, a copy of the stored corpus of `iobuf`.
+
+```bash
+set -euo pipefail          # a file, run from the repo root: bash <file> <pinned nightly> [<stored corpus>]
+export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cfg commonware_stability_WIP"   # cargo fuzz replaces the repo flags
+N="$1"; STORED="${2:-}"; BASE=909a549fce8a6705d313661a23b11ecaa1cc72f6
+T="$(mktemp -d)"; W="$T/base"
+cleanup() { [ ! -e "$W" ] || git worktree remove --force "$W"; rm -rf "$T"; }
+trap cleanup EXIT
+trap 'echo "IB-V8 FAILED at line $LINENO"' ERR
+git worktree add --detach "$W" "$BASE"
+mkdir "$T/in"; : > "$T/in/empty"                                        # the fixed inputs
+python3 -I -c 'import sys,struct
+for i in range(256): open(f"{sys.argv[1]}/seed{i:03}","wb").write(struct.pack("<Q",i))' "$T/in"
+if [ -n "$STORED" ]; then                         # a copy of the stored corpus of iobuf, when at hand
+    for f in "$STORED"/*; do cp "$f" "$T/in/stored-$(basename "$f")"; done
+fi
+(cd "$W" && cargo "+$N" fuzz build --fuzz-dir runtime/fuzz --features iobuf iobuf)
+cargo "+$N" fuzz build --fuzz-dir runtime/fuzz --features iobuf iobuf
+OLD="$(ls "$W"/target/*/release/iobuf)"; NEW="$(ls target/*/release/iobuf)"   # exactly one each
+end() {                                                # pass, or the first [class] tag of the run
+    if "$1" "$2" -artifact_prefix="$T/art-" > "$T/log" 2>&1; then echo pass; return; fi
+    grep -o '\[[a-z_]*\] iobuf oracle' "$T/log" | head -n 1 | cut -d ' ' -f 1 | grep . || echo crash
+}
+for f in "$T"/in/*; do
+    printf '%s %s %s\n' "$(basename "$f")" "$(end "$OLD" "$f")" "$(end "$NEW" "$f")"
+done > "$T/ends.txt"
+test "$(grep -c "" "$T/ends.txt")" = "$(ls "$T/in" | grep -c .)"
+test "$(grep -c "^seed\|^empty " "$T/ends.txt")" = 257
+awk '$2 != $3 {print "DIFFERENT: " $0; bad = 1} END {exit bad}' "$T/ends.txt"
+awk '{print $2}' "$T/ends.txt" | sort | uniq -c
+echo "SAME OK"
+```
+
+The reach script of IB-V10. Copy the block into a file and run the file with `bash` from the repo
+root. It finds each line of IB-R27 by its text, so it holds no line numbers; when a text is
+missing or occurs more than once, it stops, and its table must then be written again from the
+current `buf.rs` and `bufs.rs`. Generic code has one coverage record per instance, so a line
+counts as reached when any instance reached it.
+
+```bash
+set -euo pipefail                         # a file, run from the repo root: bash <file> <pinned nightly>
+export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cfg commonware_stability_WIP"   # cargo fuzz replaces the repo flags
+N="$1"; T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+rm -rf runtime/fuzz/coverage/iobuf_ops                    # no profile of an earlier run is merged in
+mkdir "$T/corpus"
+cargo "+$N" fuzz run --fuzz-dir runtime/fuzz --features runtime-all iobuf_ops "$T/corpus" \
+    -- -max_total_time=300 -timeout=60
+cargo "+$N" fuzz coverage --fuzz-dir runtime/fuzz --features runtime-all iobuf_ops "$T/corpus"
+BIN="$(find target -path '*/coverage/*/release/iobuf_ops' -type f)"
+test "$(printf '%s\n' "$BIN" | grep -c .)" = 1                       # exactly one coverage binary
+COV="$(ls "$(rustc "+$N" --print sysroot)"/lib/rustlib/*/bin/llvm-cov)"
+"$COV" export -format=lcov -instr-profile=runtime/fuzz/coverage/iobuf_ops/coverage.profdata \
+    "$BIN" > "$T/all.lcov"
+# One row per line to reach: behaviour @@ file @@ text of a unique line @@ text of a later line, or
+# - for the unique line itself @@ which later line holding that text (1 = the first) @@ lines to add.
+cat > "$T/table" <<'EOF'
+IB-B1 @@ buf.rs @@ self.cap -= dst.len(); @@ - @@ 0 @@ 0
+IB-B2 @@ buf.rs @@ impl bytes::Buf for IoBufMut { @@ requested: dst.len(), @@ 1 @@ 0
+IB-B3 @@ buf.rs @@ impl bytes::Buf for IoBufMut { @@ if let Err(error) = self.try_copy_to_slice(dst) { @@ 1 @@ 0
+IB-B4 @@ bufs.rs @@ *remaining -= avail; @@ - @@ 0 @@ 0
+IB-B5 @@ bufs.rs @@ unsafe fn advance_mut_in_chunks @@ return true; @@ 1 @@ 0
+IB-B6 @@ bufs.rs @@ IoBufsMutInner::Single(buf) => buf.chunk_mut(), @@ bytes::buf::UninitSlice::new(&mut []) @@ 1 @@ 0
+IB-B6 @@ bufs.rs @@ IoBufsMutInner::Single(buf) => buf.chunk_mut(), @@ bytes::buf::UninitSlice::new(&mut []) @@ 2 @@ 0
+IB-B6 @@ bufs.rs @@ IoBufsMutInner::Single(buf) => buf.chunk_mut(), @@ bytes::buf::UninitSlice::new(&mut []) @@ 3 @@ 0
+IB-B7 @@ bufs.rs @@ IoBufsInner::Pair([front, ..]) | IoBufsInner::Triple([front, ..]) => front, @@ - @@ 0 @@ 0
+IB-B8 @@ bufs.rs @@ IoBufsInner::Pair(_) | IoBufsInner::Triple(_) => self.canonicalize(), @@ - @@ 0 @@ 0
+IB-B9 @@ bufs.rs @@ T::claim(self.split_to(len).coalesce()) @@ - @@ 0 @@ 0
+IB-B10 @@ bufs.rs @@ T::from_bytes(self.copy_to_bytes(len)) @@ - @@ 0 @@ 0
+IB-B11 @@ bufs.rs @@ impl Buf for IoBufs { @@ self.take_spanning(len) @@ 1 @@ 0
+IB-B12 @@ buf.rs @@ buf.put_slice(self.as_ref()); @@ - @@ 0 @@ 0
+IB-B12 @@ buf.rs @@ buf.push(self.clone()); @@ - @@ 0 @@ 0
+IB-B12 @@ buf.rs @@ self.len().encode_size() + self.len() @@ - @@ 0 @@ 0
+IB-B12 @@ buf.rs @@ fn encode_inline_size(&self) -> usize { @@ self.len().encode_size() @@ 1 @@ 0
+IB-B13 @@ buf.rs @@ impl OwnedBytes for IoBuf { @@ Self::from(bytes) @@ 1 @@ 0
+IB-B14 @@ buf.rs @@ f.debug_struct("IoBuf") @@ - @@ 0 @@ 0
+IB-B14 @@ buf.rs @@ f.debug_struct("IoBufMut") @@ - @@ 0 @@ 0
+IB-B15 @@ buf.rs @@ impl PartialEq<[u8]> for IoBuf { @@ fn eq @@ 1 @@ 1
+IB-B15 @@ buf.rs @@ impl PartialEq<&[u8]> for IoBuf { @@ fn eq @@ 1 @@ 1
+IB-B15 @@ buf.rs @@ impl<const N: usize> PartialEq<[u8; N]> for IoBuf { @@ fn eq @@ 1 @@ 1
+IB-B15 @@ buf.rs @@ impl<const N: usize> PartialEq<&[u8; N]> for IoBuf { @@ fn eq @@ 1 @@ 1
+IB-B15 @@ buf.rs @@ impl PartialEq<[u8]> for IoBufMut { @@ fn eq @@ 1 @@ 1
+IB-B15 @@ buf.rs @@ impl PartialEq<&[u8]> for IoBufMut { @@ fn eq @@ 1 @@ 1
+IB-B15 @@ buf.rs @@ impl<const N: usize> PartialEq<[u8; N]> for IoBufMut { @@ fn eq @@ 1 @@ 1
+IB-B15 @@ buf.rs @@ impl<const N: usize> PartialEq<&[u8; N]> for IoBufMut { @@ fn eq @@ 1 @@ 1
+IB-B16 @@ buf.rs @@ impl<const N: usize> From<[u8; N]> for IoBufMut { @@ Self::from(array.as_ref()) @@ 1 @@ 0
+IB-B16 @@ buf.rs @@ impl<const N: usize> From<&[u8; N]> for IoBufMut { @@ Self::from(array.as_ref()) @@ 1 @@ 0
+IB-B16 @@ buf.rs @@ impl From<BytesMut> for IoBufMut { @@ let capacity = bytes.capacity(); @@ 1 @@ 0
+IB-B16 @@ buf.rs @@ impl From<BytesMut> for IoBufMut { @@ vec.reserve_exact(capacity - vec.len()); @@ 1 @@ 0
+IB-B16 @@ buf.rs @@ impl From<Bytes> for IoBufMut { @@ Self::from(Vec::from(bytes)) @@ 1 @@ 0
+IB-B17 @@ bufs.rs @@ impl From<BytesMut> for IoBufs { @@ Self::from(IoBuf::from(bytes)) @@ 1 @@ 0
+IB-B17 @@ bufs.rs @@ impl<const N: usize> From<[IoBuf; N]> for IoBufs { @@ Self::from_iter(bufs) @@ 1 @@ 0
+IB-B17 @@ bufs.rs @@ impl<const N: usize> From<&'static [u8; N]> for IoBufs { @@ Self::from(IoBuf::from(array)) @@ 1 @@ 0
+IB-B18 @@ bufs.rs @@ impl From<Vec<u8>> for IoBufsMut { @@ IoBufsMutInner::Single(IoBufMut::from(vec)) @@ 1 @@ 0
+IB-B18 @@ bufs.rs @@ impl From<BytesMut> for IoBufsMut { @@ IoBufsMutInner::Single(IoBufMut::from(bytes)) @@ 1 @@ 0
+IB-B18 @@ bufs.rs @@ impl<const N: usize> From<[IoBufMut; N]> for IoBufsMut { @@ Self::from_iter(bufs) @@ 1 @@ 0
+IB-B18 @@ bufs.rs @@ impl<const N: usize> From<[u8; N]> for IoBufsMut { @@ IoBufsMutInner::Single(IoBufMut::from(array)) @@ 1 @@ 0
+IB-B19 @@ buf.rs @@ Bound::Excluded(&n) => n.checked_add(1).expect("range start overflow"), @@ - @@ 0 @@ 0
+IB-B20 @@ bufs.rs @@ impl bytes::Buf for IoBufsMut { @@ !self.is_empty() @@ 1 @@ 0
+IB-B21 @@ bufs.rs @@ impl bytes::Buf for IoBufs { @@ return 0; @@ 1 @@ 0
+IB-B21 @@ bufs.rs @@ impl bytes::Buf for IoBufsMut { @@ return 0; @@ 1 @@ 0
+EOF
+cat > "$T/reach.py" <<'EOF'
+import sys
+lcov, table = sys.argv[1], sys.argv[2]
+root = 'runtime/src/iobuf/'
+hits, cur = {}, None
+for row in open(lcov):
+    row = row.strip()
+    if row.startswith('SF:'):
+        cur = next((f for f in ('buf.rs', 'bufs.rs') if row[3:].endswith(root + f)), None)
+    elif cur and row.startswith('DA:'):
+        n, c = row[3:].split(',')[:2]
+        key = (cur, int(n))
+        hits[key] = max(hits.get(key, 0), int(c))       # generic code: one record per instance
+ok = True
+for f in ('buf.rs', 'bufs.rs'):
+    lines = open(root + f).read().splitlines()
+    tests = [i + 1 for i, l in enumerate(lines) if l == 'mod tests {']
+    assert len(tests) == 1, f'{len(tests)} lines of {f} are `mod tests {{`'
+    total = [n for (g, n) in hits if g == f and n < tests[0]]
+    assert total, 'no coverage record of ' + root + f
+    covered = [n for n in total if hits[(f, n)] > 0]
+    print(f'{root}{f}: {len(covered)} of {len(total)} instrumented lines before the test module')
+for row in open(table):
+    name, f, anchor, then, nth, off = [x.strip() for x in row.split(' @@ ')]
+    lines = open(root + f).read().splitlines()
+    found = [i + 1 for i, l in enumerate(lines) if anchor in l]
+    assert len(found) == 1, f'{name}: {len(found)} lines of {f} hold: {anchor}'
+    n = found[0]
+    if then != '-':
+        after = [i + 1 for i in range(n, len(lines)) if then in lines[i]]
+        assert len(after) >= int(nth), f'{name}: fewer than {nth} lines after the anchor hold: {then}'
+        n = after[int(nth) - 1]
+    n += int(off)
+    assert (f, n) in hits, f'{name}: {root}{f}:{n} is not instrumented'
+    reached = hits[(f, n)] > 0
+    ok = ok and reached
+    print(f'{name} {root}{f}:{n} hits {hits[(f, n)]} {"OK" if reached else "NOT REACHED"}: {lines[n - 1].strip()}')
+print('REACH OK' if ok else 'REACH FAILED')
+sys.exit(0 if ok else 1)
+EOF
+python3 -I "$T/reach.py" "$T/all.lcov" "$T/table"
+```
+
+What these steps do not show is in the limits of `iobuf_ops` (Limits of the proof, under
+Target `iobuf_ops`).
+
 ## Future work
 
 Each choice below narrows coverage or scope. The table records why it was made and how to lift it.
@@ -2371,12 +3349,12 @@ Each choice below narrows coverage or scope. The table records why it was made a
 | 13 | No on-disk image seeding on tokio | Header resolution of arbitrary file contents on tokio is untested, including the unchecked `metadata.len() - data_offset` (`storage/tokio/mod.rs`, `Storage::open_versioned`; `storage/tokio/blob.rs`, `Blob::complete`). `blob_creation` covers this for `mocks::Storage` only | Before `Open`, write arbitrary raw bytes to `<dir>/<partition>/<hex(name)>`. This needs no change under `runtime/src` |
 | 14 | Filesystem decides the Linux I/O paths | On tmpfs, O_DIRECT, AIO and `RWF_DONTCACHE` may fall back silently | Point `COMMONWARE_RUNTIME_FUZZ_DIR` at ext4 or xfs on fuzzcorp, and check `storage/tokio/blob/aio.rs` in the lineage coverage |
 | 15 | One tokio worker thread | Fewer interleavings in the executor and supervision code | Vary `worker_threads` per input once 4 is in place |
-| 16 | `iobuf` built for 64-bit only | The 32-bit descriptor (128-byte tail threshold) goes unfuzzed | Add an i686 build where fuzzcorp supports it |
-| 17 | No Miri replay | Undefined behaviour that ASan cannot see (uninitialised `&mut [u8]`, provenance) is missed | Replay the corpora under Miri through a test that decodes inputs with the same `Arbitrary` code |
-| 18 | `iobuf` single-threaded | Races in clone, drop and promotion (`owner.rs` compare-exchange) are not fuzzed | Add a multi-threaded stress mode or a Shuttle model. Loom already covers parts of `owner.rs` |
+| 16 | `iobuf` and `iobuf_ops` built for 64-bit only | The 32-bit descriptor (128-byte tail threshold) goes unfuzzed | Add an i686 build where fuzzcorp supports it |
+| 17 | No Miri replay of the corpora | Partly lifted: `tests/iobuf_replay.rs` decodes inputs with the same `Arbitrary` code, and IB-V9 runs its seeds and the `advance_mut` input of `iobuf_ops` under Miri. Undefined behaviour that ASan cannot see (uninitialised `&mut [u8]`, provenance) in other inputs is missed | Replay a sample of the FuzzCorp corpora under Miri through `IOBUF_REPLAY_DIR` and `IOBUF_OPS_REPLAY_DIR` |
+| 18 | `iobuf` and `iobuf_ops` single-threaded | Races in clone, drop and promotion (`owner.rs` compare-exchange, IB-X3) are not fuzzed | Add a multi-threaded stress mode or a Shuttle model. Loom already covers parts of `owner.rs` |
 | 19 | Network differential deferred | `Sink`/`Stream` semantics on tokio (poisoning after cancel, partial reads, `peek`) are not compared against the deterministic network | Add a target that runs one script over loopback TCP on tokio and over the deterministic network |
 | 20 | Paged-buffer oracles deferred | Partly lifted: `shared_reads` checks `Sealed::read_at`, `read_into` and `read_ranges_into` against a model, with concurrent readers of one cache. `recoverable_prefix_len`, the writer's reads and `mocks::ReadGate` stay unchecked. `buffer` discards every result | Add oracles to `buffer` and a paged-writer target with a model |
-| 21 | No coverage target | Nothing shows when the targets plateau | Track per-file line coverage for `storage/tokio/*`, `storage/memory/*` and `iobuf/*` from fuzzcorp lineage coverage, and act on the gaps |
+| 21 | No coverage target | Partly lifted for `runtime/src/iobuf/`: IB-R27 names the behaviours a short run of `iobuf_ops` must reach. Nothing shows when the targets plateau | Track per-file line coverage for `storage/tokio/*`, `storage/memory/*` and `iobuf/*` from fuzzcorp lineage coverage, and act on the gaps |
 | 22 | No sweep of leftover tokio directories | A timeout, out-of-memory kill or backend panic leaves a `commonware_runtime_fuzz_<pid>_<n>` directory that later processes never remove, because their pid differs | Remove stale `commonware_runtime_fuzz_*` directories of dead processes at startup |
 | 23 | Linux-only tokio paths checked by reading only | Native AIO `read_many`, O_DIRECT reads, `RWF_DONTCACHE` and the startup `syncfs` have not been executed under the harness; all smoke runs were on macOS | Run a short Docker-Linux smoke run of `storage_differential` before the first fuzzcorp deployment |
 | 24 | `storage_faults`: a crash only between two sequential operations (SF-R4, SF-X4) | A crash inside a write, resize or sync, a dropped operation future, and faults under concurrent operations are not explored | Park an operation and crash while it is pending, as `DelayedSyncContext` and `poll_interrupted` do in `storage/fuzz`; then add concurrency as in row 4 |
@@ -2402,3 +3380,9 @@ Each choice below narrows coverage or scope. The table records why it was made a
 | 44 | `shared_reads`: the planted fault SR-F2 also fires without a cancellation (SR-C14) | The end-to-end proof does not show that the cancellation path alone is checked | A plant that acts only when a subscription is dropped with pages still undelivered, written as a diff in this spec |
 | 45 | `shared_reads`: the first operation of every reader starts in one hot page (SR-C15) | A free phase whose readers never meet is not explored; it reaches no join, so it adds little | Draw per input whether the hot page is used |
 | 46 | `shared_reads`: only valid reads of at least one byte inside the blob (SR-X4, SR-C9) [20] | Zero-length ranges, reads that end past the blob, offsets that overflow, and range lists that `read_ranges_into` rejects are never issued, so the paths that refuse them (`validate_read_ranges`, the bounds checks of `View::read_into`) are not reached under concurrent readers | Add these reads as non-baseline operations, judged by their documented results: a zero-length range that starts at or before the blob's end succeeds and counts as served (`Sealed::read_ranges_into`); a read or range that ends past the blob, a zero-length one that starts past it included, returns `BlobInsufficientLength`; an overflowing offset returns `OffsetOverflow` (`runtime/src/utils/buffer/paged/view.rs`, `View::read_into`); a range list returns the same two errors for the same cases (`runtime/src/utils/buffer/paged/mod.rs`, `validate_read_ranges`). Range lists whose ranges overlap stay out: the method documents a panic for them |
+| 47 | `iobuf_ops`: the tail record lives for one operation (IB-C5) | `advance_mut` past the readable bytes runs only right after `NewBufsMutInit`, with no write, read or other operation between | Model the initialized spare bytes of each chunk in the base operations, so the record survives them |
+| 48 | `iobuf_ops`: no planted fault in `runtime/src` (IB-C8) | The proof that a fault in `runtime/src/iobuf/` is found within a set time is not given | Write plant diffs in this spec, one per new class, each run in a disposable worktree as SR-V8 does |
+| 49 | `iobuf_ops`: the decoded `IoBuf` and the `Bytes` take are dropped (IB-C6) | Their effect on the sharing of the input and of the container is not explored | Model the encoded bytes as an external group and place the decoded buffer; place a `Bytes` take as an `IoBuf` from `Bytes` |
+| 50 | `iobuf_ops`: array lengths 0, 1, 4, 16 and 64, and comparisons with arrays of 4 bytes (IB-C7) | Other lengths of the `const N` impls are not run | Add lengths to `ArrayLen`; each length is one more instance of the generic code |
+| 51 | `iobuf_ops` runs on FuzzCorp only (IB-C3) | The fuzz jobs of `slow.yml` never run it, so a change to `runtime/src/iobuf/` is fuzzed by it only in the next FuzzCorp bundle | Move it to a default feature once the executions per second of IB-V11 fit the time of a `slow.yml` job (`.github/scripts/fuzz_targets.py` picks the targets whose features are on by default) |
+| 52 | `iobuf_ops`: a base operation in half of the draws (IB-C4) | Long runs of base operations, which `iobuf` draws in every position, are less likely | Draw the share per input from one more sampled field, as row 43 proposes for `shared_reads` |

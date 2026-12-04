@@ -1,5 +1,7 @@
 //! Shared input decoding and storage models for the runtime fuzz targets.
 
+pub mod iobuf;
+pub mod iobuf_ops;
 pub mod shared_reads;
 pub mod storage_faults;
 // `BlobModel::len` is the view length; the model has no emptiness query.
