@@ -127,13 +127,13 @@ runs:
         done <<< "$toolchains"
     - name: Install additional Rust toolchain
       if: inputs.additional-toolchain != ''
-      uses: dtolnay/rust-toolchain@f7ccc83f9ed1e5b9c81d8a67d7ad1a747e22a561
+      uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
       with:
         toolchain: ${{ steps.toolchains.outputs.additional-toolchain }}
         components: ${{ inputs.additional-components }}
         targets: ${{ inputs.additional-targets }}
     - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@f7ccc83f9ed1e5b9c81d8a67d7ad1a747e22a561
+      uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
       with:
         toolchain: ${{ steps.toolchains.outputs.toolchain }}
         components: ${{ inputs.components }}
