@@ -72,7 +72,7 @@ jobs:
         kache-r2-access-key-id: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}
         kache-r2-secret-access-key: ${{ secrets.SCCACHE_R2_SECRET_ACCESS_KEY }}
     - name: Install just
-      uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
+      uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
       with:
         tool: just@1.43.0
     - name: Test benchmarks
@@ -169,7 +169,7 @@ jobs:
       if: steps.cargo-fuzz-cache.outputs.cache-hit != 'true'
       run: cargo +"$NIGHTLY_VERSION" install cargo-fuzz --version ${{ env.FUZZ_VERSION }} --locked
     - name: Install just
-      uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
+      uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
       with:
         tool: just@1.43.0
     - name: Check native SIMD CPU features
@@ -230,9 +230,9 @@ jobs:
     - name: Install miri
       run: cargo miri setup
     - name: Install just & nextest
-      uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
+      uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
       with:
-        tool: just@1.43.0,cargo-nextest@0.9.133
+        tool: just@1.43.0,cargo-nextest@0.9.152
     - name: Run miri tests
       run: |
         just miri -p commonware-runtime -p commonware-utils -p commonware-p2p --partition slice:${{matrix.partition}}/12
@@ -279,9 +279,9 @@ jobs:
         kache-r2-access-key-id: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}
         kache-r2-secret-access-key: ${{ secrets.SCCACHE_R2_SECRET_ACCESS_KEY }}
     - name: Install just & nextest
-      uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
+      uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
       with:
-        tool: just@1.43.0,cargo-nextest@0.9.133
+        tool: just@1.43.0,cargo-nextest@0.9.152
     - name: Check conformance fixtures
       run: just check-conformance-fixtures
     - name: Build and archive conformance tests
@@ -319,9 +319,9 @@ jobs:
     - name: Configure swap
       uses: ./.github/actions/swap
     - name: Install nextest
-      uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
+      uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
       with:
-        tool: cargo-nextest@0.9.133
+        tool: cargo-nextest@0.9.152
     - name: Download conformance tests
       uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
       with:
