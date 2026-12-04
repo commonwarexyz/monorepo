@@ -11,22 +11,15 @@ image: "https://commonware.xyz/imgs/mac.png"
 katex: true
 ---
 
-The main apprehension in transitioning blockchain protocols to the post-quantum setting is the impact on performance due to larger signatures. NIST-standardized schemes such as ML-DSA are $>10\times$ larger than their elliptic-curve counterparts. We also do not have efficient threshold/aggregatable signatures. Concretely, this manifests in three places:
+<!-- we should also talk about how to deal with spam tx somewhere -->
 
-1. signatures exchanged during the consensus protocol between validators
-2. signatures on finalized blocks, affecting certificate sizes and light clients
-3. signatures by users on the transactions they send
+The NSA has advised an [<em>immediate</em>](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/) transition to post-quantum cryptography. For blockchains, the biggest hurdle is signature size: standardized schemes like ML-DSA are over $10\times$ larger than elliptic-curve signatures. 
+For a block of $B$ transactions among $n$ validators, each validator downloads $B$ user signatures and only $O(n)$ validator signatures, so **user transaction signatures** dominate bandwidth whenever $B \gg n$.
 
-The first two settings have received growing attention in recent years, with lattice-based threshold and multi-signatures and increasingly efficient post-quantum succinct arguments. The third setting has received much less attention, even though it impacts bandwidth requirements the most.
+In [our new paper](TODO-paper-link), we avoid user transaction signatures altogether and instead use PRFs for authentication. 
+Rather than attaching a single large signature that every validator must download and verify, a user shares a secret key with each validator and authenticates a transaction with **tags** as short as a few bits. Each validator receives and checks only *its own* tag, which is far shorter than a 2,420-byte ML-DSA-44 signature or even a full 16-byte MAC.
 
-In a modern consensus protocol, a proposer collects $B$ transactions into a block and disseminates it to all $n$ validators, who then exchange signed votes to finalize the block. For every block, each validator receives $B$ user signatures and $O(n)$ validator signatures. Thus validator signatures only account for an $n/(B+n)$ fraction of the signature bandwidth, which is negligible when $B \gg n$. On the surface, there appears to be very little flexibility beyond picking a smaller signature scheme or aggregating user signatures with succinct arguments. 
-
-In [our new paper](TODO-paper-link), we revisit message authentication codes (MACs) in the context of Byzantine consensus protocols to authenticate transactions without signatures. 
-
-Rather than attaching a single large signature that every validator must download and verify, a user shares a secret key with each validator and authenticates a transaction with **tags** as short as a few bits. Each validator only ever receives and checks *its own* tag, which is far shorter than a 2,420-byte ML-DSA-44 signature or even a full-length 16-byte MAC. We integrate this idea into Simplex at $n \ge 5f + 1$ with no additional rounds of communication.
-
-Better yet, this is not a compromise on performance. It remains competitive with elliptic curve signatures while providing post-quantum security. On a 50-validator Constantinople testnet, replacing Ed25519 transaction signatures with short MAC tags cuts validator CPU and outbound bandwidth per finalized transaction nearly in half (47% less CPU and 42% fewer bytes at peak throughput, and up to 51% / 48% at larger blocks), sustaining 217K TPS on 16-vCPU validators within 3.2% of Ed25519 -- and *outperforming* Ed25519 by up to `[TODO: +Z%]` on smaller 4-vCPU validators.
-<!-- last sentence need to be said better, will do so once we have the data -->
+Better yet, this is not a compromise on performance: it stays competitive with elliptic-curve signatures while providing post-quantum security. On a 50-validator Constantinople testnet, replacing Ed25519 with short MAC tags cuts validator CPU usage by 49% and outbound bandwidth by 42% at peak throughput (217K TPS, within 3.2% of Ed25519).
 
 ```{=html}
 <img src="/imgs/mac-auth-size.svg" style="display: block; width: 100%; height: auto; margin: 24px auto 6px;" alt="Two logarithmic plots over committee size n from 6 to 1,001 validators at 128-bit security and Q = 2^60. Left: per-validator authentication bytes per transaction, where ML-DSA-44 is 2,420 B, Falcon-512 is 666 B, Ed25519 is 64 B, full MAC is 16 B, short tags drop to 12 bits, and proposer-bound tags drop to 4 bits. Right: user upload bytes to the proposer, where full 128-bit MACs grow to 16 KB while short tags stay at 1,502 B and proposer-bound tags stay at 501 B.">
@@ -52,7 +45,7 @@ In our construction, users authenticate transactions using symmetric keys shared
 <script type="module" src="mac.loops.js"></script>
 ```
 
-**Setup and submissions.** Every user $u$ shares an independent secret key $K_{u,i}$ with each validator $p_i$. In practice, users and validators can publish long-lived public keys and derive $K_{u,i}$ via non-interactive key exchange (fetching the updated validator key list at epoch boundaries), or users can encrypt keys to new validators using public-key encryption in their first transaction of an epoch. To submit a transaction $\mathsf{tr}$ to a leader $p_k$, user $u$ computes a $t$-bit tag for each validator $p_i$:
+**Setup and submissions.** Every user $u$ shares an independent secret key $K_{u,i}$ with each validator $p_i$. In practice, users and validators can publish long-lived public keys and derive $K_{u,i}$ via a post-quantum non-interactive key exchange such as [Swoosh](https://eprint.iacr.org/2023/271) (fetching the updated validator key list at epoch boundaries), or users can establish keys with new validators using a key encapsulation mechanism such as [ML-KEM](https://csrc.nist.gov/pubs/fips/203/final) in their first transaction of an epoch. To submit a transaction $\mathsf{tr}$ to a leader $p_k$, user $u$ computes a $t$-bit tag for each validator $p_i$:
 
 $$
 \mathsf{tg}_i = \mathsf{Trunc}_t\big(\mathsf{PRF}(K_{u,i},\, \mathsf{tr})\big),
@@ -87,27 +80,36 @@ If instead we bind each tag to the intended proposer as $\mathsf{tg}_i = \mathsf
 
 ## Evaluation
 
-We implemented proposer-bound short tags in [Constantinople](https://github.com/commonwarexyz/constantinople) using X25519 for pairwise key agreement and keyed BLAKE3 for tags (21-bit tags at 50 validators, ~131 bytes total per transaction). Reports use the shorter of two encodings -- a list of rejected indices or a 1-bit-per-transaction bitmap -- so a report is 1 byte when all tags verify and at most 1 bit per transaction in the worst case. Unlike baseline Constantinople, where validators vote on erasure-coded block commitments before reconstructing the block, our modification waits for the full block before voting because each validator needs every transaction to check its MAC column and produce its report.
+We implemented proposer-bound short tags in [Constantinople](https://github.com/commonwarexyz/constantinople) using keyed BLAKE3 for tags (21-bit tags at 50 validators, ~131 bytes total per transaction). Reports use the shorter of two encodings -- a list of rejected indices or a 1-bit-per-transaction bitmap -- so a report is 1 byte when all tags verify and at most 1 bit per transaction in the worst case. Unlike baseline Constantinople, where validators vote on erasure-coded block commitments before reconstructing the block, our modification waits for the full block before voting because each validator needs every transaction to check its MAC column and produce its report.
 
-We benchmark baseline Constantinople (Ed25519 signatures) against our MAC implementation on fresh 50-validator clusters split evenly across `us-east-1` and `us-west-2` (25 each), running on AWS `c8a.4xlarge` (16 vCPUs, 32 GiB, 7.5 Gbps baseline network) and `m8a.xlarge` (4 vCPUs, 16 GiB, 1.875 Gbps baseline network) validators.
+We benchmark baseline Constantinople (Ed25519 signatures) against our MAC implementation on fresh 50-validator clusters split evenly across `us-east-1` and `us-west-2`, running on AWS `c8a.4xlarge` validators (16 vCPUs, 32 GiB).
 
-At peak throughput on 16-vCPU validators, neither build is CPU-bound. MACs reach 217K TPS (within 3.2% of Ed25519's 225K TPS) and add 5 ms per view -- the cost of waiting for full block reconstruction before voting -- while cutting validator CPU and outbound bandwidth nearly in half. `[TODO: one sentence on 4-vCPU peak throughput once complete.]`
+At peak throughput, neither build is CPU-bound. MACs reach 217K TPS (within 3.2% of Ed25519's 225K TPS) and add 5 ms per view -- the cost of waiting for full block reconstruction before voting -- while cutting validator CPU and outbound bandwidth nearly in half:
+
+```{=html}
+<style>
+  .mac-delta {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 3px;
+    font-size: 0.85em;
+    font-weight: 700;
+  }
+  .mac-delta-win { background: #e9f5ec; color: #0e8f3e; }
+  .mac-delta-flat { background: #eceef2; color: #555; font-weight: 400; }
+</style>
+```
 
 <div align="center">
 
-| Metric (50 validators, peak throughput) | 16 vCPUs: Ed25519 | 16 vCPUs: MACs | 4 vCPUs: Ed25519 | 4 vCPUs: MACs |
-|:--|:--:|:--:|:--:|:--:|
-| Finalized throughput (tps) | 224,709 | 217,473 (-3.2%) | `[TODO]` | `[TODO]` |
-| View latency (ms / view) | 153 | 158 (+3.3%) | `[TODO]` | `[TODO]` |
-| CPU / tx (µs / validator) | 13.5 | 7.2 (-47.0%) | `[TODO]` | `[TODO]` |
-| Outbound bytes / tx (all validators) | 22,209 | 12,859 (-42.1%) | `[TODO]` | `[TODO]` |
-| Avg validator CPU | 19.0% | 9.7% (-48.9%) | `[TODO]` | `[TODO]` |
+| Metric | Ed25519 | MACs | Change |
+|:--|--:|--:|--:|
+| Throughput (tps) | 224,709 | 217,473 | <span class="mac-delta mac-delta-flat">-3.2%</span> |
+| Latency (ms/view) | 153 | 158 | <span class="mac-delta mac-delta-flat">+3.3%</span> |
+| Outbound (Bytes/tx/val) | 444 | 257 | <span class="mac-delta mac-delta-win">-42.1%</span> |
+| Avg CPU | 19.0% | 9.7% | <span class="mac-delta mac-delta-win">-48.9%</span> |
 
 </div>
 
-> **[Figure 2 Sketch -- Benchmark chart placeholder]**
->
-> Once the 4-vCPU sweep finishes, either a two-panel curve plot over **block size (tx / block)** or a clean peak-throughput comparison bar chart (throughput, CPU/tx, and bytes/tx on 16-vCPU vs. 4-vCPU validators).
-
-**Tradeoffs.** Moving away from user signatures comes with a few clear costs. Transactions no longer carry per-tx public non-repudiation (authenticity rests on $2f + 1$ validator reports). Consensus requires $n \ge 5f + 1$ instead of $3f + 1$. Validators need the full block before checking tags, adding one round relative to DispersedSimplex. Finally, a sender's first transaction with a validator (or a cache miss) pays one key exchange -- roughly the cost of one signature verification. Even compared against Ed25519, however, symmetric tags cut validator cost, and in the post-quantum setting the bandwidth gap is orders of magnitude larger.
+**Tradeoffs.** Moving away from user signatures comes with a few clear costs. Transactions no longer carry per-tx public non-repudiation (authenticity rests on $2f + 1$ validator reports). Consensus requires $n \ge 5f + 1$ instead of $3f + 1$. Validators need the full block before checking tags, adding one round relative to DispersedSimplex. Finally, a sender's first transaction with a validator in an epoch (or a cache miss) pays the one-time cost of establishing a shared key. Even compared against Ed25519, however, symmetric tags cut validator cost, and in the post-quantum setting the bandwidth gap is orders of magnitude larger.
 
