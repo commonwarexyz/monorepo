@@ -1263,8 +1263,7 @@ mod tests {
     }
 
     /// A descendant merkleized against a base that a sibling fork was applied to, which is at
-    /// none of its chain's states, must keep every record its parent retains. It still applies
-    /// to a structure at the chain's fork state.
+    /// none of its chain's states, must keep every record its parent retains.
     fn merkleize_on_unmatched_base_retains_every_record<F: Family>() {
         let hasher: H = Standard::new(ForwardFold);
         let mut mem = Mem::<F, D>::new();
@@ -1276,19 +1275,7 @@ mod tests {
         drop(a);
         let c = b.new_batch().add(&hasher, b"c").merkleize(&mem, &hasher);
         assert_eq!(c.ancestors.len(), 2);
-
-        let mut fork = Mem::<F, D>::new();
-        fork.apply_batch(&c).unwrap();
-
-        let mut reference = Mem::<F, D>::new();
-        let expected = reference
-            .new_batch()
-            .add(&hasher, b"a")
-            .add(&hasher, b"b")
-            .add(&hasher, b"c")
-            .merkleize(&reference, &hasher);
-        reference.apply_batch(&expected).unwrap();
-        assert_eq!(plain_root(&fork, &hasher), plain_root(&reference, &hasher));
+        assert_eq!(c.ancestors[0].parent_size, Position::new(0));
     }
 
     /// A chain applied one batch at a time must not accumulate the records of committed

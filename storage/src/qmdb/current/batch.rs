@@ -2401,18 +2401,24 @@ mod tests {
 
     /// A batch must keep the grafted nodes of an unapplied ancestor that is dropped while the
     /// batch is merkleized, whether or not the batch hashes grafted leaves of its own.
-    #[test_traced]
-    fn test_merkleize_keeps_grafted_nodes_of_ancestor_dropped_meanwhile() {
+    fn merkleize_keeps_grafted_nodes_of_ancestor_dropped_meanwhile<F: Graftable>() {
         // Adding a key touches no grafted chunk. Rewriting a committed key does.
         for (keys, grafts) in [(1001..1002, false), (500..501, true)] {
             for direct in [false, true] {
-                let run = keys.clone();
+                let keys = keys.clone();
                 deterministic::Runner::default()
-                    .start(|ctx| dropped_grandparent::<mmr::Family>(ctx, run, grafts, direct));
-                let run = keys.clone();
-                deterministic::Runner::default()
-                    .start(|ctx| dropped_grandparent::<mmb::Family>(ctx, run, grafts, direct));
+                    .start(|ctx| dropped_grandparent::<F>(ctx, keys, grafts, direct));
             }
         }
+    }
+
+    #[test_traced]
+    fn test_merkleize_keeps_grafted_nodes_of_ancestor_dropped_meanwhile_mmr() {
+        merkleize_keeps_grafted_nodes_of_ancestor_dropped_meanwhile::<mmr::Family>();
+    }
+
+    #[test_traced]
+    fn test_merkleize_keeps_grafted_nodes_of_ancestor_dropped_meanwhile_mmb() {
+        merkleize_keeps_grafted_nodes_of_ancestor_dropped_meanwhile::<mmb::Family>();
     }
 }
