@@ -9,15 +9,16 @@
 //!   ------------------------   ---------------   ------------------------------------------
 //!   A  its Ed25519 key         127.0.0.1:9000    Legacy       Ed25519 key of A, SAKE V0, CUPS V0
 //!   B  its Ed25519 key         127.0.0.1:9001    Current      Ed25519 key of B, SAKE V1, CUPS V1
-//!   C  its Ed25519 key         127.0.0.1:9002    PostQuantum  ML-DSA-65 key of C
-//!   D  hash of its ML-DSA key  127.0.0.1:9003    PostQuantum  ML-DSA-65 key of D
+//!   C  its Ed25519 key         127.0.0.1:9002    PostQuantum  ML-DSA-65 key of C, SAKE V2, CUPS V1
+//!   D  hash of its ML-DSA key  127.0.0.1:9003    PostQuantum  ML-DSA-65 key of D, SAKE V2, CUPS V1
 //! ```
 //!
 //! A [Name] is 32 bytes that say nothing about how a peer authenticates. Every suite carries the
 //! key the peer must hold, and a peer is always verified under that key. A peer that began on
 //! Ed25519 is named by that key, so nothing it sends changes, and it keeps the name when it
 //! registers an ML-DSA key. A peer that never had an Ed25519 key is named by the hash of its
-//! ML-DSA key.
+//! ML-DSA key. A post-quantum suite never holds the key its peer is named by, so it runs SAKE V2,
+//! which commits both names.
 //!
 //! The dialer uses the suite its latest peer set registers for the peer it dials. The listener
 //! reads the dialer's name from the first frame, as it does today, and accepts any suite a peer
@@ -179,11 +180,11 @@ fn current_suite(key: ed25519::PublicKey) -> Suite {
     }
 }
 
-/// Returns the suite of a peer that holds the ML-DSA-65 `key`, with ML-KEM-768, SAKE V1, and
+/// Returns the suite of a peer that holds the ML-DSA-65 `key`, with ML-KEM-768, SAKE V2, and
 /// CUPS V1.
 fn post_quantum_suite(key: ml_dsa::PublicKey<MlDsa65>) -> Suite {
     cups::Suite {
-        handshake: multi::Suite::new(key, &MlKem768, Some(sake::Version::V1)),
+        handshake: multi::Suite::new(key, &MlKem768, Some(sake::Version::V2)),
         version: Some(cups::Version::V1),
     }
 }
@@ -378,7 +379,7 @@ fn rollout(
         handshake = handshake.with(signer, sake::X25519, sake::Version::V1);
     }
     if let Some(signer) = key {
-        handshake = handshake.with(signer, MlKem768, sake::Version::V1);
+        handshake = handshake.with(signer, MlKem768, sake::Version::V2);
     }
     Cups::new(handshake, cups::Version::V1)
 }
@@ -1084,7 +1085,7 @@ fn stock_peer_changes_key_and_keeps_name() {
                         kem: sake::X25519,
                         synchrony_bound: SYNCHRONY_BOUND,
                         max_handshake_age: MAX_HANDSHAKE_AGE,
-                        version: sake::Version::V1,
+                        version: sake::Version::V2,
                     },
                     cups::Version::V1,
                 ),

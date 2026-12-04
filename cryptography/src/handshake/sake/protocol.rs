@@ -23,6 +23,9 @@ pub enum Version {
     V0,
     /// Commits both identities before every signature and uses injective transcript framing.
     V1,
+    /// Commits what [Version::V1] commits and, before it, the [Names] of both peers. A handshake
+    /// then completes only between peers that agree on who dialed whom by name.
+    V2,
 }
 
 impl From<Version> for Mode {
@@ -30,6 +33,7 @@ impl From<Version> for Mode {
         match version {
             Version::V0 => mode!(0),
             Version::V1 => mode!(1),
+            Version::V2 => mode!(2),
         }
     }
 }
@@ -42,7 +46,7 @@ impl Version {
     const fn namespace(self) -> &'static [u8] {
         match self {
             Self::V0 => b"_COMMONWARE_CRYPTOGRAPHY_HANDSHAKE",
-            Self::V1 => b"_COMMONWARE_CRYPTOGRAPHY_SAKE",
+            Self::V1 | Self::V2 => b"_COMMONWARE_CRYPTOGRAPHY_SAKE",
         }
     }
 
@@ -54,7 +58,7 @@ impl Version {
     const fn transcript(self) -> transcript::Version {
         match self {
             Self::V0 => transcript::Version::V0,
-            Self::V1 => transcript::Version::V1,
+            Self::V1 | Self::V2 => transcript::Version::V1,
         }
     }
 
@@ -62,7 +66,50 @@ impl Version {
     const fn binds_identity_before_syn(self) -> bool {
         match self {
             Self::V0 => false,
-            Self::V1 => true,
+            Self::V1 | Self::V2 => true,
+        }
+    }
+
+    /// Returns whether the [Names] of both peers are committed.
+    const fn binds_names(self) -> bool {
+        match self {
+            Self::V0 | Self::V1 => false,
+            Self::V2 => true,
+        }
+    }
+}
+
+/// The names the dialer and the listener of one handshake go by.
+///
+/// A name is the bytes a caller dials, looks up, or files a peer under. It need not be the key
+/// the peer signs with. [Version::V2] commits both names, and earlier versions ignore them.
+///
+/// Each peer builds the pair from its own point of view, and the two must match:
+///
+/// ```text
+///   dialer      Names::dialing(its own name, the name it dials)
+///   listener    Names::listening(its own name, the name the dialer claims)
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct Names<'a> {
+    dialer: &'a [u8],
+    listener: &'a [u8],
+}
+
+impl<'a> Names<'a> {
+    /// Returns the names of a handshake that `local` dials to `peer`.
+    pub const fn dialing(local: &'a [u8], peer: &'a [u8]) -> Self {
+        Self {
+            dialer: local,
+            listener: peer,
+        }
+    }
+
+    /// Returns the names of a handshake that `local` accepts from `peer`.
+    pub const fn listening(local: &'a [u8], peer: &'a [u8]) -> Self {
+        Self {
+            dialer: peer,
+            listener: local,
         }
     }
 }
@@ -210,8 +257,8 @@ pub struct ListenState {
     transcript: Transcript,
 }
 
-/// Inputs that start a dialer or listener: the namespace, timing bounds, identities, and
-/// [Version]. `K` is the KEM both peers run.
+/// Inputs that start a dialer or listener: the namespace, timing bounds, identities, [Version],
+/// and [Names]. `K` is the KEM both peers run.
 pub struct Context<S, P, K: Kem = X25519> {
     kem: PhantomData<fn() -> K>,
     version: Version,
@@ -224,8 +271,8 @@ pub struct Context<S, P, K: Kem = X25519> {
 
 impl<S, P, K: Kem> Context<S, P, K> {
     /// Creates a context from the application namespace, the local time, the accepted range of
-    /// peer timestamps (both in milliseconds), the local signer, the expected peer identity, and
-    /// the [Version].
+    /// peer timestamps (both in milliseconds), the local signer, the expected peer identity, the
+    /// [Version], and the [Names] of both peers.
     pub fn new(
         namespace: &[u8],
         current_time_ms: u64,
@@ -233,11 +280,15 @@ impl<S, P, K: Kem> Context<S, P, K> {
         my_identity: S,
         peer_identity: P,
         version: Version,
+        names: Names<'_>,
     ) -> Self {
         let mut transcript =
             Transcript::new(namespace, version.transcript()).fork(version.namespace());
         if let Some(modes) = modes![version] {
             transcript.commit(modes.encode());
+        }
+        if version.binds_names() {
+            transcript.commit(names.dialer).commit(names.listener);
         }
         Self {
             kem: PhantomData,
@@ -440,7 +491,10 @@ mod test {
     use rstest::rstest;
     use sha2::{Digest, Sha256};
 
-    const VERSIONS: [Version; 2] = [Version::V0, Version::V1];
+    const VERSIONS: [Version; 3] = [Version::V0, Version::V1, Version::V2];
+
+    /// Names both peers of a test handshake supply unless the test is about names.
+    const NAMES: Names<'static> = Names::dialing(b"dialer", b"listener");
 
     fn test_encode_roundtrip<T: Codec<Cfg = ()> + PartialEq>(value: &T) {
         assert!(value == &<T as DecodeExt<_>>::decode(value.encode()).unwrap());
@@ -540,6 +594,7 @@ mod test {
                 dialer,
                 listener.public_key(),
                 Version::V1,
+                NAMES,
             ),
         );
         assert!(Syn::<Signature, Tagged>::decode(syn.encode()).is_err());
@@ -566,6 +621,7 @@ mod test {
                     dialer_crypto.clone(),
                     listener_crypto.public_key(),
                     version,
+                    NAMES,
                 ),
             );
             test_encode_roundtrip(&msg1);
@@ -578,6 +634,7 @@ mod test {
                     listener_crypto,
                     dialer_crypto.public_key(),
                     version,
+                    NAMES,
                 ),
                 msg1,
             )?;
@@ -611,6 +668,7 @@ mod test {
                         dialer_crypto.clone(),
                         listener_crypto.public_key(),
                         version,
+                        NAMES,
                     ),
                 );
                 let (l_state, msg2) = listen_start(
@@ -622,6 +680,7 @@ mod test {
                         listener_crypto.clone(),
                         dialer_crypto.public_key(),
                         version,
+                        NAMES,
                     ),
                     msg1,
                 )
@@ -667,6 +726,7 @@ mod test {
                     dialer_crypto.clone(),
                     listener_crypto.public_key(),
                     version,
+                    NAMES,
                 ),
             );
 
@@ -679,6 +739,7 @@ mod test {
                     listener_crypto,
                     dialer_crypto.public_key(),
                     version,
+                    NAMES,
                 ),
                 msg1,
             );
@@ -692,9 +753,13 @@ mod test {
     #[case(X25519)]
     #[case(Tagged)]
     fn test_mismatched_version_fails<K: Kem>(#[case] _kem: K) {
-        for (dialer_version, listener_version) in
-            [(Version::V0, Version::V1), (Version::V1, Version::V0)]
-        {
+        let pairs = VERSIONS.into_iter().flat_map(|dialer| {
+            VERSIONS
+                .into_iter()
+                .filter(move |listener| *listener != dialer)
+                .map(move |listener| (dialer, listener))
+        });
+        for (dialer_version, listener_version) in pairs {
             let mut rng = test_rng();
             let dialer_crypto = PrivateKey::random(&mut rng);
             let listener_crypto = PrivateKey::random(&mut rng);
@@ -708,6 +773,7 @@ mod test {
                     dialer_crypto.clone(),
                     listener_crypto.public_key(),
                     dialer_version,
+                    NAMES,
                 ),
             );
 
@@ -720,12 +786,130 @@ mod test {
                     listener_crypto,
                     dialer_crypto.public_key(),
                     listener_version,
+                    NAMES,
                 ),
                 msg1,
             );
 
             assert!(matches!(result, Err(Error::InvalidSignature)));
         }
+    }
+
+    /// Runs a handshake in which the dialer and the listener each supply their own view of the
+    /// names as (dialer name, listener name). Returns every message and the summary of the
+    /// transcript both peers hold.
+    fn exchange(
+        version: Version,
+        dialer: (&str, &str),
+        listener: (&str, &str),
+    ) -> Result<(Vec<u8>, Summary), Error> {
+        let mut rng = test_rng();
+        let dialer_crypto = PrivateKey::random(&mut rng);
+        let listener_crypto = PrivateKey::random(&mut rng);
+        let (d_state, syn) = dial_start(
+            &mut rng,
+            Context::<_, _, X25519>::new(
+                b"test_namespace",
+                0,
+                0..1,
+                dialer_crypto.clone(),
+                listener_crypto.public_key(),
+                version,
+                Names::dialing(dialer.0.as_bytes(), dialer.1.as_bytes()),
+            ),
+        );
+        let mut messages = syn.encode().to_vec();
+        let (l_state, syn_ack) = listen_start(
+            &mut rng,
+            Context::<_, _, X25519>::new(
+                b"test_namespace",
+                0,
+                0..1,
+                listener_crypto,
+                dialer_crypto.public_key(),
+                version,
+                Names::listening(listener.1.as_bytes(), listener.0.as_bytes()),
+            ),
+            syn,
+        )?;
+        messages.extend(syn_ack.encode());
+        let (ack, dialed) = dial_end(d_state, syn_ack)?;
+        messages.extend(ack.encode());
+        let listened = listen_end(l_state, ack)?;
+        assert_eq!(dialed.summarize(), listened.summarize());
+        Ok((messages, dialed.summarize()))
+    }
+
+    /// Checks that V2 completes only between peers that supply the same names in the same roles.
+    /// Any disagreement fails a signature check.
+    #[rstest]
+    #[case::same(("d", "l"), ("d", "l"), true)]
+    #[case::empty(("", ""), ("", ""), true)]
+    #[case::other_listener(("d", "l"), ("d", "x"), false)]
+    #[case::other_dialer(("d", "l"), ("x", "l"), false)]
+    #[case::swapped(("d", "l"), ("l", "d"), false)]
+    #[case::shifted(("ab", "c"), ("a", "bc"), false)]
+    fn test_v2_binds_names(
+        #[case] dialer: (&str, &str),
+        #[case] listener: (&str, &str),
+        #[case] completes: bool,
+    ) {
+        let result = exchange(Version::V2, dialer, listener);
+        if completes {
+            assert!(result.is_ok());
+        } else {
+            assert!(matches!(result, Err(Error::InvalidSignature)));
+        }
+    }
+
+    /// Checks that V0 and V1 produce the same messages and transcript whatever names the peers
+    /// supply, and that V2 does not.
+    #[test]
+    fn test_only_v2_depends_on_names() {
+        for version in VERSIONS {
+            let one = exchange(version, ("d", "l"), ("d", "l")).unwrap();
+            let other = match version {
+                Version::V0 | Version::V1 => exchange(version, ("a", "b"), ("c", "e")),
+                Version::V2 => exchange(version, ("a", "b"), ("a", "b")),
+            }
+            .unwrap();
+            assert_eq!(one == other, version != Version::V2, "{version:?}");
+        }
+    }
+
+    /// Checks that a V2 [Syn] with empty names does not pass as a V1 [Syn].
+    #[test]
+    fn test_v2_with_empty_names_is_not_v1() {
+        let mut rng = test_rng();
+        let dialer_crypto = PrivateKey::random(&mut rng);
+        let listener_crypto = PrivateKey::random(&mut rng);
+        let empty = Names::dialing(b"", b"");
+        let (_, syn) = dial_start(
+            &mut rng,
+            Context::<_, _, X25519>::new(
+                b"test_namespace",
+                0,
+                0..1,
+                dialer_crypto.clone(),
+                listener_crypto.public_key(),
+                Version::V2,
+                empty,
+            ),
+        );
+        let result = listen_start(
+            &mut rng,
+            Context::<_, _, X25519>::new(
+                b"test_namespace",
+                0,
+                0..1,
+                listener_crypto,
+                dialer_crypto.public_key(),
+                Version::V1,
+                empty,
+            ),
+            syn,
+        );
+        assert!(matches!(result, Err(Error::InvalidSignature)));
     }
 
     /// Rejects a [Syn] when the listener expects a different dialer identity.
@@ -748,6 +932,7 @@ mod test {
                     dialer_crypto,
                     listener_crypto.public_key(),
                     version,
+                    NAMES,
                 ),
             );
 
@@ -760,6 +945,7 @@ mod test {
                     listener_crypto,
                     impostor_crypto.public_key(),
                     version,
+                    NAMES,
                 ),
                 msg1,
             );
@@ -769,7 +955,8 @@ mod test {
     }
 
     /// Reconstructs the transcript a listener verifies a [Syn] against, with the dialer identity
-    /// included or omitted before the encapsulation key.
+    /// included or omitted before the encapsulation key. Under V2 it commits the names of [NAMES]
+    /// packet by packet, dialer first.
     fn syn_transcript<P: PublicKey, K: Kem>(
         version: Version,
         syn: &Syn<P::Signature, K>,
@@ -778,8 +965,17 @@ mod test {
     ) -> Transcript {
         let mut transcript =
             Transcript::new(b"test_namespace", version.transcript()).fork(version.namespace());
-        if version == Version::V1 {
-            transcript.commit(&[1][..]);
+        match version {
+            Version::V0 => {}
+            Version::V1 => {
+                transcript.commit(&[1][..]);
+            }
+            Version::V2 => {
+                transcript
+                    .commit(&[2][..])
+                    .commit(&b"dialer"[..])
+                    .commit(&b"listener"[..]);
+            }
         }
         transcript
             .commit(syn.time_ms.encode())
@@ -791,11 +987,16 @@ mod test {
         transcript
     }
 
-    /// Checks that a V1 [Syn] signature covers the dialer identity and that a V0 [Syn] signature
-    /// omits it.
+    /// Checks that a V1 or V2 [Syn] signature covers the dialer identity and that a V0 [Syn]
+    /// signature omits it. The V2 signature also covers both names, in the order the
+    /// reconstruction commits them.
     #[test]
     fn test_syn_signature_dialer_identity() {
-        for (version, covers) in [(Version::V0, false), (Version::V1, true)] {
+        for (version, covers) in [
+            (Version::V0, false),
+            (Version::V1, true),
+            (Version::V2, true),
+        ] {
             let mut rng = test_rng();
             let dialer_crypto = PrivateKey::random(&mut rng);
             let listener_crypto = PrivateKey::random(&mut rng);
@@ -811,6 +1012,7 @@ mod test {
                     dialer_crypto,
                     listener.clone(),
                     version,
+                    NAMES,
                 ),
             );
 
@@ -841,6 +1043,7 @@ mod test {
                     dialer.clone(),
                     listener.public_key(),
                     version,
+                    NAMES,
                 ),
             );
 
@@ -865,6 +1068,7 @@ mod test {
                     listener.clone(),
                     dialer.public_key(),
                     version,
+                    NAMES,
                 ),
                 syn,
             )
@@ -913,7 +1117,7 @@ mod test {
     /// Some signature schemes let anyone derive a second public key under which an existing
     /// signature verifies. Under V0 the [Syn] signature does not cover the dialer identity, so a
     /// dialer that signs with its own key can complete the handshake while claiming the derived
-    /// key. V1 commits the dialer identity before signing, so the claim fails verification.
+    /// key. V1 and V2 commit the dialer identity before signing, so the claim fails verification.
     #[test]
     fn test_v1_rejects_derived_identity() {
         for version in VERSIONS {
@@ -931,6 +1135,7 @@ mod test {
                     dialer.clone(),
                     listener.public_key(),
                     version,
+                    NAMES,
                 ),
             );
 
@@ -959,13 +1164,14 @@ mod test {
                     listener,
                     derived,
                     version,
+                    NAMES,
                 ),
                 syn,
             );
 
-            // V1 fails the [Syn] signature check because the signature covers the real dialer
-            // identity.
-            if version == Version::V1 {
+            // V1 and V2 fail the [Syn] signature check because the signature covers the real
+            // dialer identity.
+            if version.binds_identity_before_syn() {
                 assert!(matches!(result, Err(Error::InvalidSignature)));
                 continue;
             }
