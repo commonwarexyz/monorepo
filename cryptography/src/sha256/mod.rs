@@ -26,6 +26,8 @@
 //! ```
 
 use crate::Hasher;
+#[cfg(target_arch = "x86_64")]
+use crate::StridedLayout;
 #[cfg(not(feature = "std"))]
 use alloc::vec;
 #[cfg(all(not(feature = "std"), target_arch = "x86_64"))]
@@ -227,6 +229,22 @@ impl Hasher for Sha256 {
             1
         };
         crate::hash_batches(messages, lanes, strategy, hash_batch)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn strided_layout(len: usize) -> Option<StridedLayout> {
+        simd::strided_layout(len)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn hash_strided(buffer: &mut [u8], stride: usize, len: usize, out: &mut [Self::Digest]) {
+        crate::check_strided(buffer.len(), stride, len, out.len());
+        let wide = simd::hash_strided(buffer, stride, len, out);
+        for (i, digest) in out.iter_mut().enumerate().skip(wide) {
+            let start = i * stride;
+            *digest = Self::hash(&[&buffer[start..start + len]]);
+        }
     }
 
     #[inline]
@@ -708,6 +726,133 @@ mod tests {
             }
             check_hash_many(&[&backing[1..130]; 16], strategy);
         });
+    }
+
+    /// Whether this build runs the AVX-512 kernel on this CPU.
+    #[cfg(target_arch = "x86_64")]
+    fn x16_enabled() -> bool {
+        let enabled = cfg!(all(
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "avx512vl",
+        ));
+        let detected = cfg!(feature = "std")
+            && std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512vl");
+        enabled || detected
+    }
+
+    /// Fill `buffer` with bytes that differ by `seed` and by position, so stale
+    /// scratch and misplaced lanes change some digest.
+    fn fill(buffer: &mut [u8], seed: u8) {
+        for (i, byte) in buffer.iter_mut().enumerate() {
+            *byte = (i as u8).wrapping_mul(31).wrapping_add(seed) ^ (i >> 8) as u8;
+        }
+    }
+
+    /// Check [Sha256::hash_strided] on `count` slots of `stride` bytes against
+    /// hashing each `len`-byte message alone, and return how many messages the
+    /// AVX-512 kernel takes. Only the kernel writes padding into the scratch, so
+    /// those are the leading slots that end up holding it.
+    fn check_hash_strided(buffer: &mut Vec<u8>, count: usize, stride: usize, len: usize) -> usize {
+        buffer.clear();
+        buffer.resize(count * stride, 0xa5);
+        for i in 0..count {
+            fill(&mut buffer[i * stride..i * stride + len], i as u8);
+        }
+        let messages: Vec<Vec<u8>> = (0..count)
+            .map(|i| buffer[i * stride..i * stride + len].to_vec())
+            .collect();
+
+        // Every digest matches hashing its message alone, and messages are unchanged.
+        let mut out = vec![Digest([0; DIGEST_LENGTH]); count];
+        Sha256::hash_strided(buffer, stride, len, &mut out);
+        for (i, message) in messages.iter().enumerate() {
+            let context = format!("count={count} stride={stride} len={len} message={i}");
+            assert_eq!(out[i], stream(&[message.as_slice()]), "{context}");
+            assert_eq!(&buffer[i * stride..i * stride + len], message, "{context}");
+        }
+
+        let padded = (len + 9).div_ceil(BLOCK_LENGTH) * BLOCK_LENGTH;
+        let mut padding = vec![0u8; padded - len];
+        padding[0] = 0x80;
+        let bits = padding.len() - 8;
+        padding[bits..].copy_from_slice(&(len as u64 * 8).to_be_bytes());
+        let kernel: Vec<bool> = (0..count)
+            .map(|i| {
+                stride >= padded && buffer[i * stride + len..i * stride + padded] == padding[..]
+            })
+            .collect();
+        let wide = kernel.iter().take_while(|&&kernel| kernel).count();
+        assert!(
+            kernel[wide..].iter().all(|&kernel| !kernel),
+            "count={count} stride={stride} len={len}"
+        );
+        wide
+    }
+
+    /// [Sha256::hash_strided] matches hashing each message alone across the
+    /// padding and block boundaries, partial and whole groups of 16, and
+    /// strides with and without room for the padding. Where the kernel is
+    /// available, strides with room take it for every whole group and for a
+    /// last group of at least its minimum size, and others take none.
+    #[test]
+    fn test_hash_strided_matches_individual_hashes() {
+        #[cfg(target_arch = "x86_64")]
+        let minimum = simd::minimum_x16_batch_len();
+        #[cfg(not(target_arch = "x86_64"))]
+        let minimum: Option<usize> = None;
+
+        let mut buffer = Vec::new();
+        for len in [
+            0, 1, 40, 55, 56, 63, 64, 72, 105, 111, 112, 119, 120, 128, 183, 184, 200, 300,
+        ] {
+            let layout = Sha256::strided_layout(len);
+            #[cfg(target_arch = "x86_64")]
+            assert_eq!(layout.is_some(), x16_enabled(), "len={len}");
+            let padded = (len + 9).div_ceil(BLOCK_LENGTH) * BLOCK_LENGTH;
+            if let Some(layout) = layout {
+                assert_eq!(layout.stride, padded);
+                assert_eq!(layout.width.get(), 16);
+            }
+
+            let mut strides = vec![len, len + 1, padded - 1, padded, padded + 3, 256];
+            strides.retain(|&stride| stride >= len);
+            for stride in strides {
+                for count in [0, 1, 2, 6, 7, 15, 16, 17, 22, 23, 31, 32, 33] {
+                    let wide = check_hash_strided(&mut buffer, count, stride, len);
+                    let fits = layout.is_some_and(|layout| stride >= layout.stride);
+                    let expected = match minimum {
+                        Some(minimum) if fits => {
+                            let last = count % 16;
+                            count - last + if last >= minimum { last } else { 0 }
+                        }
+                        _ => 0,
+                    };
+                    assert_eq!(wide, expected, "count={count} stride={stride} len={len}");
+                }
+            }
+        }
+
+        // A message whose padded length, or whose group's size, exceeds `isize::MAX` has no
+        // layout.
+        assert_eq!(Sha256::strided_layout(usize::MAX - 8), None);
+        assert_eq!(Sha256::strided_layout(isize::MAX as usize / 16), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds stride")]
+    fn test_hash_strided_rejects_short_stride() {
+        let mut buffer = [0u8; 64];
+        Sha256::hash_strided(&mut buffer, 32, 33, &mut [Digest([0; DIGEST_LENGTH]); 2]);
+    }
+
+    #[test]
+    #[should_panic(expected = "does not hold")]
+    fn test_hash_strided_rejects_mismatched_buffer() {
+        let mut buffer = [0u8; 65];
+        Sha256::hash_strided(&mut buffer, 32, 32, &mut [Digest([0; DIGEST_LENGTH]); 2]);
     }
 
     #[test]

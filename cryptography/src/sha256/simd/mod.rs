@@ -22,9 +22,18 @@
 //! bytes, one block each).
 //!
 //! AVX-512 hashes batches of 16 equal-length contiguous messages in independent
-//! SIMD lanes, producing the ordinary SHA-256 digest of each message.
+//! SIMD lanes, producing the ordinary SHA-256 digest of each message. It also
+//! hashes groups of up to 16 equal-length messages that the caller wrote in
+//! place with room for their padding, which it writes into that room and
+//! compresses with no copy.
 
+#[cfg(target_arch = "x86_64")]
+use super::BLOCK_LENGTH;
 use super::{DIGEST_LENGTH, Digest};
+#[cfg(target_arch = "x86_64")]
+use crate::StridedLayout;
+#[cfg(target_arch = "x86_64")]
+use core::num::NonZeroUsize;
 
 #[cfg(all(target_arch = "aarch64", any(target_feature = "sha2", feature = "std")))]
 mod aarch64;
@@ -185,6 +194,118 @@ pub(super) fn hash_x16(messages: [&[u8]; X16_LANES]) -> Option<[Digest; X16_LANE
             Some(digests)
         } else {
             None
+        }
+    }
+}
+
+/// The length of a `len`-byte message once SHA-256 pads it: the message, a
+/// 0x80 byte, and its length in bits as a big-endian `u64`, rounded up to whole
+/// blocks. `None` if that length is not representable.
+#[cfg(target_arch = "x86_64")]
+fn padded_len(len: usize) -> Option<usize> {
+    len.checked_add(9)?
+        .div_ceil(BLOCK_LENGTH)
+        .checked_mul(BLOCK_LENGTH)
+}
+
+/// The layout in which [hash_strided] hashes `len`-byte messages with the
+/// AVX-512 kernel, or `None` when it hashes them one at a time.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(super) fn strided_layout(len: usize) -> Option<StridedLayout> {
+    if !supports_hash_x16() {
+        return None;
+    }
+    let stride = padded_len(len)?;
+    stride
+        .checked_mul(X16_LANES)
+        .filter(|&size| size <= isize::MAX as usize)?;
+    Some(StridedLayout {
+        stride,
+        width: NonZeroUsize::new(X16_LANES).expect("lane count is nonzero"),
+    })
+}
+
+/// Hash the messages from the start of `buffer` with the AVX-512 kernel, 16
+/// slots at a time, and return how many messages it hashed. Message `i` is the
+/// first `len` bytes of the `stride`-byte slot `i`, and its digest goes to
+/// `out[i]`. A last group of fewer than 16 messages takes the kernel only if
+/// it holds at least [minimum_x16_batch_len] of them.
+///
+/// The padding of each message is written into its slot after it, ending
+/// with the message's length in bits as a big-endian `u64`:
+///
+/// ```text
+///   |<--------- padded_len(len) ---------->|
+///   +---------+------+--------+------------+--------+
+///   | message | 0x80 | 0x00.. | bit length | unused |
+///   +---------+------+--------+------------+--------+
+///   |<------------------ stride ------------------->|
+/// ```
+///
+/// Hashes nothing when the kernel is unavailable or `stride` leaves no room
+/// for the padding. The caller must have checked that `buffer` holds exactly
+/// `out.len()` slots and `len <= stride`.
+#[cfg(target_arch = "x86_64")]
+pub(super) fn hash_strided(
+    buffer: &mut [u8],
+    stride: usize,
+    len: usize,
+    out: &mut [Digest],
+) -> usize {
+    let Some(minimum) = minimum_x16_batch_len() else {
+        return 0;
+    };
+    let Some(padded) = padded_len(len).filter(|&padded| padded <= stride) else {
+        return 0;
+    };
+
+    cfg_if::cfg_if! {
+        if #[cfg(any(
+            feature = "std",
+            all(
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "avx512vl",
+            ),
+        ))] {
+            let bit_len = (len as u64).wrapping_mul(8).to_be_bytes();
+            let mut hashed = 0;
+            for digests in out.chunks_mut(X16_LANES) {
+                let count = digests.len();
+                if count < minimum {
+                    break;
+                }
+                let slots = &mut buffer[hashed * stride..(hashed + count) * stride];
+                for slot in slots.chunks_exact_mut(stride) {
+                    slot[len] = 0x80;
+                    slot[len + 1..padded - 8].fill(0);
+                    slot[padded - 8..padded].copy_from_slice(&bit_len);
+                }
+
+                // Spare lanes repeat the first slot, and only active lanes contribute output.
+                let messages: [&[u8]; X16_LANES] = core::array::from_fn(|lane| {
+                    let start = if lane < count { lane * stride } else { 0 };
+                    &slots[start..start + padded]
+                });
+                if let Ok(digests) = <&mut [Digest; X16_LANES]>::try_from(&mut *digests) {
+                    // SAFETY: `minimum_x16_batch_len` established every
+                    // required target feature.
+                    unsafe { x86_64::hash_x16_padded(messages, digests) };
+                } else {
+                    let mut lanes = [Digest([0; DIGEST_LENGTH]); X16_LANES];
+
+                    // SAFETY: `minimum_x16_batch_len` established every
+                    // required target feature.
+                    unsafe { x86_64::hash_x16_padded(messages, &mut lanes) };
+                    digests.copy_from_slice(&lanes[..count]);
+                }
+                hashed += count;
+            }
+            hashed
+        } else {
+            let _ = (buffer, out, padded, minimum);
+            0
         }
     }
 }
