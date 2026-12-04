@@ -84,35 +84,43 @@ where
     ///
     /// A successful completion stays recorded until the next full journal sync.
     async fn wait_for_sync(&self) -> Result<(), RError> {
-        let Some(pending) = self.pending_sync.clone() else {
+        let Some(pending) = &self.pending_sync else {
             return Ok(());
         };
-        pending.await
-    }
-
-    /// Binary search for the first retained position whose entry commits at least `size`
-    /// leaves, or the end of the journal if none does, with that position's entry if any.
-    async fn first_at_or_above(
-        &self,
-        size: Location<F>,
-    ) -> Result<(u64, Option<StoredWitness<F, D>>), Error<F>> {
-        let bounds = self.journal.bounds();
-        let (mut lo, mut hi) = (bounds.start, bounds.end);
-        let mut found = None;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let witness = self.journal.read(mid).await?;
-            if witness.size < size {
-                // The entry at `mid` is below `size`, so the answer is after it.
-                lo = mid + 1;
-            } else {
-                // The entry at `mid` qualifies, so the answer is `mid` or before it.
-                hi = mid;
-                found = Some(witness);
-            }
+        if let Some(result) = pending.peek() {
+            return result.clone();
         }
-        Ok((lo, found))
+        pending.clone().await
     }
+}
+
+/// Binary search `journal` for the first retained position whose entry commits at least `size`
+/// leaves, or the end of the journal if none does, with that position's entry if any.
+async fn first_at_or_above<F, D, C>(
+    journal: &C,
+    size: Location<F>,
+) -> Result<(u64, Option<StoredWitness<F, D>>), Error<F>>
+where
+    F: Family,
+    D: Digest,
+    C: Contiguous<Item = StoredWitness<F, D>>,
+{
+    let bounds = journal.bounds();
+    let (mut lo, mut hi) = (bounds.start, bounds.end);
+    let mut found = None;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let witness = journal.read(mid).await?;
+        if witness.size < size {
+            // The entry at `mid` is below `size`, so the answer is after it.
+            lo = mid + 1;
+        } else {
+            // The entry at `mid` qualifies, so the answer is `mid` or before it.
+            hi = mid;
+            found = Some(witness);
+        }
+    }
+    Ok((lo, found))
 }
 
 /// The partition a pending compact-sync import will replace.
@@ -438,7 +446,7 @@ where
 
         debug_assert_eq!(self.tip.size(), self.merkle.leaves());
         self.merkle.apply_batch(&batch.merkle_batch)?;
-        // Only a [`Self::to_batch`] snapshot has no operations, and it leaves the Merkle
+        // Only a [`Self::to_batch`] view has no operations, and it leaves the Merkle
         // unchanged. Any other batch ends with its commit.
         debug_assert_eq!(
             batch.operations.is_empty(),
@@ -558,7 +566,7 @@ where
         let bounds = open.journal.bounds();
         debug_assert!(!bounds.is_empty(), "an open journal holds the tip");
         // Clamp below the tip so the journal never empties: the tip is the current state.
-        let (pos, _) = open.first_at_or_above(prune_loc).await?;
+        let (pos, _) = first_at_or_above(&open.journal, prune_loc).await?;
         let pos = pos.min(bounds.end - 1);
         (open.journal, _) = open.journal.prune(pos).await?;
         self.storage = Storage::Open(open.sync().await?);
@@ -580,78 +588,112 @@ where
         Ok(())
     }
 
-    /// Serve `request` from a committed state the witness journal retains.
+    /// Capture an owned immutable [`Snapshot`] of the db's latest applied state, which may not be
+    /// durable yet.
     ///
-    /// Each retained witness holds exactly its commit operation and the pinned nodes one operation
-    /// below it. A request at a size with no retained witness, or for any other operation, is
-    /// refused with the same errors a pruned operation log reports.
-    #[tracing::instrument(
-        name = "qmdb.sync.serve",
-        level = "info",
-        skip_all,
-        fields(
-            size = *request.size(),
-            start = *request.start(),
-            max_ops = request.max_ops().get(),
-        ),
-    )]
-    async fn compact_state(
-        &self,
-        request: Request<F>,
-    ) -> Result<Response<F, O, H::Digest>, Error<F>> {
-        if request.size() > self.tip.size() || request.size() == 0 {
-            return Err(merkle::Error::RangeOutOfBounds(request.size()).into());
-        }
-        if request.start() >= request.size() {
-            return Err(merkle::Error::RangeOutOfBounds(request.start()).into());
-        }
-        if request.start() < request.size() - 1 {
-            return Err(crate::journal::Error::ItemPruned(*request.start()).into());
-        }
-
-        // After the checks above, `start` is the request's last commit location. The witness's
-        // pinned nodes are the pinned nodes for this request.
-        let retained;
-        let verified = if request.size() == self.tip.size() {
-            &self.tip
-        } else {
-            retained = self.retained(request.size()).await?;
-            &retained
+    /// Capture writes to the witness journal's blobs and keeps them open, as
+    /// [`Snapshottable::snapshot`](crate::journal::contiguous::Snapshottable::snapshot) describes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the capture fails, which consumes the db.
+    #[commonware_macros::stability(ALPHA)]
+    pub async fn snapshot(mut self) -> Result<(Self, Snapshot<F, E, O, H, S>), Error<F>> {
+        let journal = match self.storage {
+            Storage::Open(mut open) => {
+                let reader;
+                (open.journal, reader) = open.journal.snapshot().await?;
+                self.storage = Storage::Open(open);
+                Some(reader)
+            }
+            replacing @ Storage::Replacing(_) => {
+                self.storage = replacing;
+                None
+            }
         };
-        let op = verified.witness.commit.clone();
-        let proof = verified.proof.clone();
-        Ok(match request {
-            Request::Operations { .. } => Response::Operations {
-                proof,
-                operations: vec![op],
-            },
-            Request::Boundary { .. } => Response::Boundary {
-                proof,
-                op,
-                pinned_nodes: verified.witness.pinned_nodes.clone(),
-            },
-        })
+        let snapshot = Snapshot {
+            tip: self.tip.clone(),
+            journal,
+            strategy: self.merkle.strategy().clone(),
+            codec_cfg: self.codec_cfg.clone(),
+        };
+        Ok((self, snapshot))
+    }
+}
+
+/// Serve `request` from `tip`, or from a witness below it that `journal` retains.
+///
+/// Each retained witness holds exactly its commit operation and the pinned nodes one operation
+/// below it. A request at a size with no retained witness, or for any other operation, is refused
+/// with the same errors a pruned operation log reports.
+#[tracing::instrument(
+    name = "qmdb.sync.serve",
+    level = "info",
+    skip_all,
+    fields(
+        size = *request.size(),
+        start = *request.start(),
+        max_ops = request.max_ops().get(),
+    ),
+)]
+async fn serve_witness<F, O, H, S, C>(
+    tip: &VerifiedWitness<F, H::Digest, O>,
+    journal: Option<&C>,
+    strategy: &S,
+    codec_cfg: &O::Cfg,
+    request: Request<F>,
+) -> Result<Response<F, O, H::Digest>, Error<F>>
+where
+    F: Family,
+    O: Operation<F>,
+    H: Hasher,
+    S: Strategy,
+    C: Contiguous<Item = StoredWitness<F, H::Digest>>,
+{
+    if request.size() > tip.size() || request.size() == 0 {
+        return Err(merkle::Error::RangeOutOfBounds(request.size()).into());
+    }
+    if request.start() >= request.size() {
+        return Err(merkle::Error::RangeOutOfBounds(request.start()).into());
+    }
+    if request.start() < request.size() - 1 {
+        return Err(crate::journal::Error::ItemPruned(*request.start()).into());
     }
 
-    /// Load and rebuild the retained witness below the tip that commits exactly `size` leaves.
-    async fn retained(
-        &self,
-        size: Location<F>,
-    ) -> Result<VerifiedWitness<F, H::Digest, O>, Error<F>> {
-        // A pending import is absent from the journal, which still holds the partition's
-        // previous contents.
-        let pruned = || Error::from(crate::journal::Error::ItemPruned(*size - 1));
-        let Storage::Open(open) = &self.storage else {
-            return Err(pruned());
-        };
-        let (_, entry) = open.first_at_or_above(size).await?;
-        let Some(entry) = entry.filter(|entry| entry.size == size) else {
-            return Err(pruned());
-        };
-        let Rebuilt { tip, .. } =
-            witness::rebuild::<F, O, H, S>(self.merkle.strategy().clone(), entry, &self.codec_cfg)?;
-        Ok(tip)
-    }
+    // After the checks above, `start` is the request's last commit location. The witness's
+    // pinned nodes are the pinned nodes for this request.
+    let retained = if request.size() == tip.size() {
+        None
+    } else {
+        // Load and rebuild the retained witness that commits exactly `size` leaves.
+        let pruned = || Error::from(crate::journal::Error::ItemPruned(*request.start()));
+        let journal = journal.ok_or_else(pruned)?;
+        let (_, entry) = first_at_or_above(journal, request.size()).await?;
+        let entry = entry
+            .filter(|entry| entry.size == request.size())
+            .ok_or_else(pruned)?;
+        Some(witness::rebuild::<F, O, H, S>(strategy.clone(), entry, codec_cfg)?.tip)
+    };
+    Ok(match (request, retained) {
+        (Request::Operations { .. }, None) => Response::Operations {
+            proof: tip.proof.clone(),
+            operations: vec![tip.witness.commit.clone()],
+        },
+        (Request::Operations { .. }, Some(retained)) => Response::Operations {
+            proof: retained.proof,
+            operations: vec![retained.witness.commit],
+        },
+        (Request::Boundary { .. }, None) => Response::Boundary {
+            proof: tip.proof.clone(),
+            op: tip.witness.commit.clone(),
+            pinned_nodes: tip.witness.pinned_nodes.clone(),
+        },
+        (Request::Boundary { .. }, Some(retained)) => Response::Boundary {
+            proof: retained.proof,
+            op: retained.witness.commit,
+            pinned_nodes: retained.witness.pinned_nodes,
+        },
+    })
 }
 
 /// A speculative batch for a compact db.
@@ -813,7 +855,7 @@ pub struct MerkleizedBatch<F: Family, D: Digest, O: Operation<F>, S: Strategy> {
 
 impl<F: Family, D: Digest, O: Operation<F>, S: Strategy> MerkleizedBatch<F, D, O, S> {
     fn ancestors(&self) -> impl Iterator<Item = Arc<Self>> + use<F, D, O, S> {
-        chain::ancestors(self.parent.clone(), |batch| batch.parent.as_ref())
+        chain::ancestors(self.parent.as_ref(), |batch| batch.parent.as_ref())
     }
 
     /// The [`Commitment`] this batch commits to.
@@ -890,15 +932,8 @@ impl<F: Family, D: Digest, O: Operation<F>, S: Strategy> MerkleizedBatch<F, D, O
         H: Hasher<Digest = D>,
     {
         let db = self.bounds.compatible(db, db.commitment())?;
-        let base = db.merkle.mem();
-        F::nodes_to_pin(self.bounds.base.size)
-            .map(|pos| {
-                self.merkle_batch
-                    .get_node(pos)
-                    .or_else(|| base.get_node(pos))
-                    .ok_or(merkle::Error::ElementPruned(pos))
-            })
-            .collect::<Result<Vec<_>, _>>()
+        self.merkle_batch
+            .pinned_nodes_at(db.merkle.mem(), self.bounds.base.size)
             .map_err(Into::into)
     }
 
@@ -947,7 +982,74 @@ where
     type Error = qmdb::Error<F>;
 
     async fn serve(&self, request: Request<F>) -> source::Result<Self> {
-        Ok((self.compact_state(request).await?, None))
+        // A pending import is absent from the journal, which still holds the partition's
+        // previous contents.
+        let journal = match &self.storage {
+            Storage::Open(open) => Some(&open.journal),
+            Storage::Replacing(_) => None,
+        };
+        let response = serve_witness::<F, O, H, S, _>(
+            &self.tip,
+            journal,
+            self.merkle.strategy(),
+            &self.codec_cfg,
+            request,
+        )
+        .await?;
+        Ok((response, None))
+    }
+}
+
+/// Owned immutable snapshot of a compact db, captured by [`Db::snapshot`].
+///
+/// It serves the db's state at capture and every older state the witness journal retained then,
+/// while the db keeps applying and pruning. A snapshot captured while a compact-sync import is
+/// pending serves only the imported state.
+#[commonware_macros::stability(ALPHA)]
+pub struct Snapshot<F, E, O, H, S: Strategy>
+where
+    F: Family,
+    E: Context,
+    O: Operation<F>,
+    H: Hasher,
+{
+    /// The tip witness at capture.
+    tip: VerifiedWitness<F, H::Digest, O>,
+
+    /// The witness journal at capture, absent if a compact-sync import was pending.
+    journal: Option<variable::Reader<'static, E, StoredWitness<F, H::Digest>>>,
+
+    /// Rebuilds retained witnesses below the tip.
+    strategy: S,
+
+    /// Decodes the commits of retained witnesses below the tip.
+    codec_cfg: O::Cfg,
+}
+
+#[commonware_macros::stability(ALPHA)]
+impl<F, E, O, H, S> Source for Snapshot<F, E, O, H, S>
+where
+    F: Family,
+    E: Context,
+    O: Operation<F>,
+    H: Hasher,
+    S: Strategy,
+{
+    type Family = F;
+    type Digest = H::Digest;
+    type Op = O;
+    type Error = qmdb::Error<F>;
+
+    async fn serve(&self, request: Request<F>) -> source::Result<Self> {
+        let response = serve_witness::<F, O, H, S, _>(
+            &self.tip,
+            self.journal.as_ref(),
+            &self.strategy,
+            &self.codec_cfg,
+            request,
+        )
+        .await?;
+        Ok((response, None))
     }
 }
 
@@ -979,6 +1081,7 @@ pub(crate) mod tests {
         metadata::{Config as MetadataConfig, Metadata},
         qmdb::{ProofExt as _, compact::witness},
     };
+    use commonware_codec::Encode as _;
     use commonware_cryptography::{Sha256, sha256::Digest};
     use commonware_parallel::Sequential;
     use commonware_runtime::{
@@ -1254,6 +1357,91 @@ pub(crate) mod tests {
                 .await,
                 Err(Error::Journal(crate::journal::Error::ItemPruned(_)))
             ));
+        });
+    }
+
+    /// The boundary request compact sync makes for the state committing `size` operations.
+    fn boundary_for<F: Family>(size: Location<F>) -> Request<F> {
+        Request::Boundary {
+            size,
+            start: size - 1,
+        }
+    }
+
+    /// A snapshot serves every state the witness journal retained at capture, including an
+    /// applied state that is not durable yet, exactly as the db served them at capture, after
+    /// the db applies and prunes past them. It refuses states applied after capture.
+    pub(crate) fn test_compact_snapshot_serves_retained_states<O: TestOperation>() {
+        deterministic::Runner::default().start(|context| async move {
+            let cfg = Config {
+                strategy: Sequential,
+                witness: sectioned_witness_config::<O>("compact-snapshot"),
+            };
+            let db = TestDb::<O>::init(context.child("db"), cfg, None)
+                .await
+                .unwrap();
+            let (db, durable) = apply_seed::<O>(db, 1).await;
+            let db = db.commit().await.unwrap();
+            let (db, applied) = apply_seed::<O>(db, 2).await;
+
+            let requests = [boundary_for(durable.size), boundary_for(applied.size)];
+            let mut expected = Vec::new();
+            for request in requests {
+                expected.push(db.serve(request).await.unwrap().0.encode());
+            }
+            let (db, snapshot) = db.snapshot().await.unwrap();
+
+            // Apply a third state and prune every witness below it.
+            let (db, advanced) = apply_seed::<O>(db, 3).await;
+            let db = db.prune(advanced.size).await.unwrap();
+            assert!(matches!(
+                db.serve(boundary_for(durable.size)).await,
+                Err(Error::Journal(crate::journal::Error::ItemPruned(_)))
+            ));
+
+            for (request, expected) in requests.into_iter().zip(expected) {
+                let (served, _) = snapshot.serve(request).await.unwrap();
+                assert_eq!(served.encode(), expected);
+            }
+            assert!(matches!(
+                snapshot.serve(boundary_for(advanced.size)).await,
+                Err(Error::Merkle(merkle::Error::RangeOutOfBounds(_)))
+            ));
+
+            drop(snapshot);
+            db.destroy().await.unwrap();
+        });
+    }
+
+    /// A snapshot captured while a compact-sync import is pending serves only the imported state.
+    pub(crate) fn test_compact_snapshot_import_pending_serves_tip<O: TestOperation>() {
+        deterministic::Runner::default().start(|context| async move {
+            // A source database with a retained commit below its tip.
+            let src = "compact-snapshot-import-src";
+            let below = commit_seed::<O>(context.child("below"), src, 1).await;
+            let import = Import::<O>::build(context.child("src"), src, 2).await;
+
+            // Import the source's tip into a fresh database, unjournaled.
+            let imported = import
+                .clone()
+                .into_db(context.child("import"), "compact-snapshot-import-dst");
+            let (_imported, snapshot) = imported.snapshot().await.unwrap();
+            let (served, _) = snapshot
+                .serve(boundary_for(import.target.range.end()))
+                .await
+                .unwrap();
+            let source = open_db::<O>(context.child("source"), src).await;
+            let (expected, _) = source
+                .serve(boundary_for(import.target.range.end()))
+                .await
+                .unwrap();
+            assert_eq!(served.encode(), expected.encode());
+            assert!(matches!(
+                snapshot.serve(boundary_for(below.range.end())).await,
+                Err(Error::Journal(crate::journal::Error::ItemPruned(_)))
+            ));
+
+            source.destroy().await.unwrap();
         });
     }
 
@@ -1748,11 +1936,11 @@ pub(crate) mod tests {
             let db = open_db::<O>(context.child("db"), "compact-to-batch-live").await;
 
             let pre_apply_root = db.root();
-            let pre_snapshot = db.to_batch();
+            let pre_view = db.to_batch();
             assert_eq!(
-                pre_snapshot.root(),
+                pre_view.root(),
                 pre_apply_root,
-                "snapshot before any mutation should match the live root"
+                "view before any mutation should match the live root"
             );
 
             let batch = db
@@ -1771,9 +1959,9 @@ pub(crate) mod tests {
                 "applying a non-empty batch must change the live root"
             );
 
-            let snapshot = db.to_batch();
+            let view = db.to_batch();
             assert_eq!(
-                snapshot.root(),
+                view.root(),
                 live_root,
                 "to_batch().root() must match the live db.root() even before sync"
             );
@@ -1782,19 +1970,19 @@ pub(crate) mod tests {
         });
     }
 
-    /// Applying a snapshot journals nothing, however often it is applied, while a batch with no
+    /// Applying a [`Db::to_batch`] view journals nothing, however often it is applied, while a batch with no
     /// mutations still appends its commit and a witness.
-    pub(crate) fn test_compact_apply_snapshot_appends_no_witness<O: TestOperation>() {
+    pub(crate) fn test_compact_apply_view_appends_no_witness<O: TestOperation>() {
         deterministic::Runner::default().start(|context| async move {
-            let db = open_db::<O>(context.child("db"), "compact-apply-snapshot").await;
+            let db = open_db::<O>(context.child("db"), "compact-apply-view").await;
             let (db, _) = apply_seed::<O>(db, 1).await;
             let mut db = db.sync().await.unwrap();
             let target = db.target();
             let entries = witness_entries(&db);
 
             for _ in 0..2 {
-                let snapshot = db.to_batch();
-                db = db.apply_batch(snapshot).await.unwrap();
+                let view = db.to_batch();
+                db = db.apply_batch(view).await.unwrap();
                 assert_eq!(db.target(), target);
                 assert_eq!(witness_entries(&db), entries);
             }
@@ -1808,17 +1996,16 @@ pub(crate) mod tests {
         });
     }
 
-    /// Applying a snapshot of a pending import journals only the import.
-    pub(crate) fn test_compact_apply_snapshot_journals_import<O: TestOperation>() {
+    /// Applying a view of a pending import journals only the import.
+    pub(crate) fn test_compact_apply_view_journals_import<O: TestOperation>() {
         deterministic::Runner::default().start(|context| async move {
-            let dst = "compact-apply-snapshot-import-dst";
+            let dst = "compact-apply-view-import-dst";
             let import =
-                Import::<O>::build(context.child("src"), "compact-apply-snapshot-import-src", 2)
-                    .await;
+                Import::<O>::build(context.child("src"), "compact-apply-view-import-src", 2).await;
             commit_seed::<O>(context.child("seed"), dst, 1).await;
             let imported = import.clone().into_db(context.child("import"), dst);
-            let snapshot = imported.to_batch();
-            let db = imported.apply_batch(snapshot).await.unwrap();
+            let view = imported.to_batch();
+            let db = imported.apply_batch(view).await.unwrap();
             assert_eq!(db.target(), import.target);
             assert_eq!(witness_entries(&db), 1);
             drop(db.sync().await.unwrap());
@@ -4190,6 +4377,8 @@ pub(crate) mod tests {
             $crate::qmdb::compact::db::tests::compact_db_tests!(@each $operation;
                 test_serve_refuses_requests_outside_witness,
                 test_serve_retained_witnesses,
+                test_compact_snapshot_serves_retained_states,
+                test_compact_snapshot_import_pending_serves_tip,
                 test_compact_apply_overlaps_start_sync,
                 test_compact_start_sync_recovery,
                 test_compact_start_sync_failure_propagates,
@@ -4203,8 +4392,8 @@ pub(crate) mod tests {
                 test_compact_stale_batch_rejected,
                 test_compact_delayed_merkleize_after_ancestor_apply,
                 test_compact_to_batch_reflects_live_state,
-                test_compact_apply_snapshot_appends_no_witness,
-                test_compact_apply_snapshot_journals_import,
+                test_compact_apply_view_appends_no_witness,
+                test_compact_apply_view_journals_import,
                 test_compact_stale_batch_chained,
                 test_compact_stale_parent_after_child_applied,
                 test_compact_sequential_commit_parent_then_child,

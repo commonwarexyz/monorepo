@@ -47,6 +47,8 @@ mod witness;
 
 use crate::journal::contiguous::variable;
 use commonware_parallel::Strategy;
+#[commonware_macros::stability(ALPHA)]
+pub use db::Snapshot;
 pub use db::{Db, MerkleizedBatch, UnmerkleizedBatch, initial_root};
 pub use operation::Operation;
 pub(in crate::qmdb) use operation::sealed;
