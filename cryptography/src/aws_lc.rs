@@ -25,7 +25,7 @@ pub(crate) type SignInternal = unsafe extern "C" fn(
 ) -> c_int;
 
 // aws-lc-sys builds aws-lc with every symbol prefixed by the aws-lc-sys version, so these names
-// resolve only against aws-lc-sys 0.46.0. The workspace pins that version exactly, and any other
+// resolve only against aws-lc-sys 0.47.0. The workspace pins that version exactly, and any other
 // version fails at link time until these names change with it.
 unsafe extern "C" {
     /// Derives a key pair for the KEM configured in `ctx` from `*seed_len` bytes at `seed` (FIPS
@@ -33,7 +33,7 @@ unsafe extern "C" {
     /// leaves it null on failure. Returns 1 on success.
     ///
     /// Declared in `include/openssl/experimental/kem_deterministic_api.h`.
-    #[link_name = "aws_lc_0_46_0_EVP_PKEY_keygen_deterministic"]
+    #[link_name = "aws_lc_0_47_0_EVP_PKEY_keygen_deterministic"]
     pub(crate) fn evp_pkey_keygen_deterministic(
         ctx: *mut EVP_PKEY_CTX,
         out_pkey: *mut *mut EVP_PKEY,
@@ -47,7 +47,7 @@ unsafe extern "C" {
     /// seed length of the KEM. Returns 1 on success and 0 if the key or a size is rejected.
     ///
     /// Declared in `include/openssl/experimental/kem_deterministic_api.h`.
-    #[link_name = "aws_lc_0_46_0_EVP_PKEY_encapsulate_deterministic"]
+    #[link_name = "aws_lc_0_47_0_EVP_PKEY_encapsulate_deterministic"]
     pub(crate) fn evp_pkey_encapsulate_deterministic(
         ctx: *mut EVP_PKEY_CTX,
         ciphertext: *mut u8,
@@ -61,7 +61,7 @@ unsafe extern "C" {
     /// [SignInternal] for ML-DSA-44. Reads a 2560 byte private key and writes 2420 bytes to `sig`.
     ///
     /// Declared in `crypto/fipsmodule/ml_dsa/ml_dsa.h`.
-    #[link_name = "aws_lc_0_46_0_ml_dsa_44_sign_internal"]
+    #[link_name = "aws_lc_0_47_0_ml_dsa_44_sign_internal"]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn ml_dsa_44_sign_internal(
         private_key: *const u8,
@@ -77,7 +77,7 @@ unsafe extern "C" {
     /// [SignInternal] for ML-DSA-65. Reads a 4032 byte private key and writes 3309 bytes to `sig`.
     ///
     /// Declared in `crypto/fipsmodule/ml_dsa/ml_dsa.h`.
-    #[link_name = "aws_lc_0_46_0_ml_dsa_65_sign_internal"]
+    #[link_name = "aws_lc_0_47_0_ml_dsa_65_sign_internal"]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn ml_dsa_65_sign_internal(
         private_key: *const u8,
@@ -93,7 +93,7 @@ unsafe extern "C" {
     /// [SignInternal] for ML-DSA-87. Reads a 4896 byte private key and writes 4627 bytes to `sig`.
     ///
     /// Declared in `crypto/fipsmodule/ml_dsa/ml_dsa.h`.
-    #[link_name = "aws_lc_0_46_0_ml_dsa_87_sign_internal"]
+    #[link_name = "aws_lc_0_47_0_ml_dsa_87_sign_internal"]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn ml_dsa_87_sign_internal(
         private_key: *const u8,
