@@ -276,7 +276,7 @@ impl TxExecSummary {
 }
 
 /// Lean proposal execution output referencing accepted indices into the caller's
-/// Arc<VerifiedTx> slice to eliminate intermediate VerifiedTx deep clones.
+/// `Arc<VerifiedTx>` slice to eliminate intermediate `VerifiedTx` deep clones.
 pub struct ProposeArcExecutionOutput<H: Hasher> {
     /// Original indices of accepted transactions in canonical order.
     pub accepted_indices: Vec<usize>,

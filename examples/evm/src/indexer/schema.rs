@@ -1,22 +1,18 @@
 //! Exoware Store keyspace layout and indexed record schemas.
 //!
-//! ```text
-//! Exoware Store physical keyspace (9 single-byte namespace prefixes)
-//! +------+----------------------------------+--------------------------------+
-//! | Byte | Namespace                        | Key -> Value                   |
-//! +------+----------------------------------+--------------------------------+
-//! | 0x00 | META                             | "head" -> u64 BE               |
-//! |      |                                  | "chain_id" -> u64 BE           |
-//! | 0x01 | BLOCKS_BY_HEIGHT                 | height(8B BE) -> IndexedBlock  |
-//! | 0x02 | HEIGHT_BY_HASH                   | hash(32B) -> height(8B BE)     |
-//! | 0x03 | TXS_BY_HASH                      | tx_hash(32B) -> IndexedTx      |
-//! | 0x04 | RECEIPTS_BY_TX_HASH              | tx_hash(32B) -> IndexedReceipt |
-//! | 0x05 | ACCOUNTS                         | addr(20B) -> AccountRecord(72B)|
-//! | 0x06 | STORAGE                          | addr(20B)||slot(32B) -> val32B |
-//! | 0x07 | CODE                             | code_hash(32B) -> bytecode     |
-//! | 0x08 | LOGS                             | h(8)||tx(4)||log(4) -> Log     |
-//! +------+----------------------------------+--------------------------------+
-//! ```
+//! Exoware Store physical keyspace (9 single-byte namespace prefixes):
+//!
+//! | Byte | Namespace | Key -> Value |
+//! | --- | --- | --- |
+//! | `0x00` | `META` | `"head"` -> `u64` BE, `"chain_id"` -> `u64` BE |
+//! | `0x01` | `BLOCKS_BY_HEIGHT` | `height` (8B BE) -> `IndexedBlock` |
+//! | `0x02` | `HEIGHT_BY_HASH` | `hash` (32B) -> `height` (8B BE) |
+//! | `0x03` | `TXS_BY_HASH` | `tx_hash` (32B) -> `IndexedTx` |
+//! | `0x04` | `RECEIPTS_BY_TX_HASH` | `tx_hash` (32B) -> `IndexedReceipt` |
+//! | `0x05` | `ACCOUNTS` | `addr` (20B) -> `AccountRecord` (72B) |
+//! | `0x06` | `STORAGE` | `addr` (20B) `\|\|` `slot` (32B) -> `val` (32B) |
+//! | `0x07` | `CODE` | `code_hash` (32B) -> bytecode |
+//! | `0x08` | `LOGS` | `h` (8B) `\|\|` `tx` (4B) `\|\|` `log` (4B) -> `IndexedLog` |
 
 use crate::types::{
     AccessListEntry, AccessMode, AccountRecord, MAX_ACCESS_LIST_ACCOUNTS,

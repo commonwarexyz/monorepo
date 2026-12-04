@@ -314,7 +314,7 @@ impl<H: Hasher, P: PublicKey, C: CodingScheme, V: Variant, Dir: Directory<P>>
         }
     }
 
-    /// Encodes a transaction slice into the exact wire format of Vec<SignedTx<P>>
+    /// Encodes a transaction slice into the exact wire format of `Vec<SignedTx<P>>`
     /// using parallel chunk serialization so proposal overlaps serialization with
     /// QMDB merkleization.
     pub fn encode_txs_parallel<S: Strategy>(strategy: &S, txs: &[SignedTx<P>]) -> Bytes {

@@ -74,12 +74,17 @@ tempfile = "3.10.1"
 
 [[bin]]
 name = "commonware-evm"
-path = "src/main.rs"
+path = "src/bin/node.rs"
 bench = false
 
 [[bin]]
 name = "commonware-evm-deploy"
 path = "src/bin/deploy.rs"
+bench = false
+
+[[bin]]
+name = "commonware-evm-loadgen"
+path = "src/bin/loadgen.rs"
 bench = false
 
 [[bench]]
