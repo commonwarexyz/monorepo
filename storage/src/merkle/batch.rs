@@ -41,11 +41,16 @@
 //! [`MerkleizedBatch::get_node`] reads from the retained ancestor data. A batch takes that
 //! data from its parent at merkleize: the parent's own record and every record the parent
 //! retains, except the oldest ones that are both committed to the base [`Mem`] and no longer
-//! reachable through the parent's `Weak` parent pointers. The record of an uncommitted
-//! ancestor is therefore retained whether or not that ancestor's batch is still alive. Each
-//! retained record carries the size and peaks before and after its changes, so
-//! [`Mem::apply_batch`] can find the structure's state in the chain and replay only the
-//! records that follow it.
+//! reachable through the parent's `Weak` parent pointers. A dropped batch ends that walk, so
+//! the ancestors past it are unreachable even while another handle holds them. The record of
+//! an uncommitted ancestor is retained whether or not it is reachable.
+//!
+//! Each retained record carries the size and peaks before and after its changes. Merkleize
+//! compares the base with them to find the records it has committed, and [`Mem::apply_batch`]
+//! compares the structure with them to replay only the records that follow its state. Both
+//! assume the chain passes through each size and peaks once. A chain whose overwrites return
+//! it to an earlier state reaches the same size and peaks twice, and a batch merkleized on it
+//! may then leave out a record its base has not committed.
 //!
 //! During [`UnmerkleizedBatch::merkleize`], the parent is held as a strong `Arc`. After
 //! merkleize, the parent is downgraded to `Weak`.
@@ -64,8 +69,9 @@
 //!
 //! A batch retains the data needed for node reads and application of every ancestor its base
 //! had not applied when it was merkleized, even after those ancestors are dropped. It does not
-//! retain a dropped ancestor that the base had applied, so it cannot be applied to a structure
-//! that lacks that ancestor. Applying a sibling fork to the base invalidates the chain.
+//! retain an ancestor that the base had applied and that was no longer reachable, so it cannot
+//! be applied to a structure that lacks that ancestor. Applying a sibling fork to the base
+//! invalidates the chain.
 //! Applying a descendant can invalidate a batch's proofs by overwriting nodes those proofs read
 //! from the base. [`Mem::apply_batch`] returns an error unless the structure is at a state the
 //! chain reached before the batch: the base of its oldest retained ancestor or the tip of one of
@@ -620,6 +626,11 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
     /// Consume this batch and produce an immutable [`MerkleizedBatch`] with computed dirty nodes.
     /// `base` provides committed node data as fallback during hash computation.
     ///
+    /// `base` must be the structure this batch's chain was forked from, at a state the chain
+    /// reached, and must not have returned to an earlier state since an ancestor of this batch
+    /// was merkleized. Against any other base the nodes read from it may not be the chain's, so
+    /// the computed digests are unspecified.
+    ///
     /// # Panics
     ///
     /// Panics if a node it reads is in neither the batch chain nor `base`. That happens when `base`
@@ -789,8 +800,8 @@ impl<F: Family, D: Digest> BatchData<F, D> {
 ///
 /// Of the records `parent` retains, the child leaves out the oldest ones that `base` has applied
 /// and whose batches are no longer reachable through `parent`'s `Weak` chain. A record `base` has
-/// not applied is retained whether or not its batch is still alive, so the child never lacks a
-/// change that `base` lacks.
+/// not applied is retained whether or not its batch is reachable. What `base` has applied is
+/// read from its size and peaks, as the [module docs](crate::merkle::batch) describe.
 fn collect_ancestor_batches<F: Family, D: Digest, S: Strategy>(
     parent: &Arc<MerkleizedBatch<F, D, S>>,
     base: &Mem<F, D>,

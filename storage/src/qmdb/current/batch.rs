@@ -2326,71 +2326,93 @@ mod tests {
         }
     }
 
+    /// Merkleize a grandchild that writes `keys` while the last handle to its unapplied
+    /// grandparent is dropped. Its canonical root must be the one computed with the grandparent
+    /// alive, and the one a rebuild from storage computes after the chain is applied. `grafts` is
+    /// whether the grandchild writes grafted nodes of its own. `direct` applies the grandchild
+    /// without first applying its parent.
+    async fn dropped_grandparent<F: Graftable>(
+        ctx: deterministic::Context,
+        keys: Range<u64>,
+        grafts: bool,
+        direct: bool,
+    ) {
+        // Commit three complete chunks, so rewriting committed keys overwrites grafted nodes.
+        let partition = "dropped-grafted-ancestor";
+        let mut db = TestDb::<F, 32>::init(
+            ctx.child("storage"),
+            fixed_config::<OneCap>(partition),
+            None,
+        )
+        .await
+        .unwrap();
+        let seed = write_keys(db.new_batch(), 0..800, 0)
+            .merkleize_with(&db, &mut Hold)
+            .await
+            .unwrap();
+        db = db.apply_batch(seed).await.unwrap();
+        db = db.commit().await.unwrap();
+
+        // The grandparent overwrites grafted nodes, and the parent adds one key.
+        let grandparent = write_keys(db.new_batch(), 0..8, 1)
+            .merkleize_with(&db, &mut Hold)
+            .await
+            .unwrap();
+        assert!(!grandparent.grafted_nodes().is_empty());
+        let parent = write_keys(grandparent.new_batch::<Sha256>(), 1000..1001, 2)
+            .merkleize_with(&db, &mut Hold)
+            .await
+            .unwrap();
+        let expected = write_keys(parent.new_batch::<Sha256>(), keys.clone(), 3)
+            .merkleize_with(&db, &mut Hold)
+            .await
+            .unwrap()
+            .root();
+
+        // Drop the last grandparent handle while the child is merkleized.
+        let mut policy = DropOnLimits(Mutex::new(Some(grandparent)));
+        let child = write_keys(parent.new_batch::<Sha256>(), keys, 3)
+            .merkleize_with(&db, &mut policy)
+            .await
+            .unwrap();
+        assert!(policy.0.lock().is_none());
+        assert_eq!(!child.grafted_nodes().is_empty(), grafts);
+        assert_eq!(child.root(), expected);
+        check_frontier(&child, &db);
+
+        // The root the database reports after applying the chain survives a reopen.
+        if direct {
+            drop(parent);
+        } else {
+            db = db.apply_batch(parent).await.unwrap();
+        }
+        db = db.apply_batch(child).await.unwrap();
+        assert_eq!(db.root(), expected);
+        db = db.commit().await.unwrap();
+        db = db.sync().await.unwrap();
+        drop(db);
+        let db =
+            TestDb::<F, 32>::init(ctx.child("reopen"), fixed_config::<OneCap>(partition), None)
+                .await
+                .unwrap();
+        assert_eq!(db.root(), expected);
+        db.destroy().await.unwrap();
+    }
+
     /// A batch must keep the grafted nodes of an unapplied ancestor that is dropped while the
-    /// batch is merkleized, so its canonical root is the one a rebuild from storage computes.
+    /// batch is merkleized, whether or not the batch hashes grafted leaves of its own.
     #[test_traced]
     fn test_merkleize_keeps_grafted_nodes_of_ancestor_dropped_meanwhile() {
-        deterministic::Runner::default().start(|ctx| async move {
-            // Commit three complete chunks, so rewriting committed keys overwrites grafted nodes.
-            let mut db = TestDb::<mmr::Family, 32>::init(
-                ctx.child("storage"),
-                fixed_config::<OneCap>("dropped-grafted-ancestor"),
-                None,
-            )
-            .await
-            .unwrap();
-            let seed = write_keys(db.new_batch(), 0..800, 0)
-                .merkleize_with(&db, &mut Hold)
-                .await
-                .unwrap();
-            db = db.apply_batch(seed).await.unwrap();
-            db = db.commit().await.unwrap();
-
-            // The grandparent overwrites grafted nodes. The parent and the child each add one key
-            // to the incomplete chunk, so only the grandparent carries those nodes.
-            let grandparent = write_keys(db.new_batch(), 0..8, 1)
-                .merkleize_with(&db, &mut Hold)
-                .await
-                .unwrap();
-            assert!(!grandparent.grafted_nodes().is_empty());
-            let parent = write_keys(grandparent.new_batch::<Sha256>(), 1000..1001, 2)
-                .merkleize_with(&db, &mut Hold)
-                .await
-                .unwrap();
-            assert!(parent.grafted_nodes().is_empty());
-            let expected = write_keys(parent.new_batch::<Sha256>(), 1001..1002, 3)
-                .merkleize_with(&db, &mut Hold)
-                .await
-                .unwrap()
-                .root();
-
-            // Drop the last grandparent handle while the child is merkleized.
-            let mut policy = DropOnLimits(Mutex::new(Some(grandparent)));
-            let child = write_keys(parent.new_batch::<Sha256>(), 1001..1002, 3)
-                .merkleize_with(&db, &mut policy)
-                .await
-                .unwrap();
-            assert!(policy.0.lock().is_none());
-            assert!(child.grafted_nodes().is_empty());
-            assert_eq!(child.root(), expected);
-            check_frontier(&child, &db);
-
-            // The root the database reports after applying the chain survives a reopen.
-            db = db.apply_batch(parent).await.unwrap();
-            db = db.apply_batch(child).await.unwrap();
-            assert_eq!(db.root(), expected);
-            db = db.commit().await.unwrap();
-            db = db.sync().await.unwrap();
-            drop(db);
-            let db = TestDb::<mmr::Family, 32>::init(
-                ctx.child("reopen"),
-                fixed_config::<OneCap>("dropped-grafted-ancestor"),
-                None,
-            )
-            .await
-            .unwrap();
-            assert_eq!(db.root(), expected);
-            db.destroy().await.unwrap();
-        });
+        // Adding a key touches no grafted chunk. Rewriting a committed key does.
+        for (keys, grafts) in [(1001..1002, false), (500..501, true)] {
+            for direct in [false, true] {
+                let run = keys.clone();
+                deterministic::Runner::default()
+                    .start(|ctx| dropped_grandparent::<mmr::Family>(ctx, run, grafts, direct));
+                let run = keys.clone();
+                deterministic::Runner::default()
+                    .start(|ctx| dropped_grandparent::<mmb::Family>(ctx, run, grafts, direct));
+            }
+        }
     }
 }
