@@ -1199,33 +1199,96 @@ mod tests {
     /// ancestor's record, which its parent still holds, and apply from the chain's fork state.
     fn apply_batch_after_uncommitted_ancestor_dropped<F: Family>() {
         let hasher: H = Standard::new(ForwardFold);
-        let mut mem = build_raw::<F>(&hasher, 10);
+        for overwrite in [false, true] {
+            // A either appends a leaf or only overwrites one. B and C only append, so only A's
+            // record carries A's nodes.
+            let first = |mem: &Mem<F, D>| {
+                let batch = mem.new_batch();
+                if overwrite {
+                    batch.update_leaf(&hasher, Location::new(0), b"a").unwrap()
+                } else {
+                    batch.add(&hasher, b"a")
+                }
+            };
+            let mut mem = build_raw::<F>(&hasher, 10);
+            let a = first(&mem).merkleize(&mem, &hasher);
+            let b = a.new_batch().add(&hasher, b"b").merkleize(&mem, &hasher);
+            drop(a);
+            let c = b.new_batch().add(&hasher, b"c").merkleize(&mem, &hasher);
+            assert_eq!(c.ancestors.len(), 2);
+            assert_eq!(c.ancestors[0].parent_size, mem.size());
 
-        // B and C only append, so only A's record carries the nodes A overwrites.
-        let a = mem
-            .new_batch()
-            .update_leaf(&hasher, Location::new(0), b"updated-0")
-            .unwrap()
-            .merkleize(&mem, &hasher);
+            drop(b);
+            mem.apply_batch(&c).unwrap();
+
+            let mut reference = build_raw::<F>(&hasher, 10);
+            let expected = first(&reference)
+                .add(&hasher, b"b")
+                .add(&hasher, b"c")
+                .merkleize(&reference, &hasher);
+            reference.apply_batch(&expected).unwrap();
+            assert_eq!(plain_root(&mem, &hasher), plain_root(&reference, &hasher));
+        }
+    }
+
+    /// A descendant merkleized after a committed ancestor and a later uncommitted one were both
+    /// dropped must leave out only the committed ancestor's record.
+    fn apply_batch_after_committed_and_uncommitted_ancestors_dropped<F: Family>() {
+        let hasher: H = Standard::new(ForwardFold);
+        let mut mem = Mem::<F, D>::new();
+
+        let a = mem.new_batch().add(&hasher, b"a").merkleize(&mem, &hasher);
         let b = a.new_batch().add(&hasher, b"b").merkleize(&mem, &hasher);
+        let c = b.new_batch().add(&hasher, b"c").merkleize(&mem, &hasher);
+        mem.apply_batch(&a).unwrap();
+        drop(a);
+        drop(b);
+        let d = c.new_batch().add(&hasher, b"d").merkleize(&mem, &hasher);
+        assert_eq!(d.ancestors.len(), 2);
+        assert_eq!(d.ancestors[0].parent_size, mem.size());
+
+        drop(c);
+        mem.apply_batch(&d).unwrap();
+
+        let mut reference = Mem::<F, D>::new();
+        let expected = reference
+            .new_batch()
+            .add(&hasher, b"a")
+            .add(&hasher, b"b")
+            .add(&hasher, b"c")
+            .add(&hasher, b"d")
+            .merkleize(&reference, &hasher);
+        reference.apply_batch(&expected).unwrap();
+        assert_eq!(plain_root(&mem, &hasher), plain_root(&reference, &hasher));
+    }
+
+    /// A descendant merkleized against a base that a sibling fork was applied to, which is at
+    /// none of its chain's states, must keep every record its parent retains. It still applies
+    /// to a structure at the chain's fork state.
+    fn merkleize_on_unmatched_base_retains_every_record<F: Family>() {
+        let hasher: H = Standard::new(ForwardFold);
+        let mut mem = Mem::<F, D>::new();
+
+        let a = mem.new_batch().add(&hasher, b"a").merkleize(&mem, &hasher);
+        let b = a.new_batch().add(&hasher, b"b").merkleize(&mem, &hasher);
+        let sibling = mem.new_batch().add(&hasher, b"s").merkleize(&mem, &hasher);
+        mem.apply_batch(&sibling).unwrap();
         drop(a);
         let c = b.new_batch().add(&hasher, b"c").merkleize(&mem, &hasher);
         assert_eq!(c.ancestors.len(), 2);
-        assert_eq!(c.ancestors[0].parent_size, mem.size());
 
-        drop(b);
-        mem.apply_batch(&c).unwrap();
+        let mut fork = Mem::<F, D>::new();
+        fork.apply_batch(&c).unwrap();
 
-        let mut reference = build_raw::<F>(&hasher, 10);
+        let mut reference = Mem::<F, D>::new();
         let expected = reference
             .new_batch()
-            .update_leaf(&hasher, Location::new(0), b"updated-0")
-            .unwrap()
+            .add(&hasher, b"a")
             .add(&hasher, b"b")
             .add(&hasher, b"c")
             .merkleize(&reference, &hasher);
         reference.apply_batch(&expected).unwrap();
-        assert_eq!(plain_root(&mem, &hasher), plain_root(&reference, &hasher));
+        assert_eq!(plain_root(&fork, &hasher), plain_root(&reference, &hasher));
     }
 
     /// A chain applied one batch at a time must not accumulate the records of committed
@@ -1869,6 +1932,14 @@ mod tests {
         apply_batch_after_uncommitted_ancestor_dropped::<crate::mmr::Family>();
     }
     #[test]
+    fn mmr_apply_batch_after_committed_and_uncommitted_ancestors_dropped() {
+        apply_batch_after_committed_and_uncommitted_ancestors_dropped::<crate::mmr::Family>();
+    }
+    #[test]
+    fn mmr_merkleize_on_unmatched_base_retains_every_record() {
+        merkleize_on_unmatched_base_retains_every_record::<crate::mmr::Family>();
+    }
+    #[test]
     fn mmr_retained_ancestors_stay_bounded() {
         retained_ancestors_stay_bounded::<crate::mmr::Family>();
     }
@@ -2008,6 +2079,14 @@ mod tests {
     #[test]
     fn mmb_apply_batch_after_uncommitted_ancestor_dropped() {
         apply_batch_after_uncommitted_ancestor_dropped::<crate::mmb::Family>();
+    }
+    #[test]
+    fn mmb_apply_batch_after_committed_and_uncommitted_ancestors_dropped() {
+        apply_batch_after_committed_and_uncommitted_ancestors_dropped::<crate::mmb::Family>();
+    }
+    #[test]
+    fn mmb_merkleize_on_unmatched_base_retains_every_record() {
+        merkleize_on_unmatched_base_retains_every_record::<crate::mmb::Family>();
     }
     #[test]
     fn mmb_retained_ancestors_stay_bounded() {
