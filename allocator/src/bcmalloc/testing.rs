@@ -77,7 +77,8 @@ pub const fn stepped(config: Config, stepped: bool) -> Config {
 
 /// What a test's memory would look like to the operating system, were it committed in steps: a
 /// record of the bitmap words whose memory has been committed, which every use of a bitmap word,
-/// a descriptor or a map entry is checked against.
+/// a descriptor or a map entry through the region and the bitmap is checked against. A free
+/// that loads its map entry directly is not.
 ///
 /// The memory itself is ordinary memory, so a use of a word that was never committed does not
 /// fault as it would on Linux. It fails an assertion instead, on any system and under Miri. The
@@ -333,7 +334,6 @@ unsafe impl Sync for Buffer {}
 
 /// A [`Region`] built over ordinary memory instead of a mapping, so that tests can create small
 /// regions cheaply and loom can model the atomics inside them.
-#[derive(Debug)]
 pub struct TestRegion {
     words: Box<[AtomicU64]>,
     control: Box<[AtomicU64]>,
@@ -348,6 +348,28 @@ pub struct TestRegion {
     nodes: usize,
     huge_zone: bool,
     purge: Purge,
+    pinned: usize,
+}
+
+impl core::fmt::Debug for TestRegion {
+    /// Formats everything but the bins, which belong to the heaps and may be changing.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TestRegion")
+            .field("words", &self.words)
+            .field("control", &self.control)
+            .field("recorder", &self.recorder)
+            .field("slabs", &self.slabs)
+            .field("map", &self.map)
+            .field("heaps", &self.heaps)
+            .field("spare_heaps", &self.spare_heaps)
+            .field("memory", &self.memory)
+            .field("chunks", &self.chunks)
+            .field("nodes", &self.nodes)
+            .field("huge_zone", &self.huge_zone)
+            .field("purge", &self.purge)
+            .field("pinned", &self.pinned)
+            .finish_non_exhaustive()
+    }
 }
 
 impl TestRegion {
@@ -379,6 +401,7 @@ impl TestRegion {
                 nodes: 1,
                 huge_zone: false,
                 purge: Purge::Inline,
+                pinned: 0,
             }
         }
     }
@@ -411,6 +434,18 @@ impl TestRegion {
         }
     }
 
+    /// This region with `chunks` chunks pinned, as [`Capacity::Auto`] pins bytes. The region it
+    /// hands out has committed what a mapping commits for the pin, if the record allows.
+    ///
+    /// [`Capacity::Auto`]: crate::bcmalloc::Capacity::Auto
+    #[must_use]
+    pub fn with_pinned(self, chunks: usize) -> Self {
+        Self {
+            pinned: chunks,
+            ..self
+        }
+    }
+
     /// This region with `spares` spare heaps after its heap slots, which threads without a heap
     /// of their own borrow, as the global allocator's region has.
     #[must_use]
@@ -437,7 +472,7 @@ impl TestRegion {
     pub fn region(&self) -> Region<'_> {
         // SAFETY: the buffer is 4 MiB aligned and `chunks` chunks long, everything else was just
         // created empty, and the record outlives the region.
-        unsafe {
+        let region = unsafe {
             Region::from_parts(Parts {
                 base: self.memory.as_ptr(),
                 bitmap: self.words.as_ptr(),
@@ -453,11 +488,14 @@ impl TestRegion {
                 nodes: self.nodes,
                 huge_zone: self.huge_zone,
                 purge: self.purge,
+                pinned: self.pinned,
                 backing: Backing::Recorded(&raw const *self.recorder),
                 steps: true,
                 prefault: false,
             })
-        }
+        };
+        region.commit_pinned();
+        region
     }
 }
 
@@ -684,9 +722,11 @@ impl<'r> Harness<'r> {
         true
     }
 
-    /// Checks the structural invariants of every heap, and that no block is held in two places
-    /// at once or is held anywhere while it is live.
+    /// Checks the structural invariants of every heap, that no block is held in two places at
+    /// once or is held anywhere while it is live, and that the region's count of the chunks that
+    /// may hold pages agrees with its bitmap.
     pub fn validate(&self) {
+        self.region.check_resident();
         let mut seen: std::collections::BTreeSet<usize> = self
             .live
             .iter()

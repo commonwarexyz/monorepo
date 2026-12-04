@@ -8,10 +8,17 @@
 //! already touches. Everything else is counted on slow paths.
 //!
 //! Live bytes come from the counts and not from walking slabs, so a snapshot never reads state
-//! that belongs to another thread. A snapshot taken while threads run sums counters that each only
-//! move forward, so it is a consistent view of each counter, not an instant of the whole allocator.
+//! that belongs to another thread. A snapshot taken while threads run reads one heap slot after
+//! another, so it is not an instant of the whole allocator. Most counters only move forward. The
+//! slabs held of a class also go down, and the free of a small block aligned past a chunk is
+//! counted for the smallest class and then taken back.
+//!
+//! [`METRICS`] names each statistic a runtime exports with its help text and kind, so a runtime
+//! can register every series by iterating it. Names and help text follow the `mimalloc` module's
+//! table where a statistic means the same.
 
 use crate::bcmalloc::{
+    Stats,
     chunks::CHUNK_SHIFT,
     size_class::{CLASSES, Class},
 };
@@ -257,6 +264,90 @@ impl Metrics {
     }
 }
 
+/// How an exported statistic behaves over time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// A value that rises and falls.
+    Gauge,
+    /// A cumulative total that only rises.
+    Counter,
+}
+
+/// One exported statistic.
+#[derive(Clone, Copy, Debug)]
+pub struct Metric {
+    /// Metric name, without any family prefix.
+    pub name: &'static str,
+    /// Help text.
+    pub help: &'static str,
+    /// Gauge or counter.
+    pub kind: Kind,
+    /// Reads the value from snapshots of one region, from [`Region::stats`] and
+    /// [`Region::metrics`].
+    ///
+    /// [`Region::stats`]: crate::bcmalloc::Region::stats
+    /// [`Region::metrics`]: crate::bcmalloc::Region::metrics
+    pub read: fn(&Stats, &Metrics) -> u64,
+}
+
+/// The exported statistics.
+pub const METRICS: [Metric; 9] = [
+    Metric {
+        name: "reserved_bytes",
+        help: "Bytes the allocator reserved from the operating system for blocks",
+        kind: Kind::Gauge,
+        read: |stats, _| stats.capacity as u64,
+    },
+    Metric {
+        name: "pinned_bytes",
+        help: "Bytes the allocator holds before it purges any",
+        kind: Kind::Gauge,
+        read: |stats, _| stats.pinned as u64,
+    },
+    Metric {
+        name: "committed_bytes",
+        help: "Bytes of the reservation the allocator made accessible, which never shrinks",
+        kind: Kind::Gauge,
+        read: |stats, _| stats.committed as u64,
+    },
+    Metric {
+        name: "resident_bytes",
+        help: "Bytes of chunks in use or freed and not yet purged",
+        kind: Kind::Gauge,
+        read: |stats, _| stats.resident as u64,
+    },
+    Metric {
+        name: "allocated_bytes",
+        help: "Bytes of blocks in use, counted at their block sizes",
+        kind: Kind::Gauge,
+        read: |_, metrics| metrics.small_live_bytes() + metrics.huge_live_bytes,
+    },
+    Metric {
+        name: "heaps",
+        help: "Heaps currently bound to threads",
+        kind: Kind::Gauge,
+        read: |stats, _| stats.heaps_in_use as u64,
+    },
+    Metric {
+        name: "purged_bytes",
+        help: "Total bytes the allocator purged back to the operating system",
+        kind: Kind::Counter,
+        read: |_, metrics| metrics.events.chunks_purged << CHUNK_SHIFT,
+    },
+    Metric {
+        name: "purge_passes",
+        help: "Total purge passes the allocator made over its free memory",
+        kind: Kind::Counter,
+        read: |_, metrics| metrics.events.purge_passes,
+    },
+    Metric {
+        name: "huge_allocations",
+        help: "Total allocations above the largest size class or aligned past 64 KiB",
+        kind: Kind::Counter,
+        read: |_, metrics| metrics.events.huge_allocs,
+    },
+];
+
 /// Builds the per-class part of a snapshot from the allocations, frees and slabs of each class.
 pub(crate) fn class_metrics(
     mut counts: impl FnMut(Class) -> (u64, u64, u64),
@@ -391,6 +482,24 @@ mod tests {
         unsafe { region.dealloc(block, layout) };
         let counted = region.metrics().classes[Class::for_size(48).index()];
         assert_eq!((counted.allocs, counted.frees), (1, 1));
+    }
+
+    #[test]
+    fn the_message_that_carried_one_block_home_is_counted_as_freed() {
+        let test = TestRegion::new(64, 2);
+        let region = test.region();
+        let (heap, other) = (region.heap().unwrap(), region.heap().unwrap());
+        let layout = Layout::from_size_align(48, 8).unwrap();
+        let block = heap.alloc(layout).unwrap();
+        // SAFETY: the block is live and freed once.
+        unsafe { other.dealloc(block, layout) };
+        other.flush();
+        heap.flush();
+        let metrics = region.metrics();
+        for counted in metrics.classes.iter().filter(|counted| counted.allocs != 0) {
+            assert_eq!(counted.live_blocks(), 0, "{counted:?}");
+        }
+        assert_eq!(metrics.small_live_bytes(), 0);
     }
 
     #[test]

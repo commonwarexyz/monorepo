@@ -13,7 +13,7 @@ nightly_version := if use_rustup == "true" { if env_nightly_version != "" { "+" 
 
 # default recipe to display help information
 default:
-    @just --list
+    @just --justfile {{ justfile() }} --list
 
 # Run bcmalloc's unit tests under Miri with strict provenance.
 #

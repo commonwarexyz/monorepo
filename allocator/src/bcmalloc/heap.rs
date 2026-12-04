@@ -73,7 +73,8 @@
 //!
 //! A heap is a claimable object and not a property of a thread. When a thread exits, its heap
 //! empties its bins and outboxes and is released with all its slabs intact, and the next thread to
-//! start picks it up. Messages that arrive in between wait in its inbox.
+//! start picks it up. Messages that arrive in between are read by a thread that sends one, which
+//! borrows the heap for a moment.
 
 use crate::bcmalloc::{
     cache::CacheLine,
@@ -151,8 +152,11 @@ macro_rules! count {
 }
 
 /// The smallest block for which a zeroed request asks whether the memory is fresh. Clearing a
-/// smaller block costs less than the slab lookup that would find out.
-const ZERO_CHECK_MIN: usize = 1024;
+/// smaller block costs less than the slab lookup that would find out. Only a request that misses
+/// its bin asks, since a block from a bin was used and is cleared whatever its size. A heap
+/// compares this with the block size of the request's class, and `calloc` with the bytes asked
+/// for.
+pub(crate) const ZERO_CHECK_MIN: usize = 1024;
 
 /// Whether a heap may keep and reuse blocks of `class` that another heap owns. See
 /// [`Class::reusable_anywhere`]. Messages qualify too, whatever their size: the heap that reads
@@ -389,7 +393,7 @@ impl fmt::Debug for HeapData {
     }
 }
 
-// SAFETY: the owner-only fields are used only by the thread that claimed the slot, and the claim
+// SAFETY: the owner-only fields are used only by the thread that holds the claim, and the claim
 // is acquired and released with the ordering needed to hand them from one thread to the next.
 unsafe impl Sync for HeapData {}
 
@@ -1041,6 +1045,8 @@ impl HeapData {
                     // SAFETY: forwarded. The bin holds no more than the new capacity afterwards,
                     // even when giving blocks back filed mail into it.
                     unsafe { self.flush_bin(class, shrunk) };
+                    // Mail filed while giving blocks back may have grown the bin.
+                    let capacity = usize::from(bin.capacity.get());
                     self.set_capacity(class, shrunk);
                     count!(self, BinsShrunk, 1);
                     let bytes = (capacity - shrunk) * class.block_size();
@@ -1254,8 +1260,8 @@ impl HeapData {
     /// # Safety
     ///
     /// The caller must hold the claim on this slot, the block must be live with exactly the old
-    /// layout, and the new size must be non-zero and not overflow when rounded up to the
-    /// alignment.
+    /// layout, and the new size must be non-zero and, rounded up to the alignment, at most
+    /// `isize::MAX`.
     pub(crate) unsafe fn realloc(&self, ptr: NonNull<u8>, old: Layout, new_size: usize) -> *mut u8 {
         // SAFETY: the caller guarantees the size is valid for the alignment.
         let new = unsafe { Layout::from_size_align_unchecked(new_size, old.align()) };
@@ -2025,6 +2031,8 @@ impl HeapData {
             unsafe { self.post_outbox(region, outbox) };
             let message = outbox.message.replace(ptr::null_mut());
             if !message.is_null() {
+                #[cfg(feature = "bcmalloc-metrics")]
+                self.bin(MESSAGE_CLASS).frees.add(1);
                 // SAFETY: the message is an empty block that we hold.
                 unsafe { self.give_back(region, MESSAGE_CLASS, &[message.cast()], true) };
             }
@@ -2457,6 +2465,7 @@ impl HeapData {
             entry
         };
         let mut spilled = 0;
+        let mut grown = 0;
         for index in 0..CLASSES {
             let class = Class::from_index(index);
             let lists = &self.private.classes[index];
@@ -2500,6 +2509,7 @@ impl HeapData {
                 self.bin_len(class) <= usize::from(bin.capacity.get()),
                 "a bin is over capacity"
             );
+            grown += (usize::from(bin.capacity.get()) - class.bin_initial()) * class.block_size();
             let mut slot = bin.top.get();
             for _ in 0..self.bin_len(class) {
                 // SAFETY: slots from the top to the end of a bin hold blocks.
@@ -2545,6 +2555,11 @@ impl HeapData {
             spilled,
             self.private.spilled.get(),
             "the spill budget disagrees"
+        );
+        assert_eq!(
+            grown,
+            self.private.grown.get(),
+            "the growth budget disagrees"
         );
         for outbox in &self.private.outboxes {
             let message = outbox.message.get();
@@ -2643,8 +2658,11 @@ pub struct Heap<'r> {
     _not_sync: PhantomData<Cell<()>>,
 }
 
-// SAFETY: a claimed heap has no thread affinity, and moving it moves the exclusive claim with it.
-unsafe impl Send for Heap<'_> {}
+// A heap moves between threads with its claim, as its docs promise, and its fields make it `Send`.
+const _: () = {
+    const fn is_send<T: Send>() {}
+    is_send::<Heap<'static>>();
+};
 
 impl<'r> Heap<'r> {
     /// Wraps a slot that the caller has just claimed.
@@ -2694,8 +2712,8 @@ impl<'r> Heap<'r> {
     ///
     /// # Safety
     ///
-    /// A pointer inside the region must be a live block of it, and must not be used or freed
-    /// again.
+    /// A pointer inside the region must be the start of a live block of it, and must not be used
+    /// or freed again.
     pub unsafe fn free_unsized(&self, ptr: NonNull<u8>) {
         // SAFETY: this handle holds the claim, and the caller vouches for the block.
         unsafe { self.data.free_unsized(ptr) };
@@ -2711,7 +2729,7 @@ impl<'r> Heap<'r> {
     /// # Safety
     ///
     /// `ptr` must be a live block of this region allocated with exactly `old`, and `new_size` must
-    /// be non-zero and not overflow when rounded up to `old.align()`.
+    /// be non-zero and, rounded up to `old.align()`, at most `isize::MAX`.
     pub unsafe fn realloc(
         &self,
         ptr: NonNull<u8>,
@@ -3256,6 +3274,7 @@ mod tests {
             });
             // Miri flags this if formatting reads anything that only the heap's claimant may read.
             let _ = std::format!("{region:?}");
+            let _ = std::format!("{test:?}");
         });
     }
 
@@ -3505,6 +3524,55 @@ mod tests {
         let capacity = usize::from(heap.data.bin(class).capacity.get());
         assert!(capacity < max, "the idle bin shrank");
         assert!(heap.data.bin_len(class) <= capacity);
+        heap.validate();
+        other.validate();
+        heap.flush();
+        other.flush();
+        heap.flush();
+        assert_eq!(used(&region), 0);
+    }
+    #[test]
+    fn a_bin_that_grows_on_mail_while_it_shrinks_gives_its_growth_back() {
+        // Shrinking the idle bin of messages sends the other heap's blocks home, which reads the
+        // inbox. The messages read overflow the bin, which grows since it last ran dry. Setting the
+        // smaller capacity afterwards gives that growth back to the budget too.
+        let test = TestRegion::new(256, 2);
+        let region = test.region();
+        let (heap, other) = (region.heap().unwrap(), region.heap().unwrap());
+        let class = MESSAGE_CLASS;
+        let capacity = 2 * class.bin_initial();
+        assert!(2 * capacity <= class.bin_max(), "the bin can grow again");
+        let messages = class.bin_initial() + 16;
+
+        // Enough of this heap's blocks to fill more messages than the shrunk bin has room for.
+        let homebound = layout(HOMEBOUND, 8);
+        let mine = alloc_many(&heap, homebound, messages * MESSAGE_BLOCKS);
+        let theirs = alloc_many(&other, layout(MESSAGE_BYTES, 8), capacity);
+        heap.flush();
+
+        // The other heap sends this heap's blocks home, a message at a time.
+        free_all(&other, homebound, mine);
+        other.flush();
+        assert!(has_mail(&heap));
+
+        // The bin fills with the other heap's blocks, and it last missed by running dry.
+        heap.data.set_capacity(class, capacity);
+        heap.data
+            .private
+            .grown
+            .set((capacity - class.bin_initial()) * class.block_size());
+        free_all(&heap, layout(MESSAGE_BYTES, 8), theirs);
+        assert_eq!(heap.data.bin_len(class), capacity);
+        heap.data.bin(class).misses.set(UNDERFLOW);
+        heap.data.private.refills.set(MAINTENANCE_INTERVAL - 1);
+        // SAFETY: the handle holds the claim.
+        unsafe { heap.data.maintain(&region) };
+        assert!(!has_mail(&heap));
+        assert_eq!(
+            usize::from(heap.data.bin(class).capacity.get()),
+            class.bin_initial()
+        );
+        assert_eq!(heap.data.private.grown.get(), 0);
         heap.validate();
         other.validate();
         heap.flush();
@@ -4103,6 +4171,73 @@ mod loom_tests {
                 "a block waits in the inbox of a heap that nobody holds or is coming for"
             );
             assert_eq!(region.stats().heaps_in_use, 0);
+        });
+    }
+
+    #[test]
+    fn mail_posted_while_a_sender_reads_for_nobody_has_a_reader() {
+        model_within(2, || {
+            let test = TestRegion::new(2, 2);
+            let region = test.region();
+            let owner = region.heap().unwrap();
+            let layout = layout();
+            let x = SendPtr(owner.alloc(layout).unwrap());
+            let y = SendPtr(owner.alloc(layout).unwrap());
+            let slot = owner.data;
+            drop(owner);
+
+            // Both blocks go home to a heap that nobody holds. A sender that reads the mail for it
+            // finds what the other sent meanwhile as it lets go.
+            // SAFETY: the threads are joined below, before the region goes away.
+            let (one, two) = unsafe { (forever(&region), forever(&region)) };
+            let first = thread::spawn(move || {
+                let x = x;
+                // SAFETY: the block is live, allocated with this layout, and freed once.
+                unsafe { one.dealloc(x.0, layout) };
+            });
+            let second = thread::spawn(move || {
+                let y = y;
+                // SAFETY: as above.
+                unsafe { two.dealloc(y.0, layout) };
+            });
+            first.join().unwrap();
+            second.join().unwrap();
+            assert!(!slot.is_claimed());
+            assert!(
+                !slot.has_mail(),
+                "a block waits in the inbox of a heap that nobody holds or is coming for"
+            );
+        });
+    }
+
+    #[test]
+    fn mail_posted_while_a_spare_is_borrowed_has_a_reader() {
+        model_within(2, || {
+            let test = TestRegion::new(2, 1).with_spare_heaps(1);
+            let region = test.region();
+            let layout = layout();
+            let (_, spare) = region.borrow_spare(0).unwrap();
+            // SAFETY: the borrow holds the claim.
+            let block = SendPtr(NonNull::new(unsafe { spare.alloc(layout) }).unwrap());
+            region.release(spare);
+
+            // The block goes home while this thread borrows the spare. Either the borrower finds
+            // the mail as it lets go, or the sender finds that nobody holds the spare.
+            // SAFETY: the freeing thread is joined below, before the region goes away.
+            let shared = unsafe { forever(&region) };
+            let freer = thread::spawn(move || {
+                let block = block;
+                // SAFETY: the block is live, allocated with this layout, and freed once.
+                unsafe { shared.dealloc(block.0, layout) };
+            });
+            let (_, borrowed) = region.borrow_spare(0).unwrap();
+            region.release(borrowed);
+            freer.join().unwrap();
+            assert!(!spare.is_claimed());
+            assert!(
+                !spare.has_mail(),
+                "a block waits in the inbox of a spare that nobody holds or is coming for"
+            );
         });
     }
 
