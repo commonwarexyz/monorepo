@@ -26,11 +26,11 @@ pub use precompile::{
 use crate::types::{TX_TYPE_BYTE, UnsignedTx};
 use alloy_consensus::transaction::Recovered;
 use alloy_eips::eip2718::Typed2718;
-use alloy_primitives::{Address, TxKind, U256};
-use commonware_cryptography::PublicKey;
+use alloy_primitives::{Address, B256, TxKind, U256, b256};
+use commonware_cryptography::{Hasher as _, PublicKey, Sha256};
 use evm2::{
-    BaseEvmConfig, Evm, EvmConfigSelector, EvmFeatures, ExecutionConfig, SpecId, TxResult,
-    TxResultWithState, Version,
+    BaseEvmConfig, Evm, EvmConfig, EvmConfigSelector, EvmFeatures, ExecutionConfig,
+    InterpreterRunner, OpcodeConfig, SpecId, TxResult, TxResultWithState, Version,
     env::{BlockEnvExt, TxEnvExt},
     ethereum::{
         charge_upfront, execute_initial_frame, finalize_gas, initial_gas_and_reservoir,
@@ -41,10 +41,16 @@ use evm2::{
         warm_base_accounts,
     },
     evm::{DynDatabase, config::EvmTypesHost, handler::GasSettlement},
-    interpreter::GasTracker,
+    interpreter::{
+        GasTracker, Host as _, InstrStop, Interpreter, InterpreterState, Pc, StackMut, op,
+        private::{Instruction, InstructionFlags, instr_stack_setup, split_gas_state},
+    },
     registry::{HandlerResult, TxRegistry, TxRequest, handler},
+    utils::WordExt as _,
 };
 use evm2_jit::{
+    EvmContext, EvmWord,
+    builtins::{Builtin, BuiltinResult},
     evm2_evm::JitInterpreterRunner,
     runtime::{HostConfig, JitBackend, RuntimeConfig, RuntimeStatsSnapshot},
 };
@@ -133,20 +139,130 @@ pub struct CommonwareTxResultExt {
     pub fee_burned: U256,
 }
 
+/// Empty SHA-256 digest (`sha256("")`).
+pub const SHA256_EMPTY: B256 =
+    b256!("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+
+#[inline]
+fn sha256_b256(data: &[u8]) -> B256 {
+    let digest = Sha256::hash(&[data]);
+    B256::from_slice(digest.as_ref())
+}
+
 /// Custom `evm2` type family for the Commonware EVM example.
 #[derive(Clone, Copy, Debug)]
 pub struct CommonwareEvmTypes;
 
-/// Config selector delegating to unmodified Osaka dispatch tables.
+/// Interpreter override for opcode `0x20` (`KECCAK256`) that computes SHA-256
+/// while keeping identical gas and memory-expansion semantics.
+struct Sha256Opcode;
+
+impl Instruction<CommonwareEvmTypes> for Sha256Opcode {
+    const FLAGS: InstructionFlags = InstructionFlags::DYNAMIC_GAS;
+
+    fn execute(
+        _pc: &mut Pc,
+        mut stack: StackMut<'_>,
+        state: &mut InterpreterState<'_, '_, CommonwareEvmTypes>,
+    ) -> evm2::interpreter::Result {
+        let top = instr_stack_setup(&mut stack, 2, 1)?;
+        // SAFETY: `instr_stack_setup(2, 1)` verified at least 2 words on the stack and returned
+        // a pointer to `[len, offset]` (bottom-to-top), where slot 0 is the output slot.
+        let (len, offset) = unsafe { (*top, *top.add(1)) };
+        let len = len.to_usize()?;
+        // SAFETY: `split_gas_state` is evm2's instruction helper; `gas` is accessed only via the
+        // returned `&mut Gas` reference while both borrows are live.
+        let (gas, state) = unsafe { split_gas_state(state) };
+        gas.spend(state.gas_params().keccak256_word_cost(len))?;
+        let hash = if len == 0 {
+            SHA256_EMPTY
+        } else {
+            let offset = offset.to_usize()?;
+            state.resize_memory(gas, offset, len)?;
+            sha256_b256(state.memory().slice(offset, len))
+        };
+        // SAFETY: `top` is the valid output word slot reserved by `instr_stack_setup(2, 1)`.
+        unsafe {
+            *top = hash.into();
+        }
+        Ok(())
+    }
+}
+
+/// Interpreter override for opcode `0x3F` (`EXTCODEHASH`) that returns the
+/// SHA-256 hash of the target account's bytecode (or zero for empty accounts),
+/// leaving `evm2`'s internal `AccountInfo.code_hash` untouched.
+struct Sha256ExtCodeHashOpcode;
+
+impl Instruction<CommonwareEvmTypes> for Sha256ExtCodeHashOpcode {
+    const FLAGS: InstructionFlags = InstructionFlags::DYNAMIC_GAS;
+
+    fn execute(
+        _pc: &mut Pc,
+        mut stack: StackMut<'_>,
+        state: &mut InterpreterState<'_, '_, CommonwareEvmTypes>,
+    ) -> evm2::interpreter::Result {
+        let top = instr_stack_setup(&mut stack, 1, 1)?;
+        // SAFETY: `instr_stack_setup(1, 1)` verified at least 1 word on the stack.
+        let addr_word = unsafe { *top };
+        // SAFETY: `split_gas_state` is evm2's instruction helper; `gas` is accessed only via the
+        // returned `&mut Gas` reference while both borrows are live.
+        let (gas, state) = unsafe { split_gas_state(state) };
+        let cold_load_gas = state.gas_params().cold_account_additional_cost();
+        let skip_cold_load = gas.remaining() < cold_load_gas;
+        let account_address = addr_word.to_address();
+        let account = state
+            .host()
+            .load_account(&account_address, true, skip_cold_load)
+            .map_err(|error| state.fail(error))?;
+        if account.is_cold {
+            gas.spend(cold_load_gas)?;
+        }
+        let hash = if account.is_empty {
+            B256::ZERO
+        } else if account.code.is_empty() {
+            SHA256_EMPTY
+        } else {
+            sha256_b256(account.code.original_byte_slice())
+        };
+        // SAFETY: `top` is the valid output word slot reserved by `instr_stack_setup(1, 1)`.
+        unsafe {
+            *top = hash.into();
+        }
+        Ok(())
+    }
+}
+
+/// Osaka EVM configuration with `KECCAK256` (`0x20`) and `EXTCODEHASH` (`0x3F`)
+/// overridden to compute SHA-256.
+#[derive(Clone, Copy, Debug)]
+pub struct CommonwareEvmConfig;
+
+const COMMONWARE_OSAKA_OPCODES: OpcodeConfig<CommonwareEvmTypes> = {
+    let mut cfg =
+        OpcodeConfig::<CommonwareEvmTypes>::base::<BaseEvmConfig<{ SpecId::OSAKA as u32 }>>();
+    let keccak_gas = cfg.static_gas(op::KECCAK256);
+    cfg.set_instruction::<Sha256Opcode>(op::KECCAK256, keccak_gas);
+    let extcodehash_gas = cfg.static_gas(op::EXTCODEHASH);
+    cfg.set_instruction::<Sha256ExtCodeHashOpcode>(op::EXTCODEHASH, extcodehash_gas);
+    cfg
+};
+
+impl EvmConfig<CommonwareEvmTypes> for CommonwareEvmConfig {
+    const BASE_SPEC_ID: SpecId = SpecId::OSAKA;
+    const OPCODE_CONFIG: &'static OpcodeConfig<CommonwareEvmTypes> = &COMMONWARE_OSAKA_OPCODES;
+}
+
+/// Config selector routing Osaka execution to [`CommonwareEvmConfig`].
 #[derive(Clone, Copy, Debug)]
 pub struct CommonwareConfigSelector;
 
 impl EvmConfigSelector<CommonwareEvmTypes> for CommonwareConfigSelector {
-    type Config<const BASE_SPEC_ID: u32, const CUSTOM_SPEC_ID: u32> = BaseEvmConfig<BASE_SPEC_ID>;
+    type Config<const BASE_SPEC_ID: u32, const CUSTOM_SPEC_ID: u32> = CommonwareEvmConfig;
 
     fn execution_config(spec_id: SpecId) -> ExecutionConfig<CommonwareEvmTypes> {
         let _ = spec_id;
-        ExecutionConfig::for_config::<BaseEvmConfig<{ SpecId::OSAKA as u32 }>>()
+        ExecutionConfig::for_config::<CommonwareEvmConfig>()
     }
 }
 
@@ -341,20 +457,146 @@ impl BlockContext {
     }
 }
 
+/// JIT builtin replacement for `Builtin::Keccak256` computing SHA-256.
+unsafe extern "C" fn sha256_jit_builtin(
+    ecx: &mut EvmContext<'_, '_, '_, CommonwareEvmTypes>,
+    sp: &mut [EvmWord; 2],
+) -> BuiltinResult {
+    let [len_ptr, offset] = sp;
+    let len = usize::try_from(len_ptr.to_u256()).map_err(|_| InstrStop::InvalidOperandOOG)?;
+    do_sha256_jit(ecx, len_ptr, *offset, len)
+}
+
+/// JIT builtin replacement for `Builtin::Keccak256CC` (constant offset/len peephole)
+/// computing SHA-256.
+unsafe extern "C" fn sha256_jit_builtin_cc(
+    ecx: &mut EvmContext<'_, '_, '_, CommonwareEvmTypes>,
+    out: &mut EvmWord,
+    offset: u64,
+    len: u64,
+) -> BuiltinResult {
+    do_sha256_jit(ecx, out, U256::from(offset).into(), len as usize)
+}
+
+#[inline]
+fn do_sha256_jit(
+    ecx: &mut EvmContext<'_, '_, '_, CommonwareEvmTypes>,
+    out: &mut EvmWord,
+    offset: EvmWord,
+    len: usize,
+) -> BuiltinResult {
+    *out = EvmWord::from_be_bytes(if len == 0 {
+        SHA256_EMPTY
+    } else {
+        ecx.gas.spend(ecx.gas_params().keccak256_word_cost(len))?;
+        let offset = usize::try_from(offset.to_u256()).map_err(|_| InstrStop::InvalidOperandOOG)?;
+        ecx.resize_memory(offset, len)?;
+        sha256_b256(ecx.memory().slice(offset, len))
+    });
+    Ok(())
+}
+
+/// JIT builtin replacement for `Builtin::ExtCodeHash` computing SHA-256 of bytecode.
+unsafe extern "C" fn sha256_extcodehash_jit_builtin(
+    ecx: &mut EvmContext<'_, '_, '_, CommonwareEvmTypes>,
+    address: &mut EvmWord,
+) -> BuiltinResult {
+    let cold_load_gas = ecx.gas_params().cold_account_additional_cost();
+    let skip_cold_load = ecx.gas.remaining() < cold_load_gas;
+    let account = ecx
+        .host()
+        .load_account(&address.to_address(), true, skip_cold_load)
+        .map_err(|stop| ecx.interpreter_mut().fail(stop))?;
+    if account.is_cold {
+        ecx.gas.spend(cold_load_gas)?;
+    }
+    let hash = if account.is_empty {
+        B256::ZERO
+    } else if account.code.is_empty() {
+        SHA256_EMPTY
+    } else {
+        sha256_b256(account.code.original_byte_slice())
+    };
+    *address = EvmWord::from_be_bytes(hash);
+    Ok(())
+}
+
+/// Resolves JIT builtins for [`CommonwareEvmTypes`], redirecting `KECCAK256` and
+/// `EXTCODEHASH` directly to SHA-256 builtins matching [`CommonwareEvmConfig`].
+fn commonware_builtin_resolver(builtin: Builtin) -> usize {
+    match builtin {
+        Builtin::Keccak256 => sha256_jit_builtin as *const () as usize,
+        Builtin::Keccak256CC => sha256_jit_builtin_cc as *const () as usize,
+        Builtin::ExtCodeHash => sha256_extcodehash_jit_builtin as *const () as usize,
+        _ => builtin.addr::<CommonwareEvmTypes>(),
+    }
+}
+
+/// Builds the JIT [`HostConfig`] for [`CommonwareEvmTypes`] with SHA-256 builtin overrides.
+pub fn commonware_jit_host_config() -> HostConfig {
+    // SAFETY: `commonware_builtin_resolver` matches the exact C ABI of `Builtin::Keccak256`,
+    // `Builtin::Keccak256CC`, and `Builtin::ExtCodeHash` for `CommonwareEvmTypes`, and
+    // delegates all other builtins to `Builtin::addr::<CommonwareEvmTypes>()`.
+    unsafe {
+        HostConfig::for_types::<CommonwareEvmTypes>().with_resolver(commonware_builtin_resolver)
+    }
+}
+
+/// Interpreter runner pairing [`JitInterpreterRunner`] with [`CommonwareEvmConfig`].
+///
+/// `evm2-jit`'s default `HostConfig::for_config` rejects JIT compilation for overridden
+/// `KECCAK256`; resolving `Builtin::Keccak256`, `Builtin::Keccak256CC`, and
+/// `Builtin::ExtCodeHash` directly keeps full LLVM-JIT compilation (including constant-operand
+/// peepholes) while matching the interpreter's [`CommonwareEvmConfig`] bit for bit.
+#[derive(Clone, Debug)]
+pub struct CommonwareJitRunner(JitInterpreterRunner);
+
+impl CommonwareJitRunner {
+    /// Wraps a [`JitBackend`] configured with [`commonware_jit_host_config`].
+    pub const fn new(backend: JitBackend) -> Self {
+        Self(JitInterpreterRunner::new(backend))
+    }
+
+    /// Returns the underlying [`JitBackend`].
+    pub const fn backend(&self) -> &JitBackend {
+        self.0.backend()
+    }
+}
+
+impl InterpreterRunner<CommonwareEvmTypes> for CommonwareJitRunner {
+    #[inline]
+    fn run<'frame, 'host>(
+        &self,
+        interpreter: &mut Interpreter<'frame, 'host, CommonwareEvmTypes>,
+        host: &mut Evm<'host, CommonwareEvmTypes>,
+    ) -> Option<InstrStop> {
+        self.0.run(interpreter, host)
+    }
+
+    #[inline]
+    fn supports(&self, config: &ExecutionConfig<CommonwareEvmTypes>) -> bool {
+        config.base_spec_id() == ACTIVE_SPEC
+            && config
+                .opcode_config()
+                .same_table(CommonwareEvmConfig::OPCODE_CONFIG)
+            && config.version().gas_params == Version::base(ACTIVE_SPEC).gas_params
+    }
+}
+
 /// Returns the process-wide shared `evm2` LLVM JIT runner configured for
 /// [`CommonwareEvmTypes`].
-pub fn shared_jit_runner() -> Arc<JitInterpreterRunner> {
-    static RUNNER: OnceLock<Arc<JitInterpreterRunner>> = OnceLock::new();
+pub fn shared_jit_runner() -> Arc<CommonwareJitRunner> {
+    static RUNNER: OnceLock<Arc<CommonwareJitRunner>> = OnceLock::new();
     Arc::clone(RUNNER.get_or_init(|| {
         let config = RuntimeConfig {
             enabled: true,
-            host: HostConfig::for_types::<CommonwareEvmTypes>(),
+            host: commonware_jit_host_config(),
             ..RuntimeConfig::default()
         }
         .with_env_overrides()
         .expect("valid EVM2_JIT_* environment configuration");
         let backend = JitBackend::new(config).expect("initialize evm2 JIT backend");
-        Arc::new(JitInterpreterRunner::new(backend))
+        Arc::new(CommonwareJitRunner::new(backend))
     }))
 }
 
@@ -684,11 +926,11 @@ mod tests {
         let backend = JitBackend::new(RuntimeConfig {
             enabled: true,
             blocking: true,
-            host: HostConfig::for_types::<CommonwareEvmTypes>(),
+            host: commonware_jit_host_config(),
             ..RuntimeConfig::default()
         })
         .expect("create blocking JIT backend");
-        let runner = Arc::new(JitInterpreterRunner::new(backend));
+        let runner = Arc::new(CommonwareJitRunner::new(backend));
 
         let ctx = BlockContext {
             chain_id: 13370,
@@ -759,11 +1001,11 @@ mod tests {
         let backend = JitBackend::new(RuntimeConfig {
             enabled: true,
             blocking: true,
-            host: HostConfig::for_types::<CommonwareEvmTypes>(),
+            host: commonware_jit_host_config(),
             ..RuntimeConfig::default()
         })
         .expect("create blocking JIT backend");
-        let runner = Arc::new(JitInterpreterRunner::new(backend));
+        let runner = Arc::new(CommonwareJitRunner::new(backend));
 
         let ctx = BlockContext {
             chain_id: 13370,
@@ -863,5 +1105,164 @@ mod tests {
             "CLOB JIT gas: rest={gas1} partial_cross={gas2} full_cross_and_rest={gas3} buy_cross={gas4} jit_hits={}",
             stats.lookup_hits
         );
+    }
+
+    #[test]
+    fn sha256_opcode_and_extcodehash_match_between_interpreter_and_jit() {
+        use evm2::interpreter::op;
+
+        let sender = Address::repeat_byte(0x11);
+        let contract = Address::repeat_byte(0x33);
+        let target_contract = Address::repeat_byte(0x44);
+        let target_eoa = Address::repeat_byte(0x55);
+        let target_empty = Address::repeat_byte(0x66);
+        let target_code = Bytes::from_static(&[op::PUSH1, 0x01, op::STOP]);
+
+        // Bytecode exercises:
+        // 1. KECCAK256(0, 0) via constant-operand peephole (Keccak256CC) -> [0..32]
+        // 2. KECCAK256(0, 32) via constant-operand peephole (Keccak256CC) -> [32..64]
+        // 3. KECCAK256(0, calldata[0..32]) via dynamic operands (Keccak256) -> [64..96]
+        // 4. EXTCODEHASH(target_contract) -> [96..128]
+        // 5. EXTCODEHASH(target_eoa) -> [128..160]
+        // 6. EXTCODEHASH(target_empty) -> [160..192]
+        // Returns all 192 bytes.
+        let mut code = vec![
+            // [0..32] = sha256("") via const operands
+            op::PUSH0,
+            op::PUSH0,
+            op::KECCAK256,
+            op::PUSH0,
+            op::MSTORE,
+            // [32..64] = sha256(mem[0..32]) via const operands
+            op::PUSH1,
+            32,
+            op::PUSH0,
+            op::KECCAK256,
+            op::PUSH1,
+            32,
+            op::MSTORE,
+            // [64..96] = sha256(mem[0..calldata[0..32]]) via dynamic operands
+            op::PUSH0,
+            op::CALLDATALOAD,
+            op::PUSH0,
+            op::KECCAK256,
+            op::PUSH1,
+            64,
+            op::MSTORE,
+        ];
+        for (addr, out_off) in [
+            (target_contract, 96u8),
+            (target_eoa, 128u8),
+            (target_empty, 160u8),
+        ] {
+            code.push(op::PUSH20);
+            code.extend_from_slice(addr.as_slice());
+            code.extend_from_slice(&[op::EXTCODEHASH, op::PUSH1, out_off, op::MSTORE]);
+        }
+        code.extend_from_slice(&[op::PUSH1, 192, op::PUSH0, op::RETURN]);
+
+        let make_db = || {
+            let mut db = InMemoryDB::default();
+            db.insert_account_info(
+                &sender,
+                AccountInfo::default().with_balance(U256::from(10_000_000_000_000_000_000_u128)),
+            );
+            db.insert_account_info(
+                &contract,
+                AccountInfo::default().with_nonce(1).with_code(
+                    evm2::bytecode::Bytecode::new_legacy(Bytes::from(code.clone())),
+                ),
+            );
+            db.insert_account_info(
+                &target_contract,
+                AccountInfo::default()
+                    .with_nonce(1)
+                    .with_code(evm2::bytecode::Bytecode::new_legacy(target_code.clone())),
+            );
+            db.insert_account_info(&target_eoa, AccountInfo::default().with_nonce(1));
+            db
+        };
+
+        let ctx = BlockContext {
+            chain_id: 13370,
+            epoch: 0,
+            number: 1,
+            timestamp: 1_700_000_000,
+            gas_limit: 30_000_000,
+            base_fee: 1_000_000_000,
+            beneficiary: Address::repeat_byte(0x01),
+            max_participants: crate::types::MAX_PARTICIPANTS.get() as usize,
+        };
+        let calldata = Bytes::copy_from_slice(&U256::from(64u64).to_be_bytes::<32>());
+        let tx = Recovered::new_unchecked(
+            EvmTx::from_unsigned(&UnsignedTx {
+                chain_id: 13370,
+                nonce: 0,
+                gas_limit: 500_000,
+                max_fee_per_gas: 1_000_000_000,
+                to: Some(contract),
+                value: U256::ZERO,
+                data: calldata,
+                access_list: vec![
+                    AccessListEntry::read(contract, vec![]),
+                    AccessListEntry::read(target_contract, vec![]),
+                    AccessListEntry::read(target_eoa, vec![]),
+                    AccessListEntry::read(target_empty, vec![]),
+                ],
+            }),
+            sender,
+        );
+
+        // Run via pure interpreter (JIT disabled).
+        let interp_backend = JitBackend::new(RuntimeConfig {
+            enabled: false,
+            host: commonware_jit_host_config(),
+            ..RuntimeConfig::default()
+        })
+        .expect("create disabled JIT backend");
+        let interp_runner = Arc::new(CommonwareJitRunner::new(interp_backend));
+        let mut interp_evm = build_evm::<ed25519::PublicKey>(&ctx, make_db(), false);
+        interp_evm.set_shared_interpreter_runner(interp_runner);
+        let interp_res = interp_evm.transact(&tx).expect("interp tx").commit();
+        assert!(interp_res.is_success());
+
+        // Run via blocking LLVM-JIT.
+        let jit_backend = JitBackend::new(RuntimeConfig {
+            enabled: true,
+            blocking: true,
+            host: commonware_jit_host_config(),
+            ..RuntimeConfig::default()
+        })
+        .expect("create blocking JIT backend");
+        let jit_runner = Arc::new(CommonwareJitRunner::new(jit_backend));
+        let mut jit_evm = build_evm::<ed25519::PublicKey>(&ctx, make_db(), false);
+        let dyn_jit: Arc<dyn InterpreterRunner<CommonwareEvmTypes>> =
+            Arc::clone(&jit_runner) as Arc<dyn InterpreterRunner<CommonwareEvmTypes>>;
+        jit_evm.set_shared_interpreter_runner(dyn_jit);
+        let jit_res = jit_evm.transact(&tx).expect("jit tx").commit();
+        assert!(jit_res.is_success());
+        assert_eq!(jit_runner.backend().stats().interpreter_fallbacks, 0);
+        assert!(jit_runner.backend().stats().lookup_hits >= 1);
+
+        // Exact bit-for-bit output and gas equivalence between interpreter and JIT.
+        assert_eq!(interp_res.output, jit_res.output);
+        assert_eq!(interp_res.tx_gas_used(), jit_res.tx_gas_used());
+        assert_eq!(jit_res.output.len(), 192);
+
+        // Verify exact SHA-256 digests.
+        let expected_empty = sha256_b256(&[]);
+        let expected_32 = sha256_b256(expected_empty.as_slice());
+        let mut first_64 = [0u8; 64];
+        first_64[0..32].copy_from_slice(expected_empty.as_slice());
+        first_64[32..64].copy_from_slice(expected_32.as_slice());
+        let expected_64 = sha256_b256(&first_64);
+        let expected_code_hash = sha256_b256(&target_code);
+
+        assert_eq!(&jit_res.output[0..32], expected_empty.as_slice());
+        assert_eq!(&jit_res.output[32..64], expected_32.as_slice());
+        assert_eq!(&jit_res.output[64..96], expected_64.as_slice());
+        assert_eq!(&jit_res.output[96..128], expected_code_hash.as_slice());
+        assert_eq!(&jit_res.output[128..160], SHA256_EMPTY.as_slice());
+        assert_eq!(&jit_res.output[160..192], B256::ZERO.as_slice());
     }
 }

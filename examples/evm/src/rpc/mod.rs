@@ -722,7 +722,23 @@ impl From<&IndexedReceipt> for RpcReceiptObject {
         let logs: Vec<RpcLog> = r.logs.iter().map(indexed_log_to_rpc).collect();
         let mut bloom = alloy_primitives::Bloom::ZERO;
         for log in &logs {
-            bloom.accrue_log(&log.inner);
+            let addr_hash =
+                <commonware_cryptography::Sha256 as commonware_cryptography::Hasher>::hash(&[log
+                    .inner
+                    .address
+                    .as_slice()]);
+            bloom.accrue(alloy_primitives::BloomInput::Hash(B256::from_slice(
+                addr_hash.as_ref(),
+            )));
+            for topic in log.inner.topics() {
+                let topic_hash =
+                    <commonware_cryptography::Sha256 as commonware_cryptography::Hasher>::hash(&[
+                        topic.as_slice(),
+                    ]);
+                bloom.accrue(alloy_primitives::BloomInput::Hash(B256::from_slice(
+                    topic_hash.as_ref(),
+                )));
+            }
         }
         Self {
             transaction_hash: r.tx_hash,
@@ -790,7 +806,10 @@ async fn format_block_response(
         nonce: alloy_primitives::B64::ZERO,
         extra_data: Bytes::new(),
         mix_hash: B256::ZERO,
-        sha3_uncles: alloy_primitives::keccak256([0xc0]),
+        sha3_uncles: B256::from_slice(
+            <commonware_cryptography::Sha256 as commonware_cryptography::Hasher>::hash(&[&[0xc0]])
+                .as_ref(),
+        ),
         uncles: Vec::new(),
         transactions,
     };

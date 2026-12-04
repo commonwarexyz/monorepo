@@ -201,9 +201,21 @@ impl ExowarePublisher {
                 block_log_index,
             );
             for log in &indexed_receipt.logs {
-                block_bloom.accrue(alloy_primitives::BloomInput::Raw(log.address.as_slice()));
+                let addr_hash =
+                    <commonware_cryptography::Sha256 as commonware_cryptography::Hasher>::hash(&[
+                        log.address.as_slice(),
+                    ]);
+                block_bloom.accrue(alloy_primitives::BloomInput::Hash(
+                    alloy_primitives::B256::from_slice(addr_hash.as_ref()),
+                ));
                 for topic in &log.topics {
-                    block_bloom.accrue(alloy_primitives::BloomInput::Raw(topic.as_slice()));
+                    let topic_hash =
+                        <commonware_cryptography::Sha256 as commonware_cryptography::Hasher>::hash(
+                            &[topic.as_slice()],
+                        );
+                    block_bloom.accrue(alloy_primitives::BloomInput::Hash(
+                        alloy_primitives::B256::from_slice(topic_hash.as_ref()),
+                    ));
                 }
             }
             block_log_index += indexed_receipt.logs.len() as u64;
