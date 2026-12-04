@@ -323,6 +323,7 @@ where
             max_message_size <= Self::MAX_SIZE,
             "maximum message size exceeds stream limit"
         );
+
         // Offer the handshake each distinct handshake suite the caller accepts, in the caller's
         // order.
         let configured = self.version;
@@ -350,7 +351,7 @@ where
         let suite = accepted
             .into_iter()
             .find(|suite| suite.handshake == used)
-            .expect("handshake should authenticate under an accepted suite");
+            .expect("handshake must authenticate under an accepted suite");
         let version = suite.version.unwrap_or(configured);
         let (send, recv) = Self::ciphers(transcript, version);
         let (sender, receiver) = Self::split(version, send, recv, stream, sink, max_message_size);

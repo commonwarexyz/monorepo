@@ -297,8 +297,8 @@ impl<C: Array, S: Suite> Oracle<C, S> {
     ///   set 5 evicted      a connection made under A is closed
     /// ```
     ///
-    /// Two peers that register a new suite at different times therefore stay connected: the one
-    /// that is behind still dials under a suite the other accepts.
+    /// Two peers that register a new suite at different times stay connected. The one that is
+    /// behind still dials under a suite the other accepts.
     ///
     /// # Panics
     ///

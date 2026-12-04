@@ -43,10 +43,11 @@ commonware_macros::stability_scope!(BETA {
     /// Implementations must authenticate each peer under its suite and bind the supplied
     /// application namespace, what both peers authenticated with, and both message directions to
     /// the established session. The returned sender and receiver must preserve message boundaries
-    /// and protect message integrity. Confidentiality depends on the implementation. A successful
-    /// dial must authenticate the expected peer under the supplied suite. A listen may succeed
-    /// only under a suite the bouncer returns for the peer the dialer claims to be, and returns
-    /// that peer.
+    /// and protect message integrity. Confidentiality depends on the implementation.
+    ///
+    /// A successful dial must authenticate the expected peer under the supplied suite. A listen
+    /// may succeed only under a suite the bouncer returns for the peer the dialer claims to be,
+    /// and returns that peer.
     ///
     /// `max_message_size` sets the plaintext message limit for the returned streams. Callers must
     /// supply a limit no greater than [`Self::MAX_SIZE`]. Implementations must reject larger outbound
@@ -67,10 +68,10 @@ commonware_macros::stability_scope!(BETA {
         /// How to connect to one peer, fixed by the caller before any connection.
         ///
         /// A caller learns a peer's suite out of band, for example with the peer's address. The
-        /// dialer supplies the suite of the peer it dials. The listener's bouncer returns every suite
-        /// it accepts from the peer that claims to dial, and the listener recognizes which one the
-        /// dialer used. Nothing is negotiated on the connection. An upgrader with one way to
-        /// connect uses `()`.
+        /// dialer supplies the suite of the peer it dials. The listener's bouncer returns every
+        /// suite it accepts from the peer that claims to dial, and the listener recognizes which
+        /// one the dialer used. Nothing is negotiated on the connection. An upgrader with one way
+        /// to connect uses `()`.
         type Suite;
 
         /// Error returned when authentication or stream setup fails.

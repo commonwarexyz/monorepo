@@ -44,8 +44,8 @@
 //! ## Discovery
 //!
 //! This module operates under the assumption that all peers are aware of and synchronized on
-//! the composition of peer sets at specific, user-provided indices (`u64`). Each index maps to a
-//! list of peer `PublicKey`/`SocketAddr` pairs (`(u64, Vec<(PublicKey, SocketAddr)>)`).
+//! the composition of peer sets at specific, user-provided indices (`u64`). Each index maps peer
+//! names (`Array`) to addresses (`Address`).
 //!
 //! On startup, the application supplies the initial set of peers. The [`Oracle`] implements
 //! [`AddressableManager`](crate::AddressableManager) which provides two ways to update peer addresses:

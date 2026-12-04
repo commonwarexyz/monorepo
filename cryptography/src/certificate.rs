@@ -380,8 +380,8 @@ pub trait Verifier: Clone + Debug + Send + Sync + 'static {
     /// Encoding configuration to decode a certificate produced in `scope`, derived from `cfg`.
     ///
     /// A caller that knows the scope of a certificate before it decodes the certificate passes
-    /// its configuration through this function first. A scheme whose certificates are encoded
-    /// alike in every scope returns `cfg`, which is the default. A scheme that combines several
+    /// its configuration through this function first. The default returns `cfg` and suits a
+    /// scheme whose certificates are encoded alike in every scope. A scheme that combines several
     /// encodings picks the one in force at `scope`.
     fn certificate_codec_config_scoped<T: 'static>(
         cfg: &<Self::Certificate as Read>::Cfg,
