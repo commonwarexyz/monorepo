@@ -39,25 +39,19 @@
 //! registers addresses alone, and a peer on [Rollout] registers an address and a [Suite] for each
 //! peer.
 
-use aws_lc_rs::{
-    kem::{
-        Ciphertext as AwsCiphertext, DecapsulationKey as AwsDecapsulationKey,
-        EncapsulationKey as AwsEncapsulationKey, ML_KEM_768,
-    },
-    signature::{KeyPair as _, ML_DSA_65, ML_DSA_65_SIGNING, PqdsaKeyPair, UnparsedPublicKey},
-};
 use commonware_codec::{
     Buf, DecodeExt, Encode, Error as CodecError, FixedSize, Read, ReadExt, Write,
 };
 use commonware_cryptography::{
-    ChaCha20Poly1305, Hasher, Kem, PublicKey, Secret, Sha256, Signature, Signer, Verifier, ed25519,
+    ChaCha20Poly1305, Hasher, Kem, Sha256, Signer, ed25519,
     handshake::sake::{
         Ack, Context, Error as HandshakeError, ListenState, Syn, SynAck, dial_end, dial_start,
         listen_end, listen_start,
     },
+    ml_dsa::{self, MlDsa65},
+    ml_kem::MlKem768,
     transcript::Transcript,
 };
-use commonware_math::algebra::Random;
 use commonware_p2p::{
     Address, AddressableManager as _, Receiver as _, Recipients, Sender as _,
     authenticated::lookup::{self, Config, Network, Oracle},
@@ -101,7 +95,7 @@ const MAX_MESSAGE_SIZE: u32 = 1_024;
 const SYNCHRONY_BOUND: Duration = Duration::from_secs(5);
 const MAX_HANDSHAKE_AGE: Duration = Duration::from_secs(10);
 
-/// Declares a fixed-size byte string that the cryptography traits accept as a key or signature.
+/// Declares a fixed-size byte string that the network accepts as a peer name.
 macro_rules! byte_string {
     ($(#[$doc:meta])* $name:ident, $size:expr) => {
         $(#[$doc])*
@@ -153,114 +147,6 @@ macro_rules! byte_string {
 }
 
 byte_string!(
-    /// ML-DSA-65 public key.
-    MlDsaPublicKey,
-    1952
-);
-
-byte_string!(
-    /// ML-DSA-65 signature.
-    MlDsaSignature,
-    3309
-);
-
-impl Verifier for MlDsaPublicKey {
-    type Signature = MlDsaSignature;
-
-    fn verify(&self, namespace: &[u8], msg: &[u8], sig: &MlDsaSignature) -> bool {
-        UnparsedPublicKey::new(&ML_DSA_65, self.as_ref())
-            .verify(&union_unique(namespace, msg), sig.as_ref())
-            .is_ok()
-    }
-}
-
-impl PublicKey for MlDsaPublicKey {}
-
-impl Signature for MlDsaSignature {}
-
-/// ML-DSA-65 signing key from aws-lc. Signatures are randomized by aws-lc.
-#[derive(Clone)]
-struct MlDsaPrivateKey(Arc<PqdsaKeyPair>);
-
-impl Random for MlDsaPrivateKey {
-    fn random(mut rng: impl CryptoRng) -> Self {
-        let mut seed = [0u8; 32];
-        rng.fill_bytes(&mut seed);
-        let pair = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed)
-            .expect("a 32 byte seed should produce a key");
-        Self(Arc::new(pair))
-    }
-}
-
-impl Signer for MlDsaPrivateKey {
-    type Signature = MlDsaSignature;
-    type PublicKey = MlDsaPublicKey;
-
-    fn public_key(&self) -> MlDsaPublicKey {
-        let bytes = self.0.public_key().as_ref();
-        MlDsaPublicKey(FixedBytes::new(
-            bytes.try_into().expect("public key should be 1952 bytes"),
-        ))
-    }
-
-    fn sign(&self, namespace: &[u8], msg: &[u8]) -> MlDsaSignature {
-        let mut signature = [0u8; MlDsaSignature::SIZE];
-        self.0
-            .sign(&union_unique(namespace, msg), &mut signature)
-            .expect("signing should succeed");
-        MlDsaSignature(FixedBytes::new(signature))
-    }
-}
-
-/// ML-KEM-768 from aws-lc as a SAKE key exchange.
-///
-/// aws-lc draws the key and the encapsulation randomness from its own generator, so the supplied
-/// generators go unused.
-#[derive(Clone, Copy, Debug)]
-struct MlKem768;
-
-/// ML-KEM-768 decapsulation key. aws-lc cleanses it when it is freed.
-struct MlKemDecapsulationKey(AwsDecapsulationKey);
-
-impl Kem for MlKem768 {
-    type DecapsulationKey = MlKemDecapsulationKey;
-    type EncapsulationKey = FixedBytes<1184>;
-    type Ciphertext = FixedBytes<1088>;
-    type SharedSecret = [u8; 32];
-
-    fn generate(_: impl CryptoRng) -> (MlKemDecapsulationKey, FixedBytes<1184>) {
-        let dk = AwsDecapsulationKey::generate(&ML_KEM_768).expect("keygen should succeed");
-        let ek = dk
-            .encapsulation_key()
-            .and_then(|ek| ek.key_bytes())
-            .expect("encapsulation key should export");
-        let ek = FixedBytes::new(
-            ek.as_ref()
-                .try_into()
-                .expect("encapsulation key should be 1184 bytes"),
-        );
-        (MlKemDecapsulationKey(dk), ek)
-    }
-
-    fn encapsulate(
-        _: impl CryptoRng,
-        ek: &FixedBytes<1184>,
-    ) -> Option<(FixedBytes<1088>, Secret<[u8; 32]>)> {
-        let ek = AwsEncapsulationKey::new(&ML_KEM_768, ek.as_ref()).ok()?;
-        let (ct, shared) = ek.encapsulate().ok()?;
-        Some((
-            FixedBytes::new(ct.as_ref().try_into().ok()?),
-            Secret::new(shared.as_ref().try_into().ok()?),
-        ))
-    }
-
-    fn decapsulate(dk: MlKemDecapsulationKey, ct: &FixedBytes<1088>) -> Option<Secret<[u8; 32]>> {
-        let shared = dk.0.decapsulate(AwsCiphertext::from(ct.as_ref())).ok()?;
-        Some(Secret::new(shared.as_ref().try_into().ok()?))
-    }
-}
-
-byte_string!(
     /// Name of a peer on the network. The bytes say nothing about how the peer authenticates.
     Name,
     32
@@ -268,13 +154,10 @@ byte_string!(
 
 impl Name {
     /// Returns the name of a peer that has only an ML-DSA key.
-    fn of(key: &MlDsaPublicKey) -> Self {
+    fn of(key: &ml_dsa::PublicKey<MlDsa65>) -> Self {
         let digest = Sha256::hash(&[b"ML_DSA_65_NAME", key.as_ref()]);
         Self(FixedBytes::new(
-            digest
-                .as_ref()
-                .try_into()
-                .expect("digest should be 32 bytes"),
+            digest.as_ref().try_into().expect("digest must be 32 bytes"),
         ))
     }
 }
@@ -282,7 +165,7 @@ impl Name {
 impl From<ed25519::PublicKey> for Name {
     fn from(key: ed25519::PublicKey) -> Self {
         Self(FixedBytes::new(
-            key.as_ref().try_into().expect("key should be 32 bytes"),
+            key.as_ref().try_into().expect("key must be 32 bytes"),
         ))
     }
 }
@@ -295,11 +178,11 @@ enum Suite {
     /// The peer authenticates with this Ed25519 key. X25519 with SAKE V1 and CUPS V1.
     Current(ed25519::PublicKey),
     /// The peer authenticates with this ML-DSA-65 key. ML-KEM-768 with SAKE V1 and CUPS V1.
-    PostQuantum(Arc<MlDsaPublicKey>),
+    PostQuantum(Arc<ml_dsa::PublicKey<MlDsa65>>),
 }
 
 impl Suite {
-    fn post_quantum(key: MlDsaPublicKey) -> Self {
+    fn post_quantum(key: ml_dsa::PublicKey<MlDsa65>) -> Self {
         Self::PostQuantum(Arc::new(key))
     }
 
@@ -314,7 +197,7 @@ impl Suite {
     const fn syn_size(&self) -> u32 {
         let size = match self {
             Self::Legacy(_) | Self::Current(_) => Syn::<ed25519::Signature, sake::X25519>::SIZE,
-            Self::PostQuantum(_) => Syn::<MlDsaSignature, MlKem768>::SIZE,
+            Self::PostQuantum(_) => Syn::<ml_dsa::Signature<MlDsa65>, MlKem768>::SIZE,
         };
         size as u32
     }
@@ -648,7 +531,7 @@ struct Rollout {
     name: Name,
     /// `None` for a peer that never had an Ed25519 key.
     ed25519: Option<ed25519::PrivateKey>,
-    key: Option<MlDsaPrivateKey>,
+    key: Option<ml_dsa::PrivateKey<MlDsa65>>,
 }
 
 impl Rollout {
@@ -735,7 +618,7 @@ impl Upgrader for Rollout {
             }
             Suite::PostQuantum(key) => {
                 let signer = self.key.clone().ok_or(Error::MissingKey)?;
-                let key = MlDsaPublicKey::clone(key);
+                let key = ml_dsa::PublicKey::<MlDsa65>::clone(key);
                 let named = Self::named(namespace, &self.name, &peer);
                 let sake = Self::context(&context, &named, signer, key, MlKem768, version);
                 sake_dial(&mut context, sake, &mut stream, &mut sink).await?
@@ -806,7 +689,7 @@ impl Upgrader for Rollout {
                     let Some(signer) = self.key.clone() else {
                         continue;
                     };
-                    let key = MlDsaPublicKey::clone(key);
+                    let key = ml_dsa::PublicKey::<MlDsa65>::clone(key);
                     let named = Self::named(namespace, &dialer, &self.name);
                     let sake = Self::context(&context, &named, signer, key, MlKem768, version);
                     sake_accept(&mut context, sake, &syn)
@@ -889,7 +772,7 @@ struct Node {
 struct Peer {
     /// `None` for a peer that never had an Ed25519 key.
     ed25519: Option<ed25519::PrivateKey>,
-    key: MlDsaPrivateKey,
+    key: ml_dsa::PrivateKey<MlDsa65>,
     level: Level,
     port: u16,
     node: Option<Node>,
@@ -1022,7 +905,7 @@ fn start(context: &deterministic::Context, world: &World, peer: &mut Peer, set: 
         let signer = peer
             .ed25519
             .clone()
-            .expect("stock peer needs an Ed25519 key");
+            .expect("stock peer must have an Ed25519 key");
         let (oracle, tasks) = launch(
             context,
             world,
@@ -1063,13 +946,16 @@ fn register(peers: &mut [Peer], index: usize, set: u64) {
             (other.name(), ed25519, other.address(), suite)
         })
         .collect();
-    let node = peers[index].node.as_mut().expect("peer should be running");
+    let node = peers[index].node.as_mut().expect("peer must be running");
     match &mut node.manager {
         Manager::Stock(oracle) => {
             let peers: Vec<_> = reachable
                 .into_iter()
                 .map(|(_, ed25519, address, _)| {
-                    (ed25519.expect("stock peers reach Ed25519 keys"), address)
+                    (
+                        ed25519.expect("stock peers must have Ed25519 keys"),
+                        address,
+                    )
                 })
                 .collect();
             let _ = oracle.track(set, Map::try_from(peers).unwrap());
@@ -1101,7 +987,7 @@ fn upgrade(
 ) {
     for &(index, level) in changes {
         let peer = &mut peers[index];
-        let node = peer.node.take().expect("peer should be running");
+        let node = peer.node.take().expect("peer must be running");
         for task in node.tasks {
             task.abort();
         }
@@ -1172,19 +1058,19 @@ fn check(world: &World, peers: &[Peer], since: usize, started: &[usize]) {
             let Some(expected) = a.suite(b) else {
                 assert!(
                     fresh.is_empty(),
-                    "peer {a_index} should not connect to peer {b_index}"
+                    "peer {a_index} must not connect to peer {b_index}"
                 );
                 continue;
             };
             if started.contains(&a_index) || started.contains(&b_index) {
                 assert!(
                     !fresh.is_empty(),
-                    "peer {a_index} should have connected to peer {b_index}"
+                    "peer {a_index} must connect to peer {b_index}"
                 );
             }
             assert!(
                 fresh.into_iter().all(|suite| *suite == expected),
-                "peer {a_index} used the wrong suite with peer {b_index}"
+                "peer {a_index} must use the expected suite with peer {b_index}"
             );
         }
     }
@@ -1202,7 +1088,7 @@ fn staged_rollout_keeps_peers_connected() {
         let mut peers: Vec<Peer> = (0..7)
             .map(|index| Peer {
                 ed25519: Some(ed25519::PrivateKey::from_seed(index as u64)),
-                key: MlDsaPrivateKey::from_seed(index as u64),
+                key: ml_dsa::PrivateKey::<MlDsa65>::from_seed(index as u64),
                 level: Level::Legacy,
                 port: port(0, index),
                 node: None,
@@ -1233,7 +1119,7 @@ fn staged_rollout_keeps_peers_connected() {
         // and no others.
         let since = world.used.lock().len();
         let key = (7..)
-            .map(MlDsaPrivateKey::from_seed)
+            .map(ml_dsa::PrivateKey::<MlDsa65>::from_seed)
             .find(|key| {
                 let name = Name::of(&key.public_key());
                 ed25519::PublicKey::decode(name.encode()).is_err()
@@ -1296,7 +1182,7 @@ fn replaced<K: PartialEq, S: PartialEq>(
             let replacement = used
                 .iter()
                 .position(|(l, p, s)| l == from && p == to && s != suite)
-                .expect("connection closed without a replacement");
+                .expect("replacement must connect before the old connection closes");
             assert!(replacement < *completed);
         }
     }
@@ -1317,7 +1203,7 @@ fn peers_change_suite_without_losing_each_other() {
         let mut peers: Vec<Peer> = (0..2)
             .map(|index| Peer {
                 ed25519: Some(ed25519::PrivateKey::from_seed(index as u64)),
-                key: MlDsaPrivateKey::from_seed(index as u64),
+                key: ml_dsa::PrivateKey::<MlDsa65>::from_seed(index as u64),
                 level: Level::Current,
                 port: port(0, index),
                 node: None,
@@ -1691,7 +1577,7 @@ where
             dialer_sink,
         )
         .await;
-    let listened = listening.await.expect("listener should not panic");
+    let listened = listening.await.expect("listener must not panic");
     let (dialed, listened) = match (dialed, listened) {
         (Ok(dialed), Ok(listened)) => (dialed, listened),
         (dialed, listened) => return (dialed.is_ok(), listened.ok().map(|listened| listened.1)),
@@ -1732,7 +1618,7 @@ fn connect(dialer: Registered, listener: &[Registered], ed25519: bool) -> (bool,
     let listener = listener.to_vec();
     deterministic::Runner::timed(Duration::from_secs(30)).start(|context| async move {
         // Give each peer its keys and its name.
-        let keys = [0, 1].map(MlDsaPrivateKey::from_seed);
+        let keys = [0, 1].map(ml_dsa::PrivateKey::<MlDsa65>::from_seed);
         let signers = [0, 1].map(|seed| ed25519.then(|| ed25519::PrivateKey::from_seed(seed)));
         let names = [0, 1].map(|peer| {
             signers[peer].as_ref().map_or_else(
@@ -1752,7 +1638,9 @@ fn connect(dialer: Registered, listener: &[Registered], ed25519: bool) -> (bool,
             Registered::Legacy => Suite::Legacy(ed25519_key(peer)),
             Registered::Current => Suite::Current(ed25519_key(peer)),
             Registered::PostQuantum => Suite::post_quantum(keys[peer].public_key()),
-            Registered::WrongKey => Suite::post_quantum(MlDsaPrivateKey::from_seed(2).public_key()),
+            Registered::WrongKey => {
+                Suite::post_quantum(ml_dsa::PrivateKey::<MlDsa65>::from_seed(2).public_key())
+            }
         };
         let suites: Vec<_> = listener
             .into_iter()
