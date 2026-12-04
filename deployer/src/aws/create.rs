@@ -19,6 +19,7 @@ use std::{
     fs::File,
     future::Future,
     net::IpAddr,
+    num::NonZeroUsize,
     path::PathBuf,
     slice,
     time::Instant,
@@ -168,7 +169,7 @@ where
 }
 
 /// Sets up EC2 instances, deploys files, and configures monitoring and logging
-pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
+pub async fn create(config: &PathBuf, concurrency: NonZeroUsize) -> Result<(), Error> {
     // Load configuration from YAML file
     let config: Config = {
         let config_file = File::open(config)?;
@@ -1310,7 +1311,7 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
         async {
             // Configure binary instances (limited concurrency to avoid SSH overload)
             let all_binary_ips: Vec<String> = stream::iter(binary_futures)
-                .buffer_unordered(concurrency)
+                .buffer_unordered(concurrency.get())
                 .try_collect()
                 .await?;
             info!("configured binary instances");
