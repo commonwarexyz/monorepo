@@ -151,7 +151,7 @@
 //! soft. Workers that check at once can all pass it, and wakes reserve counts
 //! without this cap, so the search count can exceed half the worker count.
 
-use super::{mailbox::Mailbox, pool::Pool, task::Ready};
+use super::{mailbox::Mailbox, pool::Pool, queues::Ready};
 use std::{mem, sync::Arc, thread};
 
 cfg_if::cfg_if! {
@@ -699,10 +699,11 @@ pub mod tests {
     use crate::iouring::{
         park::{Parker, tests::notifications},
         pool::{
-            HALF, Pool,
+            Pool,
             tests::{pool, push, ready, task},
         },
         queue::{CAPACITY, STEALABLE},
+        queues::HALF,
         task::{Task, tests::queue},
         tasks::Tasks,
     };
