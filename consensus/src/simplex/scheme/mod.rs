@@ -59,7 +59,6 @@ pub mod bls12381_threshold;
 pub mod ed25519;
 commonware_macros::stability_mod!(ALPHA, pub mod secp256r1);
 commonware_macros::stability_mod!(ALPHA, pub mod falcon);
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 commonware_macros::stability_mod!(ALPHA, pub mod ml_dsa);
 commonware_macros::stability_mod!(ALPHA, pub mod either);
 
