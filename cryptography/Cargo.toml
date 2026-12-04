@@ -63,10 +63,10 @@ workspace = true
 default-features = false
 features = ["alloc"]
 
+[target.'cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies.ml-dsa]
 # ml-dsa provides ML-DSA on the targets where this crate does not use aws-lc. Its alloc feature
 # keeps its large values on the heap, which an unoptimized WebAssembly build needs to stay within
 # its stack.
-[target.'cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies.ml-dsa]
 workspace = true
 features = ["alloc", "zeroize"]
 
