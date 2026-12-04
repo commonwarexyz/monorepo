@@ -45,7 +45,12 @@ use commonware_cryptography::{
     certificate::{Scheme, Verifier},
 };
 use commonware_utils::{NonZeroDuration, Widen, modulo, ordered::Set};
-use std::{fmt, marker::PhantomData, time::Duration};
+use std::{
+    fmt,
+    marker::PhantomData,
+    num::{NonZeroU32, NonZeroU64},
+    time::Duration,
+};
 
 /// Configuration for creating an [`Elector`].
 ///
@@ -456,28 +461,27 @@ impl<H: Hasher> Random<H> {
     ///
     /// # Panics
     ///
-    /// Panics if `n` is zero, or if a seed signature is missing after view 1.
+    /// Panics if a seed signature is missing after view 1.
     #[allow(deprecated)]
     pub fn select_leader<V: Variant>(
         &self,
         round: Round,
-        n: u32,
+        n: NonZeroU32,
         seed_signature: Option<V::Signature>,
     ) -> Participant {
-        assert_ne!(n, 0, "no participants");
         assert!(seed_signature.is_some() || round.view() == View::new(1));
 
         let Some(seed_signature) = seed_signature else {
             // Standard round-robin for view 1
-            let idx = round.epoch().get().wrapping_add(round.view().get()) % u64::from(n);
+            let idx = round.epoch().get().wrapping_add(round.view().get()) % u64::from(n.get());
             return Participant::new(u32::try_from(idx).expect("leader index fits in u32"));
         };
 
         // Use the seed signature as a source of randomness
         let encoded = seed_signature.encode();
         let index = match self.version {
-            RandomVersion::V0 => modulo(encoded.as_ref(), u64::from(n)),
-            RandomVersion::V1 => modulo(H::hash(&[encoded.as_ref()]).as_ref(), u64::from(n)),
+            RandomVersion::V0 => modulo(encoded.as_ref(), NonZeroU64::from(n)),
+            RandomVersion::V1 => modulo(H::hash(&[encoded.as_ref()]).as_ref(), NonZeroU64::from(n)),
         };
         Participant::new(u32::try_from(index).expect("leader index must fit in u32"))
     }
@@ -507,9 +511,8 @@ where
         self,
         participants: &Set<P>,
     ) -> RandomElector<bls12381_threshold_vrf::Scheme<P, V>, H> {
-        assert!(!participants.is_empty(), "no participants");
         RandomElector {
-            n: participants.len() as u32,
+            n: NonZeroU32::new(participants.len() as u32).expect("no participants"),
             version: self,
             _phantom: PhantomData,
         }
@@ -520,7 +523,7 @@ where
 ///
 /// Created via [`Random::build`].
 pub struct RandomElector<S: Scheme, H: Hasher = Sha256> {
-    n: u32,
+    n: NonZeroU32,
     version: Random<H>,
     _phantom: PhantomData<S>,
 }

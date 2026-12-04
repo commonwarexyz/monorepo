@@ -13,7 +13,7 @@ use commonware_cryptography::{
     sha256::Sha256,
 };
 use commonware_parallel::Sequential;
-use commonware_utils::{Participant, iter::NonEmpty, modulo, non_empty, test_rng};
+use commonware_utils::{NZU64, Participant, iter::NonEmpty, modulo, non_empty, test_rng};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Behavior {
@@ -81,7 +81,7 @@ impl<S> Scheme<S> {
 
         // Start from a deterministic but non-trivial bit so tests do not always
         // mutate the same low-order bit first.
-        let start = modulo(digest.as_ref(), bit_len as u64) as usize;
+        let start = modulo(digest.as_ref(), NZU64!(bit_len as u64)) as usize;
 
         // Search all single-bit mutations, wrapping around from `start`, until
         // we find one that still decodes as a signature but fails verification.
