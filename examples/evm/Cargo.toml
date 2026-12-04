@@ -15,7 +15,7 @@ workspace = true
 
 [features]
 default = []
-llvm-jit = ["evm2-jit/llvm"]
+llvm-jit = [ "evm2-jit/llvm" ]
 
 [dependencies]
 ahash.workspace = true

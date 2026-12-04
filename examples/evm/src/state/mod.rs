@@ -125,7 +125,7 @@ pub type EvmDbConfigs<S> = (
 /// Builds QMDB configurations for all three databases under `prefix`.
 pub fn db_configs<S>(prefix: &str, page_cache: CacheRef, strategy: S) -> EvmDbConfigs<S>
 where
-    S: Strategy + Clone,
+    S: Strategy,
 {
     let resident_all =
         ResidentHeight::new(ResidentHeight::MAX).expect("max resident height is valid");
@@ -534,10 +534,7 @@ where
         runtime_ctx: &E,
         batches: EvmUnmerkleized<E, H, S>,
         plan: &BlockAccessPlan,
-    ) -> Result<Self, QmdbError<mmr::Family>>
-    where
-        S: 'static,
-    {
+    ) -> Result<Self, QmdbError<mmr::Family>> {
         let (accounts_batch, storage_batch, code_batch) = batches;
         let (ro_acc_keys, rw_acc_keys, ro_sto_keys, rw_sto_keys) =
             Self::build_prewarm_keys(strategy, plan);
@@ -1054,10 +1051,7 @@ where
         strategy: &P,
         runtime_ctx: &E,
         diff: &StateDiff,
-    ) -> Result<EvmMerkleized<E, H, S>, QmdbError<mmr::Family>>
-    where
-        S: 'static,
-    {
+    ) -> Result<EvmMerkleized<E, H, S>, QmdbError<mmr::Family>> {
         let rw_len = self.rw_acc_addrs.len();
         let (acc_slots, matched_accs) = if rw_len <= 256 {
             let mut slots = Vec::with_capacity(rw_len);

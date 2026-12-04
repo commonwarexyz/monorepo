@@ -480,9 +480,12 @@ mod tests {
     fn registered_metrics_persist_and_encode_for_prometheus() {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
-            let evm = EvmAppMetrics::register(&context.child("evm"));
-            let mp = MempoolMetrics::register(&context.child("mempool"));
-            let idx = IndexerMetrics::register(&context.child("indexer"));
+            let evm_ctx = context.child("evm");
+            let mp_ctx = context.child("mempool");
+            let idx_ctx = context.child("indexer");
+            let evm = EvmAppMetrics::register(&evm_ctx);
+            let mp = MempoolMetrics::register(&mp_ctx);
+            let idx = IndexerMetrics::register(&idx_ctx);
             let rpc = RpcMetrics::register(&context);
             evm.finalized_height.set(42);
             evm.blocks_finalized.inc();
