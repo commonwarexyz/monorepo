@@ -48,7 +48,7 @@ use commonware_cryptography::{
         Ack, Context, Error as HandshakeError, ListenState, Syn, SynAck, dial_end, dial_start,
         listen_end, listen_start,
     },
-    ml_dsa,
+    ml_dsa::{self, MlDsa65},
     ml_kem::MlKem768,
     transcript::Transcript,
 };
@@ -154,7 +154,7 @@ byte_string!(
 
 impl Name {
     /// Returns the name of a peer that has only an ML-DSA key.
-    fn of(key: &ml_dsa::PublicKey) -> Self {
+    fn of(key: &ml_dsa::PublicKey<MlDsa65>) -> Self {
         let digest = Sha256::hash(&[b"ML_DSA_65_NAME", key.as_ref()]);
         Self(FixedBytes::new(
             digest.as_ref().try_into().expect("digest must be 32 bytes"),
@@ -178,11 +178,11 @@ enum Suite {
     /// The peer authenticates with this Ed25519 key. X25519 with SAKE V1 and CUPS V1.
     Current(ed25519::PublicKey),
     /// The peer authenticates with this ML-DSA-65 key. ML-KEM-768 with SAKE V1 and CUPS V1.
-    PostQuantum(Arc<ml_dsa::PublicKey>),
+    PostQuantum(Arc<ml_dsa::PublicKey<MlDsa65>>),
 }
 
 impl Suite {
-    fn post_quantum(key: ml_dsa::PublicKey) -> Self {
+    fn post_quantum(key: ml_dsa::PublicKey<MlDsa65>) -> Self {
         Self::PostQuantum(Arc::new(key))
     }
 
@@ -197,7 +197,7 @@ impl Suite {
     const fn syn_size(&self) -> u32 {
         let size = match self {
             Self::Legacy(_) | Self::Current(_) => Syn::<ed25519::Signature, sake::X25519>::SIZE,
-            Self::PostQuantum(_) => Syn::<ml_dsa::Signature, MlKem768>::SIZE,
+            Self::PostQuantum(_) => Syn::<ml_dsa::Signature<MlDsa65>, MlKem768>::SIZE,
         };
         size as u32
     }
@@ -529,7 +529,7 @@ struct Rollout {
     name: Name,
     /// `None` for a peer that never had an Ed25519 key.
     ed25519: Option<ed25519::PrivateKey>,
-    key: Option<ml_dsa::PrivateKey>,
+    key: Option<ml_dsa::PrivateKey<MlDsa65>>,
 }
 
 impl Rollout {
@@ -616,7 +616,7 @@ impl Upgrader for Rollout {
             }
             Suite::PostQuantum(key) => {
                 let signer = self.key.clone().ok_or(Error::MissingKey)?;
-                let key = ml_dsa::PublicKey::clone(key);
+                let key = ml_dsa::PublicKey::<MlDsa65>::clone(key);
                 let named = Self::named(namespace, &self.name, &peer);
                 let sake = Self::context(&context, &named, signer, key, MlKem768, version);
                 sake_dial(&mut context, sake, &mut stream, &mut sink).await?
@@ -685,7 +685,7 @@ impl Upgrader for Rollout {
                     let Some(signer) = self.key.clone() else {
                         continue;
                     };
-                    let key = ml_dsa::PublicKey::clone(key);
+                    let key = ml_dsa::PublicKey::<MlDsa65>::clone(key);
                     let named = Self::named(namespace, &dialer, &self.name);
                     let sake = Self::context(&context, &named, signer, key, MlKem768, version);
                     sake_accept(&mut context, sake, &syn)
@@ -768,7 +768,7 @@ struct Node {
 struct Peer {
     /// `None` for a peer that never had an Ed25519 key.
     ed25519: Option<ed25519::PrivateKey>,
-    key: ml_dsa::PrivateKey,
+    key: ml_dsa::PrivateKey<MlDsa65>,
     level: Level,
     port: u16,
     node: Option<Node>,
@@ -1084,7 +1084,7 @@ fn staged_rollout_keeps_peers_connected() {
         let mut peers: Vec<Peer> = (0..7)
             .map(|index| Peer {
                 ed25519: Some(ed25519::PrivateKey::from_seed(index as u64)),
-                key: ml_dsa::PrivateKey::from_seed(index as u64),
+                key: ml_dsa::PrivateKey::<MlDsa65>::from_seed(index as u64),
                 level: Level::Legacy,
                 port: port(0, index),
                 node: None,
@@ -1115,7 +1115,7 @@ fn staged_rollout_keeps_peers_connected() {
         // and no others.
         let since = world.used.lock().len();
         let key = (7..)
-            .map(ml_dsa::PrivateKey::from_seed)
+            .map(ml_dsa::PrivateKey::<MlDsa65>::from_seed)
             .find(|key| {
                 let name = Name::of(&key.public_key());
                 ed25519::PublicKey::decode(name.encode()).is_err()
@@ -1199,7 +1199,7 @@ fn peers_change_suite_without_losing_each_other() {
         let mut peers: Vec<Peer> = (0..2)
             .map(|index| Peer {
                 ed25519: Some(ed25519::PrivateKey::from_seed(index as u64)),
-                key: ml_dsa::PrivateKey::from_seed(index as u64),
+                key: ml_dsa::PrivateKey::<MlDsa65>::from_seed(index as u64),
                 level: Level::Current,
                 port: port(0, index),
                 node: None,
@@ -1564,7 +1564,7 @@ fn connect(dialer: Registered, listener: &[Registered], ed25519: bool) -> (bool,
     let listener = listener.to_vec();
     deterministic::Runner::timed(Duration::from_secs(30)).start(|context| async move {
         // Give each peer its keys and its name.
-        let keys = [0, 1].map(ml_dsa::PrivateKey::from_seed);
+        let keys = [0, 1].map(ml_dsa::PrivateKey::<MlDsa65>::from_seed);
         let signers = [0, 1].map(|seed| ed25519.then(|| ed25519::PrivateKey::from_seed(seed)));
         let names = [0, 1].map(|peer| {
             signers[peer].as_ref().map_or_else(
@@ -1585,7 +1585,7 @@ fn connect(dialer: Registered, listener: &[Registered], ed25519: bool) -> (bool,
             Registered::Current => Suite::Current(ed25519_key(peer)),
             Registered::PostQuantum => Suite::post_quantum(keys[peer].public_key()),
             Registered::WrongKey => {
-                Suite::post_quantum(ml_dsa::PrivateKey::from_seed(2).public_key())
+                Suite::post_quantum(ml_dsa::PrivateKey::<MlDsa65>::from_seed(2).public_key())
             }
         };
         let suites: Vec<_> = listener
