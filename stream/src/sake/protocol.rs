@@ -55,7 +55,7 @@ impl From<HandshakeError> for Error {
 /// ```
 ///
 /// The handshake commits both keys and neither name, so the same key must not be given to two
-/// names: its holder would be accepted as either.
+/// names. Otherwise its holder would be accepted as either.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Suite<P> {
     /// Key the peer must hold.
@@ -149,7 +149,7 @@ impl<S: Signer, K: Kem, N> Sake<S, K, N> {
         )
     }
 
-    /// Splits off the local name, which only the cleartext prelude needs.
+    /// Splits off the local name for the cleartext prelude.
     fn unnamed(self) -> (N, Sake<S, K, ()>) {
         let handshake = Sake {
             name: (),
@@ -261,8 +261,8 @@ impl<S: Signer, K: Kem, N: Array> crate::Handshake for Sake<S, K, N> {
         //
         // Read the clock only after the Syn arrives, so the acceptance window and the SynAck
         // timestamp reflect when the Syn is checked.
-        let max_size =
-            u32::try_from(Syn::<S::Signature, K>::SIZE).expect("handshake frame should fit in u32");
+        let max_size = u32::try_from(Syn::<S::Signature, K>::SIZE)
+            .expect("handshake frame size must fit in u32");
         let syn = recv_frame(stream, max_size).await?.coalesce();
         let mut tried = Vec::new();
         let mut started = None;
@@ -289,7 +289,7 @@ impl<S: Signer, K: Kem, N: Array> crate::Handshake for Sake<S, K, N> {
             }
         }
         let Some((suite, (state, syn_ack))) = started else {
-            return Err(rejected.expect("at least one suite is tried").into());
+            return Err(rejected.expect("at least one suite must be tried").into());
         };
         send_handshake_frame(sink, syn_ack).await?;
 

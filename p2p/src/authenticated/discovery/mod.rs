@@ -24,11 +24,12 @@
 //! registers it with the peer set, so two peers agree on how to connect without negotiating. A
 //! peer set keeps the suite it registers for a peer until the set is evicted. A peer is dialed
 //! under the suite of the latest set that names it and accepted under the suite of any tracked
-//! set, so two peers that register a new suite at different times stay connected. Peer sets
-//! registered through [`Manager::track`](crate::Manager::track) carry the suite that follows from
-//! each peer's name ([`Named`]), and so does a bootstrapper that no tracked set names. With
-//! [`SakeCups`](commonware_stream::SakeCups) that suite says the peer holds the key it is named
-//! by.
+//! set, so two peers that register a new suite at different times stay connected.
+//!
+//! Peer sets registered through [`Manager::track`](crate::Manager::track) carry the suite that
+//! follows from each peer's name ([`Named`]), and so does a bootstrapper that no tracked set
+//! names. With [`SakeCups`](commonware_stream::SakeCups) that suite says the peer holds the key
+//! it is named by.
 //!
 //! Two peers connected under an older suite move to the latest once both register it. They
 //! connect again under the latest suite while the old connection carries traffic, and the old
