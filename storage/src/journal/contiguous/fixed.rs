@@ -148,7 +148,9 @@ use crate::{
     },
 };
 use bytes::Bytes;
-use commonware_codec::{CodecFixedShared, Copying, DecodeExt as _, ReadExt as _, Viewing};
+use commonware_codec::{
+    CodecFixedShared, Copying, DecodeExt as _, Error as CodecError, ReadExt as _, Viewing,
+};
 use commonware_runtime::{
     Blob as RBlob, Buf, Handle, IoBuf, ReadOptions,
     buffer::paged::{CacheRef, Recovery as PagedRecovery},
@@ -191,7 +193,7 @@ trait Yield<A: CodecFixedShared>: Send + Sync + 'static {
     type Item: Send + Sync;
 
     /// Take the next item from `page`, a view of whole buffered items.
-    fn from_page(page: &mut Bytes) -> Result<Self::Item, Error>;
+    fn from_page(page: &mut Bytes) -> Result<Self::Item, CodecError>;
 
     /// Take the next item from `replay`, where it straddles a page or read boundary.
     fn from_replay<B: RBlob>(replay: &mut BlobReplay<'_, B>) -> Result<Self::Item, Error>;
@@ -200,10 +202,12 @@ trait Yield<A: CodecFixedShared>: Send + Sync + 'static {
 impl<A: CodecFixedShared> Yield<A> for Decoding {
     type Item = A;
 
-    fn from_page(page: &mut Bytes) -> Result<A, Error> {
-        A::read(page).map_err(Error::Codec)
+    #[inline]
+    fn from_page(page: &mut Bytes) -> Result<A, CodecError> {
+        A::read(page)
     }
 
+    #[inline]
     fn from_replay<B: RBlob>(replay: &mut BlobReplay<'_, B>) -> Result<A, Error> {
         replay.read::<A>().map_err(Error::Codec)
     }
@@ -213,10 +217,12 @@ impl<A: CodecFixedShared> Yield<A> for Decoding {
 impl<A: CodecFixedShared> Yield<A> for Encoded {
     type Item = Bytes;
 
-    fn from_page(page: &mut Bytes) -> Result<Bytes, Error> {
+    #[inline]
+    fn from_page(page: &mut Bytes) -> Result<Bytes, CodecError> {
         Ok(page.split_to(A::SIZE))
     }
 
+    #[inline]
     fn from_replay<B: RBlob>(replay: &mut BlobReplay<'_, B>) -> Result<Bytes, Error> {
         replay.raw(A::SIZE, false)
     }
@@ -348,7 +354,7 @@ impl<B: RBlob, A: CodecFixedShared, Y: Yield<A>> super::BatchDecoder
                     match Y::from_page(&mut page) {
                         Ok(item) => items.push(item),
                         Err(err) => {
-                            let decoded = Decoded::failed(start, items, err);
+                            let decoded = Decoded::failed(start, items, Error::Codec(err));
                             return Some((decoded, self));
                         }
                     }
