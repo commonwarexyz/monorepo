@@ -532,7 +532,7 @@ impl Owner {
     /// registration's firing time, so that it never trails a live
     /// registration. The worker must not be closing.
     #[inline]
-    fn register(&mut self, waker: Waker, deadline: Instant) -> Sleeper {
+    pub fn register(&mut self, waker: Waker, deadline: Instant) -> Sleeper {
         let (sleeper, fires) = self.timers.register(waker, deadline);
         self.next = self.next.min(fires);
         sleeper
@@ -546,7 +546,7 @@ impl Owner {
     /// does not mean that the sleep has ended. The caller removes the
     /// registration itself otherwise.
     #[inline]
-    fn abandon(&mut self, sleeper: &Sleeper, closing: bool) -> bool {
+    pub fn abandon(&mut self, sleeper: &Sleeper, closing: bool) -> bool {
         // Identities are only unique within one timers' slab, so the
         // identity check must come first.
         if Arc::ptr_eq(&sleeper.timers, &self.timers) && !closing {
@@ -726,14 +726,14 @@ impl Timers {
 
     /// Nanoseconds of `instant` since the origin, zero for an earlier one.
     #[inline]
-    pub fn nanos(&self, instant: Instant) -> u64 {
+    fn nanos(&self, instant: Instant) -> u64 {
         instant.nanos_since(self.origin)
     }
 
     /// The instant `nanos` after the origin, or `None` for `u64::MAX`,
     /// which bounds no registration.
     #[inline]
-    pub fn instant(&self, nanos: u64) -> Option<Instant> {
+    fn instant(&self, nanos: u64) -> Option<Instant> {
         self.origin.after_nanos(nanos)
     }
 
@@ -862,7 +862,7 @@ impl Timers {
     /// room bounds only these wakes, not others that the same service pass
     /// collects. A peer's rescue keeps a full budget. The bound stays at or
     /// below `now` while due registrations remain.
-    pub fn expire(&self, now: u64, fires: u32, deferred: &mut Deferred) -> u64 {
+    fn expire(&self, now: u64, fires: u32, deferred: &mut Deferred) -> u64 {
         let mut registrations = self.lock();
 
         // Fires end waiting registrations, so the pass runs through
@@ -915,7 +915,7 @@ impl Timers {
     /// gone. The bound can stay early after a bucket's minimum leaves, by a
     /// removal or by a pass that runs out of budget in that bucket (see
     /// [`Wheel::bound`]).
-    pub fn refresh(&self) -> u64 {
+    fn refresh(&self) -> u64 {
         let registrations = self.lock();
         let bound = registrations.wheel.bound();
         self.published.store(bound, Ordering::Relaxed);
@@ -926,7 +926,7 @@ impl Timers {
     /// Close the timers at their owner's cleanup: reject later registrations,
     /// wake every waiting sleeper, whose next poll observes the closure, and
     /// free the storage of every registration. Repeated calls do nothing.
-    pub fn close(&self, deferred: &mut Deferred) {
+    fn close(&self, deferred: &mut Deferred) {
         let mut registrations = self.lock();
 
         // A repeated call finds every registration ended already.
@@ -973,7 +973,7 @@ impl Timers {
     /// matches nothing, and closed timers hold no registration to match.
     /// Empties `dropped` and returns whether the wheel is empty, in which case
     /// it publishes no bound.
-    pub fn drain(&self, dropped: &mut Vec<Id>, deferred: &mut Deferred) -> bool {
+    fn drain(&self, dropped: &mut Vec<Id>, deferred: &mut Deferred) -> bool {
         loop {
             // Each critical section removes the newest budget of identities
             // from the end of the queue, leaving `rest` for the next one.
@@ -1017,7 +1017,7 @@ impl Timers {
     /// long, with one budget per worker, skipping timers whose lock is held.
     /// The timers of `all` are one pool's, which share their origin, and
     /// `now` counts nanoseconds since it. Wakes land in `deferred`.
-    pub fn rescue_peers(all: &[Arc<Self>], own: usize, now: u64, deferred: &mut Deferred) {
+    fn rescue_peers(all: &[Arc<Self>], own: usize, now: u64, deferred: &mut Deferred) {
         let threshold = RESCUE_THRESHOLD.as_nanos() as u64;
 
         for (index, timers) in all.iter().enumerate() {
@@ -1087,7 +1087,7 @@ impl Identity {
 }
 
 /// A sleep's registration, polled and dropped on any thread.
-struct Sleeper {
+pub struct Sleeper {
     /// The registering worker's timers, kept for life.
     timers: Arc<Timers>,
     /// Identity in the timers.
@@ -1236,7 +1236,7 @@ impl Sleeper {
         // removes the registration at once.
         let unreleased = Local::with_current(|mut local| {
             if let Some(local) = local.as_deref_mut()
-                && local.timers.abandon(self, local.closing)
+                && local.abandon_sleep(self)
             {
                 return None;
             }
@@ -1265,7 +1265,7 @@ impl Sleeper {
 
         // A worker destroys it in its next callback batch, outside the access.
         if let Some(removed) = removed {
-            local.deferred.push_drop(removed);
+            local.defer_drop(removed);
         }
 
         None
@@ -1284,7 +1284,7 @@ impl Sleeper {
         // callback batch, and a thread without one drops it after the access.
         let waker = Local::with_current(|local| match local {
             Some(local) => {
-                local.deferred.push_drop(waker);
+                local.defer_drop(waker);
                 None
             }
             None => Some(waker),
@@ -1404,7 +1404,7 @@ impl Future for Sleep {
                 // sleep may register unchecked. An unchecked deadline that has
                 // passed fires at the worker's next service pass that reaches
                 // its firing time, or at a peer's rescue.
-                if owner.borrow_mut().clock.passed(deadline, created) {
+                if owner.borrow_mut().sleep_passed(deadline, created) {
                     this.state = State::Done;
                     return Poll::Ready(());
                 }
@@ -1412,9 +1412,7 @@ impl Future for Sleep {
                 // Clone before the worker borrow and the timers' lock, under
                 // which no user code may run.
                 let waker = cx.waker().clone();
-                let mut local = owner.borrow_mut();
-                let sleeper = local.timers.register(waker, deadline);
-                drop(local);
+                let sleeper = owner.borrow_mut().register_sleep(waker, deadline);
                 this.state = State::Registered(sleeper);
                 Poll::Pending
             }
@@ -1458,6 +1456,11 @@ pub mod tests {
     };
 
     impl Timers {
+        /// The instant that these timers count time from.
+        pub const fn origin(&self) -> Instant {
+            self.origin
+        }
+
         /// Number of waiting registrations.
         fn live(&self) -> usize {
             self.guard().entries.len()
