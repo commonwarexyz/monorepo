@@ -4027,7 +4027,7 @@ pub mod tests {
 
                     // Mark the worker's ring as having dropped a completion.
                     {
-                        let owner = crate::iouring::runtime::Local::current().unwrap();
+                        let owner = crate::iouring::local::Local::current().unwrap();
                         let local = owner.borrow();
                         set_dropped_completions(&local.driver().ring, true);
                     }
