@@ -102,7 +102,6 @@
 //! });
 //! ```
 
-mod deadlines;
 mod deferred;
 mod driver;
 mod idle;
