@@ -9,6 +9,16 @@
 //! timers, so that peers can reach them, and a dedicated worker owns private
 //! ones.
 //!
+//! Three types divide the state. [`Timers`] is the shared part: the lock, the
+//! registrations, and the published bound that peers read. [`WorkerTimers`] is
+//! the registering worker's end, which only that worker uses: its reference to
+//! the timers, the cached bound that lets a service pass skip the lock, the
+//! queue of registrations whose sleeps were dropped or completed early on the
+//! worker, and the pacing of its rescue of stalled peers. [`ServiceClock`] is
+//! the worker's service time, which the first poll of a sleep on a running
+//! worker compares its deadline with. "The owner" below is the registering
+//! worker, acting through its [`WorkerTimers`].
+//!
 //! Timers count time in nanoseconds since their origin, an instant given at
 //! their creation. A pool's timers share the pool's origin, and a dedicated
 //! worker's take the instant of their creation. Registration converts a
@@ -61,12 +71,12 @@
 //! completes once its registration fires, at its owner's expiry or a peer's
 //! rescue, or once its worker closes.
 //!
-//! Polls on any thread act on the registering worker's timers directly. So
-//! does a drop on any thread but the registering worker's, or on that worker
-//! once it is closing, which removes the registration at once. A drop on the
+//! Polls on any thread act on the registering worker's timers directly. So does
+//! a drop on any thread but the registering worker's, or on that worker once it
+//! is closing, which removes the registration at once. A drop on the
 //! registering worker otherwise queues the registration's identity in the
-//! worker's [`Local`] without a lock (see below). A poll that completes a
-//! sleep early ends its registration as a drop on its thread would.
+//! worker's [`WorkerTimers`] without a lock (see below). A poll that completes
+//! a sleep early ends its registration as a drop on its thread would.
 //!
 //! Waker clones, wakes, and waker destruction never run under the timers' lock
 //! or a worker borrow, since they may reenter the runtime. A pending poll
@@ -137,17 +147,15 @@
 //!
 //! # Expiry and Rescue
 //!
-//! The owner expires due registrations in its service pass, at most
-//! [`BUDGET`] per pass. A pool worker fires no more than its run queue has
-//! room for, and at least one, since wakes that overflow the queue would move
-//! its newest runnables, such as a task that has just requeued itself, behind
-//! them in the global queue. The room bounds only the sleeps' own wakes. The
-//! wakes of requests that complete in the same service pass, and those of its
-//! rescue of stalled peers, can add more. A saturated pool worker therefore
-//! fires only what its run queue can take, and the sleeps that one task
-//! multiplexes fire at that rate, although their wakes reach a single task.
-//! Those that the task repolls once a pass has reached their deadlines
-//! complete without their fires (see above).
+//! The owner expires due registrations in its service pass with a [`BUDGET`]
+//! shared by fires and refiles. A pool worker limits its fires to the room in
+//! its run queue, clamped to at least one and at most [`BUDGET`]. A full queue
+//! still allows one fire if the pass reaches a due registration with budget
+//! left. The cap limits bursts of wakes that can overflow the queue and export
+//! its newest runnables to the global queue. I/O completions and peer rescues
+//! can add more wakes. A task with several sleeps can complete them on repoll
+//! once the latest expiry pass has reached their deadlines, even if they have
+//! yet to fire.
 //!
 //! A pass fires due registrations in the wheel's order, bucket by bucket in
 //! time order. Within a bucket that a pass reaches after some of its deadlines
@@ -371,6 +379,195 @@ impl ServiceClock {
         let now = self.now;
         deadline <= now
             || (!created.is_some_and(|created| now <= created) && deadline <= Instant::now())
+    }
+}
+
+/// The registering worker's end of its timers: the timers, the cached bound on
+/// their earliest firing time, the registrations of sleeps dropped on this
+/// worker, and the pacing of its rescue of stalled peers. Only this worker uses
+/// it, and it holds the only cached bound, so the bound's invariant has one
+/// owner.
+pub struct WorkerTimers {
+    /// Sleep registrations of this worker. They are shared rather than owned:
+    /// a sleep that registered here may be polled or dropped on any thread,
+    /// and may outlive this worker, so each registration holds a reference
+    /// to these timers. On a pool worker the pool holds them too, so that
+    /// peers can expire them while this worker is stalled in a long poll.
+    timers: Arc<Timers>,
+    /// Cached bound on the earliest firing time in `timers`, in nanoseconds
+    /// since the timers' origin, `u64::MAX` for none. Service passes skip the
+    /// timers' lock until it is reached, so they do not lock the timers just to
+    /// learn that nothing is due. Only this worker registers, and it lowers the
+    /// cache with every registration, so the cache is never later than the
+    /// earliest firing time. Removals and peer expiry can leave it early, which
+    /// costs spurious expiry passes, never a late timer. Before it parks, a
+    /// worker whose cache is finite takes the wheel's bound again under the
+    /// lock, so a sleep dropped before then costs the idle worker a timed wake
+    /// only in the cases that the module documentation describes. A service
+    /// pass whose removal of `dropped` empties the wheel clears the cache.
+    next: u64,
+    /// Identities of the registrations in `timers` whose sleeps were dropped,
+    /// or completed early by a poll, on this worker while it was not closing.
+    /// Queuing them here spares those drops the timers' lock. Only this worker
+    /// pushes and drains it. Its next service pass removes them before its
+    /// expiry, and its cleanup before it closes `timers`. While any remain, the
+    /// worker serves again rather than park.
+    dropped: Vec<Id>,
+    /// Earliest time of this pool worker's next check of its peers' timers.
+    /// A check reads every peer's published bound, so spacing checks by
+    /// [`RESCUE_INTERVAL`] keeps that cost off most service passes. That
+    /// constant's documentation describes how late a stalled peer's timers
+    /// can fire as a result.
+    rescue_at: Instant,
+}
+
+/// What a service pass over the owner's timers found.
+pub struct Pass {
+    /// The pass's time in nanoseconds since the timers' origin.
+    pub nanos: u64,
+    /// Whether the pass left the cached bound at or below its time. An expiry
+    /// that stopped early, out of budget or of fires, leaves it there while due
+    /// registrations remain, and also while a detached wheel bucket holds only
+    /// later registrations still to refile, whose earlier minimum it keeps (see
+    /// [`Wheel::bound`]). A pass can therefore be behind with no registration
+    /// due.
+    pub behind: bool,
+}
+
+impl WorkerTimers {
+    /// The owner of `timers`, with no cached bound, no dropped registrations,
+    /// and a first rescue check due at `rescue_at`.
+    pub const fn new(timers: Arc<Timers>, rescue_at: Instant) -> Self {
+        Self {
+            timers,
+            next: u64::MAX,
+            dropped: Vec::new(),
+            rescue_at,
+        }
+    }
+
+    /// The owner's pass over its timers at `now`: remove the registrations of
+    /// sleeps dropped or completed early here since the last pass, then expire
+    /// due ones. Expiry fires at most the room that `room` reports, clamped to
+    /// between one and [`BUDGET`], so a full run queue still permits one fire,
+    /// and its refiles keep the rest of the budget. `room` is called only when
+    /// the cached bound is due. Wakes land in `deferred`.
+    pub fn service(
+        &mut self,
+        now: Instant,
+        room: impl FnOnce() -> usize,
+        deferred: &mut Deferred,
+    ) -> Pass {
+        // The timers count this time from their origin, which all of a pool's
+        // timers share, so the rescue of peers compares it as well.
+        let nanos = self.timers.nanos(now);
+
+        // Registrations of sleeps dropped here leave first, in critical
+        // sections of at most one budget each that defer their wakers'
+        // destruction, so expiry never fires them. A batch that leaves the
+        // wheel empty leaves no firing time to cache.
+        if !self.dropped.is_empty() && self.timers.drain(&mut self.dropped, deferred) {
+            self.next = u64::MAX;
+        }
+
+        // Expiry defers wakes until after the worker's borrow ends. The cached
+        // bound avoids locking the timers until a registration may be due. It
+        // remains at or below now while due registrations remain. The fire cap
+        // limits bursts that can overflow the run queue and export its newest
+        // runnables to the global queue. A full queue still allows a fire.
+        // Refiles draw from the full work budget.
+        if self.next <= nanos {
+            let fires = room().clamp(1, BUDGET as usize) as u32;
+            self.next = self.timers.expire(nanos, fires, deferred);
+        }
+
+        // The flag is conservative, as `Pass::behind` describes.
+        Pass {
+            nanos,
+            behind: self.next <= nanos,
+        }
+    }
+
+    /// Expire the overdue timers of this pool worker's peers among `all`, the
+    /// pool's timers, of which this worker's are at `own`, at `now`, which is
+    /// `nanos` since their shared origin, at most once per [`RESCUE_INTERVAL`].
+    /// Wakes land in `deferred`.
+    #[inline]
+    pub fn rescue(
+        &mut self,
+        all: &[Arc<Timers>],
+        own: usize,
+        now: Instant,
+        nanos: u64,
+        deferred: &mut Deferred,
+    ) {
+        if now >= self.rescue_at {
+            self.rescue_at = now + RESCUE_INTERVAL;
+            Timers::rescue_peers(all, own, nanos, deferred);
+        }
+    }
+
+    /// The cached bound as an instant, or `None` for none.
+    #[inline]
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.timers.instant(self.next)
+    }
+
+    /// Take the wheel's bound again before an idle park, if the cached bound is
+    /// finite. Drops and early completions leave the cached bound where it was,
+    /// so without this a dropped timeout would cost the idle worker a timed
+    /// wake at its firing time. Only a worker whose cached bound is finite
+    /// takes the timers' lock for it.
+    #[inline]
+    pub fn refresh(&mut self) {
+        if self.next != u64::MAX {
+            self.next = self.timers.refresh();
+        }
+    }
+
+    /// Whether the registrations of dropped sleeps wait for a service pass.
+    #[inline]
+    pub const fn has_dropped(&self) -> bool {
+        !self.dropped.is_empty()
+    }
+
+    /// Register `waker` at `deadline`, lowering the cached bound to the
+    /// registration's firing time, so that it never trails a live registration.
+    /// The worker must not be closing.
+    #[inline]
+    fn register(&mut self, waker: Waker, deadline: Instant) -> Sleeper {
+        let (sleeper, fires) = self.timers.register(waker, deadline);
+        self.next = self.next.min(fires);
+        sleeper
+    }
+
+    /// Queue the registration ID without locking the timers if `sleeper`
+    /// belongs to these timers and the worker is open. Returns true if the ID
+    /// was queued, even if the registration already fired. The next service
+    /// pass or cleanup removes any registration that still matches. A peer can
+    /// fire it first. On false, the caller attempts removal.
+    #[inline]
+    fn abandon(&mut self, sleeper: &Sleeper, closing: bool) -> bool {
+        // Identities are unique only within one timers' slab, so a sleeper of
+        // other timers must not be queued here.
+        if Arc::ptr_eq(&sleeper.timers, &self.timers) && !closing {
+            self.dropped.push(sleeper.id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Close the timers at the worker's cleanup, first removing the
+    /// registrations of sleeps dropped here, so that closure wakes no dropped
+    /// sleep's waker, and clear the cached bound. Wakes land in `deferred`.
+    pub fn close(&mut self, deferred: &mut Deferred) {
+        if !self.dropped.is_empty() {
+            self.timers.drain(&mut self.dropped, deferred);
+        }
+
+        self.timers.close(deferred);
+        self.next = u64::MAX;
     }
 }
 
@@ -1037,12 +1234,13 @@ impl Sleeper {
     fn abandon(&self) {
         // The open owner queues the identity without a lock, and anyone else
         // removes the registration at once.
-        let unreleased = Local::with_current(|local| match local {
-            Some(local) if Arc::ptr_eq(&self.timers, &local.timers) && !local.closing => {
-                local.timers_dropped.push(self.id);
-                None
+        let unreleased = Local::with_current(|mut local| {
+            if let Some(local) = local.as_deref_mut()
+                && local.timers.abandon(self, local.closing)
+            {
+                return None;
             }
-            local => self.evict(local),
+            self.evict(local)
         });
 
         // A waker returned without a worker is destroyed outside the access.
@@ -1215,10 +1413,7 @@ impl Future for Sleep {
                 // which no user code may run.
                 let waker = cx.waker().clone();
                 let mut local = owner.borrow_mut();
-                let (sleeper, fires) = local.timers.register(waker, deadline);
-
-                // The owner's cached bound never trails a live registration.
-                local.timers_next = local.timers_next.min(fires);
+                let sleeper = local.timers.register(waker, deadline);
                 drop(local);
                 this.state = State::Registered(sleeper);
                 Poll::Pending
@@ -1319,14 +1514,6 @@ pub mod tests {
                 Some(current) if current.will_wake(waker)
             )
         }
-
-        /// Register a timer that is already due, so the owner's next expiry
-        /// pass fires it without any wait on the clock. Returns its firing
-        /// time, for the owner's cached bound.
-        pub(crate) fn insert_due(self: &Arc<Self>, waker: Waker) -> u64 {
-            let (_, at) = self.register_at(waker, 0);
-            at
-        }
     }
 
     thread_local! {
@@ -1343,6 +1530,27 @@ pub mod tests {
                 self.stale = false;
             }
             self.now
+        }
+    }
+
+    impl WorkerTimers {
+        /// The timers this worker shares with the sleeps registered in them
+        /// and, on a pool worker, with its peers.
+        pub const fn shared(&self) -> &Arc<Timers> {
+            &self.timers
+        }
+
+        /// The cached bound.
+        const fn next(&self) -> u64 {
+            self.next
+        }
+
+        /// Register a timer that is already due, at the timers' origin, so the
+        /// owner's next expiry pass fires it without any wait on the clock,
+        /// lowering the cached bound as a registration does.
+        pub fn insert_due(&mut self, waker: Waker) {
+            let origin = self.timers.origin;
+            self.register(waker, origin);
         }
     }
 
@@ -2061,7 +2269,7 @@ pub mod tests {
             // Two sleeps register on this worker, the earlier one first, with
             // a waker that checks that its callbacks run outside the timers'
             // lock and the worker borrow.
-            let timers = Local::current().unwrap().borrow().timers.clone();
+            let timers = Local::current().unwrap().borrow().timers.shared().clone();
             let (checks, wakers) = LockCheck::wakers(&timers, [None, None]);
             let mut early = Sleep::new(Duration::from_secs(60));
             pend(&mut early, &wakers[0]);
@@ -2073,7 +2281,7 @@ pub mod tests {
             // time.
             let firing = Wheel::<RESOLUTION>::rounded(registration(&early).deadline);
 
-            assert!(Local::current().unwrap().borrow().timers_next <= firing);
+            assert!(Local::current().unwrap().borrow().timers.next() <= firing);
 
             // A poll with another waker stores it, and leaves the displaced
             // one to the worker's next callback batch. A drop on the worker
@@ -2108,7 +2316,7 @@ pub mod tests {
                 .spawn(|_| async {
                     // Three sleeps register on this worker with clones of one
                     // counting waker.
-                    let timers = Local::current().unwrap().borrow().timers.clone();
+                    let timers = Local::current().unwrap().borrow().timers.shared().clone();
                     let (count, waker) = counter();
                     let mut sleeps: Vec<_> = (0..3)
                         .map(|_| Sleep::new(Duration::from_millis(5)))
@@ -2213,7 +2421,7 @@ pub mod tests {
             let origin = context.child("origin").dedicated().spawn({
                 let waker = waker.clone();
                 move |_| async move {
-                    let timers = Local::current().unwrap().borrow().timers.clone();
+                    let timers = Local::current().unwrap().borrow().timers.shared().clone();
                     let mut sleep = Sleep::new(Duration::from_secs(3600));
                     pend(&mut sleep, &waker);
                     let id = registration(&sleep).id;
