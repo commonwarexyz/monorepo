@@ -835,10 +835,17 @@ mod tests {
             }
         }
 
-        // A message whose padded length, or whose group's size, exceeds `isize::MAX` has no
-        // layout.
+        // The longest message whose group fits in `isize::MAX` bytes has a layout where the
+        // kernel runs. A longer one, or one whose padded length overflows, has none.
+        let longest = isize::MAX as usize / 16 / BLOCK_LENGTH * BLOCK_LENGTH - 9;
+        let layout = Sha256::strided_layout(longest);
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(layout.is_some(), x16_enabled());
+        if let Some(layout) = layout {
+            assert_eq!(layout.stride, longest + 9);
+        }
+        assert_eq!(Sha256::strided_layout(longest + 1), None);
         assert_eq!(Sha256::strided_layout(usize::MAX - 8), None);
-        assert_eq!(Sha256::strided_layout(isize::MAX as usize / 16), None);
     }
 
     #[test]
