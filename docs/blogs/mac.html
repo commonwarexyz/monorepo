@@ -9,7 +9,13 @@
     <link rel="icon" href="/favicon.ico" type="image/x-icon">
 
     <title>commonware > Return of the MAC</title>
-    <meta name="description" content="todo">
+    <meta name="description" content="Because NIST-approved schemes like
+ML-DSA have signatures over 2 KB, post-quantum adoption for blockchains
+bottlenecks on user transaction signatures. We replace them with MACs:
+each validator checks only its own tag, as short as a few bits. Even
+against today’s elliptic-curve signatures (Ed25519), this cuts validator
+CPU by 49% and outbound bandwidth by 42% on a 50-validator testnet,
+within 3.2% of Ed25519’s peak throughput.">
     <meta name="author" content="Guru Vamsi Policharla">
     <meta name="keywords" content="commonware, open source, common goods, software, internet, ownership, trust, blockchain, decentralization, crypto">
 
@@ -18,7 +24,13 @@
     <meta property="og:site_name" content="commonware" />
     <meta property="og:image" content="https://commonware.xyz/imgs/mac.png" />
     <meta property="og:title" content="Return of the MAC" />
-    <meta property="og:description" content="todo" />
+    <meta property="og:description" content="Because NIST-approved
+schemes like ML-DSA have signatures over 2 KB, post-quantum adoption for
+blockchains bottlenecks on user transaction signatures. We replace them
+with MACs: each validator checks only its own tag, as short as a few
+bits. Even against today’s elliptic-curve signatures (Ed25519), this
+cuts validator CPU by 49% and outbound bandwidth by 42% on a
+50-validator testnet, within 3.2% of Ed25519’s peak throughput." />
     <meta property="article:author" content="Guru Vamsi Policharla" />
     <meta property="article:published_time" content="2026-12-03T00:00:00Z" />
     <meta property="article:modified_time" content="2026-12-03T00:00:00Z" />
@@ -29,7 +41,13 @@
     <meta property="twitter:domain" content="commonware.xyz" />
     <meta property="twitter:url" content="https://commonware.xyz/blogs/mac" />
     <meta property="twitter:title" content="Return of the MAC" />
-    <meta property="twitter:description" content="todo" />
+    <meta property="twitter:description" content="Because NIST-approved
+schemes like ML-DSA have signatures over 2 KB, post-quantum adoption for
+blockchains bottlenecks on user transaction signatures. We replace them
+with MACs: each validator checks only its own tag, as short as a few
+bits. Even against today’s elliptic-curve signatures (Ed25519), this
+cuts validator CPU by 49% and outbound bandwidth by 42% on a
+50-validator testnet, within 3.2% of Ed25519’s peak throughput." />
     <meta property="twitter:image" content="https://commonware.xyz/imgs/mac.png" />
     <meta property="twitter:site" content="@commonwarexyz" />
         <meta property="twitter:creator" content="https://x.com/guruvamsip" />
@@ -106,15 +124,16 @@ Vamsi Policharla</a></div>
         only <span class="math inline">O(n)</span> validator signatures,
         so <strong>user transaction signatures</strong> dominate
         bandwidth whenever <span class="math inline">B \gg n</span>.</p>
-        <p>In <a href="TODO-paper-link">our new paper</a>, we avoid user
-        transaction signatures altogether and instead use PRFs for
-        authentication. Rather than attaching a single large signature
-        that every validator must download and verify, a user shares a
-        secret key with each validator and authenticates a transaction
-        with <strong>tags</strong> as short as a few bits. Each
-        validator receives and checks only <em>its own</em> tag, which
-        is far shorter than a 2,420-byte ML-DSA-44 signature or even a
-        full 16-byte MAC.</p>
+        <p>In <a
+        href="/artifacts/short-signature-free-transactions.pdf">our new
+        paper</a>, we avoid user transaction signatures altogether and
+        instead use PRFs for authentication. Rather than attaching a
+        single large signature that every validator must download and
+        verify, a user shares a secret key with each validator and
+        authenticates a transaction with <strong>tags</strong> as short
+        as a few bits. Each validator receives and checks only <em>its
+        own</em> tag, which is far shorter than a 2,420-byte ML-DSA-44
+        signature or even a full 16-byte MAC.</p>
         <p>Better yet, this is not a compromise on performance: it stays
         competitive with elliptic-curve signatures while providing
         post-quantum security. On a 50-validator Constantinople testnet,
@@ -175,9 +194,10 @@ Vamsi Policharla</a></div>
         class="math inline">u</span> computes a <span
         class="math inline">t</span>-bit tag for each validator <span
         class="math inline">p_i</span>:</p>
-        <p><span class="math display">\mathsf{tg}_i =
-        \mathsf{Trunc}_t\big(\mathsf{PRF}(K_{u,i},\,
-        \mathsf{tr})\big),</span></p>
+        <p><span class="math display">
+        \mathsf{tg}_i = \mathsf{Trunc}_t\big(\mathsf{PRF}(K_{u,i},\,
+        \mathsf{tr})\big),
+        </span></p>
         <p>and sends <span class="math inline">(\mathsf{tr},
         \mathsf{tg}_1, \dots, \mathsf{tg}_n)</span> to <span
         class="math inline">p_k</span>.</p>
@@ -279,7 +299,8 @@ Vamsi Policharla</a></div>
         chosen proposer is malicious. A formal treatment of the
         protocol, the security model, concrete tag-length parameters,
         and proposer-bound tags can be found in <a
-        href="TODO-paper-link">our paper</a>.</p>
+        href="/artifacts/short-signature-free-transactions.pdf">our
+        paper</a>.</p>
         <h2 id="evaluation">Evaluation</h2>
         <p>We implemented proposer-bound short tags in <a
         href="https://github.com/commonwarexyz/constantinople">Constantinople</a>

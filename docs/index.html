@@ -143,7 +143,7 @@
             <div class="author">By <a href="https://x.com/guruvamsip">Guru Vamsi Policharla</a></div>
             <div class="date">December 3rd, 2026</div>
         </div>
-        <p>Post-quantum signatures are over 2 KB for a ~100-byte payment. By revisiting PBFT's symmetric MACs and shrinking each validator's tag to a few bits, we authenticate transactions without signatures in Simplex at n ≥ 5f + 1.</p>
+        <p>Because NIST-approved schemes like ML-DSA have signatures over 2 KB, post-quantum adoption for blockchains bottlenecks on user transaction signatures. We replace them with MACs: each validator checks only its own tag, as short as a few bits. Even against today's elliptic-curve signatures (Ed25519), this cuts validator CPU by 49% and outbound bandwidth by 42% on a 50-validator testnet, within 3.2% of Ed25519's peak throughput.</p>
         <h3><a href="/blogs/multimmit-pay.html">The Payment Heard Round the World</a></h3>
         <div class="meta">
             <div class="author">By <a href="https://x.com/AndrewLewisPye">Andrew Lewis-Pye</a></div>
