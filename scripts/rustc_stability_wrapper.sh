@@ -19,8 +19,6 @@ args=()
 while [ $# -gt 0 ]; do
     if [ "$1" = "--cfg" ] && [ "${2:-}" = "commonware_stability_WIP" ]; then
         shift 2
-    elif [ "$1" = "--cfg=commonware_stability_WIP" ]; then
-        shift
     else
         args+=("$1")
         shift
