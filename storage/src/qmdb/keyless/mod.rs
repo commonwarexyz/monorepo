@@ -108,16 +108,19 @@ pub struct Config<J, S: Strategy> {
 pub(crate) mod tests {
     use super::*;
     use crate::{
-        journal::contiguous::Mutable,
+        journal::contiguous::{Mutable, Snapshottable},
         merkle::Location,
-        qmdb::{Error, ProofExt as _},
+        qmdb::{
+            Error, ProofExt as _,
+            sync::source::tests::{assert_snapshot_serves, serve_encoded, snapshot_requests},
+        },
     };
     use commonware_cryptography::Sha256;
     use commonware_macros::boxed;
     use commonware_parallel::Strategy;
     use commonware_runtime::{Supervisor as _, deterministic};
     use commonware_utils::NZU64;
-    use std::{future::Future, pin::Pin, sync::Arc};
+    use std::{future::Future, ops::Range, pin::Pin, sync::Arc};
 
     pub(crate) type Reopen<D> =
         Box<dyn Fn(deterministic::Context) -> Pin<Box<dyn Future<Output = D> + Send>>>;
@@ -578,6 +581,41 @@ pub(crate) mod tests {
         db.destroy().await.unwrap();
     }
 
+    /// A snapshot serves what the database served at capture while the database raises its
+    /// inactivity floor past the captured operations and prunes past them.
+    #[boxed]
+    pub(crate) async fn run_snapshot<F: Family, V, C, S: Strategy>(db: TestDb<F, V, C, Sha256, S>)
+    where
+        V: ValueEncoding<Value: TestValue>,
+        C: Mutable<Item = Operation<F, V>> + Snapshottable<Item = Operation<F, V>>,
+        Operation<F, V>: EncodeShared + std::fmt::Debug,
+    {
+        let append = async |db: TestDb<F, V, C, Sha256, S>, values: Range<u64>, floor| {
+            let mut batch = db.new_batch().with_inactivity_floor(floor);
+            for i in values {
+                batch = batch.append(V::Value::make(i));
+            }
+            let merkleized = batch.merkleize(&db).await.unwrap();
+            db.apply_batch(merkleized).await.unwrap()
+        };
+        let floor = db.inactivity_floor();
+        let db = append(db, 0..10, floor).await;
+        let earlier = db.bounds().end;
+        let db = append(db, 10..20, floor).await;
+        let latest = db.bounds().end;
+        let requests = snapshot_requests(earlier, latest);
+        let expected = serve_encoded(&db, &requests).await;
+        let (db, snapshot) = db.snapshot().await.unwrap();
+
+        let db = append(db, 20..40, latest).await;
+        let db = db.commit().await.unwrap();
+        let boundary = db.sync_boundary();
+        let db = db.prune(boundary).await.unwrap();
+        assert!(db.bounds().start > Location::new(4));
+        assert_snapshot_serves(&snapshot, &requests, &expected, latest).await;
+
+        db.destroy().await.unwrap();
+    }
     /// Applying a batch's child moves the database to a state outside the parent's chain, so
     /// reads through the parent return `StaleRead` while the child keeps reading.
     #[boxed]
@@ -1703,10 +1741,10 @@ pub(crate) mod tests {
         let merkleized = batch.merkleize(&db).await.unwrap();
         let db = db.apply_batch(merkleized).await.unwrap();
 
-        let snapshot = db.to_batch();
-        assert_eq!(snapshot.root(), db.root());
+        let view = db.to_batch();
+        assert_eq!(view.root(), db.root());
 
-        let child_batch = snapshot.new_batch::<Sha256>();
+        let child_batch = view.new_batch::<Sha256>();
         let loc2 = child_batch.size();
         let child_batch = child_batch.append(V::Value::make(20));
         let merkleized = child_batch.merkleize(&db).await.unwrap();

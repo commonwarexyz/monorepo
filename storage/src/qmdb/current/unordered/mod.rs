@@ -49,10 +49,7 @@ pub mod tests {
         Runner as _, Supervisor as _,
         deterministic::{self, Context},
     };
-    use commonware_utils::{
-        NZU64,
-        bitmap::{Prunable as BitMap, Readable as _},
-    };
+    use commonware_utils::{NZU64, bitmap::Prunable as BitMap};
     use core::future::Future;
     use rand::Rng;
 
@@ -322,7 +319,7 @@ pub mod tests {
                 &root,
             ));
 
-            let db = apply_random_ops::<F, TestDb<F, C, V>>(200, true, context.next_u64(), db)
+            let db = apply_random_ops::<F, TestDb<F, C, V>>(200, context.next_u64(), db)
                 .await
                 .unwrap();
             let merkleized = db.new_batch().merkleize(&db).await.unwrap();
@@ -392,7 +389,7 @@ pub mod tests {
         executor.start(|mut context| async move {
             let partition = "range-proofs".to_string();
             let db = open_db(context.child("db"), partition.clone()).await;
-            let db = apply_random_ops::<F, TestDb<F, C, V>>(500, true, context.next_u64(), db)
+            let db = apply_random_ops::<F, TestDb<F, C, V>>(500, context.next_u64(), db)
                 .await
                 .unwrap();
             let merkleized = db.new_batch().merkleize(&db).await.unwrap();

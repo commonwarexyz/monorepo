@@ -14,7 +14,7 @@
 //!
 //! - **Key lookups**: [`Db::get`] and [`Db::get_many`] return only values set at or above the floor.
 //! - **Pruning**: [`Db::prune`] only allows pruning up to the floor.
-//! - **Reconstruction**: on restart or sync, the snapshot is rebuilt from the floor
+//! - **Reconstruction**: on restart or sync, the index is rebuilt from the floor
 //!   onward. Keys set before the floor are not loaded into memory.
 //!
 //! At the same commitment, key lookups give the same results on live, pruned, reopened, and
@@ -143,9 +143,12 @@ pub struct Config<T: Translator, J, S: Strategy> {
 pub(super) mod tests {
     use super::*;
     use crate::{
-        journal::contiguous::Mutable,
+        journal::contiguous::{Mutable, Snapshottable},
         merkle::{Family, Location},
-        qmdb::{Error, ProofExt as _},
+        qmdb::{
+            Error, ProofExt as _,
+            sync::source::tests::{assert_snapshot_serves, serve_encoded, snapshot_requests},
+        },
         translator::TwoCap,
     };
     use commonware_codec::EncodeShared;
@@ -156,7 +159,7 @@ pub(super) mod tests {
     use commonware_macros::boxed;
     use commonware_runtime::{Supervisor as _, deterministic};
     use commonware_utils::NZU64;
-    use core::{future::Future, pin::Pin};
+    use core::{future::Future, ops::Range, pin::Pin};
     use std::sync::Arc;
 
     const ITEMS_PER_SECTION: u64 = 5;
@@ -211,7 +214,7 @@ pub(super) mod tests {
     >;
 
     /// Reads stay exact after the ancestor batches are dropped, because merkleization
-    /// retains their diffs.
+    /// retains their diffs and operations.
     #[boxed]
     pub(crate) async fn run_dropped_ancestor_reads<F: Family, V, C>(
         context: deterministic::Context,
@@ -288,6 +291,152 @@ pub(super) mod tests {
         }
         assert_eq!(db.get(&untouched).await.unwrap(), Some(untouched_value));
         db.destroy().await.unwrap();
+    }
+
+    /// What happens to the oldest batch of a chain before its leaf is merkleized.
+    #[derive(Clone, Copy)]
+    enum Oldest {
+        /// It stays unapplied and held.
+        Pending,
+        /// It is applied and kept only as a detached clone, so the leaf retains its operations
+        /// but not its diff.
+        Detached,
+        /// It is applied and still held, so reads still consult its diff.
+        Applied,
+    }
+
+    /// Reads through the leaf of each chain shape take each value from the set operation its
+    /// diff entry names.
+    #[boxed]
+    pub(crate) async fn run_retained_operations_serve_reads<F: Family, V, C>(
+        context: deterministic::Context,
+        open_db: impl Fn(
+            deterministic::Context,
+        ) -> Pin<Box<dyn Future<Output = TestDb<F, V, C>> + Send>>,
+    ) where
+        V: ValueEncoding<Value = Digest>,
+        C: Mutable<Item = Operation<F, Digest, V>>,
+        C::Item: EncodeShared,
+    {
+        let key = |i: u8| Sha256::hash(&[&[b'k', i]]);
+        let value = |batch: u8, i: u8| Sha256::hash(&[&[b'v', batch, i]]);
+        let keys: Vec<_> = (0..15).map(key).collect();
+
+        // The keys each batch of the chain sets. The counts differ, so a location resolved
+        // against the wrong chunk lands on another key's set. The third batch sets nothing, the
+        // last batch is the leaf the reads go through, and key 14 is never set.
+        let batches: [&[u8]; 6] = [
+            &[1, 2, 3, 4, 5],
+            &[6, 7],
+            &[],
+            &[8, 9, 10],
+            &[11],
+            &[12, 13],
+        ];
+
+        for (name, view, oldest, cloned) in [
+            ("direct", false, Oldest::Pending, false),
+            ("direct_detached", false, Oldest::Detached, false),
+            ("direct_applied", false, Oldest::Applied, false),
+            ("direct_cloned", false, Oldest::Pending, true),
+            ("view", true, Oldest::Pending, false),
+            ("view_detached", true, Oldest::Detached, false),
+            ("view_applied", true, Oldest::Applied, false),
+        ] {
+            let mut db = open_db(context.child(name)).await;
+
+            // Seed the database with a key the chain never sets.
+            let mut expected = vec![None; keys.len()];
+            expected[0] = Some(value(0, 0));
+            let seed = db
+                .new_batch()
+                .set(key(0), value(0, 0))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            db = db.apply_batch(seed).await.unwrap();
+
+            let mut held = Vec::new();
+            if view {
+                held.push(db.to_batch());
+            }
+            let mut detached = None;
+            for (n, sets) in (1u8..).zip(batches) {
+                // Before the leaf is built, apply the oldest batch as `oldest` says.
+                if usize::from(n) == batches.len() {
+                    match oldest {
+                        Oldest::Pending => {}
+                        Oldest::Detached => {
+                            let first = held.remove(usize::from(view));
+                            db = db.apply_batch(Arc::clone(&first)).await.unwrap();
+                            detached = Some(Arc::new((*first).clone()));
+                        }
+                        Oldest::Applied => {
+                            let first = Arc::clone(&held[usize::from(view)]);
+                            db = db.apply_batch(first).await.unwrap();
+                        }
+                    }
+                }
+                let batch = held
+                    .last()
+                    .map_or_else(|| db.new_batch(), |parent| parent.new_batch::<Sha256>());
+                let batch = sets.iter().fold(batch, |batch, &i| {
+                    expected[usize::from(i)] = Some(value(n, i));
+                    batch.set(key(i), value(n, i))
+                });
+                let batch = batch.merkleize(&db).await.unwrap();
+
+                // A clone replaces the fourth batch, so the fifth is built on the clone. The clone
+                // shares the original's diff and operations and keeps its link to the third batch.
+                if cloned && n == 4 {
+                    held.push(Arc::new((*batch).clone()));
+                } else {
+                    held.push(batch);
+                }
+            }
+            let leaf = held.pop().unwrap();
+
+            // The batch from `to_batch` has a diff and no operations. The detached clone's
+            // operations stay retained without its diff.
+            let diffs = leaf.ancestor_diffs.len();
+            let chunks = leaf.journal_batch.ancestor_items.len();
+            assert_eq!(diffs, leaf.bounds.ancestors.len());
+            match (view, oldest) {
+                (false, Oldest::Pending | Oldest::Applied) => assert_eq!(chunks, diffs),
+                (true, Oldest::Pending | Oldest::Applied) => assert_eq!(chunks + 1, diffs),
+                (_, Oldest::Detached) => assert_eq!(chunks, diffs + 1),
+            }
+
+            // Reads stay exact with every handle held, after the other handles are dropped, and
+            // after the leaf is applied.
+            for phase in 0..3 {
+                if phase == 1 {
+                    held.clear();
+                    drop(detached.take());
+                } else if phase == 2 {
+                    db = db.apply_batch(Arc::clone(&leaf)).await.unwrap();
+                }
+
+                // While the handles are held, reads consult every retained diff, including an
+                // applied oldest batch's.
+                if phase == 0 {
+                    assert_eq!(leaf.read_diffs(db.bounds().end).count(), diffs + 1);
+                }
+                let child = leaf.new_batch::<Sha256>();
+                for (k, v) in keys.iter().zip(&expected) {
+                    assert_eq!(leaf.get(k, &db).await.unwrap(), *v);
+                    assert_eq!(child.get(k, &db).await.unwrap(), *v);
+                }
+                assert_eq!(leaf.get_many(&keys, &db).await.unwrap(), expected);
+                assert_eq!(child.get_many(&keys, &db).await.unwrap(), expected);
+            }
+
+            // The applied chain leaves exactly the values the reads reported.
+            for (k, v) in keys.iter().zip(&expected) {
+                assert_eq!(db.get(k).await.unwrap(), *v);
+            }
+            db.destroy().await.unwrap();
+        }
     }
 
     /// Speculative reads binary-search a merkleized batch's diff, so every key of a multi-key
@@ -868,6 +1017,46 @@ pub(super) mod tests {
         db.destroy().await.unwrap();
     }
 
+    /// A snapshot serves what the database served at capture while the database raises its
+    /// inactivity floor past the captured operations and prunes past them.
+    #[boxed]
+    pub(crate) async fn run_snapshot<F: Family, V, C>(
+        context: deterministic::Context,
+        open_db: impl Fn(
+            deterministic::Context,
+        ) -> Pin<Box<dyn Future<Output = TestDb<F, V, C>> + Send>>,
+    ) where
+        V: ValueEncoding<Value = Digest>,
+        C: Mutable<Item = Operation<F, Digest, V>> + Snapshottable<Item = Operation<F, Digest, V>>,
+        C::Item: EncodeShared,
+    {
+        let set = async |db: TestDb<F, V, C>, keys: Range<u8>, floor: Location<F>| {
+            let mut batch = db.new_batch().with_inactivity_floor(floor);
+            for i in keys {
+                batch = batch.set(Sha256::fill(i), Sha256::fill(i.wrapping_add(100)));
+            }
+            let merkleized = batch.merkleize(&db).await.unwrap();
+            db.apply_batch(merkleized).await.unwrap()
+        };
+        let db = open_db(context.child("first")).await;
+        let floor = db.inactivity_floor();
+        let db = set(db, 0..10, floor).await;
+        let earlier = db.bounds().end;
+        let db = set(db, 10..20, floor).await;
+        let latest = db.bounds().end;
+        let requests = snapshot_requests(earlier, latest);
+        let expected = serve_encoded(&db, &requests).await;
+        let (db, snapshot) = db.snapshot().await.unwrap();
+
+        let db = set(db, 20..40, latest).await;
+        let db = db.commit().await.unwrap();
+        let boundary = db.sync_boundary();
+        let db = db.prune(boundary).await.unwrap();
+        assert!(db.bounds().start > Location::new(4));
+        assert_snapshot_serves(&snapshot, &requests, &expected, latest).await;
+
+        db.destroy().await.unwrap();
+    }
     #[boxed]
     pub(crate) async fn run_prune<F: Family, V, C>(
         context: deterministic::Context,
@@ -1407,12 +1596,12 @@ pub(super) mod tests {
             Location::new(ELEMENTS / 2 + ITEMS_PER_SECTION)
         );
 
-        // Try to fetch a key before the inactivity floor (not in snapshot after reopen).
+        // Try to fetch a key before the inactivity floor (not in index after reopen).
         let floor_val = ELEMENTS / 2 + ITEMS_PER_SECTION * 2 - 1;
         let inactive_key = sorted_keys[floor_val as usize - 2];
         assert!(db.get(&inactive_key).await.unwrap().is_none());
 
-        // Try to fetch a key at the inactivity floor (in snapshot after reopen).
+        // Try to fetch a key at the inactivity floor (in index after reopen).
         let active_key = sorted_keys[floor_val as usize - 1];
         assert!(db.get(&active_key).await.unwrap().is_some());
 
@@ -2239,13 +2428,13 @@ pub(super) mod tests {
         // The floor retires key1 from reads, and it stays indexed until it is pruned.
         assert_eq!(db.get(&key1).await.unwrap(), None);
         assert_eq!(db.get(&key2).await.unwrap(), Some(v2));
-        assert_eq!(db.snapshot.len(), 3);
+        assert_eq!(db.index.len(), 3);
 
         // Prune past the first Set (loc 1). With items_per_section=1, pruning to loc 2 removes
-        // the blob containing loc 1 and retires only that location from the snapshot.
+        // the blob containing loc 1 and retires only that location from the index.
         let db = db.prune(Location::new(2)).await.unwrap();
         assert_eq!(db.bounds().start, Location::new(2));
-        assert_eq!(db.snapshot.len(), 2);
+        assert_eq!(db.index.len(), 2);
         assert_eq!(db.get(&key1).await.unwrap(), None);
         assert_eq!(db.get(&key2).await.unwrap(), Some(v2));
         assert_eq!(db.get(&key3).await.unwrap(), Some(v3));
@@ -2285,33 +2474,33 @@ pub(super) mod tests {
             db = db.apply_batch(merkleized).await.unwrap();
         }
         assert_eq!(db.bounds(), Location::new(0)..Location::new(21));
-        assert_eq!(db.snapshot.len(), 10);
+        assert_eq!(db.index.len(), 10);
 
         // Pruning to a commit retires the sets before it: one per two pruned operations.
         for loc in [2u64, 4, 6] {
             db = db.prune(Location::new(loc)).await.unwrap();
             assert_eq!(db.bounds().start, Location::new(loc));
-            assert_eq!(db.snapshot.len(), 10 - loc as usize / 2);
+            assert_eq!(db.index.len(), 10 - loc as usize / 2);
         }
         assert!(db.get(&Sha256::fill(0)).await.unwrap().is_none());
 
         // The set at 9 stays indexed at the pruning boundary, though it is below the floor.
         let key4 = Sha256::fill(4);
         db = db.prune(Location::new(9)).await.unwrap();
-        assert_eq!(db.snapshot.len(), 6);
-        assert!(db.snapshot.get(&key4).eq([9]));
+        assert_eq!(db.index.len(), 6);
+        assert!(db.index.get(&key4).eq([9]));
         assert!(db.get(&key4).await.unwrap().is_none());
 
         // Pruning past it retires it from the index too.
         db = db.prune(Location::new(10)).await.unwrap();
-        assert_eq!(db.snapshot.len(), 5);
-        assert!(db.snapshot.get(&key4).next().is_none());
+        assert_eq!(db.index.len(), 5);
+        assert!(db.index.get(&key4).next().is_none());
 
         // Pruning to the floor keeps the set there, which stays readable.
         assert_eq!(db.inactivity_floor(), Location::new(19));
         db = db.prune(Location::new(19)).await.unwrap();
         assert_eq!(db.bounds().start, Location::new(19));
-        assert_eq!(db.snapshot.len(), 1);
+        assert_eq!(db.index.len(), 1);
         assert!(db.get(&Sha256::fill(8)).await.unwrap().is_none());
         assert_eq!(
             db.get(&Sha256::fill(9)).await.unwrap(),
@@ -2561,7 +2750,7 @@ pub(super) mod tests {
     }
 
     /// Applying a batch over an applied ancestor and unapplied ones, including an empty one,
-    /// inserts one snapshot location per key, matching the snapshot rebuilt on reopen.
+    /// inserts one index location per key, matching the index rebuilt on reopen.
     #[boxed]
     pub(crate) async fn run_partial_ancestor_commit<F: Family, V, C>(
         context: deterministic::Context,
@@ -2609,24 +2798,24 @@ pub(super) mod tests {
         assert_eq!(db.get(&key2).await.unwrap(), Some(v2));
         assert_eq!(db.get(&key3).await.unwrap(), Some(v3));
 
-        // The snapshot holds one location per key.
+        // The index holds one location per key.
         let keys = [key1, key2, key3];
         let locations = |db: &TestDb<F, V, C>| {
             keys.iter()
                 .map(|key| {
-                    let mut locations: Vec<_> = db.snapshot.get(key).collect();
+                    let mut locations: Vec<_> = db.index.get(key).collect();
                     locations.sort();
                     locations
                 })
                 .collect::<Vec<_>>()
         };
-        assert_eq!(db.snapshot.len(), keys.len());
+        assert_eq!(db.index.len(), keys.len());
         let live = locations(&db);
 
-        // Reopen: the rebuilt snapshot holds the same locations.
+        // Reopen: the rebuilt index holds the same locations.
         db.sync().await.unwrap();
         let db = open_db(context.child("reopen")).await;
-        assert_eq!(db.snapshot.len(), keys.len());
+        assert_eq!(db.index.len(), keys.len());
         assert_eq!(locations(&db), live);
 
         db.destroy().await.unwrap();
@@ -2847,13 +3036,13 @@ pub(super) mod tests {
         let db = db.apply_batch(merkleized).await.unwrap();
 
         // to_batch root matches the DB's root.
-        let snapshot = db.to_batch();
-        assert_eq!(snapshot.root(), db.root());
+        let view = db.to_batch();
+        assert_eq!(view.root(), db.root());
 
-        // Chain a child from `snapshot` and apply it.
+        // Chain a child from `view` and apply it.
         let key2 = Sha256::hash(&[&[2]]);
         let v2 = Sha256::fill(20u8);
-        let child = snapshot
+        let child = view
             .new_batch::<Sha256>()
             .set(key2, v2)
             .merkleize(&db)
@@ -2868,7 +3057,7 @@ pub(super) mod tests {
     }
 
     /// Regression: applying a batch after its unapplied ancestor's Arc is
-    /// dropped must still apply the ancestor's snapshot diffs.
+    /// dropped must still apply the ancestor's index diffs.
     #[boxed]
     pub(crate) async fn run_apply_after_ancestor_dropped<F: Family, V, C>(
         context: deterministic::Context,
@@ -2911,7 +3100,7 @@ pub(super) mod tests {
         // Apply only the tip. This is !skip_ancestors (DB hasn't changed).
         let db = db.apply_batch(c).await.unwrap();
 
-        // All three keys must be in the snapshot.
+        // All three keys must be in the index.
         assert_eq!(db.get(&key1).await.unwrap(), Some(v1));
         assert_eq!(db.get(&key2).await.unwrap(), Some(v2));
         assert_eq!(db.get(&key3).await.unwrap(), Some(v3));
@@ -3269,7 +3458,7 @@ pub(super) mod tests {
     }
 
     /// Reinitializing at an earlier commit restores every key active at that commit, even after an
-    /// ordinary reopen rebuilds the snapshot from the latest floor.
+    /// ordinary reopen rebuilds the index from the latest floor.
     #[boxed]
     pub(crate) async fn run_bounded_initialization_after_reopen_with_floor_change<F: Family, V, C>(
         context: deterministic::Context,
@@ -3307,10 +3496,10 @@ pub(super) mod tests {
         let db = commit_sets_with_floor(db, [(k4, v4), (k5, v5), (k6, v6)], None, first_size).await;
         db.sync().await.unwrap();
 
-        // Reopen: snapshot rebuilt from floor=first_size, batch A keys excluded.
+        // Reopen: index rebuilt from floor=first_size, batch A keys excluded.
         let db = open_db(context.child("second"), None).await.unwrap();
 
-        // Verify batch A keys are NOT in the reopened snapshot (expected).
+        // Verify batch A keys are NOT in the reopened index (expected).
         assert!(db.get(&k1).await.unwrap().is_none());
 
         // Reopen at commit A.
@@ -3332,7 +3521,7 @@ pub(super) mod tests {
         db.destroy().await.unwrap();
     }
 
-    /// Opening an earlier commit rebuilds the snapshot from that commit's floor, even when
+    /// Opening an earlier commit rebuilds the index from that commit's floor, even when
     /// the database was previously opened at a later floor.
     #[boxed]
     pub(crate) async fn run_bounded_initialization_after_reopen_partial_floor_gap<F: Family, V, C>(
@@ -3370,24 +3559,24 @@ pub(super) mod tests {
         let db = commit_sets_with_floor(db, [(k3, v3)], None, second_size).await;
         db.sync().await.unwrap();
 
-        // Reopen: snapshot rebuilt from floor=second_size. Only k3 is in snapshot.
+        // Reopen: index rebuilt from floor=second_size. Only k3 is in index.
         let db = open_db(context.child("second"), None).await.unwrap();
-        assert_eq!(db.snapshot.len(), 1);
+        assert_eq!(db.index.len(), 1);
         assert!(db.get(&k1).await.unwrap().is_none());
         assert!(db.get(&k2).await.unwrap().is_none());
         assert_eq!(db.get(&k3).await.unwrap(), Some(v3));
 
-        // Commit B's snapshot contains k2. Its floor excludes k1, and its end excludes k3.
+        // Commit B's index contains k2. Its floor excludes k1, and its end excludes k3.
         _ = db.sync().await.unwrap();
         let db = open_db(context.child("cap"), Some(second_size))
             .await
             .unwrap();
-        assert_eq!(db.snapshot.len(), 1);
+        assert_eq!(db.index.len(), 1);
         assert!(db.get(&k1).await.unwrap().is_none()); // below B's floor
         assert_eq!(db.get(&k2).await.unwrap(), Some(v2));
         assert!(db.get(&k3).await.unwrap().is_none()); // in suffix, removed
 
-        // Open commit A and rebuild its snapshot from floor zero.
+        // Open commit A and rebuild its index from floor zero.
         _ = db.sync().await.unwrap();
         let db = open_db(context.child("cap"), Some(first_size))
             .await
@@ -3407,7 +3596,7 @@ pub(super) mod tests {
     /// - `prune(commit_loc + 1)` is rejected (the floor is a hard ceiling).
     /// - `prune` does not affect the root (documented invariant).
     /// - Reopen reconstructs `inactivity_floor_loc` from the sole remaining commit op, and the
-    ///   in-memory snapshot is empty (all Sets were below the floor).
+    ///   in-memory index is empty (all Sets were below the floor).
     /// - A follow-on batch applies cleanly on top from the floor-at-max state.
     #[boxed]
     pub(crate) async fn run_single_commit_live_set<F: Family, V, C>(
@@ -3448,9 +3637,9 @@ pub(super) mod tests {
         assert_eq!(db.inactivity_floor(), commit_loc);
         let root_after_commit = db.root();
 
-        // All three keys are in the in-memory snapshot pre-prune, and the floor has already
+        // All three keys are in the in-memory index pre-prune, and the floor has already
         // retired them from reads.
-        assert_eq!(db.snapshot.len(), 3);
+        assert_eq!(db.index.len(), 3);
         assert_eq!(
             db.get_many(&[&k1, &k2, &k3]).await.unwrap(),
             vec![None, None, None]
@@ -3483,18 +3672,18 @@ pub(super) mod tests {
         assert!(matches!(err, Error::PruneBeyondMinRequired(p, f)
                 if *p == *commit_loc + 1 && *f == *commit_loc));
 
-        // Reopening rebuilds the snapshot from the inactivity floor. Only the commit
-        // remains at or above that floor, so the rebuilt snapshot contains no keys.
+        // Reopening rebuilds the index from the inactivity floor. Only the commit
+        // remains at or above that floor, so the rebuilt index contains no keys.
         let db = open_db(context.child("reopened")).await;
         assert_eq!(db.bounds().end - 1, commit_loc);
         assert_eq!(db.inactivity_floor(), commit_loc);
         assert_eq!(db.root(), root_after_commit);
 
         // The commit op at `commit_loc` is the anchor that survived pruning. Its metadata
-        // must come back through `get_metadata` after the snapshot rebuild.
+        // must come back through `get_metadata` after the index rebuild.
         assert_eq!(db.get_metadata().await.unwrap(), Some(metadata));
 
-        // Keys set below the floor are excluded from the rebuilt snapshot.
+        // Keys set below the floor are excluded from the rebuilt index.
         assert!(db.get(&k1).await.unwrap().is_none());
         assert!(db.get(&k2).await.unwrap().is_none());
         assert!(db.get(&k3).await.unwrap().is_none());
@@ -3519,7 +3708,7 @@ pub(super) mod tests {
 
         // The floor at the new commit retires the new key too, though it stays indexed until it
         // is pruned. Keys from the pre-prune batch remain excluded.
-        assert_eq!(db.snapshot.len(), 1);
+        assert_eq!(db.index.len(), 1);
         assert!(db.get(&k4).await.unwrap().is_none());
         assert!(db.get(&k1).await.unwrap().is_none());
         // Follow-on commit replaced the anchor: its metadata was `None`, so `get_metadata`

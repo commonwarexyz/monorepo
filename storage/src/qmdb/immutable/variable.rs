@@ -265,6 +265,7 @@ mod tests {
         test_variable_apply_after_ancestor_dropped => run_apply_after_ancestor_dropped, open;
         test_variable_dropped_ancestor_reads => run_dropped_ancestor_reads, open;
         test_variable_multi_key_batch_reads => run_multi_key_batch_reads, open;
+        test_variable_retained_operations_serve_reads => run_retained_operations_serve_reads, open;
         test_variable_merkleize_across_prune => run_merkleize_across_prune, open;
         test_variable_stale_fork_refuses => run_stale_fork_refuses, open;
         test_variable_descendant_apply_makes_parent_reads_stale =>
@@ -273,6 +274,7 @@ mod tests {
         test_variable_proof_refused_after_sibling_apply => run_proof_refused_after_sibling_apply, open;
         test_variable_bounded_initialization_preserves_collision_bucket =>
             run_bounded_initialization_preserves_collision_bucket, open_with_max;
+        test_variable_snapshot => run_snapshot, open;
     }
 
     #[boxed]

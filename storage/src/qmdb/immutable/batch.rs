@@ -18,7 +18,7 @@ use crate::{
 use commonware_codec::EncodeShared;
 use commonware_cryptography::{Digest, Hasher};
 use commonware_parallel::Strategy;
-use commonware_utils::iter::zip_eq;
+use commonware_utils::{Widen, iter::zip_eq};
 use core::borrow::Borrow;
 use std::{
     collections::BTreeMap,
@@ -26,25 +26,22 @@ use std::{
     sync::{Arc, Weak},
 };
 
-type DiffVec<K, F, V> = Vec<(K, DiffEntry<F, V>)>;
+/// The keys a batch sets, each with the location of its set operation. A read takes the value
+/// from that operation (see [`MerkleizedBatch::value_at`]).
+type DiffVec<K, F> = Vec<(K, Location<F>)>;
 
-/// The value a batch set for a key and the location of that set operation.
-#[derive(Clone)]
-pub(crate) struct DiffEntry<F: Family, V> {
-    pub(crate) value: V,
-    pub(crate) loc: Location<F>,
-}
-
-/// Look up `key` in `diff`, ignoring an entry below the inactivity `floor`.
+/// Look up the location of `key`'s set in `diff`, ignoring one below the inactivity `floor`.
 ///
 /// A reopened database indexes only operations at or above its floor, so batch reads skip
 /// entries below the floor to answer alike on every database at the same commitment.
-fn lookup_active<'a, K: Ord, F: Family, V>(
-    diff: &'a [(K, DiffEntry<F, V>)],
+fn lookup_active<K: Ord, F: Family>(
+    diff: &[(K, Location<F>)],
     key: &K,
     floor: Location<F>,
-) -> Option<&'a DiffEntry<F, V>> {
-    lookup_sorted(diff, key).filter(|entry| entry.loc >= floor)
+) -> Option<Location<F>> {
+    lookup_sorted(diff, key)
+        .copied()
+        .filter(|loc| *loc >= floor)
 }
 
 /// Result of merkleizing a batch.
@@ -97,7 +94,7 @@ pub struct MerkleizedBatch<F: Family, D: Digest, K: Key, V: ValueEncoding, S: St
 
     /// This batch's local key-level changes only (not accumulated from ancestors).
     /// Sorted by key with no duplicates; queried via `lookup_sorted` (binary search).
-    pub(super) diff: Arc<DiffVec<K, F, V::Value>>,
+    pub(super) diff: Arc<DiffVec<K, F>>,
 
     /// The parent batch in the chain, if any.
     pub(super) parent: Option<Weak<Self>>,
@@ -105,7 +102,7 @@ pub struct MerkleizedBatch<F: Family, D: Digest, K: Key, V: ValueEncoding, S: St
     /// Arc refs to the diffs of the reachable ancestors, collected during `merkleize()`. Reads
     /// consult them (see `read_diffs`), and `apply_batch` applies the unapplied ones. 1:1 with
     /// `bounds.ancestors` (same length, same ordering).
-    pub(super) ancestor_diffs: Vec<Arc<DiffVec<K, F, V::Value>>>,
+    pub(super) ancestor_diffs: Vec<Arc<DiffVec<K, F>>>,
 
     /// Position and floor bounds for this batch chain.
     pub(super) bounds: chain::Bounds<F, D>,
@@ -214,8 +211,8 @@ where
         let floor = self.floor(&*db);
         if let Some(parent) = self.parent.as_ref() {
             for diff in parent.read_diffs(db.bounds().end) {
-                if let Some(entry) = lookup_active(diff, key, floor) {
-                    return Ok(Some(entry.value.clone()));
+                if let Some(loc) = lookup_active(diff, key, floor) {
+                    return Ok(Some(parent.value_at(loc).clone()));
                 }
             }
         }
@@ -260,12 +257,12 @@ where
             }
 
             // Check the parent's retained diff chain.
-            if let Some(entry) = self.parent.as_ref().and_then(|parent| {
-                parent
+            if let Some(parent) = self.parent.as_ref()
+                && let Some(loc) = parent
                     .read_diffs(db.bounds().end)
                     .find_map(|diff| lookup_active(diff, key, floor))
-            }) {
-                results.push(Some(entry.value.clone()));
+            {
+                results.push(Some(parent.value_at(loc).clone()));
                 continue;
             }
 
@@ -332,12 +329,12 @@ where
         // Build operations: one Set per key, then Commit. `self.mutations` is a BTreeMap, so
         // iteration yields keys in sorted order, which `diff` relies on for binary search.
         let mut ops: Vec<Operation<F, K, V>> = Vec::with_capacity(self.mutations.len() + 1);
-        let mut diff: DiffVec<K, F, V::Value> = Vec::with_capacity(self.mutations.len());
+        let mut diff: DiffVec<K, F> = Vec::with_capacity(self.mutations.len());
 
         for (key, value) in self.mutations {
             let loc = base + ops.len() as u64;
-            ops.push(Operation::Set(key.clone(), value.clone()));
-            diff.push((key, DiffEntry { value, loc }));
+            diff.push((key.clone(), loc));
+            ops.push(Operation::Set(key, value));
         }
 
         ops.push(Operation::Commit(metadata, inactivity_floor));
@@ -353,10 +350,7 @@ where
             .merkleize(self.journal_batch, ops, inactive_peaks)
             .await?;
 
-        // Hold ancestor batches until the journal has captured their operations and nodes.
-        drop(live_ancestors);
-
-        Ok(Arc::new(MerkleizedBatch {
+        let batch = MerkleizedBatch {
             journal_batch: journal,
             diff: Arc::new(diff),
             parent: self.parent.as_ref().map(Arc::downgrade),
@@ -371,7 +365,25 @@ where
                 ancestors,
                 inactivity_floor,
             },
-        }))
+        };
+
+        // Reads take each retained diff entry's value from the operation chunks the journal batch
+        // collected when it was merkleized above (see [`MerkleizedBatch::value_at`]).
+        if let Some(oldest) = live_ancestors.last() {
+            let (base, _) = batch
+                .chunks()
+                .last()
+                .expect("a batch retains its own operations");
+            assert!(
+                base <= *oldest.bounds.base.size,
+                "retained diffs must have retained operations"
+            );
+        }
+
+        // Hold ancestor batches until the journal has captured their operations and nodes.
+        drop(live_ancestors);
+
+        Ok(Arc::new(batch))
     }
 }
 
@@ -468,10 +480,10 @@ where
     /// holds that ancestor's writes and every older layer's. A reachable applied ancestor stays in
     /// the walk so its writes resolve from memory. The batch keeps every retained diff, because a
     /// bounded initialization can make those layers unapplied again.
-    fn read_diffs(
+    pub(super) fn read_diffs(
         &self,
         db_size: Location<F>,
-    ) -> impl Iterator<Item = &[(K, DiffEntry<F, V::Value>)]> {
+    ) -> impl Iterator<Item = &[(K, Location<F>)]> {
         let mut reachable = iter::once_with(|| self.ancestors()).flatten();
         iter::once(self.diff.as_slice()).chain(
             self.ancestor_diffs
@@ -482,9 +494,37 @@ where
         )
     }
 
+    /// The retained operation chunks newest first, each with the location of its first
+    /// operation: this batch's own operations, then each retained ancestor's.
+    fn chunks(&self) -> impl Iterator<Item = (u64, &[Operation<F, K, V>])> {
+        let mut base = *self.bounds.tip.size;
+        iter::once(self.journal_batch.items())
+            .chain(self.journal_batch.ancestor_items.iter().rev())
+            .map(move |items| {
+                base -= Widen::widen(items.len());
+                (base, items.as_slice())
+            })
+    }
+
+    /// The value set at `loc`, the location of an entry in a diff that
+    /// [`read_diffs`](Self::read_diffs) yields.
+    ///
+    /// The batch retains the operations of every ancestor whose diff it retains, so the value
+    /// stays readable after its ancestor batch is dropped.
+    fn value_at(&self, loc: Location<F>) -> &V::Value {
+        let (base, items) = self
+            .chunks()
+            .find(|(base, _)| *loc >= *base)
+            .expect("retained diff must have retained operations");
+        let Operation::Set(_, value) = &items[(*loc - base) as usize] else {
+            unreachable!("a diff entry must reference a set");
+        };
+        value
+    }
+
     /// Iterate over ancestor batches (parent first, then grandparent, etc.).
     pub(super) fn ancestors(&self) -> impl Iterator<Item = Arc<Self>> + use<F, D, K, V, S> {
-        chain::ancestors(self.parent.clone(), |batch| batch.parent.as_ref())
+        chain::ancestors(self.parent.as_ref(), |batch| batch.parent.as_ref())
     }
 
     /// The [`Commitment`] this batch commits to.
@@ -515,8 +555,8 @@ where
         let db = self.bounds.compatible(db, db.commitment())?;
         let floor = self.bounds.inactivity_floor;
         for diff in self.read_diffs(db.bounds().end) {
-            if let Some(entry) = lookup_active(diff, key, floor) {
-                return Ok(Some(entry.value.clone()));
+            if let Some(loc) = lookup_active(diff, key, floor) {
+                return Ok(Some(self.value_at(loc).clone()));
             }
         }
         db.get_from(key, floor).await
@@ -553,11 +593,11 @@ where
 
         for (i, key) in keys.iter().enumerate() {
             let key = key.borrow();
-            if let Some(entry) = self
+            if let Some(loc) = self
                 .read_diffs(db.bounds().end)
                 .find_map(|diff| lookup_active(diff, key, floor))
             {
-                results.push(Some(entry.value.clone()));
+                results.push(Some(self.value_at(loc).clone()));
                 continue;
             }
 
