@@ -95,6 +95,7 @@ use futures::{Stream, future::BoxFuture, stream::FuturesUnordered};
 use std::{
     collections::VecDeque,
     io, mem,
+    num::NonZeroU32,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll, Waker},
@@ -317,13 +318,13 @@ impl Driver {
     /// `storage_depth` storage operations are in flight at once. Request
     /// deadlines are measured from `now`.
     pub fn new(
-        ring_size: u32,
-        storage_depth: usize,
+        ring_size: NonZeroU32,
+        storage_depth: NonZeroU32,
         unparker: Unparker,
         now: Instant,
     ) -> io::Result<Self> {
-        assert!(ring_size > 0 && ring_size.is_power_of_two() && ring_size <= 32_768);
-        assert!(storage_depth > 0);
+        assert!(ring_size.is_power_of_two() && ring_size.get() <= 32_768);
+        let ring_size = ring_size.get();
 
         // Deferred task work runs during GETEVENTS, supplied by service or park.
         let ring = IoUring::new(ring_size)?;
@@ -333,7 +334,7 @@ impl Driver {
             ring,
             state: State {
                 waiters: Waiters::new(size),
-                ready_queue: ReadyQueue::new(size, storage_depth),
+                ready_queue: ReadyQueue::new(size, storage_depth.get() as usize),
                 acquiring: FuturesUnordered::new(),
                 acquisition_waker: Arc::new(unparker.clone()).into(),
                 pending_deadlines: VecDeque::with_capacity(size),
@@ -1041,7 +1042,7 @@ pub mod tests {
         },
         storage::{hold::Hold, iouring::Shared},
     };
-    use commonware_utils::{TestRng, channel::oneshot};
+    use commonware_utils::{NZU32, TestRng, channel::oneshot};
     use rand::RngExt as _;
     use std::{
         cell::{Cell, RefCell},
@@ -1259,7 +1260,10 @@ pub mod tests {
             let start = Instant::now();
             let parker = Parker::new();
             Self {
-                driver: Driver::new(size, size as usize, parker.unparker(), start).unwrap(),
+                driver: {
+                    let size = NonZeroU32::new(size).expect("test ring size must be nonzero");
+                    Driver::new(size, size, parker.unparker(), start).unwrap()
+                },
                 parker,
                 deferred: Deferred::default(),
                 tracked: Vec::new(),
@@ -3235,7 +3239,8 @@ pub mod tests {
         let handles_without_driver = handles(&parker);
         for cancel in [false, true] {
             // A park with a short deadline leaves its ring wait queued.
-            let mut driver = Driver::new(128, 128, unparker.clone(), Instant::now()).unwrap();
+            let mut driver =
+                Driver::new(NZU32!(128), NZU32!(128), unparker.clone(), Instant::now()).unwrap();
             assert!(
                 driver
                     .park(&parker, 0, Some(Instant::now() + Duration::from_millis(2)))
@@ -3280,7 +3285,8 @@ pub mod tests {
         // A park with a short deadline leaves its ring wait queued.
         let parker = Parker::new();
         let handles_without_driver = handles(&parker);
-        let mut driver = Driver::new(128, 128, parker.unparker(), Instant::now()).unwrap();
+        let mut driver =
+            Driver::new(NZU32!(128), NZU32!(128), parker.unparker(), Instant::now()).unwrap();
         let slot = driver.ring.slot();
         assert!(
             driver
@@ -3304,7 +3310,8 @@ pub mod tests {
 
         // The unwind dropped the ring, so the next driver on this thread takes
         // the released slot.
-        let next = Driver::new(128, 128, parker.unparker(), Instant::now()).unwrap();
+        let next =
+            Driver::new(NZU32!(128), NZU32!(128), parker.unparker(), Instant::now()).unwrap();
         assert_eq!(next.ring.slot(), slot);
     }
 
@@ -3690,7 +3697,13 @@ pub mod tests {
         let permit = file.durability.clone().try_lock_owned().unwrap();
         let parker = Parker::new();
         let mailbox = Arc::new(Mailbox::new(parker.unparker()));
-        let mut driver = Driver::new(2, 2, mailbox.unparker.clone(), Instant::now()).unwrap();
+        let mut driver = Driver::new(
+            NZU32!(2),
+            NZU32!(2),
+            mailbox.unparker.clone(),
+            Instant::now(),
+        )
+        .unwrap();
         let mut deferred = Deferred::default();
         let (sender, receiver) = oneshot::channel();
         driver.admit(
@@ -4695,7 +4708,8 @@ pub mod tests {
         // A park with a short deadline leaves its ring wait queued.
         let parker = Parker::new();
         let handles_without_driver = handles(&parker);
-        let mut driver = Driver::new(128, 128, parker.unparker(), Instant::now()).unwrap();
+        let mut driver =
+            Driver::new(NZU32!(128), NZU32!(128), parker.unparker(), Instant::now()).unwrap();
         assert!(
             driver
                 .park(&parker, 0, Some(Instant::now() + Duration::from_millis(2)))

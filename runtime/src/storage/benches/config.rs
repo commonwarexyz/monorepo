@@ -1,7 +1,12 @@
 //! CLI and configuration types.
 
 use clap::{CommandFactory, Parser, ValueEnum, builder::Styles, error::ErrorKind, value_parser};
-use std::{env, fmt, path::PathBuf, time::Duration};
+use std::{
+    env, fmt,
+    num::{NonZeroU32, NonZeroUsize},
+    path::PathBuf,
+    time::Duration,
+};
 
 /// Runtime whose storage backend is benchmarked.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -16,7 +21,7 @@ pub enum Backend {
 
 impl Backend {
     /// The runtime's default worker thread count.
-    fn default_worker_threads(self) -> usize {
+    fn default_worker_threads(self) -> NonZeroUsize {
         match self {
             Self::Tokio => commonware_runtime::tokio::Config::default().worker_threads(),
             #[cfg(target_os = "linux")]
@@ -190,8 +195,8 @@ pub struct Config {
 
     /// Worker thread count for the benchmark runtime. Defaults to the
     /// runtime's own setting.
-    #[arg(long, value_parser = value_parser!(usize))]
-    worker_threads: Option<usize>,
+    #[arg(long, value_parser = value_parser!(NonZeroUsize))]
+    worker_threads: Option<NonZeroUsize>,
 
     /// io_uring SQ size, which bounds one submission, rounded up to a power of two.
     /// Defaults to 1024. Requires `--backend iouring`.
@@ -200,13 +205,13 @@ pub struct Config {
 
     /// Storage operations each io_uring worker keeps in flight. Defaults to the runtime's
     /// own setting. Requires `--backend iouring`.
-    #[arg(long, value_parser = value_parser!(u32).range(1..))]
-    pub storage_queue_depth: Option<u32>,
+    #[arg(long, value_parser = value_parser!(NonZeroU32))]
+    pub storage_queue_depth: Option<NonZeroU32>,
 
     /// Poll interval at which a busy worker looks at the global queue first.
     /// Defaults to the runtime's own setting.
-    #[arg(long, value_parser = value_parser!(u32))]
-    pub global_queue_interval: Option<u32>,
+    #[arg(long, value_parser = value_parser!(NonZeroU32))]
+    pub global_queue_interval: Option<NonZeroU32>,
 
     /// Initial fixed-size file length. Accepts suffixes like 64K, 4M, or 1G.
     #[arg(long, value_parser = parse_byte_size)]
@@ -271,15 +276,16 @@ impl Config {
     }
 
     /// Worker thread count after applying the runtime's default.
-    pub fn worker_threads(&self) -> usize {
+    pub fn worker_threads(&self) -> NonZeroUsize {
         self.worker_threads
             .unwrap_or_else(|| self.backend.default_worker_threads())
     }
 
     /// Ring capacity after applying the default and rounding, absent for Tokio.
-    pub fn effective_ring_size(&self) -> Option<u32> {
+    pub fn effective_ring_size(&self) -> Option<NonZeroU32> {
         (self.backend == Backend::Iouring)
             .then(|| self.ring_size.unwrap_or(1024).next_power_of_two())
+            .and_then(NonZeroU32::new)
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -289,17 +295,11 @@ impl Config {
         if self.inflight == 0 {
             return Err("--inflight must be greater than zero".into());
         }
-        if self.worker_threads == Some(0) {
-            return Err("--worker-threads must be greater than zero".into());
-        }
         if self.backend != Backend::Iouring && self.ring_size.is_some() {
             return Err("--ring-size requires --backend iouring".into());
         }
         if self.backend != Backend::Iouring && self.storage_queue_depth.is_some() {
             return Err("--storage-queue-depth requires --backend iouring".into());
-        }
-        if self.global_queue_interval == Some(0) {
-            return Err("--global-queue-interval must be greater than zero".into());
         }
 
         match self.workload {
