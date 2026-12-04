@@ -143,7 +143,7 @@ fn fuzz(input: FuzzInput) {
                         context,
                         &listener_namespace,
                         max_message_size,
-                        |peer| async move { Some(non_empty_vec![SakeCupsSuite::self_named(peer)]) },
+                        |_| async move { Some(non_empty_vec![SakeCupsSuite::keyed()]) },
                         listener_stream,
                         listener_sink,
                     )
@@ -157,7 +157,7 @@ fn fuzz(input: FuzzInput) {
                 &input.namespace,
                 max_message_size,
                 listener_signer.public_key(),
-                SakeCupsSuite::self_named(listener_signer.public_key()),
+                SakeCupsSuite::keyed(),
                 dialer_stream,
                 dialer_sink,
             )

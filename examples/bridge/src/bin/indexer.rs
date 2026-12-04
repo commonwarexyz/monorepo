@@ -270,7 +270,7 @@ fn main() {
                 |peer| {
                     let out = validators
                         .position(&peer)
-                        .map(|_| NonEmptyVec::new(SakeCupsSuite::self_named(peer)));
+                        .map(|_| NonEmptyVec::new(SakeCupsSuite::keyed()));
                     async move { out }
                 },
                 stream,

@@ -6,21 +6,27 @@
 //!
 //! # Protocol
 //!
-//! The dialer knows the key the listener must hold from the listener's [Suite]. It first sends
-//! its own name in a cleartext prelude. The listener passes this unauthenticated claim to its
-//! bouncer and proceeds only if accepted, trying the key of each suite the bouncer returns as the
-//! expected peer in SAKE.
+//! A [Suite] says which key a peer must hold. Either the peer is named by that key or the suite
+//! carries it. The dialer knows the listener's key from the listener's suite. It first sends its
+//! own name in a cleartext prelude. The listener passes this unauthenticated claim to its bouncer
+//! and proceeds only if accepted, trying the key of each suite the bouncer returns as the expected
+//! peer in SAKE.
 //!
 //! The peers then exchange SAKE's `Syn`, `SynAck`, and `Ack`. The listener verifies the signed
 //! `Syn` before sending `SynAck`. The dialer returns its transcript after sending `Ack`. The
 //! listener returns the admitted name and its transcript only after verifying `Ack`.
 //!
 //! [Version::V1] commits both keys before every signature, so verifying `Syn` proves that the
-//! dialer holds a key registered for the name it claims. [Version::V0] signs `Syn` before
+//! dialer holds the key a suite gives the name it claims. [Version::V0] signs `Syn` before
 //! committing the dialer's key, so it proves this only if the signature scheme never lets a
 //! signature verify under a public key other than the signer's. With a scheme that admits such
 //! key substitution, like ECDSA, a dialer can complete a V0 handshake under a public key other
-//! than its own, provided the bouncer returns a suite with that key.
+//! than its own, provided the bouncer returns a keyed suite for a name that is that key.
+//!
+//! [Version::V2] also commits the name of each peer. V0 and V1 leave names out, so they tie a
+//! connection to two keys and to no name. A peer therefore runs V0 or V1 only when its own name
+//! is its key and the other peer's suite is keyed, and V2 otherwise ([Suite]). A handshake
+//! completes at V0 or V1 only between two peers that each hold the key they are named by.
 //!
 //! Every prelude or handshake message has a canonical u32 varint length prefix followed by its
 //! encoded bytes. Each frame is bounded by that type's fixed encoded size and decoded exactly.
@@ -29,7 +35,8 @@
 //! # Configuration
 //!
 //! Peers must agree on an application-specific namespace, KEM, and SAKE [Version]. These are
-//! not negotiated.
+//! not negotiated. The version follows from how the two peers are named, so each registers the
+//! other's kind of suite alike.
 //!
 //! Each peer samples its local clock when constructing its SAKE context. The dialer does so
 //! before sending `Syn`, and the listener after receiving `Syn`. Peer timestamps must lie in

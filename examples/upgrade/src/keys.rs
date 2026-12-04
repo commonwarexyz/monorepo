@@ -31,7 +31,7 @@ use std::net::SocketAddr;
 /// BLS12-381 key a validator signs classical certificates with.
 pub type BlsPublicKey = <MinSig as Variant>::Public;
 
-/// How to connect to one peer: the key it must hold, and the handshake and record versions.
+/// How to connect to one peer: the key it must hold, and the handshake and record to run.
 pub type Suite = cups::Suite<multi::Suite>;
 
 /// Upgrader that connects to each peer under the [Suite] a peer set registers for it.
@@ -112,15 +112,14 @@ impl Identity {
     pub fn suite(&self, era: Era) -> Suite {
         match era {
             Era::Classical => cups::Suite {
-                handshake: multi::Suite::new(
-                    self.name.clone(),
+                handshake: multi::Suite::keyed::<PublicKey, _>(
                     &sake::X25519,
                     Some(sake::Version::V0),
                 ),
                 version: Some(cups::Version::V0),
             },
             Era::PostQuantum => cups::Suite {
-                handshake: multi::Suite::new(self.ml_dsa.clone(), &KEM, Some(sake::Version::V2)),
+                handshake: multi::Suite::labeled(self.ml_dsa.clone(), &KEM),
                 version: Some(cups::Version::V1),
             },
         }

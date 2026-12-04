@@ -108,7 +108,7 @@ mod tests {
                         context,
                         STREAM_NAMESPACE,
                         MAX_MESSAGE_SIZE,
-                        |peer| async move { Some(non_empty_vec![SakeCupsSuite::self_named(peer)]) },
+                        |_| async move { Some(non_empty_vec![SakeCupsSuite::keyed()]) },
                         remote_stream,
                         remote_sink,
                     )
@@ -126,7 +126,7 @@ mod tests {
                 STREAM_NAMESPACE,
                 MAX_MESSAGE_SIZE,
                 remote_pk.clone(),
-                SakeCupsSuite::self_named(remote_pk),
+                SakeCupsSuite::keyed(),
                 local_stream,
                 local_sink,
             )

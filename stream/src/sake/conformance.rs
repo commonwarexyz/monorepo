@@ -95,7 +95,7 @@ fn exchange(seed: u64, sake: sake::Version, cups: cups::Version) -> Vec<u8> {
                     context,
                     NAMESPACE,
                     MAX_MESSAGE_SIZE,
-                    |peer| async move { Some(non_empty_vec![SakeCupsSuite::self_named(peer)]) },
+                    |_| async move { Some(non_empty_vec![SakeCupsSuite::keyed()]) },
                     listener_stream,
                     listener_sink,
                 )
@@ -117,7 +117,7 @@ fn exchange(seed: u64, sake: sake::Version, cups: cups::Version) -> Vec<u8> {
             NAMESPACE,
             MAX_MESSAGE_SIZE,
             listener.public_key(),
-            SakeCupsSuite::self_named(listener.public_key()),
+            SakeCupsSuite::keyed(),
             dialer_stream,
             dialer_sink,
         )

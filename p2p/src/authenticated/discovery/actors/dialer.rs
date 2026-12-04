@@ -306,11 +306,7 @@ mod tests {
                 );
 
             let start = context.current();
-            dialer.dial_peer(
-                reservation,
-                SakeCupsSuite::self_named(peer.clone()),
-                &mut supervisor,
-            );
+            dialer.dial_peer(reservation, SakeCupsSuite::keyed(), &mut supervisor);
 
             // The outer dial timeout must cancel the pending handshake and drop its reservation
             // before the much longer handshake timeout can fire.
@@ -413,7 +409,7 @@ mod tests {
                             dial_count += 1;
                             let ingress: Ingress =
                                 SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8000).into();
-                            let suite = SakeCupsSuite::self_named(public_key.clone());
+                            let suite = SakeCupsSuite::keyed();
                             let metadata = Metadata::Dialer(public_key, ingress);
                             let res = tracker::Reservation::new(metadata, 0, releaser.clone());
                             let _ = reservation.send(Some((res, suite)));
@@ -588,7 +584,7 @@ mod tests {
                             dial_count += 1;
                             let ingress: Ingress =
                                 SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8000).into();
-                            let suite = SakeCupsSuite::self_named(public_key.clone());
+                            let suite = SakeCupsSuite::keyed();
                             let metadata = Metadata::Dialer(public_key, ingress);
                             let res = tracker::Reservation::new(metadata, 0, releaser.clone());
                             let _ = reservation.send(Some((res, suite)));

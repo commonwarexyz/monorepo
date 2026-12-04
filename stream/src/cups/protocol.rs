@@ -128,9 +128,9 @@ pub struct Suite<H> {
 /// [Upgrader] that runs handshake `H`, then exchanges records of one [Version] sealed by `C`.
 ///
 /// Its [Suite] pairs the handshake's suite with the record version to run with one peer. A
-/// listener cannot tell apart two accepted suites that share a handshake suite, so it runs the
-/// record version of the more preferred one. Change the record version of a peer together with
-/// its handshake suite.
+/// listener cannot tell apart two accepted suites whose handshake suites run the same handshake,
+/// so it runs the record version of the more preferred one. Change the record version of a peer
+/// together with its handshake suite.
 pub struct Cups<H, C> {
     /// Handshake used to authenticate peers and agree on a secret transcript.
     pub handshake: H,
@@ -325,7 +325,7 @@ where
         );
 
         // Attach each accepted suite's record version to its handshake suite. The handshake
-        // returns the version of the suite the dialer used.
+        // returns the version attached to the suite it ran.
         let configured = self.version;
         let bouncer = move |peer| async move {
             let accepted: Option<NonEmptyVec<Self::Suite>> = bouncer(peer).await;
