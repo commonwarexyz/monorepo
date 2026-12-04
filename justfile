@@ -147,13 +147,14 @@ benchmark-tracking mode='generate' *args='':
 test *args:
     #!/usr/bin/env bash
     set -euo pipefail
-    # Outside CI, skip the io_uring tests when io_uring is unavailable, as in
-    # containers with the default seccomp profile or under QEMU user emulation.
+    # Outside CI, skip the io_uring tests when the runtime's rings are unavailable, as on
+    # kernels older than Linux 7.0, in containers with the default seccomp profile, or under
+    # QEMU user emulation.
     if [ "$(uname -s)" = Linux ] && [ -z "${CI:-}" ] && ! error=$(python3 .github/scripts/check_io_uring.py); then
         # The check prints why io_uring is unavailable, so no output means python3 itself failed.
         [ -n "$error" ] || exit 1
         echo "warning: io_uring is unavailable ($error), skipping tests whose names contain 'iouring'" >&2
-        echo "warning: to run them in a container, allow io_uring_setup, io_uring_enter, io_uring_register, and futex_wait in its seccomp profile" >&2
+        echo "warning: they need Linux 7.0 or newer and, in a container, a seccomp profile that allows io_uring_setup, io_uring_enter, io_uring_register, and futex_wait" >&2
         separator=false
         for arg in "$@"; do
             if [ "$arg" = -- ]; then separator=true; fi
