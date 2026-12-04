@@ -1,8 +1,52 @@
 //! Shared generator and checks for fold and map operations.
 
-use crate::{Rayon, Sequential, Strategy, rayon::ThreadPoolBuilder};
+use crate::{Grid, Rayon, Sequential, Strategy, rayon::ThreadPoolBuilder};
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_utils::NZUsize;
+use core::{num::NonZeroUsize, ops::Range};
+
+/// Shortest batch a split run may supply.
+const MIN_BATCH_LEN: NonZeroUsize = NZUsize!(2);
+
+/// Estimated work per input item or cell of a run.
+const WORK_MULTIPLIER: usize = 1;
+
+/// Ways to cut the tiled check: many cheap rows or a few costly ones, so the cheaper grid depends
+/// on the input length.
+const GRIDS: [Grid; 2] = [
+    Grid {
+        rows: 4,
+        tile_cost: NZUsize!(1),
+    },
+    Grid {
+        rows: 2,
+        tile_cost: NZUsize!(64),
+    },
+];
+
+/// Items that are multiples of this make a fallible run fail.
+const FAILING_DIVISOR: i32 = 7;
+
+/// Wrapping sum of `acc` and `x`, or an error if `x` is a multiple of [FAILING_DIVISOR].
+const fn checked_add(acc: i32, x: i32) -> Result<i32, ()> {
+    if x % FAILING_DIVISOR == 0 {
+        Err(())
+    } else {
+        Ok(acc.wrapping_add(x))
+    }
+}
+
+/// Wrapping sum of `data`, or an error if it holds a multiple of [FAILING_DIVISOR].
+fn checked_sum(data: &[i32]) -> Result<i32, ()> {
+    data.iter().try_fold(0i32, |acc, &x| checked_add(acc, x))
+}
+
+/// Wrapping sum of `data` with every item scaled by `row + 1`, so row 0 is the plain sum.
+fn row_sum(data: &[i32], row: usize) -> i32 {
+    let scale = i32::try_from(row + 1).expect("rows are few");
+    data.iter()
+        .fold(0i32, |acc, &x| acc.wrapping_add(x.wrapping_mul(scale)))
+}
 
 pub(super) fn parallel_strategy() -> Rayon {
     Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).unwrap()
@@ -34,6 +78,10 @@ impl Plan {
         self.try_map_collect_vec_returns_first_error();
         self.map_init_collect_vec_equals_fold_init();
         self.map_partition_collect_vec_returns_valid_results();
+        self.parallel_run_matches_sequential(&parallel);
+        self.parallel_try_run_matches_sequential(&parallel);
+        self.parallel_try_run_batches_partitions_input(&parallel);
+        self.parallel_run_tiles_covers_every_cell(&parallel);
     }
 
     #[cfg(test)]
@@ -212,6 +260,107 @@ impl Plan {
         );
 
         assert_eq!(via_map, via_fold_init);
+    }
+
+    fn parallel_run_matches_sequential(&self, parallel: &Rayon) {
+        let data = self.0.as_slice();
+        let result = parallel.run(
+            data.len(),
+            || row_sum(data, 0),
+            || {
+                parallel.fold(
+                    data,
+                    || 0i32,
+                    |acc, &x| acc.wrapping_add(x),
+                    i32::wrapping_add,
+                )
+            },
+        );
+        assert_eq!(result, row_sum(data, 0));
+    }
+
+    fn parallel_try_run_matches_sequential(&self, parallel: &Rayon) {
+        let data = self.0.as_slice();
+        let result = parallel.try_run(
+            data.len(),
+            || checked_sum(data),
+            || {
+                parallel.try_fold(
+                    data,
+                    || 0i32,
+                    |acc, &x| checked_add(acc, x),
+                    i32::wrapping_add,
+                )
+            },
+        );
+        assert_eq!(result, checked_sum(data));
+    }
+
+    fn parallel_try_run_batches_partitions_input(&self, parallel: &Rayon) {
+        let data = self.0.as_slice();
+        let check_ranges = |ranges: &[Range<usize>]| {
+            assert_eq!(ranges.first().map(|range| range.start), Some(0));
+            assert_eq!(ranges.last().map(|range| range.end), Some(data.len()));
+            assert!(ranges.windows(2).all(|pair| pair[0].end == pair[1].start));
+            if ranges.len() > 1 {
+                assert!(
+                    ranges
+                        .iter()
+                        .all(|range| range.len() >= MIN_BATCH_LEN.get())
+                );
+            }
+            if data.len() < 2 * MIN_BATCH_LEN.get() {
+                assert_eq!(ranges.len(), 1, "an input too short to split was split");
+            }
+        };
+        let result =
+            parallel.try_run_batches(data.len(), MIN_BATCH_LEN, WORK_MULTIPLIER, |batches| {
+                let sums = batches.try_map_collect_vec(
+                    |ranges| {
+                        check_ranges(&ranges);
+                        ranges
+                            .into_iter()
+                            .map(|range| &data[range])
+                            .collect::<Vec<_>>()
+                    },
+                    checked_sum,
+                )?;
+                Ok(sums.into_iter().fold(0i32, i32::wrapping_add))
+            });
+        assert_eq!(result, checked_sum(data));
+    }
+
+    fn parallel_run_tiles_covers_every_cell(&self, parallel: &Rayon) {
+        let data = self.0.as_slice();
+        let (grid, tiles) = parallel.run_tiles(data.len(), &GRIDS, WORK_MULTIPLIER, |tiles| {
+            let grid = tiles.grid();
+            let tiles = tiles.fill_collect_vec(
+                || (0i32, 0usize),
+                |(sum, cells), row, columns| {
+                    assert!(!columns.is_empty(), "a tile piece is empty");
+                    *cells += columns.len();
+                    *sum = sum.wrapping_add(row_sum(&data[columns], row));
+                },
+                |state, row| (row, core::mem::take(state)),
+            );
+            (grid, tiles)
+        });
+
+        // Combine each row's tiles, whatever the cuts, and compare with a pass over the input.
+        let rows = GRIDS[grid].rows;
+        let mut sums = vec![(0i32, 0usize); rows];
+        for (row, (sum, cells)) in tiles {
+            sums[row].0 = sums[row].0.wrapping_add(sum);
+            sums[row].1 += cells;
+        }
+        for (row, (sum, cells)) in sums.into_iter().enumerate() {
+            assert_eq!(
+                cells,
+                data.len(),
+                "row {row} does not cover every column once"
+            );
+            assert_eq!(sum, row_sum(data, row));
+        }
     }
 
     pub(super) fn map_partition_collect_vec_returns_valid_results(&self) {

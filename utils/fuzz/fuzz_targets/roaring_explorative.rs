@@ -10,7 +10,7 @@
 //! the other.
 
 use arbitrary::{Arbitrary, Unstructured};
-use commonware_codec::{Decode, Encode, RangeCfg};
+use commonware_codec::{Decode, Encode, Error, RangeCfg};
 use commonware_utils::{
     FuzzRng,
     bitmap::roaring::{Bitmap, Prunable},
@@ -37,6 +37,9 @@ const OP_WEIGHTS: [u8; 22] = [
 
 /// Containers in the value domain.
 const SHELVES: u64 = 3;
+
+/// Bytes of the watermark at the start of an encoded [Prunable].
+const WATERMARK_BYTES: usize = 8;
 
 /// Values per container.
 const SHELF: u64 = 1 << 16;
@@ -563,6 +566,18 @@ where
     decoded
 }
 
+/// Asserts that `prunable`'s encoding with its watermark replaced by `watermark` fails to decode
+/// with `reason`.
+fn assert_rejects_watermark(prunable: &Prunable, watermark: u64, reason: &str) {
+    let mut encoded = prunable.encode().to_vec();
+    encoded[..WATERMARK_BYTES].copy_from_slice(&watermark.to_be_bytes());
+    let cfg: RangeCfg<usize> = (..=SHELVES as usize).into();
+    match Prunable::decode_cfg(encoded, &cfg) {
+        Err(Error::Invalid("Prunable", message)) => assert_eq!(message, reason),
+        other => panic!("a watermark of {watermark} gave {other:?}"),
+    }
+}
+
 fn fuzz(input: FuzzInput) {
     let base = input.origin.base();
     let mut sets = [Bitmap::new(), Bitmap::new()];
@@ -749,6 +764,19 @@ fn fuzz(input: FuzzInput) {
             Op::PrunableCodec => {
                 let decoded = round_trip(&prunable);
                 assert_eq!(decoded.pruned_below(), watermark);
+
+                // A peer's watermark must lie on a container boundary and at or below every value.
+                assert_rejects_watermark(
+                    &prunable,
+                    watermark + 1,
+                    "pruned_below must be a multiple of 65536",
+                );
+                if let Some(above) = prunable
+                    .min()
+                    .and_then(|min| (min / SHELF + 1).checked_mul(SHELF))
+                {
+                    assert_rejects_watermark(&prunable, above, "container key below pruned_below");
+                }
             }
             Op::PrunableClear => {
                 prunable.clear();

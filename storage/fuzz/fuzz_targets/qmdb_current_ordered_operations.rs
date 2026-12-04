@@ -6,7 +6,7 @@ use commonware_parallel::Sequential;
 use commonware_runtime::{Runner, Supervisor as _, buffer::paged::CacheRef, deterministic};
 use commonware_storage::{
     journal::{authenticated::Config as MerkleConfig, contiguous::fixed::Config as FConfig},
-    merkle::{Graftable, Location, mmb, mmr},
+    merkle::{Graftable, Location, MAX_PROOF_DIGESTS_PER_ELEMENT, mmb, mmr},
     qmdb::{
         current::ordered::fixed::{Config, Db as CurrentDb},
         value::FixedEncoding,
@@ -16,6 +16,7 @@ use commonware_storage::{
 use commonware_storage_fuzz::{
     assert_ordered_neighbors,
     floor::{Plan, Recorder},
+    round_trip,
 };
 use commonware_utils::{FuzzRng, NZU16, NZU64, NZUsize, sequence::FixedBytes};
 use futures::{StreamExt as _, pin_mut};
@@ -178,7 +179,7 @@ async fn assert_neighbors<F: Graftable>(
     );
 }
 
-fn fuzz_family<F: Graftable>(data: &FuzzInput, suffix: &str) {
+fn fuzz_family<F: Graftable + PartialEq>(data: &FuzzInput, suffix: &str) {
     let cfg = deterministic::Config::new().with_rng(FuzzRng::new(data.raw_bytes.clone()));
     let runner = deterministic::Runner::new(cfg);
 
@@ -473,6 +474,7 @@ fn fuzz_family<F: Graftable>(data: &FuzzInput, suffix: &str) {
                         Ok((proof, value)) => {
                             let expected = committed_state.get(key).copied().expect("key should exist in committed state");
                             assert_eq!(value, Value::new(expected));
+                            let proof = round_trip(&proof, &(MAX_PROOF_DIGESTS_PER_ELEMENT, ()));
                             let verification_result = proof.verify::<Sha256, FixedEncoding<Value>>(k, value, &current_root);
                             assert!(verification_result, "Key value proof verification failed for key {key:?}");
                         }
@@ -498,6 +500,7 @@ fn fuzz_family<F: Graftable>(data: &FuzzInput, suffix: &str) {
 
                     match db.exclusion_proof(&k).await {
                         Ok(proof) => {
+                            let proof = round_trip(&proof, &(MAX_PROOF_DIGESTS_PER_ELEMENT, (), ()));
                             let verification_result = proof.verify::<Sha256>(&k, &current_root);
                             assert!(verification_result, "Exclusion proof verification failed for key {key:?}");
                         }

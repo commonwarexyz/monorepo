@@ -1,6 +1,7 @@
 #![no_main]
 
 use arbitrary::{Arbitrary, Unstructured};
+use commonware_codec::{DecodeExt, Encode};
 use commonware_cryptography::bls12381::primitives::{
     group::{G1, G2},
     ops::aggregate,
@@ -12,6 +13,7 @@ use commonware_parallel::{
 use commonware_utils::{NZUsize, iter::NonEmpty, non_empty};
 use libfuzzer_sys::fuzz_target;
 use std::{
+    fmt::Debug,
     hash::{DefaultHasher, Hash, Hasher},
     sync::{Arc, OnceLock},
 };
@@ -48,6 +50,21 @@ fn shape_seed(content: &impl Hash) -> u64 {
     let mut hasher = DefaultHasher::new();
     content.hash(&mut hasher);
     hasher.finish()
+}
+
+/// An aggregate decodes from its encoding unless it is the identity, which a point decoder
+/// rejects.
+fn check_round_trip<T: Encode + DecodeExt<()> + PartialEq + Debug>(aggregate: &T, identity: &T) {
+    match T::decode(aggregate.encode()) {
+        Ok(decoded) => {
+            assert_ne!(aggregate, identity, "the identity decoded");
+            assert_eq!(&decoded, aggregate);
+        }
+        Err(_) => assert_eq!(
+            aggregate, identity,
+            "a non-identity aggregate failed to decode"
+        ),
+    }
 }
 
 #[derive(Debug)]
@@ -142,13 +159,15 @@ fn fuzz(op: FuzzOperation) {
     match op {
         FuzzOperation::CombinePublicKeysMinPk { public_keys } => {
             if let Some(public_keys) = NonEmpty::try_new(public_keys.iter()) {
-                let _result = aggregate::combine_public_keys::<MinPk, _>(public_keys);
+                let combined = aggregate::combine_public_keys::<MinPk, _>(public_keys);
+                check_round_trip(&combined, &aggregate::PublicKey::zero());
             }
         }
 
         FuzzOperation::CombinePublicKeysMinSig { public_keys } => {
             if let Some(public_keys) = NonEmpty::try_new(public_keys.iter()) {
-                let _result = aggregate::combine_public_keys::<MinSig, _>(public_keys);
+                let combined = aggregate::combine_public_keys::<MinSig, _>(public_keys);
+                check_round_trip(&combined, &aggregate::PublicKey::zero());
             }
         }
 
@@ -216,6 +235,7 @@ fn fuzz(op: FuzzOperation) {
                     &Sequential,
                 )
             };
+            check_round_trip(&combined_msg, &aggregate::Message::zero());
             let agg_sig = aggregate::combine_signatures::<MinPk, _>(non_empty![&signature]);
             let _ = aggregate::verify_same_signer::<MinPk>(&public_key, &combined_msg, &agg_sig);
         }
@@ -242,6 +262,7 @@ fn fuzz(op: FuzzOperation) {
                     &Sequential,
                 )
             };
+            check_round_trip(&combined_msg, &aggregate::Message::zero());
             let agg_sig = aggregate::combine_signatures::<MinSig, _>(non_empty![&signature]);
             let _ = aggregate::verify_same_signer::<MinSig>(&public_key, &combined_msg, &agg_sig);
         }

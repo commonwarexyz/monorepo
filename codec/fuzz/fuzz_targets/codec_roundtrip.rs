@@ -4,7 +4,7 @@ use arbitrary::Arbitrary;
 use bytes::{BufMut, Bytes, BytesMut, buf::UninitSlice};
 use commonware_codec::{
     BufsMut, Copying, Decode, DecodeExt, DecodeRangeExt, Encode, EncodeFixed, EncodeSize, Error,
-    IsUnit, RangeCfg, Read, ReadRangeExt, U256, Write,
+    IsUnit, Mode, Modes, RangeCfg, Read, ReadRangeExt, U256, Write,
     types::lazy::Lazy,
     varint::{SInt, UInt},
 };
@@ -19,6 +19,12 @@ use std::{
 };
 
 static BASELINE: Once = Once::new();
+
+/// Most mode values in a decoded [Modes] packet.
+const MAX_MODES: usize = 4;
+
+/// The bit of a [Modes] packet byte that says another mode follows.
+const CONTINUATION_BIT: u8 = 0x80;
 
 struct FuzzBufsMut {
     inner: BytesMut,
@@ -562,6 +568,42 @@ fn exercise_primitives(value: u64, byte: u8, data: &[u8]) {
     let mut bufs = FuzzBufsMut::new();
     (&data[..len]).write_bufs(&mut bufs);
     assert_eq!((&data[..len]).encode(), bufs.freeze());
+
+    exercise_modes(byte, data);
+}
+
+fn exercise_modes(byte: u8, data: &[u8]) {
+    // A mode holds exactly the values without the continuation bit.
+    assert_eq!(
+        Mode::new(byte).map(u8::from),
+        (byte & CONTINUATION_BIT == 0).then_some(byte)
+    );
+
+    // A packet of the data's leading seven-bit values decodes from its encoding.
+    let modes: [Mode; MAX_MODES] = core::array::from_fn(|index| {
+        let value = data.get(index).map_or(0, |byte| byte & !CONTINUATION_BIT);
+        Mode::new(value).expect("a value without the continuation bit is a mode")
+    });
+    if let Some(packet) = Modes::new(modes) {
+        let decoded =
+            Modes::<MAX_MODES>::decode(packet.encode()).expect("an encoded packet decodes");
+        assert_eq!(decoded, packet);
+    }
+
+    // Raw bytes decode exactly when every byte but a non-zero last one has the continuation bit.
+    let canonical = data.len() <= MAX_MODES
+        && data.split_last().is_some_and(|(last, rest)| {
+            *last != 0
+                && last & CONTINUATION_BIT == 0
+                && rest.iter().all(|byte| byte & CONTINUATION_BIT != 0)
+        });
+    match Modes::<MAX_MODES>::decode(Copying(data)) {
+        Ok(decoded) => {
+            assert!(canonical, "a non-canonical packet decoded: {data:?}");
+            assert_eq!(decoded.encode().as_ref(), data);
+        }
+        Err(_) => assert!(!canonical, "a canonical packet failed to decode: {data:?}"),
+    }
 }
 
 fn exercise_invalid_ordered() {
