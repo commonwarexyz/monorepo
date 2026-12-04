@@ -21,7 +21,7 @@ concurrency:
 # rust-cache keys include every CARGO* and RUST* variable, so tool versions use other names.
 env:
   CARGO_TERM_COLOR: always
-  COOLDOWN_VERSION: 0.3.4
+  COOLDOWN_VERSION: 0.4.2
   UDEPS_VERSION: 0.1.61
   PANDOC_VERSION: 3.8.2.1
 
