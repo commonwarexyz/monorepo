@@ -12,7 +12,7 @@
 //! offsets journal only advances after the data it indexes is durable.
 
 use super::{
-    Batch, Contiguous, Decoded, Many, Mutable, blob_first_position,
+    Batch, Contiguous, Decoded, Decoding, Encoded, Many, Mutable, blob_first_position,
     blobs::{Blob, Blobs, Partition, Replay as BlobReplay, Writable},
     checkpoint::Checkpoint,
     fixed,
@@ -231,11 +231,53 @@ struct BlobScan {
     torn: bool,
 }
 
+/// What a replay yields for each frame of a blob.
+trait Yield<V: CodecShared>: Send + Sync + 'static {
+    /// The item yielded for a frame.
+    type Item: Send + Sync;
+
+    /// Take the frame payload of `len` bytes that `replay` holds next.
+    fn take<B: RBlob>(
+        replay: &mut BlobReplay<'_, B>,
+        len: usize,
+        codec_config: &V::Cfg,
+        compressed: bool,
+    ) -> Result<Self::Item, Error>;
+}
+
+impl<V: CodecShared> Yield<V> for Decoding {
+    type Item = V;
+
+    fn take<B: RBlob>(
+        replay: &mut BlobReplay<'_, B>,
+        len: usize,
+        codec_config: &V::Cfg,
+        compressed: bool,
+    ) -> Result<V, Error> {
+        replay.decode::<V>(len, codec_config, compressed)
+    }
+}
+
+// A frame's payload is its item's encoding, decompressed if the journal compresses items.
+impl<V: CodecShared> Yield<V> for Encoded {
+    type Item = Bytes;
+
+    fn take<B: RBlob>(
+        replay: &mut BlobReplay<'_, B>,
+        len: usize,
+        _: &V::Cfg,
+        compressed: bool,
+    ) -> Result<Bytes, Error> {
+        replay.raw(len, compressed)
+    }
+}
+
 /// Replay state for one data blob in a variable-size journal.
 ///
 /// Unlike fixed replay, each yielded item must first decode a varint frame length. The byte
-/// `budget` caps how much frame data this state emits in one batch.
-struct ReplayState<'a, B: RBlob, V: Codec> {
+/// `budget` caps how much frame data this state emits in one batch. `Y` chooses what it yields
+/// for each frame.
+struct ReplayState<'a, B: RBlob, V: Codec, Y = Decoding> {
     /// Blob index, used in corruption messages.
     blob: u64,
     /// Sequential logical bytes for this blob.
@@ -252,14 +294,14 @@ struct ReplayState<'a, B: RBlob, V: Codec> {
     codec_config: V::Cfg,
     /// Whether frame payloads are compressed.
     compressed: bool,
-    _marker: PhantomData<V>,
+    _marker: PhantomData<(V, Y)>,
 }
 
-impl<B: RBlob, V: CodecShared> super::BatchDecoder for ReplayState<'_, B, V> {
-    type Item = V;
+impl<B: RBlob, V: CodecShared, Y: Yield<V>> super::BatchDecoder for ReplayState<'_, B, V, Y> {
+    type Item = Y::Item;
 
     /// Decode the next batch of varint-framed items from this blob.
-    async fn next(mut self) -> Option<(Decoded<V>, Self)> {
+    async fn next(mut self) -> Option<(Decoded<Y::Item>, Self)> {
         if self.pos == self.end_pos {
             return None;
         }
@@ -348,10 +390,12 @@ impl<B: RBlob, V: CodecShared> super::BatchDecoder for ReplayState<'_, B, V> {
             };
 
             // Limit reads to this frame's payload so decoding cannot consume the next frame.
-            match self
-                .replay
-                .decode::<V>(item_size, &self.codec_config, self.compressed)
-            {
+            match Y::take(
+                &mut self.replay,
+                item_size,
+                &self.codec_config,
+                self.compressed,
+            ) {
                 Ok(item) => {
                     self.pos += 1;
                     self.offset = next_offset;
@@ -554,14 +598,15 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
         })
     }
 
-    /// Build one replay state for each data blob touched by `range`. Each state reads no page of
-    /// its blob past the one that holds the end of `range`'s last frame there.
-    async fn replay_states(
+    /// Build one replay state for each data blob touched by `range`, yielding what `Y` takes.
+    /// Each state reads no page of its blob past the one that holds the end of `range`'s last
+    /// frame there.
+    async fn replay_states<Y: Yield<V>>(
         &self,
         range: Range<u64>,
         buffer: NonZeroUsize,
         read_options: ReadOptions,
-    ) -> Result<Vec<ReplayState<'a, E::Blob, V>>, Error> {
+    ) -> Result<Vec<ReplayState<'a, E::Blob, V, Y>>, Error> {
         let bounds = self.bounds();
         if range.start > range.end || range.end > bounds.end {
             return Err(Error::ItemOutOfRange(if range.start > range.end {
@@ -630,7 +675,7 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
 
                 // Store codec settings in the state because the stream owns states across await
                 // points and cannot borrow `self`.
-                states.push(ReplayState::<E::Blob, V> {
+                states.push(ReplayState::<E::Blob, V, Y> {
                     blob,
                     replay: blob_handle.replay_range(offset..end, buffer, read_options)?,
                     budget: buffer.get() as u64,
@@ -1104,9 +1149,28 @@ impl<E: Context, V: CodecShared> super::Contiguous for Reader<'_, E, V> {
         buffer: NonZeroUsize,
         read_options: ReadOptions,
     ) -> Result<impl Stream<Item = Result<Batch<V>, Error>> + Send, Error> {
-        let states = self.replay_states(range, buffer, read_options).await?;
+        let states = self
+            .replay_states::<Decoding>(range, buffer, read_options)
+            .await?;
 
         Ok(super::replay_stream_from_states(states))
+    }
+
+    async fn replay_raw(
+        &self,
+        range: Range<u64>,
+        buffer: NonZeroUsize,
+        read_options: ReadOptions,
+    ) -> Result<impl Stream<Item = Result<Batch<Bytes>, Error>> + Send, Error> {
+        let states = self
+            .replay_states::<Encoded>(range, buffer, read_options)
+            .await?;
+
+        Ok(super::replay_stream_from_states(states))
+    }
+
+    fn codec_config(&self) -> Option<&V::Cfg> {
+        Some(&self.codec_config)
     }
 }
 
@@ -2597,9 +2661,29 @@ impl<E: Context, V: CodecShared> Contiguous for Journal<E, V> {
         read_options: ReadOptions,
     ) -> Result<impl Stream<Item = Result<Batch<V>, Error>> + Send, Error> {
         let reader = self.0.reader();
-        let states = reader.replay_states(range, buffer, read_options).await?;
+        let states = reader
+            .replay_states::<Decoding>(range, buffer, read_options)
+            .await?;
 
         Ok(super::replay_stream_from_states(states))
+    }
+
+    async fn replay_raw(
+        &self,
+        range: Range<u64>,
+        buffer: NonZeroUsize,
+        read_options: ReadOptions,
+    ) -> Result<impl Stream<Item = Result<Batch<Bytes>, Error>> + Send, Error> {
+        let reader = self.0.reader();
+        let states = reader
+            .replay_states::<Encoded>(range, buffer, read_options)
+            .await?;
+
+        Ok(super::replay_stream_from_states(states))
+    }
+
+    fn codec_config(&self) -> Option<&V::Cfg> {
+        Some(&self.0.codec_config)
     }
 }
 
@@ -2877,11 +2961,12 @@ mod tests {
             authenticated::{self, BackingRecovery as _},
             contiguous::{
                 checkpoint::Checkpoint,
-                tests::{replay_items, run_contiguous_tests, tear_page_rewrite},
+                tests::{collect_raw, replay_items, run_contiguous_tests, tear_page_rewrite},
             },
         },
         utils::codec::View,
     };
+    use commonware_codec::{Encode as _, RangeCfg};
     use commonware_macros::test_traced;
     use commonware_runtime::{
         Metrics as _, ReadOptions, Runner, Spawner as _, Storage, Supervisor as _, WriteOptions,
@@ -4511,6 +4596,120 @@ mod tests {
             assert_eq!(last, 4);
             for (pos, item) in items.iter().enumerate() {
                 assert_eq!(journal.read(pos as u64).await.unwrap(), *item);
+            }
+
+            journal.destroy().await.unwrap();
+        });
+    }
+
+    /// A raw replay yields every frame's payload without decoding it, including frames that span
+    /// pages and an item that a decoded replay fails on.
+    #[test_traced]
+    fn test_variable_replay_raw_skips_decoding() {
+        const ITEMS: u64 = 60;
+        const LONG: u64 = 30;
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let cfg = |max: usize| Config {
+                partition: "replay-raw-undecoded".into(),
+                items_per_section: NZU64!(25),
+                compression: None,
+                codec_config: (RangeCfg::from(..=max), ()),
+                page_cache: CacheRef::new(NZU16!(64), NZUsize!(4)),
+                write_buffer: NZUsize!(1024),
+                replay_buffer: NZUsize!(1024),
+            };
+
+            // Items of 37 bytes in 39-byte frames, and one of 38 bytes in a 40-byte frame, over
+            // 64-byte pages. The long item sits in the second of three sections.
+            let items: Vec<Vec<u8>> = (0..ITEMS)
+                .map(|i| vec![i as u8; if i == LONG { 38 } else { 37 }])
+                .collect();
+            let mut journal = Journal::<_, Vec<u8>>::init(context.child("writer"), cfg(38))
+                .await
+                .unwrap();
+            for item in &items {
+                (journal, _) = journal.append(item).await.unwrap();
+            }
+            let journal = journal.sync().await.unwrap();
+            drop(journal);
+
+            // Opening a cleanly closed journal decodes only the frames of its last section, so it
+            // opens with items limited to 37 bytes. A decoded replay then fails at the long item.
+            let journal = Journal::<_, Vec<u8>>::init(context.child("reader"), cfg(37))
+                .await
+                .unwrap();
+            {
+                let stream = journal
+                    .replay(0..ITEMS, NZUsize!(64), ReadOptions::default())
+                    .await
+                    .unwrap();
+                futures::pin_mut!(stream);
+                let mut decoded = 0u64;
+                while let Some(batch) = stream.next().await {
+                    match batch {
+                        Ok(batch) => decoded += batch.items.len() as u64,
+                        Err(Error::Codec(_)) => break,
+                        Err(err) => panic!("unexpected error: {err}"),
+                    }
+                }
+                assert_eq!(decoded, LONG);
+            }
+
+            // A raw replay yields every item's encoding, through the journal and through a
+            // snapshot of it.
+            let expected: Vec<_> = (0..ITEMS)
+                .map(|i| (i, items[i as usize].encode()))
+                .collect();
+            for buffer in [NZUsize!(1), NZUsize!(64), NZUsize!(1024)] {
+                let raw = collect_raw(&journal, 0..ITEMS, buffer).await;
+                assert_eq!(raw.unwrap(), expected);
+            }
+            let (journal, reader) = journal.snapshot().await.unwrap();
+            let raw = collect_raw(&reader, 0..ITEMS, NZUsize!(64)).await;
+            assert_eq!(raw.unwrap(), expected);
+            assert!(reader.codec_config().is_some());
+            drop(reader);
+
+            journal.destroy().await.unwrap();
+        });
+    }
+
+    /// A raw replay of a compressed journal yields each item's encoding, decompressed.
+    #[test_traced]
+    fn test_variable_replay_raw_decompresses() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let cfg = Config {
+                partition: "replay-raw-compressed".into(),
+                items_per_section: NZU64!(3),
+                compression: Some(3),
+                codec_config: (),
+                page_cache: CacheRef::new(SMALL_PAGE_SIZE, NZUsize!(2)),
+                write_buffer: NZUsize!(1024),
+                replay_buffer: NZUsize!(1024),
+            };
+            let mut journal = Journal::<_, FixedBytes<32>>::init(context.child("journal"), cfg)
+                .await
+                .unwrap();
+            let items: Vec<_> = (0..10u8).map(|i| FixedBytes::new([i; 32])).collect();
+            (journal, _) = journal.append_many(Many::Flat(&items)).await.unwrap();
+
+            for buffer in [NZUsize!(1), NZUsize!(1024)] {
+                let stream = journal
+                    .replay_raw(0..10, buffer, ReadOptions::default())
+                    .await
+                    .unwrap();
+                futures::pin_mut!(stream);
+                let mut next = 0;
+                while let Some(batch) = stream.next().await {
+                    for (position, encoded) in batch.unwrap() {
+                        assert_eq!(position, next);
+                        assert_eq!(encoded, items[position as usize].encode());
+                        next += 1;
+                    }
+                }
+                assert_eq!(next, 10);
             }
 
             journal.destroy().await.unwrap();
@@ -6245,7 +6444,11 @@ mod tests {
                     [(0..1, at_start), (1..2, mid_blob), (2..4, across_blobs)]
                 {
                     let states = reader
-                        .replay_states(range.clone(), NZUsize!(1024), ReadOptions::default())
+                        .replay_states::<Decoding>(
+                            range.clone(),
+                            NZUsize!(1024),
+                            ReadOptions::default(),
+                        )
                         .await;
                     match states {
                         Ok(_) => assert!(consistent, "{label} {range:?} was accepted"),

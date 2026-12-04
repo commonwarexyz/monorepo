@@ -12,8 +12,10 @@
 //! recoverable.
 
 use super::Error;
+use bytes::Bytes;
+use commonware_codec::{Encode, Read};
 use commonware_runtime::{Handle, ReadOptions};
-use futures::{Stream, stream};
+use futures::{Stream, StreamExt as _, stream};
 use std::{future::Future, num::NonZeroUsize, ops::Range};
 
 mod blobs;
@@ -93,6 +95,12 @@ impl<T> Decoded<T> {
         }
     }
 }
+
+/// A replay that yields each item decoded (see [Contiguous::replay]).
+struct Decoding;
+
+/// A replay that yields each item's encoding (see [Contiguous::replay_raw]).
+struct Encoded;
 
 /// Per-blob replay state that yields decoded batches.
 trait BatchDecoder: Sized {
@@ -255,6 +263,38 @@ pub trait Contiguous: Send + Sync {
     ) -> impl Future<
         Output = Result<impl Stream<Item = Result<Batch<Self::Item>, Error>> + Send, Error>,
     > + Send;
+
+    /// Like [Self::replay], but yields each item's encoding, decompressed if the journal
+    /// compresses its items, instead of the decoded item. A journal that stores its items encoded
+    /// yields them without decoding them, so it does not check that they decode. An item may share
+    /// the buffer it was read into, which stays allocated while the item is held.
+    fn replay_raw(
+        &self,
+        range: Range<u64>,
+        buffer: NonZeroUsize,
+        read_options: ReadOptions,
+    ) -> impl Future<Output = Result<impl Stream<Item = Result<Batch<Bytes>, Error>> + Send, Error>> + Send
+    where
+        Self::Item: Encode,
+    {
+        async move {
+            let stream = self.replay(range, buffer, read_options).await?;
+            Ok(stream.map(|batch| {
+                batch.map(|batch| Batch {
+                    start: batch.start,
+                    items: batch.items.iter().map(Encode::encode).collect(),
+                })
+            }))
+        }
+    }
+
+    /// The configuration this journal decodes its items with, if it can share it.
+    fn codec_config(&self) -> Option<&<Self::Item as Read>::Cfg>
+    where
+        Self::Item: Read,
+    {
+        None
+    }
 }
 
 /// Items to append via [`Mutable::append_many`].
