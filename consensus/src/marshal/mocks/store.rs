@@ -259,6 +259,8 @@ pub(crate) struct PacedStore<T> {
     pub(crate) pace: Duration,
     pub(crate) read_pace: Duration,
     pub(crate) gate: ReadGate,
+    /// Injects one certificate lookup error so the test can observe the mailbox retry.
+    pub(crate) fail_next_read: Arc<AtomicBool>,
 }
 
 impl<T> PacedStore<T> {
@@ -329,7 +331,7 @@ impl<T: Blocks> Blocks for PacedStore<T> {
     }
 }
 
-impl<T: Certificates> Certificates for PacedStore<T> {
+impl<T: Certificates<Error = commonware_storage::archive::Error>> Certificates for PacedStore<T> {
     type BlockDigest = T::BlockDigest;
     type Commitment = T::Commitment;
     type Scheme = T::Scheme;
@@ -369,6 +371,9 @@ impl<T: Certificates> Certificates for PacedStore<T> {
         id: Identifier<'_, Self::BlockDigest>,
     ) -> Result<Option<Finalization<Self::Scheme, Self::Commitment>>, Self::Error> {
         self.pace_read().await;
+        if self.fail_next_read.swap(false, Ordering::Relaxed) {
+            return Err(commonware_storage::archive::Error::RecordCorrupted);
+        }
         self.inner.get(id).await
     }
 
