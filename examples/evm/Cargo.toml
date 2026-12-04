@@ -13,9 +13,18 @@ repository = "https://github.com/commonwarexyz/monorepo/tree/main/examples/evm"
 [lints]
 workspace = true
 
+[features]
+default = []
+llvm-jit = ["evm2-jit/llvm"]
+
 [dependencies]
-# Existing workspace dependencies
 ahash.workspace = true
+alloy-consensus = "2.6.1"
+alloy-eips = "2.6.1"
+alloy-json-rpc = "2.6.1"
+alloy-primitives = { version = "1.7.3", features = ["asm-keccak", "rlp", "serde"] }
+alloy-rpc-types-eth = "2.6.1"
+alloy-sol-types = "1.7.3"
 anyhow = { workspace = true, features = ["std"] }
 axum.workspace = true
 bytes = { workspace = true, features = ["std"] }
@@ -37,6 +46,10 @@ commonware-runtime.workspace = true
 commonware-storage = { workspace = true, features = ["std"] }
 commonware-stream.workspace = true
 commonware-utils.workspace = true
+evm2 = { version = "1.0.0", default-features = false, features = ["blst", "map-foldhash", "p256-aws-lc-rs", "parse", "portable", "std"] }
+evm2-jit = { version = "1.0.0", default-features = false }
+exoware-sdk = { git = "https://github.com/exowarexyz/monorepo", rev = "9c547e8e83e52fa094a36d2b8c1a5ecd5153eb6f" }
+exoware-simulator = { git = "https://github.com/exowarexyz/monorepo", rev = "9c547e8e83e52fa094a36d2b8c1a5ecd5153eb6f" }
 futures.workspace = true
 prometheus-client.workspace = true
 rand_chacha.workspace = true
@@ -48,20 +61,7 @@ serde_yaml.workspace = true
 thiserror = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing.workspace = true
-tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 uuid = { workspace = true, features = ["v4"] }
-
-# Example-only dependencies (kept out of root workspace Cargo.toml)
-alloy-consensus = "2.7.0"
-alloy-eips = "2.7.0"
-alloy-json-rpc = "2.7.0"
-alloy-primitives = { version = "1.7.3", features = ["asm-keccak", "rlp", "serde"] }
-alloy-rpc-types-eth = "2.7.0"
-alloy-sol-types = "1.7.3"
-evm2 = { version = "1.0.0", default-features = false, features = ["blst", "map-foldhash", "p256-aws-lc-rs", "parse", "portable", "std"] }
-evm2-jit = "1.0.0"
-exoware-sdk = { git = "https://github.com/exowarexyz/monorepo", rev = "9c547e8e83e52fa094a36d2b8c1a5ecd5153eb6f" }
-exoware-simulator = { git = "https://github.com/exowarexyz/monorepo", rev = "9c547e8e83e52fa094a36d2b8c1a5ecd5153eb6f" }
 
 [build-dependencies]
 evm2-jit-build = "1.0.0"

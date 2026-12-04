@@ -336,6 +336,6 @@ opt-level = 3
 [profile.test.package.x25519-dalek]
 opt-level = 3
 
+# Unify exoware-simulator's crates.io commonware-allocator (links = "mimalloc") with workspace.
 [patch.crates-io]
 commonware-allocator = { path = "allocator" }
-commonware-codec = { path = "codec" }

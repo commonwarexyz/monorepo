@@ -26,11 +26,6 @@
 
 pub mod db_view;
 
-pub use db_view::{
-    AccessListDbView, AccessViolationError, BlockAccessPlan, ChunkAccessListDbView,
-    SeqAccessListDbView, ShardBucketRanges, TxAccessRights,
-};
-
 use crate::types::{
     AccountKey, AccountRecord, CodeBytes, CodeHashKey, IO_BUFFER_SIZE, MAX_PARTICIPANTS,
     StorageSlotValue, account_key, code_hash_key, storage_db_key, storage_slot_value,
@@ -62,6 +57,10 @@ use commonware_storage::{
     translator::{FourCap, TwoCap},
 };
 use commonware_utils::{NZU64, NZUsize};
+pub use db_view::{
+    AccessListDbView, AccessViolationError, BlockAccessPlan, ChunkAccessListDbView,
+    SeqAccessListDbView, ShardBucketRanges, TxAccessRights,
+};
 use evm2::{
     PendingState,
     bytecode::Bytecode,

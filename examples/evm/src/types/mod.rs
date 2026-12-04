@@ -14,6 +14,12 @@ pub mod receipt;
 pub mod state;
 pub mod tx;
 
+use commonware_consensus::types::{TermLength, ViewDelta};
+use commonware_cryptography::bls12381::{
+    dkg::feldman_desmedt::Reveal,
+    primitives::sharing::{Mode, ModeVersion},
+};
+use commonware_utils::{NZU16, NZU32, NZU64, NZUsize};
 pub use header::{Block, Header, MAX_BLOCK_BODY_BYTES};
 pub use receipt::{
     CompactEoaReceipt, CompactEoaReceiptChunk, LogRecord, Receipt, ReceiptStatus, receipts_root,
@@ -25,21 +31,14 @@ pub use state::{
     account_key, code_hash_key, derive_address, storage_db_key, storage_slot_value,
     storage_value_to_u256,
 };
+use std::{
+    num::{NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize},
+    time::Duration,
+};
 pub use tx::{
     AccessListEntry, AccessMode, MAX_ACCESS_LIST_ACCOUNTS, MAX_ACCESS_LIST_STORAGE_KEYS,
     MAX_INITCODE_SIZE, MAX_TX_CALLDATA_SIZE, MAX_TX_ENCODED_SIZE, PublicKeyResolver, RawPublicKey,
     SignedTx, TX_TYPE_BYTE, UnsignedTx, VerifiedTx, VerifiedTxRef, txs_root, txs_root_from_hashes,
-};
-
-use commonware_consensus::types::{TermLength, ViewDelta};
-use commonware_cryptography::bls12381::{
-    dkg::feldman_desmedt::Reveal,
-    primitives::sharing::{Mode, ModeVersion},
-};
-use commonware_utils::{NZU16, NZU32, NZU64, NZUsize};
-use std::{
-    num::{NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize},
-    time::Duration,
 };
 
 /// Globally unique namespace for consensus votes and certificates.
