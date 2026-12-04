@@ -71,11 +71,11 @@
 
 use super::{
     local::Local,
-    panics::Panics,
     pool::{Origin, Pool},
     sync::UnsafeCell,
     tasks::{Links, Tasks},
 };
+use crate::iouring::panics::Panics;
 use crossbeam_utils::CachePadded;
 use std::{
     future::Future,
@@ -169,7 +169,7 @@ enum AfterWake {
 /// Transitions exchange with acquire-release ordering, so writes made before a
 /// wake are visible to the poll it causes, and a poll's writes are visible to
 /// the next poll and to teardown. A sleep's poll that skips its timers' lock
-/// relies on the former (see [`super::sleep`]).
+/// relies on the former (see [`super::timers`]).
 struct State(
     /// Lifecycle, cancellation flag, and counted references packed into one word.
     AtomicUsize,
@@ -722,14 +722,14 @@ impl Task {
     /// Whether `waker` is a task's waker, whose data pointer is its task's
     /// header.
     ///
-    /// Sleeps use this to match a task waker's identity by its address,
-    /// without the lock that guards their stored waker (see
-    /// [`super::sleep`]). A header outlives every reference to its task. The
-    /// cell is freed only after its last reference is released, by a thread
-    /// that has acquired every earlier release, and the allocator orders a
-    /// free before any later allocation at the same address. So a new task's
-    /// waker can share a consumed waker's identity only after everything that
-    /// preceded the consumption.
+    /// Sleeps use this to match a task waker's identity by its address, without
+    /// the lock that guards their stored waker (see [`super::timers`]). A
+    /// header outlives every reference to its task. The cell is freed only
+    /// after its last reference is released, by a thread that has acquired
+    /// every earlier release, and the allocator orders a free before any later
+    /// allocation at the same address. So a new task's waker can share a
+    /// consumed waker's identity only after everything that preceded the
+    /// consumption.
     pub fn is_waker(waker: &Waker) -> bool {
         ptr::eq(waker.vtable(), &WAKER_VTABLE)
     }
@@ -1074,7 +1074,7 @@ unsafe fn waker_drop(ptr: *const ()) {
 pub mod tests {
     use super::*;
     use crate::{
-        iouring::{
+        iouring::sched::{
             queue::Push,
             queues::{LocalQueue, Ready},
         },
@@ -2003,12 +2003,14 @@ mod loom_tests {
     };
     use crate::iouring::{
         engine::park::Parker,
-        idle::{
-            Park, Searcher,
-            tests::{WakePoint, on_wake_point},
+        sched::{
+            idle::{
+                Park, Searcher,
+                tests::{WakePoint, on_wake_point},
+            },
+            queue::{CAPACITY, STEALABLE},
+            queues::Ready,
         },
-        queue::{CAPACITY, STEALABLE},
-        queues::Ready,
     };
     use loom::{
         sync::{

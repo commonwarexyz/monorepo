@@ -409,7 +409,7 @@ impl Drop for Tasks {
 #[commonware_macros::test_group("miri")]
 pub mod tests {
     use super::*;
-    use crate::{iouring::task::tests::refs, utils::extract_panic_message};
+    use crate::{iouring::sched::task::tests::refs, utils::extract_panic_message};
     use std::{
         future::pending,
         panic::{AssertUnwindSafe, catch_unwind},
@@ -771,7 +771,7 @@ pub mod tests {
 #[cfg(all(test, feature = "loom"))]
 mod loom_tests {
     use super::{tests::task, *};
-    use crate::iouring::task::tests::refs;
+    use crate::iouring::sched::task::tests::refs;
     use loom::{sync::Arc, thread};
 
     /// Insertion, removal, and closure with its drain race on neighbors in

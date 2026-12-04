@@ -103,20 +103,12 @@
 //! ```
 
 pub(crate) mod engine;
-mod idle;
-mod local;
 pub(crate) mod operation;
 mod panics;
-mod pool;
-mod queue;
-mod queues;
 mod runtime;
+mod sched;
 mod slab;
-mod sleep;
 mod spinner;
-mod sync;
-mod task;
-mod tasks;
 mod wheel;
 
 pub use runtime::{Config, Context, Runner};

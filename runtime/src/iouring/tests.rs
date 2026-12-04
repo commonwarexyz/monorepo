@@ -13,16 +13,18 @@ use super::{
             request::{RecvRequest, Request, RequestOutput, SyncRequest},
             waiter::{Observer, WaiterId},
         },
-        idle::tests::{WakePoint, on_wake_point},
         operation::{Operation, start_sync},
-        pool::tests::on_next_overflow,
-        queue::CAPACITY,
-        slab::Id,
-        sleep,
-        task::{
-            Task,
-            tests::{AFTER_INSERT, cancelled},
+        sched::{
+            idle::tests::{WakePoint, on_wake_point},
+            pool::tests::on_next_overflow,
+            queue::CAPACITY,
+            task::{
+                Task,
+                tests::{AFTER_INSERT, cancelled},
+            },
+            timers,
         },
+        slab::Id,
         wheel::BUDGET,
     },
     *,
@@ -4647,7 +4649,7 @@ fn test_expiry_backlog_keeps_pace_with_long_polls() {
                     polls.fetch_add(1, Ordering::Relaxed);
 
                     if drained.load(Ordering::Relaxed) {
-                        let current = sleep::tests::turn();
+                        let current = timers::tests::turn();
                         run = if current == turn { run + 1 } else { 1 };
                         turn = current;
                         longest = longest.max(run);
