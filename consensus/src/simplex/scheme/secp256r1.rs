@@ -9,8 +9,17 @@
 //! so the batcher will verify signatures immediately as they arrive rather than
 //! waiting to batch them.
 
-use crate::simplex::{scheme::Namespace, types::Subject};
-use commonware_cryptography::impl_certificate_secp256r1;
+use crate::simplex::{
+    scheme::{Namespace, Native},
+    types::Subject,
+};
+use commonware_cryptography::{Digest, PublicKey, impl_certificate_secp256r1};
 use commonware_utils::N3f1;
 
 impl_certificate_secp256r1!(Subject<'a, D>, Namespace, N3f1);
+
+impl<P: PublicKey> Native for Scheme<P> {
+    fn subject<'a, D: Digest>(subject: Subject<'a, D>) -> Self::Subject<'a, D> {
+        subject
+    }
+}

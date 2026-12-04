@@ -178,6 +178,28 @@
 //! recommended for applications that support state sync and do not require full block history to
 //! participate in consensus._
 //!
+//! ## Scheme Changes
+//!
+//! Marshal runs on one certificate scheme type and reads the scheme of each epoch from its
+//! provider. A network that changes its scheme between epochs runs marshal on
+//! `simplex::scheme::either`. That scheme holds a certificate of either of two schemes and
+//! encodes it exactly as its own scheme does. Stores and peers of a marshal that ran on one of the
+//! two schemes stay readable:
+//!
+//! ```text
+//!   epochs         0..5                5..9                9..
+//!   engine         on A                on B                on A
+//!                    |                   |                   |
+//!             Certificate::Left   Certificate::Right   Certificate::Left
+//!                    +-------------------+-------------------+
+//!                                        v
+//!                         marshal on either::Scheme<A, B>
+//! ```
+//!
+//! One provider configuration decodes stored certificates from every epoch. The application
+//! opens its [`store::Certificates`] archive with `Provider::certificate_codec_config_unbounded`
+//! of the provider it gives marshal, as marshal does for its own caches.
+//!
 //! ## Durability
 //!
 //! Marshal stores finalized blocks in [`store::Blocks`] and their finalizations in

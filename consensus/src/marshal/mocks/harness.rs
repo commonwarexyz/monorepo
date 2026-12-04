@@ -22,19 +22,24 @@ use crate::{
         standard::Standard,
     },
     simplex::{
-        scheme::bls12381_threshold::vrf as bls12381_threshold_vrf,
+        scheme::{
+            Scheme, bls12381_threshold::vrf as bls12381_threshold_vrf, ed25519 as ed25519_scheme,
+            either,
+        },
         types::{Activity, Context, Finalization, Finalize, Notarization, Notarize, Proposal},
     },
     types::{Epoch, Epocher, FixedEpocher, Height, Round, View, ViewDelta, coding::Commitment},
 };
-use bytes::BufMut;
+use bytes::{BufMut, Bytes};
 use commonware_broadcast::buffered;
-use commonware_codec::{Buf, EncodeSize, Error as CodecError, Read, Write};
+use commonware_codec::{Buf, Encode, EncodeSize, Error as CodecError, Read, Write};
 use commonware_coding::ReedSolomon;
 use commonware_cryptography::{
     Committable, Digest as DigestTrait, Digested, Digestible, Hasher, Signer,
     bls12381::primitives::variant::MinPk,
-    certificate::{ConstantProvider, Provider, Scoped, Verifier as _, mocks::Fixture},
+    certificate::{
+        ConstantProvider, Provider, Scheme as CertificateScheme, Scoped, Verifier, mocks::Fixture,
+    },
     ed25519::{PrivateKey, PublicKey},
     sha256::{Digest as Sha256Digest, Sha256},
 };
@@ -275,16 +280,27 @@ pub async fn setup_network_links(
     }
 }
 
+/// A provider a harness can run marshal on.
+pub trait TestProvider<C: DigestTrait>:
+    Provider<Scope = Epoch, Scheme: Scheme<C> + Verifier<PublicKey = K>>
+{
+}
+
+impl<C: DigestTrait, Pr> TestProvider<C> for Pr where
+    Pr: Provider<Scope = Epoch, Scheme: Scheme<C> + Verifier<PublicKey = K>>
+{
+}
+
 /// Result of setting up a validator.
-pub struct ValidatorSetup<H: TestHarness> {
+pub struct ValidatorSetup<H: TestHarness, Sch: CertificateScheme = S> {
     pub application: Application<H::ApplicationBlock>,
-    pub mailbox: Mailbox<S, H::Variant>,
+    pub mailbox: Mailbox<Sch, H::Variant>,
     pub extra: H::ValidatorExtra,
     pub height: Option<Height>,
     pub actor_handle: commonware_runtime::Handle<()>,
 }
 
-impl<H: TestHarness> ValidatorSetup<H> {
+impl<H: TestHarness, Sch: CertificateScheme> ValidatorSetup<H, Sch> {
     /// Aborts the marshal actor and releases the validator's storage, as a crash would, so a
     /// later setup can reopen the same partition.
     pub async fn crash(self) {
@@ -294,12 +310,12 @@ impl<H: TestHarness> ValidatorSetup<H> {
 }
 
 /// Per-validator handle for test operations.
-pub struct ValidatorHandle<H: TestHarness> {
-    pub mailbox: Mailbox<S, H::Variant>,
+pub struct ValidatorHandle<H: TestHarness, Sch: CertificateScheme = S> {
+    pub mailbox: Mailbox<Sch, H::Variant>,
     pub extra: H::ValidatorExtra,
 }
 
-impl<H: TestHarness> Clone for ValidatorHandle<H> {
+impl<H: TestHarness, Sch: CertificateScheme> Clone for ValidatorHandle<H, Sch> {
     fn clone(&self) -> Self {
         Self {
             mailbox: self.mailbox.clone(),
@@ -333,22 +349,22 @@ pub trait TestHarness: 'static + Sized {
     type Commitment: DigestTrait;
 
     /// Setup a single validator with all necessary infrastructure.
-    fn setup_validator(
+    fn setup_validator<Pr: TestProvider<Self::Commitment>>(
         context: deterministic::Context,
         oracle: &mut Oracle<K, deterministic::Context>,
         validator: K,
-        provider: P,
-    ) -> impl Future<Output = ValidatorSetup<Self>> + Send;
+        provider: Pr,
+    ) -> impl Future<Output = ValidatorSetup<Self, Pr::Scheme>> + Send;
 
     /// Setup a single validator with custom acknowledgement pipeline settings.
-    fn setup_validator_with(
+    fn setup_validator_with<Pr: TestProvider<Self::Commitment>>(
         context: deterministic::Context,
         oracle: &mut Oracle<K, deterministic::Context>,
         validator: K,
-        provider: P,
+        provider: Pr,
         max_pending_acks: NonZeroUsize,
         application: Application<Self::ApplicationBlock>,
-    ) -> impl Future<Output = ValidatorSetup<Self>> + Send;
+    ) -> impl Future<Output = ValidatorSetup<Self, Pr::Scheme>> + Send;
 
     /// Create a test block from parent and height.
     fn genesis_parent_commitment(num_participants: u16) -> Self::Commitment;
@@ -387,8 +403,8 @@ pub trait TestHarness: 'static + Sized {
     /// certify-time flush of a staged proposal whose broadcast was never
     /// requested). Scenarios drive dissemination explicitly, so a proposal
     /// must not pre-seed peer buffers and mask delivery and backfill paths.
-    fn propose(
-        handle: &mut ValidatorHandle<Self>,
+    fn propose<Sch: CertificateScheme>(
+        handle: &mut ValidatorHandle<Self, Sch>,
         round: Round,
         block: &Self::TestBlock,
     ) -> impl Future<Output = ()> + Send {
@@ -1904,12 +1920,12 @@ impl TestHarness for StandardHarness {
     type ValidatorExtra = buffered::Mailbox<K, B>;
     type Commitment = D;
 
-    async fn setup_validator(
+    async fn setup_validator<Pr: TestProvider<Self::Commitment>>(
         context: deterministic::Context,
         oracle: &mut Oracle<K, deterministic::Context>,
         validator: K,
-        provider: P,
-    ) -> ValidatorSetup<Self> {
+        provider: Pr,
+    ) -> ValidatorSetup<Self, Pr::Scheme> {
         Self::setup_validator_with(
             context,
             oracle,
@@ -1921,14 +1937,14 @@ impl TestHarness for StandardHarness {
         .await
     }
 
-    async fn setup_validator_with(
+    async fn setup_validator_with<Pr: TestProvider<Self::Commitment>>(
         context: deterministic::Context,
         oracle: &mut Oracle<K, deterministic::Context>,
         validator: K,
-        provider: P,
+        provider: Pr,
         max_pending_acks: NonZeroUsize,
         application: Application<Self::ApplicationBlock>,
-    ) -> ValidatorSetup<Self> {
+    ) -> ValidatorSetup<Self, Pr::Scheme> {
         let config = Config {
             provider,
             epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
@@ -2006,7 +2022,7 @@ impl TestHarness for StandardHarness {
                     config.partition_prefix
                 ),
                 items_per_section: NZU64!(10),
-                codec_config: S::certificate_codec_config_unbounded(),
+                codec_config: config.provider.certificate_codec_config_unbounded(),
                 replay_buffer: config.replay_buffer,
                 freezer_key_write_buffer: config.key_write_buffer,
                 freezer_value_write_buffer: config.value_write_buffer,
@@ -2225,7 +2241,7 @@ impl TestHarness for StandardHarness {
                 key_page_cache: page_cache.clone(),
                 value_partition: format!("{}-finalizations-by-height-value", partition_prefix),
                 compression: None,
-                codec_config: S::certificate_codec_config_unbounded(),
+                codec_config: config.provider.certificate_codec_config_unbounded(),
                 items_per_section: NZU64!(10),
                 key_write_buffer: config.key_write_buffer,
                 value_write_buffer: config.value_write_buffer,
@@ -2286,12 +2302,12 @@ impl TestHarness for InlineHarness {
     type ValidatorExtra = <StandardHarness as TestHarness>::ValidatorExtra;
     type Commitment = <StandardHarness as TestHarness>::Commitment;
 
-    async fn setup_validator(
+    async fn setup_validator<Pr: TestProvider<Self::Commitment>>(
         context: deterministic::Context,
         oracle: &mut Oracle<K, deterministic::Context>,
         validator: K,
-        provider: P,
-    ) -> ValidatorSetup<Self> {
+        provider: Pr,
+    ) -> ValidatorSetup<Self, Pr::Scheme> {
         let setup = StandardHarness::setup_validator(context, oracle, validator, provider).await;
         ValidatorSetup {
             application: setup.application,
@@ -2302,14 +2318,14 @@ impl TestHarness for InlineHarness {
         }
     }
 
-    async fn setup_validator_with(
+    async fn setup_validator_with<Pr: TestProvider<Self::Commitment>>(
         context: deterministic::Context,
         oracle: &mut Oracle<K, deterministic::Context>,
         validator: K,
-        provider: P,
+        provider: Pr,
         max_pending_acks: NonZeroUsize,
         application: Application<Self::ApplicationBlock>,
-    ) -> ValidatorSetup<Self> {
+    ) -> ValidatorSetup<Self, Pr::Scheme> {
         let setup = StandardHarness::setup_validator_with(
             context,
             oracle,
@@ -2478,12 +2494,12 @@ impl TestHarness for DeferredHarness {
     type ValidatorExtra = <InlineHarness as TestHarness>::ValidatorExtra;
     type Commitment = <InlineHarness as TestHarness>::Commitment;
 
-    async fn setup_validator(
+    async fn setup_validator<Pr: TestProvider<Self::Commitment>>(
         context: deterministic::Context,
         oracle: &mut Oracle<K, deterministic::Context>,
         validator: K,
-        provider: P,
-    ) -> ValidatorSetup<Self> {
+        provider: Pr,
+    ) -> ValidatorSetup<Self, Pr::Scheme> {
         let setup = InlineHarness::setup_validator(context, oracle, validator, provider).await;
         ValidatorSetup {
             application: setup.application,
@@ -2494,14 +2510,14 @@ impl TestHarness for DeferredHarness {
         }
     }
 
-    async fn setup_validator_with(
+    async fn setup_validator_with<Pr: TestProvider<Self::Commitment>>(
         context: deterministic::Context,
         oracle: &mut Oracle<K, deterministic::Context>,
         validator: K,
-        provider: P,
+        provider: Pr,
         max_pending_acks: NonZeroUsize,
         application: Application<Self::ApplicationBlock>,
-    ) -> ValidatorSetup<Self> {
+    ) -> ValidatorSetup<Self, Pr::Scheme> {
         let setup = InlineHarness::setup_validator_with(
             context,
             oracle,
@@ -2704,12 +2720,12 @@ impl TestHarness for CodingHarness {
     type ValidatorExtra = ShardsMailbox;
     type Commitment = TestCommitment;
 
-    async fn setup_validator(
+    async fn setup_validator<Pr: TestProvider<Self::Commitment>>(
         context: deterministic::Context,
         oracle: &mut Oracle<K, deterministic::Context>,
         validator: K,
-        provider: P,
-    ) -> ValidatorSetup<Self> {
+        provider: Pr,
+    ) -> ValidatorSetup<Self, Pr::Scheme> {
         Self::setup_validator_with(
             context,
             oracle,
@@ -2721,14 +2737,14 @@ impl TestHarness for CodingHarness {
         .await
     }
 
-    async fn setup_validator_with(
+    async fn setup_validator_with<Pr: TestProvider<Self::Commitment>>(
         context: deterministic::Context,
         oracle: &mut Oracle<K, deterministic::Context>,
         validator: K,
-        provider: P,
+        provider: Pr,
         max_pending_acks: NonZeroUsize,
         application: Application<Self::ApplicationBlock>,
-    ) -> ValidatorSetup<Self> {
+    ) -> ValidatorSetup<Self, Pr::Scheme> {
         let config = Config {
             provider: provider.clone(),
             epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
@@ -2792,7 +2808,7 @@ impl TestHarness for CodingHarness {
                     config.partition_prefix
                 ),
                 items_per_section: NZU64!(10),
-                codec_config: S::certificate_codec_config_unbounded(),
+                codec_config: config.provider.certificate_codec_config_unbounded(),
                 replay_buffer: config.replay_buffer,
                 freezer_key_write_buffer: config.key_write_buffer,
                 freezer_value_write_buffer: config.value_write_buffer,
@@ -3057,7 +3073,7 @@ impl TestHarness for CodingHarness {
                 key_page_cache: page_cache.clone(),
                 value_partition: format!("{}-finalizations-by-height-value", partition_prefix),
                 compression: None,
-                codec_config: S::certificate_codec_config_unbounded(),
+                codec_config: config.provider.certificate_codec_config_unbounded(),
                 items_per_section: NZU64!(10),
                 key_write_buffer: config.key_write_buffer,
                 value_write_buffer: config.value_write_buffer,
@@ -5724,5 +5740,338 @@ pub fn broadcast_caches_block<H: TestHarness>() {
             .get_block(&digest)
             .await
             .expect("block should be cached after broadcast");
+    })
+}
+
+/// A second certificate scheme, for cases that change the scheme between epochs.
+pub type S2 = ed25519_scheme::Scheme;
+
+/// Holds the certificates of [S] and [S2].
+pub type Both = either::Scheme<S, S2>;
+
+/// The chain a scheme change case builds.
+struct Chain<H: TestHarness> {
+    parent: D,
+    parent_commitment: H::Commitment,
+
+    /// The block at each height, from height 1.
+    blocks: Vec<H::TestBlock>,
+
+    /// The finalization of each block, as the scheme that certified it encodes it.
+    finalizations: Vec<Bytes>,
+}
+
+impl<H: TestHarness> Chain<H> {
+    /// Returns a chain that holds only genesis.
+    fn new() -> Self {
+        Self {
+            parent: Sha256::hash(&[b""]),
+            parent_commitment: H::genesis_parent_commitment(NUM_VALIDATORS as u16),
+            blocks: Vec::new(),
+            finalizations: Vec::new(),
+        }
+    }
+
+    /// Returns the round that certifies the block at `height`.
+    fn round(height: u64) -> Round {
+        let epoch = FixedEpocher::new(BLOCKS_PER_EPOCH)
+            .containing(Height::new(height))
+            .unwrap()
+            .epoch();
+        Round::new(epoch, View::new(height))
+    }
+
+    /// Returns the block at `height`.
+    fn block(&self, height: u64) -> &H::TestBlock {
+        &self.blocks[height as usize - 1]
+    }
+
+    /// Proposes the next block to `handle`, then reports its notarization and its finalization
+    /// as `signers` certify them. `wrap` turns a certificate of the signers into one of the
+    /// scheme `handle` runs on.
+    async fn extend<Sch, N>(
+        &mut self,
+        handle: &mut ValidatorHandle<H, Sch>,
+        signers: &[N],
+        wrap: impl Fn(N::Certificate) -> Sch::Certificate,
+    ) where
+        Sch: CertificateScheme,
+        N: Scheme<H::Commitment>,
+    {
+        // Propose the next block.
+        let height = self.blocks.len() as u64 + 1;
+        let block = H::make_test_block(
+            self.parent,
+            self.parent_commitment,
+            Height::new(height),
+            height,
+            NUM_VALIDATORS as u16,
+        );
+        let round = Self::round(height);
+        H::propose(handle, round, &block).await;
+
+        // Certify it under the scheme of the signers.
+        let proposal = Proposal {
+            round,
+            parent: View::new(height - 1),
+            payload: H::commitment(&block),
+        };
+        let notarizes: Vec<_> = signers
+            .iter()
+            .take(QUORUM as usize)
+            .map(|signer| Notarize::sign(signer, proposal.clone()).unwrap())
+            .collect();
+        let notarization =
+            Notarization::from_notarizes(&signers[0], non_empty![@&notarizes], &Sequential)
+                .unwrap();
+        let finalizes: Vec<_> = signers
+            .iter()
+            .take(QUORUM as usize)
+            .map(|signer| Finalize::sign(signer, proposal.clone()).unwrap())
+            .collect();
+        let finalization =
+            Finalization::from_finalizes(&signers[0], non_empty![@&finalizes], &Sequential)
+                .unwrap();
+        self.finalizations.push(finalization.encode());
+
+        // Report both certificates.
+        handle.mailbox.report(Activity::Notarization(Notarization {
+            proposal: notarization.proposal,
+            certificate: wrap(notarization.certificate),
+        }));
+        handle.mailbox.report(Activity::Finalization(Finalization {
+            proposal: finalization.proposal,
+            certificate: wrap(finalization.certificate),
+        }));
+
+        self.parent = H::digest(&block);
+        self.parent_commitment = H::commitment(&block);
+        self.blocks.push(block);
+    }
+
+    /// Waits until `mailbox` holds the finalization of each of `heights`, then checks that it
+    /// is a certificate of `side` with the encoding its own scheme gave it.
+    async fn assert_finalized(
+        &self,
+        context: &deterministic::Context,
+        mailbox: &Mailbox<Both, H::Variant>,
+        heights: impl IntoIterator<Item = u64>,
+        side: either::Side,
+    ) {
+        for height in heights {
+            let finalization = loop {
+                if let Some(finalization) = mailbox.get_finalization(Height::new(height)).await {
+                    break finalization;
+                }
+                context.sleep(Duration::from_millis(10)).await;
+            };
+            let held = match finalization.certificate {
+                either::Certificate::Left(_) => either::Side::Left,
+                either::Certificate::Right(_) => either::Side::Right,
+            };
+            assert_eq!(held, side, "side of the finalization at height {height}");
+            assert_eq!(
+                finalization.encode(),
+                self.finalizations[height as usize - 1],
+                "encoding of the finalization at height {height}"
+            );
+        }
+    }
+}
+
+/// Waits until `application` has processed the block at `height`.
+async fn wait_for_tip<B: crate::Block>(
+    context: &deterministic::Context,
+    application: &Application<B>,
+    height: u64,
+) {
+    while application.tip().map(|(height, _)| height) != Some(Height::new(height)) {
+        context.sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Test that one marshal finalizes, restarts, and serves a chain whose epochs use different
+/// certificate schemes, on stores a marshal of one scheme wrote.
+///
+/// ```text
+///   heights    1..=10      11..=19     20..=39     40..=45
+///   epoch      0           0           1           2
+///   scheme     S           S           S2          S
+///   marshal    of S        of both     of both     of both
+/// ```
+pub fn scheme_change<H: TestHarness>() {
+    let runner = deterministic::Runner::timed(Duration::from_secs(300));
+    runner.start(|context| async move {
+        // Create two schemes over the same participants.
+        let Fixture {
+            participants,
+            schemes: left,
+            verifier: left_verifier,
+            ..
+        } = bls12381_threshold_vrf::fixture::<V, _>(&mut test_rng(), NAMESPACE, NUM_VALIDATORS);
+        let Fixture {
+            participants: right_participants,
+            schemes: right,
+            verifier: right_verifier,
+            ..
+        } = ed25519_scheme::fixture(&mut test_rng(), NAMESPACE, NUM_VALIDATORS);
+        assert_eq!(participants, right_participants);
+        let provider = |schedule: &either::Schedule| {
+            either::Provider::new(
+                schedule.clone(),
+                ConstantProvider::<S, Epoch>::new(left_verifier.clone()),
+                ConstantProvider::<S2, Epoch>::new(right_verifier.clone()),
+            )
+        };
+        let mut oracle = setup_network_with_participants(
+            context.child("network"),
+            NZUsize!(3),
+            participants.clone(),
+            1024 * 1024,
+        )
+        .await;
+        setup_network_links(&mut oracle, &participants[..2], LINK).await;
+        let mut chain = Chain::<H>::new();
+
+        // Finalize part of epoch 0 on a marshal that knows one scheme.
+        let setup = H::setup_validator(
+            context.child("single").with_attribute("index", 0),
+            &mut oracle,
+            participants[0].clone(),
+            ConstantProvider::<S, Epoch>::new(left_verifier.clone()),
+        )
+        .await;
+        let mut handle = ValidatorHandle {
+            mailbox: setup.mailbox.clone(),
+            extra: setup.extra.clone(),
+        };
+        for _ in 1..=10 {
+            chain
+                .extend(&mut handle, &left, |certificate| certificate)
+                .await;
+        }
+        wait_for_tip(&context, &setup.application, 10).await;
+        setup.crash().await;
+
+        // Reopen the same stores on a marshal that holds both schemes.
+        let schedule = either::Schedule::new();
+        schedule.set(Epoch::new(0), either::Side::Left);
+        let setup = H::setup_validator(
+            context.child("both").with_attribute("index", 0),
+            &mut oracle,
+            participants[0].clone(),
+            provider(&schedule),
+        )
+        .await;
+        let mut handle = ValidatorHandle {
+            mailbox: setup.mailbox.clone(),
+            extra: setup.extra.clone(),
+        };
+        chain
+            .assert_finalized(&context, &handle.mailbox, 1..=10, either::Side::Left)
+            .await;
+
+        // Finish epoch 0 on the first scheme.
+        for _ in 11..=19 {
+            chain
+                .extend(&mut handle, &left, either::Certificate::Left)
+                .await;
+        }
+
+        // Name the second scheme for epoch 1 once the network decides it, then finalize part of
+        // the epoch.
+        schedule.set(Epoch::new(1), either::Side::Right);
+        for _ in 20..=30 {
+            chain
+                .extend(&mut handle, &right, either::Certificate::Right)
+                .await;
+        }
+        wait_for_tip(&context, &setup.application, 30).await;
+        setup.crash().await;
+
+        // Restart with the schedule an application restores from its own state.
+        let schedule = either::Schedule::new();
+        schedule.set(Epoch::new(0), either::Side::Left);
+        schedule.set(Epoch::new(1), either::Side::Right);
+        let setup = H::setup_validator(
+            context.child("restarted").with_attribute("index", 0),
+            &mut oracle,
+            participants[0].clone(),
+            provider(&schedule),
+        )
+        .await;
+        let mut handle = ValidatorHandle {
+            mailbox: setup.mailbox.clone(),
+            extra: setup.extra.clone(),
+        };
+        chain
+            .assert_finalized(&context, &handle.mailbox, 1..=19, either::Side::Left)
+            .await;
+        chain
+            .assert_finalized(&context, &handle.mailbox, 20..=30, either::Side::Right)
+            .await;
+
+        // Start a peer that fetches a notarization of the second scheme. The first validator
+        // serves it from the cache it reopened.
+        let peer_schedule = either::Schedule::new();
+        peer_schedule.set(Epoch::new(0), either::Side::Left);
+        peer_schedule.set(Epoch::new(1), either::Side::Right);
+        let peer = H::setup_validator(
+            context.child("peer").with_attribute("index", 1),
+            &mut oracle,
+            participants[1].clone(),
+            provider(&peer_schedule),
+        )
+        .await;
+        let notarized = chain.block(30);
+        peer.mailbox
+            .hint_notarized(Chain::<H>::round(30), H::commitment(notarized));
+        while peer
+            .mailbox
+            .get_block(&H::digest(notarized))
+            .await
+            .is_none()
+        {
+            context.sleep(Duration::from_millis(10)).await;
+        }
+
+        // Finish epoch 1, name the first scheme again for epoch 2, then finalize part of it.
+        for _ in 31..=39 {
+            chain
+                .extend(&mut handle, &right, either::Certificate::Right)
+                .await;
+        }
+        schedule.set(Epoch::new(2), either::Side::Left);
+        peer_schedule.set(Epoch::new(2), either::Side::Left);
+        for _ in 40..=45 {
+            chain
+                .extend(&mut handle, &left, either::Certificate::Left)
+                .await;
+        }
+        wait_for_tip(&context, &setup.application, 45).await;
+        chain
+            .assert_finalized(&context, &handle.mailbox, 1..=19, either::Side::Left)
+            .await;
+        chain
+            .assert_finalized(&context, &handle.mailbox, 20..=39, either::Side::Right)
+            .await;
+        chain
+            .assert_finalized(&context, &handle.mailbox, 40..=45, either::Side::Left)
+            .await;
+
+        // The peer fetches a finalization of each epoch and backfills the whole chain.
+        for height in [5, 25, 45] {
+            peer.mailbox.hint_finalized(
+                Height::new(height),
+                NonEmptyVec::new(participants[0].clone()),
+            );
+        }
+        chain
+            .assert_finalized(&context, &peer.mailbox, [5, 45], either::Side::Left)
+            .await;
+        chain
+            .assert_finalized(&context, &peer.mailbox, [25], either::Side::Right)
+            .await;
+        wait_for_tip(&context, &peer.application, 45).await;
     })
 }

@@ -5,8 +5,17 @@
 //! contain signer indices alongside individual signatures, enabling secure
 //! per-validator activity tracking and fault detection.
 
-use crate::simplex::{scheme::Namespace, types::Subject};
-use commonware_cryptography::impl_certificate_ed25519;
+use crate::simplex::{
+    scheme::{Namespace, Native},
+    types::Subject,
+};
+use commonware_cryptography::{Digest, impl_certificate_ed25519};
 use commonware_utils::N3f1;
 
 impl_certificate_ed25519!(Subject<'a, D>, Namespace, N3f1);
+
+impl Native for Scheme {
+    fn subject<'a, D: Digest>(subject: Subject<'a, D>) -> Self::Subject<'a, D> {
+        subject
+    }
+}
