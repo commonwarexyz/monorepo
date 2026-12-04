@@ -216,7 +216,7 @@ use crate::{
 use commonware_macros::select;
 use commonware_parallel::{Rayon, rayon::ThreadPoolBuilder};
 use commonware_utils::{
-    NZU32, NZUsize, NonZeroDuration,
+    NZDuration, NZU32, NZUsize, NonZeroDuration,
     channel::oneshot,
     sync::{Condvar, Mutex},
     sys_rng,
@@ -348,8 +348,8 @@ impl Config {
             storage_blob_layouts: BlobLayout::ALL,
             tcp_nodelay: Some(true),
             zero_linger: true,
-            connect_timeout: NonZeroDuration::new_panic(Duration::from_secs(10)),
-            read_write_timeout: NonZeroDuration::new_panic(Duration::from_secs(60)),
+            connect_timeout: NZDuration!(Duration::from_secs(10)),
+            read_write_timeout: NZDuration!(Duration::from_secs(60)),
             read_buffer_size: 64 * 1024,
         }
     }
@@ -357,7 +357,7 @@ impl Config {
     /// Set the number of pool workers, including the calling thread. Defaults
     /// to 2.
     ///
-    /// Must be between 1 and 64. Each worker has its own io_uring ring.
+    /// Must be at most 64. Each worker has its own io_uring ring.
     /// Dedicated and blocking threads are additional to this count.
     pub const fn with_worker_threads(mut self, workers: NonZeroUsize) -> Self {
         self.worker_threads = workers;
@@ -367,10 +367,10 @@ impl Config {
     /// Set how often a busy pool worker looks at the global queue first: every
     /// `interval`th poll. Defaults to 31.
     ///
-    /// A smaller interval starts tasks in the global queue
-    /// sooner at the cost of more synchronization. At 1, a busy worker checks
-    /// the global queue before every poll and polls its own queued tasks only
-    /// while the global queue is empty.
+    /// A smaller interval starts tasks in the global queue sooner at the cost
+    /// of more synchronization. At 1, a busy worker checks the global queue
+    /// before every poll and polls its own queued tasks only while the global
+    /// queue is empty.
     pub const fn with_global_queue_interval(mut self, interval: NonZeroU32) -> Self {
         self.global_queue_interval = interval;
         self
@@ -379,10 +379,10 @@ impl Config {
     /// Set the SQ size of each worker's io_uring ring, rounded up to a power of
     /// two. Defaults to 1024.
     ///
-    /// Must round to at most 32,768. This bounds the requests
-    /// one submission passes to the kernel, not the requests in flight.
-    /// Network requests in flight are unbounded, like the tasks that await
-    /// them, and storage requests follow [`Self::with_storage_queue_depth`].
+    /// Must round to at most 32,768. This bounds the requests one submission
+    /// passes to the kernel, not the requests in flight. Network requests in
+    /// flight are unbounded, like the tasks that await them, and storage
+    /// requests follow [`Self::with_storage_queue_depth`].
     /// The CQ has twice as many entries as the SQ. Completions beyond its
     /// capacity wait in a kernel overflow list, whose entries are small
     /// kernel allocations charged to the memory cgroup. If an allocation
@@ -397,9 +397,9 @@ impl Config {
     /// Set how many storage operations (reads, writes, syncs, and resizes)
     /// each worker keeps in flight. Defaults to 1024.
     ///
-    /// Further storage operations wait in their worker, in
-    /// order, until one in flight completes, while network operations keep
-    /// reaching the kernel. Set this near the storage device's queue depth.
+    /// Further storage operations wait in their worker, in order, until one in
+    /// flight completes, while network operations keep reaching the kernel.
+    /// Set this near the storage device's queue depth.
     /// Requests beyond the depth a device accepts make the kernel retry them on
     /// its own worker threads at extra CPU cost, and many devices reach full
     /// throughput at a lower depth. Each worker applies the limit on its own,
@@ -447,8 +447,8 @@ impl Config {
 
     /// Set the outbound connection timeout, including queueing and retries.
     ///
-    /// Must be no greater than 30 years. Expiry requires the
-    /// owning worker to serve the connection attempt.
+    /// Must be no greater than 30 years. Expiry requires the owning worker to
+    /// serve the connection attempt.
     pub const fn with_connect_timeout(mut self, timeout: NonZeroDuration) -> Self {
         self.connect_timeout = timeout;
         self
@@ -456,8 +456,8 @@ impl Config {
 
     /// Set the send and receive timeout, including queueing and partial progress.
     ///
-    /// Must be no greater than 30 years. Expiry requires the
-    /// owning worker to serve the operation.
+    /// Must be no greater than 30 years. Expiry requires the owning worker to
+    /// serve the operation.
     pub const fn with_read_write_timeout(mut self, timeout: NonZeroDuration) -> Self {
         self.read_write_timeout = timeout;
         self

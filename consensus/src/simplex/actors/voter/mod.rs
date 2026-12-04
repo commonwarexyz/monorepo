@@ -3680,8 +3680,11 @@ mod tests {
                 schemes,
                 ..
             } = fixture(&mut context, &namespace, n);
-            let elector =
-                RoundRobin::<Sha256>::default().with_term(TermLength::new(NZU32!(3)), NZDuration!(Duration::from_secs(20)), ViewDelta::new(0));
+            let elector = RoundRobin::<Sha256>::default().with_term(
+                TermLength::new(NZU32!(3)),
+                NZDuration!(Duration::from_secs(20)),
+                ViewDelta::new(0),
+            );
             let (mut mailbox, mut batcher_receiver, _, _relay, _) = setup_voter(
                 &context,
                 &oracle,

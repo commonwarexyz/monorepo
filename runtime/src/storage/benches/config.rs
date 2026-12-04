@@ -283,9 +283,10 @@ impl Config {
 
     /// Ring capacity after applying the default and rounding, absent for Tokio.
     pub fn effective_ring_size(&self) -> Option<NonZeroU32> {
-        (self.backend == Backend::Iouring)
-            .then(|| self.ring_size.unwrap_or(1024).next_power_of_two())
-            .and_then(NonZeroU32::new)
+        (self.backend == Backend::Iouring).then(|| {
+            let size = self.ring_size.unwrap_or(1024).next_power_of_two();
+            NonZeroU32::new(size).expect("--ring-size is limited to 1..=32768")
+        })
     }
 
     fn validate(&self) -> Result<(), String> {

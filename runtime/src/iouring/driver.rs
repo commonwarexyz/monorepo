@@ -1042,7 +1042,7 @@ pub mod tests {
         },
         storage::{hold::Hold, iouring::Shared},
     };
-    use commonware_utils::{NZU32, TestRng, channel::oneshot};
+    use commonware_utils::{NZU32, NZUsize, TestRng, channel::oneshot};
     use rand::RngExt as _;
     use std::{
         cell::{Cell, RefCell},
@@ -1261,7 +1261,7 @@ pub mod tests {
             let parker = Parker::new();
             Self {
                 driver: {
-                    let size = NonZeroU32::new(size).expect("test ring size must be nonzero");
+                    let size = NZU32!(size);
                     Driver::new(size, size, parker.unparker(), start).unwrap()
                 },
                 parker,
@@ -3957,26 +3957,26 @@ pub mod tests {
 
         // In the child, run a worker that loses a completion.
         if std::env::var_os(CHILD).is_some() {
-            crate::iouring::Runner::new(crate::iouring::Config::default().with_worker_threads(1))
-                .start(|context| async move {
-                    // Keep a receive pending, so cleanup has a request to
-                    // retire.
-                    let (socket, _peer) = UnixStream::pair().unwrap();
-                    let _operation =
-                        crate::iouring::operation::Operation::register(recv(socket, 1, None));
+            let config = crate::iouring::Config::default().with_worker_threads(NZUsize!(1));
+            crate::iouring::Runner::new(config).start(|context| async move {
+                // Keep a receive pending, so cleanup has a request to
+                // retire.
+                let (socket, _peer) = UnixStream::pair().unwrap();
+                let _operation =
+                    crate::iouring::operation::Operation::register(recv(socket, 1, None));
 
-                    // Mark the worker's ring as having dropped a completion.
-                    {
-                        let owner = crate::iouring::runtime::Local::current().unwrap();
-                        let mut local = owner.borrow_mut();
-                        set_dropped_completions(&mut local.driver.as_mut().unwrap().ring, true);
-                    }
+                // Mark the worker's ring as having dropped a completion.
+                {
+                    let owner = crate::iouring::runtime::Local::current().unwrap();
+                    let mut local = owner.borrow_mut();
+                    set_dropped_completions(&mut local.driver.as_mut().unwrap().ring, true);
+                }
 
-                    // A short sleep makes the worker enter the ring again,
-                    // which fails the worker.
-                    context.sleep(Duration::from_millis(1)).await;
-                    futures::future::pending::<()>().await;
-                });
+                // A short sleep makes the worker enter the ring again,
+                // which fails the worker.
+                context.sleep(Duration::from_millis(1)).await;
+                futures::future::pending::<()>().await;
+            });
 
             // Cleanup must abort the process instead of returning here.
             panic!("worker cleanup returned after a dropped completion");

@@ -1796,21 +1796,17 @@ mod tests {
         chunks: &[Chunk<<Sha256 as Hasher>::Digest>],
         selected: &[u16],
     ) {
-        let config = Config {
-            minimum_shards: NZU16!(min),
-            extra_shards: NZU16!(total - min),
-        };
+        let config = counts(total, min);
         let pieces = selected
             .iter()
             .map(|&i| RS::check(&config, &root, i, &chunks[usize::from(i)], &STRATEGY).unwrap())
             .collect::<Vec<_>>();
 
-        let Ok(decoded) = decode::<Sha256, _>(&counts(total, min), &root, pieces.iter(), &STRATEGY)
-        else {
+        let Ok(decoded) = decode::<Sha256, _>(&config, &root, pieces.iter(), &STRATEGY) else {
             return;
         };
         let (canonical_root, _) =
-            encode::<Sha256, _>(&counts(total, min), decoded.as_slice(), &STRATEGY).unwrap();
+            encode::<Sha256, _>(&config, decoded.as_slice(), &STRATEGY).unwrap();
         assert_eq!(
             root, canonical_root,
             "decode accepted a root not produced by canonical encode"

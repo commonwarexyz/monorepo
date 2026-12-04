@@ -23,7 +23,7 @@ use crate::{
 use commonware_macros::{select, stability};
 #[stability(BETA)]
 use commonware_parallel::{Rayon, rayon::ThreadPoolBuilder};
-use commonware_utils::{NZUsize, NonZeroDuration, sync::Mutex, sys_rng};
+use commonware_utils::{NZDuration, NZUsize, NonZeroDuration, sync::Mutex, sys_rng};
 use governor::clock::{Clock as GClock, ReasonablyRealtime};
 use rand_core::{Rng, TryCryptoRng, TryRng};
 use std::{
@@ -106,8 +106,8 @@ impl Default for NetworkConfig {
         Self {
             tcp_nodelay: Some(true),
             zero_linger: true,
-            connect_timeout: NonZeroDuration::new_panic(Duration::from_secs(10)),
-            read_write_timeout: NonZeroDuration::new_panic(Duration::from_secs(60)),
+            connect_timeout: NZDuration!(Duration::from_secs(10)),
+            read_write_timeout: NZDuration!(Duration::from_secs(60)),
         }
     }
 }

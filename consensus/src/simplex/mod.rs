@@ -2033,8 +2033,7 @@ mod tests {
     >;
 
     /// Leader timeout of every [`setup_round_robin_cluster`] validator.
-    const CLUSTER_LEADER_TIMEOUT: NonZeroDuration =
-        NonZeroDuration::new_panic(Duration::from_millis(1_500));
+    const CLUSTER_LEADER_TIMEOUT: NonZeroDuration = NZDuration!(Duration::from_millis(1_500));
 
     /// Certification timeout of every [`setup_round_robin_cluster`] validator.
     const CLUSTER_CERTIFICATION_TIMEOUT: Duration = Duration::from_millis(3_500);

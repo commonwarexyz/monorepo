@@ -2797,8 +2797,7 @@ mod tests {
         context: deterministic::Context,
         central_dials: bool,
     ) {
-        const HANDSHAKE_TIMEOUT: NonZeroDuration =
-            NonZeroDuration::new_panic(Duration::from_secs(5));
+        const HANDSHAKE_TIMEOUT: NonZeroDuration = NZDuration!(Duration::from_secs(5));
 
         let mut handshakes =
             make_handshakes::<CUSTOM_MAX_FRAME_SIZE>(&[(10, 110), (11, 111), (12, 112)])

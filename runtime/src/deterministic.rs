@@ -83,7 +83,7 @@ use commonware_parallel::{
     rayon::{ThreadPoolBuildError, ThreadPoolBuilder},
 };
 use commonware_utils::{
-    Cached, NZUsize, NonZeroDuration, SystemTimeExt,
+    Cached, NZDuration, NZUsize, NonZeroDuration, SystemTimeExt,
     sync::{Mutex, RwLock},
 };
 #[cfg(feature = "external")]
@@ -249,7 +249,7 @@ impl Config {
     pub fn new() -> Self {
         Self {
             rng: Box::new(StdRng::seed_from_u64(42)),
-            cycle: NonZeroDuration::new_panic(Duration::from_millis(1)),
+            cycle: NZDuration!(Duration::from_millis(1)),
             start_time: UNIX_EPOCH,
             timeout: None,
             catch_panics: false,

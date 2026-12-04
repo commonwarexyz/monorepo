@@ -133,8 +133,9 @@ impl Terms {
     ///
     /// # Panics
     ///
-    /// Panics if `length` is 1. Single-view terms are [`Terms::rotating`] (the default), where per-view timeouts
-    /// already bound a stall and no optimistic window exists.
+    /// Panics if `length` is 1. Single-view terms are [`Terms::rotating`] (the
+    /// default), where per-view timeouts already bound a stall and no optimistic
+    /// window exists.
     pub const fn stable(
         length: TermLength,
         stall_timeout: NonZeroDuration,
@@ -511,8 +512,9 @@ where
         self,
         participants: &Set<P>,
     ) -> RandomElector<bls12381_threshold_vrf::Scheme<P, V>, H> {
+        let n = u32::try_from(participants.len()).expect("participant count must fit in u32");
         RandomElector {
-            n: NonZeroU32::new(participants.len() as u32).expect("no participants"),
+            n: NonZeroU32::new(n).expect("no participants"),
             version: self,
             _phantom: PhantomData,
         }

@@ -1181,7 +1181,7 @@ fn test_config_validation_before_startup() {
 
     // Rounding must not exceed the configured ring-size limit.
     for size in [NZU32!(32_769), NonZeroU32::MAX] {
-        let mut invalid = config().with_ring_size(NZU32!(size));
+        let mut invalid = config().with_ring_size(size);
 
         assert!(catch_unwind(AssertUnwindSafe(|| invalid.validate())).is_err());
     }
@@ -1195,7 +1195,6 @@ fn test_config_validation_before_startup() {
         assert!(catch_unwind(AssertUnwindSafe(|| invalid.validate())).is_err());
     }
 
-    let invalid_timeouts = [config().with_read_write_timeout(too_long)];
     let invalid_spinner = config().with_idle_spinner(SpinnerConfig {
         budget_us: 2,
         max_budget_us: 1,
@@ -1203,10 +1202,11 @@ fn test_config_validation_before_startup() {
     });
     let invalid_workers = config().with_worker_threads(NZUsize!(MAX_WORKERS + 1));
 
-    for invalid in invalid_timeouts
-        .into_iter()
-        .chain([invalid_spinner, invalid_workers])
-    {
+    for invalid in [
+        config().with_read_write_timeout(too_long),
+        invalid_spinner,
+        invalid_workers,
+    ] {
         let directory = invalid.storage_directory().clone();
         let called = AtomicBool::new(false);
 
