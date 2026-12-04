@@ -42,19 +42,6 @@ use tracing::{debug, warn};
 
 type Error = crate::qmdb::Error<crate::mmr::Family>;
 
-/// A candidate log location paired with its translated-key bucket index during batch resolution.
-struct ResolveCandidate {
-    loc: Location,
-    bucket: usize,
-}
-
-impl Borrow<u64> for ResolveCandidate {
-    #[inline]
-    fn borrow(&self) -> &u64 {
-        self.loc.borrow()
-    }
-}
-
 /// Configuration for initializing a [Db].
 #[derive(Clone)]
 pub struct Config<T: Translator, C, S: Strategy> {
@@ -661,17 +648,19 @@ where
         // so its remaining keys are absent, and it leaves at the next round.
         let mut resolved = HashMap::new();
         let mut candidates = Vec::new();
+        let mut positions = Vec::new();
         loop {
             candidates.clear();
             buckets.retain(|bucket| bucket.pending > 0);
-            for (bucket_idx, bucket) in buckets.iter_mut().enumerate() {
+            for (index, bucket) in buckets.iter_mut().enumerate() {
                 let before = candidates.len();
-                candidates.extend(bucket.unread.by_ref().take(bucket.pending).map(|loc| {
-                    ResolveCandidate {
-                        loc,
-                        bucket: bucket_idx,
-                    }
-                }));
+                candidates.extend(
+                    bucket
+                        .unread
+                        .by_ref()
+                        .take(bucket.pending)
+                        .map(|loc| (loc, index)),
+                );
                 if candidates.len() == before {
                     bucket.pending = 0;
                 }
@@ -679,16 +668,18 @@ where
             if candidates.is_empty() {
                 break;
             }
-            candidates.sort_unstable_by_key(|c| c.loc);
-            let read = self.log.read_many(&candidates).await?;
+            candidates.sort_unstable_by_key(|(loc, _)| *loc);
+            positions.clear();
+            positions.extend(candidates.iter().map(|(loc, _)| **loc));
+            let read = self.log.read_many(&positions).await?;
 
             // A read update resolves its key when the batch writes that key. A collision sibling
             // the batch leaves alone is passed over.
-            for (candidate, op) in candidates.iter().zip(read) {
+            for ((loc, index), op) in candidates.iter().zip(read) {
                 let key = op.into_key().expect("index operation has key");
                 if diff.contains_key(&key) {
-                    resolved.insert(key, candidate.loc);
-                    buckets[candidate.bucket].pending -= 1;
+                    resolved.insert(key, *loc);
+                    buckets[*index].pending -= 1;
                 }
             }
         }
@@ -1723,8 +1714,8 @@ mod test {
     }
 
     /// `get_many` matches `get` for each key, in input order, across keys that share an index
-    /// bucket, deleted and absent keys, and repeated keys. A batch's `get_many` reads its own
-    /// writes first.
+    /// bucket, deleted and absent keys, and repeated keys. A batch that writes nothing reads the
+    /// same values, and a batch's `get_many` reads its own writes first.
     #[test_traced("DEBUG")]
     fn test_store_get_many() {
         let executor = deterministic::Runner::default();
@@ -1758,6 +1749,9 @@ mod test {
             for (key, value) in keys.iter().zip(&values) {
                 assert_eq!(&db.get(key).await.unwrap(), value);
             }
+
+            let clean = db.new_batch();
+            assert_eq!(clean.get_many(&keys).await.unwrap(), values);
 
             let batch = db.new_batch().write(k1, None).write(k4, Some(v4.clone()));
             let keys = [k1, k2, k4];
