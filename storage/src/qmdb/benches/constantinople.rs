@@ -87,7 +87,7 @@ type AnyDb = commonware_storage::qmdb::any::unordered::fixed::Db<
 type AnyMerkleized = std::sync::Arc<
     commonware_storage::qmdb::any::batch::MerkleizedBatch<
         mmb::Family,
-        Digest,
+        Sha256,
         commonware_storage::qmdb::any::unordered::fixed::Update<Digest, Digest>,
         Rayon,
     >,
@@ -105,7 +105,7 @@ type CurrentDb = commonware_storage::qmdb::current::unordered::fixed::Db<
 type CurrentMerkleized = std::sync::Arc<
     commonware_storage::qmdb::current::batch::MerkleizedBatch<
         mmb::Family,
-        Digest,
+        Sha256,
         commonware_storage::qmdb::any::unordered::fixed::Update<Digest, Digest>,
         CHUNK_SIZE,
         Rayon,
@@ -123,7 +123,7 @@ type AnyOrderedDb = commonware_storage::qmdb::any::ordered::fixed::Db<
 type AnyOrderedMerkleized = std::sync::Arc<
     commonware_storage::qmdb::any::batch::MerkleizedBatch<
         mmb::Family,
-        Digest,
+        Sha256,
         commonware_storage::qmdb::any::ordered::fixed::Update<Digest, Digest>,
         Rayon,
     >,
@@ -141,7 +141,7 @@ type CurrentOrderedDb = commonware_storage::qmdb::current::ordered::fixed::Db<
 type CurrentOrderedMerkleized = std::sync::Arc<
     commonware_storage::qmdb::current::batch::MerkleizedBatch<
         mmb::Family,
-        Digest,
+        Sha256,
         commonware_storage::qmdb::any::ordered::fixed::Update<Digest, Digest>,
         CHUNK_SIZE,
         Rayon,
@@ -161,7 +161,7 @@ type CurrentOrderedVarDb = commonware_storage::qmdb::current::ordered::variable:
 type CurrentOrderedVarMerkleized = std::sync::Arc<
     commonware_storage::qmdb::current::batch::MerkleizedBatch<
         mmb::Family,
-        Digest,
+        Sha256,
         commonware_storage::qmdb::any::ordered::variable::Update<Digest, Digest>,
         CHUNK_SIZE,
         Rayon,
@@ -180,7 +180,7 @@ type AnyVarDb = commonware_storage::qmdb::any::unordered::variable::Db<
 type AnyVarMerkleized = std::sync::Arc<
     commonware_storage::qmdb::any::batch::MerkleizedBatch<
         mmb::Family,
-        Digest,
+        Sha256,
         commonware_storage::qmdb::any::unordered::variable::Update<Digest, Digest>,
         Rayon,
     >,
@@ -322,7 +322,7 @@ macro_rules! run_pipeline {
             for _ in 0..args.depth {
                 let mut b = chain
                     .last()
-                    .map_or_else(|| db.new_batch(), |p| p.new_batch::<Sha256>());
+                    .map_or_else(|| db.new_batch(), |p| p.new_batch());
                 for (k, v) in gen_muts(&mut rng, args.num_updates, args.num_keys) {
                     b = b.write(k, Some(v));
                 }
@@ -349,7 +349,7 @@ macro_rules! run_pipeline {
             let new_batch = || {
                 chain
                     .last()
-                    .map_or_else(|| db.new_batch(), |p| p.new_batch::<Sha256>())
+                    .map_or_else(|| db.new_batch(), |p| p.new_batch())
             };
 
             // Timed: load all touched keys, merkleize the selected updates, and read the root. The
