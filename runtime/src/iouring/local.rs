@@ -19,15 +19,17 @@
 //! [runtime]: crate::iouring::runtime
 
 use super::{
-    deferred::Deferred,
-    driver::Driver,
-    mailbox::{Mailbox, Message},
-    park::Parker,
+    engine::{
+        deferred::Deferred,
+        driver::Driver,
+        mailbox::{Mailbox, Message},
+        park::Parker,
+        request::Request,
+        waiter::{Observation, Observer, WaiterId},
+    },
     pool::Pool,
     queues::Ready,
-    request::Request,
     sleep::{ServiceClock, Sleeper, Timers, WorkerTimers},
-    waiter::{Observation, Observer, WaiterId},
 };
 use std::{
     cell::RefCell,

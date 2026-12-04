@@ -2007,11 +2007,11 @@ mod loom_tests {
         tests::queue,
     };
     use crate::iouring::{
+        engine::park::Parker,
         idle::{
             Park, Searcher,
             tests::{WakePoint, on_wake_point},
         },
-        park::Parker,
         queue::{CAPACITY, STEALABLE},
         queues::Ready,
     };

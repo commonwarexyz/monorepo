@@ -13,7 +13,7 @@
 //! futex word, so the driver stages it itself, under a keepalive of that
 //! word.
 
-use crate::iouring::{
+use crate::iouring::engine::{
     sys::{SqueueEntry, SqueueFlags, SubmissionQueue},
     waiter::{CANCEL, WaiterId},
 };
