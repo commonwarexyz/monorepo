@@ -131,7 +131,9 @@ where
     stream: Stream<E>,
     // Pending application acknowledgements
     pending_acks: PendingAcks<A>,
-    // Height of the highest stored finalization, or zero if none
+    // Height of the highest finalization the by-height archive held at startup or marshal has
+    // written to it since, or zero if none. A store may ignore a write below its prune floor, so
+    // the archive can hold nothing at this height.
     tip: Height,
     // Outstanding subscriptions for blocks
     block_subscriptions: Subscriptions<V>,
@@ -151,7 +153,7 @@ where
     // Finalized blocks stored by height
     finalized_blocks: FB,
 
-    // Height of the highest stored finalization
+    // Height of the tip
     finalized_height: Gauge,
     // Latest processed height
     processed_height: Gauge,
@@ -263,7 +265,7 @@ where
         // Create metrics
         let finalized_height = context.gauge(
             "finalized_height",
-            "Height of the highest stored finalization",
+            "Height of the highest finalization stored at startup or written since",
         );
         let processed_height = context.gauge("processed_height", "Processed height of application");
         if let Some(last_processed_height) = last_processed_height {
@@ -2280,7 +2282,7 @@ where
         };
         self.dispatch_gate.defer(lowest);
 
-        // The tip is the newest stored finalization, so a block repaired without its finalization
+        // Only a finalization advances the tip, so a block repaired without its finalization
         // leaves it unchanged.
         if let Some(round) = round {
             self.advance_tip(round, height, digest, application);
