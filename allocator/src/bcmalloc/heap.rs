@@ -81,7 +81,7 @@ use crate::bcmalloc::{
     chunks::CHUNK_SHIFT,
     region::{Entry, HUGE_PAGE_CHUNKS, Region},
     size_class::{CLASSES, Class, MAX_SMALL, Request, STEP, TABLE_MAX, TABLE_STEPS, classify},
-    slab::{Block, List, Owned, Returns, Slab},
+    slab::{Block, List, Owned, Slab},
     sync::{AtomicPtr, AtomicU64, Ordering},
 };
 use core::{alloc::Layout, cell::Cell, fmt, marker::PhantomData, ptr, ptr::NonNull};
@@ -169,7 +169,8 @@ const fn reusable_anywhere(class: Class) -> bool {
 // `HeapData::send` only because blocks of that class go home. See `Entry::huge`.
 const _: () = assert!(!reusable_anywhere(Class::from_index(0)));
 
-/// How many blocks a bin that overflows gives back at a time, from a buffer on the stack.
+/// How many blocks a bin that may hold blocks of other heaps gives back at a time when it
+/// overflows, from a buffer on the stack.
 const FLUSH_BATCH: usize = 512;
 
 /// The size of a bin, which [`Entry`] uses to keep the offset of a class's bin.
@@ -1523,11 +1524,48 @@ impl HeapData {
         if len <= keep {
             return;
         }
-        // The oldest blocks are at the end of the bin. Move them out first and the rest down, so
-        // that the bin is consistent if giving the blocks back allocates or frees again. A bin
-        // can be longer than the buffer, so this goes a buffer at a time.
+        // A bin that holds no block of another heap gives its blocks back in place. Returning a
+        // block to a slab of this heap sends nothing and reads no mail, so nothing touches the
+        // bin meanwhile.
+        if !bin.anywhere.get() {
+            let gone = len - keep;
+            let top = bin.top.get();
+            // SAFETY: the bin holds `len` blocks of this heap's slabs from `top`, which are in use
+            // and ours to give back, and nothing writes the bin while they go back.
+            unsafe {
+                self.give_back(
+                    region,
+                    class,
+                    core::slice::from_raw_parts(top.add(keep), gone),
+                    false,
+                );
+                ptr::copy(top, top.add(gone), keep);
+            }
+            bin.top.set(top.wrapping_add(gone));
+            return;
+        }
+        // SAFETY: forwarded.
+        unsafe { self.flush_bin_anywhere(region, class, keep, len) };
+    }
+
+    /// Takes all but the `keep` newest of the `len` blocks out of a bin that may hold blocks of
+    /// other heaps. The oldest blocks are at the end of the bin. They move out first and the
+    /// rest down, so that the bin is consistent if giving the blocks back allocates a message
+    /// or reads mail. A bin can be longer than the buffer, so this goes a buffer at a time.
+    ///
+    /// # Safety
+    ///
+    /// The caller must hold the claim.
+    #[inline(never)]
+    unsafe fn flush_bin_anywhere(
+        &self,
+        region: &Region<'_>,
+        class: Class,
+        keep: usize,
+        mut len: usize,
+    ) {
+        let bin = self.bin(class);
         let mut out = [ptr::null_mut::<Block>(); FLUSH_BATCH];
-        let mut len = len;
         while len > keep {
             let gone = (len - keep).min(FLUSH_BATCH);
             let top = bin.top.get();
@@ -1561,27 +1599,13 @@ impl HeapData {
     ) {
         let id = self.private.id.get();
         let span = class.slab_chunks() << CHUNK_SHIFT;
-        let mut run: Option<Returns<'_>> = None;
         let mut rest = blocks;
         while let Some((&block, more)) = rest.split_first() {
-            rest = more;
-            if let Some(returns) = &mut run {
-                if block.addr().wrapping_sub(returns.slab().start().addr()) < span {
-                    // SAFETY: the block is an in-use block of the slab, given up.
-                    unsafe { returns.add(block) };
-                    continue;
-                }
-                if let Some(returns) = run.take() {
-                    self.settle(region, returns.finish());
-                }
-            }
             let owner = self.entry_of(block.cast()).owner();
             if owner != id {
-                let at = blocks.len() - rest.len() - 1;
                 // SAFETY: forwarded, and the first of the blocks is `block`, which is `owner`'s.
-                let given =
-                    unsafe { self.give_away(region, class, &blocks[at..], owner, directly) };
-                rest = &blocks[at + given..];
+                let given = unsafe { self.give_away(region, class, rest, owner, directly) };
+                rest = &rest[given..];
                 continue;
             }
             // SAFETY: the chunk map says the slab is ours.
@@ -1590,13 +1614,11 @@ impl HeapData {
                     .slab_of(NonNull::new_unchecked(block.cast()), class)
                     .owned()
             };
-            let mut returns = Returns::new(slab);
-            // SAFETY: the block is in use and given up.
-            unsafe { returns.add(block) };
-            run = Some(returns);
-        }
-        if let Some(returns) = run {
-            self.settle(region, returns.finish());
+            // SAFETY: `block` and the leading blocks of this slab in `more` are distinct in-use
+            // blocks of `class`.
+            let extra = unsafe { slab.push_run(class, span, block, more) };
+            self.settle(region, slab);
+            rest = &more[extra..];
         }
     }
 

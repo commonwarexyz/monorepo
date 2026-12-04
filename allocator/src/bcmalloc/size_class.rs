@@ -297,10 +297,17 @@ impl Class {
         BLOCK_SIZES[self.0 as usize] as usize
     }
 
+    /// The factor that turns an offset into a slab of this class into the index of its block:
+    /// the index is the high half of their 64-bit product. A caller that handles many blocks of
+    /// one slab reads it once.
+    pub(crate) const fn reciprocal(self) -> u64 {
+        RECIPROCALS[self.0 as usize]
+    }
+
     /// The index of the block that starts `offset` bytes into a slab of this class, without a
     /// division. `offset` must be a multiple of the block size inside the slab.
     pub(crate) const fn index_of(self, offset: usize) -> usize {
-        ((offset as u64 * RECIPROCALS[self.0 as usize]) >> 32) as usize
+        ((offset as u64 * self.reciprocal()) >> 32) as usize
     }
 
     /// How many chunks one slab of this class spans, which is 1 or 8. Slabs are aligned to this
