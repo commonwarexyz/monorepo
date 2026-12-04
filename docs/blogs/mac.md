@@ -23,9 +23,9 @@ In a modern consensus protocol, a proposer collects $B$ transactions into a bloc
 
 In [our new paper](TODO-paper-link), we revisit message authentication codes (MACs) in the context of Byzantine consensus protocols to authenticate transactions without signatures. 
 
-Rather than attaching a single large signature that every validator must download and verify, a user shares a secret key with each validator and authenticates a transaction with short **tags**, each only a few bits long. Each validator only ever receives and checks *its own* tag, which is far shorter than an 2,420-byte ML-DSA-44 signature or even a full-length 16-byte MAC. We integrate this idea into Simplex at $n \ge 5f + 1$ without no additional rounds of communication.
+Rather than attaching a single large signature that every validator must download and verify, a user shares a secret key with each validator and authenticates a transaction with **tags** as short as a few bits. Each validator only ever receives and checks *its own* tag, which is far shorter than a 2,420-byte ML-DSA-44 signature or even a full-length 16-byte MAC. We integrate this idea into Simplex at $n \ge 5f + 1$ with no additional rounds of communication.
 
-Better yet, this is not a compromise on performance. It remains competitive with elliptic curve signatures while providing post-quantum security. On a Constantinople testnet, replacing Ed25519 transaction signatures with short MAC tags cuts validator CPU and bandwidth per finalized transaction roughly in half (`[TODO: -X%]` CPU, `[TODO: -Y%]` bytes), sustaining over `[TODO: ~250K]` TPS on 16-vCPU validators within a few percent of Ed25519 `main` -- and *outperforming* Ed25519 by up to `[TODO: +Z%]` on smaller 4-vCPU validators.
+Better yet, this is not a compromise on performance. It remains competitive with elliptic curve signatures while providing post-quantum security. On a 50-validator Constantinople testnet, replacing Ed25519 transaction signatures with short MAC tags cuts validator CPU and outbound bandwidth per finalized transaction nearly in half (47% less CPU and 42% fewer bytes at peak throughput, and up to 51% / 48% at larger blocks), sustaining 217K TPS on 16-vCPU validators within 3.2% of Ed25519 -- and *outperforming* Ed25519 by up to `[TODO: +Z%]` on smaller 4-vCPU validators.
 <!-- last sentence need to be said better, will do so once we have the data -->
 
 ```{=html}
@@ -81,63 +81,33 @@ and sends $(\mathsf{tr}, \mathsf{tg}_1, \dots, \mathsf{tg}_n)$ to $p_k$.
   - <span class="hl">*Fast path:* $n - f$ votes for $b$ agree on entry $j$ -- decided immediately.</span>
   - <span class="hl">*Fallback path:* if votes are split, the notarisation $R$ for $b$ carried in the next non-dummy block decides $\mathsf{yes}$ iff at least $2f + 1$ votes in $R$ say $\mathsf{yes}$.</span>
 
-Requiring $2f + 1$ valid reports at $n \ge 5f + 1$ forces an adversary to guess $f + 1$ independent honest validators' tags at once, which is why each tag only needs to be a few bits long as $n$ grows. An adversary can, however, propose the same transaction *multiple* times across different Byzantine leaders and try to learn the tags one by one. This demands larger tags since the adversary effectively has more guesses available.
+Requiring $2f + 1$ valid reports at $n \ge 5f + 1$ forces an adversary to guess $f + 1$ independent honest validators' tags at once, which is why each tag can be as short as a few bits as $n$ grows. An adversary can, however, propose the same transaction *multiple* times across different Byzantine leaders and try to learn the tags one by one. This demands larger tags since the adversary effectively has more guesses available.
 
 If instead we bind each tag to the intended proposer as $\mathsf{tg}_i = \mathsf{Trunc}_t\big(\mathsf{PRF}(K_{u,i},\, (p_k, \mathsf{tr}))\big)$, the tags change whenever the adversary tries a different proposer. This shrinks $t$ even further (the proposer-bound curve in Figure 1), at the cost of having to resubmit if the chosen proposer is malicious. A formal treatment of the protocol, the security model, concrete tag-length parameters, and proposer-bound tags can be found in [our paper](TODO-paper-link).
 
 ## Evaluation
 
-We implemented proposer-bound short tags in [Constantinople (`gv/mac-tx`)](https://github.com/commonwarexyz/constantinople/tree/gv/mac-tx) using X25519 for pairwise key agreement and keyed BLAKE3 for tags. Honest reports encode only rejected indices (falling back to a 1-bit-per-tx bitmap only when shorter), so an honest vote's report is ~1 byte regardless of block size.
+We implemented proposer-bound short tags in [Constantinople](https://github.com/commonwarexyz/constantinople) using X25519 for pairwise key agreement and keyed BLAKE3 for tags (21-bit tags at 50 validators, ~131 bytes total per transaction). Reports use the shorter of two encodings -- a list of rejected indices or a 1-bit-per-transaction bitmap -- so a report is 1 byte when all tags verify and at most 1 bit per transaction in the worst case. Unlike baseline Constantinople, where validators vote on erasure-coded block commitments before reconstructing the block, our modification waits for the full block before voting because each validator needs every transaction to check its MAC column and produce its report.
 
-Because the branch changes more than transaction authentication -- moving to $n \ge 5f + 1$, voting only after full block reconstruction, embedding the parent notarisation, and deferring execution by one block -- we compare three configurations on fresh clusters split across `us-east-1` and `us-west-2`: unmodified `main` (Ed25519), `gv/mac-tx` with Ed25519 signatures (isolating the rest of the branch), and `gv/mac-tx` with MAC tags. We sweep offered block size (accounts per spammer stream) across `c8a.4xlarge` (16 vCPUs) and `m8a.xlarge` (4 vCPUs) validators, and compare 16 against 50 validators.[^proto]
+We benchmark baseline Constantinople (Ed25519 signatures) against our MAC implementation on fresh 50-validator clusters split evenly across `us-east-1` and `us-west-2` (25 each), running on AWS `c8a.4xlarge` (16 vCPUs, 32 GiB, 7.5 Gbps baseline network) and `m8a.xlarge` (4 vCPUs, 16 GiB, 1.875 Gbps baseline network) validators.
 
-**Per-transaction cost.** At 32,768 accounts per stream (~34,000 transactions per block) on 16-vCPU validators, `gv/mac-tx` with signatures costs the same as `main`, while switching to MACs cuts both validator CPU and outbound bytes per transaction roughly in half:
+At peak throughput on 16-vCPU validators, neither build is CPU-bound. MACs reach 217K TPS (within 3.2% of Ed25519's 225K TPS) and add 5 ms per view -- the cost of waiting for full block reconstruction before voting -- while cutting validator CPU and outbound bandwidth nearly in half. `[TODO: one sentence on 4-vCPU peak throughput once complete.]`
 
 <div align="center">
 
-| Metric | `main` (Ed25519) | `gv/mac-tx` (Ed25519) | `gv/mac-tx` (MACs) | MACs vs. `main` |
+| Metric (50 validators, peak throughput) | 16 vCPUs: Ed25519 | 16 vCPUs: MACs | 4 vCPUs: Ed25519 | 4 vCPUs: MACs |
 |:--|:--:|:--:|:--:|:--:|
-| CPU / tx, 16 validators (µs / node) | `[TODO]` | `[TODO]` | `[TODO]` | `[TODO]` |
-| Bytes / tx, 16 validators (B, all nodes) | `[TODO]` | `[TODO]` | `[TODO]` | `[TODO]` |
-| CPU / tx, 50 validators (µs / node) | `[TODO]` | `[TODO]` | `[TODO]` | `[TODO]` |
-| Bytes / tx, 50 validators (B, all nodes) | `[TODO]` | `[TODO]` | `[TODO]` | `[TODO]` |
-
-</div>
-
-**Throughput and validator sizing.** On 16-vCPU validators, neither build is CPU-bound, and MACs trail `main` only slightly (due to waiting for full-block reconstruction before voting) while matching or beating signatures on the same branch. On smaller 4-vCPU validators, MACs pull well ahead of `main` at every block size:
-
-<div align="center">
-
-| Accounts / stream | 16 vCPUs: `main` (tps) | 16 vCPUs: MACs (tps) | 4 vCPUs: `main` (tps) | 4 vCPUs: MACs (tps) |
-|--:|--:|--:|--:|--:|
-| 8,192 | `[TODO]` | `[TODO]` | `[TODO]` | `[TODO]` |
-| 16,384 | `[TODO]` | `[TODO]` | `[TODO]` | `[TODO]` |
-| 32,768 | `[TODO]` | `[TODO]` | `[TODO]` | `[TODO]` |
-| 65,536 | `[TODO]` | `[TODO]` | `[TODO]` | `[TODO]` |
-| 98,304 | `[TODO]` | `[TODO]` | -- | -- |
-
-</div>
-
-**Scaling from 16 to 50 validators.** Increasing the validator set from 16 to 50 (on 16 vCPUs) changes finalized throughput by only a couple of percent for both builds:
-
-<div align="center">
-
-| Accounts / stream | `main`, 16 vals (tps) | `main`, 50 vals (tps) | MACs, 16 vals (tps) | MACs, 50 vals (tps) |
-|--:|--:|--:|--:|--:|
-| 4,096 | `[TODO]` | `[TODO]` | `[TODO]` | `[TODO]` |
-| 8,192 | `[TODO]` | `[TODO]` | `[TODO]` | `[TODO]` |
-| 16,384 | `[TODO]` | `[TODO]` | `[TODO]` | `[TODO]` |
-| 32,768 | `[TODO]` | `[TODO]` | `[TODO]` | `[TODO]` |
+| Finalized throughput (tps) | 224,709 | 217,473 (-3.2%) | `[TODO]` | `[TODO]` |
+| View latency (ms / view) | 153 | 158 (+3.3%) | `[TODO]` | `[TODO]` |
+| CPU / tx (µs / validator) | 13.5 | 7.2 (-47.0%) | `[TODO]` | `[TODO]` |
+| Outbound bytes / tx (all validators) | 22,209 | 12,859 (-42.1%) | `[TODO]` | `[TODO]` |
+| Avg validator CPU | 19.0% | 9.7% (-48.9%) | `[TODO]` | `[TODO]` |
 
 </div>
 
 > **[Figure 2 Sketch -- Benchmark chart placeholder]**
 >
-> Two-panel figure modeled on the benchmark report:
->
-> - **Left panel (cost per finalized tx):** grouped bars for `main`, `gv/mac-tx` (signatures), and `gv/mac-tx` (MACs) showing CPU µs/node and total bytes/tx at 16 and 50 validators.
-> - **Right panel (throughput vs. block size):** finalized TPS curves comparing `main` and MACs on 16-vCPU vs. 4-vCPU validators.
+> Once the 4-vCPU sweep finishes, either a two-panel curve plot over **block size (tx / block)** or a clean peak-throughput comparison bar chart (throughput, CPU/tx, and bytes/tx on 16-vCPU vs. 4-vCPU validators).
 
 **Tradeoffs.** Moving away from user signatures comes with a few clear costs. Transactions no longer carry per-tx public non-repudiation (authenticity rests on $2f + 1$ validator reports). Consensus requires $n \ge 5f + 1$ instead of $3f + 1$. Validators need the full block before checking tags, adding one round relative to DispersedSimplex. Finally, a sender's first transaction with a validator (or a cache miss) pays one key exchange -- roughly the cost of one signature verification. Even compared against Ed25519, however, symmetric tags cut validator cost, and in the post-quantum setting the bandwidth gap is orders of magnitude larger.
 
-[^proto]: The prototype currently uses $Q = 2^{40}$ with the union-bound formula in `crates/auth/src/tag.rs`, uses classical X25519 for key exchange (a post-quantum deployment would use a PQ NIKE or PKE), and skips the fast path -- deciding every block from the parent notarisation $R$ carried in the next block. In MAC mode, tag checking runs in the engine's report gate rather than the application verify timer, so validator CPU per finalized tx is the apples-to-apples compute metric.

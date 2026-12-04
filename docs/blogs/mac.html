@@ -132,24 +132,23 @@ Vamsi Policharla</a></div>
         signatures.</p>
         <p>Rather than attaching a single large signature that every
         validator must download and verify, a user shares a secret key
-        with each validator and authenticates a transaction with short
-        <strong>tags</strong>, each only a few bits long. Each validator
+        with each validator and authenticates a transaction with
+        <strong>tags</strong> as short as a few bits. Each validator
         only ever receives and checks <em>its own</em> tag, which is far
-        shorter than an 2,420-byte ML-DSA-44 signature or even a
+        shorter than a 2,420-byte ML-DSA-44 signature or even a
         full-length 16-byte MAC. We integrate this idea into Simplex at
-        <span class="math inline">n \ge 5f + 1</span> without no
-        additional rounds of communication.</p>
+        <span class="math inline">n \ge 5f + 1</span> with no additional
+        rounds of communication.</p>
         <p>Better yet, this is not a compromise on performance. It
         remains competitive with elliptic curve signatures while
-        providing post-quantum security. On a Constantinople testnet,
-        replacing Ed25519 transaction signatures with short MAC tags
-        cuts validator CPU and bandwidth per finalized transaction
-        roughly in half (<code>[TODO: -X%]</code> CPU,
-        <code>[TODO: -Y%]</code> bytes), sustaining over
-        <code>[TODO: ~250K]</code> TPS on 16-vCPU validators within a
-        few percent of Ed25519 <code>main</code> – and
-        <em>outperforming</em> Ed25519 by up to <code>[TODO: +Z%]</code>
-        on smaller 4-vCPU validators.
+        providing post-quantum security. On a 50-validator
+        Constantinople testnet, replacing Ed25519 transaction signatures
+        with short MAC tags cuts validator CPU and outbound bandwidth
+        per finalized transaction nearly in half (47% less CPU and 42%
+        fewer bytes at peak throughput, and up to 51% / 48% at larger
+        blocks), sustaining 217K TPS on 16-vCPU validators within 3.2%
+        of Ed25519 – and <em>outperforming</em> Ed25519 by up to
+        <code>[TODO: +Z%]</code> on smaller 4-vCPU validators.
         <!-- last sentence need to be said better, will do so once we have the data --></p>
         <img src="/imgs/mac-auth-size.svg" style="display: block; width: 100%; height: auto; margin: 24px auto 6px;" alt="Two logarithmic plots over committee size n from 6 to 1,001 validators at 128-bit security and Q = 2^60. Left: per-validator authentication bytes per transaction, where ML-DSA-44 is 2,420 B, Falcon-512 is 666 B, Ed25519 is 64 B, full MAC is 16 B, short tags drop to 12 bits, and proposer-bound tags drop to 4 bits. Right: user upload bytes to the proposer, where full 128-bit MACs grow to 16 KB while short tags stay at 1,502 B and proposer-bound tags stay at 501 B.">
         <div class="image-caption">
@@ -290,7 +289,7 @@ Vamsi Policharla</a></div>
         reports at <span class="math inline">n \ge 5f + 1</span> forces
         an adversary to guess <span class="math inline">f + 1</span>
         independent honest validators’ tags at once, which is why each
-        tag only needs to be a few bits long as <span
+        tag can be as short as a few bits as <span
         class="math inline">n</span> grows. An adversary can, however,
         propose the same transaction <em>multiple</em> times across
         different Byzantine leaders and try to learn the tags one by
@@ -309,31 +308,30 @@ Vamsi Policharla</a></div>
         href="TODO-paper-link">our paper</a>.</p>
         <h2 id="evaluation">Evaluation</h2>
         <p>We implemented proposer-bound short tags in <a
-        href="https://github.com/commonwarexyz/constantinople/tree/gv/mac-tx">Constantinople
-        (<code>gv/mac-tx</code>)</a> using X25519 for pairwise key
-        agreement and keyed BLAKE3 for tags. Honest reports encode only
-        rejected indices (falling back to a 1-bit-per-tx bitmap only
-        when shorter), so an honest vote’s report is ~1 byte regardless
-        of block size.</p>
-        <p>Because the branch changes more than transaction
-        authentication – moving to <span class="math inline">n \ge 5f +
-        1</span>, voting only after full block reconstruction, embedding
-        the parent notarisation, and deferring execution by one block –
-        we compare three configurations on fresh clusters split across
-        <code>us-east-1</code> and <code>us-west-2</code>: unmodified
-        <code>main</code> (Ed25519), <code>gv/mac-tx</code> with Ed25519
-        signatures (isolating the rest of the branch), and
-        <code>gv/mac-tx</code> with MAC tags. We sweep offered block
-        size (accounts per spammer stream) across
-        <code>c8a.4xlarge</code> (16 vCPUs) and <code>m8a.xlarge</code>
-        (4 vCPUs) validators, and compare 16 against 50 validators.<a
-        href="#fn1" class="footnote-ref" id="fnref1"
-        role="doc-noteref"><sup>1</sup></a></p>
-        <p><strong>Per-transaction cost.</strong> At 32,768 accounts per
-        stream (~34,000 transactions per block) on 16-vCPU validators,
-        <code>gv/mac-tx</code> with signatures costs the same as
-        <code>main</code>, while switching to MACs cuts both validator
-        CPU and outbound bytes per transaction roughly in half:</p>
+        href="https://github.com/commonwarexyz/constantinople">Constantinople</a>
+        using X25519 for pairwise key agreement and keyed BLAKE3 for
+        tags (21-bit tags at 50 validators, ~131 bytes total per
+        transaction). Reports use the shorter of two encodings – a list
+        of rejected indices or a 1-bit-per-transaction bitmap – so a
+        report is 1 byte when all tags verify and at most 1 bit per
+        transaction in the worst case. Unlike baseline Constantinople,
+        where validators vote on erasure-coded block commitments before
+        reconstructing the block, our modification waits for the full
+        block before voting because each validator needs every
+        transaction to check its MAC column and produce its report.</p>
+        <p>We benchmark baseline Constantinople (Ed25519 signatures)
+        against our MAC implementation on fresh 50-validator clusters
+        split evenly across <code>us-east-1</code> and
+        <code>us-west-2</code> (25 each), running on AWS
+        <code>c8a.4xlarge</code> (16 vCPUs, 32 GiB, 7.5 Gbps baseline
+        network) and <code>m8a.xlarge</code> (4 vCPUs, 16 GiB, 1.875
+        Gbps baseline network) validators.</p>
+        <p>At peak throughput on 16-vCPU validators, neither build is
+        CPU-bound. MACs reach 217K TPS (within 3.2% of Ed25519’s 225K
+        TPS) and add 5 ms per view – the cost of waiting for full block
+        reconstruction before voting – while cutting validator CPU and
+        outbound bandwidth nearly in half.
+        <code>[TODO: one sentence on 4-vCPU peak throughput once complete.]</code></p>
         <div data-align="center">
         <table>
         <colgroup>
@@ -345,168 +343,50 @@ Vamsi Policharla</a></div>
         </colgroup>
         <thead>
         <tr>
-        <th style="text-align: left;">Metric</th>
-        <th style="text-align: center;"><code>main</code> (Ed25519)</th>
-        <th style="text-align: center;"><code>gv/mac-tx</code>
-        (Ed25519)</th>
-        <th style="text-align: center;"><code>gv/mac-tx</code>
-        (MACs)</th>
-        <th style="text-align: center;">MACs vs. <code>main</code></th>
+        <th style="text-align: left;">Metric (50 validators, peak
+        throughput)</th>
+        <th style="text-align: center;">16 vCPUs: Ed25519</th>
+        <th style="text-align: center;">16 vCPUs: MACs</th>
+        <th style="text-align: center;">4 vCPUs: Ed25519</th>
+        <th style="text-align: center;">4 vCPUs: MACs</th>
         </tr>
         </thead>
         <tbody>
         <tr>
-        <td style="text-align: left;">CPU / tx, 16 validators (µs /
-        node)</td>
-        <td style="text-align: center;"><code>[TODO]</code></td>
-        <td style="text-align: center;"><code>[TODO]</code></td>
-        <td style="text-align: center;"><code>[TODO]</code></td>
-        <td style="text-align: center;"><code>[TODO]</code></td>
-        </tr>
-        <tr>
-        <td style="text-align: left;">Bytes / tx, 16 validators (B, all
-        nodes)</td>
-        <td style="text-align: center;"><code>[TODO]</code></td>
-        <td style="text-align: center;"><code>[TODO]</code></td>
+        <td style="text-align: left;">Finalized throughput (tps)</td>
+        <td style="text-align: center;">224,709</td>
+        <td style="text-align: center;">217,473 (-3.2%)</td>
         <td style="text-align: center;"><code>[TODO]</code></td>
         <td style="text-align: center;"><code>[TODO]</code></td>
         </tr>
         <tr>
-        <td style="text-align: left;">CPU / tx, 50 validators (µs /
-        node)</td>
-        <td style="text-align: center;"><code>[TODO]</code></td>
-        <td style="text-align: center;"><code>[TODO]</code></td>
-        <td style="text-align: center;"><code>[TODO]</code></td>
-        <td style="text-align: center;"><code>[TODO]</code></td>
-        </tr>
-        <tr>
-        <td style="text-align: left;">Bytes / tx, 50 validators (B, all
-        nodes)</td>
-        <td style="text-align: center;"><code>[TODO]</code></td>
-        <td style="text-align: center;"><code>[TODO]</code></td>
+        <td style="text-align: left;">View latency (ms / view)</td>
+        <td style="text-align: center;">153</td>
+        <td style="text-align: center;">158 (+3.3%)</td>
         <td style="text-align: center;"><code>[TODO]</code></td>
         <td style="text-align: center;"><code>[TODO]</code></td>
         </tr>
-        </tbody>
-        </table>
-        </div>
-        <p><strong>Throughput and validator sizing.</strong> On 16-vCPU
-        validators, neither build is CPU-bound, and MACs trail
-        <code>main</code> only slightly (due to waiting for full-block
-        reconstruction before voting) while matching or beating
-        signatures on the same branch. On smaller 4-vCPU validators,
-        MACs pull well ahead of <code>main</code> at every block
-        size:</p>
-        <div data-align="center">
-        <table>
-        <colgroup>
-        <col style="width: 20%" />
-        <col style="width: 20%" />
-        <col style="width: 20%" />
-        <col style="width: 20%" />
-        <col style="width: 20%" />
-        </colgroup>
-        <thead>
         <tr>
-        <th style="text-align: right;">Accounts / stream</th>
-        <th style="text-align: right;">16 vCPUs: <code>main</code>
-        (tps)</th>
-        <th style="text-align: right;">16 vCPUs: MACs (tps)</th>
-        <th style="text-align: right;">4 vCPUs: <code>main</code>
-        (tps)</th>
-        <th style="text-align: right;">4 vCPUs: MACs (tps)</th>
-        </tr>
-        </thead>
-        <tbody>
-        <tr>
-        <td style="text-align: right;">8,192</td>
-        <td style="text-align: right;"><code>[TODO]</code></td>
-        <td style="text-align: right;"><code>[TODO]</code></td>
-        <td style="text-align: right;"><code>[TODO]</code></td>
-        <td style="text-align: right;"><code>[TODO]</code></td>
+        <td style="text-align: left;">CPU / tx (µs / validator)</td>
+        <td style="text-align: center;">13.5</td>
+        <td style="text-align: center;">7.2 (-47.0%)</td>
+        <td style="text-align: center;"><code>[TODO]</code></td>
+        <td style="text-align: center;"><code>[TODO]</code></td>
         </tr>
         <tr>
-        <td style="text-align: right;">16,384</td>
-        <td style="text-align: right;"><code>[TODO]</code></td>
-        <td style="text-align: right;"><code>[TODO]</code></td>
-        <td style="text-align: right;"><code>[TODO]</code></td>
-        <td style="text-align: right;"><code>[TODO]</code></td>
+        <td style="text-align: left;">Outbound bytes / tx (all
+        validators)</td>
+        <td style="text-align: center;">22,209</td>
+        <td style="text-align: center;">12,859 (-42.1%)</td>
+        <td style="text-align: center;"><code>[TODO]</code></td>
+        <td style="text-align: center;"><code>[TODO]</code></td>
         </tr>
         <tr>
-        <td style="text-align: right;">32,768</td>
-        <td style="text-align: right;"><code>[TODO]</code></td>
-        <td style="text-align: right;"><code>[TODO]</code></td>
-        <td style="text-align: right;"><code>[TODO]</code></td>
-        <td style="text-align: right;"><code>[TODO]</code></td>
-        </tr>
-        <tr>
-        <td style="text-align: right;">65,536</td>
-        <td style="text-align: right;"><code>[TODO]</code></td>
-        <td style="text-align: right;"><code>[TODO]</code></td>
-        <td style="text-align: right;"><code>[TODO]</code></td>
-        <td style="text-align: right;"><code>[TODO]</code></td>
-        </tr>
-        <tr>
-        <td style="text-align: right;">98,304</td>
-        <td style="text-align: right;"><code>[TODO]</code></td>
-        <td style="text-align: right;"><code>[TODO]</code></td>
-        <td style="text-align: right;">–</td>
-        <td style="text-align: right;">–</td>
-        </tr>
-        </tbody>
-        </table>
-        </div>
-        <p><strong>Scaling from 16 to 50 validators.</strong> Increasing
-        the validator set from 16 to 50 (on 16 vCPUs) changes finalized
-        throughput by only a couple of percent for both builds:</p>
-        <div data-align="center">
-        <table>
-        <colgroup>
-        <col style="width: 20%" />
-        <col style="width: 20%" />
-        <col style="width: 20%" />
-        <col style="width: 20%" />
-        <col style="width: 20%" />
-        </colgroup>
-        <thead>
-        <tr>
-        <th style="text-align: right;">Accounts / stream</th>
-        <th style="text-align: right;"><code>main</code>, 16 vals
-        (tps)</th>
-        <th style="text-align: right;"><code>main</code>, 50 vals
-        (tps)</th>
-        <th style="text-align: right;">MACs, 16 vals (tps)</th>
-        <th style="text-align: right;">MACs, 50 vals (tps)</th>
-        </tr>
-        </thead>
-        <tbody>
-        <tr>
-        <td style="text-align: right;">4,096</td>
-        <td style="text-align: right;"><code>[TODO]</code></td>
-        <td style="text-align: right;"><code>[TODO]</code></td>
-        <td style="text-align: right;"><code>[TODO]</code></td>
-        <td style="text-align: right;"><code>[TODO]</code></td>
-        </tr>
-        <tr>
-        <td style="text-align: right;">8,192</td>
-        <td style="text-align: right;"><code>[TODO]</code></td>
-        <td style="text-align: right;"><code>[TODO]</code></td>
-        <td style="text-align: right;"><code>[TODO]</code></td>
-        <td style="text-align: right;"><code>[TODO]</code></td>
-        </tr>
-        <tr>
-        <td style="text-align: right;">16,384</td>
-        <td style="text-align: right;"><code>[TODO]</code></td>
-        <td style="text-align: right;"><code>[TODO]</code></td>
-        <td style="text-align: right;"><code>[TODO]</code></td>
-        <td style="text-align: right;"><code>[TODO]</code></td>
-        </tr>
-        <tr>
-        <td style="text-align: right;">32,768</td>
-        <td style="text-align: right;"><code>[TODO]</code></td>
-        <td style="text-align: right;"><code>[TODO]</code></td>
-        <td style="text-align: right;"><code>[TODO]</code></td>
-        <td style="text-align: right;"><code>[TODO]</code></td>
+        <td style="text-align: left;">Avg validator CPU</td>
+        <td style="text-align: center;">19.0%</td>
+        <td style="text-align: center;">9.7% (-48.9%)</td>
+        <td style="text-align: center;"><code>[TODO]</code></td>
+        <td style="text-align: center;"><code>[TODO]</code></td>
         </tr>
         </tbody>
         </table>
@@ -514,16 +394,10 @@ Vamsi Policharla</a></div>
         <blockquote>
         <p><strong>[Figure 2 Sketch – Benchmark chart
         placeholder]</strong></p>
-        <p>Two-panel figure modeled on the benchmark report:</p>
-        <ul>
-        <li><strong>Left panel (cost per finalized tx):</strong> grouped
-        bars for <code>main</code>, <code>gv/mac-tx</code> (signatures),
-        and <code>gv/mac-tx</code> (MACs) showing CPU µs/node and total
-        bytes/tx at 16 and 50 validators.</li>
-        <li><strong>Right panel (throughput vs. block size):</strong>
-        finalized TPS curves comparing <code>main</code> and MACs on
-        16-vCPU vs. 4-vCPU validators.</li>
-        </ul>
+        <p>Once the 4-vCPU sweep finishes, either a two-panel curve plot
+        over <strong>block size (tx / block)</strong> or a clean
+        peak-throughput comparison bar chart (throughput, CPU/tx, and
+        bytes/tx on 16-vCPU vs. 4-vCPU validators).</p>
         </blockquote>
         <p><strong>Tradeoffs.</strong> Moving away from user signatures
         comes with a few clear costs. Transactions no longer carry
@@ -538,23 +412,6 @@ Vamsi Policharla</a></div>
         Ed25519, however, symmetric tags cut validator cost, and in the
         post-quantum setting the bandwidth gap is orders of magnitude
         larger.</p>
-        <section id="footnotes"
-        class="footnotes footnotes-end-of-document" role="doc-endnotes">
-        <hr />
-        <ol>
-        <li id="fn1"><p>The prototype currently uses <span
-        class="math inline">Q = 2^{40}</span> with the union-bound
-        formula in <code>crates/auth/src/tag.rs</code>, uses classical
-        X25519 for key exchange (a post-quantum deployment would use a
-        PQ NIKE or PKE), and skips the fast path – deciding every block
-        from the parent notarisation <span class="math inline">R</span>
-        carried in the next block. In MAC mode, tag checking runs in the
-        engine’s report gate rather than the application verify timer,
-        so validator CPU per finalized tx is the apples-to-apples
-        compute metric.<a href="#fnref1" class="footnote-back"
-        role="doc-backlink">↩︎</a></p></li>
-        </ol>
-        </section>
         <div id="footer-placeholder"></div>
         <script src="/shared.js"></script>
 </body>
