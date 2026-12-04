@@ -74,7 +74,7 @@ jobs:
     - name: Install just
       uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
       with:
-        tool: just@1.43.0
+        tool: just@1.59.0
     - name: Test benchmarks
       run: just partition=${{ matrix.partition || '1/1' }} test-benches ${{ matrix.package }} '${{ matrix.test_flags }}'
 
@@ -171,7 +171,7 @@ jobs:
     - name: Install just
       uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
       with:
-        tool: just@1.43.0
+        tool: just@1.59.0
     - name: Check native SIMD CPU features
       if: ${{ matrix.cpu-features }}
       run: |
@@ -232,7 +232,7 @@ jobs:
     - name: Install just & nextest
       uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
       with:
-        tool: just@1.43.0,cargo-nextest@0.9.152
+        tool: just@1.59.0,cargo-nextest@0.9.152
     - name: Run miri tests
       run: |
         just miri -p commonware-runtime -p commonware-utils -p commonware-p2p --partition slice:${{matrix.partition}}/12
@@ -281,7 +281,7 @@ jobs:
     - name: Install just & nextest
       uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
       with:
-        tool: just@1.43.0,cargo-nextest@0.9.152
+        tool: just@1.59.0,cargo-nextest@0.9.152
     - name: Check conformance fixtures
       run: just check-conformance-fixtures
     - name: Build and archive conformance tests

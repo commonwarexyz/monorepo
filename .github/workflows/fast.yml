@@ -47,7 +47,7 @@ jobs:
     - name: Install just
       uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
       with:
-        tool: just@1.43.0
+        tool: just@1.59.0
     - name: Install Dylint
       if: matrix.os == 'ubuntu-latest'
       run: |
@@ -376,7 +376,7 @@ jobs:
     - name: Install just & nextest
       uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
       with:
-        tool: just@1.43.0,cargo-nextest@0.9.152
+        tool: just@1.59.0,cargo-nextest@0.9.152
     # A row that names an emulated CPU runs natively when the runner matches its `cpu-features`
     # exactly over the features the check knows, and under the emulator otherwise.
     - name: Check native CPU features
@@ -477,7 +477,7 @@ jobs:
     - name: Install just
       uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
       with:
-        tool: just@1.43.0
+        tool: just@1.59.0
     - name: Check stability (${{ matrix.level }})
       run: just check-stability ${{ matrix.level }}
 
@@ -503,7 +503,7 @@ jobs:
     - name: Install just
       uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
       with:
-        tool: just@1.43.0
+        tool: just@1.59.0
     - name: Check for unmarked public items
       run: just unstable-public
 
@@ -568,7 +568,7 @@ jobs:
     - name: Install just & cargo-udeps
       uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
       with:
-        tool: just@1.43.0,cargo-udeps@${{ env.UDEPS_VERSION }}
+        tool: just@1.59.0,cargo-udeps@${{ env.UDEPS_VERSION }}
     - name: Check for unused dependencies
       run: just udeps
 
@@ -591,7 +591,7 @@ jobs:
     - name: Install just & cargo-cooldown
       uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
       with:
-        tool: just@1.43.0,cargo-cooldown@${{ env.COOLDOWN_VERSION }}
+        tool: just@1.59.0,cargo-cooldown@${{ env.COOLDOWN_VERSION }}
     - name: Check dependency cooldown
       env:
         COOLDOWN_BASE_REF: ${{ github.event.pull_request.base.ref }}
@@ -720,7 +720,7 @@ jobs:
     - name: Install just
       uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
       with:
-        tool: just@1.43.0
+        tool: just@1.59.0
     - name: Install UV
       uses: astral-sh/setup-uv@85856786d1ce8acfbcc2f13a5f3fbd6b938f9f41 # v7.1.2
       with:
@@ -815,7 +815,7 @@ jobs:
       - name: Install just & cargo-hack
         uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
-          tool: just@1.43.0,cargo-hack@0.6.43
+          tool: just@1.59.0,cargo-hack@0.6.43
       - name: Print Rust version
         run: rustc --version
       - name: Check feature powerset

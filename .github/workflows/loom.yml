@@ -42,6 +42,6 @@ jobs:
     - name: Install just & nextest
       uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
       with:
-        tool: just@1.43.0,cargo-nextest@0.9.152
+        tool: just@1.59.0,cargo-nextest@0.9.152
     - name: Run loom tests
       run: just test-loom --partition slice:${{ matrix.partition }} --verbose
