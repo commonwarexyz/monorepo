@@ -21,14 +21,14 @@
 //!
 //! # Registration and Completion
 //!
-//! A [`Sleep`] fixes its deadline as an [`Instant`] when it is created, at
-//! most [`MAX_TIMEOUT`] ahead, and registers on the worker of its first
-//! pending poll, which keeps the registration for life. A first poll on a
-//! worker first compares the deadline with the worker's service time
-//! ([`Local::now`]): the time at which the worker last started or ran a
-//! service pass, each of which polls can follow before the next service pass.
-//! A deadline at or before that time has passed, so the poll completes the
-//! sleep at once, without a registration.
+//! A [`Sleep`] fixes its deadline as an [`Instant`] when it is created, at most
+//! [`MAX_TIMEOUT`] ahead, and registers on the worker of its first pending
+//! poll, which keeps the registration for life. A first poll on a worker first
+//! compares the deadline with the worker's service time ([`ServiceClock`]): the
+//! time at which the worker last started or ran a service pass, each of which
+//! polls can follow before the next service pass. A deadline at or before that
+//! time has passed, so the poll completes the sleep at once, without a
+//! registration.
 //!
 //! A first poll otherwise reads the clock and completes a deadline that has
 //! passed. One case spares the common timeout that read. A sleep of at least
@@ -294,16 +294,85 @@ const RESCUE_THRESHOLD: Duration = Duration::from_millis(1);
 /// wake or for their owner.
 pub const RESCUE_INTERVAL: Duration = Duration::from_micros(250);
 
-/// Shortest sleep whose first poll may register without reading the clock.
-/// Such a poll trusts that the deadline is still ahead when its worker has
-/// taken no service time ([`Local::now`]) since the sleep was created. It is
-/// wrong only when the whole sleep elapses between that service time and the
-/// first poll, so for at least this long, as in a long task poll, callback or
-/// service pass, or while the system does not run the worker's thread. The
-/// sleep is then late until its worker's next service pass or a peer's rescue
-/// (see [`RESCUE_THRESHOLD`]). A shorter sleep, one created before the
-/// service time, or one first polled after an idle wait, reads the clock.
+/// Shortest sleep whose first poll may register without reading the clock. Such
+/// a poll trusts that the deadline is still ahead when its worker has taken no
+/// service time ([`ServiceClock`]) since the sleep was created. It is wrong
+/// only when the whole sleep elapses between that service time and the first
+/// poll, so for at least this long, as in a long task poll, callback or service
+/// pass, or while the system does not run the worker's thread. The sleep is
+/// then late until its worker's next service pass or a peer's rescue (see
+/// [`RESCUE_THRESHOLD`]). A shorter sleep, one created before the service time,
+/// or one first polled after an idle wait, reads the clock.
 const UNCHECKED_SLEEP: Duration = Duration::from_millis(1);
+
+/// A worker's service time: the time at which it started or ran its latest
+/// service pass, or at which the first poll of a sleep after an idle wait read
+/// the clock. It never runs ahead of the clock. A service pass samples it once
+/// for all of its work, and the first poll of a sleep compares its deadline
+/// with it.
+pub struct ServiceClock {
+    /// The service time.
+    now: Instant,
+    /// Whether the worker has waited idle since `now`. Set after every idle
+    /// wait and cleared by the next sample, or by the first poll of a sleep,
+    /// which then reads the clock into `now` rather than compare its deadline
+    /// with a time from before the wait.
+    stale: bool,
+}
+
+impl ServiceClock {
+    /// A clock whose service time is `now`.
+    pub const fn new(now: Instant) -> Self {
+        Self { now, stale: false }
+    }
+
+    /// Read the clock as the new service time, which is no longer stale, and
+    /// return it.
+    #[inline]
+    pub fn sample(&mut self) -> Instant {
+        self.now = Instant::now();
+        self.stale = false;
+        self.now
+    }
+
+    /// The service time, without reading the clock even if it is stale, as I/O
+    /// admission takes it for request deadlines.
+    #[inline]
+    pub const fn now(&self) -> Instant {
+        self.now
+    }
+
+    /// Mark the service time stale after an idle wait.
+    #[inline]
+    pub const fn mark_stale(&mut self) {
+        self.stale = true;
+    }
+
+    /// Whether the deadline of a sleep's first poll on this worker has passed,
+    /// given `created`, the sleep's creation time if it kept one. A current
+    /// service time at or after the deadline completes it. Otherwise the clock
+    /// decides, unless the sleep kept `created` and the service time is not
+    /// later, in which case the deadline is taken to be ahead. A stale service
+    /// time gives way to the clock, whose reading becomes the current one.
+    #[inline]
+    pub fn passed(&mut self, deadline: Instant, created: Option<Instant>) -> bool {
+        // After an idle wait the clock decides, and its reading becomes the
+        // current service time for the first polls that follow.
+        if self.stale {
+            self.now = Instant::now();
+            self.stale = false;
+            return deadline <= self.now;
+        }
+
+        // A current service time decides a deadline that it has reached.
+        // Otherwise the clock decides, unless the sleep kept its creation time
+        // and no service time was taken since, so that the deadline is taken
+        // to be ahead without a clock read.
+        let now = self.now;
+        deadline <= now
+            || (!created.is_some_and(|created| now <= created) && deadline <= Instant::now())
+    }
+}
 
 /// How a registration ended.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1080,32 +1149,6 @@ impl Sleep {
 
         Self::new(duration)
     }
-
-    /// Whether the deadline of a sleep's first poll on `local`'s open worker
-    /// has passed, given `created`, the sleep's creation time if it kept one.
-    /// A current service time at or after the deadline completes it.
-    /// Otherwise the clock decides, unless the sleep kept `created` and the
-    /// service time is not later, in which case the deadline is taken to be
-    /// ahead. A stale service time gives way to the clock, whose reading
-    /// becomes the current one.
-    #[inline]
-    fn passed(local: &mut Local, deadline: Instant, created: Option<Instant>) -> bool {
-        // After an idle wait the clock decides, and its reading becomes the
-        // current service time for the first polls that follow.
-        if local.now_stale {
-            local.now = Instant::now();
-            local.now_stale = false;
-            return deadline <= local.now;
-        }
-
-        // A current service time decides a deadline that it has reached.
-        // Otherwise the clock decides, unless the sleep kept its creation time
-        // and no service time was taken since, so that the deadline is taken
-        // to be ahead without a clock read.
-        let now = local.now;
-        deadline <= now
-            || (!created.is_some_and(|created| now <= created) && deadline <= Instant::now())
-    }
 }
 
 impl Future for Sleep {
@@ -1163,7 +1206,7 @@ impl Future for Sleep {
                 // sleep may register unchecked. An unchecked deadline that has
                 // passed fires at the worker's next service pass that reaches
                 // its firing time, or at a peer's rescue.
-                if Self::passed(&mut owner.borrow_mut(), deadline, created) {
+                if owner.borrow_mut().clock.passed(deadline, created) {
                     this.state = State::Done;
                     return Poll::Ready(());
                 }
@@ -1291,6 +1334,18 @@ pub mod tests {
         static LOCKS: Cell<usize> = const { Cell::new(0) };
     }
 
+    impl ServiceClock {
+        /// The service time, read from the clock first if it is stale, as a
+        /// first poll does.
+        fn current(&mut self) -> Instant {
+            if self.stale {
+                self.now = Instant::now();
+                self.stale = false;
+            }
+            self.now
+        }
+    }
+
     /// Count a timers' lock taken on this thread.
     pub(super) fn count_lock() {
         LOCKS.set(LOCKS.get() + 1);
@@ -1307,13 +1362,7 @@ pub mod tests {
     pub fn turn() -> Option<Instant> {
         let local = Local::current()?;
         let mut local = local.borrow_mut();
-
-        if local.now_stale {
-            local.now = Instant::now();
-            local.now_stale = false;
-        }
-
-        Some(local.now)
+        Some(local.clock.current())
     }
 
     /// Counts wakes.
