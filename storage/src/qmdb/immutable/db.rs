@@ -556,6 +556,10 @@ where
     ///
     /// [`Self::apply_batch`] runs the same validation but consumes the database when it
     /// fails; callers that want to reject a bad batch and keep the handle can check first.
+    ///
+    /// The check assumes `batch` was merkleized against this database, and that the database has
+    /// not been reopened at an earlier commit since. Otherwise a passing check does not mean
+    /// [`Self::apply_batch`] will succeed.
     pub fn validate_batch(
         &self,
         batch: &batch::MerkleizedBatch<F, H::Digest, K, V, S>,

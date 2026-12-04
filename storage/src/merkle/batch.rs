@@ -40,20 +40,18 @@
 //!
 //! [`MerkleizedBatch::get_node`] reads from the retained ancestor data. A batch takes that
 //! data from its parent at merkleize: the parent's own record and every record the parent
-//! retains, except the oldest ones that are both committed to the base [`Mem`] and no longer
-//! reachable through the parent's `Weak` parent pointers. A dropped batch ends that walk, so
-//! the ancestors past it are unreachable even while another handle holds them. The record of
-//! an uncommitted ancestor is retained whether or not it is reachable.
+//! retains, except the ones committed to the base [`Mem`]. The record of an uncommitted
+//! ancestor is retained whether or not its batch is still alive.
 //!
-//! Each retained record carries the size and peaks before and after its changes.
-//! [`Mem::apply_batch`] compares the structure with them to replay only the records that follow
-//! its state, and merkleize compares the base with them to find the records it has committed.
-//! Merkleize assumes the chain passes through each size and peaks once. A chain whose
-//! overwrites return it to an earlier state reaches the same size and peaks twice, and a batch
-//! merkleized on it may then leave out a record its base has not committed.
+//! Each retained record carries the size and peaks before its changes, which are also those
+//! after the record before it. [`Mem::apply_batch`] compares the structure with them to replay
+//! only the records that follow its state, and merkleize compares the base with them to find the
+//! records it has committed. A chain whose overwrites return it to an earlier state reaches the
+//! same size and peaks twice. Both then take the earliest state that matches, so a batch never
+//! leaves out a record its base has not committed.
 //!
-//! During [`UnmerkleizedBatch::merkleize`], the parent is held as a strong `Arc`. After
-//! merkleize, the parent is downgraded to `Weak`.
+//! An [`UnmerkleizedBatch`] holds its parent as a strong `Arc`. A [`MerkleizedBatch`] holds
+//! the retained records and no reference to its parent.
 //!
 //! In a pipelining pattern (build next batch from prev, apply prev, repeat), each batch
 //! holds at most one ancestor batch (its immediate parent's data, as an `Arc` ref).
@@ -69,12 +67,11 @@
 //!
 //! A batch retains the data needed for node reads and application of every ancestor its base
 //! had not applied when it was merkleized, even after those ancestors are dropped. It does not
-//! retain an ancestor that the base had applied and that was no longer reachable, so it cannot
-//! be applied to a structure that lacks that ancestor. Applying a sibling fork to the base
-//! invalidates the chain. Applying a descendant can invalidate a batch's proofs by overwriting
-//! nodes those proofs read from the base. [`Mem::apply_batch`] returns an error unless the
-//! structure is at a state the chain reached before the batch: the base of its oldest retained
-//! ancestor or the tip of one of them.
+//! retain an ancestor that the base had applied, so it cannot be applied to a structure that
+//! lacks that ancestor. Applying a sibling fork to the base invalidates the chain. Applying a
+//! descendant can invalidate a batch's proofs by overwriting nodes those proofs read from the
+//! base. [`Mem::apply_batch`] returns an error unless the structure is at a state the chain
+//! reached before the batch: the base of its oldest retained ancestor or the tip of one of them.
 //!
 //! Pruning the base after a batch has been merkleized does not invalidate it: prune and apply
 //! commute (see [`Mem::apply_batch`]). An unmerkleized batch still reads sibling digests from the
@@ -116,11 +113,7 @@ use crate::merkle::{
     proof::Proof,
 };
 use ahash::RandomState;
-use alloc::{
-    sync::{Arc, Weak},
-    vec,
-    vec::Vec,
-};
+use alloc::{sync::Arc, vec, vec::Vec};
 #[cfg(feature = "std")]
 use commonware_codec::Write;
 use commonware_cryptography::Digest;
@@ -354,21 +347,6 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
     /// Return a reference to the batch's strategy.
     pub fn strategy(&self) -> &S {
         &self.parent.strategy
-    }
-
-    /// Retain the live ancestors past the parent, up to the first dropped weak link.
-    ///
-    /// The batch holds its parent itself. Holding these keeps the records of committed ancestors
-    /// with the merkleized batch. Uncommitted ancestors' records stay with it regardless.
-    #[cfg(feature = "std")]
-    pub(crate) fn retain_ancestors(&self) -> Vec<Arc<MerkleizedBatch<F, D, S>>> {
-        let mut ancestors = Vec::new();
-        let mut current = self.parent.parent.as_ref().and_then(Weak::upgrade);
-        while let Some(batch) = current {
-            current = batch.parent.as_ref().and_then(Weak::upgrade);
-            ancestors.push(batch);
-        }
-        ancestors
     }
 
     /// The total number of nodes visible through this batch.
@@ -633,9 +611,9 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
     ///
     /// Panics if a node it reads is in neither the batch chain nor `base`. That happens when `base`
     /// has been pruned past a leaf this batch updates, or when `base` lacks an ancestor that was
-    /// committed and dropped before the parent was merkleized and that appended a node this
-    /// batch reads, such as a peak of its tip. The [module docs](crate::merkle::batch) describe
-    /// which ancestors a batch retains under "Batch invalidation".
+    /// committed before the parent was merkleized and that appended a node this batch reads, such
+    /// as a peak of its tip. The [module docs](crate::merkle::batch) describe which ancestors a
+    /// batch retains under "Batch invalidation".
     pub fn merkleize(
         mut self,
         base: &Mem<F, D>,
@@ -667,7 +645,7 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
         // Record the peaks of the state this batch represents. A batch without changes shares
         // its parent's.
         let tip_peaks: Arc<[D]> = if self.appended.is_empty() && self.overwrites.is_empty() {
-            Arc::clone(&self.parent.data.tip_peaks)
+            Arc::clone(&self.parent.tip_peaks)
         } else {
             shared_peaks(F::peaks(self.size()).map(|(pos, _)| {
                 self.get_node(base, pos)
@@ -678,14 +656,13 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
         let ancestors = collect_ancestor_batches(&self.parent, base);
 
         Arc::new(MerkleizedBatch {
-            parent: Some(Arc::downgrade(&self.parent)),
             data: Arc::new(BatchData {
                 parent_size: self.parent.size(),
                 appended: self.appended,
                 overwrites: self.overwrites,
-                parent_peaks: Arc::clone(&self.parent.data.tip_peaks),
-                tip_peaks,
+                parent_peaks: Arc::clone(&self.parent.tip_peaks),
             }),
+            tip_peaks,
             base_size: self.parent.base_size,
             pruning_boundary: self.parent.pruning_boundary(),
             ancestors,
@@ -766,7 +743,7 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
     }
 }
 
-/// A batch's changes and the states before and after them, shared with descendants.
+/// A batch's changes and the state before them, shared with descendants.
 #[derive(Debug)]
 pub(super) struct BatchData<F: Family, D: Digest> {
     /// Number of nodes before this batch's changes.
@@ -778,8 +755,6 @@ pub(super) struct BatchData<F: Family, D: Digest> {
     pub(super) overwrites: Overwrites<F, D>,
     /// Peak digests of the state before this batch's changes.
     pub(super) parent_peaks: Arc<[D]>,
-    /// Peak digests of the state after this batch's changes.
-    pub(super) tip_peaks: Arc<[D]>,
 }
 
 impl<F: Family, D: Digest> BatchData<F, D> {
@@ -796,52 +771,44 @@ impl<F: Family, D: Digest> BatchData<F, D> {
 /// Collect the records a child of `parent` retains, in root-to-tip order: the records `parent`
 /// retains, then `parent`'s own. Skips empty records (e.g. root batches from `from_mem`).
 ///
-/// Of the records `parent` retains, the child leaves out the oldest ones that `base` has applied
-/// and whose batches are no longer reachable through `parent`'s `Weak` chain. A record `base` has
-/// not applied is retained whether or not its batch is reachable. What `base` has applied is
-/// read from its size and peaks, as the [module docs](crate::merkle::batch) describe.
+/// Of the records `parent` retains, the child leaves out the ones that `base` has applied. What
+/// `base` has applied is read from its size and peaks, as the
+/// [module docs](crate::merkle::batch) describe.
 fn collect_ancestor_batches<F: Family, D: Digest, S: Strategy>(
     parent: &Arc<MerkleizedBatch<F, D, S>>,
     base: &Mem<F, D>,
 ) -> Vec<Arc<BatchData<F, D>>> {
-    // The reachable ancestors are the nearest ones, so their records are the newest that
-    // `parent` retains.
-    let mut reachable = 0;
-    let mut current = parent.parent.as_ref().and_then(Weak::upgrade);
-    while let Some(batch) = current {
-        if !batch.data.is_empty() {
-            reachable += 1;
-        }
-        current = batch.parent.as_ref().and_then(Weak::upgrade);
+    let own = (!parent.data.is_empty()).then(|| Arc::clone(&parent.data));
+    if parent.ancestors.is_empty() {
+        return own.into_iter().collect();
     }
-    let unreachable = parent.ancestors.len().saturating_sub(reachable);
 
-    // A base at `parent`'s tip has applied every record `parent` retains. A base at no state of
-    // the chain is treated as having applied none.
-    let applied = if base.is_at(parent.size(), &parent.data.tip_peaks) {
-        parent.ancestors.len()
-    } else {
-        base.applied_ancestors(parent).unwrap_or(0)
-    };
-
-    let retained = &parent.ancestors[unreachable.min(applied)..];
-    let mut ancestors = Vec::with_capacity(retained.len() + 1);
-    ancestors.extend(retained.iter().cloned());
-    if !parent.data.is_empty() {
-        ancestors.push(Arc::clone(&parent.data));
-    }
-    ancestors
+    // The earliest state of the chain that `base` matches decides what it has applied. A base
+    // that matches only `parent`'s tip has applied every record `parent` retains, and a base at no
+    // state of the chain is treated as having applied none.
+    let applied = base
+        .applied_ancestors(parent)
+        .or_else(|| {
+            base.is_at(parent.size(), &parent.tip_peaks)
+                .then_some(parent.ancestors.len())
+        })
+        .unwrap_or(0);
+    parent.ancestors[applied..]
+        .iter()
+        .cloned()
+        .chain(own)
+        .collect()
 }
 
 /// A speculative batch whose dirty Merkle nodes have been computed, in contrast to
 /// [`UnmerkleizedBatch`].
 #[derive(Debug)]
 pub struct MerkleizedBatch<F: Family, D: Digest, S: Strategy> {
-    /// The parent batch in the chain, if any.
-    parent: Option<Weak<Self>>,
-
-    /// This batch's own changes and the states before and after them.
+    /// This batch's own changes and the state before them.
     pub(super) data: Arc<BatchData<F, D>>,
+
+    /// Peak digests of the state after this batch's changes.
+    pub(super) tip_peaks: Arc<[D]>,
 
     /// Number of committed nodes when the batch chain was forked. Inherited unchanged
     /// by all descendants.
@@ -852,8 +819,7 @@ pub struct MerkleizedBatch<F: Family, D: Digest, S: Strategy> {
     pruning_boundary: Location<F>,
 
     /// Records of the non-empty ancestors retained at merkleize, in root-to-tip order: every one
-    /// the base had not applied, and every one whose batch was still reachable. Each record holds
-    /// only that ancestor's own changes.
+    /// the base had not applied. Each record holds only that ancestor's own changes.
     pub(super) ancestors: Vec<Arc<BatchData<F, D>>>,
 
     pub(crate) strategy: S,
@@ -873,14 +839,13 @@ impl<F: Family, D: Digest, S: Strategy> MerkleizedBatch<F, D, S> {
     pub fn from_mem_with_strategy(mem: &Mem<F, D>, strategy: S) -> Arc<Self> {
         let peaks = shared_peaks(mem.peaks());
         Arc::new(Self {
-            parent: None,
             data: Arc::new(BatchData {
                 parent_size: mem.size(),
                 appended: Vec::new(),
                 overwrites: Overwrites::default(),
                 parent_peaks: Arc::clone(&peaks),
-                tip_peaks: peaks,
             }),
+            tip_peaks: peaks,
             base_size: mem.size(),
             pruning_boundary: mem.pruning_boundary(),
             ancestors: Vec::new(),
@@ -969,7 +934,7 @@ impl<F: Family, D: Digest, S: Strategy> MerkleizedBatch<F, D, S> {
         hasher: &impl Hasher<F, Digest = D>,
         inactive_peaks: usize,
     ) -> Result<D, Error<F>> {
-        hasher.root(self.leaves(), inactive_peaks, self.data.tip_peaks.iter())
+        hasher.root(self.leaves(), inactive_peaks, self.tip_peaks.iter())
     }
 
     /// Inclusion proof for the element at `loc` using `inactive_peaks` and the bagging carried by
@@ -2118,7 +2083,7 @@ mod tests {
             .unwrap()
             .merkleize(&base, &hasher);
         let (peak, _) = F::peaks(b.size()).next().unwrap();
-        let peak_digest = b.data.tip_peaks[0];
+        let peak_digest = b.tip_peaks[0];
 
         // Each descendant of B reads leaf 0 and the peak as B wrote them and leaf 10 as A wrote it.
         // Base-only leaf 5 and the position at the batch's size read as `None`.
