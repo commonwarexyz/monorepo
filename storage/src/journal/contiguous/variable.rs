@@ -2961,7 +2961,7 @@ mod tests {
             authenticated::{self, BackingRecovery as _},
             contiguous::{
                 checkpoint::Checkpoint,
-                tests::{replay_items, run_contiguous_tests, tear_page_rewrite},
+                tests::{collect_raw, replay_items, run_contiguous_tests, tear_page_rewrite},
             },
         },
         utils::codec::View,
@@ -4620,7 +4620,8 @@ mod tests {
                 replay_buffer: NZUsize!(1024),
             };
 
-            // Items of 37 bytes, except one of 38, in 39-byte frames over 64-byte pages.
+            // Items of 37 bytes in 39-byte frames, and one of 38 bytes in a 40-byte frame, over
+            // 64-byte pages. The long item sits in the second of three sections.
             let items: Vec<Vec<u8>> = (0..ITEMS)
                 .map(|i| vec![i as u8; if i == LONG { 38 } else { 37 }])
                 .collect();
@@ -4633,7 +4634,8 @@ mod tests {
             let journal = journal.sync().await.unwrap();
             drop(journal);
 
-            // Reopened with items limited to 37 bytes, a decoded replay fails at the long item.
+            // Opening a cleanly closed journal decodes only the frames of its last section, so it
+            // opens with items limited to 37 bytes. A decoded replay then fails at the long item.
             let journal = Journal::<_, Vec<u8>>::init(context.child("reader"), cfg(37))
                 .await
                 .unwrap();
@@ -4654,22 +4656,20 @@ mod tests {
                 assert_eq!(decoded, LONG);
             }
 
+            // A raw replay yields every item's encoding, through the journal and through a
+            // snapshot of it.
+            let expected: Vec<_> = (0..ITEMS)
+                .map(|i| (i, items[i as usize].encode()))
+                .collect();
             for buffer in [NZUsize!(1), NZUsize!(64), NZUsize!(1024)] {
-                let stream = journal
-                    .replay_raw(0..ITEMS, buffer, ReadOptions::default())
-                    .await
-                    .unwrap();
-                futures::pin_mut!(stream);
-                let mut next = 0u64;
-                while let Some(batch) = stream.next().await {
-                    for (position, encoded) in batch.unwrap() {
-                        assert_eq!(position, next);
-                        assert_eq!(encoded, items[position as usize].encode());
-                        next += 1;
-                    }
-                }
-                assert_eq!(next, ITEMS);
+                let raw = collect_raw(&journal, 0..ITEMS, buffer).await;
+                assert_eq!(raw.unwrap(), expected);
             }
+            let (journal, reader) = journal.snapshot().await.unwrap();
+            let raw = collect_raw(&reader, 0..ITEMS, NZUsize!(64)).await;
+            assert_eq!(raw.unwrap(), expected);
+            assert!(reader.codec_config().is_some());
+            drop(reader);
 
             journal.destroy().await.unwrap();
         });

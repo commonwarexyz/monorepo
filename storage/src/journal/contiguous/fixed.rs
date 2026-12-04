@@ -2408,7 +2408,7 @@ mod tests {
             SYNC_READ_STACK_SIZE, authenticated,
             contiguous::{
                 Contiguous as _,
-                tests::{assert_prune_target, replay_items, tear_page_rewrite},
+                tests::{assert_prune_target, collect_raw, replay_items, tear_page_rewrite},
             },
         },
         utils::codec::View,
@@ -4420,27 +4420,22 @@ mod tests {
                     assert_eq!(decoded, invalid, "invalid item {invalid}");
                     assert!(stream.next().await.is_none());
                 }
-                {
-                    let stream = journal
-                        .replay_raw(0..ITEMS, NZUsize!(2048), ReadOptions::default())
-                        .await
-                        .unwrap();
-                    pin_mut!(stream);
-                    let mut next = 0u64;
-                    while let Some(batch) = stream.next().await {
-                        for (position, encoded) in batch.unwrap() {
-                            assert_eq!(position, next, "invalid item {invalid}");
-                            let expected: &[u8] = if position == invalid {
-                                &[0, 2, 0]
-                            } else {
-                                &[0, 1, 0]
-                            };
-                            assert_eq!(encoded.as_ref(), expected, "invalid item {invalid}");
-                            next += 1;
-                        }
-                    }
-                    assert_eq!(next, ITEMS, "invalid item {invalid}");
-                }
+
+                // A raw replay yields every item's bytes, through the journal and through a
+                // snapshot of it.
+                let expected: Vec<_> = (0..ITEMS)
+                    .map(|i| {
+                        let item: &[u8] = if i == invalid { &[0, 2, 0] } else { &[0, 1, 0] };
+                        (i, Bytes::from_static(item))
+                    })
+                    .collect();
+                let raw = collect_raw(&journal, 0..ITEMS, NZUsize!(2048)).await;
+                assert_eq!(raw.unwrap(), expected, "invalid item {invalid}");
+                let (journal, reader) = journal.snapshot().await.unwrap();
+                let raw = collect_raw(&reader, 0..ITEMS, NZUsize!(2048)).await;
+                assert_eq!(raw.unwrap(), expected, "invalid item {invalid}");
+                assert_eq!(reader.codec_config(), Some(&()));
+                drop(reader);
 
                 journal.destroy().await.unwrap();
             }

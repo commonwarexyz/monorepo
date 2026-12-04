@@ -2,6 +2,7 @@
 
 use super::{Batch, Contiguous, Many, fixed, variable};
 use crate::journal::{Error, contiguous::Mutable};
+use bytes::Bytes;
 use commonware_codec::Encode;
 use commonware_macros::boxed;
 use commonware_runtime::{
@@ -20,6 +21,24 @@ use std::{
     ops::Range,
     sync::atomic::{AtomicUsize, Ordering},
 };
+
+/// Replay `range` of `journal` without decoding and collect one `(position, encoding)` entry per
+/// item.
+pub(crate) async fn collect_raw<J: Contiguous<Item: Encode>>(
+    journal: &J,
+    range: Range<u64>,
+    buffer: NonZeroUsize,
+) -> Result<Vec<(u64, Bytes)>, Error> {
+    let stream = journal
+        .replay_raw(range, buffer, ReadOptions::default())
+        .await?;
+    futures::pin_mut!(stream);
+    let mut items = Vec::new();
+    while let Some(batch) = stream.next().await {
+        items.extend(batch?);
+    }
+    Ok(items)
+}
 
 /// Replay `range` of `journal` and flatten the batches into one `(position, item)` entry per item,
 /// for tests that check items one at a time.
