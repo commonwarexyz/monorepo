@@ -651,51 +651,6 @@ pub(crate) mod test {
         Sha256::hash(&[&(i + 10000).to_be_bytes()])
     }
 
-    /// Reopening a database rebuilds its index from the log, which must reproduce the root and
-    /// the key-value state.
-    #[test_traced("WARN")]
-    fn test_unordered_fixed_init_rebuilds_state() {
-        deterministic::Runner::default().start(|context| async move {
-            // Populate a database with enough keys to make translated keys collide in the
-            // compressed index, then commit and drop it.
-            let cfg = fixed_db_config::<TwoCap>("init_rebuild");
-            let db = AnyTest::init(context.child("populate"), cfg, None)
-                .await
-                .unwrap();
-
-            // Track the expected key-value state alongside the applied ops. The `any` root is a
-            // pure function of the immutable log, so only a state check can catch an index
-            // rebuilt into the wrong index.
-            let ops = create_test_ops(10_000);
-            let mut expected = HashMap::new();
-            for op in &ops {
-                match op {
-                    Operation::Update(Update(key, value)) => {
-                        expected.insert(*key, Some(*value));
-                    }
-                    Operation::Delete(key) => {
-                        expected.insert(*key, None);
-                    }
-                    Operation::Commit(_, _) => unreachable!(),
-                }
-            }
-            let db = apply_ops(db, ops).await;
-            let db = db.commit().await.unwrap();
-            let db = db.sync().await.unwrap();
-            let root = db.root();
-            drop(db);
-
-            let cfg = fixed_db_config::<TwoCap>("init_rebuild");
-            let db = AnyTest::init(context.child("reopen"), cfg, None)
-                .await
-                .unwrap();
-            assert_eq!(db.root(), root);
-            for (key, value) in &expected {
-                assert_eq!(db.get(key).await.unwrap(), *value);
-            }
-        });
-    }
-
     /// Build a `P`-partitioned unordered db with churny ops, then assert that reopening it with a
     /// range of `init_concurrency` values (`1` for a build on the init task, counts that split
     /// the partitions unevenly, and counts above the partition and chunk counts that clamp) all
@@ -913,49 +868,6 @@ pub(crate) mod test {
             assert_eq!(Arc::strong_count(&log), 1);
 
             context.storage_fault_config().write().read_rate = None;
-        });
-    }
-
-    /// A build of an empty log on several tasks must return what a build on one task does (zero
-    /// active keys, an empty bitmap) rather than panicking on the last-commit bit.
-    #[test_traced("WARN")]
-    fn test_unordered_partitioned_parallel_init_empty_log() {
-        deterministic::Runner::default().start(|context| async move {
-            let mut results = Vec::new();
-            for concurrency in [1usize, 4, usize::MAX / 2, usize::MAX] {
-                let cfg = fixed_db_config_partitioned::<OneCap>("unordered_parallel_empty");
-                let log = Journal::<Context, Operation<mmr::Family, Digest, Digest>>::init(
-                    context
-                        .child("log")
-                        .with_attribute("concurrency", concurrency),
-                    cfg.log,
-                )
-                .await
-                .unwrap();
-                let log = Arc::new(log);
-                let mut index =
-                    crate::index::partitioned::unordered::Index::<OneCap, Location, 1>::new(
-                        context
-                            .child("index")
-                            .with_attribute("concurrency", concurrency),
-                        OneCap,
-                    );
-                let result = index
-                    .build_index(
-                        context
-                            .child("build")
-                            .with_attribute("concurrency", concurrency),
-                        Location::new(0),
-                        &log,
-                        NonZeroUsize::new(concurrency).unwrap(),
-                        NZUsize!(1 << 21),
-                    )
-                    .await
-                    .unwrap();
-                assert_eq!(result.0, 0);
-                results.push(result);
-            }
-            assert!(results.windows(2).all(|pair| pair[0] == pair[1]));
         });
     }
 

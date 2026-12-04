@@ -1480,13 +1480,13 @@ mod tests {
         Log,
     }
 
-    /// Build `index` from `log`, starting at `floor`, on `tasks` tasks, and check the index, the
+    /// Build an index from `log`, starting at `floor`, on `tasks` tasks, and check the index, the
     /// active-key count and the activity bitmap against the operations applied in order. A build
     /// that replays the whole log must also pass every chunk on once, in order.
     async fn check_build<I, K: Key>(
         context: deterministic::Context,
         translator: I::Translator,
-        log: Vec<TestOp<K>>,
+        log: &Arc<MemoryLog<K>>,
         floor: u64,
         tasks: usize,
         replay: Replay,
@@ -1496,7 +1496,7 @@ mod tests {
         let mut index = I::new(context.child("index"), translator.clone());
         let mut reference = I::new(context.child("reference"), translator);
         let mut expected = HashMap::new();
-        for (loc, op) in log.iter().enumerate().skip(floor as usize) {
+        for (loc, op) in log.ops.iter().enumerate().skip(floor as usize) {
             match op {
                 TestOp::Update(key) => {
                     expected.insert(key.clone(), loc as u64);
@@ -1507,15 +1507,14 @@ mod tests {
                 TestOp::Commit => {}
             }
         }
-        let end = log.len() as u64;
-        let log = Arc::new(MemoryLog::new(log, Ending::Complete));
+        let end = log.ops.len() as u64;
         let passed = Passed::default();
         let (start, tasks) = (Location::new(floor), NonZeroUsize::new(tasks).unwrap());
         let (build_context, buffer) = (context.child("build"), NZUsize!(1024));
         let (active_keys, active) = match replay {
             Replay::Floor => {
                 let scan = IndexOnly;
-                build(&mut index, build_context, start, &log, tasks, buffer, scan).await
+                build(&mut index, build_context, start, log, tasks, buffer, scan).await
             }
             Replay::Log => {
                 let scan = Recorder {
@@ -1523,7 +1522,7 @@ mod tests {
                     passed: passed.clone(),
                     limit: usize::MAX,
                 };
-                build(&mut index, build_context, start, &log, tasks, buffer, scan).await
+                build(&mut index, build_context, start, log, tasks, buffer, scan).await
             }
         }
         .unwrap();
@@ -1536,7 +1535,7 @@ mod tests {
             }
             assert_eq!(next, end);
         }
-        assert_eq!(Arc::strong_count(&log), 1);
+        assert_eq!(Arc::strong_count(log), 1);
         assert_eq!(active_keys, expected.len());
         assert_eq!(index.items(), expected.len());
         for (key, loc) in &expected {
@@ -1569,6 +1568,7 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             let mut case = 0;
             let floors = [0, log.len() as u64 / 3];
+            let log = Arc::new(MemoryLog::new(log, Ending::Complete));
             let replays = [Replay::Floor, Replay::Log];
             for (floor, replay) in floors.into_iter().flat_map(|f| replays.map(|r| (f, r))) {
                 for tasks in [1, 3] {
@@ -1577,7 +1577,7 @@ mod tests {
                     check_build::<partitioned::unordered::Index<_, _, 1>, _>(
                         context.child("unordered_one"),
                         OneCap,
-                        log.clone(),
+                        &log,
                         floor,
                         tasks,
                         replay,
@@ -1586,7 +1586,7 @@ mod tests {
                     check_build::<partitioned::unordered::Index<_, _, 1>, _>(
                         context.child("unordered_eight"),
                         EightCap,
-                        log.clone(),
+                        &log,
                         floor,
                         tasks,
                         replay,
@@ -1595,7 +1595,7 @@ mod tests {
                     check_build::<partitioned::ordered::Index<_, _, 1>, _>(
                         context.child("ordered_one"),
                         OneCap,
-                        log.clone(),
+                        &log,
                         floor,
                         tasks,
                         replay,
@@ -1604,7 +1604,7 @@ mod tests {
                     check_build::<partitioned::ordered::Index<_, _, 2>, _>(
                         context.child("ordered_eight"),
                         EightCap,
-                        log.clone(),
+                        &log,
                         floor,
                         tasks,
                         replay,
@@ -1613,7 +1613,7 @@ mod tests {
                     check_build::<unordered::Index<_, _>, _>(
                         context.child("flat_unordered"),
                         EightCap,
-                        log.clone(),
+                        &log,
                         floor,
                         tasks,
                         replay,
@@ -1622,7 +1622,7 @@ mod tests {
                     check_build::<ordered::Index<_, _>, _>(
                         context.child("flat_ordered"),
                         OneCap,
-                        log.clone(),
+                        &log,
                         floor,
                         tasks,
                         replay,
@@ -1964,6 +1964,31 @@ mod tests {
         check_builds::<Vec<u8>>(vec![]);
         check_builds::<Vec<u8>>(vec![TestOp::Commit]);
         check_builds::<Vec<u8>>(vec![TestOp::Commit; 300]);
+
+        // Task budgets at the top of their range must not overflow.
+        deterministic::Runner::default().start(|context| async move {
+            for ops in [0, 1] {
+                let log = Arc::new(MemoryLog::<Vec<u8>>::new(
+                    vec![TestOp::Commit; ops],
+                    Ending::Complete,
+                ));
+                for tasks in [usize::MAX / 2, usize::MAX] {
+                    let context = context
+                        .child("case")
+                        .with_attribute("ops", ops)
+                        .with_attribute("tasks", tasks);
+                    check_build::<partitioned::unordered::Index<_, _, 1>, _>(
+                        context,
+                        OneCap,
+                        &log,
+                        0,
+                        tasks,
+                        Replay::Floor,
+                    )
+                    .await;
+                }
+            }
+        });
     }
 
     #[test]

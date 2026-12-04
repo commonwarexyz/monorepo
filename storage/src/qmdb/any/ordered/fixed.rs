@@ -111,7 +111,7 @@ pub(crate) mod test {
         Runner as _, Supervisor as _,
         deterministic::{self, Context},
     };
-    use commonware_utils::{NZU64, NZUsize, TestRng, probability, sequence::FixedBytes};
+    use commonware_utils::{NZU64, NZUsize, TestRng, sequence::FixedBytes};
     use rand::{Rng, seq::IteratorRandom};
     use std::{
         collections::{BTreeMap, HashMap},
@@ -743,112 +743,6 @@ pub(crate) mod test {
                 );
             }
             db.destroy().await.unwrap();
-        });
-    }
-
-    /// A replay failure during a parallel build must join every task before surfacing the
-    /// error: no task may outlive the failed build, retaining a clone of the log, as required
-    /// by [`Rebuild`].
-    #[test_traced("WARN")]
-    fn test_ordered_partitioned_parallel_init_replay_failure_drains_workers() {
-        deterministic::Runner::default().start(|context| async move {
-            type FailDb<S> =
-                partitioned::Db<mmr::Family, Context, Digest, Digest, Sha256, OneCap, 1, S>;
-
-            // Populate a db so the log has committed operations to replay.
-            let cfg = fixed_db_config_partitioned::<OneCap>("parallel_replay_fail");
-            let db = FailDb::<Sequential>::init(context.child("populate"), cfg, None)
-                .await
-                .unwrap();
-            let mut batch = db.new_batch();
-            for i in 0u64..100 {
-                let k = Sha256::hash(&[&i.to_be_bytes()]);
-                let v = Sha256::hash(&[&(i * 7).to_be_bytes()]);
-                batch = batch.write(k, Some(v));
-            }
-            let merkleized = batch.merkleize(&db).await.unwrap();
-            let db = db.apply_batch(merkleized).await.unwrap();
-            let db = db.commit().await.unwrap();
-            let db = db.sync().await.unwrap();
-            drop(db);
-
-            // Reopen the op log directly (init's reads run before faults are enabled) and build
-            // against a fresh index, mirroring init's parallel index build.
-            let cfg = fixed_db_config_partitioned::<OneCap>("parallel_replay_fail");
-            let log = Journal::<Context, Operation<mmr::Family, Digest, Digest>>::init(
-                context.child("log"),
-                cfg.log,
-            )
-            .await
-            .unwrap();
-            let floor = Location::new(log.bounds().start);
-            let log = Arc::new(log);
-            let mut index = crate::index::partitioned::ordered::Index::<OneCap, Location, 1>::new(
-                context.child("index"),
-                OneCap,
-            );
-
-            // The reopened journal has a fresh page cache, so replay's first item requires a read.
-            // Failing that read fails every task replaying the log.
-            context.storage_fault_config().write().read_rate = Some(probability!(1.0));
-            let result = index
-                .build_index(
-                    context.child("build"),
-                    floor,
-                    &log,
-                    NZUsize!(4),
-                    NZUsize!(1 << 21),
-                )
-                .await;
-            assert!(result.is_err(), "replay must fail under read faults");
-
-            // Every task was joined before the error surfaced: nothing else may retain the log.
-            assert_eq!(Arc::strong_count(&log), 1);
-
-            context.storage_fault_config().write().read_rate = None;
-        });
-    }
-
-    /// A build of an empty log on several tasks must return what a build on one task does (zero
-    /// active keys, an empty bitmap) rather than panicking on the last-commit bit.
-    #[test_traced("WARN")]
-    fn test_ordered_partitioned_parallel_init_empty_log() {
-        deterministic::Runner::default().start(|context| async move {
-            let mut results = Vec::new();
-            for concurrency in [1usize, 4] {
-                let cfg = fixed_db_config_partitioned::<OneCap>("ordered_parallel_empty");
-                let log = Journal::<Context, Operation<mmr::Family, Digest, Digest>>::init(
-                    context
-                        .child("log")
-                        .with_attribute("concurrency", concurrency),
-                    cfg.log,
-                )
-                .await
-                .unwrap();
-                let log = Arc::new(log);
-                let mut index =
-                    crate::index::partitioned::ordered::Index::<OneCap, Location, 1>::new(
-                        context
-                            .child("index")
-                            .with_attribute("concurrency", concurrency),
-                        OneCap,
-                    );
-                let result = index
-                    .build_index(
-                        context
-                            .child("build")
-                            .with_attribute("concurrency", concurrency),
-                        Location::new(0),
-                        &log,
-                        core::num::NonZeroUsize::new(concurrency).unwrap(),
-                        NZUsize!(1 << 21),
-                    )
-                    .await
-                    .unwrap();
-                assert_eq!(result.0, 0);
-                results.push(result);
-            }
-            assert_eq!(results[0], results[1]);
         });
     }
 
