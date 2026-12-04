@@ -342,7 +342,7 @@ fn reset_evm_for_next_tx(evm: &mut evm2::Evm<'_, CommonwareEvmTypes>) {
 
 /// Executes a single transaction against immutable `(snapshot, overlay)` and
 /// verifies that all resulting state writes respect its mandatory access list.
-fn execute_one<P: PublicKey>(
+fn execute_one<ValP: PublicKey>(
     block_ctx: &BlockContext,
     snapshot: &PrewarmSnapshot,
     overlay: &StateDiff,
@@ -352,7 +352,7 @@ fn execute_one<P: PublicKey>(
 ) -> Result<TxResultWithState<CommonwareEvmTypes>, String> {
     let rights = TxAccessRights::from_tx(sender, tx, block_ctx.beneficiary);
     let view = AccessListDbView::new(snapshot, overlay, &rights, block_hashes);
-    let outcome = execute_detached::<P>(block_ctx, DbRef::new(view), sender, tx)
+    let outcome = execute_detached::<ValP>(block_ctx, DbRef::new(view), sender, tx)
         .map_err(|e| e.to_string())?;
     rights
         .verify_writes(&outcome.pending_state)
@@ -372,7 +372,12 @@ struct ChunkProposeBatch {
     chunk_gas: u64,
 }
 
-fn execute_chunk_propose_generic<H: Hasher, P: PublicKey, T: AsRef<VerifiedTx<H, P>>>(
+fn execute_chunk_propose_generic<
+    H: Hasher,
+    ValP: PublicKey,
+    TxP: PublicKey,
+    T: AsRef<VerifiedTx<H, TxP>>,
+>(
     block_ctx: &BlockContext,
     snapshot: &PrewarmSnapshot,
     overlay: &StateDiff,
@@ -410,7 +415,7 @@ fn execute_chunk_propose_generic<H: Hasher, P: PublicKey, T: AsRef<VerifiedTx<H,
         let evm_ref = evm.get_or_insert_with(|| {
             let view =
                 ChunkAccessListDbView::new(snapshot, overlay, Rc::clone(&rights), block_hashes);
-            build_evm::<P>(block_ctx, DbRef::new(view), false)
+            build_evm::<ValP>(block_ctx, DbRef::new(view), false)
         });
         reset_evm_for_next_tx(evm_ref);
         reusable_tx.reset_from(vtx.tx());
@@ -485,7 +490,7 @@ impl<H: Hasher, P: PublicKey> VerifyTxInput<H> for VerifiedTxRef<'_, H, P> {
 
 /// Verification chunk worker: runs EOA fast path when eligible, otherwise lazily
 /// initializes one evm2 instance per chunk and folds all PendingStates in parallel.
-fn execute_chunk_verify_generic<H: Hasher, P: PublicKey, T: VerifyTxInput<H>>(
+fn execute_chunk_verify_generic<H: Hasher, ValP: PublicKey, T: VerifyTxInput<H>>(
     block_ctx: &BlockContext,
     snapshot: &PrewarmSnapshot,
     overlay: &StateDiff,
@@ -521,7 +526,7 @@ fn execute_chunk_verify_generic<H: Hasher, P: PublicKey, T: VerifyTxInput<H>>(
         let evm_ref = evm.get_or_insert_with(|| {
             let view =
                 ChunkAccessListDbView::new(snapshot, overlay, Rc::clone(&rights), block_hashes);
-            build_evm::<P>(block_ctx, DbRef::new(view), false)
+            build_evm::<ValP>(block_ctx, DbRef::new(view), false)
         });
         reset_evm_for_next_tx(evm_ref);
         reusable_tx.reset_from(tx);
@@ -576,21 +581,22 @@ where
 /// Executes candidate transactions using a pre-built [`WaveSchedule`].
 /// Executes Arc-wrapped candidate transactions without cloning VerifiedTx
 /// before or after execution, folding PendingStates on worker threads in parallel.
-pub fn execute_block_propose_arcs<H, P, S>(
+pub fn execute_block_propose_arcs<H, ValP, TxP, S>(
     strategy: &S,
     block_ctx: &BlockContext,
     snapshot: &PrewarmSnapshot,
     initial_overlay: StateDiff,
     block_hashes: &AHashMap<u64, B256>,
-    candidates: &[Arc<VerifiedTx<H, P>>],
+    candidates: &[Arc<VerifiedTx<H, TxP>>],
     schedule: &WaveSchedule,
 ) -> ProposeArcExecutionOutput<H>
 where
     H: Hasher,
-    P: PublicKey,
+    ValP: PublicKey,
+    TxP: PublicKey,
     S: Strategy,
 {
-    execute_block_propose_generic(
+    execute_block_propose_generic::<H, ValP, TxP, S, _>(
         strategy,
         block_ctx,
         snapshot,
@@ -601,7 +607,7 @@ where
     )
 }
 
-fn execute_block_propose_generic<H, P, S, T>(
+fn execute_block_propose_generic<H, ValP, TxP, S, T>(
     strategy: &S,
     block_ctx: &BlockContext,
     snapshot: &PrewarmSnapshot,
@@ -612,9 +618,10 @@ fn execute_block_propose_generic<H, P, S, T>(
 ) -> ProposeArcExecutionOutput<H>
 where
     H: Hasher,
-    P: PublicKey,
+    ValP: PublicKey,
+    TxP: PublicKey,
     S: Strategy,
-    T: AsRef<VerifiedTx<H, P>> + Sync,
+    T: AsRef<VerifiedTx<H, TxP>> + Sync,
 {
     let wave_count = schedule.num_waves();
     let wave_sizes: Vec<usize> = schedule.waves().map(<[usize]>::len).collect();
@@ -644,7 +651,7 @@ where
                 Rc::clone(&rights),
                 block_hashes,
             );
-            let mut evm = build_evm::<P>(block_ctx, DbRef::new(view), false);
+            let mut evm = build_evm::<ValP>(block_ctx, DbRef::new(view), false);
             let mut reusable_tx = EvmTx::default();
             let mut accepted = Vec::with_capacity(bin.len());
             let mut rejected = Vec::new();
@@ -787,7 +794,7 @@ where
                     Rc::clone(&seq_rights),
                     block_hashes,
                 );
-                build_evm::<P>(block_ctx, DbRef::new(view), false)
+                build_evm::<ValP>(block_ctx, DbRef::new(view), false)
             });
             for &idx in wave {
                 let vtx = candidates[idx].as_ref();
@@ -834,7 +841,7 @@ where
             let overlay_guard = overlay.borrow();
             let overlay_ref: &StateDiff = &overlay_guard;
             let run_chunk = |chunk: &&[usize]| {
-                execute_chunk_propose_generic::<H, P, T>(
+                execute_chunk_propose_generic::<H, ValP, TxP, T>(
                     block_ctx,
                     snapshot,
                     overlay_ref,
@@ -862,7 +869,7 @@ where
                     let vtx = candidates[idx].as_ref();
                     let res = {
                         let overlay_ref = overlay.borrow();
-                        execute_one::<P>(
+                        execute_one::<ValP>(
                             block_ctx,
                             snapshot,
                             &overlay_ref,
@@ -944,7 +951,7 @@ where
     P: PublicKey,
     S: Strategy,
 {
-    let lean = execute_block_propose_generic(
+    let lean = execute_block_propose_generic::<H, P, P, S, _>(
         strategy,
         block_ctx,
         snapshot,
@@ -1004,21 +1011,22 @@ where
 /// Verification execution returning only receipts, state diff, and gas
 /// without cloning the verified transaction vector.
 /// Zero-clone verification execution operating directly on borrowed VerifiedTxRef views.
-pub fn execute_block_verify_refs<H, P, S>(
+pub fn execute_block_verify_refs<H, ValP, TxP, S>(
     strategy: &S,
     block_ctx: &BlockContext,
     snapshot: &PrewarmSnapshot,
     initial_overlay: StateDiff,
     block_hashes: &AHashMap<u64, B256>,
-    txs: &[VerifiedTxRef<'_, H, P>],
+    txs: &[VerifiedTxRef<'_, H, TxP>],
     schedule: &WaveSchedule,
 ) -> Option<VerifyLeanExecutionOutput<H>>
 where
     H: Hasher,
-    P: PublicKey,
+    ValP: PublicKey,
+    TxP: PublicKey,
     S: Strategy,
 {
-    execute_block_verify_generic::<H, P, S, VerifiedTxRef<'_, H, P>>(
+    execute_block_verify_generic::<H, ValP, S, VerifiedTxRef<'_, H, TxP>>(
         strategy,
         block_ctx,
         snapshot,
@@ -1054,7 +1062,7 @@ where
     )
 }
 
-fn execute_block_verify_generic<H, P, S, T>(
+fn execute_block_verify_generic<H, ValP, S, T>(
     strategy: &S,
     block_ctx: &BlockContext,
     snapshot: &PrewarmSnapshot,
@@ -1065,7 +1073,7 @@ fn execute_block_verify_generic<H, P, S, T>(
 ) -> Option<VerifyLeanExecutionOutput<H>>
 where
     H: Hasher,
-    P: PublicKey,
+    ValP: PublicKey,
     S: Strategy,
     T: VerifyTxInput<H> + Sync,
 {
@@ -1091,7 +1099,7 @@ where
                 Rc::clone(&rights),
                 block_hashes,
             );
-            let mut evm = build_evm::<P>(block_ctx, DbRef::new(view), false);
+            let mut evm = build_evm::<ValP>(block_ctx, DbRef::new(view), false);
             let mut reusable_tx = EvmTx::default();
             let mut bin_summaries = Vec::with_capacity(bin.len());
 
@@ -1210,7 +1218,7 @@ where
                     Rc::clone(&seq_rights),
                     block_hashes,
                 );
-                build_evm::<P>(block_ctx, DbRef::new(view), false)
+                build_evm::<ValP>(block_ctx, DbRef::new(view), false)
             });
             for &idx in wave {
                 let vtx = &txs[idx];
@@ -1240,7 +1248,7 @@ where
             let overlay_guard = overlay.borrow();
             let overlay_ref: &StateDiff = &overlay_guard;
             let run_chunk = |chunk: &&[usize]| {
-                execute_chunk_verify_generic::<H, P, T>(
+                execute_chunk_verify_generic::<H, ValP, T>(
                     block_ctx,
                     snapshot,
                     overlay_ref,
@@ -2386,6 +2394,7 @@ mod tests {
             std::iter::empty(),
             std::iter::empty(),
             crate::types::MAX_PARTICIPANTS.get() as usize,
+            crate::evm::pubkey_words::<ed25519::PublicKey>(),
         );
         assert_eq!(schedule.num_waves(), 1);
         let eoa_slots = plan
@@ -2547,6 +2556,7 @@ mod tests {
             std::iter::empty(),
             std::iter::empty(),
             crate::types::MAX_PARTICIPANTS.get() as usize,
+            crate::evm::pubkey_words::<ed25519::PublicKey>(),
         );
         let (_par_plan, par_sched) = WaveSchedule::plan_and_schedule_parallel(
             &rayon,
@@ -2554,6 +2564,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             crate::types::MAX_PARTICIPANTS.get() as usize,
+            crate::evm::pubkey_words::<ed25519::PublicKey>(),
         );
         assert_eq!(par_sched, seq_sched);
         assert!(

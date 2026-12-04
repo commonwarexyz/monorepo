@@ -147,7 +147,7 @@ impl WaveSchedule {
     /// `O(T + A)` time and `O(T + U)` space (where `T` = transactions,
     /// `A` = total access entries, `U` = unique resources).
     pub fn build<'a>(txs: &'a [(Address, &'a UnsignedTx)]) -> Self {
-        Self::plan_and_schedule_inner(txs.iter().copied(), None, None, 0).1
+        Self::plan_and_schedule_inner(txs.iter().copied(), None, None, 0, 0).1
     }
 
     /// Fuses BlockAccessPlan construction and WaveSchedule generation
@@ -158,12 +158,14 @@ impl WaveSchedule {
         extra_writable_accounts: impl IntoIterator<Item = Address>,
         extra_writable_storage: impl IntoIterator<Item = (Address, U256)>,
         max_participants: usize,
+        validator_key_words: usize,
     ) -> (BlockAccessPlan, Self) {
         Self::plan_and_schedule_inner(
             txs,
             Some(extra_writable_accounts.into_iter().collect()),
             Some(extra_writable_storage.into_iter().collect()),
             max_participants,
+            validator_key_words,
         )
     }
 
@@ -176,6 +178,7 @@ impl WaveSchedule {
         extra_writable_accounts: Vec<Address>,
         extra_writable_storage: Vec<(Address, U256)>,
         max_participants: usize,
+        validator_key_words: usize,
     ) -> (BlockAccessPlan, Self) {
         if txs.len() >= 256
             && extra_writable_accounts.is_empty()
@@ -189,6 +192,7 @@ impl WaveSchedule {
             Some(extra_writable_accounts),
             Some(extra_writable_storage),
             max_participants,
+            validator_key_words,
         )
     }
 
@@ -900,6 +904,7 @@ impl WaveSchedule {
         extra_writable_accounts: Option<Vec<Address>>,
         extra_writable_storage: Option<Vec<(Address, U256)>>,
         max_participants: usize,
+        validator_key_words: usize,
     ) -> (BlockAccessPlan, Self) {
         let build_plan = extra_writable_accounts.is_some();
         let n = txs.len();
@@ -1208,7 +1213,10 @@ impl WaveSchedule {
         let plan = if build_plan {
             if let Some(mode) = precompile_mode {
                 let is_write = mode.is_write();
-                for slot in crate::evm::all_precompile_slots(max_participants) {
+                for slot in crate::evm::all_precompile_slots_for_words(
+                    max_participants,
+                    validator_key_words,
+                ) {
                     let entry = sto_tracker
                         .entry((VALIDATOR_PRECOMPILE_ADDRESS, slot))
                         .or_default();
@@ -1448,9 +1456,9 @@ mod tests {
         }
         let refs: Vec<(Address, &UnsignedTx)> = eoa_txs.iter().map(|(a, t)| (*a, t)).collect();
         let (seq_plan, seq_sched) =
-            WaveSchedule::plan_and_schedule(refs.iter().copied(), [], [], 64);
+            WaveSchedule::plan_and_schedule(refs.iter().copied(), [], [], 64, 1);
         let (par_plan, par_sched) =
-            WaveSchedule::plan_and_schedule_parallel(&rayon, &refs, Vec::new(), Vec::new(), 64);
+            WaveSchedule::plan_and_schedule_parallel(&rayon, &refs, Vec::new(), Vec::new(), 64, 1);
         assert_eq!(seq_sched, par_sched);
         assert_eq!(par_sched.num_waves(), 1);
         assert_eq!(
@@ -1491,9 +1499,9 @@ mod tests {
             jit_txs.push((sender, tx));
         }
         let jrefs: Vec<(Address, &UnsignedTx)> = jit_txs.iter().map(|(a, t)| (*a, t)).collect();
-        let (seq_p, seq_s) = WaveSchedule::plan_and_schedule(jrefs.iter().copied(), [], [], 64);
+        let (seq_p, seq_s) = WaveSchedule::plan_and_schedule(jrefs.iter().copied(), [], [], 64, 1);
         let (par_p, par_s) =
-            WaveSchedule::plan_and_schedule_parallel(&rayon, &jrefs, Vec::new(), Vec::new(), 64);
+            WaveSchedule::plan_and_schedule_parallel(&rayon, &jrefs, Vec::new(), Vec::new(), 64, 1);
         assert_eq!(seq_s, par_s);
         assert_eq!(par_s.num_waves(), 1);
         assert_eq!(par_p.read_only_accounts, vec![contract]);
@@ -1525,9 +1533,9 @@ mod tests {
             .access_list
             .push(AccessListEntry::write(shared, Vec::new()));
         let crefs: Vec<(Address, &UnsignedTx)> = jit_txs.iter().map(|(a, t)| (*a, t)).collect();
-        let (_, seq_cs) = WaveSchedule::plan_and_schedule(crefs.iter().copied(), [], [], 64);
+        let (_, seq_cs) = WaveSchedule::plan_and_schedule(crefs.iter().copied(), [], [], 64, 1);
         let (_, par_cs) =
-            WaveSchedule::plan_and_schedule_parallel(&rayon, &crefs, Vec::new(), Vec::new(), 64);
+            WaveSchedule::plan_and_schedule_parallel(&rayon, &crefs, Vec::new(), Vec::new(), 64, 1);
         assert_eq!(seq_cs, par_cs);
         assert_eq!(par_cs.num_waves(), 2);
     }

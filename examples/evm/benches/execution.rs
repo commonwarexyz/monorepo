@@ -201,7 +201,7 @@ fn bench_qmdb_prewarm(c: &mut Criterion) {
     let mut group = c.benchmark_group(format!("{}::qmdb_prewarm_nvme", module_path!()));
     group.sample_size(20);
     let (_snap, txs) = make_disjoint_txs(128);
-    let plan = plan_block_access(
+    let plan = plan_block_access::<commonware_cryptography::ed25519::PublicKey>(
         txs.iter().map(|t| (t.sender, t.tx())),
         Vec::new(),
         Vec::new(),

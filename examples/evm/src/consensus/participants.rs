@@ -1,30 +1,19 @@
-//! On-chain committee reader and durable epoch-committee store backed by the
-//! Validator Set precompile's QMDB storage.
+//! Generic on-chain committee reader and durable epoch-committee store backed
+//! by the Validator Set precompile's QMDB storage.
 //!
 //! # Fixed-Epoch Schedule (No DKG)
 //!
-//! Without DKG dealing ceremonies, committee changes take effect on a clean
-//! 1-epoch fixed schedule:
+//! Committee changes take effect on a clean 1-epoch fixed schedule:
 //! - Epoch `0`: genesis committee.
-//! - Epoch `e >= 1`: the committee stored in `VALIDATOR_PRECOMPILE_ADDRESS` as of
-//!   the finalized boundary block `epocher.last(e - 1)`.
-//!
-//! Because the precompile maintains `LAST_MODIFIED_EPOCH_TAG` and `prev_*`
-//! snapshots, reading the committee for epoch `e` from ANY height in epoch `e`
-//! (normal execution, crash recovery, or state sync) returns the exact same
-//! [`Committee<P>`]. Each entered epoch's committee is also persisted in
-//! [`EpochCommitteeStore`] so Marshal can verify stored finalizations across all
-//! prior epochs immediately upon restart.
+//! - Epoch `e >= 1`: the validator set stored in `VALIDATOR_PRECOMPILE_ADDRESS`
+//!   as of the finalized boundary block `epocher.last(e - 1)`.
 
 use crate::{
-    consensus::provider::{Committee, FinalizedHeightTracker},
+    consensus::provider::FinalizedHeightTracker,
     evm::{
         SLOT_LAST_MODIFIED_EPOCH_TAG, SLOT_PREV_VALIDATOR_COUNT, SLOT_VALIDATOR_COUNT,
         VALIDATOR_PRECOMPILE_ADDRESS,
-        precompile::{
-            FALCON512_PUBLIC_KEY_WORDS, prev_validator_falcon_slot, prev_validator_slot,
-            validator_falcon_slot, validator_slot, word_to_pubkey, words_to_falcon_pubkey,
-        },
+        precompile::{prev_validator_key_slot, pubkey_words, validator_key_slot, words_to_pubkey},
     },
     state::{EvmDatabases, StorageQmdb},
     types::{MAX_PARTICIPANTS, storage_db_key, storage_value_to_u256},
@@ -32,17 +21,14 @@ use crate::{
 use alloy_primitives::U256;
 use commonware_codec::{Copying, Decode as _, Encode as _, RangeCfg};
 use commonware_consensus::types::{Epoch, Epocher as _, FixedEpocher, Height};
-use commonware_cryptography::{
-    Hasher, PublicKey,
-    falcon::{self, Falcon512},
-};
+use commonware_cryptography::{Hasher, PublicKey};
 use commonware_glue::stateful::db::Shared;
 use commonware_parallel::Strategy;
 use commonware_storage::{
     Context as StorageContext,
     metadata::{self, Metadata},
 };
-use commonware_utils::{ordered::BiMap, sequence::U64};
+use commonware_utils::{ordered::Set, sequence::U64};
 use std::{future::Future, marker::PhantomData, num::NonZeroU64, pin::Pin};
 
 /// Lazily resolved handle to the storage QMDB once `Stateful` finishes startup.
@@ -50,8 +36,8 @@ type StorageSubscriber<E, H, S> = Box<
     dyn Fn() -> Pin<Box<dyn Future<Output = Shared<StorageQmdb<E, H, S>>> + Send>> + Send + Sync,
 >;
 
-/// Reads each epoch's validator committee directly from the Validator Set
-/// precompile's QMDB storage.
+/// Reads each epoch's validator public-key set (`Set<P>`) directly from the
+/// Validator Set precompile's QMDB storage.
 pub struct OnChainCommitteeProvider<E, H, P, S>
 where
     E: StorageContext,
@@ -59,7 +45,7 @@ where
     P: PublicKey,
     S: Strategy,
 {
-    genesis_committee: Committee<P>,
+    genesis_committee: Set<P>,
     epocher: FixedEpocher,
     tracker: FinalizedHeightTracker,
     storage_db: Option<Shared<StorageQmdb<E, H, S>>>,
@@ -77,7 +63,7 @@ where
     /// Creates an on-chain committee provider that subscribes to `Stateful`'s
     /// storage QMDB on first epoch lookup.
     pub fn new<F, Fut>(
-        genesis_committee: Committee<P>,
+        genesis_committee: Set<P>,
         blocks_per_epoch: NonZeroU64,
         tracker: FinalizedHeightTracker,
         subscribe_dbs: F,
@@ -111,12 +97,8 @@ where
         db
     }
 
-    /// Resolves the deterministic Falcon-512 validator committee for `epoch`.
-    ///
-    /// - `epoch == 0`: returns the genesis committee.
-    /// - `epoch >= 1`: waits until `Stateful` has applied `epocher.last(epoch - 1)`
-    ///   and reads the precompile snapshot frozen as of the end of `epoch - 1`.
-    pub async fn committee_for_epoch(&mut self, epoch: Epoch) -> Committee<P> {
+    /// Resolves the deterministic validator set for `epoch`.
+    pub async fn committee_for_epoch(&mut self, epoch: Epoch) -> Set<P> {
         let target_epoch = epoch.get();
         if target_epoch == 0 {
             return self.genesis_committee.clone();
@@ -160,22 +142,16 @@ where
             return self.genesis_committee.clone();
         }
 
-        let per_val = 1 + FALCON512_PUBLIC_KEY_WORDS;
-        let mut slot_keys = Vec::with_capacity(count * per_val);
+        let word_count = pubkey_words::<P>();
+        let mut slot_keys = Vec::with_capacity(count * word_count);
         for i in 0..count {
-            let id_slot = if use_prev {
-                prev_validator_slot(i)
-            } else {
-                validator_slot(i)
-            };
-            slot_keys.push(storage_db_key::<H>(VALIDATOR_PRECOMPILE_ADDRESS, id_slot));
-            for w in 0..FALCON512_PUBLIC_KEY_WORDS {
-                let f_slot = if use_prev {
-                    prev_validator_falcon_slot(i, w)
+            for w in 0..word_count {
+                let slot = if use_prev {
+                    prev_validator_key_slot(i, w)
                 } else {
-                    validator_falcon_slot(i, w)
+                    validator_key_slot(i, w)
                 };
-                slot_keys.push(storage_db_key::<H>(VALIDATOR_PRECOMPILE_ADDRESS, f_slot));
+                slot_keys.push(storage_db_key::<H>(VALIDATOR_PRECOMPILE_ADDRESS, slot));
             }
         }
         let raw_vals = guard
@@ -183,35 +159,24 @@ where
             .await
             .expect("storage QMDB validator committee slots read must succeed");
 
-        let mut pairs = Vec::with_capacity(count);
+        let mut keys = Vec::with_capacity(count);
+        let mut words = vec![U256::ZERO; word_count];
         for i in 0..count {
-            let base = i * per_val;
-            let id_word = raw_vals[base]
-                .as_ref()
-                .map_or(U256::ZERO, storage_value_to_u256);
-            let Some(pk) = word_to_pubkey::<P>(id_word) else {
-                tracing::warn!(
-                    target_epoch,
-                    i,
-                    "failed to decode validator identity key from QMDB"
-                );
-                return self.genesis_committee.clone();
-            };
-            let mut f_words = [U256::ZERO; FALCON512_PUBLIC_KEY_WORDS];
-            for (w, dst) in f_words.iter_mut().enumerate() {
-                *dst = raw_vals[base + 1 + w]
+            let base = i * word_count;
+            for (w, dst) in words.iter_mut().enumerate() {
+                *dst = raw_vals[base + w]
                     .as_ref()
                     .map_or(U256::ZERO, storage_value_to_u256);
             }
-            let Some(falcon_pk) = words_to_falcon_pubkey(&f_words) else {
-                tracing::warn!(target_epoch, i, "failed to decode Falcon-512 key from QMDB");
+            let Some(pk) = words_to_pubkey::<P>(&words) else {
+                tracing::warn!(target_epoch, i, "failed to decode validator key from QMDB");
                 return self.genesis_committee.clone();
             };
-            pairs.push((pk, falcon_pk));
+            keys.push(pk);
         }
 
-        BiMap::try_from(pairs).unwrap_or_else(|_| {
-            tracing::warn!(target_epoch, "failed to build committee BiMap from QMDB");
+        Set::try_from(keys).unwrap_or_else(|_| {
+            tracing::warn!(target_epoch, "failed to build validator Set from QMDB");
             self.genesis_committee.clone()
         })
     }
@@ -225,10 +190,10 @@ pub struct EpochCommitteeStore<E: StorageContext, P: PublicKey> {
 }
 
 impl<E: StorageContext, P: PublicKey> EpochCommitteeStore<E, P> {
-    const MAX_COMMITTEE_BYTES: usize = (MAX_PARTICIPANTS.get() as usize) * 1024 + 64;
+    const MAX_COMMITTEE_BYTES: usize = (MAX_PARTICIPANTS.get() as usize) * P::SIZE + 64;
 
-    /// Opens the metadata partition and returns all persisted `(Epoch, Committee<P>)` entries.
-    pub async fn init(context: E, partition: String) -> (Self, Vec<(Epoch, Committee<P>)>) {
+    /// Opens the metadata partition and returns all persisted `(Epoch, Set<P>)` entries.
+    pub async fn init(context: E, partition: String) -> (Self, Vec<(Epoch, Set<P>)>) {
         let store = Metadata::<E, U64, Vec<u8>>::init(
             context,
             metadata::Config {
@@ -256,15 +221,15 @@ impl<E: StorageContext, P: PublicKey> EpochCommitteeStore<E, P> {
         )
     }
 
-    /// Returns the persisted committee for `epoch`, if already recorded.
-    pub fn get(&self, epoch: Epoch) -> Option<Committee<P>> {
+    /// Returns the persisted validator set for `epoch`, if already recorded.
+    pub fn get(&self, epoch: Epoch) -> Option<Set<P>> {
         let store = self.store.as_ref()?;
         let key = U64::new(epoch.get());
         store.get(&key).and_then(|raw| decode_committee::<P>(raw))
     }
 
     /// Persists `committee` for `epoch` durably before entering the epoch.
-    pub async fn put(&mut self, epoch: Epoch, committee: &Committee<P>) {
+    pub async fn put(&mut self, epoch: Epoch, committee: &Set<P>) {
         let key = U64::new(epoch.get());
         let encoded = encode_committee(committee);
         let store = self
@@ -282,22 +247,16 @@ impl<E: StorageContext, P: PublicKey> EpochCommitteeStore<E, P> {
     }
 }
 
-fn encode_committee<P: PublicKey>(committee: &Committee<P>) -> Vec<u8> {
-    let pairs: Vec<(P, falcon::PublicKey<Falcon512>)> = committee
-        .iter_pairs()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    pairs.encode().to_vec()
+fn encode_committee<P: PublicKey>(committee: &Set<P>) -> Vec<u8> {
+    let keys: Vec<P> = committee.iter().cloned().collect();
+    keys.encode().to_vec()
 }
 
-fn decode_committee<P: PublicKey>(raw: &[u8]) -> Option<Committee<P>> {
-    let pairs = Vec::<(P, falcon::PublicKey<Falcon512>)>::decode_cfg(
+fn decode_committee<P: PublicKey>(raw: &[u8]) -> Option<Set<P>> {
+    let keys = Vec::<P>::decode_cfg(
         Copying(raw),
-        &(
-            RangeCfg::from(1..=MAX_PARTICIPANTS.get() as usize),
-            ((), ()),
-        ),
+        &(RangeCfg::from(1..=MAX_PARTICIPANTS.get() as usize), ()),
     )
     .ok()?;
-    BiMap::try_from(pairs).ok()
+    Set::try_from(keys).ok()
 }

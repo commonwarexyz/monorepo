@@ -16,7 +16,7 @@
 //! and exposes Prometheus metrics on `:9090/metrics`.
 
 use crate::{
-    consensus::Committee,
+    consensus::FalconValidatorKey,
     types::{
         DEFAULT_BLOCK_GAS_LIMIT, DEFAULT_BLOCKS_PER_EPOCH, DEFAULT_CHAIN_ID, DEFAULT_TERM_LENGTH,
         derive_address,
@@ -33,7 +33,7 @@ use commonware_deployer::aws::{
     BandwidthWeighting, Config as DeployerConfig, Hosts, InstanceConfig, METRICS_PORT,
     MonitoringConfig, PortConfig,
 };
-use commonware_utils::ordered::BiMap;
+use commonware_utils::ordered::Set;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -67,26 +67,23 @@ pub const DEFAULT_EXOWARE_PORT: u16 = 8090;
 /// Default standalone Ethereum JSON-RPC HTTP port.
 pub const DEFAULT_RPC_PORT: u16 = 8545;
 
-/// Identity entry shared across all nodes in a cluster so P2P discovery agrees
-/// on the exact primary and secondary peer sets and genesis Falcon-512 committee.
+/// Post-quantum Falcon-512 peer identity entry shared across all nodes in a cluster
+/// so P2P discovery (Falcon-512 + ML-KEM-768) and genesis Simplex consensus agree.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerKey {
     pub name: String,
+    /// Hex-encoded 897-byte Falcon-512 public key (P2P identity + consensus key).
     pub public_key_hex: String,
-    /// Hex-encoded 897-byte Falcon-512 consensus public key (present for validators).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub falcon_public_key_hex: Option<String>,
 }
 
 /// Role-specific runtime parameters for a single deployed `commonware-evm` instance.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DeploymentRole {
-    /// Primary voting validator running erasure-coded Falcon-512 Simplex + closed mempool.
+    /// Primary voting validator running PQ P2P + erasure-coded Falcon-512 Simplex + closed mempool.
     Validator {
+        /// Hex-encoded 32-byte Falcon-512 private key seed used for P2P identity & Simplex consensus.
         private_key_hex: String,
-        /// Hex-encoded 32-byte Falcon-512 private key seed used for Simplex consensus.
-        falcon_private_key_hex: String,
         p2p_port: u16,
         /// Optional private local HTTP mempool ingress port (never gossiped).
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -206,44 +203,32 @@ impl NodeConfig {
         Ok(())
     }
 
-    /// Decodes all primary validator identity public keys.
-    pub fn validator_pubkeys(&self) -> anyhow::Result<Vec<(String, curve25519::VerifyingKey)>> {
+    /// Decodes all primary validator Falcon-512 public keys.
+    pub fn validator_pubkeys(&self) -> anyhow::Result<Vec<(String, FalconValidatorKey)>> {
         decode_peer_keys(&self.validators)
     }
 
-    /// Decodes the genesis Falcon-512 validator committee mapping identity keys to
-    /// Falcon-512 consensus public keys.
-    pub fn validator_committee(&self) -> anyhow::Result<Committee<curve25519::VerifyingKey>> {
-        let mut pairs = Vec::with_capacity(self.validators.len());
-        for p in &self.validators {
-            let raw_id = commonware_formatting::from_hex(&p.public_key_hex)
-                .ok_or_else(|| anyhow::anyhow!("invalid hex pubkey for {}", p.name))?;
-            let id_pk = curve25519::VerifyingKey::decode(Copying(raw_id.as_slice()))?;
-            let falcon_hex = p
-                .falcon_public_key_hex
-                .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("missing falcon_public_key_hex for {}", p.name))?;
-            let raw_falcon = commonware_formatting::from_hex(falcon_hex)
-                .ok_or_else(|| anyhow::anyhow!("invalid falcon_public_key_hex for {}", p.name))?;
-            let falcon_pk = falcon::PublicKey::<Falcon512>::decode(Copying(raw_falcon.as_slice()))?;
-            pairs.push((id_pk, falcon_pk));
-        }
-        BiMap::try_from(pairs)
-            .map_err(|_| anyhow::anyhow!("duplicate identity or Falcon-512 key in validators"))
+    /// Decodes the genesis Falcon-512 validator committee.
+    pub fn validator_committee(&self) -> anyhow::Result<Set<FalconValidatorKey>> {
+        let keys: Vec<FalconValidatorKey> = decode_peer_keys(&self.validators)?
+            .into_iter()
+            .map(|(_, pk)| pk)
+            .collect();
+        Set::try_from(keys).map_err(|_| anyhow::anyhow!("duplicate Falcon-512 key in validators"))
     }
 
-    /// Decodes all secondary peer public keys.
-    pub fn secondary_pubkeys(&self) -> anyhow::Result<Vec<(String, curve25519::VerifyingKey)>> {
+    /// Decodes all secondary peer Falcon-512 public keys.
+    pub fn secondary_pubkeys(&self) -> anyhow::Result<Vec<(String, FalconValidatorKey)>> {
         decode_peer_keys(&self.secondaries)
     }
 }
 
-fn decode_peer_keys(peers: &[PeerKey]) -> anyhow::Result<Vec<(String, curve25519::VerifyingKey)>> {
+fn decode_peer_keys(peers: &[PeerKey]) -> anyhow::Result<Vec<(String, FalconValidatorKey)>> {
     let mut out = Vec::with_capacity(peers.len());
     for p in peers {
         let raw = commonware_formatting::from_hex(&p.public_key_hex)
-            .ok_or_else(|| anyhow::anyhow!("invalid hex pubkey for {}", p.name))?;
-        let pk = curve25519::VerifyingKey::decode(Copying(raw.as_slice()))?;
+            .ok_or_else(|| anyhow::anyhow!("invalid Falcon-512 hex pubkey for {}", p.name))?;
+        let pk = FalconValidatorKey::decode(Copying(raw.as_slice()))?;
         out.push((p.name.clone(), pk));
     }
     Ok(out)
@@ -275,16 +260,10 @@ impl PeersFile {
 ///
 /// `RoundRobin` orders participants by identity public key (`OrderedSet`) and selects
 /// `(epoch + term_index) % n = 1 % n` for view 1.
-fn initial_term_leader_name(
-    validator_keys: &[(
-        String,
-        curve25519::SigningKey,
-        falcon::PrivateKey<Falcon512>,
-    )],
-) -> String {
+fn initial_term_leader_name(validator_keys: &[(String, falcon::PrivateKey<Falcon512>)]) -> String {
     let mut ordered: Vec<_> = validator_keys
         .iter()
-        .map(|(name, sk, _)| (sk.public_key(), name.clone()))
+        .map(|(name, fsk)| (fsk.public_key(), name.clone()))
         .collect();
     ordered.sort_by(|(a, _), (b, _)| a.cmp(b));
     let idx = if ordered.len() > 1 { 1 } else { 0 };
@@ -408,12 +387,8 @@ pub struct GeneratedBundle {
 struct GeneratedKeys {
     admin_address: Address,
     admin_private_key_hex: String,
-    validator_keys: Vec<(
-        String,
-        curve25519::SigningKey,
-        falcon::PrivateKey<Falcon512>,
-    )>,
-    indexer_key: Option<(String, curve25519::SigningKey)>,
+    validator_keys: Vec<(String, falcon::PrivateKey<Falcon512>)>,
+    indexer_key: Option<(String, falcon::PrivateKey<Falcon512>)>,
     validators_pub: Vec<PeerKey>,
     secondaries_pub: Vec<PeerKey>,
 }
@@ -432,26 +407,22 @@ fn generate_cluster_keys(spec: &ClusterSpec) -> anyhow::Result<GeneratedKeys> {
     let mut validators_pub = Vec::with_capacity(spec.validators);
     for i in 0..spec.validators {
         let name = format!("validator-{i}");
-        let sk = signing_key_from_seed(spec.seed.wrapping_add(i as u64 + 1));
         let fsk = falcon_key_from_seed(spec.seed.wrapping_add(10_000 + i as u64 + 1));
-        let pk = sk.public_key();
         let fpk = fsk.public_key();
         validators_pub.push(PeerKey {
             name: name.clone(),
-            public_key_hex: commonware_formatting::hex(&pk.encode()),
-            falcon_public_key_hex: Some(commonware_formatting::hex(&fpk.encode())),
+            public_key_hex: commonware_formatting::hex(&fpk.encode()),
         });
-        validator_keys.push((name, sk, fsk));
+        validator_keys.push((name, fsk));
     }
 
     let mut secondaries_pub = Vec::new();
     let indexer_key = if spec.include_indexer {
-        let idx_sk = signing_key_from_seed(spec.seed.wrapping_add(50_000));
+        let idx_sk = falcon_key_from_seed(spec.seed.wrapping_add(50_000));
         let name = "secondary-0".to_string();
         secondaries_pub.push(PeerKey {
             name: name.clone(),
             public_key_hex: commonware_formatting::hex(&idx_sk.public_key().encode()),
-            falcon_public_key_hex: None,
         });
         Some((name, idx_sk))
     } else {
@@ -554,7 +525,7 @@ pub fn generate_local_bundle(
         config_files.push(path);
     }
 
-    for (i, (name, sk, fsk)) in keys.validator_keys.iter().enumerate() {
+    for (i, (name, fsk)) in keys.validator_keys.iter().enumerate() {
         let p2p_port = local.base_p2p_port + i as u16;
         let http_port = local.base_http_port + i as u16;
         let metrics_port = local.base_metrics_port + i as u16;
@@ -579,8 +550,7 @@ pub fn generate_local_bundle(
             log_level: "info".to_string(),
             log_json: false,
             role: DeploymentRole::Validator {
-                private_key_hex: commonware_formatting::hex(&sk.encode()),
-                falcon_private_key_hex: commonware_formatting::hex(&fsk.encode()),
+                private_key_hex: commonware_formatting::hex(&fsk.encode()),
                 p2p_port,
                 mempool_http_port: Some(http_port),
             },
@@ -739,7 +709,7 @@ pub fn generate_remote_bundle(
         profiling: remote.profiling,
     };
 
-    for (i, (name, sk, fsk)) in keys.validator_keys.iter().enumerate() {
+    for (i, (name, fsk)) in keys.validator_keys.iter().enumerate() {
         let region = remote.regions[i % remote.regions.len()].clone();
         let cfg_filename = format!("{name}.yaml");
         let cfg = NodeConfig {
@@ -758,8 +728,7 @@ pub fn generate_remote_bundle(
             log_level: "info".to_string(),
             log_json: true,
             role: DeploymentRole::Validator {
-                private_key_hex: commonware_formatting::hex(&sk.encode()),
-                falcon_private_key_hex: commonware_formatting::hex(&fsk.encode()),
+                private_key_hex: commonware_formatting::hex(&fsk.encode()),
                 p2p_port: DEFAULT_REMOTE_P2P_PORT,
                 mempool_http_port: Some(DEFAULT_REMOTE_MEMPOOL_PORT),
             },

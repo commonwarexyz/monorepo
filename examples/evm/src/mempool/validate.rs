@@ -823,7 +823,7 @@ mod tests {
         evm::IValidatorManager,
         types::{AccessListEntry, UnsignedTx},
     };
-    use alloy_primitives::{B256, Bytes};
+    use alloy_primitives::Bytes;
     use alloy_sol_types::SolCall;
     use commonware_cryptography::{Sha256, Signer as _, ed25519};
 
@@ -883,8 +883,7 @@ mod tests {
         tx.value = U256::ZERO;
         tx.data = Bytes::from(
             IValidatorManager::addValidatorCall {
-                pubkey: B256::repeat_byte(1),
-                consensusPubkey: Bytes::new(),
+                pubkey: Bytes::from(vec![1u8; 897]),
             }
             .abi_encode(),
         );

@@ -623,8 +623,9 @@ pub struct BlockAccessPlan {
 
 impl BlockAccessPlan {
     /// Builds the deduplicated read-only vs writable plan from `txs` plus any
-    /// extra writable accounts/slots (such as genesis seeding on block 1).
-    pub fn build<'a>(
+    /// extra writable accounts/slots (such as genesis seeding on block 1),
+    /// generic over the validator/P2P public key type `P`.
+    pub fn build<'a, P: commonware_cryptography::PublicKey>(
         txs: impl IntoIterator<Item = (Address, &'a UnsignedTx)>,
         extra_writable_accounts: impl IntoIterator<Item = Address>,
         extra_writable_storage: impl IntoIterator<Item = (Address, U256)>,
@@ -686,7 +687,7 @@ impl BlockAccessPlan {
         }
 
         if let Some(mode) = precompile_mode {
-            for slot in crate::evm::all_precompile_slots(max_participants) {
+            for slot in crate::evm::all_precompile_slots::<P>(max_participants) {
                 record_storage(VALIDATOR_PRECOMPILE_ADDRESS, slot, mode);
             }
         }

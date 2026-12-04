@@ -12,6 +12,7 @@ use crate::{
 };
 use ahash::AHashMap;
 use alloy_primitives::{Address, U256};
+use commonware_codec::Read as CodecRead;
 use commonware_coding::Scheme as CodingScheme;
 use commonware_consensus::{
     simplex::scheme::falcon::Scheme as FalconScheme,
@@ -19,24 +20,90 @@ use commonware_consensus::{
 };
 use commonware_cryptography::{
     Hasher, PublicKey,
-    certificate::{Provider as CertificateProvider, Scoped},
+    certificate::{
+        Provider as CertificateProvider, Scheme as CertificateScheme, Scoped,
+        Verifier as CertificateVerifier,
+    },
     falcon::{self, Falcon512},
 };
-use commonware_utils::{channel::watch, ordered::BiMap, sync::Mutex};
+use commonware_utils::{
+    channel::watch,
+    ordered::{BiMap, Set},
+    sync::Mutex,
+};
 use std::{collections::HashMap, sync::Arc};
 
-/// Falcon-512 Simplex consensus scheme parameterized by identity public key.
-pub type EvmConsensusScheme<P> = FalconScheme<P, Falcon512>;
-
-/// Active validator committee mapping each validator's 32-byte identity public key
-/// to its 897-byte Falcon-512 consensus public key.
-pub type Committee<P> = BiMap<P, falcon::PublicKey<Falcon512>>;
-
-/// Genesis state seeded deterministically at block height 1.
+/// Builds an epoch's Simplex certificate [`Scheme`](CertificateScheme) from
+/// the on-chain validator public-key set `Set<Self::PublicKey>`.
 ///
-/// Height 0 (genesis) commits to empty QMDB sync targets so fresh nodes and
-/// state-syncing nodes match `DatabaseSet::initial_sync_targets()`. Block 1
-/// applies this deterministic seed before executing its transactions.
+/// Keeps the EVM application, orchestrator, and node stack completely generic
+/// over the underlying P2P identity and consensus signing cryptography.
+pub trait SchemeBuilder: Clone + Send + Sync + 'static {
+    /// Peer / validator identity public key type (used by P2P and Simplex).
+    type PublicKey: PublicKey;
+    /// Simplex certificate scheme type.
+    type Scheme: CertificateScheme<PublicKey = Self::PublicKey>;
+
+    /// Builds the voting (if this node belongs to `participants`) or
+    /// verifier-only consensus scheme for an epoch.
+    fn build(&self, participants: Set<Self::PublicKey>) -> Self::Scheme;
+
+    /// Codec configuration used when decoding persisted certificates for this
+    /// scheme from Marshal archives.
+    fn certificate_codec_config(
+        &self,
+        max_participants: usize,
+    ) -> <<Self::Scheme as CertificateVerifier>::Certificate as CodecRead>::Cfg;
+}
+
+/// Post-quantum Falcon-512 validator public key (used at the node/deploy layer
+/// for both P2P peer identity and Simplex consensus).
+pub type FalconValidatorKey = falcon::PublicKey<Falcon512>;
+
+/// Post-quantum Falcon-512 Simplex consensus scheme.
+pub type FalconConsensusScheme = FalconScheme<FalconValidatorKey, Falcon512>;
+
+/// Concrete post-quantum [`SchemeBuilder`] constructing [`FalconConsensusScheme`]
+/// instances from any on-chain `Set<FalconValidatorKey>`.
+#[derive(Clone)]
+pub struct FalconSchemeBuilder {
+    signer: Option<falcon::PrivateKey<Falcon512>>,
+}
+
+impl FalconSchemeBuilder {
+    /// Creates a Falcon-512 scheme builder (voting when `signer` is `Some`,
+    /// verifier-only when `None`).
+    pub const fn new(signer: Option<falcon::PrivateKey<Falcon512>>) -> Self {
+        Self { signer }
+    }
+}
+
+impl SchemeBuilder for FalconSchemeBuilder {
+    type PublicKey = FalconValidatorKey;
+    type Scheme = FalconConsensusScheme;
+
+    fn build(&self, participants: Set<Self::PublicKey>) -> Self::Scheme {
+        let pairs: Vec<(FalconValidatorKey, FalconValidatorKey)> = participants
+            .iter()
+            .map(|pk| (pk.clone(), pk.clone()))
+            .collect();
+        let committee = BiMap::try_from(pairs).expect("Set keys are unique");
+        if let Some(sk) = &self.signer
+            && let Some(scheme) =
+                FalconConsensusScheme::signer(CONSENSUS_NAMESPACE, committee.clone(), sk.clone())
+        {
+            return scheme;
+        }
+        FalconConsensusScheme::verifier(CONSENSUS_NAMESPACE, committee)
+    }
+
+    fn certificate_codec_config(&self, max_participants: usize) -> usize {
+        max_participants
+    }
+}
+
+/// Genesis state seeded deterministically at block height 1, generic over the
+/// validator/P2P public key type `P`.
 #[derive(Clone, Debug)]
 pub struct GenesisState<P: PublicKey> {
     /// Chain ID.
@@ -49,19 +116,15 @@ pub struct GenesisState<P: PublicKey> {
     pub timestamp: u64,
     /// Initial administrator account allowed to mutate the validator precompile.
     pub admin: Address,
-    /// Initial active validator committee (written into precompile storage).
-    pub validators: Committee<P>,
+    /// Initial active validator set (written into precompile storage).
+    pub validators: Set<P>,
     /// Initial funded EOA balances.
     pub balances: Vec<(Address, U256)>,
 }
 
 impl<P: PublicKey> GenesisState<P> {
-    /// Creates a default genesis state with the given admin, committee, and funded accounts.
-    pub const fn new(
-        admin: Address,
-        validators: Committee<P>,
-        balances: Vec<(Address, U256)>,
-    ) -> Self {
+    /// Creates a default genesis state with the given admin, validator set, and funded accounts.
+    pub const fn new(admin: Address, validators: Set<P>, balances: Vec<(Address, U256)>) -> Self {
         Self {
             chain_id: DEFAULT_CHAIN_ID,
             block_gas_limit: DEFAULT_BLOCK_GAS_LIMIT,
@@ -116,32 +179,13 @@ impl<P: PublicKey> GenesisState<P> {
     }
 }
 
-/// Builds an [`EvmConsensusScheme`] for `committee`.
-///
-/// If `signer` is `Some` and its public key is present in `committee`, returns a
-/// voting signer scheme; otherwise returns a verifier-only scheme.
-pub fn build_falcon_scheme<P: PublicKey>(
-    committee: Committee<P>,
-    signer: Option<&falcon::PrivateKey<Falcon512>>,
-) -> EvmConsensusScheme<P> {
-    if let Some(sk) = signer
-        && let Some(scheme) =
-            EvmConsensusScheme::signer(CONSENSUS_NAMESPACE, committee.clone(), sk.clone())
-    {
-        return scheme;
-    }
-    EvmConsensusScheme::verifier(CONSENSUS_NAMESPACE, committee)
-}
-
-type EpochSchemeMap<P> = HashMap<Epoch, Arc<EvmConsensusScheme<P>>>;
-
-/// Epoch-scoped Falcon-512 certificate provider populated on startup and at fixed
+/// Generic epoch-scoped certificate provider populated on startup and at fixed
 /// epoch boundaries from the on-chain Validator Set precompile.
-pub struct DynamicProvider<P: PublicKey> {
-    schemes: Arc<Mutex<EpochSchemeMap<P>>>,
+pub struct DynamicProvider<S: CertificateScheme> {
+    schemes: Arc<Mutex<HashMap<Epoch, Arc<S>>>>,
 }
 
-impl<P: PublicKey> Default for DynamicProvider<P> {
+impl<S: CertificateScheme> Default for DynamicProvider<S> {
     fn default() -> Self {
         Self {
             schemes: Arc::new(Mutex::new(HashMap::new())),
@@ -149,7 +193,7 @@ impl<P: PublicKey> Default for DynamicProvider<P> {
     }
 }
 
-impl<P: PublicKey> Clone for DynamicProvider<P> {
+impl<S: CertificateScheme> Clone for DynamicProvider<S> {
     fn clone(&self) -> Self {
         Self {
             schemes: Arc::clone(&self.schemes),
@@ -157,16 +201,16 @@ impl<P: PublicKey> Clone for DynamicProvider<P> {
     }
 }
 
-impl<P: PublicKey> DynamicProvider<P> {
-    /// Registers the Falcon-512 signing/verifying scheme for `epoch`.
-    pub fn register(&self, epoch: Epoch, scheme: EvmConsensusScheme<P>) {
+impl<S: CertificateScheme> DynamicProvider<S> {
+    /// Registers the consensus signing/verifying scheme for `epoch`.
+    pub fn register(&self, epoch: Epoch, scheme: S) {
         self.schemes.lock().insert(epoch, Arc::new(scheme));
     }
 }
 
-impl<P: PublicKey> CertificateProvider for DynamicProvider<P> {
+impl<S: CertificateScheme> CertificateProvider for DynamicProvider<S> {
     type Scope = Epoch;
-    type Scheme = EvmConsensusScheme<P>;
+    type Scheme = S;
 
     fn scoped(&self, scope: Self::Scope) -> Option<Scoped<Self::Scheme>> {
         self.schemes.lock().get(&scope).cloned().map(Scoped::scheme)
@@ -180,9 +224,9 @@ impl<P: PublicKey> CertificateProvider for DynamicProvider<P> {
 /// Finalized block artifact emitted by [`EvmApplication`](super::EvmApplication) to
 /// downstream observers (specifically the Secondary Indexer node's Exoware publisher).
 #[derive(Clone, Debug)]
-pub struct FinalizedBlockEvent<H: Hasher, P: PublicKey, C: CodingScheme> {
+pub struct FinalizedBlockEvent<H: Hasher, P: PublicKey, C: CodingScheme, TxP: PublicKey = P> {
     /// Finalized block.
-    pub block: Block<H, P, C>,
+    pub block: Block<H, P, C, TxP>,
     /// Block digest under `H`.
     pub block_hash: H::Digest,
     /// Ordered execution receipts for `block.transactions`.
