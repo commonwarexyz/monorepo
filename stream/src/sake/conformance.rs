@@ -187,9 +187,19 @@ impl Conformance for SakeV1CupsV0 {
     }
 }
 
+/// Pins a SAKE V2 connection carrying CUPS V1 records, between peers named by their keys.
+struct SakeV2CupsV1;
+
+impl Conformance for SakeV2CupsV1 {
+    async fn commit(seed: u64) -> Vec<u8> {
+        exchange(seed, sake::Version::V2, cups::Version::V1)
+    }
+}
+
 conformance_tests! {
     CupsV0 => 256,
     CupsV1 => 256,
     SakeV0CupsV1 => 256,
     SakeV1CupsV0 => 256,
+    SakeV2CupsV1 => 256,
 }

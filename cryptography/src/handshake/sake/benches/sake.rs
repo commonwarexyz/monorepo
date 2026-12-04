@@ -2,7 +2,7 @@ use commonware_cryptography::{
     Signer,
     ed25519::PrivateKey,
     handshake::sake::{
-        Context, Error, Version, X25519, dial_end, dial_start, listen_end, listen_start,
+        Context, Error, Names, Version, X25519, dial_end, dial_start, listen_end, listen_start,
     },
     transcript::Transcript,
 };
@@ -24,6 +24,7 @@ fn connect() -> Result<(Transcript, Transcript), Error> {
             dialer_crypto.clone(),
             listener_crypto.public_key(),
             Version::V1,
+            Names::dialing(b"dialer", b"listener"),
         ),
     );
     let (l_state, msg2) = listen_start(
@@ -35,6 +36,7 @@ fn connect() -> Result<(Transcript, Transcript), Error> {
             listener_crypto,
             dialer_crypto.public_key(),
             Version::V1,
+            Names::dialing(b"dialer", b"listener"),
         ),
         msg1,
     )?;

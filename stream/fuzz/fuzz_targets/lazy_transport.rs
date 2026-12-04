@@ -105,11 +105,13 @@ fn connect(sake: sake::Version, cups: cups::Version) -> TransportPair {
 }
 
 thread_local! {
-    static TRANSPORTS: RefCell<[TransportPair; 4]> = RefCell::new([
+    static TRANSPORTS: RefCell<[TransportPair; 6]> = RefCell::new([
         connect(sake::Version::V0, cups::Version::V0),
         connect(sake::Version::V1, cups::Version::V0),
         connect(sake::Version::V0, cups::Version::V1),
         connect(sake::Version::V1, cups::Version::V1),
+        connect(sake::Version::V2, cups::Version::V0),
+        connect(sake::Version::V2, cups::Version::V1),
     ]);
 }
 
@@ -133,6 +135,8 @@ fn fuzz(input: FuzzInput) {
             (sake::Version::V1, cups::Version::V0) => 1,
             (sake::Version::V0, cups::Version::V1) => 2,
             (sake::Version::V1, cups::Version::V1) => 3,
+            (sake::Version::V2, cups::Version::V0) => 4,
+            (sake::Version::V2, cups::Version::V1) => 5,
         };
         let transport = &mut transports.borrow_mut()[index];
 
