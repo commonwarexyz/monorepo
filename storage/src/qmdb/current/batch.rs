@@ -1357,7 +1357,7 @@ mod tests {
         qmdb::{
             ProofExt,
             current::{tests::fixed_config, unordered::fixed},
-            floor::Hold,
+            floor::{Decision, Entry, Hold, Limits},
         },
         translator::OneCap,
         utils::detached::block_strategy,
@@ -1366,7 +1366,7 @@ mod tests {
     use commonware_macros::test_traced;
     use commonware_parallel::{Rayon, Sequential, mocks::Explorer, rayon::ThreadPoolBuilder};
     use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
-    use commonware_utils::{NZUsize, bitmap::Prunable as BitMap};
+    use commonware_utils::{NZUsize, bitmap::Prunable as BitMap, sync::Mutex};
     use std::{
         collections::BTreeMap,
         future::Future as _,
@@ -2301,6 +2301,96 @@ mod tests {
             drop(parent);
             db.destroy().await.unwrap();
             assert_eq!(Writes::of(&child), saved);
+        });
+    }
+
+    /// A floor policy that holds the floor and drops its batch when the floor walk asks for its
+    /// limits, which a merkleize does after it has prepared its any layer.
+    struct DropOnLimits<T>(Mutex<Option<T>>);
+
+    impl<F: merkle::Family, K, V, T> Policy<F, K, V> for DropOnLimits<T> {
+        fn evicts(&self) -> bool {
+            false
+        }
+
+        fn limits(&self, _: usize) -> Limits {
+            self.0.lock().take();
+            Limits {
+                entries: 0,
+                skips: 0,
+            }
+        }
+
+        fn decide<'a>(&mut self, entry: Entry<'a, F, K, V>) -> Decision<'a, V> {
+            entry.stop()
+        }
+    }
+
+    /// A batch must keep the grafted nodes of an unapplied ancestor that is dropped while the
+    /// batch is merkleized, so its canonical root is the one a rebuild from storage computes.
+    #[test_traced]
+    fn test_merkleize_keeps_grafted_nodes_of_ancestor_dropped_meanwhile() {
+        deterministic::Runner::default().start(|ctx| async move {
+            // Commit three complete chunks, so rewriting committed keys overwrites grafted nodes.
+            let mut db = TestDb::<mmr::Family, 32>::init(
+                ctx.child("storage"),
+                fixed_config::<OneCap>("dropped-grafted-ancestor"),
+                None,
+            )
+            .await
+            .unwrap();
+            let seed = write_keys(db.new_batch(), 0..800, 0)
+                .merkleize_with(&db, &mut Hold)
+                .await
+                .unwrap();
+            db = db.apply_batch(seed).await.unwrap();
+            db = db.commit().await.unwrap();
+
+            // The grandparent overwrites grafted nodes. The parent and the child each add one key
+            // to the incomplete chunk, so only the grandparent carries those nodes.
+            let grandparent = write_keys(db.new_batch(), 0..8, 1)
+                .merkleize_with(&db, &mut Hold)
+                .await
+                .unwrap();
+            assert!(!grandparent.grafted_nodes().is_empty());
+            let parent = write_keys(grandparent.new_batch::<Sha256>(), 1000..1001, 2)
+                .merkleize_with(&db, &mut Hold)
+                .await
+                .unwrap();
+            assert!(parent.grafted_nodes().is_empty());
+            let expected = write_keys(parent.new_batch::<Sha256>(), 1001..1002, 3)
+                .merkleize_with(&db, &mut Hold)
+                .await
+                .unwrap()
+                .root();
+
+            // Drop the last grandparent handle while the child is merkleized.
+            let mut policy = DropOnLimits(Mutex::new(Some(grandparent)));
+            let child = write_keys(parent.new_batch::<Sha256>(), 1001..1002, 3)
+                .merkleize_with(&db, &mut policy)
+                .await
+                .unwrap();
+            assert!(policy.0.lock().is_none());
+            assert!(child.grafted_nodes().is_empty());
+            assert_eq!(child.root(), expected);
+            check_frontier(&child, &db);
+
+            // The root the database reports after applying the chain survives a reopen.
+            db = db.apply_batch(parent).await.unwrap();
+            db = db.apply_batch(child).await.unwrap();
+            assert_eq!(db.root(), expected);
+            db = db.commit().await.unwrap();
+            db = db.sync().await.unwrap();
+            drop(db);
+            let db = TestDb::<mmr::Family, 32>::init(
+                ctx.child("reopen"),
+                fixed_config::<OneCap>("dropped-grafted-ancestor"),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(db.root(), expected);
+            db.destroy().await.unwrap();
         });
     }
 }
