@@ -4378,7 +4378,8 @@ mod tests {
 
     /// A codec error ends the batch stream after the items decoded before it, whether the failing
     /// item is decoded in bulk from the first page, through the per-item path because it straddles
-    /// a page boundary, or in bulk from a later page.
+    /// a page boundary, or in bulk from a later page. A raw replay, which does not decode, yields
+    /// every item, the failing one included.
     #[test_traced]
     fn test_fixed_journal_replay_batches_stop_at_codec_error() {
         const ITEMS: u64 = 100;
@@ -4428,6 +4429,27 @@ mod tests {
                     }
                     assert_eq!(decoded, invalid, "invalid item {invalid}");
                     assert!(stream.next().await.is_none());
+                }
+                {
+                    let stream = journal
+                        .replay_raw(0..ITEMS, NZUsize!(2048), ReadOptions::default())
+                        .await
+                        .unwrap();
+                    pin_mut!(stream);
+                    let mut next = 0u64;
+                    while let Some(batch) = stream.next().await {
+                        for (position, encoded) in batch.unwrap() {
+                            assert_eq!(position, next, "invalid item {invalid}");
+                            let expected: &[u8] = if position == invalid {
+                                &[0, 2, 0]
+                            } else {
+                                &[0, 1, 0]
+                            };
+                            assert_eq!(encoded.as_ref(), expected, "invalid item {invalid}");
+                            next += 1;
+                        }
+                    }
+                    assert_eq!(next, ITEMS, "invalid item {invalid}");
                 }
 
                 journal.destroy().await.unwrap();

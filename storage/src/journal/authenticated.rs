@@ -53,7 +53,8 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use commonware_codec::{Encode, EncodeShared};
+use bytes::Bytes;
+use commonware_codec::{Encode, EncodeShared, Read};
 use commonware_cryptography::{Digest, Hasher};
 use commonware_macros::boxed;
 use commonware_parallel::Strategy;
@@ -1265,6 +1266,25 @@ where
         }
         self.journal.replay(range, buffer, read_options).await
     }
+
+    async fn replay_raw(
+        &self,
+        range: Range<u64>,
+        buffer: NonZeroUsize,
+        read_options: ReadOptions,
+    ) -> Result<impl Stream<Item = Result<Batch<Bytes>, JournalError>> + Send, JournalError> {
+        if range.start < self.bounds().start {
+            return Err(JournalError::ItemPruned(range.start));
+        }
+        self.journal.replay_raw(range, buffer, read_options).await
+    }
+
+    fn codec_config(&self) -> Option<&<C::Item as Read>::Cfg>
+    where
+        C::Item: Read,
+    {
+        self.journal.codec_config()
+    }
 }
 
 impl<F, E, C, H, S> merkle::storage::Storage<F> for Journal<F, E, C, H, S>
@@ -1549,6 +1569,25 @@ where
             return Err(JournalError::ItemPruned(range.start));
         }
         self.journal.replay(range, buffer, read_options).await
+    }
+
+    async fn replay_raw(
+        &self,
+        range: Range<u64>,
+        buffer: NonZeroUsize,
+        read_options: ReadOptions,
+    ) -> Result<impl Stream<Item = Result<Batch<Bytes>, JournalError>> + Send, JournalError> {
+        if range.start < self.bounds().start {
+            return Err(JournalError::ItemPruned(range.start));
+        }
+        self.journal.replay_raw(range, buffer, read_options).await
+    }
+
+    fn codec_config(&self) -> Option<&<R::Item as Read>::Cfg>
+    where
+        R::Item: Read,
+    {
+        self.journal.codec_config()
     }
 }
 

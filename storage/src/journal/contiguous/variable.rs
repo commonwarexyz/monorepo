@@ -2993,7 +2993,7 @@ mod tests {
         },
         utils::codec::View,
     };
-    use commonware_codec::Encode as _;
+    use commonware_codec::{Encode as _, RangeCfg};
     use commonware_macros::test_traced;
     use commonware_runtime::{
         Metrics as _, ReadOptions, Runner, Spawner as _, Storage, Supervisor as _, WriteOptions,
@@ -4623,6 +4623,79 @@ mod tests {
             assert_eq!(last, 4);
             for (pos, item) in items.iter().enumerate() {
                 assert_eq!(journal.read(pos as u64).await.unwrap(), *item);
+            }
+
+            journal.destroy().await.unwrap();
+        });
+    }
+
+    /// A raw replay yields every frame's payload without decoding it, including frames that span
+    /// pages and an item that a decoded replay fails on.
+    #[test_traced]
+    fn test_variable_replay_raw_skips_decoding() {
+        const ITEMS: u64 = 60;
+        const LONG: u64 = 30;
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let cfg = |max: usize| Config {
+                partition: "replay-raw-undecoded".into(),
+                items_per_section: NZU64!(25),
+                compression: None,
+                codec_config: (RangeCfg::from(..=max), ()),
+                page_cache: CacheRef::new(NZU16!(64), NZUsize!(4)),
+                write_buffer: NZUsize!(1024),
+                replay_buffer: NZUsize!(1024),
+            };
+
+            // Items of 37 bytes, except one of 38, in 39-byte frames over 64-byte pages.
+            let items: Vec<Vec<u8>> = (0..ITEMS)
+                .map(|i| vec![i as u8; if i == LONG { 38 } else { 37 }])
+                .collect();
+            let mut journal = Journal::<_, Vec<u8>>::init(context.child("writer"), cfg(38))
+                .await
+                .unwrap();
+            for item in &items {
+                (journal, _) = journal.append(item).await.unwrap();
+            }
+            let journal = journal.sync().await.unwrap();
+            drop(journal);
+
+            // Reopened with items limited to 37 bytes, a decoded replay fails at the long item.
+            let journal = Journal::<_, Vec<u8>>::init(context.child("reader"), cfg(37))
+                .await
+                .unwrap();
+            {
+                let stream = journal
+                    .replay(0..ITEMS, NZUsize!(64), ReadOptions::default())
+                    .await
+                    .unwrap();
+                futures::pin_mut!(stream);
+                let mut decoded = 0u64;
+                while let Some(batch) = stream.next().await {
+                    match batch {
+                        Ok(batch) => decoded += batch.items.len() as u64,
+                        Err(Error::Codec(_)) => break,
+                        Err(err) => panic!("unexpected error: {err}"),
+                    }
+                }
+                assert_eq!(decoded, LONG);
+            }
+
+            for buffer in [NZUsize!(1), NZUsize!(64), NZUsize!(1024)] {
+                let stream = journal
+                    .replay_raw(0..ITEMS, buffer, ReadOptions::default())
+                    .await
+                    .unwrap();
+                futures::pin_mut!(stream);
+                let mut next = 0u64;
+                while let Some(batch) = stream.next().await {
+                    for (position, encoded) in batch.unwrap() {
+                        assert_eq!(position, next);
+                        assert_eq!(encoded, items[position as usize].encode());
+                        next += 1;
+                    }
+                }
+                assert_eq!(next, ITEMS);
             }
 
             journal.destroy().await.unwrap();

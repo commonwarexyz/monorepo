@@ -265,7 +265,9 @@ pub trait Contiguous: Send + Sync {
     > + Send;
 
     /// Like [Self::replay], but yields each item's encoding, decompressed if the journal
-    /// compresses its items, instead of the decoded item.
+    /// compresses its items, instead of the decoded item. A journal that stores its items encoded
+    /// yields them without decoding them, so it does not check that they decode. An item may share
+    /// the buffer it was read into, which stays allocated while the item is held.
     fn replay_raw(
         &self,
         range: Range<u64>,
@@ -286,8 +288,7 @@ pub trait Contiguous: Send + Sync {
         }
     }
 
-    /// The configuration this journal decodes its items with, if it can share it. Encodings from
-    /// [Self::replay_raw] decode with it.
+    /// The configuration this journal decodes its items with, if it can share it.
     fn codec_config(&self) -> Option<&<Self::Item as Read>::Cfg>
     where
         Self::Item: Read,
