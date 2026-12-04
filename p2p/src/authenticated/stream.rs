@@ -6,6 +6,7 @@ use commonware_runtime::{Clock, Sink, Stream};
 #[cfg(test)]
 use commonware_stream::SakeCups;
 use commonware_stream::Upgrader;
+use commonware_utils::vec::NonEmptyVec;
 use rand_core::CryptoRng;
 use std::future::Future;
 
@@ -81,7 +82,7 @@ impl<U: Upgrader> Config<U> {
         I: Stream,
         O: Sink,
         B: FnOnce(U::PublicKey) -> F + Send,
-        F: Future<Output = Vec<U::Suite>> + Send,
+        F: Future<Output = Option<NonEmptyVec<U::Suite>>> + Send,
     {
         self.upgrader.clone().listen(
             context,
@@ -100,6 +101,7 @@ mod tests {
     use commonware_cryptography::{ChaCha20Poly1305, ed25519::PrivateKey};
     use commonware_runtime::{Runner as _, Spawner as _, Supervisor as _, deterministic, mocks};
     use commonware_stream::{cups, cups::Cups, sake, sake::Sake};
+    use commonware_utils::non_empty_vec;
     use std::time::Duration;
 
     const NAMESPACE: &[u8] = b"test_namespace";
@@ -153,7 +155,7 @@ mod tests {
                         context,
                         NAMESPACE,
                         LIMIT,
-                        |_| async { vec![(None, None)] },
+                        |_| async { Some(non_empty_vec![(None, None)]) },
                         listener_stream,
                         listener_sink,
                     )

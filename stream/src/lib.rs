@@ -12,6 +12,7 @@
 commonware_macros::stability_scope!(BETA {
     use commonware_cryptography::transcript::Transcript;
     use commonware_runtime::{Clock, IoBufs, Sink, Stream};
+    use commonware_utils::vec::NonEmptyVec;
     use rand_core::CryptoRng;
     use std::{error::Error, future::Future};
 
@@ -98,9 +99,9 @@ commonware_macros::stability_scope!(BETA {
         /// suite it was authenticated under.
         ///
         /// The bouncer may receive an unverified identity claim before authentication completes.
-        /// It returns the suites accepted from that peer, most preferred first, and an empty list
-        /// rejects the claim. Authentication continues under the one the dialer used. Only a
-        /// successful listen proves the returned peer's identity.
+        /// It returns the suites accepted from that peer, most preferred first, or `None` to reject
+        /// the claim. Authentication continues under the one the dialer used. Only a successful
+        /// listen proves the returned peer's identity.
         ///
         /// # Panics
         ///
@@ -130,7 +131,7 @@ commonware_macros::stability_scope!(BETA {
             I: Stream,
             O: Sink,
             B: FnOnce(Self::PublicKey) -> F + Send,
-            F: Future<Output = Vec<Self::Suite>> + Send;
+            F: Future<Output = Option<NonEmptyVec<Self::Suite>>> + Send;
     }
 
     /// Sends ordered, authenticated messages on an established connection.
@@ -226,26 +227,31 @@ commonware_macros::stability_scope!(BETA {
             O: Sink;
 
         /// Authenticates an inbound connection accepted by `bouncer` and returns the peer, the
-        /// suite it was authenticated under, and the secret transcript.
+        /// suite it was authenticated under with the value the bouncer attached to it, and the
+        /// secret transcript.
         ///
         /// The bouncer may receive an unverified identity claim before authentication completes.
-        /// It returns the suites accepted from that peer, most preferred first, and an empty list
-        /// rejects the claim. Authentication continues under the one the dialer used. Only a
+        /// It returns the suites accepted from that peer, most preferred first, or `None` to reject
+        /// the claim. It attaches a value of its choice to each suite, which the handshake returns
+        /// untouched. Authentication continues under the suite the dialer used. If the handshake
+        /// cannot tell two accepted suites apart, it returns the more preferred one. Only a
         /// successful handshake proves the returned peer's identity.
-        fn listen<E, I, O, B, F>(
+        #[allow(clippy::type_complexity)]
+        fn listen<E, I, O, B, F, T>(
             self,
             context: E,
             namespace: &[u8],
             bouncer: B,
             stream: &mut I,
             sink: &mut O,
-        ) -> impl Future<Output = Result<(Self::PublicKey, Self::Suite, Transcript), Self::Error>> + Send
+        ) -> impl Future<Output = Result<(Self::PublicKey, Self::Suite, T, Transcript), Self::Error>> + Send
         where
             E: Clock + CryptoRng,
             I: Stream,
             O: Sink,
             B: FnOnce(Self::PublicKey) -> F + Send,
-            F: Future<Output = Vec<Self::Suite>> + Send;
+            F: Future<Output = Option<NonEmptyVec<(Self::Suite, T)>>> + Send,
+            T: Send;
     }
 
     #[cfg(test)]
@@ -411,7 +417,7 @@ commonware_macros::stability_scope!(BETA {
                 I: Stream,
                 O: Sink,
                 B: FnOnce(Self::PublicKey) -> F + Send,
-                F: Future<Output = Vec<Self::Suite>> + Send,
+                F: Future<Output = Option<NonEmptyVec<Self::Suite>>> + Send,
             {
                 self.received.lock().push(HandshakeParameters {
                     namespace: namespace.to_vec(),
@@ -419,7 +425,7 @@ commonware_macros::stability_scope!(BETA {
                 });
                 let accepted = bouncer(self.public_key());
                 async move {
-                    if accepted.await.is_empty() {
+                    if accepted.await.is_none() {
                         return Err(Rejected);
                     }
                     let (sender, receiver) = self.establish(stream, sink).await?;
@@ -467,7 +473,7 @@ commonware_macros::stability_scope!(BETA {
                             context.child("listener"),
                             &namespace,
                             max_message_size,
-                            |_| async { vec![OpaqueIdentity(PhantomData)] },
+                            |_| async { Some(NonEmptyVec::new(OpaqueIdentity(PhantomData))) },
                             stream,
                             sink,
                         ));
@@ -510,7 +516,7 @@ commonware_macros::stability_scope!(BETA {
                                     context.child("handshake"),
                                     b"timeout",
                                     1,
-                                    |_| async { vec![OpaqueIdentity(PhantomData)] },
+                                    |_| async { Some(NonEmptyVec::new(OpaqueIdentity(PhantomData))) },
                                     stream,
                                     sink,
                                 )
@@ -561,7 +567,7 @@ commonware_macros::stability_scope!(BETA {
                                             context.child("handshake"),
                                             b"timeout",
                                             1,
-                                            |_| async { vec![OpaqueIdentity(PhantomData)] },
+                                            |_| async { Some(NonEmptyVec::new(OpaqueIdentity(PhantomData))) },
                                             stream,
                                             sink,
                                         )
@@ -617,7 +623,7 @@ commonware_macros::stability_scope!(BETA {
                         |_| async move {
                             future::pending::<()>().await;
                             drop(admission);
-                            vec![OpaqueIdentity(PhantomData)]
+                            Some(NonEmptyVec::new(OpaqueIdentity(PhantomData)))
                         },
                         stream,
                         sink,

@@ -62,7 +62,7 @@ mod tests {
         sake::{self, Sake},
         utils::Timeout,
     };
-    use commonware_utils::NZUsize;
+    use commonware_utils::{NZUsize, non_empty_vec};
     use futures::FutureExt as _;
     use std::time::Duration;
 
@@ -107,7 +107,7 @@ mod tests {
                         context,
                         STREAM_NAMESPACE,
                         MAX_MESSAGE_SIZE,
-                        |_| async { vec![(None, None)] },
+                        |_| async { Some(non_empty_vec![(None, None)]) },
                         remote_stream,
                         remote_sink,
                     )

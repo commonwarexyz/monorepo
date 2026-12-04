@@ -313,7 +313,7 @@ pub trait Upgrader: commonware_stream::Upgrader<PublicKey: PublicKey> {
 
 impl<H: Handshake, C: Cipher> Upgrader for Cups<H, C>
 where
-    H::Suite: Clone + PartialEq + Send,
+    H::Suite: Send,
 {
     fn sign(&self, namespace: &[u8], message: &[u8]) -> <H::PublicKey as Verifier>::Signature {
         self.handshake.sign(namespace, message)
