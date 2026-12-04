@@ -48,21 +48,11 @@ impl<K: Ord + Copy, V> Partition<K, V> {
         assert!(self.keys.is_empty(), "fill target must be empty");
         assert_eq!(keys.len(), vals.len(), "keys and values must align");
         if !keys.is_sorted() {
-            let mut order: Vec<usize> = (0..keys.len()).collect();
-            order.sort_by_key(|&i| keys[i]);
-            let mut taken: Vec<Option<V>> = vals.into_iter().map(Some).collect();
-            vals = order
-                .iter()
-                .map(|&i| taken[i].take().expect("each entry moves once"))
-                .collect();
-            keys = order.iter().map(|&i| keys[i]).collect();
+            let mut entries: Vec<(K, V)> = keys.into_iter().zip(vals).collect();
+            entries.sort_by_key(|&(key, _)| key);
+            (keys, vals) = entries.into_iter().unzip();
         }
-        let distinct = keys
-            .iter()
-            .zip(keys.iter().skip(1))
-            .filter(|(a, b)| a != b)
-            .count()
-            + usize::from(!keys.is_empty());
+        let distinct = keys.chunk_by(|a, b| a == b).count();
         self.keys = keys;
         self.vals = vals;
         distinct
