@@ -66,8 +66,8 @@
 //! queues one against the exact post-arm state, so an unpark that lands before
 //! the kernel queues the wait fails its compare. A wait stays live across parks
 //! until its CQE is reaped, which [`RingWait`] tracks together with the
-//! keepalive of the word. See [`super::idle`] for how pool worker selection
-//! fits with this wait.
+//! keepalive of the word. See [`super::super::idle`] for how pool worker
+//! selection fits with this wait.
 //!
 //! A park counts as iowait while storage requests are in flight. Otherwise it
 //! passes NO_IOWAIT, so waiting only on network requests is not iowait. A
@@ -92,11 +92,13 @@ use super::{
         CANCEL, CompletionOutcome, Observation, Observer, RESERVED_INDEX, RING_WAIT, UserData,
         WaiterId, Waiters,
     },
-    wheel::{self, BUDGET},
 };
 #[cfg(not(feature = "loom"))]
 use super::{park::RingTarget, sys::SqueueEntry};
-use crate::Error;
+use crate::{
+    Error,
+    iouring::wheel::{self, BUDGET},
+};
 use commonware_utils::{channel::oneshot, sync::OwnedAsyncMutexGuard};
 use control::Control;
 use deadlines::Deadlines;
@@ -120,7 +122,7 @@ const _: () = assert!(RESERVED_INDEX == wheel::NIL);
 
 /// Most SQ flushes one service turn performs, bounding the turn's staging work
 /// to this many full SQs while requests remain queued.
-pub(super) const MAX_FLUSHES: usize = 8;
+pub(in crate::iouring) const MAX_FLUSHES: usize = 8;
 
 /// Deferred task-work items that the kernel runs per pass over its task-work
 /// list by default (`IO_LOCAL_TW_DEFAULT_MAX`, 20 since Linux 6.13). A
@@ -331,9 +333,11 @@ impl Driver {
     /// thread share, already holds 16 rings.
     ///
     /// The ring has `ring_size` SQ entries, with the CQ sizing and overflow
-    /// policy described by [`super::Config::with_ring_size`]. At most
-    /// `storage_depth` storage operations are in flight at once. Request
-    /// deadlines are measured from `now`.
+    /// policy described by [`Config::with_ring_size`]. At most `storage_depth`
+    /// storage operations are in flight at once. Request deadlines are measured
+    /// from `now`.
+    ///
+    /// [`Config::with_ring_size`]: crate::iouring::Config::with_ring_size
     pub fn new(
         ring_size: u32,
         storage_depth: usize,
@@ -1114,14 +1118,16 @@ pub mod tests {
     use crate::{
         Clock as _, IoBuf, IoBufMut, IoBufs, Runner as _,
         iouring::{
-            driver::deadlines::RESOLUTION,
-            mailbox::Mailbox,
-            park::tests::{handles, unpark_when_armed, wait_until_armed, wake},
-            request::{
-                Cache, DIRECT_ALIGN, IOVEC_BATCH_SIZE, ReadAtRequest, RecvRequest, RequestOutput,
-                ResizeRequest, SyncRequest, WriteAtRequest, WriteIntent,
+            engine::{
+                driver::deadlines::RESOLUTION,
+                mailbox::Mailbox,
+                park::tests::{handles, unpark_when_armed, wait_until_armed, wake},
+                request::{
+                    Cache, DIRECT_ALIGN, IOVEC_BATCH_SIZE, ReadAtRequest, RecvRequest,
+                    RequestOutput, ResizeRequest, SyncRequest, WriteAtRequest, WriteIntent,
+                },
+                sys::tests::{cq_entries, fail_next_enter, last_enter, set_dropped_completions},
             },
-            sys::tests::{cq_entries, fail_next_enter, last_enter, set_dropped_completions},
             wheel::BUDGET,
         },
         storage::{hold::Hold, iouring::open::Shared},

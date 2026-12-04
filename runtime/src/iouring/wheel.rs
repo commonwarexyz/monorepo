@@ -37,12 +37,12 @@
 //! The wheel holds no payload. Its owner keys slots by a stable index of its
 //! own, such as a slab index, and keeps the state behind them. Each worker's
 //! sleep timers ([`super::sleep::Timers`], 1024 ns ticks) and each driver's
-//! request deadlines (private to the [driver](super::driver), 2^20 ns ticks)
-//! own an instance. Each owner counts nanoseconds from an origin [`Instant`],
-//! at which its wheel's base starts, and converts with [`InstantExt`]. An
-//! instant before that origin counts as zero, so a deadline there is due at
-//! once, and a firing time converts back to an instant at or after its
-//! deadline.
+//! request deadlines (private to the [driver](super::engine::driver), 2^20 ns
+//! ticks) own an instance. Each owner counts nanoseconds from an origin
+//! [`Instant`], at which its wheel's base starts, and converts with
+//! [`InstantExt`]. An instant before that origin counts as zero, so a deadline
+//! there is due at once, and a firing time converts back to an instant at or
+//! after its deadline.
 
 use std::time::{Duration, Instant};
 
