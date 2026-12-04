@@ -6,7 +6,7 @@
 //! any worker starts, every worker reaches it through the runner's shared
 //! services, and every task's header holds a weak reference to it, so a wake
 //! from any thread can find the task's pool without keeping the pool alive.
-//! [`Threads`](super::runtime::Threads) starts the workers after worker zero,
+//! [`Threads`](super::super::runtime::Threads) starts the workers after worker zero,
 //! each on a thread of its own, and joins them at shutdown.
 //!
 //! [`Idle`] tracks idle publications and search responsibility, and selects
@@ -35,7 +35,7 @@
 //! takes one runnable per interval. A worker with nothing ready searches the
 //! other run queues before parking, after servicing its own I/O and messages.
 //!
-//! [global queue interval]: super::Config::with_global_queue_interval
+//! [global queue interval]: super::super::Config::with_global_queue_interval
 //!
 //! # Run queues
 //!
@@ -149,9 +149,11 @@
 //! and the last finish.
 
 use super::{
+    super::engine::{
+        mailbox::{Mailbox, Message},
+        park::Parker,
+    },
     idle::{Idle, MAX_WORKERS, Searcher},
-    mailbox::{Mailbox, Message},
-    park::Parker,
     queue::{Overflow, Push, STEALABLE},
     queues::{LocalQueue, Queues, Ready},
     sleep::Timers,
@@ -600,15 +602,17 @@ impl<'a> Shift<'a> {
 pub mod tests {
     use super::*;
     use crate::iouring::{
-        idle::Searcher,
-        park::tests::notifications,
-        queue::CAPACITY,
-        queues::HALF,
-        task::{
-            Task,
-            tests::{queue, refs, task_of},
+        engine::park::tests::notifications,
+        sched::{
+            idle::Searcher,
+            queue::CAPACITY,
+            queues::HALF,
+            task::{
+                Task,
+                tests::{queue, refs, task_of},
+            },
+            tasks::Tasks,
         },
-        tasks::Tasks,
     };
     use commonware_utils::sync::Mutex;
     use std::{

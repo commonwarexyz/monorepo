@@ -70,7 +70,7 @@
 //! can send it to the global queue, and another worker can steal it.
 
 use super::{
-    deferred::Panics,
+    super::engine::deferred::Panics,
     local::Local,
     pool::{Origin, Pool},
     sync::UnsafeCell,
@@ -1076,7 +1076,7 @@ unsafe fn waker_drop(ptr: *const ()) {
 pub mod tests {
     use super::*;
     use crate::{
-        iouring::{
+        iouring::sched::{
             queue::Push,
             queues::{LocalQueue, Ready},
         },
@@ -2004,13 +2004,15 @@ mod loom_tests {
         tests::queue,
     };
     use crate::iouring::{
-        idle::{
-            Park, Searcher,
-            tests::{WakePoint, on_wake_point},
+        engine::park::Parker,
+        sched::{
+            idle::{
+                Park, Searcher,
+                tests::{WakePoint, on_wake_point},
+            },
+            queue::{CAPACITY, STEALABLE},
+            queues::Ready,
         },
-        park::Parker,
-        queue::{CAPACITY, STEALABLE},
-        queues::Ready,
     };
     use loom::{
         sync::{

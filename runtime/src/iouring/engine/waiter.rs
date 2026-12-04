@@ -15,9 +15,9 @@
 //! to [`Deferred`]. The worker invokes callbacks after releasing its local borrow.
 
 use super::{
+    super::slab::{Id, Slab},
     deferred::Deferred,
     request::{Request, RequestOutput, WaiterState},
-    slab::{Id, Slab},
     sys::SqueueEntry,
 };
 use crate::Error;
@@ -460,7 +460,7 @@ impl Waiters {
     /// buffers and scratch memory referenced by the SQE until its operation
     /// CQE, including after cancellation is requested.
     /// Panics if the ID is not pending, is cancelled, or already has an SQE in flight.
-    pub fn stage(&mut self, id: WaiterId) -> SqueueEntry {
+    pub(super) fn stage(&mut self, id: WaiterId) -> SqueueEntry {
         let waiter = self.get_mut(id).expect("stage called for untracked waiter");
         assert!(
             !waiter.in_flight,
@@ -555,7 +555,7 @@ pub mod tests {
     use crate::{
         IoBuf, IoBufMut, IoBufs,
         iouring::{
-            request::{
+            engine::request::{
                 Cache, ConnectRequest, PollRequest, ReadAtRequest, RecvRequest, ResizeRequest,
                 SendRequest, SyncRequest, WriteAtRequest, WriteAtState,
             },

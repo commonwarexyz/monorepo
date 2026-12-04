@@ -36,8 +36,8 @@
 //!
 //! The wheel holds no payload. Its owner keys slots by a stable index of its
 //! own, such as a slab index, and keeps the state behind them. Each worker's
-//! sleep timers ([`super::sleep::Timers`], 1024 ns ticks) and each
-//! driver's request deadlines ([`super::deadlines::Deadlines`], 2^20 ns ticks)
+//! sleep timers ([`super::sched::sleep::Timers`], 1024 ns ticks) and each
+//! driver's request deadlines (private to the [driver](super::engine::driver), 2^20 ns ticks)
 //! own an instance. Each owner counts nanoseconds from an origin [`Instant`],
 //! at which its wheel's base starts, and converts with [`InstantExt`]. An
 //! instant before that origin counts as zero, so a deadline there is due at

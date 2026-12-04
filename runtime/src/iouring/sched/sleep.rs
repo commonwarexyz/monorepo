@@ -118,7 +118,7 @@
 //! on that thread, while the worker there drives it. An ending on that thread
 //! precedes every later poll there. An ending on any other thread wakes the
 //! root with a message, sent after the advance under the lock of its worker's
-//! [mailbox](super::mailbox). The root's thread takes the message under the
+//! [mailbox](super::super::engine::mailbox). The root's thread takes the message under the
 //! same lock before it polls the root for that wake. A matching poll that
 //! follows the take observes the advance. One that precedes the take is
 //! followed by that root poll, whether the root or another future on its
@@ -158,7 +158,7 @@
 //! A pass that leaves due registrations behind keeps the published bound at
 //! or below its time, so the worker serves again before it parks, and a pool
 //! worker serves again after a short slice of task polls rather than a full
-//! batch, once its run queue has room (see [`super::runtime`]). Refiles wake
+//! batch, once its run queue has room (see [`super::super::runtime`]). Refiles wake
 //! nothing, so the room in the run queue caps only fires, and a pass whose
 //! fires are capped still refiles from its whole budget.
 //!
@@ -243,11 +243,13 @@
 //! output.
 
 use super::{
-    deferred::Deferred,
+    super::{
+        engine::deferred::Deferred,
+        slab::{Id, Slab},
+        wheel::{BUDGET, InstantExt as _, MAX_TIMEOUT, Wheel},
+    },
     local::{Local, RootWaker},
-    slab::{Id, Slab},
     task::Task,
-    wheel::{BUDGET, InstantExt as _, MAX_TIMEOUT, Wheel},
 };
 use crossbeam_utils::CachePadded;
 use std::{
@@ -2653,12 +2655,11 @@ pub mod tests {
 mod loom_tests {
     use super::*;
     use crate::iouring::{
-        mailbox::{Mailbox, Message},
-        park::Parker,
-        pool::Pool,
-        queues::Ready,
-        task::AfterPoll,
-        tasks::Tasks,
+        engine::{
+            mailbox::{Mailbox, Message},
+            park::Parker,
+        },
+        sched::{pool::Pool, queues::Ready, task::AfterPoll, tasks::Tasks},
     };
     use loom::{
         sync::atomic::{AtomicBool, AtomicUsize},
