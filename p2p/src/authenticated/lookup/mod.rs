@@ -1,7 +1,7 @@
 //! Communicate with a fixed set of authenticated peers with known addresses.
 //!
 //! `lookup` provides multiplexed communication between fully-connected peers
-//! identified by a developer-specified cryptographic identity (i.e. BLS, ed25519, etc.).
+//! identified by a developer-specified name, usually a public key (i.e. BLS, ed25519, etc.).
 //! Unlike `discovery`, peers in `lookup` don't use a discovery mechanism to find each other;
 //! each peer's address is supplied by the application layer.
 //!
@@ -16,7 +16,21 @@
 //!
 //! [`Config`] and [`Network`] are generic over [`commonware_stream::Upgrader`], which
 //! authenticates peers and supplies their message streams. The upgrader defines the
-//! public key type and supplies the local identity.
+//! type that names a peer and supplies the local identity.
+//!
+//! A name is how the application addresses a peer, what a peer set maps to an address and a
+//! suite, and what a dialer claims before it authenticates:
+//!
+//! ```text
+//!   name --(tracked peer sets)--> address, suites --(upgrader)--> authenticated connection
+//! ```
+//!
+//! `lookup` only compares, orders, and encodes a name, so any fixed-size byte string
+//! ([`Array`](commonware_utils::Array)) can be one. With
+//! [`SakeCups`](commonware_stream::SakeCups) the name is the peer's public key and the suite only
+//! selects versions. An upgrader whose suite carries the key can keep a peer's name while its key
+//! changes. The peer sets are then the only source of the key for a name, so every peer must
+//! register the same one. Peers that register different keys for a name fail to connect.
 //!
 //! ## Discovery
 //!
@@ -36,6 +50,24 @@
 //!   peers' addresses in-place without creating a new peer set. Use this when only peer IPs change but
 //!   the peer set composition stays the same. Peers not in the directory (or unchanged) are silently skipped (so the application doesn't
 //!   need to remember what their last submitted peer set was).
+//!
+//! An upgrader with more than one way to connect names a
+//! [`Suite`](commonware_stream::Upgrader::Suite) for each peer. [`Oracle::track_suites`]
+//! registers it with the peer's address, so two peers agree on how to connect without negotiating:
+//!
+//! ```text
+//!   dialer                                   listener
+//!     | suite = latest set[listener]            |
+//!     |-- claimed identity ------------------->| suites = tracked sets[claimed identity]
+//!     |<------- handshake under the suite ---->| finds the suite the dialer used
+//! ```
+//!
+//! A peer set keeps the suite it registers for a peer until the set is evicted. A peer is dialed
+//! under the suite of the latest set that names it and accepted under the suite of any tracked
+//! set, so two peers that register a new suite at different times stay connected. A connection
+//! closes once no tracked set registers its suite, and the peers reconnect under the latest.
+//! Addresses registered through [`AddressableManager::track`](crate::AddressableManager::track)
+//! carry the default suite.
 //!
 //! Secondary peers remain visible in [`PeerSetUpdate`](crate::PeerSetUpdate)
 //! notifications, are accepted for inbound connections, and may receive
@@ -214,6 +246,7 @@ mod network;
 mod types;
 
 pub use crate::authenticated::{
+    Suite,
     channels::{Error, Receiver, Sender},
     max_size,
 };
@@ -253,6 +286,7 @@ mod tests {
         hostname,
         ordered::{Map, Set},
         sync::Mutex,
+        vec::NonEmptyVec,
     };
     use rand_core::{CryptoRng, Rng};
     use std::{
@@ -1567,7 +1601,7 @@ mod tests {
             // Track senders/receivers/oracles/handles across restarts
             let mut senders: Vec<Option<channels::Sender<_, _>>> = (0..n).map(|_| None).collect();
             let mut receivers: Vec<Option<channels::Receiver<_>>> = (0..n).map(|_| None).collect();
-            let mut oracles: Vec<Option<Oracle<_>>> = (0..n).map(|_| None).collect();
+            let mut oracles: Vec<Option<Oracle<_, _>>> = (0..n).map(|_| None).collect();
             let mut handles: Vec<Option<commonware_runtime::Handle<()>>> =
                 (0..n).map(|_| None).collect();
 
@@ -1788,7 +1822,7 @@ mod tests {
             // Track senders/receivers/oracles/handles across restarts
             let mut senders: Vec<Option<channels::Sender<_, _>>> = (0..n).map(|_| None).collect();
             let mut receivers: Vec<Option<channels::Receiver<_>>> = (0..n).map(|_| None).collect();
-            let mut oracles: Vec<Option<Oracle<_>>> = (0..n).map(|_| None).collect();
+            let mut oracles: Vec<Option<Oracle<_, _>>> = (0..n).map(|_| None).collect();
             let mut handles: Vec<Option<commonware_runtime::Handle<()>>> =
                 (0..n).map(|_| None).collect();
 
@@ -2351,6 +2385,7 @@ mod tests {
         const MAX_SIZE: u32 = MAX_SIZE;
 
         type PublicKey = ed25519::PublicKey;
+        type Suite = ();
         type Error = TestHandshakeError;
         type Sender<I: Stream, O: Sink> =
             TestSender<<SakeCups<ed25519::PrivateKey, ChaCha20Poly1305> as Upgrader>::Sender<I, O>>;
@@ -2368,6 +2403,7 @@ mod tests {
             namespace: &[u8],
             max_message_size: u32,
             expected_peer: ed25519::PublicKey,
+            _suite: Self::Suite,
             stream: I,
             sink: O,
         ) -> Result<(Self::Sender<I, O>, Self::Receiver<I, O>), Self::Error>
@@ -2404,6 +2440,7 @@ mod tests {
                 namespace,
                 max_message_size,
                 transport_peer,
+                (None, None),
                 stream,
                 sink,
             )
@@ -2423,13 +2460,21 @@ mod tests {
             bouncer: B,
             stream: I,
             sink: O,
-        ) -> Result<(ed25519::PublicKey, Self::Sender<I, O>, Self::Receiver<I, O>), Self::Error>
+        ) -> Result<
+            (
+                ed25519::PublicKey,
+                Self::Suite,
+                Self::Sender<I, O>,
+                Self::Receiver<I, O>,
+            ),
+            Self::Error,
+        >
         where
             C: Clock + CryptoRng,
             I: Stream,
             O: Sink,
             B: FnOnce(ed25519::PublicKey) -> F + Send,
-            F: Future<Output = bool> + Send,
+            F: Future<Output = Option<NonEmptyVec<Self::Suite>>> + Send,
         {
             assert!(
                 max_message_size <= Self::MAX_SIZE,
@@ -2437,7 +2482,7 @@ mod tests {
             );
             self.observations.listens.fetch_add(1, Ordering::Relaxed);
             let handshake = self.clone();
-            let (transport_peer, sender, receiver) = Cups::<_, ChaCha20Poly1305>::new(
+            let (transport_peer, _, sender, receiver) = Cups::<_, ChaCha20Poly1305>::new(
                 Sake {
                     signer: self.transport_signer.clone(),
                     kem: sake::X25519,
@@ -2452,13 +2497,10 @@ mod tests {
                 namespace,
                 max_message_size,
                 move |transport_peer| async move {
-                    let Some(application_peer) =
-                        handshake.transport_to_application.get(&transport_peer)
-                    else {
-                        return false;
-                    };
+                    let application_peer =
+                        handshake.transport_to_application.get(&transport_peer)?;
                     let acceptable = bouncer(application_peer.clone()).await;
-                    if !acceptable
+                    if acceptable.is_none()
                         || handshake
                             .observations
                             .reject_inbound
@@ -2468,9 +2510,13 @@ mod tests {
                             .observations
                             .rejections
                             .fetch_add(1, Ordering::Relaxed);
-                        return false;
+                        return None;
                     }
-                    handshake.authenticate().await.is_ok()
+                    handshake
+                        .authenticate()
+                        .await
+                        .ok()
+                        .map(|()| NonEmptyVec::new((None, None)))
                 },
                 stream,
                 sink,
@@ -2486,6 +2532,7 @@ mod tests {
 
             Ok((
                 application_peer,
+                (),
                 TestSender { inner: sender },
                 TestReceiver { inner: receiver },
             ))

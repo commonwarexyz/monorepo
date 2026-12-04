@@ -8,6 +8,7 @@ use commonware_stream::{
     sake::{self, Sake, X25519},
     utils::Timeout,
 };
+use commonware_utils::non_empty_vec;
 use futures::executor::block_on;
 use libfuzzer_sys::fuzz_target;
 use std::{cell::RefCell, time::Duration};
@@ -71,7 +72,7 @@ fn connect(sake: sake::Version, cups: cups::Version) -> TransportPair {
                     context,
                     NAMESPACE,
                     MAX_MESSAGE_SIZE,
-                    |_| async { true },
+                    |_| async { Some(non_empty_vec![(None, None)]) },
                     listener_stream,
                     listener_sink,
                 )
@@ -84,13 +85,14 @@ fn connect(sake: sake::Version, cups: cups::Version) -> TransportPair {
                 NAMESPACE,
                 MAX_MESSAGE_SIZE,
                 listener_signer.public_key(),
+                (None, None),
                 dialer_stream,
                 dialer_sink,
             )
             .await
             .unwrap();
 
-        let (listener_peer, _, listener_receiver) = listener_handle.await.unwrap().unwrap();
+        let (listener_peer, _, _, listener_receiver) = listener_handle.await.unwrap().unwrap();
         assert_eq!(listener_peer, dialer_signer.public_key());
 
         TransportPair {

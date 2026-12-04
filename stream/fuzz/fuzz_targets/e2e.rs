@@ -14,6 +14,7 @@ use commonware_stream::{
         codec::{Error, recv_frame, send_frame},
     },
 };
+use commonware_utils::non_empty_vec;
 use futures::future::{Either, select};
 use libfuzzer_sys::fuzz_target;
 use std::time::Duration;
@@ -153,6 +154,7 @@ fn fuzz(input: FuzzInput) {
                     NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     listener_signer.public_key(),
+                    (None, None),
                     dialer_stream,
                     dialer_sink,
                 )
@@ -164,7 +166,7 @@ fn fuzz(input: FuzzInput) {
                     context,
                     NAMESPACE,
                     MAX_MESSAGE_SIZE,
-                    |_| async { true },
+                    |_| async { Some(non_empty_vec![(None, None)]) },
                     listener_stream,
                     listener_sink,
                 )
@@ -248,7 +250,7 @@ fn fuzz(input: FuzzInput) {
             return;
         }
         let (mut d_sender, mut d_receiver) = d_res.unwrap();
-        let (_, mut l_sender, mut l_receiver) = l_res.unwrap();
+        let (_, _, mut l_sender, mut l_receiver) = l_res.unwrap();
         let (
             sent_corrupted_data,
             mut adversary_d_stream,

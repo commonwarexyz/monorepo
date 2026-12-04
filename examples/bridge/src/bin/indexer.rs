@@ -36,6 +36,7 @@ use commonware_utils::{
     channel::{mpsc, oneshot},
     ordered::Set,
     union,
+    vec::NonEmptyVec,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -261,14 +262,16 @@ fn main() {
                 continue;
             };
 
-            let (peer, mut sender, mut receiver) = match upgrader
+            let (peer, _, mut sender, mut receiver) = match upgrader
                 .clone()
                 .listen(
                     context.child("listener"),
                     INDEXER_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     |peer| {
-                        let out = validators.position(&peer).is_some();
+                        let out = validators
+                            .position(&peer)
+                            .map(|_| NonEmptyVec::new((None, None)));
                         async move { out }
                     },
                     stream,

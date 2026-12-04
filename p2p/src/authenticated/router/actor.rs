@@ -7,15 +7,14 @@ use crate::{
     authenticated::{channels::Channels, data::EncodedData, relay::Relay},
 };
 use commonware_actor::mailbox;
-use commonware_cryptography::PublicKey;
 use commonware_macros::select_loop;
 use commonware_runtime::{ContextCell, Handle, Metrics, Spawner, spawn_cell};
-use commonware_utils::channel::ring;
+use commonware_utils::{Array, channel::ring};
 use std::collections::BTreeMap;
 use tracing::debug;
 
 /// Router actor that manages peer connections and routing messages.
-pub struct Actor<E: Spawner + Metrics, P: PublicKey> {
+pub struct Actor<E: Spawner + Metrics, P: Array> {
     context: ContextCell<E>,
 
     control: mailbox::UnreliableReceiver<Message<P>>,
@@ -23,7 +22,7 @@ pub struct Actor<E: Spawner + Metrics, P: PublicKey> {
     open_subscriptions: Vec<ring::Sender<Vec<P>>>,
 }
 
-impl<E: Spawner + Metrics, P: PublicKey> Actor<E, P> {
+impl<E: Spawner + Metrics, P: Array> Actor<E, P> {
     /// Returns a new [Actor] and [Mailbox] for sending router messages.
     pub fn new(context: E, cfg: Config) -> (Self, Mailbox<P>) {
         // Create mailbox

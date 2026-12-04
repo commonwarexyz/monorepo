@@ -6,6 +6,7 @@ use commonware_runtime::{Clock, Sink, Stream};
 #[cfg(test)]
 use commonware_stream::SakeCups;
 use commonware_stream::Upgrader;
+use commonware_utils::vec::NonEmptyVec;
 use rand_core::CryptoRng;
 use std::future::Future;
 
@@ -36,12 +37,13 @@ impl<U: Upgrader> Config<U> {
         }
     }
 
-    /// Authenticates an outbound connection to `peer`.
+    /// Authenticates an outbound connection to `peer` under `suite`.
     #[allow(clippy::type_complexity)]
     pub(crate) fn dial<C, I, O>(
         &self,
         context: C,
         peer: U::PublicKey,
+        suite: U::Suite,
         stream: I,
         sink: O,
     ) -> impl Future<Output = Result<(U::Sender<I, O>, U::Receiver<I, O>), U::Error>> + Send
@@ -55,12 +57,13 @@ impl<U: Upgrader> Config<U> {
             &self.namespace,
             self.max_message_size,
             peer,
+            suite,
             stream,
             sink,
         )
     }
 
-    /// Authenticates an inbound connection accepted by `bouncer`.
+    /// Authenticates an inbound connection under one of the suites `bouncer` returns.
     ///
     /// The bouncer may receive an unverified identity claim. Only a successful handshake
     /// authenticates the returned peer.
@@ -71,13 +74,15 @@ impl<U: Upgrader> Config<U> {
         bouncer: B,
         stream: I,
         sink: O,
-    ) -> impl Future<Output = Result<(U::PublicKey, U::Sender<I, O>, U::Receiver<I, O>), U::Error>> + Send
+    ) -> impl Future<
+        Output = Result<(U::PublicKey, U::Suite, U::Sender<I, O>, U::Receiver<I, O>), U::Error>,
+    > + Send
     where
         C: Clock + CryptoRng,
         I: Stream,
         O: Sink,
         B: FnOnce(U::PublicKey) -> F + Send,
-        F: Future<Output = bool> + Send,
+        F: Future<Output = Option<NonEmptyVec<U::Suite>>> + Send,
     {
         self.upgrader.clone().listen(
             context,
@@ -96,6 +101,7 @@ mod tests {
     use commonware_cryptography::{ChaCha20Poly1305, ed25519::PrivateKey};
     use commonware_runtime::{Runner as _, Spawner as _, Supervisor as _, deterministic, mocks};
     use commonware_stream::{cups, cups::Cups, sake, sake::Sake};
+    use commonware_utils::non_empty_vec;
     use std::time::Duration;
 
     const NAMESPACE: &[u8] = b"test_namespace";
@@ -149,7 +155,7 @@ mod tests {
                         context,
                         NAMESPACE,
                         LIMIT,
-                        |_| async { true },
+                        |_| async { Some(non_empty_vec![(None, None)]) },
                         listener_stream,
                         listener_sink,
                     )
@@ -158,11 +164,12 @@ mod tests {
                     .dial(
                         context.child("dialer"),
                         listener_key,
+                        (None, None),
                         dialer_stream,
                         dialer_sink,
                     )
                     .await?;
-                let (_, _, mut receiver) = listen.await??;
+                let (_, _, _, mut receiver) = listen.await??;
 
                 // A message at the forwarded limit reaches the listener.
                 sender.send(vec![0; LIMIT as usize]).await?;
