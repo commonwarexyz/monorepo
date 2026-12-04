@@ -60,9 +60,16 @@ const fn ssh_attach_code_ok(code: Option<i32>) -> bool {
 }
 
 /// Fetch the current machine's public IPv4 address
+///
+/// The request bypasses any HTTP proxy configured in the environment (`HTTPS_PROXY` and friends):
+/// security groups admit this address for SSH, which leaves the machine directly, so the lookup
+/// must see the machine's own address rather than the proxy's.
 pub async fn get_public_ip() -> Result<String, Error> {
+    let client = reqwest::Client::builder().no_proxy().build()?;
     // icanhazip.com is maintained by Cloudflare as of 6/6/2021 (https://major.io/p/a-new-future-for-icanhazip/)
-    let result = reqwest::get("https://ipv4.icanhazip.com")
+    let result = client
+        .get("https://ipv4.icanhazip.com")
+        .send()
         .await?
         .text()
         .await?

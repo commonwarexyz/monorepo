@@ -142,13 +142,18 @@
 //!
 //! 1. Uploads the latest binary and configuration to S3.
 //! 2. For each instance (up to `--concurrency` at a time, default 128):
-//!    a. Stops the `binary` service.
-//!    b. Downloads the updated files from S3 via pre-signed URLs.
-//!    c. Restarts the `binary` service.
-//!    d. Waits for the service to become active before proceeding.
+//!    a. Downloads the updated files from S3 (see [Instance Downloads](#instance-downloads)) next
+//!    to the current ones, so a failed download leaves the instance running.
+//!    b. Stops the `binary` service.
+//!    c. Moves the downloaded files into place.
+//!    d. Restarts the `binary` service.
+//!    e. Waits for the service to become active before proceeding.
 //!
 //! _Use `--concurrency 1` for fully sequential updates that wait for each instance to be healthy
 //! before updating the next._
+//!
+//! Do not run two updates of the same deployment at once: they download to the same staging files
+//! on each instance (`/home/ubuntu/binary.update` and `/home/ubuntu/config.conf.update`).
 //!
 //! ## `aws authorize`
 //!
@@ -261,6 +266,48 @@
 //! Cached packages and images are namespaced by version and platform. Static configs are namespaced
 //! by deployer version to ensure cache invalidation when the deployer is updated.
 //!
+//! ## Instance Downloads
+//!
+//! Instances download everything they install from the bucket. By default, the deployer pre-signs
+//! each object URL with its own credentials (valid for 6 hours) and instances fetch it with `wget`.
+//!
+//! Pre-signed URLs only work when the deployer's local credentials are the ones AWS checks. When
+//! they are not (for example, when an egress proxy re-signs the deployer's AWS requests and the
+//! machine holds only placeholder keys), name an existing IAM instance profile. Every instance
+//! (monitoring and binary) is then launched with that profile, the deployer hands out plain object
+//! URLs, and each instance signs its downloads with its role's temporary credentials, which it
+//! reads from the instance metadata service (IMDSv2, so it works when IMDSv1 is disabled).
+//!
+//! `aws create` takes the profile from the configuration's `instance_profile` or, when that is
+//! unset, from the `COMMONWARE_DEPLOYER_INSTANCE_PROFILE` environment variable, so machines that
+//! need this mode can announce a profile once for every deployment. Dale machines set the
+//! variable. An empty variable counts as unset, and a name that is not a valid IAM instance
+//! profile name (`[A-Za-z0-9+=,.@_-]{1,128}`) fails `aws create`. It logs which profile it uses
+//! and where the name came from, or that instances download through pre-signed URLs.
+//!
+//! This mode needs:
+//!
+//! * An instance profile that already exists and has propagated. EC2 rejects an unknown or
+//!   newly created profile with `InvalidParameterValue`, which fails `aws create`.
+//! * `iam:PassRole` on the profile's role for the identity running the deployer (in addition to
+//!   `ec2:RunInstances`).
+//! * A role that trusts `ec2.amazonaws.com` and allows `s3:GetObject` on
+//!   `arn:aws:s3:::<bucket>/*`, where `<bucket>` is the name in
+//!   `$HOME/.commonware_deployer/bucket` (`commonware-deployer-*`). Add `s3:ListBucket` on the
+//!   bucket if missing objects should be retried as `404` rather than fail as `403`.
+//! * The bucket in `us-east-1`, the region instances sign their requests for. The deployer
+//!   checks this before using the bucket.
+//! * The instance metadata service enabled on the instances (the default; IMDSv1 may be
+//!   disabled) with a hop limit of at least 1.
+//! * A `curl` that signs custom headers such as the session token. This is verified with Ubuntu
+//!   24.04's curl 8.5.0, which the deployer's AMIs ship.
+//!
+//! `aws create` records the profile it used (or that it used none) in the deployment's
+//! `metadata.yaml`, and `aws update` and `aws profile` use that record, so a deployment keeps the
+//! download mode its instances were launched for whatever the configuration or environment say
+//! later. When they name a different profile, those commands warn and use the recorded one.
+//! Deployments created by a deployer that predates the record use pre-signed URLs.
+//!
 //! # Example Configuration
 //!
 //! ```yaml
@@ -299,6 +346,7 @@
 //!   - protocol: tcp
 //!     port: 4545
 //!     cidr: 0.0.0.0/0
+//! # instance_profile: deployer-instance  # Optional: see Instance Downloads.
 //! ```
 
 use serde::{Deserialize, Serialize};
@@ -306,7 +354,10 @@ use std::net::IpAddr;
 
 cfg_if::cfg_if! {
     if #[cfg(feature = "aws")] {
-        use std::path::PathBuf;
+        use std::{
+            fs::File,
+            path::{Path, PathBuf},
+        };
         use thiserror::Error;
 
         /// CPU architecture for EC2 instances
@@ -339,11 +390,32 @@ cfg_if::cfg_if! {
             pub created_at: u64,
             pub regions: Vec<String>,
             pub instance_count: usize,
+            /// Instance profile every instance was launched with, which `update` and `profile`
+            /// use instead of the configuration and environment.
+            ///
+            /// `None` means instances download through pre-signed URLs, including for metadata
+            /// written by deployers that predate the field.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub instance_profile: Option<String>,
+        }
+
+        impl Metadata {
+            /// Reads the metadata `create` wrote to a deployment's directory.
+            fn load(tag_directory: &Path, tag: &str) -> Result<Self, Error> {
+                let path = tag_directory.join(METADATA_FILE_NAME);
+                if !path.exists() {
+                    return Err(Error::MetadataNotFound(tag.to_string()));
+                }
+                let file = File::open(path)?;
+                Ok(serde_yaml::from_reader(file)?)
+            }
         }
 
         mod create;
         pub mod ec2;
         mod images;
+        mod instance_profile;
+        pub use instance_profile::InstanceProfileSource;
         pub mod services;
         pub use create::create;
         mod update;
@@ -377,6 +449,10 @@ cfg_if::cfg_if! {
 
         /// File name for deployment metadata
         const METADATA_FILE_NAME: &str = "metadata.yaml";
+
+        /// Environment variable naming the instance profile `create` uses when the
+        /// configuration sets no `instance_profile` (see Instance Downloads)
+        pub const INSTANCE_PROFILE_ENV: &str = "COMMONWARE_DEPLOYER_INSTANCE_PROFILE";
 
         /// Port on instance where system metrics are exposed
         const SYSTEM_PORT: u16 = 9100;
@@ -431,8 +507,10 @@ cfg_if::cfg_if! {
         #[derive(Debug, Clone, Copy)]
         pub enum S3Operation {
             CreateBucket,
+            HeadBucket,
             DeleteBucket,
             HeadObject,
+            PutObject,
             ListObjects,
             DeleteObjects,
         }
@@ -459,8 +537,10 @@ cfg_if::cfg_if! {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 match self {
                     Self::CreateBucket => write!(f, "CreateBucket"),
+                    Self::HeadBucket => write!(f, "HeadBucket"),
                     Self::DeleteBucket => write!(f, "DeleteBucket"),
                     Self::HeadObject => write!(f, "HeadObject"),
+                    Self::PutObject => write!(f, "PutObject"),
                     Self::ListObjects => write!(f, "ListObjects"),
                     Self::DeleteObjects => write!(f, "DeleteObjects"),
                 }
@@ -490,6 +570,14 @@ cfg_if::cfg_if! {
                 bucket: String,
                 reason: BucketForbiddenReason,
             },
+            #[error(
+                "S3 bucket '{bucket}' is in {bucket_region}, but instance profile downloads are signed for {client_region}"
+            )]
+            BucketRegionMismatch {
+                bucket: String,
+                bucket_region: String,
+                client_region: String,
+            },
             #[error("IO error: {0}")]
             Io(#[from] std::io::Error),
             #[error("YAML error: {0}")]
@@ -500,6 +588,11 @@ cfg_if::cfg_if! {
             InvalidTag(String),
             #[error("invalid instance name (must match [A-Za-z0-9_-]+ and not be `monitoring`): {0}")]
             InvalidInstanceName(String),
+            #[error("invalid instance profile name from {origin} (must match [A-Za-z0-9+=,.@_-]{{1,128}}): {name:?}")]
+            InvalidInstanceProfile {
+                name: String,
+                origin: InstanceProfileSource,
+            },
             #[error("invalid storage class for {target}: {storage_class}")]
             InvalidStorageClass {
                 target: String,
@@ -775,11 +868,27 @@ pub struct Config {
 
     /// Ports open on all instances
     pub ports: Vec<PortConfig>,
+
+    /// Name of an existing IAM instance profile to launch every instance with.
+    ///
+    /// When set, instances download artifacts from the deployer's S3 bucket with the credentials
+    /// of the profile's role (read from IMDSv2) and the deployer pre-signs no URLs. When unset,
+    /// `create` uses the `COMMONWARE_DEPLOYER_INSTANCE_PROFILE` environment variable if it is set
+    /// and non-empty (Dale machines set it), and otherwise launches instances without an IAM role
+    /// that download through URLs pre-signed by the deployer. The name must match
+    /// `[A-Za-z0-9+=,.@_-]{1,128}`.
+    ///
+    /// Only `create` reads this field: it records the profile it used in the deployment's
+    /// metadata, which `update` and `profile` follow instead (warning when this field names a
+    /// different profile). See the module documentation's Instance Downloads section for the IAM
+    /// permissions this mode requires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_profile: Option<String>,
 }
 
 #[cfg(test)]
 mod tests {
-    use super::BandwidthWeighting;
+    use super::{BandwidthWeighting, Config};
 
     #[test]
     fn bandwidth_weighting_uses_aws_names_and_defaults_when_absent() {
@@ -805,5 +914,36 @@ mod tests {
             bandwidth_weighting: BandwidthWeighting::Default,
         };
         assert_eq!(serde_yaml::to_string(&holder).unwrap().trim(), "{}");
+    }
+
+    #[test]
+    fn instance_profile_is_optional() {
+        const CONFIG: &str = r#"
+tag: tag
+monitoring:
+  instance_type: t4g.small
+  storage_size: 10
+  storage_class: gp3
+  dashboard: dashboard.json
+instances: []
+ports: []
+"#;
+
+        // Existing configs omit the field, and writing them back does not add it.
+        let config: Config = serde_yaml::from_str(CONFIG).unwrap();
+        assert_eq!(config.instance_profile, None);
+        assert!(
+            !serde_yaml::to_string(&config)
+                .unwrap()
+                .contains("instance_profile")
+        );
+
+        let config: Config =
+            serde_yaml::from_str(&format!("{CONFIG}instance_profile: deployer-instance\n"))
+                .unwrap();
+        assert_eq!(
+            config.instance_profile.as_deref(),
+            Some("deployer-instance")
+        );
     }
 }
