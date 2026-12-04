@@ -1602,7 +1602,7 @@ pub mod tests {
 
     /// Mark `ring` as having `dropped` completions, as a kernel that dropped
     /// one does through its mapped counter.
-    pub fn set_dropped_completions(ring: &mut IoUring, dropped: bool) {
+    pub fn set_dropped_completions(ring: &IoUring, dropped: bool) {
         ring.cq
             .kdropped
             .store(u32::from(dropped), Ordering::Relaxed);

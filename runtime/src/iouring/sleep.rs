@@ -1386,7 +1386,7 @@ impl Future for Sleep {
 
                 // Only a running worker registers the sleep.
                 let owner = match Local::current() {
-                    Some(owner) if !owner.borrow().closing => owner,
+                    Some(owner) if !owner.borrow().is_closing() => owner,
                     owner => {
                         // Without one, only a deadline that has passed completes.
                         assert!(
@@ -1579,7 +1579,7 @@ pub mod tests {
     pub fn turn() -> Option<Instant> {
         let local = Local::current()?;
         let mut local = local.borrow_mut();
-        Some(local.clock.current())
+        Some(local.clock_mut().current())
     }
 
     /// Counts wakes.
@@ -2278,7 +2278,7 @@ pub mod tests {
             // Two sleeps register on this worker, the earlier one first, with
             // a waker that checks that its callbacks run outside the timers'
             // lock and the worker borrow.
-            let timers = Local::current().unwrap().borrow().timers.shared().clone();
+            let timers = Local::current().unwrap().borrow().timers().shared().clone();
             let (checks, wakers) = LockCheck::wakers(&timers, [None, None]);
             let mut early = Sleep::new(Duration::from_secs(60));
             pend(&mut early, &wakers[0]);
@@ -2290,7 +2290,7 @@ pub mod tests {
             // time.
             let firing = Wheel::<RESOLUTION>::rounded(registration(&early).deadline);
 
-            assert!(Local::current().unwrap().borrow().timers.next() <= firing);
+            assert!(Local::current().unwrap().borrow().timers().next() <= firing);
 
             // A poll with another waker stores it, and leaves the displaced
             // one to the worker's next callback batch. A drop on the worker
@@ -2325,7 +2325,7 @@ pub mod tests {
                 .spawn(|_| async {
                     // Three sleeps register on this worker with clones of one
                     // counting waker.
-                    let timers = Local::current().unwrap().borrow().timers.shared().clone();
+                    let timers = Local::current().unwrap().borrow().timers().shared().clone();
                     let (count, waker) = counter();
                     let mut sleeps: Vec<_> = (0..3)
                         .map(|_| Sleep::new(Duration::from_millis(5)))
@@ -2430,7 +2430,7 @@ pub mod tests {
             let origin = context.child("origin").dedicated().spawn({
                 let waker = waker.clone();
                 move |_| async move {
-                    let timers = Local::current().unwrap().borrow().timers.shared().clone();
+                    let timers = Local::current().unwrap().borrow().timers().shared().clone();
                     let mut sleep = Sleep::new(Duration::from_secs(3600));
                     pend(&mut sleep, &waker);
                     let id = registration(&sleep).id;
@@ -2510,7 +2510,7 @@ pub mod tests {
         fn wake(self: Arc<Self>) {
             // An open worker would register this sleep without reading the
             // clock, since it has taken no service time since its creation.
-            let closing = Local::current().is_some_and(|local| local.borrow().closing);
+            let closing = Local::current().is_some_and(|local| local.borrow().is_closing());
             let mut cx = Context::from_waker(Waker::noop());
             let mut sleep = Sleep::new(UNCHECKED_SLEEP);
             thread::sleep(UNCHECKED_SLEEP);

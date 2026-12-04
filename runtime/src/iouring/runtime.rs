@@ -204,11 +204,12 @@ use super::{
     park::Parker,
     pool::{Pick, Pool, Shift},
     queues::Ready,
+    request::Request,
     sleep::{ServiceClock, Sleep, Sleeper, Timers, WorkerTimers},
     spinner::{Config as SpinnerConfig, Spinner},
     task::{AfterPoll, RootWaker, Runnable, Task},
     tasks::Tasks,
-    waiter::WaiterId,
+    waiter::{Observation, Observer, WaiterId},
     wheel::MAX_TIMEOUT,
 };
 #[cfg(feature = "external")]
@@ -1130,23 +1131,23 @@ pub struct Local {
     seat: Option<Seat>,
     /// The io_uring ring's owner, taken only after kernel retirement so it can
     /// be dropped unborrowed.
-    pub driver: Option<Driver>,
+    driver: Option<Driver>,
     /// This worker's end of its sleep timers: the timers, their cached bound,
     /// the registrations of sleeps dropped here, and the rescue pacing.
-    pub timers: WorkerTimers,
+    timers: WorkerTimers,
     /// Reject new registration and send wakes to the global queue, while
     /// allowing idempotent cancellation.
-    pub closing: bool,
+    closing: bool,
     /// This worker's service time and whether an idle wait left it stale (see
     /// [`super::sleep`]).
-    pub clock: ServiceClock,
+    clock: ServiceClock,
     /// Root wake flag, set by local wakes or applied mailbox messages and
     /// taken before each root poll so a wake during the poll is kept.
-    pub root_ready: bool,
+    root_ready: bool,
     /// Strong mailbox ownership retained through kernel retirement.
-    pub mailbox: Arc<Mailbox>,
+    mailbox: Arc<Mailbox>,
     /// Callbacks and retired owners collected while Local is borrowed.
-    pub deferred: Deferred,
+    deferred: Deferred,
     /// Runner configuration, metrics, and shared adapters.
     shared: Arc<Shared>,
     /// This worker's contribution currently included in the aggregate gauge.
@@ -1302,14 +1303,70 @@ impl Local {
             .ready
     }
 
+    /// Whether this worker is closing. A closing worker rejects new
+    /// registration and sends wakes to the global queue, while allowing
+    /// idempotent cancellation.
+    #[inline]
+    pub const fn is_closing(&self) -> bool {
+        self.closing
+    }
+
+    /// This worker's mailbox, which it owns through kernel retirement.
+    #[inline]
+    pub const fn mailbox(&self) -> &Arc<Mailbox> {
+        &self.mailbox
+    }
+
+    /// Record a local wake of the root, which the next turn polls. A closing
+    /// worker polls its root no more and ignores the wake.
+    #[inline]
+    pub const fn wake_root(&mut self) {
+        if !self.closing {
+            self.root_ready = true;
+        }
+    }
+
+    /// Hand `request` to this worker's driver, observed by `observer`, at
+    /// the current service time, and return its waiter ID. The driver takes
+    /// ownership even when the SQ is full. The worker must not be closing.
+    #[inline]
+    pub fn admit(&mut self, request: Request, observer: Observer) -> WaiterId {
+        let Self {
+            driver,
+            deferred,
+            clock,
+            ..
+        } = self;
+        driver
+            .as_mut()
+            .unwrap()
+            .admit(request, observer, clock.now(), deferred)
+    }
+
+    /// Consume the retained result of the operation `id`, or check whether
+    /// its observer needs `waker` installed in place of its own.
+    #[inline]
+    pub fn observe(&mut self, id: WaiterId, waker: &Waker) -> Observation {
+        self.driver.as_mut().unwrap().observe(id, waker)
+    }
+
+    /// Install `waker`, cloned outside any borrow of the worker, as the
+    /// observer of the operation `id`, and destroy the waker it displaces in
+    /// the next callback batch.
+    #[inline]
+    pub fn install_waker(&mut self, id: WaiterId, waker: Waker) {
+        let displaced = self.driver.as_mut().unwrap().set_waker(id, waker);
+        self.deferred.extend_drops(displaced);
+    }
+
     /// Release an operation on its worker, directly or through its mailbox.
     ///
     /// A worker whose mailbox is closed or gone has already taken responsibility
     /// for cleanup.
-    pub fn cancel(mailbox: &Weak<Mailbox>, id: WaiterId) {
+    pub fn release(mailbox: &Weak<Mailbox>, id: WaiterId) {
         if let Some(local) = Self::owner(mailbox) {
             // Owner-local drops also reach this path after the mailbox has closed.
-            local.borrow_mut().release(id);
+            local.borrow_mut().orphan(id);
             return;
         }
 
@@ -1320,7 +1377,7 @@ impl Local {
     }
 
     /// Detach observation without running callbacks under the local borrow.
-    fn release(&mut self, id: WaiterId) {
+    fn orphan(&mut self, id: WaiterId) {
         self.driver.as_mut().unwrap().orphan(id, &mut self.deferred);
     }
 
@@ -1409,6 +1466,211 @@ impl Local {
         self.timers.refresh();
         self.next_deadline()
     }
+
+    /// Service the io_uring ring and timers using one time sample, collecting
+    /// callbacks, then update the pending-operations gauge. Timer service
+    /// first removes the registrations of sleeps dropped or completed early on
+    /// this worker since the last pass, then expires due ones. A pool worker
+    /// that is not closing also expires its peers' overdue timers, at most
+    /// once per [`RESCUE_INTERVAL`](super::sleep::RESCUE_INTERVAL).
+    pub fn service(&mut self, defer_kernel_service: bool) -> Service {
+        // First polls of sleeps compare their deadlines with this time until
+        // the next pass or idle wait.
+        let now = self.clock.sample();
+
+        let Self {
+            seat,
+            driver,
+            timers,
+            closing,
+            deferred,
+            shared,
+            ..
+        } = self;
+        let result = driver
+            .as_mut()
+            .unwrap()
+            .service(now, defer_kernel_service, deferred);
+        let kernel_deferred = result.expect("io_uring driver service failed");
+
+        // A pool worker caps its fires at its run queue's room, clamped to at
+        // least one, and a dedicated worker, which has none, at a full budget.
+        let pass = timers.service(
+            now,
+            || seat.as_ref().map_or(usize::MAX, |seat| seat.ready.room()),
+            deferred,
+        );
+
+        // Both backlog checks are conservative. An early deadline bound or
+        // a stale cancellation ID can keep the flag set.
+        let driver = driver.as_ref().unwrap();
+        let behind = pass.behind || driver.is_behind(now);
+
+        // A peer stalled in a long poll cannot serve its own timers. A closing
+        // worker runs no more tasks, so it leaves them to the others.
+        if let Some(seat) = seat
+            && !*closing
+        {
+            timers.rescue(
+                shared.pool.timers(),
+                seat.index as usize,
+                now,
+                pass.nanos,
+                deferred,
+            );
+        }
+
+        self.update_pending();
+        Service {
+            kernel_deferred,
+            behind,
+        }
+    }
+
+    /// Apply one message from this worker's mailbox.
+    pub fn apply(&mut self, message: Message) {
+        match message {
+            // Taken under the inbox lock, which orders the root's next poll
+            // after the waking thread's writes. Sleeps rely on this (see
+            // `RootWaker::is_current`).
+            Message::WakeRoot => self.root_ready = true,
+            Message::Forward(id, sender) => {
+                let Self {
+                    driver, deferred, ..
+                } = self;
+                driver.as_mut().unwrap().forward(id, sender, deferred);
+            }
+            Message::Cancel(id) => self.orphan(id),
+        }
+    }
+
+    /// Take the root's wake flag before polling the root, so a wake during
+    /// that poll sets it again.
+    #[inline]
+    pub fn take_root_ready(&mut self) -> bool {
+        mem::take(&mut self.root_ready)
+    }
+
+    /// Whether the deferred batch holds callbacks or owners to destroy.
+    #[inline]
+    pub const fn has_deferred(&self) -> bool {
+        !self.deferred.is_empty()
+    }
+
+    /// Exchange the deferred batch for `batch`, an emptied one, so the worker
+    /// can run it outside the borrow while new work collects here.
+    #[inline]
+    pub const fn swap_deferred(&mut self, batch: &mut Deferred) {
+        mem::swap(batch, &mut self.deferred);
+    }
+
+    /// Whether the driver has unfinished requests.
+    #[inline]
+    pub const fn has_requests(&self) -> bool {
+        !self.driver.as_ref().unwrap().is_empty()
+    }
+
+    /// What a turn finds once its messages and callbacks have run.
+    #[inline]
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            ready: self.is_ready() || self.timers.has_dropped(),
+            needs_kernel: self.has_requests(),
+            pending_submissions: self.driver.as_ref().unwrap().has_pending_submissions(),
+        }
+    }
+
+    /// Wait in the io_uring ring for activity or `deadline`, against `seen`,
+    /// the sequence last observed on the word of `parker`, as
+    /// [`Driver::park`] describes. Parking only enters the kernel and invokes
+    /// no user callbacks.
+    pub fn park(
+        &mut self,
+        parker: &Parker,
+        seen: u32,
+        deadline: Option<Instant>,
+    ) -> std::io::Result<bool> {
+        self.driver.as_mut().unwrap().park(parker, seen, deadline)
+    }
+
+    /// Reject new registration from now on.
+    #[inline]
+    pub const fn begin_closing(&mut self) {
+        self.closing = true;
+    }
+
+    /// Detach local and forwarded observers and close the timers, collecting
+    /// the callbacks this produces, then update the pending-operations gauge.
+    /// Admission must be closed, so later I/O handle drops find no
+    /// registration to detach and sleeps registered here release no waker.
+    pub fn close_io(&mut self) {
+        let Self {
+            driver,
+            timers,
+            deferred,
+            ..
+        } = self;
+        driver.as_mut().unwrap().close(deferred);
+
+        // Registrations queued by sleeps dropped here before the worker
+        // began closing leave first, so closure wakes no dropped sleep's
+        // waker. A closing worker removes a dropped sleep's registration
+        // at once, so none queues from now on.
+        timers.close(deferred);
+        self.update_pending();
+    }
+
+    /// Take the driver after kernel retirement, so it can be dropped
+    /// unborrowed. Panics if it still has unfinished requests, since their
+    /// submissions may still reference resources it owns. A request whose
+    /// operation CQE the kernel dropped stays unfinished, so the drain keeps
+    /// entering the ring, that enter fails, and the retirement guard aborts
+    /// the process before this is reached.
+    #[inline]
+    pub fn take_driver(&mut self) -> Option<Driver> {
+        assert!(
+            self.driver.as_ref().is_none_or(Driver::is_empty),
+            "the io_uring driver must retire every request before it is taken"
+        );
+        self.driver.take()
+    }
+
+    /// Take a new service time, which first polls of sleeps compare their
+    /// deadlines with until the next service pass or idle wait.
+    #[inline]
+    pub fn sample_clock(&mut self) {
+        self.clock.sample();
+    }
+
+    /// Mark the service time stale after an idle wait, leaving the clock read
+    /// to a first poll that needs it.
+    #[inline]
+    pub const fn mark_clock_stale(&mut self) {
+        self.clock.mark_stale();
+    }
+}
+
+/// What a service pass reports to its worker.
+pub struct Service {
+    /// Whether kernel service was deferred to an idle wait.
+    pub kernel_deferred: bool,
+    /// Whether the timers' pass was behind (see
+    /// [`Pass::behind`](super::sleep::Pass::behind)), or the driver was (see
+    /// [`Driver::is_behind`]).
+    pub behind: bool,
+}
+
+/// What a turn finds once its messages and callbacks have run, which decides
+/// whether the worker can wait.
+pub struct Snapshot {
+    /// Whether task polling, callbacks, or dropped sleeps awaiting removal
+    /// keep the worker from waiting.
+    pub ready: bool,
+    /// Whether the driver has unfinished requests, which need the io_uring
+    /// wait to advance.
+    pub needs_kernel: bool,
+    /// Whether staging or deadline registration must run before parking.
+    pub pending_submissions: bool,
 }
 
 thread_local! {
@@ -1570,7 +1832,7 @@ impl Worker {
             .expect_err("a startup error must panic")
         })?;
         let mut worker = Self::new(local, parker);
-        let mailbox = worker.local.borrow().mailbox.clone();
+        let mailbox = worker.local.borrow().mailbox().clone();
 
         // Register the background service as an ordinary task before constructing
         // the separately polled root.
@@ -1650,7 +1912,7 @@ impl Worker {
     fn callbacks(&mut self, searcher: Option<&mut Searcher<'_>>) {
         // An empty batch runs no user code, so a searching worker keeps its
         // count rather than hand the search on.
-        if self.local.borrow().deferred.is_empty() {
+        if !self.local.borrow().has_deferred() {
             return;
         }
 
@@ -1662,7 +1924,7 @@ impl Worker {
         }
 
         // Reuse the emptied batch while callbacks collect more work in Local.
-        mem::swap(&mut self.deferred, &mut self.local.borrow_mut().deferred);
+        self.local.borrow_mut().swap_deferred(&mut self.deferred);
         self.deferred.run(&mut self.panics);
     }
 
@@ -1691,11 +1953,11 @@ impl Worker {
                 local.shared.tasks.close();
                 local.shared.pool.close();
             }
-            local.closing = true;
+            local.begin_closing();
             if role.is_pool() {
                 return;
             }
-            local.mailbox.clone()
+            local.mailbox().clone()
         };
         self.close_mailbox(&mailbox);
     }
@@ -1776,7 +2038,7 @@ impl Worker {
             shared.pool.finish();
 
             // No pool task can run from here on, so the mailbox can close.
-            let mailbox = self.local.borrow().mailbox.clone();
+            let mailbox = self.local.borrow().mailbox().clone();
             self.close_mailbox(&mailbox);
         }
 
@@ -1793,23 +2055,7 @@ impl Worker {
         // to detach and sleeps registered here release no waker. Driver service
         // can still produce deferred work, and so can callbacks that drop
         // sleeps registered on other workers' open timers.
-        {
-            let mut local = self.local.borrow_mut();
-            let Local {
-                driver,
-                timers,
-                deferred,
-                ..
-            } = &mut *local;
-            driver.as_mut().unwrap().close(deferred);
-
-            // Registrations queued by sleeps dropped here before the worker
-            // began closing leave first, so closure wakes no dropped sleep's
-            // waker. A closing worker removes a dropped sleep's registration
-            // at once, so none queues from now on.
-            timers.close(deferred);
-            local.update_pending();
-        }
+        self.local.borrow_mut().close_io();
         self.callbacks(None);
 
         // Retained writes, syncs, and resizes still need to finish. Cancelled
@@ -1828,11 +2074,11 @@ impl Worker {
             // A callback can still drop a sleep registered on another worker's
             // open timers, releasing its waker into this batch. Run it before
             // finishing or waiting, since it may be what retained work awaits.
-            if !local.deferred.is_empty() {
+            if local.has_deferred() {
                 continue;
             }
 
-            if local.driver.as_ref().unwrap().is_empty() {
+            if !local.has_requests() {
                 break;
             }
 
@@ -1840,19 +2086,17 @@ impl Worker {
 
             // Parking only enters the kernel and invokes no user callbacks.
             // Keeping the driver in Local preserves the cleanup owner on unwind.
-            let parked = local
-                .driver
-                .as_mut()
-                .unwrap()
-                .park(&self.parker, self.seen_seq, deadline);
+            let parked = local.park(&self.parker, self.seen_seq, deadline);
             drop(local);
             parked.expect("io_uring shutdown wait failed");
         }
 
-        // No SQE can reference request resources now. Driver destruction can
-        // unwind normally, and TLS remains available until that destruction ends.
+        // No SQE can reference request resources now. Taking the driver checks
+        // that while the guard is still armed, so a failed check aborts rather
+        // than unwinding into a second cleanup. Driver destruction can unwind
+        // normally, and TLS remains available until that destruction ends.
+        let driver = self.local.borrow_mut().take_driver();
         mem::forget(retirement);
-        let driver = self.local.borrow_mut().driver.take();
         self.panics.run(|| drop(driver));
         self.finished = true;
         self.scope.take();
@@ -1891,80 +2135,20 @@ impl Worker {
             let Some(message) = self.inbox.pop() else {
                 break;
             };
-            match message {
-                // Taken under the inbox lock, which orders the root's next
-                // poll after the waking thread's writes. Sleeps rely on this
-                // (see `RootWaker::is_current`).
-                Message::WakeRoot => self.local.borrow_mut().root_ready = true,
-                Message::Forward(id, sender) => {
-                    let mut local = self.local.borrow_mut();
-                    let Local {
-                        driver, deferred, ..
-                    } = &mut *local;
-                    driver.as_mut().unwrap().forward(id, sender, deferred);
-                }
-                Message::Cancel(id) => self.local.borrow_mut().release(id),
-            }
+            self.local.borrow_mut().apply(message);
         }
     }
 
-    /// Service the io_uring ring and timers using one time sample, collecting
-    /// callbacks, and return whether kernel service was deferred to an idle
-    /// wait. Timer service first removes the registrations of sleeps dropped
-    /// or completed early on this worker since the last pass, then expires due
-    /// ones. A pool worker that is not closing also expires its peers' overdue
-    /// timers, at most once per [`RESCUE_INTERVAL`](super::sleep::RESCUE_INTERVAL).
+    /// Run a service pass (see [`Local::service`]), record whether it left a
+    /// backlog, and return whether kernel service was deferred to an idle
+    /// wait.
     fn service(&mut self, defer_kernel_service: bool) -> bool {
-        let mut local = self.local.borrow_mut();
-
-        // First polls of sleeps compare their deadlines with this time until
-        // the next pass or idle wait.
-        let now = local.clock.sample();
-
-        let Local {
-            seat,
-            driver,
-            timers,
-            closing,
-            deferred,
-            shared,
-            ..
-        } = &mut *local;
-        let result = driver
-            .as_mut()
-            .unwrap()
-            .service(now, defer_kernel_service, deferred);
-        let outcome = result.expect("io_uring driver service failed");
-
-        // A pool worker caps its fires at its run queue's room, clamped to at
-        // least one, and a dedicated worker, which has none, at a full budget.
-        let pass = timers.service(
-            now,
-            || seat.as_ref().map_or(usize::MAX, |seat| seat.ready.room()),
-            deferred,
-        );
-
-        // Both backlog checks are conservative. An early deadline bound or
-        // a stale cancellation ID can keep the flag set.
-        let driver = driver.as_ref().unwrap();
-        self.backlog = pass.behind || driver.is_behind(now);
-
-        // A peer stalled in a long poll cannot serve its own timers. A closing
-        // worker runs no more tasks, so it leaves them to the others.
-        if let Some(seat) = seat
-            && !*closing
-        {
-            timers.rescue(
-                shared.pool.timers(),
-                seat.index as usize,
-                now,
-                pass.nanos,
-                deferred,
-            );
-        }
-
-        local.update_pending();
-        outcome
+        let Service {
+            kernel_deferred,
+            behind,
+        } = self.local.borrow_mut().service(defer_kernel_service);
+        self.backlog = behind;
+        kernel_deferred
     }
 
     /// Take the next runnable to poll, as `shift` picks it: a share of the
@@ -2042,7 +2226,7 @@ impl Worker {
         let (mailbox, shared, spinner_cfg, role) = {
             let local = self.local.borrow();
             (
-                local.mailbox.clone(),
+                local.mailbox().clone(),
                 local.shared.clone(),
                 local.shared.cfg.idle_spinner.clone(),
                 local.role(),
@@ -2068,7 +2252,7 @@ impl Worker {
         // The first polls precede the first service pass, so sleeps polled in
         // between compare their deadlines with the time of this start, which
         // follows the construction of the root.
-        self.local.borrow_mut().clock.sample();
+        self.local.borrow_mut().sample_clock();
 
         // A sleep polled with the root's waker on this thread may skip its
         // timers' lock, as with a task's waker (see [`super::sleep`]). The
@@ -2128,7 +2312,7 @@ impl Worker {
 
             // The root has no runnable. Its flag also records notifications
             // forwarded from other workers through the mailbox.
-            let poll_root = mem::take(&mut self.local.borrow_mut().root_ready);
+            let poll_root = self.local.borrow_mut().take_root_ready();
 
             if poll_root {
                 // The root can wake work and block waiting for it just as a
@@ -2190,14 +2374,11 @@ impl Worker {
             // the pre-service idle decision alone is not enough to permit parking.
             // They can also drop sleeps registered here, whose removal and
             // released wakers wait for a service pass, which runs first.
-            let (ready, needs_kernel, pending_submissions) = {
-                let local = self.local.borrow();
-                (
-                    local.is_ready() || local.timers.has_dropped(),
-                    !local.driver.as_ref().unwrap().is_empty(),
-                    local.driver.as_ref().unwrap().has_pending_submissions(),
-                )
-            };
+            let Snapshot {
+                ready,
+                needs_kernel,
+                pending_submissions,
+            } = self.local.borrow().snapshot();
 
             // Whether a turn that goes round again owes a catch-up: an idle
             // turn must stage work introduced by its callbacks, and a wake
@@ -2272,11 +2453,10 @@ impl Worker {
             // Unfinished requests need the io_uring wait to run deferred kernel
             // work. A futex wake alone cannot advance their I/O.
             if needs_kernel {
-                let result = self.local.borrow_mut().driver.as_mut().unwrap().park(
-                    &self.parker,
-                    self.seen_seq,
-                    deadline,
-                );
+                let result = self
+                    .local
+                    .borrow_mut()
+                    .park(&self.parker, self.seen_seq, deadline);
 
                 // Withdraw before callbacks so their kicks cannot spend a wake
                 // on this already running worker. A claim's count stays held
@@ -2319,7 +2499,7 @@ impl Worker {
             // sleep created before the wait to be ahead. Marking the service
             // time stale leaves the clock read to such a poll, so a turn that
             // only repolls registered sleeps reads no clock for them.
-            self.local.borrow_mut().clock.mark_stale();
+            self.local.borrow_mut().mark_clock_stale();
         }
     }
 }
