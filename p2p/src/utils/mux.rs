@@ -25,7 +25,9 @@
 //! largest payload through [prefixed] before sizing the network with
 //! [max_message_size](crate::max_message_size).
 
-use crate::{Channel, CheckedSender, LimitedSender, Message, Receiver, Recipients, Sender};
+use crate::{
+    Channel, CheckedSender, LimitedSender, Message, Receiver, Recipients, SendReceipt, Sender,
+};
 use commonware_actor::{Feedback, Unreliable};
 use commonware_codec::{
     Encode, Error as CodecError, ReadExt,
@@ -365,15 +367,15 @@ impl<'a, S: Sender> CheckedGlobalSender<'a, S> {
 impl<'a, S: Sender> CheckedSender for CheckedGlobalSender<'a, S> {
     type PublicKey = S::PublicKey;
 
-    fn recipients(&self) -> Vec<Self::PublicKey> {
-        self.inner.recipients()
-    }
-
-    fn send(self, message: impl Into<IoBufs> + Send, priority: bool) -> Unreliable<Feedback> {
+    fn send_with_receipt(
+        self,
+        message: impl Into<IoBufs> + Send,
+        priority: bool,
+    ) -> SendReceipt<Self::PublicKey> {
         let subchannel = UInt(self.subchannel.expect("subchannel not set"));
         let mut message = message.into();
         message.prepend(subchannel.encode().into());
-        self.inner.send(message, priority)
+        self.inner.send_with_receipt(message, priority)
     }
 }
 
@@ -719,11 +721,11 @@ mod tests {
     impl CheckedSender for UnusedCheckedSender {
         type PublicKey = PublicKey;
 
-        fn recipients(&self) -> Vec<Self::PublicKey> {
-            unreachable!("rate-limited sender should not produce a checked sender");
-        }
-
-        fn send(self, _: impl Into<IoBufs> + Send, _: bool) -> Unreliable<Feedback> {
+        fn send_with_receipt(
+            self,
+            _: impl Into<IoBufs> + Send,
+            _: bool,
+        ) -> SendReceipt<Self::PublicKey> {
             unreachable!("rate-limited sender should not send");
         }
     }
@@ -1004,8 +1006,10 @@ mod tests {
             assert_eq!(subchannel, 1);
             assert_eq!(from, pk1);
             let checked = global_sender2.check(Recipients::One(pk1.clone())).unwrap();
-            assert_eq!(checked.recipients(), vec![pk1]);
-            checked.with_subchannel(subchannel).send(b"TEST", true);
+            let receipt = checked
+                .with_subchannel(subchannel)
+                .send_with_receipt(b"TEST", true);
+            assert_eq!(receipt.recipients(), [pk1]);
 
             // Receive the response with pk1's receiver.
             let (from, bytes) = rx1.recv().await.unwrap();
