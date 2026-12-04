@@ -1,10 +1,8 @@
 # commonware-log-multimmit
 
-[![Crates.io](https://img.shields.io/crates/v/commonware-log-multimmit.svg)](https://crates.io/crates/commonware-log-multimmit)
-
 Commit to a secret log across concurrent producer chains with Multimmit.
 
-This is [commonware-log](https://docs.rs/commonware-log) rebuilt on
+This is [commonware-log](https://github.com/commonwarexyz/monorepo/tree/main/examples/log) rebuilt on
 `commonware_consensus::multimmit`. In Simplex, one leader per view proposes one payload, so the
 log advances one block at a time. In Multimmit, each configured producer owns a chain and appends
 to it without waiting for a turn.
