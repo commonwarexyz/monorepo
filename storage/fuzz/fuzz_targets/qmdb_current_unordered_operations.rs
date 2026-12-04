@@ -1,21 +1,28 @@
 #![no_main]
 
 use arbitrary::{Arbitrary, Unstructured};
+use commonware_codec::{Decode, Encode};
 use commonware_cryptography::{Sha256, sha256::Digest};
 use commonware_parallel::{Sequential, Strategy as _};
 use commonware_runtime::{Runner, Supervisor as _, buffer::paged::CacheRef, deterministic};
 use commonware_storage::{
     journal::{authenticated::Config as MerkleConfig, contiguous::fixed::Config as FConfig},
-    merkle::{Graftable, Location, mmb, mmr},
+    merkle::{Graftable, Location, MAX_PROOF_DIGESTS_PER_ELEMENT, mmb, mmr},
     qmdb::{
         ProofExt as _,
         any::unordered::{Update as UnorderedUpdate, fixed::Operation as UnorderedOperation},
-        current::unordered::fixed::{Config, Db as CurrentDb},
+        current::unordered::{
+            fixed::{Config, Db as CurrentDb},
+            proof::dynamic,
+        },
         value::FixedEncoding,
     },
     translator::TwoCap,
 };
-use commonware_storage_fuzz::floor::{Plan, Recorder};
+use commonware_storage_fuzz::{
+    floor::{Plan, Recorder},
+    round_trip,
+};
 use commonware_utils::{FuzzRng, NZU16, NZU64, NZUsize, sequence::FixedBytes};
 use libfuzzer_sys::fuzz_target;
 use std::{
@@ -27,7 +34,11 @@ type Key = FixedBytes<32>;
 type Value = FixedBytes<32>;
 type RawKey = [u8; 32];
 type RawValue = [u8; 32];
-type Db<F> = CurrentDb<F, deterministic::Context, Key, Value, Sha256, TwoCap, 32, Sequential>;
+type Db<F> =
+    CurrentDb<F, deterministic::Context, Key, Value, Sha256, TwoCap, CHUNK_SIZE, Sequential>;
+
+/// Bytes in a chunk of the database's activity bitmap.
+const CHUNK_SIZE: usize = 32;
 
 #[derive(Arbitrary, Debug, Clone)]
 enum CurrentOperation {
@@ -158,7 +169,7 @@ async fn commit_pending<F: Graftable>(
     db
 }
 
-fn fuzz_family<F: Graftable>(data: &FuzzInput, suffix: &str) {
+fn fuzz_family<F: Graftable + PartialEq>(data: &FuzzInput, suffix: &str) {
     let cfg = deterministic::Config::new().with_rng(FuzzRng::new(data.raw_bytes.clone()));
     let runner = deterministic::Runner::new(cfg);
 
@@ -350,7 +361,7 @@ fn fuzz_family<F: Graftable>(data: &FuzzInput, suffix: &str) {
                 }
 
                 CurrentOperation::OpsRootWitness { other_ops_root } => {
-                    let witness = db.ops_root_witness().clone();
+                    let witness = round_trip(db.ops_root_witness(), &());
                     let ops_root = db.ops_root();
                     let root = db.root();
                     let witness_root = witness.root::<Sha256>(&ops_root);
@@ -654,6 +665,19 @@ fn fuzz_family<F: Graftable>(data: &FuzzInput, suffix: &str) {
                                 .flatten()
                                 .expect("key should exist in committed state");
                             assert_eq!(value, Value::new(expected));
+                            // A client that learns the chunk size at run time decodes the
+                            // dynamic form of the same bytes.
+                            let encoded = proof.encode();
+                            let proof = dynamic::KeyValueProof::<F, Digest>::decode_cfg(
+                                encoded.clone(),
+                                &(CHUNK_SIZE, MAX_PROOF_DIGESTS_PER_ELEMENT),
+                            )
+                            .expect("an encoded key value proof should decode");
+                            assert_eq!(
+                                proof.encode(),
+                                encoded,
+                                "a decoded key value proof should encode to the same bytes",
+                            );
                             let operation: UnorderedOperation<F, Key, Value> =
                                 UnorderedOperation::Update(UnorderedUpdate(
                                     k.clone(),

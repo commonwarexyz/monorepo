@@ -13,6 +13,7 @@ use commonware_storage::{
     },
     translator::TwoCap,
 };
+use commonware_storage_fuzz::round_trip;
 use commonware_utils::{FuzzRng, NZU16, NZU64, NZUsize, non_empty_range, sequence::FixedBytes};
 use libfuzzer_sys::fuzz_target;
 use std::{num::NonZeroU16, sync::Arc};
@@ -238,10 +239,14 @@ fn fuzz_family<F: MerkleFamily>(input: &mut FuzzInput, test_name: &str) {
                         .await
                         .expect("commit should not fail");
                     let db = db.commit().await.expect("Commit should not fail");
-                    let target = sync::Target {
-                        root: db.root(),
-                        range: non_empty_range!(db.sync_boundary(), db.bounds().end),
-                    };
+                    // The client syncs to the target as a peer decodes it.
+                    let target = round_trip(
+                        &sync::Target {
+                            root: db.root(),
+                            range: non_empty_range!(db.sync_boundary(), db.bounds().end),
+                        },
+                        &(),
+                    );
 
                     let wrapped_src = Arc::new(db);
                     let _result = test_sync(

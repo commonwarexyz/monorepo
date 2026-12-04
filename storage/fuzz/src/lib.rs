@@ -2,6 +2,7 @@
 //! storage fuzz targets.
 
 use arbitrary::Unstructured;
+use commonware_codec::{Decode, Encode};
 use commonware_runtime::{
     deterministic::{self, PartialWriteMode},
     mocks::PendingSyncs,
@@ -57,6 +58,17 @@ pub fn assert_ordered_neighbors<K: Ord + Debug>(
     }
     assert_eq!(prev, expected_prev, "incorrect predecessor for {query:?}");
     assert_eq!(next, expected_next, "incorrect successor for {query:?}");
+}
+
+/// Decode `value`'s encoding with `cfg`, as a peer that receives it would, and check that it
+/// decodes to `value`. Returns the decoded copy so a caller can go on with it.
+pub fn round_trip<T: Encode + Decode + PartialEq + Debug>(value: &T, cfg: &T::Cfg) -> T {
+    let decoded = T::decode_cfg(value.encode(), cfg).expect("an encoded value should decode");
+    assert_eq!(
+        &decoded, value,
+        "a decoded value should equal the encoded one"
+    );
+    decoded
 }
 
 /// Complete the oldest parked durability completion, if any.
