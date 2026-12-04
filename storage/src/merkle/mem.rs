@@ -1321,9 +1321,10 @@ mod tests {
         assert_eq!(plain_root(&mem, &hasher), plain_root(&reference, &hasher));
     }
 
-    /// A descendant merkleized while a committed ancestor's batch is still reachable must keep
-    /// that ancestor's record, so it also applies to a structure at the chain's fork state.
-    fn apply_batch_retains_reachable_committed_ancestor<F: Family>() {
+    /// A descendant merkleized after its base committed an ancestor must leave out that
+    /// ancestor's record even while the ancestor's batch is alive. It applies to the base, and a
+    /// structure at the chain's fork state rejects it.
+    fn merkleize_leaves_out_live_committed_ancestor<F: Family>() {
         let hasher: H = Standard::new(ForwardFold);
         let mut mem = Mem::<F, D>::new();
 
@@ -1331,12 +1332,30 @@ mod tests {
         let b = a.new_batch().add(&hasher, b"b").merkleize(&mem, &hasher);
         mem.apply_batch(&a).unwrap();
         let c = b.new_batch().add(&hasher, b"c").merkleize(&mem, &hasher);
-        assert_eq!(c.ancestors.len(), 2);
+        assert_eq!(c.ancestors.len(), 1);
+        assert_eq!(c.ancestors[0].parent_size, mem.size());
+        drop(a);
 
         let mut fork = Mem::<F, D>::new();
-        fork.apply_batch(&c).unwrap();
+        let result = fork.apply_batch(&c);
+        assert!(
+            matches!(
+                result,
+                Err(Error::AncestorDropped { expected, .. }) if expected == c.size()
+            ),
+            "expected AncestorDropped, got {result:?}"
+        );
+
         mem.apply_batch(&c).unwrap();
-        assert_eq!(plain_root(&fork, &hasher), plain_root(&mem, &hasher));
+        let mut reference = Mem::<F, D>::new();
+        let expected = reference
+            .new_batch()
+            .add(&hasher, b"a")
+            .add(&hasher, b"b")
+            .add(&hasher, b"c")
+            .merkleize(&reference, &hasher);
+        reference.apply_batch(&expected).unwrap();
+        assert_eq!(plain_root(&mem, &hasher), plain_root(&reference, &hasher));
     }
 
     /// Dropping a committed ancestor before merkleizing a descendant must not
@@ -1931,8 +1950,8 @@ mod tests {
         retained_ancestors_stay_bounded::<crate::mmr::Family>();
     }
     #[test]
-    fn mmr_apply_batch_retains_reachable_committed_ancestor() {
-        apply_batch_retains_reachable_committed_ancestor::<crate::mmr::Family>();
+    fn mmr_merkleize_leaves_out_live_committed_ancestor() {
+        merkleize_leaves_out_live_committed_ancestor::<crate::mmr::Family>();
     }
     #[test]
     fn mmr_apply_batch_from_each_chain_state() {
@@ -2080,8 +2099,8 @@ mod tests {
         retained_ancestors_stay_bounded::<crate::mmb::Family>();
     }
     #[test]
-    fn mmb_apply_batch_retains_reachable_committed_ancestor() {
-        apply_batch_retains_reachable_committed_ancestor::<crate::mmb::Family>();
+    fn mmb_merkleize_leaves_out_live_committed_ancestor() {
+        merkleize_leaves_out_live_committed_ancestor::<crate::mmb::Family>();
     }
     #[test]
     fn mmb_apply_batch_after_committed_ancestor_dropped() {
