@@ -1015,7 +1015,7 @@ impl<'a> Chunks<'a> {
             if starts == 0 {
                 return None;
             }
-            let offset = pick_start(starts, seen, highest);
+            let offset = pick_start(starts, seen, n, highest);
             match word.compare_exchange_weak(
                 seen,
                 seen | run_mask(n, offset),
@@ -1187,11 +1187,16 @@ const fn run_mask(n: usize, offset: usize) -> u64 {
     }
 }
 
-/// Chooses where a run starts among `starts`, given the word's `used` bits. A start in the fuller
-/// half of the word wins, and within a half, or when the halves are equally full, the highest start
-/// if `highest` and the lowest otherwise.
-const fn pick_start(starts: u64, used: u64, highest: bool) -> usize {
+/// Chooses where a run of `n` chunks starts among `starts`, given the word's `used` bits. A start
+/// whose run lies inside one half of the word wins over one whose run crosses the middle. Then a
+/// start in the fuller half wins, and within a half, or when the halves are equally full, the
+/// highest start if `highest` and the lowest otherwise.
+const fn pick_start(starts: u64, used: u64, n: usize, highest: bool) -> usize {
     const LOW: u64 = u32::MAX as u64;
+    // A run of one chunk never crosses, and one of more than 32 always does, so for them this
+    // keeps every start.
+    let within = starts & ((LOW >> (n - 1)) | !LOW);
+    let starts = if within != 0 { within } else { starts };
     let (low, high) = (starts & LOW, starts & !LOW);
     let starts = if low != 0 && high != 0 {
         let (low_used, high_used) = ((used & LOW).count_ones(), (used & !LOW).count_ones());
@@ -2029,6 +2034,33 @@ mod tests {
             Some(40),
             "the high half is fuller than the low one"
         );
+    }
+
+    #[test]
+    fn a_run_that_fits_in_one_half_of_a_word_does_not_cross_into_the_other() {
+        let bitmap = Bitmap::new(64);
+        let chunks = bitmap.chunks();
+        assert!(chunks.claim_at(0, 2));
+        assert_eq!(
+            chunks.alloc(2, 1, 0),
+            Some(30),
+            "the run fits at the top of the fuller low half"
+        );
+        // Where every run would cross the middle, one still does.
+        let bitmap = Bitmap::new(64);
+        let chunks = bitmap.chunks();
+        assert!(chunks.claim_at(0, 31) && chunks.claim_at(33, 31));
+        assert_eq!(chunks.alloc(2, 1, 0), Some(31));
+        // A run of 32 fits in a half only where it fills one.
+        let bitmap = Bitmap::new(64);
+        let chunks = bitmap.chunks();
+        assert!(chunks.claim_at(0, 1));
+        assert_eq!(chunks.alloc(32, 1, 0), Some(32));
+        // A longer run crosses the middle wherever it lies, and takes the highest start.
+        let bitmap = Bitmap::new(64);
+        let chunks = bitmap.chunks();
+        assert!(chunks.claim_at(0, 1));
+        assert_eq!(chunks.alloc(40, 1, 0), Some(24));
     }
 }
 

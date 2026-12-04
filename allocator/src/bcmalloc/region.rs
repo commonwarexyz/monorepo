@@ -210,6 +210,12 @@ pub struct Region<'a> {
     /// The next of the regions that those forks pause.
     #[cfg(any(test, not(feature = "loom")))]
     next_at_fork: AtomicPtr<Region<'static>>,
+    /// How many calls of [`Region::rescue`] are under way.
+    #[cfg(all(test, not(feature = "loom")))]
+    rescues: AtomicUsize,
+    /// The most calls of [`Region::rescue`] that were under way at once.
+    #[cfg(all(test, not(feature = "loom")))]
+    pub(crate) deepest_rescue: AtomicUsize,
     #[cfg(feature = "bcmalloc-metrics")]
     counters: crate::bcmalloc::metrics::RegionCounters,
     _storage: PhantomData<&'a [HeapData]>,
@@ -368,8 +374,9 @@ impl Forks {
     /// running, and keeps new passes from starting.
     ///
     /// The turn to commit memory is not taken. The child takes over a turn that a thread of
-    /// its parent had, because the turn names its process, and a thread that held the turn
-    /// through the fork would wait for itself if a fork handler of the program allocated.
+    /// its parent had when their process ids differ, because the turn names its process id, and
+    /// a thread that held the turn through the fork would wait for itself if a fork handler of
+    /// the program allocated.
     pub(crate) fn before(&self) {
         take(&self.forking);
         let first = self.linking(|| self.first.load(Ordering::Acquire));
@@ -601,6 +608,10 @@ impl<'a> Region<'a> {
             forking: AtomicPtr::new(ptr::null_mut()),
             #[cfg(any(test, not(feature = "loom")))]
             next_at_fork: AtomicPtr::new(ptr::null_mut()),
+            #[cfg(all(test, not(feature = "loom")))]
+            rescues: AtomicUsize::new(0),
+            #[cfg(all(test, not(feature = "loom")))]
+            deepest_rescue: AtomicUsize::new(0),
             #[cfg(feature = "bcmalloc-metrics")]
             counters: crate::bcmalloc::metrics::RegionCounters::new(),
             _storage: PhantomData,
@@ -875,11 +886,18 @@ impl<'a> Region<'a> {
     /// If another thread has taken the heap meanwhile, the mail is that thread's to read. Mail
     /// that arrives during the read is found when this caller lets go, and read in turn.
     ///
-    /// A heap that is read this way may send blocks on to a heap that nobody holds either, which
-    /// is then read from inside this call. The calls nest at most about as deep as there are
-    /// spare heaps, whose bins keep blocks across borrows and overflow into the next one.
+    /// A spare heap that is read this way sends nothing on in runs. A message that finds the
+    /// spare's bin full goes home to its owner on its own. If nobody holds the owner either, the
+    /// owner is read from inside this call and takes back a block of its own, which sends nothing.
+    /// The calls nest deeper only while other threads post to the heaps being read, so they nest
+    /// as deep as other threads post at the same moment, whatever the number of spare heaps.
     #[cold]
     pub(crate) fn rescue(&self, heap: &HeapData) {
+        #[cfg(all(test, not(feature = "loom")))]
+        {
+            let depth = self.rescues.fetch_add(1, Ordering::Relaxed) + 1;
+            self.deepest_rescue.fetch_max(depth, Ordering::Relaxed);
+        }
         while heap.borrow_used() {
             let spare = heap.id() as usize >= self.heap_count - self.spares;
             // SAFETY: the slot was just taken, and no operation on it is under way.
@@ -888,6 +906,8 @@ impl<'a> Region<'a> {
                 break;
             }
         }
+        #[cfg(all(test, not(feature = "loom")))]
+        self.rescues.fetch_sub(1, Ordering::Relaxed);
     }
 
     /// Ends a borrow of `heap`, and reads the mail that arrived for it during the borrow and
