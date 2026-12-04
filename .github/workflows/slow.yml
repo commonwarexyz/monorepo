@@ -59,7 +59,7 @@ jobs:
             test_flags: ""
     steps:
     - name: Checkout repository
-      uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - name: Configure swap
       uses: ./.github/actions/swap
     - name: Run setup
@@ -141,7 +141,7 @@ jobs:
             partition: "2/2"
     steps:
     - name: Checkout repository
-      uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - name: Configure swap
       uses: ./.github/actions/swap
     - name: Clear disk space
@@ -214,7 +214,7 @@ jobs:
         partition: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     steps:
     - name: Checkout repository
-      uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - name: Configure swap
       uses: ./.github/actions/swap
     - name: Run setup
@@ -268,7 +268,7 @@ jobs:
             os: ubuntu-26.04-arm
     steps:
     - name: Checkout repository
-      uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - name: Configure swap
       uses: ./.github/actions/swap
     - name: Run setup
@@ -315,7 +315,7 @@ jobs:
             os: ubuntu-26.04-arm
     steps:
     - name: Checkout repository
-      uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - name: Configure swap
       uses: ./.github/actions/swap
     - name: Install nextest
