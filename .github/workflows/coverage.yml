@@ -15,10 +15,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # cargo-llvm-cov cannot find the test binaries in a nextest archive built with Cargo's build-dir
-  # layout v2, the nightly default since 2026-07-30 (taiki-e/cargo-llvm-cov#520). Keep the old
-  # layout until that is fixed.
-  __CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT: 1
 
 jobs:
   # Every coverage partition runs from one instrumented build, on a larger runner. Partitions run
@@ -60,9 +56,9 @@ jobs:
       run: |
         sed -i.bak '/fuzz/d' Cargo.toml
     - name: Install coverage tooling
-      uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
+      uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
       with:
-        tool: cargo-llvm-cov@0.9.1,cargo-nextest@0.9.133
+        tool: cargo-llvm-cov@0.9.3,cargo-nextest@0.9.152
     - name: Build and archive tests
       run: cargo +"$NIGHTLY_VERSION" llvm-cov nextest-archive --branch --workspace --archive-file "$RUNNER_TEMP/coverage.tar.zst"
     - name: Upload tests
@@ -123,9 +119,9 @@ jobs:
       run: |
         sed -i.bak '/fuzz/d' Cargo.toml
     - name: Install coverage tooling
-      uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
+      uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
       with:
-        tool: cargo-llvm-cov@0.9.1,cargo-nextest@0.9.133
+        tool: cargo-llvm-cov@0.9.3,cargo-nextest@0.9.152
     - name: Download tests
       uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
       with:
