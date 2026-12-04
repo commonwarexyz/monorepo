@@ -1,7 +1,6 @@
 use crate::{Kem, Secret};
 use commonware_codec::{Buf, FixedSize, Read, ReadExt, Write};
 use rand_core::CryptoRng;
-use zeroize::ZeroizeOnDrop;
 
 /// A shared secret derived from X25519 key exchange.
 pub(crate) type SharedSecret = Secret<x25519_dalek::SharedSecret>;
@@ -49,9 +48,6 @@ pub struct SecretKey {
     inner: Secret<x25519_dalek::EphemeralSecret>,
 }
 
-// The inner `Secret` zeroizes the key on drop.
-impl ZeroizeOnDrop for SecretKey {}
-
 /// Ephemeral X25519 Diffie-Hellman as a key encapsulation mechanism.
 ///
 /// The ciphertext is the responder's ephemeral public key. Encapsulation and decapsulation reject
@@ -65,27 +61,22 @@ impl Kem for X25519 {
     type Ciphertext = EphemeralPublicKey;
     type SharedSecret = x25519_dalek::SharedSecret;
 
-    fn generate(&self, rng: impl CryptoRng) -> (SecretKey, EphemeralPublicKey) {
+    fn generate(rng: impl CryptoRng) -> (SecretKey, EphemeralPublicKey) {
         let secret = SecretKey::new(rng);
         let public = secret.public();
         (secret, public)
     }
 
     fn encapsulate(
-        &self,
         rng: impl CryptoRng,
         ek: &EphemeralPublicKey,
     ) -> Option<(EphemeralPublicKey, Secret<Self::SharedSecret>)> {
-        let (secret, public) = self.generate(rng);
+        let (secret, public) = Self::generate(rng);
         let shared = secret.exchange(ek)?;
         Some((public, shared))
     }
 
-    fn decapsulate(
-        &self,
-        dk: SecretKey,
-        ct: &EphemeralPublicKey,
-    ) -> Option<Secret<Self::SharedSecret>> {
+    fn decapsulate(dk: SecretKey, ct: &EphemeralPublicKey) -> Option<Secret<Self::SharedSecret>> {
         dk.exchange(ct)
     }
 }
@@ -143,9 +134,9 @@ mod tests {
             one
         }] {
             let invalid = EphemeralPublicKey::decode(Copying(bytes.as_slice())).unwrap();
-            assert!(X25519.encapsulate(&mut rng, &invalid).is_none());
-            let (dk, _) = X25519.generate(&mut rng);
-            assert!(X25519.decapsulate(dk, &invalid).is_none());
+            assert!(X25519::encapsulate(&mut rng, &invalid).is_none());
+            let (dk, _) = X25519::generate(&mut rng);
+            assert!(X25519::decapsulate(dk, &invalid).is_none());
         }
     }
 
@@ -153,9 +144,9 @@ mod tests {
     #[test]
     fn roundtrip() {
         let mut rng = test_rng();
-        let (dk, ek) = X25519.generate(&mut rng);
-        let (ct, shared) = X25519.encapsulate(&mut rng, &ek).unwrap();
-        let received = X25519.decapsulate(dk, &ct).unwrap();
+        let (dk, ek) = X25519::generate(&mut rng);
+        let (ct, shared) = X25519::encapsulate(&mut rng, &ek).unwrap();
+        let received = X25519::decapsulate(dk, &ct).unwrap();
         shared.expose(|sent| {
             received.expose(|received| assert_eq!(sent.as_bytes(), received.as_bytes()));
         });

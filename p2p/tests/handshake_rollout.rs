@@ -93,7 +93,6 @@ use std::{
     time::Duration,
 };
 use thiserror::Error;
-use zeroize::ZeroizeOnDrop;
 
 const NAMESPACE: &[u8] = b"handshake_rollout";
 const MAX_MESSAGE_SIZE: u32 = 1_024;
@@ -221,15 +220,13 @@ struct MlKem768;
 /// ML-KEM-768 decapsulation key. aws-lc cleanses it when it is freed.
 struct MlKemDecapsulationKey(AwsDecapsulationKey);
 
-impl ZeroizeOnDrop for MlKemDecapsulationKey {}
-
 impl Kem for MlKem768 {
     type DecapsulationKey = MlKemDecapsulationKey;
     type EncapsulationKey = FixedBytes<1184>;
     type Ciphertext = FixedBytes<1088>;
     type SharedSecret = [u8; 32];
 
-    fn generate(&self, _: impl CryptoRng) -> (MlKemDecapsulationKey, FixedBytes<1184>) {
+    fn generate(_: impl CryptoRng) -> (MlKemDecapsulationKey, FixedBytes<1184>) {
         let dk = AwsDecapsulationKey::generate(&ML_KEM_768).expect("keygen should succeed");
         let ek = dk
             .encapsulation_key()
@@ -244,7 +241,6 @@ impl Kem for MlKem768 {
     }
 
     fn encapsulate(
-        &self,
         _: impl CryptoRng,
         ek: &FixedBytes<1184>,
     ) -> Option<(FixedBytes<1088>, Secret<[u8; 32]>)> {
@@ -256,11 +252,7 @@ impl Kem for MlKem768 {
         ))
     }
 
-    fn decapsulate(
-        &self,
-        dk: MlKemDecapsulationKey,
-        ct: &FixedBytes<1088>,
-    ) -> Option<Secret<[u8; 32]>> {
+    fn decapsulate(dk: MlKemDecapsulationKey, ct: &FixedBytes<1088>) -> Option<Secret<[u8; 32]>> {
         let shared = dk.0.decapsulate(AwsCiphertext::from(ct.as_ref())).ok()?;
         Some(Secret::new(shared.as_ref().try_into().ok()?))
     }
@@ -589,13 +581,13 @@ impl Rollout {
         namespace: &[u8],
         signer: S,
         peer: P,
-        kem: K,
+        _: K,
         version: sake::Version,
     ) -> Context<S, P, K> {
         let now = clock.current().epoch().as_millis_u64();
         let ok_timestamps = now.saturating_sub(MAX_HANDSHAKE_AGE.as_millis_u64())
             ..now.saturating_add(SYNCHRONY_BOUND.as_millis_u64());
-        Context::new(namespace, now, ok_timestamps, signer, peer, kem, version)
+        Context::new(namespace, now, ok_timestamps, signer, peer, version)
     }
 
     /// Returns the namespace of an ML-DSA handshake between the named dialer and listener.

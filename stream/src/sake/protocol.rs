@@ -69,7 +69,8 @@ pub struct Sake<S, K = X25519> {
     /// Signer used to authenticate the local peer.
     pub signer: S,
 
-    /// Key encapsulation mechanism used for the ephemeral key exchange.
+    /// Key encapsulation mechanism used for the ephemeral key exchange. The value names the type
+    /// and holds no state.
     pub kem: K,
 
     /// Maximum time drift allowed for future timestamps.
@@ -102,7 +103,6 @@ impl<S, K: Kem> Sake<S, K> {
             ok_timestamps,
             self.signer,
             peer,
-            self.kem,
             version,
         )
     }
