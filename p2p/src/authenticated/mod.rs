@@ -39,6 +39,10 @@ impl<S: Clone + Debug + PartialEq + Send + Sync + 'static> Suite for S {}
 /// `track` registers this suite for every peer, and `discovery` uses it for a bootstrapper that no
 /// tracked peer set names. A suite that needs more than the name, such as a key the name does not
 /// contain, does not implement this. Its peers are registered with `track_suites`.
+///
+/// `track` derives the suite from the name in every peer set. A peer whose suite does not follow
+/// from its name must never be registered with `track`, or the node expects the wrong suite from
+/// it for as long as that set is tracked.
 pub trait Named<N>: Suite {
     /// Returns the suite of the peer named `name`.
     fn named(name: &N) -> Self;
@@ -50,9 +54,12 @@ impl<N> Named<N> for () {
 }
 
 /// A peer named by its own key holds that key and runs the configured versions.
+///
+/// This reads the name as a key. A name that is a label of the key's type is not told apart, so a
+/// network whose names are labels registers its peers with `track_suites` only.
 impl<P: Clone + Debug + PartialEq + Send + Sync + 'static> Named<P> for SakeCupsSuite<P> {
     fn named(name: &P) -> Self {
-        name.clone().into()
+        Self::self_named(name.clone())
     }
 }
 

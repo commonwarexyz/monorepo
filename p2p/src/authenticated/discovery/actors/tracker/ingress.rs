@@ -349,6 +349,10 @@ impl<C: PublicKey, S: Suite> Oracle<C, S> {
     /// A bootstrapper is reached under the suite that follows from its name while no tracked
     /// peer set names it.
     ///
+    /// A peer's gossip is verified under its name. With [SakeCups](commonware_stream::SakeCups)
+    /// the key of a peer's suite must therefore be its name. A peer registered under another key
+    /// completes the handshake and is dropped when its record fails to verify.
+    ///
     /// # Panics
     ///
     /// Panics if the peer set exceeds the configured maximum number of peers per set.

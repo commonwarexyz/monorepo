@@ -4,7 +4,7 @@ use crate::{
     transcript::{self, Summary, Transcript},
 };
 use commonware_codec::{Buf, Encode, FixedSize, Mode, Read, ReadExt, Write, mode, modes};
-use core::ops::Range;
+use core::{marker::PhantomData, ops::Range};
 use rand_core::CryptoRng;
 
 const LABEL_CONFIRMATION_L2D: &[u8] = b"confirmation_l2d";
@@ -198,7 +198,6 @@ impl Read for Ack {
 /// State maintained by the dialer during handshake.
 /// Retains the decapsulation key, peer identity, and protocol transcript.
 pub struct DialState<P, K: Kem = X25519> {
-    kem: K,
     dk: K::DecapsulationKey,
     peer_identity: P,
     transcript: Transcript,
@@ -211,10 +210,10 @@ pub struct ListenState {
     transcript: Transcript,
 }
 
-/// Inputs that start a dialer or listener: the namespace, timing bounds, identities, KEM, and
-/// [Version].
+/// Inputs that start a dialer or listener: the namespace, timing bounds, identities, and
+/// [Version]. `K` is the KEM both peers run.
 pub struct Context<S, P, K: Kem = X25519> {
-    kem: K,
+    kem: PhantomData<fn() -> K>,
     version: Version,
     transcript: Transcript,
     current_time: u64,
@@ -225,15 +224,14 @@ pub struct Context<S, P, K: Kem = X25519> {
 
 impl<S, P, K: Kem> Context<S, P, K> {
     /// Creates a context from the application namespace, the local time, the accepted range of
-    /// peer timestamps (both in milliseconds), the local signer, the expected peer identity, the
-    /// KEM, and the [Version].
+    /// peer timestamps (both in milliseconds), the local signer, the expected peer identity, and
+    /// the [Version].
     pub fn new(
         namespace: &[u8],
         current_time_ms: u64,
         ok_timestamps: Range<u64>,
         my_identity: S,
         peer_identity: P,
-        kem: K,
         version: Version,
     ) -> Self {
         let mut transcript =
@@ -242,7 +240,7 @@ impl<S, P, K: Kem> Context<S, P, K> {
             transcript.commit(modes.encode());
         }
         Self {
-            kem,
+            kem: PhantomData,
             version,
             transcript,
             current_time: current_time_ms,
@@ -260,17 +258,17 @@ pub fn dial_start<S: Signer, P: PublicKey, K: Kem>(
     ctx: Context<S, P, K>,
 ) -> (DialState<P, K>, Syn<<S as Signer>::Signature, K>) {
     let Context {
-        kem,
         version,
         current_time,
         ok_timestamps,
         my_identity,
         peer_identity,
         mut transcript,
+        ..
     } = ctx;
 
     // Generate a fresh encapsulation key and commit the timestamp and listener identity.
-    let (dk, ek) = kem.generate(rng);
+    let (dk, ek) = K::generate(rng);
     let dialer_identity = my_identity.public_key().encode();
     transcript
         .commit(current_time.encode())
@@ -287,7 +285,6 @@ pub fn dial_start<S: Signer, P: PublicKey, K: Kem>(
     }
     (
         DialState {
-            kem,
             dk,
             peer_identity,
             transcript,
@@ -309,7 +306,6 @@ pub fn dial_end<P: PublicKey, K: Kem>(
     msg: SynAck<<P as Verifier>::Signature, K>,
 ) -> Result<(Ack, Transcript), Error> {
     let DialState {
-        kem,
         dk,
         peer_identity,
         mut transcript,
@@ -329,7 +325,7 @@ pub fn dial_end<P: PublicKey, K: Kem>(
     }
 
     // Commit the shared secret, then derive the confirmations from the transcript.
-    let Some(shared) = kem.decapsulate(dk, &msg.ct) else {
+    let Some(shared) = K::decapsulate(dk, &msg.ct) else {
         return Err(Error::InvalidEphemeralKey);
     };
     shared.expose(|secret| transcript.commit(secret.as_ref()));
@@ -357,13 +353,13 @@ pub fn listen_start<S: Signer, P: PublicKey, K: Kem>(
     msg: Syn<<P as Verifier>::Signature, K>,
 ) -> Result<(ListenState, SynAck<<S as Signer>::Signature, K>), Error> {
     let Context {
-        kem,
         version,
         current_time,
         my_identity,
         peer_identity,
         ok_timestamps,
         mut transcript,
+        ..
     } = ctx;
 
     // Check the dialer's timestamp and commit it with the listener identity.
@@ -391,7 +387,7 @@ pub fn listen_start<S: Signer, P: PublicKey, K: Kem>(
     }
 
     // Encapsulate a fresh secret and sign the listener's timestamp and ciphertext.
-    let Some((ct, shared)) = kem.encapsulate(rng, &msg.ek) else {
+    let Some((ct, shared)) = K::encapsulate(rng, &msg.ek) else {
         return Err(Error::InvalidEphemeralKey);
     };
     let sig = transcript
@@ -498,26 +494,21 @@ mod test {
         type Ciphertext = Suffixed<2>;
         type SharedSecret = <X25519 as Kem>::SharedSecret;
 
-        fn generate(&self, rng: impl CryptoRng) -> (SecretKey, Suffixed<1>) {
-            let (dk, ek) = X25519.generate(rng);
+        fn generate(rng: impl CryptoRng) -> (SecretKey, Suffixed<1>) {
+            let (dk, ek) = X25519::generate(rng);
             (dk, Suffixed(ek))
         }
 
         fn encapsulate(
-            &self,
             rng: impl CryptoRng,
             ek: &Suffixed<1>,
         ) -> Option<(Suffixed<2>, Secret<Self::SharedSecret>)> {
-            let (ct, shared) = X25519.encapsulate(rng, &ek.0)?;
+            let (ct, shared) = X25519::encapsulate(rng, &ek.0)?;
             Some((Suffixed(ct), shared))
         }
 
-        fn decapsulate(
-            &self,
-            dk: SecretKey,
-            ct: &Suffixed<2>,
-        ) -> Option<Secret<Self::SharedSecret>> {
-            X25519.decapsulate(dk, &ct.0)
+        fn decapsulate(dk: SecretKey, ct: &Suffixed<2>) -> Option<Secret<Self::SharedSecret>> {
+            X25519::decapsulate(dk, &ct.0)
         }
     }
 
@@ -542,13 +533,12 @@ mod test {
         let listener = PrivateKey::random(&mut rng);
         let (_, syn) = dial_start(
             &mut rng,
-            Context::new(
+            Context::<_, _, X25519>::new(
                 b"test_namespace",
                 0,
                 0..1,
                 dialer,
                 listener.public_key(),
-                X25519,
                 Version::V1,
             ),
         );
@@ -560,7 +550,7 @@ mod test {
     #[rstest]
     #[case(X25519)]
     #[case(Tagged)]
-    fn test_can_setup<K: Kem + PartialEq>(#[case] kem: K) -> Result<(), Error> {
+    fn test_can_setup<K: Kem + PartialEq>(#[case] _kem: K) -> Result<(), Error> {
         for version in VERSIONS {
             let mut rng = test_rng();
             let dialer_crypto = PrivateKey::random(&mut rng);
@@ -569,26 +559,24 @@ mod test {
             // Run the three-message handshake and check each message round-trips through its codec.
             let (d_state, msg1) = dial_start(
                 &mut rng,
-                Context::new(
+                Context::<_, _, K>::new(
                     b"test_namespace",
                     0,
                     0..1,
                     dialer_crypto.clone(),
                     listener_crypto.public_key(),
-                    kem.clone(),
                     version,
                 ),
             );
             test_encode_roundtrip(&msg1);
             let (l_state, msg2) = listen_start(
                 &mut rng,
-                Context::new(
+                Context::<_, _, K>::new(
                     b"test_namespace",
                     0,
                     0..1,
                     listener_crypto,
                     dialer_crypto.public_key(),
-                    kem.clone(),
                     version,
                 ),
                 msg1,
@@ -607,7 +595,7 @@ mod test {
     #[rstest]
     #[case(X25519)]
     #[case(Tagged)]
-    fn test_mismatched_confirmation_fails<K: Kem>(#[case] kem: K) {
+    fn test_mismatched_confirmation_fails<K: Kem>(#[case] _kem: K) {
         for version in VERSIONS {
             let mut rng = test_rng();
             let dialer_crypto = PrivateKey::random(&mut rng);
@@ -616,25 +604,23 @@ mod test {
             let start = |rng: &mut _| {
                 let (d_state, msg1) = dial_start(
                     &mut *rng,
-                    Context::new(
+                    Context::<_, _, K>::new(
                         b"test_namespace",
                         0,
                         0..1,
                         dialer_crypto.clone(),
                         listener_crypto.public_key(),
-                        kem.clone(),
                         version,
                     ),
                 );
                 let (l_state, msg2) = listen_start(
                     &mut *rng,
-                    Context::new(
+                    Context::<_, _, K>::new(
                         b"test_namespace",
                         0,
                         0..1,
                         listener_crypto.clone(),
                         dialer_crypto.public_key(),
-                        kem.clone(),
                         version,
                     ),
                     msg1,
@@ -666,7 +652,7 @@ mod test {
     #[rstest]
     #[case(X25519)]
     #[case(Tagged)]
-    fn test_mismatched_namespace_fails<K: Kem>(#[case] kem: K) {
+    fn test_mismatched_namespace_fails<K: Kem>(#[case] _kem: K) {
         for version in VERSIONS {
             let mut rng = test_rng();
             let dialer_crypto = PrivateKey::random(&mut rng);
@@ -674,26 +660,24 @@ mod test {
 
             let (_, msg1) = dial_start(
                 &mut rng,
-                Context::new(
+                Context::<_, _, K>::new(
                     b"namespace_a",
                     0,
                     0..1,
                     dialer_crypto.clone(),
                     listener_crypto.public_key(),
-                    kem.clone(),
                     version,
                 ),
             );
 
             let result = listen_start(
                 &mut rng,
-                Context::new(
+                Context::<_, _, K>::new(
                     b"namespace_b",
                     0,
                     0..1,
                     listener_crypto,
                     dialer_crypto.public_key(),
-                    kem.clone(),
                     version,
                 ),
                 msg1,
@@ -707,7 +691,7 @@ mod test {
     #[rstest]
     #[case(X25519)]
     #[case(Tagged)]
-    fn test_mismatched_version_fails<K: Kem>(#[case] kem: K) {
+    fn test_mismatched_version_fails<K: Kem>(#[case] _kem: K) {
         for (dialer_version, listener_version) in
             [(Version::V0, Version::V1), (Version::V1, Version::V0)]
         {
@@ -717,26 +701,24 @@ mod test {
 
             let (_, msg1) = dial_start(
                 &mut rng,
-                Context::new(
+                Context::<_, _, K>::new(
                     b"test_namespace",
                     0,
                     0..1,
                     dialer_crypto.clone(),
                     listener_crypto.public_key(),
-                    kem.clone(),
                     dialer_version,
                 ),
             );
 
             let result = listen_start(
                 &mut rng,
-                Context::new(
+                Context::<_, _, K>::new(
                     b"test_namespace",
                     0,
                     0..1,
                     listener_crypto,
                     dialer_crypto.public_key(),
-                    kem.clone(),
                     listener_version,
                 ),
                 msg1,
@@ -750,7 +732,7 @@ mod test {
     #[rstest]
     #[case(X25519)]
     #[case(Tagged)]
-    fn test_mismatched_dialer_identity_fails<K: Kem>(#[case] kem: K) {
+    fn test_mismatched_dialer_identity_fails<K: Kem>(#[case] _kem: K) {
         for version in VERSIONS {
             let mut rng = test_rng();
             let dialer_crypto = PrivateKey::random(&mut rng);
@@ -759,26 +741,24 @@ mod test {
 
             let (_, msg1) = dial_start(
                 &mut rng,
-                Context::new(
+                Context::<_, _, K>::new(
                     b"test_namespace",
                     0,
                     0..1,
                     dialer_crypto,
                     listener_crypto.public_key(),
-                    kem.clone(),
                     version,
                 ),
             );
 
             let result = listen_start(
                 &mut rng,
-                Context::new(
+                Context::<_, _, K>::new(
                     b"test_namespace",
                     0,
                     0..1,
                     listener_crypto,
                     impostor_crypto.public_key(),
-                    kem.clone(),
                     version,
                 ),
                 msg1,
@@ -824,13 +804,12 @@ mod test {
 
             let (_, syn) = dial_start(
                 &mut rng,
-                Context::new(
+                Context::<_, _, X25519>::new(
                     b"test_namespace",
                     0,
                     0..1,
                     dialer_crypto,
                     listener.clone(),
-                    X25519,
                     version,
                 ),
             );
@@ -848,20 +827,19 @@ mod test {
     #[rstest]
     #[case(X25519)]
     #[case(Tagged)]
-    fn test_changed_ciphertext_confirmation<K: Kem>(#[case] kem: K) {
+    fn test_changed_ciphertext_confirmation<K: Kem>(#[case] _kem: K) {
         for version in VERSIONS {
             let mut rng = test_rng();
             let dialer = PrivateKey::random(&mut rng);
             let listener = PrivateKey::random(&mut rng);
             let (state, syn) = dial_start(
                 &mut rng,
-                Context::new(
+                Context::<_, _, K>::new(
                     b"test_namespace",
                     0,
                     0..1,
                     dialer.clone(),
                     listener.public_key(),
-                    kem.clone(),
                     version,
                 ),
             );
@@ -880,13 +858,12 @@ mod test {
             }
             let (_, mut syn_ack) = listen_start(
                 &mut rng,
-                Context::new(
+                Context::<_, _, K>::new(
                     b"test_namespace",
                     0,
                     0..1,
                     listener.clone(),
                     dialer.public_key(),
-                    kem.clone(),
                     version,
                 ),
                 syn,
@@ -947,13 +924,12 @@ mod test {
             // The dialer signs a Syn with its own key.
             let (state, syn) = dial_start(
                 &mut rng,
-                Context::new(
+                Context::<_, _, X25519>::new(
                     b"test_namespace",
                     0,
                     0..1,
                     dialer.clone(),
                     listener.public_key(),
-                    X25519,
                     version,
                 ),
             );
@@ -976,13 +952,12 @@ mod test {
             claimed.commit(derived.encode());
             let result = listen_start(
                 &mut rng,
-                Context::new(
+                Context::<_, _, X25519>::new(
                     b"test_namespace",
                     0,
                     0..1,
                     listener,
                     derived,
-                    X25519,
                     version,
                 ),
                 syn,

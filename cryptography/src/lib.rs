@@ -93,7 +93,6 @@ commonware_macros::stability_scope!(BETA {
     use rand_core::{CryptoRng, SeedableRng as _};
     #[cfg(feature = "std")]
     use std::{sync::Arc, vec::Vec};
-    use zeroize::ZeroizeOnDrop;
 
     pub mod secret;
     pub use crate::secret::Secret;
@@ -590,10 +589,14 @@ commonware_macros::stability_scope!(BETA {
     /// confirmation detects it.
     ///
     /// Implementations draw all randomness from the supplied RNG, so a deterministic RNG
-    /// reproduces every output. Decapsulation keys and shared secrets zeroize on drop.
+    /// reproduces every output. Shared secrets zeroize on drop, and an implementation should
+    /// zeroize its decapsulation keys on drop too.
+    ///
+    /// A mechanism holds no state. Its functions take no receiver, and a caller names the
+    /// mechanism with a type parameter.
     pub trait Kem: Clone + fmt::Debug + Send + Sync + 'static {
         /// Secret key that decapsulates one exchange.
-        type DecapsulationKey: ZeroizeOnDrop + Send + 'static;
+        type DecapsulationKey: Send + 'static;
 
         /// Public key sent by the initiator. Its encoding has a fixed size.
         type EncapsulationKey: Clone + fmt::Debug + Eq + Send + Sync + CodecFixed<Cfg = ()>;
@@ -606,18 +609,16 @@ commonware_macros::stability_scope!(BETA {
         type SharedSecret: AsRef<[u8]> + Send + 'static;
 
         /// Generates a fresh decapsulation key and its public encapsulation key.
-        fn generate(&self, rng: impl CryptoRng) -> (Self::DecapsulationKey, Self::EncapsulationKey);
+        fn generate(rng: impl CryptoRng) -> (Self::DecapsulationKey, Self::EncapsulationKey);
 
         /// Encapsulates a fresh shared secret for `ek`, or returns `None` if the key is rejected.
         fn encapsulate(
-            &self,
             rng: impl CryptoRng,
             ek: &Self::EncapsulationKey,
         ) -> Option<(Self::Ciphertext, Secret<Self::SharedSecret>)>;
 
         /// Consumes `dk` to decapsulate `ct`, or returns `None` if the ciphertext is rejected.
         fn decapsulate(
-            &self,
             dk: Self::DecapsulationKey,
             ct: &Self::Ciphertext,
         ) -> Option<Secret<Self::SharedSecret>>;
