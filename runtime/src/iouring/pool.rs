@@ -168,6 +168,15 @@ cfg_if::cfg_if! {
     }
 }
 
+/// Why a runnable is delivered, which decides whether a pool worker keeps it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Origin {
+    /// A wake published the runnable of an existing task.
+    Wake,
+    /// The runnable is a new task's first.
+    Spawn,
+}
+
 /// Progress of the pool's shutdown, guarded by its own lock and signaled
 /// through the pool's `progress` condition variable.
 struct Closing {
@@ -351,6 +360,28 @@ impl Pool {
     #[must_use]
     pub fn take(&self, ready: &mut Ready) -> Option<Runnable> {
         self.queues.global().take(ready, || self.workers())
+    }
+
+    /// Offer `runnable`, delivered for `origin`, to a pool worker's run queue
+    /// `ready`. A woken runnable is always admitted. A new task's first
+    /// runnable is admitted only when `ready` is empty or the pool has one
+    /// worker, and is handed back otherwise, for the caller to push into the
+    /// global queue once it holds no worker borrow. An admitted runnable is
+    /// handed to [`Self::enqueue`], whose documentation says where it ends up.
+    /// The caller owns `ready` for a worker in this pool, and the runnable
+    /// belongs to this pool's task set.
+    #[inline]
+    pub fn place(
+        &self,
+        ready: &mut Ready,
+        origin: Origin,
+        runnable: Runnable,
+    ) -> Result<(), Runnable> {
+        if matches!(origin, Origin::Spawn) && !(ready.is_empty() || self.workers() == 1) {
+            return Err(runnable);
+        }
+        self.enqueue(ready, runnable);
+        Ok(())
     }
 
     /// Queue `runnable` in a pool worker's run queue `ready`, offering a

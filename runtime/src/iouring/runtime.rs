@@ -74,7 +74,7 @@
 //!
 //! ```text
 //! ordinary spawn:
-//!   check Tasks --> factory --> Tasks::register
+//!   check Tasks --> factory --> Task::register
 //!                                  +-- pool worker, quiet or alone --> its run queue
 //!                                  `-- otherwise --> global queue --> any pool worker
 //!                                                                     +-- first: poll
@@ -197,7 +197,7 @@ use super::{
     slab::Id,
     sleep::{RESCUE_INTERVAL, Sleep, Timers},
     spinner::{Config as SpinnerConfig, Spinner},
-    task::{AfterPoll, RootWaker, Runnable},
+    task::{AfterPoll, RootWaker, Runnable, Task},
     tasks::Tasks,
     waiter::WaiterId,
     wheel::{BUDGET, MAX_TIMEOUT},
@@ -288,7 +288,7 @@ const BATCH_SIZE: usize = 64;
 const BACKLOG_SLICE: Duration = Duration::from_micros(50);
 
 /// Pinned future polled as a dedicated worker's root, or the runner's service
-/// task before it becomes a [`Task`](super::task::Task).
+/// task before it becomes a [`Task`].
 type BoxedTask = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// Configuration for the native io_uring runtime.
@@ -876,7 +876,9 @@ impl crate::Spawner for Context {
         // becomes a task of the pool.
         if let Some(reservation) = reservation {
             shared.launch(Box::pin(future), reservation);
-        } else if let Err(task) = shared.tasks.register(future, Arc::downgrade(&shared.pool)) {
+        } else if let Err(task) =
+            Task::register(future, &shared.tasks, Arc::downgrade(&shared.pool))
+        {
             // Rejection after closure follows the caller's panic boundary.
             // Cancel descendants and finish metrics before destroying captures.
             parent.abort();
@@ -1099,7 +1101,7 @@ impl Role {
 struct Seat {
     /// Index of this worker in the pool, as in [`Role::Pool`].
     index: u32,
-    /// Identity of the pool's task set, which [`Local::serves`] compares with a
+    /// Identity of the pool's task set, which [`Local::seat_for`] compares with a
     /// task's owner.
     tasks: NonZeroU64,
     /// The owner's end of this worker's FIFO run queue, whose shared end the
@@ -1282,11 +1284,22 @@ impl Local {
         f(None)
     }
 
-    /// Whether this worker polls tasks retained by `owner` and is not closing.
-    /// A closing worker polls nothing more, so it serves no task set.
+    /// This worker's run queue and pool, for a runnable of the task set
+    /// `owner`, when this worker is a pool worker that polls that set's tasks
+    /// and is not closing. A closing worker polls nothing more, so it serves no
+    /// task set.
     #[inline]
-    pub fn serves(&self, owner: NonZeroU64) -> bool {
-        self.seat.as_ref().is_some_and(|seat| seat.tasks == owner) && !self.closing
+    pub fn seat_for(&mut self, owner: NonZeroU64) -> Option<(&mut Ready, &Pool)> {
+        let Self {
+            seat,
+            shared,
+            closing,
+            ..
+        } = self;
+        match seat {
+            Some(seat) if seat.tasks == owner && !*closing => Some((&mut seat.ready, &shared.pool)),
+            _ => None,
+        }
     }
 
     /// Which work this worker runs.
@@ -1295,11 +1308,6 @@ impl Local {
             Some(seat) => Role::Pool(seat.index),
             None => Role::Dedicated,
         }
-    }
-
-    /// Workers in this worker's pool.
-    pub fn workers(&self) -> usize {
-        self.shared.pool.workers()
     }
 
     /// This pool worker's run queue. Panics on a dedicated worker.
@@ -1318,16 +1326,6 @@ impl Local {
             .as_mut()
             .expect("the worker must be a pool worker")
             .ready
-    }
-
-    /// Queue a runnable on this pool worker, offering stealable backlog or
-    /// exporting overflow through [`Pool::enqueue`]. The runnable must belong
-    /// to this pool. Panics on a dedicated worker.
-    #[inline]
-    pub fn enqueue(&mut self, runnable: Runnable) {
-        let Self { seat, shared, .. } = self;
-        let seat = seat.as_mut().expect("the worker must be a pool worker");
-        shared.pool.enqueue(&mut seat.ready, runnable);
     }
 
     /// Release an operation on its worker, directly or through its mailbox.
@@ -1589,7 +1587,8 @@ impl Worker {
         // Register the background service as an ordinary task before constructing
         // the separately polled root.
         if let Some(service) = service
-            && let Err(service) = shared.tasks.register(service, Arc::downgrade(&shared.pool))
+            && let Err(service) =
+                Task::register(service, &shared.tasks, Arc::downgrade(&shared.pool))
         {
             worker.panics.run(|| service.clear());
         }
@@ -2150,7 +2149,9 @@ impl Worker {
                         // Queue a self-wake at the tail of the run queue, behind
                         // the runnables already queued there. Overflow or stealing
                         // can still move it elsewhere.
-                        AfterPoll::Requeue(runnable) => self.local.borrow_mut().enqueue(runnable),
+                        AfterPoll::Requeue(runnable) => {
+                            pool.enqueue(self.local.borrow_mut().ready_mut(), runnable);
+                        }
 
                         // The future is gone, so releasing the set's reference and
                         // the runnable's runs no user code.
