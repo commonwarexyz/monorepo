@@ -215,6 +215,10 @@ where
         Self::prune(self, loc).await
     }
 
+    async fn wait_for_removals(&self) -> Result<(), Error<F>> {
+        Self::wait_for_removals(self).await
+    }
+
     async fn start_sync(self) -> Result<(Self, Handle<()>), Error<F>> {
         Self::start_sync(self).await
     }

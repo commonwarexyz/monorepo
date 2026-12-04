@@ -15,7 +15,7 @@ use commonware_codec::EncodeShared;
 use commonware_cryptography::Hasher;
 use commonware_macros::boxed;
 use commonware_parallel::Strategy;
-use commonware_runtime::{Handle, Spawner};
+use commonware_runtime::{Handle, Removal, Spawner};
 use std::{num::NonZeroU64, sync::Arc};
 use tracing::{debug, warn};
 
@@ -339,6 +339,9 @@ where
     /// `prune` requires no prior commit. After a crash, the database remains recoverable;
     /// uncommitted operations are not guaranteed to survive.
     ///
+    /// Deletion of the released storage may continue after this call returns (see
+    /// [`Self::wait_for_removals`]).
+    ///
     /// # Errors
     ///
     /// - Returns [`Error::PruneBeyondMinRequired`] if `prune_loc` > the inactivity floor.
@@ -356,6 +359,18 @@ where
         (self.journal, _) = self.journal.prune(prune_loc).await?;
         self.update_metrics();
         Ok(self)
+    }
+
+    /// A [Removal] that completes once the storage released by every earlier prune is deleted.
+    /// Deletion may continue after a prune returns.
+    pub fn removals(&self) -> Removal {
+        self.journal.removals()
+    }
+
+    /// Wait until the storage released by every earlier prune is deleted, surfacing a deletion
+    /// failure.
+    pub async fn wait_for_removals(&self) -> Result<(), Error<F>> {
+        Ok(self.journal.wait_for_removals().await?)
     }
 
     /// Sync all database state to disk. While this isn't necessary to ensure durability of
