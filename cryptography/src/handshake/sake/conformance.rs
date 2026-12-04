@@ -32,13 +32,12 @@ fn exchange(seed: u64, version: Version) -> Vec<u8> {
 
     let (dialer_state, dialer_greeting) = dial_start(
         &mut rng,
-        Context::new(
+        Context::<_, _, X25519>::new(
             &namespace,
             dialer_time,
             listener_time..listener_time + 1,
             dialer_key.clone(),
             listener_key.public_key(),
-            X25519,
             version,
         ),
     );
@@ -46,13 +45,12 @@ fn exchange(seed: u64, version: Version) -> Vec<u8> {
 
     let (listener_state, listener_greeting_ack) = listen_start(
         &mut rng,
-        Context::new(
+        Context::<_, _, X25519>::new(
             &namespace,
             listener_time,
             dialer_time..dialer_time + 1,
             listener_key,
             dialer_key.public_key(),
-            X25519,
             version,
         ),
         dialer_greeting,
