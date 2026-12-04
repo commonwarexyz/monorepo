@@ -722,7 +722,7 @@ pub(crate) mod test {
             let seed = seed.merkleize(&db).await.unwrap();
             let db = db.apply_batch(seed).await.unwrap();
 
-            // Keep one value only in the grandparent's diff so descendants must read that ancestor.
+            // Write one key only in the grandparent so descendants must read that ancestor.
             let grandparent = db
                 .new_batch()
                 .write(key(0), Some(to_bytes(1_000)))

@@ -2488,8 +2488,9 @@ impl<E: Context, V: CodecShared> Journal<E, V> {
     /// Capture an owned snapshot ([`Reader`]) over the current journal. Bounds are frozen at
     /// creation, and the snapshot stays readable across concurrent appends and prunes.
     ///
-    /// Capture writes to the journal's blobs and keeps them open, as
-    /// [`Snapshottable::snapshot`](super::Snapshottable::snapshot) describes.
+    /// Capture writes buffered full pages to the journal's blobs without making them durable. The
+    /// snapshot keeps those blobs open, so an initialization that reopens one of them fails
+    /// while the snapshot is alive.
     ///
     /// # Errors
     ///
@@ -6019,8 +6020,8 @@ mod tests {
         });
     }
 
-    /// A replay of part of a journal reads the pages that hold that part and none after them,
-    /// however large its buffer.
+    /// A replay of part of a journal reads the data pages that hold that part and none after
+    /// them, however large its buffer.
     #[test_traced]
     fn test_variable_replay_reads_only_its_range() {
         let executor = deterministic::Runner::default();
@@ -6064,44 +6065,52 @@ mod tests {
                 (at + 8).div_ceil(page) - at / page
             };
 
-            // Ranges inside a blob, up to the end of a blob, and across two blobs. A replay
-            // also looks up where its first frame starts and, unless its range ends with a
-            // blob, where its last one ends.
-            for (range, data_pages, lookup_pages) in [
-                (100..110u64, pages(100, 110), entry(100) + entry(110)),
-                (990..1000, pages(990, 1000), entry(990)),
+            // Ranges inside a blob, up to the end of a blob, and across two blobs. The first 101
+            // frames of a blob fill nine pages, so a range that ends with frame 100 ends with a
+            // page, and a replay that read one byte past it would read one more page.
+            for (range, lookups, expected) in [
+                (100..101u64, entry(100) + entry(101), pages(100, 101)),
+                (990..1000, entry(990), pages(990, 1000)),
                 (
-                    995..1010,
-                    pages(995, 1000) + pages(0, 10),
-                    entry(995) + entry(1010),
+                    995..1101,
+                    entry(995) + entry(1101),
+                    pages(995, 1000) + pages(0, 101),
                 ),
             ] {
+                // Opening the replay looks up where its range starts and, unless the range ends
+                // with a blob, where it ends. It reads at most the offsets pages of those entries,
+                // which may already be cached, and no data page.
                 let before = context.encode();
-                {
-                    let stream = replay_items(
-                        &journal,
-                        range.clone(),
-                        NZUsize!(1 << 16),
-                        ReadOptions::DONT_CACHE,
-                    )
-                    .await
-                    .unwrap();
-                    futures::pin_mut!(stream);
-                    for i in range.clone() {
-                        let (pos, item) = stream.next().await.unwrap().unwrap();
-                        assert_eq!(pos, i);
-                        assert_eq!(item, i * 100);
-                    }
-                    assert!(stream.next().await.is_none());
+                let stream = replay_items(
+                    &journal,
+                    range.clone(),
+                    NZUsize!(1 << 16),
+                    ReadOptions::DONT_CACHE,
+                )
+                .await
+                .unwrap();
+                futures::pin_mut!(stream);
+                let opened = context.encode();
+                let read =
+                    counter(&opened, "storage_read_bytes") - counter(&before, "storage_read_bytes");
+                assert!(
+                    read <= lookups * physical_page,
+                    "opening range {range:?} read {read} bytes"
+                );
+
+                // Draining the replay reads exactly the data pages of its range.
+                for i in range.clone() {
+                    let (pos, item) = stream.next().await.unwrap().unwrap();
+                    assert_eq!(pos, i);
+                    assert_eq!(item, i * 100);
                 }
+                assert!(stream.next().await.is_none());
                 let after = context.encode();
                 let read =
-                    counter(&after, "storage_read_bytes") - counter(&before, "storage_read_bytes");
-
-                // Every data page is read. An offsets page may already be cached.
-                assert!(
-                    read >= data_pages * physical_page
-                        && read <= (data_pages + lookup_pages) * physical_page,
+                    counter(&after, "storage_read_bytes") - counter(&opened, "storage_read_bytes");
+                assert_eq!(
+                    read,
+                    expected * physical_page,
                     "range {range:?} read {read} bytes"
                 );
             }
