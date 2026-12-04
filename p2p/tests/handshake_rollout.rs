@@ -74,8 +74,8 @@ use commonware_stream::{
     },
 };
 use commonware_utils::{
-    Array, DurationExt as _, NZU32, NZUsize, Span, SystemTimeExt as _, ordered::Map,
-    sequence::FixedBytes, sync::Mutex, union_unique,
+    Array, DurationExt as _, NZU32, NZUsize, Span, SystemTimeExt as _, non_empty_vec, ordered::Map,
+    sequence::FixedBytes, sync::Mutex, union_unique, vec::NonEmptyVec,
 };
 use rand_core::CryptoRng;
 use rstest::rstest;
@@ -414,7 +414,7 @@ where
         I: Stream,
         O: Sink,
         B: FnOnce(U::PublicKey) -> F + Send,
-        F: Future<Output = Vec<U::Suite>> + Send,
+        F: Future<Output = Option<NonEmptyVec<U::Suite>>> + Send,
     {
         let local = self.inner.public_key();
         let (peer, suite, sender, receiver) = self
@@ -541,26 +541,28 @@ impl Handshake for Agreed {
         Ok(self.take().1)
     }
 
-    async fn listen<E, I, O, B, F>(
+    async fn listen<E, I, O, B, F, T>(
         self,
         _: E,
         _: &[u8],
         bouncer: B,
         _: &mut I,
         _: &mut O,
-    ) -> Result<(Name, (), Transcript), Error>
+    ) -> Result<(Name, (), T, Transcript), Error>
     where
         E: Clock + CryptoRng,
         I: Stream,
         O: Sink,
         B: FnOnce(Name) -> F + Send,
-        F: Future<Output = Vec<()>> + Send,
+        F: Future<Output = Option<NonEmptyVec<((), T)>>> + Send,
+        T: Send,
     {
         let (peer, transcript) = self.take();
-        if bouncer(peer.clone()).await.is_empty() {
+        let Some(accepted) = bouncer(peer.clone()).await else {
             return Err(Error::Rejected(peer));
-        }
-        Ok((peer, (), transcript))
+        };
+        let ((), value) = accepted.into_vec().swap_remove(0);
+        Ok((peer, (), value, transcript))
     }
 }
 
@@ -695,11 +697,13 @@ impl Upgrader for Rollout {
         I: Stream,
         O: Sink,
         B: FnOnce(Name) -> F + Send,
-        F: Future<Output = Vec<Suite>> + Send,
+        F: Future<Output = Option<NonEmptyVec<Suite>>> + Send,
     {
         // Read the dialer's name and ask the bouncer which suites it is accepted under.
         let dialer = recv::<Name>(&mut stream).await?;
-        let suites = bouncer(dialer.clone()).await;
+        let suites = bouncer(dialer.clone())
+            .await
+            .map_or_else(Vec::new, Vec::from);
         let Some(largest) = suites.iter().map(Suite::syn_size).max() else {
             return Err(Error::Rejected(dialer));
         };
@@ -751,7 +755,7 @@ impl Upgrader for Rollout {
                 context,
                 namespace,
                 max_message_size,
-                |_| async { vec![((), None)] },
+                |_| async { Some(non_empty_vec![((), None)]) },
                 stream,
                 sink,
             )
@@ -1383,7 +1387,7 @@ where
                 context,
                 NAMESPACE,
                 MAX_MESSAGE_SIZE,
-                |_| async move { listener_suites },
+                |_| async move { NonEmptyVec::try_from(listener_suites).ok() },
                 listener_stream,
                 listener_sink,
             )

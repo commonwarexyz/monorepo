@@ -177,7 +177,7 @@ mod tests {
         sake::{self, Sake},
         utils::Timeout,
     };
-    use commonware_utils::{NZUsize, SystemTimeExt};
+    use commonware_utils::{NZUsize, SystemTimeExt, non_empty_vec};
     use std::{
         net::{IpAddr, Ipv4Addr, SocketAddr},
         time::Duration,
@@ -242,7 +242,7 @@ mod tests {
                         context,
                         STREAM_NAMESPACE,
                         MAX_MESSAGE_SIZE,
-                        |_| async { vec![(None, None)] },
+                        |_| async { Some(non_empty_vec![(None, None)]) },
                         local_stream,
                         local_sink,
                     )

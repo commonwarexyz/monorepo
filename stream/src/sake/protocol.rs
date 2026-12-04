@@ -10,7 +10,7 @@ use commonware_cryptography::{
 };
 use commonware_formatting::hex;
 use commonware_runtime::{Clock, Sink, Stream};
-use commonware_utils::{DurationExt, SystemTimeExt};
+use commonware_utils::{DurationExt, SystemTimeExt, vec::NonEmptyVec};
 use rand_core::CryptoRng;
 use std::{future::Future, time::Duration};
 use thiserror::Error;
@@ -174,28 +174,28 @@ impl<S: Signer, K: Kem> crate::Handshake for Sake<S, K> {
         Ok(transcript)
     }
 
-    async fn listen<E, I, O, B, F>(
+    async fn listen<E, I, O, B, F, T>(
         self,
         mut context: E,
         namespace: &[u8],
         bouncer: B,
         stream: &mut I,
         sink: &mut O,
-    ) -> Result<(S::PublicKey, Self::Suite, Transcript), Self::Error>
+    ) -> Result<(S::PublicKey, Self::Suite, T, Transcript), Self::Error>
     where
         E: Clock + CryptoRng,
         I: Stream,
         O: Sink,
         B: FnOnce(S::PublicKey) -> F + Send,
-        F: Future<Output = Vec<Self::Suite>> + Send,
+        F: Future<Output = Option<NonEmptyVec<(Self::Suite, T)>>> + Send,
+        T: Send,
     {
         // Consult the bouncer on the unauthenticated claim before any handshake work. Only a
         // successful `listen_end` authenticates it.
         let peer = recv_handshake_frame::<S::PublicKey, _>(stream).await?;
-        let suites = bouncer(peer.clone()).await;
-        if suites.is_empty() {
+        let Some(suites) = bouncer(peer.clone()).await else {
             return Err(Error::PeerRejected(peer.encode().to_vec()));
-        }
+        };
 
         // The dialer ran one of the accepted versions without saying which, and every version
         // sends a Syn of the same size. Start under the first version the Syn verifies under.
@@ -208,7 +208,7 @@ impl<S: Signer, K: Kem> crate::Handshake for Sake<S, K> {
         let mut tried = Vec::new();
         let mut started = None;
         let mut rejected = None;
-        for suite in suites {
+        for (suite, value) in suites {
             let version = suite.unwrap_or(self.version);
             if tried.contains(&version) {
                 continue;
@@ -220,7 +220,7 @@ impl<S: Signer, K: Kem> crate::Handshake for Sake<S, K> {
                 .context(&context, namespace, peer.clone(), version);
             match listen_start(&mut context, sake, msg1) {
                 Ok(start) => {
-                    started = Some((suite, start));
+                    started = Some((suite, value, start));
                     break;
                 }
                 Err(err) => {
@@ -228,15 +228,15 @@ impl<S: Signer, K: Kem> crate::Handshake for Sake<S, K> {
                 }
             }
         }
-        let Some((suite, (state, syn_ack))) = started else {
-            return Err(rejected.expect("at least one suite is tried").into());
+        let Some((suite, value, (state, syn_ack))) = started else {
+            return Err(rejected.expect("an accepted suite must be tried").into());
         };
         send_handshake_frame(sink, syn_ack).await?;
 
         let ack = recv_handshake_frame::<Ack, _>(stream).await?;
 
         let transcript = listen_end(state, ack)?;
-        Ok((peer, suite, transcript))
+        Ok((peer, suite, value, transcript))
     }
 }
 
@@ -255,7 +255,7 @@ mod test {
         BufMut, Error as RuntimeError, IoBuf, IoBufMut, IoBufs, Runner as _, Spawner as _,
         Supervisor as _, deterministic, mocks,
     };
-    use commonware_utils::sync::Mutex;
+    use commonware_utils::{non_empty_vec, sync::Mutex};
     use futures::FutureExt as _;
     use std::{
         ops::Range,
@@ -338,7 +338,7 @@ mod test {
                                     context.child("listener"),
                                     NAMESPACE,
                                     max_message_size,
-                                    |_| async { vec![(None, None)] },
+                                    |_| async { Some(non_empty_vec![(None, None)]) },
                                     stream,
                                     sink,
                                 )
@@ -463,7 +463,7 @@ mod test {
                                     context,
                                     NAMESPACE,
                                     max_message_size,
-                                    |_| async { vec![(None, None)] },
+                                    |_| async { Some(non_empty_vec![(None, None)]) },
                                     listener_stream,
                                     listener_sink,
                                 )
@@ -540,7 +540,7 @@ mod test {
                         context,
                         NAMESPACE,
                         MAX_MESSAGE_SIZE,
-                        |_| async { vec![(None, None)] },
+                        |_| async { Some(non_empty_vec![(None, None)]) },
                         listener_stream,
                         listener_sink,
                     )
@@ -649,13 +649,14 @@ mod test {
                 );
 
                 // Run both sides of the handshake.
+                let suites = NonEmptyVec::try_from(accepted.to_vec()).ok();
                 let listening = context.child("listener").spawn(move |context| async move {
                     listener
                         .listen(
                             context,
                             NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async move { accepted.to_vec() },
+                            |_| async move { suites },
                             listener_stream,
                             listener_sink,
                         )
@@ -722,7 +723,12 @@ mod test {
                         context,
                         NAMESPACE,
                         MAX_MESSAGE_SIZE,
-                        |_| async { vec![(Some(sake::Version::V1), Some(cups::Version::V1))] },
+                        |_| async {
+                            Some(non_empty_vec![(
+                                Some(sake::Version::V1),
+                                Some(cups::Version::V1)
+                            )])
+                        },
                         listener_stream,
                         listener_sink,
                     )
@@ -775,7 +781,7 @@ mod test {
                             context,
                             NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { vec![(None, None)] },
+                            |_| async { Some(non_empty_vec![(None, None)]) },
                             listener_stream,
                             listener_sink,
                         )
@@ -844,7 +850,7 @@ mod test {
                             context,
                             NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { vec![(None, None)] },
+                            |_| async { Some(non_empty_vec![(None, None)]) },
                             listener_stream,
                             listener_sink,
                         )
@@ -924,7 +930,7 @@ mod test {
                             context,
                             NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { vec![(None, None)] },
+                            |_| async { Some(non_empty_vec![(None, None)]) },
                             listener_stream,
                             listener_sink,
                         )
@@ -1009,7 +1015,7 @@ mod test {
                     context,
                     NAMESPACE,
                     max_message_size,
-                    |_| async { vec![(None, None)] },
+                    |_| async { Some(non_empty_vec![(None, None)]) },
                     listener_stream,
                     listener_sink,
                 )

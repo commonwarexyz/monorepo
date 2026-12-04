@@ -9,9 +9,9 @@ use commonware_cryptography::{Cipher, transcript::Transcript};
 use commonware_runtime::{
     BufMut, Clock, Error as RuntimeError, IoBuf, IoBufMut, IoBufs, Sink, Stream,
 };
-use commonware_utils::{Widen, sync::Mutex};
+use commonware_utils::{Widen, vec::NonEmptyVec};
 use rand_core::CryptoRng;
-use std::{future::Future, marker::PhantomData, mem, sync::Arc};
+use std::{future::Future, marker::PhantomData};
 use thiserror::Error;
 
 /// Size of the length field in a version 1 header, excluding its tag.
@@ -229,7 +229,7 @@ impl<H, C: Cipher> Cups<H, C> {
 
 impl<H: Handshake, C: Cipher> Upgrader for Cups<H, C>
 where
-    H::Suite: Clone + PartialEq + Send,
+    H::Suite: Send,
 {
     const MAX_SIZE: u32 = max_size::<C>();
 
@@ -300,41 +300,21 @@ where
         I: Stream,
         O: Sink,
         B: FnOnce(Self::PublicKey) -> F + Send,
-        F: Future<Output = Vec<Self::Suite>> + Send,
+        F: Future<Output = Option<NonEmptyVec<Self::Suite>>> + Send,
     {
         assert!(
             max_message_size <= Self::MAX_SIZE,
             "maximum message size exceeds stream limit"
         );
-        // Offer the handshake each distinct handshake suite the caller accepts, in the caller's
-        // order.
+        // The handshake returns the suite the dialer used with the record version the caller
+        // accepted it under.
         let configured = self.version;
-        let accepted = Arc::new(Mutex::new(Vec::new()));
-        let offered = accepted.clone();
-        let bouncer = move |peer| async move {
-            let accepted = bouncer(peer).await;
-            let mut suites = Vec::new();
-            for (suite, _) in &accepted {
-                if !suites.contains(suite) {
-                    suites.push(suite.clone());
-                }
-            }
-            *offered.lock() = accepted;
-            suites
-        };
-        let (peer, used, transcript) = self
+        let (peer, used, version, transcript) = self
             .handshake
             .listen(context, namespace, bouncer, &mut stream, &mut sink)
             .await?;
-
-        // Accepted suites that share a handshake suite look the same to a listener, so the most
-        // preferred one sets the record version.
-        let accepted = mem::take(&mut *accepted.lock());
-        let suite = accepted
-            .into_iter()
-            .find(|(suite, _)| *suite == used)
-            .expect("handshake should authenticate under an accepted suite");
-        let version = suite.1.unwrap_or(configured);
+        let suite = (used, version);
+        let version = version.unwrap_or(configured);
         let (send, recv) = Self::ciphers(transcript, version);
         let (sender, receiver) = Self::split(version, send, recv, stream, sink, max_message_size);
         Ok((peer, suite, sender, receiver))
@@ -598,7 +578,7 @@ mod test {
     use commonware_cryptography::{ChaCha20Poly1305, transcript::Version as TranscriptVersion};
     use commonware_math::algebra::Random;
     use commonware_runtime::{Runner as _, Supervisor as _, deterministic, mocks};
-    use commonware_utils::TestRng;
+    use commonware_utils::{TestRng, non_empty_vec};
     use futures::FutureExt as _;
 
     /// Message limit, in bytes, of the test senders and receivers.
@@ -648,26 +628,28 @@ mod test {
             self.transcript(namespace)
         }
 
-        async fn listen<E, I, O, B, F>(
+        async fn listen<E, I, O, B, F, T>(
             self,
             _context: E,
             namespace: &[u8],
             bouncer: B,
             _stream: &mut I,
             _sink: &mut O,
-        ) -> Result<(Self::PublicKey, Self::Suite, Transcript), Self::Error>
+        ) -> Result<(Self::PublicKey, Self::Suite, T, Transcript), Self::Error>
         where
             E: Clock + CryptoRng,
             I: Stream,
             O: Sink,
             B: FnOnce(Self::PublicKey) -> F + Send,
-            F: Future<Output = Vec<Self::Suite>> + Send,
+            F: Future<Output = Option<NonEmptyVec<(Self::Suite, T)>>> + Send,
+            T: Send,
         {
             assert_eq!(namespace, b"application");
-            if bouncer(()).await.is_empty() {
+            let Some(accepted) = bouncer(()).await else {
                 return Err(std::io::Error::other("rejected"));
-            }
-            Ok(((), (), self.transcript(namespace)?))
+            };
+            let ((), value) = accepted.into_vec().swap_remove(0);
+            Ok(((), (), value, self.transcript(namespace)?))
         }
     }
 
@@ -737,7 +719,7 @@ mod test {
                             context.child("listen"),
                             b"application",
                             64,
-                            |_| async { vec![((), None)] },
+                            |_| async { Some(non_empty_vec![((), None)]) },
                             listen_stream,
                             listen_sink,
                         )
@@ -785,7 +767,7 @@ mod test {
                         context.child("listen"),
                         b"application",
                         1,
-                        |_| async { vec![((), None)] },
+                        |_| async { Some(non_empty_vec![((), None)]) },
                         stream,
                         sink
                     )
