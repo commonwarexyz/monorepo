@@ -15,8 +15,8 @@ use commonware_consensus::{
 use commonware_cryptography::Hasher;
 pub use participants::{EpochCommitteeStore, OnChainCommitteeProvider};
 pub use provider::{
-    Committee, DynamicProvider, EvmConsensusScheme, FinalizedBlockEvent, FinalizedHeightTracker,
-    GenesisState, build_falcon_scheme,
+    DynamicProvider, FalconConsensusScheme, FalconSchemeBuilder, FalconValidatorKey,
+    FinalizedBlockEvent, FinalizedHeightTracker, GenesisState, SchemeBuilder,
 };
 use std::time::Duration;
 

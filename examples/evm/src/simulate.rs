@@ -14,7 +14,10 @@
 //! - Validator crash & restart recovery across epoch boundaries
 
 use crate::{
-    consensus::{DynamicProvider, EvmConsensusScheme, FinalizedBlockEvent, GenesisState},
+    consensus::{
+        DynamicProvider, FalconConsensusScheme, FalconSchemeBuilder, FalconValidatorKey,
+        FinalizedBlockEvent, GenesisState,
+    },
     evm::{IValidatorManager, VALIDATOR_PRECOMPILE_ADDRESS},
     node::{
         NodeChannels, NodeRole, ObserverAwareManager, StackParams, default_mempool_for_genesis,
@@ -25,7 +28,7 @@ use crate::{
         ReceiptStatus, SignedTx, UnsignedTx, derive_address,
     },
 };
-use alloy_primitives::{Address, B256, Bytes, U256};
+use alloy_primitives::{Address, Bytes, U256};
 use alloy_sol_types::SolCall as _;
 use commonware_codec::{Copying, DecodeExt as _};
 use commonware_coding::ReedSolomon;
@@ -57,11 +60,7 @@ use commonware_parallel::{Rayon, Sequential, Strategy, rayon::ThreadPoolBuilder}
 use commonware_runtime::{Handle, Quota, Spawner, Supervisor as _, deterministic};
 use commonware_storage::mmr;
 use commonware_utils::{
-    NZU16, NZU32, NZU64, NZUsize,
-    channel::mpsc,
-    ordered::{BiMap, Set},
-    probability,
-    sync::Mutex,
+    NZU16, NZU32, NZU64, NZUsize, channel::mpsc, ordered::Set, probability, sync::Mutex,
     vec::NonEmptyVec,
 };
 use std::{
@@ -71,9 +70,10 @@ use std::{
     time::Duration,
 };
 
-type SimBlock = Block<Sha256, ed25519::PublicKey, ReedSolomon<Sha256>>;
-type SimCoding = Coding<SimBlock, ReedSolomon<Sha256>, Sha256, ed25519::PublicKey>;
-type SimEvent = FinalizedBlockEvent<Sha256, ed25519::PublicKey, ReedSolomon<Sha256>>;
+type SimBlock = Block<Sha256, FalconValidatorKey, ReedSolomon<Sha256>, ed25519::PublicKey>;
+type SimCoding = Coding<SimBlock, ReedSolomon<Sha256>, Sha256, FalconValidatorKey>;
+type SimEvent =
+    FinalizedBlockEvent<Sha256, FalconValidatorKey, ReedSolomon<Sha256>, ed25519::PublicKey>;
 
 const SIM_QUOTA: Quota = Quota::per_second(NZU32!(4_096));
 
@@ -87,7 +87,7 @@ fn sim_falcon_key(seed: u64) -> falcon::PrivateKey<Falcon512> {
 /// Per-node inspectable state tracked during simulation runs.
 #[derive(Clone)]
 struct SimNodeState {
-    public_key: ed25519::PublicKey,
+    public_key: FalconValidatorKey,
     tracker: crate::consensus::FinalizedHeightTracker,
 }
 
@@ -131,16 +131,15 @@ type RootPair = (
 
 #[derive(Clone)]
 struct EvmSimEngine<S: Strategy> {
-    signers: Vec<ed25519::PrivateKey>,
     falcon_signers: Vec<falcon::PrivateKey<Falcon512>>,
-    participants: Vec<ed25519::PublicKey>,
+    participants: Vec<FalconValidatorKey>,
     /// Index of the non-voting Secondary Indexer node, if enabled.
     indexer_index: Option<usize>,
-    observers: Set<ed25519::PublicKey>,
+    observers: Set<FalconValidatorKey>,
     blocks_per_epoch: NonZeroU64,
-    genesis_state: GenesisState<ed25519::PublicKey>,
+    genesis_state: GenesisState<FalconValidatorKey>,
     mempools: Arc<
-        Mutex<BTreeMap<ed25519::PublicKey, crate::mempool::Mempool<Sha256, ed25519::PublicKey>>>,
+        Mutex<BTreeMap<FalconValidatorKey, crate::mempool::Mempool<Sha256, ed25519::PublicKey>>>,
     >,
     /// Transactions pre-seeded into every voting validator's closed local mempool.
     initial_txs: Arc<Vec<SignedTx<ed25519::PublicKey>>>,
@@ -149,7 +148,7 @@ struct EvmSimEngine<S: Strategy> {
     /// Finalized QMDB roots captured by every node (for agreement assertions).
     validator_roots: Arc<Mutex<BTreeMap<(usize, u64), RootPair>>>,
     /// Latest scheme provider per node index (for inspecting epoch committee transitions).
-    providers: Arc<Mutex<BTreeMap<usize, DynamicProvider<ed25519::PublicKey>>>>,
+    providers: Arc<Mutex<BTreeMap<usize, DynamicProvider<FalconConsensusScheme>>>>,
     /// Caller-provided parallel strategy shared across all blocks and nodes.
     strategy: S,
 }
@@ -169,33 +168,23 @@ impl<S: Strategy> EvmSimEngine<S> {
     ) -> Self {
         let total_validators = initial_committee + standby_validators;
         let total_nodes = total_validators + usize::from(include_indexer);
-        let signers: Vec<ed25519::PrivateKey> = (0..total_nodes)
-            .map(|i| ed25519::PrivateKey::from_seed(seed.wrapping_add(i as u64 + 1)))
-            .collect();
         let falcon_signers: Vec<falcon::PrivateKey<Falcon512>> = (0..total_nodes)
             .map(|i| sim_falcon_key(seed.wrapping_add(10_000 + i as u64 + 1)))
             .collect();
-        let participants: Vec<ed25519::PublicKey> =
-            signers.iter().map(|s| s.public_key()).collect();
-        let committee = BiMap::try_from(
-            participants[..initial_committee]
-                .iter()
-                .zip(falcon_signers[..initial_committee].iter())
-                .map(|(pk, fsk)| (pk.clone(), fsk.public_key()))
-                .collect::<Vec<_>>(),
-        )
-        .expect("initial Falcon-512 simulation committee");
+        let participants: Vec<FalconValidatorKey> =
+            falcon_signers.iter().map(|s| s.public_key()).collect();
+        let committee = Set::try_from(participants[..initial_committee].to_vec())
+            .expect("initial Falcon-512 simulation committee");
 
         // Standby validators + secondary indexer stay tracked as secondary peers so they
         // can observe blocks and join on-chain on the next fixed epoch boundary.
-        let observer_list: Vec<ed25519::PublicKey> = participants[initial_committee..].to_vec();
+        let observer_list: Vec<FalconValidatorKey> = participants[initial_committee..].to_vec();
         let observers = Set::from_iter_dedup(observer_list);
         let indexer_index = include_indexer.then_some(total_validators);
 
         let genesis_state = GenesisState::new(admin, committee, balances);
 
         Self {
-            signers,
             falcon_signers,
             participants,
             indexer_index,
@@ -213,7 +202,7 @@ impl<S: Strategy> EvmSimEngine<S> {
 }
 
 impl<S: Strategy> EngineDefinition for EvmSimEngine<S> {
-    type PublicKey = ed25519::PublicKey;
+    type PublicKey = FalconValidatorKey;
     type Engine = SimNodeEngine;
     type State = SimNodeState;
 
@@ -232,15 +221,12 @@ impl<S: Strategy> EngineDefinition for EvmSimEngine<S> {
             commonware_cryptography::sha256::Digest,
         >(NZU64!(16), 32 * 1024);
         let simplex_payload = simplex::max_payload_size::<
-            EvmConsensusScheme<ed25519::PublicKey>,
+            FalconConsensusScheme,
             Commitment<SimBlock, ReedSolomon<Sha256>, Sha256>,
         >(participants);
         max_message_size([
             prefixed(simplex_payload),
-            marshal::max_payload_size::<SimCoding, EvmConsensusScheme<ed25519::PublicKey>>(
-                participants,
-                &(),
-            ),
+            marshal::max_payload_size::<SimCoding, FalconConsensusScheme>(participants, &()),
             prefixed(qmdb),
         ])
     }
@@ -262,9 +248,7 @@ impl<S: Strategy> EngineDefinition for EvmSimEngine<S> {
         } else {
             NodeRole::Validator
         };
-        let signer = self.signers[index].clone();
-        let falcon_signer =
-            (role == NodeRole::Validator).then(|| self.falcon_signers[index].clone());
+        let signer = self.falcon_signers[index].clone();
         let control = oracle.control(public_key.clone());
         control.reset_peer_sets();
         let manager = ObserverAwareManager::new(control.manager(), self.observers.clone());
@@ -285,7 +269,7 @@ impl<S: Strategy> EngineDefinition for EvmSimEngine<S> {
             match pools.entry(public_key.clone()) {
                 Entry::Occupied(e) => e.get().clone(),
                 Entry::Vacant(v) => {
-                    let pool = default_mempool_for_genesis::<Sha256, _>(&self.genesis_state);
+                    let pool = default_mempool_for_genesis::<Sha256, _, _>(&self.genesis_state);
                     if role == NodeRole::Validator {
                         for tx in self.initial_txs.iter() {
                             pool.insert(tx.clone())
@@ -301,8 +285,9 @@ impl<S: Strategy> EngineDefinition for EvmSimEngine<S> {
         let (ev_tx, mut ev_rx) = mpsc::channel::<
             crate::consensus::application::IndexerDelivery<
                 Sha256,
-                ed25519::PublicKey,
+                FalconValidatorKey,
                 ReedSolomon<Sha256>,
+                ed25519::PublicKey,
             >,
         >(32);
         let capture_indexer = role == NodeRole::SecondaryIndexer;
@@ -322,13 +307,15 @@ impl<S: Strategy> EngineDefinition for EvmSimEngine<S> {
             }
         });
 
+        let scheme_builder =
+            FalconSchemeBuilder::new((role == NodeRole::Validator).then_some(signer.clone()));
         let supervisor_ctx = context.child("supervisor");
         let stack = init_node_stack(
             context,
             StackParams {
                 role,
                 signer,
-                falcon_signer,
+                scheme_builder,
                 partition_prefix: format!("evm-sim-{index}"),
                 blocks_per_epoch: self.blocks_per_epoch,
                 term_length: commonware_consensus::types::TermLength::new(
@@ -550,15 +537,13 @@ fn sim_onchain_validator_precompile_rotation_and_admin_transfer() {
     let new_admin_addr = derive_address::<Sha256, _>(&new_admin_sk.public_key());
     let outsider_addr = derive_address::<Sha256, _>(&outsider_sk.public_key());
 
-    // Pre-derive the 5th (standby) validator's identity + Falcon-512 keys matching
+    // Pre-derive the 5th (standby) validator's Falcon-512 key matching
     // EvmSimEngine::new(seed=19, 4, 1, ...).
     let seed = 19u64;
-    let standby_pk = ed25519::PrivateKey::from_seed(seed + 5).public_key();
-    let standby_falcon_pk = sim_falcon_key(seed + 10_005).public_key();
-    let v0_pk = ed25519::PrivateKey::from_seed(seed + 1).public_key();
-    let standby_b256 = B256::from_slice(standby_pk.as_ref());
-    let standby_falcon_bytes = Bytes::copy_from_slice(standby_falcon_pk.as_ref());
-    let v0_b256 = B256::from_slice(v0_pk.as_ref());
+    let standby_pk = sim_falcon_key(seed + 10_005).public_key();
+    let v0_pk = sim_falcon_key(seed + 10_001).public_key();
+    let standby_falcon_bytes = Bytes::copy_from_slice(standby_pk.as_ref());
+    let v0_falcon_bytes = Bytes::copy_from_slice(v0_pk.as_ref());
 
     let txs = vec![
         // Outsider tries to add validator -> MUST REVERT
@@ -566,18 +551,16 @@ fn sim_onchain_validator_precompile_rotation_and_admin_transfer() {
             &outsider_sk,
             0,
             IValidatorManager::addValidatorCall {
-                pubkey: standby_b256,
-                consensusPubkey: standby_falcon_bytes.clone(),
+                pubkey: standby_falcon_bytes.clone(),
             }
             .abi_encode(),
         ),
-        // Admin adds 5th validator with its Falcon-512 consensus key -> MUST SUCCEED
+        // Admin adds 5th validator with its Falcon-512 key -> MUST SUCCEED
         make_precompile_tx(
             &admin_sk,
             0,
             IValidatorManager::addValidatorCall {
-                pubkey: standby_b256,
-                consensusPubkey: standby_falcon_bytes,
+                pubkey: standby_falcon_bytes,
             }
             .abi_encode(),
         ),
@@ -594,7 +577,10 @@ fn sim_onchain_validator_precompile_rotation_and_admin_transfer() {
         make_precompile_tx(
             &admin_sk,
             2,
-            IValidatorManager::removeValidatorCall { pubkey: v0_b256 }.abi_encode(),
+            IValidatorManager::removeValidatorCall {
+                pubkey: v0_falcon_bytes,
+            }
+            .abi_encode(),
         ),
     ];
 

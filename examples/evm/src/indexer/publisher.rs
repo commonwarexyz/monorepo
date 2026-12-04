@@ -124,14 +124,15 @@ impl ExowarePublisher {
 
     /// Converts a [`FinalizedBlockEvent`] into indexed records and commits them
     /// to Exoware, returning the final committed Store sequence number.
-    pub async fn publish_event<H, P, C>(
+    pub async fn publish_event<H, P, C, TxP>(
         &self,
-        event: &FinalizedBlockEvent<H, P, C>,
+        event: &FinalizedBlockEvent<H, P, C, TxP>,
     ) -> Result<u64, PublisherError>
     where
         H: Hasher,
         P: PublicKey,
         C: CodingScheme,
+        TxP: PublicKey,
     {
         let header = &event.block.header;
         let height = event.block.height().get();
@@ -415,15 +416,16 @@ impl ExowarePublisher {
     /// height contiguity against Exoware, retrying only transient transport/store
     /// failures with bounded exponential backoff on `clock`, and acknowledging each
     /// block only after Exoware commits so Marshal never advances past an unpublished block.
-    pub async fn run_loop<E, H, P, C>(
+    pub async fn run_loop<E, H, P, C, TxP>(
         self,
         clock: E,
-        mut rx: mpsc::Receiver<crate::consensus::application::IndexerDelivery<H, P, C>>,
+        mut rx: mpsc::Receiver<crate::consensus::application::IndexerDelivery<H, P, C, TxP>>,
     ) where
         E: commonware_runtime::Clock,
         H: Hasher,
         P: PublicKey,
         C: CodingScheme,
+        TxP: PublicKey,
     {
         info!("Exoware secondary indexer publisher started");
         let mut last_published: Option<u64> = match self.current_head().await {

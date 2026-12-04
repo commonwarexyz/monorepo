@@ -47,7 +47,6 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use commonware_cryptography_curve25519::signing::VerifyingKey as Ed25519PublicKey;
 use evm2::{TxResult, evm::DbRef};
 use futures::future::join_all;
 use serde::{Deserialize, Serialize};
@@ -1057,7 +1056,11 @@ async fn run_simulated_call_inner(
     let (caller, unsigned) = tx_request_to_unsigned(req, &block_ctx);
 
     tokio::task::spawn_blocking(move || {
-        let mut evm = build_evm::<Ed25519PublicKey>(&block_ctx, DbRef::new(db.clone()), true);
+        let mut evm = build_evm::<crate::consensus::FalconValidatorKey>(
+            &block_ctx,
+            DbRef::new(db.clone()),
+            true,
+        );
         let recovered = Recovered::new_unchecked(EvmTx::from_unsigned(&unsigned), caller);
         let executed = evm
             .transact(&recovered)
@@ -1153,8 +1156,11 @@ async fn handle_estimate_gas(state: &RpcState, id: Id, params: &[Value]) -> Resp
                     let mid = low + (high - low) / 2;
                     let mut trial = unsigned.clone();
                     trial.gas_limit = mid;
-                    let mut evm =
-                        build_evm::<Ed25519PublicKey>(&block_ctx, DbRef::new(db.clone()), true);
+                    let mut evm = build_evm::<crate::consensus::FalconValidatorKey>(
+                        &block_ctx,
+                        DbRef::new(db.clone()),
+                        true,
+                    );
                     let recovered = Recovered::new_unchecked(EvmTx::from_unsigned(&trial), caller);
                     match evm
                         .transact(&recovered)
@@ -1277,10 +1283,8 @@ mod tests {
     use commonware_codec::{Copying, DecodeExt as _};
     use commonware_cryptography::{
         Signer as _,
-        ed25519::PrivateKey,
         falcon::{self, Falcon512},
     };
-    use commonware_utils::ordered::BiMap;
     use serde_json::json;
 
     async fn rpc_call(client: &reqwest::Client, url: &str, method: &str, params: Value) -> Value {
@@ -1308,15 +1312,14 @@ mod tests {
             .expect("start exoware simulator");
 
         let admin = Address::repeat_byte(0xAA);
-        let v1 = PrivateKey::from_seed(1).public_key();
-        let v2 = PrivateKey::from_seed(2).public_key();
         let f1 = falcon::PrivateKey::<Falcon512>::decode(Copying([1u8; 32].as_slice()))
             .expect("falcon key 1")
             .public_key();
         let f2 = falcon::PrivateKey::<Falcon512>::decode(Copying([2u8; 32].as_slice()))
             .expect("falcon key 2")
             .public_key();
-        let validators = BiMap::try_from(vec![(v1, f1), (v2, f2)]).expect("validator committee");
+        let validators =
+            commonware_utils::ordered::Set::try_from(vec![f1, f2]).expect("validator committee");
 
         // Runtime bytecode: PUSH1 0x00, SLOAD, PUSH1 0x00, MSTORE, PUSH1 0x20, PUSH1 0x00, RETURN
         let contract_code = Bytes::from_static(&[

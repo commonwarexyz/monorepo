@@ -1,15 +1,11 @@
-//! Fixed-epoch Simplex orchestrator for Falcon-512 consensus without DKG.
+//! Generic fixed-epoch Simplex orchestrator (no DKG).
 //!
 //! Runs one [`simplex::Engine`] per fixed epoch on muxed vote, certificate, and
-//! resolver subchannels. At each epoch boundary `epocher.last(e)`, reads the
-//! on-chain validator committee frozen at the end of epoch `e` from
-//! [`OnChainCommitteeProvider`], persists it to [`EpochCommitteeStore`], registers
-//! the Falcon-512 signing/verifying scheme with [`DynamicProvider`], updates P2P
-//! tracked peers, starts epoch `e + 1`'s engine, and stops epoch `e`'s engine.
+//! resolver subchannels. Generic over any P2P peer identity `SB::PublicKey` and
+//! Simplex certificate scheme `SB::Scheme` via [`SchemeBuilder`].
 
 use crate::consensus::{
-    DynamicProvider, EpochCommitteeStore, EvmConsensusScheme, OnChainCommitteeProvider,
-    provider::{Committee, build_falcon_scheme},
+    DynamicProvider, EpochCommitteeStore, OnChainCommitteeProvider, SchemeBuilder,
 };
 use commonware_actor::{
     Feedback,
@@ -25,15 +21,12 @@ use commonware_consensus::{
         self, Floor, Plan,
         config::{ForwardPolicy, SkipPolicy},
         elector::Config as Elector,
+        scheme::Scheme as SimplexScheme,
         types::{Activity, Context},
     },
     types::{Epoch, Epocher as _, FixedEpocher, Height, ViewDelta},
 };
-use commonware_cryptography::{
-    Hasher, PublicKey,
-    certificate::Scheme as _,
-    falcon::{self, Falcon512},
-};
+use commonware_cryptography::{Hasher, certificate::Scheme as _};
 use commonware_macros::select_loop;
 use commonware_p2p::{
     Blocker, Channel, Manager as P2pManager, Message as P2pMessage, Receiver, Sender, TrackedPeers,
@@ -45,7 +38,8 @@ use commonware_runtime::{
 };
 use commonware_storage::Context as StorageContext;
 use commonware_utils::{
-    Acknowledgement as _, NonZeroDuration, acknowledgement::Exact, channel::mpsc, vec::NonEmptyVec,
+    Acknowledgement as _, NonZeroDuration, acknowledgement::Exact, channel::mpsc, ordered::Set,
+    vec::NonEmptyVec,
 };
 use rand_core::CryptoRng;
 use std::{
@@ -118,22 +112,22 @@ impl<B: ConsensusBlock> Reporter for Mailbox<B> {
     }
 }
 
-/// Configuration for the fixed-epoch Falcon-512 [`Actor`].
-pub struct Config<E, H, P, B, M, MV, A, L, S>
+/// Configuration for the generic fixed-epoch [`Actor`].
+pub struct Config<E, H, SB, B, M, MV, A, L, S>
 where
     E: StorageContext,
     H: Hasher,
-    P: PublicKey,
+    SB: SchemeBuilder,
     MV: MarshalVariant,
     S: Strategy,
 {
     pub blocker: B,
     pub manager: M,
-    pub provider: DynamicProvider<P>,
-    pub committee_store: EpochCommitteeStore<E, P>,
-    pub committee_provider: OnChainCommitteeProvider<E, H, P, S>,
-    pub falcon_signer: Option<falcon::PrivateKey<Falcon512>>,
-    pub marshal: MarshalMailbox<EvmConsensusScheme<P>, MV>,
+    pub provider: DynamicProvider<SB::Scheme>,
+    pub committee_store: EpochCommitteeStore<E, SB::PublicKey>,
+    pub committee_provider: OnChainCommitteeProvider<E, H, SB::PublicKey, S>,
+    pub scheme_builder: SB,
+    pub marshal: MarshalMailbox<SB::Scheme, MV>,
     pub application: A,
     pub strategy: S,
     pub simplex: SimplexConfig<L>,
@@ -161,30 +155,33 @@ impl Drop for ActiveEpoch {
     }
 }
 
-/// Runs one Falcon-512 Simplex consensus engine per fixed epoch.
-pub struct Actor<E, H, P, B, M, MV, A, L, S>
+/// Runs one Simplex consensus engine per fixed epoch, generic over `SB: SchemeBuilder`.
+pub struct Actor<E, H, SB, B, M, MV, A, L, S>
 where
     E: Spawner + StorageContext + CryptoRng + Network,
     H: Hasher,
-    P: PublicKey,
-    B: Blocker<PublicKey = P>,
-    M: P2pManager<PublicKey = P>,
+    SB: SchemeBuilder,
+    SB::Scheme: SimplexScheme<MV::Commitment>,
+    B: Blocker<PublicKey = SB::PublicKey>,
+    M: P2pManager<PublicKey = SB::PublicKey>,
     MV: MarshalVariant,
-    A: CertifiableAutomaton<Context = Context<MV::Commitment, P>, Digest = MV::Commitment>
-        + Relay<Digest = MV::Commitment, PublicKey = P, Plan = Plan<P>>
-        + Reporter<Activity = Activity<EvmConsensusScheme<P>, MV::Commitment>>,
-    L: Elector<EvmConsensusScheme<P>>,
+    A: CertifiableAutomaton<
+            Context = Context<MV::Commitment, SB::PublicKey>,
+            Digest = MV::Commitment,
+        > + Relay<Digest = MV::Commitment, PublicKey = SB::PublicKey, Plan = Plan<SB::PublicKey>>
+        + Reporter<Activity = Activity<SB::Scheme, MV::Commitment>>,
+    L: Elector<SB::Scheme>,
     S: Strategy,
 {
     context: ContextCell<E>,
     mailbox: mailbox::Receiver<Finalized>,
     blocker: B,
     manager: M,
-    provider: DynamicProvider<P>,
-    committee_store: EpochCommitteeStore<E, P>,
-    committee_provider: OnChainCommitteeProvider<E, H, P, S>,
-    falcon_signer: Option<falcon::PrivateKey<Falcon512>>,
-    marshal: MarshalMailbox<EvmConsensusScheme<P>, MV>,
+    provider: DynamicProvider<SB::Scheme>,
+    committee_store: EpochCommitteeStore<E, SB::PublicKey>,
+    committee_provider: OnChainCommitteeProvider<E, H, SB::PublicKey, S>,
+    scheme_builder: SB,
+    marshal: MarshalMailbox<SB::Scheme, MV>,
     application: A,
     strategy: S,
     simplex: SimplexConfig<L>,
@@ -192,24 +189,27 @@ where
     partition_prefix: String,
 }
 
-impl<E, H, P, B, M, MV, A, L, S> Actor<E, H, P, B, M, MV, A, L, S>
+impl<E, H, SB, B, M, MV, A, L, S> Actor<E, H, SB, B, M, MV, A, L, S>
 where
     E: Spawner + StorageContext + CryptoRng + Network,
     H: Hasher,
-    P: PublicKey,
-    B: Blocker<PublicKey = P>,
-    M: P2pManager<PublicKey = P>,
+    SB: SchemeBuilder,
+    SB::Scheme: SimplexScheme<MV::Commitment>,
+    B: Blocker<PublicKey = SB::PublicKey>,
+    M: P2pManager<PublicKey = SB::PublicKey>,
     MV: MarshalVariant,
-    A: CertifiableAutomaton<Context = Context<MV::Commitment, P>, Digest = MV::Commitment>
-        + Relay<Digest = MV::Commitment, PublicKey = P, Plan = Plan<P>>
-        + Reporter<Activity = Activity<EvmConsensusScheme<P>, MV::Commitment>>,
-    L: Elector<EvmConsensusScheme<P>>,
+    A: CertifiableAutomaton<
+            Context = Context<MV::Commitment, SB::PublicKey>,
+            Digest = MV::Commitment,
+        > + Relay<Digest = MV::Commitment, PublicKey = SB::PublicKey, Plan = Plan<SB::PublicKey>>
+        + Reporter<Activity = Activity<SB::Scheme, MV::Commitment>>,
+    L: Elector<SB::Scheme>,
     S: Strategy,
 {
     /// Creates the orchestrator actor and its Marshal reporter mailbox.
     pub fn new(
         context: E,
-        config: Config<E, H, P, B, M, MV, A, L, S>,
+        config: Config<E, H, SB, B, M, MV, A, L, S>,
     ) -> (Self, Mailbox<MV::ApplicationBlock>) {
         let (sender, mailbox) = mailbox::new(context.child("mailbox"), config.mailbox_size);
         (
@@ -221,7 +221,7 @@ where
                 provider: config.provider,
                 committee_store: config.committee_store,
                 committee_provider: config.committee_provider,
-                falcon_signer: config.falcon_signer,
+                scheme_builder: config.scheme_builder,
                 marshal: config.marshal,
                 application: config.application,
                 strategy: config.strategy,
@@ -244,16 +244,16 @@ where
         resolver: (NS, NR),
     ) -> Handle<()>
     where
-        NS: Sender<PublicKey = P>,
-        NR: Receiver<PublicKey = P>,
+        NS: Sender<PublicKey = SB::PublicKey>,
+        NR: Receiver<PublicKey = SB::PublicKey>,
     {
         spawn_cell!(self.context, self.run(votes, certificates, resolver))
     }
 
     async fn run<NS, NR>(mut self, votes: (NS, NR), certificates: (NS, NR), resolver: (NS, NR))
     where
-        NS: Sender<PublicKey = P>,
-        NR: Receiver<PublicKey = P>,
+        NS: Sender<PublicKey = SB::PublicKey>,
+        NR: Receiver<PublicKey = SB::PublicKey>,
     {
         let mut channels = self.create_channels(votes, certificates, resolver);
         let epocher = FixedEpocher::new(self.blocks_per_epoch);
@@ -276,7 +276,7 @@ where
         select_loop! {
             self.context,
             on_stopped => {
-                debug!("context shutdown, stopping falcon orchestrator");
+                debug!("context shutdown, stopping orchestrator");
             },
             Some((subchannel, (from, _))) = channels.vote_backup.recv() else {
                 debug!("vote backup channel closed, stopping orchestrator");
@@ -312,8 +312,8 @@ where
         (resolver_sender, resolver_receiver): (NS, NR),
     ) -> Channels<NS>
     where
-        NS: Sender<PublicKey = P>,
-        NR: Receiver<PublicKey = P>,
+        NS: Sender<PublicKey = SB::PublicKey>,
+        NR: Receiver<PublicKey = SB::PublicKey>,
     {
         let (mux, vote, vote_backup) =
             Muxer::builder(self.context.child("vote_mux"), vote_sender, vote_receiver)
@@ -346,7 +346,13 @@ where
         }
     }
 
-    fn hint_future_epoch(&self, epocher: &FixedEpocher, ours: Epoch, subchannel: Channel, from: P) {
+    fn hint_future_epoch(
+        &self,
+        epocher: &FixedEpocher,
+        ours: Epoch,
+        subchannel: Channel,
+        from: SB::PublicKey,
+    ) {
         let theirs = Epoch::new(subchannel);
         if theirs <= ours {
             return;
@@ -365,7 +371,7 @@ where
         channels: &mut Channels<NS>,
     ) -> bool
     where
-        NS: Sender<PublicKey = P>,
+        NS: Sender<PublicKey = SB::PublicKey>,
     {
         let last = epocher
             .last(active.epoch)
@@ -389,7 +395,7 @@ where
         true
     }
 
-    async fn resolve_committee(&mut self, epoch: Epoch) -> Committee<P> {
+    async fn resolve_committee(&mut self, epoch: Epoch) -> Set<SB::PublicKey> {
         if let Some(stored) = self.committee_store.get(epoch) {
             return stored;
         }
@@ -405,7 +411,7 @@ where
         channels: &mut Channels<NS>,
     ) -> Option<ActiveEpoch>
     where
-        NS: Sender<PublicKey = P>,
+        NS: Sender<PublicKey = SB::PublicKey>,
     {
         let parent_height = epoch
             .previous()
@@ -417,9 +423,8 @@ where
         };
         let floor_commitment = MV::commitment(&parent_block);
 
-        let committee = self.resolve_committee(epoch).await;
-        let participants = committee.keys().clone();
-        let scheme = build_falcon_scheme(committee, self.falcon_signer.as_ref());
+        let participants = self.resolve_committee(epoch).await;
+        let scheme = self.scheme_builder.build(participants.clone());
         let is_signer = scheme.me().is_some();
         self.provider.register(epoch, scheme.clone());
 
@@ -473,7 +478,7 @@ where
             },
         );
         let handle = engine.start(vote, certificate, resolver);
-        info!(%epoch, is_signer, "entered Falcon-512 consensus epoch");
+        info!(%epoch, is_signer, "entered consensus epoch");
         Some(ActiveEpoch { epoch, handle })
     }
 }

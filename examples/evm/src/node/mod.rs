@@ -19,9 +19,10 @@
 
 use crate::{
     consensus::{
-        DynamicProvider, EpochCommitteeStore, EvmApplication, EvmConsensusScheme,
-        FinalizedHeightTracker, GenesisState, OnChainCommitteeProvider,
-        application::IndexerDelivery, build_falcon_scheme, orchestrator, stable_leader_elector,
+        DynamicProvider, EpochCommitteeStore, EvmApplication, FalconConsensusScheme,
+        FalconSchemeBuilder, FalconValidatorKey, FinalizedHeightTracker, GenesisState,
+        OnChainCommitteeProvider, SchemeBuilder, application::IndexerDelivery, orchestrator,
+        stable_leader_elector,
     },
     indexer::ExowarePublisher,
     mempool::{Mempool, MempoolConfig, MempoolError, validate::validate_txs_batch_cached},
@@ -40,7 +41,9 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use commonware_codec::{Copying, Decode as _, DecodeExt as _, Encode as _, RangeCfg};
+use commonware_codec::{
+    Copying, Decode as _, DecodeExt as _, Encode as _, RangeCfg, Read as CodecRead,
+};
 use commonware_coding::{Config as CodingConfig, ReedSolomon};
 use commonware_consensus::{
     CertifiableBlock as _, Reporters,
@@ -56,12 +59,14 @@ use commonware_consensus::{
     simplex::{
         self,
         config::{ForwardPolicy, SkipBudget, SkipPolicy},
+        scheme::Scheme as SimplexScheme,
         types::Context,
     },
     types::{Epoch, FixedEpocher, Height, Round, TermLength, View, ViewDelta, coding::Commitment},
 };
 use commonware_cryptography::{
     BatchVerifier, Digest as _, Digested, Digestible as _, Hasher, PublicKey, Sha256, Signer,
+    certificate::{Scheme as CertificateScheme, Verifier as CertificateVerifier},
     falcon::{self, Falcon512},
 };
 use commonware_cryptography_curve25519::signing as curve25519;
@@ -80,14 +85,13 @@ use commonware_runtime::{
 };
 use commonware_storage::archive::prunable;
 use commonware_utils::{
-    NZDuration, NZU16, NZU32, NZU64, NZUsize, TestRng,
-    channel::mpsc,
-    ordered::{BiMap, Set},
+    NZDuration, NZU16, NZU32, NZU64, NZUsize, TestRng, channel::mpsc, ordered::Set,
 };
 use rand_chacha::ChaCha20Rng;
 use rand_core::{CryptoRng, SeedableRng as _};
 use serde::{Deserialize, Serialize};
 use std::{
+    marker::PhantomData,
     net::SocketAddr,
     num::{NonZeroU16, NonZeroU64, NonZeroUsize},
     path::Path,
@@ -135,24 +139,26 @@ pub enum NodeRole {
 }
 
 /// Constructs the canonical genesis [`Block`] (height 0, empty QMDB sync targets).
-pub fn build_genesis_block<E, H, P, S>(
+pub fn build_genesis_block<E, H, P, S, TxP>(
     leader: P,
     genesis_state: &GenesisState<P>,
-) -> Block<H, P, ReedSolomon<H>>
+) -> Block<H, P, ReedSolomon<H>, TxP>
 where
     E: commonware_storage::Context + Spawner,
     H: Hasher,
     P: PublicKey,
     S: Strategy,
+    TxP: PublicKey,
 {
     let (accounts_target, storage_target, code_target) =
         <EvmDatabases<E, H, S> as commonware_glue::stateful::db::DatabaseSet<E>>::initial_sync_targets();
-    let empty_commitment = Commitment::<Block<H, P, ReedSolomon<H>>, ReedSolomon<H>, H>::from((
-        H::Digest::EMPTY,
-        H::Digest::EMPTY,
-        H::Digest::EMPTY,
-        GENESIS_CODING_CONFIG,
-    ));
+    let empty_commitment =
+        Commitment::<Block<H, P, ReedSolomon<H>, TxP>, ReedSolomon<H>, H>::from((
+            H::Digest::EMPTY,
+            H::Digest::EMPTY,
+            H::Digest::EMPTY,
+            GENESIS_CODING_CONFIG,
+        ));
     Block {
         header: Header {
             context: Context {
@@ -171,7 +177,7 @@ where
             storage_root: storage_target.root,
             storage_target,
             code_target,
-            txs_root: txs_root::<H, P>(&[]),
+            txs_root: txs_root::<H, TxP>(&[]),
             receipts_root: receipts_root::<H>(&[]),
         },
         transactions: Vec::new(),
@@ -180,13 +186,17 @@ where
 }
 
 /// Coded block alias used by the Reed-Solomon Marshal stack.
-pub type CodedEvmBlock<H, P> = CodedBlock<Block<H, P, ReedSolomon<H>>, ReedSolomon<H>, H>;
+pub type CodedEvmBlock<H, P, TxP = P> =
+    CodedBlock<Block<H, P, ReedSolomon<H>, TxP>, ReedSolomon<H>, H>;
 
 /// Wraps the genesis [`Block`] into a precomputed [`CodedBlock`] for coding Marshal.
-pub fn genesis_coded_block<H, P>(genesis: Block<H, P, ReedSolomon<H>>) -> Arc<CodedEvmBlock<H, P>>
+pub fn genesis_coded_block<H, P, TxP>(
+    genesis: Block<H, P, ReedSolomon<H>, TxP>,
+) -> Arc<CodedEvmBlock<H, P, TxP>>
 where
     H: Hasher,
     P: PublicKey,
+    TxP: PublicKey,
 {
     let digest = genesis.digest();
     let commitment = Commitment::from((
@@ -428,22 +438,19 @@ pub struct DevnetConfig {
     pub indexer: DevnetNodeEntry,
 }
 
-/// One node entry inside [`DevnetConfig`].
+/// One node entry inside [`DevnetConfig`] (Falcon-512 P2P + consensus keypair).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DevnetNodeEntry {
     pub index: usize,
     pub role: NodeRole,
     pub public_key_hex: String,
     pub private_key_hex: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub falcon_public_key_hex: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub falcon_private_key_hex: Option<String>,
     pub p2p_port: u16,
 }
 
 /// Generates a local devnet configuration with `num_validators` voting validators,
-/// 1 non-voting secondary indexer, Falcon-512 consensus keys, and a funded admin account.
+/// 1 non-voting secondary indexer (all with Falcon-512 P2P + consensus keys),
+/// and a funded Ed25519 admin account.
 pub fn generate_devnet_config(
     out_dir: &Path,
     num_validators: usize,
@@ -462,29 +469,23 @@ pub fn generate_devnet_config(
 
     let mut validators = Vec::with_capacity(num_validators);
     for i in 0..num_validators {
-        let signer = signing_key_from_seed(seed.wrapping_add(i as u64 + 1));
         let falcon_signer = falcon_key_from_seed(seed.wrapping_add(10_000 + i as u64 + 1));
-        let pk = signer.public_key();
         let fpk = falcon_signer.public_key();
         validators.push(DevnetNodeEntry {
             index: i,
             role: NodeRole::Validator,
-            public_key_hex: commonware_formatting::hex(pk.as_ref()),
-            private_key_hex: commonware_formatting::hex(&signer.encode()),
-            falcon_public_key_hex: Some(commonware_formatting::hex(&fpk.encode())),
-            falcon_private_key_hex: Some(commonware_formatting::hex(&falcon_signer.encode())),
+            public_key_hex: commonware_formatting::hex(&fpk.encode()),
+            private_key_hex: commonware_formatting::hex(&falcon_signer.encode()),
             p2p_port: 20_000 + i as u16,
         });
     }
 
-    let indexer_signer = signing_key_from_seed(seed.wrapping_add(500_000));
+    let indexer_signer = falcon_key_from_seed(seed.wrapping_add(500_000));
     let indexer = DevnetNodeEntry {
         index: num_validators,
         role: NodeRole::SecondaryIndexer,
-        public_key_hex: commonware_formatting::hex(indexer_signer.public_key().as_ref()),
+        public_key_hex: commonware_formatting::hex(&indexer_signer.public_key().encode()),
         private_key_hex: commonware_formatting::hex(&indexer_signer.encode()),
-        falcon_public_key_hex: None,
-        falcon_private_key_hex: None,
         p2p_port: 20_000 + num_validators as u16,
     };
 
@@ -523,14 +524,18 @@ pub fn archive_config<C>(
     }
 }
 
-/// Parameters for initializing a single node's complete consensus + execution stack.
-pub struct StackParams<C, M, X, S>
+/// Parameters for initializing a single node's complete consensus + execution stack,
+/// generic over the P2P/consensus signer `C`, consensus [`SchemeBuilder`] `SB`,
+/// and execution-layer transaction key `TxP`.
+pub struct StackParams<C, SB, M, X, S, TxP>
 where
     C: Signer,
+    SB: SchemeBuilder<PublicKey = C::PublicKey>,
+    TxP: PublicKey,
 {
     pub role: NodeRole,
     pub signer: C,
-    pub falcon_signer: Option<falcon::PrivateKey<Falcon512>>,
+    pub scheme_builder: SB,
     pub partition_prefix: String,
     pub blocks_per_epoch: NonZeroU64,
     pub term_length: TermLength,
@@ -540,21 +545,28 @@ where
     pub strategy: S,
     pub page_size: NonZeroU16,
     pub page_cache_size: NonZeroUsize,
-    pub mempool: Mempool<Sha256, C::PublicKey>,
-    pub indexer_tx: Option<EvmIndexerSender<C::PublicKey>>,
+    pub mempool: Mempool<Sha256, TxP>,
+    pub indexer_tx: Option<EvmIndexerSender<C::PublicKey, TxP>>,
     pub leader_timeout: Duration,
     pub certification_timeout: Duration,
     pub empty_block_delay: Duration,
 }
 
 /// Finalized-block channel sender type for the default SHA-256 + Reed-Solomon node stack.
-pub type EvmIndexerSender<P> = mpsc::Sender<IndexerDelivery<Sha256, P, ReedSolomon<Sha256>>>;
+pub type EvmIndexerSender<P, TxP = P> =
+    mpsc::Sender<IndexerDelivery<Sha256, P, ReedSolomon<Sha256>, TxP>>;
 
 /// Marshal mailbox type for the default SHA-256 + Reed-Solomon node stack.
-pub type EvmMarshalMailbox<P> = commonware_consensus::marshal::core::Mailbox<
-    EvmConsensusScheme<P>,
-    Coding<Block<Sha256, P, ReedSolomon<Sha256>>, ReedSolomon<Sha256>, Sha256, P>,
->;
+pub type EvmMarshalMailbox<Sch, TxP = <Sch as CertificateVerifier>::PublicKey> =
+    commonware_consensus::marshal::core::Mailbox<
+        Sch,
+        Coding<
+            Block<Sha256, <Sch as CertificateVerifier>::PublicKey, ReedSolomon<Sha256>, TxP>,
+            ReedSolomon<Sha256>,
+            Sha256,
+            <Sch as CertificateVerifier>::PublicKey,
+        >,
+    >;
 
 /// Channel bundle required by [`init_node_stack`].
 pub struct NodeChannels<S: Sender, R: Receiver> {
@@ -567,28 +579,42 @@ pub struct NodeChannels<S: Sender, R: Receiver> {
 }
 
 /// Running actor handles and inspectable mailboxes returned by [`init_node_stack`].
-pub struct StartedNodeStack<P: PublicKey> {
+pub struct StartedNodeStack<Sch, TxP = <Sch as CertificateVerifier>::PublicKey>
+where
+    Sch: CertificateScheme,
+    TxP: PublicKey,
+{
     pub handles: Vec<Handle<()>>,
-    pub marshal: EvmMarshalMailbox<P>,
+    pub marshal: EvmMarshalMailbox<Sch, TxP>,
     pub finalized_tracker: FinalizedHeightTracker,
-    pub provider: DynamicProvider<P>,
+    pub provider: DynamicProvider<Sch>,
 }
 
 /// Initializes and wires all Commonware actors for either a Primary Validator
-/// or a Secondary Indexer node over erasure-coded Falcon-512 Simplex (with stable
-/// leaders), fixed-epoch on-chain committee rotation, and 3 QMDBs.
+/// or a Secondary Indexer node, generic over the P2P/consensus signer `C`,
+/// consensus [`SchemeBuilder`] `SB`, and execution transaction verifier `TxP`.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 #[commonware_macros::boxed]
-pub async fn init_node_stack<E, C, M, X, S, NS, NR, Rep>(
+pub async fn init_node_stack<E, C, SB, TxP, M, X, S, NS, NR, Rep>(
     context: E,
-    params: StackParams<C, M, X, S>,
+    params: StackParams<C, SB, M, X, S, TxP>,
     channels: NodeChannels<NS, NR>,
     extra_reporter: Rep,
-) -> StartedNodeStack<C::PublicKey>
+) -> StartedNodeStack<SB::Scheme, TxP>
 where
     E: Spawner + Metrics + Clock + Storage + RuntimeNetwork + CryptoRng,
     C: Signer,
-    C::PublicKey: BatchVerifier,
+    SB: SchemeBuilder<PublicKey = C::PublicKey>,
+    SB::Scheme: SimplexScheme<
+        Commitment<
+            Block<Sha256, C::PublicKey, ReedSolomon<Sha256>, TxP>,
+            ReedSolomon<Sha256>,
+            Sha256,
+        >,
+    >,
+    <<SB::Scheme as CertificateVerifier>::Certificate as CodecRead>::Cfg:
+        Clone + Send + Sync + 'static,
+    TxP: PublicKey + BatchVerifier,
     M: P2pManager<PublicKey = C::PublicKey>,
     X: Blocker<PublicKey = C::PublicKey>,
     S: Strategy,
@@ -596,12 +622,12 @@ where
     NR: Receiver<PublicKey = C::PublicKey>,
     Rep: commonware_consensus::Reporter<
             Activity = commonware_consensus::marshal::Update<
-                Block<Sha256, C::PublicKey, ReedSolomon<Sha256>>,
+                Block<Sha256, C::PublicKey, ReedSolomon<Sha256>, TxP>,
             >,
         >,
 {
-    type B<P> = Block<Sha256, P, ReedSolomon<Sha256>>;
-    type MV<P> = Coding<B<P>, ReedSolomon<Sha256>, Sha256, P>;
+    type B<P, TxP> = Block<Sha256, P, ReedSolomon<Sha256>, TxP>;
+    type MV<P, TxP> = Coding<B<P, TxP>, ReedSolomon<Sha256>, Sha256, P>;
 
     let pk = params.signer.public_key();
     let page_cache = CacheRef::new(params.page_size, params.page_cache_size);
@@ -609,12 +635,8 @@ where
     let sync_batch = NZU64!(16);
     let epocher = FixedEpocher::new(params.blocks_per_epoch);
 
-    let active_falcon_signer = (params.role == NodeRole::Validator)
-        .then_some(params.falcon_signer)
-        .flatten();
-
     // 1. Restore durable epoch committees and seed epoch 0 BEFORE opening Marshal archives,
-    //    so Marshal can decode and verify stored Falcon-512 certificates immediately on restart.
+    //    so Marshal can decode and verify stored certificates immediately on restart.
     let (mut committee_store, persisted_committees) = EpochCommitteeStore::<E, C::PublicKey>::init(
         context.child("epoch_committees"),
         format!("{}-epoch-committees", params.partition_prefix),
@@ -624,20 +646,16 @@ where
         .put(Epoch::zero(), &params.genesis_state.validators)
         .await;
 
-    let provider = DynamicProvider::<C::PublicKey>::default();
+    let provider = DynamicProvider::<SB::Scheme>::default();
     provider.register(
         Epoch::zero(),
-        build_falcon_scheme(
-            params.genesis_state.validators.clone(),
-            active_falcon_signer.as_ref(),
-        ),
+        params
+            .scheme_builder
+            .build(params.genesis_state.validators.clone()),
     );
     for (epoch, committee) in persisted_committees {
         if epoch != Epoch::zero() {
-            provider.register(
-                epoch,
-                build_falcon_scheme(committee, active_falcon_signer.as_ref()),
-            );
+            provider.register(epoch, params.scheme_builder.build(committee));
         }
     }
 
@@ -678,14 +696,16 @@ where
         });
 
     // 3. Marshal archives + coding Marshal actor.
-    //    Falcon-512 certificates require max_participants as their decode codec config.
+    let cert_codec_cfg = params
+        .scheme_builder
+        .certificate_codec_config(MAX_PARTICIPANTS.get() as usize);
     let finalizations_by_height = prunable::Archive::init(
         context.child("finalizations_by_height"),
         archive_config(
             &params.partition_prefix,
             "finalizations",
             page_cache.clone(),
-            MAX_PARTICIPANTS.get() as usize,
+            cert_codec_cfg,
         ),
     )
     .await
@@ -700,13 +720,14 @@ where
     let genesis_leader = params
         .genesis_state
         .validators
-        .keys()
         .iter()
         .next()
         .cloned()
         .unwrap_or_else(|| pk.clone());
-    let genesis_block =
-        build_genesis_block::<E, Sha256, C::PublicKey, S>(genesis_leader, &params.genesis_state);
+    let genesis_block = build_genesis_block::<E, Sha256, C::PublicKey, S, TxP>(
+        genesis_leader,
+        &params.genesis_state,
+    );
     let coded_genesis = genesis_coded_block(genesis_block.clone());
 
     let sync_plan = SyncPlan::init(
@@ -716,7 +737,7 @@ where
     .await;
 
     let (marshal_actor, marshal_mailbox, floor) =
-        MarshalActor::<_, MV<C::PublicKey>, _, _, _, _, _>::init(
+        MarshalActor::<_, MV<C::PublicKey, TxP>, _, _, _, _, _>::init(
             context.child("marshal"),
             finalizations_by_height,
             finalized_blocks,
@@ -810,18 +831,19 @@ where
     let finalized_tracker = FinalizedHeightTracker::default();
     let evm_ctx = context.child("evm");
     let evm_metrics = crate::metrics::EvmAppMetrics::register(&evm_ctx);
-    let evm_app = EvmApplication::<E, Sha256, C, ReedSolomon<Sha256>, S>::with_metrics(
-        genesis_block,
-        params.genesis_state.clone(),
-        params.blocks_per_epoch,
-        params.strategy.clone(),
-        finalized_tracker.clone(),
-        (params.role == NodeRole::Validator).then(|| params.mempool.clone()),
-        params.indexer_tx,
-        evm_metrics,
-    )
-    .with_term_length(params.term_length)
-    .with_empty_block_delay(params.empty_block_delay);
+    let evm_app =
+        EvmApplication::<E, Sha256, SB::Scheme, ReedSolomon<Sha256>, S, TxP>::with_metrics(
+            genesis_block,
+            params.genesis_state.clone(),
+            params.blocks_per_epoch,
+            params.strategy.clone(),
+            finalized_tracker.clone(),
+            (params.role == NodeRole::Validator).then(|| params.mempool.clone()),
+            params.indexer_tx,
+            evm_metrics,
+        )
+        .with_term_length(params.term_length)
+        .with_empty_block_delay(params.empty_block_delay);
     let cfgs: EvmDbConfigs<S> = db_configs(
         &params.partition_prefix,
         page_cache.clone(),
@@ -847,7 +869,7 @@ where
         },
     );
 
-    // 6. On-chain committee provider + erasure-coded Marshaled + fixed-epoch Falcon-512 orchestrator.
+    // 6. On-chain committee provider + erasure-coded Marshaled + generic fixed-epoch orchestrator.
     let sub_mb = stateful_mailbox.clone();
     let committee_provider = OnChainCommitteeProvider::<E, Sha256, C::PublicKey, S>::new(
         params.genesis_state.validators,
@@ -879,7 +901,7 @@ where
             provider: provider.clone(),
             committee_store,
             committee_provider,
-            falcon_signer: active_falcon_signer,
+            scheme_builder: params.scheme_builder,
             marshal: marshal_mailbox.clone(),
             application: marshaled_app,
             strategy: params.strategy,
@@ -950,9 +972,9 @@ where
 }
 
 /// Helper to build a default [`Mempool`] from [`GenesisState`].
-pub fn default_mempool_for_genesis<H: Hasher, P: PublicKey>(
+pub fn default_mempool_for_genesis<H: Hasher, P: PublicKey, TxP: PublicKey>(
     genesis: &GenesisState<P>,
-) -> Mempool<H, P> {
+) -> Mempool<H, TxP> {
     Mempool::new(MempoolConfig::default_for_chain(
         genesis.chain_id,
         genesis.base_fee,
@@ -962,17 +984,18 @@ pub fn default_mempool_for_genesis<H: Hasher, P: PublicKey>(
 
 /// Launches a standalone [`ExowarePublisher`] task on Commonware's runtime
 /// consuming finalized blocks emitted by a Secondary Indexer node.
-pub fn spawn_exoware_indexer<E, H, P, C>(
+pub fn spawn_exoware_indexer<E, H, P, C, TxP>(
     context: E,
     exoware_url: &str,
     chain_id: u64,
-    rx: mpsc::Receiver<IndexerDelivery<H, P, C>>,
+    rx: mpsc::Receiver<IndexerDelivery<H, P, C, TxP>>,
 ) -> Handle<()>
 where
     E: Spawner + Clock + Metrics,
     H: Hasher,
     P: PublicKey,
     C: commonware_coding::Scheme,
+    TxP: PublicKey,
 {
     let metrics = crate::metrics::IndexerMetrics::register(&context);
     spawn_exoware_indexer_with_metrics(context, exoware_url, None, chain_id, metrics, rx)
@@ -980,19 +1003,20 @@ where
 
 /// Launches a standalone [`ExowarePublisher`] task on Commonware's runtime
 /// wired to registered [`crate::metrics::IndexerMetrics`] and an optional API key.
-pub fn spawn_exoware_indexer_with_metrics<E, H, P, C>(
+pub fn spawn_exoware_indexer_with_metrics<E, H, P, C, TxP>(
     context: E,
     exoware_url: &str,
     exoware_api_key: Option<&str>,
     chain_id: u64,
     metrics: crate::metrics::IndexerMetrics,
-    rx: mpsc::Receiver<IndexerDelivery<H, P, C>>,
+    rx: mpsc::Receiver<IndexerDelivery<H, P, C, TxP>>,
 ) -> Handle<()>
 where
     E: Spawner + Clock,
     H: Hasher,
     P: PublicKey,
     C: commonware_coding::Scheme,
+    TxP: PublicKey,
 {
     let publisher =
         ExowarePublisher::with_metrics_and_key(exoware_url, exoware_api_key, chain_id, metrics);
@@ -1018,23 +1042,16 @@ pub fn standard_channels(quota: Quota) -> Vec<(u64, Quota)> {
 /// Default Genesis funding helper for local devnets (1,000,000 ETH to admin).
 pub fn default_genesis_state_from_devnet(
     cfg: &DevnetConfig,
-) -> anyhow::Result<GenesisState<curve25519::VerifyingKey>> {
-    let mut pairs = Vec::with_capacity(cfg.validators.len());
+) -> anyhow::Result<GenesisState<FalconValidatorKey>> {
+    let mut keys = Vec::with_capacity(cfg.validators.len());
     for v in &cfg.validators {
-        let raw_id = commonware_formatting::from_hex(&v.public_key_hex)
-            .ok_or_else(|| anyhow::anyhow!("invalid validator pubkey hex"))?;
-        let id_pk = curve25519::VerifyingKey::decode(Copying(raw_id.as_slice()))?;
-        let falcon_hex = v
-            .falcon_public_key_hex
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("missing falcon_public_key_hex"))?;
-        let raw_falcon = commonware_formatting::from_hex(falcon_hex)
-            .ok_or_else(|| anyhow::anyhow!("invalid falcon_public_key_hex"))?;
-        let falcon_pk = falcon::PublicKey::<Falcon512>::decode(Copying(raw_falcon.as_slice()))?;
-        pairs.push((id_pk, falcon_pk));
+        let raw_falcon = commonware_formatting::from_hex(&v.public_key_hex)
+            .ok_or_else(|| anyhow::anyhow!("invalid validator Falcon-512 pubkey hex"))?;
+        let falcon_pk = FalconValidatorKey::decode(Copying(raw_falcon.as_slice()))?;
+        keys.push(falcon_pk);
     }
-    let committee = BiMap::try_from(pairs)
-        .map_err(|_| anyhow::anyhow!("duplicate identity or Falcon-512 key in devnet"))?;
+    let committee = Set::try_from(keys)
+        .map_err(|_| anyhow::anyhow!("duplicate Falcon-512 validator key in devnet"))?;
     let one_million_eth = U256::from(1_000_000u64) * U256::from(10u64).pow(U256::from(18u64));
     let mut gs = GenesisState::new(
         cfg.admin_address,
@@ -1104,13 +1121,23 @@ where
     }
 }
 
-#[derive(Clone, Default)]
-struct NoopMarshalReporter;
+struct NoopMarshalReporter<P: PublicKey, TxP: PublicKey>(PhantomData<(P, TxP)>);
 
-impl commonware_consensus::Reporter for NoopMarshalReporter {
-    type Activity = commonware_consensus::marshal::Update<
-        Block<Sha256, curve25519::VerifyingKey, ReedSolomon<Sha256>>,
-    >;
+impl<P: PublicKey, TxP: PublicKey> Default for NoopMarshalReporter<P, TxP> {
+    fn default() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<P: PublicKey, TxP: PublicKey> Clone for NoopMarshalReporter<P, TxP> {
+    fn clone(&self) -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<P: PublicKey, TxP: PublicKey> commonware_consensus::Reporter for NoopMarshalReporter<P, TxP> {
+    type Activity =
+        commonware_consensus::marshal::Update<Block<Sha256, P, ReedSolomon<Sha256>, TxP>>;
 
     fn report(&mut self, activity: Self::Activity) -> commonware_actor::Feedback {
         use commonware_utils::Acknowledgement as _;
@@ -1131,21 +1158,32 @@ fn parse_log_level(level: &str) -> tracing::Level {
     }
 }
 
-fn p2p_max_message_size() -> u32 {
-    type B = Block<Sha256, curve25519::VerifyingKey, ReedSolomon<Sha256>>;
-    type MV = Coding<B, ReedSolomon<Sha256>, Sha256, curve25519::VerifyingKey>;
-    type Sch = EvmConsensusScheme<curve25519::VerifyingKey>;
+/// Computes the maximum P2P message size for any consensus scheme `Sch`,
+/// peer identity key `P`, and execution transaction public key `TxP`.
+pub fn p2p_max_message_size<P, Sch, TxP>() -> u32
+where
+    P: PublicKey,
+    TxP: PublicKey,
+    Sch: SimplexScheme<
+            Commitment<Block<Sha256, P, ReedSolomon<Sha256>, TxP>, ReedSolomon<Sha256>, Sha256>,
+            PublicKey = P,
+        >,
+{
+    type B<P, TxP> = Block<Sha256, P, ReedSolomon<Sha256>, TxP>;
+    type MV<P, TxP> = Coding<B<P, TxP>, ReedSolomon<Sha256>, Sha256, P>;
 
     let participants = MAX_PARTICIPANTS.get();
     let qmdb = qmdb_resolver::max_payload_size::<
         commonware_storage::mmr::Family,
         commonware_cryptography::sha256::Digest,
     >(NZU64!(16), 32 * 1024);
-    let simplex_payload =
-        simplex::max_payload_size::<Sch, Commitment<B, ReedSolomon<Sha256>, Sha256>>(participants);
+    let simplex_payload = simplex::max_payload_size::<
+        Sch,
+        Commitment<B<P, TxP>, ReedSolomon<Sha256>, Sha256>,
+    >(participants);
     commonware_p2p::max_message_size([
         commonware_p2p::utils::mux::prefixed(simplex_payload),
-        marshal::max_payload_size::<MV, Sch>(participants, &()),
+        marshal::max_payload_size::<MV<P, TxP>, Sch>(participants, &()),
         commonware_p2p::utils::mux::prefixed(qmdb),
     ])
 }
@@ -1273,7 +1311,6 @@ pub fn run_configured_node(
         }
         DeploymentRole::Validator {
             private_key_hex,
-            falcon_private_key_hex,
             p2p_port,
             mempool_http_port,
         } => run_p2p_node(
@@ -1282,7 +1319,6 @@ pub fn run_configured_node(
             peers,
             NodeRole::Validator,
             private_key_hex,
-            Some(falcon_private_key_hex),
             p2p_port,
             mempool_http_port,
             None,
@@ -1313,7 +1349,6 @@ pub fn run_configured_node(
                 peers,
                 NodeRole::SecondaryIndexer,
                 private_key_hex,
-                None,
                 p2p_port,
                 None,
                 Some(resolved_exoware),
@@ -1330,14 +1365,13 @@ fn run_p2p_node(
     peers: Option<crate::deploy::PeersFile>,
     role: NodeRole,
     private_key_hex: String,
-    falcon_private_key_hex: Option<String>,
     p2p_port: u16,
     mempool_http_port: Option<u16>,
     exoware_url: Option<String>,
     exoware_api_key: Option<String>,
 ) -> anyhow::Result<()> {
     use crate::deploy::resolve_host_ip;
-    use commonware_cryptography::ChaCha20Poly1305;
+    use commonware_cryptography::{ChaCha20Poly1305, ml_kem::MlKem768};
     use commonware_p2p::{
         Ingress,
         authenticated::{self, discovery},
@@ -1353,29 +1387,17 @@ fn run_p2p_node(
     use std::net::{IpAddr, Ipv4Addr};
 
     let raw_sk = commonware_formatting::from_hex(&private_key_hex)
-        .ok_or_else(|| anyhow::anyhow!("invalid private_key_hex"))?;
-    let signer = curve25519::SigningKey::decode(Copying(raw_sk.as_slice()))?;
+        .ok_or_else(|| anyhow::anyhow!("invalid Falcon-512 private_key_hex"))?;
+    let signer = falcon::PrivateKey::<Falcon512>::decode(Copying(raw_sk.as_slice()))?;
     let local_pk = signer.public_key();
-
-    let falcon_signer = match falcon_private_key_hex {
-        Some(hex_str) => {
-            let raw = commonware_formatting::from_hex(&hex_str)
-                .ok_or_else(|| anyhow::anyhow!("invalid falcon_private_key_hex"))?;
-            Some(falcon::PrivateKey::<Falcon512>::decode(Copying(
-                raw.as_slice(),
-            ))?)
-        }
-        None => None,
-    };
 
     let committee = cfg.validator_committee()?;
     let validators = cfg.validator_pubkeys()?;
     let secondaries = cfg.secondary_pubkeys()?;
     let secondary_set = Set::from_iter_dedup(secondaries.iter().map(|(_, pk)| pk.clone()));
-    let all_peers: Vec<(String, curve25519::VerifyingKey)> =
+    let all_peers: Vec<(String, FalconValidatorKey)> =
         validators.into_iter().chain(secondaries).collect();
-    let all_pks: Vec<curve25519::VerifyingKey> =
-        all_peers.iter().map(|(_, pk)| pk.clone()).collect();
+    let all_pks: Vec<FalconValidatorKey> = all_peers.iter().map(|(_, pk)| pk.clone()).collect();
 
     let local_ip = resolve_host_ip(&cfg.name, hosts.as_ref(), peers.as_ref())
         .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
@@ -1459,13 +1481,18 @@ fn run_p2p_node(
             Sake {
                 name: local_pk.clone(),
                 signer: signer.clone(),
-                kem: sake::X25519,
+                kem: MlKem768,
                 synchrony_bound: Duration::from_secs(5),
                 max_handshake_age: Duration::from_secs(10),
                 version: sake::Version::V1,
             },
             cups::Version::V1,
         );
+        let max_msg_size = p2p_max_message_size::<
+            FalconValidatorKey,
+            FalconConsensusScheme,
+            curve25519::VerifyingKey,
+        >();
         let p2p_cfg = if is_remote {
             discovery::Config::recommended(
                 handshake,
@@ -1474,7 +1501,7 @@ fn run_p2p_node(
                 Ingress::Socket(local_p2p_addr),
                 bootstrappers,
                 max_peers_per_set,
-                p2p_max_message_size(),
+                max_msg_size,
                 crate::types::MAILBOX_SIZE,
             )
         } else {
@@ -1485,7 +1512,7 @@ fn run_p2p_node(
                 Ingress::Socket(local_p2p_addr),
                 bootstrappers,
                 max_peers_per_set,
-                p2p_max_message_size(),
+                max_msg_size,
                 crate::types::MAILBOX_SIZE,
             )
         };
@@ -1504,7 +1531,7 @@ fn run_p2p_node(
 
         let mempool_ctx = context.child("mempool");
         let mempool_metrics = crate::metrics::MempoolMetrics::register(&mempool_ctx);
-        let mempool = Mempool::with_metrics(
+        let mempool = Mempool::<Sha256, curve25519::VerifyingKey>::with_metrics(
             MempoolConfig::default_for_chain(
                 genesis_state.chain_id,
                 genesis_state.base_fee,
@@ -1552,13 +1579,15 @@ fn run_p2p_node(
             (None, None)
         };
 
+        let scheme_builder =
+            FalconSchemeBuilder::new((role == NodeRole::Validator).then_some(signer.clone()));
         let manager = ObserverAwareManager::new(oracle.clone(), secondary_set);
         let stack = init_node_stack(
             context,
             StackParams {
                 role,
                 signer,
-                falcon_signer,
+                scheme_builder,
                 partition_prefix: cfg.name.clone(),
                 blocks_per_epoch,
                 term_length,
@@ -1575,7 +1604,7 @@ fn run_p2p_node(
                 empty_block_delay: Duration::from_millis(25),
             },
             node_channels,
-            NoopMarshalReporter,
+            NoopMarshalReporter::default(),
         )
         .await;
 
@@ -1587,4 +1616,95 @@ fn run_p2p_node(
         let _ = Handle::select(handles).await;
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonware_cryptography::{ChaCha20Poly1305, ml_kem::MlKem768};
+    use commonware_p2p::{Ingress, Recipients, authenticated::discovery};
+    use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
+    use commonware_stream::{
+        cups::{self, Cups},
+        sake::{self, Sake},
+    };
+    use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn pq_p2p_falcon_mlkem768_handshake_and_delivery() {
+        let executor = deterministic::Runner::seeded(42);
+        executor.start(|context| async move {
+            let sk0 = falcon_key_from_seed(1);
+            let sk1 = falcon_key_from_seed(2);
+            let pk0 = sk0.public_key();
+            let pk1 = sk1.public_key();
+            let addr0 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30_000);
+            let addr1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30_001);
+
+            let make_cfg = |sk: &falcon::PrivateKey<Falcon512>,
+                            listen: SocketAddr,
+                            boot: Vec<(FalconValidatorKey, Ingress)>| {
+                let handshake = Cups::<_, ChaCha20Poly1305>::new(
+                    Sake {
+                        name: sk.public_key(),
+                        signer: sk.clone(),
+                        kem: MlKem768,
+                        synchrony_bound: Duration::from_secs(5),
+                        max_handshake_age: Duration::from_secs(10),
+                        version: sake::Version::V1,
+                    },
+                    cups::Version::V1,
+                );
+                discovery::Config::local(
+                    handshake,
+                    crate::types::P2P_NAMESPACE,
+                    listen,
+                    Ingress::Socket(listen),
+                    boot,
+                    NZUsize!(4),
+                    p2p_max_message_size::<
+                        FalconValidatorKey,
+                        FalconConsensusScheme,
+                        curve25519::VerifyingKey,
+                    >(),
+                    crate::types::MAILBOX_SIZE,
+                )
+            };
+
+            let (mut net0, mut oracle0) = discovery::Network::new(
+                context.child("node0"),
+                make_cfg(&sk0, addr0, vec![(pk1.clone(), Ingress::Socket(addr1))]),
+            );
+            let (mut net1, mut oracle1) = discovery::Network::new(
+                context.child("node1"),
+                make_cfg(&sk1, addr1, vec![(pk0.clone(), Ingress::Socket(addr0))]),
+            );
+
+            let quota = default_p2p_quota();
+            let (mut tx0, _rx0) = net0.register(VOTE_CHANNEL, quota);
+            let (_tx1, mut rx1) = net1.register(VOTE_CHANNEL, quota);
+            let _h0 = net0.start();
+            let _h1 = net1.start();
+
+            let peers = Set::from_iter_dedup([pk0.clone(), pk1.clone()]);
+            let _ = oracle0.track(0, TrackedPeers::primary(peers.clone()));
+            let _ = oracle1.track(0, TrackedPeers::primary(peers));
+
+            // Periodically send until the PQ Falcon-512 + ML-KEM-768 handshake completes
+            // and node1 receives the authenticated, ML-KEM-768-encrypted message.
+            let payload = b"post-quantum-p2p-ok";
+            let pk1_send = pk1.clone();
+            let sender_handle = context.child("sender").spawn(move |ctx| async move {
+                loop {
+                    let _ = tx0.send(Recipients::One(pk1_send.clone()), payload.as_slice(), true);
+                    ctx.sleep(Duration::from_millis(100)).await;
+                }
+            });
+
+            let (from, got) = rx1.recv().await.expect("recv");
+            sender_handle.abort();
+            assert_eq!(from, pk0);
+            assert_eq!(got.as_ref(), payload.as_slice());
+        });
+    }
 }

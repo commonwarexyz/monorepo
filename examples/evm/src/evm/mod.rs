@@ -51,7 +51,8 @@ use evm2_jit::{
 pub use precompile::{
     CustomPrecompiles, IValidatorManager, SLOT_ADMIN, SLOT_LAST_MODIFIED_EPOCH_TAG,
     SLOT_PREV_VALIDATOR_COUNT, SLOT_VALIDATOR_COUNT, VALIDATOR_PRECOMPILE_ADDRESS,
-    all_precompile_slots, genesis_storage_entries, read_validator_committee_for_epoch,
+    all_precompile_slots, all_precompile_slots_for_words, genesis_storage_entries, pubkey_words,
+    read_validator_committee_for_epoch,
 };
 use std::sync::{Arc, OnceLock};
 
@@ -672,7 +673,7 @@ mod tests {
         Signer as _, ed25519,
         falcon::{self, Falcon512},
     };
-    use commonware_utils::ordered::BiMap;
+    use commonware_utils::ordered::Set;
     use evm2::evm::{AccountInfo, InMemoryDB};
 
     fn test_falcon_pk(seed: u64) -> falcon::PublicKey<Falcon512> {
@@ -683,10 +684,10 @@ mod tests {
             .public_key()
     }
 
-    fn setup_precompile_db(
+    fn setup_precompile_db<P: PublicKey>(
         admin: Address,
         other: Address,
-        validators: &BiMap<ed25519::PublicKey, falcon::PublicKey<Falcon512>>,
+        validators: &Set<P>,
     ) -> InMemoryDB {
         let mut db = InMemoryDB::default();
         db.insert_account_info(
@@ -709,16 +710,8 @@ mod tests {
 
     #[test]
     fn precompile_enforces_admin_and_rotates_validators_with_epoch_snapshot() {
-        let signers: Vec<_> = (0..5).map(ed25519::PrivateKey::from_seed).collect();
         let falcon_pks: Vec<_> = (100..105).map(test_falcon_pk).collect();
-        let initial = BiMap::try_from(
-            signers[0..4]
-                .iter()
-                .zip(falcon_pks[0..4].iter())
-                .map(|(s, f)| (s.public_key(), f.clone()))
-                .collect::<Vec<_>>(),
-        )
-        .expect("initial committee");
+        let initial = Set::try_from(falcon_pks[0..4].to_vec()).expect("initial committee");
         let admin = Address::repeat_byte(0xaa);
         let non_admin = Address::repeat_byte(0xbb);
         let new_admin = Address::repeat_byte(0xcc);
@@ -734,15 +727,13 @@ mod tests {
             beneficiary: Address::repeat_byte(0x01),
             max_participants: crate::types::MAX_PARTICIPANTS.get() as usize,
         };
-        let mut evm = build_evm::<ed25519::PublicKey>(&ctx, db, false);
+        let mut evm = build_evm::<falcon::PublicKey<Falcon512>>(&ctx, db, false);
 
         // Non-admin cannot add a validator.
-        let pk4 = B256::from_slice(signers[4].public_key().as_ref());
         let falcon4_bytes = Bytes::copy_from_slice(falcon_pks[4].as_ref());
         let add_calldata = Bytes::from(
             IValidatorManager::addValidatorCall {
-                pubkey: pk4,
-                consensusPubkey: falcon4_bytes.clone(),
+                pubkey: falcon4_bytes.clone(),
             }
             .abi_encode(),
         );
@@ -823,10 +814,10 @@ mod tests {
         let decoded = IValidatorManager::getValidatorsCall::abi_decode_returns(&res.output)
             .expect("decode validators");
         assert_eq!(decoded.len(), 5);
-        assert!(decoded.contains(&pk4));
+        assert!(decoded.contains(&falcon4_bytes));
 
-        // Query getValidatorConsensusKey(pk4) -> exact Falcon-512 public key bytes.
-        let key_query_tx = Recovered::new_unchecked(
+        // Query isValidator(falcon4_bytes) -> true.
+        let is_val_tx = Recovered::new_unchecked(
             EvmTx::from_unsigned(&UnsignedTx {
                 chain_id: 13370,
                 nonce: 2,
@@ -835,18 +826,20 @@ mod tests {
                 to: Some(VALIDATOR_PRECOMPILE_ADDRESS),
                 value: U256::ZERO,
                 data: Bytes::from(
-                    IValidatorManager::getValidatorConsensusKeyCall { pubkey: pk4 }.abi_encode(),
+                    IValidatorManager::isValidatorCall {
+                        pubkey: falcon4_bytes,
+                    }
+                    .abi_encode(),
                 ),
                 access_list: vec![AccessListEntry::read(VALIDATOR_PRECOMPILE_ADDRESS, vec![])],
             }),
             admin,
         );
-        let res = evm.transact(&key_query_tx).expect("tx executes").discard();
+        let res = evm.transact(&is_val_tx).expect("tx executes").discard();
         assert!(res.is_success());
-        let decoded_key =
-            IValidatorManager::getValidatorConsensusKeyCall::abi_decode_returns(&res.output)
-                .expect("decode consensus key");
-        assert_eq!(decoded_key, falcon4_bytes);
+        let is_val = IValidatorManager::isValidatorCall::abi_decode_returns(&res.output)
+            .expect("decode isValidator");
+        assert!(is_val);
     }
 
     #[test]
@@ -854,15 +847,8 @@ mod tests {
         use alloy_primitives::keccak256;
         use evm2::interpreter::op;
 
-        let signers: Vec<_> = (10..14).map(ed25519::PrivateKey::from_seed).collect();
-        let initial = BiMap::try_from(
-            signers
-                .iter()
-                .enumerate()
-                .map(|(i, s)| (s.public_key(), test_falcon_pk(200 + i as u64)))
-                .collect::<Vec<_>>(),
-        )
-        .expect("initial committee");
+        let initial = Set::try_from((200..204).map(test_falcon_pk).collect::<Vec<_>>())
+            .expect("initial committee");
         let admin = Address::repeat_byte(0xaa);
         let attacker = Address::repeat_byte(0xdd);
         let proxy = Address::repeat_byte(0xef);
@@ -920,7 +906,7 @@ mod tests {
             beneficiary: Address::repeat_byte(0x01),
             max_participants: crate::types::MAX_PARTICIPANTS.get() as usize,
         };
-        let mut evm = build_evm::<ed25519::PublicKey>(&ctx, db, false);
+        let mut evm = build_evm::<falcon::PublicKey<Falcon512>>(&ctx, db, false);
 
         // Admin calls malicious proxy which DELEGATECALLs setAdmin(attacker) on precompile.
         let calldata =
@@ -997,7 +983,7 @@ mod tests {
             beneficiary: Address::repeat_byte(0x01),
             max_participants: crate::types::MAX_PARTICIPANTS.get() as usize,
         };
-        let mut evm = build_evm::<ed25519::PublicKey>(&ctx, db, false);
+        let mut evm = build_evm::<falcon::PublicKey<Falcon512>>(&ctx, db, false);
         assert!(
             runner.supports(evm.execution_config()),
             "JIT runner must support CommonwareEvmTypes"
@@ -1075,7 +1061,7 @@ mod tests {
             beneficiary: Address::repeat_byte(0x01),
             max_participants: crate::types::MAX_PARTICIPANTS.get() as usize,
         };
-        let mut evm = build_evm::<ed25519::PublicKey>(&ctx, db, false);
+        let mut evm = build_evm::<falcon::PublicKey<Falcon512>>(&ctx, db, false);
         let dyn_runner: Arc<dyn evm2::InterpreterRunner<CommonwareEvmTypes>> =
             Arc::clone(&runner) as Arc<dyn evm2::InterpreterRunner<CommonwareEvmTypes>>;
         evm.set_shared_interpreter_runner(dyn_runner);
@@ -1328,5 +1314,100 @@ mod tests {
         assert_eq!(&jit_res.output[96..128], expected_code_hash.as_slice());
         assert_eq!(&jit_res.output[128..160], SHA256_EMPTY.as_slice());
         assert_eq!(&jit_res.output[160..192], B256::ZERO.as_slice());
+    }
+
+    #[test]
+    fn precompile_is_generic_over_validator_public_key_type() {
+        use crate::types::storage_db_key;
+        use commonware_cryptography::Sha256;
+
+        fn check_add_validator<P: PublicKey>(initial: Vec<P>, extra: P) {
+            let admin = Address::repeat_byte(0xaa);
+            let other = Address::repeat_byte(0xbb);
+            let initial_set = Set::try_from(initial).expect("unique initial keys");
+            let db = setup_precompile_db(admin, other, &initial_set);
+            let ctx = BlockContext {
+                chain_id: 13370,
+                epoch: 0,
+                number: 1,
+                timestamp: 1_700_000_000,
+                gas_limit: 30_000_000,
+                base_fee: 1_000_000_000,
+                beneficiary: Address::repeat_byte(0x01),
+                max_participants: crate::types::MAX_PARTICIPANTS.get() as usize,
+            };
+            let mut evm = build_evm::<P>(&ctx, db, false);
+            let extra_bytes = Bytes::copy_from_slice(extra.as_ref());
+
+            let add_tx = Recovered::new_unchecked(
+                EvmTx::from_unsigned(&UnsignedTx {
+                    chain_id: 13370,
+                    nonce: 0,
+                    gas_limit: 500_000,
+                    max_fee_per_gas: 1_000_000_000,
+                    to: Some(VALIDATOR_PRECOMPILE_ADDRESS),
+                    value: U256::ZERO,
+                    data: Bytes::from(
+                        IValidatorManager::addValidatorCall {
+                            pubkey: extra_bytes.clone(),
+                        }
+                        .abi_encode(),
+                    ),
+                    access_list: vec![AccessListEntry::write(VALIDATOR_PRECOMPILE_ADDRESS, vec![])],
+                }),
+                admin,
+            );
+            let res = evm.transact(&add_tx).expect("addValidator tx").commit();
+            assert!(res.is_success());
+
+            let query_tx = Recovered::new_unchecked(
+                EvmTx::from_unsigned(&UnsignedTx {
+                    chain_id: 13370,
+                    nonce: 1,
+                    gas_limit: 500_000,
+                    max_fee_per_gas: 1_000_000_000,
+                    to: Some(VALIDATOR_PRECOMPILE_ADDRESS),
+                    value: U256::ZERO,
+                    data: Bytes::from(IValidatorManager::getValidatorsCall {}.abi_encode()),
+                    access_list: vec![AccessListEntry::read(VALIDATOR_PRECOMPILE_ADDRESS, vec![])],
+                }),
+                admin,
+            );
+            let query_res = evm.transact(&query_tx).expect("getValidators tx").discard();
+            assert!(query_res.is_success());
+            let decoded =
+                IValidatorManager::getValidatorsCall::abi_decode_returns(&query_res.output)
+                    .expect("decode validators");
+            assert_eq!(decoded.len(), initial_set.len() + 1);
+            assert!(decoded.contains(&extra_bytes));
+
+            // Also verify genesis_storage_entries round-trips through read_validator_committee_for_epoch.
+            let mut by_db_key = ahash::AHashMap::new();
+            for (slot, val) in genesis_storage_entries(admin, &initial_set) {
+                by_db_key.insert(
+                    storage_db_key::<Sha256>(VALIDATOR_PRECOMPILE_ADDRESS, slot),
+                    val,
+                );
+            }
+            let genesis_read =
+                precompile::read_validator_committee_for_epoch::<Sha256, P, _>(0, |k| {
+                    by_db_key.get(&k).copied()
+                })
+                .expect("genesis committee roundtrip");
+            assert_eq!(genesis_read, initial_set);
+        }
+
+        // Works with 32-byte Ed25519 keys (1 storage word per validator).
+        let ed_keys: Vec<ed25519::PublicKey> = (1..=4u64)
+            .map(|s| ed25519::PrivateKey::from_seed(s).public_key())
+            .collect();
+        let ed_extra = ed25519::PrivateKey::from_seed(5).public_key();
+        check_add_validator(ed_keys, ed_extra);
+
+        // Works identically with 897-byte Falcon-512 keys (29 storage words per validator).
+        let falcon_keys: Vec<falcon::PublicKey<Falcon512>> =
+            (1..=4u64).map(test_falcon_pk).collect();
+        let falcon_extra = test_falcon_pk(5);
+        check_add_validator(falcon_keys, falcon_extra);
     }
 }

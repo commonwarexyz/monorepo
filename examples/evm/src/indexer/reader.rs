@@ -7,7 +7,7 @@
 //! concurrently prior to `evm2` execution.
 
 use crate::{
-    evm::{VALIDATOR_PRECOMPILE_ADDRESS, all_precompile_slots},
+    evm::{VALIDATOR_PRECOMPILE_ADDRESS, all_precompile_slots_for_words},
     indexer::schema::{
         ExowareNamespaces, IndexedBlock, IndexedLog, IndexedReceipt, IndexedTx, META_CHAIN_ID_KEY,
         META_HEAD_KEY, account_key, decode_account_value, decode_indexed, hash_key, height_key,
@@ -475,7 +475,10 @@ impl ExowareEvmDb {
         mut storage_pairs: Vec<(Address, U256)>,
     ) -> Result<(), ReaderError> {
         if addresses.contains(&VALIDATOR_PRECOMPILE_ADDRESS) {
-            for slot in all_precompile_slots(MAX_PARTICIPANTS.get() as usize) {
+            for slot in all_precompile_slots_for_words(
+                MAX_PARTICIPANTS.get() as usize,
+                crate::evm::precompile::VALIDATOR_KEY_STRIDE as usize,
+            ) {
                 storage_pairs.push((VALIDATOR_PRECOMPILE_ADDRESS, slot));
             }
         }

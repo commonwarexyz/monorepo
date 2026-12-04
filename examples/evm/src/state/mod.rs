@@ -1258,13 +1258,13 @@ where
 }
 
 /// Convenience helper to construct a [`BlockAccessPlan`] covering `txs` and
-/// any extra genesis seed entries.
-pub fn plan_block_access<'a>(
+/// any extra genesis seed entries, generic over validator/P2P key type `P`.
+pub fn plan_block_access<'a, P: commonware_cryptography::PublicKey>(
     txs: impl IntoIterator<Item = (Address, &'a crate::types::UnsignedTx)>,
     extra_accounts: impl IntoIterator<Item = Address>,
     extra_storage: impl IntoIterator<Item = (Address, U256)>,
 ) -> BlockAccessPlan {
-    BlockAccessPlan::build(
+    BlockAccessPlan::build::<P>(
         txs,
         extra_accounts,
         extra_storage,
