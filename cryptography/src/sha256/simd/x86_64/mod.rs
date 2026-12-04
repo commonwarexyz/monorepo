@@ -27,7 +27,7 @@ cfg_if! {
         ),
     ))] {
         mod x16;
-        pub(super) use x16::hash_x16_equal;
+        pub(super) use x16::{hash_x16_equal, hash_x16_padded};
     }
 }
 
