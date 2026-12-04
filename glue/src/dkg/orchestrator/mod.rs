@@ -2009,20 +2009,12 @@ mod tests {
                 );
             }
 
-            // Marshal redelivers heights 3 through 5 together, so the restarted orchestrator
-            // may leave epoch one before Simplex proposes in it. Any proposal shows that it
-            // started, since without checkpoint one it would exit before entering an epoch.
+            // Processing the last redelivered block requires the restarted orchestrator
+            // to recover from checkpoint one and acknowledge both epoch transitions.
             cluster
                 .recover(restart, &fixture, 0, plan, Epoch::new(3))
                 .await;
-            let node = &cluster.nodes[0];
-            for _ in 0..50 {
-                if !node.application.proposals().is_empty() {
-                    return;
-                }
-                context.sleep(Duration::from_millis(10)).await;
-            }
-            panic!("restarted orchestrator must produce a proposal");
+            wait_for_processed(&context, &cluster.nodes[0].marshal, last_two.height()).await;
         });
     }
 }
