@@ -44,6 +44,20 @@ pub const fn code_hash_key(code_hash: B256) -> CodeHashKey {
     CodeHashKey::new(code_hash.0)
 }
 
+/// Domain-separated `CodeQmdb` key storing a sender's registered public key.
+///
+/// Uses an explicit domain prefix so registered public-key entries never
+/// collide with Keccak-256 contract bytecode hashes stored in the same QMDB.
+#[inline]
+pub fn sender_pubkey_code_key<H: Hasher>(address: Address) -> CodeHashKey {
+    let digest = H::hash(&[b"_COMMONWARE_EVM_SENDER_PK_V1", address.as_slice()]);
+    let bytes = digest.as_ref();
+    let mut out = [0u8; 32];
+    let len = bytes.len().min(32);
+    out[..len].copy_from_slice(&bytes[..len]);
+    CodeHashKey::new(out)
+}
+
 /// Converts a [`U256`] storage word into a [`StorageSlotValue`].
 #[inline]
 pub const fn storage_slot_value(word: U256) -> StorageSlotValue {

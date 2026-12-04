@@ -23,8 +23,8 @@ pub use receipt::{
 };
 pub use state::{
     AccountKey, AccountRecord, CodeBytes, CodeHashKey, MAX_CONTRACT_CODE_SIZE, StorageSlotValue,
-    account_key, code_hash_key, derive_address, storage_db_key, storage_slot_value,
-    storage_value_to_u256,
+    account_key, code_hash_key, derive_address, sender_pubkey_code_key, storage_db_key,
+    storage_slot_value, storage_value_to_u256,
 };
 use std::{
     num::{NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize},
@@ -33,7 +33,8 @@ use std::{
 pub use tx::{
     AccessListEntry, AccessMode, MAX_ACCESS_LIST_ACCOUNTS, MAX_ACCESS_LIST_STORAGE_KEYS,
     MAX_INITCODE_SIZE, MAX_TX_CALLDATA_SIZE, MAX_TX_ENCODED_SIZE, PublicKeyResolver, RawPublicKey,
-    SignedTx, TX_TYPE_BYTE, UnsignedTx, VerifiedTx, VerifiedTxRef, txs_root, txs_root_from_hashes,
+    SenderKeyRegistry, SignedTx, TX_TYPE_BYTE, TX_TYPE_REGISTERED_BYTE, TxSenderAuth, UnsignedTx,
+    VerifiedTx, VerifiedTxRef, txs_root, txs_root_from_hashes,
 };
 
 /// Globally unique namespace for consensus votes and certificates.

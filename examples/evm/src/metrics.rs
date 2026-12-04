@@ -82,6 +82,7 @@ pub struct EvmAppMetrics {
     pub prewarm_rw_staged_keys: Counter,
     pub prewarm_bytecodes: Counter,
     pub precompile_mutations: Counter,
+    pub block_encoded_bytes: Counter,
     _handles: RegisteredHandles,
 }
 
@@ -108,6 +109,7 @@ impl Default for EvmAppMetrics {
             prewarm_rw_staged_keys: Counter::default(),
             prewarm_bytecodes: Counter::default(),
             precompile_mutations: Counter::default(),
+            block_encoded_bytes: Counter::default(),
             _handles: Arc::new(Vec::new()),
         }
     }
@@ -217,6 +219,11 @@ impl EvmAppMetrics {
                 "precompile_mutations",
                 "Finalized mutations to the on-chain Validator Set precompile",
                 m.precompile_mutations.clone(),
+            )),
+            Box::new(context.register(
+                "block_encoded_bytes",
+                "Cumulative canonical encoded block bytes finalized",
+                m.block_encoded_bytes.clone(),
             )),
         ];
         m._handles = Arc::new(handles);

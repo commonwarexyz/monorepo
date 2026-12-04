@@ -25,7 +25,10 @@ use crate::{
         stable_leader_elector,
     },
     indexer::ExowarePublisher,
-    mempool::{Mempool, MempoolConfig, MempoolError, validate::validate_txs_batch_cached},
+    mempool::{
+        Mempool, MempoolConfig, MempoolError, TxVerifier,
+        validate::validate_txs_batch_with_registry,
+    },
     state::{EvmDatabases, EvmDbConfigs, db_configs},
     types::{
         Block, DEFAULT_BLOCKS_PER_EPOCH, DEFAULT_OPTIMISTIC_VIEWS, DEFAULT_STALL_TIMEOUT, Header,
@@ -65,11 +68,10 @@ use commonware_consensus::{
     types::{Epoch, FixedEpocher, Height, Round, TermLength, View, ViewDelta, coding::Commitment},
 };
 use commonware_cryptography::{
-    BatchVerifier, Digest as _, Digested, Digestible as _, Hasher, PublicKey, Sha256, Signer,
+    Digest as _, Digested, Digestible as _, Hasher, PublicKey, Sha256, Signer,
     certificate::{Scheme as CertificateScheme, Verifier as CertificateVerifier},
     falcon::{self, Falcon512},
 };
-use commonware_cryptography_curve25519::signing as curve25519;
 use commonware_glue::stateful::{
     Config as StatefulConfig, Stateful as StatefulActor, SyncPlan,
     db::{SyncEngineConfig, p2p as qmdb_resolver},
@@ -99,12 +101,6 @@ use std::{
     time::Duration,
 };
 use tracing::{info, info_span};
-
-fn signing_key_from_seed(seed: u64) -> curve25519::SigningKey {
-    let mut bytes = [0u8; 32];
-    bytes[..8].copy_from_slice(&seed.to_le_bytes());
-    curve25519::SigningKey::decode(Copying(bytes.as_slice())).expect("32-byte ed25519 seed")
-}
 
 fn falcon_key_from_seed(seed: u64) -> falcon::PrivateKey<Falcon512> {
     let mut bytes = [0u8; 32];
@@ -231,13 +227,13 @@ pub struct SubmitTxsBatchResponse {
     pub first_tx_hash: Option<B256>,
 }
 
-struct IngressState<H: Hasher, P: BatchVerifier, R: CryptoRng + Send + 'static> {
+struct IngressState<H: Hasher, P: TxVerifier, R: CryptoRng + Send + 'static> {
     mempool: Mempool<H, P>,
     rng: Arc<commonware_utils::sync::Mutex<R>>,
     verify_permits: Arc<tokio::sync::Semaphore>,
 }
 
-impl<H: Hasher, P: BatchVerifier, R: CryptoRng + Send + 'static> Clone for IngressState<H, P, R> {
+impl<H: Hasher, P: TxVerifier, R: CryptoRng + Send + 'static> Clone for IngressState<H, P, R> {
     fn clone(&self) -> Self {
         Self {
             mempool: self.mempool.clone(),
@@ -249,18 +245,14 @@ impl<H: Hasher, P: BatchVerifier, R: CryptoRng + Send + 'static> Clone for Ingre
 
 /// Builds the private local HTTP router for submitting transactions into a
 /// validator's closed mempool (never exposed to the open internet; no gossip).
-pub fn mempool_ingress_router<H: Hasher, P: BatchVerifier>(mempool: Mempool<H, P>) -> Router {
+pub fn mempool_ingress_router<H: Hasher, P: TxVerifier>(mempool: Mempool<H, P>) -> Router {
     mempool_ingress_router_with_rng(mempool, TestRng::new(0), 8)
 }
 
 /// Builds the private local HTTP router offloading batch decoding and
 /// multi-scalar batch signature verification off Tokio worker threads onto
 /// bounded blocking workers so consensus and P2P never starve.
-pub fn mempool_ingress_router_with_rng<
-    H: Hasher,
-    P: BatchVerifier,
-    R: CryptoRng + Send + 'static,
->(
+pub fn mempool_ingress_router_with_rng<H: Hasher, P: TxVerifier, R: CryptoRng + Send + 'static>(
     mempool: Mempool<H, P>,
     rng: R,
     max_concurrent_batches: usize,
@@ -277,7 +269,7 @@ pub fn mempool_ingress_router_with_rng<
         })
 }
 
-async fn handle_submit_tx<H: Hasher, P: BatchVerifier, R: CryptoRng + Send + 'static>(
+async fn handle_submit_tx<H: Hasher, P: TxVerifier, R: CryptoRng + Send + 'static>(
     State(state): State<IngressState<H, P, R>>,
     Json(body): Json<SubmitTxRequest>,
 ) -> impl IntoResponse {
@@ -304,7 +296,7 @@ async fn handle_submit_tx<H: Hasher, P: BatchVerifier, R: CryptoRng + Send + 'st
     }
 }
 
-async fn handle_submit_txs_batch<H: Hasher, P: BatchVerifier, R: CryptoRng + Send + 'static>(
+async fn handle_submit_txs_batch<H: Hasher, P: TxVerifier, R: CryptoRng + Send + 'static>(
     State(state): State<IngressState<H, P, R>>,
     body: AxumBytes,
 ) -> impl IntoResponse {
@@ -351,15 +343,17 @@ async fn handle_submit_txs_batch<H: Hasher, P: BatchVerifier, R: CryptoRng + Sen
 
         let validation_cfg = *mempool.validation_config();
         let sig_cache = mempool.verified_sig_cache();
+        let sender_registry = mempool.sender_key_registry();
         let batch_len = signed_txs.len();
         let (verified, static_rejected) =
             info_span!("evm.mempool.batch_verify", tx_count = batch_len).in_scope(|| {
-                validate_txs_batch_cached::<H, P, _, _>(
+                validate_txs_batch_with_registry::<H, P, _, _>(
                     &mut rng,
                     &commonware_parallel::Sequential,
                     signed_txs,
                     &validation_cfg,
                     Some(&sig_cache),
+                    Some(&sender_registry),
                 )
             });
         if verified.is_empty() {
@@ -400,7 +394,7 @@ async fn handle_submit_txs_batch<H: Hasher, P: BatchVerifier, R: CryptoRng + Sen
 }
 
 /// Serves the private local mempool HTTP ingress on `addr`.
-pub async fn serve_mempool_ingress<H: Hasher, P: BatchVerifier>(
+pub async fn serve_mempool_ingress<H: Hasher, P: TxVerifier>(
     addr: SocketAddr,
     mempool: Mempool<H, P>,
 ) -> std::io::Result<()> {
@@ -411,7 +405,7 @@ pub async fn serve_mempool_ingress<H: Hasher, P: BatchVerifier>(
 /// batch decoding and multi-scalar batch signature verification.
 pub async fn serve_mempool_ingress_with_rng<
     H: Hasher,
-    P: BatchVerifier,
+    P: TxVerifier,
     R: CryptoRng + Send + 'static,
 >(
     addr: SocketAddr,
@@ -463,9 +457,8 @@ pub fn generate_devnet_config(
     );
     std::fs::create_dir_all(out_dir)?;
 
-    let admin_signer = signing_key_from_seed(seed.wrapping_add(999_999));
-    let admin_address =
-        derive_address::<Sha256, curve25519::VerifyingKey>(&admin_signer.public_key());
+    let admin_signer = falcon_key_from_seed(seed.wrapping_add(999_999));
+    let admin_address = derive_address::<Sha256, FalconValidatorKey>(&admin_signer.public_key());
 
     let mut validators = Vec::with_capacity(num_validators);
     for i in 0..num_validators {
@@ -614,7 +607,7 @@ where
     >,
     <<SB::Scheme as CertificateVerifier>::Certificate as CodecRead>::Cfg:
         Clone + Send + Sync + 'static,
-    TxP: PublicKey + BatchVerifier,
+    TxP: TxVerifier,
     M: P2pManager<PublicKey = C::PublicKey>,
     X: Blocker<PublicKey = C::PublicKey>,
     S: Strategy,
@@ -1488,11 +1481,8 @@ fn run_p2p_node(
             },
             cups::Version::V1,
         );
-        let max_msg_size = p2p_max_message_size::<
-            FalconValidatorKey,
-            FalconConsensusScheme,
-            curve25519::VerifyingKey,
-        >();
+        let max_msg_size =
+            p2p_max_message_size::<FalconValidatorKey, FalconConsensusScheme, FalconValidatorKey>();
         let p2p_cfg = if is_remote {
             discovery::Config::recommended(
                 handshake,
@@ -1531,7 +1521,7 @@ fn run_p2p_node(
 
         let mempool_ctx = context.child("mempool");
         let mempool_metrics = crate::metrics::MempoolMetrics::register(&mempool_ctx);
-        let mempool = Mempool::<Sha256, curve25519::VerifyingKey>::with_metrics(
+        let mempool = Mempool::<Sha256, FalconValidatorKey>::with_metrics(
             MempoolConfig::default_for_chain(
                 genesis_state.chain_id,
                 genesis_state.base_fee,
@@ -1547,7 +1537,7 @@ fn run_p2p_node(
         {
             let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), http_port);
             let mp = mempool.clone();
-            let ingress_concurrency = rayon_threads.get().clamp(4, 12);
+            let ingress_concurrency = rayon_threads.get().clamp(8, 24);
             context.child("mempool_http").spawn(move |ctx| async move {
                 if let Err(err) =
                     serve_mempool_ingress_with_rng(bind, mp, ctx, ingress_concurrency).await
@@ -1665,7 +1655,7 @@ mod tests {
                     p2p_max_message_size::<
                         FalconValidatorKey,
                         FalconConsensusScheme,
-                        curve25519::VerifyingKey,
+                        FalconValidatorKey,
                     >(),
                     crate::types::MAILBOX_SIZE,
                 )

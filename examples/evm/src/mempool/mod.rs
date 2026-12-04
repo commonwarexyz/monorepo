@@ -14,7 +14,7 @@ pub mod validate;
 
 use crate::{
     metrics::MempoolMetrics,
-    types::{SignedTx, VerifiedTx},
+    types::{SenderKeyRegistry, SignedTx, VerifiedTx},
 };
 use ahash::{AHashMap, AHashSet};
 use alloy_primitives::Address;
@@ -32,8 +32,8 @@ use std::{
 };
 use thiserror::Error;
 pub use validate::{
-    StaticValidationConfig, StaticValidationError, VerifiedSigCache, validate_tx_static,
-    validate_tx_static_cached,
+    StaticValidationConfig, StaticValidationError, TxVerifier, VerifiedSigCache,
+    validate_tx_static, validate_tx_static_cached, validate_tx_static_with_registry,
 };
 
 /// Number of sender-address shards partitioning the local mempool and
@@ -170,6 +170,7 @@ impl<H: Hasher, P: PublicKey> Default for MempoolShard<H, P> {
 struct MempoolShared<H: Hasher, P: PublicKey> {
     shards: [Mutex<MempoolShard<H, P>>; NUM_SHARDS],
     sig_cache: Arc<VerifiedSigCache<H, P>>,
+    sender_registry: Arc<SenderKeyRegistry<P>>,
     total_txs: AtomicUsize,
     total_bytes: AtomicUsize,
     total_senders: AtomicUsize,
@@ -208,6 +209,7 @@ impl<H: Hasher, P: PublicKey> Mempool<H, P> {
             shared: Arc::new(MempoolShared {
                 shards,
                 sig_cache: Arc::new(VerifiedSigCache::new()),
+                sender_registry: Arc::new(SenderKeyRegistry::new()),
                 total_txs: AtomicUsize::new(0),
                 total_bytes: AtomicUsize::new(0),
                 total_senders: AtomicUsize::new(0),
@@ -268,6 +270,12 @@ impl<H: Hasher, P: PublicKey> Mempool<H, P> {
     #[inline]
     pub fn verified_sig_cache(&self) -> Arc<VerifiedSigCache<H, P>> {
         Arc::clone(&self.shared.sig_cache)
+    }
+
+    /// Returns the shared sender public-key registry used for compact `0x7f` transactions.
+    #[inline]
+    pub fn sender_key_registry(&self) -> Arc<SenderKeyRegistry<P>> {
+        Arc::clone(&self.shared.sender_registry)
     }
 
     /// Validates `signed` statically (including signature verification) and
@@ -413,10 +421,11 @@ impl<H: Hasher, P: PublicKey> Mempool<H, P> {
     }
 
     fn insert_inner(&self, signed: SignedTx<P>) -> Result<H::Digest, MempoolError> {
-        let verified = validate_tx_static_cached::<H, P>(
+        let verified = validate_tx_static_with_registry::<H, P>(
             signed,
             &self.config.validation,
             Some(&self.shared.sig_cache),
+            Some(&self.shared.sender_registry),
         )?;
         let encoded_size = verified.signed.encode_size();
         let s_idx = shard_index(&verified.sender);

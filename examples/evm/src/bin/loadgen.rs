@@ -3,14 +3,10 @@
 use alloy_primitives::{Address, Bytes, U256};
 use clap::Parser;
 use commonware_codec::{Copying, DecodeExt as _, Encode as _};
-use commonware_cryptography::{Sha256, Signer as _};
-use commonware_cryptography_curve25519::signing as curve25519;
-
-fn signing_key_from_seed(seed: u64) -> curve25519::SigningKey {
-    let mut bytes = [0u8; 32];
-    bytes[..8].copy_from_slice(&seed.to_le_bytes());
-    curve25519::SigningKey::decode(Copying(bytes.as_slice())).expect("32-byte ed25519 seed")
-}
+use commonware_cryptography::{
+    Hasher as _, Sha256, Signer as _,
+    falcon::{self, Falcon512},
+};
 use commonware_evm::{
     evm::clob::{
         clob_ask_slot, clob_bid_slot, clob_contract_initcode, clob_seq_slot, clob_trader_slot,
@@ -21,9 +17,14 @@ use commonware_evm::{
         derive_address,
     },
 };
+use commonware_parallel::{Rayon, Strategy as _, rayon::ThreadPoolBuilder};
 use futures::stream::{self, StreamExt as _};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io::{BufReader, BufWriter, Read as _, Write as _},
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -31,19 +32,33 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+type TxPrivateKey = falcon::PrivateKey<Falcon512>;
+type TxPublicKey = falcon::PublicKey<Falcon512>;
+
+fn signing_key_from_seed(seed: u64) -> TxPrivateKey {
+    let mut bytes = [0u8; 32];
+    bytes[..8].copy_from_slice(&seed.to_le_bytes());
+    TxPrivateKey::decode(Copying(bytes.as_slice())).expect("32-byte falcon-512 seed")
+}
+
+fn deterministic_address(seed: u64) -> Address {
+    let digest = Sha256::hash(&[seed.to_le_bytes().as_slice()]);
+    Address::from_slice(&digest.as_ref()[12..32])
+}
+
 #[derive(Parser)]
 struct Args {
     /// Active stable leader mempool base URL (e.g. http://3.145.157.45:8080).
-    #[arg(long)]
+    #[arg(long, default_value = "http://127.0.0.1:8080")]
     leader_url: String,
     /// Standalone JSON-RPC URL (e.g. http://127.0.0.1:8545).
     #[arg(long, default_value = "http://127.0.0.1:8545")]
     rpc_url: String,
-    /// Hex-encoded admin ed25519 private key (from admin-key.txt).
+    /// Hex-encoded admin Falcon-512 private key seed (from admin-key.txt).
     #[arg(long)]
     admin_key_hex: String,
-    /// Number of independent funded sender accounts for parallel load.
-    #[arg(long, default_value_t = 16_384)]
+    /// Number of independent funded sender accounts per parallel phase.
+    #[arg(long, default_value_t = 32_768)]
     senders: usize,
     /// Duration (seconds) of each sustained workload phase.
     #[arg(long, default_value_t = 30)]
@@ -75,6 +90,30 @@ struct Args {
     /// Number of independent order-book markets for the parallel CLOB phase.
     #[arg(long, default_value_t = 4_096)]
     clob_markets: u64,
+    /// Directory storing pre-signed binary batch shards (eliminates client signing bottleneck).
+    #[arg(long)]
+    presign_dir: Option<PathBuf>,
+    /// Pre-sign batches into --presign-dir and exit (supports multi-host sharding).
+    #[arg(long, default_value_t = false)]
+    presign_only: bool,
+    /// Shard index in [0, num_shards) for --presign-only.
+    #[arg(long, default_value_t = 0)]
+    shard_id: usize,
+    /// Total shards for --presign-only.
+    #[arg(long, default_value_t = 1)]
+    num_shards: usize,
+    /// Number of nonce rounds per sender to pre-sign for Phase 1.
+    #[arg(long, default_value_t = 80)]
+    presign_rounds_p1: usize,
+    /// Number of nonce rounds per sender to pre-sign for Phase 2.
+    #[arg(long, default_value_t = 64)]
+    presign_rounds_p2: usize,
+    /// Number of nonce rounds per sender to pre-sign for Phase 3 (contended / hot).
+    #[arg(long, default_value_t = 1_024)]
+    presign_rounds_p3: usize,
+    /// Use compact `0x7f` registered-sender encoding for round >= 1 (round 0 registers the 897B Falcon-512 public key on-chain).
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    registered_txs: bool,
 }
 
 fn unix_now() -> f64 {
@@ -159,6 +198,403 @@ fn encode_calldata(slot: U256, iters: u64) -> Bytes {
     Bytes::copy_from_slice(&buf)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_unsigned_tx(
+    mode: &str,
+    local_idx: usize,
+    nonce: u64,
+    chain_id: u64,
+    contract_addr: Address,
+    recipient: Address,
+    clob_markets: u64,
+) -> UnsignedTx {
+    match mode {
+        "disjoint_transfer" => UnsignedTx {
+            chain_id,
+            nonce,
+            gas_limit: 24_000,
+            max_fee_per_gas: DEFAULT_BASE_FEE,
+            to: Some(recipient),
+            value: U256::from(1_000_000_000u64),
+            data: Bytes::new(),
+            access_list: vec![AccessListEntry::write(recipient, Vec::new())],
+        },
+        "jit_disjoint_contract" => {
+            let slot = U256::from(local_idx as u64 + 1);
+            UnsignedTx {
+                chain_id,
+                nonce,
+                gas_limit: 52_000,
+                max_fee_per_gas: DEFAULT_BASE_FEE,
+                to: Some(contract_addr),
+                value: U256::ZERO,
+                data: encode_calldata(slot, 32),
+                access_list: vec![AccessListEntry::read(
+                    contract_addr,
+                    vec![(slot, AccessMode::Write)],
+                )],
+            }
+        }
+        "jit_contended_contract" => {
+            let slot = U256::ZERO;
+            UnsignedTx {
+                chain_id,
+                nonce,
+                gas_limit: 52_000,
+                max_fee_per_gas: DEFAULT_BASE_FEE,
+                to: Some(contract_addr),
+                value: U256::ZERO,
+                data: encode_calldata(slot, 32),
+                access_list: vec![AccessListEntry::read(
+                    contract_addr,
+                    vec![(slot, AccessMode::Write)],
+                )],
+            }
+        }
+        "clob_parallel_markets" | "clob_hot_markets" => {
+            let trader = local_idx as u64 + 1;
+            let market = if mode == "clob_parallel_markets" {
+                (local_idx as u64 % clob_markets.max(1)) + 1
+            } else if !local_idx.is_multiple_of(5) {
+                (local_idx as u64 % 8) + 1
+            } else {
+                9 + ((local_idx as u64 / 5) % 512)
+            };
+            let is_buy = (local_idx as u64 + nonce) & 1 == 0;
+            let price = if is_buy { 5_050 } else { 4_950 };
+            let qty = if (nonce & 1) == 0 { 100 } else { 60 };
+            UnsignedTx {
+                chain_id,
+                nonce,
+                gas_limit: if nonce == 0 { 105_000 } else { 85_000 },
+                max_fee_per_gas: DEFAULT_BASE_FEE,
+                to: Some(contract_addr),
+                value: U256::ZERO,
+                data: encode_clob_calldata(market, trader, is_buy, price, qty),
+                access_list: vec![AccessListEntry::read(
+                    contract_addr,
+                    vec![
+                        (clob_bid_slot(market), AccessMode::Write),
+                        (clob_ask_slot(market), AccessMode::Write),
+                        (clob_seq_slot(market), AccessMode::Write),
+                        (clob_trader_slot(market, trader), AccessMode::Write),
+                    ],
+                )],
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+struct PresignPhaseSpec {
+    name: &'static str,
+    mode: &'static str,
+    sender_offset: usize,
+    active_senders: usize,
+    workers: usize,
+    batch_size: usize,
+    rounds: usize,
+}
+
+fn presign_phase_specs(args: &Args) -> Vec<PresignPhaseSpec> {
+    if args.clob {
+        let n1 = args.senders;
+        let n2 = args.senders.min(2_048);
+        vec![
+            PresignPhaseSpec {
+                name: "clob_parallel_markets",
+                mode: "clob_parallel_markets",
+                sender_offset: 0,
+                active_senders: n1,
+                workers: args.concurrency,
+                batch_size: args.batch_size,
+                rounds: args.presign_rounds_p1,
+            },
+            PresignPhaseSpec {
+                name: "clob_hot_markets",
+                mode: "clob_hot_markets",
+                sender_offset: n1,
+                active_senders: n2,
+                workers: args.concurrency.min(32),
+                batch_size: 64,
+                rounds: args.presign_rounds_p2,
+            },
+        ]
+    } else {
+        let n1 = args.senders;
+        let n2 = args.senders;
+        let n3 = args.senders.min(256);
+        vec![
+            PresignPhaseSpec {
+                name: "disjoint_transfers",
+                mode: "disjoint_transfer",
+                sender_offset: 0,
+                active_senders: n1,
+                workers: args.concurrency,
+                batch_size: args.batch_size,
+                rounds: args.presign_rounds_p1,
+            },
+            PresignPhaseSpec {
+                name: "jit_disjoint_contract",
+                mode: "jit_disjoint_contract",
+                sender_offset: n1,
+                active_senders: n2,
+                workers: args.concurrency,
+                batch_size: args.batch_size,
+                rounds: args.presign_rounds_p2,
+            },
+            PresignPhaseSpec {
+                name: "jit_contended_contract",
+                mode: "jit_contended_contract",
+                sender_offset: n1 + n2,
+                active_senders: n3,
+                workers: args.concurrency.min(8),
+                batch_size: 32,
+                rounds: args.presign_rounds_p3,
+            },
+        ]
+    }
+}
+
+fn run_presign_only(args: &Args, admin_addr: Address) -> anyhow::Result<()> {
+    let dir = args
+        .presign_dir
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("--presign-only requires --presign-dir"))?;
+    fs::create_dir_all(dir)?;
+    anyhow::ensure!(
+        args.num_shards >= 1 && args.shard_id < args.num_shards,
+        "invalid shard_id {} / num_shards {}",
+        args.shard_id,
+        args.num_shards
+    );
+
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(8);
+    let pool = Rayon::new(ThreadPoolBuilder::new(
+        std::num::NonZeroUsize::new(threads).expect("non-zero threads"),
+    ))?;
+
+    let contract_addr = args
+        .existing_contract
+        .unwrap_or_else(|| admin_addr.create(0));
+    let specs = presign_phase_specs(args);
+    let total_senders: usize = specs.iter().map(|s| s.active_senders).sum();
+
+    // Determine which global sender indices belong to this shard across all phases.
+    let mut my_global_indices: Vec<usize> = Vec::new();
+    for spec in &specs {
+        for local_idx in 0..spec.active_senders {
+            let w = local_idx % spec.workers;
+            if w % args.num_shards == args.shard_id {
+                my_global_indices.push(spec.sender_offset + local_idx);
+            }
+        }
+    }
+    my_global_indices.sort_unstable();
+    my_global_indices.dedup();
+
+    let t0 = Instant::now();
+    let owned_keys: Vec<(usize, TxPrivateKey, Address)> =
+        pool.map_collect_vec(&my_global_indices, |&g_idx| {
+            let sk = signing_key_from_seed(args.sender_seed_offset + g_idx as u64);
+            let addr = derive_address::<Sha256, _>(&sk.public_key());
+            (g_idx, sk, addr)
+        });
+    eprintln!(
+        "[presign shard {}/{}] keygen {} of {} senders in {:.2}s ({threads} threads)",
+        args.shard_id,
+        args.num_shards,
+        owned_keys.len(),
+        total_senders,
+        t0.elapsed().as_secs_f64()
+    );
+
+    // Save owned sender addresses for instant startup funding without keygen.
+    let addr_path = dir.join(format!("addrs_shard_{}.bin", args.shard_id));
+    let mut addr_w = BufWriter::new(File::create(&addr_path)?);
+    addr_w.write_all(&(owned_keys.len() as u32).to_le_bytes())?;
+    let mut key_map: BTreeMap<usize, TxPrivateKey> = BTreeMap::new();
+    for (g_idx, sk, addr) in owned_keys {
+        addr_w.write_all(&(g_idx as u32).to_le_bytes())?;
+        addr_w.write_all(addr.as_slice())?;
+        key_map.insert(g_idx, sk);
+    }
+    addr_w.flush()?;
+
+    // Pre-sign each phase's owned workers in strict round/nonce order.
+    for spec in &specs {
+        let p_t0 = Instant::now();
+        let phase_path = dir.join(format!("{}_shard_{}.bin", spec.name, args.shard_id));
+        let mut out = BufWriter::with_capacity(8 * 1024 * 1024, File::create(&phase_path)?);
+
+        // Build per-worker sender lists for workers assigned to this shard.
+        let my_workers: Vec<(usize, Vec<usize>)> = (0..spec.workers)
+            .filter(|w| w % args.num_shards == args.shard_id)
+            .map(|w| {
+                let s_list: Vec<usize> = (0..spec.active_senders)
+                    .filter(|s| s % spec.workers == w)
+                    .collect();
+                (w, s_list)
+            })
+            .filter(|(_, s_list)| !s_list.is_empty())
+            .collect();
+
+        // Build all (round, worker_id, chunk_of_local_senders) jobs in round order,
+        // batching multiple rounds together for small sender sets so all CPU cores stay busy.
+        let mut total_txs = 0usize;
+        let round_stride = if spec.active_senders <= 2_048 { 64 } else { 4 };
+        for round_start in (0..spec.rounds).step_by(round_stride) {
+            let round_end = (round_start + round_stride).min(spec.rounds);
+            let mut jobs: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+            for round in round_start..round_end {
+                for (w, s_list) in &my_workers {
+                    let eff_batch = spec.batch_size.clamp(1, s_list.len());
+                    for chunk in s_list.chunks(eff_batch) {
+                        jobs.push((round, *w, chunk.to_vec()));
+                    }
+                }
+            }
+            // Sign all batches in this round window in parallel across all cores!
+            let signed_batches: Vec<(usize, usize, Vec<u8>)> =
+                pool.map_collect_vec(&jobs, |(round, w, local_chunk)| {
+                    let nonce = args.start_nonce + *round as u64;
+                    let mut batch: Vec<SignedTx<TxPublicKey>> =
+                        Vec::with_capacity(local_chunk.len());
+                    for &local_idx in local_chunk {
+                        let g_idx = spec.sender_offset + local_idx;
+                        let sk = &key_map[&g_idx];
+                        let recipient =
+                            deterministic_address(args.sender_seed_offset + 500_000 + g_idx as u64);
+                        let unsigned = build_unsigned_tx(
+                            spec.mode,
+                            local_idx,
+                            nonce,
+                            args.chain_id,
+                            contract_addr,
+                            recipient,
+                            args.clob_markets,
+                        );
+                        if args.registered_txs && *round > 0 {
+                            batch.push(unsigned.sign_registered::<Sha256, _>(sk));
+                        } else {
+                            batch.push(unsigned.sign::<Sha256, _>(sk));
+                        }
+                    }
+                    let encoded = batch.encode().to_vec();
+                    (*w, batch.len(), encoded)
+                });
+            for (w, tx_cnt, encoded) in signed_batches {
+                total_txs += tx_cnt;
+                out.write_all(&(w as u16).to_le_bytes())?;
+                out.write_all(&(tx_cnt as u32).to_le_bytes())?;
+                out.write_all(&(encoded.len() as u32).to_le_bytes())?;
+                out.write_all(&encoded)?;
+            }
+        }
+        out.flush()?;
+        let dt = p_t0.elapsed().as_secs_f64();
+        eprintln!(
+            "[presign shard {}/{}] phase={} txs={} rounds={} in {:.2}s ({:.0} sign/s)",
+            args.shard_id,
+            args.num_shards,
+            spec.name,
+            total_txs,
+            spec.rounds,
+            dt,
+            total_txs as f64 / dt.max(1e-6)
+        );
+    }
+    Ok(())
+}
+
+fn load_presigned_addresses(dir: &Path) -> anyhow::Result<Vec<Address>> {
+    let mut by_idx: BTreeMap<usize, Address> = BTreeMap::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("addrs_shard_") || !name.ends_with(".bin") {
+            continue;
+        }
+        let mut r = BufReader::new(File::open(&path)?);
+        let mut hdr = [0u8; 4];
+        r.read_exact(&mut hdr)?;
+        let count = u32::from_le_bytes(hdr) as usize;
+        for _ in 0..count {
+            let mut idx_b = [0u8; 4];
+            let mut addr_b = [0u8; 20];
+            r.read_exact(&mut idx_b)?;
+            r.read_exact(&mut addr_b)?;
+            by_idx.insert(u32::from_le_bytes(idx_b) as usize, Address::from(addr_b));
+        }
+    }
+    let max_idx = by_idx.keys().copied().max().unwrap_or(0);
+    let mut out = vec![Address::ZERO; max_idx + 1];
+    for (i, a) in by_idx {
+        out[i] = a;
+    }
+    Ok(out)
+}
+
+fn load_presigned_phase(
+    dir: &Path,
+    phase_name: &str,
+) -> anyhow::Result<Vec<Vec<(usize, bytes::Bytes)>>> {
+    let prefix = format!("{phase_name}_shard_");
+    let mut paths: Vec<PathBuf> = fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".bin"))
+        })
+        .collect();
+    paths.sort();
+    anyhow::ensure!(
+        !paths.is_empty(),
+        "no presigned shard files matching {prefix}*.bin in {}",
+        dir.display()
+    );
+
+    let mut per_worker: BTreeMap<usize, Vec<(usize, bytes::Bytes)>> = BTreeMap::new();
+    let mut total_txs = 0usize;
+    let mut total_bytes = 0usize;
+    let t0 = Instant::now();
+    for path in paths {
+        let mut r = BufReader::with_capacity(8 * 1024 * 1024, File::open(&path)?);
+        let mut hdr = [0u8; 10];
+        loop {
+            match r.read_exact(&mut hdr) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(e.into()),
+            }
+            let w = u16::from_le_bytes([hdr[0], hdr[1]]) as usize;
+            let tx_cnt = u32::from_le_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]) as usize;
+            let len = u32::from_le_bytes([hdr[6], hdr[7], hdr[8], hdr[9]]) as usize;
+            let mut buf = vec![0u8; len];
+            r.read_exact(&mut buf)?;
+            total_txs += tx_cnt;
+            total_bytes += len;
+            per_worker
+                .entry(w)
+                .or_default()
+                .push((tx_cnt, bytes::Bytes::from(buf)));
+        }
+    }
+    eprintln!(
+        "[presign] loaded phase={phase_name} workers={} txs={} ({:.1} MB) in {:.2}s",
+        per_worker.len(),
+        total_txs,
+        total_bytes as f64 / 1e6,
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(per_worker.into_values().collect())
+}
+
 /// Submits a raw binary commonware-codec `Vec<SignedTx>` to `POST /txs`, retrying on 429
 /// without re-signing or skipping any sender nonces.
 async fn submit_batch_until_accepted(
@@ -167,7 +603,7 @@ async fn submit_batch_until_accepted(
     payload: bytes::Bytes,
     stop_at: Option<Instant>,
 ) -> Result<(usize, usize, Option<String>), String> {
-    for attempt in 0..200 {
+    loop {
         if let Some(deadline) = stop_at
             && Instant::now() >= deadline
         {
@@ -181,22 +617,20 @@ async fn submit_batch_until_accepted(
             .await
             .map_err(|e| format!("http error: {e}"))?;
         let status = resp.status();
-        if status.is_success() {
-            let v: Value = resp.json().await.map_err(|e| format!("json: {e}"))?;
-            let accepted = v["accepted"].as_u64().unwrap_or(0) as usize;
-            let rejected = v["rejected"].as_u64().unwrap_or(0) as usize;
-            let first = v["first_tx_hash"].as_str().map(str::to_string);
-            return Ok((accepted, rejected, first));
-        }
         if status.as_u16() == 429 {
-            let sleep_ms = 3 + (attempt.min(8) as u64) * 3;
-            tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+            tokio::time::sleep(Duration::from_millis(8)).await;
             continue;
         }
-        let txt = resp.text().await.unwrap_or_default();
-        return Err(format!("HTTP {status}: {txt}"));
+        if !status.is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(format!("status {status}: {txt}"));
+        }
+        let v: Value = resp.json().await.map_err(|e| format!("json error: {e}"))?;
+        let acc = v["accepted"].as_u64().unwrap_or(0) as usize;
+        let rej = v["rejected"].as_u64().unwrap_or(0) as usize;
+        let first = v["first_tx_hash"].as_str().map(String::from);
+        return Ok((acc, rej, first));
     }
-    Err("exceeded 429 retries".to_string())
 }
 
 async fn rpc_call(
@@ -236,6 +670,86 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
+async fn run_presigned_phase(
+    phase_name: &'static str,
+    dir: &Path,
+    duration_secs: u64,
+    client: reqwest::Client,
+    txs_url: String,
+) -> anyhow::Result<Value> {
+    let worker_queues = load_presigned_phase(dir, phase_name)?;
+    let t0_unix = unix_now();
+    let t0 = Instant::now();
+    let stop_at = t0 + Duration::from_secs(duration_secs);
+    let accepted = Arc::new(AtomicU64::new(0));
+    let failed = Arc::new(AtomicU64::new(0));
+    let batches_ok = Arc::new(AtomicU64::new(0));
+    let sample_tx_hash = Arc::new(commonware_utils::sync::Mutex::new(String::new()));
+
+    let mut handles = Vec::with_capacity(worker_queues.len());
+    for queue in worker_queues {
+        let client = client.clone();
+        let txs_url = txs_url.clone();
+        let accepted = Arc::clone(&accepted);
+        let failed = Arc::clone(&failed);
+        let batches_ok = Arc::clone(&batches_ok);
+        let sample_tx_hash = Arc::clone(&sample_tx_hash);
+        handles.push(tokio::spawn(async move {
+            for (tx_cnt, payload) in queue {
+                if Instant::now() >= stop_at {
+                    break;
+                }
+                match submit_batch_until_accepted(&client, &txs_url, payload, Some(stop_at)).await {
+                    Ok((acc, rej, first_hash)) => {
+                        if acc > 0 {
+                            accepted.fetch_add(acc as u64, Ordering::Relaxed);
+                            batches_ok.fetch_add(1, Ordering::Relaxed);
+                            if let Some(h) = first_hash {
+                                let mut guard = sample_tx_hash.lock();
+                                if guard.is_empty() {
+                                    *guard = h;
+                                }
+                            }
+                        }
+                        if rej > 0 {
+                            failed.fetch_add(rej as u64, Ordering::Relaxed);
+                        }
+                    }
+                    Err(_) => {
+                        failed.fetch_add(tx_cnt as u64, Ordering::Relaxed);
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }
+            }
+        }));
+    }
+
+    for h in handles {
+        let _ = h.await;
+    }
+    let elapsed = t0.elapsed().as_secs_f64();
+    let t1_unix = unix_now();
+    let acc = accepted.load(Ordering::Relaxed);
+    let fail = failed.load(Ordering::Relaxed);
+    let b_ok = batches_ok.load(Ordering::Relaxed);
+    let sample = sample_tx_hash.lock().clone();
+    eprintln!(
+        "[{phase_name}] elapsed={elapsed:.2}s accepted={acc} failed={fail} batches={b_ok} submit_tps={:.1}",
+        acc as f64 / elapsed
+    );
+    Ok(json!({
+        "phase": phase_name,
+        "start_unix": t0_unix,
+        "end_unix": t1_unix,
+        "elapsed_secs": elapsed,
+        "submitted_ok": acc,
+        "submitted_err": fail,
+        "batches_ok": b_ok,
+        "submit_tps": acc as f64 / elapsed,
+        "sample_tx_hash": sample,
+    }))
+}
+
 fn main() -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -247,8 +761,12 @@ async fn async_main() -> anyhow::Result<()> {
     let args = Args::parse();
     let admin_bytes = commonware_formatting::from_hex(&args.admin_key_hex)
         .ok_or_else(|| anyhow::anyhow!("invalid admin_key_hex"))?;
-    let admin_sk = curve25519::SigningKey::decode(Copying(admin_bytes.as_slice()))?;
+    let admin_sk = TxPrivateKey::decode(Copying(admin_bytes.as_slice()))?;
     let admin_addr = derive_address::<Sha256, _>(&admin_sk.public_key());
+
+    if args.presign_only {
+        return run_presign_only(&args, admin_addr);
+    }
 
     let client = reqwest::Client::builder()
         .pool_max_idle_per_host(args.concurrency * 2)
@@ -276,41 +794,65 @@ async fn async_main() -> anyhow::Result<()> {
         "[setup] admin={admin_addr:#x} nonce={admin_nonce} rpc_head={start_height} leader={txs_url}"
     );
 
-    // 1. Derive N sender accounts and N recipient accounts.
-    let senders: Vec<(curve25519::SigningKey, Address)> = (0..args.senders)
-        .map(|i| {
-            let sk = signing_key_from_seed(args.sender_seed_offset + i as u64);
-            let addr = derive_address::<Sha256, _>(&sk.public_key());
-            (sk, addr)
-        })
-        .collect();
-    let recipients: Vec<Address> = (0..args.senders)
-        .map(|i| {
-            let sk = signing_key_from_seed(args.sender_seed_offset + 500_000 + i as u64);
-            derive_address::<Sha256, _>(&sk.public_key())
-        })
-        .collect();
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(8);
+    let keygen_pool = Rayon::new(ThreadPoolBuilder::new(
+        std::num::NonZeroUsize::new(threads).expect("non-zero threads"),
+    ))?;
 
-    // 2. Deploy JIT bench contract & tree-fund all senders via 32 distributors in <2s.
+    // 1. Load pre-signed sender addresses OR derive Falcon-512 sender accounts live.
+    let (live_senders, fund_addresses): (Option<Arc<Vec<_>>>, Vec<Address>) =
+        if let Some(dir) = &args.presign_dir {
+            let addrs = load_presigned_addresses(dir)?;
+            eprintln!(
+                "[setup] loaded {} pre-signed sender addresses from {}",
+                addrs.len(),
+                dir.display()
+            );
+            (None, addrs)
+        } else {
+            let keygen_start = Instant::now();
+            let sender_seeds: Vec<u64> = (0..args.senders)
+                .map(|i| args.sender_seed_offset + i as u64)
+                .collect();
+            let senders: Vec<(TxPrivateKey, Address)> =
+                keygen_pool.map_collect_vec(&sender_seeds, |&seed| {
+                    let sk = signing_key_from_seed(seed);
+                    let addr = derive_address::<Sha256, _>(&sk.public_key());
+                    (sk, addr)
+                });
+            eprintln!(
+                "[setup] generated {} Falcon-512 sender keys in {:.2}s across {threads} threads",
+                senders.len(),
+                keygen_start.elapsed().as_secs_f64()
+            );
+            let addrs = senders.iter().map(|(_, a)| *a).collect();
+            (Some(Arc::new(senders)), addrs)
+        };
+
+    // 2. Deploy contract & tree-fund all sender addresses via 64 distributors.
     let (contract_addr, deploy_hash) = if let Some(addr) = args.existing_contract {
         eprintln!(
-            "[setup] reusing existing funded senders ({}) and JIT contract {addr:#x} (start_nonce={})",
-            args.senders, args.start_nonce
+            "[setup] reusing existing funded senders ({}) and contract {addr:#x} (start_nonce={})",
+            fund_addresses.len(),
+            args.start_nonce
         );
         (addr, String::new())
     } else {
         let num_distributors = 64usize;
-        let distributors: Vec<(curve25519::SigningKey, Address)> = (0..num_distributors)
-            .map(|i| {
-                let sk = signing_key_from_seed(args.sender_seed_offset + 900_000 + i as u64);
+        let dist_seeds: Vec<u64> = (0..num_distributors)
+            .map(|i| args.sender_seed_offset + 900_000 + i as u64)
+            .collect();
+        let distributors: Vec<(TxPrivateKey, Address)> =
+            keygen_pool.map_collect_vec(&dist_seeds, |&seed| {
+                let sk = signing_key_from_seed(seed);
                 let addr = derive_address::<Sha256, _>(&sk.public_key());
                 (sk, addr)
-            })
-            .collect();
+            });
 
         let contract_addr = admin_addr.create(admin_nonce);
-        let mut stage1_batch: Vec<SignedTx<curve25519::VerifyingKey>> =
-            Vec::with_capacity(1 + num_distributors);
+        let mut stage1_batch: Vec<SignedTx<TxPublicKey>> = Vec::with_capacity(1 + num_distributors);
         let deploy_tx = UnsignedTx {
             chain_id: args.chain_id,
             nonce: admin_nonce,
@@ -360,24 +902,25 @@ async fn async_main() -> anyhow::Result<()> {
         );
         tokio::time::sleep(Duration::from_secs(1)).await;
 
-        // Stage 2: 64 distributors fund all N senders concurrently in parallel batches.
+        // Stage 2: 64 distributors sign & submit funding txs for all senders concurrently.
+        let fund_t0 = Instant::now();
         let sender_fund = U256::from(2u64) * eth_unit;
-        let per_dist = args.senders.div_ceil(num_distributors);
+        let per_dist = fund_addresses.len().div_ceil(num_distributors);
         let mut fund_handles = Vec::with_capacity(num_distributors);
         for (d_idx, (d_sk, _d_addr)) in distributors.into_iter().enumerate() {
             let start = d_idx * per_dist;
-            let end = (start + per_dist).min(args.senders);
+            let end = (start + per_dist).min(fund_addresses.len());
             if start >= end {
                 continue;
             }
-            let targets: Vec<Address> = senders[start..end].iter().map(|(_, a)| *a).collect();
+            let targets: Vec<Address> = fund_addresses[start..end].to_vec();
             let client = client.clone();
             let txs_url = txs_url.clone();
             let chain_id = args.chain_id;
             fund_handles.push(tokio::spawn(async move {
                 let mut nonce = 0u64;
                 for chunk in targets.chunks(256) {
-                    let batch: Vec<SignedTx<curve25519::VerifyingKey>> = chunk
+                    let batch: Vec<SignedTx<TxPublicKey>> = chunk
                         .iter()
                         .map(|&to| {
                             let tx = UnsignedTx {
@@ -408,340 +951,321 @@ async fn async_main() -> anyhow::Result<()> {
             funded += h.await??;
         }
         eprintln!(
-            "[setup] tree-funded {funded} senders via {num_distributors} distributors; waiting 2s for finality..."
+            "[setup] tree-funded {funded} senders via {num_distributors} distributors in {:.2}s; waiting 3s for finality...",
+            fund_t0.elapsed().as_secs_f64()
         );
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
         (contract_addr, deploy_hash)
     };
-
-    let nonces: Arc<Vec<AtomicU64>> = Arc::new(
-        (0..args.senders)
-            .map(|_| AtomicU64::new(args.start_nonce))
-            .collect(),
-    );
-    let senders = Arc::new(senders);
-    let recipients = Arc::new(recipients);
 
     let mut report = serde_json::Map::new();
     report.insert(
         "contract_address".into(),
         json!(format!("{contract_addr:#x}")),
     );
-    report.insert("senders".into(), json!(args.senders));
+    report.insert("senders".into(), json!(fund_addresses.len()));
     report.insert("concurrency".into(), json!(args.concurrency));
     report.insert("batch_size".into(), json!(args.batch_size));
 
-    let run_phase = |phase_name: &'static str,
-                     mode: &'static str,
-                     active_senders: usize,
-                     duration_secs: u64,
-                     client: reqwest::Client,
-                     txs_url: String,
-                     senders: Arc<Vec<(curve25519::SigningKey, Address)>>,
-                     recipients: Arc<Vec<Address>>,
-                     nonces: Arc<Vec<AtomicU64>>,
-                     concurrency: usize,
-                     batch_size: usize,
-                     chain_id: u64,
-                     contract_addr: Address,
-                     clob_markets: u64| async move {
-        let t0_unix = unix_now();
-        let t0 = Instant::now();
-        let stop_at = t0 + Duration::from_secs(duration_secs);
-        let accepted = Arc::new(AtomicU64::new(0));
-        let failed = Arc::new(AtomicU64::new(0));
-        let batches_ok = Arc::new(AtomicU64::new(0));
-        let sample_tx_hash = Arc::new(commonware_utils::sync::Mutex::new(String::new()));
+    let sample_phase_hash = if let Some(dir) = &args.presign_dir {
+        if args.clob {
+            let c1 = run_presigned_phase(
+                "clob_parallel_markets",
+                dir,
+                args.phase_secs,
+                client.clone(),
+                txs_url.clone(),
+            )
+            .await?;
+            report.insert("phase1_clob_parallel_markets".into(), c1.clone());
+            tokio::time::sleep(Duration::from_secs(5)).await;
 
-        let mut handles = Vec::with_capacity(concurrency);
-        for w in 0..concurrency {
-            let client = client.clone();
-            let txs_url = txs_url.clone();
-            let senders = Arc::clone(&senders);
-            let recipients = Arc::clone(&recipients);
-            let nonces = Arc::clone(&nonces);
-            let accepted = Arc::clone(&accepted);
-            let failed = Arc::clone(&failed);
-            let batches_ok = Arc::clone(&batches_ok);
-            let sample_tx_hash = Arc::clone(&sample_tx_hash);
+            let c2 =
+                run_presigned_phase("clob_hot_markets", dir, 20, client.clone(), txs_url.clone())
+                    .await?;
+            report.insert("phase2_clob_hot_markets".into(), c2.clone());
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            c1["sample_tx_hash"].as_str().unwrap_or("").to_string()
+        } else {
+            let p1 = run_presigned_phase(
+                "disjoint_transfers",
+                dir,
+                args.phase_secs,
+                client.clone(),
+                txs_url.clone(),
+            )
+            .await?;
+            report.insert("phase1_disjoint_transfers".into(), p1.clone());
+            tokio::time::sleep(Duration::from_secs(5)).await;
 
-            let my_senders: Vec<usize> = (0..active_senders)
-                .filter(|s| s % concurrency == w)
-                .collect();
-            handles.push(tokio::spawn(async move {
-                if my_senders.is_empty() {
-                    return;
-                }
-                let effective_batch = batch_size.clamp(1, my_senders.len());
-                let mut offset = 0usize;
-                while Instant::now() < stop_at {
-                    let mut batch = Vec::with_capacity(effective_batch);
-                    let mut batch_senders = Vec::with_capacity(effective_batch);
-                    for _ in 0..effective_batch {
-                        let s_idx = my_senders[offset % my_senders.len()];
-                        offset += 1;
-                        let (ref sk, _sender_addr) = senders[s_idx];
-                        let nonce = nonces[s_idx].load(Ordering::Relaxed);
-                        let tx = match mode {
-                            "disjoint_transfer" => {
-                                let to = recipients[s_idx];
-                                UnsignedTx {
-                                    chain_id,
-                                    nonce,
-                                    gas_limit: 24_000,
-                                    max_fee_per_gas: DEFAULT_BASE_FEE,
-                                    to: Some(to),
-                                    value: U256::from(1_000_000_000u64),
-                                    data: Bytes::new(),
-                                    access_list: vec![AccessListEntry::write(to, Vec::new())],
-                                }
-                            }
-                            "jit_disjoint_contract" => {
-                                let slot = U256::from(s_idx as u64 + 1);
-                                UnsignedTx {
-                                    chain_id,
-                                    nonce,
-                                    gas_limit: 52_000,
-                                    max_fee_per_gas: DEFAULT_BASE_FEE,
-                                    to: Some(contract_addr),
-                                    value: U256::ZERO,
-                                    data: encode_calldata(slot, 32),
-                                    access_list: vec![AccessListEntry::read(
-                                        contract_addr,
-                                        vec![(slot, AccessMode::Write)],
-                                    )],
-                                }
-                            }
-                            "jit_contended_contract" => {
-                                let slot = U256::ZERO;
-                                UnsignedTx {
-                                    chain_id,
-                                    nonce,
-                                    gas_limit: 52_000,
-                                    max_fee_per_gas: DEFAULT_BASE_FEE,
-                                    to: Some(contract_addr),
-                                    value: U256::ZERO,
-                                    data: encode_calldata(slot, 32),
-                                    access_list: vec![AccessListEntry::read(
-                                        contract_addr,
-                                        vec![(slot, AccessMode::Write)],
-                                    )],
-                                }
-                            }
-                            "clob_parallel_markets" | "clob_hot_markets" => {
-                                let trader = s_idx as u64 + 1;
-                                let market = if mode == "clob_parallel_markets" {
-                                    (s_idx as u64 % clob_markets.max(1)) + 1
-                                } else if !s_idx.is_multiple_of(5) {
-                                    // 80% of order flow hits 8 flagship hot markets.
-                                    (s_idx as u64 % 8) + 1
-                                } else {
-                                    // 20% of order flow spreads across 512 long-tail markets.
-                                    9 + ((s_idx as u64 / 5) % 512)
-                                };
-                                let is_buy = (s_idx as u64 + nonce) & 1 == 0;
-                                // Alternating crossing quotes so orders actively match + rest.
-                                let price = if is_buy { 5_050 } else { 4_950 };
-                                let qty = if (nonce & 1) == 0 { 100 } else { 60 };
-                                UnsignedTx {
-                                    chain_id,
-                                    nonce,
-                                    gas_limit: if nonce == 0 { 105_000 } else { 85_000 },
-                                    max_fee_per_gas: DEFAULT_BASE_FEE,
-                                    to: Some(contract_addr),
-                                    value: U256::ZERO,
-                                    data: encode_clob_calldata(market, trader, is_buy, price, qty),
-                                    access_list: vec![AccessListEntry::read(
-                                        contract_addr,
-                                        vec![
-                                            (clob_bid_slot(market), AccessMode::Write),
-                                            (clob_ask_slot(market), AccessMode::Write),
-                                            (clob_seq_slot(market), AccessMode::Write),
-                                            (clob_trader_slot(market, trader), AccessMode::Write),
-                                        ],
-                                    )],
-                                }
-                            }
-                            _ => unreachable!(),
-                        };
-                        batch.push(tx.sign::<Sha256, _>(sk));
-                        batch_senders.push((s_idx, nonce));
+            let p2 = run_presigned_phase(
+                "jit_disjoint_contract",
+                dir,
+                args.phase_secs,
+                client.clone(),
+                txs_url.clone(),
+            )
+            .await?;
+            report.insert("phase2_jit_disjoint_contract".into(), p2.clone());
+            tokio::time::sleep(Duration::from_secs(5)).await;
+
+            let p3 = run_presigned_phase(
+                "jit_contended_contract",
+                dir,
+                20,
+                client.clone(),
+                txs_url.clone(),
+            )
+            .await?;
+            report.insert("phase3_jit_contended_contract".into(), p3.clone());
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            p2["sample_tx_hash"].as_str().unwrap_or("").to_string()
+        }
+    } else {
+        let senders = live_senders.expect("live senders");
+        let recipients: Arc<Vec<Address>> = Arc::new(
+            (0..args.senders)
+                .map(|i| deterministic_address(args.sender_seed_offset + 500_000 + i as u64))
+                .collect(),
+        );
+        let nonces: Arc<Vec<AtomicU64>> = Arc::new(
+            (0..args.senders)
+                .map(|_| AtomicU64::new(args.start_nonce))
+                .collect(),
+        );
+
+        let run_phase = |phase_name: &'static str,
+                         mode: &'static str,
+                         active_senders: usize,
+                         duration_secs: u64,
+                         client: reqwest::Client,
+                         txs_url: String,
+                         senders: Arc<Vec<(TxPrivateKey, Address)>>,
+                         recipients: Arc<Vec<Address>>,
+                         nonces: Arc<Vec<AtomicU64>>,
+                         concurrency: usize,
+                         batch_size: usize,
+                         chain_id: u64,
+                         contract_addr: Address,
+                         clob_markets: u64| async move {
+            let t0_unix = unix_now();
+            let t0 = Instant::now();
+            let stop_at = t0 + Duration::from_secs(duration_secs);
+            let accepted = Arc::new(AtomicU64::new(0));
+            let failed = Arc::new(AtomicU64::new(0));
+            let batches_ok = Arc::new(AtomicU64::new(0));
+            let sample_tx_hash = Arc::new(commonware_utils::sync::Mutex::new(String::new()));
+
+            let mut handles = Vec::with_capacity(concurrency);
+            for w in 0..concurrency {
+                let client = client.clone();
+                let txs_url = txs_url.clone();
+                let senders = Arc::clone(&senders);
+                let recipients = Arc::clone(&recipients);
+                let nonces = Arc::clone(&nonces);
+                let accepted = Arc::clone(&accepted);
+                let failed = Arc::clone(&failed);
+                let batches_ok = Arc::clone(&batches_ok);
+                let sample_tx_hash = Arc::clone(&sample_tx_hash);
+
+                let my_senders: Vec<usize> = (0..active_senders)
+                    .filter(|s| s % concurrency == w)
+                    .collect();
+                handles.push(tokio::spawn(async move {
+                    if my_senders.is_empty() {
+                        return;
                     }
-
-                    let payload = batch.encode();
-                    match submit_batch_until_accepted(&client, &txs_url, payload, Some(stop_at))
-                        .await
-                    {
-                        Ok((acc, rej, first_hash)) => {
-                            if acc > 0 {
-                                for (s_idx, nonce) in &batch_senders {
-                                    nonces[*s_idx].store(nonce + 1, Ordering::Relaxed);
-                                }
-                                accepted.fetch_add(acc as u64, Ordering::Relaxed);
-                                batches_ok.fetch_add(1, Ordering::Relaxed);
-                                if let Some(h) = first_hash {
-                                    let mut guard = sample_tx_hash.lock();
-                                    if guard.is_empty() {
-                                        *guard = h;
+                    let effective_batch = batch_size.clamp(1, my_senders.len());
+                    let mut offset = 0usize;
+                    while Instant::now() < stop_at {
+                        let mut batch = Vec::with_capacity(effective_batch);
+                        let mut batch_senders = Vec::with_capacity(effective_batch);
+                        for _ in 0..effective_batch {
+                            let s_idx = my_senders[offset % my_senders.len()];
+                            offset += 1;
+                            let (ref sk, _) = senders[s_idx];
+                            let nonce = nonces[s_idx].load(Ordering::Relaxed);
+                            let tx = build_unsigned_tx(
+                                mode,
+                                s_idx,
+                                nonce,
+                                chain_id,
+                                contract_addr,
+                                recipients[s_idx],
+                                clob_markets,
+                            );
+                            batch.push(tx.sign::<Sha256, _>(sk));
+                            batch_senders.push((s_idx, nonce));
+                        }
+                        let payload = batch.encode();
+                        match submit_batch_until_accepted(&client, &txs_url, payload, Some(stop_at))
+                            .await
+                        {
+                            Ok((acc, rej, first_hash)) => {
+                                if acc > 0 {
+                                    for (s_idx, nonce) in &batch_senders {
+                                        nonces[*s_idx].store(nonce + 1, Ordering::Relaxed);
+                                    }
+                                    accepted.fetch_add(acc as u64, Ordering::Relaxed);
+                                    batches_ok.fetch_add(1, Ordering::Relaxed);
+                                    if let Some(h) = first_hash {
+                                        let mut guard = sample_tx_hash.lock();
+                                        if guard.is_empty() {
+                                            *guard = h;
+                                        }
                                     }
                                 }
+                                if rej > 0 {
+                                    failed.fetch_add(rej as u64, Ordering::Relaxed);
+                                }
                             }
-                            if rej > 0 {
-                                failed.fetch_add(rej as u64, Ordering::Relaxed);
+                            Err(_) => {
+                                failed.fetch_add(effective_batch as u64, Ordering::Relaxed);
+                                tokio::time::sleep(Duration::from_millis(10)).await;
                             }
-                        }
-                        Err(_) => {
-                            failed.fetch_add(effective_batch as u64, Ordering::Relaxed);
-                            tokio::time::sleep(Duration::from_millis(10)).await;
                         }
                     }
-                }
-            }));
-        }
+                }));
+            }
 
-        for h in handles {
-            let _ = h.await;
+            for h in handles {
+                let _ = h.await;
+            }
+            let elapsed = t0.elapsed().as_secs_f64();
+            let t1_unix = unix_now();
+            let acc = accepted.load(Ordering::Relaxed);
+            let fail = failed.load(Ordering::Relaxed);
+            let b_ok = batches_ok.load(Ordering::Relaxed);
+            let sample = sample_tx_hash.lock().clone();
+            eprintln!(
+                "[{phase_name}] elapsed={elapsed:.2}s accepted={acc} failed={fail} batches={b_ok} submit_tps={:.1}",
+                acc as f64 / elapsed
+            );
+            json!({
+                "phase": phase_name,
+                "start_unix": t0_unix,
+                "end_unix": t1_unix,
+                "elapsed_secs": elapsed,
+                "submitted_ok": acc,
+                "submitted_err": fail,
+                "batches_ok": b_ok,
+                "submit_tps": acc as f64 / elapsed,
+                "sample_tx_hash": sample,
+            })
+        };
+
+        if args.clob {
+            let c1 = run_phase(
+                "clob_parallel_markets",
+                "clob_parallel_markets",
+                args.senders,
+                args.phase_secs,
+                client.clone(),
+                txs_url.clone(),
+                Arc::clone(&senders),
+                Arc::clone(&recipients),
+                Arc::clone(&nonces),
+                args.concurrency,
+                args.batch_size,
+                args.chain_id,
+                contract_addr,
+                args.clob_markets,
+            )
+            .await;
+            report.insert("phase1_clob_parallel_markets".into(), c1.clone());
+            tokio::time::sleep(Duration::from_secs(5)).await;
+
+            let c2 = run_phase(
+                "clob_hot_markets",
+                "clob_hot_markets",
+                args.senders.min(2_048),
+                20,
+                client.clone(),
+                txs_url.clone(),
+                Arc::clone(&senders),
+                Arc::clone(&recipients),
+                Arc::clone(&nonces),
+                args.concurrency.min(32),
+                64,
+                args.chain_id,
+                contract_addr,
+                args.clob_markets,
+            )
+            .await;
+            report.insert("phase2_clob_hot_markets".into(), c2.clone());
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            c1["sample_tx_hash"].as_str().unwrap_or("").to_string()
+        } else {
+            let p1 = run_phase(
+                "disjoint_transfers",
+                "disjoint_transfer",
+                args.senders,
+                args.phase_secs,
+                client.clone(),
+                txs_url.clone(),
+                Arc::clone(&senders),
+                Arc::clone(&recipients),
+                Arc::clone(&nonces),
+                args.concurrency,
+                args.batch_size,
+                args.chain_id,
+                contract_addr,
+                args.clob_markets,
+            )
+            .await;
+            report.insert("phase1_disjoint_transfers".into(), p1.clone());
+            tokio::time::sleep(Duration::from_secs(5)).await;
+
+            let p2 = run_phase(
+                "jit_disjoint_contract",
+                "jit_disjoint_contract",
+                args.senders,
+                args.phase_secs,
+                client.clone(),
+                txs_url.clone(),
+                Arc::clone(&senders),
+                Arc::clone(&recipients),
+                Arc::clone(&nonces),
+                args.concurrency,
+                args.batch_size,
+                args.chain_id,
+                contract_addr,
+                args.clob_markets,
+            )
+            .await;
+            report.insert("phase2_jit_disjoint_contract".into(), p2.clone());
+            tokio::time::sleep(Duration::from_secs(5)).await;
+
+            let p3 = run_phase(
+                "jit_contended_contract",
+                "jit_contended_contract",
+                args.senders.min(256),
+                20,
+                client.clone(),
+                txs_url.clone(),
+                Arc::clone(&senders),
+                Arc::clone(&recipients),
+                Arc::clone(&nonces),
+                args.concurrency.min(8),
+                32,
+                args.chain_id,
+                contract_addr,
+                args.clob_markets,
+            )
+            .await;
+            report.insert("phase3_jit_contended_contract".into(), p3.clone());
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            p2["sample_tx_hash"].as_str().unwrap_or("").to_string()
         }
-        let elapsed = t0.elapsed().as_secs_f64();
-        let t1_unix = unix_now();
-        let acc = accepted.load(Ordering::Relaxed);
-        let fail = failed.load(Ordering::Relaxed);
-        let b_ok = batches_ok.load(Ordering::Relaxed);
-        let sample = sample_tx_hash.lock().clone();
-        eprintln!(
-            "[{phase_name}] elapsed={elapsed:.2}s accepted={acc} failed={fail} batches={b_ok} submit_tps={:.1}",
-            acc as f64 / elapsed
-        );
-        json!({
-            "phase": phase_name,
-            "start_unix": t0_unix,
-            "end_unix": t1_unix,
-            "elapsed_secs": elapsed,
-            "submitted_ok": acc,
-            "submitted_err": fail,
-            "batches_ok": b_ok,
-            "submit_tps": acc as f64 / elapsed,
-            "sample_tx_hash": sample,
-        })
     };
 
-    let sample_phase_hash = if args.clob {
-        // CLOB Phase 1: Parallel Multi-Market Order Matching (crossing bids/asks across M markets)
-        let c1 = run_phase(
-            "clob_parallel_markets",
-            "clob_parallel_markets",
-            args.senders,
-            args.phase_secs,
-            client.clone(),
-            txs_url.clone(),
-            Arc::clone(&senders),
-            Arc::clone(&recipients),
-            Arc::clone(&nonces),
-            args.concurrency,
-            args.batch_size,
-            args.chain_id,
-            contract_addr,
-            args.clob_markets,
-        )
-        .await;
-        report.insert("phase1_clob_parallel_markets".into(), c1.clone());
-        tokio::time::sleep(Duration::from_secs(5)).await;
-
-        // CLOB Phase 2: Zipf-Skewed Hot-Market CLOB (80% across 8 flagship markets + 20% long-tail)
-        let c2 = run_phase(
-            "clob_hot_markets",
-            "clob_hot_markets",
-            args.senders.min(2_048),
-            20,
-            client.clone(),
-            txs_url.clone(),
-            Arc::clone(&senders),
-            Arc::clone(&recipients),
-            Arc::clone(&nonces),
-            args.concurrency.min(32),
-            64,
-            args.chain_id,
-            contract_addr,
-            args.clob_markets,
-        )
-        .await;
-        report.insert("phase2_clob_hot_markets".into(), c2.clone());
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        c1["sample_tx_hash"].as_str().unwrap_or("").to_string()
-    } else {
-        // Phase 1: Peak Disjoint Parallel EOA Transfers
-        let p1 = run_phase(
-            "disjoint_transfers",
-            "disjoint_transfer",
-            args.senders,
-            args.phase_secs,
-            client.clone(),
-            txs_url.clone(),
-            Arc::clone(&senders),
-            Arc::clone(&recipients),
-            Arc::clone(&nonces),
-            args.concurrency,
-            args.batch_size,
-            args.chain_id,
-            contract_addr,
-            args.clob_markets,
-        )
-        .await;
-        report.insert("phase1_disjoint_transfers".into(), p1.clone());
-        tokio::time::sleep(Duration::from_secs(5)).await;
-
-        // Phase 2: Peak Parallel Disjoint-Slot LLVM 23 JIT Contract Calls
-        let p2 = run_phase(
-            "jit_disjoint_contract",
-            "jit_disjoint_contract",
-            args.senders,
-            args.phase_secs,
-            client.clone(),
-            txs_url.clone(),
-            Arc::clone(&senders),
-            Arc::clone(&recipients),
-            Arc::clone(&nonces),
-            args.concurrency,
-            args.batch_size,
-            args.chain_id,
-            contract_addr,
-            args.clob_markets,
-        )
-        .await;
-        report.insert("phase2_jit_disjoint_contract".into(), p2.clone());
-        tokio::time::sleep(Duration::from_secs(5)).await;
-
-        // Phase 3: Contended Hot-Slot LLVM 23 JIT Contract Calls (256 senders -> slot 0)
-        let p3 = run_phase(
-            "jit_contended_contract",
-            "jit_contended_contract",
-            args.senders.min(256),
-            20,
-            client.clone(),
-            txs_url.clone(),
-            Arc::clone(&senders),
-            Arc::clone(&recipients),
-            Arc::clone(&nonces),
-            args.concurrency.min(8),
-            32,
-            args.chain_id,
-            contract_addr,
-            args.clob_markets,
-        )
-        .await;
-        report.insert("phase3_jit_contended_contract".into(), p3.clone());
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        p2["sample_tx_hash"].as_str().unwrap_or("").to_string()
-    };
-
-    // Phase 4: Standalone JSON-RPC read latency benchmark
     if !args.skip_rpc {
         let sample_receipt_hash = if !sample_phase_hash.is_empty() {
             sample_phase_hash
         } else {
             deploy_hash
         };
-        let sample_sender = format!("{:#x}", senders[0].1);
+        let sample_sender = format!("{:#x}", fund_addresses[0]);
         let call_data = if args.clob {
             format!(
                 "0x{}",

@@ -289,10 +289,11 @@ impl<H: Hasher, P: PublicKey, C: CodingScheme, TxP: PublicKey> Block<H, P, C, Tx
             txs.write(&mut out);
             return out.freeze();
         }
+        let per_tx_hint = 160usize.saturating_add(<TxP::Signature as FixedSize>::SIZE);
         let chunk_size = txs.len().div_ceil(24).max(64);
         let chunks: Vec<&[SignedTx<TxP>]> = txs.chunks(chunk_size).collect();
         let encoded_chunks: Vec<Vec<u8>> = strategy.map_collect_vec(&chunks, |chunk| {
-            let mut local = Vec::with_capacity(chunk.len() * 160);
+            let mut local = Vec::with_capacity(chunk.len().saturating_mul(per_tx_hint));
             for tx in *chunk {
                 tx.write(&mut local);
             }
@@ -315,10 +316,11 @@ impl<H: Hasher, P: PublicKey, C: CodingScheme, TxP: PublicKey> Block<H, P, C, Tx
         candidates: &[std::sync::Arc<crate::types::VerifiedTx<H, TxP>>],
         indices: &[usize],
     ) -> (Vec<SignedTx<TxP>>, Bytes) {
+        let per_tx_hint = 160usize.saturating_add(<TxP::Signature as FixedSize>::SIZE);
         let n = indices.len();
         if n <= 128 {
             let mut txs = Vec::with_capacity(n);
-            let mut out = BytesMut::with_capacity(n.saturating_mul(160) + 16);
+            let mut out = BytesMut::with_capacity(n.saturating_mul(per_tx_hint) + 16);
             n.write(&mut out);
             for &i in indices {
                 let signed = &candidates[i].signed;
@@ -332,7 +334,7 @@ impl<H: Hasher, P: PublicKey, C: CodingScheme, TxP: PublicKey> Block<H, P, C, Tx
         let groups: Vec<(Vec<SignedTx<TxP>>, Vec<u8>)> =
             strategy.map_collect_vec(&chunks, |chunk| {
                 let mut local_txs = Vec::with_capacity(chunk.len());
-                let mut local_buf = Vec::with_capacity(chunk.len() * 160);
+                let mut local_buf = Vec::with_capacity(chunk.len().saturating_mul(per_tx_hint));
                 for &i in *chunk {
                     let signed = &candidates[i].signed;
                     signed.write(&mut local_buf);
