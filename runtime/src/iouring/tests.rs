@@ -46,8 +46,9 @@ use std::{
     os::{fd::OwnedFd, unix::net::UnixStream},
     panic::panic_any,
     process::Command,
+    ptr,
     sync::{
-        OnceLock,
+        OnceLock, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },

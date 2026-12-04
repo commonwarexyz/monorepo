@@ -15,9 +15,9 @@
 //! request or finish retained work such as writes, syncs, and resizes.
 
 use super::{
+    local::Local,
     mailbox::{Mailbox, Message},
     request::{Request, RequestOutput, SyncRequest},
-    runtime::Local,
     waiter::{Observation, Observer, WaiterId},
 };
 use crate::Error;
