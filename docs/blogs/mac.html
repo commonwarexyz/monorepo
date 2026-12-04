@@ -303,100 +303,14 @@ Vamsi Policharla</a></div>
         view – the cost of waiting for full block reconstruction before
         voting – while cutting validator CPU and outbound bandwidth
         nearly in half:</p>
-        <style>
-          .mac-delta {
-            display: inline-block;
-            padding: 1px 6px;
-            border-radius: 3px;
-            font-size: 0.85em;
-            font-weight: 700;
-          }
-          .mac-delta-win { background: #e9f5ec; color: #0e8f3e; }
-          .mac-delta-flat { background: #eceef2; color: #555; font-weight: 400; }
-        </style>
-        <div data-align="center">
-        <table>
-        <colgroup>
-        <col style="width: 25%" />
-        <col style="width: 25%" />
-        <col style="width: 25%" />
-        <col style="width: 25%" />
-        </colgroup>
-        <thead>
-        <tr>
-        <th style="text-align: left;">Metric</th>
-        <th style="text-align: right;">Ed25519</th>
-        <th style="text-align: right;">MACs</th>
-        <th style="text-align: right;">Change</th>
-        </tr>
-        </thead>
-        <tbody>
-        <tr>
-        <td style="text-align: left;">Throughput (tps)</td>
-        <td style="text-align: right;">224,709</td>
-        <td style="text-align: right;">217,473</td>
-        <td style="text-align: right;"><span
-        class="mac-delta mac-delta-flat">-3.2%</span></td>
-        </tr>
-        <tr>
-        <td style="text-align: left;">Latency (ms/view)</td>
-        <td style="text-align: right;">153</td>
-        <td style="text-align: right;">158</td>
-        <td style="text-align: right;"><span
-        class="mac-delta mac-delta-flat">+3.3%</span></td>
-        </tr>
-        <tr>
-        <td style="text-align: left;">Outbound (Bytes/tx/val)</td>
-        <td style="text-align: right;">444</td>
-        <td style="text-align: right;">257</td>
-        <td style="text-align: right;"><span
-        class="mac-delta mac-delta-win">-42.1%</span></td>
-        </tr>
-        <tr>
-        <td style="text-align: left;">Avg CPU</td>
-        <td style="text-align: right;">19.0%</td>
-        <td style="text-align: right;">9.7%</td>
-        <td style="text-align: right;"><span
-        class="mac-delta mac-delta-win">-48.9%</span></td>
-        </tr>
-        </tbody>
-        </table>
+        <img src="/imgs/mac-results.svg" style="display: block; width: 100%; height: auto; margin: 24px auto 6px;" alt="Paired bars comparing Ed25519 and MACs on a 50-validator Constantinople testnet at peak throughput. Throughput: 224,709 vs. 217,473 tps (-3.2%). Latency: 153 vs. 158 ms per view (+3.3%). Outbound: 444 vs. 257 bytes per tx per validator (-42.1%). Avg CPU: 19.0% vs. 9.7% (-48.9%).">
+        <div class="image-caption">
+        <p>Figure 2: Results on a 50-validator Constantinople
+        testnet.</p>
         </div>
-        <h2 id="tradeoffs">Tradeoffs</h2>
-        <p>Dropping user signatures changes a few system assumptions
-        compared to signature-based chains:</p>
-        <ul>
-        <li><strong>Fault tolerance.</strong> Consensus requires <span
-        class="math inline">n \ge 5f + 1</span> instead of <span
-        class="math inline">3f + 1</span>, lowering Byzantine fault
-        tolerance from <span class="math inline">1/3</span> to <span
-        class="math inline">1/5</span> so that a forger must
-        simultaneously guess <span class="math inline">f + 1</span>
-        honest tags.</li>
-        <li><strong>No public non-repudiation.</strong> Transactions are
-        no longer individually self-authenticating to an outside
-        observer. Authenticity is attested by the validators (<span
-        class="math inline">2f + 1</span> reports) rather than a
-        publicly verifiable user signature.</li>
-        <li><strong>Spam filtering.</strong> With signatures, any node
-        can verify a transaction before forwarding or proposing it. With
-        short tags, a proposer can only check its own tag before
-        including a transaction, so a malicious sender could attach a
-        valid tag for the proposer and garbage tags for other
-        validators. A proposer still filters spoofed senders using its
-        own tag (alongside balance and nonce checks) and can locally
-        rate-limit accounts whose transactions are repeatedly rejected
-        by the committee.</li>
-        <li><strong>Full-block voting and key setup.</strong> Validators
-        must reconstruct the full block before checking tags and voting
-        (adding one round relative to dispersed voting), and a user’s
-        first transaction in an epoch pays the one-time cost of
-        establishing a shared key with each validator.</li>
-        </ul>
-        <p>Even against Ed25519, these tradeoffs already cut validator
-        CPU and bandwidth nearly in half. Against post-quantum
-        signatures like ML-DSA, the bandwidth savings are orders of
-        magnitude larger.</p>
+        <p>Even against Ed25519, MACs cut validator CPU and bandwidth
+        nearly in half. Against post-quantum signatures like ML-DSA, the
+        bandwidth savings are orders of magnitude larger.</p>
         <div id="footer-placeholder"></div>
         <script src="/shared.js"></script>
 </body>

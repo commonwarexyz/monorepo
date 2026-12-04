@@ -85,38 +85,12 @@ We benchmark baseline Constantinople (Ed25519 signatures) against our MAC implem
 At peak throughput, neither build is CPU-bound. MACs reach 217K TPS (within 3.2% of Ed25519's 225K TPS) and add 5 ms per view -- the cost of waiting for full block reconstruction before voting -- while cutting validator CPU and outbound bandwidth nearly in half:
 
 ```{=html}
-<style>
-  .mac-delta {
-    display: inline-block;
-    padding: 1px 6px;
-    border-radius: 3px;
-    font-size: 0.85em;
-    font-weight: 700;
-  }
-  .mac-delta-win { background: #e9f5ec; color: #0e8f3e; }
-  .mac-delta-flat { background: #eceef2; color: #555; font-weight: 400; }
-</style>
+<img src="/imgs/mac-results.svg" style="display: block; width: 100%; height: auto; margin: 24px auto 6px;" alt="Paired bars comparing Ed25519 and MACs on a 50-validator Constantinople testnet at peak throughput. Throughput: 224,709 vs. 217,473 tps (-3.2%). Latency: 153 vs. 158 ms per view (+3.3%). Outbound: 444 vs. 257 bytes per tx per validator (-42.1%). Avg CPU: 19.0% vs. 9.7% (-48.9%).">
 ```
 
-<div align="center">
+::: {.image-caption}
+Figure 2: Results on a 50-validator Constantinople testnet.
+:::
 
-| Metric | Ed25519 | MACs | Change |
-|:--|--:|--:|--:|
-| Throughput (tps) | 224,709 | 217,473 | <span class="mac-delta mac-delta-flat">-3.2%</span> |
-| Latency (ms/view) | 153 | 158 | <span class="mac-delta mac-delta-flat">+3.3%</span> |
-| Outbound (Bytes/tx/val) | 444 | 257 | <span class="mac-delta mac-delta-win">-42.1%</span> |
-| Avg CPU | 19.0% | 9.7% | <span class="mac-delta mac-delta-win">-48.9%</span> |
-
-</div>
-
-## Tradeoffs
-
-Dropping user signatures changes a few system assumptions compared to signature-based chains:
-
-- **Fault tolerance.** Consensus requires $n \ge 5f + 1$ instead of $3f + 1$, lowering Byzantine fault tolerance from $1/3$ to $1/5$ so that a forger must simultaneously guess $f + 1$ honest tags.
-- **No public non-repudiation.** Transactions are no longer individually self-authenticating to an outside observer. Authenticity is attested by the validators ($2f + 1$ reports) rather than a publicly verifiable user signature.
-- **Spam filtering.** With signatures, any node can verify a transaction before forwarding or proposing it. With short tags, a proposer can only check its own tag before including a transaction, so a malicious sender could attach a valid tag for the proposer and garbage tags for other validators. A proposer still filters spoofed senders using its own tag (alongside balance and nonce checks) and can locally rate-limit accounts whose transactions are repeatedly rejected by the committee.
-- **Full-block voting and key setup.** Validators must reconstruct the full block before checking tags and voting (adding one round relative to dispersed voting), and a user's first transaction in an epoch pays the one-time cost of establishing a shared key with each validator.
-
-Even against Ed25519, these tradeoffs already cut validator CPU and bandwidth nearly in half. Against post-quantum signatures like ML-DSA, the bandwidth savings are orders of magnitude larger.
+Even against Ed25519, MACs cut validator CPU and bandwidth nearly in half. Against post-quantum signatures like ML-DSA, the bandwidth savings are orders of magnitude larger.
 
