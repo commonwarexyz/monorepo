@@ -1,6 +1,6 @@
 ---
 title: "Return of the MAC"
-description: "Because NIST-approved schemes like ML-DSA have signatures over 2 KB, post-quantum adoption for blockchains bottlenecks on user transaction signatures. We replace them with MACs: each validator checks only its own tag, as short as a few bits. Even against today's elliptic-curve signatures (Ed25519), this cuts validator CPU by 49% and outbound bandwidth by 42% on a 50-validator testnet, within 3.2% of Ed25519's peak throughput."
+description: "Because NIST-approved schemes like ML-DSA have signatures over 2 KB, post-quantum adoption for blockchains bottlenecks on user transaction signatures. We replace them with short tags: each validator checks only its own tag, as short as a few bits. Even against today's elliptic-curve signatures (Ed25519), this cuts validator CPU by 49% and outbound bandwidth by 42% on a 50-validator testnet, within 3.2% of Ed25519's peak throughput."
 date: "December 3rd, 2026"
 published-time: "2026-12-03T00:00:00Z"
 modified-time: "2026-12-03T00:00:00Z"
