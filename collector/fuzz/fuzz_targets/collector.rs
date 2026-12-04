@@ -291,7 +291,7 @@ struct RecordingHandler {
 }
 
 impl Handler for RecordingHandler {
-    type PublicKey = PublicKey;
+    type Name = PublicKey;
     type Request = FuzzRequest;
     type Response = FuzzResponse;
 
@@ -324,7 +324,7 @@ struct RecordingMonitor {
 }
 
 impl Monitor for RecordingMonitor {
-    type PublicKey = PublicKey;
+    type Name = PublicKey;
     type Response = FuzzResponse;
 
     fn collected(&mut self, handler: PublicKey, response: FuzzResponse, count: usize) {
