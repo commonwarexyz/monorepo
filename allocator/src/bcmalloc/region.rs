@@ -141,6 +141,14 @@ pub struct Stats {
     pub committed: usize,
     /// How many heaps are claimed right now.
     pub heaps_in_use: usize,
+    /// How much of it the region keeps once it holds it: the pin of [`Capacity::Auto`], rounded
+    /// down to whole chunks and at most the capacity, or zero if nothing is pinned.
+    pub pinned: usize,
+    /// How much of it is in chunks that may hold pages: those in use, and those that were freed
+    /// and not given back since. The pin is measured against this. It is an upper bound on the
+    /// pages of chunks that were handed out, and does not count pages that come before a chunk
+    /// is used, as in a transparent huge page, in locked memory or in a region backed up front.
+    pub resident: usize,
 }
 
 /// The shared state of an allocator, made of the chunk bitmap, the slab descriptors and the heap
@@ -187,6 +195,12 @@ pub struct Region<'a> {
     vacant: AtomicUsize,
     /// Whether allocating threads run the purge clock. See [`Purge`].
     purge_inline: bool,
+    /// How many chunks may hold pages before a purge pass gives any back: the chunks that the
+    /// region pins and one bitmap word more, or zero if it pins none. A pass looks at the count
+    /// before every run it gives back, and a run is at most the chunks of one word, so the
+    /// region never holds less than its pin because of a pass. The count says nothing about
+    /// where the chunks lie, which depends on the workload.
+    floor: usize,
     clock: Clock,
     occupancy: Occupancy,
     /// Where to read whether a fork that pauses this region is under way, if any does: the
@@ -410,7 +424,9 @@ struct Clock {
     _line: [CacheLine; 0],
     /// When the purge clock next ticks, in milliseconds on the monotonic clock.
     next_purge: AtomicU64,
-    /// Whether any free chunk may still be waiting to be purged or to age towards it.
+    /// Whether any free chunk may still be waiting to be purged or to age towards it. A pass
+    /// that leaves chunks because the region holds no more than it keeps leaves this clear, and
+    /// the next free sets it.
     aging: AtomicBool,
     /// Held by the one purge pass that is giving pages back, whoever started it.
     purging: AtomicBool,
@@ -427,6 +443,11 @@ struct Clock {
 struct Occupancy {
     _line: [CacheLine; 0],
     chunks: AtomicUsize,
+    /// How many chunks may hold pages: those in use, and those that are free and were not
+    /// given back since they were last used. A claim adds the chunks that were not among them
+    /// and a purge pass takes off the ones it gives back. A free moves a chunk from one kind
+    /// to the other, and a claim that is rolled back never counted.
+    resident: AtomicUsize,
 }
 
 /// A region with this many chunks in use, 64 MiB, belongs to a process big enough that the
@@ -472,6 +493,8 @@ pub(crate) struct Parts<'a> {
     pub(crate) huge_zone: bool,
     /// Who gives idle memory back.
     pub(crate) purge: Purge,
+    /// How many chunks the region keeps once it holds them. See [`Capacity::Auto`].
+    pub(crate) pinned: usize,
     /// How the chunks and the arrays that describe them become accessible.
     pub(crate) backing: Backing,
     pub(crate) steps: bool,
@@ -524,6 +547,7 @@ impl<'a> Region<'a> {
         // SAFETY: forwarded from the caller.
         let chunks = unsafe { Chunks::new(parts.bitmap, parts.control, shape, parts.backing) };
         let slots = parts.heap_count - parts.spare_heaps;
+        let pinned = parts.pinned.min(parts.chunk_count);
         Self {
             base: parts.base,
             chunks,
@@ -543,6 +567,7 @@ impl<'a> Region<'a> {
             claimed_mark: AtomicUsize::new(0),
             vacant: AtomicUsize::new(slots),
             purge_inline: parts.purge == Purge::Inline,
+            floor: if pinned == 0 { 0 } else { pinned + WORD },
             clock: Clock {
                 _line: [],
                 next_purge: AtomicU64::new(0),
@@ -553,6 +578,7 @@ impl<'a> Region<'a> {
             occupancy: Occupancy {
                 _line: [],
                 chunks: AtomicUsize::new(0),
+                resident: AtomicUsize::new(0),
             },
             forking: AtomicPtr::new(ptr::null_mut()),
             #[cfg(any(test, not(feature = "loom")))]
@@ -561,6 +587,18 @@ impl<'a> Region<'a> {
             counters: crate::bcmalloc::metrics::RegionCounters::new(),
             _storage: PhantomData,
         }
+    }
+
+    /// Commits the memory that the region pins, before anything is allocated from it, so that
+    /// the first claims do not wait for it in steps. Each end of each part gets the same share,
+    /// rounded down to whole bitmap words, because the workload decides which of them it uses:
+    /// a part belongs to a NUMA node and a zone, single chunks come from its low end and runs
+    /// from its high end. A share that the operating system refuses is committed as it is
+    /// needed.
+    pub(crate) fn commit_pinned(&self) {
+        let words = self.floor.saturating_sub(WORD) / WORD;
+        self.chunks
+            .commit_ends(words / (2 * self.nodes * self.zones));
     }
 
     /// Claims a free heap, or returns `None` if every one is in use, or if the operating system
@@ -843,7 +881,8 @@ impl<'a> Region<'a> {
     /// Returns the empty slabs of every idle heap to the region, and tells the operating system
     /// that free chunks no longer need physical pages. A region that keeps its pages, because it
     /// was backed up front with [`Commit::Populate`] or [`Commit::Lock`] or because the kernel
-    /// refused to take pages back, only does the first.
+    /// refused to take pages back, only does the first, and a region with a pin gives back only
+    /// what it holds above the pin.
     ///
     /// Heaps that are in use are skipped, and a thread trims its own slabs with [`Heap::flush`].
     /// Only chunks that were used since their pages last went back hold pages, so only those are
@@ -894,10 +933,10 @@ impl<'a> Region<'a> {
     /// own, every 10 ms or so while it returns true, gives memory back without waiting for an
     /// allocation to come by, and with [`Purge::Manual`] keeps the work off the threads that
     /// allocate altogether. Unlike [`trim`](Self::trim) it honours the delay, so memory that the
-    /// program is about to use again stays. It does nothing in a region that keeps its pages.
-    /// While another pass is running it does nothing either and returns true, because that pass
-    /// only says at its end whether it left chunks waiting, and so it does while the process
-    /// forks, if the region is the global allocator's.
+    /// program is about to use again stays. It does nothing in a region that keeps its pages,
+    /// or that holds no more than its pin. While another pass is running it does nothing either
+    /// and returns true, because that pass only says at its end whether it left chunks waiting,
+    /// and so it does while the process forks, if the region is the global allocator's.
     pub fn maintain(&self) -> bool {
         if self.clock.keeps_pages.load(Ordering::Relaxed) {
             return false;
@@ -906,9 +945,9 @@ impl<'a> Region<'a> {
         ran.is_none() || self.clock.aging.load(Ordering::Relaxed)
     }
 
-    /// A snapshot of how full the region is. It reads two counters and the marks of the region's
-    /// few parts, whatever the size of the region, and is exact when no other thread is claiming
-    /// or freeing chunks or heaps.
+    /// A snapshot of how full the region is. It reads three counters and the marks of the
+    /// region's few parts, whatever the size of the region, and is exact when no other thread is
+    /// claiming, freeing or purging chunks or claiming heaps.
     pub fn stats(&self) -> Stats {
         // A free can be counted before the claim it undoes, so the count is read as signed.
         let used = self.occupancy.chunks.load(Ordering::Relaxed) as isize;
@@ -919,6 +958,8 @@ impl<'a> Region<'a> {
             free: (self.chunks.len() - used) << CHUNK_SHIFT,
             committed: self.chunks.committed() << CHUNK_SHIFT,
             heaps_in_use: (self.heap_count - self.spares).saturating_sub(vacant),
+            pinned: self.floor.saturating_sub(WORD) << CHUNK_SHIFT,
+            resident: self.resident() << CHUNK_SHIFT,
         }
     }
 
@@ -1026,12 +1067,22 @@ impl<'a> Region<'a> {
             self.start_aging();
         }
         let first = first?;
-        self.occupancy.chunks.fetch_add(n, Ordering::Relaxed);
         let zeroed = self.chunks.is_clean(first, n, sys::DISCARD_ZEROES);
+        self.count_claim(first, n);
+        Some((first, zeroed))
+    }
+
+    /// Counts the `n` chunks from `first`, which the caller has just claimed, as in use, and
+    /// makes the pages of any that were given back to the OS ready for use.
+    fn count_claim(&self, first: usize, n: usize) {
+        self.occupancy.chunks.fetch_add(n, Ordering::Relaxed);
+        // The chunks that were freed and not given back since are counted already.
+        let fresh = n - self.chunks.dirty(first, n);
+        self.occupancy.resident.fetch_add(fresh, Ordering::Relaxed);
         self.chunks.take_purged(first, n, |run| {
             #[cfg(feature = "bcmalloc-metrics")]
             self.counters.chunks_reused.add(run.len() as u64);
-            // SAFETY: the run is inside the region and belongs to us since the claim above.
+            // SAFETY: the run is inside the region and belongs to the caller since its claim.
             unsafe {
                 sys::reuse(
                     NonNull::new_unchecked(self.chunk_ptr(run.start)),
@@ -1039,7 +1090,6 @@ impl<'a> Region<'a> {
                 );
             }
         });
-        Some((first, zeroed))
     }
 
     /// Whether so much of the region is in use that the process counts as big. Huge pages cost a
@@ -1109,18 +1159,7 @@ impl<'a> Region<'a> {
             }
             Self::wait_for_purge(&mut spins);
         }
-        self.occupancy.chunks.fetch_add(more, Ordering::Relaxed);
-        self.chunks.take_purged(start, more, |run| {
-            #[cfg(feature = "bcmalloc-metrics")]
-            self.counters.chunks_reused.add(run.len() as u64);
-            // SAFETY: the run is inside the region and belongs to us since the claim above.
-            unsafe {
-                sys::reuse(
-                    NonNull::new_unchecked(self.chunk_ptr(run.start)),
-                    run.len() << CHUNK_SHIFT,
-                );
-            }
-        });
+        self.count_claim(start, more);
         true
     }
 
@@ -1226,11 +1265,15 @@ impl<'a> Region<'a> {
     /// Gives the pages of a run of chunks that a purge pass or a trim holds back to the operating
     /// system, and returns whether they went. A refusal for pages that are locked in memory makes
     /// the region keep its pages from then on, since retrying would only be refused again. Any
-    /// other refusal may pass, so the chunks stay dirty for a later pass.
+    /// other refusal may pass, so the chunks stay dirty for a later pass, and so they do in a
+    /// region that holds no more than it keeps.
     fn give_back(&self, run: Range<usize>) -> bool {
-        if self.clock.keeps_pages.load(Ordering::Relaxed) {
+        if self.clock.keeps_pages.load(Ordering::Relaxed) || !self.is_above_floor() {
             return false;
         }
+        // The chunks of the run that count as holding pages. A huge page that goes back whole
+        // has others, which were never used or went back before.
+        let dirty = self.chunks.dirty(run.start, run.len());
         // SAFETY: the caller holds the run, so no allocation overlaps it.
         let given = unsafe {
             sys::discard(
@@ -1241,7 +1284,23 @@ impl<'a> Region<'a> {
         if given == sys::Discard::Locked {
             self.clock.keeps_pages.store(true, Ordering::Relaxed);
         }
+        if given == sys::Discard::Done {
+            self.occupancy.resident.fetch_sub(dirty, Ordering::Relaxed);
+        }
         given == sys::Discard::Done
+    }
+
+    /// How many chunks may hold pages. See [`Occupancy`].
+    fn resident(&self) -> usize {
+        // Read as signed for the reason that `is_big` gives.
+        (self.occupancy.resident.load(Ordering::Relaxed) as isize).max(0) as usize
+    }
+
+    /// Whether the region holds more chunks that may hold pages than it keeps, which is when a
+    /// purge pass may give some back. A region without a pin keeps none, and every chunk that
+    /// a pass could take is one that is counted.
+    fn is_above_floor(&self) -> bool {
+        self.resident() > self.floor
     }
 
     /// Runs the purge clock if free chunks are ageing and an interval has passed. Chunks that stay
@@ -1290,9 +1349,10 @@ impl<'a> Region<'a> {
     }
 
     /// Gives back the pages of the free chunks that have gone unused for `delay` milliseconds at
-    /// time `now`, for at most `budget` nanoseconds if there is one. Returns whether chunks are
-    /// still waiting for a later pass, or None if another pass holds the purge lock, in which
-    /// case this one did nothing.
+    /// time `now`, for at most `budget` nanoseconds if there is one, and only while the region
+    /// holds more than it keeps. Returns whether chunks are still waiting for a later pass, which
+    /// those that the region keeps are not, or None if another pass holds the purge lock, in
+    /// which case this one did nothing.
     fn pass(&self, now: u64, delay: u64, budget: Option<u64>) -> Option<bool> {
         // A fork that is under way holds the lock of every region it found, and has not seen
         // a region that was published since.
@@ -1304,8 +1364,16 @@ impl<'a> Region<'a> {
         self.clock.aging.swap(false, Ordering::Acquire);
         #[cfg(feature = "bcmalloc-metrics")]
         self.counters.purge_passes.add(1);
+        // A region that holds no more than it keeps gives nothing back, and its free chunks do
+        // not keep the clock running: the flag stays clear until the next free.
+        if !self.is_above_floor() {
+            self.clock.purging.store(false, Ordering::Release);
+            return Some(false);
+        }
         let deadline = budget.map(|budget| sys::monotonic_ns().saturating_add(budget));
-        let more = || deadline.is_none_or(|deadline| sys::monotonic_ns() < deadline);
+        let more = || {
+            self.is_above_floor() && deadline.is_none_or(|deadline| sys::monotonic_ns() < deadline)
+        };
         let pending = self.chunks.purge_pass_while(now, delay, more, |run| {
             #[cfg(feature = "bcmalloc-metrics")]
             let len = run.len() as u64;
@@ -1316,13 +1384,25 @@ impl<'a> Region<'a> {
         });
         // Chunks that are still too young, that the kernel kept for now, or that the pass had no
         // time for wait for a later pass. A region that keeps its pages for good has nothing to
-        // wait for.
-        let waiting = pending && !self.clock.keeps_pages.load(Ordering::Relaxed);
+        // wait for, and neither has one that is down to what it keeps.
+        let waiting =
+            pending && !self.clock.keeps_pages.load(Ordering::Relaxed) && self.is_above_floor();
         if waiting {
             self.clock.aging.fetch_or(true, Ordering::Release);
         }
         self.clock.purging.store(false, Ordering::Release);
         Some(waiting)
+    }
+
+    /// Panics if the count of chunks that may hold pages disagrees with the bitmap, which it
+    /// only may while another thread claims or purges chunks.
+    #[cfg(any(test, feature = "fuzz"))]
+    pub(crate) fn check_resident(&self) {
+        assert_eq!(
+            self.resident(),
+            self.chunks.resident(),
+            "the count of chunks that may hold pages disagrees with the bitmap"
+        );
     }
 
     /// Panics in tests if chunk `index`, whose descriptor or map entry is about to be used, was
@@ -1713,10 +1793,10 @@ impl Mapping {
                 return Self::reserve_sized(config, spares, bytes).map_err(|(error, _)| error);
             }
             // A capacity nobody chose cannot be what a program asks to have backed in full.
-            Capacity::Auto if config.commit_mode() != Commit::Lazy => {
+            Capacity::Auto { .. } if config.commit_mode() != Commit::Lazy => {
                 return Err(Error::InvalidConfig);
             }
-            Capacity::Auto => auto_capacity(config.heap_count().saturating_add(spares)),
+            Capacity::Auto { .. } => auto_capacity(config.heap_count().saturating_add(spares)),
         };
         loop {
             match Self::reserve_sized(config, spares, capacity) {
@@ -1839,6 +1919,7 @@ impl Mapping {
                 nodes,
                 huge_zone,
                 purge: config.purge_mode(),
+                pinned: config.pinned() / CHUNK_SIZE,
                 backing,
                 steps,
                 prefault: config.commit_mode() == Commit::Populate,
@@ -1847,6 +1928,9 @@ impl Mapping {
         }
 
         mapping.advise(config, &geometry, page);
+        // After the advice, so that pages a commit brings with it, as it does for a program that
+        // locked its memory, come from the node and in the size that their part asks for.
+        mapping.region().commit_pinned();
         Ok(mapping)
     }
 
@@ -2106,7 +2190,9 @@ mod tests {
                 } else {
                     64 * MIB
                 },
-                heaps_in_use: 0
+                heaps_in_use: 0,
+                pinned: 0,
+                resident: 0
             }
         );
 
@@ -2420,7 +2506,7 @@ mod tests {
         let test = crate::bcmalloc::testing::TestRegion::new(4 * 64, 1);
         let region = test.region();
         for word in 0..4 {
-            assert!(region.chunks.claim_at(word * 64, 1));
+            assert_eq!(region.alloc_chunks(1, 1, word, 0), Some(word * 64));
             region.free_chunks(word * 64, 1);
         }
         // No time at all still does one word of work.
@@ -2456,6 +2542,8 @@ mod tests {
                 }
             });
         });
+        // Claims, frees and passes that raced leave the count of chunks that may hold pages exact.
+        region.check_resident();
     }
 
     #[test]
@@ -2619,6 +2707,238 @@ mod tests {
         let mut purged = std::vec::Vec::new();
         region.chunks.take_purged(0, 8, |run| purged.extend(run));
         assert_eq!(purged, [used, used + 1], "the trim gave back fresh chunks");
+    }
+
+    #[test]
+    fn a_pinned_region_gives_nothing_back_while_it_holds_no_more_than_it_keeps() {
+        let test = crate::bcmalloc::testing::TestRegion::new(4 * 64, 1).with_pinned(64);
+        let region = test.region();
+        // What the region keeps, its pin and one bitmap word, used and freed.
+        let run = region.alloc_chunks(128, 1, 0, 0).unwrap();
+        region.free_chunks(run, 128);
+        let held = region.stats();
+        assert_eq!(
+            (held.pinned, held.resident),
+            (64 << CHUNK_SHIFT, 128 << CHUNK_SHIFT)
+        );
+        assert_eq!(region.pass(u64::MAX, 0, None), Some(false));
+        assert!(
+            !region.clock.aging.load(Ordering::Relaxed),
+            "chunks that stay keep the clock running"
+        );
+        region.trim();
+        assert_eq!(
+            region.chunks.holds(),
+            0,
+            "a pass held chunks that it may not give back"
+        );
+        assert_eq!(region.stats(), held);
+        assert_eq!(
+            region.chunks.waiting(),
+            (2, 0),
+            "the chunks lost their pages"
+        );
+    }
+
+    #[test]
+    fn a_pinned_region_gives_back_what_it_holds_above_its_pin_and_stops_there() {
+        for trim in [false, true] {
+            let test = crate::bcmalloc::testing::TestRegion::new(8 * 64, 1).with_pinned(100);
+            let region = test.region();
+            // A run of 50 chunks in every bitmap word, used and freed.
+            let runs = [(); 8].map(|()| region.alloc_chunks(50, 1, 0, 0).unwrap());
+            for run in runs {
+                region.free_chunks(run, 50);
+            }
+            assert_eq!(region.stats().resident, 400 << CHUNK_SHIFT);
+            if trim {
+                region.trim();
+            } else {
+                region.purge_pass(u64::MAX);
+            }
+            let kept = region.stats().resident >> CHUNK_SHIFT;
+            assert!(
+                (100..=100 + WORD).contains(&kept),
+                "{kept} chunks are left of a pin of 100"
+            );
+            assert_eq!(
+                region.chunks.holds(),
+                2 * (400 - kept as u64) / 50,
+                "the pass held chunks after the region was down to what it keeps"
+            );
+            assert!(
+                !region.clock.aging.load(Ordering::Relaxed),
+                "chunks that stay keep the clock running"
+            );
+            region.trim();
+            assert_eq!(region.stats().resident, kept << CHUNK_SHIFT);
+        }
+    }
+
+    #[test]
+    fn a_pass_gives_back_no_run_once_the_region_is_down_to_what_it_keeps() {
+        let test = crate::bcmalloc::testing::TestRegion::new(3 * 64, 1).with_pinned(64);
+        let region = test.region();
+        // One chunk more than the region keeps: a long run and three single chunks, of which
+        // the outer two are freed and are two runs of one bitmap word.
+        region.alloc_chunks(126, 1, 0, 0).unwrap();
+        let singles = [(); 3].map(|()| region.alloc_chunks(1, 1, 0, 0).unwrap());
+        assert_eq!(singles, [0, 1, 2]);
+        region.free_chunks(0, 1);
+        region.free_chunks(2, 1);
+        assert_eq!(region.stats().resident, 129 << CHUNK_SHIFT);
+        region.purge_pass(u64::MAX);
+        assert_eq!(region.stats().resident, 128 << CHUNK_SHIFT);
+        assert_eq!(region.chunks.waiting(), (1, 0), "the second run went too");
+    }
+
+    #[test]
+    fn the_chunks_counted_as_holding_pages_are_those_in_use_or_not_given_back() {
+        use crate::bcmalloc::testing::{Rng, TestRegion, iterations};
+
+        for pinned in [0, 100] {
+            // Half of the region is purged in huge pages, which also take chunks that hold none.
+            let test = TestRegion::new(8 * 64, 1)
+                .with_huge_zone()
+                .with_pinned(pinned);
+            let region = test.region();
+            let mut rng = Rng::new(pinned as u64 + 1);
+            let mut live = std::vec::Vec::new();
+            for _ in 0..iterations(4_000) {
+                match rng.below(10) {
+                    0..=3 => {
+                        let n = match rng.below(3) {
+                            0 => 1,
+                            1 => rng.between(2, 40),
+                            _ => rng.between(65, 100),
+                        };
+                        let (hint, part) = (rng.below(8), rng.below(2));
+                        if let Some(first) = region.alloc_chunks(n, 1, hint, part) {
+                            live.push((first, n));
+                        }
+                    }
+                    4 if !live.is_empty() => {
+                        let run = rng.below(live.len());
+                        let (first, n) = live[run];
+                        if region.grow_in_place(first, n, n + 3) {
+                            live[run].1 = n + 3;
+                        }
+                    }
+                    5..=7 if !live.is_empty() => {
+                        let (first, n) = live.swap_remove(rng.below(live.len()));
+                        region.free_chunks(first, n);
+                    }
+                    purge => {
+                        let before = region.stats().resident;
+                        if purge == 8 {
+                            region.purge_pass(u64::MAX);
+                        } else {
+                            region.trim();
+                        }
+                        assert!(
+                            region.stats().resident >= before.min(pinned << CHUNK_SHIFT),
+                            "a pass left the region less than its pin"
+                        );
+                    }
+                }
+                region.check_resident();
+            }
+        }
+    }
+
+    #[test]
+    fn a_pinned_region_commits_its_pin_at_both_ends_of_every_part_when_it_is_made() {
+        use crate::bcmalloc::testing::TestRegion;
+
+        // Two parts of four bitmap words, and a pin of four words and a little: one word for
+        // each end.
+        let test = TestRegion::new(8 * 64, 1)
+            .with_huge_zone()
+            .with_pinned(4 * 64 + 63);
+        let region = test.region();
+        for word in 0..8 {
+            assert_eq!(
+                test.recorder().is_committed(word),
+                [0, 3, 4, 7].contains(&word),
+                "word {word}"
+            );
+        }
+        assert_eq!(test.recorder().calls(), 4, "one commit for each end");
+        assert_eq!(test.recorder().probed(), None);
+        let stats = region.stats();
+        assert_eq!(
+            (stats.committed, stats.resident),
+            (4 * SLAB_ALIGN, 0),
+            "committed memory holds no pages yet"
+        );
+        // Less than a word for each end is nothing to commit.
+        let small = TestRegion::new(8 * 64, 1)
+            .with_huge_zone()
+            .with_pinned(3 * 64);
+        assert_eq!(small.region().stats().pinned, (3 * 64) << CHUNK_SHIFT);
+        assert_eq!(small.recorder().calls(), 0);
+    }
+
+    #[test]
+    fn a_region_whose_pin_the_system_refuses_to_commit_works_and_keeps_its_pin() {
+        let test = crate::bcmalloc::testing::TestRegion::new(8 * 64, 1).with_pinned(4 * 64);
+        // Each end of the region asks for two bitmap words.
+        test.recorder().limit(1);
+        let region = test.region();
+        assert_eq!(
+            (test.recorder().committed(), test.recorder().refusals()),
+            (0, 2)
+        );
+        test.recorder().limit(usize::MAX);
+        let chunk = region.alloc_chunks(1, 1, 0, 0).unwrap();
+        region.free_chunks(chunk, 1);
+        region.trim();
+        assert_eq!(
+            region.stats().resident,
+            CHUNK_SIZE,
+            "the region gave back memory below its pin"
+        );
+    }
+
+    #[test]
+    fn only_a_capacity_that_the_allocator_picks_has_a_pin_and_it_is_no_more_than_the_region() {
+        assert_eq!(Capacity::default(), Capacity::Auto { pinned: 0 });
+        assert_eq!(Config::new().capacity_mode(), Capacity::default());
+        assert_eq!(Config::new().pinned(), 0);
+        let pinned = Config::new().capacity(Capacity::Auto { pinned: MIB });
+        assert_eq!(pinned.pinned(), MIB);
+        assert_eq!(config(MIB).pinned(), 0, "a fixed capacity has no pin");
+        let test = crate::bcmalloc::testing::TestRegion::new(64, 1).with_pinned(65);
+        assert_eq!(test.region().stats().pinned, 64 << CHUNK_SHIFT);
+    }
+
+    #[test]
+    fn a_mapping_commits_the_pin_of_its_configuration_and_keeps_it() {
+        // A little more than four bitmap words.
+        let capacity = Capacity::Auto {
+            pinned: 16 * MIB + 1,
+        };
+        let mapping = Mapping::new(&Config::new().capacity(capacity).max_heaps(4)).unwrap();
+        let region = mapping.region();
+        let stats = region.stats();
+        assert_eq!(stats.pinned, 16 * MIB, "the pin is whole chunks");
+        if Config::new().commits_in_steps() {
+            let ends = 2 * region.nodes * region.zones;
+            assert_eq!(stats.committed, 4 / ends * ends * SLAB_ALIGN);
+        } else {
+            assert_eq!(stats.committed, stats.capacity);
+        }
+        let heap = region.heap().unwrap();
+        let layout = Layout::from_size_align(3 * MIB, 16).unwrap();
+        let block = heap.alloc(layout).unwrap();
+        // SAFETY: the block is live with this layout and is freed once.
+        unsafe { heap.dealloc(block, layout) };
+        drop(heap);
+        region.trim();
+        assert!(
+            region.stats().resident >= 3 * MIB,
+            "the region gave back memory below its pin"
+        );
     }
 
     #[test]

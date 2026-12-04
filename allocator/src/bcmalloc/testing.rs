@@ -348,6 +348,7 @@ pub struct TestRegion {
     nodes: usize,
     huge_zone: bool,
     purge: Purge,
+    pinned: usize,
 }
 
 impl TestRegion {
@@ -379,6 +380,7 @@ impl TestRegion {
                 nodes: 1,
                 huge_zone: false,
                 purge: Purge::Inline,
+                pinned: 0,
             }
         }
     }
@@ -411,6 +413,18 @@ impl TestRegion {
         }
     }
 
+    /// This region with `chunks` chunks pinned, as [`Capacity::Auto`] pins bytes. The region it
+    /// hands out has committed what a mapping commits for the pin, if the record allows.
+    ///
+    /// [`Capacity::Auto`]: crate::bcmalloc::Capacity::Auto
+    #[must_use]
+    pub fn with_pinned(self, chunks: usize) -> Self {
+        Self {
+            pinned: chunks,
+            ..self
+        }
+    }
+
     /// This region with `spares` spare heaps after its heap slots, which threads without a heap
     /// of their own borrow, as the global allocator's region has.
     #[must_use]
@@ -437,7 +451,7 @@ impl TestRegion {
     pub fn region(&self) -> Region<'_> {
         // SAFETY: the buffer is 4 MiB aligned and `chunks` chunks long, everything else was just
         // created empty, and the record outlives the region.
-        unsafe {
+        let region = unsafe {
             Region::from_parts(Parts {
                 base: self.memory.as_ptr(),
                 bitmap: self.words.as_ptr(),
@@ -453,11 +467,14 @@ impl TestRegion {
                 nodes: self.nodes,
                 huge_zone: self.huge_zone,
                 purge: self.purge,
+                pinned: self.pinned,
                 backing: Backing::Recorded(&raw const *self.recorder),
                 steps: true,
                 prefault: false,
             })
-        }
+        };
+        region.commit_pinned();
+        region
     }
 }
 
@@ -684,9 +701,11 @@ impl<'r> Harness<'r> {
         true
     }
 
-    /// Checks the structural invariants of every heap, and that no block is held in two places
-    /// at once or is held anywhere while it is live.
+    /// Checks the structural invariants of every heap, that no block is held in two places at
+    /// once or is held anywhere while it is live, and that the region's count of the chunks that
+    /// may hold pages agrees with its bitmap.
     pub fn validate(&self) {
+        self.region.check_resident();
         let mut seen: std::collections::BTreeSet<usize> = self
             .live
             .iter()

@@ -20,7 +20,7 @@ pub enum Commit {
 }
 
 /// How much address space a region manages, which is the most memory it can ever hand out.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Capacity {
     /// The allocator reserves so much that the capacity is not what a program runs out of: on
     /// Linux 16 TiB, or less where the address space or a limit on it is smaller, and on macOS
@@ -30,13 +30,31 @@ pub enum Capacity {
     /// which back all of the capacity with memory.
     ///
     /// [`Stats::capacity`]: crate::bcmalloc::Stats::capacity
-    #[default]
-    Auto,
+    Auto {
+        /// How many bytes the region keeps once it holds them, rounded down to a multiple of
+        /// 64 KiB and at most the capacity. Zero pins nothing, which is the default.
+        ///
+        /// Idle memory goes back to the operating system only while the region holds more than
+        /// this, counting the 64 KiB chunks that are in use or were freed and not given back
+        /// since, wherever they lie. Up to 4 MiB above the pin stay as well. Where the region
+        /// is made usable in steps, as on Linux, about this much of it is made usable when the
+        /// region is created, shared evenly between the places where memory is first taken,
+        /// so that a program that starts does not wait for those steps. If the system refuses,
+        /// that memory is made usable as it is needed, like the rest. The allocator does not
+        /// touch it, so its pages come on first use.
+        pinned: usize,
+    },
     /// Exactly this many bytes, rounded down to a multiple of 64 KiB. Allocations fail once it
     /// is used up, and creating the region fails if the system cannot reserve it. This is the
     /// choice of a program that wants a hard ceiling on its memory, and the only one that can
     /// be backed up front.
     Fixed(usize),
+}
+
+impl Default for Capacity {
+    fn default() -> Self {
+        Self::Auto { pinned: 0 }
+    }
 }
 
 /// Who gives idle memory back to the operating system.
@@ -81,11 +99,12 @@ pub struct Config {
 }
 
 impl Config {
-    /// The defaults are a capacity that the allocator picks, 4096 heaps, lazy commit, idle
-    /// memory given back by the threads that allocate, and transparent huge pages on Linux.
+    /// The defaults are a capacity that the allocator picks with nothing pinned, 4096 heaps,
+    /// lazy commit, idle memory given back by the threads that allocate, and transparent huge
+    /// pages on Linux.
     pub const fn new() -> Self {
         Self {
-            capacity: Capacity::Auto,
+            capacity: Capacity::Auto { pinned: 0 },
             max_heaps: 4096,
             huge_pages: cfg!(target_os = "linux"),
             numa: true,
@@ -159,6 +178,14 @@ impl Config {
     /// The configured number of heaps.
     pub const fn heap_count(&self) -> usize {
         self.max_heaps
+    }
+
+    /// How many bytes the region keeps once it holds them. Only [`Capacity::Auto`] pins any.
+    pub(crate) const fn pinned(&self) -> usize {
+        match self.capacity {
+            Capacity::Auto { pinned } => pinned,
+            Capacity::Fixed(_) => 0,
+        }
     }
 
     pub(crate) const fn wants_huge_pages(&self) -> bool {

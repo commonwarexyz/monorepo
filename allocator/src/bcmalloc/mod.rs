@@ -104,7 +104,7 @@
 //!
 //! | Option       | Default  | What it does                                                                     |
 //! | ------------ | -------- | -------------------------------------------------------------------------------- |
-//! | `capacity`   | `Auto`   | `Fixed` sets the size of the region, a hard limit on the program's memory.       |
+//! | `capacity`   | `Auto`   | `Fixed` sets the region's size, a hard limit. `Auto { pinned }` keeps that much. |
 //! | `max_heaps`  | 4096     | How many threads get a heap of their own.                                        |
 //! | `commit`     | `Lazy`   | `Populate` backs every page now and `Lock` also pins them in RAM.                |
 //! | `purge`      | `Inline` | `Manual` leaves giving memory back to the program's calls of `maintain`.         |
@@ -150,6 +150,15 @@
 //!   enough to reach one of them, or until it calls [`Bcmalloc::maintain`] or [`Bcmalloc::trim`].
 //!   A program with a thread or a task to spare calls [`Bcmalloc::maintain`] from it every 10 ms
 //!   or so, and with [`Purge::Manual`] no allocation ever waits for memory to go back.
+//! - A pin, the `pinned` bytes of [`Capacity::Auto`], is a count and not a place. The region
+//!   gives nothing back while its chunks that are in use, or were freed and not given back since,
+//!   are no more than the pin and 4 MiB, wherever they lie. Memory that was free while the region
+//!   held no more goes back after the next free of chunks, [`Bcmalloc::maintain`] or
+//!   [`Bcmalloc::trim`] that finds it holding more. On Linux about as much as the pin is made
+//!   usable when the region is created, an equal share at each place where memory is first
+//!   taken, and strict overcommit or a limit on the process's data counts it from then on. A
+//!   share that the system refuses is made usable in steps, like the rest. [`Stats::pinned`]
+//!   and [`Stats::resident`] tell the pin and the count.
 //! - A region backed up front with `Commit::Populate` or `Commit::Lock` keeps every page and
 //!   gives nothing back. So does any region once the kernel refuses to take pages back, as it does
 //!   for memory the program has locked, for example with `mlockall`.
