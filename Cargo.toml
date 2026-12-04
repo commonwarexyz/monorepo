@@ -35,6 +35,7 @@ members = [
     "examples/dkg",
     "examples/estimator",
     "examples/log",
+    "examples/upgrade",
 
     # Fuzz builds
     "broadcast/fuzz",
