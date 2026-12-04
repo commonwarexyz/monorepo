@@ -6376,8 +6376,8 @@ pub async fn hint_and_deliver_finalization<H: TestHarness>(
 }
 
 /// Builds a block and finalization for each entry of `origins` and hands each one to marshal
-/// on the path its origin names. The block archive syncs while the certificate archive stays
-/// pending. A crash preserves the stored blocks and loses their archived finalizations.
+/// on the path its origin names. The block archive syncs while no certificate sync reaches the
+/// disk. A crash preserves the stored blocks and loses their archived finalizations.
 pub async fn interrupt_finalized_sync<H: TestHarness, St: Stores<H>, const N: usize>(
     mut context: deterministic::Context,
     partition_prefix: &str,
@@ -6392,15 +6392,27 @@ pub async fn interrupt_finalized_sync<H: TestHarness, St: Stores<H>, const N: us
     let provider = ConstantProvider::new(schemes[0].clone());
     let peer = participants[1].clone();
 
-    // Marshal runs on a certificate archive whose syncs never complete. The application
-    // acknowledges genesis and nothing else, and marshal records genesis as processed before
-    // any finalization reaches it.
+    // Marshal runs on a certificate archive whose syncs never reach the disk. A certificate
+    // write waits for the previous certificate sync, so a sync that never completes admits one
+    // write. With more, each sync reports that it finished. The application acknowledges
+    // genesis and nothing else, and marshal records genesis as processed before any
+    // finalization reaches it.
     let chain = finalized_chain::<H, N>(&schemes);
     let (certificates, blocks) = St::open(&context, partition_prefix).await;
+    let withheld = origins
+        .iter()
+        .filter(|origin| matches!(origin, Origin::Reported | Origin::Delivered))
+        .count()
+        <= 1;
+    let certificates = if withheld {
+        WithheldSync::new(certificates)
+    } else {
+        WithheldSync::finishing(certificates)
+    };
     let application = Application::<H::ApplicationBlock>::manual_ack();
     let mut marshal = start_actor::<H, _, _, _>(
         &context,
-        WithheldSync::new(certificates),
+        certificates,
         blocks,
         actor_config::<H>(partition_prefix, provider.clone(), NZUsize!(1)),
         application.clone(),
@@ -6445,19 +6457,21 @@ pub async fn interrupt_finalized_sync<H: TestHarness, St: Stores<H>, const N: us
     }
 
     // The newest finalization is the tip although its write is only buffered. The block
-    // archive finishes its syncs and the certificate archive never does, so the running actor
+    // archive finishes its syncs. While the certificate archive never does, the running actor
     // delivers none of the blocks.
     assert_eq!(marshal.mailbox.get_info(Identifier::Latest).await, tip);
     context.sleep(Duration::from_secs(1)).await;
-    assert_eq!(
-        application.blocks().len(),
-        1,
-        "block must not be delivered before a finalization at or above it is durable"
-    );
-    assert!(
-        application.pending_ack_heights().is_empty(),
-        "block must not be delivered before a finalization at or above it is durable"
-    );
+    if withheld {
+        assert_eq!(
+            application.blocks().len(),
+            1,
+            "block must not be delivered before a finalization at or above it is durable"
+        );
+        assert!(
+            application.pending_ack_heights().is_empty(),
+            "block must not be delivered before a finalization at or above it is durable"
+        );
+    }
     (provider, peer, chain)
 }
 
