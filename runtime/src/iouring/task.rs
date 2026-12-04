@@ -1161,13 +1161,8 @@ impl Wake for RootWaker {
 
     fn wake_by_ref(self: &Arc<Self>) {
         if let Some(local) = Local::owner(&self.mailbox) {
-            let mut local = local.borrow_mut();
-
             // Local wakes update readiness without a mailbox round trip.
-            if !local.closing {
-                local.root_ready = true;
-            }
-
+            local.borrow_mut().wake_root();
             return;
         }
 
