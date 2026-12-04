@@ -1070,12 +1070,12 @@ pub mod tests {
     #[test]
     fn test_pool_timers_share_one_origin() {
         let pool = pool(3);
-        let origin = pool.timers()[0].instant(0);
+        let origin = pool.timers()[0].origin();
 
         assert!(origin.is_some());
 
         for timers in pool.timers() {
-            assert_eq!(timers.instant(0), origin);
+            assert_eq!(timers.origin(), origin);
         }
     }
 

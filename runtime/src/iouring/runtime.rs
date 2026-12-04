@@ -203,7 +203,7 @@ use super::{
     park::Parker,
     pool::{Pick, Pool, Shift},
     queues::Ready,
-    sleep::{ServiceClock, Sleep, Timers, WorkerTimers},
+    sleep::{ServiceClock, Sleep, Sleeper, Timers, WorkerTimers},
     spinner::{Config as SpinnerConfig, Spinner},
     task::{AfterPoll, RootWaker, Runnable, Task},
     tasks::Tasks,
@@ -1350,6 +1350,40 @@ impl Local {
             || self.root_ready
             || !self.deferred.is_empty()
             || (seat.is_some() && self.shared.pool.has_global())
+    }
+
+    /// Whether the deadline of a sleep's first poll on this worker has passed,
+    /// given `created`, the sleep's creation time if it kept one (see
+    /// [`ServiceClock::passed`]).
+    #[inline]
+    pub fn sleep_passed(&mut self, deadline: Instant, created: Option<Instant>) -> bool {
+        self.clock.passed(deadline, created)
+    }
+
+    /// Register a sleep's `waker` at `deadline` in this worker's timers. The
+    /// worker must not be closing.
+    #[inline]
+    pub fn register_sleep(&mut self, waker: Waker, deadline: Instant) -> Sleeper {
+        self.timers.register(waker, deadline)
+    }
+
+    /// Queue the registration of a dropped sleep, or of one that a poll
+    /// completed early, for removal without the timers' lock, if `sleeper`
+    /// registered on this worker and the worker is not closing (see
+    /// [`WorkerTimers::abandon`]). True means that the registration is queued
+    /// for removal by the next service pass or by cleanup, and a peer's rescue
+    /// may still fire it before then, not that the sleep has ended. The caller
+    /// removes the registration itself otherwise.
+    #[inline]
+    pub fn abandon_sleep(&mut self, sleeper: &Sleeper) -> bool {
+        self.timers.abandon(sleeper, self.closing)
+    }
+
+    /// Destroy `waker` in this worker's next callback batch, outside any borrow
+    /// of the worker.
+    #[inline]
+    pub fn defer_drop(&mut self, waker: Waker) {
+        self.deferred.drops.push(waker);
     }
 
     /// Earliest firing time across request deadlines and sleeps, or a time
