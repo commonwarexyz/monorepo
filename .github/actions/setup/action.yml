@@ -190,7 +190,7 @@ runs:
     - name: Setup kache
       id: kache
       if: inputs.rust-cache-enabled == 'true' && inputs.kache-r2-bucket != ''
-      uses: kunobi-ninja/kache-action@1a33fb2ff51be23eb9e87abeae6edb65be78f71c
+      uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029
       # A failed setup leaves the job uncached instead of failing it.
       continue-on-error: true
       with:
