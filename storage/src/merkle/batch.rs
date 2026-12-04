@@ -43,12 +43,12 @@
 //! retains, except the ones committed to the base [`Mem`]. The record of an uncommitted
 //! ancestor is retained whether or not its batch is still alive.
 //!
-//! Each retained record carries the size and peaks before and after its changes.
-//! [`Mem::apply_batch`] compares the structure with them to replay only the records that follow
-//! its state, and merkleize compares the base with them to find the records it has committed.
-//! A chain whose overwrites return it to an earlier state reaches the same size and peaks
-//! twice. Both then take the earliest state that matches, so a batch never leaves out a record
-//! its base has not committed.
+//! Each retained record carries the size and peaks before its changes, which are also those
+//! after the record before it. [`Mem::apply_batch`] compares the structure with them to replay
+//! only the records that follow its state, and merkleize compares the base with them to find the
+//! records it has committed. A chain whose overwrites return it to an earlier state reaches the
+//! same size and peaks twice. Both then take the earliest state that matches, so a batch never
+//! leaves out a record its base has not committed.
 //!
 //! An [`UnmerkleizedBatch`] holds its parent as a strong `Arc`. A [`MerkleizedBatch`] holds
 //! the retained records and no reference to its parent.
@@ -645,7 +645,7 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
         // Record the peaks of the state this batch represents. A batch without changes shares
         // its parent's.
         let tip_peaks: Arc<[D]> = if self.appended.is_empty() && self.overwrites.is_empty() {
-            Arc::clone(&self.parent.data.tip_peaks)
+            Arc::clone(&self.parent.tip_peaks)
         } else {
             shared_peaks(F::peaks(self.size()).map(|(pos, _)| {
                 self.get_node(base, pos)
@@ -660,9 +660,9 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
                 parent_size: self.parent.size(),
                 appended: self.appended,
                 overwrites: self.overwrites,
-                parent_peaks: Arc::clone(&self.parent.data.tip_peaks),
-                tip_peaks,
+                parent_peaks: Arc::clone(&self.parent.tip_peaks),
             }),
+            tip_peaks,
             base_size: self.parent.base_size,
             pruning_boundary: self.parent.pruning_boundary(),
             ancestors,
@@ -743,7 +743,7 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
     }
 }
 
-/// A batch's changes and the states before and after them, shared with descendants.
+/// A batch's changes and the state before them, shared with descendants.
 #[derive(Debug)]
 pub(super) struct BatchData<F: Family, D: Digest> {
     /// Number of nodes before this batch's changes.
@@ -755,8 +755,6 @@ pub(super) struct BatchData<F: Family, D: Digest> {
     pub(super) overwrites: Overwrites<F, D>,
     /// Peak digests of the state before this batch's changes.
     pub(super) parent_peaks: Arc<[D]>,
-    /// Peak digests of the state after this batch's changes.
-    pub(super) tip_peaks: Arc<[D]>,
 }
 
 impl<F: Family, D: Digest> BatchData<F, D> {
@@ -786,26 +784,28 @@ fn collect_ancestor_batches<F: Family, D: Digest, S: Strategy>(
     let applied = base
         .applied_ancestors(parent)
         .or_else(|| {
-            base.is_at(parent.size(), &parent.data.tip_peaks)
+            base.is_at(parent.size(), &parent.tip_peaks)
                 .then_some(parent.ancestors.len())
         })
         .unwrap_or(0);
 
-    let retained = &parent.ancestors[applied..];
-    let mut ancestors = Vec::with_capacity(retained.len() + 1);
-    ancestors.extend(retained.iter().cloned());
-    if !parent.data.is_empty() {
-        ancestors.push(Arc::clone(&parent.data));
-    }
-    ancestors
+    let own = (!parent.data.is_empty()).then(|| Arc::clone(&parent.data));
+    parent.ancestors[applied..]
+        .iter()
+        .cloned()
+        .chain(own)
+        .collect()
 }
 
 /// A speculative batch whose dirty Merkle nodes have been computed, in contrast to
 /// [`UnmerkleizedBatch`].
 #[derive(Debug)]
 pub struct MerkleizedBatch<F: Family, D: Digest, S: Strategy> {
-    /// This batch's own changes and the states before and after them.
+    /// This batch's own changes and the state before them.
     pub(super) data: Arc<BatchData<F, D>>,
+
+    /// Peak digests of the state after this batch's changes.
+    pub(super) tip_peaks: Arc<[D]>,
 
     /// Number of committed nodes when the batch chain was forked. Inherited unchanged
     /// by all descendants.
@@ -841,8 +841,8 @@ impl<F: Family, D: Digest, S: Strategy> MerkleizedBatch<F, D, S> {
                 appended: Vec::new(),
                 overwrites: Overwrites::default(),
                 parent_peaks: Arc::clone(&peaks),
-                tip_peaks: peaks,
             }),
+            tip_peaks: peaks,
             base_size: mem.size(),
             pruning_boundary: mem.pruning_boundary(),
             ancestors: Vec::new(),
@@ -931,7 +931,7 @@ impl<F: Family, D: Digest, S: Strategy> MerkleizedBatch<F, D, S> {
         hasher: &impl Hasher<F, Digest = D>,
         inactive_peaks: usize,
     ) -> Result<D, Error<F>> {
-        hasher.root(self.leaves(), inactive_peaks, self.data.tip_peaks.iter())
+        hasher.root(self.leaves(), inactive_peaks, self.tip_peaks.iter())
     }
 
     /// Inclusion proof for the element at `loc` using `inactive_peaks` and the bagging carried by
@@ -2080,7 +2080,7 @@ mod tests {
             .unwrap()
             .merkleize(&base, &hasher);
         let (peak, _) = F::peaks(b.size()).next().unwrap();
-        let peak_digest = b.data.tip_peaks[0];
+        let peak_digest = b.tip_peaks[0];
 
         // Each descendant of B reads leaf 0 and the peak as B wrote them and leaf 10 as A wrote it.
         // Base-only leaf 5 and the position at the batch's size read as `None`.

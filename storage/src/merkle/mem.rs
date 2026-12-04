@@ -437,22 +437,19 @@ impl<F: Family, D: Digest> Mem<F, D> {
 
     /// Return how many of `batch`'s oldest retained ancestors the structure has applied.
     ///
-    /// Returns `None` unless the structure's size and peaks match the state before the oldest
-    /// retained ancestor (before the batch itself when none is retained) or the state after a
-    /// retained ancestor. When more than one of those states matches, the earliest decides.
+    /// Returns `None` unless the structure's size and peaks match the state before a retained
+    /// ancestor or the state before the batch's own changes. Each retained record begins at the
+    /// state the one before it ends at. When more than one of those states matches, the earliest
+    /// decides.
     pub(crate) fn applied_ancestors<S: Strategy>(
         &self,
         batch: &batch::MerkleizedBatch<F, D, S>,
     ) -> Option<usize> {
-        let oldest = batch.ancestors.first().unwrap_or(&batch.data);
-        if self.is_at(oldest.parent_size, &oldest.parent_peaks) {
-            return Some(0);
-        }
         batch
             .ancestors
             .iter()
-            .position(|ancestor| self.is_at(ancestor.size(), &ancestor.tip_peaks))
-            .map(|i| i + 1)
+            .chain(iter::once(&batch.data))
+            .position(|record| self.is_at(record.parent_size, &record.parent_peaks))
     }
 
     /// Check that `batch` can be applied and return the index of the first retained ancestor to
@@ -1376,7 +1373,7 @@ mod tests {
             .update_leaf(&hasher, Location::new(0), &0u64.to_be_bytes())
             .unwrap()
             .merkleize(&base, &hasher);
-        assert!(base.is_at(b.size(), &b.data.tip_peaks));
+        assert!(base.is_at(b.size(), &b.tip_peaks));
         let c = b.new_batch().add(&hasher, b"c").merkleize(&base, &hasher);
         let d = c.new_batch().add(&hasher, b"d").merkleize(&base, &hasher);
         let chain = [a, b, c, d];
