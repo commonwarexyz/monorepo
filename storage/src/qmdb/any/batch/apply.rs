@@ -223,8 +223,6 @@ where
         // index and bitmap until it returns them, so this method requires `I: 'static`. A journal
         // failure leaves the instance unusable either way (mutable storage failures are fatal and
         // consume the database), so the index job's effects on error do not need to be rolled back.
-        let strategy = self.strategy().clone();
-        let log = self.log;
         let mut index = self.index;
         let index_batch = Arc::clone(&batch);
         let mut bitmap = self.bitmap;
@@ -238,10 +236,11 @@ where
                 .iter()
                 .map(|diff| diff.len())
                 .sum::<usize>();
-        let index_job = strategy.spawn(work_hint, move |_| {
+        let index_job = self.log.strategy().spawn(work_hint, move |_| {
             index_batch.apply_to_index(&mut index, &mut bitmap, db_size);
             (index, bitmap)
         });
+        let log = self.log;
 
         // Apply journal (handles its own partial ancestor skipping) while the index job runs.
         let (log, (index, bitmap)) =
