@@ -1171,10 +1171,10 @@ mod test {
         Ok(())
     }
 
-    /// Checks that the listener bounds the unauthenticated peer-key frame by the public key size
+    /// Checks that the listener bounds the unauthenticated name frame by the size of a name
     /// instead of `max_message_size`.
     #[test]
-    fn test_listen_rejects_oversized_fixed_size_peer_key_frame() {
+    fn test_listen_rejects_oversized_fixed_size_name_frame() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let dialer_signer = PrivateKey::from_seed(42);
@@ -1185,7 +1185,7 @@ mod test {
             let (listener_sink, _dialer_stream) = mocks::Channel::init();
 
             // Even with a large application limit, the listener should bound the
-            // unauthenticated peer-key frame to the fixed public-key size.
+            // unauthenticated name frame to the fixed size of a name.
             let listener_handshake =
                 upgrader(listener_signer, sake::Version::V1, cups::Version::V1);
             let max_message_size = 1024 * 1024;
