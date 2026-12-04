@@ -241,8 +241,8 @@ commonware_macros::stability_scope!(BETA {
 
     impl NonZeroDuration {
         /// Creates a `NonZeroDuration` if the given duration is non-zero.
-        pub fn new(duration: Duration) -> Option<Self> {
-            if duration == Duration::ZERO {
+        pub const fn new(duration: Duration) -> Option<Self> {
+            if duration.is_zero() {
                 None
             } else {
                 Some(Self(duration))
@@ -250,8 +250,11 @@ commonware_macros::stability_scope!(BETA {
         }
 
         /// Creates a `NonZeroDuration` from the given duration, panicking if it's zero.
-        pub fn new_panic(duration: Duration) -> Self {
-            Self::new(duration).expect("duration must be non-zero")
+        pub const fn new_panic(duration: Duration) -> Self {
+            match Self::new(duration) {
+                Some(duration) => duration,
+                None => panic!("duration must be non-zero"),
+            }
         }
 
         /// Returns the wrapped `Duration`.
