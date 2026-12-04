@@ -5,12 +5,12 @@
 //! callback batch, and its root's wake and closing flags. Polls, wakes and
 //! callbacks on the worker's thread reach it through [`Local::current`] or
 //! [`Local::with_current`], which [`Scope`] installs, and the worker in
-//! [runtime](super::runtime) drives it through its methods. The root's waker,
+//! [runtime](super::super::runtime) drives it through its methods. The root's waker,
 //! [`RootWaker`], marks the root ready here on its own worker and through
 //! the mailbox elsewhere.
 
 use super::{
-    engine::{
+    super::engine::{
         deferred::Deferred,
         driver::Driver,
         mailbox::{Mailbox, Message},

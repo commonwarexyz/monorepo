@@ -62,7 +62,7 @@
 //! Without a live ring futex wait, it reserves an SQ slot before arming and
 //! queues one against the exact post-arm state, so an unpark that lands before
 //! the kernel queues the wait fails its compare. A wait stays live across parks
-//! until its CQE is reaped. See [`super::super::idle`] for how pool worker
+//! until its CQE is reaped. See [`super::super::sched::idle`] for how pool worker
 //! selection fits with this wait.
 //!
 //! A park counts as iowait while storage requests are in flight. Otherwise it
@@ -3997,7 +3997,7 @@ pub mod tests {
 
                     // Mark the worker's ring as having dropped a completion.
                     {
-                        let owner = crate::iouring::local::Local::current().unwrap();
+                        let owner = crate::iouring::sched::local::Local::current().unwrap();
                         let local = owner.borrow();
                         set_dropped_completions(&local.driver().ring, true);
                     }

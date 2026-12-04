@@ -17,7 +17,7 @@
 //! A mailbox notifies its worker through an [`Unparker`] of the worker's word,
 //! whose [`Parker`](super::park::Parker) the worker owns. The pool's idle state
 //! holds another unparker of the same word and unparks a selected worker
-//! through it, without a message. See [`super::super::idle`] for parking order.
+//! through it, without a message. See [`super::super::sched::idle`] for parking order.
 
 use super::{park::Unparker, request::RequestOutput, waiter::WaiterId};
 use crate::Error;
