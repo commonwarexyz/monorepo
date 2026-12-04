@@ -295,6 +295,9 @@ where
             self = self.sync_metadata().await?;
             self.any.log = self.any.log.persist_boundary().await?;
         }
+
+        // Recording the boundary releases blobs, which the retained gauge counts.
+        self.any.update_metrics();
         Ok(self)
     }
 
