@@ -705,11 +705,11 @@ where
         // Validate before appending any item, so a rejected batch writes nothing.
         let start = self.merkle.mem().validate_batch(&batch.inner)?;
 
-        // Items are collected over the journal batch chain and Merkle records over the inner
-        // chain. A journal batch can be dropped while its Merkle batch stays alive, so the item
-        // list can be shorter, but both lists end at this batch's parent, so the ancestors still
-        // to replay are the newest `remaining` entries of each. Reject the batch before appending
-        // anything if their items are gone.
+        // Items are collected from the ancestors still reachable through the journal batch
+        // chain, while the inner batch retains the record of every ancestor that was unapplied
+        // when it was merkleized. The item list can therefore be shorter, but both lists end at
+        // this batch's parent, so the ancestors still to replay are the newest `remaining`
+        // entries of each. Reject the batch before appending anything if their items are gone.
         let remaining = batch.inner.ancestor_count() - start;
         let first = batch.ancestor_items.len().checked_sub(remaining).ok_or(
             merkle::Error::AncestorDropped {
