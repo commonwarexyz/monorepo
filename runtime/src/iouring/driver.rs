@@ -3957,14 +3957,14 @@ pub mod tests {
         ));
         assert!(harness.driver.ring.submission().is_full());
         assert!(harness.driver.state.ring_wait.needed());
-        set_dropped_completions(&mut harness.driver.ring, true);
+        set_dropped_completions(&harness.driver.ring, true);
         let error = harness.park(0, Some(Instant::now())).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EBADR));
 
         // The flush failed before installing the ring wait, not a later enter
         // in this park.
         assert!(harness.driver.state.ring_wait.needed());
-        set_dropped_completions(&mut harness.driver.ring, false);
+        set_dropped_completions(&harness.driver.ring, false);
         harness.drain();
 
         // Keep a receive in flight, so every turn enters the ring.
@@ -3976,7 +3976,7 @@ pub mod tests {
 
         // A task-work enter fails, here the next busy service turn, and so
         // does the turn after it.
-        set_dropped_completions(&mut harness.driver.ring, true);
+        set_dropped_completions(&harness.driver.ring, true);
         for _ in 0..2 {
             let error = harness
                 .driver
@@ -3999,7 +3999,7 @@ pub mod tests {
         right.write_all(b"x").unwrap();
         let error = harness.park(0, None).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EBADR));
-        set_dropped_completions(&mut harness.driver.ring, false);
+        set_dropped_completions(&harness.driver.ring, false);
 
         // With no completion dropped, the receive completes and retires.
         harness.until(1);
@@ -4028,8 +4028,8 @@ pub mod tests {
                     // Mark the worker's ring as having dropped a completion.
                     {
                         let owner = crate::iouring::runtime::Local::current().unwrap();
-                        let mut local = owner.borrow_mut();
-                        set_dropped_completions(&mut local.driver.as_mut().unwrap().ring, true);
+                        let local = owner.borrow();
+                        set_dropped_completions(&local.driver().ring, true);
                     }
 
                     // A short sleep makes the worker enter the ring again,
