@@ -818,7 +818,6 @@ impl<F: Family, H: MerkleHasher<F> + 'static, Item: ReadKey<F> + Encode> Scan<F,
     ) -> Result<(), Error<F>>
     where
         C: Contiguous<Item = Item>,
-        Item: Operation<F>,
         R: Send,
     {
         match log.codec_config() {
@@ -1612,7 +1611,6 @@ mod tests {
         ) -> Result<(), Error<mmr::Family>>
         where
             C: Contiguous<Item = TestOp<K>>,
-            TestOp<K>: Operation<mmr::Family>,
             R: Send,
         {
             route(log, chunk, init_buffer, buckets, visitor).await
