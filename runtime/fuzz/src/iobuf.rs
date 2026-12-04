@@ -1,6 +1,6 @@
 //! Fuzz `IoBufMut`, `IoBuf`, `IoBufs`, `IoBufsMut` and `IoBufsBuilder` against byte-level models.
 //!
-//! Up to [`MAX_OBJECTS`] buffers live at once, each paired with a model of its content and of the
+//! Up to `MAX_OBJECTS` buffers live at once, each paired with a model of its content and of the
 //! allocation it views. After every operation the harness checks every live buffer against its
 //! model, checks that no mutable region overlaps another live buffer, and judges the outcome of
 //! `try_into_mut` against the other live views of the same allocation. Every generated operation
