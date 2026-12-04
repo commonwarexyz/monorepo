@@ -1851,7 +1851,7 @@ mod tests {
     use crate::{
         journal::contiguous::{
             fixed::{Config as JConfig, Journal as ContiguousJournal},
-            tests::replay_items,
+            tests::{collect_raw, replay_items},
             variable::{Config as VConfig, Journal as VariableJournal},
         },
         merkle::{
@@ -4271,6 +4271,49 @@ mod tests {
     fn test_replay_from_middle_mmb() {
         let executor = deterministic::Runner::default();
         executor.start(test_replay_from_middle_inner::<mmb::Family>);
+    }
+
+    /// A raw replay through the journal and through a snapshot of it yields each operation's
+    /// encoding, and refuses a range that starts below the pruning boundary.
+    async fn test_replay_raw_inner<F: Family + PartialEq>(context: Context) {
+        let journal = create_journal_with_ops::<F>(context, "replay_raw", 50).await;
+        let expected: Vec<_> = (0..50u64)
+            .map(|i| (i, create_operation::<F>(i as u8).encode()))
+            .collect();
+        let raw = collect_raw(&journal, 0..50, NZUsize!(100)).await;
+        assert_eq!(raw.unwrap(), expected);
+        let raw = collect_raw(&journal, 25..50, NZUsize!(100)).await;
+        assert_eq!(raw.unwrap(), expected[25..]);
+        assert!(journal.codec_config().is_some());
+
+        let (journal, snapshot) = journal.snapshot().await.unwrap();
+        let raw = collect_raw(&snapshot, 0..50, NZUsize!(100)).await;
+        assert_eq!(raw.unwrap(), expected);
+        assert!(snapshot.codec_config().is_some());
+        drop(snapshot);
+
+        let (journal, _) = journal.prune(Location::new(20)).await.unwrap();
+        let start = journal.bounds().start;
+        assert!(start > 0);
+        let raw = collect_raw(&journal, 0..50, NZUsize!(100)).await;
+        assert!(matches!(raw, Err(JournalError::ItemPruned(0))));
+        let (_journal, snapshot) = journal.snapshot().await.unwrap();
+        let raw = collect_raw(&snapshot, 0..50, NZUsize!(100)).await;
+        assert!(matches!(raw, Err(JournalError::ItemPruned(0))));
+        let raw = collect_raw(&snapshot, start..50, NZUsize!(100)).await;
+        assert_eq!(raw.unwrap(), expected[start as usize..]);
+    }
+
+    #[test_traced("INFO")]
+    fn test_replay_raw_mmr() {
+        let executor = deterministic::Runner::default();
+        executor.start(test_replay_raw_inner::<mmr::Family>);
+    }
+
+    #[test_traced("INFO")]
+    fn test_replay_raw_mmb() {
+        let executor = deterministic::Runner::default();
+        executor.start(test_replay_raw_inner::<mmb::Family>);
     }
 
     /// Verify the speculative batch API: fork two batches, verify independent roots, apply one.
