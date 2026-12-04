@@ -9886,8 +9886,7 @@ pub(crate) mod tests {
 
     /// A staged read through a reachable, already applied grandparent records the grandparent's
     /// diff entry rather than a database location, so the child supersedes the key's location at
-    /// the chain's recorded boundary. A bounded reinitialization returns the database to that
-    /// boundary, where the grandparent is unapplied again, and the child applies there.
+    /// the chain's recorded boundary. The child applies to the database at the grandparent's tip.
     macro_rules! staged_read_through_reachable_applied_grandparent {
         ($name:ident, $db:ty) => {
             #[test]
@@ -9896,7 +9895,7 @@ pub(crate) mod tests {
                 runner.start(|context| async move {
                     type TestDb = $db;
                     let config = fixed_db_config::<OneCap>("reachable-applied-grandparent");
-                    let db = TestDb::init(context.child("initial"), config.clone(), None)
+                    let db = TestDb::init(context.child("initial"), config, None)
                         .await
                         .unwrap();
                     let v = |n: u8| Sha256::fill(n);
@@ -9950,12 +9949,8 @@ pub(crate) mod tests {
                     assert!(seeded.is_some_and(|loc| loc < boundary));
                     assert_eq!(entry.base_old_loc(), seeded, "the child must supersede the seeded location");
 
-                    // Return the database to the chain's recorded boundary and apply the child
-                    // there. That applies the grandparent and the parent as well.
-                    let db = db.commit().await.unwrap();
-                    drop(db);
-                    let db = TestDb::init(context.child("reinit"), config, Some(boundary)).await.unwrap();
-                    assert_eq!(db.bounds().end, boundary);
+                    // Apply the child to the database at the grandparent's tip. That applies the
+                    // parent as well.
                     assert_eq!(child.get(&key, &db).await.unwrap(), Some(v(21)));
                     let db = db.apply_batch(child).await.unwrap();
                     assert_eq!(db.get(&key).await.unwrap(), Some(v(21)));

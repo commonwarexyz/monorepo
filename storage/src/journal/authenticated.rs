@@ -367,7 +367,6 @@ where
     where
         C::Item: 'static,
     {
-        let ancestors = batch.inner.retain_ancestors();
         let mem = self.merkle.view();
         let hasher = self.hasher.clone();
         let strategy = self.strategy().clone();
@@ -375,7 +374,6 @@ where
             .spawn(items.len(), move |_| {
                 let merkleized = batch.add_many(items).merkleize(&mem);
                 let root = merkleized.root(&hasher, inactive_peaks)?;
-                drop(ancestors);
                 Ok((merkleized, root))
             })
             .await
@@ -707,9 +705,9 @@ where
 
         // Items are collected from the ancestors still reachable through the journal batch
         // chain, while the inner batch retains the record of every ancestor that was unapplied
-        // when it was merkleized. The item list can therefore be shorter, but both lists end at
-        // this batch's parent, so the ancestors still to replay are the newest `remaining`
-        // entries of each. Reject the batch before appending anything if their items are gone.
+        // when it was merkleized. The lists can therefore differ in length, but both end at this
+        // batch's parent, so the ancestors still to replay are the newest `remaining` entries of
+        // each. Reject the batch before appending anything if their items are gone.
         let remaining = batch.inner.ancestor_count() - start;
         let first = batch.ancestor_items.len().checked_sub(remaining).ok_or(
             merkle::Error::AncestorDropped {
@@ -5332,9 +5330,9 @@ mod tests {
         executor.start(test_merkleize_after_committed_prefix_dropped_inner::<mmb::Family>);
     }
 
-    /// A detached merkleization job owns the full ancestor chain after its waiter is dropped.
+    /// A detached merkleization job completes after its waiter and an ancestor are dropped.
     #[test_traced("INFO")]
-    fn test_merkleize_retains_ancestors_after_cancellation() {
+    fn test_merkleize_completes_after_cancellation() {
         deterministic::Runner::default().start(|context| async move {
             let pool = Rayon::new(ThreadPoolBuilder::new(NZUsize!(2))).unwrap();
             let strategy = Explorer::parallel(&pool);
@@ -5370,7 +5368,6 @@ mod tests {
             let b_batch = a.new_batch::<Sha256>().add_many(b_items);
             let b = b_batch.merkleize(journal.merkle.mem());
 
-            let ancestor = Arc::downgrade(&a.inner);
             let c_batch = b.new_batch::<Sha256>();
             drop(b);
 
@@ -5381,7 +5378,6 @@ mod tests {
             drop(merkleize);
             drop(a);
 
-            assert!(ancestor.upgrade().is_some());
             drop(release);
             assert!(
                 clean_drop
@@ -5389,7 +5385,6 @@ mod tests {
                     .expect("detached merkleization did not finish"),
                 "detached merkleization panicked"
             );
-            assert!(ancestor.upgrade().is_none());
         });
     }
 
