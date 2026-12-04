@@ -26,7 +26,7 @@ jobs:
         partition: ["1/5", "2/5", "3/5", "4/5", "5/5"]
     steps:
     - name: Checkout repository
-      uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - name: Configure swap
       uses: ./.github/actions/swap
     - name: Clear disk space
@@ -42,6 +42,6 @@ jobs:
     - name: Install just & nextest
       uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
       with:
-        tool: just@1.43.0,cargo-nextest@0.9.152
+        tool: just@1.59.0,cargo-nextest@0.9.152
     - name: Run loom tests
       run: just test-loom --partition slice:${{ matrix.partition }} --verbose
