@@ -105,10 +105,11 @@
 //! services I/O and timers, and applies a bounded batch of mailbox messages.
 //! Deferred callbacks run between these phases. A turn observes its worker's
 //! word after the polls and before it checks any source of work. While the
-//! latest service pass left due sleeps or request deadlines behind, a pool
-//! worker ends its batch once it has polled for [`BACKLOG_SLICE`] and its run
-//! queue has room. A pool worker's service also expires the due timers of a
-//! peer stalled in a long poll (see [`super::sleep`]).
+//! latest service pass left due sleeps, request deadlines, cancellations, or
+//! kernel task work behind, a pool worker ends its batch once it has polled for
+//! [`BACKLOG_SLICE`] and its run queue has room. A pool worker's service also
+//! expires the due timers of a peer stalled in a long poll (see
+//! [`super::sleep`]).
 //!
 //! A pool worker takes a share of the global queue every
 //! [`Config::with_global_queue_interval`] takes and whenever its own run queue
@@ -286,33 +287,6 @@ pub const MAX_TIMEOUT: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
 /// task before it becomes a [`Task`](super::task::Task).
 type BoxedTask = Pin<Box<dyn Future<Output = ()> + Send>>;
 
-/// Configuration of each worker's io_uring instance.
-///
-/// The runtime targets Linux 7.0 or newer and always uses single-issuer mode
-/// with deferred task work. The same configuration applies to pool and
-/// dedicated workers.
-#[derive(Clone, Debug)]
-pub struct RingConfig {
-    /// SQ size and maximum outstanding operation SQEs, rounded up to a power of two.
-    ///
-    /// Must be nonzero and round to at most 32,768. Defaults to 128. The runtime
-    /// chooses 1024 for its production default and 128 when built for tests.
-    ///
-    /// The CQ uses the kernel default of twice the rounded SQ size. Failed
-    /// cancellation and ring wait CQEs also use that space, and a failed
-    /// cancellation's CQE can outlive its request. The operation limit therefore
-    /// does not bound all pending CQEs. The runtime relies on the kernel's CQ
-    /// overflow backlog (`IORING_FEAT_NODROP`), drained by subsequent
-    /// completion-service enters.
-    pub size: u32,
-}
-
-impl Default for RingConfig {
-    fn default() -> Self {
-        Self { size: 128 }
-    }
-}
-
 /// Configuration for the native io_uring runtime.
 ///
 /// A pool of [`Self::with_worker_threads`] workers polls ordinary tasks, the
@@ -326,8 +300,10 @@ pub struct Config {
     /// Every Nth poll of a busy pool worker looks at the global queue first,
     /// defaulting to 31.
     global_queue_interval: u32,
-    /// Per-worker io_uring ring capacity.
-    ring_config: RingConfig,
+    /// SQ entries of each worker's ring, defaulting to 1024, or 128 in tests.
+    ring_size: u32,
+    /// Storage operations each worker keeps in flight, defaulting to 1024.
+    storage_queue_depth: u32,
     /// Idle spinning policy, shared by all workers.
     idle_spinner: SpinnerConfig,
     /// Stack size for pool, dedicated worker, and Rayon threads.
@@ -354,15 +330,13 @@ pub struct Config {
 impl Config {
     /// Return the default runtime configuration with a generated temporary directory.
     pub fn new() -> Self {
-        let ring_config = RingConfig {
-            size: if cfg!(test) { 128 } else { 1024 },
-        };
         let suffix = sys_rng().next_u64();
 
         Self {
             worker_threads: 2,
             global_queue_interval: 31,
-            ring_config,
+            ring_size: if cfg!(test) { 128 } else { 1024 },
+            storage_queue_depth: 1024,
             idle_spinner: SpinnerConfig::default(),
             thread_stack_size: utils::thread::system_thread_stack_size(),
             catch_panics: false,
@@ -398,9 +372,36 @@ impl Config {
         self
     }
 
-    /// Set io_uring ring capacity. See [`RingConfig`].
-    pub const fn with_ring_config(mut self, config: RingConfig) -> Self {
-        self.ring_config = config;
+    /// Set the SQ size of each worker's io_uring ring, rounded up to a power of
+    /// two. Defaults to 1024.
+    ///
+    /// Must be nonzero and round to at most 32,768. This bounds the requests
+    /// one submission passes to the kernel, not the requests in flight.
+    /// Network requests in flight are unbounded, like the tasks that await
+    /// them, and storage requests follow [`Self::with_storage_queue_depth`].
+    /// The CQ has twice as many entries as the SQ. Completions beyond its
+    /// capacity wait in a kernel overflow list, whose entries are small
+    /// kernel allocations charged to the memory cgroup. If an allocation
+    /// fails, the kernel drops the completion and the worker fails. Cleanup
+    /// cannot then retire the requests still in flight, so the process
+    /// aborts rather than free memory the kernel may still write.
+    pub const fn with_ring_size(mut self, size: u32) -> Self {
+        self.ring_size = size;
+        self
+    }
+
+    /// Set how many storage operations (reads, writes, syncs, and resizes)
+    /// each worker keeps in flight. Defaults to 1024.
+    ///
+    /// Must be nonzero. Further storage operations wait in their worker, in
+    /// order, until one in flight completes, while network operations keep
+    /// reaching the kernel. Set this near the storage device's queue depth.
+    /// Requests beyond the depth a device accepts make the kernel retry them on
+    /// its own worker threads at extra CPU cost, and many devices reach full
+    /// throughput at a lower depth. Each worker applies the limit on its own,
+    /// so busy workers together can keep more operations in flight.
+    pub const fn with_storage_queue_depth(mut self, depth: u32) -> Self {
+        self.storage_queue_depth = depth;
         self
     }
 
@@ -511,9 +512,14 @@ impl Config {
         self.global_queue_interval
     }
 
-    /// Return per-worker io_uring ring configuration.
-    pub const fn ring_config(&self) -> &RingConfig {
-        &self.ring_config
+    /// Return the SQ size of each worker's io_uring ring.
+    pub const fn ring_size(&self) -> u32 {
+        self.ring_size
+    }
+
+    /// Return how many storage operations each worker keeps in flight.
+    pub const fn storage_queue_depth(&self) -> u32 {
+        self.storage_queue_depth
     }
 
     /// Return per-worker idle spinning configuration.
@@ -577,13 +583,16 @@ impl Config {
             self.global_queue_interval != 0,
             "global queue interval must be nonzero"
         );
-        assert!(self.ring_config.size != 0, "ring size must be nonzero");
-        self.ring_config.size = self
-            .ring_config
-            .size
+        assert!(self.ring_size != 0, "ring size must be nonzero");
+        self.ring_size = self
+            .ring_size
             .checked_next_power_of_two()
             .expect("ring size overflow");
-        assert!(self.ring_config.size <= 32_768, "ring size exceeds 32768");
+        assert!(self.ring_size <= 32_768, "ring size exceeds 32768");
+        assert!(
+            self.storage_queue_depth != 0,
+            "storage queue depth must be nonzero"
+        );
         assert!(
             self.idle_spinner.budget_us <= self.idle_spinner.max_budget_us,
             "spinner budget_us ({}) must not exceed max_budget_us ({})",
@@ -1198,7 +1207,12 @@ impl Local {
             ),
         };
         let now = Instant::now();
-        let driver = Driver::new(&shared.cfg.ring_config, parker.unparker(), now)?;
+        let driver = Driver::new(
+            shared.cfg.ring_size,
+            shared.cfg.storage_queue_depth as usize,
+            parker.unparker(),
+            now,
+        )?;
 
         // Only this worker pushes and pops, while the pool keeps the shared
         // end for thieves.
@@ -1611,15 +1625,17 @@ pub struct Worker {
     /// can fire as a result.
     rescue_at: Instant,
     /// Whether the latest service pass left due sleeps or request deadlines
-    /// behind because its expiry ran out of budget or of fires. While set, the
+    /// behind because its expiry ran out of budget or of fires, left
+    /// cancellations queued because its flushes ran out, or stopped draining
+    /// the kernel's task work at its budget. While set, the
     /// next polling batch also ends once it has polled for [`BACKLOG_SLICE`]
     /// and the run queue has room, so the remaining due timers get their next
     /// budgeted pass without waiting for a full batch of long polls. A pool
     /// worker fires no more sleeps per pass than its run queue has room for,
     /// so a saturated worker stays behind while it fires sleeps only as fast
     /// as that queue takes them, in the wheel's order. Refiles and request
-    /// deadlines keep a full budget. Cleared by a pass that reaches every due
-    /// deadline. A pass that runs out of budget while draining a detached
+    /// deadlines keep a full budget. Cleared by a pass that leaves none of
+    /// these behind. A pass that runs out of budget while draining a detached
     /// wheel bucket can leave its bound at or below its time with only later
     /// deadlines left to refile (see [`Wheel::bound`]), which sets this for a
     /// few more passes.
@@ -1693,7 +1709,7 @@ impl Worker {
         let local = Local::new(shared.clone(), role, &parker).map_err(|error| {
             catch_unwind(AssertUnwindSafe(|| {
                 panic!(
-                    "failed to create native io_uring worker (the runtime targets Linux 7.0 or newer): {error}"
+                    "failed to create native io_uring worker: {error} (the runtime requires Linux 7.0 or newer)"
                 )
             }))
             .expect_err("a startup error must panic")
@@ -2102,12 +2118,13 @@ impl Worker {
 
         // A pass that ran out of budget leaves its bound at or before this
         // time, and a pass that reached every due deadline leaves it later.
+        let driver = driver.as_ref().unwrap();
         self.backlog = *timers_next <= nanos
             || driver
-                .as_ref()
-                .unwrap()
                 .next_deadline()
-                .is_some_and(|deadline| deadline <= *now);
+                .is_some_and(|deadline| deadline <= *now)
+            || driver.has_pending_cancels()
+            || driver.has_task_work_left();
 
         // A peer stalled in a long poll cannot serve its own timers. A closing
         // worker runs no more tasks, so it leaves them to the others.

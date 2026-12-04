@@ -532,6 +532,46 @@ macro_rules! impl_locked_source {
 impl_locked_source!(AsyncRwLock);
 impl_locked_source!(TracedAsyncRwLock);
 
+/// The body of [Source::serve] for [authenticated::Journal] and [authenticated::Snapshot], which
+/// prove and read through inherent methods of the same names.
+macro_rules! serve_log {
+    ($log:expr, $request:ident) => {{
+        // Reject before the floor lookup so the error carries the requested size and the
+        // floor read never touches out-of-range locations.
+        if $request.size() > $log.size() {
+            return Err(crate::merkle::Error::RangeOutOfBounds($request.size()).into());
+        }
+        let inactive_peaks = qmdb::inactive_peaks_at::<F, _>($log, $request.size()).await?;
+        let response = match $request {
+            Request::Operations {
+                size,
+                start,
+                max_ops,
+            } => {
+                let (proof, operations) = $log
+                    .historical_proof(size, start, max_ops, inactive_peaks)
+                    .await?;
+                Response::Operations { proof, operations }
+            }
+            Request::Boundary { size, start } => {
+                let (proof, mut operations) = $log
+                    .historical_proof(size, start, NonZeroU64::MIN, inactive_peaks)
+                    .await?;
+                let op = operations
+                    .pop()
+                    .ok_or(crate::merkle::Error::RangeOutOfBounds(start))?;
+                let pinned_nodes = $log.pinned_nodes_at(start).await?;
+                Response::Boundary {
+                    proof,
+                    op,
+                    pinned_nodes,
+                }
+            }
+        };
+        Ok((response, None))
+    }};
+}
+
 impl<F, E, C, H, S> Source for authenticated::Journal<F, E, C, H, S>
 where
     F: Family,
@@ -556,39 +596,36 @@ where
         ),
     )]
     async fn serve(&self, request: Request<F>) -> source::Result<Self> {
-        // Reject before the floor lookup so the error carries the requested size and the
-        // floor read never touches out-of-range locations.
-        if request.size() > self.size() {
-            return Err(crate::merkle::Error::RangeOutOfBounds(request.size()).into());
-        }
-        let inactive_peaks = qmdb::inactive_peaks_at::<F, _>(self, request.size()).await?;
-        let response = match request {
-            Request::Operations {
-                size,
-                start,
-                max_ops,
-            } => {
-                let (proof, operations) = self
-                    .historical_proof(size, start, max_ops, inactive_peaks)
-                    .await?;
-                Response::Operations { proof, operations }
-            }
-            Request::Boundary { size, start } => {
-                let (proof, mut operations) = self
-                    .historical_proof(size, start, NonZeroU64::MIN, inactive_peaks)
-                    .await?;
-                let op = operations
-                    .pop()
-                    .ok_or(crate::merkle::Error::RangeOutOfBounds(start))?;
-                let pinned_nodes = self.pinned_nodes_at(start).await?;
-                Response::Boundary {
-                    proof,
-                    op,
-                    pinned_nodes,
-                }
-            }
-        };
-        Ok((response, None))
+        serve_log!(self, request)
+    }
+}
+
+/// Serves the journal as it was at capture, exactly as [authenticated::Journal] serves it.
+#[commonware_macros::stability(ALPHA)]
+impl<F, C, H, S> Source for authenticated::Snapshot<F, C, H, S>
+where
+    F: Family,
+    C: Contiguous<Item: EncodeShared + Committable<F>>,
+    H: Hasher,
+    S: Strategy,
+{
+    type Family = F;
+    type Digest = H::Digest;
+    type Op = C::Item;
+    type Error = qmdb::Error<F>;
+
+    #[tracing::instrument(
+        name = "qmdb.sync.serve",
+        level = "info",
+        skip_all,
+        fields(
+            size = *request.size(),
+            start = *request.start(),
+            max_ops = request.max_ops().get(),
+        ),
+    )]
+    async fn serve(&self, request: Request<F>) -> source::Result<Self> {
+        serve_log!(self, request)
     }
 }
 
@@ -621,7 +658,7 @@ pub(crate) mod tests {
         qmdb::any::ordered::fixed::test as ordered_fixed,
         translator::{OneCap, TwoCap},
     };
-    use commonware_codec::{Copying, Decode as _, DecodeExt as _, Encode as _};
+    use commonware_codec::{Copying, Decode as _, DecodeExt as _, Encode};
     use commonware_cryptography::{Sha256, sha256::Digest as ShaDigest};
     use commonware_parallel::Rayon;
     use commonware_runtime::{Runner as _, Spawner as _, Supervisor as _, deterministic};
@@ -642,6 +679,76 @@ pub(crate) mod tests {
     }
 
     fn assert_serves<S: Source>() {}
+
+    /// Requests at the commits of size `earlier` and `latest`, which a snapshot captured at
+    /// `latest` must serve as its database did at capture.
+    pub(crate) fn snapshot_requests<F: Family>(
+        earlier: Location<F>,
+        latest: Location<F>,
+    ) -> Vec<Request<F>> {
+        let start = Location::new(1);
+        [earlier, latest]
+            .into_iter()
+            .flat_map(|size| {
+                [
+                    Request::Operations {
+                        size,
+                        start,
+                        max_ops: NZU64!(4),
+                    },
+                    Request::Boundary { size, start },
+                ]
+            })
+            .collect()
+    }
+
+    /// Serve each of `requests` from `source`, returning the encoded responses.
+    pub(crate) async fn serve_encoded<S: Source<Op: Encode>>(
+        source: &S,
+        requests: &[Request<S::Family>],
+    ) -> Vec<bytes::Bytes> {
+        let mut responses = Vec::new();
+        for request in requests {
+            let (response, _) = source.serve(*request).await.unwrap();
+            responses.push(response.encode());
+        }
+        responses
+    }
+
+    /// Check that `snapshot`, captured at the commit of size `latest`, serves `expected` for
+    /// `requests`, refuses a larger size, and refuses `latest - 1`, which must not be a commit
+    /// boundary.
+    pub(crate) async fn assert_snapshot_serves<F: Family, S>(
+        snapshot: &S,
+        requests: &[Request<F>],
+        expected: &[bytes::Bytes],
+        latest: Location<F>,
+    ) where
+        S: Source<Family = F, Op: Encode, Error = qmdb::Error<F>>,
+    {
+        assert_eq!(serve_encoded(snapshot, requests).await, expected);
+        let start = Location::new(1);
+        assert!(matches!(
+            snapshot
+                .serve(Request::Boundary {
+                    size: latest + 1,
+                    start
+                })
+                .await,
+            Err(qmdb::Error::Merkle(crate::merkle::Error::RangeOutOfBounds(
+                _
+            )))
+        ));
+        assert!(matches!(
+            snapshot
+                .serve(Request::Boundary {
+                    size: latest - 1,
+                    start
+                })
+                .await,
+            Err(qmdb::Error::NotCommitBoundary(_))
+        ));
+    }
 
     /// A source that offers a fixed response sequence for one request.
     #[derive(Clone)]

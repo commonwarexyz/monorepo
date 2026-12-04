@@ -10,6 +10,10 @@ permissions:
 jobs:
   All:
     runs-on: ubuntu-latest
+    # Verify each package in the view consumers build. RUSTFLAGS replaces the rustflags in
+    # .cargo/config.toml, which would otherwise let a package that depends on WIP code pass.
+    env:
+      RUSTFLAGS: --cfg commonware_stability_ALPHA
     steps:
     - name: Checkout repository
       uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
@@ -169,31 +173,6 @@ jobs:
         CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
     - name: Publish glue
       run: cargo publish --manifest-path glue/Cargo.toml
-      continue-on-error: true
-      env:
-        CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-    - name: Publish chat
-      run: cargo publish --manifest-path examples/chat/Cargo.toml
-      continue-on-error: true
-      env:
-        CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-    - name: Publish log
-      run: cargo publish --manifest-path examples/log/Cargo.toml
-      continue-on-error: true
-      env:
-        CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-    - name: Publish dkg
-      run: cargo publish --manifest-path examples/dkg/Cargo.toml
-      continue-on-error: true
-      env:
-        CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-    - name: Publish bridge
-      run: cargo publish --manifest-path examples/bridge/Cargo.toml
-      continue-on-error: true
-      env:
-        CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-    - name: Publish estimator
-      run: cargo publish --manifest-path examples/estimator/Cargo.toml
       continue-on-error: true
       env:
         CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}

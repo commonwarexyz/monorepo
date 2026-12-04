@@ -319,10 +319,8 @@ where
         candidates.sort_unstable_by_key(|&(_, pos)| pos);
 
         let same_pos = |a: &(usize, u64), b: &(usize, u64)| a.1 == b.1;
-        let positions: Vec<u64> = candidates
-            .chunk_by(same_pos)
-            .map(|group| group[0].1)
-            .collect();
+        let mut positions: Vec<u64> = Vec::with_capacity(candidates.len());
+        positions.extend(candidates.chunk_by(same_pos).map(|group| group[0].1));
 
         let ops = self.journal.read_many(&positions).await?;
         assert_eq!(
@@ -587,15 +585,15 @@ where
 
         // Journal writes and index inserts are independent until batch publication.
         let apply_index = async {
-            for (key, entry) in batch.diff.iter() {
-                self.index.insert(key.as_ref(), *entry.loc);
+            for (key, loc) in batch.diff.iter() {
+                self.index.insert(key.as_ref(), **loc);
             }
             for (i, ancestor_diff) in batch.ancestor_diffs.iter().enumerate() {
                 if batch.bounds.ancestors[i].size <= db_size {
                     continue;
                 }
-                for (key, entry) in ancestor_diff.iter() {
-                    self.index.insert(key.as_ref(), *entry.loc);
+                for (key, loc) in ancestor_diff.iter() {
+                    self.index.insert(key.as_ref(), **loc);
                 }
             }
         };
@@ -633,5 +631,44 @@ where
 
     async fn serve(&self, request: crate::qmdb::sync::Request<F>) -> source::Result<Self> {
         self.journal.serve(request).await
+    }
+}
+
+#[commonware_macros::stability(ALPHA)]
+impl<F, E, K, V, C, H, T, S> Db<F, E, K, V, C, H, T, S>
+where
+    F: Family,
+    E: Context,
+    K: Key,
+    V: ValueEncoding,
+    C: Mutable<Item = Operation<F, K, V>>
+        + crate::journal::contiguous::Snapshottable<Item = Operation<F, K, V>>,
+    C::Item: EncodeShared,
+    H: Hasher,
+    T: Translator,
+    S: Strategy,
+{
+    /// Capture an owned immutable snapshot of the database's operations log, with bounds
+    /// frozen at capture. The snapshot includes applied-but-uncommitted operations.
+    ///
+    /// Capture behaves as
+    /// [`authenticated::Journal::snapshot`](crate::journal::authenticated::Journal::snapshot)
+    /// describes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the capture fails, which consumes the database.
+    pub async fn snapshot(
+        mut self,
+    ) -> Result<
+        (
+            Self,
+            crate::journal::authenticated::Snapshot<F, C::Reader, H, S>,
+        ),
+        Error<F>,
+    > {
+        let log;
+        (self.journal, log) = self.journal.snapshot().await?;
+        Ok((self, log))
     }
 }

@@ -246,6 +246,18 @@ pub trait Read: Sized {
     #[doc(hidden)]
     #[inline]
     fn read_vec(buf: &mut impl Buf, len: usize, cfg: &Self::Cfg) -> Result<Vec<Self>, Error> {
+        // `len` counts elements and may be chosen by the input. `remaining` counts bytes.
+        // Elements of at least one byte cannot outnumber the bytes left, so the cap keeps the
+        // full reservation for a decodable payload and bounds it for a truncated one. With
+        // 32-byte elements:
+        //
+        //   len        remaining  decodable  reserved
+        //   3          96         3          3
+        //   1_000_000  96         3          96
+        //
+        // The cap assumes one byte per element, so it still over-reserves by up to a factor of
+        // the element's encoded size. A type that knows its size can override this hook and
+        // check the whole payload before allocating, as `read_fixed_vec` does.
         let mut values = Vec::with_capacity(len.min(buf.remaining()));
         for _ in 0..len {
             values.push(Self::read_cfg(buf, cfg)?);

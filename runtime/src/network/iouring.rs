@@ -20,7 +20,7 @@
 //! ## Linux Only
 //!
 //! This implementation is only available on Linux systems that support io_uring.
-//! It targets Linux kernel 7.0 or newer. See [crate::iouring] for details.
+//! It requires Linux kernel 7.0 or newer. See [crate::iouring] for details.
 
 use crate::{
     Buf, Error, IoBufMut, IoBufs,
@@ -625,10 +625,7 @@ mod tests {
 
     #[test]
     fn test_cancel_accept_before_service_preserves_next_connection() {
-        iouring::Runner::new(
-            iouring::Config::default().with_ring_config(iouring::RingConfig { size: 1 }),
-        )
-        .start(|_| async {
+        iouring::Runner::new(iouring::Config::default().with_ring_size(1)).start(|_| async {
             let network = Network::new(Config::default());
             let mut listener = network.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
             let address = listener.local_addr().unwrap();
@@ -702,12 +699,11 @@ mod tests {
     #[test_group("slow")]
     #[test]
     fn test_stress_trait() {
-        iouring::Runner::new(
-            iouring::Config::default().with_ring_config(iouring::RingConfig { size: 256 }),
-        )
-        .start(|context| async move {
-            tests::stress_test_network_trait(context, || Network::new(Config::default())).await;
-        });
+        iouring::Runner::new(iouring::Config::default().with_ring_size(256)).start(
+            |context| async move {
+                tests::stress_test_network_trait(context, || Network::new(Config::default())).await;
+            },
+        );
     }
 
     #[test]
