@@ -219,7 +219,7 @@ where
         }
         let floor = self.floor(&*db);
         if let Some(parent) = self.parent.as_ref()
-            && let Some(value) = parent.read_value(key, db.bounds().end, floor, &mut None)
+            && let Some(value) = parent.read_value(key, db.bounds().end, floor)
         {
             return Ok(Some(value.clone()));
         }
@@ -267,7 +267,7 @@ where
 
             // Check the parent's retained operation chunks.
             if let Some(parent) = self.parent.as_ref()
-                && let Some(value) = parent.read_value(key, db_size, floor, &mut min_end)
+                && let Some(value) = parent.read_value_bounded(key, db_size, floor, &mut min_end)
             {
                 results.push(Some(value.clone()));
                 continue;
@@ -519,14 +519,51 @@ where
         min_end.max(*floor)
     }
 
-    /// The value set for `key`, at or above `floor`, in the operation chunks a read consults
-    /// before a compatible database at `db_size`: this batch's own, then each ancestor's that ends
-    /// above [`Self::read_min_end`], newest first.
+    /// The operation chunks a read consults before a compatible database at `db_size`, newest
+    /// first: this batch's own, then each ancestor's that ends above [`Self::read_min_end`].
     ///
-    /// This batch's own chunk is searched before the ancestors are walked to find that bound, so a
-    /// key this batch sets costs no walk. `min_end` holds the bound once a read has computed it,
-    /// so reads that share it with the same `db_size` and `floor` walk at most once.
-    fn read_value(
+    /// The ancestors are walked only down to the chunk yielded last, so a read that stops at its
+    /// first match walks no further.
+    pub(super) fn read_chunks(
+        &self,
+        db_size: Location<F>,
+        floor: Location<F>,
+    ) -> impl Iterator<Item = (u64, &[Operation<F, K, V>])> {
+        let lowest_end = (*self.bounds.db.size).max(*floor);
+        let mut reachable = iter::once_with(|| self.ancestors()).flatten();
+        let mut states = self.bounds.ancestors.iter().peekable();
+        let mut chunks = self.chunks();
+        let own = chunks.next();
+        own.into_iter()
+            .chain(chunks.take_while(move |(base, items)| {
+                let end = base + Widen::widen(items.len());
+                if end <= lowest_end {
+                    return false;
+                }
+
+                // The walk ends at the first ancestor that is both unreachable and applied, as in
+                // [`Self::read_min_end`]. Ancestors that end below this chunk are left for the next.
+                while let Some(state) = states.next_if(|state| *state.size >= end) {
+                    if reachable.next().is_none() && state.size <= db_size {
+                        return false;
+                    }
+                }
+                true
+            }))
+    }
+
+    /// The value set for `key`, at or above `floor`, in the chunks [`Self::read_chunks`] yields.
+    fn read_value(&self, key: &K, db_size: Location<F>, floor: Location<F>) -> Option<&V::Value> {
+        self.read_chunks(db_size, floor)
+            .find_map(|(base, items)| lookup_active(base, items, key, floor))
+    }
+
+    /// Like [`Self::read_value`], for reads that share `db_size` and `floor`.
+    ///
+    /// This batch's own chunk is searched before the ancestors are walked to find
+    /// [`Self::read_min_end`], so a key this batch sets costs no walk. `min_end` holds that bound
+    /// once a read has computed it, so the reads that share it walk at most once.
+    fn read_value_bounded(
         &self,
         key: &K,
         db_size: Location<F>,
@@ -580,7 +617,7 @@ where
     {
         let db = self.bounds.compatible(db, db.commitment())?;
         let floor = self.bounds.inactivity_floor;
-        if let Some(value) = self.read_value(key, db.bounds().end, floor, &mut None) {
+        if let Some(value) = self.read_value(key, db.bounds().end, floor) {
             return Ok(Some(value.clone()));
         }
         db.get_from(key, floor).await
@@ -619,7 +656,7 @@ where
 
         for (i, key) in keys.iter().enumerate() {
             let key = key.borrow();
-            if let Some(value) = self.read_value(key, db_size, floor, &mut min_end) {
+            if let Some(value) = self.read_value_bounded(key, db_size, floor, &mut min_end) {
                 results.push(Some(value.clone()));
                 continue;
             }
