@@ -932,7 +932,7 @@ where
             Message::HintFinalized {
                 height, targets, ..
             } => {
-                // Skip if finalization is already available locally.
+                // Skip if the finalizations archive already holds this height.
                 if self.has_finalization_by_height(height).await {
                     return self;
                 }
