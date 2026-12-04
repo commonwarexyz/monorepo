@@ -80,7 +80,6 @@
 //! no stale wait stays queued at the word's address once the word can be freed.
 
 use super::{
-    deadlines::Deadlines,
     deferred::Deferred,
     park::{Parker, Unparker},
     request::{Request, RequestOutput},
@@ -94,6 +93,7 @@ use super::{
 use crate::Error;
 use commonware_utils::{channel::oneshot, sync::OwnedAsyncMutexGuard};
 use control::Control;
+use deadlines::Deadlines;
 use futures::{Stream, future::BoxFuture, stream::FuturesUnordered};
 use std::{
     collections::VecDeque,
@@ -106,6 +106,7 @@ use std::{
 use tracing::warn;
 
 mod control;
+mod deadlines;
 
 // Slot indices become deadline wheel keys, so the index Waiters never
 // allocates must be the wheel's null link.
@@ -1091,7 +1092,7 @@ pub mod tests {
     use crate::{
         Clock as _, IoBuf, IoBufMut, IoBufs, Runner as _,
         iouring::{
-            deadlines::RESOLUTION,
+            driver::deadlines::RESOLUTION,
             mailbox::Mailbox,
             park::tests::{handles, unpark_when_armed, wait_until_armed, wake},
             request::{
