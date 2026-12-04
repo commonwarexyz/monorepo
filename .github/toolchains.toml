@@ -7,4 +7,4 @@ profile = "minimal"
 [tools]
 nightly = "nightly-2026-11-26"
 clippy = "1.100.0"
-rustfmt = "nightly-2026-11-12"
+rustfmt = "nightly-2026-11-26"
