@@ -494,7 +494,7 @@ impl TestRegion {
                 prefault: false,
             })
         };
-        region.commit_pinned();
+        region.commit_pinned(|_| {});
         region
     }
 }

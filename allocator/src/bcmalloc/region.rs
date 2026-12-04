@@ -147,7 +147,8 @@ pub struct Stats {
     /// How much of it is in chunks that may hold pages: those in use, and those that were freed
     /// and not given back since. The pin is measured against this. It is an upper bound on the
     /// pages of chunks that were handed out, and does not count pages that come before a chunk
-    /// is used, as in a transparent huge page, in locked memory or in a region backed up front.
+    /// is used, as in a transparent huge page, in locked memory, in a prefaulted pin or in a
+    /// region backed up front.
     pub resident: usize,
 }
 
@@ -611,11 +612,11 @@ impl<'a> Region<'a> {
     /// rounded down to whole bitmap words, because the workload decides which of them it uses:
     /// a part belongs to a NUMA node and a zone, single chunks come from its low end and runs
     /// from its high end. A share that the operating system refuses is committed as it is
-    /// needed.
-    pub(crate) fn commit_pinned(&self) {
+    /// needed. The bitmap words of each share that is committed are handed to `committed`.
+    pub(crate) fn commit_pinned(&self, committed: impl FnMut(Range<usize>)) {
         let words = self.floor.saturating_sub(WORD) / WORD;
         self.chunks
-            .commit_ends(words / (2 * self.nodes * self.zones));
+            .commit_ends(words / (2 * self.nodes * self.zones), committed);
     }
 
     /// Claims a free heap, or returns `None` if every one is in use, or if the operating system
@@ -904,10 +905,10 @@ impl<'a> Region<'a> {
     /// what it holds above the pin.
     ///
     /// Heaps that are in use are skipped, and a thread trims its own slabs with [`Heap::flush`].
-    /// Only chunks that were used since their pages last went back hold pages, so only those are
-    /// given back, and in the zone of transparent huge pages only whole huge pages. A purge pass
-    /// that runs longer than the trim waits for it can leave the chunks that the trim freed for
-    /// the next pass.
+    /// Only chunks that were used since their pages last went back are given back, and in the zone
+    /// of transparent huge pages only whole huge pages. Pages of a prefaulted pin that no
+    /// allocation used go back only with such a huge page. A purge pass that runs longer than the
+    /// trim waits for it can leave the chunks that the trim freed for the next pass.
     pub fn trim(&self) {
         let heaps = self.used_heaps();
         // Flushing one heap can send blocks to another that was flushed before it, so a few more
@@ -1796,7 +1797,8 @@ impl Mapping {
 
     /// Reserves a region as described by `config`, with `spares` more heap slots that
     /// [`Region::heap`] never hands out, for threads without a heap of their own to borrow. This
-    /// touches only the header. The region is ready once [`back`](Self::back) has returned.
+    /// touches only the header, and the pin if the configuration prefaults it. The region is
+    /// ready once [`back`](Self::back) has returned.
     pub(crate) fn reserve(config: &Config, spares: usize) -> Result<Self, Error> {
         let mut capacity = match config.capacity_mode() {
             Capacity::Fixed(bytes) => {
@@ -1874,30 +1876,31 @@ impl Mapping {
                 return Err((Error::OutOfMemory, 0));
             }
         }
+        // One table for each array that has an entry, or 64 of them, for every bitmap word, in the
+        // order in which a step commits them: the metadata, and the chunks last.
+        let each = Chunks::words_for(chunks) * mem::size_of::<AtomicU64>();
+        let table = |offset: usize, stride: usize, len: usize| Table {
+            base: at(offset),
+            stride,
+            len,
+        };
+        let word = mem::size_of::<AtomicU64>();
+        let tables = [
+            table(geometry.words, word, each),
+            table(geometry.words + each, word, each),
+            table(geometry.words + 2 * each, word, each),
+            table(geometry.words + 3 * each, word, each),
+            table(geometry.map, WORD * word, chunks * word),
+            table(
+                geometry.slabs,
+                WORD * mem::size_of::<Slab>(),
+                chunks * mem::size_of::<Slab>(),
+            ),
+            table(geometry.data, WORD * CHUNK_SIZE, chunks * CHUNK_SIZE),
+        ];
         let backing = if steps {
-            // One table for each array that has an entry, or 64 of them, for every bitmap word,
-            // in the order in which a step commits them: the metadata, and the chunks last.
-            let each = Chunks::words_for(chunks) * mem::size_of::<AtomicU64>();
-            let table = |offset: usize, stride: usize, len: usize| Table {
-                base: at(offset),
-                stride,
-                len,
-            };
-            let word = mem::size_of::<AtomicU64>();
             Backing::Stepped {
-                tables: [
-                    table(geometry.words, word, each),
-                    table(geometry.words + each, word, each),
-                    table(geometry.words + 2 * each, word, each),
-                    table(geometry.words + 3 * each, word, each),
-                    table(geometry.map, WORD * word, chunks * word),
-                    table(
-                        geometry.slabs,
-                        WORD * mem::size_of::<Slab>(),
-                        chunks * mem::size_of::<Slab>(),
-                    ),
-                    table(geometry.data, WORD * CHUNK_SIZE, chunks * CHUNK_SIZE),
-                ],
+                tables,
                 page,
                 eager: AtomicBool::new(false),
                 counted: sys::counts_commit(),
@@ -1938,9 +1941,20 @@ impl Mapping {
         }
 
         mapping.advise(config, &geometry, page);
-        // After the advice, so that pages a commit brings with it, as it does for a program that
-        // locked its memory, come from the node and in the size that their part asks for.
-        mapping.region().commit_pinned();
+        // After the advice, so that pages a commit or a prefault brings with it come in the size
+        // that it asks for, and the chunks from the node of their part. A commit brings them for
+        // a program that locked its memory.
+        let prefault = config.prefaults_pin();
+        mapping.region().commit_pinned(|words| {
+            if prefault {
+                for table in &tables {
+                    let (from, len) = table.pages(&words, page);
+                    // SAFETY: the pages lie in the reservation and are accessible, because the
+                    // words are committed, and no other thread has the region yet.
+                    unsafe { sys::populate(NonNull::new_unchecked(from), len) };
+                }
+            }
+        });
         Ok(mapping)
     }
 
@@ -2915,12 +2929,23 @@ mod tests {
 
     #[test]
     fn only_a_capacity_that_the_allocator_picks_has_a_pin_and_it_is_no_more_than_the_region() {
-        assert_eq!(Capacity::default(), Capacity::Auto { pinned: 0 });
+        assert_eq!(
+            Capacity::default(),
+            Capacity::Auto {
+                pinned: 0,
+                prefault: false
+            }
+        );
         assert_eq!(Config::new().capacity_mode(), Capacity::default());
         assert_eq!(Config::new().pinned(), 0);
-        let pinned = Config::new().capacity(Capacity::Auto { pinned: MIB });
-        assert_eq!(pinned.pinned(), MIB);
+        assert!(!Config::new().prefaults_pin());
+        let pinned = Config::new().capacity(Capacity::Auto {
+            pinned: MIB,
+            prefault: true,
+        });
+        assert_eq!((pinned.pinned(), pinned.prefaults_pin()), (MIB, true));
         assert_eq!(config(MIB).pinned(), 0, "a fixed capacity has no pin");
+        assert!(!config(MIB).prefaults_pin());
         let test = crate::bcmalloc::testing::TestRegion::new(64, 1).with_pinned(65);
         assert_eq!(test.region().stats().pinned, 64 << CHUNK_SHIFT);
     }
@@ -2930,6 +2955,7 @@ mod tests {
         // A little more than four bitmap words.
         let capacity = Capacity::Auto {
             pinned: 16 * MIB + 1,
+            prefault: false,
         };
         // One node, so that every end of the region gets a whole word of the pin.
         let config = Config::new().capacity(capacity).max_heaps(4).numa(false);
@@ -2954,6 +2980,80 @@ mod tests {
             region.stats().resident >= 3 * MIB,
             "the region gave back memory below its pin"
         );
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", not(miri)))]
+    fn a_mapping_backs_the_shares_of_its_pin_before_their_first_use_only_if_it_prefaults() {
+        let page = sys::page_size();
+        for (stepped, prefault) in [(true, false), (true, true), (false, false), (false, true)] {
+            // A little more than four bitmap words, and one node, so that every end of the
+            // region gets a whole word of the pin.
+            let capacity = Capacity::Auto {
+                pinned: 16 * MIB + 1,
+                prefault,
+            };
+            let config = Config::new()
+                .capacity(capacity)
+                .max_heaps(4)
+                .numa(false)
+                .stepped(stepped);
+            let mapping = Mapping::new(&config).unwrap();
+            let region = mapping.region();
+            let share = 4 / (2 * region.nodes * region.zones);
+            assert!(share > 0);
+            for part in 0..region.nodes * region.zones {
+                let home = region.home(part);
+                for word in [home.start, home.end - share] {
+                    let first = word * WORD;
+                    let chunks = (share * WORD).min(region.chunks.len() - first);
+                    // The pages of a table at `table` that hold its bytes `from..to`.
+                    let pages = |table: usize, from: usize, to: usize| {
+                        let start = (table + from) / page * page;
+                        (region.base.with_addr(start), table + to - start)
+                    };
+                    let (slab, entry) = (mem::size_of::<Slab>(), mem::size_of::<AtomicU64>());
+                    let bitmap = region.chunks.storage().addr();
+                    let array = Chunks::words_for(region.chunks.len()) * entry;
+                    let mut ranges = std::vec![
+                        (region.chunk_ptr(first), chunks << CHUNK_SHIFT),
+                        pages(region.slabs.addr(), first * slab, (first + chunks) * slab),
+                        pages(region.map.addr(), first * entry, (first + chunks) * entry),
+                    ];
+                    ranges.extend(
+                        (0..4).map(|a| {
+                            pages(bitmap + a * array, word * entry, (word + share) * entry)
+                        }),
+                    );
+                    // Without a prefault only the chunks are sure to have no pages: where the
+                    // system hands out huge pages unasked, the huge page of the header can
+                    // cover the first entries of the metadata.
+                    let checked = if prefault { ranges.len() } else { 1 };
+                    for (table, &(at, len)) in ranges[..checked].iter().enumerate() {
+                        assert_eq!(
+                            resident(at, len),
+                            prefault,
+                            "stepped {stepped}: table {table} of word {word}"
+                        );
+                    }
+                }
+            }
+            assert_eq!(
+                region.stats().resident,
+                0,
+                "chunks that were never used are not counted"
+            );
+            let heap = region.heap().unwrap();
+            let layout = Layout::from_size_align(3 * MIB, 16).unwrap();
+            let block = heap.alloc_zeroed(layout).unwrap();
+            // SAFETY: the block holds 3 MiB, and is live with this layout until it is freed once.
+            unsafe {
+                let bytes = slice::from_raw_parts_mut(block.as_ptr(), 3 * MIB);
+                assert!(bytes.iter().all(|&byte| byte == 0), "a zeroed block is not");
+                bytes.fill(0xAA);
+                heap.dealloc(block, layout);
+            }
+        }
     }
 
     #[test]

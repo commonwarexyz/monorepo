@@ -106,6 +106,18 @@ pub(crate) struct Table {
     pub(crate) len: usize,
 }
 
+impl Table {
+    /// The pages that hold the entries of the bitmap words in `words`, which other entries may
+    /// share, as their first page and their length in bytes. These are the pages that a
+    /// [`Backing`] commits for the words.
+    pub(crate) fn pages(&self, words: &Range<usize>, page: usize) -> (*mut u8, usize) {
+        let base = self.base.addr();
+        let from = (base + (words.start * self.stride).min(self.len)) / page * page;
+        let to = (base + (words.end * self.stride).min(self.len)).next_multiple_of(page);
+        (self.base.with_addr(from), to - from)
+    }
+}
+
 /// How the memory behind a range of bitmap words becomes accessible.
 #[derive(Debug)]
 pub(crate) enum Backing {
@@ -145,13 +157,10 @@ impl Backing {
         match self {
             Self::Ready => true,
             Self::Stepped { tables, page, .. } => tables.iter().all(|table| {
-                // The pages that hold the entries of the words, which other entries may share.
-                let base = table.base.addr();
-                let from = (base + (words.start * table.stride).min(table.len)) / page * page;
-                let to = (base + (words.end * table.stride).min(table.len)).next_multiple_of(*page);
+                let (from, len) = table.pages(words, *page);
                 // SAFETY: the tables lie in one reservation, which also holds the pages that
                 // rounding outward adds, and committing changes no contents.
-                unsafe { crate::bcmalloc::sys::commit(table.base.with_addr(from), to - from) }
+                unsafe { crate::bcmalloc::sys::commit(from, len) }
             }),
             #[cfg(any(test, feature = "fuzz"))]
             Self::Recorded(_) => self.recorder().is_some_and(|record| record.commit(words)),
