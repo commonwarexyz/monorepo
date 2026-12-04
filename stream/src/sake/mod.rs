@@ -15,10 +15,10 @@
 //! `Syn` before sending `SynAck`. The dialer returns its transcript after sending `Ack`. The
 //! listener returns the admitted name and its transcript only after verifying `Ack`.
 //!
-//! Verifying `Syn` proves that the dialer holds a key registered for the name it claims under
-//! [Version::V1], which commits both keys before every signature. [Version::V0] signs `Syn`
-//! before committing the dialer's key, so it proves this only if the signature scheme never lets
-//! a signature verify under a public key other than the signer's. With a scheme that admits such
+//! [Version::V1] commits both keys before every signature, so verifying `Syn` proves that the
+//! dialer holds a key registered for the name it claims. [Version::V0] signs `Syn` before
+//! committing the dialer's key, so it proves this only if the signature scheme never lets a
+//! signature verify under a public key other than the signer's. With a scheme that admits such
 //! key substitution, like ECDSA, a dialer can complete a V0 handshake under a public key other
 //! than its own, provided the bouncer returns a suite with that key.
 //!

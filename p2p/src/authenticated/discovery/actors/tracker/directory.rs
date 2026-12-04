@@ -87,7 +87,7 @@ pub struct Directory<E: Rng + Clock + RuntimeMetrics, C: PublicKey, S> {
     /// The releaser for the tracker actor.
     releaser: Releaser<C>,
 
-    /// Number of reservations granted, which identifies the next one.
+    /// Number of reservations granted. Used as the next reservation ID.
     reservations: u64,
 
     /// The metrics for the records.
@@ -169,8 +169,8 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Named<C>> Direc
         true
     }
 
-    /// Returns whether the connection of a peer and its replacement must be closed: the peer is
-    /// blocked or no longer tracked, or the connection is stale.
+    /// Returns whether the peer's session and replacement must be closed because the peer is
+    /// blocked or not tracked, or because the connection is stale.
     pub fn teardown(&self, peer: &C) -> (bool, bool) {
         if self.is_blocked(peer) {
             return (true, true);
@@ -385,7 +385,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Named<C>> Direc
     ///
     /// Returns `Some` on success, `None` otherwise.
     pub fn listen(&mut self, peer: &C, suite: S) -> Option<Reservation<C>> {
-        // Re-check the suite when reserving: the handshake's earlier acceptability check may be
+        // Re-check the suite when reserving. The handshake's earlier acceptability check may be
         // stale if the suite was evicted.
         if !self.acceptable(peer).contains(&suite) {
             return None;
@@ -740,7 +740,7 @@ mod tests {
             directory
                 .track(0, TrackedPeers::from(set_0).into())
                 .unwrap();
-            let reservation = directory.listen(&peer_1, ()).expect("peer should reserve");
+            let reservation = directory.listen(&peer_1, ()).expect("peer must reserve");
             directory.connect(&peer_1, false);
 
             let set_1: OrderedSet<_> = [peer_2.clone()].into_iter().try_collect().unwrap();
@@ -1199,7 +1199,7 @@ mod tests {
                 .track(0, TrackedPeers::from(peer_set).into())
                 .unwrap();
 
-            let _reservation = directory.listen(&pk_1, ()).expect("peer should reserve");
+            let _reservation = directory.listen(&pk_1, ()).expect("peer must reserve");
             let connected_at: i64 = context.current().epoch_millis().try_into().unwrap();
             directory.connect(&pk_1, false);
 

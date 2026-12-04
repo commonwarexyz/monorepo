@@ -36,9 +36,9 @@ impl<S: Clone + Debug + PartialEq + Send + Sync + 'static> Suite for S {}
 
 /// A [Suite] that follows from a peer's name, so a peer set may register the peer without one.
 ///
-/// `track` registers this suite for every peer, and `discovery` uses it for a bootstrapper
-/// that no tracked peer set names. A suite that needs more than the name, such as a key the
-/// name does not contain, does not implement this. Its peers are registered with `track_suites`.
+/// `track` registers this suite for every peer, and `discovery` uses it for a bootstrapper that no
+/// tracked peer set names. A suite that needs more than the name, such as a key the name does not
+/// contain, does not implement this. Its peers are registered with `track_suites`.
 pub trait Named<N>: Suite {
     /// Returns the suite of the peer named `name`.
     fn named(name: &N) -> Self;
