@@ -193,11 +193,11 @@ where
 }
 
 impl<S: Signer, K: Kem, N: Array> crate::Handshake for Sake<S, K, N> {
-    type PublicKey = N;
+    type Name = N;
     type Suite = Suite<S::PublicKey>;
     type Error = Error;
 
-    fn public_key(&self) -> Self::PublicKey {
+    fn name(&self) -> Self::Name {
         self.name.clone()
     }
 
@@ -263,8 +263,8 @@ impl<S: Signer, K: Kem, N: Array> crate::Handshake for Sake<S, K, N> {
         //
         // Read the clock only after the Syn arrives, so the acceptance window and the SynAck
         // timestamp reflect when the Syn is checked.
-        let max_size =
-            u32::try_from(Syn::<S::Signature, K>::SIZE).expect("handshake frame should fit in u32");
+        let max_size = u32::try_from(Syn::<S::Signature, K>::SIZE)
+            .expect("handshake frame size must fit in u32");
         let syn = recv_frame(stream, max_size).await?.coalesce();
         let mut tried = Vec::new();
         let mut started = None;
@@ -1171,10 +1171,10 @@ mod test {
         Ok(())
     }
 
-    /// Checks that the listener bounds the unauthenticated peer-key frame by the public key size
+    /// Checks that the listener bounds the unauthenticated name frame by the size of a name
     /// instead of `max_message_size`.
     #[test]
-    fn test_listen_rejects_oversized_fixed_size_peer_key_frame() {
+    fn test_listen_rejects_oversized_fixed_size_name_frame() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let dialer_signer = PrivateKey::from_seed(42);
@@ -1185,7 +1185,7 @@ mod test {
             let (listener_sink, _dialer_stream) = mocks::Channel::init();
 
             // Even with a large application limit, the listener should bound the
-            // unauthenticated peer-key frame to the fixed public-key size.
+            // unauthenticated name frame to the fixed size of a name.
             let listener_handshake =
                 upgrader(listener_signer, sake::Version::V1, cups::Version::V1);
             let max_message_size = 1024 * 1024;
@@ -1252,7 +1252,7 @@ mod test {
             let listener_context = listener_handshake.handshake.clone().context(
                 &context,
                 NAMESPACE,
-                dialer_handshake.public_key(),
+                dialer_handshake.name(),
                 sake::Version::V1,
             );
             let (_, syn) = dial_start(context.child("dialer"), dialer_context);
