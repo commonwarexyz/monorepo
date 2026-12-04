@@ -236,7 +236,9 @@ impl<'a> Owned<'a> {
     /// `block` must be a block of this slab that is in use and that nobody will use again.
     pub(crate) unsafe fn push(self, block: *mut Block) {
         let slab = self.0;
-        let index = self.class().index_of(block.addr() - slab.start.get().addr());
+        let index = self
+            .class()
+            .index_of(block.addr() - slab.start.get().addr());
         let word = index / 64;
         let mask = 1_u64 << (index % 64);
         let bits = &slab.bits[word];
@@ -395,8 +397,6 @@ impl<'a> Owned<'a> {
     }
 }
 
-
-
 #[cfg(all(test, not(feature = "loom")))]
 #[commonware_macros::test_group("miri")]
 mod tests {
@@ -480,7 +480,8 @@ mod tests {
             let picks: Vec<usize> = (0..ours.len()).rev().step_by(3).collect();
             for outsider in [ours[0].wrapping_add(span), ours[0].wrapping_sub(size)] {
                 // A block of another slab ends the run, whatever comes after it.
-                let mut rest: Vec<*mut Block> = picks[1..].iter().map(|&i| ours[i].cast()).collect();
+                let mut rest: Vec<*mut Block> =
+                    picks[1..].iter().map(|&i| ours[i].cast()).collect();
                 rest.extend([outsider.cast(), ours[picks[0]].cast()]);
                 // SAFETY: the blocks are in use and given back once.
                 let extra = unsafe {
@@ -497,9 +498,16 @@ mod tests {
                 // Both slabs hand the same blocks out again.
                 let (back, expected) = (run.take(usize::MAX), single.take(usize::MAX));
                 let offsets = |blocks: &[*mut u8], start: *mut u8| -> Vec<usize> {
-                    blocks.iter().map(|block| block.addr() - start.addr()).collect()
+                    blocks
+                        .iter()
+                        .map(|block| block.addr() - start.addr())
+                        .collect()
                 };
-                assert_eq!(offsets(&back, ours[0]), offsets(&expected, theirs[0]), "{size}");
+                assert_eq!(
+                    offsets(&back, ours[0]),
+                    offsets(&expected, theirs[0]),
+                    "{size}"
+                );
             }
         }
     }
