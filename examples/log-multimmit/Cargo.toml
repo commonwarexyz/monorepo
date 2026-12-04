@@ -2,14 +2,13 @@
 name = "commonware-log-multimmit"
 edition.workspace = true
 rust-version.workspace = true
-publish = true
+publish = false
 version.workspace = true
 license.workspace = true
 description = "Commit to a secret log across concurrent producer chains with Multimmit."
 readme = "README.md"
 homepage.workspace = true
 repository = "https://github.com/commonwarexyz/monorepo/tree/main/examples/log-multimmit"
-documentation = "https://docs.rs/commonware-log-multimmit"
 
 [lints]
 workspace = true
