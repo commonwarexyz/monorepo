@@ -5,3 +5,45 @@ cooldown_minutes = 10080
 enforcement = "strict"
 lockfile_baseline = "ignore"
 cache_dir = "target/cargo-cooldown"
+
+# Temporary exemptions for evm2 1.0.0 (published 2026-12-03, used by examples/evm).
+# Safe to remove after 2026-12-10.
+[[allow.exact]]
+crate = "evm2"
+version = "1.0.0"
+
+[[allow.exact]]
+crate = "evm2-jit"
+version = "1.0.0"
+
+[[allow.exact]]
+crate = "evm2-jit-backend"
+version = "1.0.0"
+
+[[allow.exact]]
+crate = "evm2-jit-build"
+version = "1.0.0"
+
+[[allow.exact]]
+crate = "evm2-jit-builtins"
+version = "1.0.0"
+
+[[allow.exact]]
+crate = "evm2-jit-codegen"
+version = "1.0.0"
+
+[[allow.exact]]
+crate = "evm2-jit-context"
+version = "1.0.0"
+
+[[allow.exact]]
+crate = "evm2-jit-llvm"
+version = "1.0.0"
+
+[[allow.exact]]
+crate = "evm2-jit-runtime"
+version = "1.0.0"
+
+[[allow.exact]]
+crate = "evm2-macros"
+version = "1.0.0"

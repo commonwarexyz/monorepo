@@ -91,8 +91,9 @@ use commonware_formatting::Hex;
 use commonware_math::algebra::Random;
 use commonware_utils::{Array, Span, sequence::FixedBytes, union_unique};
 use core::{
+    cmp::Ordering,
     fmt::{Debug, Display},
-    hash::Hash,
+    hash::{Hash, Hasher as CoreHasher},
     ops::Deref,
 };
 use fn_dsa::{
@@ -153,7 +154,7 @@ mod private {
         type SigningKey: SigningKey + Clone + Send + Sync;
 
         /// fn-dsa verifier for this degree.
-        type VerifyingKey: VerifyingKey;
+        type VerifyingKey: VerifyingKey + Send + Sync;
     }
 }
 
@@ -315,9 +316,46 @@ impl<V: Variant> arbitrary::Arbitrary<'_> for PrivateKey<V> {
 /// The encoding is a header byte that names the degree and the coefficients of `h` packed in
 /// 14 bits each. Decoding rejects another header and any coefficient that is not below the
 /// modulus 12289, so a public key has one encoding.
-#[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct PublicKey<V: Variant> {
     raw: V::PublicKey,
+    /// Pre-decoded fn-dsa verifying key (unpacked NTT `h` and SHAKE256(`pk`)).
+    /// Shared via `Arc` so cloning is O(1) and `verify()` never re-decodes `raw`.
+    verifier: Arc<V::VerifyingKey>,
+}
+
+impl<V: Variant> Clone for PublicKey<V> {
+    fn clone(&self) -> Self {
+        Self {
+            raw: self.raw.clone(),
+            verifier: Arc::clone(&self.verifier),
+        }
+    }
+}
+
+impl<V: Variant> PartialEq for PublicKey<V> {
+    fn eq(&self, other: &Self) -> bool {
+        self.raw == other.raw
+    }
+}
+
+impl<V: Variant> Eq for PublicKey<V> {}
+
+impl<V: Variant> PartialOrd for PublicKey<V> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<V: Variant> Ord for PublicKey<V> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.raw.cmp(&other.raw)
+    }
+}
+
+impl<V: Variant> Hash for PublicKey<V> {
+    fn hash<H: CoreHasher>(&self, state: &mut H) {
+        self.raw.hash(state);
+    }
 }
 
 impl<V: Variant> From<PrivateKey<V>> for PublicKey<V> {
@@ -332,14 +370,24 @@ impl<V: Variant> crate::Verifier for PublicKey<V> {
     type Signature = Signature<V>;
 
     fn verify(&self, namespace: &[u8], msg: &[u8], sig: &Self::Signature) -> bool {
-        let verifier =
-            V::VerifyingKey::decode(self.raw.as_ref()).expect("a public key must be well formed");
-        verifier.verify(
-            sig.raw.as_ref(),
-            &DOMAIN_NONE,
-            &HASH_ID_RAW,
-            &union_unique(namespace, msg),
-        )
+        const STACK_CAP: usize = 256;
+        let ns_len = namespace.len();
+        let total = 1 + ns_len + msg.len();
+        if ns_len < 128 && total <= STACK_CAP {
+            let mut buf = [0u8; STACK_CAP];
+            buf[0] = ns_len as u8;
+            buf[1..1 + ns_len].copy_from_slice(namespace);
+            buf[1 + ns_len..total].copy_from_slice(msg);
+            self.verifier
+                .verify(sig.raw.as_ref(), &DOMAIN_NONE, &HASH_ID_RAW, &buf[..total])
+        } else {
+            self.verifier.verify(
+                sig.raw.as_ref(),
+                &DOMAIN_NONE,
+                &HASH_ID_RAW,
+                &union_unique(namespace, msg),
+            )
+        }
     }
 }
 
@@ -354,10 +402,13 @@ impl<V: Variant> Read for PublicKey<V> {
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         let raw = V::PublicKey::read(buf)?;
-        if V::VerifyingKey::decode(raw.as_ref()).is_none() {
+        let Some(verifier) = V::VerifyingKey::decode(raw.as_ref()) else {
             return Err(CodecError::Invalid("falcon::PublicKey", "malformed"));
-        }
-        Ok(Self { raw })
+        };
+        Ok(Self {
+            raw,
+            verifier: Arc::new(verifier),
+        })
     }
 }
 
