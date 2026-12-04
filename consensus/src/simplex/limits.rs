@@ -25,7 +25,7 @@ mod tests {
     use super::*;
     use crate::{
         simplex::{
-            scheme::{bls12381_multisig, bls12381_threshold, ed25519, ml_dsa, secp256r1},
+            scheme::{bls12381_multisig, bls12381_threshold, ed25519, falcon, ml_dsa, secp256r1},
             types::{
                 Certificate, Finalization, Finalize, Notarization, Notarize, Nullification,
                 Nullify, Proposal, Vote,
@@ -37,6 +37,7 @@ mod tests {
     use commonware_cryptography::{
         bls12381::primitives::variant::{MinPk, MinSig},
         certificate::{Attestation, mocks::Fixture},
+        falcon::Falcon512,
         ml_dsa::MlDsa65,
         sha256::Digest as Sha256Digest,
     };
@@ -156,6 +157,17 @@ mod tests {
     fn widest_encodings_ml_dsa() {
         for participants in PARTICIPANTS {
             check(ml_dsa::fixture::<MlDsa65, _>(
+                &mut test_rng(),
+                NAMESPACE,
+                participants,
+            ));
+        }
+    }
+
+    #[test]
+    fn widest_encodings_falcon() {
+        for participants in PARTICIPANTS {
+            check(falcon::fixture::<Falcon512, _>(
                 &mut test_rng(),
                 NAMESPACE,
                 participants,
