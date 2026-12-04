@@ -108,8 +108,9 @@
 //!
 //! | Option       | Default  | What it does                                                                     |
 //! | ------------ | -------- | -------------------------------------------------------------------------------- |
-//! | `capacity`   | `Auto`   | `Fixed` sets the region's size, a hard limit.                                    |
-//! | `pin`        | 0        | Bytes to keep under `Commit::Lazy` instead of purging back to the OS.            |
+//! | `capacity`     | `Auto`   | `Fixed` is a hard limit on the size.                                             |
+//! | `pin`          | 0        | Bytes to keep under `Commit::Lazy` instead of purging back to the OS.            |
+//! | `prefault_pin` | off      | Back the shares of the pin with pages when the region is created.                |
 //! | `max_heaps`  | 4096     | How many threads get a heap of their own.                                        |
 //! | `commit`     | `Lazy`   | `Populate` backs every page now and `Lock` also pins them in RAM.                |
 //! | `purge`      | `Inline` | `Manual` leaves giving memory back to the program's calls of `maintain`.         |
@@ -173,7 +174,12 @@
 //!   taken, and strict overcommit, a limit on the process's data or memory that the program
 //!   locked ahead counts it from then on. A pin too small for a share at each place makes
 //!   nothing usable early, and a share that the system refuses is made usable in steps, like
-//!   the rest. [`Stats::pinned`] and [`Stats::resident`] tell the pin and the count.
+//!   the rest. With `prefault` the shares are also backed with pages then, with the metadata
+//!   that describes them, on macOS too. They are in the program's memory from the start, and if
+//!   that much is not free, the allocation that creates the region stalls or the system stops
+//!   the process. Pages there that the program never uses are not counted and stay, unless
+//!   they share a huge page with a chunk that goes back. [`Stats::pinned`] and
+//!   [`Stats::resident`] tell the pin and the count.
 //! - A region backed up front with `Commit::Populate` or `Commit::Lock` keeps every page and
 //!   gives nothing back. So does any region once the kernel refuses to take pages back, as it does
 //!   for memory the program has locked, for example with `mlockall`.

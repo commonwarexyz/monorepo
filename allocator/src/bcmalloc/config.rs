@@ -4,7 +4,8 @@
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Commit {
     /// Pages are backed on first use, and pages that stay idle go back to the operating system.
-    /// Start-up is instant and the footprint follows the workload.
+    /// Start-up is instant and the footprint follows the workload. A pin that
+    /// [`Config::prefault_pin`] asks to prefault is backed when the region is created instead.
     #[default]
     Lazy,
     /// Every page of the chunks, of the metadata that describes them and of the heap slots is
@@ -35,11 +36,10 @@ pub enum Capacity {
     Auto,
     /// Exactly this many bytes, rounded down to a multiple of 64 KiB. Allocations fail once it
     /// is used up, and creating the region fails if the system cannot reserve it. This is the
-    /// choice of a program that wants a hard ceiling on its memory, and the only one that can
-    /// be backed up front.
+    /// choice of a program that wants a hard ceiling on its memory, and the only one whose
+    /// whole capacity can be backed up front.
     Fixed(usize),
 }
-
 /// Who gives idle memory back to the operating system.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Purge {
@@ -75,6 +75,7 @@ pub enum Purge {
 pub struct Config {
     capacity: Capacity,
     pinned: usize,
+    prefault_pin: bool,
     max_heaps: usize,
     huge_pages: bool,
     numa: bool,
@@ -94,6 +95,7 @@ impl Config {
         Self {
             capacity: Capacity::Auto,
             pinned: 0,
+            prefault_pin: false,
             max_heaps: 4096,
             huge_pages: cfg!(target_os = "linux"),
             numa: true,
@@ -126,11 +128,24 @@ impl Config {
     /// one NUMA node, so that a program that starts does not wait for those steps. A pin too
     /// small for a share at each place makes nothing usable early. If the system refuses a share,
     /// that memory is made usable as it is needed, like the rest. The allocator does not touch
-    /// it, so its pages come on first use, unless the program has locked its future memory, which
-    /// backs them at once.
+    /// it unless [`prefault_pin`](Self::prefault_pin) asks, so its pages come on first use, or
+    /// at once for a program that has locked its future memory.
     #[must_use]
     pub const fn pin(mut self, bytes: usize) -> Self {
         self.pinned = bytes;
+        self
+    }
+
+    /// Sets whether the shares of the pin are also backed with pages when the region is created,
+    /// with the entries of the bitmap, the chunk map and the slab descriptors that describe them,
+    /// so that neither a first allocation from them nor its bookkeeping waits for a page fault.
+    ///
+    /// Applies under [`Commit::Lazy`] when a pin is set. Where the region is usable from the
+    /// start, as on macOS, the same shares are backed. A share that the system refuses to make
+    /// usable is not. False by default, and it does nothing without a pin.
+    #[must_use]
+    pub const fn prefault_pin(mut self, enabled: bool) -> Self {
+        self.prefault_pin = enabled;
         self
     }
 
@@ -201,6 +216,11 @@ impl Config {
             Commit::Lazy => self.pinned,
             Commit::Populate | Commit::Lock => 0,
         }
+    }
+
+    /// Whether the pin is backed with pages when the region is created.
+    pub(crate) const fn prefaults_pin(&self) -> bool {
+        self.prefault_pin && matches!(self.commit, Commit::Lazy)
     }
 
     pub(crate) const fn wants_huge_pages(&self) -> bool {
