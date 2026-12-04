@@ -247,9 +247,9 @@ struct ReplayState<'a, B: RBlob, V: Codec> {
     pos: u64,
     /// Exclusive end position within this blob.
     end_pos: u64,
-    /// Items in the last batch this state yielded and the bytes they were encoded in, which size
-    /// the next one.
+    /// Items in the last batch this state yielded, used to size the next batch.
     last_items: usize,
+    /// Encoded size in bytes of the last batch this state yielded, or zero before the first.
     last_bytes: u64,
     /// Byte offset of the next frame in this blob.
     offset: u64,
