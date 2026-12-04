@@ -203,8 +203,9 @@ cooldown:
 # Run custom Dylint lints
 #
 # Enables `commonware-utils/analysis`, which a benchmark requires, so that `benchmark_allocator` checks it.
+# Excludes `commonware-evm` because `evm2 1.0.0` requires Rust 1.100+ (`drop_guard`), newer than Dylint's pinned nightly.
 dylint: install-dylint-toolchain
-    cargo {{ dylint_toolchain }} dylint --all --workspace -- --all-targets --features commonware-utils/analysis
+    cargo {{ dylint_toolchain }} dylint --all --workspace -- --all-targets --exclude commonware-evm --features commonware-utils/analysis
 
 # Install the compiler and components pinned for the custom lints (skipped when COMMONWARE_NO_RUSTUP is set)
 install-dylint-toolchain:
