@@ -195,12 +195,12 @@ mod tests {
         mocks, telemetry::metrics::MetricsExt as _,
     };
     use commonware_stream::{
-        SakeCups, Upgrader as _,
+        SakeCups, SakeCupsSuite, Upgrader as _,
         cups::{self, Cups},
         sake::{self, Sake},
         utils::Timeout,
     };
-    use commonware_utils::NZUsize;
+    use commonware_utils::{NZUsize, non_empty_vec};
     use std::{
         num::NonZeroU32,
         sync::{
@@ -290,19 +290,21 @@ mod tests {
             let listener_handle = context.child("listener").spawn({
                 move |ctx| async move {
                     remote_handshake
-                        .listen(
-                            ctx,
-                            STREAM_NAMESPACE,
-                            MAX_MESSAGE_SIZE,
-                            |peer| async move { vec![peer.into()] },
-                            remote_stream,
-                            remote_sink,
-                        )
-                        .await
-                        .map(|(pk, _, sender, receiver)| {
-                            assert_eq!(pk, local_pk_clone);
-                            (sender, receiver)
-                        })
+                            .listen(
+                                ctx,
+                                STREAM_NAMESPACE,
+                                MAX_MESSAGE_SIZE,
+                                |peer| async move {
+                                    Some(non_empty_vec![SakeCupsSuite::self_named(peer)])
+                                },
+                                remote_stream,
+                                remote_sink,
+                            )
+                            .await
+                            .map(|(pk, _, sender, receiver)| {
+                                assert_eq!(pk, local_pk_clone);
+                                (sender, receiver)
+                            })
                 }
             });
 
@@ -312,7 +314,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
-                    remote_pk.clone().into(),
+                    SakeCupsSuite::self_named(remote_pk.clone()),
                     local_stream,
                     local_sink,
                 )
@@ -421,19 +423,21 @@ mod tests {
                 let sends = sends.clone();
                 move |ctx| async move {
                     remote_handshake
-                        .listen(
-                            ctx,
-                            STREAM_NAMESPACE,
-                            MAX_MESSAGE_SIZE,
-                            |peer| async move { vec![peer.into()] },
-                            remote_stream,
-                            CountingSink::new(remote_sink, sends),
-                        )
-                        .await
-                        .map(|(pk, _, sender, receiver)| {
-                            assert_eq!(pk, local_pk_clone);
-                            (sender, receiver)
-                        })
+                            .listen(
+                                ctx,
+                                STREAM_NAMESPACE,
+                                MAX_MESSAGE_SIZE,
+                                |peer| async move {
+                                    Some(non_empty_vec![SakeCupsSuite::self_named(peer)])
+                                },
+                                remote_stream,
+                                CountingSink::new(remote_sink, sends),
+                            )
+                            .await
+                            .map(|(pk, _, sender, receiver)| {
+                                assert_eq!(pk, local_pk_clone);
+                                (sender, receiver)
+                            })
                 }
             });
 
@@ -443,7 +447,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
-                    remote_pk.clone().into(),
+                    SakeCupsSuite::self_named(remote_pk.clone()),
                     local_stream,
                     local_sink,
                 )
@@ -573,16 +577,18 @@ mod tests {
             let listener_handle = context.child("listener").spawn({
                 move |ctx| async move {
                     remote_handshake
-                        .listen(
-                            ctx,
-                            STREAM_NAMESPACE,
-                            MAX_MESSAGE_SIZE,
-                            |peer| async move { vec![peer.into()] },
-                            remote_stream,
-                            remote_sink,
-                        )
-                        .await
-                        .map(|(_, _, sender, receiver)| (sender, receiver))
+                            .listen(
+                                ctx,
+                                STREAM_NAMESPACE,
+                                MAX_MESSAGE_SIZE,
+                                |peer| async move {
+                                    Some(non_empty_vec![SakeCupsSuite::self_named(peer)])
+                                },
+                                remote_stream,
+                                remote_sink,
+                            )
+                            .await
+                            .map(|(_, _, sender, receiver)| (sender, receiver))
                 }
             });
             let (mut local_sender, _local_receiver) = local_handshake
@@ -591,7 +597,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
-                    remote_pk.into(),
+                    SakeCupsSuite::self_named(remote_pk),
                     local_stream,
                     local_sink,
                 )

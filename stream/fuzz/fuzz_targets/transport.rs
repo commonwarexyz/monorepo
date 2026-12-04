@@ -3,11 +3,12 @@
 use commonware_cryptography::{ChaCha20Poly1305, Signer, ed25519::PrivateKey};
 use commonware_runtime::{Runner, Spawner, Supervisor as _, deterministic, mocks};
 use commonware_stream::{
-    Upgrader as _,
+    SakeCupsSuite, Upgrader as _,
     cups::{self, Cups},
     sake::{self, Sake, X25519},
     utils::Timeout,
 };
+use commonware_utils::non_empty_vec;
 use libfuzzer_sys::fuzz_target;
 use std::time::Duration;
 
@@ -63,7 +64,7 @@ fn fuzz(input: FuzzInput) {
                     context,
                     NAMESPACE,
                     MAX_MESSAGE_SIZE,
-                    |peer| async move { vec![peer.into()] },
+                    |peer| async move { Some(non_empty_vec![SakeCupsSuite::self_named(peer)]) },
                     listener_stream,
                     listener_sink,
                 )
@@ -76,7 +77,7 @@ fn fuzz(input: FuzzInput) {
                 NAMESPACE,
                 MAX_MESSAGE_SIZE,
                 listener_signer.public_key(),
-                listener_signer.public_key().into(),
+                SakeCupsSuite::self_named(listener_signer.public_key()),
                 dialer_stream,
                 dialer_sink,
             )

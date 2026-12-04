@@ -300,6 +300,11 @@ impl<C: Array, S: Suite> Oracle<C, S> {
     /// Two peers that register a new suite at different times stay connected. The one that is
     /// behind still dials under a suite the other accepts.
     ///
+    /// A suite stays accepted for a peer until the last tracked peer set that registers it is
+    /// evicted. After a peer changes its key, the holder of the old key can therefore connect as
+    /// that peer whenever the peer is not connected, until that eviction. To retire a key sooner,
+    /// track newer peer sets until the sets that register it are evicted.
+    ///
     /// # Panics
     ///
     /// Panics if the peer set exceeds the configured maximum number of peers per set.

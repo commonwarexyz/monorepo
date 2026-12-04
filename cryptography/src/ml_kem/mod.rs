@@ -28,13 +28,13 @@
 //! let mut rng = test_rng();
 //!
 //! // The initiator generates a key pair and sends the encapsulation key
-//! let (dk, ek) = MlKem768.generate(&mut rng);
+//! let (dk, ek) = MlKem768::generate(&mut rng);
 //!
 //! // The responder encapsulates a fresh secret and sends the ciphertext
-//! let (ct, sent) = MlKem768.encapsulate(&mut rng, &ek).unwrap();
+//! let (ct, sent) = MlKem768::encapsulate(&mut rng, &ek).unwrap();
 //!
 //! // The initiator decapsulates the same secret
-//! let received = MlKem768.decapsulate(dk, &ct).unwrap();
+//! let received = MlKem768::decapsulate(dk, &ct).unwrap();
 //! sent.expose(|sent| received.expose(|received| assert_eq!(sent, received)));
 //! ```
 
@@ -59,7 +59,7 @@ use core::{
     ptr::{self, NonNull},
 };
 use rand_core::CryptoRng;
-use zeroize::{ZeroizeOnDrop, Zeroizing};
+use zeroize::Zeroizing;
 
 const SHARED_SECRET_LENGTH: usize = 32;
 
@@ -102,9 +102,6 @@ pub type Ciphertext<V> = <V as Variant>::Ciphertext;
 
 /// Decapsulation key of the parameter set `V`, the FIPS 203 `dk` held on the heap.
 pub struct DecapsulationKey<V: Variant>(Zeroizing<Box<[u8]>>, PhantomData<V>);
-
-// The inner `Zeroizing` zeroizes the key on drop.
-impl<V: Variant> ZeroizeOnDrop for DecapsulationKey<V> {}
 
 /// ML-KEM-512 as a key encapsulation mechanism, NIST security category 1.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -154,14 +151,13 @@ impl<V: Variant> Kem for V {
     type Ciphertext = Ciphertext<V>;
     type SharedSecret = [u8; SHARED_SECRET_LENGTH];
 
-    fn generate(&self, mut rng: impl CryptoRng) -> (DecapsulationKey<V>, EncapsulationKey<V>) {
+    fn generate(mut rng: impl CryptoRng) -> (DecapsulationKey<V>, EncapsulationKey<V>) {
         let mut seed = Zeroizing::new([0u8; KEY_SEED_LENGTH]);
         rng.fill_bytes(&mut *seed);
         generate_from_seed::<V>(&seed)
     }
 
     fn encapsulate(
-        &self,
         mut rng: impl CryptoRng,
         ek: &EncapsulationKey<V>,
     ) -> Option<(Ciphertext<V>, Secret<Self::SharedSecret>)> {
@@ -171,7 +167,6 @@ impl<V: Variant> Kem for V {
     }
 
     fn decapsulate(
-        &self,
         dk: DecapsulationKey<V>,
         ct: &Ciphertext<V>,
     ) -> Option<Secret<Self::SharedSecret>> {
@@ -443,9 +438,9 @@ mod tests {
         DecapsulationKey(Zeroizing::new(bytes.into_boxed_slice()), PhantomData)
     }
 
-    /// Runs one exchange of `kem` from the RNG stream `seed` and returns every output.
+    /// Runs one exchange of the parameter set `V` from the RNG stream `seed` and returns every
+    /// output.
     fn exchange<V: Variant>(
-        kem: &V,
         seed: u64,
     ) -> (
         Vec<u8>,
@@ -454,8 +449,8 @@ mod tests {
         [u8; SHARED_SECRET_LENGTH],
     ) {
         let mut rng = TestRng::new(seed);
-        let (dk, ek) = kem.generate(&mut rng);
-        let (ct, shared) = kem.encapsulate(&mut rng, &ek).unwrap();
+        let (dk, ek) = V::generate(&mut rng);
+        let (ct, shared) = V::encapsulate(&mut rng, &ek).unwrap();
         (dk.0.to_vec(), ek, ct, shared.expose(|shared| *shared))
     }
 
@@ -467,11 +462,11 @@ mod tests {
     #[case::ml_kem_768(MlKem768)]
     // NIST security category 5
     #[case::ml_kem_1024(MlKem1024)]
-    fn roundtrip<V: Variant>(#[case] kem: V) {
+    fn roundtrip<V: Variant>(#[case] _kem: V) {
         let mut rng = test_rng();
-        let (dk, ek) = kem.generate(&mut rng);
-        let (ct, sent) = kem.encapsulate(&mut rng, &ek).unwrap();
-        let received = kem.decapsulate(dk, &ct).unwrap();
+        let (dk, ek) = V::generate(&mut rng);
+        let (ct, sent) = V::encapsulate(&mut rng, &ek).unwrap();
+        let received = V::decapsulate(dk, &ct).unwrap();
         sent.expose(|sent| received.expose(|received| assert_eq!(sent, received)));
     }
 
@@ -484,13 +479,13 @@ mod tests {
     #[case::ml_kem_768(MlKem768)]
     // NIST security category 5
     #[case::ml_kem_1024(MlKem1024)]
-    fn deterministic<V: Variant>(#[case] kem: V) {
+    fn deterministic<V: Variant>(#[case] _kem: V) {
         // The same stream reproduces the exchange
-        let first = exchange(&kem, 1);
-        assert_eq!(first, exchange(&kem, 1));
+        let first = exchange::<V>(1);
+        assert_eq!(first, exchange::<V>(1));
 
         // Another stream changes every output
-        let other = exchange(&kem, 2);
+        let other = exchange::<V>(2);
         assert_ne!(first.0, other.0);
         assert_ne!(first.1, other.1);
         assert_ne!(first.2, other.2);
@@ -518,14 +513,14 @@ mod tests {
     #[case::ml_kem_768(MlKem768)]
     // NIST security category 5
     #[case::ml_kem_1024(MlKem1024)]
-    fn implicit_rejection<V: Variant>(#[case] kem: V) {
+    fn implicit_rejection<V: Variant>(#[case] _kem: V) {
         let mut rng = test_rng();
-        let (dk, ek) = kem.generate(&mut rng);
-        let (ct, sent) = kem.encapsulate(&mut rng, &ek).unwrap();
+        let (dk, ek) = V::generate(&mut rng);
+        let (ct, sent) = V::encapsulate(&mut rng, &ek).unwrap();
         let mut modified = ct.to_vec();
         modified[0] ^= 1;
         let modified = Ciphertext::<V>::decode(modified).unwrap();
-        let received = kem.decapsulate(dk, &modified).unwrap();
+        let received = V::decapsulate(dk, &modified).unwrap();
         sent.expose(|sent| received.expose(|received| assert_ne!(sent, received)));
     }
 
@@ -538,10 +533,10 @@ mod tests {
     #[case::ml_kem_768(MlKem768)]
     // NIST security category 5
     #[case::ml_kem_1024(MlKem1024)]
-    fn rejects_unreduced_key<V: Variant>(#[case] kem: V) {
+    fn rejects_unreduced_key<V: Variant>(#[case] _kem: V) {
         let bytes = vec![u8::MAX; EncapsulationKey::<V>::SIZE];
         let ek = EncapsulationKey::<V>::decode(bytes).unwrap();
-        assert!(kem.encapsulate(test_rng(), &ek).is_none());
+        assert!(V::encapsulate(test_rng(), &ek).is_none());
     }
 
     /// Checks that aws-lc's randomized ML-KEM interoperates with this module in both directions.
@@ -553,11 +548,11 @@ mod tests {
     #[case::ml_kem_768(MlKem768, &ML_KEM_768)]
     // NIST security category 5
     #[case::ml_kem_1024(MlKem1024, &ML_KEM_1024)]
-    fn interop_with_aws_lc<V: Variant>(#[case] kem: V, #[case] algorithm: &'static Algorithm) {
+    fn interop_with_aws_lc<V: Variant>(#[case] _kem: V, #[case] algorithm: &'static Algorithm) {
         let mut rng = test_rng();
 
         // aws-lc encapsulates to a key pair from this module, and both implementations decapsulate
-        let (dk, ek) = kem.generate(&mut rng);
+        let (dk, ek) = V::generate(&mut rng);
         let (ct, expected) = AwsEncapsulationKey::new(algorithm, ek.as_ref())
             .unwrap()
             .encapsulate()
@@ -568,14 +563,14 @@ mod tests {
             .unwrap();
         assert_eq!(shared.as_ref(), expected.as_ref());
         let ct = Ciphertext::<V>::decode(ct.as_ref().to_vec()).unwrap();
-        let shared = kem.decapsulate(dk, &ct).unwrap();
+        let shared = V::decapsulate(dk, &ct).unwrap();
         shared.expose(|shared| assert_eq!(shared.as_slice(), expected.as_ref()));
 
         // This module encapsulates to a key pair from aws-lc, and aws-lc decapsulates
         let aws_dk = AwsDecapsulationKey::generate(algorithm).unwrap();
         let aws_ek = aws_dk.encapsulation_key().unwrap().key_bytes().unwrap();
         let ek = EncapsulationKey::<V>::decode(aws_ek.as_ref().to_vec()).unwrap();
-        let (ct, sent) = kem.encapsulate(&mut rng, &ek).unwrap();
+        let (ct, sent) = V::encapsulate(&mut rng, &ek).unwrap();
         let received = aws_dk
             .decapsulate(AwsCiphertext::from(ct.as_ref()))
             .unwrap();
@@ -609,7 +604,7 @@ mod tests {
     #[case::ml_kem_768(MlKem768)]
     // NIST security category 5
     #[case::ml_kem_1024(MlKem1024)]
-    fn acvp_encapsulate<V: Vectors>(#[case] kem: V) {
+    fn acvp_encapsulate<V: Vectors>(#[case] _kem: V) {
         for line in V::ENCAPSULATE.lines() {
             let [ek, dk, m, c, k] = fields(line);
 
@@ -621,7 +616,7 @@ mod tests {
             shared.expose(|shared| assert_eq!(shared.as_slice(), k.as_slice()));
 
             // Decapsulation recovers the secret
-            let shared = kem.decapsulate(decapsulation_key(dk), &ct).unwrap();
+            let shared = V::decapsulate(decapsulation_key(dk), &ct).unwrap();
             shared.expose(|shared| assert_eq!(shared.as_slice(), k.as_slice()));
         }
     }
@@ -635,11 +630,11 @@ mod tests {
     #[case::ml_kem_768(MlKem768)]
     // NIST security category 5
     #[case::ml_kem_1024(MlKem1024)]
-    fn acvp_decapsulate<V: Vectors>(#[case] kem: V) {
+    fn acvp_decapsulate<V: Vectors>(#[case] _kem: V) {
         for line in V::DECAPSULATE.lines() {
             let [dk, c, k] = fields(line);
             let ct = Ciphertext::<V>::decode(c).unwrap();
-            let shared = kem.decapsulate(decapsulation_key(dk), &ct).unwrap();
+            let shared = V::decapsulate(decapsulation_key(dk), &ct).unwrap();
             shared.expose(|shared| assert_eq!(shared.as_slice(), k.as_slice()));
         }
     }
