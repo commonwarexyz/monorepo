@@ -2325,5 +2325,4 @@ impl crate::Runner for Runner {
 }
 
 #[cfg(test)]
-#[path = "tests.rs"]
 pub mod tests;
