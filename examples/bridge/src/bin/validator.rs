@@ -176,7 +176,7 @@ fn main() {
             },
             cups::Version::V1,
         ),
-        Duration::from_secs(5),
+        NZDuration!(Duration::from_secs(5)),
     );
 
     // Configure the network, sized for consensus messages

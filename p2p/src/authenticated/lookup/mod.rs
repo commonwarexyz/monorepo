@@ -247,7 +247,7 @@ mod tests {
         sake::{self, Sake},
     };
     use commonware_utils::{
-        Hostname, NZU32, NZUsize, TryCollect,
+        Hostname, NZDuration, NZU32, NZUsize, NonZeroDuration, TryCollect,
         channel::mpsc,
         hostname,
         ordered::{Map, Set},
@@ -2542,10 +2542,10 @@ mod tests {
         let mut config = custom_config(handshake, listen, CUSTOM_MAX_MESSAGE_SIZE);
 
         // Recovery within the test deadline must come from the handshake timeout.
-        config.handshake_timeout = Duration::from_millis(50);
-        config.dial_timeout = Duration::from_secs(20);
+        config.handshake_timeout = NZDuration!(Duration::from_millis(50));
+        config.dial_timeout = NZDuration!(Duration::from_secs(20));
         config.peer_connection_cooldown = Duration::from_millis(10);
-        config.dial_frequency = Duration::from_millis(5);
+        config.dial_frequency = NZDuration!(Duration::from_millis(5));
         config.max_concurrent_handshakes = NZU32!(2);
         config
     }
@@ -2797,7 +2797,8 @@ mod tests {
         context: deterministic::Context,
         central_dials: bool,
     ) {
-        const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+        const HANDSHAKE_TIMEOUT: NonZeroDuration =
+            NonZeroDuration::new_panic(Duration::from_secs(5));
 
         let mut handshakes =
             make_handshakes::<CUSTOM_MAX_FRAME_SIZE>(&[(10, 110), (11, 111), (12, 112)])
@@ -2895,7 +2896,7 @@ mod tests {
         let (peer, message) = receiver.recv().await.unwrap();
         assert_eq!(peer, expected_peer);
         assert_eq!(message.as_ref(), b"healthy peer progressed");
-        assert!(context.current().duration_since(stalled_at).unwrap() < HANDSHAKE_TIMEOUT);
+        assert!(context.current().duration_since(stalled_at).unwrap() < HANDSHAKE_TIMEOUT.get());
         assert_eq!(central_observations.pending.load(Ordering::Relaxed), 1);
 
         if central_dials {

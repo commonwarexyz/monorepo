@@ -32,7 +32,7 @@ use commonware_stream::{
     utils::Timeout,
 };
 use commonware_utils::{
-    TryCollect,
+    NZDuration, TryCollect,
     channel::{mpsc, oneshot},
     ordered::Set,
     union,
@@ -251,7 +251,7 @@ fn main() {
                 },
                 cups::Version::V1,
             ),
-            Duration::from_secs(5),
+            NZDuration!(Duration::from_secs(5)),
         );
         loop {
             // Listen for connection

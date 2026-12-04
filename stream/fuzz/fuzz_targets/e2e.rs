@@ -14,6 +14,7 @@ use commonware_stream::{
         codec::{Error, recv_frame, send_frame},
     },
 };
+use commonware_utils::NZDuration;
 use futures::future::{Either, select};
 use libfuzzer_sys::fuzz_target;
 use std::time::Duration;
@@ -131,7 +132,7 @@ fn fuzz(input: FuzzInput) {
             },
             cups,
         );
-        let dialer_handshake = Timeout::new(dialer_handshake, Duration::from_secs(1));
+        let dialer_handshake = Timeout::new(dialer_handshake, NZDuration!(Duration::from_secs(1)));
 
         let listener_handshake = Cups::<_, ChaCha20Poly1305>::new(
             Sake {
@@ -142,7 +143,8 @@ fn fuzz(input: FuzzInput) {
             },
             cups,
         );
-        let listener_handshake = Timeout::new(listener_handshake, Duration::from_secs(1));
+        let listener_handshake =
+            Timeout::new(listener_handshake, NZDuration!(Duration::from_secs(1)));
 
         let dialer_handle = context.child("dialer").spawn(move |context| async move {
             dialer_handshake

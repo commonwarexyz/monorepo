@@ -205,7 +205,7 @@ mod test {
         BufMut, Error as RuntimeError, IoBuf, IoBufMut, IoBufs, Runner as _, Spawner as _,
         Supervisor as _, deterministic, mocks,
     };
-    use commonware_utils::sync::Mutex;
+    use commonware_utils::{NZDuration, sync::Mutex};
     use futures::FutureExt as _;
     use std::{
         ops::Range,
@@ -405,7 +405,7 @@ mod test {
                     // Run both sides of the handshake.
                     let listener_handle =
                         context.child("listener").spawn(move |context| async move {
-                            Timeout::new(listener_handshake, Duration::from_secs(1))
+                            Timeout::new(listener_handshake, NZDuration!(Duration::from_secs(1)))
                                 .listen(
                                     context,
                                     NAMESPACE,
@@ -418,7 +418,7 @@ mod test {
                         });
 
                     let (mut dialer_sender, mut dialer_receiver) =
-                        Timeout::new(dialer_handshake, Duration::from_secs(1))
+                        Timeout::new(dialer_handshake, NZDuration!(Duration::from_secs(1)))
                             .dial(
                                 context,
                                 NAMESPACE,
@@ -587,7 +587,7 @@ mod test {
                 let listener_handshake = upgrader(listener_signer.clone(), sake::Version::V1, cups);
 
                 let listener_handle = context.child("listener").spawn(move |context| async move {
-                    Timeout::new(listener_handshake, Duration::from_secs(1))
+                    Timeout::new(listener_handshake, NZDuration!(Duration::from_secs(1)))
                         .listen(
                             context,
                             NAMESPACE,
@@ -600,7 +600,7 @@ mod test {
                 });
 
                 let (mut dialer_sender, _dialer_receiver) =
-                    Timeout::new(dialer_handshake, Duration::from_secs(1))
+                    Timeout::new(dialer_handshake, NZDuration!(Duration::from_secs(1)))
                         .dial(
                             context,
                             NAMESPACE,
@@ -655,7 +655,7 @@ mod test {
                 let listener_handshake = upgrader(listener_signer.clone(), sake::Version::V1, cups);
 
                 let listener_handle = context.child("listener").spawn(move |context| async move {
-                    Timeout::new(listener_handshake, Duration::from_secs(1))
+                    Timeout::new(listener_handshake, NZDuration!(Duration::from_secs(1)))
                         .listen(
                             context,
                             NAMESPACE,
@@ -668,7 +668,7 @@ mod test {
                 });
 
                 let (mut dialer_sender, _dialer_receiver) =
-                    Timeout::new(dialer_handshake, Duration::from_secs(1))
+                    Timeout::new(dialer_handshake, NZDuration!(Duration::from_secs(1)))
                         .dial(
                             context,
                             NAMESPACE,
@@ -734,7 +734,7 @@ mod test {
                 let listener_handshake = upgrader(listener_signer.clone(), sake::Version::V1, cups);
 
                 let listener_handle = context.child("listener").spawn(move |context| async move {
-                    Timeout::new(listener_handshake, Duration::from_secs(1))
+                    Timeout::new(listener_handshake, NZDuration!(Duration::from_secs(1)))
                         .listen(
                             context,
                             NAMESPACE,
@@ -747,7 +747,7 @@ mod test {
                 });
 
                 let (mut dialer_sender, _dialer_receiver) =
-                    Timeout::new(dialer_handshake, Duration::from_secs(1))
+                    Timeout::new(dialer_handshake, NZDuration!(Duration::from_secs(1)))
                         .dial(
                             context,
                             NAMESPACE,
@@ -818,7 +818,7 @@ mod test {
                 .await
                 .unwrap();
 
-            let result = Timeout::new(listener_handshake, Duration::from_secs(1))
+            let result = Timeout::new(listener_handshake, NZDuration!(Duration::from_secs(1)))
                 .listen(
                     context,
                     NAMESPACE,
@@ -883,7 +883,7 @@ mod test {
                 .await
                 .unwrap();
 
-            let result = Timeout::new(dialer_handshake, Duration::from_secs(1))
+            let result = Timeout::new(dialer_handshake, NZDuration!(Duration::from_secs(1)))
                 .dial(
                     context,
                     NAMESPACE,

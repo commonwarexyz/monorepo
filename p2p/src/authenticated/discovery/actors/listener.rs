@@ -274,7 +274,7 @@ mod tests {
         sake::{self, Sake},
         utils::Timeout,
     };
-    use commonware_utils::{NZU32, NZUsize};
+    use commonware_utils::{NZDuration, NZU32, NZUsize};
     use std::{
         net::{IpAddr, Ipv4Addr},
         time::Duration,
@@ -305,7 +305,7 @@ mod tests {
                 Config {
                     address,
                     stream: Arc::new(StreamConfig::new(
-                        Timeout::new(handshake, Duration::from_millis(5)),
+                        Timeout::new(handshake, NZDuration!(Duration::from_millis(5))),
                         b"test-rate-limit",
                         1024,
                     )),
@@ -456,7 +456,7 @@ mod tests {
                 Config {
                     address,
                     stream: Arc::new(StreamConfig::new(
-                        Timeout::new(handshake, Duration::from_millis(5)),
+                        Timeout::new(handshake, NZDuration!(Duration::from_millis(5))),
                         b"test-private-ips",
                         1024,
                     )),
