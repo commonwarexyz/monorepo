@@ -40,8 +40,8 @@
 use crate::{
     journal::contiguous::Contiguous,
     merkle::{
-        self, Family, Graftable, Location, PendingChunk, Position, Proof, hasher::Hasher as _,
-        storage::Storage,
+        self, Family, Graftable, Location, PendingChunk, Position, Proof, WriteLeaf,
+        hasher::Hasher as _, storage::Storage,
     },
     qmdb::{
         self, Error,
@@ -530,7 +530,7 @@ impl<F: Graftable, D: Digest> RangeProof<F, D> {
         let merkle_root = match self.proof.reconstruct_root_inner(
             &grafting_verifier,
             start_loc,
-            ops.inspect(|_| consumed += 1).map(|op| op.encode()),
+            ops.inspect(|_| consumed += 1).map(WriteLeaf),
             collected,
         ) {
             Ok(root) => root,
