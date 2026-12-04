@@ -304,7 +304,7 @@ impl<'a> Chunks<'a> {
     }
 
     /// The bitmap storage: its four arrays of [`Chunks::words_for`] words, one after the other.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux", not(miri)))]
     pub(crate) const fn storage(&self) -> *const AtomicU64 {
         self.bitmap
     }
