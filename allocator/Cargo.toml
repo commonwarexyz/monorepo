@@ -23,6 +23,7 @@ workspace = true
 [dependencies]
 commonware-macros = { workspace = true, features = ["std"] }
 libc = { workspace = true, optional = true }
+loom = { workspace = true, optional = true }
 
 [build-dependencies]
 cc.workspace = true
@@ -42,3 +43,17 @@ large-objects-4mb = []
 # local-dynamic thread-local storage model. See the linking section of the
 # `mimalloc` module docs.
 local-dynamic-tls = []
+# Build bcmalloc, the allocator in the `bcmalloc` module.
+bcmalloc = [ "dep:libc" ]
+# Implement the standard library's `Allocator` trait for bcmalloc's
+# `Bcmalloc` and `Heap`. The trait needs Rust 1.100.
+bcmalloc-allocator-api = [ "bcmalloc" ]
+# Count bcmalloc's allocations, frees, slabs and slow-path events per heap,
+# for `Region::metrics` and `Bcmalloc::metrics`. The fast paths pay one add
+# each on a cache line they already touch.
+bcmalloc-metrics = [ "bcmalloc" ]
+# Expose the reference models in `bcmalloc::testing` to the fuzz targets.
+fuzz = [ "bcmalloc" ]
+# Replace bcmalloc's atomics with loom's to model check its lock-free code.
+# This removes the global allocator front end.
+loom = [ "bcmalloc", "dep:loom" ]

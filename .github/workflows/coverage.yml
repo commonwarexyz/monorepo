@@ -40,6 +40,7 @@ jobs:
         kache-r2-secret-access-key: ${{ secrets.SCCACHE_R2_SECRET_ACCESS_KEY }}
     - name: Remove fuzz
       run: |
+        rm -rf allocator/fuzz
         rm -rf broadcast/fuzz
         rm -rf clearing/fuzz
         rm -rf codec/fuzz
@@ -103,6 +104,7 @@ jobs:
         rust-cache-enabled: false
     - name: Remove fuzz
       run: |
+        rm -rf allocator/fuzz
         rm -rf broadcast/fuzz
         rm -rf clearing/fuzz
         rm -rf codec/fuzz
