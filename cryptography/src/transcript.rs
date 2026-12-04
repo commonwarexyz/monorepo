@@ -17,7 +17,7 @@ use commonware_utils::{Array, Span, Widen};
 use core::num::NonZeroU64;
 use core::{convert::Infallible, fmt::Display, ops::Deref};
 use rand_core::{CryptoRng, TryCryptoRng, TryRng};
-use zeroize::ZeroizeOnDrop;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Provides an implementation of [CryptoRng].
 ///
@@ -240,6 +240,7 @@ impl Transcript {
         // for free, since they won't affect the number of bytes we can process without
         // a call to the compression function. So, in many cases where we want to
         // link a new transcript to a previous history, we take an optional summary.
+        let summary = summary.map(Zeroizing::new);
         let mut hasher = summary.map_or_else(blake3::Hasher::new, |s| {
             blake3::Hasher::new_keyed(s.hash.as_bytes())
         });
@@ -489,9 +490,15 @@ impl Summary {
 /// This is the primary way to compare two transcripts for equality.
 /// You can think of this as a hash over the transcript, providing a commitment
 /// to the data it recorded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, FixedArray)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, FixedArray)]
 pub struct Summary {
     hash: blake3::Hash,
+}
+
+impl Zeroize for Summary {
+    fn zeroize(&mut self) {
+        self.hash.zeroize();
+    }
 }
 
 impl FixedSize for Summary {
@@ -807,6 +814,14 @@ mod test {
     fn test_summary_encode_roundtrip() {
         let s = v0(b"test").summarize();
         assert_eq!(&s, &Summary::decode(s.encode()).unwrap());
+    }
+
+    #[test]
+    fn test_summary_zeroize() {
+        let mut summary = v0(b"test transcript").summarize();
+        assert_ne!(summary, <Summary as crate::Digest>::EMPTY);
+        summary.zeroize();
+        assert_eq!(summary, <Summary as crate::Digest>::EMPTY);
     }
 
     #[test]

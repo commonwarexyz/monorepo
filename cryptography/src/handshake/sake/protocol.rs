@@ -495,7 +495,8 @@ mod test {
             let mut rng = test_rng();
             let dialer_crypto = PrivateKey::random(&mut rng);
             let listener_crypto = PrivateKey::random(&mut rng);
-            let wrong = Transcript::new(b"wrong", version.transcript()).summarize();
+            let wrong_l2d = Transcript::new(b"wrong", version.transcript()).summarize();
+            let wrong_d2l = Transcript::new(b"wrong", version.transcript()).summarize();
             let start = |rng: &mut _| {
                 let (d_state, msg1) = dial_start(
                     &mut *rng,
@@ -526,7 +527,7 @@ mod test {
 
             // The dialer rejects a SynAck carrying the wrong confirmation.
             let (d_state, _, mut msg2) = start(&mut rng);
-            msg2.confirmation = wrong;
+            msg2.confirmation = wrong_l2d;
             assert!(matches!(
                 dial_end(d_state, msg2),
                 Err(Error::InvalidConfirmation)
@@ -535,7 +536,7 @@ mod test {
             // The listener rejects an Ack carrying the wrong confirmation.
             let (d_state, l_state, msg2) = start(&mut rng);
             let (mut msg3, _) = dial_end(d_state, msg2).unwrap();
-            msg3.confirmation = wrong;
+            msg3.confirmation = wrong_d2l;
             assert!(matches!(
                 listen_end(l_state, msg3),
                 Err(Error::InvalidConfirmation)
