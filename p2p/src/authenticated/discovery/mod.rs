@@ -297,8 +297,8 @@ pub use network::Network;
 
 /// A handshake whose local name is a public key it can sign under.
 ///
-/// A connection is authenticated under the key of the peer's suite. Discovery gossip is signed
-/// and verified under the name.
+/// A connection is authenticated under the key the peer's suite gives it. Discovery gossip is
+/// signed and verified under the name.
 pub trait Handshake: commonware_stream::Handshake<Name: PublicKey> {
     /// Signs a namespaced message under the key returned by
     /// [`name`](commonware_stream::Handshake::name).

@@ -5,20 +5,20 @@
 //! connection never negotiates anything:
 //!
 //! ```text
-//!   name (32 bytes)            address           suite
-//!   ------------------------   ---------------   ------------------------------------------
-//!   A  its Ed25519 key         127.0.0.1:9000    Legacy       Ed25519 key of A, SAKE V0, CUPS V0
-//!   B  its Ed25519 key         127.0.0.1:9001    Current      Ed25519 key of B, SAKE V1, CUPS V1
-//!   C  its Ed25519 key         127.0.0.1:9002    PostQuantum  ML-DSA-65 key of C, SAKE V2, CUPS V1
-//!   D  hash of its ML-DSA key  127.0.0.1:9003    PostQuantum  ML-DSA-65 key of D, SAKE V2, CUPS V1
+//!   name (32 bytes)            address          suite
+//!   ------------------------   --------------   -----------------------------------------------
+//!   A  its Ed25519 key         127.0.0.1:9000   Legacy       named by its key, SAKE V0, CUPS V0
+//!   B  its Ed25519 key         127.0.0.1:9001   Current      named by its key, SAKE V1, CUPS V1
+//!   C  its Ed25519 key         127.0.0.1:9002   PostQuantum  label for its ML-DSA-65 key, CUPS V1
+//!   D  hash of its ML-DSA key  127.0.0.1:9003   PostQuantum  label for its ML-DSA-65 key, CUPS V1
 //! ```
 //!
-//! A [Name] is 32 bytes that say nothing about how a peer authenticates. Every suite carries the
-//! key the peer must hold, and a peer is always verified under that key. A peer that began on
-//! Ed25519 is named by that key, so nothing it sends changes, and it keeps the name when it
-//! registers an ML-DSA key. A peer that never had an Ed25519 key is named by the hash of its
-//! ML-DSA key. A post-quantum suite never holds the key its peer is named by, so it runs SAKE V2,
-//! which commits both names.
+//! A [Name] is 32 bytes that say nothing about how a peer authenticates. A suite says whether the
+//! name is the key the peer must hold or a label for a key the suite carries, and a peer is always
+//! verified under that key. A peer that began on Ed25519 is named by that key, so nothing it sends
+//! changes, and it keeps the name when it registers an ML-DSA key. A peer that never had an Ed25519
+//! key is named by the hash of its ML-DSA key. Under a post-quantum suite the name is a label, so
+//! the handshake runs SAKE V2 and commits both names.
 //!
 //! The dialer uses the suite its latest peer set registers for the peer it dials. The listener
 //! reads the dialer's name from the first frame, as it does today, and accepts any suite a peer
@@ -161,30 +161,36 @@ impl From<ed25519::PublicKey> for Name {
     }
 }
 
-/// Handshake a peer set assigns to one peer. Every suite carries the key the peer must hold.
+/// Handshake a peer set assigns to one peer.
 type Suite = cups::Suite<multi::Suite>;
 
-/// Returns the suite of a peer that holds the Ed25519 `key`, with X25519, SAKE V0, and CUPS V0.
-fn legacy_suite(key: ed25519::PublicKey) -> Suite {
+/// Returns the suite of a peer named by its Ed25519 key, with X25519, SAKE V0, and CUPS V0.
+fn legacy_suite() -> Suite {
     cups::Suite {
-        handshake: multi::Suite::new(key, &sake::X25519, Some(sake::Version::V0)),
+        handshake: multi::Suite::keyed::<ed25519::PublicKey, _>(
+            &sake::X25519,
+            Some(sake::Version::V0),
+        ),
         version: Some(cups::Version::V0),
     }
 }
 
-/// Returns the suite of a peer that holds the Ed25519 `key`, with X25519, SAKE V1, and CUPS V1.
-fn current_suite(key: ed25519::PublicKey) -> Suite {
+/// Returns the suite of a peer named by its Ed25519 key, with X25519, SAKE V1, and CUPS V1.
+fn current_suite() -> Suite {
     cups::Suite {
-        handshake: multi::Suite::new(key, &sake::X25519, Some(sake::Version::V1)),
+        handshake: multi::Suite::keyed::<ed25519::PublicKey, _>(
+            &sake::X25519,
+            Some(sake::Version::V1),
+        ),
         version: Some(cups::Version::V1),
     }
 }
 
-/// Returns the suite of a peer that holds the ML-DSA-65 `key`, with ML-KEM-768, SAKE V2, and
-/// CUPS V1.
+/// Returns the suite of a peer whose name is a label for the ML-DSA-65 `key`, with ML-KEM-768
+/// and CUPS V1. A labeled suite runs SAKE V2.
 fn post_quantum_suite(key: ml_dsa::PublicKey<MlDsa65>) -> Suite {
     cups::Suite {
-        handshake: multi::Suite::new(key, &MlKem768, Some(sake::Version::V2)),
+        handshake: multi::Suite::labeled(key, &MlKem768),
         version: Some(cups::Version::V1),
     }
 }
@@ -462,10 +468,9 @@ impl Peer {
         if level < self.floor().max(other.floor()) {
             return None;
         }
-        let ed25519 = || Some(other.ed25519.as_ref()?.public_key());
         Some(match level {
-            Level::Legacy => legacy_suite(ed25519()?),
-            Level::Current => current_suite(ed25519()?),
+            Level::Legacy => legacy_suite(),
+            Level::Current => current_suite(),
             Level::PostQuantum => post_quantum_suite(other.key.public_key()),
         })
     }
@@ -805,11 +810,10 @@ fn staged_rollout_keeps_peers_connected() {
                 .map(|(_, _, suite)| suite.clone())
         };
         let post_quantum = |index: usize| Some(post_quantum_suite(peers[index].key.public_key()));
-        let ed25519 = |index: usize| peers[index].ed25519.as_ref().unwrap().public_key();
-        assert!(last(2, 0) == Some(legacy_suite(ed25519(0))));
-        assert!(last(2, 3) == Some(current_suite(ed25519(3))));
-        assert!(last(4, 1) == Some(legacy_suite(ed25519(1))));
-        assert!(last(4, 2) == Some(current_suite(ed25519(2))));
+        assert!(last(2, 0) == Some(legacy_suite()));
+        assert!(last(2, 3) == Some(current_suite()));
+        assert!(last(4, 1) == Some(legacy_suite()));
+        assert!(last(4, 2) == Some(current_suite()));
         assert!(last(4, 5) == post_quantum(5));
         assert!(last(3, 4) == post_quantum(4));
         assert!(last(7, 4) == post_quantum(4));
@@ -864,10 +868,8 @@ fn peers_change_suite_without_losing_each_other() {
         for (index, peer) in peers.iter_mut().enumerate() {
             start(&context, &world, peer, 0, index);
         }
-        let current = |from: usize, to: usize| {
-            let key = peers[to].ed25519.as_ref().unwrap().public_key();
-            (peers[from].name(), peers[to].name(), current_suite(key))
-        };
+        let current =
+            |from: usize, to: usize| (peers[from].name(), peers[to].name(), current_suite());
         let current = [current(0, 1), current(1, 0)];
 
         // Both register the Ed25519 suite. Peer 0 alone goes on to register ML-DSA keys, so it
@@ -988,9 +990,8 @@ fn stock_peers_move_to_new_versions() {
         // Peers 1 and 2 register V1 for each other. They connect at V1, and each closes the
         // connection made at V0 only afterwards.
         let since = used.lock().len();
-        let v1 = |index: usize| cups::Suite {
-            handshake: sake::Suite {
-                key: keys[index].clone(),
+        let v1 = cups::Suite {
+            handshake: sake::Suite::Keyed {
                 version: Some(sake::Version::V1),
             },
             version: Some(cups::Version::V1),
@@ -998,9 +999,9 @@ fn stock_peers_move_to_new_versions() {
         let upgraded: Vec<_> = (0..keys.len())
             .map(|index| {
                 let suite = if index == 0 {
-                    SakeCupsSuite::self_named(keys[0].clone())
+                    SakeCupsSuite::keyed()
                 } else {
-                    v1(index)
+                    v1.clone()
                 };
                 (keys[index].clone(), (address(index), suite))
             })
@@ -1016,7 +1017,7 @@ fn stock_peers_move_to_new_versions() {
         };
         register(1);
         let reconnected = |from: usize, to: usize| {
-            let entry = (keys[from].clone(), keys[to].clone(), v1(to));
+            let entry = (keys[from].clone(), keys[to].clone(), v1.clone());
             used.lock()[since..].contains(&entry)
         };
         while !(reconnected(1, 2) && reconnected(2, 1) && closed.lock().len() == 2) {
@@ -1033,19 +1034,23 @@ fn stock_peers_move_to_new_versions() {
         context.sleep(Duration::from_secs(5)).await;
         assert_eq!(used.lock().len(), handshakes);
         assert_eq!(closed.lock().len(), 2);
-        assert!(used.lock()[since..].iter().all(|(local, peer, suite)| {
-            *suite == v1(keys.iter().position(|key| key == peer).unwrap())
-                && *local != keys[0]
-                && *peer != keys[0]
-        }));
+        assert!(
+            used.lock()[since..]
+                .iter()
+                .all(|(local, peer, suite)| *suite == v1 && *local != keys[0] && *peer != keys[0])
+        );
     });
 }
 
 /// Stock upgrader over Ed25519 between peers named by plain bytes.
-type Keyed = SakeCups<ed25519::PrivateKey, ChaCha20Poly1305, sake::X25519, Name>;
+type Labeled = SakeCups<ed25519::PrivateKey, ChaCha20Poly1305, sake::X25519, Name>;
 
-/// A running [Keyed] peer: the key it holds, its port, and its network.
-type KeyedNode = (ed25519::PublicKey, u16, (OracleOf<Keyed>, Vec<Handle<()>>));
+/// A running [Labeled] peer: the key it holds, its port, and its network.
+type LabeledNode = (
+    ed25519::PublicKey,
+    u16,
+    (OracleOf<Labeled>, Vec<Handle<()>>),
+);
 
 /// Checks that stock peers named by bytes that are not their keys connect under the keys a peer
 /// set registers, and that a peer changes its key and keeps its name. While the peer set that
@@ -1068,8 +1073,8 @@ fn stock_peer_changes_key_and_keeps_name() {
             tracked: Some(NZUsize!(2)),
             ..Default::default()
         };
-        let used = Used::<Keyed>::default();
-        let closed = Closed::<Keyed>::default();
+        let used = Used::<Labeled>::default();
+        let closed = Closed::<Labeled>::default();
         let names = [100, 101, 102].map(|seed| {
             let label = ed25519::PrivateKey::from_seed(seed).public_key();
             Name::from(label)
@@ -1077,7 +1082,7 @@ fn stock_peer_changes_key_and_keeps_name() {
         let start = |index: usize, seed: u64, port: u16| {
             let signer = ed25519::PrivateKey::from_seed(seed);
             let key = signer.public_key();
-            let upgrader: Recorded<Keyed> = Recorded {
+            let upgrader: Recorded<Labeled> = Recorded {
                 inner: Cups::new(
                     Sake {
                         name: names[index].clone(),
@@ -1103,7 +1108,7 @@ fn stock_peer_changes_key_and_keeps_name() {
             .collect();
 
         // Registers with every peer the address and the key of every peer.
-        let register = |nodes: &mut Vec<KeyedNode>, set: u64| {
+        let register = |nodes: &mut Vec<LabeledNode>, set: u64| {
             let peers: Vec<_> = nodes
                 .iter()
                 .enumerate()
@@ -1112,7 +1117,7 @@ fn stock_peer_changes_key_and_keeps_name() {
                         Address::Symmetric(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), *port));
                     (
                         names[index].clone(),
-                        (address, SakeCupsSuite::self_named(key.clone())),
+                        (address, SakeCupsSuite::labeled(key.clone())),
                     )
                 })
                 .collect();
@@ -1128,7 +1133,7 @@ fn stock_peer_changes_key_and_keeps_name() {
         assert!(used.lock().contains(&(
             names[0].clone(),
             names[2].clone(),
-            SakeCupsSuite::self_named(old.clone())
+            SakeCupsSuite::labeled(old.clone())
         )));
 
         // A second node takes the name with a new key, and every peer registers it. The node that
@@ -1144,7 +1149,7 @@ fn stock_peer_changes_key_and_keeps_name() {
         assert!(used.lock()[since..].contains(&(
             names[0].clone(),
             names[2].clone(),
-            SakeCupsSuite::self_named(new)
+            SakeCupsSuite::labeled(new)
         )));
 
         // Stop the holder of the new key. Set 0 is still tracked, so the holder of the old key
@@ -1156,7 +1161,9 @@ fn stock_peer_changes_key_and_keeps_name() {
         exchange(&context, &world, &names, 2).await;
         let accepted_old = |since: usize| {
             used.lock()[since..].iter().any(|(local, peer, suite)| {
-                *local != names[2] && *peer == names[2] && suite.handshake.key == old
+                *local != names[2]
+                    && *peer == names[2]
+                    && suite.handshake == (sake::Suite::Labeled { key: old.clone() })
             })
         };
         assert!(
@@ -1287,10 +1294,9 @@ fn connect(dialer: Registered, listener: &[Registered], ed25519: bool) -> (bool,
         };
 
         // Resolve the suites each peer registered for the other, then connect them.
-        let ed25519_key = |peer: usize| ed25519::PrivateKey::from_seed(peer as u64).public_key();
         let suite = |registered: Registered, peer: usize| match registered {
-            Registered::Legacy => legacy_suite(ed25519_key(peer)),
-            Registered::Current => current_suite(ed25519_key(peer)),
+            Registered::Legacy => legacy_suite(),
+            Registered::Current => current_suite(),
             Registered::PostQuantum => post_quantum_suite(keys[peer].public_key()),
             Registered::WrongKey => {
                 post_quantum_suite(ml_dsa::PrivateKey::<MlDsa65>::from_seed(2).public_key())
@@ -1378,29 +1384,21 @@ fn rollout_connects_to_stock(
             let (stock, suite) = if current {
                 (
                     stock(signers[1].clone(), sake::Version::V1, cups::Version::V1),
-                    current_suite(keys[1].clone()),
+                    current_suite(),
                 )
             } else {
                 (
                     stock(signers[1].clone(), sake::Version::V0, cups::Version::V0),
-                    legacy_suite(keys[1].clone()),
+                    legacy_suite(),
                 )
             };
             if rollout_dials {
                 let dialer = (rollout, suite, Name::from(keys[1].clone()));
-                let listener = (
-                    stock,
-                    vec![SakeCupsSuite::self_named(keys[0].clone())],
-                    keys[0].clone(),
-                );
+                let listener = (stock, vec![SakeCupsSuite::keyed()], keys[0].clone());
                 let (dialed, used) = Box::pin(handshake(context, dialer, listener)).await;
                 dialed && used.is_some()
             } else {
-                let dialer = (
-                    stock,
-                    SakeCupsSuite::self_named(keys[0].clone()),
-                    keys[0].clone(),
-                );
+                let dialer = (stock, SakeCupsSuite::keyed(), keys[0].clone());
                 let listener = (rollout, vec![suite], Name::from(keys[1].clone()));
                 let (dialed, used) = Box::pin(handshake(context, dialer, listener)).await;
                 dialed && used.is_some()

@@ -350,8 +350,9 @@ impl<C: PublicKey, S: Suite> Oracle<C, S> {
     /// peer set names it.
     ///
     /// A peer's gossip is verified under its name. With [SakeCups](commonware_stream::SakeCups)
-    /// the key of a peer's suite must therefore be its name. A peer registered under another key
-    /// completes the handshake and is dropped when its record fails to verify.
+    /// the key a peer's suite gives it must therefore be its name, as a keyed suite ensures. A
+    /// peer registered as a label for another key completes the handshake and is dropped when
+    /// its record fails to verify.
     ///
     /// # Panics
     ///

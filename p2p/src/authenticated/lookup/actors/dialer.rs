@@ -306,7 +306,7 @@ mod tests {
             dialer.dial_peer(
                 reservation,
                 ingress,
-                SakeCupsSuite::self_named(peer.clone()),
+                SakeCupsSuite::keyed(),
                 &mut supervisor,
             );
 
@@ -409,7 +409,7 @@ mod tests {
                             reservation,
                         }) => {
                             dial_count += 1;
-                            let suite = SakeCupsSuite::self_named(public_key.clone());
+                            let suite = SakeCupsSuite::keyed();
                             let metadata = Metadata::Dialer(public_key);
                             let res = tracker::Reservation::new(metadata, 0, releaser.clone());
                             let ingress: Ingress =
@@ -585,7 +585,7 @@ mod tests {
                             reservation,
                         }) => {
                             dial_count += 1;
-                            let suite = SakeCupsSuite::self_named(public_key.clone());
+                            let suite = SakeCupsSuite::keyed();
                             let metadata = Metadata::Dialer(public_key);
                             let res = tracker::Reservation::new(metadata, 0, releaser.clone());
                             let ingress: Ingress =

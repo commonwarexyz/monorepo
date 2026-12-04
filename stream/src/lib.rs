@@ -25,15 +25,23 @@ commonware_macros::stability_scope!(BETA {
     pub type SakeCups<S, C, K = sake::X25519, N = <S as Signer>::PublicKey> =
         cups::Cups<sake::Sake<S, K, N>, C>;
 
-    /// [Suite](Upgrader::Suite) of [SakeCups] for a peer that holds a key of type `P`: the key
-    /// and the SAKE and CUPS versions to run with it.
+    /// [Suite](Upgrader::Suite) of [SakeCups] for a peer that holds a key of type `P`: how the
+    /// peer is named, and the SAKE and CUPS versions to run with it.
     pub type SakeCupsSuite<P> = cups::Suite<sake::Suite<P>>;
 
     impl<P> SakeCupsSuite<P> {
-        /// Returns the suite of a peer whose name is its own key, at the configured versions.
-        pub const fn self_named(key: P) -> Self {
+        /// Returns the suite of a peer named by the key it holds. It names no versions.
+        pub const fn keyed() -> Self {
             Self {
-                handshake: sake::Suite::self_named(key),
+                handshake: sake::Suite::Keyed { version: None },
+                version: None,
+            }
+        }
+
+        /// Returns the suite of a peer whose name is a label for `key`. It names no CUPS version.
+        pub const fn labeled(key: P) -> Self {
+            Self {
+                handshake: sake::Suite::Labeled { key },
                 version: None,
             }
         }

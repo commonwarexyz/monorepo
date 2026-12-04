@@ -53,13 +53,14 @@ impl<N> Named<N> for () {
     fn named(_: &N) -> Self {}
 }
 
-/// A peer named by its own key holds that key and runs the configured versions.
+/// A peer registered without a suite is named by the key it holds, and its suite names no
+/// versions.
 ///
-/// This reads the name as a key. A name that is a label of the key's type is not told apart, so a
-/// network whose names are labels registers its peers with `track_suites` only.
+/// A name that is a label of the key's type is not told apart from a key, so a network whose
+/// names are labels registers its peers with `track_suites` only.
 impl<P: Clone + Debug + PartialEq + Send + Sync + 'static> Named<P> for SakeCupsSuite<P> {
-    fn named(name: &P) -> Self {
-        Self::self_named(name.clone())
+    fn named(_: &P) -> Self {
+        Self::keyed()
     }
 }
 

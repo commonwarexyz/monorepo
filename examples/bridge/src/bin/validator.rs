@@ -219,7 +219,7 @@ fn main() {
             INDEXER_NAMESPACE,
             MAX_MESSAGE_SIZE,
             indexer.clone(),
-            SakeCupsSuite::self_named(indexer),
+            SakeCupsSuite::keyed(),
             stream,
             sink,
         ))

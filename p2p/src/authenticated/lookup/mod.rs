@@ -27,25 +27,27 @@
 //!
 //! `lookup` only compares, orders, and encodes a name, so any fixed-size byte string
 //! ([`Array`](commonware_utils::Array)) can be one. With
-//! [`SakeCups`](commonware_stream::SakeCups) a peer is never verified under its name. The suite
-//! carries the key the peer must hold, so a peer can keep its name while its key changes:
+//! [`SakeCups`](commonware_stream::SakeCups) the suite says which key the peer must hold. The
+//! name is that key, or it is a label and the suite carries the key, so a peer can keep its name
+//! while its key changes:
 //!
 //! ```text
 //!   name    address          suite
-//!   N       1.2.3.4:9000     key K, versions
+//!   K       1.2.3.4:9000     keyed, versions
+//!   N       1.2.3.4:9001     labeled, key K'
 //! ```
 //!
-//! The peer sets are the only source of the key for a name, so every peer must register the
+//! The peer sets are the only source of the key for a label, so every peer must register the
 //! same one. A listener accepts a dialer only under a key that one of its tracked peer sets
-//! registers for the name the dialer claims. With `SakeCups`,
-//! [`AddressableManager::track`](crate::AddressableManager::track) registers each peer as the
-//! holder of the key it is named by.
+//! gives the name the dialer claims. With `SakeCups`,
+//! [`AddressableManager::track`](crate::AddressableManager::track) registers each peer as named
+//! by its key.
 //!
-//! Register SAKE V2 in the suite of every peer unless both that peer and the local peer are
-//! named by their keys. V0 and V1 leave names out of the handshake, so two names that share a key
-//! in the tracked peer sets let a third party file a connection to the key's holder under the
-//! wrong name ([`sake::Suite`](commonware_stream::sake::Suite)). A peer that is not connected
-//! can still connect under V0 or V1 while any tracked peer set registers that suite.
+//! SAKE V0 and V1 leave names out of the handshake, so a connection completes under them only
+//! between two peers that each hold the key they are named by. A connection with a label on either
+//! side runs SAKE V2 and commits both names ([`sake::Suite`](commonware_stream::sake::Suite)). Two
+//! peers connect only if both derive the same version, so every peer registers a given peer's kind
+//! of suite alike.
 //!
 //! ## Discovery
 //!
@@ -2472,7 +2474,7 @@ mod tests {
                 namespace,
                 max_message_size,
                 transport_peer.clone(),
-                SakeCupsSuite::self_named(transport_peer),
+                SakeCupsSuite::keyed(),
                 stream,
                 sink,
             )
@@ -2549,7 +2551,7 @@ mod tests {
                         .authenticate()
                         .await
                         .ok()
-                        .map(|()| NonEmptyVec::new(SakeCupsSuite::self_named(transport_peer)))
+                        .map(|()| NonEmptyVec::new(SakeCupsSuite::keyed()))
                 },
                 stream,
                 sink,
