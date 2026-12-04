@@ -1,0 +1,261 @@
+//! aws-lc implementation of FIPS 204.
+
+use super::{MlDsa44, MlDsa65, MlDsa87, PublicKey, SEED_LENGTH, Signature, private::Backend};
+use crate::aws_lc::{
+    SignInternal, Verify, ml_dsa_44_sign_internal, ml_dsa_44_verify, ml_dsa_65_sign_internal,
+    ml_dsa_65_verify, ml_dsa_87_sign_internal, ml_dsa_87_verify,
+};
+use aws_lc_rs::{
+    encoding::AsRawBytes as _,
+    signature::{
+        KeyPair as _, ML_DSA_44_SIGNING, ML_DSA_65_SIGNING, ML_DSA_87_SIGNING, PqdsaKeyPair,
+        PqdsaSigningAlgorithm,
+    },
+};
+use commonware_codec::FixedSize as _;
+use zeroize::Zeroizing;
+
+/// Length of the signing randomness `rnd`.
+const RND_LENGTH: usize = 32;
+
+/// aws-lc functions and sizes of one parameter set.
+struct Algorithm {
+    /// Length of the FIPS 204 private key `sk` expanded from a seed.
+    signing_key_length: usize,
+
+    /// Length of an encoded public key.
+    public_key_length: usize,
+
+    /// Length of an encoded signature.
+    signature_length: usize,
+
+    /// Algorithm that expands a seed into a key pair.
+    signing: &'static PqdsaSigningAlgorithm,
+
+    /// Verifier that reads a public key of `public_key_length` bytes.
+    verify: Verify,
+
+    /// Signer that reads a private key of `signing_key_length` bytes and writes a signature of
+    /// `signature_length` bytes.
+    sign_internal: SignInternal,
+}
+
+/// Backend that signs and verifies with aws-lc.
+pub struct AwsLc;
+
+/// Expands `seed` with FIPS 204 `ML-DSA.KeyGen_internal` into the private key `sk` and the encoded
+/// public key.
+fn expand(algorithm: &Algorithm, seed: &[u8; SEED_LENGTH]) -> (Zeroizing<Box<[u8]>>, Vec<u8>) {
+    // aws-lc cleanses its copies of the seed and the expanded key when `pair` drops, and
+    // aws-lc-rs zeroizes `exported` when it drops.
+    let pair = PqdsaKeyPair::from_seed(algorithm.signing, seed)
+        .expect("aws-lc must expand any 32 byte ML-DSA seed");
+    let exported = pair
+        .private_key()
+        .as_raw_bytes()
+        .expect("aws-lc must export the expanded ML-DSA private key");
+    let exported: &[u8] = exported.as_ref();
+    assert_eq!(
+        exported.len(),
+        algorithm.signing_key_length,
+        "the expanded private key must have the length of its parameter set"
+    );
+    (
+        Zeroizing::new(exported.into()),
+        pair.public_key().as_ref().to_vec(),
+    )
+}
+
+/// Signs `message` under `context` with the private key `signing_key` and the deterministic
+/// variant of FIPS 204 `ML-DSA.Sign_internal`.
+fn sign(algorithm: &Algorithm, signing_key: &[u8], context: &[u8], message: &[u8]) -> Vec<u8> {
+    assert_eq!(
+        signing_key.len(),
+        algorithm.signing_key_length,
+        "the private key must have the length of its parameter set"
+    );
+
+    // Pure ML-DSA signs a zero byte, the context length, and the context before the message
+    // (FIPS 204, Algorithm 2)
+    let context_length =
+        u8::try_from(context.len()).expect("a context must hold at most 255 bytes");
+    let mut pre = vec![0, context_length];
+    pre.extend_from_slice(context);
+
+    // The deterministic variant signs with 32 zero bytes of randomness
+    let rnd = [0u8; RND_LENGTH];
+    let mut signature = vec![0u8; algorithm.signature_length];
+    let mut signature_len = 0;
+    // SAFETY: `algorithm.sign_internal` reads a private key of `algorithm.signing_key_length`
+    // bytes, which `signing_key` holds, and writes a signature of `algorithm.signature_length`
+    // bytes, which `signature` holds. `message`, `pre`, and `rnd` each hold as many readable bytes
+    // as their lengths. aws-lc keeps no pointer to any buffer.
+    let ok = unsafe {
+        (algorithm.sign_internal)(
+            signing_key.as_ptr(),
+            signature.as_mut_ptr(),
+            &mut signature_len,
+            message.as_ptr(),
+            message.len(),
+            pre.as_ptr(),
+            pre.len(),
+            rnd.as_ptr(),
+        )
+    };
+    assert!(
+        ok == 1 && signature_len == algorithm.signature_length,
+        "aws-lc must sign with any expanded ML-DSA private key"
+    );
+    signature
+}
+
+/// Verifies `signature` over `message` with pure FIPS 204 `ML-DSA.Verify` and an empty context.
+///
+/// The verifier reads `public_key` as `rho || t1` only. The aws-lc-rs verifier first tries to
+/// read a key as a DER SubjectPublicKeyInfo, and rejects a key of this parameter set whose first
+/// bytes happen to encode a key of a smaller one.
+fn verify(algorithm: &Algorithm, public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    assert_eq!(
+        public_key.len(),
+        algorithm.public_key_length,
+        "the public key must have the length of its parameter set"
+    );
+
+    // SAFETY: `algorithm.verify` reads a public key of `algorithm.public_key_length` bytes, which
+    // `public_key` holds. `signature` and `message` each hold as many readable bytes as their
+    // lengths, and the context is empty. aws-lc keeps no pointer to any buffer.
+    let ok = unsafe {
+        (algorithm.verify)(
+            public_key.as_ptr(),
+            signature.as_ptr(),
+            signature.len(),
+            message.as_ptr(),
+            message.len(),
+            [].as_ptr(),
+            0,
+        )
+    };
+    ok == 1
+}
+
+/// Implements [Backend] for [AwsLc] and the parameter set `$variant` with the aws-lc functions
+/// and sizes of that parameter set.
+macro_rules! impl_backend {
+    ($variant:ty, $algorithm:expr) => {
+        impl Backend<$variant> for AwsLc {
+            type SigningKey = Zeroizing<Box<[u8]>>;
+
+            fn expand(seed: &[u8; SEED_LENGTH]) -> (Self::SigningKey, Vec<u8>) {
+                expand(&$algorithm, seed)
+            }
+
+            fn sign(key: &Self::SigningKey, context: &[u8], message: &[u8]) -> Vec<u8> {
+                sign(&$algorithm, key, context, message)
+            }
+
+            fn verify(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+                verify(&$algorithm, public_key, message, signature)
+            }
+
+            #[cfg(test)]
+            fn decode(signing_key: &[u8]) -> Self::SigningKey {
+                Zeroizing::new(signing_key.into())
+            }
+
+            #[cfg(test)]
+            fn encode(key: &Self::SigningKey) -> Vec<u8> {
+                key.to_vec()
+            }
+        }
+    };
+}
+
+impl_backend!(
+    MlDsa44,
+    Algorithm {
+        signing_key_length: 2560,
+        public_key_length: PublicKey::<MlDsa44>::SIZE,
+        signature_length: Signature::<MlDsa44>::SIZE,
+        signing: &ML_DSA_44_SIGNING,
+        verify: ml_dsa_44_verify,
+        sign_internal: ml_dsa_44_sign_internal,
+    }
+);
+impl_backend!(
+    MlDsa65,
+    Algorithm {
+        signing_key_length: 4032,
+        public_key_length: PublicKey::<MlDsa65>::SIZE,
+        signature_length: Signature::<MlDsa65>::SIZE,
+        signing: &ML_DSA_65_SIGNING,
+        verify: ml_dsa_65_verify,
+        sign_internal: ml_dsa_65_sign_internal,
+    }
+);
+impl_backend!(
+    MlDsa87,
+    Algorithm {
+        signing_key_length: 4896,
+        public_key_length: PublicKey::<MlDsa87>::SIZE,
+        signature_length: Signature::<MlDsa87>::SIZE,
+        signing: &ML_DSA_87_SIGNING,
+        verify: ml_dsa_87_verify,
+        sign_internal: ml_dsa_87_sign_internal,
+    }
+);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Signer as _, Verifier as _,
+        ml_dsa::{PrivateKey, Variant},
+    };
+    use aws_lc_rs::signature::{
+        ML_DSA_44, ML_DSA_65, ML_DSA_87, PqdsaVerificationAlgorithm, UnparsedPublicKey,
+    };
+    use commonware_codec::{DecodeExt as _, FixedSize};
+    use commonware_utils::union_unique;
+    use core::marker::PhantomData;
+    use rstest::rstest;
+
+    const NAMESPACE: &[u8] = b"test-namespace";
+    const MESSAGE: &[u8] = b"test-message";
+
+    /// Checks that aws-lc's own ML-DSA agrees with the module on keys and accepts signatures in
+    /// both directions. Each case names the aws-lc algorithms of its parameter set.
+    #[rstest]
+    // NIST security category 2
+    #[case::ml_dsa_44(PhantomData::<MlDsa44>, &ML_DSA_44_SIGNING, &ML_DSA_44)]
+    // NIST security category 3
+    #[case::ml_dsa_65(PhantomData::<MlDsa65>, &ML_DSA_65_SIGNING, &ML_DSA_65)]
+    // NIST security category 5
+    #[case::ml_dsa_87(PhantomData::<MlDsa87>, &ML_DSA_87_SIGNING, &ML_DSA_87)]
+    fn interop_with_aws_lc<V: Variant>(
+        #[case] _variant: PhantomData<V>,
+        #[case] signing: &'static PqdsaSigningAlgorithm,
+        #[case] verification: &'static PqdsaVerificationAlgorithm,
+    ) {
+        // The same seed yields the same public key
+        let seed = [7u8; SEED_LENGTH];
+        let key = PrivateKey::<V>::decode(seed.to_vec()).unwrap();
+        let pair = PqdsaKeyPair::from_seed(signing, &seed).unwrap();
+        assert_eq!(key.public_key().as_ref(), pair.public_key().as_ref());
+
+        // aws-lc verifies a signature from the module
+        let payload = union_unique(NAMESPACE, MESSAGE);
+        let signature = key.sign(NAMESPACE, MESSAGE);
+        UnparsedPublicKey::new(verification, pair.public_key().as_ref())
+            .verify(&payload, &signature)
+            .unwrap();
+
+        // The module verifies a hedged signature from aws-lc
+        let mut hedged = vec![0u8; Signature::<V>::SIZE];
+        assert_eq!(
+            pair.sign(&payload, &mut hedged).unwrap(),
+            Signature::<V>::SIZE
+        );
+        let hedged = Signature::<V>::decode(hedged).unwrap();
+        assert!(key.public_key().verify(NAMESPACE, MESSAGE, &hedged));
+    }
+}
