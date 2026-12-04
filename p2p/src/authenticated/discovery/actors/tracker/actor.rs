@@ -192,7 +192,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Named<C>> Actor
                     ConnectResult::Replacement => {
                         // The listener of a replacement closes the connection it replaces, and
                         // the replacement takes over when that connection is released. The
-                        // dialer waits for the listener to do so: only the listener knows that
+                        // dialer waits for the listener to do so. Only the listener knows that
                         // it accepted the replacement after the handshake.
                         if !dialer && let Some(replaced) = self.mailboxes.remove(&public_key) {
                             replaced.kill();
@@ -1560,7 +1560,7 @@ mod tests {
             let _reservation = mailbox
                 .listen(pk.clone(), 1)
                 .await
-                .expect("peer should reserve");
+                .expect("peer must reserve");
             let (peer_mailbox, mut peer_receiver) =
                 peer::Mailbox::new(context.child("peer_mailbox"), NZUsize!(1));
             assert!(
@@ -1601,7 +1601,7 @@ mod tests {
             let reservation = mailbox
                 .listen(pk.clone(), 1)
                 .await
-                .expect("peer should reserve");
+                .expect("peer must reserve");
 
             // Evict the suite before the reservation connects.
             oracle.track_suites(1, suited(&local, &pk, 2));
@@ -1614,7 +1614,7 @@ mod tests {
                     .connect(pk.clone(), peer_mailbox, false)
                     .await
                     .is_none(),
-                "discovery connect rejection is signaled by a missing greeting"
+                "discovery connect rejection must omit the greeting"
             );
 
             // The evicted suite is refused and the remaining one accepted.
@@ -1643,7 +1643,7 @@ mod tests {
             let (reservation, suite) = mailbox
                 .dial(boot_pk.clone())
                 .await
-                .expect("bootstrapper should reserve");
+                .expect("bootstrapper must reserve");
             assert_eq!(suite, 0);
             drop(reservation);
 
@@ -1654,7 +1654,7 @@ mod tests {
             let (_reservation, suite) = mailbox
                 .dial(boot_pk)
                 .await
-                .expect("bootstrapper should reserve");
+                .expect("bootstrapper must reserve");
             assert_eq!(suite, 7);
         });
     }
@@ -1679,7 +1679,7 @@ mod tests {
         let reservation = mailbox
             .listen(pk.clone(), 1)
             .await
-            .expect("peer should reserve");
+            .expect("peer must reserve");
         let (peer_mailbox, peer_receiver) =
             peer::Mailbox::new(context.child("peer_mailbox"), NZUsize!(1));
         assert!(
@@ -1712,7 +1712,7 @@ mod tests {
             let _replacement = mailbox
                 .listen(pk.clone(), 2)
                 .await
-                .expect("peer should reserve");
+                .expect("peer must reserve");
 
             // One replacement runs at a time, and the old connection stays open meanwhile.
             assert!(mailbox.acceptable(pk.clone()).await.is_empty());

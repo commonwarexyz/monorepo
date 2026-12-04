@@ -31,17 +31,16 @@ pub enum ReserveResult {
 /// Connection status of a peer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Status {
-    /// Initial state. The peer is not yet connected.
-    /// Will be upgraded to [Status::Reserved] when a reservation is made.
+    /// Initial state. The peer is not yet connected, and upgrades to [Status::Reserved] when
+    /// reserved.
     Inert,
 
     /// The peer connection is reserved by an actor that is attempting to establish a connection.
     /// Will either be upgraded to [Status::Active] or downgraded to [Status::Inert].
     Reserved,
 
-    /// The peer is connected.
-    /// Returns to [Status::Inert] after the connection is closed, unless a connection reserved
-    /// to replace it takes its place.
+    /// The peer is connected. Returns to [Status::Inert] after the connection is closed, unless a
+    /// reserved replacement takes its place.
     Active,
 }
 
@@ -89,11 +88,11 @@ struct Session<S> {
 ///   Active     B         -               A closed
 /// ```
 ///
-/// A replacement that fails before it connects leaves the session as it was. Only the listener
-/// of a replacement closes the session, and only once the replacement connected on its side. A
-/// dialer whose replacement the listener refuses after the handshake therefore keeps its session.
-/// If the dialer drops a replacement after the listener connected it, both connections close and
-/// the peers connect again as they do after any lost connection.
+/// A replacement that fails before it connects leaves the session as it was. Only the listener of
+/// a replacement closes the session, and only once the replacement connected on its side. A dialer
+/// whose replacement the listener refuses after the handshake therefore keeps its session. If the
+/// dialer drops a replacement after the listener connected it, both connections close and the
+/// peers connect again as they do after any lost connection.
 ///
 /// Methods that take `suites` expect the suites the peer is accepted under, most preferred
 /// first.
@@ -134,8 +133,8 @@ impl<S: Clone + PartialEq> Sessions<S> {
         &suites[..end]
     }
 
-    /// Returns `true` if the session should be replaced: it is active under a suite other than
-    /// `latest`, the most preferred one, and no replacement is reserved.
+    /// Returns `true` if the session is active under a suite other than `latest`, the most
+    /// preferred one, and no replacement is reserved.
     pub fn replaceable(&self, latest: Option<&S>) -> bool {
         self.replacement.is_none()
             && self
@@ -145,8 +144,7 @@ impl<S: Clone + PartialEq> Sessions<S> {
                 .is_some_and(|(session, latest)| session.connected && session.suite != *latest)
     }
 
-    /// Returns `true` if a connection may be reserved: the peer has no session, or its session
-    /// is replaceable.
+    /// Returns `true` if the peer has no session or its session is replaceable.
     pub fn available(&self, latest: Option<&S>) -> bool {
         self.session.is_none() || self.replaceable(latest)
     }
@@ -191,7 +189,10 @@ impl<S: Clone + PartialEq> Sessions<S> {
             self.session = reserved;
             return;
         }
-        assert!(self.replacement.is_none(), "replacement already reserved");
+        assert!(
+            self.replacement.is_none(),
+            "replacement must not already be reserved"
+        );
         self.replacement = reserved;
     }
 
@@ -203,13 +204,16 @@ impl<S: Clone + PartialEq> Sessions<S> {
     ///
     /// Panics if no connection is reserved.
     pub fn connect(&mut self) -> ConnectResult {
-        let session = self.session.as_mut().expect("Cannot connect an Inert peer");
+        let session = self
+            .session
+            .as_mut()
+            .expect("peer must have a reservation before connecting");
         let (reserved, result) = if session.connected {
             let replacement = self
                 .replacement
                 .as_mut()
                 .filter(|replacement| !replacement.connected)
-                .expect("Cannot connect an Active peer without a reserved replacement");
+                .expect("active peer must have a reserved replacement before connecting");
             (replacement, ConnectResult::Replacement)
         } else {
             (session, ConnectResult::Session)
@@ -244,7 +248,7 @@ impl<S: Clone + PartialEq> Sessions<S> {
             self.session
                 .as_ref()
                 .is_some_and(|session| session.id == id),
-            "Cannot release a reservation the peer does not hold"
+            "peer must hold the reservation being released"
         );
         self.session = self.replacement.take();
         true
@@ -408,7 +412,7 @@ mod tests {
 
     /// Checks that releasing a reservation the peer does not hold panics.
     #[test]
-    #[should_panic(expected = "Cannot release a reservation the peer does not hold")]
+    #[should_panic(expected = "peer must hold the reservation being released")]
     fn test_release_of_unknown_reservation_panics() {
         active().release(1);
     }

@@ -295,8 +295,7 @@ impl<C: PublicKey> Releaser<C> {
 ///
 /// `S` is the [Upgrader::Suite](commonware_stream::Upgrader::Suite) of the network's handshake.
 /// [`Manager::track`](crate::Manager::track) registers every peer under the suite that follows
-/// from its name ([`Named`]).
-/// [`Self::track_suites`] names the suite of each peer.
+/// from its name ([`Named`]), and [`Self::track_suites`] names the suite of each peer.
 ///
 /// `S` defaults to the suite of a [SakeCups](commonware_stream::SakeCups) network whose peers are
 /// named by their keys.
@@ -335,8 +334,8 @@ impl<C: PublicKey, S: Suite> Oracle<C, S> {
         );
     }
 
-    /// Tracks a primary peer set and secondary peers like [`Manager::track`](crate::Manager::track),
-    /// with the suite to connect to each peer under.
+    /// Tracks a primary peer set and secondary peers like
+    /// [`Manager::track`](crate::Manager::track), with the suite to connect to each peer under.
     ///
     /// Each tracked peer set keeps the suite it registers for a peer until the set is evicted:
     ///
