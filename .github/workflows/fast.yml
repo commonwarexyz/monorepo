@@ -22,7 +22,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   COOLDOWN_VERSION: 0.3.4
-  UDEPS_VERSION: 0.1.57
+  UDEPS_VERSION: 0.1.61
   PANDOC_VERSION: 3.8.2.1
 
 jobs:
