@@ -24,10 +24,15 @@
 //! registers it with the peer set, so two peers agree on how to connect without negotiating. A
 //! peer set keeps the suite it registers for a peer until the set is evicted. A peer is dialed
 //! under the suite of the latest set that names it and accepted under the suite of any tracked
-//! set, so two peers that register a new suite at different times stay connected. A connection
-//! closes once no tracked set registers its suite. Peer sets registered through
-//! [`Manager::track`](crate::Manager::track) carry the default suite, and so does a bootstrapper
-//! that no tracked set names.
+//! set, so two peers that register a new suite at different times stay connected. Peer sets
+//! registered through [`Manager::track`](crate::Manager::track) carry the default suite, and so
+//! does a bootstrapper that no tracked set names.
+//!
+//! Two peers connected under an older suite move to the latest once both register it. They
+//! connect again under the latest suite while the old connection carries traffic, and the old
+//! connection closes only after the new one is up. A replacement that the listener refuses
+//! leaves the old connection open. A connection still under a suite its peer is no longer
+//! accepted under is closed.
 //!
 //! ## Discovery
 //!
@@ -2672,7 +2677,10 @@ mod tests {
             let (slow_relay, _slow_receivers) =
                 Relay::new(context.child("slow_relay"), NZUsize!(10));
             assert!(
-                mailbox.ready(slow_peer.clone(), slow_relay).await.is_some(),
+                mailbox
+                    .ready(slow_peer.clone(), 0, slow_relay)
+                    .await
+                    .is_some(),
                 "Failed to register slow peer"
             );
 
@@ -2681,7 +2689,10 @@ mod tests {
             let (fast_relay, mut fast_receivers) =
                 Relay::new(context.child("fast_relay"), NZUsize!(100));
             assert!(
-                mailbox.ready(fast_peer.clone(), fast_relay).await.is_some(),
+                mailbox
+                    .ready(fast_peer.clone(), 0, fast_relay)
+                    .await
+                    .is_some(),
                 "Failed to register fast peer"
             );
 
