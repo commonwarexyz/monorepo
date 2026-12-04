@@ -300,7 +300,7 @@ mod tests {
     };
     use commonware_storage::archive::immutable;
     use commonware_utils::{
-        N3f1, NZDuration, NZU16, NZU32, NZU64, NZUsize, TestRng, channel::oneshot, non_empty,
+        N3f1, NZDuration, NZU8, NZU16, NZU32, NZU64, NZUsize, TestRng, channel::oneshot, non_empty,
         ordered::Set, probability, sequence::Unit,
     };
     use futures::FutureExt as _;
@@ -792,8 +792,8 @@ mod tests {
             metadata_partition: format!("{prefix}-{name}-metadata"),
             freezer_table_partition: format!("{prefix}-{name}-freezer-table"),
             freezer_table_initial_size: 64,
-            freezer_table_resize_frequency: 10,
-            freezer_table_resize_chunk_size: 10,
+            freezer_table_resize_frequency: NZU8!(10),
+            freezer_table_resize_chunk_size: NZU32!(10),
             freezer_key_partition: format!("{prefix}-{name}-freezer-key"),
             freezer_key_page_cache: page_cache,
             freezer_value_partition: format!("{prefix}-{name}-freezer-value"),

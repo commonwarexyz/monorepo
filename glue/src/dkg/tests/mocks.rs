@@ -55,7 +55,7 @@ use commonware_runtime::{
 };
 use commonware_storage::archive::immutable;
 use commonware_utils::{
-    Acknowledgement, Hostname, NZDuration, NZU16, NZU32, NZU64, NZUsize,
+    Acknowledgement, Hostname, NZDuration, NZU8, NZU16, NZU32, NZU64, NZUsize,
     acknowledgement::Exact,
     channel::{fallible::OneshotExt, mpsc, oneshot},
     ordered::Set,
@@ -791,8 +791,8 @@ fn archive_config<C>(
         metadata_partition: format!("{prefix}-{name}-metadata"),
         freezer_table_partition: format!("{prefix}-{name}-freezer-table"),
         freezer_table_initial_size: 64,
-        freezer_table_resize_frequency: 10,
-        freezer_table_resize_chunk_size: 10,
+        freezer_table_resize_frequency: NZU8!(10),
+        freezer_table_resize_chunk_size: NZU32!(10),
         freezer_key_partition: format!("{prefix}-{name}-freezer-key"),
         freezer_key_page_cache: page_cache,
         freezer_value_partition: format!("{prefix}-{name}-freezer-value"),
