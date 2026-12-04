@@ -940,8 +940,7 @@ fn catch_up_callback_after_the_count_returns(catch_up: CatchUp) {
                 let local = Local::current().unwrap();
                 {
                     let mut local = local.borrow_mut();
-                    let at = local.timers.insert_due(waker);
-                    local.timers_next = local.timers_next.min(at);
+                    local.timers.insert_due(waker);
                 }
                 assert!(local.borrow().deferred.is_empty());
             }
@@ -2867,7 +2866,7 @@ fn test_teardown_drops_every_future_before_closing_timers() {
             // still registered unless teardown has already closed its timers.
             let local = Local::current().expect("future dropped off its worker");
 
-            if !local.borrow().timers.is_closed() {
+            if !local.borrow().timers.timers().is_closed() {
                 self.early.fetch_add(1, Ordering::Relaxed);
             }
 
@@ -3495,14 +3494,14 @@ fn test_cleanup_runs_released_wakers_before_waiting_for_retained_io() {
                     let mut local = local.borrow_mut();
                     let Local {
                         driver,
-                        now,
+                        clock,
                         deferred,
                         ..
                     } = &mut *local;
                     driver.as_mut().unwrap().admit(
                         Request::Sync(SyncRequest::new(file)),
                         Observer::Orphaned,
-                        *now,
+                        clock.now(),
                         deferred,
                     );
                 },

@@ -194,13 +194,12 @@ use super::{
     park::Parker,
     pool::{Pick, Pool, Shift},
     queues::Ready,
-    slab::Id,
-    sleep::{RESCUE_INTERVAL, Sleep, Timers},
+    sleep::{Owner, ServiceClock, Sleep, Sleeper, Timers},
     spinner::{Config as SpinnerConfig, Spinner},
     task::{AfterPoll, RootWaker, Runnable, Task},
     tasks::Tasks,
     waiter::WaiterId,
-    wheel::{BUDGET, MAX_TIMEOUT},
+    wheel::MAX_TIMEOUT,
 };
 #[cfg(feature = "external")]
 use crate::Pacer;
@@ -255,8 +254,8 @@ use std::{
 /// Maximum task polls or mailbox messages processed before yielding to other work.
 const BATCH_SIZE: usize = 64;
 
-/// Polling time after which a pool worker with an expiry backlog ends its
-/// batch of task polls.
+/// Polling time after which a pool worker whose latest service pass left work
+/// behind ends its batch of task polls.
 ///
 /// A service pass fires at most one [`BUDGET`] of due request deadlines, and
 /// of due sleeps no more than the run queue has room for, at least one and at
@@ -276,7 +275,7 @@ const BATCH_SIZE: usize = 64;
 ///
 /// Between two passes the worker polls a batch of up to [`BATCH_SIZE`]
 /// tasks, so with long polls a full batch would hold each further budget back
-/// by that many polls. While the latest pass left due timers behind (see
+/// by that many polls. While the latest pass left work behind (see
 /// [`Worker::backlog`]), the worker also checks the time after each poll and
 /// ends the batch once this slice has passed and its run queue has room, so
 /// the next pass follows after about one slice and one poll, plus the root
@@ -285,6 +284,8 @@ const BATCH_SIZE: usize = 64;
 /// short next to the slice, so tasks keep most of the worker while a backlog
 /// drains. A batch still ends earlier at [`BATCH_SIZE`] polls or an empty
 /// queue.
+///
+/// [`BUDGET`]: super::wheel::BUDGET
 const BACKLOG_SLICE: Duration = Duration::from_micros(50);
 
 /// Pinned future polled as a dedicated worker's root, or the runner's service
@@ -1121,48 +1122,15 @@ pub struct Local {
     /// The io_uring ring's owner, taken only after kernel retirement so it can
     /// be dropped unborrowed.
     pub driver: Option<Driver>,
-    /// Sleep registrations of this worker. They are shared rather than owned:
-    /// a sleep that registered here may be polled or dropped on any thread,
-    /// and may outlive this worker, so each registration holds a reference
-    /// to these timers. On a pool worker the pool holds them too, so that
-    /// peers can expire them while this worker is stalled in a long poll.
-    pub timers: Arc<Timers>,
-    /// Cached bound on the earliest firing time in `timers`, in nanoseconds
-    /// since the timers' origin, `u64::MAX` for none. Service passes skip
-    /// the timers' lock until it is reached, so they do not lock the timers
-    /// just to learn that nothing is due. Only this worker registers, and it
-    /// lowers the cache with every registration, so the cache is never later
-    /// than the earliest firing time. Removals and peer expiry can leave it
-    /// early, which costs spurious expiry passes, never a late timer. Before
-    /// it parks, a worker whose cache is finite takes the wheel's bound again
-    /// under the lock, so a sleep dropped before then costs the idle worker
-    /// a timed wake only in the cases that [`super::sleep`] describes. A
-    /// service pass whose removal of `timers_dropped` empties the wheel
-    /// clears the cache.
-    pub timers_next: u64,
-    /// Identities of the registrations in `timers` whose sleeps were dropped,
-    /// or completed early by a poll, on this worker while it was not closing.
-    /// Queuing them here spares those drops the timers' lock. Only this
-    /// worker pushes and drains it. Its next service pass removes them before
-    /// its expiry, and its cleanup before it closes `timers` (see
-    /// [`super::sleep`]). While any remain, the worker serves again rather
-    /// than park.
-    pub timers_dropped: Vec<Id>,
+    /// This worker's end of its sleep timers: the timers, their cached bound,
+    /// the registrations of sleeps dropped here, and the rescue pacing.
+    pub timers: Owner,
     /// Reject new registration and send wakes to the global queue, while
     /// allowing idempotent cancellation.
     pub closing: bool,
-    /// This worker's service time: the time at which it started or ran its
-    /// latest service pass, or at which the first poll of a sleep after an
-    /// idle wait read the clock (see `now_stale`). It never runs ahead of the
-    /// clock. A service pass samples it once for all of its work, and the
-    /// first poll of a sleep compares its deadline with it (see
+    /// This worker's service time and whether an idle wait left it stale (see
     /// [`super::sleep`]).
-    pub now: Instant,
-    /// Whether this worker has waited idle since `now`. Set after every idle
-    /// wait and cleared by the next service pass, or by the first poll of a
-    /// sleep, which then reads the clock into `now` rather than compare its
-    /// deadline with a time from before the wait.
-    pub now_stale: bool,
+    pub clock: ServiceClock,
     /// Root wake flag, set by local wakes or applied mailbox messages and
     /// taken before each root poll so a wake during the poll is kept.
     pub root_ready: bool,
@@ -1224,12 +1192,9 @@ impl Local {
         Ok(Self {
             seat,
             driver: Some(driver),
-            timers,
-            timers_next: u64::MAX,
-            timers_dropped: Vec::new(),
+            timers: Owner::new(timers, now),
             closing: false,
-            now,
-            now_stale: false,
+            clock: ServiceClock::new(now),
             root_ready: true,
             mailbox,
             deferred: Deferred::default(),
@@ -1380,12 +1345,46 @@ impl Local {
             || (seat.is_some() && self.shared.pool.has_global())
     }
 
+    /// Whether the deadline of a sleep's first poll on this worker has passed,
+    /// given `created`, the sleep's creation time if it kept one (see
+    /// [`ServiceClock::passed`]).
+    #[inline]
+    pub fn sleep_passed(&mut self, deadline: Instant, created: Option<Instant>) -> bool {
+        self.clock.passed(deadline, created)
+    }
+
+    /// Register a sleep's `waker` at `deadline` in this worker's timers. The
+    /// worker must not be closing.
+    #[inline]
+    pub fn register_sleep(&mut self, waker: Waker, deadline: Instant) -> Sleeper {
+        self.timers.register(waker, deadline)
+    }
+
+    /// Queue the registration of a dropped sleep, or of one that a poll
+    /// completed early, for removal without the timers' lock, if `sleeper`
+    /// registered on this worker and the worker is not closing (see
+    /// [`Owner::abandon`]). True means that the registration is queued for
+    /// removal by the next service pass or by cleanup, and a peer's rescue may
+    /// still fire it before then, not that the sleep has ended. The caller
+    /// removes the registration itself otherwise.
+    #[inline]
+    pub fn abandon_sleep(&mut self, sleeper: &Sleeper) -> bool {
+        self.timers.abandon(sleeper, self.closing)
+    }
+
+    /// Destroy `waker` in this worker's next callback batch, outside any
+    /// borrow of the worker.
+    #[inline]
+    pub fn defer_drop(&mut self, waker: Waker) {
+        self.deferred.push_drop(waker);
+    }
+
     /// Earliest firing time across request deadlines and sleeps, or a time
     /// never later than it.
     fn next_deadline(&self) -> Option<Instant> {
         [
             self.driver.as_ref().unwrap().next_deadline(),
-            self.timers.instant(self.timers_next),
+            self.timers.next_deadline(),
         ]
         .into_iter()
         .flatten()
@@ -1395,13 +1394,10 @@ impl Local {
     /// [`Self::next_deadline`] for an idle park, after taking the timers'
     /// bound again. Drops and early completions leave the cached bound where
     /// it was, so without this a dropped timeout would cost the idle worker
-    /// a timed wake at its firing time. Only a worker whose cache bounds some
-    /// registration takes the timers' lock for it.
+    /// a timed wake at its firing time. Only a worker whose cached bound is
+    /// finite takes the timers' lock for it.
     fn park_deadline(&mut self) -> Option<Instant> {
-        if self.timers_next != u64::MAX {
-            self.timers_next = self.timers.refresh();
-        }
-
+        self.timers.refresh();
         self.next_deadline()
     }
 }
@@ -1478,12 +1474,6 @@ pub struct Worker {
     /// checks its sources of work, and on each pass of the cleanup loop. A wait
     /// blocks only while the word still carries it.
     seen_seq: u32,
-    /// Earliest time of this pool worker's next check of its peers' timers.
-    /// A check reads every peer's published bound, so spacing checks by
-    /// [`RESCUE_INTERVAL`] keeps that cost off most service passes. That
-    /// constant's documentation describes how late a stalled peer's timers
-    /// can fire as a result.
-    rescue_at: Instant,
     /// Whether the latest service pass left due sleeps or request deadlines
     /// behind because its expiry ran out of budget or of fires, left
     /// cancellations queued because its flushes ran out, or stopped draining
@@ -1525,7 +1515,6 @@ impl Worker {
             inbox: Vec::new(),
             parker,
             seen_seq: 0,
-            rescue_at: Instant::now(),
             backlog: false,
             finished: false,
         };
@@ -1802,8 +1791,6 @@ impl Worker {
             let Local {
                 driver,
                 timers,
-                timers_next,
-                timers_dropped,
                 deferred,
                 ..
             } = &mut *local;
@@ -1813,12 +1800,7 @@ impl Worker {
             // began closing leave first, so closure wakes no dropped sleep's
             // waker. A closing worker removes a dropped sleep's registration
             // at once, so none queues from now on.
-            if !timers_dropped.is_empty() {
-                timers.drain(timers_dropped, deferred);
-            }
-
             timers.close(deferred);
-            *timers_next = u64::MAX;
             local.update_pending();
         }
         self.callbacks(None);
@@ -1924,22 +1906,18 @@ impl Worker {
     /// wait. Timer service first removes the registrations of sleeps dropped
     /// or completed early on this worker since the last pass, then expires due
     /// ones. A pool worker that is not closing also expires its peers' overdue
-    /// timers, at most once per [`RESCUE_INTERVAL`].
+    /// timers, at most once per [`RESCUE_INTERVAL`](super::sleep::RESCUE_INTERVAL).
     fn service(&mut self, defer_kernel_service: bool) -> bool {
         let mut local = self.local.borrow_mut();
 
         // First polls of sleeps compare their deadlines with this time until
         // the next pass or idle wait.
-        local.now = Instant::now();
-        local.now_stale = false;
+        let now = local.clock.sample();
 
         let Local {
             seat,
-            now,
             driver,
             timers,
-            timers_next,
-            timers_dropped,
             closing,
             deferred,
             shared,
@@ -1948,56 +1926,35 @@ impl Worker {
         let result = driver
             .as_mut()
             .unwrap()
-            .service(*now, defer_kernel_service, deferred);
+            .service(now, defer_kernel_service, deferred);
         let outcome = result.expect("io_uring driver service failed");
 
-        // The timers count this time from their origin, which all of a pool's
-        // timers share, so the rescue of peers below compares it as well.
-        let nanos = timers.nanos(*now);
+        // A pool worker caps its fires at its run queue's room, clamped to at
+        // least one, and a dedicated worker, which has none, at a full budget.
+        let pass = timers.service(
+            now,
+            || seat.as_ref().map_or(usize::MAX, |seat| seat.ready.room()),
+            deferred,
+        );
 
-        // Registrations of sleeps dropped here leave first, in critical
-        // sections of at most one budget each that defer their wakers'
-        // destruction, so expiry never fires them. A batch that leaves the
-        // wheel empty leaves no firing time to cache.
-        if !timers_dropped.is_empty() && timers.drain(timers_dropped, deferred) {
-            *timers_next = u64::MAX;
-        }
-
-        // Expiry defers observer notifications until after this borrow ends.
-        // The cached bound skips the timers until a registration may be due,
-        // and a pass that leaves due ones behind keeps it at or below now.
-        // A pool worker fires no more sleeps than its run queue has room for,
-        // since the wakes of a larger burst would overflow the queue and move
-        // its newest runnables, such as a task that has just requeued itself,
-        // behind the burst in the global queue. It fires at least one, so a
-        // queue that stays full cannot hold expiry back for good. Refiles
-        // wake nothing, so they keep the full budget.
-        if *timers_next <= nanos {
-            let room = seat
-                .as_ref()
-                .map_or(BUDGET as usize, |seat| seat.ready.room());
-            let fires = room.clamp(1, BUDGET as usize) as u32;
-            *timers_next = timers.expire(nanos, fires, deferred);
-        }
-
-        // A pass that ran out of budget leaves its bound at or before this
-        // time, and a pass that reached every due deadline leaves it later.
+        // A backlog remains if the timers' pass was behind (see
+        // [`Pass::behind`](super::sleep::Pass::behind)), or the driver was
+        // (see [`Driver::is_behind`]).
         let driver = driver.as_ref().unwrap();
-        self.backlog = *timers_next <= nanos
-            || driver
-                .next_deadline()
-                .is_some_and(|deadline| deadline <= *now)
-            || driver.has_pending_cancels()
-            || driver.has_task_work_left();
+        self.backlog = pass.behind || driver.is_behind(now);
 
         // A peer stalled in a long poll cannot serve its own timers. A closing
         // worker runs no more tasks, so it leaves them to the others.
         if let Some(seat) = seat
             && !*closing
-            && *now >= self.rescue_at
         {
-            self.rescue_at = *now + RESCUE_INTERVAL;
-            Timers::rescue_peers(shared.pool.timers(), seat.index as usize, nanos, deferred);
+            timers.rescue(
+                shared.pool.timers(),
+                seat.index as usize,
+                now,
+                pass.nanos,
+                deferred,
+            );
         }
 
         local.update_pending();
@@ -2104,7 +2061,7 @@ impl Worker {
         // The first polls precede the first service pass, so sleeps polled in
         // between compare their deadlines with the time of this start, which
         // follows the construction of the root.
-        self.local.borrow_mut().now = Instant::now();
+        self.local.borrow_mut().clock.sample();
 
         // A sleep polled with the root's waker on this thread may skip its
         // timers' lock, as with a task's waker (see [`super::sleep`]). The
@@ -2121,8 +2078,9 @@ impl Worker {
             // mailbox, or io_uring service. A dedicated worker polls only its
             // root.
             if let (Some(pool), Some(searcher), Some(shift)) = (pool, &mut searcher, &mut shift) {
-                // While expiry is behind, a slice of polling ends the batch,
-                // so budgeted passes keep pace however long each poll runs.
+                // While the latest pass left work behind (see `Worker::backlog`),
+                // a slice of polling ends the batch, so budgeted passes keep
+                // pace however long each poll runs.
                 let slice_end = self.backlog.then(|| Instant::now() + BACKLOG_SLICE);
 
                 for _ in 0..BATCH_SIZE {
@@ -2228,7 +2186,7 @@ impl Worker {
             let (ready, needs_kernel, pending_submissions) = {
                 let local = self.local.borrow();
                 (
-                    local.is_ready() || !local.timers_dropped.is_empty(),
+                    local.is_ready() || local.timers.has_dropped(),
                     !local.driver.as_ref().unwrap().is_empty(),
                     local.driver.as_ref().unwrap().has_pending_submissions(),
                 )
@@ -2354,7 +2312,7 @@ impl Worker {
             // sleep created before the wait to be ahead. Marking the service
             // time stale leaves the clock read to such a poll, so a turn that
             // only repolls registered sleeps reads no clock for them.
-            self.local.borrow_mut().now_stale = true;
+            self.local.borrow_mut().clock.mark_stale();
         }
     }
 }
