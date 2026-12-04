@@ -824,6 +824,29 @@ where
         }
     }
 
+    /// Persists any not-yet-stored sender public keys (or other immutable code
+    /// entries) into `CodeQmdb` in deterministic sorted-key order.
+    ///
+    /// No-ops immediately with zero I/O when `entries` is empty.
+    pub async fn register_code_entries(
+        mut self,
+        entries: &[(CodeHashKey, Bytes)],
+    ) -> Result<Self, QmdbError<mmr::Family>> {
+        if entries.is_empty() {
+            return Ok(self);
+        }
+        let keys: Vec<CodeHashKey> = entries.iter().map(|(k, _)| k.clone()).collect();
+        let existing = self.code_batch.get_many(&keys).await?;
+        for ((key, bytes), found) in entries.iter().zip(existing) {
+            if found.is_none() {
+                self.code_batch = self
+                    .code_batch
+                    .set(key.clone(), CodeBytes::new(bytes.clone()));
+            }
+        }
+        Ok(self)
+    }
+
     /// Directly merkleizes pre-computed account `Slot` mutations from the
     /// slot-indexed fast-EOA path with zero `StateDiff` map probing.
     pub async fn merkleize_direct_account_slots(

@@ -11,14 +11,18 @@ use crate::{
     },
     types::{
         AccessMode, MAX_ACCESS_LIST_ACCOUNTS, MAX_ACCESS_LIST_STORAGE_KEYS, MAX_INITCODE_SIZE,
-        MAX_TX_CALLDATA_SIZE, MAX_TX_ENCODED_SIZE, RawPublicKey, SignedTx, TX_NAMESPACE,
-        VerifiedTx, VerifiedTxRef,
+        MAX_TX_CALLDATA_SIZE, MAX_TX_ENCODED_SIZE, RawPublicKey, SenderKeyRegistry, SignedTx,
+        TX_NAMESPACE, TX_TYPE_BYTE, TX_TYPE_REGISTERED_BYTE, TxSenderAuth, VerifiedTx,
+        VerifiedTxRef,
     },
 };
-use ahash::AHashSet;
+use ahash::{AHashMap, AHashSet};
 use alloy_primitives::{Address, U256};
-use commonware_codec::{EncodeSize as _, Write as _};
-use commonware_cryptography::{BatchEntry, BatchVerifier, Hasher, PublicKey};
+use commonware_codec::{EncodeSize as _, FixedSize, Write as _};
+use commonware_cryptography::{
+    BatchEntry, BatchVerifier, Hasher, PublicKey, bls12381, ed25519, falcon, ml_dsa, secp256r1,
+};
+use commonware_cryptography_curve25519::signing as curve25519;
 use commonware_parallel::Strategy;
 use commonware_utils::sync::RwLock;
 use rand_core::CryptoRng;
@@ -27,6 +31,163 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 use thiserror::Error;
+
+/// Execution-layer transaction signature verifier supporting both algebraic
+/// randomized batch verifiers (Ed25519, curve25519, BLS12-381) and parallel
+/// independent verifiers (Falcon, ML-DSA, Secp256r1).
+pub trait TxVerifier: PublicKey {
+    /// Verifies all projected transaction signatures, returning `true` iff every
+    /// signature is valid (or the slice is empty).
+    fn verify_batch_txs<'a, R, T, F, S>(
+        rng: &mut R,
+        items: &'a [T],
+        project: F,
+        strategy: &S,
+    ) -> bool
+    where
+        R: CryptoRng,
+        T: Sync,
+        F: Fn(usize, &'a T) -> BatchEntry<'a, Self> + Sync,
+        S: Strategy;
+}
+
+fn verify_independent_parallel<'a, P, T, F, S>(items: &'a [T], project: F, strategy: &S) -> bool
+where
+    P: PublicKey,
+    T: Sync,
+    F: Fn(usize, &'a T) -> BatchEntry<'a, P> + Sync,
+    S: Strategy,
+{
+    if items.is_empty() {
+        return true;
+    }
+    let chunk_size = items.len().div_ceil(24).max(16);
+    let ranges: Vec<std::ops::Range<usize>> = (0..items.len())
+        .step_by(chunk_size)
+        .map(|s| s..(s + chunk_size).min(items.len()))
+        .collect();
+    if ranges.len() <= 1 {
+        return (0..items.len()).all(|i| {
+            let entry = project(i, &items[i]);
+            entry
+                .public_key
+                .verify(entry.namespace, entry.message, entry.signature)
+        });
+    }
+    strategy
+        .map_collect_vec(&ranges, |range| {
+            range.clone().all(|i| {
+                let entry = project(i, &items[i]);
+                entry
+                    .public_key
+                    .verify(entry.namespace, entry.message, entry.signature)
+            })
+        })
+        .into_iter()
+        .all(|ok| ok)
+}
+
+impl TxVerifier for ed25519::PublicKey {
+    fn verify_batch_txs<'a, R, T, F, S>(
+        rng: &mut R,
+        items: &'a [T],
+        project: F,
+        strategy: &S,
+    ) -> bool
+    where
+        R: CryptoRng,
+        T: Sync,
+        F: Fn(usize, &'a T) -> BatchEntry<'a, Self> + Sync,
+        S: Strategy,
+    {
+        Self::verify_batch(rng, items, project, strategy)
+    }
+}
+
+impl TxVerifier for curve25519::VerifyingKey {
+    fn verify_batch_txs<'a, R, T, F, S>(
+        rng: &mut R,
+        items: &'a [T],
+        project: F,
+        strategy: &S,
+    ) -> bool
+    where
+        R: CryptoRng,
+        T: Sync,
+        F: Fn(usize, &'a T) -> BatchEntry<'a, Self> + Sync,
+        S: Strategy,
+    {
+        Self::verify_batch(rng, items, project, strategy)
+    }
+}
+
+impl TxVerifier for bls12381::PublicKey {
+    fn verify_batch_txs<'a, R, T, F, S>(
+        rng: &mut R,
+        items: &'a [T],
+        project: F,
+        strategy: &S,
+    ) -> bool
+    where
+        R: CryptoRng,
+        T: Sync,
+        F: Fn(usize, &'a T) -> BatchEntry<'a, Self> + Sync,
+        S: Strategy,
+    {
+        Self::verify_batch(rng, items, project, strategy)
+    }
+}
+
+impl<V: falcon::Variant> TxVerifier for falcon::PublicKey<V> {
+    fn verify_batch_txs<'a, R, T, F, S>(
+        _rng: &mut R,
+        items: &'a [T],
+        project: F,
+        strategy: &S,
+    ) -> bool
+    where
+        R: CryptoRng,
+        T: Sync,
+        F: Fn(usize, &'a T) -> BatchEntry<'a, Self> + Sync,
+        S: Strategy,
+    {
+        verify_independent_parallel(items, project, strategy)
+    }
+}
+
+impl<V: ml_dsa::Variant> TxVerifier for ml_dsa::PublicKey<V> {
+    fn verify_batch_txs<'a, R, T, F, S>(
+        _rng: &mut R,
+        items: &'a [T],
+        project: F,
+        strategy: &S,
+    ) -> bool
+    where
+        R: CryptoRng,
+        T: Sync,
+        F: Fn(usize, &'a T) -> BatchEntry<'a, Self> + Sync,
+        S: Strategy,
+    {
+        verify_independent_parallel(items, project, strategy)
+    }
+}
+
+impl TxVerifier for secp256r1::standard::PublicKey {
+    fn verify_batch_txs<'a, R, T, F, S>(
+        _rng: &mut R,
+        items: &'a [T],
+        project: F,
+        strategy: &S,
+    ) -> bool
+    where
+        R: CryptoRng,
+        T: Sync,
+        F: Fn(usize, &'a T) -> BatchEntry<'a, Self> + Sync,
+        S: Strategy,
+    {
+        verify_independent_parallel(items, project, strategy)
+    }
+}
 
 const SIG_CACHE_SHARDS: usize = 64;
 const SIG_CACHE_MAX_PER_SHARD: usize = 8_192;
@@ -383,23 +544,45 @@ pub fn validate_tx_static_cached<H: Hasher, P: PublicKey>(
     config: &StaticValidationConfig,
     sig_cache: Option<&VerifiedSigCache<H, P>>,
 ) -> Result<VerifiedTx<H, P>, StaticValidationError> {
+    validate_tx_static_with_registry(signed, config, sig_cache, None)
+}
+
+/// Runs full static analysis with optional verified-signature cache and sender
+/// public-key registry (enabling compact `0x7f` registered transactions).
+pub fn validate_tx_static_with_registry<H: Hasher, P: PublicKey>(
+    signed: SignedTx<P>,
+    config: &StaticValidationConfig,
+    sig_cache: Option<&VerifiedSigCache<H, P>>,
+    sender_registry: Option<&SenderKeyRegistry<P>>,
+) -> Result<VerifiedTx<H, P>, StaticValidationError> {
     let sender = validate_unsigned_static_with_sender::<H, P>(&signed, config)?;
     let mut scratch = Vec::with_capacity(signed.encode_size());
     signed.tx.write(&mut scratch);
     let unsigned_len = scratch.len();
-    signed.public_key.write(&mut scratch);
+    if matches!(signed.auth, TxSenderAuth::Registered(_)) {
+        scratch[0] = TX_TYPE_REGISTERED_BYTE;
+    }
+    signed.auth.write(&mut scratch);
     signed.signature.write(&mut scratch);
     let hash = H::hash(&[scratch.as_slice()]);
     if sig_cache.is_some_and(|cache| cache.contains(&hash)) {
         return Ok(VerifiedTx::from_parts(signed, sender, hash));
     }
-    let pk = signed
-        .public_key
-        .resolve()
-        .ok_or(StaticValidationError::InvalidSignature)?;
+    let pk = match &signed.auth {
+        TxSenderAuth::PublicKey(raw_pk) => raw_pk
+            .resolve()
+            .ok_or(StaticValidationError::InvalidSignature)?,
+        TxSenderAuth::Registered(addr) => sender_registry
+            .and_then(|reg| reg.get_any(addr))
+            .ok_or(StaticValidationError::InvalidSignature)?,
+    };
+    scratch[0] = TX_TYPE_BYTE;
     let digest = H::hash(&[&scratch[..unsigned_len]]);
     if !pk.verify(TX_NAMESPACE, digest.as_ref(), &signed.signature) {
         return Err(StaticValidationError::InvalidSignature);
+    }
+    if let (Some(reg), TxSenderAuth::PublicKey(raw_pk)) = (sender_registry, &signed.auth) {
+        reg.insert_pending(sender, pk, raw_pk.clone());
     }
     if let Some(cache) = sig_cache {
         cache.insert(hash);
@@ -431,15 +614,15 @@ pub fn validate_txs_batch<H, P, R, S>(
 ) -> BatchValidationResult<H, P>
 where
     H: Hasher,
-    P: BatchVerifier,
+    P: TxVerifier,
     R: CryptoRng,
     S: Strategy,
 {
-    validate_txs_batch_cached(rng, strategy, txs, config, None)
+    validate_txs_batch_with_registry(rng, strategy, txs, config, None, None)
 }
 
 /// Validates an HTTP ingress batch using single-pass encoding, optional signature
-/// cache lookups/population, and fast-path multi-scalar batch verification.
+/// cache lookups/population, and fast-path batch verification.
 pub fn validate_txs_batch_cached<H, P, R, S>(
     rng: &mut R,
     strategy: &S,
@@ -449,7 +632,27 @@ pub fn validate_txs_batch_cached<H, P, R, S>(
 ) -> BatchValidationResult<H, P>
 where
     H: Hasher,
-    P: BatchVerifier,
+    P: TxVerifier,
+    R: CryptoRng,
+    S: Strategy,
+{
+    validate_txs_batch_with_registry(rng, strategy, txs, config, sig_cache, None)
+}
+
+/// Validates an HTTP ingress batch with optional verified-signature cache and
+/// shared sender public-key registry (recording newly verified `0x7e` keys as
+/// pending and resolving `0x7f` registered transactions).
+pub fn validate_txs_batch_with_registry<H, P, R, S>(
+    rng: &mut R,
+    strategy: &S,
+    txs: Vec<SignedTx<P>>,
+    config: &StaticValidationConfig,
+    sig_cache: Option<&VerifiedSigCache<H, P>>,
+    sender_registry: Option<&SenderKeyRegistry<P>>,
+) -> BatchValidationResult<H, P>
+where
+    H: Hasher,
+    P: TxVerifier,
     R: CryptoRng,
     S: Strategy,
 {
@@ -468,7 +671,7 @@ where
     let resolver = RawPublicKey::<P>::resolver();
     let mut verified: Vec<(VerifiedTx<H, P>, usize)> = Vec::with_capacity(txs.len());
     let mut uncached: Vec<UncachedIngressTx<H, P>> = Vec::with_capacity(txs.len());
-    let mut scratch = Vec::with_capacity(512);
+    let mut scratch = Vec::with_capacity(256 + P::SIZE + <P::Signature as FixedSize>::SIZE);
     let mut rejected = 0usize;
 
     for signed in txs {
@@ -482,7 +685,10 @@ where
         scratch.clear();
         signed.tx.write(&mut scratch);
         let unsigned_len = scratch.len();
-        signed.public_key.write(&mut scratch);
+        if matches!(signed.auth, TxSenderAuth::Registered(_)) {
+            scratch[0] = TX_TYPE_REGISTERED_BYTE;
+        }
+        signed.auth.write(&mut scratch);
         signed.signature.write(&mut scratch);
         let encoded_size = scratch.len();
         let tx_hash = H::hash(&[scratch.as_slice()]);
@@ -492,6 +698,7 @@ where
                 encoded_size,
             ));
         } else {
+            scratch[0] = TX_TYPE_BYTE;
             let signing_digest = H::hash(&[&scratch[..unsigned_len]]);
             uncached.push(UncachedIngressTx {
                 signed,
@@ -507,14 +714,52 @@ where
         return (verified, rejected);
     }
 
-    let raw_pks: Vec<&RawPublicKey<P>> = uncached.iter().map(|u| &u.signed.public_key).collect();
-    let resolved_pks = resolver.resolve_batch_lenient(&raw_pks);
+    // Batch-resolve inline public keys first so any Registered tx in the same
+    // HTTP batch can also reference a sender introduced earlier in the batch.
+    let mut inline_indices: Vec<usize> = Vec::new();
+    let mut inline_raws: Vec<&RawPublicKey<P>> = Vec::new();
+    for (idx, u) in uncached.iter().enumerate() {
+        if let TxSenderAuth::PublicKey(raw_pk) = &u.signed.auth {
+            inline_indices.push(idx);
+            inline_raws.push(raw_pk);
+        }
+    }
+    let resolved_inline = if inline_raws.is_empty() {
+        Vec::new()
+    } else {
+        resolver.resolve_batch_lenient(&inline_raws)
+    };
+    let mut resolved_per_slot: Vec<Option<P>> = vec![None; uncached.len()];
+    let mut in_batch_pks: AHashMap<Address, P> = AHashMap::new();
+    for (slot_idx, maybe_pk) in inline_indices.into_iter().zip(resolved_inline) {
+        if let Some(pk) = maybe_pk {
+            in_batch_pks
+                .entry(uncached[slot_idx].sender)
+                .or_insert_with(|| pk.clone());
+            resolved_per_slot[slot_idx] = Some(pk);
+        }
+    }
 
     let mut candidates: Vec<StagedTx<H, P>> = Vec::with_capacity(uncached.len());
-    for (item, maybe_pk) in uncached.into_iter().zip(resolved_pks) {
-        let Some(resolved_pk) = maybe_pk else {
-            rejected += 1;
-            continue;
+    for (item, maybe_inline) in uncached.into_iter().zip(resolved_per_slot) {
+        let resolved_pk = match &item.signed.auth {
+            TxSenderAuth::PublicKey(_) => match maybe_inline {
+                Some(pk) => pk,
+                None => {
+                    rejected += 1;
+                    continue;
+                }
+            },
+            TxSenderAuth::Registered(addr) => match sender_registry
+                .and_then(|reg| reg.get_any(addr))
+                .or_else(|| in_batch_pks.get(addr).cloned())
+            {
+                Some(pk) => pk,
+                None => {
+                    rejected += 1;
+                    continue;
+                }
+            },
         };
         candidates.push(StagedTx {
             signed: item.signed,
@@ -531,7 +776,7 @@ where
     }
 
     let batch_ok = if candidates.len() >= 4 {
-        P::verify_batch(
+        P::verify_batch_txs(
             rng,
             &candidates,
             |_i, item| BatchEntry {
@@ -553,6 +798,13 @@ where
     };
 
     if batch_ok {
+        if let Some(reg) = sender_registry {
+            for item in &candidates {
+                if let TxSenderAuth::PublicKey(raw_pk) = &item.signed.auth {
+                    reg.insert_pending(item.sender, item.resolved_pk.clone(), raw_pk.clone());
+                }
+            }
+        }
         if let Some(cache) = sig_cache {
             cache.insert_batch(candidates.iter().map(|item| item.tx_hash));
         }
@@ -572,6 +824,11 @@ where
             item.signing_digest.as_ref(),
             &item.signed.signature,
         ) {
+            if let (Some(reg), TxSenderAuth::PublicKey(raw_pk)) =
+                (sender_registry, &item.signed.auth)
+            {
+                reg.insert_pending(item.sender, item.resolved_pk, raw_pk.clone());
+            }
             newly_verified_hashes.push(item.tx_hash);
             verified.push((
                 VerifiedTx::from_parts(item.signed, item.sender, item.tx_hash),
@@ -599,19 +856,14 @@ pub fn validate_block_txs_batch_refs<'a, H, P, R, S>(
 ) -> Result<Vec<VerifiedTxRef<'a, H, P>>, StaticValidationError>
 where
     H: Hasher,
-    P: BatchVerifier,
+    P: TxVerifier,
     R: CryptoRng,
     S: Strategy,
 {
-    validate_block_txs_batch_refs_cached(rng, strategy, txs, config, None)
+    validate_block_txs_batch_refs_with_registry(rng, strategy, txs, config, None, None, None)
 }
 
 /// Zero-clone block verification with an optional shared [VerifiedSigCache].
-///
-/// Static analysis runs unconditionally on every transaction. Transactions whose
-/// canonical SignedTx hash is already in sig_cache skip signing-digest hashing,
-/// public-key decompression, and Ed25519 verification; uncached transactions are
-/// batch-verified and inserted into sig_cache on success.
 pub fn validate_block_txs_batch_refs_cached<'a, H, P, R, S>(
     rng: &mut R,
     strategy: &S,
@@ -621,7 +873,33 @@ pub fn validate_block_txs_batch_refs_cached<'a, H, P, R, S>(
 ) -> Result<Vec<VerifiedTxRef<'a, H, P>>, StaticValidationError>
 where
     H: Hasher,
-    P: BatchVerifier,
+    P: TxVerifier,
+    R: CryptoRng,
+    S: Strategy,
+{
+    validate_block_txs_batch_refs_with_registry(rng, strategy, txs, config, sig_cache, None, None)
+}
+
+/// Zero-clone block verification with an optional shared [VerifiedSigCache],
+/// finalized [SenderKeyRegistry], and per-block QMDB/in-block resolved keys for
+/// compact `0x7f` registered transactions.
+///
+/// Static analysis runs unconditionally on every transaction. Transactions whose
+/// canonical SignedTx hash is already in sig_cache skip signing-digest hashing,
+/// public-key decoding, and signature verification; uncached transactions are
+/// verified in parallel via `TxVerifier::verify_batch_txs`.
+pub fn validate_block_txs_batch_refs_with_registry<'a, H, P, R, S>(
+    rng: &mut R,
+    strategy: &S,
+    txs: &'a [SignedTx<P>],
+    config: &StaticValidationConfig,
+    sig_cache: Option<&VerifiedSigCache<H, P>>,
+    sender_registry: Option<&SenderKeyRegistry<P>>,
+    extra_registered: Option<&AHashMap<Address, P>>,
+) -> Result<Vec<VerifiedTxRef<'a, H, P>>, StaticValidationError>
+where
+    H: Hasher,
+    P: TxVerifier,
     R: CryptoRng,
     S: Strategy,
 {
@@ -644,40 +922,65 @@ where
         .step_by(chunk_size)
         .map(|s| s..(s + chunk_size).min(txs.len()))
         .collect();
+    let scratch_cap = 256 + P::SIZE + <P::Signature as FixedSize>::SIZE;
 
     let process_range = |range: &std::ops::Range<usize>| {
         let base = range.start;
         let chunk = &txs[range.clone()];
         let mut refs: Vec<VerifiedTxRef<'a, H, P>> = Vec::with_capacity(chunk.len());
-        let mut miss_positions: Vec<(usize, H::Digest)> = Vec::new();
-        let mut scratch = Vec::with_capacity(512);
+        let mut inline_misses: Vec<(usize, H::Digest)> = Vec::new();
+        let mut misses: Vec<UncachedTxMeta<H, P>> = Vec::new();
+        let mut scratch = Vec::with_capacity(scratch_cap);
 
         for (offset, signed) in chunk.iter().enumerate() {
             let sender = validate_unsigned_static_with_sender::<H, P>(signed, config)?;
             scratch.clear();
             signed.tx.write(&mut scratch);
             let unsigned_len = scratch.len();
-            signed.public_key.write(&mut scratch);
+            if matches!(signed.auth, TxSenderAuth::Registered(_)) {
+                scratch[0] = TX_TYPE_REGISTERED_BYTE;
+            }
+            signed.auth.write(&mut scratch);
             signed.signature.write(&mut scratch);
             let tx_hash = H::hash(&[scratch.as_slice()]);
             refs.push(VerifiedTxRef::new(signed, sender, tx_hash));
             if !probe_cache.is_some_and(|cache| cache.contains(&tx_hash)) {
+                scratch[0] = TX_TYPE_BYTE;
                 let signing_digest = H::hash(&[&scratch[..unsigned_len]]);
-                miss_positions.push((base + offset, signing_digest));
+                match &signed.auth {
+                    TxSenderAuth::PublicKey(_) => {
+                        inline_misses.push((base + offset, signing_digest));
+                    }
+                    TxSenderAuth::Registered(addr) => {
+                        let resolved_pk = sender_registry
+                            .and_then(|reg| reg.get_committed(addr))
+                            .or_else(|| extra_registered.and_then(|m| m.get(addr).cloned()))
+                            .ok_or(StaticValidationError::InvalidSignature)?;
+                        misses.push(UncachedTxMeta {
+                            tx_idx: base + offset,
+                            resolved_pk,
+                            signing_digest,
+                        });
+                    }
+                }
             }
         }
 
-        let mut misses: Vec<UncachedTxMeta<H, P>> = Vec::with_capacity(miss_positions.len());
-        if !miss_positions.is_empty() {
-            let raw_pks: Vec<&RawPublicKey<P>> = miss_positions
+        if !inline_misses.is_empty() {
+            let raw_pks: Vec<&RawPublicKey<P>> = inline_misses
                 .iter()
-                .map(|(tx_idx, _)| &txs[*tx_idx].public_key)
+                .map(|(tx_idx, _)| {
+                    txs[*tx_idx]
+                        .raw_public_key()
+                        .expect("inline_misses only contains PublicKey auth")
+                })
                 .collect();
             let resolved_pks = resolver
                 .resolve_batch(&raw_pks)
                 .ok_or(StaticValidationError::InvalidSignature)?;
+            misses.reserve(resolved_pks.len());
             for ((tx_idx, signing_digest), resolved_pk) in
-                miss_positions.into_iter().zip(resolved_pks)
+                inline_misses.into_iter().zip(resolved_pks)
             {
                 misses.push(UncachedTxMeta {
                     tx_idx,
@@ -714,7 +1017,7 @@ where
     // commonware-cryptography-curve25519 runs 8-lane AVX-512 batch R decompression,
     // SIMD multi-buffer SHA-512, and a single wide-window parallel AVX-512 MSM.
     let sigs_ok = if uncached.len() >= 4 {
-        P::verify_batch(
+        P::verify_batch_txs(
             rng,
             &uncached,
             |_i, item| BatchEntry {
@@ -751,7 +1054,7 @@ pub fn validate_block_txs_batch<H, P, R, S>(
 ) -> Result<Vec<VerifiedTx<H, P>>, StaticValidationError>
 where
     H: Hasher,
-    P: BatchVerifier,
+    P: TxVerifier,
     R: CryptoRng,
     S: Strategy,
 {
@@ -777,8 +1080,9 @@ where
     }
     let chunk_size = txs.len().div_ceil(20).max(128);
     let chunks: Vec<&'a [SignedTx<P>]> = txs.chunks(chunk_size).collect();
+    let scratch_cap = 256 + P::SIZE + <P::Signature as FixedSize>::SIZE;
     let run_chunk = |chunk: &&'a [SignedTx<P>]| {
-        let mut scratch = Vec::with_capacity(512);
+        let mut scratch = Vec::with_capacity(scratch_cap);
         let mut out = Vec::with_capacity(chunk.len());
         for signed in *chunk {
             let sender = signed.sender::<H>();

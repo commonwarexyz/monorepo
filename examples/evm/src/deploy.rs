@@ -28,7 +28,6 @@ use commonware_cryptography::{
     Sha256, Signer as _,
     falcon::{self, Falcon512},
 };
-use commonware_cryptography_curve25519::signing as curve25519;
 use commonware_deployer::aws::{
     BandwidthWeighting, Config as DeployerConfig, Hosts, InstanceConfig, METRICS_PORT,
     MonitoringConfig, PortConfig,
@@ -40,12 +39,6 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
 };
-
-fn signing_key_from_seed(seed: u64) -> curve25519::SigningKey {
-    let mut bytes = [0u8; 32];
-    bytes[..8].copy_from_slice(&seed.to_le_bytes());
-    curve25519::SigningKey::decode(Copying(bytes.as_slice())).expect("32-byte ed25519 seed")
-}
 
 fn falcon_key_from_seed(seed: u64) -> falcon::PrivateKey<Falcon512> {
     let mut bytes = [0u8; 32];
@@ -399,7 +392,7 @@ fn generate_cluster_keys(spec: &ClusterSpec) -> anyhow::Result<GeneratedKeys> {
         "at least 4 validators are required for BFT consensus"
     );
 
-    let admin_sk = signing_key_from_seed(spec.seed.wrapping_add(99_999));
+    let admin_sk = falcon_key_from_seed(spec.seed.wrapping_add(99_999));
     let admin_address = derive_address::<Sha256, _>(&admin_sk.public_key());
     let admin_private_key_hex = commonware_formatting::hex(&admin_sk.encode());
 

@@ -693,7 +693,30 @@ fn sim_onchain_validator_precompile_rotation_and_admin_transfer() {
 fn sim_validator_crash_and_restart_recovery() {
     let admin_sk = ed25519::PrivateKey::from_seed(3000);
     let admin_addr = derive_address::<Sha256, _>(&admin_sk.public_key());
+    let recipient = Address::repeat_byte(0x99);
     let one_eth = U256::from(1_000_000_000_000_000_000u128);
+
+    // Nonce 0 registers admin's public key in CodeQmdb (0x7e); nonces 1..=3 use
+    // compact 0x7f Registered txs so consensus verification, CodeQmdb persistence,
+    // and crash/restart replay are all exercised end-to-end.
+    let mut initial_txs = Vec::new();
+    for nonce in 0..4u64 {
+        let unsigned = UnsignedTx {
+            chain_id: DEFAULT_CHAIN_ID,
+            nonce,
+            gas_limit: 24_000,
+            max_fee_per_gas: DEFAULT_BASE_FEE,
+            to: Some(recipient),
+            value: U256::from(1_000u64),
+            data: Bytes::new(),
+            access_list: vec![AccessListEntry::write(recipient, Vec::new())],
+        };
+        if nonce == 0 {
+            initial_txs.push(unsigned.sign::<Sha256, _>(&admin_sk));
+        } else {
+            initial_txs.push(unsigned.sign_registered::<Sha256, _>(&admin_sk));
+        }
+    }
 
     let engine = EvmSimEngine::new(
         31,
@@ -703,7 +726,7 @@ fn sim_validator_crash_and_restart_recovery() {
         NZU64!(24),
         admin_addr,
         vec![(admin_addr, one_eth * U256::from(10u64))],
-        Vec::new(),
+        initial_txs,
         Sequential,
     );
     let victim = engine.participants[3].clone();
