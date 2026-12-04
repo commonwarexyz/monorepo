@@ -1232,7 +1232,7 @@ impl<F: Family, I: Rebuild<F> + 'static> IndexBuild<F> for I {}
 mod tests {
     use super::*;
     use crate::{
-        index::{ordered, partitioned, unordered},
+        index::{Factory, ordered, partitioned, unordered},
         journal::{Error as JournalError, contiguous::Batch},
         merkle::mmr,
         qmdb::operation::{Committable, Key},
@@ -1293,21 +1293,47 @@ mod tests {
         }
     }
 
-    /// A log held in memory, replayed a few operations at a time.
-    struct MemoryLog<K = Vec<u8>>(Vec<TestOp<K>>);
+    /// How the replays of a [MemoryLog] end.
+    #[derive(Clone, Copy)]
+    enum Ending {
+        /// Each yields its operations.
+        Complete,
+        /// One from the start of the log yields its operations, and every other never finishes.
+        StuckPastStart,
+        /// One from the start of the log fails, and every other never finishes.
+        FailedAtStart,
+    }
+
+    /// A log held in memory, replayed a few operations at a time, that records the range of each
+    /// replay.
+    struct MemoryLog<K = Vec<u8>> {
+        ops: Vec<TestOp<K>>,
+        ending: Ending,
+        replayed: Mutex<Vec<Range<u64>>>,
+    }
+
+    impl<K> MemoryLog<K> {
+        fn new(ops: Vec<TestOp<K>>, ending: Ending) -> Self {
+            Self {
+                ops,
+                ending,
+                replayed: Mutex::new(Vec::new()),
+            }
+        }
+    }
 
     impl<K: Key> Contiguous for MemoryLog<K> {
         type Item = TestOp<K>;
 
         fn bounds(&self) -> Range<u64> {
-            0..self.0.len() as u64
+            0..self.ops.len() as u64
         }
 
         fn read(
             &self,
             position: u64,
         ) -> impl Future<Output = Result<Self::Item, JournalError>> + Send {
-            ready(Ok(self.0[position as usize].clone()))
+            ready(Ok(self.ops[position as usize].clone()))
         }
 
         fn read_many(
@@ -1316,12 +1342,12 @@ mod tests {
         ) -> impl Future<Output = Result<Vec<Self::Item>, JournalError>> + Send {
             ready(Ok(positions
                 .iter()
-                .map(|&position| self.0[position as usize].clone())
+                .map(|&position| self.ops[position as usize].clone())
                 .collect()))
         }
 
         fn try_read_sync(&self, position: u64) -> Option<Self::Item> {
-            self.0.get(position as usize).cloned()
+            self.ops.get(position as usize).cloned()
         }
 
         fn try_read_many_sync(&self, positions: &[u64]) -> Vec<Option<Self::Item>> {
@@ -1331,17 +1357,26 @@ mod tests {
                 .collect()
         }
 
-        fn replay(
+        async fn replay(
             &self,
             range: Range<u64>,
             _buffer: NonZeroUsize,
             _read_options: ReadOptions,
-        ) -> impl Future<
-            Output = Result<
-                impl Stream<Item = Result<Batch<Self::Item>, JournalError>> + Send,
-                JournalError,
-            >,
-        > + Send {
+        ) -> Result<impl Stream<Item = Result<Batch<Self::Item>, JournalError>> + Send, JournalError>
+        {
+            self.replayed.lock().push(range.clone());
+            if !matches!(self.ending, Ending::Complete) {
+                if range.start > 0 {
+                    pending::<()>().await;
+                }
+
+                // The other replays get a turn first, so that they are under way by the time this
+                // one returns.
+                reschedule().await;
+                if matches!(self.ending, Ending::FailedAtStart) {
+                    return Err(JournalError::Runtime(RuntimeError::ReadFailed));
+                }
+            }
             let batches: Vec<_> = range
                 .clone()
                 .step_by(5)
@@ -1349,11 +1384,11 @@ mod tests {
                     let stop = (start + 5).min(range.end);
                     Ok(Batch {
                         start,
-                        items: self.0[start as usize..stop as usize].to_vec(),
+                        items: self.ops[start as usize..stop as usize].to_vec(),
                     })
                 })
                 .collect();
-            ready(Ok(stream::iter(batches)))
+            Ok(stream::iter(batches))
         }
     }
 
@@ -1450,15 +1485,16 @@ mod tests {
     /// that replays the whole log must also pass every chunk on once, in order.
     async fn check_build<I, K: Key>(
         context: deterministic::Context,
-        mut index: I,
-        mut reference: I,
+        translator: I::Translator,
         log: Vec<TestOp<K>>,
         floor: u64,
         tasks: usize,
         replay: Replay,
     ) where
-        I: Partitioned + Index<Value = Location<mmr::Family>>,
+        I: Partitioned + Factory<Value = Location<mmr::Family>>,
     {
+        let mut index = I::new(context.child("index"), translator.clone());
+        let mut reference = I::new(context.child("reference"), translator);
         let mut expected = HashMap::new();
         for (loc, op) in log.iter().enumerate().skip(floor as usize) {
             match op {
@@ -1472,7 +1508,7 @@ mod tests {
             }
         }
         let end = log.len() as u64;
-        let log = Arc::new(MemoryLog(log));
+        let log = Arc::new(MemoryLog::new(log, Ending::Complete));
         let passed = Passed::default();
         let (start, tasks) = (Location::new(floor), NonZeroUsize::new(tasks).unwrap());
         let (build_context, buffer) = (context.child("build"), NZUsize!(1024));
@@ -1538,69 +1574,54 @@ mod tests {
                 for tasks in [1, 3] {
                     let context = context.child("run").with_attribute("case", case);
                     case += 1;
-                    check_build(
+                    check_build::<partitioned::unordered::Index<_, _, 1>, _>(
                         context.child("unordered_one"),
-                        partitioned::unordered::Index::<_, _, 1>::new(context.child("a"), OneCap),
-                        partitioned::unordered::Index::<_, _, 1>::new(
-                            context.child("ref_a"),
-                            OneCap,
-                        ),
+                        OneCap,
                         log.clone(),
                         floor,
                         tasks,
                         replay,
                     )
                     .await;
-                    check_build(
+                    check_build::<partitioned::unordered::Index<_, _, 1>, _>(
                         context.child("unordered_eight"),
-                        partitioned::unordered::Index::<_, _, 1>::new(context.child("b"), EightCap),
-                        partitioned::unordered::Index::<_, _, 1>::new(
-                            context.child("ref_b"),
-                            EightCap,
-                        ),
+                        EightCap,
                         log.clone(),
                         floor,
                         tasks,
                         replay,
                     )
                     .await;
-                    check_build(
+                    check_build::<partitioned::ordered::Index<_, _, 1>, _>(
                         context.child("ordered_one"),
-                        partitioned::ordered::Index::<_, _, 1>::new(context.child("c"), OneCap),
-                        partitioned::ordered::Index::<_, _, 1>::new(context.child("ref_c"), OneCap),
+                        OneCap,
                         log.clone(),
                         floor,
                         tasks,
                         replay,
                     )
                     .await;
-                    check_build(
+                    check_build::<partitioned::ordered::Index<_, _, 2>, _>(
                         context.child("ordered_eight"),
-                        partitioned::ordered::Index::<_, _, 2>::new(context.child("d"), EightCap),
-                        partitioned::ordered::Index::<_, _, 2>::new(
-                            context.child("ref_d"),
-                            EightCap,
-                        ),
+                        EightCap,
                         log.clone(),
                         floor,
                         tasks,
                         replay,
                     )
                     .await;
-                    check_build(
+                    check_build::<unordered::Index<_, _>, _>(
                         context.child("flat_unordered"),
-                        unordered::Index::new(context.child("e"), EightCap),
-                        unordered::Index::new(context.child("ref_e"), EightCap),
+                        EightCap,
                         log.clone(),
                         floor,
                         tasks,
                         replay,
                     )
                     .await;
-                    check_build(
+                    check_build::<ordered::Index<_, _>, _>(
                         context.child("flat_ordered"),
-                        ordered::Index::new(context.child("f"), OneCap),
-                        ordered::Index::new(context.child("ref_f"), OneCap),
+                        OneCap,
                         log.clone(),
                         floor,
                         tasks,
@@ -1773,7 +1794,7 @@ mod tests {
             let ops = test_log(4000, |rng| vec![rng.random(); 32]);
             for tasks in [1, 3] {
                 let context = context.child("case").with_attribute("tasks", tasks);
-                let log = Arc::new(MemoryLog(ops.clone()));
+                let log = Arc::new(MemoryLog::new(ops.clone(), Ending::Complete));
                 let passed = Passed::default();
                 let scan = Recorder {
                     end: ops.len() as u64,
@@ -1799,75 +1820,16 @@ mod tests {
         });
     }
 
-    /// A log whose first chunk fails to replay, or replays as [MemoryLog]'s does, and whose other
-    /// chunks never finish replaying.
-    struct StuckLog {
-        log: MemoryLog,
-        fail: bool,
-    }
-
-    impl Contiguous for StuckLog {
-        type Item = TestOp;
-
-        fn bounds(&self) -> Range<u64> {
-            self.log.bounds()
-        }
-
-        fn read(
-            &self,
-            position: u64,
-        ) -> impl Future<Output = Result<Self::Item, JournalError>> + Send {
-            self.log.read(position)
-        }
-
-        fn read_many(
-            &self,
-            positions: &[u64],
-        ) -> impl Future<Output = Result<Vec<Self::Item>, JournalError>> + Send {
-            self.log.read_many(positions)
-        }
-
-        fn try_read_sync(&self, position: u64) -> Option<Self::Item> {
-            self.log.try_read_sync(position)
-        }
-
-        fn try_read_many_sync(&self, positions: &[u64]) -> Vec<Option<Self::Item>> {
-            self.log.try_read_many_sync(positions)
-        }
-
-        async fn replay(
-            &self,
-            range: Range<u64>,
-            buffer: NonZeroUsize,
-            read_options: ReadOptions,
-        ) -> Result<impl Stream<Item = Result<Batch<Self::Item>, JournalError>> + Send, JournalError>
-        {
-            if range.start > 0 {
-                pending::<()>().await;
-            }
-
-            // The decoders of the other chunks get a turn first, so that they are replaying by
-            // the time this chunk's replay returns.
-            reschedule().await;
-            if self.fail {
-                return Err(JournalError::Runtime(RuntimeError::ReadFailed));
-            }
-            self.log.replay(range, buffer, read_options).await
-        }
-    }
-
     #[test]
     fn test_build_aborts_decoders() {
         // A decoder whose read never returns must not hold up a build that has failed, or one
         // that its scan has stopped. Every task must still have ended when the build returns.
         deterministic::Runner::default().start(|context| async move {
             let ops = test_log(4000, |rng| vec![rng.random(); 32]);
-            for fail in [true, false] {
+            for ending in [Ending::FailedAtStart, Ending::StuckPastStart] {
+                let fail = matches!(ending, Ending::FailedAtStart);
                 let context = context.child("case").with_attribute("fail", fail);
-                let log = Arc::new(StuckLog {
-                    log: MemoryLog(ops.clone()),
-                    fail,
-                });
+                let log = Arc::new(MemoryLog::new(ops.clone(), ending));
                 let passed = Passed::default();
                 let scan = Recorder {
                     end: ops.len() as u64,
@@ -1912,57 +1874,6 @@ mod tests {
         });
     }
 
-    /// A log that records the range of each replay.
-    struct ReplayedLog {
-        log: MemoryLog,
-        replayed: Mutex<Vec<Range<u64>>>,
-    }
-
-    impl Contiguous for ReplayedLog {
-        type Item = TestOp;
-
-        fn bounds(&self) -> Range<u64> {
-            self.log.bounds()
-        }
-
-        fn read(
-            &self,
-            position: u64,
-        ) -> impl Future<Output = Result<Self::Item, JournalError>> + Send {
-            self.log.read(position)
-        }
-
-        fn read_many(
-            &self,
-            positions: &[u64],
-        ) -> impl Future<Output = Result<Vec<Self::Item>, JournalError>> + Send {
-            self.log.read_many(positions)
-        }
-
-        fn try_read_sync(&self, position: u64) -> Option<Self::Item> {
-            self.log.try_read_sync(position)
-        }
-
-        fn try_read_many_sync(&self, positions: &[u64]) -> Vec<Option<Self::Item>> {
-            self.log.try_read_many_sync(positions)
-        }
-
-        fn replay(
-            &self,
-            range: Range<u64>,
-            buffer: NonZeroUsize,
-            read_options: ReadOptions,
-        ) -> impl Future<
-            Output = Result<
-                impl Stream<Item = Result<Batch<Self::Item>, JournalError>> + Send,
-                JournalError,
-            >,
-        > + Send {
-            self.replayed.lock().push(range.clone());
-            self.log.replay(range, buffer, read_options)
-        }
-    }
-
     #[test]
     fn test_build_on_one_task_replays_once() {
         // A replay reads ahead of the operations it yields. A build on one task that replayed the
@@ -1974,10 +1885,7 @@ mod tests {
             let (floor, end) = (ops.len() as u64 / 3, ops.len() as u64);
             for tasks in [1, 3] {
                 let context = context.child("case").with_attribute("tasks", tasks);
-                let log = Arc::new(ReplayedLog {
-                    log: MemoryLog(ops.clone()),
-                    replayed: Mutex::new(Vec::new()),
-                });
+                let log = Arc::new(MemoryLog::new(ops.clone(), Ending::Complete));
                 let mut index = unordered::Index::new(context.child("index"), EightCap);
                 build(
                     &mut index,
