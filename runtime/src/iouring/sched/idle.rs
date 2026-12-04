@@ -32,10 +32,10 @@
 //! worker ends its publication through [`Searcher::finish_park`] before user
 //! code and keeps the count a claim brought.
 //!
-//! [`Driver::park`]: super::engine::driver::Driver::park
-//! [`Parker`]: super::engine::park::Parker
-//! [`Parker::park`]: super::engine::park::Parker::park
-//! [`Unparker`]: super::engine::park::Unparker
+//! [`Driver::park`]: crate::iouring::engine::driver::Driver::park
+//! [`Parker`]: crate::iouring::engine::park::Parker
+//! [`Parker::park`]: crate::iouring::engine::park::Parker::park
+//! [`Unparker`]: crate::iouring::engine::park::Unparker
 //!
 //! # Waking a parked worker
 //!
@@ -150,10 +150,8 @@
 //! soft. Workers that check at once can all pass it, and wakes reserve counts
 //! without this cap, so the search count can exceed half the worker count.
 
-use super::{
-    engine::park::Unparker,
-    queues::{Queues, Ready},
-};
+use super::queues::{Queues, Ready};
+use crate::iouring::engine::park::Unparker;
 use std::{mem, thread};
 
 cfg_if::cfg_if! {
@@ -755,14 +753,16 @@ pub mod tests {
     use super::*;
     use crate::iouring::{
         engine::park::{Parker, tests::notifications},
-        pool::{
-            Pool,
-            tests::{pool, push, ready, task},
+        sched::{
+            pool::{
+                Pool,
+                tests::{pool, push, ready, task},
+            },
+            queue::{CAPACITY, STEALABLE},
+            queues::HALF,
+            task::{Task, tests::queue},
+            tasks::Tasks,
         },
-        queue::{CAPACITY, STEALABLE},
-        queues::HALF,
-        task::{Task, tests::queue},
-        tasks::Tasks,
     };
     use std::{cell::RefCell, rc::Rc};
 
@@ -1600,9 +1600,11 @@ mod loom_tests {
     };
     use crate::iouring::{
         engine::park::Parker,
-        pool::{Pool, tests::pool},
-        task::{AfterPoll, Task, tests::refs},
-        tasks::Tasks,
+        sched::{
+            pool::{Pool, tests::pool},
+            task::{AfterPoll, Task, tests::refs},
+            tasks::Tasks,
+        },
     };
     use loom::{cell::Cell, thread};
     use std::{rc::Rc, sync::Arc};

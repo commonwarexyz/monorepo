@@ -19,17 +19,17 @@
 //! [runtime]: crate::iouring::runtime
 
 use super::{
-    engine::{
-        deferred::Deferred,
-        driver::Driver,
-        mailbox::{Mailbox, Message},
-        park::Parker,
-        request::Request,
-        waiter::{Observation, Observer, WaiterId},
-    },
     pool::Pool,
     queues::Ready,
-    sleep::{ServiceClock, Sleeper, Timers, WorkerTimers},
+    timers::{ServiceClock, Sleeper, Timers, WorkerTimers},
+};
+use crate::iouring::engine::{
+    deferred::Deferred,
+    driver::Driver,
+    mailbox::{Mailbox, Message},
+    park::Parker,
+    request::Request,
+    waiter::{Observation, Observer, WaiterId},
 };
 use std::{
     cell::RefCell,
@@ -101,7 +101,7 @@ pub struct Local {
     /// allowing idempotent cancellation.
     closing: bool,
     /// This worker's service time and whether an idle wait left it stale (see
-    /// [`super::sleep`]).
+    /// [`super::timers`]).
     clock: ServiceClock,
     /// Root wake flag, set by local wakes or applied mailbox messages and
     /// taken before each root poll so a wake during the poll is kept.
@@ -410,7 +410,7 @@ impl Local {
     /// service first removes the registrations of sleeps dropped or completed
     /// early on this worker since the last pass, then expires due ones. A pool
     /// worker that is not closing also expires its peers' overdue timers, at
-    /// most once per [`RESCUE_INTERVAL`](super::sleep::RESCUE_INTERVAL).
+    /// most once per [`RESCUE_INTERVAL`](super::timers::RESCUE_INTERVAL).
     pub fn service(&mut self, defer_kernel_service: bool) -> Service {
         // First polls of sleeps compare their deadlines with this time until
         // the next pass or idle wait.
@@ -592,7 +592,7 @@ pub struct Service {
     /// Whether kernel service was deferred to an idle wait.
     pub kernel_deferred: bool,
     /// Whether the timers' pass was behind (see
-    /// [`Pass::behind`](super::sleep::Pass::behind)), or the driver was (see
+    /// [`Pass::behind`](super::timers::Pass::behind)), or the driver was (see
     /// [`Driver::is_behind`]).
     pub behind: bool,
     /// Requests the driver still tracks after the pass, including queued ones,
@@ -700,7 +700,7 @@ impl RootWaker {
     /// Sleeps use this, as they use
     /// [`Task::is_waker`](super::task::Task::is_waker), to match a waker's
     /// identity by its address without the lock that guards their stored waker
-    /// (see [`super::sleep`]). A root waker's data is the shared allocation of
+    /// (see [`super::timers`]). A root waker's data is the shared allocation of
     /// its [`RootWaker`], which serves one root for life and which every clone
     /// keeps alive. That allocation is freed only after its last reference is
     /// released, by a thread that has acquired every earlier release, and the

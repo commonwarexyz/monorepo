@@ -66,8 +66,10 @@
 //! queues one against the exact post-arm state, so an unpark that lands before
 //! the kernel queues the wait fails its compare. A wait stays live across parks
 //! until its CQE is reaped, which [`RingWait`] tracks together with the
-//! keepalive of the word. See [`super::super::idle`] for how pool worker
+//! keepalive of the word. See the scheduler's [idle] module for how pool worker
 //! selection fits with this wait.
+//!
+//! [idle]: crate::iouring::sched::idle
 //!
 //! A park counts as iowait while storage requests are in flight. Otherwise it
 //! passes NO_IOWAIT, so waiting only on network requests is not iowait. A
@@ -4034,7 +4036,7 @@ pub mod tests {
 
                     // Mark the worker's ring as having dropped a completion.
                     {
-                        let owner = crate::iouring::local::Local::current().unwrap();
+                        let owner = crate::iouring::sched::local::Local::current().unwrap();
                         let local = owner.borrow();
                         set_dropped_completions(&local.driver().ring, true);
                     }

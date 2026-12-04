@@ -91,11 +91,11 @@
 //!
 //! # Imports
 //!
-//! Production code here imports nothing from the scheduler, the runtime
-//! (`runtime`) or the operation futures (`operation`). Beyond the crate's error
-//! and buffer types it uses the three leaf modules at the root, `slab`, `wheel`
-//! and `panics`, and the storage adapter's leaf module `storage::iouring::open`
-//! for an open's durability state.
+//! Production code here imports nothing from the scheduler (`sched`), the
+//! runtime (`runtime`) or the operation futures (`operation`). Beyond the
+//! crate's error and buffer types it uses the three leaf modules at the root,
+//! `slab`, `wheel` and `panics`, and the storage adapter's leaf module
+//! `storage::iouring::open` for an open's durability state.
 
 pub(super) mod deferred;
 pub(super) mod driver;
