@@ -82,7 +82,6 @@ pub(super) fn qmdb_config(prefix: &str, page_cache: CacheRef) -> fixed::Config<T
             replay_buffer: IO_BUFFER_SIZE,
         },
         translator: TwoCap,
-        init_cache: Some(NZUsize!(1024)),
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: NZUsize!(2),
     }

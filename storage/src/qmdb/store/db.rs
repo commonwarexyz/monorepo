@@ -19,7 +19,7 @@ use crate::{
         delete_known_loc,
         floor::{Action, Entry, Limits, Policy, Proportional, Walk},
         metrics::Metrics,
-        operation::{Committable as _, Key, Operation as _},
+        operation::{Committable as _, Key, Operation as _, assert_key_size},
         selection_error, update_known_loc, validate_initialization_bound,
         validate_initialization_commit,
         value::{VariableEncoding, VariableValue},
@@ -41,6 +41,9 @@ use tracing::{debug, warn};
 type Error = crate::qmdb::Error<crate::mmr::Family>;
 
 /// Configuration for initializing a [Db].
+///
+/// Initialization holds the key and location of every keyed operation above the inactivity floor
+/// in memory while it rebuilds the index.
 #[derive(Clone)]
 pub struct Config<T: Translator, C, S: Strategy> {
     /// Configuration for the variable-size operations log journal.
@@ -49,18 +52,14 @@ pub struct Config<T: Translator, C, S: Strategy> {
     /// The translator used by the compressed index.
     pub translator: T,
 
-    /// Maximum number of entries in the `(location -> key)` cache used during init to resolve
-    /// index collisions without re-reading the log; `None` disables it.
-    pub init_cache: Option<NonZeroUsize>,
-
     /// Size (in bytes) of the read buffer used to replay the log during init.
     pub init_buffer: NonZeroUsize,
 
     /// The strategy used to parallelize batched reads.
     pub strategy: S,
 
-    /// Maximum number of tasks used to build a partitioned index during initialization.
-    /// Other indexes build on the calling task.
+    /// Tasks that initialization builds the index on. With 1, initialization spawns nothing and
+    /// builds on the calling task.
     pub init_concurrency: NonZeroUsize,
 }
 
@@ -169,6 +168,7 @@ where
     ///
     /// If the same key is written multiple times within a batch, the last value wins.
     pub fn write(mut self, key: K, value: Option<V>) -> Self {
+        assert_key_size(&key);
         self.diff.insert(key, value);
         self
     }
@@ -374,8 +374,8 @@ where
     /// `Some(max_size)` selects the latest retained commit with at most `max_size` operations.
     /// `None` selects the latest retained state.
     ///
-    /// All index variants take a [Spawner] context. The unpartitioned index rebuilds on the
-    /// calling task.
+    /// All index variants take a [Spawner] context. Init spawns tasks only when
+    /// `init_concurrency` is more than one.
     #[boxed]
     pub async fn init(
         context: E,
@@ -446,8 +446,8 @@ where
         let mut index = I::new(context.child("index"), cfg.translator);
 
         // Replay the log from the floor, collecting each replayed location's activity status.
-        // The log is shared so a parallel build can hand each worker its own reader, and sole
-        // ownership is recovered once the build has dropped every worker clone.
+        // The log is shared so a parallel build can hand each task its own reader, and sole
+        // ownership is recovered once the build has dropped every clone.
         let log = Arc::new(log);
         let (active_keys, activity) = index
             .build_index(
@@ -456,7 +456,6 @@ where
                 &log,
                 cfg.init_concurrency,
                 cfg.init_buffer,
-                cfg.init_cache,
             )
             .await?;
         let log = Arc::into_inner(log).expect("index build retained a log reference");
@@ -874,7 +873,6 @@ mod test {
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
             },
             translator: TwoCap,
-            init_cache: Some(NZUsize!(1024)),
             init_buffer: NZUsize!(1 << 21),
             strategy: Sequential,
             init_concurrency: NZUsize!(1),
@@ -1167,7 +1165,6 @@ mod test {
                 page_cache: CacheRef::new(NZU16!(1024), NZUsize!(8)),
             },
             translator: TwoCap,
-            init_cache: Some(NZUsize!(1024)),
             init_buffer: NZUsize!(1 << 21),
             strategy: Sequential,
             init_concurrency: NZUsize!(1),
@@ -1787,14 +1784,18 @@ mod test {
             );
             drop(serial);
 
+            // A build on more than one task spawns tasks to replay the log and to sort its records.
+            let spawned = |metrics: String| {
+                tasks(&metrics, SPAWNED, "index_decoder") + tasks(&metrics, SPAWNED, "index_sorter")
+            };
             for concurrency in [1, 2, 3, 4, 8] {
                 let cfg = test_config_with_tasks(concurrency);
-                let before = tasks(&context.encode(), SPAWNED, "index_worker");
+                let before = spawned(context.encode());
                 let reopen = context
                     .child("partitioned")
                     .with_attribute("index", concurrency);
                 let db = PartitionedStore::init(reopen, cfg, None).await.unwrap();
-                let after = tasks(&context.encode(), SPAWNED, "index_worker");
+                let after = spawned(context.encode());
                 assert_eq!(after > before, concurrency > 1, "concurrency={concurrency}");
                 assert_eq!(db.active_keys, active_keys);
                 assert_eq!(db.inactivity_floor(), floor);
@@ -2443,7 +2444,6 @@ mod test {
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
                 },
                 translator: TwoCap,
-                init_cache: Some(NZUsize!(1024)),
                 init_buffer: NZUsize!(1 << 21),
                 strategy: Sequential,
                 init_concurrency: NZUsize!(1),
@@ -2499,7 +2499,6 @@ mod test {
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
             },
             translator: OneCap,
-            init_cache: Some(NZUsize!(1024)),
             init_buffer: NZUsize!(1 << 21),
             strategy: Sequential,
             init_concurrency: NZUsize!(1),
@@ -2652,7 +2651,6 @@ mod test {
                 Config {
                     log: cfg.log,
                     translator: CountingTranslator(lookups.clone()),
-                    init_cache: cfg.init_cache,
                     init_buffer: cfg.init_buffer,
                     strategy: cfg.strategy,
                     init_concurrency: cfg.init_concurrency,

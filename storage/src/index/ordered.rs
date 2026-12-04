@@ -7,13 +7,14 @@
 use crate::{
     index::{
         Cursor as CursorTrait, Ordered, Unordered,
+        partitioned::{PartitionRange, Partitioned},
         storage::{Cursor as CursorImpl, IndexEntry, Overflow, Values, push_displaced},
     },
     translator::{OrderedTranslator, Translator},
 };
 use commonware_runtime::{
     Metrics,
-    telemetry::metrics::{Counter, Gauge, MetricsExt as _},
+    telemetry::metrics::{Counter, Gauge, GaugeValue, MetricsExt as _},
 };
 use std::{
     collections::{
@@ -82,6 +83,79 @@ impl<T: Translator, V: Send + Sync> Index<T, V> {
         }
     }
 
+    /// Create an empty index that shares this index's translator and metrics. It updates the
+    /// metrics through detached handles and holds no registrations, so the metrics leave the
+    /// registry when this index is dropped. Index-build tasks fill such an index before it
+    /// is absorbed.
+    pub(crate) fn empty(&self) -> Self {
+        Self {
+            overflow: HashMap::with_hasher(self.translator.clone()),
+            translator: self.translator.clone(),
+            map: BTreeMap::new(),
+            keys: Gauge::detached(self.keys.metric().clone()),
+            items: Gauge::detached(self.items.metric().clone()),
+            pruned: Counter::detached(self.pruned.metric().clone()),
+        }
+    }
+
+    /// Move `other`'s contents into self, which must be empty. `other` must have been made by
+    /// [`Self::empty`] on self, so that self's metrics already count its contents.
+    ///
+    /// # Panics
+    ///
+    /// Panics if self is not empty.
+    pub(crate) fn absorb(&mut self, other: Self) {
+        assert!(
+            self.map.is_empty() && self.overflow.is_empty(),
+            "absorb target must be empty"
+        );
+
+        // `other` updated self's metrics as it was filled, so only its maps move.
+        self.map = other.map;
+        self.overflow = other.overflow;
+    }
+
+    /// Insert every entry of `entries` into self, which must be empty, as [Unordered::insert]
+    /// would, updating the metrics once. The entries whose translated keys ascend fill the map in
+    /// one pass that packs it densely.
+    ///
+    /// # Panics
+    ///
+    /// Panics if self is not empty.
+    pub(crate) fn load<'a>(&mut self, entries: impl ExactSizeIterator<Item = (&'a [u8], V)>) {
+        assert!(
+            self.map.is_empty() && self.overflow.is_empty(),
+            "load target must be empty"
+        );
+        let items = entries.len();
+        let mut ascending: Vec<(T::Key, V)> = Vec::with_capacity(items);
+        let mut rest = Vec::new();
+        for (key, v) in entries {
+            let k = self.translator.transform(key);
+            if ascending.last().is_none_or(|(last, _)| *last < k) {
+                ascending.push((k, v));
+            } else {
+                rest.push((k, v));
+            }
+        }
+        let mut keys = ascending.len();
+        self.map = ascending.into_iter().collect();
+        for (k, v) in rest {
+            match self.map.entry(k) {
+                BTreeEntry::Occupied(mut entry) => {
+                    let old = std::mem::replace(entry.get_mut(), v);
+                    push_displaced(&mut self.overflow, k, old);
+                }
+                BTreeEntry::Vacant(entry) => {
+                    entry.insert(v);
+                    keys += 1;
+                }
+            }
+        }
+        self.keys.inc_by(keys as GaugeValue);
+        self.items.inc_by(items as GaugeValue);
+    }
+
     /// Returns an iterator over the values associated with the translated key `k`, given that
     /// key's inline (head) value.
     fn values<'a>(&'a self, k: &T::Key, head: &'a V) -> Values<'a, T::Key, V, T> {
@@ -133,6 +207,34 @@ impl<T: Translator, V: Send + Sync> Index<T, V> {
         self.map
             .last_key_value()
             .map(|(k, head)| self.values(k, head))
+    }
+}
+
+impl<T: Translator, V: Send + Sync + 'static> Partitioned for Index<T, V> {
+    type Range = Self;
+
+    fn partition_count(&self) -> usize {
+        1
+    }
+
+    fn partition_of(_key: &[u8]) -> usize {
+        0
+    }
+
+    fn new_range(&self, _offset: usize, _count: usize) -> Self {
+        self.empty()
+    }
+
+    fn install_range(&mut self, range: Self) {
+        self.absorb(range);
+    }
+}
+
+impl<T: Translator, V: Send + Sync> PartitionRange for Index<T, V> {
+    type Value = V;
+
+    fn load<'a>(&mut self, entries: impl ExactSizeIterator<Item = (&'a [u8], V)>) {
+        Self::load(self, entries);
     }
 }
 
@@ -460,6 +562,22 @@ mod tests {
             let mut last = index.last_translated_key().unwrap();
             assert_eq!(last.next().unwrap(), &3);
             assert_eq!(last.next(), None);
+        });
+    }
+
+    /// Loading entries into an empty index leaves it as inserting them one at a time would.
+    #[test_traced]
+    fn test_load_matches_inserts() {
+        deterministic::Runner::default().start(|context| async move {
+            crate::index::tests::check_load_matches_inserts::<Index<OneCap, u64>>(context);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "load target must be empty")]
+    fn test_load_into_nonempty_index_panics() {
+        deterministic::Runner::default().start(|context| async move {
+            crate::index::tests::load_twice::<Index<OneCap, u64>>(context);
         });
     }
 }

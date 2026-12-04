@@ -6,7 +6,11 @@ use super::operation::Operation;
 pub use crate::qmdb::compact::Config;
 use crate::{
     merkle::{Family, Location},
-    qmdb::{compact, operation::Key, value::ValueEncoding},
+    qmdb::{
+        compact,
+        operation::{Key, assert_key_size},
+        value::ValueEncoding,
+    },
 };
 use commonware_codec::CodecShared;
 use commonware_cryptography::Hasher;
@@ -60,6 +64,7 @@ where
 {
     /// Set `key` to `value`. A later `set` of the same key in this batch replaces it.
     pub fn set(mut self, key: K, value: V::Value) -> Self {
+        assert_key_size(&key);
         self.mutations.insert(key, value);
         self
     }
