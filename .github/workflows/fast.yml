@@ -787,7 +787,7 @@ jobs:
           - name: runtime-1
             args: -p commonware-runtime --exclude-features tokio-console
           - name: rest
-            args: --workspace --exclude commonware-runtime
+            args: --workspace --exclude commonware-runtime --exclude-features llvm-jit
     steps:
       - name: Checkout repository
         uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4

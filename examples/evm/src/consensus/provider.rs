@@ -32,8 +32,7 @@ use commonware_cryptography::{
 use commonware_glue::dkg::{
     Registrar as RegistrarTrait, SecretStore, network::Directory, types::SchemeInfo,
 };
-use commonware_utils::channel::watch;
-use commonware_utils::{ordered::Set, sequence::Unit, sync::Mutex};
+use commonware_utils::{channel::watch, ordered::Set, sequence::Unit, sync::Mutex};
 use std::{collections::HashMap, sync::Arc};
 
 /// Threshold BLS12-381 consensus scheme parameterized by public key and BLS variant.

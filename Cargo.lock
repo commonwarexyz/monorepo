@@ -58,9 +58,9 @@ checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
 name = "alloy-consensus"
-version = "2.7.0"
+version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ab52ed42291916c408cc77fd83400d3b71c906b75aae0728c3f55aa47ecbe6c"
+checksum = "14a6f58e6e1920e30ad8caa773640d83b46e6d721130ea8dd3a4b1a73f8e48a0"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -85,9 +85,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-consensus-any"
-version = "2.7.0"
+version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d971602c0b784d55941f70ac2a4991731f959aeb00fd3c62b48f62f1223b78c"
+checksum = "72f498f685b5a373871acb617a5c3220b69d7a51ad431570478abef5bc84166e"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -164,9 +164,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-eips"
-version = "2.7.0"
+version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5db131c562f39838fe25e22215c03c8431cca80d7d6780b8950d5d6290dbe3a4"
+checksum = "a015a82258c0f2dc5f1ba674e5097c06c96e8a671c4844ff34d61cccdd56b3b2"
 dependencies = [
  "alloy-eip2124",
  "alloy-eip2930",
@@ -201,9 +201,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-json-rpc"
-version = "2.7.0"
+version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8298c3fe4876c081ff1eb183cce4bddf0ead0b8b46ad44b8266f3fb02a26aca1"
+checksum = "987fa57a7fcd57a882092dbf52210d2f7601046f720a0c89f07ac2df7fe8c005"
 dependencies = [
  "alloy-primitives",
  "alloy-sol-types",
@@ -216,9 +216,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-network-primitives"
-version = "2.7.0"
+version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b958a7f212cf0c5e76ed3aa1766ce7e1dd6fb067ed4684b02b221e06b28d50ba"
+checksum = "2d2c72021821b5f0df05355a63808e75f9df5cc7763f50409200addb0310a17e"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -280,9 +280,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-rpc-types-eth"
-version = "2.7.0"
+version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f86ad9ec4154507ab53704c81c94502feea58bf9ab665a8bf41028e679959ea7"
+checksum = "3bdc150392decdc9a86a77783e17574f599e5641f851d758363f08365fac1707"
 dependencies = [
  "alloy-consensus",
  "alloy-consensus-any",
@@ -302,9 +302,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-serde"
-version = "2.7.0"
+version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91f8ede21a55491cdc0394efce1917f090db84638d52273546b4433970c76dc2"
+checksum = "0713ee2bdfe6b0cf6cbee80f064cc9568686bb44f4270d276743bc10df913903"
 dependencies = [
  "alloy-primitives",
  "serde",
@@ -399,14 +399,14 @@ dependencies = [
 
 [[package]]
 name = "alloy-tx-macros"
-version = "2.7.0"
+version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e937f4b8a5c54091d0f7b4d53a15e14cb6834989f695a91aaa92ad77c29752f"
+checksum = "a89e6e72b2b5dfe1dada730f328fb19beac35e90955acb3fd2c3f194fff9d69d"
 dependencies = [
- "darling 0.24.1",
+ "darling",
  "proc-macro2",
  "quote",
- "syn 3.0.5",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -2352,7 +2352,7 @@ version = "2026.11.0"
 dependencies = [
  "cfg-if",
  "commonware-allocator",
- "commonware-macros",
+ "commonware-macros 2026.11.0",
  "commonware-runtime",
  "commonware-utils",
  "criterion",
@@ -2368,7 +2368,7 @@ name = "commonware-allocator"
 version = "2026.11.0"
 dependencies = [
  "cc",
- "commonware-macros",
+ "commonware-macros 2026.11.0",
  "libc",
 ]
 
@@ -2378,7 +2378,7 @@ version = "2026.11.0"
 dependencies = [
  "anyhow",
  "clap",
- "commonware-macros",
+ "commonware-macros 2026.11.0",
  "glob",
  "gungraun",
  "serde",
@@ -2393,11 +2393,11 @@ version = "2026.11.0"
 dependencies = [
  "clap",
  "commonware-actor",
- "commonware-codec",
+ "commonware-codec 2026.11.0",
  "commonware-consensus",
  "commonware-cryptography",
  "commonware-formatting",
- "commonware-macros",
+ "commonware-macros 2026.11.0",
  "commonware-math",
  "commonware-p2p",
  "commonware-parallel",
@@ -2416,9 +2416,9 @@ name = "commonware-broadcast"
 version = "2026.11.0"
 dependencies = [
  "commonware-actor",
- "commonware-codec",
+ "commonware-codec 2026.11.0",
  "commonware-cryptography",
- "commonware-macros",
+ "commonware-macros 2026.11.0",
  "commonware-p2p",
  "commonware-parallel",
  "commonware-runtime",
@@ -2434,7 +2434,7 @@ version = "2026.11.0"
 dependencies = [
  "arbitrary",
  "commonware-broadcast",
- "commonware-codec",
+ "commonware-codec 2026.11.0",
  "commonware-cryptography",
  "commonware-p2p",
  "commonware-parallel",
@@ -2453,7 +2453,7 @@ dependencies = [
  "clap",
  "commonware-cryptography",
  "commonware-formatting",
- "commonware-macros",
+ "commonware-macros 2026.11.0",
  "commonware-p2p",
  "commonware-runtime",
  "commonware-stream",
@@ -2472,11 +2472,11 @@ version = "2026.11.0"
 dependencies = [
  "arbitrary",
  "bytes",
- "commonware-codec",
+ "commonware-codec 2026.11.0",
  "commonware-conformance",
  "commonware-cryptography",
  "commonware-formatting",
- "commonware-macros",
+ "commonware-macros 2026.11.0",
  "commonware-parallel",
  "commonware-runtime",
  "commonware-storage",
@@ -2492,7 +2492,7 @@ version = "2026.11.0"
 dependencies = [
  "arbitrary",
  "commonware-clearing",
- "commonware-codec",
+ "commonware-codec 2026.11.0",
  "commonware-cryptography",
  "commonware-parallel",
  "libfuzzer-sys",
@@ -2506,10 +2506,10 @@ dependencies = [
  "bytes",
  "cfg-if",
  "commonware-allocator",
- "commonware-codec-macros",
+ "commonware-codec-macros 2026.11.0",
  "commonware-conformance",
  "commonware-invariants",
- "commonware-macros",
+ "commonware-macros 2026.11.0",
  "criterion",
  "paste",
  "rand 0.10.2",
@@ -2520,12 +2520,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "commonware-codec"
+version = "2026.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "993232f361f6ab0e2c00e04b0221d0fc808cbb0516c688e25da631a7ce3fd863"
+dependencies = [
+ "bytes",
+ "cfg-if",
+ "commonware-codec-macros 2026.11.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "commonware-macros 2026.11.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "paste",
+ "rand_chacha 0.10.0",
+ "ruint",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "commonware-codec-fuzz"
 version = "2026.11.0"
 dependencies = [
  "arbitrary",
  "bytes",
- "commonware-codec",
+ "commonware-codec 2026.11.0",
  "libfuzzer-sys",
  "paste",
  "thiserror 2.0.18",
@@ -2542,17 +2558,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "commonware-codec-macros"
+version = "2026.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f2f22d7fa8c4f885376cd1c1db7ff3bb8520616d78da0c9e2325c68db145d423"
+dependencies = [
+ "proc-macro-crate",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "commonware-coding"
 version = "2026.11.0"
 dependencies = [
  "arbitrary",
  "bytes",
  "commonware-allocator",
- "commonware-codec",
+ "commonware-codec 2026.11.0",
  "commonware-conformance",
  "commonware-cryptography",
  "commonware-invariants",
- "commonware-macros",
+ "commonware-macros 2026.11.0",
  "commonware-parallel",
  "commonware-runtime",
  "commonware-storage",
@@ -2583,10 +2611,10 @@ dependencies = [
  "ahash",
  "arbitrary",
  "commonware-actor",
- "commonware-codec",
+ "commonware-codec 2026.11.0",
  "commonware-conformance",
  "commonware-cryptography",
- "commonware-macros",
+ "commonware-macros 2026.11.0",
  "commonware-p2p",
  "commonware-runtime",
  "commonware-utils",
@@ -2601,7 +2629,7 @@ version = "2026.11.0"
 dependencies = [
  "arbitrary",
  "commonware-actor",
- "commonware-codec",
+ "commonware-codec 2026.11.0",
  "commonware-collector",
  "commonware-cryptography",
  "commonware-p2p",
@@ -2617,7 +2645,7 @@ version = "2026.11.0"
 dependencies = [
  "commonware-conformance-macros",
  "commonware-formatting",
- "commonware-macros",
+ "commonware-macros 2026.11.0",
  "futures",
  "serde",
  "sha2 0.11.0",
@@ -2645,14 +2673,14 @@ dependencies = [
  "cfg-if",
  "commonware-actor",
  "commonware-broadcast",
- "commonware-codec",
+ "commonware-codec 2026.11.0",
  "commonware-coding",
  "commonware-conformance",
  "commonware-consensus",
  "commonware-cryptography",
  "commonware-formatting",
  "commonware-invariants",
- "commonware-macros",
+ "commonware-macros 2026.11.0",
  "commonware-math",
  "commonware-p2p",
  "commonware-parallel",
@@ -2678,7 +2706,7 @@ name = "commonware-consensus-fuzz"
 version = "2026.11.0"
 dependencies = [
  "arbitrary",
- "commonware-codec",
+ "commonware-codec 2026.11.0",
  "commonware-consensus",
  "commonware-cryptography",
  "commonware-math",
@@ -2702,11 +2730,11 @@ dependencies = [
  "chacha20poly1305",
  "commonware-allocator",
  "commonware-bench",
- "commonware-codec",
+ "commonware-codec 2026.11.0",
  "commonware-conformance",
  "commonware-formatting",
  "commonware-invariants",
- "commonware-macros",
+ "commonware-macros 2026.11.0",
  "commonware-math",
  "commonware-parallel",
  "commonware-utils",
@@ -2744,12 +2772,12 @@ dependencies = [
  "arbitrary",
  "bytes",
  "commonware-allocator",
- "commonware-codec",
+ "commonware-codec 2026.11.0",
  "commonware-conformance",
  "commonware-cryptography",
  "commonware-formatting",
  "commonware-invariants",
- "commonware-macros",
+ "commonware-macros 2026.11.0",
  "commonware-math",
  "commonware-parallel",
  "commonware-utils",
@@ -2778,7 +2806,7 @@ dependencies = [
  "arbitrary",
  "blake3",
  "blst",
- "commonware-codec",
+ "commonware-codec 2026.11.0",
  "commonware-cryptography",
  "commonware-math",
  "commonware-parallel",
@@ -2806,7 +2834,7 @@ dependencies = [
  "chrono",
  "clap",
  "commonware-cryptography",
- "commonware-macros",
+ "commonware-macros 2026.11.0",
  "commonware-utils",
  "futures",
  "reqwest",
@@ -2827,12 +2855,12 @@ dependencies = [
  "clap",
  "commonware-actor",
  "commonware-broadcast",
- "commonware-codec",
+ "commonware-codec 2026.11.0",
  "commonware-consensus",
  "commonware-cryptography",
  "commonware-formatting",
  "commonware-glue",
- "commonware-macros",
+ "commonware-macros 2026.11.0",
  "commonware-math",
  "commonware-p2p",
  "commonware-parallel",
@@ -2857,9 +2885,9 @@ version = "2026.11.0"
 dependencies = [
  "clap",
  "colored",
- "commonware-codec",
+ "commonware-codec 2026.11.0",
  "commonware-cryptography",
- "commonware-macros",
+ "commonware-macros 2026.11.0",
  "commonware-p2p",
  "commonware-runtime",
  "commonware-utils",
@@ -2889,7 +2917,7 @@ dependencies = [
  "clap",
  "commonware-actor",
  "commonware-allocator",
- "commonware-codec",
+ "commonware-codec 2026.11.0",
  "commonware-coding",
  "commonware-consensus",
  "commonware-cryptography",
@@ -2897,7 +2925,7 @@ dependencies = [
  "commonware-deployer",
  "commonware-formatting",
  "commonware-glue",
- "commonware-macros",
+ "commonware-macros 2026.11.0",
  "commonware-p2p",
  "commonware-parallel",
  "commonware-runtime",
@@ -2922,7 +2950,6 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "uuid",
 ]
 
@@ -2931,7 +2958,7 @@ name = "commonware-formatting"
 version = "2026.11.0"
 dependencies = [
  "commonware-allocator",
- "commonware-macros",
+ "commonware-macros 2026.11.0",
  "const-hex",
  "criterion",
  "rand 0.10.2",
@@ -2947,13 +2974,13 @@ dependencies = [
  "commonware-actor",
  "commonware-allocator",
  "commonware-broadcast",
- "commonware-codec",
+ "commonware-codec 2026.11.0",
  "commonware-coding",
  "commonware-conformance",
  "commonware-consensus",
  "commonware-cryptography",
  "commonware-formatting",
- "commonware-macros",
+ "commonware-macros 2026.11.0",
  "commonware-math",
  "commonware-p2p",
  "commonware-parallel",
@@ -2979,7 +3006,7 @@ version = "2026.11.0"
 dependencies = [
  "arbitrary",
  "commonware-formatting",
- "commonware-macros",
+ "commonware-macros 2026.11.0",
  "rand 0.10.2",
  "rand_chacha 0.10.0",
  "rand_core 0.10.1",
@@ -2996,7 +3023,7 @@ dependencies = [
  "commonware-consensus",
  "commonware-cryptography",
  "commonware-formatting",
- "commonware-macros",
+ "commonware-macros 2026.11.0",
  "commonware-p2p",
  "commonware-parallel",
  "commonware-runtime",
@@ -3015,7 +3042,7 @@ dependencies = [
 name = "commonware-macros"
 version = "2026.11.0"
 dependencies = [
- "commonware-macros-impl",
+ "commonware-macros-impl 2026.11.0",
  "futures",
  "futures-timer",
  "tokio",
@@ -3024,8 +3051,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "commonware-macros"
+version = "2026.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "077750065c4f78c23f9a5648a6be6ec8611a48e055d7bf03c3e2108c3133617e"
+dependencies = [
+ "commonware-macros-impl 2026.11.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tokio",
+]
+
+[[package]]
 name = "commonware-macros-impl"
 version = "2026.11.0"
+dependencies = [
+ "proc-macro-crate",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+ "toml",
+]
+
+[[package]]
+name = "commonware-macros-impl"
+version = "2026.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bb18c86bb95c0b698b37f2db39b2507b1b4d93508d2b5e498ae204e51fc2c602"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -3041,10 +3091,10 @@ dependencies = [
  "arbitrary",
  "bytes",
  "commonware-allocator",
- "commonware-codec",
+ "commonware-codec 2026.11.0",
  "commonware-conformance",
  "commonware-invariants",
- "commonware-macros",
+ "commonware-macros 2026.11.0",
  "commonware-parallel",
  "commonware-utils",
  "criterion",
@@ -3066,10 +3116,10 @@ version = "2026.11.0"
 dependencies = [
  "arbitrary",
  "commonware-actor",
- "commonware-codec",
+ "commonware-codec 2026.11.0",
  "commonware-conformance",
  "commonware-cryptography",
- "commonware-macros",
+ "commonware-macros 2026.11.0",
  "commonware-math",
  "commonware-parallel",
  "commonware-runtime",
@@ -3093,9 +3143,9 @@ name = "commonware-p2p-fuzz"
 version = "2026.11.0"
 dependencies = [
  "arbitrary",
- "commonware-codec",
+ "commonware-codec 2026.11.0",
  "commonware-cryptography",
- "commonware-macros",
+ "commonware-macros 2026.11.0",
  "commonware-p2p",
  "commonware-runtime",
  "commonware-stream",
@@ -3112,7 +3162,7 @@ dependencies = [
  "arbitrary",
  "cfg-if",
  "commonware-invariants",
- "commonware-macros",
+ "commonware-macros 2026.11.0",
  "commonware-utils",
  "crossbeam-deque",
  "crossbeam-utils",
@@ -3140,10 +3190,10 @@ dependencies = [
  "arbitrary",
  "bytes",
  "commonware-actor",
- "commonware-codec",
+ "commonware-codec 2026.11.0",
  "commonware-conformance",
  "commonware-cryptography",
- "commonware-macros",
+ "commonware-macros 2026.11.0",
  "commonware-p2p",
  "commonware-resolver",
  "commonware-runtime",
@@ -3167,11 +3217,11 @@ dependencies = [
  "cfg-if",
  "clap",
  "commonware-allocator",
- "commonware-codec",
+ "commonware-codec 2026.11.0",
  "commonware-conformance",
  "commonware-cryptography",
  "commonware-formatting",
- "commonware-macros",
+ "commonware-macros 2026.11.0",
  "commonware-parallel",
  "commonware-runtime-macros",
  "commonware-utils",
@@ -3230,7 +3280,7 @@ version = "2026.11.0"
 dependencies = [
  "arbitrary",
  "commonware-invariants",
- "commonware-macros",
+ "commonware-macros 2026.11.0",
 ]
 
 [[package]]
@@ -3250,7 +3300,7 @@ dependencies = [
  "alloy-sol-types",
  "blst",
  "clap",
- "commonware-codec",
+ "commonware-codec 2026.11.0",
  "commonware-consensus",
  "commonware-cryptography",
  "commonware-parallel",
@@ -3272,11 +3322,11 @@ dependencies = [
  "cfg-if",
  "commonware-allocator",
  "commonware-bench",
- "commonware-codec",
+ "commonware-codec 2026.11.0",
  "commonware-conformance",
  "commonware-cryptography",
  "commonware-formatting",
- "commonware-macros",
+ "commonware-macros 2026.11.0",
  "commonware-math",
  "commonware-parallel",
  "commonware-runtime",
@@ -3302,7 +3352,7 @@ name = "commonware-storage-fuzz"
 version = "2026.11.0"
 dependencies = [
  "arbitrary",
- "commonware-codec",
+ "commonware-codec 2026.11.0",
  "commonware-cryptography",
  "commonware-parallel",
  "commonware-runtime",
@@ -3319,11 +3369,11 @@ name = "commonware-stream"
 version = "2026.11.0"
 dependencies = [
  "arbitrary",
- "commonware-codec",
+ "commonware-codec 2026.11.0",
  "commonware-conformance",
  "commonware-cryptography",
  "commonware-formatting",
- "commonware-macros",
+ "commonware-macros 2026.11.0",
  "commonware-math",
  "commonware-runtime",
  "commonware-utils",
@@ -3339,7 +3389,7 @@ name = "commonware-stream-fuzz"
 version = "2026.11.0"
 dependencies = [
  "arbitrary",
- "commonware-codec",
+ "commonware-codec 2026.11.0",
  "commonware-cryptography",
  "commonware-runtime",
  "commonware-stream",
@@ -3382,11 +3432,11 @@ dependencies = [
  "cfg-if",
  "commonware-allocator",
  "commonware-bench",
- "commonware-codec",
+ "commonware-codec 2026.11.0",
  "commonware-conformance",
  "commonware-formatting",
  "commonware-invariants",
- "commonware-macros",
+ "commonware-macros 2026.11.0",
  "criterion",
  "futures",
  "getrandom 0.2.17",
@@ -3414,7 +3464,7 @@ version = "2026.11.0"
 dependencies = [
  "arbitrary",
  "bytes",
- "commonware-codec",
+ "commonware-codec 2026.11.0",
  "commonware-formatting",
  "commonware-utils",
  "futures",
@@ -3990,18 +4040,8 @@ version = "0.23.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "25ae13da2f202d56bd7f91c25fba009e7717a1e4a1cc98a76d844b65ae912e9d"
 dependencies = [
- "darling_core 0.23.0",
- "darling_macro 0.23.0",
-]
-
-[[package]]
-name = "darling"
-version = "0.24.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed17f5901b6630b993ca003def43f2f8ef4014fc13b047b57aad617ff32bc2ec"
-dependencies = [
- "darling_core 0.24.1",
- "darling_macro 0.24.1",
+ "darling_core",
+ "darling_macro",
 ]
 
 [[package]]
@@ -4013,22 +4053,9 @@ dependencies = [
  "ident_case",
  "proc-macro2",
  "quote",
- "strsim",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "darling_core"
-version = "0.24.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6837e2cf7485aaae18f86181d2f0e9a7ed297a025e220aeabf63fdebd3a2ddff"
-dependencies = [
- "ident_case",
- "proc-macro2",
- "quote",
  "serde",
  "strsim",
- "syn 3.0.5",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -4037,20 +4064,9 @@ version = "0.23.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac3984ec7bd6cfa798e62b4a642426a5be0e68f9401cfc2a01e3fa9ea2fcdb8d"
 dependencies = [
- "darling_core 0.23.0",
+ "darling_core",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "darling_macro"
-version = "0.24.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ac7135c3ef02b2f7833bbeb1be5ba7f966dcde8a87c6b87f65a778d71a02785"
-dependencies = [
- "darling_core 0.24.1",
- "quote",
- "syn 3.0.5",
 ]
 
 [[package]]
@@ -5195,7 +5211,7 @@ dependencies = [
  "buffa-codegen",
  "buffa-types",
  "bytes",
- "commonware-codec",
+ "commonware-codec 2026.11.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "connectrpc",
  "connectrpc-build",
  "cookie_store",
@@ -5255,7 +5271,7 @@ dependencies = [
  "bytes",
  "clap",
  "commonware-allocator",
- "commonware-codec",
+ "commonware-codec 2026.11.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "exoware-sdk",
  "exoware-server",
  "parking_lot 0.12.5",
@@ -6236,7 +6252,7 @@ version = "0.3.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5eb2d60ef19920a3a9193c3e371f726ec1dafc045dac788d0fb3704272458971"
 dependencies = [
- "darling 0.23.0",
+ "darling",
  "indoc",
  "proc-macro2",
  "quote",
@@ -8967,7 +8983,7 @@ version = "3.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8705578779c2b6bd90d84d66eb2e206b708b1a4d7b9f17641b293545bf1c7e46"
 dependencies = [
- "darling 0.23.0",
+ "darling",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -10445,7 +10461,7 @@ version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "11d582d9fc9d813264407a9e16bfa16846ccf15ef032f9bbcd700741bdc00255"
 dependencies = [
- "darling 0.23.0",
+ "darling",
  "proc-macro2",
  "quote",
  "syn 2.0.119",

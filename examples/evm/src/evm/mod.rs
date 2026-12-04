@@ -17,12 +17,6 @@
 pub mod clob;
 pub mod precompile;
 
-pub use precompile::{
-    CustomPrecompiles, IValidatorManager, SLOT_ADMIN, SLOT_LAST_MODIFIED_EPOCH_TAG,
-    SLOT_PREV_VALIDATOR_COUNT, SLOT_VALIDATOR_COUNT, VALIDATOR_PRECOMPILE_ADDRESS,
-    all_precompile_slots, genesis_storage_entries, read_validator_set_for_epoch,
-};
-
 use crate::types::{TX_TYPE_BYTE, UnsignedTx};
 use alloy_consensus::transaction::Recovered;
 use alloy_eips::eip2718::Typed2718;
@@ -53,6 +47,11 @@ use evm2_jit::{
     builtins::{Builtin, BuiltinResult},
     evm2_evm::JitInterpreterRunner,
     runtime::{HostConfig, JitBackend, RuntimeConfig, RuntimeStatsSnapshot},
+};
+pub use precompile::{
+    CustomPrecompiles, IValidatorManager, SLOT_ADMIN, SLOT_LAST_MODIFIED_EPOCH_TAG,
+    SLOT_PREV_VALIDATOR_COUNT, SLOT_VALIDATOR_COUNT, VALIDATOR_PRECOMPILE_ADDRESS,
+    all_precompile_slots, genesis_storage_entries, read_validator_set_for_epoch,
 };
 use std::sync::{Arc, OnceLock};
 
@@ -589,7 +588,7 @@ pub fn shared_jit_runner() -> Arc<CommonwareJitRunner> {
     static RUNNER: OnceLock<Arc<CommonwareJitRunner>> = OnceLock::new();
     Arc::clone(RUNNER.get_or_init(|| {
         let config = RuntimeConfig {
-            enabled: true,
+            enabled: cfg!(feature = "llvm-jit"),
             host: commonware_jit_host_config(),
             ..RuntimeConfig::default()
         }
@@ -968,19 +967,22 @@ mod tests {
         assert!(res.is_success());
         assert_eq!(U256::from_be_slice(&res.output), U256::from(0x2a_u64));
 
-        let stats = runner.backend().stats();
-        assert!(
-            stats.compilations_succeeded >= 1,
-            "expected JIT compilation, got {stats:?}"
-        );
-        assert!(
-            stats.lookup_hits >= 1,
-            "expected JIT lookup hit, got {stats:?}"
-        );
-        assert_eq!(
-            stats.interpreter_fallbacks, 0,
-            "expected zero interpreter fallbacks, got {stats:?}"
-        );
+        #[cfg(feature = "llvm-jit")]
+        {
+            let stats = runner.backend().stats();
+            assert!(
+                stats.compilations_succeeded >= 1,
+                "expected JIT compilation, got {stats:?}"
+            );
+            assert!(
+                stats.lookup_hits >= 1,
+                "expected JIT lookup hit, got {stats:?}"
+            );
+            assert_eq!(
+                stats.interpreter_fallbacks, 0,
+                "expected zero interpreter fallbacks, got {stats:?}"
+            );
+        }
     }
 
     #[test]
@@ -1093,14 +1095,17 @@ mod tests {
         assert_eq!(fill4, 50);
         assert!(gas1 > 21_000 && gas2 > 21_000 && gas3 > 21_000 && gas4 > 21_000);
         let stats = runner.backend().stats();
-        assert!(
-            stats.compilations_succeeded >= 1,
-            "expected CLOB JIT compilation, got {stats:?}"
-        );
-        assert_eq!(
-            stats.interpreter_fallbacks, 0,
-            "expected zero interpreter fallbacks on CLOB, got {stats:?}"
-        );
+        #[cfg(feature = "llvm-jit")]
+        {
+            assert!(
+                stats.compilations_succeeded >= 1,
+                "expected CLOB JIT compilation, got {stats:?}"
+            );
+            assert_eq!(
+                stats.interpreter_fallbacks, 0,
+                "expected zero interpreter fallbacks on CLOB, got {stats:?}"
+            );
+        }
         eprintln!(
             "CLOB JIT gas: rest={gas1} partial_cross={gas2} full_cross_and_rest={gas3} buy_cross={gas4} jit_hits={}",
             stats.lookup_hits
@@ -1241,8 +1246,11 @@ mod tests {
         jit_evm.set_shared_interpreter_runner(dyn_jit);
         let jit_res = jit_evm.transact(&tx).expect("jit tx").commit();
         assert!(jit_res.is_success());
-        assert_eq!(jit_runner.backend().stats().interpreter_fallbacks, 0);
-        assert!(jit_runner.backend().stats().lookup_hits >= 1);
+        #[cfg(feature = "llvm-jit")]
+        {
+            assert_eq!(jit_runner.backend().stats().interpreter_fallbacks, 0);
+            assert!(jit_runner.backend().stats().lookup_hits >= 1);
+        }
 
         // Exact bit-for-bit output and gas equivalence between interpreter and JIT.
         assert_eq!(interp_res.output, jit_res.output);

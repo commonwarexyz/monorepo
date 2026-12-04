@@ -5,19 +5,18 @@ pub mod application;
 pub mod participants;
 pub mod provider;
 
-pub use application::EvmApplication;
-pub use participants::OnChainParticipantsProvider;
-pub use provider::{
-    DynamicProvider, DynamicRegistrar, EvmThresholdScheme, FinalizedBlockEvent,
-    FinalizedHeightTracker, GenesisState, MemorySecretStore, build_threshold_scheme,
-};
-
 use crate::types::{DEFAULT_OPTIMISTIC_VIEWS, DEFAULT_STALL_TIMEOUT, DEFAULT_TERM_LENGTH};
+pub use application::EvmApplication;
 use commonware_consensus::{
     simplex::elector::RoundRobin,
     types::{TermLength, ViewDelta},
 };
 use commonware_cryptography::Hasher;
+pub use participants::OnChainParticipantsProvider;
+pub use provider::{
+    DynamicProvider, DynamicRegistrar, EvmThresholdScheme, FinalizedBlockEvent,
+    FinalizedHeightTracker, GenesisState, MemorySecretStore, build_threshold_scheme,
+};
 use std::time::Duration;
 
 /// Builds a stable-leader [`RoundRobin`] elector with the default term policy.

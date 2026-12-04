@@ -23,8 +23,6 @@
 
 pub mod scheduler;
 
-pub use scheduler::WaveSchedule;
-
 use crate::{
     evm::{BlockContext, CommonwareEvmTypes, EvmTx, build_evm, execute_detached},
     state::{
@@ -36,6 +34,7 @@ use crate::{
         ReceiptStatus, UnsignedTx, VerifiedTx, VerifiedTxRef,
     },
 };
+pub use scheduler::WaveSchedule;
 
 /// Osaka EIP-7825 per-transaction gas limit cap (2^24).
 const OSAKA_TX_GAS_LIMIT_CAP: u64 = 16_777_216;

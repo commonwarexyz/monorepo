@@ -12,8 +12,6 @@
 
 pub mod validate;
 
-pub use validate::{StaticValidationConfig, StaticValidationError, validate_tx_static};
-
 use crate::{
     metrics::MempoolMetrics,
     types::{SignedTx, VerifiedTx},
@@ -33,6 +31,7 @@ use std::{
     },
 };
 use thiserror::Error;
+pub use validate::{StaticValidationConfig, StaticValidationError, validate_tx_static};
 
 /// Number of sender-address shards partitioning the local mempool and
 /// ancestor nonce delta layers.
