@@ -139,7 +139,7 @@
 //! timeouts, signals, or syscall errors, which the tests with a real ring and
 //! real futex calls cover.
 
-use super::{sys::SubmissionQueue, waiter::UserData};
+use super::sys::SubmissionQueue;
 use crossbeam_utils::CachePadded;
 use std::{
     cell::Cell,
@@ -155,7 +155,7 @@ cfg_if::cfg_if! {
         };
         use std::{collections::VecDeque, ops::Deref};
     } else {
-        use super::sys::SqueueEntry;
+        use super::{sys::SqueueEntry, waiter::RING_WAIT};
         use std::sync::{
             Arc,
             atomic::{AtomicU32, Ordering},
@@ -163,9 +163,6 @@ cfg_if::cfg_if! {
         use tracing::warn;
     }
 }
-
-/// Reserved `user_data` value for ring futex wait completions.
-pub const RING_WAIT_USER_DATA: UserData = UserData::MAX;
 
 /// Waiter bit the worker's arm sets while it may block in a thread futex wait.
 /// The disarm, or the notification that wakes the word, clears it. Also the
@@ -258,7 +255,7 @@ impl ArmGuard<'_> {
             RING.into(),
             FUTEX2_PRIVATE_U32,
         )
-        .with_user_data(RING_WAIT_USER_DATA);
+        .with_user_data(RING_WAIT);
 
         // SAFETY: The SQE carries only the word's address, and the kernel
         // reads the word only while the enter that submits it queues the
@@ -1105,7 +1102,7 @@ pub mod tests {
                 .completion()
                 .next()
                 .expect("no ring wait completion by the test timeout");
-            assert_eq!(cqe.user_data(), RING_WAIT_USER_DATA);
+            assert_eq!(cqe.user_data(), RING_WAIT);
             cqe
         }
 

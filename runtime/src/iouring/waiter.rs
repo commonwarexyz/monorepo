@@ -16,7 +16,7 @@
 
 use super::{
     deferred::Deferred,
-    request::{Request, RequestOutput},
+    request::{Request, RequestOutput, WaiterState},
     slab::{Id, Slab},
     sys::SqueueEntry,
 };
@@ -26,6 +26,19 @@ use std::{mem, task::Waker, time::Instant};
 
 /// Kernel completion identity packed into an SQE's `user_data` field.
 pub type UserData = u64;
+
+/// Slot index reserved for control completions.
+pub const RESERVED_INDEX: u32 = u32::MAX;
+
+/// Completion tag for cancellation SQEs, which post CQEs only on failure.
+pub const CANCEL: UserData = RESERVED_INDEX as UserData;
+
+/// Completion tag for the ring futex wait.
+pub const RING_WAIT: UserData = UserData::MAX;
+
+const _: () = assert!(CANCEL as u32 == RESERVED_INDEX);
+const _: () = assert!(RING_WAIT as u32 == RESERVED_INDEX);
+const _: () = assert!(CANCEL != RING_WAIT);
 
 /// Slab identity used for operation SQE/CQE `user_data`.
 ///
@@ -50,18 +63,6 @@ impl WaiterId {
     const fn from_user_data(user_data: UserData) -> (u32, u32) {
         (user_data as u32, (user_data >> 32) as u32)
     }
-}
-
-/// Lifecycle state of a tracked request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WaiterState {
-    /// Request is still tracked and has not transitioned to cancellation.
-    Active,
-    /// Cancellation was requested.
-    ///
-    /// The driver completes queued requests locally and schedules async cancel
-    /// for in-flight requests. In-flight resources stay owned until the operation CQE.
-    CancelRequested,
 }
 
 /// Destination of a logical request's terminal output.
@@ -177,7 +178,7 @@ impl Waiters {
     pub fn insert(&mut self, request: Request, observer: Observer) -> WaiterId {
         let id = self.entries.insert_with(|id| {
             // Reserve the maximum index for cancellation and ring wait tokens.
-            assert!(id.index < u32::MAX, "waiter slot index overflow");
+            assert!(id.index < RESERVED_INDEX, "waiter slot index overflow");
             Entry::Pending(Waiter {
                 state: WaiterState::Active,
                 in_flight: false,
@@ -453,8 +454,11 @@ impl Waiters {
 
     /// Stage the next SQE for a waiter.
     ///
-    /// Marks the request in flight before returning the SQE. The driver retires
-    /// cancelled requests before staging or at their operation CQE.
+    /// Tags the SQE with the waiter's `user_data`. Marks the request in flight
+    /// before returning the SQE. The driver retires cancelled requests before
+    /// staging or at their operation CQE. The waiter retains all descriptors,
+    /// buffers and scratch memory referenced by the SQE until its operation
+    /// CQE, including after cancellation is requested.
     /// Panics if the ID is not pending, is cancelled, or already has an SQE in flight.
     pub fn stage(&mut self, id: WaiterId) -> SqueueEntry {
         let waiter = self.get_mut(id).expect("stage called for untracked waiter");
@@ -473,7 +477,7 @@ impl Waiters {
 
         // Construction can reject an invalid buffer range. Until it
         // succeeds, cleanup must remain able to finish the request locally.
-        let sqe = waiter.request.build_sqe(id);
+        let sqe = waiter.request.build_sqe().with_user_data(id.user_data());
         waiter.in_flight = true;
         if waiter.request.is_storage() {
             self.storage_in_flight += 1;
@@ -709,7 +713,9 @@ pub mod tests {
             let permit = mutex.clone().try_lock_owned().unwrap();
             assert!(waiters.acquire_durability(id, permit).is_none());
         }
-        waiters.stage(id)
+        let sqe = waiters.stage(id);
+        assert_eq!(sqe.user_data(), id.user_data());
+        sqe
     }
 
     /// Apply a terminal simulated CQE and finish its request.
