@@ -1,5 +1,7 @@
 use crate::{
-    authenticated::dialing::{ConnectResult, DialStatus, ReserveResult, Sessions, Status},
+    authenticated::dialing::{
+        ConnectResult, DialStatus, ReserveResult, Sessions, Status, Teardown,
+    },
     types::{self, Ingress},
 };
 use commonware_runtime::Clock;
@@ -221,14 +223,13 @@ impl<S: Clone + PartialEq> Record<S> {
     }
 
     /// Returns whether the peer's connection and its replacement should be torn down.
-    pub fn teardown(&self) -> (bool, bool) {
+    pub fn teardown(&self) -> Teardown {
         self.sessions.teardown(self.eligible())
     }
 
     /// Returns `true` when a reserved or active connection should be torn down.
     pub fn needs_teardown(&self) -> bool {
-        let (session, replacement) = self.teardown();
-        session || replacement
+        self.teardown().any()
     }
 
     /// Returns the number of primary peer sets this peer is part of.

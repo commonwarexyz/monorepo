@@ -1,7 +1,7 @@
 use crate::{
     Ingress,
     authenticated::{
-        dialing::{ConnectResult, DialStatus, ReserveResult, Sessions, Status},
+        dialing::{ConnectResult, DialStatus, ReserveResult, Sessions, Status, Teardown},
         discovery::types::Info,
     },
 };
@@ -299,14 +299,13 @@ impl<C: PublicKey, S: Clone + PartialEq> Record<C, S> {
     }
 
     /// Returns whether the peer's connection and its replacement should be torn down.
-    pub fn teardown(&self) -> (bool, bool) {
+    pub fn teardown(&self) -> Teardown {
         self.sessions.teardown(self.eligible())
     }
 
     /// Returns `true` when a reserved or active connection should be torn down.
     pub fn needs_teardown(&self) -> bool {
-        let (session, replacement) = self.teardown();
-        session || replacement
+        self.teardown().any()
     }
 
     /// Returns the number of secondary peer sets this peer is part of.

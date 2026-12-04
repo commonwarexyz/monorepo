@@ -3,7 +3,7 @@ use crate::{
     AddressableTrackedPeers, Ingress, PeerSetUpdate, TrackedPeers,
     authenticated::{
         Suite,
-        dialing::{ConnectResult, DialStatus, Dialable, ReserveResult, Status, earliest},
+        dialing::{ConnectResult, DialStatus, Dialable, ReserveResult, Status, Teardown, earliest},
         discovery::{
             actors::tracker::ingress::Releaser,
             types::{self, Info},
@@ -171,11 +171,11 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Suite + Default
 
     /// Returns whether the connection of a peer and its replacement must be closed: the peer is
     /// blocked or no longer tracked, or the connection is stale.
-    pub fn teardown(&self, peer: &C) -> (bool, bool) {
+    pub fn teardown(&self, peer: &C) -> Teardown {
         if self.is_blocked(peer) {
-            return (true, true);
+            return Teardown::ALL;
         }
-        self.peers.get(peer).map_or((true, true), Record::teardown)
+        self.peers.get(peer).map_or(Teardown::ALL, Record::teardown)
     }
 
     /// Marks the reserved connection of a peer as connected.

@@ -278,11 +278,15 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: Array, S: Suite> Actor<E, C, 
 
     /// Closes the connections of a peer that the directory no longer allows.
     fn teardown(&mut self, public_key: &C) {
-        let (session, replacement) = self.directory.teardown(public_key);
-        if session && let Some(peer) = self.mailboxes.remove(public_key) {
+        let teardown = self.directory.teardown(public_key);
+        if teardown.session
+            && let Some(peer) = self.mailboxes.remove(public_key)
+        {
             peer.kill();
         }
-        if replacement && let Some(peer) = self.replacements.remove(public_key) {
+        if teardown.replacement
+            && let Some(peer) = self.replacements.remove(public_key)
+        {
             peer.kill();
         }
     }
