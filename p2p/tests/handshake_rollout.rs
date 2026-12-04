@@ -67,7 +67,7 @@ use commonware_runtime::{
     Supervisor as _, deterministic, mocks,
 };
 use commonware_stream::{
-    Handshake, Receiver as _, SakeCups, Sender as StreamSender, Upgrader,
+    Handshake, Receiver as _, SakeCups, SakeCupsSuite, Sender as StreamSender, Upgrader,
     cups::{self, Cups},
     sake::{self, Sake},
     utils::{
@@ -1472,7 +1472,7 @@ fn stock_peers_move_to_new_versions() {
         let upgraded: Vec<_> = (0..keys.len())
             .map(|index| {
                 let suite = if index == 0 {
-                    keys[0].clone().into()
+                    SakeCupsSuite::self_named(keys[0].clone())
                 } else {
                     v1(index)
                 };
@@ -1522,13 +1522,26 @@ type Keyed = SakeCups<ed25519::PrivateKey, ChaCha20Poly1305, sake::X25519, Name>
 type KeyedNode = (ed25519::PublicKey, u16, (OracleOf<Keyed>, Vec<Handle<()>>));
 
 /// Checks that stock peers named by bytes that are not their keys connect under the keys a peer
-/// set registers, and that a peer changes its key and keeps its name. After the change the other
-/// peers reach it only under the new key.
+/// set registers, and that a peer changes its key and keeps its name. While the peer set that
+/// registered the old key is tracked, the holder of the old key connects under the name whenever
+/// the holder of the new key is not connected. Once that set is evicted it is refused:
+///
+/// ```text
+///   tracked sets     new key holder    old key holder
+///   --------------   ---------------   -----------------------
+///   set 0            -                 connected
+///   set 0, set 1     connected         refused
+///   set 0, set 1     stopped           connected
+///   set 1, set 2     stopped           refused
+/// ```
 #[test]
 fn stock_peer_changes_key_and_keeps_name() {
     deterministic::Runner::timed(Duration::from_secs(120)).start(|context| async move {
         // Name three peers by bytes unrelated to the keys they hold.
-        let world = World::default();
+        let world = World {
+            tracked: Some(NZUsize!(2)),
+            ..Default::default()
+        };
         let used = Used::<Keyed>::default();
         let closed = Closed::<Keyed>::default();
         let names = [100, 101, 102].map(|seed| {
@@ -1571,7 +1584,10 @@ fn stock_peer_changes_key_and_keeps_name() {
                 .map(|(index, (key, port, _))| {
                     let address =
                         Address::Symmetric(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), *port));
-                    (names[index].clone(), (address, key.clone().into()))
+                    (
+                        names[index].clone(),
+                        (address, SakeCupsSuite::self_named(key.clone())),
+                    )
                 })
                 .collect();
             for (_, _, (oracle, _)) in nodes.iter_mut() {
@@ -1583,29 +1599,63 @@ fn stock_peer_changes_key_and_keeps_name() {
         register(&mut nodes, 0);
         exchange(&context, &world, &names, 0).await;
         let old = nodes[2].0.clone();
-        assert!(
-            used.lock()
-                .contains(&(names[0].clone(), names[2].clone(), old.clone().into()))
-        );
+        assert!(used.lock().contains(&(
+            names[0].clone(),
+            names[2].clone(),
+            SakeCupsSuite::self_named(old.clone())
+        )));
 
-        // Peer 2 restarts with a new key under the same name, and every peer registers it.
+        // A second node takes the name with a new key, and every peer registers it. The node that
+        // holds the old key keeps running and hears of no later peer set.
         let since = used.lock().len();
-        let (_, _, (_, tasks)) = nodes.remove(2);
-        for task in tasks {
-            task.abort();
-        }
+        let _stale = nodes.remove(2);
         nodes.push(start(2, 50, port(1, 2)));
         let new = nodes[2].0.clone();
         register(&mut nodes, 1);
         exchange(&context, &world, &names, 1).await;
 
-        // The others reached it under the new key alone.
-        let used = used.lock();
-        assert!(used[since..].contains(&(names[0].clone(), names[2].clone(), new.into())));
+        // The others reach the name under the new key.
+        assert!(used.lock()[since..].contains(&(
+            names[0].clone(),
+            names[2].clone(),
+            SakeCupsSuite::self_named(new)
+        )));
+
+        // Stop the holder of the new key. Set 0 is still tracked, so the holder of the old key
+        // connects under the name again and its messages arrive as the name's.
+        let since = used.lock().len();
+        for task in nodes[2].2.1.drain(..) {
+            task.abort();
+        }
+        exchange(&context, &world, &names, 2).await;
+        let accepted_old = |since: usize| {
+            used.lock()[since..].iter().any(|(local, peer, suite)| {
+                *local != names[2] && *peer == names[2] && suite.handshake.key == old
+            })
+        };
         assert!(
-            !used[since..]
+            accepted_old(since),
+            "old key must be accepted while its peer set is tracked"
+        );
+
+        // Evict set 0. The others close the connections made under the old key and refuse the
+        // key from then on, so nothing sent at a later stage arrives as the name's.
+        register(&mut nodes, 2);
+        context.sleep(Duration::from_secs(1)).await;
+        let since = used.lock().len();
+        world.stage.store(3, Ordering::Relaxed);
+        context.sleep(Duration::from_secs(5)).await;
+        assert!(
+            !accepted_old(since),
+            "old key must be refused once its peer set is evicted"
+        );
+        assert!(
+            !world
+                .delivered
+                .lock()
                 .iter()
-                .any(|(_, peer, suite)| *peer == names[2] && suite.handshake.key == old)
+                .any(|(stage, from, _)| *stage == 3 && *from == names[2]),
+            "holder of the old key must not be heard once its peer set is evicted"
         );
     });
 }
@@ -1812,11 +1862,19 @@ fn rollout_connects_to_stock(
             };
             if rollout_dials {
                 let dialer = (rollout, suite, Name::from(keys[1].clone()));
-                let listener = (stock, vec![keys[0].clone().into()], keys[0].clone());
+                let listener = (
+                    stock,
+                    vec![SakeCupsSuite::self_named(keys[0].clone())],
+                    keys[0].clone(),
+                );
                 let (dialed, used) = Box::pin(handshake(context, dialer, listener)).await;
                 dialed && used.is_some()
             } else {
-                let dialer = (stock, keys[0].clone().into(), keys[0].clone());
+                let dialer = (
+                    stock,
+                    SakeCupsSuite::self_named(keys[0].clone()),
+                    keys[0].clone(),
+                );
                 let listener = (rollout, vec![suite], Name::from(keys[1].clone()));
                 let (dialed, used) = Box::pin(handshake(context, dialer, listener)).await;
                 dialed && used.is_some()

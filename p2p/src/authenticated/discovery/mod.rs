@@ -302,6 +302,7 @@ pub trait Handshake: commonware_stream::Handshake<PublicKey: PublicKey> {
 }
 
 /// Gossip is verified under a peer's name, so the name must be the signer's public key.
+/// [Network::new] panics otherwise.
 impl<S: Signer, K: Kem> Handshake for Sake<S, K> {
     fn sign(&self, namespace: &[u8], message: &[u8]) -> S::Signature {
         self.signer.sign(namespace, message)

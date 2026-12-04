@@ -26,7 +26,7 @@ use commonware_formatting::from_hex;
 use commonware_parallel::Sequential;
 use commonware_runtime::{Listener, Network, Runner, Spawner, Supervisor as _, tokio};
 use commonware_stream::{
-    Upgrader as _,
+    SakeCupsSuite, Upgrader as _,
     cups::{self, Cups},
     sake::{self, Sake},
     utils::Timeout,
@@ -270,7 +270,7 @@ fn main() {
                 |peer| {
                     let out = validators
                         .position(&peer)
-                        .map(|_| NonEmptyVec::new(peer.into()));
+                        .map(|_| NonEmptyVec::new(SakeCupsSuite::self_named(peer)));
                     async move { out }
                 },
                 stream,

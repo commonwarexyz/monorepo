@@ -175,7 +175,7 @@ mod tests {
     use commonware_macros::select;
     use commonware_runtime::{Runner as _, Supervisor as _, deterministic, mocks};
     use commonware_stream::{
-        SakeCups, Upgrader,
+        SakeCups, SakeCupsSuite, Upgrader,
         cups::{self, Cups},
         sake::{self, Sake},
         utils::Timeout,
@@ -246,7 +246,7 @@ mod tests {
                         context,
                         STREAM_NAMESPACE,
                         MAX_MESSAGE_SIZE,
-                        |peer| async move { Some(non_empty_vec![peer.into()]) },
+                        |peer| async move { Some(non_empty_vec![SakeCupsSuite::self_named(peer)]) },
                         local_stream,
                         local_sink,
                     )
@@ -264,7 +264,7 @@ mod tests {
                 STREAM_NAMESPACE,
                 MAX_MESSAGE_SIZE,
                 local.clone(),
-                local.into(),
+                SakeCupsSuite::self_named(local),
                 peer_stream,
                 peer_sink,
             )

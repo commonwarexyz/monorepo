@@ -170,7 +170,7 @@ where
                 return;
             }
         };
-        debug!(?peer, ?address, "completed handshake");
+        debug!(?peer, ?address, ?suite, "completed handshake");
 
         // Attempt to claim the connection. The tracker refuses a suite that no tracked peer set
         // registers for the peer.
@@ -338,6 +338,7 @@ mod tests {
         Error as RuntimeError, Runner as _, Stream, Supervisor as _, deterministic,
     };
     use commonware_stream::{
+        SakeCupsSuite,
         cups::{self, Cups},
         sake::{self, Sake},
         utils::Timeout,
@@ -422,7 +423,7 @@ mod tests {
                             responder,
                             ..
                         } => {
-                            let _ = responder.send(vec![public_key.into()]);
+                            let _ = responder.send(vec![SakeCupsSuite::self_named(public_key)]);
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);
@@ -597,7 +598,7 @@ mod tests {
                             responder,
                             ..
                         } => {
-                            let _ = responder.send(vec![public_key.into()]);
+                            let _ = responder.send(vec![SakeCupsSuite::self_named(public_key)]);
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);
@@ -693,7 +694,7 @@ mod tests {
                             responder,
                             ..
                         } => {
-                            let _ = responder.send(vec![public_key.into()]);
+                            let _ = responder.send(vec![SakeCupsSuite::self_named(public_key)]);
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);
@@ -794,7 +795,7 @@ mod tests {
                             responder,
                             ..
                         } => {
-                            let _ = responder.send(vec![public_key.into()]);
+                            let _ = responder.send(vec![SakeCupsSuite::self_named(public_key)]);
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);

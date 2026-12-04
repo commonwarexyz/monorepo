@@ -54,8 +54,9 @@ impl From<HandshakeError> for Error {
 ///   listener:  reads the name N the dialer claims, then expects the dialer to hold K
 /// ```
 ///
-/// The handshake commits both keys and neither name, so the same key must not be given to two
-/// names: its holder would be accepted as either.
+/// The handshake commits both keys and neither name. A key must therefore be registered for one
+/// name only, in every suite a peer accepts. Nothing checks this. If two names share a key, a
+/// connection to its holder can be filed under either name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Suite<P> {
     /// Key the peer must hold.
@@ -66,9 +67,9 @@ pub struct Suite<P> {
     pub version: Option<Version>,
 }
 
-/// The suite of a peer named by its own key, at the configured version.
-impl<P> From<P> for Suite<P> {
-    fn from(key: P) -> Self {
+impl<P> Suite<P> {
+    /// Returns the suite of a peer whose name is its own key, at the configured version.
+    pub const fn self_named(key: P) -> Self {
         Self { key, version: None }
     }
 }
@@ -149,7 +150,8 @@ impl<S: Signer, K: Kem, N> Sake<S, K, N> {
         )
     }
 
-    /// Splits off the local name, which only the cleartext prelude needs.
+    /// Splits off the local name, which only the cleartext prelude needs. Moving it out keeps the
+    /// name out of the dial future and the future small.
     fn unnamed(self) -> (N, Sake<S, K, ()>) {
         let handshake = Sake {
             name: (),
@@ -354,7 +356,7 @@ mod test {
                 NAMESPACE,
                 MAX_MESSAGE_SIZE,
                 PrivateKey::from_seed(1).public_key(),
-                PrivateKey::from_seed(1).public_key().into(),
+                SakeCupsSuite::self_named(PrivateKey::from_seed(1).public_key()),
                 stream,
                 sink,
             )
@@ -390,7 +392,9 @@ mod test {
                                     NAMESPACE,
                                     max_message_size,
                                     PrivateKey::from_seed(1).public_key(),
-                                    PrivateKey::from_seed(1).public_key().into(),
+                                    SakeCupsSuite::self_named(
+                                        PrivateKey::from_seed(1).public_key(),
+                                    ),
                                     stream,
                                     sink,
                                 )
@@ -402,7 +406,9 @@ mod test {
                                     context.child("listener"),
                                     NAMESPACE,
                                     max_message_size,
-                                    |peer: PublicKey| async move { Some(non_empty_vec![peer.into()]) },
+                                    |peer: PublicKey| async move {
+                                        Some(non_empty_vec![SakeCupsSuite::self_named(peer)])
+                                    },
                                     stream,
                                     sink,
                                 )
@@ -540,7 +546,9 @@ mod test {
                                     context,
                                     NAMESPACE,
                                     max_message_size,
-                                    |peer: PublicKey| async move { Some(non_empty_vec![peer.into()]) },
+                                    |peer: PublicKey| async move {
+                                        Some(non_empty_vec![SakeCupsSuite::self_named(peer)])
+                                    },
                                     listener_stream,
                                     listener_sink,
                                 )
@@ -554,7 +562,7 @@ mod test {
                                 NAMESPACE,
                                 max_message_size,
                                 listener_signer.public_key(),
-                                listener_signer.public_key().into(),
+                                SakeCupsSuite::self_named(listener_signer.public_key()),
                                 dialer_stream,
                                 dialer_sink,
                             )
@@ -617,7 +625,9 @@ mod test {
                         context,
                         NAMESPACE,
                         MAX_MESSAGE_SIZE,
-                        |peer: PublicKey| async move { Some(non_empty_vec![peer.into()]) },
+                        |peer: PublicKey| async move {
+                            Some(non_empty_vec![SakeCupsSuite::self_named(peer)])
+                        },
                         listener_stream,
                         listener_sink,
                     )
@@ -631,7 +641,7 @@ mod test {
                         NAMESPACE,
                         MAX_MESSAGE_SIZE,
                         listener_public_key.clone(),
-                        listener_public_key.into(),
+                        SakeCupsSuite::self_named(listener_public_key),
                         dialer_stream,
                         dialer_sink,
                     )
@@ -823,7 +833,7 @@ mod test {
                     NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     listener_signer.public_key(),
-                    listener_signer.public_key().into(),
+                    SakeCupsSuite::self_named(listener_signer.public_key()),
                     dialer_stream,
                     dialer_sink,
                 )
@@ -952,7 +962,9 @@ mod test {
                             context,
                             NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |peer: PublicKey| async move { Some(non_empty_vec![peer.into()]) },
+                            |peer: PublicKey| async move {
+                                Some(non_empty_vec![SakeCupsSuite::self_named(peer)])
+                            },
                             listener_stream,
                             listener_sink,
                         )
@@ -966,7 +978,7 @@ mod test {
                             NAMESPACE,
                             MAX_MESSAGE_SIZE,
                             listener_signer.public_key(),
-                            listener_signer.public_key().into(),
+                            SakeCupsSuite::self_named(listener_signer.public_key()),
                             dialer_stream,
                             dialer_sink,
                         )
@@ -1021,7 +1033,9 @@ mod test {
                             context,
                             NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |peer: PublicKey| async move { Some(non_empty_vec![peer.into()]) },
+                            |peer: PublicKey| async move {
+                                Some(non_empty_vec![SakeCupsSuite::self_named(peer)])
+                            },
                             listener_stream,
                             listener_sink,
                         )
@@ -1035,7 +1049,7 @@ mod test {
                             NAMESPACE,
                             MAX_MESSAGE_SIZE,
                             listener_signer.public_key(),
-                            listener_signer.public_key().into(),
+                            SakeCupsSuite::self_named(listener_signer.public_key()),
                             dialer_stream,
                             CountingSink::new(dialer_sink, sends.clone(), chunk_counts.clone()),
                         )
@@ -1101,7 +1115,9 @@ mod test {
                             context,
                             NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |peer: PublicKey| async move { Some(non_empty_vec![peer.into()]) },
+                            |peer: PublicKey| async move {
+                                Some(non_empty_vec![SakeCupsSuite::self_named(peer)])
+                            },
                             listener_stream,
                             listener_sink,
                         )
@@ -1115,7 +1131,7 @@ mod test {
                             NAMESPACE,
                             MAX_MESSAGE_SIZE,
                             listener_signer.public_key(),
-                            listener_signer.public_key().into(),
+                            SakeCupsSuite::self_named(listener_signer.public_key()),
                             dialer_stream,
                             CountingSink::new(dialer_sink, sends.clone(), chunk_counts.clone()),
                         )
@@ -1186,7 +1202,9 @@ mod test {
                     context,
                     NAMESPACE,
                     max_message_size,
-                    |peer: PublicKey| async move { Some(non_empty_vec![peer.into()]) },
+                    |peer: PublicKey| async move {
+                        Some(non_empty_vec![SakeCupsSuite::self_named(peer)])
+                    },
                     listener_stream,
                     listener_sink,
                 )
@@ -1254,7 +1272,7 @@ mod test {
                     NAMESPACE,
                     max_message_size,
                     listener_public_key.clone(),
-                    listener_public_key.into(),
+                    SakeCupsSuite::self_named(listener_public_key),
                     dialer_stream,
                     dialer_sink,
                 )

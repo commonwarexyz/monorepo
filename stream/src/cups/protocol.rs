@@ -323,6 +323,7 @@ where
             max_message_size <= Self::MAX_SIZE,
             "maximum message size exceeds stream limit"
         );
+
         // Attach each accepted suite's record version to its handshake suite. The handshake
         // returns the version of the suite the dialer used.
         let configured = self.version;

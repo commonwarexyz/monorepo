@@ -36,10 +36,11 @@
 //! ```
 //!
 //! The peer sets are the only source of the key for a name, so every peer must register the
-//! same one. Peers that register different keys for a name fail to connect. A peer set must not
-//! register one key under two names, since the holder of the key would be accepted as either.
-//! With `SakeCups`, [`AddressableManager::track`](crate::AddressableManager::track) registers
-//! each peer as the holder of the key it is named by.
+//! same one. Peers that register different keys for a name fail to connect. No two names may
+//! share a key in the tracked peer sets, since a connection to the holder of the key could be
+//! filed under either name. Nothing checks this. With `SakeCups`,
+//! [`AddressableManager::track`](crate::AddressableManager::track) registers each peer as the
+//! holder of the key it is named by.
 //!
 //! ## Discovery
 //!
@@ -301,7 +302,7 @@ mod tests {
         tokio,
     };
     use commonware_stream::{
-        Receiver as StreamReceiver, SakeCups, Sender as StreamSender, Upgrader,
+        Receiver as StreamReceiver, SakeCups, SakeCupsSuite, Sender as StreamSender, Upgrader,
         cups::{self, Cups},
         sake::{self, Sake},
     };
@@ -2466,7 +2467,7 @@ mod tests {
                 namespace,
                 max_message_size,
                 transport_peer.clone(),
-                transport_peer.into(),
+                SakeCupsSuite::self_named(transport_peer),
                 stream,
                 sink,
             )
@@ -2543,7 +2544,7 @@ mod tests {
                         .authenticate()
                         .await
                         .ok()
-                        .map(|()| NonEmptyVec::new(transport_peer.into()))
+                        .map(|()| NonEmptyVec::new(SakeCupsSuite::self_named(transport_peer)))
                 },
                 stream,
                 sink,

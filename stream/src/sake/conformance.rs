@@ -1,7 +1,7 @@
 //! SAKE and CUPS wire conformance tests.
 
 use crate::{
-    Upgrader as _,
+    SakeCupsSuite, Upgrader as _,
     cups::{self, Cups},
     sake::{self, Sake},
 };
@@ -95,7 +95,7 @@ fn exchange(seed: u64, sake: sake::Version, cups: cups::Version) -> Vec<u8> {
                     context,
                     NAMESPACE,
                     MAX_MESSAGE_SIZE,
-                    |peer| async move { Some(non_empty_vec![peer.into()]) },
+                    |peer| async move { Some(non_empty_vec![SakeCupsSuite::self_named(peer)]) },
                     listener_stream,
                     listener_sink,
                 )
@@ -117,7 +117,7 @@ fn exchange(seed: u64, sake: sake::Version, cups: cups::Version) -> Vec<u8> {
             NAMESPACE,
             MAX_MESSAGE_SIZE,
             listener.public_key(),
-            listener.public_key().into(),
+            SakeCupsSuite::self_named(listener.public_key()),
             dialer_stream,
             dialer_sink,
         )

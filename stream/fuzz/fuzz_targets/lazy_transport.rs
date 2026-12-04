@@ -3,7 +3,7 @@
 use commonware_cryptography::{ChaCha20Poly1305, Signer, ed25519::PrivateKey};
 use commonware_runtime::{Runner, Spawner, Supervisor as _, deterministic, mocks};
 use commonware_stream::{
-    SakeCups, Upgrader as StreamUpgrader,
+    SakeCups, SakeCupsSuite, Upgrader as StreamUpgrader,
     cups::{self, Cups},
     sake::{self, Sake, X25519},
     utils::Timeout,
@@ -74,7 +74,7 @@ fn connect(sake: sake::Version, cups: cups::Version) -> TransportPair {
                     context,
                     NAMESPACE,
                     MAX_MESSAGE_SIZE,
-                    |peer| async move { Some(non_empty_vec![peer.into()]) },
+                    |peer| async move { Some(non_empty_vec![SakeCupsSuite::self_named(peer)]) },
                     listener_stream,
                     listener_sink,
                 )
@@ -87,7 +87,7 @@ fn connect(sake: sake::Version, cups: cups::Version) -> TransportPair {
                 NAMESPACE,
                 MAX_MESSAGE_SIZE,
                 listener_signer.public_key(),
-                listener_signer.public_key().into(),
+                SakeCupsSuite::self_named(listener_signer.public_key()),
                 dialer_stream,
                 dialer_sink,
             )

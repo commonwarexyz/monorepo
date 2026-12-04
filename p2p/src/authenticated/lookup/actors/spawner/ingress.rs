@@ -57,7 +57,7 @@ mod tests {
     };
     use commonware_runtime::{Runner as _, Spawner as _, Supervisor as _, deterministic, mocks};
     use commonware_stream::{
-        SakeCups, Upgrader,
+        SakeCups, SakeCupsSuite, Upgrader,
         cups::{self, Cups},
         sake::{self, Sake},
         utils::Timeout,
@@ -108,7 +108,7 @@ mod tests {
                         context,
                         STREAM_NAMESPACE,
                         MAX_MESSAGE_SIZE,
-                        |peer| async move { Some(non_empty_vec![peer.into()]) },
+                        |peer| async move { Some(non_empty_vec![SakeCupsSuite::self_named(peer)]) },
                         remote_stream,
                         remote_sink,
                     )
@@ -126,7 +126,7 @@ mod tests {
                 STREAM_NAMESPACE,
                 MAX_MESSAGE_SIZE,
                 remote_pk.clone(),
-                remote_pk.into(),
+                SakeCupsSuite::self_named(remote_pk),
                 local_stream,
                 local_sink,
             )

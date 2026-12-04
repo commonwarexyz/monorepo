@@ -100,7 +100,7 @@ mod tests {
     use super::*;
     use commonware_cryptography::{ChaCha20Poly1305, ed25519::PrivateKey};
     use commonware_runtime::{Runner as _, Spawner as _, Supervisor as _, deterministic, mocks};
-    use commonware_stream::{cups, cups::Cups, sake, sake::Sake};
+    use commonware_stream::{SakeCupsSuite, cups, cups::Cups, sake, sake::Sake};
     use commonware_utils::non_empty_vec;
     use std::time::Duration;
 
@@ -156,7 +156,7 @@ mod tests {
                         context,
                         NAMESPACE,
                         LIMIT,
-                        |peer| async move { Some(non_empty_vec![peer.into()]) },
+                        |peer| async move { Some(non_empty_vec![SakeCupsSuite::self_named(peer)]) },
                         listener_stream,
                         listener_sink,
                     )
@@ -165,7 +165,7 @@ mod tests {
                     .dial(
                         context.child("dialer"),
                         listener_key.clone(),
-                        listener_key.into(),
+                        SakeCupsSuite::self_named(listener_key),
                         dialer_stream,
                         dialer_sink,
                     )

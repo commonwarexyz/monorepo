@@ -29,11 +29,11 @@ commonware_macros::stability_scope!(BETA {
     /// and the SAKE and CUPS versions to run with it.
     pub type SakeCupsSuite<P> = cups::Suite<sake::Suite<P>>;
 
-    /// The suite of a peer named by its own key, at the configured versions.
-    impl<P> From<P> for SakeCupsSuite<P> {
-        fn from(key: P) -> Self {
+    impl<P> SakeCupsSuite<P> {
+        /// Returns the suite of a peer whose name is its own key, at the configured versions.
+        pub const fn self_named(key: P) -> Self {
             Self {
-                handshake: key.into(),
+                handshake: sake::Suite::self_named(key),
                 version: None,
             }
         }
@@ -114,7 +114,8 @@ commonware_macros::stability_scope!(BETA {
         /// The bouncer may receive an unverified identity claim before authentication completes.
         /// It returns the suites accepted from that peer, most preferred first, or `None` to reject
         /// the claim. Authentication continues under the one the dialer used. Only a successful
-        /// listen proves the returned peer's identity.
+        /// listen authenticates the peer, and only as the returned suite defines. A name that is a
+        /// label is proven no further than the suite registered for it.
         ///
         /// # Panics
         ///
@@ -247,10 +248,13 @@ commonware_macros::stability_scope!(BETA {
         ///
         /// The bouncer may receive an unverified identity claim before authentication completes.
         /// It returns the suites accepted from that peer, most preferred first, or `None` to reject
-        /// the claim. It attaches a value of its choice to each suite, which the handshake returns
-        /// untouched. Authentication continues under the suite the dialer used. If the handshake
-        /// cannot tell two accepted suites apart, it returns the more preferred one. Only a
-        /// successful handshake proves the returned peer's identity.
+        /// the claim. It attaches a value of its choice to each suite, and the handshake returns
+        /// the value of the suite it authenticated under.
+        ///
+        /// Authentication continues under the suite the dialer used. If the handshake cannot tell
+        /// two accepted suites apart, it returns the more preferred one. Only a successful
+        /// handshake authenticates the peer, and only as the returned suite defines. A name that
+        /// is a label is proven no further than the suite registered for it.
         #[allow(clippy::type_complexity)]
         fn listen<E, I, O, B, F, T>(
             self,

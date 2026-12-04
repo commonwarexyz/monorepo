@@ -6,7 +6,7 @@ use commonware_runtime::{
     Handle, Runner as _, Sink as _, Spawner, Stream as _, Supervisor as _, deterministic, mocks,
 };
 use commonware_stream::{
-    SakeCups, Upgrader as StreamUpgrader,
+    SakeCups, SakeCupsSuite, Upgrader as StreamUpgrader,
     cups::{self, Cups},
     sake::{self, Sake, X25519},
     utils::{
@@ -156,7 +156,7 @@ fn fuzz(input: FuzzInput) {
                     NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     listener_signer.public_key(),
-                    listener_signer.public_key().into(),
+                    SakeCupsSuite::self_named(listener_signer.public_key()),
                     dialer_stream,
                     dialer_sink,
                 )
@@ -168,7 +168,7 @@ fn fuzz(input: FuzzInput) {
                     context,
                     NAMESPACE,
                     MAX_MESSAGE_SIZE,
-                    |peer| async move { Some(non_empty_vec![peer.into()]) },
+                    |peer| async move { Some(non_empty_vec![SakeCupsSuite::self_named(peer)]) },
                     listener_stream,
                     listener_sink,
                 )
