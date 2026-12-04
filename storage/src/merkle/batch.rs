@@ -46,9 +46,9 @@
 //! Each retained record carries the size and peaks before and after its changes.
 //! [`Mem::apply_batch`] compares the structure with them to replay only the records that follow
 //! its state, and merkleize compares the base with them to find the records it has committed.
-//! Merkleize assumes the chain passes through each size and peaks once. A chain whose
-//! overwrites return it to an earlier state reaches the same size and peaks twice, and a batch
-//! merkleized on it may then leave out a record its base has not committed.
+//! A chain whose overwrites return it to an earlier state reaches the same size and peaks
+//! twice. Both then take the earliest state that matches, so a batch never leaves out a record
+//! its base has not committed.
 //!
 //! An [`UnmerkleizedBatch`] holds its parent as a strong `Arc`. A [`MerkleizedBatch`] holds
 //! the retained records and no reference to its parent.
@@ -780,13 +780,16 @@ fn collect_ancestor_batches<F: Family, D: Digest, S: Strategy>(
     parent: &Arc<MerkleizedBatch<F, D, S>>,
     base: &Mem<F, D>,
 ) -> Vec<Arc<BatchData<F, D>>> {
-    // A base at `parent`'s tip has applied every record `parent` retains. A base at no state of
-    // the chain is treated as having applied none.
-    let applied = if base.is_at(parent.size(), &parent.data.tip_peaks) {
-        parent.ancestors.len()
-    } else {
-        base.applied_ancestors(parent).unwrap_or(0)
-    };
+    // The earliest state of the chain that `base` matches decides what it has applied. A base
+    // that matches only `parent`'s tip has applied every record `parent` retains, and a base at no
+    // state of the chain is treated as having applied none.
+    let applied = base
+        .applied_ancestors(parent)
+        .or_else(|| {
+            base.is_at(parent.size(), &parent.data.tip_peaks)
+                .then_some(parent.ancestors.len())
+        })
+        .unwrap_or(0);
 
     let retained = &parent.ancestors[applied..];
     let mut ancestors = Vec::with_capacity(retained.len() + 1);
