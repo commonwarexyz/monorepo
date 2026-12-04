@@ -13,7 +13,7 @@ use commonware_runtime::{
     telemetry::metrics::{Counter, MetricsExt as _},
 };
 use commonware_stream::Upgrader;
-use commonware_utils::{IpAddrExt, concurrency::Limiter, net::SubnetMask};
+use commonware_utils::{IpAddrExt, concurrency::Limiter, net::SubnetMask, vec::NonEmptyVec};
 use rand_core::CryptoRng;
 use std::{net::SocketAddr, num::NonZeroU32, sync::Arc};
 use tracing::debug;
@@ -106,7 +106,15 @@ where
         >,
     ) {
         // Perform handshake under one of the suites registered for the claimed peer
-        let attempt = stream.listen(context, |peer| tracker.acceptable(peer), raw_stream, sink);
+        let attempt = stream.listen(
+            context,
+            |peer| {
+                let acceptable = tracker.acceptable(peer);
+                async move { NonEmptyVec::try_from(acceptable.await).ok() }
+            },
+            raw_stream,
+            sink,
+        );
         let (peer, suite, send, recv) = match attempt.await {
             Ok(x) => x,
             Err(err) => {
@@ -114,7 +122,7 @@ where
                 return;
             }
         };
-        debug!(?peer, ?address, "completed handshake");
+        debug!(?peer, ?address, ?suite, "completed handshake");
 
         // Attempt to claim the connection. The tracker refuses a suite the peer is no longer
         // accepted under.
@@ -273,6 +281,7 @@ mod tests {
         Error as RuntimeError, Runner as _, Stream, Supervisor as _, deterministic,
     };
     use commonware_stream::{
+        SakeCupsSuite,
         cups::{self, Cups},
         sake::{self, Sake},
         utils::Timeout,
@@ -333,7 +342,7 @@ mod tests {
                             responder,
                             ..
                         } => {
-                            let _ = responder.send(vec![public_key.into()]);
+                            let _ = responder.send(vec![SakeCupsSuite::self_named(public_key)]);
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);
@@ -490,7 +499,7 @@ mod tests {
                             responder,
                             ..
                         } => {
-                            let _ = responder.send(vec![public_key.into()]);
+                            let _ = responder.send(vec![SakeCupsSuite::self_named(public_key)]);
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);

@@ -237,6 +237,7 @@ mod tests {
     use commonware_macros::select;
     use commonware_runtime::{Clock, Runner, Supervisor as _, deterministic};
     use commonware_stream::{
+        SakeCupsSuite,
         cups::{self, Cups},
         sake::{self, Sake},
         utils::Timeout,
@@ -302,7 +303,12 @@ mod tests {
                 );
 
             let start = context.current();
-            dialer.dial_peer(reservation, ingress, peer.clone().into(), &mut supervisor);
+            dialer.dial_peer(
+                reservation,
+                ingress,
+                SakeCupsSuite::self_named(peer.clone()),
+                &mut supervisor,
+            );
 
             // The outer dial timeout must cancel the pending handshake and drop its reservation
             // before the much longer handshake timeout can fire.
@@ -403,7 +409,7 @@ mod tests {
                             reservation,
                         }) => {
                             dial_count += 1;
-                            let suite = public_key.clone().into();
+                            let suite = SakeCupsSuite::self_named(public_key.clone());
                             let metadata = Metadata::Dialer(public_key);
                             let res = tracker::Reservation::new(metadata, 0, releaser.clone());
                             let ingress: Ingress =
@@ -579,7 +585,7 @@ mod tests {
                             reservation,
                         }) => {
                             dial_count += 1;
-                            let suite = public_key.clone().into();
+                            let suite = SakeCupsSuite::self_named(public_key.clone());
                             let metadata = Metadata::Dialer(public_key);
                             let res = tracker::Reservation::new(metadata, 0, releaser.clone());
                             let ingress: Ingress =

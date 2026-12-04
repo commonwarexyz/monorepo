@@ -55,6 +55,29 @@ pub enum ConnectResult {
     Replacement,
 }
 
+/// Which connections of a peer must be closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Teardown {
+    /// If `true`, the session must be closed.
+    pub session: bool,
+
+    /// If `true`, the replacement must be closed.
+    pub replacement: bool,
+}
+
+impl Teardown {
+    /// Closes every connection of the peer.
+    pub const ALL: Self = Self {
+        session: true,
+        replacement: true,
+    };
+
+    /// Returns `true` if any connection must be closed.
+    pub const fn any(self) -> bool {
+        self.session || self.replacement
+    }
+}
+
 /// A reserved or established connection with a peer.
 #[derive(Clone, Debug)]
 struct Session<S> {
@@ -178,6 +201,11 @@ impl<S: Clone + PartialEq> Sessions<S> {
     /// none and as its replacement otherwise.
     ///
     /// The caller checks [Self::reservable] first.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the peer already holds a reservation that has not connected. A peer therefore
+    /// has at most one such reservation, and [Self::connect] marks that one.
     pub fn reserve(&mut self, id: u64, suite: S) {
         let reserved = Some(Session {
             id,
@@ -189,6 +217,12 @@ impl<S: Clone + PartialEq> Sessions<S> {
             self.session = reserved;
             return;
         }
+        assert!(
+            self.session
+                .as_ref()
+                .is_some_and(|session| session.connected),
+            "session must be connected before its replacement is reserved"
+        );
         assert!(
             self.replacement.is_none(),
             "replacement must not already be reserved"
@@ -263,15 +297,18 @@ impl<S: Clone + PartialEq> Sessions<S> {
         }
     }
 
-    /// Returns whether the session and the replacement must be closed: each one that exists and
-    /// is stale, or that exists at all if the peer is not `eligible`.
-    pub fn teardown(&self, eligible: bool) -> (bool, bool) {
+    /// Returns which connections must be closed: each one that exists and is stale, or that
+    /// exists at all if the peer is not `eligible`.
+    pub fn teardown(&self, eligible: bool) -> Teardown {
         let doomed = |session: &Option<Session<S>>| {
             session
                 .as_ref()
                 .is_some_and(|session| session.stale || !eligible)
         };
-        (doomed(&self.session), doomed(&self.replacement))
+        Teardown {
+            session: doomed(&self.session),
+            replacement: doomed(&self.replacement),
+        }
     }
 }
 
@@ -398,16 +435,62 @@ mod tests {
     /// that is not eligible.
     #[test]
     fn test_teardown_names_each_invalid_connection() {
-        assert_eq!(Sessions::<u8>::new().teardown(false), (false, false));
+        assert_eq!(
+            Sessions::<u8>::new().teardown(false),
+            Teardown {
+                session: false,
+                replacement: false
+            }
+        );
         let mut sessions = active();
-        assert_eq!(sessions.teardown(true), (false, false));
-        assert_eq!(sessions.teardown(false), (true, false));
+        assert_eq!(
+            sessions.teardown(true),
+            Teardown {
+                session: false,
+                replacement: false
+            }
+        );
+        assert_eq!(
+            sessions.teardown(false),
+            Teardown {
+                session: true,
+                replacement: false
+            }
+        );
         sessions.reserve(1, 2);
-        assert_eq!(sessions.teardown(false), (true, true));
+        assert_eq!(
+            sessions.teardown(false),
+            Teardown {
+                session: true,
+                replacement: true
+            }
+        );
         sessions.invalidate(|suite| *suite != 2);
-        assert_eq!(sessions.teardown(true), (false, true));
+        assert_eq!(
+            sessions.teardown(true),
+            Teardown {
+                session: false,
+                replacement: true
+            }
+        );
         sessions.invalidate(|_| false);
-        assert_eq!(sessions.teardown(true), (true, true));
+        assert_eq!(
+            sessions.teardown(true),
+            Teardown {
+                session: true,
+                replacement: true
+            }
+        );
+    }
+
+    /// Checks that a second reservation panics while the first has not connected, so a peer never
+    /// holds two reservations that could connect.
+    #[test]
+    #[should_panic(expected = "session must be connected before its replacement is reserved")]
+    fn test_reserve_before_session_connects_panics() {
+        let mut sessions = Sessions::new();
+        sessions.reserve(0, 1);
+        sessions.reserve(1, 2);
     }
 
     /// Checks that releasing a reservation the peer does not hold panics.
