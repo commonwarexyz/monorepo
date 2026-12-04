@@ -546,11 +546,11 @@ impl Bcmalloc {
     ///
     /// Reserving a region costs a system call or two, so threads that start together each
     /// reserve one, the first to publish its own wins, and the others unmap theirs. Nobody waits.
-    /// Backing a region with memory up front costs as much as the region is big, so that is done
-    /// by one thread at a time, before the region is published, and the others wait for it. A
-    /// thread that waits makes sure the one it waits for is in its own process: the child of a
-    /// fork has only the thread that forked, and takes over from a parent thread that was backing
-    /// a region then.
+    /// Backing a region or its pin with memory up front costs as much as what it backs, so that
+    /// is done by one thread at a time, before the region is published, and the others wait for
+    /// it. A thread that waits makes sure the one it waits for is in its own process: the child
+    /// of a fork has only the thread that forked, and takes over from a parent thread that was
+    /// backing a region then.
     ///
     /// Only a refused configuration is remembered. A reservation or a lock that the operating
     /// system refuses is tried again by the next allocation, since limits can change.
@@ -560,7 +560,7 @@ impl Bcmalloc {
     /// for its own thread.
     #[cold]
     fn create(&self) -> Option<&'static Region<'static>> {
-        if self.config.commit_mode() == Commit::Lazy {
+        if self.config.commit_mode() == Commit::Lazy && !self.config.prefaults_pin() {
             if let Some(region) = self.existing() {
                 return Some(region);
             }
@@ -957,17 +957,13 @@ mod tests {
         unsafe { allocator.free_unsized(block) };
     }
 
-    #[test]
-    fn threads_that_start_together_back_one_region_between_them() {
+    /// Lets `threads` threads make the first allocations of an allocator with `config` together,
+    /// and returns the allocator once they are done.
+    fn start_together(config: Config, threads: usize) -> &'static Bcmalloc {
         use std::sync::{Arc, Barrier};
-        const THREADS: usize = 8;
-        let config = Config::new()
-            .capacity(Capacity::Fixed(1 << 26))
-            .max_heaps(THREADS)
-            .commit(Commit::Populate);
         let allocator: &'static Bcmalloc = Box::leak(Box::new(Bcmalloc::with_config(config)));
-        let barrier = Arc::new(Barrier::new(THREADS));
-        let threads: Vec<_> = (0..THREADS)
+        let barrier = Arc::new(Barrier::new(threads));
+        let threads: Vec<_> = (0..threads)
             .map(|_| {
                 let barrier = barrier.clone();
                 std::thread::spawn(move || {
@@ -985,10 +981,38 @@ mod tests {
         for thread in threads {
             thread.join().unwrap();
         }
+        allocator
+    }
+
+    #[test]
+    fn threads_that_start_together_back_one_region_between_them() {
+        let config = Config::new()
+            .capacity(Capacity::Fixed(1 << 26))
+            .max_heaps(8)
+            .commit(Commit::Populate);
+        let allocator = start_together(config, 8);
         assert_eq!(
             allocator.backings.load(Ordering::Relaxed),
             1,
             "every thread that raced for the region backed one of its own"
+        );
+    }
+
+    #[test]
+    fn threads_that_start_together_prefault_one_pin_between_them() {
+        let pin = Capacity::Auto {
+            pinned: 16 << 20,
+            prefault: true,
+        };
+        let config = Config::new().capacity(pin).max_heaps(8).numa(false);
+        let allocator = start_together(config, 8);
+        assert_eq!(
+            (
+                allocator.reserves.load(Ordering::Relaxed),
+                allocator.backings.load(Ordering::Relaxed)
+            ),
+            (1, 1),
+            "threads that raced for the region prefaulted pins of their own"
         );
     }
 
@@ -1075,7 +1099,10 @@ mod tests {
         let allocator: &'static Bcmalloc = Box::leak(Box::new(Bcmalloc::new()));
         assert_eq!(
             allocator.config().capacity_mode(),
-            Capacity::Auto { pinned: 0 }
+            Capacity::Auto {
+                pinned: 0,
+                prefault: false
+            }
         );
         let block = NonNull::new(allocator.malloc(100)).expect("memory from the default region");
         let stats = allocator.stats().unwrap();

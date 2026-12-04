@@ -303,6 +303,12 @@ impl<'a> Chunks<'a> {
         self.frontier.check(index / WORD);
     }
 
+    /// The bitmap storage: its four arrays of [`Chunks::words_for`] words, one after the other.
+    #[cfg(test)]
+    pub(crate) const fn storage(&self) -> *const AtomicU64 {
+        self.bitmap
+    }
+
     /// The number of chunks tracked.
     pub(crate) const fn len(&self) -> usize {
         self.shape.len
@@ -345,12 +351,21 @@ impl<'a> Chunks<'a> {
     /// Commits `words` bitmap words at the low end of every part and as many at its high end,
     /// which are where single chunks and runs are first taken. `words` is at most half of the
     /// shortest part. Words that the operating system refuses stay as they are, for the claim
-    /// that needs them to commit.
-    pub(crate) fn commit_ends(&self, words: usize) {
+    /// that needs them to commit. Each end whose words are committed is handed to `committed`.
+    pub(crate) fn commit_ends(&self, words: usize, mut committed: impl FnMut(Range<usize>)) {
+        if words == 0 {
+            return;
+        }
         for part in 0..self.shape.parts {
             let Range { start, end } = self.frontier.bounds(part);
-            self.frontier.ensure(start..start + words, End::Low);
-            self.frontier.ensure(end - words..end, End::High);
+            for (share, prefer) in [
+                (start..start + words, End::Low),
+                (end - words..end, End::High),
+            ] {
+                if self.frontier.ensure(share.clone(), prefer) {
+                    committed(share);
+                }
+            }
         }
     }
 
@@ -1559,6 +1574,25 @@ mod tests {
         assert_eq!(chunks.alloc(2, 1, 0), Some(WORD + 1));
         assert_eq!(chunks.committed(), WORD + 3);
         assert_eq!(chunks.free_chunks(), WORD + 3 - 6);
+    }
+
+    #[test]
+    fn the_ends_of_every_part_are_handed_on_once_committed_and_not_when_refused() {
+        // Two parts of four words, and room for three ends of one word each.
+        let bitmap = Bitmap::with_shape(Shape {
+            parts: 2,
+            ..Shape::plain(8 * WORD)
+        });
+        bitmap.recorder().limit(3);
+        let mut committed = Vec::new();
+        bitmap
+            .chunks()
+            .commit_ends(1, |words| committed.push(words));
+        assert_eq!(committed, [0..1, 3..4, 4..5]);
+        assert_eq!(bitmap.recorder().committed(), 3);
+        bitmap
+            .chunks()
+            .commit_ends(0, |words| panic!("{words:?} handed on for an empty share"));
     }
 
     #[test]

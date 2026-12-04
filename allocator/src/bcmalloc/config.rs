@@ -4,7 +4,8 @@
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Commit {
     /// Pages are backed on first use, and pages that stay idle go back to the operating system.
-    /// Start-up is instant and the footprint follows the workload.
+    /// Start-up is instant and the footprint follows the workload. A pin that
+    /// [`Capacity::Auto`] asks to prefault is backed when the region is created instead.
     #[default]
     Lazy,
     /// Every page of the chunks, of the metadata that describes them and of the heap slots is
@@ -43,20 +44,37 @@ pub enum Capacity {
         /// four of them on a machine with one NUMA node, so that a program that starts does not
         /// wait for those steps. A pin too small for a share at each place makes nothing usable
         /// early. If the system refuses a share, that memory is made usable as it is needed,
-        /// like the rest. The allocator does not touch it, so its pages come on first use,
-        /// unless the program has locked its future memory, which backs them at once.
+        /// like the rest. The allocator does not touch it unless `prefault` asks, so its pages
+        /// come on first use, or at once for a program that has locked its future memory.
         pinned: usize,
+        /// Whether the shares of the pin are also backed with pages when the region is created,
+        /// with the entries of the bitmap, the chunk map and the slab descriptors that describe
+        /// them, so that neither a first allocation from them nor its bookkeeping waits for a
+        /// page fault. Where the region is usable from the start, as on macOS, the same shares
+        /// are backed. A share that the system refuses to make usable is not. False by default,
+        /// and it does nothing without a pin.
+        ///
+        /// The shares are then in the process's memory from the start. Pages backed here that
+        /// the program never uses are not counted against the pin and are not given back,
+        /// except with a huge page that they share with a chunk that was used. Nothing reports
+        /// a shortage: without that much memory free, the allocation that creates the region
+        /// stalls or the system stops the process. The pin is only held to the capacity, so its
+        /// size is the caller's to get right.
+        prefault: bool,
     },
     /// Exactly this many bytes, rounded down to a multiple of 64 KiB. Allocations fail once it
     /// is used up, and creating the region fails if the system cannot reserve it. This is the
-    /// choice of a program that wants a hard ceiling on its memory, and the only one that can
-    /// be backed up front.
+    /// choice of a program that wants a hard ceiling on its memory, and the only one whose
+    /// whole capacity can be backed up front.
     Fixed(usize),
 }
 
 impl Default for Capacity {
     fn default() -> Self {
-        Self::Auto { pinned: 0 }
+        Self::Auto {
+            pinned: 0,
+            prefault: false,
+        }
     }
 }
 
@@ -111,7 +129,10 @@ impl Config {
     /// pages on Linux.
     pub const fn new() -> Self {
         Self {
-            capacity: Capacity::Auto { pinned: 0 },
+            capacity: Capacity::Auto {
+                pinned: 0,
+                prefault: false,
+            },
             max_heaps: 4096,
             huge_pages: cfg!(target_os = "linux"),
             numa: true,
@@ -193,9 +214,14 @@ impl Config {
     /// How many bytes the region keeps once it holds them. Only [`Capacity::Auto`] pins any.
     pub(crate) const fn pinned(&self) -> usize {
         match self.capacity {
-            Capacity::Auto { pinned } => pinned,
+            Capacity::Auto { pinned, .. } => pinned,
             Capacity::Fixed(_) => 0,
         }
+    }
+
+    /// Whether the pin is backed with pages when the region is created.
+    pub(crate) const fn prefaults_pin(&self) -> bool {
+        matches!(self.capacity, Capacity::Auto { prefault: true, .. })
     }
 
     pub(crate) const fn wants_huge_pages(&self) -> bool {
