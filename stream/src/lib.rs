@@ -10,7 +10,7 @@
 )]
 
 commonware_macros::stability_scope!(BETA {
-    use commonware_cryptography::transcript::Transcript;
+    use commonware_cryptography::{Signer, transcript::Transcript};
     use commonware_runtime::{Clock, IoBufs, Sink, Stream};
     use commonware_utils::vec::NonEmptyVec;
     use rand_core::CryptoRng;
@@ -20,21 +20,34 @@ commonware_macros::stability_scope!(BETA {
     pub mod sake;
     pub mod utils;
 
-    /// [CUPS](cups::Cups) with cipher `C` running a [SAKE](sake::Sake) handshake with KEM `K`.
-    pub type SakeCups<S, C, K = sake::X25519> = cups::Cups<sake::Sake<S, K>, C>;
+    /// [CUPS](cups::Cups) with cipher `C` running a [SAKE](sake::Sake) handshake with KEM `K`
+    /// between peers named by `N`.
+    pub type SakeCups<S, C, K = sake::X25519, N = <S as Signer>::PublicKey> =
+        cups::Cups<sake::Sake<S, K, N>, C>;
 
-    /// [Suite](Upgrader::Suite) of [SakeCups]: the SAKE and CUPS versions to run with one peer.
-    /// `None` stands for the configured version.
-    pub type SakeCupsSuite = (Option<sake::Version>, Option<cups::Version>);
+    /// [Suite](Upgrader::Suite) of [SakeCups] for a peer that holds a key of type `P`: the key
+    /// and the SAKE and CUPS versions to run with it.
+    pub type SakeCupsSuite<P> = cups::Suite<sake::Suite<P>>;
+
+    impl<P> SakeCupsSuite<P> {
+        /// Returns the suite of a peer whose name is its own key, at the configured versions.
+        pub const fn self_named(key: P) -> Self {
+            Self {
+                handshake: sake::Suite::self_named(key),
+                version: None,
+            }
+        }
+    }
 
     /// Authenticates a raw connection and upgrades it to an ordered message stream.
     ///
-    /// Implementations must authenticate each peer's declared identity and bind the supplied
-    /// application namespace, both peer identities, and both message directions to the established
-    /// session. The returned sender and receiver must preserve message boundaries and protect message
-    /// integrity. Confidentiality depends on the implementation. A successful dial must authenticate
-    /// the expected peer under the supplied suite. A listen may succeed only under a suite the
-    /// bouncer returns for the same authenticated peer that is returned.
+    /// Implementations must authenticate each peer under its suite and bind the supplied
+    /// application namespace, what both peers authenticated with, and both message directions to
+    /// the established session. The returned sender and receiver must preserve message boundaries
+    /// and protect message integrity. Confidentiality depends on the implementation. A successful
+    /// dial must authenticate the expected peer under the supplied suite. A listen may succeed
+    /// only under a suite the bouncer returns for the peer the dialer claims to be, and returns
+    /// that peer.
     ///
     /// `max_message_size` sets the plaintext message limit for the returned streams. Callers must
     /// supply a limit no greater than [`Self::MAX_SIZE`]. Implementations must reject larger outbound
@@ -101,7 +114,8 @@ commonware_macros::stability_scope!(BETA {
         /// The bouncer may receive an unverified identity claim before authentication completes.
         /// It returns the suites accepted from that peer, most preferred first, or `None` to reject
         /// the claim. Authentication continues under the one the dialer used. Only a successful
-        /// listen proves the returned peer's identity.
+        /// listen authenticates the peer, and only as the returned suite defines. A name that is a
+        /// label is proven no further than the suite registered for it.
         ///
         /// # Panics
         ///
@@ -181,20 +195,22 @@ commonware_macros::stability_scope!(BETA {
 
     /// Authenticates a raw connection and agrees on a secret [Transcript].
     ///
-    /// Let `D` and `L` be the identities authenticated for the dialer and the listener. A
-    /// successful handshake returns the same transcript `T` to both peers, where:
+    /// Let `D` and `L` be what the dialer and the listener authenticate with, as their suites
+    /// name it. A successful handshake returns the same transcript `T` to both peers, where:
     ///
     /// 1. `T` commits to `namespace`, to `D` as dialer, and to `L` as listener.
     /// 2. `T` is fresh for each handshake and unpredictable to any party other than `D` and `L`.
     /// 3. Each peer returns `T` only after verifying that the other peer holds `T`.
     ///
-    /// A dial to `peer` succeeds only if `L` is `peer`. A listen succeeds only under a suite that
-    /// `bouncer` returns for `D`, and returns `D` with that suite.
+    /// A dial to `peer` succeeds only if the listener authenticates as `suite` requires. A listen
+    /// succeeds only under a suite that `bouncer` returns for the peer the dialer claims to be,
+    /// and returns that peer with that suite.
     ///
     /// Implementations must not read from `stream` beyond the final handshake message. Callers
     /// must enforce a deadline. Dropping the returned future cancels the attempt.
     pub trait Handshake: Clone + Send + Sync + 'static {
-        /// Public key identifying an authenticated peer.
+        /// Name identifying a peer. An implementation may use the public key a peer authenticates
+        /// with, or a label that its [Suite](Self::Suite) maps to one.
         type PublicKey: Send;
 
         /// How to authenticate one peer, fixed by the caller before any connection.
@@ -232,10 +248,13 @@ commonware_macros::stability_scope!(BETA {
         ///
         /// The bouncer may receive an unverified identity claim before authentication completes.
         /// It returns the suites accepted from that peer, most preferred first, or `None` to reject
-        /// the claim. It attaches a value of its choice to each suite, which the handshake returns
-        /// untouched. Authentication continues under the suite the dialer used. If the handshake
-        /// cannot tell two accepted suites apart, it returns the more preferred one. Only a
-        /// successful handshake proves the returned peer's identity.
+        /// the claim. It attaches a value of its choice to each suite, and the handshake returns
+        /// the value of the suite it authenticated under.
+        ///
+        /// Authentication continues under the suite the dialer used. If the handshake cannot tell
+        /// two accepted suites apart, it returns the more preferred one. Only a successful
+        /// handshake authenticates the peer, and only as the returned suite defines. A name that
+        /// is a label is proven no further than the suite registered for it.
         #[allow(clippy::type_complexity)]
         fn listen<E, I, O, B, F, T>(
             self,

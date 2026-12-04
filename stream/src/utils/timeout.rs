@@ -35,6 +35,7 @@ pub enum TimeoutError<E> {
 /// let upgrader = Timeout::new(
 ///     Cups::<_, ChaCha20Poly1305>::new(
 ///         Sake {
+///             name: PrivateKey::from_seed(0).public_key(),
 ///             signer: PrivateKey::from_seed(0),
 ///             kem: sake::X25519,
 ///             synchrony_bound: Duration::from_secs(5),

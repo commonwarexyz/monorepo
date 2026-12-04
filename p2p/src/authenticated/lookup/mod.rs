@@ -27,10 +27,20 @@
 //!
 //! `lookup` only compares, orders, and encodes a name, so any fixed-size byte string
 //! ([`Array`](commonware_utils::Array)) can be one. With
-//! [`SakeCups`](commonware_stream::SakeCups) the name is the peer's public key and the suite only
-//! selects versions. An upgrader whose suite carries the key can keep a peer's name while its key
-//! changes. The peer sets are then the only source of the key for a name, so every peer must
-//! register the same one. Peers that register different keys for a name fail to connect.
+//! [`SakeCups`](commonware_stream::SakeCups) a peer is never verified under its name. The suite
+//! carries the key the peer must hold, so a peer can keep its name while its key changes:
+//!
+//! ```text
+//!   name    address          suite
+//!   N       1.2.3.4:9000     key K, versions
+//! ```
+//!
+//! The peer sets are the only source of the key for a name, so every peer must register the
+//! same one. Peers that register different keys for a name fail to connect. No two names may
+//! share a key in the tracked peer sets, since a connection to the holder of the key could be
+//! filed under either name. Nothing checks this. With `SakeCups`,
+//! [`AddressableManager::track`](crate::AddressableManager::track) registers each peer as the
+//! holder of the key it is named by.
 //!
 //! ## Discovery
 //!
@@ -66,7 +76,7 @@
 //! under the suite of the latest set that names it and accepted under the suite of any tracked
 //! set, so two peers that register a new suite at different times stay connected. Addresses
 //! registered through [`AddressableManager::track`](crate::AddressableManager::track) carry the
-//! default suite.
+//! suite that follows from each peer's name ([`Named`]).
 //!
 //! Two peers connected under an older suite move to the latest once both register it. They
 //! connect again under the latest suite while the old connection carries traffic, and the old
@@ -208,6 +218,7 @@
 //! let p2p_cfg = lookup::Config::local(
 //!     Cups::<_, ChaCha20Poly1305>::new(
 //!         Sake {
+//!             name: signer.public_key(),
 //!             signer: signer.clone(),
 //!             kem: sake::X25519,
 //!             synchrony_bound: Duration::from_secs(5),
@@ -261,7 +272,7 @@ mod network;
 mod types;
 
 pub use crate::authenticated::{
-    Suite,
+    Named, Suite,
     channels::{Error, Receiver, Sender},
     max_size,
 };
@@ -291,7 +302,7 @@ mod tests {
         tokio,
     };
     use commonware_stream::{
-        Receiver as StreamReceiver, SakeCups, Sender as StreamSender, Upgrader,
+        Receiver as StreamReceiver, SakeCups, SakeCupsSuite, Sender as StreamSender, Upgrader,
         cups::{self, Cups},
         sake::{self, Sake},
     };
@@ -2442,6 +2453,7 @@ mod tests {
             self.authenticate().await?;
             let (sender, receiver) = Cups::<_, ChaCha20Poly1305>::new(
                 Sake {
+                    name: self.transport_signer.public_key(),
                     signer: self.transport_signer,
                     kem: sake::X25519,
                     synchrony_bound: Duration::from_secs(5),
@@ -2454,8 +2466,8 @@ mod tests {
                 context,
                 namespace,
                 max_message_size,
-                transport_peer,
-                (None, None),
+                transport_peer.clone(),
+                SakeCupsSuite::self_named(transport_peer),
                 stream,
                 sink,
             )
@@ -2499,6 +2511,7 @@ mod tests {
             let handshake = self.clone();
             let (transport_peer, _, sender, receiver) = Cups::<_, ChaCha20Poly1305>::new(
                 Sake {
+                    name: self.transport_signer.public_key(),
                     signer: self.transport_signer.clone(),
                     kem: sake::X25519,
                     synchrony_bound: Duration::from_secs(5),
@@ -2531,7 +2544,7 @@ mod tests {
                         .authenticate()
                         .await
                         .ok()
-                        .map(|()| NonEmptyVec::new((None, None)))
+                        .map(|()| NonEmptyVec::new(SakeCupsSuite::self_named(transport_peer)))
                 },
                 stream,
                 sink,

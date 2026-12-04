@@ -498,6 +498,7 @@ mod tests {
                 lookup::Config::local(
                     Cups::<_, ChaCha20Poly1305>::new(
                         Sake {
+                            name: dealer_signer.public_key(),
                             signer: dealer_signer,
                             kem: sake::X25519,
                             synchrony_bound: Duration::from_secs(5),
@@ -518,6 +519,7 @@ mod tests {
                 lookup::Config::local(
                     Cups::<_, ChaCha20Poly1305>::new(
                         Sake {
+                            name: participant_signer.public_key(),
                             signer: participant_signer,
                             kem: sake::X25519,
                             synchrony_bound: Duration::from_secs(5),

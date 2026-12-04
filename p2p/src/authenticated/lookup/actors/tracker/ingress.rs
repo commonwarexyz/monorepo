@@ -2,6 +2,7 @@ use super::{Reservation, Suite};
 use crate::{
     AddressableTrackedPeers, BlockedSubscription, Ingress, PeerSetSubscription, TrackedPeers,
     authenticated::{
+        Named,
         dialing::Dialable,
         lookup::actors::{peer, tracker::Metadata},
     },
@@ -243,11 +244,13 @@ impl<C: Array> Releaser<C> {
 ///
 /// `S` is the [Upgrader::Suite](commonware_stream::Upgrader::Suite) of the network's handshake.
 /// [`AddressableManager::track`](crate::AddressableManager::track) registers every peer under the
-/// default suite. [`Self::track_suites`] names the suite of each peer.
+/// suite that follows from its name ([`Named`]). [`Self::track_suites`] names the suite of each
+/// peer.
 ///
-/// `S` defaults to the suite of [SakeCups](commonware_stream::SakeCups).
+/// `S` defaults to the suite of a [SakeCups](commonware_stream::SakeCups) network whose peers are
+/// named by their keys.
 #[derive(Debug, Clone)]
-pub struct Oracle<C: Array, S = SakeCupsSuite> {
+pub struct Oracle<C: Array, S = SakeCupsSuite<C>> {
     sender: mailbox::Sender<Message<C, S>>,
     local: C,
     max_peers_per_set: usize,
@@ -294,8 +297,13 @@ impl<C: Array, S: Suite> Oracle<C, S> {
     ///   set 5 evicted      a connection made under A is closed
     /// ```
     ///
-    /// Two peers that register a new suite at different times therefore stay connected: the one
-    /// that is behind still dials under a suite the other accepts.
+    /// Two peers that register a new suite at different times stay connected. The one that is
+    /// behind still dials under a suite the other accepts.
+    ///
+    /// A suite stays accepted for a peer until the last tracked peer set that registers it is
+    /// evicted. After a peer changes its key, the holder of the old key can therefore connect as
+    /// that peer whenever the peer is not connected, until that eviction. To retire a key sooner,
+    /// track newer peer sets until the sets that register it are evicted.
     ///
     /// # Panics
     ///
@@ -339,12 +347,12 @@ impl<C: Array, S: Suite> crate::Provider for Oracle<C, S> {
     }
 }
 
-impl<C: Array, S: Suite + Default> crate::AddressableManager for Oracle<C, S> {
+impl<C: Array, S: Named<C>> crate::AddressableManager for Oracle<C, S> {
     fn track<R>(&mut self, index: u64, peers: R) -> Feedback
     where
         R: Into<AddressableTrackedPeers<Self::PublicKey>> + Send,
     {
-        let peers = peers.into().map(|address| (address, S::default()));
+        let peers = peers.into().map(|peer, address| (address, S::named(peer)));
         self.track_suites(index, peers)
     }
 
