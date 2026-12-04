@@ -301,7 +301,7 @@ mod tests {
         sake::{self, Sake},
         utils::Timeout,
     };
-    use commonware_utils::{NZU32, NZUsize, SystemTimeExt, bitmap::BitMap};
+    use commonware_utils::{NZU32, NZUsize, SystemTimeExt, bitmap::BitMap, non_empty_vec};
     use std::{
         net::{IpAddr, Ipv4Addr, SocketAddr},
         time::Duration,
@@ -376,7 +376,7 @@ mod tests {
                         context,
                         STREAM_NAMESPACE,
                         MAX_MESSAGE_SIZE,
-                        |peer| async move { vec![peer.into()] },
+                        |peer| async move { Some(non_empty_vec![peer.into()]) },
                         remote_stream,
                         remote_sink,
                     )
@@ -508,7 +508,7 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |peer| async move { vec![peer.into()] },
+                            |peer| async move { Some(non_empty_vec![peer.into()]) },
                             remote_stream,
                             remote_sink,
                         )
@@ -616,7 +616,7 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |peer| async move { vec![peer.into()] },
+                            |peer| async move { Some(non_empty_vec![peer.into()]) },
                             remote_stream,
                             remote_sink,
                         )
@@ -731,7 +731,7 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |peer| async move { vec![peer.into()] },
+                            |peer| async move { Some(non_empty_vec![peer.into()]) },
                             remote_stream,
                             remote_sink,
                         )
@@ -844,7 +844,7 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |peer| async move { vec![peer.into()] },
+                            |peer| async move { Some(non_empty_vec![peer.into()]) },
                             remote_stream,
                             remote_sink,
                         )
@@ -992,7 +992,7 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |peer| async move { vec![peer.into()] },
+                            |peer| async move { Some(non_empty_vec![peer.into()]) },
                             remote_stream,
                             remote_sink,
                         )

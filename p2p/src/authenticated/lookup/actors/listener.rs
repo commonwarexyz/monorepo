@@ -18,6 +18,7 @@ use commonware_runtime::{
 use commonware_stream::Upgrader;
 use commonware_utils::{
     Array, IpAddrExt, NZUsize, channel::ring, concurrency::Limiter, net::SubnetMask,
+    vec::NonEmptyVec,
 };
 use rand_core::CryptoRng;
 use std::{
@@ -154,7 +155,10 @@ where
         let connection = stream
             .listen(
                 context,
-                |peer| tracker.acceptable(peer, source_ip),
+                |peer| {
+                    let acceptable = tracker.acceptable(peer, source_ip);
+                    async move { NonEmptyVec::try_from(acceptable.await).ok() }
+                },
                 raw_stream,
                 sink,
             )

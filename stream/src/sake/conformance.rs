@@ -13,7 +13,7 @@ use commonware_runtime::{
     Clock as _, Error, IoBufs, Runner as _, Sink, Spawner as _, Supervisor as _, deterministic,
     mocks,
 };
-use commonware_utils::sync::Mutex;
+use commonware_utils::{non_empty_vec, sync::Mutex};
 use rand::RngExt as _;
 use std::{ops::RangeInclusive, sync::Arc, time::Duration};
 
@@ -95,7 +95,7 @@ fn exchange(seed: u64, sake: sake::Version, cups: cups::Version) -> Vec<u8> {
                     context,
                     NAMESPACE,
                     MAX_MESSAGE_SIZE,
-                    |peer| async move { vec![peer.into()] },
+                    |peer| async move { Some(non_empty_vec![peer.into()]) },
                     listener_stream,
                     listener_sink,
                 )

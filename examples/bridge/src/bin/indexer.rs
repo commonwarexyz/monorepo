@@ -36,6 +36,7 @@ use commonware_utils::{
     channel::{mpsc, oneshot},
     ordered::Set,
     union,
+    vec::NonEmptyVec,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -267,7 +268,9 @@ fn main() {
                 INDEXER_NAMESPACE,
                 MAX_MESSAGE_SIZE,
                 |peer| {
-                    let out = Vec::from_iter(validators.position(&peer).map(|_| peer.into()));
+                    let out = validators
+                        .position(&peer)
+                        .map(|_| NonEmptyVec::new(peer.into()));
                     async move { out }
                 },
                 stream,

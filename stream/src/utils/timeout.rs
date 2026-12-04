@@ -1,6 +1,7 @@
 use crate::Upgrader;
 use commonware_macros::select;
 use commonware_runtime::{Clock, Sink, Stream};
+use commonware_utils::vec::NonEmptyVec;
 use rand_core::CryptoRng;
 use std::{future::Future, time::Duration};
 use thiserror::Error;
@@ -130,7 +131,7 @@ impl<U: Upgrader> Upgrader for Timeout<U> {
         I: Stream,
         O: Sink,
         B: FnOnce(Self::PublicKey) -> F + Send,
-        F: Future<Output = Vec<Self::Suite>> + Send,
+        F: Future<Output = Option<NonEmptyVec<Self::Suite>>> + Send,
     {
         let timeout = context.sleep(self.timeout);
         let attempt =

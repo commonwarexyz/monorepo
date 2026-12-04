@@ -62,7 +62,7 @@ mod tests {
         sake::{self, Sake},
         utils::Timeout,
     };
-    use commonware_utils::NZUsize;
+    use commonware_utils::{NZUsize, non_empty_vec};
     use futures::FutureExt as _;
     use std::time::Duration;
 
@@ -108,7 +108,7 @@ mod tests {
                         context,
                         STREAM_NAMESPACE,
                         MAX_MESSAGE_SIZE,
-                        |peer| async move { vec![peer.into()] },
+                        |peer| async move { Some(non_empty_vec![peer.into()]) },
                         remote_stream,
                         remote_sink,
                     )

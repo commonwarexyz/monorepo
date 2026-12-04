@@ -311,6 +311,7 @@ mod tests {
         hostname,
         ordered::{Map, Set},
         sync::Mutex,
+        vec::NonEmptyVec,
     };
     use rand_core::{CryptoRng, Rng};
     use std::{
@@ -2499,7 +2500,7 @@ mod tests {
             I: Stream,
             O: Sink,
             B: FnOnce(ed25519::PublicKey) -> F + Send,
-            F: Future<Output = Vec<Self::Suite>> + Send,
+            F: Future<Output = Option<NonEmptyVec<Self::Suite>>> + Send,
         {
             assert!(
                 max_message_size <= Self::MAX_SIZE,
@@ -2523,13 +2524,10 @@ mod tests {
                 namespace,
                 max_message_size,
                 move |transport_peer| async move {
-                    let Some(application_peer) =
-                        handshake.transport_to_application.get(&transport_peer)
-                    else {
-                        return Vec::new();
-                    };
+                    let application_peer =
+                        handshake.transport_to_application.get(&transport_peer)?;
                     let acceptable = bouncer(application_peer.clone()).await;
-                    if acceptable.is_empty()
+                    if acceptable.is_none()
                         || handshake
                             .observations
                             .reject_inbound
@@ -2539,15 +2537,13 @@ mod tests {
                             .observations
                             .rejections
                             .fetch_add(1, Ordering::Relaxed);
-                        return Vec::new();
+                        return None;
                     }
-                    Vec::from_iter(
-                        handshake
-                            .authenticate()
-                            .await
-                            .ok()
-                            .map(|()| transport_peer.into()),
-                    )
+                    handshake
+                        .authenticate()
+                        .await
+                        .ok()
+                        .map(|()| NonEmptyVec::new(transport_peer.into()))
                 },
                 stream,
                 sink,

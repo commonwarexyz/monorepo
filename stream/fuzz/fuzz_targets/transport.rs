@@ -8,6 +8,7 @@ use commonware_stream::{
     sake::{self, Sake, X25519},
     utils::Timeout,
 };
+use commonware_utils::non_empty_vec;
 use libfuzzer_sys::fuzz_target;
 use std::time::Duration;
 
@@ -63,7 +64,7 @@ fn fuzz(input: FuzzInput) {
                     context,
                     NAMESPACE,
                     MAX_MESSAGE_SIZE,
-                    |peer| async move { vec![peer.into()] },
+                    |peer| async move { Some(non_empty_vec![peer.into()]) },
                     listener_stream,
                     listener_sink,
                 )

@@ -13,7 +13,7 @@ use commonware_runtime::{
     telemetry::metrics::{Counter, MetricsExt as _},
 };
 use commonware_stream::Upgrader;
-use commonware_utils::{IpAddrExt, concurrency::Limiter, net::SubnetMask};
+use commonware_utils::{IpAddrExt, concurrency::Limiter, net::SubnetMask, vec::NonEmptyVec};
 use rand_core::CryptoRng;
 use std::{net::SocketAddr, num::NonZeroU32, sync::Arc};
 use tracing::debug;
@@ -106,7 +106,15 @@ where
         >,
     ) {
         // Perform handshake under one of the suites registered for the claimed peer
-        let attempt = stream.listen(context, |peer| tracker.acceptable(peer), raw_stream, sink);
+        let attempt = stream.listen(
+            context,
+            |peer| {
+                let acceptable = tracker.acceptable(peer);
+                async move { NonEmptyVec::try_from(acceptable.await).ok() }
+            },
+            raw_stream,
+            sink,
+        );
         let (peer, suite, send, recv) = match attempt.await {
             Ok(x) => x,
             Err(err) => {

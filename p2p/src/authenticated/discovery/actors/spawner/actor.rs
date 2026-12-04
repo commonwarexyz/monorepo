@@ -180,7 +180,7 @@ mod tests {
         sake::{self, Sake},
         utils::Timeout,
     };
-    use commonware_utils::{NZUsize, SystemTimeExt};
+    use commonware_utils::{NZUsize, SystemTimeExt, non_empty_vec};
     use std::{
         net::{IpAddr, Ipv4Addr, SocketAddr},
         time::Duration,
@@ -246,7 +246,7 @@ mod tests {
                         context,
                         STREAM_NAMESPACE,
                         MAX_MESSAGE_SIZE,
-                        |peer| async move { vec![peer.into()] },
+                        |peer| async move { Some(non_empty_vec![peer.into()]) },
                         local_stream,
                         local_sink,
                     )

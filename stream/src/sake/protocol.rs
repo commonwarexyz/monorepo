@@ -10,7 +10,7 @@ use commonware_cryptography::{
 };
 use commonware_formatting::hex;
 use commonware_runtime::{Clock, Sink, Stream};
-use commonware_utils::{Array, DurationExt, SystemTimeExt};
+use commonware_utils::{Array, DurationExt, SystemTimeExt, vec::NonEmptyVec};
 use rand_core::CryptoRng;
 use std::{future::Future, time::Duration};
 use thiserror::Error;
@@ -110,7 +110,8 @@ pub struct Sake<S: Signer, K = X25519, N = <S as Signer>::PublicKey> {
     /// Signer used to authenticate the local peer.
     pub signer: S,
 
-    /// Key encapsulation mechanism used for the ephemeral key exchange.
+    /// Key encapsulation mechanism used for the ephemeral key exchange. The value names the type
+    /// and holds no state.
     pub kem: K,
 
     /// Maximum time drift allowed for future timestamps.
@@ -144,7 +145,6 @@ impl<S: Signer, K: Kem, N> Sake<S, K, N> {
             ok_timestamps,
             self.signer,
             key,
-            self.kem,
             version,
         )
     }
@@ -233,28 +233,28 @@ impl<S: Signer, K: Kem, N: Array> crate::Handshake for Sake<S, K, N> {
         Ok(transcript)
     }
 
-    async fn listen<E, I, O, B, F>(
+    async fn listen<E, I, O, B, F, T>(
         self,
         mut context: E,
         namespace: &[u8],
         bouncer: B,
         stream: &mut I,
         sink: &mut O,
-    ) -> Result<(N, Self::Suite, Transcript), Self::Error>
+    ) -> Result<(N, Self::Suite, T, Transcript), Self::Error>
     where
         E: Clock + CryptoRng,
         I: Stream,
         O: Sink,
         B: FnOnce(N) -> F + Send,
-        F: Future<Output = Vec<Self::Suite>> + Send,
+        F: Future<Output = Option<NonEmptyVec<(Self::Suite, T)>>> + Send,
+        T: Send,
     {
         // Consult the bouncer on the unauthenticated claim before any handshake work. Only a
         // successful `listen_end` authenticates it.
         let peer = recv_handshake_frame::<N, _>(stream).await?;
-        let suites = bouncer(peer.clone()).await;
-        if suites.is_empty() {
+        let Some(suites) = bouncer(peer.clone()).await else {
             return Err(Error::PeerRejected(peer.encode().to_vec()));
-        }
+        };
 
         // The dialer ran one of the accepted suites without saying which, and every suite sends a
         // Syn of the same size. Start under the first suite the Syn verifies under.
@@ -267,7 +267,7 @@ impl<S: Signer, K: Kem, N: Array> crate::Handshake for Sake<S, K, N> {
         let mut tried = Vec::new();
         let mut started = None;
         let mut rejected = None;
-        for suite in suites {
+        for (suite, value) in suites {
             let version = suite.version.unwrap_or(self.version);
             let attempt = (suite.key.clone(), version);
             if tried.contains(&attempt) {
@@ -280,7 +280,7 @@ impl<S: Signer, K: Kem, N: Array> crate::Handshake for Sake<S, K, N> {
             tried.push(attempt);
             match listen_start(&mut context, sake, msg1) {
                 Ok(start) => {
-                    started = Some((suite, start));
+                    started = Some((suite, value, start));
                     break;
                 }
                 Err(err) => {
@@ -288,15 +288,15 @@ impl<S: Signer, K: Kem, N: Array> crate::Handshake for Sake<S, K, N> {
                 }
             }
         }
-        let Some((suite, (state, syn_ack))) = started else {
-            return Err(rejected.expect("at least one suite is tried").into());
+        let Some((suite, value, (state, syn_ack))) = started else {
+            return Err(rejected.expect("an accepted suite must be tried").into());
         };
         send_handshake_frame(sink, syn_ack).await?;
 
         let ack = recv_handshake_frame::<Ack, _>(stream).await?;
 
         let transcript = listen_end(state, ack)?;
-        Ok((peer, suite, transcript))
+        Ok((peer, suite, value, transcript))
     }
 }
 
@@ -319,7 +319,7 @@ mod test {
         BufMut, Error as RuntimeError, IoBuf, IoBufMut, IoBufs, Runner as _, Spawner as _,
         Supervisor as _, deterministic, mocks,
     };
-    use commonware_utils::sync::Mutex;
+    use commonware_utils::{non_empty_vec, sync::Mutex};
     use futures::FutureExt as _;
     use std::{
         ops::Range,
@@ -402,7 +402,7 @@ mod test {
                                     context.child("listener"),
                                     NAMESPACE,
                                     max_message_size,
-                                    |peer: PublicKey| async move { vec![peer.into()] },
+                                    |peer: PublicKey| async move { Some(non_empty_vec![peer.into()]) },
                                     stream,
                                     sink,
                                 )
@@ -540,7 +540,7 @@ mod test {
                                     context,
                                     NAMESPACE,
                                     max_message_size,
-                                    |peer: PublicKey| async move { vec![peer.into()] },
+                                    |peer: PublicKey| async move { Some(non_empty_vec![peer.into()]) },
                                     listener_stream,
                                     listener_sink,
                                 )
@@ -617,7 +617,7 @@ mod test {
                         context,
                         NAMESPACE,
                         MAX_MESSAGE_SIZE,
-                        |peer: PublicKey| async move { vec![peer.into()] },
+                        |peer: PublicKey| async move { Some(non_empty_vec![peer.into()]) },
                         listener_stream,
                         listener_sink,
                     )
@@ -738,7 +738,7 @@ mod test {
                             context,
                             NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async move { offered },
+                            |_| async move { NonEmptyVec::try_from(offered).ok() },
                             listener_stream,
                             listener_sink,
                         )
@@ -806,11 +806,11 @@ mod test {
                         NAMESPACE,
                         MAX_MESSAGE_SIZE,
                         |peer| async move {
-                            vec![suite(
+                            Some(non_empty_vec![suite(
                                 peer,
                                 Some(sake::Version::V1),
                                 Some(cups::Version::V1),
-                            )]
+                            )])
                         },
                         listener_stream,
                         listener_sink,
@@ -887,7 +887,7 @@ mod test {
                         MAX_MESSAGE_SIZE,
                         |name| async move {
                             assert_eq!(name, dialer_name);
-                            vec![suite(accepted, None, None)]
+                            Some(non_empty_vec![suite(accepted, None, None)])
                         },
                         listener_stream,
                         listener_sink,
@@ -952,7 +952,7 @@ mod test {
                             context,
                             NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |peer: PublicKey| async move { vec![peer.into()] },
+                            |peer: PublicKey| async move { Some(non_empty_vec![peer.into()]) },
                             listener_stream,
                             listener_sink,
                         )
@@ -1021,7 +1021,7 @@ mod test {
                             context,
                             NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |peer: PublicKey| async move { vec![peer.into()] },
+                            |peer: PublicKey| async move { Some(non_empty_vec![peer.into()]) },
                             listener_stream,
                             listener_sink,
                         )
@@ -1101,7 +1101,7 @@ mod test {
                             context,
                             NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |peer: PublicKey| async move { vec![peer.into()] },
+                            |peer: PublicKey| async move { Some(non_empty_vec![peer.into()]) },
                             listener_stream,
                             listener_sink,
                         )
@@ -1186,7 +1186,7 @@ mod test {
                     context,
                     NAMESPACE,
                     max_message_size,
-                    |peer: PublicKey| async move { vec![peer.into()] },
+                    |peer: PublicKey| async move { Some(non_empty_vec![peer.into()]) },
                     listener_stream,
                     listener_sink,
                 )

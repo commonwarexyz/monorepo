@@ -42,7 +42,6 @@ commonware-parallel = { workspace = true, features = ["test-utils"] }
 commonware-runtime = { workspace = true, features = ["test-utils"] }
 rstest.workspace = true
 tracing-subscriber.workspace = true
-zeroize.workspace = true
 
 [features]
 mocks = [ "commonware-cryptography/mocks" ]

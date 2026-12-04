@@ -76,8 +76,8 @@ use commonware_stream::{
     },
 };
 use commonware_utils::{
-    Array, DurationExt as _, NZU32, NZUsize, Span, SystemTimeExt as _, ordered::Map,
-    sequence::FixedBytes, sync::Mutex, union_unique,
+    Array, DurationExt as _, NZU32, NZUsize, Span, SystemTimeExt as _, non_empty_vec, ordered::Map,
+    sequence::FixedBytes, sync::Mutex, union_unique, vec::NonEmptyVec,
 };
 use rand_core::CryptoRng;
 use rstest::rstest;
@@ -95,7 +95,6 @@ use std::{
     time::Duration,
 };
 use thiserror::Error;
-use zeroize::ZeroizeOnDrop;
 
 const NAMESPACE: &[u8] = b"handshake_rollout";
 const MAX_MESSAGE_SIZE: u32 = 1_024;
@@ -223,15 +222,13 @@ struct MlKem768;
 /// ML-KEM-768 decapsulation key. aws-lc cleanses it when it is freed.
 struct MlKemDecapsulationKey(AwsDecapsulationKey);
 
-impl ZeroizeOnDrop for MlKemDecapsulationKey {}
-
 impl Kem for MlKem768 {
     type DecapsulationKey = MlKemDecapsulationKey;
     type EncapsulationKey = FixedBytes<1184>;
     type Ciphertext = FixedBytes<1088>;
     type SharedSecret = [u8; 32];
 
-    fn generate(&self, _: impl CryptoRng) -> (MlKemDecapsulationKey, FixedBytes<1184>) {
+    fn generate(_: impl CryptoRng) -> (MlKemDecapsulationKey, FixedBytes<1184>) {
         let dk = AwsDecapsulationKey::generate(&ML_KEM_768).expect("keygen should succeed");
         let ek = dk
             .encapsulation_key()
@@ -246,7 +243,6 @@ impl Kem for MlKem768 {
     }
 
     fn encapsulate(
-        &self,
         _: impl CryptoRng,
         ek: &FixedBytes<1184>,
     ) -> Option<(FixedBytes<1088>, Secret<[u8; 32]>)> {
@@ -258,11 +254,7 @@ impl Kem for MlKem768 {
         ))
     }
 
-    fn decapsulate(
-        &self,
-        dk: MlKemDecapsulationKey,
-        ct: &FixedBytes<1088>,
-    ) -> Option<Secret<[u8; 32]>> {
+    fn decapsulate(dk: MlKemDecapsulationKey, ct: &FixedBytes<1088>) -> Option<Secret<[u8; 32]>> {
         let shared = dk.0.decapsulate(AwsCiphertext::from(ct.as_ref())).ok()?;
         Some(Secret::new(shared.as_ref().try_into().ok()?))
     }
@@ -508,7 +500,7 @@ where
         I: Stream,
         O: Sink,
         B: FnOnce(U::PublicKey) -> F + Send,
-        F: Future<Output = Vec<U::Suite>> + Send,
+        F: Future<Output = Option<NonEmptyVec<U::Suite>>> + Send,
     {
         let local = self.inner.public_key();
         let (peer, suite, sender, receiver) = self
@@ -636,26 +628,28 @@ impl Handshake for Agreed {
         Ok(self.take().1)
     }
 
-    async fn listen<E, I, O, B, F>(
+    async fn listen<E, I, O, B, F, T>(
         self,
         _: E,
         _: &[u8],
         bouncer: B,
         _: &mut I,
         _: &mut O,
-    ) -> Result<(Name, (), Transcript), Error>
+    ) -> Result<(Name, (), T, Transcript), Error>
     where
         E: Clock + CryptoRng,
         I: Stream,
         O: Sink,
         B: FnOnce(Name) -> F + Send,
-        F: Future<Output = Vec<()>> + Send,
+        F: Future<Output = Option<NonEmptyVec<((), T)>>> + Send,
+        T: Send,
     {
         let (peer, transcript) = self.take();
-        if bouncer(peer.clone()).await.is_empty() {
+        let Some(accepted) = bouncer(peer.clone()).await else {
             return Err(Error::Rejected(peer));
-        }
-        Ok((peer, (), transcript))
+        };
+        let ((), value) = accepted.into_vec().swap_remove(0);
+        Ok((peer, (), value, transcript))
     }
 }
 
@@ -676,13 +670,13 @@ impl Rollout {
         namespace: &[u8],
         signer: S,
         peer: P,
-        kem: K,
+        _: K,
         version: sake::Version,
     ) -> Context<S, P, K> {
         let now = clock.current().epoch().as_millis_u64();
         let ok_timestamps = now.saturating_sub(MAX_HANDSHAKE_AGE.as_millis_u64())
             ..now.saturating_add(SYNCHRONY_BOUND.as_millis_u64());
-        Context::new(namespace, now, ok_timestamps, signer, peer, kem, version)
+        Context::new(namespace, now, ok_timestamps, signer, peer, version)
     }
 
     /// Returns the namespace of an ML-DSA handshake between the named dialer and listener.
@@ -793,11 +787,13 @@ impl Upgrader for Rollout {
         I: Stream,
         O: Sink,
         B: FnOnce(Name) -> F + Send,
-        F: Future<Output = Vec<Suite>> + Send,
+        F: Future<Output = Option<NonEmptyVec<Suite>>> + Send,
     {
         // Read the dialer's name and ask the bouncer which suites it is accepted under.
         let dialer = recv::<Name>(&mut stream).await?;
-        let suites = bouncer(dialer.clone()).await;
+        let suites = bouncer(dialer.clone())
+            .await
+            .map_or_else(Vec::new, Vec::from);
         let Some(largest) = suites.iter().map(Suite::syn_size).max() else {
             return Err(Error::Rejected(dialer));
         };
@@ -848,10 +844,10 @@ impl Upgrader for Rollout {
                 namespace,
                 max_message_size,
                 |_| async {
-                    vec![cups::Suite {
+                    Some(non_empty_vec![cups::Suite {
                         handshake: (),
                         version: None,
-                    }]
+                    }])
                 },
                 stream,
                 sink,
@@ -1640,7 +1636,7 @@ where
                 context,
                 NAMESPACE,
                 MAX_MESSAGE_SIZE,
-                |_| async move { listener_suites },
+                |_| async move { NonEmptyVec::try_from(listener_suites).ok() },
                 listener_stream,
                 listener_sink,
             )
