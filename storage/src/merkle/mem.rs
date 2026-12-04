@@ -430,12 +430,36 @@ impl<F: Family, D: Digest> Mem<F, D> {
         }
     }
 
+    /// Whether the structure has `size` nodes and the peaks `peaks`.
+    pub(crate) fn is_at(&self, size: Position<F>, peaks: &[D]) -> bool {
+        self.size() == size && self.peaks().eq(peaks.iter().copied())
+    }
+
+    /// Return how many of `batch`'s oldest retained ancestors the structure has applied.
+    ///
+    /// Returns `None` unless the structure's size and peaks match the state before the oldest
+    /// retained ancestor (before the batch itself when none is retained) or the state after a
+    /// retained ancestor.
+    pub(crate) fn applied_ancestors<S: Strategy>(
+        &self,
+        batch: &batch::MerkleizedBatch<F, D, S>,
+    ) -> Option<usize> {
+        let oldest = batch.ancestors.first().unwrap_or(&batch.data);
+        if self.is_at(oldest.parent_size, &oldest.parent_peaks) {
+            return Some(0);
+        }
+        batch
+            .ancestors
+            .iter()
+            .rposition(|ancestor| self.is_at(ancestor.size(), &ancestor.tip_peaks))
+            .map(|i| i + 1)
+    }
+
     /// Check that `batch` can be applied and return the index of the first retained ancestor to
     /// replay.
     ///
-    /// The structure's size and peaks must match the state before the oldest retained ancestor
-    /// (before the batch itself when none is retained) or the state after a retained ancestor. A
-    /// batch applies once: a structure already at its tip is stale.
+    /// The structure must be at one of the states [`Self::applied_ancestors`] matches. A batch
+    /// applies once: a structure already at its tip is stale.
     ///
     /// # Errors
     ///
@@ -446,17 +470,11 @@ impl<F: Family, D: Digest> Mem<F, D> {
         &self,
         batch: &batch::MerkleizedBatch<F, D, S>,
     ) -> Result<usize, Error<F>> {
+        if let Some(start) = self.applied_ancestors(batch) {
+            return Ok(start);
+        }
         let size = self.size();
-        let at = |tip, peaks: &[D]| size == tip && self.peaks().eq(peaks.iter().copied());
         let oldest = batch.ancestors.first().unwrap_or(&batch.data);
-        if at(oldest.parent_size, &oldest.parent_peaks) {
-            return Ok(0);
-        }
-        for (i, ancestor) in batch.ancestors.iter().enumerate().rev() {
-            if at(ancestor.size(), &ancestor.tip_peaks) {
-                return Ok(i + 1);
-            }
-        }
         if (batch.base_size..oldest.parent_size).contains(&size) {
             return Err(Error::AncestorDropped {
                 expected: batch.size(),
@@ -476,10 +494,9 @@ impl<F: Family, D: Digest> Mem<F, D> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::AncestorDropped`] if the structure needs nodes appended by an unapplied
-    /// ancestor that was dropped before the batch was merkleized. Returns [`Error::StaleBatch`] if
-    /// the structure is otherwise at none of the states recorded by the batch's chain. The
-    /// structure is unchanged on error.
+    /// Returns [`Error::AncestorDropped`] if the structure needs nodes appended by an ancestor
+    /// the batch does not retain. Returns [`Error::StaleBatch`] if the structure is otherwise at
+    /// none of the states recorded by the batch's chain. The structure is unchanged on error.
     pub fn apply_batch<S: Strategy>(
         &mut self,
         batch: &batch::MerkleizedBatch<F, D, S>,
@@ -1154,18 +1171,21 @@ mod tests {
         assert_eq!(plain_root(&mem, &hasher), plain_root(&reference, &hasher));
     }
 
-    /// Dropping an uncommitted ancestor before merkleizing a descendant must
-    /// be detected at apply time, not silently corrupt data.
+    /// A descendant merkleized after a committed ancestor was dropped does not retain that
+    /// ancestor's record. Applying it to a structure that lacks the ancestor must be detected,
+    /// not silently corrupt data.
     fn apply_batch_detects_dropped_ancestor<F: Family>() {
         let hasher: H = Standard::new(ForwardFold);
         let mut mem = Mem::<F, D>::new();
 
         let a = mem.new_batch().add(&hasher, b"a").merkleize(&mem, &hasher);
         let b = a.new_batch().add(&hasher, b"b").merkleize(&mem, &hasher);
-        drop(a); // A dropped before C is merkleized, so its data is lost
+        mem.apply_batch(&a).unwrap();
+        drop(a);
         let c = b.new_batch().add(&hasher, b"c").merkleize(&mem, &hasher);
 
-        let result = mem.apply_batch(&c);
+        let mut fork = Mem::<F, D>::new();
+        let result = fork.apply_batch(&c);
         assert!(
             matches!(
                 result,
@@ -1173,6 +1193,100 @@ mod tests {
             ),
             "expected AncestorDropped, got {result:?}"
         );
+    }
+
+    /// A descendant merkleized after an uncommitted ancestor was dropped must retain that
+    /// ancestor's record, which its parent still holds, and apply from the chain's fork state.
+    fn apply_batch_after_uncommitted_ancestor_dropped<F: Family>() {
+        let hasher: H = Standard::new(ForwardFold);
+        let mut mem = build_raw::<F>(&hasher, 10);
+
+        // B and C only append, so only A's record carries the nodes A overwrites.
+        let a = mem
+            .new_batch()
+            .update_leaf(&hasher, Location::new(0), b"updated-0")
+            .unwrap()
+            .merkleize(&mem, &hasher);
+        let b = a.new_batch().add(&hasher, b"b").merkleize(&mem, &hasher);
+        drop(a);
+        let c = b.new_batch().add(&hasher, b"c").merkleize(&mem, &hasher);
+        assert_eq!(c.ancestors.len(), 2);
+        assert_eq!(c.ancestors[0].parent_size, mem.size());
+
+        drop(b);
+        mem.apply_batch(&c).unwrap();
+
+        let mut reference = build_raw::<F>(&hasher, 10);
+        let expected = reference
+            .new_batch()
+            .update_leaf(&hasher, Location::new(0), b"updated-0")
+            .unwrap()
+            .add(&hasher, b"b")
+            .add(&hasher, b"c")
+            .merkleize(&reference, &hasher);
+        reference.apply_batch(&expected).unwrap();
+        assert_eq!(plain_root(&mem, &hasher), plain_root(&reference, &hasher));
+    }
+
+    /// A chain applied one batch at a time must not accumulate the records of committed
+    /// ancestors whose batches were dropped, whether each batch is applied before or after its
+    /// child is merkleized.
+    fn retained_ancestors_stay_bounded<F: Family>() {
+        let hasher: H = Standard::new(ForwardFold);
+        let first = |mem: &Mem<F, D>| {
+            mem.new_batch()
+                .add(&hasher, &0u64.to_be_bytes())
+                .merkleize(mem, &hasher)
+        };
+
+        // Apply each batch before merkleizing its child.
+        let mut mem = Mem::<F, D>::new();
+        let mut tip = first(&mem);
+        for i in 1u64..16 {
+            mem.apply_batch(&tip).unwrap();
+            let child = tip
+                .new_batch()
+                .add(&hasher, &i.to_be_bytes())
+                .merkleize(&mem, &hasher);
+            assert_eq!(child.ancestors.len(), 1);
+            tip = child;
+        }
+        mem.apply_batch(&tip).unwrap();
+        let reference = build_raw::<F>(&hasher, 16);
+        assert_eq!(plain_root(&mem, &hasher), plain_root(&reference, &hasher));
+
+        // Merkleize each child before applying its parent.
+        let mut mem = Mem::<F, D>::new();
+        let mut tip = first(&mem);
+        for i in 1u64..16 {
+            let child = tip
+                .new_batch()
+                .add(&hasher, &i.to_be_bytes())
+                .merkleize(&mem, &hasher);
+            assert_eq!(child.ancestors.len(), 1);
+            mem.apply_batch(&tip).unwrap();
+            tip = child;
+        }
+        mem.apply_batch(&tip).unwrap();
+        assert_eq!(plain_root(&mem, &hasher), plain_root(&reference, &hasher));
+    }
+
+    /// A descendant merkleized while a committed ancestor's batch is still reachable must keep
+    /// that ancestor's record, so it also applies to a structure at the chain's fork state.
+    fn apply_batch_retains_reachable_committed_ancestor<F: Family>() {
+        let hasher: H = Standard::new(ForwardFold);
+        let mut mem = Mem::<F, D>::new();
+
+        let a = mem.new_batch().add(&hasher, b"a").merkleize(&mem, &hasher);
+        let b = a.new_batch().add(&hasher, b"b").merkleize(&mem, &hasher);
+        mem.apply_batch(&a).unwrap();
+        let c = b.new_batch().add(&hasher, b"c").merkleize(&mem, &hasher);
+        assert_eq!(c.ancestors.len(), 2);
+
+        let mut fork = Mem::<F, D>::new();
+        fork.apply_batch(&c).unwrap();
+        mem.apply_batch(&c).unwrap();
+        assert_eq!(plain_root(&fork, &hasher), plain_root(&mem, &hasher));
     }
 
     /// Dropping a committed ancestor before merkleizing a descendant must not
@@ -1572,9 +1686,10 @@ mod tests {
         assert_eq!(plain_root(&fresh, &hasher), b.root(&hasher, 0).unwrap());
     }
 
-    /// Dropping an overwrite-only ancestor before its grandchild is merkleized leaves the
-    /// grandchild without that ancestor's writes. Applying the grandchild at the chain's fork
-    /// state must then fail with `StaleBatch` and leave the structure unchanged.
+    /// Committing and dropping an overwrite-only ancestor before its grandchild is merkleized
+    /// leaves the grandchild without that ancestor's writes. Applying the grandchild to a
+    /// structure at the chain's fork state must then fail with `StaleBatch` and leave the
+    /// structure unchanged.
     fn apply_batch_rejects_dropped_overwrite_only_ancestor<F: Family>() {
         let hasher: H = Standard::new(ForwardFold);
         let mut mem = build_raw::<F>(&hasher, 8);
@@ -1585,19 +1700,25 @@ mod tests {
             .merkleize(&mem, &hasher);
         let b = a.new_batch().add(&hasher, b"b").merkleize(&mem, &hasher);
         let c = b.new_batch().add(&hasher, b"c");
+        mem.apply_batch(&a).unwrap();
         drop(a);
         let c = c.merkleize(&mem, &hasher);
-        let root = plain_root(&mem, &hasher);
-        let size = mem.size();
 
-        assert!(matches!(mem.apply_batch(&c), Err(Error::StaleBatch { .. })));
-        assert_eq!(mem.size(), size);
-        assert_eq!(plain_root(&mem, &hasher), root);
+        let mut fork = build_raw::<F>(&hasher, 8);
+        let root = plain_root(&fork, &hasher);
+        let size = fork.size();
+
+        assert!(matches!(
+            fork.apply_batch(&c),
+            Err(Error::StaleBatch { .. })
+        ));
+        assert_eq!(fork.size(), size);
+        assert_eq!(plain_root(&fork, &hasher), root);
     }
 
-    /// A child of empty ancestors must require the state after the last ancestor with writes, even
-    /// once that ancestor has been dropped. The child applies after those writes are committed and
-    /// is rejected with `StaleBatch` otherwise.
+    /// A child of empty ancestors must carry the writes of the last ancestor with writes once that
+    /// ancestor has been dropped: from the structure when they are committed, and from the
+    /// ancestor's retained record otherwise.
     fn apply_batch_after_empty_ancestors<F: Family>() {
         let hasher: H = Standard::new(ForwardFold);
         for commit in [false, true] {
@@ -1614,21 +1735,21 @@ mod tests {
             }
             drop(a);
             let d = c.new_batch().add(&hasher, b"d").merkleize(&mem, &hasher);
-            let expected_root = d.root(&hasher, 0).unwrap();
+            assert_eq!(d.ancestors.len(), usize::from(!commit));
             drop(b);
             drop(c);
-            let root = plain_root(&mem, &hasher);
-            let size = mem.size();
-            let result = mem.apply_batch(&d);
-            if commit {
-                result.unwrap();
-                assert_eq!(mem.size(), d.size());
-                assert_eq!(plain_root(&mem, &hasher), expected_root);
-            } else {
-                assert!(matches!(result, Err(Error::StaleBatch { .. })));
-                assert_eq!(mem.size(), size);
-                assert_eq!(plain_root(&mem, &hasher), root);
-            }
+            mem.apply_batch(&d).unwrap();
+
+            let mut reference = build_raw::<F>(&hasher, 8);
+            let expected = reference
+                .new_batch()
+                .update_leaf(&hasher, Location::new(0), b"a")
+                .unwrap()
+                .add(&hasher, b"d")
+                .merkleize(&reference, &hasher);
+            reference.apply_batch(&expected).unwrap();
+            assert_eq!(mem.size(), reference.size());
+            assert_eq!(plain_root(&mem, &hasher), plain_root(&reference, &hasher));
         }
     }
 
@@ -1742,6 +1863,18 @@ mod tests {
     #[test]
     fn mmr_apply_batch_detects_dropped_ancestor() {
         apply_batch_detects_dropped_ancestor::<crate::mmr::Family>();
+    }
+    #[test]
+    fn mmr_apply_batch_after_uncommitted_ancestor_dropped() {
+        apply_batch_after_uncommitted_ancestor_dropped::<crate::mmr::Family>();
+    }
+    #[test]
+    fn mmr_retained_ancestors_stay_bounded() {
+        retained_ancestors_stay_bounded::<crate::mmr::Family>();
+    }
+    #[test]
+    fn mmr_apply_batch_retains_reachable_committed_ancestor() {
+        apply_batch_retains_reachable_committed_ancestor::<crate::mmr::Family>();
     }
     #[test]
     fn mmr_apply_batch_from_each_chain_state() {
@@ -1871,6 +2004,18 @@ mod tests {
     #[test]
     fn mmb_apply_batch_detects_dropped_ancestor() {
         apply_batch_detects_dropped_ancestor::<crate::mmb::Family>();
+    }
+    #[test]
+    fn mmb_apply_batch_after_uncommitted_ancestor_dropped() {
+        apply_batch_after_uncommitted_ancestor_dropped::<crate::mmb::Family>();
+    }
+    #[test]
+    fn mmb_retained_ancestors_stay_bounded() {
+        retained_ancestors_stay_bounded::<crate::mmb::Family>();
+    }
+    #[test]
+    fn mmb_apply_batch_retains_reachable_committed_ancestor() {
+        apply_batch_retains_reachable_committed_ancestor::<crate::mmb::Family>();
     }
     #[test]
     fn mmb_apply_batch_after_committed_ancestor_dropped() {
