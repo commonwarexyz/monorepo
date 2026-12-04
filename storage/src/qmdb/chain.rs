@@ -24,8 +24,8 @@
 //! made at merkleize still hold at apply.
 //!
 //! A batch keeps no Merkle record of an ancestor the database had applied when the batch was
-//! merkleized. At a state before that ancestor the batch cannot be applied, and its proof and
-//! pinned-node reads are not valid.
+//! merkleized. At a state before that ancestor the batch cannot be applied or extended, and its
+//! proof and pinned-node reads are not valid.
 
 use crate::{
     merkle::{Family, Location},
