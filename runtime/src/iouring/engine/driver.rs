@@ -3542,7 +3542,8 @@ pub mod tests {
                 Some(first)
             );
             assert!(
-                !harness.driver.state.ready_queue.queue.contains(&second),
+                !harness.driver.state.ready_queue.queue.contains(&second)
+                    && !harness.driver.state.ready_queue.backlog.contains(&second),
                 "durability request became ready before its predecessor was accounted"
             );
 
@@ -3640,6 +3641,7 @@ pub mod tests {
                     Some(first)
                 );
                 assert!(harness.driver.state.ready_queue.queue.is_empty());
+                assert!(harness.driver.state.ready_queue.backlog.is_empty());
                 harness.driver.state.waiters.stage(first);
                 harness
                     .driver
@@ -3653,6 +3655,7 @@ pub mod tests {
                 if index + 1 < completions.len() {
                     assert_eq!(harness.driver.state.acquiring.len(), 1);
                     assert!(!harness.driver.state.ready_queue.queue.contains(&second));
+                    assert!(!harness.driver.state.ready_queue.backlog.contains(&second));
                     assert!(file.gate().try_lock().is_err());
                 }
             }
@@ -3663,6 +3666,7 @@ pub mod tests {
             // The whole-file sync credits the write completed before it under the permit, so the
             // successor resolves without an SQE.
             assert!(harness.driver.state.ready_queue.queue.is_empty());
+            assert!(harness.driver.state.ready_queue.backlog.is_empty());
             assert!(!harness.driver.state.waiters.is_pending(second));
             if !multibatch {
                 assert!(matches!(
