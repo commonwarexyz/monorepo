@@ -1,0 +1,562 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta content="text/html; charset=utf-8" http-equiv="Content-Type">
+    <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1" />
+    <link rel="preload" href="/style.css" as="style">
+    <link rel="preload" href="/shared.js" as="script">
+    <link rel="icon" href="/favicon.ico" type="image/x-icon">
+
+    <title>commonware > Return of the MAC</title>
+    <meta name="description" content="todo">
+    <meta name="author" content="Guru Vamsi Policharla">
+    <meta name="keywords" content="commonware, open source, common goods, software, internet, ownership, trust, blockchain, decentralization, crypto">
+
+    <meta property="og:url" content="https://commonware.xyz/blogs/mac" />
+    <meta property="og:type" content="article" />
+    <meta property="og:site_name" content="commonware" />
+    <meta property="og:image" content="https://commonware.xyz/imgs/mac.png" />
+    <meta property="og:title" content="Return of the MAC" />
+    <meta property="og:description" content="todo" />
+    <meta property="article:author" content="Guru Vamsi Policharla" />
+    <meta property="article:published_time" content="2026-12-03T00:00:00Z" />
+    <meta property="article:modified_time" content="2026-12-03T00:00:00Z" />
+
+    <link rel="canonical" href="https://commonware.xyz/blogs/mac" />
+
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta property="twitter:domain" content="commonware.xyz" />
+    <meta property="twitter:url" content="https://commonware.xyz/blogs/mac" />
+    <meta property="twitter:title" content="Return of the MAC" />
+    <meta property="twitter:description" content="todo" />
+    <meta property="twitter:image" content="https://commonware.xyz/imgs/mac.png" />
+    <meta property="twitter:site" content="@commonwarexyz" />
+        <meta property="twitter:creator" content="https://x.com/guruvamsip" />
+    
+        <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.0/dist/katex.min.css">
+    <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.0/dist/katex.min.js"
+        onload="document.querySelectorAll('.math').forEach(function (el) {
+            katex.render(el.textContent, el, {
+                displayMode: el.classList.contains('display'),
+                throwOnError: false
+            });
+        });"></script>
+    
+    <link rel="stylesheet" type="text/css" href="/style.css">
+</head>
+
+<body>
+    <div id="logo-placeholder">
+        <div class="logo-line">
+            <span class="edge-logo-symbol">+</span>
+            <span class="horizontal-logo-symbol">~</span>
+            <span class="horizontal-logo-symbol"> </span>
+            <span class="horizontal-logo-symbol">-</span>
+            <span class="horizontal-logo-symbol">+</span>
+            <span class="horizontal-logo-symbol">-</span>
+            <span class="horizontal-logo-symbol">+</span>
+            <span class="horizontal-logo-symbol"> </span>
+            <span class="horizontal-logo-symbol">-</span>
+            <span class="horizontal-logo-symbol">+</span>
+            <span class="horizontal-logo-symbol">-</span>
+            <span class="horizontal-logo-symbol">~</span>
+            <span class="horizontal-logo-symbol">~</span>
+            <span class="edge-logo-symbol">*</span>
+        </div>
+        <div class="logo-line">
+            <span class="vertical-logo-symbol">|</span>
+            <span class="logo-text"> commonware </span>
+            <span class="vertical-logo-symbol"> </span>
+        </div>
+        <div class="logo-line">
+            <span class="edge-logo-symbol">*</span>
+            <span class="horizontal-logo-symbol">~</span>
+            <span class="horizontal-logo-symbol">+</span>
+            <span class="horizontal-logo-symbol">+</span>
+            <span class="horizontal-logo-symbol">-</span>
+            <span class="horizontal-logo-symbol"> </span>
+            <span class="horizontal-logo-symbol">~</span>
+            <span class="horizontal-logo-symbol">-</span>
+            <span class="horizontal-logo-symbol">+</span>
+            <span class="horizontal-logo-symbol"> </span>
+            <span class="horizontal-logo-symbol">-</span>
+            <span class="horizontal-logo-symbol">*</span>
+            <span class="horizontal-logo-symbol">-</span>
+            <span class="edge-logo-symbol">+</span>
+        </div>
+    </div>
+    <div class="content">
+        <h1>Return of the MAC</h1>
+        <div class="meta">
+
+                        <div class="author">By <a href="https://x.com/guruvamsip">Guru
+Vamsi Policharla</a></div>
+                        <div class="date">December 3rd, 2026</div>
+        </div>
+        <p>The main apprehension in transitioning blockchain protocols
+        to the post-quantum setting is the impact on performance due to
+        larger signatures. NIST-standardized schemes such as ML-DSA are
+        <span class="math inline">&gt;10\times</span> larger than their
+        elliptic-curve counterparts. We also do not have efficient
+        threshold/aggregatable signatures. Concretely, this manifests in
+        three places:</p>
+        <ol type="1">
+        <li>signatures exchanged during the consensus protocol between
+        validators</li>
+        <li>signatures on finalized blocks, affecting certificate sizes
+        and light clients</li>
+        <li>signatures by users on the transactions they send</li>
+        </ol>
+        <p>The first two settings have received growing attention in
+        recent years, with lattice-based threshold and multi-signatures
+        and increasingly efficient post-quantum succinct arguments. The
+        third setting has received much less attention, even though it
+        impacts bandwidth requirements the most.</p>
+        <p>In a modern consensus protocol, a proposer collects <span
+        class="math inline">B</span> transactions into a block and
+        disseminates it to all <span class="math inline">n</span>
+        validators, who then exchange signed votes to finalize the
+        block. For every block, each validator receives <span
+        class="math inline">B</span> user signatures and <span
+        class="math inline">O(n)</span> validator signatures. Thus
+        validator signatures only account for an <span
+        class="math inline">n/(B+n)</span> fraction of the signature
+        bandwidth, which is negligible when <span class="math inline">B
+        \gg n</span>. On the surface, there appears to be very little
+        flexibility beyond picking a smaller signature scheme or
+        aggregating user signatures with succinct arguments.</p>
+        <p>In <a href="TODO-paper-link">our new paper</a>, we revisit
+        message authentication codes (MACs) in the context of Byzantine
+        consensus protocols to authenticate transactions without
+        signatures.</p>
+        <p>Rather than attaching a single large signature that every
+        validator must download and verify, a user shares a secret key
+        with each validator and authenticates a transaction with short
+        <strong>tags</strong>, each only a few bits long. Each validator
+        only ever receives and checks <em>its own</em> tag, which is far
+        shorter than an 2,420-byte ML-DSA-44 signature or even a
+        full-length 16-byte MAC. We integrate this idea into Simplex at
+        <span class="math inline">n \ge 5f + 1</span> without no
+        additional rounds of communication.</p>
+        <p>Better yet, this is not a compromise on performance. It
+        remains competitive with elliptic curve signatures while
+        providing post-quantum security. On a Constantinople testnet,
+        replacing Ed25519 transaction signatures with short MAC tags
+        cuts validator CPU and bandwidth per finalized transaction
+        roughly in half (<code>[TODO: -X%]</code> CPU,
+        <code>[TODO: -Y%]</code> bytes), sustaining over
+        <code>[TODO: ~250K]</code> TPS on 16-vCPU validators within a
+        few percent of Ed25519 <code>main</code> – and
+        <em>outperforming</em> Ed25519 by up to <code>[TODO: +Z%]</code>
+        on smaller 4-vCPU validators.
+        <!-- last sentence need to be said better, will do so once we have the data --></p>
+        <img src="/imgs/mac-auth-size.svg" style="display: block; width: 100%; height: auto; margin: 24px auto 6px;" alt="Two logarithmic plots over committee size n from 6 to 1,001 validators at 128-bit security and Q = 2^60. Left: per-validator authentication bytes per transaction, where ML-DSA-44 is 2,420 B, Falcon-512 is 666 B, Ed25519 is 64 B, full MAC is 16 B, short tags drop to 12 bits, and proposer-bound tags drop to 4 bits. Right: user upload bytes to the proposer, where full 128-bit MACs grow to 16 KB while short tags stay at 1,502 B and proposer-bound tags stay at 501 B.">
+        <div class="image-caption">
+        <p>Figure 1: Authentication overhead per transaction as the
+        committee grows (log-scale axes).</p>
+        </div>
+        <h2 id="our-construction">Our Construction</h2>
+        <p>In our construction, users authenticate transactions using
+        symmetric keys shared with each validator (an approach dating
+        back to <a
+        href="https://pmg.csail.mit.edu/papers/osdi99.pdf">PBFT</a>).
+        Each user submits a transaction with a row of <span
+        class="math inline">n</span> short <span
+        class="math inline">t</span>-bit tags, one per validator. The
+        proposer slices the tags by column and sends each validator
+        <span class="math inline">p_i</span> the unsigned block <span
+        class="math inline">b</span> alongside only <em>its own</em>
+        column <span class="math inline">\gamma_i</span>. Each validator
+        checks its column and attaches a pass/fail report <span
+        class="math inline">\rho_i</span> to its <a
+        href="https://eprint.iacr.org/2023/463">Simplex</a> vote at
+        <span class="math inline">n \ge 5f + 1</span>, deciding each
+        transaction from the votes (below, with <span
+        class="math inline">n = 6</span> and <span class="math inline">f
+        = 1</span>, a transaction needs at least <span
+        class="math inline">2f + 1 = 3</span> valid reports, so <span
+        class="math inline">\mathsf{tr}_3</span> is rejected while <span
+        class="math inline">\mathsf{tr}_2</span> passes).</p>
+        <style>
+          .mac-loop-frame { aspect-ratio: 1040 / 552; margin: 24px auto; }
+        </style>
+        <div id="mac-column-slicing-loop" class="mac-loop-frame">
+          <noscript>
+            <img src="/imgs/mac-column-slicing.svg" style="display: block; width: 100%; height: auto;" alt="Diagram for n = 6 validators (f = 1): users submit rows of 6 short tags to the proposer, which slices the tag matrix into 6 vertical columns and distributes block b with each validator's column. Validators then broadcast check/cross report vectors and reach consensus on which transactions pass.">
+          </noscript>
+        </div>
+        <script type="module" src="mac.loops.js"></script>
+        <p><strong>Setup and submissions.</strong> Every user <span
+        class="math inline">u</span> shares an independent secret key
+        <span class="math inline">K_{u,i}</span> with each validator
+        <span class="math inline">p_i</span>. In practice, users and
+        validators can publish long-lived public keys and derive <span
+        class="math inline">K_{u,i}</span> via non-interactive key
+        exchange (fetching the updated validator key list at epoch
+        boundaries), or users can encrypt keys to new validators using
+        public-key encryption in their first transaction of an epoch. To
+        submit a transaction <span
+        class="math inline">\mathsf{tr}</span> to a leader <span
+        class="math inline">p_k</span>, user <span
+        class="math inline">u</span> computes a <span
+        class="math inline">t</span>-bit tag for each validator <span
+        class="math inline">p_i</span>:</p>
+        <p><span class="math display">\mathsf{tg}_i =
+        \mathsf{Trunc}_t\big(\mathsf{PRF}(K_{u,i},\,
+        \mathsf{tr})\big),</span></p>
+        <p>and sends <span class="math inline">(\mathsf{tr},
+        \mathsf{tg}_1, \dots, \mathsf{tg}_n)</span> to <span
+        class="math inline">p_k</span>.</p>
+        <style>
+          .hl { background: #e8efff; padding: 1px 4px; border-radius: 2px; box-decoration-break: clone; -webkit-box-decoration-break: clone; }
+        </style>
+        <p><strong>Protocol (view <span class="math inline">h</span>,
+        leader <span class="math inline">p_k</span>).</strong>
+        Validators run Simplex at <span class="hl"><span
+        class="math inline">n \ge 5f + 1</span></span>, with <span
+        class="hl">differences</span> shaded below:</p>
+        <ul>
+        <li><strong>Propose.</strong> Once <span
+        class="math inline">p_k</span> holds a notarised chain <span
+        class="math inline">c</span> of length <span
+        class="math inline">h - 1</span>:
+        <ul>
+        <li>Build block <span class="math inline">b = (h, H(c),
+        \mathrm{Tr}, R)</span> with unsigned transactions <span
+        class="math inline">\mathrm{Tr}</span> submitted to <span
+        class="math inline">p_k</span>.</li>
+        <li><span class="hl">Embed a notarisation <span
+        class="math inline">R</span> (<span class="math inline">n -
+        f</span> votes) for the last non-dummy block of <span
+        class="math inline">c</span> inside <span
+        class="math inline">b</span>.</span></li>
+        <li><span class="hl">Send each validator <span
+        class="math inline">p_j</span> its own tag column <span
+        class="math inline">\gamma_j</span> alongside <span
+        class="math inline">b</span>.</span></li>
+        </ul></li>
+        <li><strong>Vote.</strong> On receiving a valid <span
+        class="math inline">(b, \gamma_i)</span> before the <span
+        class="math inline">3\Delta</span> timeout, validator <span
+        class="math inline">p_i</span>:
+        <ul>
+        <li><span class="hl">Checks each <span
+        class="math inline">\mathsf{tr}_j \in \mathrm{Tr}</span> against
+        <span class="math inline">\gamma_i[j]</span> and records <span
+        class="math inline">\mathsf{yes}</span> or <span
+        class="math inline">\mathsf{no}</span> in a write-once map <span
+        class="math inline">\mathtt{Chk}[k, \mathsf{tr}_j]</span> (never
+        overwritten, so each Byzantine leader gets at most one guess per
+        transaction).</span></li>
+        <li>Disseminates <span class="math inline">b</span> and its vote
+        <span class="math inline">(\text{vote}, h, H(b),
+        \rho)</span>.</li>
+        <li><span class="hl">Attaches its report <span
+        class="math inline">\rho</span> (<span
+        class="math inline">\rho[j] = \mathtt{Chk}[k,
+        \mathsf{tr}_j]</span>) to the vote.</span></li>
+        </ul></li>
+        <li><strong>Notarise, finalise, and advance.</strong> Unchanged
+        from Simplex: vote for <span class="math inline">\bot_h</span>
+        on a <span class="math inline">3\Delta</span> timeout, advance
+        to view <span class="math inline">h + 1</span> on collecting
+        <span class="math inline">n - f</span> votes for <span
+        class="math inline">b</span> or <span
+        class="math inline">\bot_h</span>, and disseminate <span
+        class="math inline">(\text{finalise}, h)</span> if <span
+        class="math inline">b</span> was notarised before timing
+        out.</li>
+        <li><strong>Decide.</strong> Once a chain is finalised, each
+        transaction <span class="math inline">\mathsf{tr}_j</span> of
+        block <span class="math inline">b</span> is executed if decided
+        <span class="math inline">\mathsf{yes}</span> and discarded if
+        decided <span class="math inline">\mathsf{no}</span>:
+        <ul>
+        <li><span class="hl"><em>Fast path:</em> <span
+        class="math inline">n - f</span> votes for <span
+        class="math inline">b</span> agree on entry <span
+        class="math inline">j</span> – decided immediately.</span></li>
+        <li><span class="hl"><em>Fallback path:</em> if votes are split,
+        the notarisation <span class="math inline">R</span> for <span
+        class="math inline">b</span> carried in the next non-dummy block
+        decides <span class="math inline">\mathsf{yes}</span> iff at
+        least <span class="math inline">2f + 1</span> votes in <span
+        class="math inline">R</span> say <span
+        class="math inline">\mathsf{yes}</span>.</span></li>
+        </ul></li>
+        </ul>
+        <p>Requiring <span class="math inline">2f + 1</span> valid
+        reports at <span class="math inline">n \ge 5f + 1</span> forces
+        an adversary to guess <span class="math inline">f + 1</span>
+        independent honest validators’ tags at once, which is why each
+        tag only needs to be a few bits long as <span
+        class="math inline">n</span> grows. An adversary can, however,
+        propose the same transaction <em>multiple</em> times across
+        different Byzantine leaders and try to learn the tags one by
+        one. This demands larger tags since the adversary effectively
+        has more guesses available.</p>
+        <p>If instead we bind each tag to the intended proposer as <span
+        class="math inline">\mathsf{tg}_i =
+        \mathsf{Trunc}_t\big(\mathsf{PRF}(K_{u,i},\, (p_k,
+        \mathsf{tr}))\big)</span>, the tags change whenever the
+        adversary tries a different proposer. This shrinks <span
+        class="math inline">t</span> even further (the proposer-bound
+        curve in Figure 1), at the cost of having to resubmit if the
+        chosen proposer is malicious. A formal treatment of the
+        protocol, the security model, concrete tag-length parameters,
+        and proposer-bound tags can be found in <a
+        href="TODO-paper-link">our paper</a>.</p>
+        <h2 id="evaluation">Evaluation</h2>
+        <p>We implemented proposer-bound short tags in <a
+        href="https://github.com/commonwarexyz/constantinople/tree/gv/mac-tx">Constantinople
+        (<code>gv/mac-tx</code>)</a> using X25519 for pairwise key
+        agreement and keyed BLAKE3 for tags. Honest reports encode only
+        rejected indices (falling back to a 1-bit-per-tx bitmap only
+        when shorter), so an honest vote’s report is ~1 byte regardless
+        of block size.</p>
+        <p>Because the branch changes more than transaction
+        authentication – moving to <span class="math inline">n \ge 5f +
+        1</span>, voting only after full block reconstruction, embedding
+        the parent notarisation, and deferring execution by one block –
+        we compare three configurations on fresh clusters split across
+        <code>us-east-1</code> and <code>us-west-2</code>: unmodified
+        <code>main</code> (Ed25519), <code>gv/mac-tx</code> with Ed25519
+        signatures (isolating the rest of the branch), and
+        <code>gv/mac-tx</code> with MAC tags. We sweep offered block
+        size (accounts per spammer stream) across
+        <code>c8a.4xlarge</code> (16 vCPUs) and <code>m8a.xlarge</code>
+        (4 vCPUs) validators, and compare 16 against 50 validators.<a
+        href="#fn1" class="footnote-ref" id="fnref1"
+        role="doc-noteref"><sup>1</sup></a></p>
+        <p><strong>Per-transaction cost.</strong> At 32,768 accounts per
+        stream (~34,000 transactions per block) on 16-vCPU validators,
+        <code>gv/mac-tx</code> with signatures costs the same as
+        <code>main</code>, while switching to MACs cuts both validator
+        CPU and outbound bytes per transaction roughly in half:</p>
+        <div data-align="center">
+        <table>
+        <colgroup>
+        <col style="width: 15%" />
+        <col style="width: 21%" />
+        <col style="width: 21%" />
+        <col style="width: 21%" />
+        <col style="width: 21%" />
+        </colgroup>
+        <thead>
+        <tr>
+        <th style="text-align: left;">Metric</th>
+        <th style="text-align: center;"><code>main</code> (Ed25519)</th>
+        <th style="text-align: center;"><code>gv/mac-tx</code>
+        (Ed25519)</th>
+        <th style="text-align: center;"><code>gv/mac-tx</code>
+        (MACs)</th>
+        <th style="text-align: center;">MACs vs. <code>main</code></th>
+        </tr>
+        </thead>
+        <tbody>
+        <tr>
+        <td style="text-align: left;">CPU / tx, 16 validators (µs /
+        node)</td>
+        <td style="text-align: center;"><code>[TODO]</code></td>
+        <td style="text-align: center;"><code>[TODO]</code></td>
+        <td style="text-align: center;"><code>[TODO]</code></td>
+        <td style="text-align: center;"><code>[TODO]</code></td>
+        </tr>
+        <tr>
+        <td style="text-align: left;">Bytes / tx, 16 validators (B, all
+        nodes)</td>
+        <td style="text-align: center;"><code>[TODO]</code></td>
+        <td style="text-align: center;"><code>[TODO]</code></td>
+        <td style="text-align: center;"><code>[TODO]</code></td>
+        <td style="text-align: center;"><code>[TODO]</code></td>
+        </tr>
+        <tr>
+        <td style="text-align: left;">CPU / tx, 50 validators (µs /
+        node)</td>
+        <td style="text-align: center;"><code>[TODO]</code></td>
+        <td style="text-align: center;"><code>[TODO]</code></td>
+        <td style="text-align: center;"><code>[TODO]</code></td>
+        <td style="text-align: center;"><code>[TODO]</code></td>
+        </tr>
+        <tr>
+        <td style="text-align: left;">Bytes / tx, 50 validators (B, all
+        nodes)</td>
+        <td style="text-align: center;"><code>[TODO]</code></td>
+        <td style="text-align: center;"><code>[TODO]</code></td>
+        <td style="text-align: center;"><code>[TODO]</code></td>
+        <td style="text-align: center;"><code>[TODO]</code></td>
+        </tr>
+        </tbody>
+        </table>
+        </div>
+        <p><strong>Throughput and validator sizing.</strong> On 16-vCPU
+        validators, neither build is CPU-bound, and MACs trail
+        <code>main</code> only slightly (due to waiting for full-block
+        reconstruction before voting) while matching or beating
+        signatures on the same branch. On smaller 4-vCPU validators,
+        MACs pull well ahead of <code>main</code> at every block
+        size:</p>
+        <div data-align="center">
+        <table>
+        <colgroup>
+        <col style="width: 20%" />
+        <col style="width: 20%" />
+        <col style="width: 20%" />
+        <col style="width: 20%" />
+        <col style="width: 20%" />
+        </colgroup>
+        <thead>
+        <tr>
+        <th style="text-align: right;">Accounts / stream</th>
+        <th style="text-align: right;">16 vCPUs: <code>main</code>
+        (tps)</th>
+        <th style="text-align: right;">16 vCPUs: MACs (tps)</th>
+        <th style="text-align: right;">4 vCPUs: <code>main</code>
+        (tps)</th>
+        <th style="text-align: right;">4 vCPUs: MACs (tps)</th>
+        </tr>
+        </thead>
+        <tbody>
+        <tr>
+        <td style="text-align: right;">8,192</td>
+        <td style="text-align: right;"><code>[TODO]</code></td>
+        <td style="text-align: right;"><code>[TODO]</code></td>
+        <td style="text-align: right;"><code>[TODO]</code></td>
+        <td style="text-align: right;"><code>[TODO]</code></td>
+        </tr>
+        <tr>
+        <td style="text-align: right;">16,384</td>
+        <td style="text-align: right;"><code>[TODO]</code></td>
+        <td style="text-align: right;"><code>[TODO]</code></td>
+        <td style="text-align: right;"><code>[TODO]</code></td>
+        <td style="text-align: right;"><code>[TODO]</code></td>
+        </tr>
+        <tr>
+        <td style="text-align: right;">32,768</td>
+        <td style="text-align: right;"><code>[TODO]</code></td>
+        <td style="text-align: right;"><code>[TODO]</code></td>
+        <td style="text-align: right;"><code>[TODO]</code></td>
+        <td style="text-align: right;"><code>[TODO]</code></td>
+        </tr>
+        <tr>
+        <td style="text-align: right;">65,536</td>
+        <td style="text-align: right;"><code>[TODO]</code></td>
+        <td style="text-align: right;"><code>[TODO]</code></td>
+        <td style="text-align: right;"><code>[TODO]</code></td>
+        <td style="text-align: right;"><code>[TODO]</code></td>
+        </tr>
+        <tr>
+        <td style="text-align: right;">98,304</td>
+        <td style="text-align: right;"><code>[TODO]</code></td>
+        <td style="text-align: right;"><code>[TODO]</code></td>
+        <td style="text-align: right;">–</td>
+        <td style="text-align: right;">–</td>
+        </tr>
+        </tbody>
+        </table>
+        </div>
+        <p><strong>Scaling from 16 to 50 validators.</strong> Increasing
+        the validator set from 16 to 50 (on 16 vCPUs) changes finalized
+        throughput by only a couple of percent for both builds:</p>
+        <div data-align="center">
+        <table>
+        <colgroup>
+        <col style="width: 20%" />
+        <col style="width: 20%" />
+        <col style="width: 20%" />
+        <col style="width: 20%" />
+        <col style="width: 20%" />
+        </colgroup>
+        <thead>
+        <tr>
+        <th style="text-align: right;">Accounts / stream</th>
+        <th style="text-align: right;"><code>main</code>, 16 vals
+        (tps)</th>
+        <th style="text-align: right;"><code>main</code>, 50 vals
+        (tps)</th>
+        <th style="text-align: right;">MACs, 16 vals (tps)</th>
+        <th style="text-align: right;">MACs, 50 vals (tps)</th>
+        </tr>
+        </thead>
+        <tbody>
+        <tr>
+        <td style="text-align: right;">4,096</td>
+        <td style="text-align: right;"><code>[TODO]</code></td>
+        <td style="text-align: right;"><code>[TODO]</code></td>
+        <td style="text-align: right;"><code>[TODO]</code></td>
+        <td style="text-align: right;"><code>[TODO]</code></td>
+        </tr>
+        <tr>
+        <td style="text-align: right;">8,192</td>
+        <td style="text-align: right;"><code>[TODO]</code></td>
+        <td style="text-align: right;"><code>[TODO]</code></td>
+        <td style="text-align: right;"><code>[TODO]</code></td>
+        <td style="text-align: right;"><code>[TODO]</code></td>
+        </tr>
+        <tr>
+        <td style="text-align: right;">16,384</td>
+        <td style="text-align: right;"><code>[TODO]</code></td>
+        <td style="text-align: right;"><code>[TODO]</code></td>
+        <td style="text-align: right;"><code>[TODO]</code></td>
+        <td style="text-align: right;"><code>[TODO]</code></td>
+        </tr>
+        <tr>
+        <td style="text-align: right;">32,768</td>
+        <td style="text-align: right;"><code>[TODO]</code></td>
+        <td style="text-align: right;"><code>[TODO]</code></td>
+        <td style="text-align: right;"><code>[TODO]</code></td>
+        <td style="text-align: right;"><code>[TODO]</code></td>
+        </tr>
+        </tbody>
+        </table>
+        </div>
+        <blockquote>
+        <p><strong>[Figure 2 Sketch – Benchmark chart
+        placeholder]</strong></p>
+        <p>Two-panel figure modeled on the benchmark report:</p>
+        <ul>
+        <li><strong>Left panel (cost per finalized tx):</strong> grouped
+        bars for <code>main</code>, <code>gv/mac-tx</code> (signatures),
+        and <code>gv/mac-tx</code> (MACs) showing CPU µs/node and total
+        bytes/tx at 16 and 50 validators.</li>
+        <li><strong>Right panel (throughput vs. block size):</strong>
+        finalized TPS curves comparing <code>main</code> and MACs on
+        16-vCPU vs. 4-vCPU validators.</li>
+        </ul>
+        </blockquote>
+        <p><strong>Tradeoffs.</strong> Moving away from user signatures
+        comes with a few clear costs. Transactions no longer carry
+        per-tx public non-repudiation (authenticity rests on <span
+        class="math inline">2f + 1</span> validator reports). Consensus
+        requires <span class="math inline">n \ge 5f + 1</span> instead
+        of <span class="math inline">3f + 1</span>. Validators need the
+        full block before checking tags, adding one round relative to
+        DispersedSimplex. Finally, a sender’s first transaction with a
+        validator (or a cache miss) pays one key exchange – roughly the
+        cost of one signature verification. Even compared against
+        Ed25519, however, symmetric tags cut validator cost, and in the
+        post-quantum setting the bandwidth gap is orders of magnitude
+        larger.</p>
+        <section id="footnotes"
+        class="footnotes footnotes-end-of-document" role="doc-endnotes">
+        <hr />
+        <ol>
+        <li id="fn1"><p>The prototype currently uses <span
+        class="math inline">Q = 2^{40}</span> with the union-bound
+        formula in <code>crates/auth/src/tag.rs</code>, uses classical
+        X25519 for key exchange (a post-quantum deployment would use a
+        PQ NIKE or PKE), and skips the fast path – deciding every block
+        from the parent notarisation <span class="math inline">R</span>
+        carried in the next block. In MAC mode, tag checking runs in the
+        engine’s report gate rather than the application verify timer,
+        so validator CPU per finalized tx is the apples-to-apples
+        compute metric.<a href="#fnref1" class="footnote-back"
+        role="doc-backlink">↩︎</a></p></li>
+        </ol>
+        </section>
+        <div id="footer-placeholder"></div>
+        <script src="/shared.js"></script>
+</body>
+
+</html>
