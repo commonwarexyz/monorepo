@@ -40,8 +40,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    use crate::simplex::scheme::ml_dsa;
     use crate::{
         marshal::{
             coding::{
@@ -55,7 +53,7 @@ mod tests {
             standard::Standard,
         },
         simplex::{
-            scheme::{Scheme, bls12381_multisig, bls12381_threshold, ed25519, secp256r1},
+            scheme::{Scheme, bls12381_multisig, bls12381_threshold, ed25519, ml_dsa, secp256r1},
             types::{Finalization, Notarization, Proposal, Subject},
         },
         types::{Epoch, Height, Round, View, coding::Commitment},
@@ -202,7 +200,6 @@ mod tests {
             );
         }
         check_encoding::<StandardVariant, _>(secp256r1::fixture(&mut rng, NAMESPACE, 4), 0);
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         check_encoding::<StandardVariant, _>(ml_dsa::fixture(&mut rng, NAMESPACE, 4), 0);
         check_encoding::<StandardVariant, _>(
             bls12381_multisig::fixture::<MinSig, _>(&mut rng, NAMESPACE, 4),

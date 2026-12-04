@@ -23,11 +23,9 @@ pub fn max_payload_size<S: Scheme<D>, D: Digest>(participants: u32) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    use crate::simplex::scheme::ml_dsa;
     use crate::{
         simplex::{
-            scheme::{bls12381_multisig, bls12381_threshold, ed25519, secp256r1},
+            scheme::{bls12381_multisig, bls12381_threshold, ed25519, ml_dsa, secp256r1},
             types::{
                 Certificate, Finalization, Finalize, Notarization, Notarize, Nullification,
                 Nullify, Proposal, Vote,
@@ -153,7 +151,6 @@ mod tests {
         }
     }
 
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn widest_encodings_ml_dsa() {
         for participants in PARTICIPANTS {

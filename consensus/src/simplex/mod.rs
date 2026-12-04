@@ -551,8 +551,8 @@
 //!
 //! `commonware_cryptography::ml_dsa` signatures are ML-DSA-65 ([FIPS 204](https://csrc.nist.gov/pubs/fips/204/final)),
 //! a post-quantum scheme with 1952 byte public keys and 3309 byte signatures. Like Secp256r1, it does not benefit from
-//! batch verification, and certificates grow linearly with quorum size: 34 signers take about 112 KB. It is available
-//! on x86_64 and aarch64.
+//! batch verification, and certificates grow linearly with quorum size. For 34 signers, a certificate is about 112 KB.
+//! It is available on x86_64 and aarch64.
 //!
 //! ### [scheme::bls12381_threshold]
 //!
@@ -934,8 +934,6 @@ pub(crate) fn quorum(n: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    use crate::simplex::scheme::ml_dsa;
     use crate::{
         Handoff, Monitor, Viewable,
         simplex::{
@@ -954,7 +952,7 @@ mod tests {
                     standard as bls12381_threshold_std,
                     vrf::{self as bls12381_threshold_vrf, Seedable},
                 },
-                ed25519, secp256r1,
+                ed25519, ml_dsa, secp256r1,
             },
             types::{
                 Certificate, Finalization as TFinalization, Finalize as TFinalize,
@@ -1584,9 +1582,7 @@ mod tests {
 
     test_for_all_fixtures!(all_online, |_| Sequential);
 
-    /// Runs consensus with every validator online on ML-DSA-65, which the fixtures above leave
-    /// out.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    /// Runs consensus with every validator online on ML-DSA-65. The fixture macro above omits it.
     #[test_group("slow")]
     #[test_traced]
     fn test_all_online_ml_dsa() {

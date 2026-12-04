@@ -91,18 +91,18 @@ impl PrivateKey {
         // aws-lc cleanses its copies of the seed and the expanded key when `pair` drops, and
         // aws-lc-rs zeroizes `exported` when it drops.
         let pair = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, seed)
-            .expect("aws-lc should expand any 32 byte ML-DSA-65 seed");
+            .expect("aws-lc must expand any 32 byte ML-DSA-65 seed");
         let exported = pair
             .private_key()
             .as_raw_bytes()
-            .expect("aws-lc should export the expanded ML-DSA-65 private key");
+            .expect("aws-lc must export the expanded ML-DSA-65 private key");
         let exported: &[u8] = exported.as_ref();
         assert_eq!(exported.len(), SIGNING_KEY_LENGTH);
         let public_key = pair
             .public_key()
             .as_ref()
             .try_into()
-            .expect("aws-lc should derive a 1952 byte ML-DSA-65 public key");
+            .expect("aws-lc must derive a 1952 byte ML-DSA-65 public key");
         Self {
             keys: Arc::new(Keys {
                 seed: Secret::new(*seed),
@@ -157,7 +157,7 @@ fn sign_internal(signing_key: &[u8], pre: &[u8], message: &[u8]) -> [u8; SIGNATU
     };
     assert!(
         ok == 1 && signature_len == SIGNATURE_LENGTH,
-        "aws-lc should sign with ML-DSA-65"
+        "aws-lc must sign with ML-DSA-65"
     );
     signature
 }
@@ -456,7 +456,7 @@ mod tests {
         assert!(!public_key.verify(namespace, message, &signature));
     }
 
-    /// Checks that every output comes from the RNG alone: the same stream reproduces the key and
+    /// Checks that every output comes from the RNG alone. The same stream reproduces the key and
     /// its signatures, another stream changes both, and the key encodes the 32 bytes drawn.
     #[test]
     fn deterministic() {
