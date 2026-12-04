@@ -187,8 +187,9 @@ fn first_in_blob(pruning_boundary: u64, blob: u64, items_per_blob: u64) -> Resul
 /// Build a replay batch stream over the retained blob range.
 ///
 /// The stream is split into one state per blob so replay can start at a mid-blob pruning boundary,
-/// stop at the journal's logical end, and avoid reading across blob files. `buffer` is a byte
-/// budget for each blob replay, not an item count.
+/// stop at the journal's logical end, and avoid reading across blob files. Each state reads no
+/// page of its blob past the one that holds the end of `range`'s last item there. `buffer` is a
+/// byte budget for each blob replay, not an item count.
 fn replay_stream<'a, B: RBlob, A: CodecFixedShared>(
     blobs: &Blobs<'a, B>,
     bounds: Range<u64>,
@@ -229,12 +230,15 @@ fn replay_stream<'a, B: RBlob, A: CodecFixedShared>(
             let offset = (first_pos - blob_first)
                 .checked_mul(A::SIZE as u64)
                 .ok_or(Error::OffsetOverflow)?;
+            let end = (blob_end - blob_first)
+                .checked_mul(A::SIZE as u64)
+                .ok_or(Error::OffsetOverflow)?;
             let blob = blobs
                 .get(blob)
                 .expect("positions in bounds map to a retained blob");
 
             states.push(FixedReplayState::<B, A> {
-                replay: blob.replay_from(offset, buffer, read_options)?,
+                replay: blob.replay_range(offset..end, buffer, read_options)?,
                 pos: first_pos,
                 end_pos: blob_end,
                 items_per_batch,
@@ -1715,9 +1719,14 @@ impl<E: Context, A: CodecFixedShared> Journal<E, A> {
     }
 
     /// Capture an owned snapshot ([`Reader`]) over the current journal. Bounds are frozen at
-    /// creation, and the snapshot stays readable across concurrent appends and prunes. It keeps
-    /// the journal's blobs open, so reopening a partition that still holds one of them fails
-    /// while the snapshot is alive.
+    /// creation, and the snapshot stays readable across concurrent appends and prunes.
+    ///
+    /// Capture writes to the journal's blobs and keeps them open, as
+    /// [`Snapshottable::snapshot`](super::Snapshottable::snapshot) describes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the capture fails, which consumes the journal.
     pub async fn snapshot(mut self) -> Result<(Self, Reader<'static, E, A>), Error> {
         let (inner, reader) = self.0.snapshot().await?;
         self.0 = inner;
@@ -1824,17 +1833,18 @@ impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
         Ok(())
     }
 
-    /// Resolve a blob-sharing group of positions to its blob number and per-position byte
-    /// offsets within the blob.
-    fn locate_group(&self, group: &[u64]) -> Result<(u64, Vec<u64>), Error> {
+    /// Resolve a blob-sharing group of positions to its blob number, replacing the contents of
+    /// `offsets` with each position's byte offset within the blob.
+    fn locate_group(&self, group: &[u64], offsets: &mut Vec<u64>) -> Result<u64, Error> {
         let items_per_blob = self.items_per_blob.get();
         let blob = super::position_to_blob(group[0], items_per_blob);
         let first_position = first_in_blob(self.bounds.start, blob, items_per_blob)?;
-        let mut offsets = Vec::with_capacity(group.len());
+        offsets.clear();
+        offsets.reserve(group.len());
         for &pos in group {
             offsets.push(Inner::<E, A>::items_to_bytes(pos - first_position)?);
         }
-        Ok((blob, offsets))
+        Ok(blob)
     }
 
     /// Shared body of [`super::Contiguous::read_many`] and the variable journal's offsets
@@ -1869,7 +1879,8 @@ impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
             super::position_to_blob(*a, items_per_blob)
                 == super::position_to_blob(*b, items_per_blob)
         }) {
-            let (blob_num, blob_offsets) = self.locate_group(group)?;
+            let mut blob_offsets = Vec::with_capacity(group.len());
+            let blob_num = self.locate_group(group, &mut blob_offsets)?;
             let blob = self
                 .blobs
                 .get(blob_num)
@@ -1956,6 +1967,7 @@ impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
             scratch.resize(need, 0);
         }
         let buf = &mut scratch[..need];
+        let mut blob_offsets = Vec::with_capacity(valid.len());
         let mut hits = 0u64;
         let mut group_base = start;
         for group in valid.chunk_by(|a, b| {
@@ -1964,7 +1976,7 @@ impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
         }) {
             let base = group_base;
             group_base += group.len();
-            let Ok((blob_num, blob_offsets)) = self.locate_group(group) else {
+            let Ok(blob_num) = self.locate_group(group, &mut blob_offsets) else {
                 continue;
             };
             let Some(blob) = self.blobs.get(blob_num) else {
@@ -2126,6 +2138,15 @@ impl<E: Context, A: CodecFixedShared> Mutable for Journal<E, A> {
 
     async fn destroy(self) -> Result<(), Error> {
         Self::destroy(self).await
+    }
+}
+
+#[commonware_macros::stability(ALPHA)]
+impl<E: Context, A: CodecFixedShared + 'static> super::Snapshottable for Journal<E, A> {
+    type Reader = Reader<'static, E, A>;
+
+    async fn snapshot(self) -> Result<(Self, Self::Reader), Error> {
+        Self::snapshot(self).await
     }
 }
 
@@ -4154,7 +4175,7 @@ mod tests {
             ] {
                 let mut state = FixedReplayState::<_, View> {
                     replay: source
-                        .replay_from(0, NZUsize!(256), ReadOptions::DONT_CACHE)
+                        .replay_range(0..u64::MAX, NZUsize!(256), ReadOptions::DONT_CACHE)
                         .unwrap(),
                     pos: 0,
                     end_pos: 16,
@@ -4321,6 +4342,74 @@ mod tests {
 
                 journal.destroy().await.unwrap();
             }
+        });
+    }
+
+    /// A replay of part of a journal reads the pages that hold that part and none after them,
+    /// however large its buffer.
+    #[test_traced]
+    fn test_fixed_journal_replay_reads_only_its_range() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            // Two blobs of 1,000 digests each, written and reopened so that the replay reads
+            // every page from storage.
+            let cfg = test_cfg(NZU64!(1000));
+            let mut journal = Journal::init(context.child("writer"), cfg.clone())
+                .await
+                .unwrap();
+            for i in 0..2000u64 {
+                (journal, _) = journal.append(&test_digest(i)).await.unwrap();
+            }
+            drop(journal.sync().await.unwrap());
+            let journal = Journal::<_, Digest>::init(context.child("reader"), cfg)
+                .await
+                .unwrap();
+
+            // The stored pages that hold items `[start, end)` of one blob. A blob's items end
+            // inside a page, which is held in memory and never read.
+            let page = PAGE_SIZE.get() as u64;
+            let physical_page = page + commonware_runtime::buffer::paged::CHECKSUM_SIZE;
+            let item = Digest::SIZE as u64;
+            let stored = 1000 * item / page;
+            let pages = |start: u64, end: u64| {
+                (end * item).div_ceil(page).min(stored) - start * item / page
+            };
+
+            // Ranges inside a blob, up to the end of a blob, and across two blobs.
+            for (range, expected) in [
+                (100..110u64, pages(100, 110)),
+                (990..1000, pages(990, 1000)),
+                (995..1010, pages(995, 1000) + pages(0, 10)),
+            ] {
+                let before = context.encode();
+                {
+                    let stream = journal
+                        .replay(range.clone(), NZUsize!(1 << 16), ReadOptions::DONT_CACHE)
+                        .await
+                        .unwrap();
+                    pin_mut!(stream);
+                    let mut next = range.start;
+                    while let Some(batch) = stream.next().await {
+                        let batch = batch.unwrap();
+                        assert_eq!(batch.start, next);
+                        for item in batch.items {
+                            assert_eq!(item, test_digest(next));
+                            next += 1;
+                        }
+                    }
+                    assert_eq!(next, range.end);
+                }
+                let after = context.encode();
+                let read =
+                    counter(&after, "storage_read_bytes") - counter(&before, "storage_read_bytes");
+                assert_eq!(
+                    read,
+                    expected * physical_page,
+                    "range {range:?} read {read} bytes"
+                );
+            }
+
+            journal.destroy().await.unwrap();
         });
     }
 

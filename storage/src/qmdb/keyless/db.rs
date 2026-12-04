@@ -109,7 +109,7 @@ where
         E: Spawner,
         C: authenticated::Backing<E> + 'static,
     {
-        // Keyless restores commit fields without replaying a keyed snapshot, so its logical floor
+        // Keyless restores commit fields without replaying a keyed index, so its logical floor
         // may precede the retained operation prefix.
         let pending = crate::qmdb::prepare_initialization::<F, E, C, H, S>(
             context.child("journal"),
@@ -121,7 +121,7 @@ where
         let inactivity_floor_loc = crate::qmdb::validate_initialization(&pending, false)
             .await?
             .unwrap_or(Location::new(0));
-        // With no snapshot to build, the Merkle replay is all of initialization's work.
+        // With no index to build, the Merkle replay is all of initialization's work.
         let (mut journal, ()) = pending
             .finish_with(cfg.init_concurrency, |_| async { Ok::<_, Error<F>>(()) })
             .await?;
@@ -468,5 +468,41 @@ where
 
     async fn serve(&self, request: crate::qmdb::sync::Request<F>) -> source::Result<Self> {
         self.journal.serve(request).await
+    }
+}
+
+#[commonware_macros::stability(ALPHA)]
+impl<F, E, V, C, H, S> Db<F, E, V, C, H, S>
+where
+    F: Family,
+    E: Context,
+    V: ValueEncoding,
+    C: crate::journal::contiguous::Snapshottable<Item = Operation<F, V>>,
+    H: Hasher,
+    S: Strategy,
+    Operation<F, V>: EncodeShared,
+{
+    /// Capture an owned immutable snapshot of the database's operations log, with bounds
+    /// frozen at capture. The snapshot includes applied-but-uncommitted operations.
+    ///
+    /// Capture behaves as
+    /// [`authenticated::Journal::snapshot`](crate::journal::authenticated::Journal::snapshot)
+    /// describes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the capture fails, which consumes the database.
+    pub async fn snapshot(
+        mut self,
+    ) -> Result<
+        (
+            Self,
+            crate::journal::authenticated::Snapshot<F, C::Reader, H, S>,
+        ),
+        Error<F>,
+    > {
+        let log;
+        (self.journal, log) = self.journal.snapshot().await?;
+        Ok((self, log))
     }
 }

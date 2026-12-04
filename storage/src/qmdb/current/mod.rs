@@ -212,7 +212,7 @@
 //! does not activate until `N = 11`. The pending window is `N` in `[8, 10]`.
 //!
 //! ```text
-//!   Snapshot at N = 10 (chunk 0 bit-complete; chunk 1 has 2 of 8 bits):
+//!   State at N = 10 (chunk 0 bit-complete; chunk 1 has 2 of 8 bits):
 //!
 //!     chunks (8 bits each)     chunk 0       chunk 1
 //!     ops index range          0..7          8..15
@@ -339,7 +339,6 @@ use crate::{
                 update::{Ordered as OrderedUpdate, Unordered as UnorderedUpdate},
             },
         },
-        bitmap::Shared,
         operation::Key,
         value::ValueEncoding,
     },
@@ -386,7 +385,7 @@ pub struct Config<T: Translator, J, S: Strategy> {
     pub translator: T,
 
     /// Maximum number of entries in the `(location -> key)` cache used during init to resolve
-    /// snapshot collisions without re-reading the log; `None` disables it.
+    /// index collisions without re-reading the log; `None` disables it.
     pub init_cache: Option<NonZeroUsize>,
 
     /// Size (in bytes) of the read buffer used to replay the log during init.
@@ -419,7 +418,7 @@ where
     K: Key,
     V: ValueEncoding,
     C: authenticated::Backing<E, Item = Operation<F, UnorderedUpdate<K, V>>> + 'static,
-    I: IndexFactory<Value = Location<F>> + crate::qmdb::SnapshotBuild<F>,
+    I: IndexFactory<Value = Location<F>> + crate::qmdb::IndexBuild<F>,
     H: Hasher,
     S: Strategy,
     Operation<F, UnorderedUpdate<K, V>>: Codec,
@@ -447,7 +446,7 @@ where
     K: Key,
     V: ValueEncoding,
     C: authenticated::Backing<E, Item = Operation<F, OrderedUpdate<K, V>>> + 'static,
-    I: IndexFactory<Value = Location<F>> + OrderedIndex + crate::qmdb::SnapshotBuild<F>,
+    I: IndexFactory<Value = Location<F>> + OrderedIndex + crate::qmdb::IndexBuild<F>,
     H: Hasher,
     S: Strategy,
     Operation<F, OrderedUpdate<K, V>>: Codec,
@@ -480,7 +479,7 @@ where
     E: Context + Spawner,
     U: Update,
     H: Hasher,
-    I: IndexFactory<Value = Location<F>> + crate::qmdb::SnapshotBuild<F>,
+    I: IndexFactory<Value = Location<F>> + crate::qmdb::IndexBuild<F>,
     J: authenticated::Backing<E, Item = Operation<F, U>> + 'static,
     S: Strategy,
     Operation<F, U>: Codec,
@@ -500,11 +499,10 @@ where
     }
 
     let strategy = cfg.merkle.strategy.clone();
-    let metadata_partition = cfg.grafted_metadata_partition.clone();
 
     // Load bitmap metadata (pruned_chunks + pinned nodes for the grafted tree).
     let (mut metadata, mut pruned_chunks, mut pinned_nodes) =
-        db::init_metadata(context.child("metadata"), &metadata_partition).await?;
+        db::init_metadata(context.child("metadata"), &cfg.grafted_metadata_partition).await?;
 
     // An interrupted destroy can leave pruning metadata from the old database beside a log reset
     // to position zero. Normal pruning never produces that combination.
@@ -519,12 +517,11 @@ where
     // Pre-build the activity-status bitmap with the known pruned-chunk count from grafted metadata.
     let bitmap = BitMap::<N>::new_with_pruned_chunks(pruned_chunks)
         .map_err(|_| Error::<F>::DataCorrupted("pruned chunks overflow"))?;
-    let bitmap = Arc::new(Shared::<N>::new(bitmap));
 
     // The persisted bitmap boundary and delayed-pair absorption threshold constrain which retained
     // commit can be reconstructed. The underlying `any` database takes sole ownership of the
     // bitmap, validates both constraints before publishing the selected journal prefix, then
-    // populates the bitmap during snapshot rebuild.
+    // populates the bitmap during index rebuild.
     let any = any::init_with_bitmap(
         context.child("any"),
         cfg.into(),
@@ -537,7 +534,7 @@ where
     // Rebuild the grafted tree, graft roots, and ops root witness from the persisted pins and
     // selected operation tree.
     let (grafted_tree, graft_roots, ops_root_witness) = db::rebuild_grafted_tree::<F, H, S, N>(
-        any.bitmap.as_ref(),
+        &any.bitmap,
         &pinned_nodes,
         &any.log,
         any.inactivity_floor_loc,
@@ -607,6 +604,7 @@ pub mod tests {
                 traits::{BatchableDb, DbAny, MerkleizedBatch as _, UnmerkleizedBatch as _},
             },
             chain::Bounds,
+            current::batch::BitmapView,
             floor::{Bounded, Hold},
             store::tests::{TestKey, TestValue},
             value::{FixedEncoding, ValueEncoding, VariableEncoding},
@@ -646,7 +644,7 @@ pub mod tests {
     ///
     /// The staged path (`stage` + `Staged::merkleize`) must produce a root byte-identical to an
     /// explicit `get_many` + `write` + `merkleize` over the current layer, across updates, deletes
-    /// (which, for the ordered kind, rewrite predecessors via a snapshot-bucket scan), unstaged
+    /// (which, for the ordered kind, rewrite predecessors via an index-bucket scan), unstaged
     /// writes, duplicate read slots, missing keys, and prefix-then-suffix expansion, rooted at the
     /// DB (D=0) and through one or two unapplied ancestors (D=1/D=2). This guards the current-layer
     /// threading of `bitmap_parent`/`grafted_parent`, global slot assignment across `expand`, and
@@ -945,12 +943,12 @@ pub mod tests {
         variable_config_full(partition_prefix, NZUsize!(1))
     }
 
-    /// Commit a set of writes as a single batch.
+    /// Apply a set of writes as a single batch, without committing it.
     ///
-    /// Returns a boxed future so the merkleize/apply/commit chain does not inflate the futures
-    /// (and poll frames) of every test composing commits, which overflow the stack on platforms
-    /// with small defaults.
-    fn commit_writes<'a, F: merkle::Graftable, C: DbAny<Family = F> + 'a>(
+    /// Returns a boxed future so the merkleize/apply chain does not inflate the futures (and poll
+    /// frames) of every test composing batches, which overflow the stack on platforms with small
+    /// defaults.
+    fn apply_writes<'a, F: merkle::Graftable, C: DbAny<Family = F> + 'a>(
         db: C,
         writes: impl IntoIterator<Item = (C::Key, Option<C::Value>)> + 'a,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<C, Error<F>>> + 'a>> {
@@ -960,17 +958,22 @@ pub mod tests {
                 batch = batch.write(k, v);
             }
             let merkleized = batch.merkleize(&db).await?;
-            let db = db.apply_batch(merkleized).await?;
-            db.commit().await
+            db.apply_batch(merkleized).await
         })
     }
 
-    /// Apply random operations to the given db, committing them (randomly and at the end) only if
-    /// `commit_changes` is true. Returns the db; callers should commit if needed.
+    /// Commit a set of writes as a single batch.
+    fn commit_writes<'a, F: merkle::Graftable, C: DbAny<Family = F> + 'a>(
+        db: C,
+        writes: impl IntoIterator<Item = (C::Key, Option<C::Value>)> + 'a,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<C, Error<F>>> + 'a>> {
+        Box::pin(async move { apply_writes(db, writes).await?.commit().await })
+    }
+
+    /// Apply random operations to the database, committing periodically and at the end.
     #[boxed]
     pub async fn apply_random_ops<F, C>(
         num_elements: u64,
-        commit_changes: bool,
         rng_seed: u64,
         mut db: C,
     ) -> Result<C, Error<F>>
@@ -992,9 +995,7 @@ pub mod tests {
                 (k, Some(v))
             })
             .collect();
-        if commit_changes {
-            db = commit_writes(db, writes).await?;
-        }
+        db = commit_writes(db, writes).await?;
 
         // Randomly update / delete them. We use a delete frequency that is 1/7th of the update
         // frequency. Accumulate writes and commit periodically.
@@ -1007,21 +1008,20 @@ pub mod tests {
             }
             let v = TestValue::from_seed(rng.next_u64());
             pending.push((rand_key, Some(v)));
-            if commit_changes && rng.next_u32().is_multiple_of(20) {
+            if rng.next_u32().is_multiple_of(20) {
                 db = commit_writes(db, pending.drain(..)).await?;
             }
         }
-        if commit_changes {
-            db = commit_writes(db, pending).await?;
-        }
-        Ok(db)
+        commit_writes(db, pending).await
     }
 
-    /// Build a random database, close and reopen it, and return the auditor state.
+    /// Build a random history over `num_keys` keys, sync and reopen the database,
+    /// verify its root, and return the runtime auditor state.
     #[boxed]
     async fn build_random_close_reopen_round<M, C, F, Fut>(
         mut context: Context,
         mut open_db: F,
+        num_keys: u64,
     ) -> String
     where
         M: merkle::Graftable + 'static,
@@ -1031,12 +1031,10 @@ pub mod tests {
         F: FnMut(Context, String) -> Fut,
         Fut: Future<Output = C>,
     {
-        const ELEMENTS: u64 = 1000;
-
         let partition = "build-random".to_string();
         let rng_seed = context.next_u64();
         let db: C = open_db(context.child("first"), partition.clone()).await;
-        let db = apply_random_ops::<M, C>(ELEMENTS, true, rng_seed, db)
+        let db = apply_random_ops::<M, C>(num_keys, rng_seed, db)
             .await
             .unwrap();
         let merkleized = db.new_batch().merkleize(&db).await.unwrap();
@@ -1055,12 +1053,17 @@ pub mod tests {
         context.auditor().state()
     }
 
-    /// Run `test_build_random_close_reopen` against a database factory.
+    /// Build the same random history over `num_keys` keys twice, checking each time that the root
+    /// survives a reopen, and require both runs to leave the same runtime audit hash. The second
+    /// run uses a fresh default runner, so `context` must come from one too.
     ///
     /// The factory should return a database when given a context and partition name.
     /// The factory will be called multiple times to test reopening.
-    pub async fn test_build_random_close_reopen<M, C, F, Fut>(context: Context, open_db: F)
-    where
+    pub async fn test_build_random_close_reopen<M, C, F, Fut>(
+        context: Context,
+        open_db: F,
+        num_keys: u64,
+    ) where
         M: merkle::Graftable,
         C: DbAny<Family = M> + 'static,
         C::Key: TestKey,
@@ -1070,12 +1073,14 @@ pub mod tests {
     {
         // Run on the provided runner.
         let state1 =
-            build_random_close_reopen_round::<M, C, F, Fut>(context, open_db.clone()).await;
+            build_random_close_reopen_round::<M, C, F, Fut>(context, open_db.clone(), num_keys)
+                .await;
 
         // Run again on a fresh runner to verify determinism.
         let executor = deterministic::Runner::default();
-        let state2 = executor
-            .start(|context| build_random_close_reopen_round::<M, C, F, Fut>(context, open_db));
+        let state2 = executor.start(|context| {
+            build_random_close_reopen_round::<M, C, F, Fut>(context, open_db, num_keys)
+        });
 
         assert_eq!(state1, state2);
     }
@@ -1121,12 +1126,13 @@ pub mod tests {
         db.destroy().await.unwrap();
     }
 
-    /// Run `test_simulate_write_failures` against a database factory.
-    ///
-    /// This test builds a random database and simulates recovery from different types of
-    /// failure scenarios.
-    pub async fn test_simulate_write_failures<M, C, F, Fut>(mut context: Context, mut open_db: F)
-    where
+    /// Reopen a pruned database after applying a batch without committing it, then after committing
+    /// a batch without syncing Current's bitmap metadata.
+    pub async fn test_simulate_write_failures<M, C, F, Fut>(
+        mut context: Context,
+        mut open_db: F,
+        num_keys: u64,
+    ) where
         M: merkle::Graftable,
         C: DbAny<Family = M> + 'static,
         C::Key: TestKey,
@@ -1134,72 +1140,95 @@ pub mod tests {
         F: FnMut(Context, String) -> Fut + Clone,
         Fut: Future<Output = C>,
     {
-        const ELEMENTS: u64 = 1000;
-
         let partition = "build-random-fail-commit".to_string();
         let rng_seed = context.next_u64();
         let db: C = Box::pin(open_db(context.child("first"), partition.clone())).await;
-        let db = apply_random_ops::<M, C>(ELEMENTS, true, rng_seed, db)
+        let db = apply_random_ops::<M, C>(num_keys, rng_seed, db)
             .await
             .unwrap();
-        let db = commit_writes(db, []).await.unwrap();
+
+        // Use a key outside the random histories so its value is known at both reopens.
+        let key = <C::Key as TestKey>::from_seed(num_keys);
+        let value = C::Value::from_seed(0);
+        let db = commit_writes(db, [(key, Some(value.clone()))])
+            .await
+            .unwrap();
         let committed_root = db.root();
-        let committed_op_count = db.bounds().end;
+        let committed_bounds = db.bounds();
         let boundary = db.sync_boundary();
         let db = db.prune(boundary).await.unwrap();
+        assert!(
+            db.bounds().start > committed_bounds.start,
+            "fixture must prune operation history"
+        );
 
-        // Perform more random operations without committing any of them.
-        let db = apply_random_ops::<M, C>(ELEMENTS, false, rng_seed + 1, db)
-            .await
-            .unwrap();
-
-        // SCENARIO #1: Simulate a crash that happens before any writes. Upon reopening, the
-        // state of the DB should be as of the last commit.
+        // Apply, but don't commit, a batch that deletes `key` and rewrites every history key. The
+        // log then holds however much of the batch storage took before the drop, so the reopen
+        // must recover the whole batch or none of it.
+        let rewrite: WriteVec<C> = core::iter::once((key, None))
+            .chain((0..num_keys).map(|i| (TestKey::from_seed(i), Some(TestValue::from_seed(i)))))
+            .collect();
+        let db = apply_writes(db, rewrite.clone()).await.unwrap();
+        let applied_root = db.root();
+        let applied_end = db.bounds().end;
         drop(db);
         let db: C = Box::pin(open_db(
             context.child("scenario").with_attribute("index", 1),
             partition.clone(),
         ))
         .await;
-        assert_eq!(db.root(), committed_root);
-        assert_eq!(db.bounds().end, committed_op_count);
+        let recovered_batch = db.root() == applied_root;
+        if recovered_batch {
+            assert_eq!(db.bounds().end, applied_end);
+            assert_eq!(db.get(&key).await.unwrap(), None);
+        } else {
+            assert_eq!(db.root(), committed_root);
+            assert_eq!(db.bounds().end, committed_bounds.end);
+            assert_eq!(db.get(&key).await.unwrap(), Some(value.clone()));
+        }
 
-        // Re-apply the exact same operations, this time committed.
-        let db = apply_random_ops::<M, C>(ELEMENTS, true, rng_seed + 1, db)
+        // Commit the second history and the deletion. Drop before sync or prune so the journal
+        // is durable but Current must recover using the older bitmap metadata.
+        let db = apply_random_ops::<M, C>(num_keys, rng_seed + 1, db)
             .await
             .unwrap();
-
-        // SCENARIO #2: Simulate a crash that happens after the any db has been committed, but
-        // before sync/prune is called. We do this by dropping the db without calling
-        // sync or prune.
+        let db = commit_writes(db, [(key, None)]).await.unwrap();
         let committed_op_count = db.bounds().end;
         drop(db);
-
-        // We should be able to recover, so the root should differ from the previous commit, and
-        // the op count should be greater than before.
         let db: C = Box::pin(open_db(
             context.child("scenario").with_attribute("index", 2),
-            partition.clone(),
+            partition,
         ))
         .await;
-        let scenario_2_root = db.root();
+        assert_eq!(db.bounds().end, committed_op_count);
+        assert_eq!(db.get(&key).await.unwrap(), None);
+        let recovered = db;
 
-        // To confirm the second committed hash is correct we'll re-build the DB in a new
-        // partition, but without any failures. They should have the exact same state.
+        // An uninterrupted database with the same commits must have the same root and op count.
+        // It commits the rewrite only if the first reopen recovered it.
         let fresh_partition = "build-random-fail-commit-fresh".to_string();
-        let db: C = Box::pin(open_db(context.child("fresh"), fresh_partition.clone())).await;
-        let db = apply_random_ops::<M, C>(ELEMENTS, true, rng_seed, db)
+        let db: C = Box::pin(open_db(context.child("fresh"), fresh_partition)).await;
+        let db = apply_random_ops::<M, C>(num_keys, rng_seed, db)
             .await
             .unwrap();
-        let db = commit_writes(db, []).await.unwrap();
-        let db = apply_random_ops::<M, C>(ELEMENTS, true, rng_seed + 1, db)
+        let mut db = commit_writes(db, [(key, Some(value))]).await.unwrap();
+        if recovered_batch {
+            db = commit_writes(db, rewrite).await.unwrap();
+        }
+        let db = apply_random_ops::<M, C>(num_keys, rng_seed + 1, db)
             .await
             .unwrap();
+        let db = commit_writes(db, [(key, None)]).await.unwrap();
         let boundary = db.sync_boundary();
         let db = db.prune(boundary).await.unwrap();
-        // State from scenario #2 should match that of a successful commit.
         assert_eq!(db.bounds().end, committed_op_count);
-        assert_eq!(db.root(), scenario_2_root);
+        assert_eq!(db.root(), recovered.root());
+
+        // Check each key because the root does not cover the in-memory key index.
+        for i in 0..=num_keys {
+            let k = <C::Key as TestKey>::from_seed(i);
+            assert_eq!(recovered.get(&k).await.unwrap(), db.get(&k).await.unwrap());
+        }
 
         db.destroy().await.unwrap();
     }
@@ -1276,80 +1305,6 @@ pub mod tests {
 
         db_no_pruning.destroy().await.unwrap();
         db_pruning.destroy().await.unwrap();
-    }
-
-    /// Run `test_sync_persists_bitmap_pruning_boundary` against a database factory.
-    ///
-    /// This test verifies that calling `sync()` persists the bitmap pruning boundary that was
-    /// set during `commit()`. If `sync()` didn't call `write_pruned`, the
-    /// `pruned_bits()` count would be 0 after reopen instead of the expected value.
-    pub async fn test_sync_persists_bitmap_pruning_boundary<M, C, F, Fut>(
-        mut context: Context,
-        mut open_db: F,
-    ) where
-        M: merkle::Graftable,
-        C: DbAny<Family = M> + BitmapPrunedBits + 'static,
-        C::Key: TestKey,
-        C::Value: TestValue,
-        F: FnMut(Context, String) -> Fut + Clone,
-        Fut: Future<Output = C>,
-    {
-        const ELEMENTS: u64 = 500;
-
-        let mut open_db_clone = open_db.clone();
-        let partition = "sync-bitmap-pruning".to_string();
-        let rng_seed = context.next_u64();
-        let db: C = Box::pin(open_db_clone(context.child("first"), partition.clone())).await;
-
-        // Apply random operations with commits to advance the inactivity floor.
-        let db = apply_random_ops::<M, C>(ELEMENTS, true, rng_seed, db)
-            .await
-            .unwrap();
-        let merkleized = db.new_batch().merkleize(&db).await.unwrap();
-        let db = db.apply_batch(merkleized).await.unwrap();
-
-        // Prune to flatten bitmap layers and advance pruned_chunks.
-        let boundary = db.sync_boundary();
-        let db = db.prune(boundary).await.unwrap();
-
-        let pruned_bits_before = db.pruned_bits();
-        warn!(
-            "pruned_bits_before={}, inactivity_floor={}, op_count={}",
-            pruned_bits_before,
-            *db.inactivity_floor(),
-            *db.bounds().end
-        );
-
-        // Verify we actually have some pruning (otherwise the test is meaningless).
-        assert!(
-            pruned_bits_before > 0,
-            "Expected bitmap to have pruned bits after prune()"
-        );
-
-        // Call sync() to persist the bitmap pruning boundary.
-        let db = db.sync().await.unwrap();
-
-        // Record the root before dropping.
-        let root_before = db.root();
-        drop(db);
-
-        // Reopen the database.
-        let db: C = Box::pin(open_db(context.child("second"), partition)).await;
-
-        // The pruned bits count should match. If sync() didn't persist the bitmap pruned
-        // state, this would be 0.
-        let pruned_bits_after = db.pruned_bits();
-        warn!("pruned_bits_after={}", pruned_bits_after);
-
-        assert_eq!(
-            pruned_bits_after, pruned_bits_before,
-            "Bitmap pruned bits mismatch after reopen - sync() may not have called write_pruned()"
-        );
-
-        // Also verify the root matches.
-        assert_eq!(db.root(), root_before);
-
-        db.destroy().await.unwrap();
     }
 
     /// Run `test_current_db_build_big` against a database factory.
@@ -1720,8 +1675,8 @@ pub mod tests {
             let observed_f = Observed::capture(&db);
             observed_f.assert_bits(&expected_f, &format!("{label} after F"));
 
-            // Sync, drop, and reopen. The root and bits survive, and every value matches the
-            // reference.
+            // Sync, drop, and reopen. The root, activity bits, and pruning boundary survive,
+            // and every value matches the reference.
             db.sync().await.unwrap();
             let db: C = Box::pin(open_db(
                 context.child("reopen").with_attribute("index", schedule),
@@ -1732,6 +1687,10 @@ pub mod tests {
             assert_eq!(
                 reopened.root, observed_f.root,
                 "{label}: root diverged on reopen",
+            );
+            assert_eq!(
+                reopened.pruned, observed_f.pruned,
+                "{label}: bitmap pruning boundary changed on reopen",
             );
             reopened.assert_bits(&observed_f, &format!("{label} on reopen"));
             for (key, value) in keys.iter().zip(&values) {
@@ -2164,90 +2123,76 @@ pub mod tests {
         };
     }
 
+    // Ordered variants. The last field sets the history size in keys for both the write-recovery
+    // and close/reopen determinism tests.
+    // The four long histories across both lists cover every
+    // ordered/unordered and fixed/variable combination, both Merkle families, and all index layouts.
+    macro_rules! with_ordered_variants {
+        ($cb:ident!($($args:tt)*)) => {
+            $cb!($($args)*, of, OrderedFixedDb, fixed_config, 1000);
+            $cb!($($args)*, ov, OrderedVariableDb, variable_config, 128);
+            $cb!($($args)*, ofp1, OrderedFixedP1Db, fixed_config_partitioned, 128);
+            $cb!($($args)*, ovp1, OrderedVariableP1Db, variable_config_partitioned, 128);
+            $cb!($($args)*, ofp2, OrderedFixedP2Db, fixed_config_partitioned, 128);
+            $cb!($($args)*, ovp2, OrderedVariableP2Db, variable_config_partitioned, 128);
+            $cb!($($args)*, of_mmb, OrderedFixedMmbDb, fixed_config, 128);
+            $cb!($($args)*, ov_mmb, OrderedVariableMmbDb, variable_config, 128);
+            $cb!($($args)*, ofp1_mmb, OrderedFixedMmbP1Db, fixed_config_partitioned, 128);
+            $cb!($($args)*, ovp1_mmb, OrderedVariableMmbP1Db, variable_config_partitioned, 128);
+            $cb!($($args)*, ofp2_mmb, OrderedFixedMmbP2Db, fixed_config_partitioned, 128);
+            $cb!($($args)*, ovp2_mmb, OrderedVariableMmbP2Db, variable_config_partitioned, 1000);
+        };
+    }
+
+    // Unordered variants, with the same history size field.
+    macro_rules! with_unordered_variants {
+        ($cb:ident!($($args:tt)*)) => {
+            $cb!($($args)*, uf, UnorderedFixedDb, fixed_config, 128);
+            $cb!($($args)*, uv, UnorderedVariableDb, variable_config, 128);
+            $cb!($($args)*, ufp1, UnorderedFixedP1Db, fixed_config_partitioned, 128);
+            $cb!($($args)*, uvp1, UnorderedVariableP1Db, variable_config_partitioned, 1000);
+            $cb!($($args)*, ufp2, UnorderedFixedP2Db, fixed_config_partitioned, 128);
+            $cb!($($args)*, uvp2, UnorderedVariableP2Db, variable_config_partitioned, 128);
+            $cb!($($args)*, uf_mmb, UnorderedFixedMmbDb, fixed_config, 1000);
+            $cb!($($args)*, uv_mmb, UnorderedVariableMmbDb, variable_config, 128);
+            $cb!($($args)*, ufp1_mmb, UnorderedFixedMmbP1Db, fixed_config_partitioned, 128);
+            $cb!($($args)*, uvp1_mmb, UnorderedVariableMmbP1Db, variable_config_partitioned, 128);
+            $cb!($($args)*, ufp2_mmb, UnorderedFixedMmbP2Db, fixed_config_partitioned, 128);
+            $cb!($($args)*, uvp2_mmb, UnorderedVariableMmbP2Db, variable_config_partitioned, 128);
+        };
+    }
+
     // Defines all variants across both supported Merkle families.
     macro_rules! with_all_variants {
         ($cb:ident!($($args:tt)*)) => {
-            $cb!($($args)*, of, OrderedFixedDb, fixed_config);
-            $cb!($($args)*, ov, OrderedVariableDb, variable_config);
-            $cb!($($args)*, uf, UnorderedFixedDb, fixed_config);
-            $cb!($($args)*, uv, UnorderedVariableDb, variable_config);
-            $cb!($($args)*, ofp1, OrderedFixedP1Db, fixed_config_partitioned);
-            $cb!($($args)*, ovp1, OrderedVariableP1Db, variable_config_partitioned);
-            $cb!($($args)*, ufp1, UnorderedFixedP1Db, fixed_config_partitioned);
-            $cb!($($args)*, uvp1, UnorderedVariableP1Db, variable_config_partitioned);
-            $cb!($($args)*, ofp2, OrderedFixedP2Db, fixed_config_partitioned);
-            $cb!($($args)*, ovp2, OrderedVariableP2Db, variable_config_partitioned);
-            $cb!($($args)*, ufp2, UnorderedFixedP2Db, fixed_config_partitioned);
-            $cb!($($args)*, uvp2, UnorderedVariableP2Db, variable_config_partitioned);
-            $cb!($($args)*, of_mmb, OrderedFixedMmbDb, fixed_config);
-            $cb!($($args)*, ov_mmb, OrderedVariableMmbDb, variable_config);
-            $cb!($($args)*, uf_mmb, UnorderedFixedMmbDb, fixed_config);
-            $cb!($($args)*, uv_mmb, UnorderedVariableMmbDb, variable_config);
-            $cb!($($args)*, ofp1_mmb, OrderedFixedMmbP1Db, fixed_config_partitioned);
-            $cb!($($args)*, ovp1_mmb, OrderedVariableMmbP1Db, variable_config_partitioned);
-            $cb!($($args)*, ufp1_mmb, UnorderedFixedMmbP1Db, fixed_config_partitioned);
-            $cb!($($args)*, uvp1_mmb, UnorderedVariableMmbP1Db, variable_config_partitioned);
-            $cb!($($args)*, ofp2_mmb, OrderedFixedMmbP2Db, fixed_config_partitioned);
-            $cb!($($args)*, ovp2_mmb, OrderedVariableMmbP2Db, variable_config_partitioned);
-            $cb!($($args)*, ufp2_mmb, UnorderedFixedMmbP2Db, fixed_config_partitioned);
-            $cb!($($args)*, uvp2_mmb, UnorderedVariableMmbP2Db, variable_config_partitioned);
+            with_ordered_variants!($cb!($($args)*));
+            with_unordered_variants!($cb!($($args)*));
         };
     }
 
-    // Defines 6 ordered variants.
-    macro_rules! with_ordered_variants {
-        ($cb:ident!($($args:tt)*)) => {
-            $cb!($($args)*, of, OrderedFixedDb, fixed_config);
-            $cb!($($args)*, ov, OrderedVariableDb, variable_config);
-            $cb!($($args)*, ofp1, OrderedFixedP1Db, fixed_config_partitioned);
-            $cb!($($args)*, ovp1, OrderedVariableP1Db, variable_config_partitioned);
-            $cb!($($args)*, ofp2, OrderedFixedP2Db, fixed_config_partitioned);
-            $cb!($($args)*, ovp2, OrderedVariableP2Db, variable_config_partitioned);
-            $cb!($($args)*, of_mmb, OrderedFixedMmbDb, fixed_config);
-            $cb!($($args)*, ov_mmb, OrderedVariableMmbDb, variable_config);
-            $cb!($($args)*, ofp1_mmb, OrderedFixedMmbP1Db, fixed_config_partitioned);
-            $cb!($($args)*, ovp1_mmb, OrderedVariableMmbP1Db, variable_config_partitioned);
-            $cb!($($args)*, ofp2_mmb, OrderedFixedMmbP2Db, fixed_config_partitioned);
-            $cb!($($args)*, ovp2_mmb, OrderedVariableMmbP2Db, variable_config_partitioned);
-        };
-    }
-
-    // Defines 6 unordered variants.
-    macro_rules! with_unordered_variants {
-        ($cb:ident!($($args:tt)*)) => {
-            $cb!($($args)*, uf, UnorderedFixedDb, fixed_config);
-            $cb!($($args)*, uv, UnorderedVariableDb, variable_config);
-            $cb!($($args)*, ufp1, UnorderedFixedP1Db, fixed_config_partitioned);
-            $cb!($($args)*, uvp1, UnorderedVariableP1Db, variable_config_partitioned);
-            $cb!($($args)*, ufp2, UnorderedFixedP2Db, fixed_config_partitioned);
-            $cb!($($args)*, uvp2, UnorderedVariableP2Db, variable_config_partitioned);
-            $cb!($($args)*, uf_mmb, UnorderedFixedMmbDb, fixed_config);
-            $cb!($($args)*, uv_mmb, UnorderedVariableMmbDb, variable_config);
-            $cb!($($args)*, ufp1_mmb, UnorderedFixedMmbP1Db, fixed_config_partitioned);
-            $cb!($($args)*, uvp1_mmb, UnorderedVariableMmbP1Db, variable_config_partitioned);
-            $cb!($($args)*, ufp2_mmb, UnorderedFixedMmbP2Db, fixed_config_partitioned);
-            $cb!($($args)*, uvp2_mmb, UnorderedVariableMmbP2Db, variable_config_partitioned);
-        };
-    }
-
-    // Emit one `#[test_group("slow")] #[test_traced]` test per variant.
-    // The fn name is `<f>_<variant_label>`, the body runs the async test
-    // function `f` on a fresh runner, passing it the `Context` and a DB opener
-    // for the variant.
-    macro_rules! test_for_variant {
-        ($f:ident, $traced:literal, $label:ident, $db:ty, $cfg:ident) => {
+    // Emit one slow test per variant. Each gets a fresh runner and database opener.
+    // Pass the optional key count to the test and include it in its name.
+    macro_rules! run_variant {
+        ($f:ident, $traced:literal, $label:ident, $db:ty, $cfg:ident $(, $keys:literal)?) => {
             paste::paste! {
                 #[test_group("slow")]
                 #[test_traced($traced)]
-                fn [<$f _ $label>]() {
+                fn [<$f _ $label $(_ $keys _keys)?>]() {
                     let executor = deterministic::Runner::default();
                     executor.start(|context| async move {
                         // Box the future to prevent stack overflow when
                         // monomorphized across DB variants.
-                        Box::pin($f(context, open_db_fn!($db, $cfg))).await
+                        Box::pin($f(context, open_db_fn!($db, $cfg) $(, $keys)?)).await
                     });
                 }
             }
+        };
+    }
+
+    // Other tests choose their own workload.
+    macro_rules! test_for_variant {
+        ($f:ident, $traced:literal, $label:ident, $db:ty, $cfg:ident, $_history_keys:literal) => {
+            run_variant!($f, $traced, $label, $db, $cfg);
         };
     }
 
@@ -2297,10 +2242,9 @@ pub mod tests {
         test_current_db_build_big::<M, C, F, Fut>(context, open_db).await;
     }
 
-    test_for_all_variants!(test_build_random_close_reopen, "WARN");
-    test_for_all_variants!(test_simulate_write_failures, "WARN");
+    with_all_variants!(run_variant!(test_build_random_close_reopen, "WARN"));
+    with_all_variants!(run_variant!(test_simulate_write_failures, "WARN"));
     test_for_all_variants!(test_different_pruning_delays_same_root, "WARN");
-    test_for_all_variants!(test_sync_persists_bitmap_pruning_boundary, "WARN");
     test_for_all_variants!(test_commit_after_sync_recovery, "WARN");
     test_for_all_variants!(test_stale_batch_side_effect_free, "WARN");
     test_for_all_variants!(test_chained_schedules_match_sequential, "WARN");
@@ -2367,100 +2311,232 @@ pub mod tests {
         });
     }
 
-    #[test_traced]
-    fn test_current_unordered_merkleize_rejects_foreign_instance() {
+    fn current_unordered_merkleize_uses_supplied_bitmap<F: merkle::Graftable>() {
+        type TestDb<F> =
+            unordered::fixed::Db<F, Context, Digest, Digest, Sha256, OneCap, 32, Sequential>;
         deterministic::Runner::default().start(|context| async move {
-            // Independent instances begin with the same committed state.
-            let db_a = UnorderedFixedDb::init(
+            let config_b = fixed_config::<OneCap>("supplied-bitmap-unordered-b");
+            let db_a = TestDb::<F>::init(
                 context.child("a"),
-                fixed_config::<OneCap>("foreign-instance-unordered-a"),
+                fixed_config::<OneCap>("supplied-bitmap-unordered-a"),
                 None,
             )
             .await
             .unwrap();
-            let db_b = UnorderedFixedDb::init(
-                context.child("b"),
-                fixed_config::<OneCap>("foreign-instance-unordered-b"),
-                None,
-            )
-            .await
-            .unwrap();
+            let db_b = TestDb::<F>::init(context.child("b"), config_b.clone(), None)
+                .await
+                .unwrap();
+
+            // Identical committed states span complete and partial bitmap chunks.
+            let mut seed_a = db_a.new_batch();
+            let mut seed_b = db_b.new_batch();
+            for i in 0..300 {
+                seed_a = seed_a.write(key(i), Some(val(i)));
+                seed_b = seed_b.write(key(i), Some(val(i)));
+            }
+            let seed_a = seed_a.merkleize(&db_a).await.unwrap();
+            let seed_b = seed_b.merkleize(&db_b).await.unwrap();
+            let db_a = db_a.apply_batch(seed_a).await.unwrap();
+            let db_b = db_b.apply_batch(seed_b).await.unwrap();
             assert_eq!(db_a.root(), db_b.root());
+            assert_eq!(db_a.ops_root(), db_b.ops_root());
 
-            // The unmerkleized and staged batches retain A's bitmap.
-            let pending = db_a.new_batch().write(key(2), Some(val(2)));
-            let staged_keys = [key(2)];
-            let (staged, _) = db_a.new_batch().stage(&staged_keys, &db_a).await.unwrap();
-
-            // Applying a sibling changes A's bitmap while B remains at the original commitment.
-            let sibling = db_a
+            // A merkleized parent carries a bitmap overlay and a grafted batch built on A's state.
+            let parent = db_a
                 .new_batch()
-                .write(key(1), Some(val(1)))
+                .write(key(3), Some(val(303)))
                 .merkleize(&db_a)
                 .await
                 .unwrap();
-            let _db_a = db_a.apply_batch(sibling).await.unwrap();
+            let child = parent.new_batch::<Sha256>().write(key(4), Some(val(304)));
+            let pending = db_a.new_batch().write(key(2), Some(val(302)));
+            let staged_keys = [key(2)];
+            let (staged, _) = db_a.new_batch().stage(&staged_keys, &db_a).await.unwrap();
 
-            // B matches the commitment the batches were created from, but is not their instance.
-            assert!(matches!(
-                pending.merkleize(&db_b).await,
-                Err(Error::StaleBatch)
-            ));
-            assert!(matches!(
-                staged
-                    .merkleize(vec![Slot::Put(val(3))], Vec::new(), &db_b)
-                    .await,
-                Err(Error::StaleBatch)
-            ));
+            // A advances on a sibling while B keeps the batches' original commitment.
+            let sibling = db_a
+                .new_batch()
+                .write(key(1), Some(val(301)))
+                .merkleize(&db_a)
+                .await
+                .unwrap();
+            let db_a = db_a.apply_batch(sibling).await.unwrap();
+            assert_ne!(db_a.root(), db_b.root());
+
+            // Each batch created on A merkleizes against B as if B had created it.
+            let expected = db_b
+                .new_batch()
+                .write(key(2), Some(val(302)))
+                .merkleize(&db_b)
+                .await
+                .unwrap();
+            let pending = pending.merkleize(&db_b).await.unwrap();
+            let staged = staged
+                .merkleize(vec![Slot::Put(val(302))], Vec::new(), &db_b)
+                .await
+                .unwrap();
+            for actual in [&pending, &staged] {
+                assert_eq!(actual.root(), expected.root());
+                assert_eq!(actual.ops_root(), expected.ops_root());
+            }
+            let parent_b = db_b
+                .new_batch()
+                .write(key(3), Some(val(303)))
+                .merkleize(&db_b)
+                .await
+                .unwrap();
+            assert_eq!(parent.root(), parent_b.root());
+            let expected = parent_b
+                .new_batch::<Sha256>()
+                .write(key(4), Some(val(304)))
+                .merkleize(&db_b)
+                .await
+                .unwrap();
+            let child = child.merkleize(&db_b).await.unwrap();
+            assert_eq!(child.root(), expected.root());
+            assert_eq!(child.ops_root(), expected.ops_root());
+
+            // Applying the child also applies its parent. Reopening recomputes the root from
+            // persisted operations and bitmap state.
+            let db_b = db_b.apply_batch(child).await.unwrap();
+            let db_b = db_b.commit().await.unwrap();
+            drop(db_b);
+            let reopened = TestDb::<F>::init(context.child("reopen"), config_b, None)
+                .await
+                .unwrap();
+            assert_eq!(reopened.root(), expected.root());
+            assert_eq!(reopened.ops_root(), expected.ops_root());
+            assert_eq!(reopened.get(&key(1)).await.unwrap(), Some(val(1)));
+            assert_eq!(reopened.get(&key(2)).await.unwrap(), Some(val(2)));
+            assert_eq!(reopened.get(&key(3)).await.unwrap(), Some(val(303)));
+            assert_eq!(reopened.get(&key(4)).await.unwrap(), Some(val(304)));
+            reopened.destroy().await.unwrap();
+            db_a.destroy().await.unwrap();
         });
     }
 
     #[test_traced]
-    fn test_current_ordered_merkleize_rejects_foreign_instance() {
+    fn test_current_unordered_merkleize_uses_supplied_bitmap_mmr() {
+        current_unordered_merkleize_uses_supplied_bitmap::<mmr::Family>();
+    }
+
+    #[test_traced]
+    fn test_current_unordered_merkleize_uses_supplied_bitmap_mmb() {
+        current_unordered_merkleize_uses_supplied_bitmap::<mmb::Family>();
+    }
+
+    fn current_ordered_merkleize_uses_supplied_bitmap<F: merkle::Graftable>() {
+        type TestDb<F> =
+            ordered::fixed::Db<F, Context, Digest, Digest, Sha256, OneCap, 32, Sequential>;
         deterministic::Runner::default().start(|context| async move {
-            // Independent instances begin with the same committed state.
-            let db_a = OrderedFixedDb::init(
+            let config_b = fixed_config::<OneCap>("supplied-bitmap-ordered-b");
+            let db_a = TestDb::<F>::init(
                 context.child("a"),
-                fixed_config::<OneCap>("foreign-instance-ordered-a"),
+                fixed_config::<OneCap>("supplied-bitmap-ordered-a"),
                 None,
             )
             .await
             .unwrap();
-            let db_b = OrderedFixedDb::init(
-                context.child("b"),
-                fixed_config::<OneCap>("foreign-instance-ordered-b"),
-                None,
-            )
-            .await
-            .unwrap();
+            let db_b = TestDb::<F>::init(context.child("b"), config_b.clone(), None)
+                .await
+                .unwrap();
+
+            // Identical committed states span complete and partial bitmap chunks.
+            let mut seed_a = db_a.new_batch();
+            let mut seed_b = db_b.new_batch();
+            for i in 0..300 {
+                seed_a = seed_a.write(key(i), Some(val(i)));
+                seed_b = seed_b.write(key(i), Some(val(i)));
+            }
+            let seed_a = seed_a.merkleize(&db_a).await.unwrap();
+            let seed_b = seed_b.merkleize(&db_b).await.unwrap();
+            let db_a = db_a.apply_batch(seed_a).await.unwrap();
+            let db_b = db_b.apply_batch(seed_b).await.unwrap();
             assert_eq!(db_a.root(), db_b.root());
+            assert_eq!(db_a.ops_root(), db_b.ops_root());
 
-            // The unmerkleized and staged batches retain A's bitmap.
-            let pending = db_a.new_batch().write(key(2), Some(val(2)));
-            let staged_keys = [key(2)];
-            let (staged, _) = db_a.new_batch().stage(&staged_keys, &db_a).await.unwrap();
-
-            // Applying a sibling changes A's bitmap while B remains at the original commitment.
-            let sibling = db_a
+            // A merkleized parent carries a bitmap overlay and a grafted batch built on A's state.
+            let parent = db_a
                 .new_batch()
-                .write(key(1), Some(val(1)))
+                .write(key(3), Some(val(303)))
                 .merkleize(&db_a)
                 .await
                 .unwrap();
-            let _db_a = db_a.apply_batch(sibling).await.unwrap();
+            let child = parent.new_batch::<Sha256>().write(key(4), Some(val(304)));
+            let pending = db_a.new_batch().write(key(2), Some(val(302)));
+            let staged_keys = [key(2)];
+            let (staged, _) = db_a.new_batch().stage(&staged_keys, &db_a).await.unwrap();
 
-            // B matches the commitment the batches were created from, but is not their instance.
-            assert!(matches!(
-                pending.merkleize(&db_b).await,
-                Err(Error::StaleBatch)
-            ));
-            assert!(matches!(
-                staged
-                    .merkleize(vec![Slot::Put(val(3))], Vec::new(), &db_b)
-                    .await,
-                Err(Error::StaleBatch)
-            ));
+            // A advances on a sibling while B keeps the batches' original commitment.
+            let sibling = db_a
+                .new_batch()
+                .write(key(1), Some(val(301)))
+                .merkleize(&db_a)
+                .await
+                .unwrap();
+            let db_a = db_a.apply_batch(sibling).await.unwrap();
+            assert_ne!(db_a.root(), db_b.root());
+
+            // Each batch created on A merkleizes against B as if B had created it.
+            let expected = db_b
+                .new_batch()
+                .write(key(2), Some(val(302)))
+                .merkleize(&db_b)
+                .await
+                .unwrap();
+            let pending = pending.merkleize(&db_b).await.unwrap();
+            let staged = staged
+                .merkleize(vec![Slot::Put(val(302))], Vec::new(), &db_b)
+                .await
+                .unwrap();
+            for actual in [&pending, &staged] {
+                assert_eq!(actual.root(), expected.root());
+                assert_eq!(actual.ops_root(), expected.ops_root());
+            }
+            let parent_b = db_b
+                .new_batch()
+                .write(key(3), Some(val(303)))
+                .merkleize(&db_b)
+                .await
+                .unwrap();
+            assert_eq!(parent.root(), parent_b.root());
+            let expected = parent_b
+                .new_batch::<Sha256>()
+                .write(key(4), Some(val(304)))
+                .merkleize(&db_b)
+                .await
+                .unwrap();
+            let child = child.merkleize(&db_b).await.unwrap();
+            assert_eq!(child.root(), expected.root());
+            assert_eq!(child.ops_root(), expected.ops_root());
+
+            // Applying the child also applies its parent. Reopening recomputes the root from
+            // persisted operations and bitmap state.
+            let db_b = db_b.apply_batch(child).await.unwrap();
+            let db_b = db_b.commit().await.unwrap();
+            drop(db_b);
+            let reopened = TestDb::<F>::init(context.child("reopen"), config_b, None)
+                .await
+                .unwrap();
+            assert_eq!(reopened.root(), expected.root());
+            assert_eq!(reopened.ops_root(), expected.ops_root());
+            assert_eq!(reopened.get(&key(1)).await.unwrap(), Some(val(1)));
+            assert_eq!(reopened.get(&key(2)).await.unwrap(), Some(val(2)));
+            assert_eq!(reopened.get(&key(3)).await.unwrap(), Some(val(303)));
+            assert_eq!(reopened.get(&key(4)).await.unwrap(), Some(val(304)));
+            reopened.destroy().await.unwrap();
+            db_a.destroy().await.unwrap();
         });
+    }
+
+    #[test_traced]
+    fn test_current_ordered_merkleize_uses_supplied_bitmap_mmr() {
+        current_ordered_merkleize_uses_supplied_bitmap::<mmr::Family>();
+    }
+
+    #[test_traced]
+    fn test_current_ordered_merkleize_uses_supplied_bitmap_mmb() {
+        current_ordered_merkleize_uses_supplied_bitmap::<mmb::Family>();
     }
 
     #[test_traced]
@@ -4196,7 +4272,7 @@ pub mod tests {
             // Seed four colliding committed keys, then update only key_a.
             // The specific 4 / 1 / 0 shape is a concrete counterexample:
             // key_b remains outside the parent diff and is still resolved
-            // through the committed snapshot in the child.
+            // through the committed index in the child.
             let mut initial = db.new_batch();
             for i in 0..4 {
                 initial = initial.write(colliding_digest(0xAA, i), Some(colliding_digest(0xBB, i)));
@@ -4207,7 +4283,7 @@ pub mod tests {
 
             // Update only key_a so the colliding sibling key_b remains outside
             // the parent diff and must still be resolved through the committed
-            // snapshot in the child.
+            // index in the child.
             let parent = db
                 .new_batch()
                 .write(key_a, Some(colliding_digest(0xCC, 1)))
@@ -4277,7 +4353,7 @@ pub mod tests {
 
             // Update only key_a so the colliding sibling key_b remains outside
             // the parent diff and must still be resolved through the committed
-            // snapshot in the child.
+            // index in the child.
             let parent = db
                 .new_batch()
                 .write(key_a, Some(colliding_digest(0xCC, 1)))
@@ -4494,19 +4570,19 @@ pub mod tests {
             let db = db.apply_batch(m).await.unwrap();
 
             // Get an owned batch at the DB's current state.
-            let snapshot = db.to_batch();
-            assert_eq!(snapshot.root(), db.root());
+            let view = db.to_batch();
+            assert_eq!(view.root(), db.root());
 
-            // Chain a child batch from `snapshot`.
-            let child = snapshot
+            // Chain a child batch from `view`.
+            let child = view
                 .new_batch::<Sha256>()
                 .write(key(1), Some(val(1)))
                 .merkleize(&db)
                 .await
                 .unwrap();
 
-            // The child's root should differ from `snapshot`'s.
-            assert_ne!(child.root(), snapshot.root());
+            // The child's root should differ from `view`'s.
+            assert_ne!(child.root(), view.root());
 
             // Apply child.
             let db = db.apply_batch(child).await.unwrap();
@@ -4518,7 +4594,7 @@ pub mod tests {
     }
 
     /// A held batch built on the DB must remain readable and applicable after [`Db::prune`]
-    /// advances the shared bitmap's pruning boundary. Pruning only discards chunks for inactive
+    /// advances the DB bitmap's pruning boundary. Pruning only discards chunks for inactive
     /// bits (below the inactivity floor), and the batch's own chain and overlays operate at or
     /// above the floor, so no reads should land in the pruned region.
     #[test_traced("INFO")]
@@ -4560,7 +4636,7 @@ pub mod tests {
                 .await
                 .unwrap();
 
-            // Prune with c still held. This advances pruned_chunks on the shared bitmap.
+            // Prune with c still held. This advances pruned_chunks on the DB's bitmap.
             let boundary = db.sync_boundary();
             let db = db.prune(boundary).await.unwrap();
 
@@ -4580,10 +4656,10 @@ pub mod tests {
     /// Regression: extending a batch after it has been applied (building a child off the
     /// just-applied parent) must produce correct data.
     ///
-    /// With the shared-bitmap `RwLock` design, applying `A` mutates the DB's bitmap in place.
-    /// Reads through `A`'s chain after apply reach the DB's bitmap (which now reflects `A`'s
-    /// state), and `A`'s own overlays applied on top agree with it. So `A.new_batch()` followed
-    /// by merkleize + apply is the right-by-construction case, and this test locks it in.
+    /// Applying `A` mutates the DB's bitmap in place. Reads through `A`'s overlays after apply
+    /// resolve them over the DB's bitmap (which now reflects `A`'s state), and the two agree. So
+    /// `A.new_batch()` followed by merkleize + apply is the right-by-construction case, and this
+    /// test locks it in.
     #[test_traced("INFO")]
     fn test_current_extend_applied_batch() {
         let executor = deterministic::Runner::default();
@@ -4606,15 +4682,15 @@ pub mod tests {
                 .unwrap();
             let db = db.apply_batch(Arc::clone(&a)).await.unwrap();
 
-            // Build B off A after A was applied. B's chain walks through A's layer and falls
-            // through to the DB's bitmap (now post-A). B's merkleize must read matching state
-            // from both sources.
+            // Build B off A after A was applied. Merkleizing B trims A's now-applied overlay, so
+            // B's bitmap is its own overlay directly over the DB's bitmap (now post-A).
             let b = a
                 .new_batch::<Sha256>()
                 .write(key(1), Some(val(1)))
                 .merkleize(&db)
                 .await
                 .unwrap();
+            assert_eq!(b.bitmap.len(), 1);
             let db = db.apply_batch(b).await.unwrap();
 
             assert_eq!(db.get(&key(0)).await.unwrap(), Some(val(0)));
@@ -4638,11 +4714,10 @@ pub mod tests {
     }
 
     /// Build a child batch from a held parent whose apply was followed by a prune, then
-    /// merkleize and apply the child. The parent's `BitmapBatch` chain terminates in the DB's
-    /// shared bitmap, and `prune` mutates that bitmap's pruning boundary in place. When the
-    /// child is constructed via `parent.new_batch()`, the internal `trim_committed` call must
-    /// observe the advanced boundary and produce a correct child chain, and merkleize and apply
-    /// must then produce correct state for keys at and beyond the advanced floor.
+    /// merkleize and apply the child. The parent's overlays are read over the DB's bitmap, and
+    /// `prune` mutates that bitmap's pruning boundary in place. The child's view must reflect the
+    /// advanced boundary, merkleize and apply must then produce correct state for keys at and
+    /// beyond the advanced floor, and a reopen must rebuild the same root.
     #[test_traced("INFO")]
     fn test_current_live_batch_child_after_prune() {
         let executor = deterministic::Runner::default();
@@ -4674,32 +4749,367 @@ pub mod tests {
             let db = db.apply_batch(Arc::clone(&a)).await.unwrap();
             let db = db.commit().await.unwrap();
 
-            // Prune while `a` is still held. Mutates the shared bitmap's pruning boundary in place.
+            // Prune while `a` is still held. Mutates the DB bitmap's pruning boundary in place.
             let boundary = db.sync_boundary();
             let db = db.prune(boundary).await.unwrap();
 
-            // Extend `a` into `b` AFTER the prune. Building `b` off `a` triggers
-            // `trim_committed` on `a`'s chain, which must correctly see the advanced pruning
-            // boundary on the shared bitmap.
+            // Extend `a` into `b` AFTER the prune. `b`'s view over the DB's bitmap must see the
+            // advanced pruning boundary.
             let b = a
                 .new_batch::<Sha256>()
                 .write(key(300), Some(val(300)))
                 .merkleize(&db)
                 .await
                 .unwrap();
+            let b_root = b.root();
 
             let db = db.apply_batch(b).await.unwrap();
             assert_eq!(db.get(&key(0)).await.unwrap(), Some(val(10_000)));
             assert_eq!(db.get(&key(249)).await.unwrap(), Some(val(10_249)));
             assert_eq!(db.get(&key(300)).await.unwrap(), Some(val(300)));
 
+            // `apply_batch` installs the batch's root unverified. A reopen recomputes it.
+            let db = db.commit().await.unwrap();
+            drop(db);
+            let reopened: UnorderedVariableDb = UnorderedVariableDb::init(
+                ctx.child("reopen"),
+                variable_config::<OneCap>("child-after-prune"),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(reopened.root(), b_root);
+            assert_eq!(reopened.get(&key(300)).await.unwrap(), Some(val(300)));
+
+            reopened.destroy().await.unwrap();
+        });
+    }
+
+    /// Reopening at an ancestor state keeps a held descendant on its chain, but its overlays were
+    /// built on the later DB bitmap. Merkleizing a child must return `StaleBatch` rather than read
+    /// those overlays over the recovered bitmap.
+    fn child_merkleize_after_bounded_reopen_is_stale<F: merkle::Graftable>() {
+        type TestDb<F> =
+            unordered::variable::Db<F, Context, Digest, Digest, Sha256, OneCap, 32, Sequential>;
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let ctx = context.child("db");
+            let config = variable_config::<OneCap>("reopen-onto-ancestor");
+            let db = TestDb::<F>::init(ctx.child("storage"), config.clone(), None)
+                .await
+                .unwrap();
+
+            // S0 <- A1 <- A2, both durable. `a1` stays held so `p`'s chain records it.
+            let a1 = db
+                .new_batch()
+                .write(key(0), Some(val(0)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            let db = db.apply_batch(Arc::clone(&a1)).await.unwrap();
+            let db = db.commit().await.unwrap();
+            let a1_size = db.bounds().end;
+            let a2 = a1
+                .new_batch::<Sha256>()
+                .write(key(1), Some(val(1)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            let db = db.apply_batch(Arc::clone(&a2)).await.unwrap();
+            let db = db.commit().await.unwrap();
+
+            // `p` is merkleized at A2, so its overlay was built on the post-A2 bitmap.
+            let p = a2
+                .new_batch::<Sha256>()
+                .write(key(2), Some(val(2)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+
+            // Reopen at A1: still one of `p`'s chain states, but not the one its overlay was
+            // built on.
+            drop(db);
+            let db = TestDb::<F>::init(ctx.child("reopen"), config, Some(a1_size))
+                .await
+                .unwrap();
+            assert_eq!(db.bounds().end, a1_size);
+            assert_eq!(db.root(), a1.root());
+            assert_eq!(db.get(&key(0)).await.unwrap(), Some(val(0)));
+            assert_eq!(db.get(&key(1)).await.unwrap(), None);
+            let err = p
+                .new_batch::<Sha256>()
+                .write(key(3), Some(val(3)))
+                .merkleize(&db)
+                .await
+                .err();
+            assert!(matches!(err, Some(Error::StaleBatch)));
+
             db.destroy().await.unwrap();
         });
     }
 
+    #[test_traced("INFO")]
+    fn test_current_child_merkleize_after_bounded_reopen_is_stale_mmr() {
+        child_merkleize_after_bounded_reopen_is_stale::<mmr::Family>();
+    }
+
+    #[test_traced("INFO")]
+    fn test_current_child_merkleize_after_bounded_reopen_is_stale_mmb() {
+        child_merkleize_after_bounded_reopen_is_stale::<mmb::Family>();
+    }
+
+    /// A same-size fork after a bounded reopen keeps a held descendant's overlay through the trim,
+    /// because its size matches the state the overlay was built on. Merkleizing a child must still
+    /// return `StaleBatch`, since the fork is not a state of the descendant's chain.
+    fn child_merkleize_on_same_size_fork_is_stale<F: merkle::Graftable>() {
+        type TestDb<F> =
+            unordered::variable::Db<F, Context, Digest, Digest, Sha256, OneCap, 32, Sequential>;
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let ctx = context.child("db");
+            let config = variable_config::<OneCap>("same-size-fork");
+            let db = TestDb::<F>::init(ctx.child("storage"), config.clone(), None)
+                .await
+                .unwrap();
+
+            // S0 <- A1 <- A2, both durable, and `p` merkleized at A2.
+            let a1 = db
+                .new_batch()
+                .write(key(0), Some(val(0)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            let db = db.apply_batch(Arc::clone(&a1)).await.unwrap();
+            let db = db.commit().await.unwrap();
+            let a1_size = db.bounds().end;
+            let a2 = a1
+                .new_batch::<Sha256>()
+                .write(key(1), Some(val(1)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            let db = db.apply_batch(Arc::clone(&a2)).await.unwrap();
+            let db = db.commit().await.unwrap();
+            let p = a2
+                .new_batch::<Sha256>()
+                .write(key(2), Some(val(2)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+
+            // Reopen at A1 and apply a sibling of A2 with the same size but other operations.
+            drop(db);
+            let db = TestDb::<F>::init(ctx.child("reopen"), config, Some(a1_size))
+                .await
+                .unwrap();
+            let fork = db
+                .new_batch()
+                .write(key(1), Some(val(101)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            let db = db.apply_batch(fork).await.unwrap();
+            assert_eq!(db.bounds().end, a2.bounds().tip.size);
+            assert_ne!(db.root(), a2.root());
+
+            let err = p
+                .new_batch::<Sha256>()
+                .write(key(3), Some(val(3)))
+                .merkleize(&db)
+                .await
+                .err();
+            assert!(matches!(err, Some(Error::StaleBatch)));
+
+            db.destroy().await.unwrap();
+        });
+    }
+
+    #[test_traced("INFO")]
+    fn test_current_child_merkleize_on_same_size_fork_is_stale_mmr() {
+        child_merkleize_on_same_size_fork_is_stale::<mmr::Family>();
+    }
+
+    #[test_traced("INFO")]
+    fn test_current_child_merkleize_on_same_size_fork_is_stale_mmb() {
+        child_merkleize_on_same_size_fork_is_stale::<mmb::Family>();
+    }
+
+    /// Reopening at an ancestor and applying the batches above it again restores the state a held
+    /// batch was merkleized over, so its child merkleizes as if the DB had built it.
+    fn child_merkleize_after_reopen_and_reapply<F: merkle::Graftable>() {
+        type TestDb<F> =
+            unordered::variable::Db<F, Context, Digest, Digest, Sha256, OneCap, 32, Sequential>;
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let ctx = context.child("db");
+            let config = variable_config::<OneCap>("reopen-and-reapply");
+            let db = TestDb::<F>::init(ctx.child("storage"), config.clone(), None)
+                .await
+                .unwrap();
+
+            // `p` is merkleized over unapplied A1 and A2, so it carries their overlays.
+            let a1 = db
+                .new_batch()
+                .write(key(0), Some(val(0)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            let a2 = a1
+                .new_batch::<Sha256>()
+                .write(key(1), Some(val(1)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            let p = a2
+                .new_batch::<Sha256>()
+                .write(key(2), Some(val(2)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            let db = db.apply_batch(Arc::clone(&a1)).await.unwrap();
+            let db = db.commit().await.unwrap();
+            let a1_size = db.bounds().end;
+            let db = db.apply_batch(Arc::clone(&a2)).await.unwrap();
+            let db = db.commit().await.unwrap();
+
+            // Reopen at A1 and apply A2 again.
+            drop(db);
+            let db = TestDb::<F>::init(ctx.child("reopen"), config, Some(a1_size))
+                .await
+                .unwrap();
+            let db = db.apply_batch(Arc::clone(&a2)).await.unwrap();
+            assert_eq!(db.root(), a2.root());
+
+            let child = p
+                .new_batch::<Sha256>()
+                .write(key(3), Some(val(3)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            let native = db
+                .new_batch()
+                .write(key(2), Some(val(2)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            assert_eq!(native.root(), p.root());
+            let expected = native
+                .new_batch::<Sha256>()
+                .write(key(3), Some(val(3)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            assert_eq!(child.root(), expected.root());
+            assert_eq!(child.ops_root(), expected.ops_root());
+
+            let db = db.apply_batch(child).await.unwrap();
+            assert_eq!(db.root(), expected.root());
+            assert_eq!(db.get(&key(2)).await.unwrap(), Some(val(2)));
+            assert_eq!(db.get(&key(3)).await.unwrap(), Some(val(3)));
+
+            db.destroy().await.unwrap();
+        });
+    }
+
+    #[test_traced("INFO")]
+    fn test_current_child_merkleize_after_reopen_and_reapply_mmr() {
+        child_merkleize_after_reopen_and_reapply::<mmr::Family>();
+    }
+
+    #[test_traced("INFO")]
+    fn test_current_child_merkleize_after_reopen_and_reapply_mmb() {
+        child_merkleize_after_reopen_and_reapply::<mmb::Family>();
+    }
+
+    /// A child built on one instance merkleizes against another instance that applied its parent
+    /// and is pruned to a different boundary. The trim drops the parent's overlay, and the result
+    /// matches a batch built on the second instance.
+    fn child_merkleize_on_instance_that_applied_parent<F: merkle::Graftable>() {
+        type TestDb<F> =
+            unordered::variable::Db<F, Context, Digest, Digest, Sha256, OneCap, 32, Sequential>;
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let db_a = TestDb::<F>::init(
+                context.child("a"),
+                variable_config::<OneCap>("applied-parent-a"),
+                None,
+            )
+            .await
+            .unwrap();
+            let db_b = TestDb::<F>::init(
+                context.child("b"),
+                variable_config::<OneCap>("applied-parent-b"),
+                None,
+            )
+            .await
+            .unwrap();
+
+            // Identical states whose inactivity floor is past the first bitmap chunk.
+            let (mut db_a, mut db_b) = (db_a, db_b);
+            for round in 0..2u64 {
+                let mut batch_a = db_a.new_batch();
+                let mut batch_b = db_b.new_batch();
+                for i in 0..300 {
+                    batch_a = batch_a.write(key(i), Some(val(i + round * 1_000)));
+                    batch_b = batch_b.write(key(i), Some(val(i + round * 1_000)));
+                }
+                let batch_a = batch_a.merkleize(&db_a).await.unwrap();
+                let batch_b = batch_b.merkleize(&db_b).await.unwrap();
+                db_a = db_a.apply_batch(batch_a).await.unwrap();
+                db_a = db_a.commit().await.unwrap();
+                db_b = db_b.apply_batch(batch_b).await.unwrap();
+                db_b = db_b.commit().await.unwrap();
+            }
+
+            // A prunes and B does not, so their bitmaps keep different chunks.
+            let boundary = db_a.sync_boundary();
+            let db_a = db_a.prune(boundary).await.unwrap();
+            assert!(db_a.any.bitmap.pruned_chunks() > db_b.any.bitmap.pruned_chunks());
+            assert_eq!(db_a.root(), db_b.root());
+
+            // `child` is built on A over `parent`, which B then applies.
+            let parent = db_a
+                .new_batch()
+                .write(key(0), Some(val(5_000)))
+                .merkleize(&db_a)
+                .await
+                .unwrap();
+            let child = parent.new_batch::<Sha256>().write(key(1), Some(val(5_001)));
+            let db_b = db_b.apply_batch(Arc::clone(&parent)).await.unwrap();
+            assert_eq!(db_b.root(), parent.root());
+
+            let expected = db_b
+                .new_batch()
+                .write(key(1), Some(val(5_001)))
+                .merkleize(&db_b)
+                .await
+                .unwrap();
+            let child = child.merkleize(&db_b).await.unwrap();
+            assert_eq!(child.root(), expected.root());
+            assert_eq!(child.ops_root(), expected.ops_root());
+
+            let db_b = db_b.apply_batch(child).await.unwrap();
+            assert_eq!(db_b.root(), expected.root());
+            assert_eq!(db_b.get(&key(1)).await.unwrap(), Some(val(5_001)));
+
+            db_a.destroy().await.unwrap();
+            db_b.destroy().await.unwrap();
+        });
+    }
+
+    #[test_traced("INFO")]
+    fn test_current_child_merkleize_on_instance_that_applied_parent_mmr() {
+        child_merkleize_on_instance_that_applied_parent::<mmr::Family>();
+    }
+
+    #[test_traced("INFO")]
+    fn test_current_child_merkleize_on_instance_that_applied_parent_mmb() {
+        child_merkleize_on_instance_that_applied_parent::<mmb::Family>();
+    }
+
     /// Regression: applying a batch after its ancestor Arc is dropped (without
     /// committing) must still apply the ancestor's bitmap pushes/clears and
-    /// snapshot diffs.
+    /// index diffs.
     #[test_traced("WARN")]
     fn test_current_apply_after_ancestor_dropped() {
         let executor = deterministic::Runner::default();
@@ -4945,7 +5355,7 @@ pub mod tests {
     }
 
     /// Apply C (grandchild of A) after only A is applied. B's data (any-layer
-    /// snapshot diff + current-layer bitmap) must still be applied.
+    /// index diff + current-layer bitmap) must still be applied.
     #[test_traced("INFO")]
     fn test_current_partial_ancestor_commit() {
         let executor = deterministic::Runner::default();
@@ -5082,7 +5492,7 @@ pub mod tests {
         });
     }
 
-    /// Regression: the bitmap chunks produced by the speculative `BitmapBatch` chain during
+    /// Regression: the bitmap chunks produced by the speculative bitmap overlays during
     /// merkleize must equal the bytes that `any::Db::apply_batch` writes via diff-driven
     /// updates. `current::Db::apply_batch` relies on this equivalence to install the precomputed
     /// `batch.grafted` against the now-current bitmap.
@@ -5117,7 +5527,7 @@ pub mod tests {
 
             // Setup sanity: the DB's bitmap spans at least two chunks.
             assert!(
-                Readable::<N>::len(db.any.bitmap.as_ref()) > CHUNK_SIZE_BITS,
+                Readable::<N>::len(&db.any.bitmap) > CHUNK_SIZE_BITS,
                 "setup must cross a chunk boundary",
             );
 
@@ -5147,12 +5557,13 @@ pub mod tests {
                 .await
                 .unwrap();
 
-            // Snapshot every chunk in the speculative `BitmapBatch` chain (read through child).
+            // Snapshot every chunk of the speculative bitmap (read through child).
             let speculative_chunks: Vec<[u8; N]> = {
-                let len = Readable::<N>::len(&child.bitmap);
+                let bitmap = BitmapView::over(child.bitmap.clone(), &db.any.bitmap);
+                let len = Readable::<N>::len(&bitmap);
                 let chunk_count = len.div_ceil(CHUNK_SIZE_BITS) as usize;
                 (0..chunk_count)
-                    .map(|idx| Readable::<N>::get_chunk(&child.bitmap, idx))
+                    .map(|idx| Readable::<N>::get_chunk(&bitmap, idx))
                     .collect()
             };
             // Setup sanity: speculative state spans at least two chunks.
@@ -5163,10 +5574,10 @@ pub mod tests {
             // `batch.canonical_root` is no longer valid against the post-apply state.
             let db = db.apply_batch(child).await.unwrap();
             let committed_chunks: Vec<[u8; N]> = {
-                let len = Readable::<N>::len(db.any.bitmap.as_ref());
+                let len = Readable::<N>::len(&db.any.bitmap);
                 let chunk_count = len.div_ceil(CHUNK_SIZE_BITS) as usize;
                 (0..chunk_count)
-                    .map(|idx| Readable::<N>::get_chunk(db.any.bitmap.as_ref(), idx))
+                    .map(|idx| Readable::<N>::get_chunk(&db.any.bitmap, idx))
                     .collect()
             };
 
@@ -5710,8 +6121,9 @@ pub mod tests {
                     let (start, ops) = child.operations();
                     replay(&mut live, start, &ops);
                     assert!(live.keys().eq(model.keys()));
-                    assert_eq!(Readable::<32>::len(&child.bitmap), *child.bounds().tip.size);
-                    assert_bits(&child.bitmap, &live);
+                    let bitmap = BitmapView::over(child.bitmap.clone(), &db.any.bitmap);
+                    assert_eq!(Readable::<32>::len(&bitmap), *child.bounds().tip.size);
+                    assert_bits(&bitmap, &live);
                     for key in values.keys() {
                         assert_eq!(db.read(&child, key).await, model.get(key).copied());
                     }
@@ -5729,7 +6141,10 @@ pub mod tests {
                     assert_eq!(twin.operations(), child.operations());
                     assert_eq!(twin.bounds().inactivity_floor, tip);
                     assert_eq!(twin.root(), root);
-                    assert_bits(&twin.bitmap, &live);
+                    assert_bits(
+                        &BitmapView::over(twin.bitmap.clone(), &db.any.bitmap),
+                        &live,
+                    );
                     drop(twin);
 
                     // After apply, the database's bitmap matches the same state, active keys prove

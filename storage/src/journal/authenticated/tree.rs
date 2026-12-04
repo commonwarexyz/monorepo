@@ -44,28 +44,92 @@ const REPLAY_BATCH_BYTES: usize = 8 * 1024 * 1024;
 /// Regions filled concurrently by one request.
 const CONCURRENT_FILLS: usize = 8;
 
+/// Digests in each sealed segment of a [Level]. A clone and its drop touch one reference count per
+/// sealed segment, and a clone copies fewer than this many digests per level.
+const SEGMENT_LEN: usize = 16 * 1024;
+
 /// Born nodes of one resident height at or past the boundary, in ordinal order.
+///
+/// Nodes are only appended and dropped from the front, so full segments are sealed and shared:
+/// a clone shares them and copies only the unsealed tail.
+#[derive(Clone)]
 struct Level<D> {
     /// Ordinal of the first node.
     first: u64,
-    /// Digests of the nodes from ordinal `first` on, in ordinal order.
-    nodes: VecDeque<D>,
+    /// Sealed segments of [SEGMENT_LEN] digests. The first `skip` digests of the front segment
+    /// are dropped. `skip` is 0 when there are no segments. A sealed segment takes over the tail's
+    /// buffer, so sealing a tail of exactly [SEGMENT_LEN] capacity copies no digests.
+    segments: VecDeque<Arc<Box<[D]>>>,
+    skip: usize,
+    /// Digests after the last sealed segment, fewer than [SEGMENT_LEN].
+    tail: Vec<D>,
 }
 
 impl<D: Copy> Level<D> {
+    const fn new(first: u64) -> Self {
+        Self {
+            first,
+            segments: VecDeque::new(),
+            skip: 0,
+            tail: Vec::new(),
+        }
+    }
+
     fn get(&self, ordinal: u64) -> Option<D> {
-        let index = usize::try_from(ordinal.checked_sub(self.first)?).ok()?;
-        self.nodes.get(index).copied()
+        let index = usize::try_from(ordinal.checked_sub(self.first)?).ok()? + self.skip;
+        let sealed = self.segments.len() * SEGMENT_LEN;
+        if index < sealed {
+            return Some(self.segments[index / SEGMENT_LEN][index % SEGMENT_LEN]);
+        }
+        self.tail.get(index - sealed).copied()
+    }
+
+    /// The number of nodes held.
+    fn len(&self) -> usize {
+        self.segments.len() * SEGMENT_LEN - self.skip + self.tail.len()
     }
 
     /// The number of nodes of this height born so far.
     fn end(&self) -> u64 {
-        self.first + self.nodes.len() as u64
+        self.first + self.len() as u64
+    }
+
+    fn push(&mut self, digest: D) {
+        self.tail.push(digest);
+        if self.tail.len() == SEGMENT_LEN {
+            let sealed = core::mem::replace(&mut self.tail, Vec::with_capacity(SEGMENT_LEN));
+            self.segments.push_back(Arc::new(sealed.into_boxed_slice()));
+        }
+    }
+
+    /// Drop the first `count` nodes, which must be held.
+    fn drop_front(&mut self, mut count: usize) {
+        self.first += count as u64;
+        while count > 0 {
+            if self.segments.is_empty() {
+                self.tail.drain(..count);
+                return;
+            }
+            let held = SEGMENT_LEN - self.skip;
+            if count < held {
+                self.skip += count;
+                return;
+            }
+            self.segments.pop_front();
+            self.skip = 0;
+            count -= held;
+        }
+    }
+
+    /// Digests this level has room for.
+    fn capacity(&self) -> usize {
+        self.segments.len() * SEGMENT_LEN + self.tail.capacity()
     }
 }
 
 /// Nodes at or above `height`. Nodes of one height are born in ordinal order, including delayed
 /// MMB parents.
+#[derive(Clone)]
 struct Resident<D> {
     /// The lowest resident height.
     height: u32,
@@ -78,10 +142,7 @@ impl<D: Copy> Resident<D> {
     fn new<F: Family>(height: u32, boundary: Position<F>) -> Self {
         let levels = born(boundary)[height as usize..]
             .iter()
-            .map(|&first| Level {
-                first,
-                nodes: VecDeque::new(),
-            })
+            .map(|&first| Level::new(first))
             .collect();
         Self { height, levels }
     }
@@ -119,55 +180,24 @@ impl<D: Copy> Resident<D> {
         {
             let height = self.height + index as u32;
             for ordinal in level.end()..to {
-                level.nodes.push_back(node(height, ordinal)?);
+                level.push(node(height, ordinal)?);
             }
         }
         Ok(())
-    }
-
-    /// Make room for the nodes born by size `end`, so adding them regrows no level. Regrowing
-    /// copies every digest a level holds.
-    ///
-    /// A level gets the room that doubling to its new length would have left it. An exact
-    /// reservation would leave every level full, to regrow on the next append. A level whose room
-    /// cannot be reserved is left to grow as its nodes arrive.
-    fn reserve<F: Family>(&mut self, end: Position<F>) {
-        let born = born(end);
-        for (level, &to) in self.levels.iter_mut().zip(&born[self.height as usize..]) {
-            let additional = to.saturating_sub(level.end());
-            if additional == 0 {
-                continue;
-            }
-            let len = level.nodes.len();
-            let Ok(additional) = usize::try_from(additional) else {
-                continue;
-            };
-            let Some(total) = len.checked_add(additional) else {
-                continue;
-            };
-            let capacity = total.checked_next_power_of_two().unwrap_or(total);
-            let _ = level.nodes.try_reserve_exact(capacity - len);
-        }
     }
 
     /// Drop nodes before `boundary`.
     fn trim<F: Family>(&mut self, boundary: Position<F>) {
         let born = born(boundary);
         for (level, &end) in self.levels.iter_mut().zip(&born[self.height as usize..]) {
-            let stale = end
-                .saturating_sub(level.first)
-                .min(level.nodes.len() as u64);
-            level.nodes.drain(..stale as usize);
-            level.first += stale;
-            if level.nodes.len() <= level.nodes.capacity() / 4 {
-                level.nodes.shrink_to_fit();
-            }
+            let stale = end.saturating_sub(level.first).min(level.len() as u64);
+            level.drop_front(stale as usize);
         }
     }
 
-    /// Digests the levels have room for, which growth can leave at up to twice the digests held.
+    /// Digests the levels have room for.
     fn capacity(&self) -> usize {
-        self.levels.iter().map(|level| level.nodes.capacity()).sum()
+        self.levels.iter().map(Level::capacity).sum()
     }
 }
 
@@ -189,6 +219,7 @@ fn born<F: Family>(size: Position<F>) -> [u64; u64::BITS as usize] {
 type Region<D> = Box<[Option<D>]>;
 
 /// The layout of the regions below the resident height.
+#[derive(Clone)]
 struct Regions {
     /// The resident height, so each region spans `2^height` leaves.
     height: u32,
@@ -470,6 +501,10 @@ struct TaskJournal<C> {
 }
 
 /// The Merkle digests of an authenticated journal. Only `mem` is shared with batches.
+///
+/// A clone shares `mem` and the sealed resident chunks, so it is cheap, and it is frozen: neither
+/// copy observes the other's later appends, flushes, or prunes.
+#[derive(Clone)]
 pub(crate) struct Tree<F: Family, D: Digest, S: Strategy> {
     /// Peaks of the current size and of earlier sizes until [Self::flush], plus the boundary pins.
     mem: Arc<Mem<F, D>>,
@@ -538,13 +573,6 @@ impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
         Ok(())
     }
 
-    /// Make room for the resident nodes that appending the operations up to `end` adds. A replay
-    /// to `end` reserves first, so that it never stops to regrow a level.
-    pub(crate) fn reserve(&mut self, end: Location<F>) {
-        self.resident.reserve(F::location_to_position(end));
-        self.update_metrics();
-    }
-
     /// Append the digests of the operations from the current size to `end`.
     pub(crate) async fn replay<C, H>(
         mut self,
@@ -558,7 +586,6 @@ impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
         H: Hasher<F, Digest = D> + 'static,
     {
         self.check_replay_end(journal, end)?;
-        self.reserve(end);
 
         // Each operation is read once, so its pages are not kept in the OS page cache.
         let stream = journal
@@ -640,7 +667,7 @@ impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
         H: Hasher<F, Digest = D> + 'static,
     {
         self.metrics.replayed_leaves.inc_by(digests.len() as u64);
-        let mem = self.snapshot();
+        let mem = self.view();
         let hasher = hasher.clone();
         let batch = self.new_batch();
         let batch = self
@@ -706,7 +733,6 @@ impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
         H: Hasher<F, Digest = D> + 'static,
     {
         self.check_replay_end(journal.as_ref(), end)?;
-        self.reserve(end);
 
         // Spawn a task that reads and hashes the next chunk, or return false if none is left.
         let plan = self.chunk_plan(end, height);
@@ -851,7 +877,7 @@ impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
         &self.strategy
     }
 
-    pub(crate) fn snapshot(&self) -> Arc<Mem<F, D>> {
+    pub(crate) fn view(&self) -> Arc<Mem<F, D>> {
         Arc::clone(&self.mem)
     }
 
@@ -895,18 +921,17 @@ impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
         }
 
         // Pin the new tip's peaks alongside peaks from earlier published states. Batches retain
-        // the appended nodes needed to prove intermediate states.
+        // the appended nodes needed to prove intermediate states. A tip has at most
+        // `MAX_PINNED_NODES` peaks.
         let leaves = Location::try_from(end)?;
-        let peaks = F::nodes_to_pin(leaves)
-            .filter(|&pos| pos >= initial)
-            .map(|pos| {
-                batch
-                    .get_node(pos)
-                    .map(|digest| (pos, digest))
-                    .ok_or(merkle::Error::MissingNode(pos))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Arc::make_mut(&mut self.mem).skip_to(leaves, peaks)?;
+        let mut peaks = [(Position::<F>::default(), D::EMPTY); merkle::MAX_PINNED_NODES];
+        let mut count = 0;
+        for pos in F::nodes_to_pin(leaves).filter(|&pos| pos >= initial) {
+            let digest = batch.get_node(pos).ok_or(merkle::Error::MissingNode(pos))?;
+            peaks[count] = (pos, digest);
+            count += 1;
+        }
+        Arc::make_mut(&mut self.mem).skip_to(leaves, peaks[..count].iter().copied())?;
         self.update_metrics();
         Ok(self)
     }
@@ -1237,8 +1262,8 @@ mod tests {
     }
 
     /// Digests `resident` holds.
-    fn resident_len<D>(resident: &Resident<D>) -> usize {
-        resident.levels.iter().map(|level| level.nodes.len()).sum()
+    fn resident_len<D: Copy>(resident: &Resident<D>) -> usize {
+        resident.levels.iter().map(Level::len).sum()
     }
 
     fn config(resident_height: u32) -> Config<Sequential> {
@@ -1248,6 +1273,66 @@ mod tests {
             replay_buffer: NonZeroUsize::MIN,
             strategy: Sequential,
         }
+    }
+
+    /// A level reads every held ordinal across sealed segments and its tail, and drops from the
+    /// front within a segment, exactly one segment, and into the tail.
+    #[test]
+    fn level_reads_across_segments_and_drops_from_front() {
+        let segment = SEGMENT_LEN as u64;
+        let mut level = Level::new(7);
+        for ordinal in 7..7 + 2 * segment + 5 {
+            level.push(ordinal);
+        }
+        assert_eq!(level.segments.len(), 2);
+        assert_eq!(level.end(), 7 + 2 * segment + 5);
+        for ordinal in [
+            7,
+            6 + segment,
+            7 + segment,
+            7 + 2 * segment,
+            11 + 2 * segment,
+        ] {
+            assert_eq!(level.get(ordinal), Some(ordinal));
+        }
+        assert_eq!(level.get(6), None);
+        assert_eq!(level.get(level.end()), None);
+
+        level.drop_front(3);
+        assert_eq!((level.get(9), level.get(10)), (None, Some(10)));
+        level.drop_front(segment as usize);
+        assert_eq!(level.segments.len(), 1);
+        assert_eq!(level.get(10 + segment), Some(10 + segment));
+        level.drop_front(segment as usize);
+        assert!(level.segments.is_empty());
+        assert_eq!(level.skip, 0);
+        assert_eq!(level.get(10 + 2 * segment), Some(10 + 2 * segment));
+        level.drop_front(2);
+        assert_eq!(level.len(), 0);
+        assert_eq!(level.end(), 7 + 2 * segment + 5);
+    }
+
+    /// A clone keeps serving its nodes while the original appends and drops past them.
+    #[test]
+    fn level_clone_is_frozen() {
+        let segment = SEGMENT_LEN as u64;
+        let mut level = Level::new(0);
+        for ordinal in 0..segment + 3 {
+            level.push(ordinal);
+        }
+        let frozen = level.clone();
+        for ordinal in segment + 3..3 * segment {
+            level.push(ordinal);
+        }
+        level.drop_front(2 * segment as usize);
+
+        assert_eq!(frozen.end(), segment + 3);
+        for ordinal in 0..segment + 3 {
+            assert_eq!(frozen.get(ordinal), Some(ordinal));
+        }
+        assert_eq!(frozen.get(segment + 3), None);
+        assert_eq!(level.get(0), None);
+        assert_eq!(level.get(3 * segment - 1), Some(3 * segment - 1));
     }
 
     /// A replay batch holds at most `max_items` items, carrying the rest of a journal batch over.
@@ -1371,6 +1456,52 @@ mod tests {
         deterministic::Runner::default().start(matches_oracle::<mmb::Family>);
     }
 
+    /// A clone keeps every node it held, across its levels' sealed segments and tails, while the
+    /// original appends and prunes inside and then past a segment.
+    async fn clone_is_frozen<F: Family>(context: deterministic::Context) {
+        let hasher = Standard::<Sha256>::new(Bagging::ForwardFold);
+        let segment = SEGMENT_LEN as u64;
+        let ops = Operations::new(3 * segment);
+        let captured = 2 * segment + 5;
+        let expected = oracle::<F>(&Operations::new(captured), &hasher);
+        let tree = replayed::<F>(&context, &ops, &hasher, 0, captured).await;
+        let frozen = tree.clone();
+
+        let mut tree = tree
+            .replay(&ops, &hasher, Location::new(3 * segment), NZU64!(7))
+            .await
+            .unwrap();
+        let full = oracle::<F>(&ops, &hasher);
+        for boundary in [5, segment + 5] {
+            let boundary = Location::new(boundary);
+            let pins = F::nodes_to_pin(boundary)
+                .map(|pos| full.get_node(pos).unwrap())
+                .collect();
+            tree.prune(boundary, pins);
+        }
+
+        ops.clear_reads();
+        let positions: Vec<_> = (0..*expected.size()).map(Position::new).collect();
+        let got = frozen.get_nodes(&ops, &hasher, &positions).await.unwrap();
+        for (&pos, node) in positions.iter().zip(got) {
+            assert_eq!(Some(node), expected.get_node(pos), "position {pos}");
+        }
+        assert_eq!(ops.reads(), 0, "resident nodes need no reads");
+        assert_eq!(
+            frozen.root(&hasher, 0).unwrap(),
+            expected.root(&hasher, 0).unwrap()
+        );
+    }
+
+    #[test]
+    fn clone_is_frozen_mmr() {
+        deterministic::Runner::default().start(clone_is_frozen::<mmr::Family>);
+    }
+    #[test]
+    fn clone_is_frozen_mmb() {
+        deterministic::Runner::default().start(clone_is_frozen::<mmb::Family>);
+    }
+
     /// Replaying in aligned subtrees builds the same tree as replaying in batches: subtrees of
     /// several heights, opened at boundaries on and off subtree edges, replayed to ends before, on,
     /// and past them with one, several or unboundedly many subtrees in flight. Every node at or
@@ -1471,84 +1602,6 @@ mod tests {
     #[test]
     fn subtrees_match_batches_mmb() {
         deterministic::Runner::default().start(subtrees_match_batches::<mmb::Family>);
-    }
-
-    /// Reserving for a replay leaves every level room for the nodes the replay adds, so the
-    /// replay regrows none, in trees opened at boundaries on and off level edges. A level's room
-    /// stays under twice its nodes.
-    async fn replay_regrows_no_level<F: Family>(context: deterministic::Context) {
-        let hasher = Standard::<Sha256>::new(Bagging::ForwardFold);
-        let total = 513;
-        let expected = oracle::<F>(&Operations::new(total), &hasher);
-        let capacities = |tree: &Tree<F, D, Sequential>| -> Vec<usize> {
-            let levels = tree.resident.levels.iter();
-            levels.map(|level| level.nodes.capacity()).collect()
-        };
-        for height in [0, 2, 5] {
-            for boundary in [0, 1, 31, 32, 33, 257, total] {
-                let case = format!("resident {height}, boundary {boundary}");
-                let pins: Vec<_> = F::nodes_to_pin(Location::new(boundary))
-                    .map(|p| expected.get_node(p).unwrap())
-                    .collect();
-                let ops = Operations::range(boundary..total);
-                let mut tree =
-                    Tree::<F, D, _>::new(Location::new(boundary), pins, &config(height), &context)
-                        .unwrap();
-                tree.reserve(Location::new(total));
-                let reserved = capacities(&tree);
-                let tree = tree
-                    .replay(&ops, &hasher, Location::new(total), NZU64!(7))
-                    .await
-                    .unwrap();
-                assert_eq!(capacities(&tree), reserved, "{case}");
-                for level in &tree.resident.levels {
-                    let (len, capacity) = (level.nodes.len(), level.nodes.capacity());
-                    assert!(len <= capacity && capacity < 2 * len.max(1), "{case}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn replay_regrows_no_level_mmr() {
-        deterministic::Runner::default().start(replay_regrows_no_level::<mmr::Family>);
-    }
-    #[test]
-    fn replay_regrows_no_level_mmb() {
-        deterministic::Runner::default().start(replay_regrows_no_level::<mmb::Family>);
-    }
-
-    /// A level whose room cannot be reserved is skipped, and still takes the nodes that arrive.
-    /// The level holds leaves, and room for every leaf is more than one allocation can describe,
-    /// so the reservation is refused before any allocator is asked.
-    fn reserve_skips_a_level_too_large<F: Family>() {
-        let mut resident = Resident {
-            height: 0,
-            levels: vec![Level {
-                first: 0,
-                nodes: VecDeque::<D>::new(),
-            }],
-        };
-        assert!(u128::from(*F::MAX_LEAVES) * size_of::<D>() as u128 > isize::MAX as u128);
-        resident.reserve(F::location_to_position(F::MAX_LEAVES));
-        assert_eq!(resident.levels[0].nodes.capacity(), 0);
-
-        let end = F::location_to_position(Location::new(100));
-        resident
-            .extend_with::<F>(end, |_, ordinal| Ok(Sha256::fill(ordinal as u8)))
-            .unwrap();
-        let level = &resident.levels[0];
-        assert_eq!(level.nodes.len(), 100);
-        assert_eq!(level.get(99), Some(Sha256::fill(99)));
-    }
-
-    #[test]
-    fn reserve_skips_a_level_too_large_mmr() {
-        reserve_skips_a_level_too_large::<mmr::Family>();
-    }
-    #[test]
-    fn reserve_skips_a_level_too_large_mmb() {
-        reserve_skips_a_level_too_large::<mmb::Family>();
     }
 
     /// A chunk, whole or partial, that does not start at the tree's end is rejected.
