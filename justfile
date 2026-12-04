@@ -154,7 +154,7 @@ test *args:
         # The check prints why io_uring is unavailable, so no output means python3 itself failed.
         [ -n "$error" ] || exit 1
         echo "warning: io_uring is unavailable ($error), skipping tests whose names contain 'iouring'" >&2
-        echo "warning: they need Linux 7.0 or newer and, in a container, a seccomp profile that allows io_uring_setup, io_uring_enter, io_uring_register, and futex_wait" >&2
+        echo "warning: the io_uring runtime needs Linux 7.0 or newer and, in a container, a seccomp profile that allows io_uring_setup, io_uring_enter, io_uring_register, and futex_wait" >&2
         separator=false
         for arg in "$@"; do
             if [ "$arg" = -- ]; then separator=true; fi

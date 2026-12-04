@@ -7496,7 +7496,8 @@ pub(crate) mod test {
     }
 
     /// A snapshot serves what the database served at capture, including batches applied and not
-    /// committed, while the database rewrites every captured key and prunes past it.
+    /// committed, while the database rewrites every captured key and prunes past the requested
+    /// operations.
     #[rstest::rstest]
     #[case::unordered_fixed(PhantomData::<UnorderedFixed>, fixed_db_config)]
     #[case::unordered_variable(PhantomData::<UnorderedVariable>, variable_db_config)]
