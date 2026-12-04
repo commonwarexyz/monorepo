@@ -235,6 +235,7 @@ impl Local {
     }
 
     /// This pool worker's run queue. Panics on a dedicated worker.
+    #[inline]
     pub const fn ready(&self) -> &Ready {
         &self
             .seat
@@ -244,6 +245,7 @@ impl Local {
     }
 
     /// This pool worker's run queue, mutably. Panics on a dedicated worker.
+    #[inline]
     pub const fn ready_mut(&mut self) -> &mut Ready {
         &mut self
             .seat
