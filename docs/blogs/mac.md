@@ -29,7 +29,7 @@ Figure 1: Authentication overhead per transaction as the committee grows (log-sc
 
 ## Our Construction
 
-In our construction, users authenticate transactions using symmetric keys shared with each validator (an approach dating back to [PBFT](https://pmg.csail.mit.edu/papers/osdi99.pdf)). Each user submits a transaction with a row of $n$ short $t$-bit tags, one per validator. The proposer slices the tags by column and sends each validator $p_i$ the unsigned block $b$ alongside only *its own* column $\gamma_i$. Each validator checks its column and attaches a pass/fail report $\rho_i$ to its [Simplex](https://eprint.iacr.org/2023/463) vote at $n \ge 5f + 1$, deciding each transaction from the votes (below, with $n = 6$ and $f = 1$, a transaction needs at least $2f + 1 = 3$ valid reports, so $\mathsf{tr}_3$ is rejected while $\mathsf{tr}_2$ passes).
+In our construction, users authenticate transactions using symmetric keys shared with each validator (an approach dating back to [PBFT](https://www.usenix.org/conference/osdi-99/practical-byzantine-fault-tolerance)). Each user submits a transaction with a row of $n$ short $t$-bit tags, one per validator. The proposer slices the tags by column and sends each validator $p_i$ the unsigned block $b$ alongside only *its own* column $\gamma_i$. Each validator checks its column and attaches a pass/fail report $\rho_i$ to its [Simplex](https://eprint.iacr.org/2023/463) vote at $n \ge 5f + 1$, deciding each transaction from the votes (below, with $n = 6$ and $f = 1$, a transaction needs at least $2f + 1 = 3$ valid reports, so $\mathsf{tr}_3$ is rejected while $\mathsf{tr}_2$ passes).
 
 ```{=html}
 <style>
