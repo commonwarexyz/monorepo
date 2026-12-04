@@ -12,16 +12,16 @@ use crate::{
     },
 };
 use commonware_codec::EncodeShared;
-use commonware_cryptography::{Digest, DigestOf, Hasher};
+use commonware_cryptography::Hasher;
 use commonware_parallel::Strategy;
 use commonware_utils::iter::zip_eq;
 use std::sync::{Arc, Weak};
 
 /// Strong ref to an ancestor [`MerkleizedBatch`] in the keyless-batch chain.
-type MerkleizedParent<F, H, V, S> = Arc<MerkleizedBatch<F, DigestOf<H>, V, S>>;
+type MerkleizedParent<F, H, V, S> = Arc<MerkleizedBatch<F, H, V, S>>;
 
 /// Result of merkleizing a batch.
-type MerkleizeResult<F, D, V, S> = Result<Arc<MerkleizedBatch<F, D, V, S>>, Error<F>>;
+type MerkleizeResult<F, H, V, S> = Result<Arc<MerkleizedBatch<F, H, V, S>>, Error<F>>;
 
 /// A speculative batch of operations whose root digest has not yet been computed, in contrast
 /// to [`MerkleizedBatch`].
@@ -59,19 +59,31 @@ where
 /// [`UnmerkleizedBatch`]. Reads through it return [`crate::qmdb::Error::StaleRead`] once the
 /// database is at no state of its chain, for example after a sibling or one of its descendants
 /// is applied (see [`crate::qmdb::chain`]).
-#[derive(Clone)]
-pub struct MerkleizedBatch<F: Family, D: Digest, V: ValueEncoding, S: Strategy>
+pub struct MerkleizedBatch<F: Family, H: Hasher, V: ValueEncoding, S: Strategy>
 where
     Operation<F, V>: EncodeShared,
 {
     /// Authenticated journal batch (Merkle state + local items).
-    pub(super) journal_batch: Arc<authenticated::MerkleizedBatch<F, D, Operation<F, V>, S>>,
+    pub(super) journal_batch: Arc<authenticated::MerkleizedBatch<F, H, Operation<F, V>, S>>,
 
     /// The parent batch in the chain, if any.
     pub(super) parent: Option<Weak<Self>>,
 
     /// Position and floor bounds for this batch chain.
-    pub(super) bounds: chain::Bounds<F, D>,
+    pub(super) bounds: chain::Bounds<F, H::Digest>,
+}
+
+impl<F: Family, H: Hasher, V: ValueEncoding, S: Strategy> Clone for MerkleizedBatch<F, H, V, S>
+where
+    Operation<F, V>: EncodeShared,
+{
+    fn clone(&self) -> Self {
+        Self {
+            journal_batch: Arc::clone(&self.journal_batch),
+            parent: self.parent.clone(),
+            bounds: self.bounds.clone(),
+        }
+    }
 }
 
 /// Read the operation at `loc` from this batch's items or its retained ancestor items, or return
@@ -81,8 +93,8 @@ where
 /// align with the newest end of the journal batch's ancestor chunks, and detached clones can hold
 /// older chunks beyond those. A batch from [`Db::to_batch`] has no chunk, but its tip is its
 /// recorded boundary, so no location in range selects it.
-fn read_chain_op<F: Family, D: Digest, V: ValueEncoding, S: Strategy>(
-    batch: &MerkleizedBatch<F, D, V, S>,
+fn read_chain_op<F: Family, H: Hasher, V: ValueEncoding, S: Strategy>(
+    batch: &MerkleizedBatch<F, H, V, S>,
     loc: u64,
 ) -> Option<Operation<F, V>>
 where
@@ -336,10 +348,7 @@ where
     /// - Returns [`Error::FloorRegressed`] if `inactivity_floor` is below the floor this batch
     ///   builds on, and [`Error::FloorBeyondCommit`] if it is past the commit location.
     #[tracing::instrument(name = "qmdb.keyless.batch.merkleize", level = "info", skip_all)]
-    pub async fn merkleize<E, C>(
-        mut self,
-        db: &Db<F, E, V, C, H, S>,
-    ) -> MerkleizeResult<F, H::Digest, V, S>
+    pub async fn merkleize<E, C>(mut self, db: &Db<F, E, V, C, H, S>) -> MerkleizeResult<F, H, V, S>
     where
         E: Context,
         C: Mutable<Item = Operation<F, V>>,
@@ -397,27 +406,27 @@ where
     }
 }
 
-impl<F: Family, D: Digest, V: ValueEncoding, S: Strategy> MerkleizedBatch<F, D, V, S>
+impl<F: Family, H: Hasher, V: ValueEncoding, S: Strategy> MerkleizedBatch<F, H, V, S>
 where
     Operation<F, V>: EncodeShared,
 {
     /// Iterate over ancestor batches (parent first, then grandparent, etc.).
-    pub(super) fn ancestors(&self) -> impl Iterator<Item = Arc<Self>> + use<F, D, V, S> {
+    pub(super) fn ancestors(&self) -> impl Iterator<Item = Arc<Self>> + use<F, H, V, S> {
         chain::ancestors(self.parent.clone(), |batch| batch.parent.as_ref())
     }
 
     /// The [`Commitment`] this batch commits to.
-    pub(super) const fn commitment(&self) -> Commitment<F, D> {
+    pub(super) const fn commitment(&self) -> Commitment<F, H::Digest> {
         self.bounds.tip
     }
 
     /// Return the speculative root.
-    pub const fn root(&self) -> D {
+    pub const fn root(&self) -> H::Digest {
         self.bounds.tip.root
     }
 
     /// Return the [`Bounds`] of the batch.
-    pub const fn bounds(&self) -> &Bounds<F, D> {
+    pub const fn bounds(&self) -> &Bounds<F, H::Digest> {
         &self.bounds
     }
 
@@ -445,11 +454,10 @@ where
     /// [`crate::merkle::Error::ElementPruned`] if a required node has been pruned, and
     /// [`crate::merkle::Error::Empty`] if the batch has no operations (such as a batch from
     /// [`Db::to_batch`]).
-    pub fn proof<E, C, H>(&self, db: &Db<F, E, V, C, H, S>) -> Result<Proof<F, D>, Error<F>>
+    pub fn proof<E, C>(&self, db: &Db<F, E, V, C, H, S>) -> Result<Proof<F, H::Digest>, Error<F>>
     where
         E: Context,
         C: Mutable<Item = Operation<F, V>>,
-        H: Hasher<Digest = D>,
     {
         let db = self.bounds.compatible(db, db.commitment())?;
         let inactive_peaks = F::inactive_peaks(self.bounds.tip.size, self.bounds.inactivity_floor);
@@ -472,11 +480,10 @@ where
     ///
     /// Returns [`Error::StaleRead`] if `db` is not at a state of this batch's chain, and
     /// [`crate::merkle::Error::ElementPruned`] if a required node has been pruned.
-    pub fn pinned_nodes<E, C, H>(&self, db: &Db<F, E, V, C, H, S>) -> Result<Vec<D>, Error<F>>
+    pub fn pinned_nodes<E, C>(&self, db: &Db<F, E, V, C, H, S>) -> Result<Vec<H::Digest>, Error<F>>
     where
         E: Context,
         C: Mutable<Item = Operation<F, V>>,
-        H: Hasher<Digest = D>,
     {
         let db = self.bounds.compatible(db, db.commitment())?;
         db.journal
@@ -496,7 +503,7 @@ where
     /// between the floor and the database's retained start that neither this batch nor its chain
     /// holds. Only a database recovered or synced with its floor below its retained start has such
     /// locations (see [`Db::init`]).
-    pub async fn get<E, C, H>(
+    pub async fn get<E, C>(
         &self,
         loc: Location<F>,
         db: &Db<F, E, V, C, H, S>,
@@ -504,7 +511,6 @@ where
     where
         E: Context,
         C: Mutable<Item = Operation<F, V>>,
-        H: Hasher<Digest = D>,
     {
         let db = self.bounds.compatible(db, db.commitment())?;
         let size = self.bounds.tip.size;
@@ -536,7 +542,7 @@ where
     /// not strictly increasing, [`Error::LocationOutOfBounds`] if any location is at or past
     /// the tip size in [`Self::bounds`], or the error [`Self::get`] returns for a requested
     /// location.
-    pub async fn get_many<E, C, H>(
+    pub async fn get_many<E, C>(
         &self,
         locs: &[Location<F>],
         db: &Db<F, E, V, C, H, S>,
@@ -544,7 +550,6 @@ where
     where
         E: Context,
         C: Mutable<Item = Operation<F, V>>,
-        H: Hasher<Digest = D>,
     {
         let db = self.bounds.compatible(db, db.commitment())?;
         if locs.is_empty() {
@@ -589,12 +594,9 @@ where
     /// A child can be created from a stale parent. While the database is at none of the chain's
     /// states, the child's reads return [`Error::StaleRead`], and merkleizing it returns
     /// [`Error::StaleBatch`].
-    pub fn new_batch<H>(self: &Arc<Self>) -> UnmerkleizedBatch<F, H, V, S>
-    where
-        H: Hasher<Digest = D>,
-    {
+    pub fn new_batch(self: &Arc<Self>) -> UnmerkleizedBatch<F, H, V, S> {
         UnmerkleizedBatch {
-            journal_batch: self.journal_batch.new_batch::<H>(),
+            journal_batch: self.journal_batch.new_batch(),
             appends: Vec::new(),
             parent: Some(Arc::clone(self)),
             metadata: None,
@@ -627,7 +629,7 @@ where
     }
 
     /// Create an initial [`MerkleizedBatch`] from the DB's current state.
-    pub fn to_batch(&self) -> Arc<MerkleizedBatch<F, H::Digest, V, S>> {
+    pub fn to_batch(&self) -> Arc<MerkleizedBatch<F, H, V, S>> {
         Arc::new(MerkleizedBatch {
             journal_batch: self.journal.to_merkleized_batch(),
             parent: None,
@@ -636,19 +638,19 @@ where
     }
 }
 
-impl<F: Family, D: Digest, V: ValueEncoding, S: Strategy> crate::qmdb::sync::MerkleizedBatch
-    for MerkleizedBatch<F, D, V, S>
+impl<F: Family, H: Hasher, V: ValueEncoding, S: Strategy> crate::qmdb::sync::MerkleizedBatch
+    for MerkleizedBatch<F, H, V, S>
 where
     Operation<F, V>: EncodeShared,
 {
     type Family = F;
-    type Digest = D;
+    type Digest = H::Digest;
 
-    fn root(&self) -> D {
+    fn root(&self) -> H::Digest {
         self.root()
     }
 
-    fn target(&self) -> crate::qmdb::sync::Target<F, D> {
+    fn target(&self) -> crate::qmdb::sync::Target<F, H::Digest> {
         crate::qmdb::sync::Target {
             root: self.root(),
             range: commonware_utils::non_empty_range!(

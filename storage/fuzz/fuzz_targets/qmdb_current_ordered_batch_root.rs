@@ -1,7 +1,7 @@
 #![no_main]
 
 use arbitrary::Arbitrary;
-use commonware_cryptography::{Sha256, sha256::Digest};
+use commonware_cryptography::Sha256;
 use commonware_parallel::Sequential;
 use commonware_runtime::{Runner, Supervisor as _, buffer::paged::CacheRef, deterministic};
 use commonware_storage::{
@@ -30,7 +30,7 @@ type Value = FixedBytes<32>;
 type FixedEncoding = FixedEncodingGeneric<Value>;
 type Db<F> = CurrentDb<F, deterministic::Context, Key, Value, Sha256, OneCap, 32, Sequential>;
 type Batch<F> = UnmerkleizedBatch<F, Sha256, Update<Key, FixedEncoding>, 32, Sequential>;
-type Merkleized<F> = MerkleizedBatch<F, Digest, Update<Key, FixedEncoding>, 32, Sequential>;
+type Merkleized<F> = MerkleizedBatch<F, Sha256, Update<Key, FixedEncoding>, 32, Sequential>;
 
 const PAGE_SIZE: NonZeroU16 = NZU16!(137);
 
@@ -323,7 +323,7 @@ fn fuzz_family<F: Graftable>(input: &FuzzInput, test_name: &str) {
                 let (parent, _) =
                     merkleize(&db, batch, floor, &input.parent_plan, &mut model).await;
                 assert_batch_neighbors(&db, &parent, &model).await;
-                let batch = apply_mutations(parent.new_batch::<Sha256>(), &input.child);
+                let batch = apply_mutations(parent.new_batch(), &input.child);
                 apply_to_model(&mut model, &input.child);
                 let floor = parent.bounds().inactivity_floor;
                 let (pending_child, child_walk) =
@@ -378,12 +378,12 @@ fn fuzz_family<F: Graftable>(input: &FuzzInput, test_name: &str) {
                 let (parent, _) =
                     merkleize(&db, batch, floor, &input.parent_plan, &mut model).await;
                 assert_batch_neighbors(&db, &parent, &model).await;
-                let batch = apply_mutations(parent.new_batch::<Sha256>(), &input.child);
+                let batch = apply_mutations(parent.new_batch(), &input.child);
                 apply_to_model(&mut model, &input.child);
                 let floor = parent.bounds().inactivity_floor;
                 let (child, _) = merkleize(&db, batch, floor, &input.child_plan, &mut model).await;
                 assert_batch_neighbors(&db, &child, &model).await;
-                let batch = apply_mutations(child.new_batch::<Sha256>(), &input.grandchild);
+                let batch = apply_mutations(child.new_batch(), &input.grandchild);
                 apply_to_model(&mut model, &input.grandchild);
                 let floor = child.bounds().inactivity_floor;
                 let (pending_grandchild, grandchild_walk) =
@@ -435,12 +435,12 @@ fn fuzz_family<F: Graftable>(input: &FuzzInput, test_name: &str) {
                 let floor = db.inactivity_floor();
                 let (a, _) = merkleize(&db, batch, floor, &input.parent_plan, &mut model).await;
                 assert_batch_neighbors(&db, &a, &model).await;
-                let batch = apply_mutations(a.new_batch::<Sha256>(), &input.child);
+                let batch = apply_mutations(a.new_batch(), &input.child);
                 apply_to_model(&mut model, &input.child);
                 let floor = a.bounds().inactivity_floor;
                 let (b, b_walk) = merkleize(&db, batch, floor, &input.child_plan, &mut model).await;
                 assert_batch_neighbors(&db, &b, &model).await;
-                let batch = apply_mutations(b.new_batch::<Sha256>(), &input.parent);
+                let batch = apply_mutations(b.new_batch(), &input.parent);
                 apply_to_model(&mut model, &input.parent);
                 let floor = b.bounds().inactivity_floor;
                 let (c, c_walk) =
@@ -450,7 +450,7 @@ fn fuzz_family<F: Graftable>(input: &FuzzInput, test_name: &str) {
                 // Applying A consumes its last strong reference. B retains only a Weak parent.
                 let db = db.apply_batch(a).await.unwrap().commit().await.unwrap();
 
-                let batch = apply_mutations(c.new_batch::<Sha256>(), &input.grandchild);
+                let batch = apply_mutations(c.new_batch(), &input.grandchild);
                 apply_to_model(&mut model, &input.grandchild);
                 let floor = c.bounds().inactivity_floor;
                 let (retained_d, d_walk) =
@@ -460,9 +460,9 @@ fn fuzz_family<F: Graftable>(input: &FuzzInput, test_name: &str) {
                 // Rebuild B -> C -> D from the committed A state as a reference.
                 let batch = apply_mutations(db.new_batch(), &input.child);
                 let rebuilt_b = rebuild(&db, batch, &input.child_plan, &b_walk).await;
-                let batch = apply_mutations(rebuilt_b.new_batch::<Sha256>(), &input.parent);
+                let batch = apply_mutations(rebuilt_b.new_batch(), &input.parent);
                 let rebuilt_c = rebuild(&db, batch, &input.parent_plan, &c_walk).await;
-                let batch = apply_mutations(rebuilt_c.new_batch::<Sha256>(), &input.grandchild);
+                let batch = apply_mutations(rebuilt_c.new_batch(), &input.grandchild);
                 let rebuilt_d = rebuild(&db, batch, &input.grandchild_plan, &d_walk).await;
                 assert_batch_neighbors(&db, &rebuilt_d, &model).await;
 

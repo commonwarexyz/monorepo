@@ -111,7 +111,7 @@ pub type Balances<E, P, H, I, S, A> = Db<
 >;
 
 /// A batch of balance writes with its resulting root.
-type Batch<P, D, S, A> = MerkleizedBatch<mmb::Family, D, Update<P, FixedEncoding<A>>, CHUNK, S>;
+type Batch<P, H, S, A> = MerkleizedBatch<mmb::Family, H, Update<P, FixedEncoding<A>>, CHUNK, S>;
 
 /// The validators' payout log, an append-only log of every payout since genesis.
 ///
@@ -121,8 +121,8 @@ type Batch<P, D, S, A> = MerkleizedBatch<mmb::Family, D, Update<P, FixedEncoding
 pub type Payouts<E, P, H, S, A> = keyless::fixed::Db<mmr::Family, E, Payout<P, A>, H, S>;
 
 /// A batch of payouts and a commit staged on the payout log.
-pub type PayoutBatch<P, D, S, A> =
-    keyless::batch::MerkleizedBatch<mmr::Family, D, FixedEncoding<Payout<P, A>>, S>;
+pub type PayoutBatch<P, H, S, A> =
+    keyless::batch::MerkleizedBatch<mmr::Family, H, FixedEncoding<Payout<P, A>>, S>;
 
 /// A payout a posted close owes an account.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -140,7 +140,7 @@ impl<P: PublicKey, A: Amount> Payout<P, A> {
     pub async fn stage<E, H, S>(
         log: &Payouts<E, P, H, S, A>,
         payouts: &Amounts<P, A>,
-    ) -> Result<Arc<PayoutBatch<P, H::Digest, S, A>>, qmdb::Error<mmr::Family>>
+    ) -> Result<Arc<PayoutBatch<P, H, S, A>>, qmdb::Error<mmr::Family>>
     where
         E: Context,
         H: Hasher,
@@ -555,9 +555,9 @@ pub struct Proposal<P: PublicKey, H: Hasher, S: Strategy, A: Amount> {
     /// Payouts the close appends to the payout log.
     payouts: Amounts<P, A>,
     /// The balance writes.
-    batch: Arc<Batch<P, H::Digest, S, A>>,
+    batch: Arc<Batch<P, H, S, A>>,
     /// The payouts and commit appended to the payout log.
-    appends: Arc<PayoutBatch<P, H::Digest, S, A>>,
+    appends: Arc<PayoutBatch<P, H, S, A>>,
 }
 
 impl<P: PublicKey, H: Hasher, S: Strategy, A: Amount> Proposal<P, H, S, A> {
