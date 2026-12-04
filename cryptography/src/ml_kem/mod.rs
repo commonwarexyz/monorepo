@@ -16,7 +16,7 @@
 //! ```
 //!
 //! Encapsulation rejects a key that fails the FIPS 203 modulus check. Decapsulation rejects
-//! implicitly: a well-formed but invalid ciphertext yields an unrelated shared secret.
+//! implicitly by yielding an unrelated shared secret for a well-formed but invalid ciphertext.
 //!
 //! # Example
 //! ```rust
@@ -106,7 +106,7 @@ impl Kem for MlKem768 {
         ct: &Ciphertext,
     ) -> Option<Secret<Self::SharedSecret>> {
         // Import the decapsulation key
-        // SAFETY: `dk` holds `dk.0.len()` readable bytes, which aws-lc copies. The result is an
+        // SAFETY: `dk` holds `dk.0.len()` readable bytes, and aws-lc copies them. The result is an
         // owned key or null.
         let raw =
             unsafe { EVP_PKEY_kem_new_raw_secret_key(NID_MLKEM768, dk.0.as_ptr(), dk.0.len()) };
@@ -141,7 +141,8 @@ fn generate_from_seed(seed: &[u8; KEY_SEED_LENGTH]) -> (DecapsulationKey, Encaps
     // SAFETY: A null engine selects the built-in implementation. The result is an owned context or
     // null.
     let raw = unsafe { EVP_PKEY_CTX_new_id(EVP_PKEY_KEM, ptr::null_mut()) };
-    let ctx = PkeyCtx::new(raw).expect("aws-lc should allocate a KEM context");
+    let ctx = PkeyCtx::new(raw).expect("aws-lc must allocate a KEM context");
+
     // SAFETY: `ctx` is a live KEM context.
     let configured = unsafe {
         EVP_PKEY_CTX_kem_set_params(ctx.as_ptr(), NID_MLKEM768) == 1
@@ -149,7 +150,7 @@ fn generate_from_seed(seed: &[u8; KEY_SEED_LENGTH]) -> (DecapsulationKey, Encaps
     };
     assert!(
         configured,
-        "aws-lc should configure ML-KEM-768 key generation"
+        "aws-lc must configure ML-KEM-768 key generation"
     );
 
     // Expand the seed into a key pair
@@ -162,8 +163,8 @@ fn generate_from_seed(seed: &[u8; KEY_SEED_LENGTH]) -> (DecapsulationKey, Encaps
         evp_pkey_keygen_deterministic(ctx.as_ptr(), &mut raw, seed.as_ptr(), &mut seed_len)
     };
     let pkey = Pkey::new(raw);
-    assert_eq!(ok, 1, "aws-lc should derive an ML-KEM-768 key pair");
-    let pkey = pkey.expect("aws-lc should return the derived key pair");
+    assert_eq!(ok, 1, "aws-lc must derive an ML-KEM-768 key pair");
+    let pkey = pkey.expect("aws-lc must return the derived key pair");
 
     // Export both keys
     let mut dk = Zeroizing::new(vec![0u8; DECAPSULATION_KEY_LENGTH].into_boxed_slice());
@@ -178,7 +179,7 @@ fn generate_from_seed(seed: &[u8; KEY_SEED_LENGTH]) -> (DecapsulationKey, Encaps
     };
     assert!(
         exported && dk_len == DECAPSULATION_KEY_LENGTH && ek_len == ENCAPSULATION_KEY_LENGTH,
-        "aws-lc should export an ML-KEM-768 key pair"
+        "aws-lc must export an ML-KEM-768 key pair"
     );
     (DecapsulationKey(dk), FixedBytes::new(ek))
 }
@@ -190,8 +191,8 @@ fn encapsulate_from_seed(
     seed: &[u8; ENCAPSULATION_SEED_LENGTH],
 ) -> Option<(Ciphertext, Secret<[u8; SHARED_SECRET_LENGTH]>)> {
     // Import the encapsulation key
-    // SAFETY: `ek` holds `ek.len()` readable bytes, which aws-lc copies. The result is an owned key
-    // or null.
+    // SAFETY: `ek` holds `ek.len()` readable bytes, and aws-lc copies them. The result is an owned
+    // key or null.
     let raw = unsafe { EVP_PKEY_kem_new_raw_public_key(NID_MLKEM768, ek.as_ptr(), ek.len()) };
     let pkey = Pkey::new(raw)?;
     let ctx = pkey.context()?;
@@ -349,7 +350,7 @@ mod tests {
         sent.expose(|sent| received.expose(|received| assert_eq!(sent, received)));
     }
 
-    /// Checks that every output comes from the RNG alone: the same stream reproduces every byte,
+    /// Checks that every output comes from the RNG alone. The same stream reproduces every byte,
     /// another stream changes every output, and the bytes drawn are `d || z` followed by `m`.
     #[test]
     fn deterministic() {
@@ -420,7 +421,7 @@ mod tests {
         let shared = MlKem768.decapsulate(dk, &ct).unwrap();
         shared.expose(|shared| assert_eq!(shared.as_slice(), expected.as_ref()));
 
-        // This module encapsulates to a key pair from aws-lc, which decapsulates
+        // This module encapsulates to a key pair from aws-lc, and aws-lc decapsulates
         let aws_dk = AwsDecapsulationKey::generate(&ML_KEM_768).unwrap();
         let aws_ek = aws_dk.encapsulation_key().unwrap().key_bytes().unwrap();
         let ek = EncapsulationKey::decode(aws_ek.as_ref().to_vec()).unwrap();

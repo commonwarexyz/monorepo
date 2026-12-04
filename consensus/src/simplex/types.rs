@@ -1051,7 +1051,7 @@ impl<S: Scheme, D: Digest> Read for Notarization<S, D> {
     type Cfg = <S::Certificate as Read>::Cfg;
 
     fn read_cfg(reader: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, Error> {
-        // The proposal names the epoch, which a scheme may need to decode the certificate.
+        // The proposal names the epoch. A scheme may need it to decode the certificate.
         let proposal = Proposal::read(reader)?;
         let cfg = S::certificate_codec_config_scoped(cfg, &proposal.round.epoch());
         let certificate = S::Certificate::read_cfg(reader, &cfg)?;
@@ -1600,7 +1600,7 @@ impl<S: Scheme, D: Digest> Read for Finalization<S, D> {
     type Cfg = <S::Certificate as Read>::Cfg;
 
     fn read_cfg(reader: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, Error> {
-        // The proposal names the epoch, which a scheme may need to decode the certificate.
+        // The proposal names the epoch. A scheme may need it to decode the certificate.
         let proposal = Proposal::read(reader)?;
         let cfg = S::certificate_codec_config_scoped(cfg, &proposal.round.epoch());
         let certificate = S::Certificate::read_cfg(reader, &cfg)?;

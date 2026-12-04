@@ -39,9 +39,6 @@
 //! registers addresses alone, and a peer on [Rollout] registers an address and a [Suite] for each
 //! peer.
 
-// The ML-KEM and ML-DSA modules of commonware-cryptography exist only on these targets.
-#![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-
 use commonware_codec::{
     Buf, DecodeExt, Encode, Error as CodecError, FixedSize, Read, ReadExt, Write,
 };
@@ -160,10 +157,7 @@ impl Name {
     fn of(key: &ml_dsa::PublicKey) -> Self {
         let digest = Sha256::hash(&[b"ML_DSA_65_NAME", key.as_ref()]);
         Self(FixedBytes::new(
-            digest
-                .as_ref()
-                .try_into()
-                .expect("digest should be 32 bytes"),
+            digest.as_ref().try_into().expect("digest must be 32 bytes"),
         ))
     }
 }
@@ -171,7 +165,7 @@ impl Name {
 impl From<ed25519::PublicKey> for Name {
     fn from(key: ed25519::PublicKey) -> Self {
         Self(FixedBytes::new(
-            key.as_ref().try_into().expect("key should be 32 bytes"),
+            key.as_ref().try_into().expect("key must be 32 bytes"),
         ))
     }
 }
@@ -907,7 +901,7 @@ fn start(context: &deterministic::Context, world: &World, peer: &mut Peer, set: 
         let signer = peer
             .ed25519
             .clone()
-            .expect("stock peer needs an Ed25519 key");
+            .expect("stock peer must have an Ed25519 key");
         let (oracle, tasks) = launch(
             context,
             world,
@@ -948,13 +942,16 @@ fn register(peers: &mut [Peer], index: usize, set: u64) {
             (other.name(), ed25519, other.address(), suite)
         })
         .collect();
-    let node = peers[index].node.as_mut().expect("peer should be running");
+    let node = peers[index].node.as_mut().expect("peer must be running");
     match &mut node.manager {
         Manager::Stock(oracle) => {
             let peers: Vec<_> = reachable
                 .into_iter()
                 .map(|(_, ed25519, address, _)| {
-                    (ed25519.expect("stock peers reach Ed25519 keys"), address)
+                    (
+                        ed25519.expect("stock peers must have Ed25519 keys"),
+                        address,
+                    )
                 })
                 .collect();
             let _ = oracle.track(set, Map::try_from(peers).unwrap());
@@ -986,7 +983,7 @@ fn upgrade(
 ) {
     for &(index, level) in changes {
         let peer = &mut peers[index];
-        let node = peer.node.take().expect("peer should be running");
+        let node = peer.node.take().expect("peer must be running");
         for task in node.tasks {
             task.abort();
         }
@@ -1057,19 +1054,19 @@ fn check(world: &World, peers: &[Peer], since: usize, started: &[usize]) {
             let Some(expected) = a.suite(b) else {
                 assert!(
                     fresh.is_empty(),
-                    "peer {a_index} should not connect to peer {b_index}"
+                    "peer {a_index} must not connect to peer {b_index}"
                 );
                 continue;
             };
             if started.contains(&a_index) || started.contains(&b_index) {
                 assert!(
                     !fresh.is_empty(),
-                    "peer {a_index} should have connected to peer {b_index}"
+                    "peer {a_index} must connect to peer {b_index}"
                 );
             }
             assert!(
                 fresh.into_iter().all(|suite| *suite == expected),
-                "peer {a_index} used the wrong suite with peer {b_index}"
+                "peer {a_index} must use the expected suite with peer {b_index}"
             );
         }
     }
@@ -1181,7 +1178,7 @@ fn replaced<K: PartialEq, S: PartialEq>(
             let replacement = used
                 .iter()
                 .position(|(l, p, s)| l == from && p == to && s != suite)
-                .expect("connection closed without a replacement");
+                .expect("replacement must connect before the old connection closes");
             assert!(replacement < *completed);
         }
     }
@@ -1526,7 +1523,7 @@ where
             dialer_sink,
         )
         .await;
-    let listened = listening.await.expect("listener should not panic");
+    let listened = listening.await.expect("listener must not panic");
     let (dialed, listened) = match (dialed, listened) {
         (Ok(dialed), Ok(listened)) => (dialed, listened),
         (dialed, listened) => return (dialed.is_ok(), listened.ok().map(|listened| listened.1)),

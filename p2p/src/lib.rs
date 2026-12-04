@@ -15,9 +15,9 @@ stability_mod!(ALPHA, pub mod simulated);
 
 stability_scope!(BETA {
     use commonware_actor::{Feedback, Unreliable};
-    use commonware_utils::Array;
     use commonware_runtime::{IoBuf, IoBufs};
     use commonware_utils::{
+        Array,
         channel::{mpsc, ring},
         ordered::{Map, Set},
     };
@@ -298,16 +298,16 @@ stability_scope!(BETA {
 
     /// Primary and secondary peers provided together to [`AddressableManager::track`].
     ///
-    /// The same public key may appear in both maps. [`AddressableManager::track`]
-    /// deduplicates overlapping keys, storing them as primary only.
+    /// The same peer may appear in both maps. [`AddressableManager::track`] deduplicates
+    /// overlapping peers, storing them as primary only.
     ///
-    /// `A` is what is registered for each peer. It is an [Address] unless a network asks for
-    /// more.
+    /// `A` is the per-peer value registered with each peer, such as an [Address], a handshake
+    /// suite, or both.
     #[derive(Clone, Debug)]
     pub struct AddressableTrackedPeers<P: Array, A = Address> {
-        /// Addresses for peers eligible for primary-only policies.
+        /// Entries for peers eligible for primary-only policies.
         pub primary: Map<P, A>,
-        /// Addresses for peers eligible for secondary-only policies.
+        /// Entries for peers eligible for secondary-only policies.
         pub secondary: Map<P, A>,
     }
 
@@ -343,7 +343,7 @@ stability_scope!(BETA {
         fn from(peers: TrackedPeers<P>) -> Self {
             let unit = |peers: Set<P>| {
                 let values = vec![(); peers.len()];
-                Map::from_parts(peers, values).expect("one value per peer")
+                Map::from_parts(peers, values).expect("peer count must match value count")
             };
             Self::new(unit(peers.primary), unit(peers.secondary))
         }

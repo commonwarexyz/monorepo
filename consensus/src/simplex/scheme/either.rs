@@ -3,14 +3,13 @@
 //! A network may change its certificate scheme from one epoch to the next. It then keeps
 //! certificates of more than one kind: in storage, in what it serves to peers that sync, and in
 //! what consensus produces next. [Scheme] lets one consumer of certificates, such as marshal, hold
-//! them all. Its certificate is the certificate of either scheme with no byte added, so
-//! everything already stored or sent stays valid. Three or more schemes nest:
-//! `Scheme<Scheme<A, B>, C>`.
+//! them all. Its certificate is the certificate of either scheme with no byte added, so everything
+//! already stored or sent stays valid. Three or more schemes nest: `Scheme<Scheme<A, B>, C>`.
 //!
 //! # Choosing the scheme
 //!
 //! Nothing in a certificate says which scheme produced it, and two schemes can share an encoding
-//! prefix. The epoch does: every notarization and finalization encodes its proposal, and with it
+//! prefix. The epoch does. Every notarization and finalization encodes its proposal, and with it
 //! the epoch, before the certificate.
 //!
 //! ```text
@@ -21,12 +20,14 @@
 //!
 //! The application implements [Selector] to name the scheme of each epoch, in the way it
 //! implements [Epocher](crate::types::Epocher) to name the epoch of each height. Any epoch may
-//! use either scheme. A selector must answer for every epoch whose certificates may still be
-//! read, must give the same answer for an epoch every time, and must agree with the selector of
-//! every other participant. It answers `None` for an epoch whose scheme is not decided yet, and
-//! a [Provider] then has neither a scheme nor a decoder for that epoch. An application names an
-//! epoch before it stores a certificate of that epoch. [Schedule] is a selector an application
-//! extends as epochs are decided.
+//! use either scheme.
+//!
+//! A selector must answer for every epoch whose certificates may still be read, must give the same
+//! answer for an epoch every time, and must agree with the selector of every other participant. It
+//! answers `None` for an epoch whose scheme is not decided yet, and a [Provider] then has neither
+//! a scheme nor a decoder for that epoch. An application names an epoch before it stores a
+//! certificate of that epoch. [Schedule] is a selector an application extends as epochs are
+//! decided.
 //!
 //! # Voting
 //!
@@ -60,9 +61,9 @@ pub enum Side {
 
 /// Names the scheme each epoch uses.
 ///
-/// Participants must agree on this mapping, and the side of an epoch never changes. Unlike a
-/// [Provider](certificate::Provider), which may forget the keys of an old epoch, a selector
-/// answers for every epoch whose certificates may still be read from storage.
+/// Participants must agree on this mapping, and the side of an epoch never changes. A
+/// [Provider](certificate::Provider) may forget the keys of an old epoch, but a selector must
+/// still answer for every epoch whose certificates may be read from storage.
 pub trait Selector: Debug + Send + Sync + 'static {
     /// Returns the scheme `epoch` uses, or `None` if it is not known.
     fn side(&self, epoch: Epoch) -> Option<Side>;
@@ -101,7 +102,7 @@ impl Schedule {
         let named = *self.0.write().entry(epoch).or_insert(side);
         assert_eq!(
             named, side,
-            "schedule already names another side for epoch {epoch}"
+            "schedule must not change the side for epoch {epoch}"
         );
     }
 }
@@ -273,7 +274,8 @@ where
                     };
                     batch.push((A::subject(subject), certificate));
                 }
-                let batch = NonEmpty::try_new(batch.into_iter()).expect("batch is not empty");
+                let batch = NonEmpty::try_new(batch.into_iter())
+                    .expect("certificate batch must not be empty");
                 scheme.verify_certificates(rng, batch, strategy)
             }
             Self::Right(scheme) => {
@@ -284,7 +286,8 @@ where
                     };
                     batch.push((B::subject(subject), certificate));
                 }
-                let batch = NonEmpty::try_new(batch.into_iter()).expect("batch is not empty");
+                let batch = NonEmpty::try_new(batch.into_iter())
+                    .expect("certificate batch must not be empty");
                 scheme.verify_certificates(rng, batch, strategy)
             }
         }
@@ -313,8 +316,8 @@ where
         cfg: &<Self::Certificate as Read>::Cfg,
         scope: &T,
     ) -> <Self::Certificate as Read>::Cfg {
-        // Resolve the side of the epoch, then let that side resolve its own configuration, which
-        // is how nested schemes pick among more than two.
+        // Resolve the side of the epoch, then let that side resolve its own configuration. Nested
+        // schemes pick among more than two this way.
         match cfg {
             Config::Left(left) => Config::Left(A::certificate_codec_config_scoped(left, scope)),
             Config::Right(right) => Config::Right(B::certificate_codec_config_scoped(right, scope)),
