@@ -3635,9 +3635,9 @@ mod tests {
                     replay_buffer: NZUsize!(1024),
                     write_buffer: NZUsize!(1024),
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
-                    leader_timeout: Duration::from_secs(2),
+                    leader_timeout: NZDuration!(Duration::from_secs(2)),
                     certification_timeout: Duration::from_secs(4),
-                    timeout_retry: Duration::from_secs(3),
+                    timeout_retry: NZDuration!(Duration::from_secs(3)),
                     view_retention: ViewDelta::new(10),
                     skip: SkipPolicy::Enabled {
                         timeout: Duration::from_secs(6),
@@ -3764,7 +3764,7 @@ mod tests {
             // a lookahead of one view lets a validator verify view 2 on its vote for view 1.
             let terms = RoundRobin::<Sha256>::default().with_term(
                 TermLength::new(NZU32!(2)),
-                Duration::from_secs(60),
+                NZDuration!(Duration::from_secs(60)),
                 ViewDelta::new(1),
             );
             let leader = participants[1].clone();
@@ -3881,9 +3881,9 @@ mod tests {
                     replay_buffer: NZUsize!(1024),
                     write_buffer: NZUsize!(1024),
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
-                    leader_timeout: Duration::from_secs(2),
+                    leader_timeout: NZDuration!(Duration::from_secs(2)),
                     certification_timeout: Duration::from_secs(4),
-                    timeout_retry: Duration::from_secs(3),
+                    timeout_retry: NZDuration!(Duration::from_secs(3)),
                     view_retention: ViewDelta::new(10),
                     skip: SkipPolicy::Enabled {
                         timeout: Duration::from_secs(6),
@@ -13142,9 +13142,9 @@ mod tests {
                     replay_buffer: NZUsize!(1024),
                     write_buffer: NZUsize!(1024),
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
-                    leader_timeout: Duration::from_secs(10),
+                    leader_timeout: NZDuration!(Duration::from_secs(10)),
                     certification_timeout: Duration::from_secs(15),
-                    timeout_retry: Duration::from_secs(3),
+                    timeout_retry: NZDuration!(Duration::from_secs(3)),
                     view_retention: ViewDelta::new(10),
                     skip: SkipPolicy::Enabled {
                         timeout: Duration::from_secs(20),

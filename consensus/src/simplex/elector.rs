@@ -44,7 +44,7 @@ use commonware_cryptography::{
     bls12381::primitives::variant::Variant,
     certificate::{Scheme, Verifier},
 };
-use commonware_utils::{Widen, modulo, ordered::Set};
+use commonware_utils::{NonZeroDuration, Widen, modulo, ordered::Set};
 use std::{fmt, marker::PhantomData, time::Duration};
 
 /// Configuration for creating an [`Elector`].
@@ -128,25 +128,20 @@ impl Terms {
     ///
     /// # Panics
     ///
-    /// Panics if `length` is 1 or if `stall_timeout` is zero. Single-view
-    /// terms are [`Terms::rotating`] (the default), where per-view timeouts
+    /// Panics if `length` is 1. Single-view terms are [`Terms::rotating`] (the default), where per-view timeouts
     /// already bound a stall and no optimistic window exists.
     pub const fn stable(
         length: TermLength,
-        stall_timeout: Duration,
+        stall_timeout: NonZeroDuration,
         optimistic_views: ViewDelta,
     ) -> Self {
         assert!(
             length.get() > 1,
             "stable leaders require a term length greater than 1"
         );
-        assert!(
-            !stall_timeout.is_zero(),
-            "stable leaders require a stall timeout greater than zero"
-        );
         Self {
             length,
-            stall_timeout: Some(stall_timeout),
+            stall_timeout: Some(stall_timeout.get()),
             optimistic_views,
         }
     }
@@ -355,12 +350,11 @@ impl<H: Hasher> RoundRobin<H> {
     ///
     /// # Panics
     ///
-    /// Panics if `term_length` is 1 or `stall_timeout` is zero (see
-    /// [`Terms::stable`]).
+    /// Panics if `term_length` is 1 (see [`Terms::stable`]).
     pub const fn with_term(
         mut self,
         term_length: TermLength,
-        stall_timeout: Duration,
+        stall_timeout: NonZeroDuration,
         optimistic_views: ViewDelta,
     ) -> Self {
         self.terms = Terms::stable(term_length, stall_timeout, optimistic_views);
@@ -602,7 +596,9 @@ mod tests {
         sha256::Digest as Sha256Digest,
     };
     use commonware_parallel::Sequential;
-    use commonware_utils::{Faults, N3f1, NZU32, TryFromIterator, Widen, non_empty, test_rng};
+    use commonware_utils::{
+        Faults, N3f1, NZDuration, NZU32, TryFromIterator, Widen, non_empty, test_rng,
+    };
 
     const NAMESPACE: &[u8] = b"test";
 
@@ -611,7 +607,7 @@ mod tests {
 
     #[test]
     fn stable_terms_preserve_optimistic_views() {
-        let stall = Duration::from_secs(1);
+        let stall = NZDuration!(Duration::from_secs(1));
         let length = TermLength::new(NZU32!(5));
 
         // The configured lookahead is stored verbatim, including values wider
@@ -680,7 +676,7 @@ mod tests {
         let elector: RoundRobinElector<ed25519::Scheme> = RoundRobin::<Sha256>::default()
             .with_term(
                 TermLength::new(NZU32!(5)),
-                Duration::from_secs(10),
+                NZDuration!(Duration::from_secs(10)),
                 ViewDelta::new(0),
             )
             .build(&participants);
@@ -700,7 +696,7 @@ mod tests {
         let elector: RoundRobinElector<ed25519::Scheme> = RoundRobin::<Sha256>::default()
             .with_term(
                 TermLength::new(NZU32!(3)),
-                Duration::from_secs(10),
+                NZDuration!(Duration::from_secs(10)),
                 ViewDelta::new(0),
             )
             .build(&participants);
@@ -728,7 +724,7 @@ mod tests {
         let elector: RoundRobinElector<ed25519::Scheme> = RoundRobin::<Sha256>::default()
             .with_term(
                 TermLength::new(NZU32!(3)),
-                Duration::from_secs(10),
+                NZDuration!(Duration::from_secs(10)),
                 ViewDelta::new(0),
             )
             .build(&participants);

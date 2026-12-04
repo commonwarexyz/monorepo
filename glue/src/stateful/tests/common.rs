@@ -7,7 +7,7 @@ use commonware_consensus::{
 use commonware_cryptography::{Digestible, ed25519, sha256};
 use commonware_runtime::{Quota, buffer::paged::CacheRef};
 use commonware_storage::{archive::prunable, translator::TwoCap};
-use commonware_utils::{NZU16, NZU32, NZU64, NZUsize};
+use commonware_utils::{NZDuration, NZU16, NZU32, NZU64, NZUsize};
 use std::{
     future::Future,
     num::{NonZeroU16, NonZeroU64, NonZeroUsize},
@@ -48,7 +48,7 @@ pub(super) const SYNC_BATCH_SIZE: NonZeroU64 = NZU64!(16);
 pub(super) fn stable_leaders() -> RoundRobin {
     RoundRobin::default().with_term(
         TermLength::new(NZU32!(4)),
-        Duration::from_secs(5),
+        NZDuration!(Duration::from_secs(5)),
         ViewDelta::new(2),
     )
 }

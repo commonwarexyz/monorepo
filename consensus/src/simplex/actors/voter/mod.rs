@@ -101,7 +101,7 @@ mod tests {
     };
     use commonware_storage::journal::segmented::variable::{Config as JConfig, Journal};
     use commonware_utils::{
-        NZU16, NZU32, NZUsize,
+        NZDuration, NZU16, NZU32, NZUsize,
         channel::{mpsc, oneshot},
         non_empty, probability,
         sync::Mutex,
@@ -2906,7 +2906,7 @@ mod tests {
                 } else {
                     RoundRobin::<Sha256>::default().with_term(
                         term_length,
-                        Duration::from_secs(20),
+                        NZDuration!(Duration::from_secs(20)),
                         ViewDelta::new(0),
                     )
                 };
@@ -3569,7 +3569,7 @@ mod tests {
             } = fixture(&mut context, &namespace, n);
             let elector = RoundRobin::<Sha256>::default().with_term(
                 TermLength::new(NZU32!(2)),
-                Duration::from_secs(5),
+                NZDuration!(Duration::from_secs(5)),
                 ViewDelta::new(0),
             );
             let first_round = Round::new(Epoch::new(333), View::new(1));
@@ -3681,7 +3681,7 @@ mod tests {
                 ..
             } = fixture(&mut context, &namespace, n);
             let elector =
-                RoundRobin::<Sha256>::default().with_term(TermLength::new(NZU32!(3)), Duration::from_secs(20), ViewDelta::new(0));
+                RoundRobin::<Sha256>::default().with_term(TermLength::new(NZU32!(3)), NZDuration!(Duration::from_secs(20)), ViewDelta::new(0));
             let (mut mailbox, mut batcher_receiver, _, _relay, _) = setup_voter(
                 &context,
                 &oracle,
@@ -3817,7 +3817,7 @@ mod tests {
 
             let elector = RoundRobin::<Sha256>::default().with_term(
                 term_length,
-                Duration::from_secs(30),
+                NZDuration!(Duration::from_secs(30)),
                 ViewDelta::new(2),
             );
             let built_elector: RoundRobinElector<ed25519::Scheme> =
@@ -3913,7 +3913,7 @@ mod tests {
 
             let elector = RoundRobin::<Sha256>::default().with_term(
                 term_length,
-                Duration::from_secs(30),
+                NZDuration!(Duration::from_secs(30)),
                 ViewDelta::new(2),
             );
             let built_elector: RoundRobinElector<ed25519::Scheme> =
@@ -4013,7 +4013,7 @@ mod tests {
                     .await;
             let elector = RoundRobin::<Sha256>::default().with_term(
                 TermLength::new(NZU32!(2)),
-                Duration::from_secs(30),
+                NZDuration!(Duration::from_secs(30)),
                 ViewDelta::new(2),
             );
             let propose_requests = Arc::new(Mutex::new(Vec::new()));
@@ -4113,7 +4113,7 @@ mod tests {
 
             let elector = RoundRobin::<Sha256>::default().with_term(
                 term_length,
-                Duration::from_secs(30),
+                NZDuration!(Duration::from_secs(30)),
                 ViewDelta::new(2),
             );
             let built_elector: RoundRobinElector<ed25519::Scheme> =
@@ -4237,7 +4237,7 @@ mod tests {
 
             let elector = RoundRobin::<Sha256>::default().with_term(
                 term_length,
-                Duration::from_secs(30),
+                NZDuration!(Duration::from_secs(30)),
                 ViewDelta::new(1),
             );
             let built_elector: RoundRobinElector<ed25519::Scheme> =
@@ -4501,7 +4501,7 @@ mod tests {
                     .await;
             let elector = RoundRobin::<Sha256>::default().with_term(
                 TermLength::new(NZU32!(2)),
-                Duration::from_secs(30),
+                NZDuration!(Duration::from_secs(30)),
                 ViewDelta::new(1),
             );
             let built_elector: RoundRobinElector<ed25519::Scheme> =
@@ -6026,7 +6026,7 @@ mod tests {
                     .await;
             let elector = RoundRobin::<Sha256>::default().with_term(
                 TermLength::new(NZU32!(3)),
-                Duration::from_secs(300),
+                NZDuration!(Duration::from_secs(300)),
                 ViewDelta::new(2),
             );
             let schedule: RoundRobinElector<ed25519::Scheme> =
@@ -6246,7 +6246,7 @@ mod tests {
             // Views 1 to 3 form the outgoing term, and our term starts at view 4.
             let elector = RoundRobin::<Sha256>::default().with_term(
                 TermLength::new(NZU32!(3)),
-                Duration::from_secs(300),
+                NZDuration!(Duration::from_secs(300)),
                 ViewDelta::new(1),
             );
             let built_elector: RoundRobinElector<ed25519::Scheme> =
@@ -6604,7 +6604,7 @@ mod tests {
 
             let elector = RoundRobin::<Sha256>::default().with_term(
                 term_length,
-                Duration::from_secs(30),
+                NZDuration!(Duration::from_secs(30)),
                 ViewDelta::new(1),
             );
             let built_elector: RoundRobinElector<ed25519::Scheme> =
@@ -6736,7 +6736,7 @@ mod tests {
 
             let elector = RoundRobin::<Sha256>::default().with_term(
                 term_length,
-                Duration::from_secs(30),
+                NZDuration!(Duration::from_secs(30)),
                 ViewDelta::new(2),
             );
             let built_elector: RoundRobinElector<ed25519::Scheme> =
@@ -7036,7 +7036,7 @@ mod tests {
             // (the voter under test) is a follower for term 1.
             let elector = RoundRobin::<Sha256>::default().with_term(
                 TermLength::new(NZU32!(5)),
-                Duration::from_secs(30),
+                NZDuration!(Duration::from_secs(30)),
                 ViewDelta::new(2),
             );
             let (mut mailbox, mut batcher_receiver, mut resolver_receiver, _, _reporter) =
