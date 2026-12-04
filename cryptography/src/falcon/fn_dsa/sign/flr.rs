@@ -453,4 +453,63 @@ mod tests {
                     .unwrap()
         );
     }
+
+    // The operators that take references and the assignment operators
+    // must return what the operators that take values return.
+    #[test]
+    fn test_operator_forms() {
+        assert!(FLR::default().encode() == FLR::ZERO.encode());
+
+        let mut rng = SHAKE256_PRNG::new(&b"fpops"[..]);
+        for _ in 0..1024 {
+            let a = rand_fp(&mut rng);
+            let b = rand_fp(&mut rng);
+
+            let r = (a + b).encode();
+            assert!((a + &b).encode() == r);
+            assert!((&a + b).encode() == r);
+            assert!((&a + &b).encode() == r);
+            let mut c = a;
+            c += b;
+            assert!(c.encode() == r);
+            let mut c = a;
+            c += &b;
+            assert!(c.encode() == r);
+
+            let r = (a - b).encode();
+            assert!((a - &b).encode() == r);
+            assert!((&a - b).encode() == r);
+            assert!((&a - &b).encode() == r);
+            let mut c = a;
+            c -= b;
+            assert!(c.encode() == r);
+            let mut c = a;
+            c -= &b;
+            assert!(c.encode() == r);
+
+            let r = (a * b).encode();
+            assert!((a * &b).encode() == r);
+            assert!((&a * b).encode() == r);
+            assert!((&a * &b).encode() == r);
+            let mut c = a;
+            c *= b;
+            assert!(c.encode() == r);
+            let mut c = a;
+            c *= &b;
+            assert!(c.encode() == r);
+
+            let r = (a / b).encode();
+            assert!((a / &b).encode() == r);
+            assert!((&a / b).encode() == r);
+            assert!((&a / &b).encode() == r);
+            let mut c = a;
+            c /= b;
+            assert!(c.encode() == r);
+            let mut c = a;
+            c /= &b;
+            assert!(c.encode() == r);
+
+            assert!((-&a).encode() == (-a).encode());
+        }
+    }
 }

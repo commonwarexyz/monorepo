@@ -30,6 +30,8 @@
 //! - Removed the usage examples of the crates and the disabled test that compares the integer
 //!   backend with `f64`.
 //! - Uses [`commonware_formatting::from_hex`] rather than `hex` in tests.
+//! - Added a test that the reference and assignment forms of the `FLR` operators return what
+//!   the by-value forms return.
 //! - Allows the lints below for the whole module in place of `flr_emu.rs`'s own `dead_code`
 //!   allowance. Trimmed the comments about removed branches and removed the tests that compare
 //!   the AVX2 implementations with the portable ones.
