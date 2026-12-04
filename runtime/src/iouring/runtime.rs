@@ -10,7 +10,7 @@
 //!
 //! ```text
 //! Context
-//!   +-- Shared (Arc) <-------------------------- Local.shared
+//!   +-- Shared (Arc) <-------------------------- Worker.shared
 //!   |     +-- Config, metrics, stop/panic signals
 //!   |     +-- Network, Storage
 //!   |     +-- Pool (each pool worker's mailbox, run queue, and timers,
@@ -24,8 +24,9 @@
 //!   +-- Scope --------------------------------> CURRENT (TLS)
 //!   |                                               |
 //!   +-- Rc<RefCell<Local>> <------------------------+
-//!   |     +-- Shared (Arc)
-//!   |     +-- Ready (owner's end of a pool worker's run queue)
+//!   |     +-- seat (pool workers only)
+//!   |     |     +-- Ready (owner's end of the worker's run queue)
+//!   |     |     `-- Pool (Arc)
 //!   |     +-- Timers (Arc, the pool's on a pool worker: sleep
 //!   |     |       registrations and their deadlines)
 //!   |     +-- cached timers bound, IDs of sleeps dropped here
@@ -35,6 +36,7 @@
 //!   |     |     `-- ready queue, deadlines, cancellations (IDs)
 //!   |     +-- Mailbox (messages, mail flag, unparker of the worker's word)
 //!   |     `-- Deferred (callbacks and retired owners)
+//!   +-- Shared (Arc)
 //!   +-- parker (the only handle that waits on the worker's word)
 //!   +-- inbox (batch taken from Mailbox)
 //!   +-- deferred (batch detached from Local)
@@ -219,8 +221,8 @@ use crate::{
         metered::Storage as MeteredStorage,
     },
     telemetry::metrics::{
-        CounterFamily, Gauge, GaugeFamily, Metric, Register, Registered, Registry, add_attribute,
-        raw, task::Label, validate_label,
+        CounterFamily, Gauge, GaugeFamily, GaugeValue, Metric, Register, Registered, Registry,
+        add_attribute, raw, task::Label, validate_label,
     },
     utils::{self, FactoryGuard, MetricHandle, Panicker, signal::Stopper, supervision::Tree},
 };
@@ -237,6 +239,7 @@ use std::{
     convert::Infallible,
     env,
     future::{Future, poll_fn},
+    marker::PhantomData,
     mem,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
     num::{NonZeroU64, NonZeroUsize},
@@ -1099,7 +1102,7 @@ impl Role {
 }
 
 /// A pool worker's seat in the pool: its index, the task set whose tasks it
-/// polls, and its run queue. Dedicated workers have no seat.
+/// polls, its run queue, and the pool itself. Dedicated workers have no seat.
 struct Seat {
     /// Index of this worker in the pool, as in [`Role::Pool`].
     index: u32,
@@ -1109,6 +1112,8 @@ struct Seat {
     /// The owner's end of this worker's FIFO run queue, whose shared end the
     /// pool keeps for thieves.
     ready: Ready,
+    /// The pool, whose global queue and peers' timers this worker serves too.
+    pool: Arc<Pool>,
 }
 
 /// Mutable execution state accessed only by its owning worker thread.
@@ -1139,33 +1144,38 @@ pub struct Local {
     mailbox: Arc<Mailbox>,
     /// Callbacks and retired owners collected while Local is borrowed.
     deferred: Deferred,
-    /// Runner configuration, metrics, and shared adapters.
-    shared: Arc<Shared>,
     /// This worker's contribution currently included in the aggregate gauge.
     reported_pending: usize,
 }
 
 impl Local {
-    /// Construct an io_uring ring on the thread that will own all its
-    /// submissions, for a worker that waits through `parker`. A pool worker
-    /// uses the mailbox and timers the pool created for it and takes the
-    /// owner's end of its run queue. It panics if its index is out of range,
-    /// if `parker` is not the parker the pool created for it, or if that end
-    /// was already taken. A dedicated worker creates a mailbox for its word and
-    /// its own timers, and has no run queue. An I/O error at startup returns
-    /// before the run queue's owner is taken.
-    fn new(shared: Arc<Shared>, role: Role, parker: &Parker) -> std::io::Result<Self> {
-        #[cfg(test)]
-        tests::before_startup(&shared.workers)?;
-
+    /// Construct an io_uring ring of `ring_size` SQ entries, keeping at most
+    /// `storage_depth` storage operations in flight, on the thread that will
+    /// own all its submissions, for a worker that waits through `parker`. A
+    /// pool worker passes `pool`, its pool and the identity of the task set
+    /// whose tasks it polls. It uses the mailbox and timers the pool created
+    /// for it and takes the owner's end of its run queue. It panics without
+    /// `pool`, if its index is out of range, if `parker` is not the parker
+    /// the pool created for it, or if that end was already taken. A dedicated
+    /// worker passes no pool, creates a mailbox for its word and its own
+    /// timers, and has no run queue. An I/O error at startup returns before
+    /// the run queue's owner is taken.
+    fn new(
+        role: Role,
+        parker: &Parker,
+        ring_size: u32,
+        storage_depth: usize,
+        pool: Option<(Arc<Pool>, NonZeroU64)>,
+    ) -> std::io::Result<Self> {
         let (mailbox, timers) = match role {
             Role::Pool(index) => {
-                let mailbox = shared.pool.mailbox(index).clone();
+                let (pool, _) = pool.as_ref().expect("a pool worker must have its pool");
+                let mailbox = pool.mailbox(index).clone();
                 assert!(
                     mailbox.unparker.unparks(parker),
                     "a pool worker must start with the parker the pool created for it"
                 );
-                (mailbox, shared.pool.timers()[index as usize].clone())
+                (mailbox, pool.timers()[index as usize].clone())
             }
             Role::Dedicated => (
                 Arc::new(Mailbox::new(parker.unparker())),
@@ -1173,20 +1183,16 @@ impl Local {
             ),
         };
         let now = Instant::now();
-        let driver = Driver::new(
-            shared.cfg.ring_size,
-            shared.cfg.storage_queue_depth as usize,
-            parker.unparker(),
-            now,
-        )?;
+        let driver = Driver::new(ring_size, storage_depth, parker.unparker(), now)?;
 
         // Only this worker pushes and pops, while the pool keeps the shared
         // end for thieves.
         let seat = match role {
-            Role::Pool(index) => Some(Seat {
+            Role::Pool(index) => pool.map(|(pool, tasks)| Seat {
                 index,
-                tasks: shared.tasks.id(),
-                ready: shared.pool.queue(index).owner(),
+                tasks,
+                ready: pool.queue(index).owner(),
+                pool,
             }),
             Role::Dedicated => None,
         };
@@ -1199,7 +1205,6 @@ impl Local {
             root_ready: true,
             mailbox,
             deferred: Deferred::default(),
-            shared,
             reported_pending: 0,
         })
     }
@@ -1256,14 +1261,9 @@ impl Local {
     /// task set.
     #[inline]
     pub fn seat_for(&mut self, owner: NonZeroU64) -> Option<(&mut Ready, &Pool)> {
-        let Self {
-            seat,
-            shared,
-            closing,
-            ..
-        } = self;
+        let Self { seat, closing, .. } = self;
         match seat {
-            Some(seat) if seat.tasks == owner && !*closing => Some((&mut seat.ready, &shared.pool)),
+            Some(seat) if seat.tasks == owner && !*closing => Some((&mut seat.ready, &seat.pool)),
             _ => None,
         }
     }
@@ -1372,22 +1372,20 @@ impl Local {
         self.driver.as_mut().unwrap().orphan(id, &mut self.deferred);
     }
 
-    /// Update aggregate pending-operation metrics using only this worker's delta.
-    fn update_pending(&mut self) {
+    /// Update `gauge`, the aggregate pending-operations metric, using only
+    /// this worker's delta.
+    fn update_pending(&mut self, gauge: &Gauge) {
         // Count active requests, including queued ones. Completed results waiting
         // for their callers no longer contribute to the pending count.
         let pending = self.driver.as_ref().unwrap().len();
 
-        // Other workers update the same gauge. Apply only our change so their
-        // contributions remain intact.
-        if pending > self.reported_pending {
-            self.shared
-                .pending_operations
-                .inc_by((pending - self.reported_pending) as _);
-        } else if pending < self.reported_pending {
-            self.shared
-                .pending_operations
-                .dec_by((self.reported_pending - pending) as _);
+        // Other workers update the same gauge. Apply only our change, as one
+        // signed delta, so their contributions remain intact. Both counts
+        // convert to the gauge's width before the subtraction, so the delta
+        // is the one a separate increment or decrement would apply.
+        if pending != self.reported_pending {
+            let delta = (pending as GaugeValue).wrapping_sub(self.reported_pending as GaugeValue);
+            gauge.inc_by(delta);
         }
         self.reported_pending = pending;
     }
@@ -1399,7 +1397,7 @@ impl Local {
         seat.is_some_and(|seat| !seat.ready.is_empty())
             || self.root_ready
             || !self.deferred.is_empty()
-            || (seat.is_some() && self.shared.pool.has_global())
+            || seat.is_some_and(|seat| seat.pool.has_global())
     }
 
     /// Whether the deadline of a sleep's first poll on this worker has passed,
@@ -1459,12 +1457,13 @@ impl Local {
     }
 
     /// Service the io_uring ring and timers using one time sample, collecting
-    /// callbacks, then update the pending-operations gauge. Timer service
-    /// first removes the registrations of sleeps dropped or completed early on
-    /// this worker since the last pass, then expires due ones. A pool worker
-    /// that is not closing also expires its peers' overdue timers, at most
-    /// once per [`RESCUE_INTERVAL`](super::sleep::RESCUE_INTERVAL).
-    pub fn service(&mut self, defer_kernel_service: bool) -> Service {
+    /// callbacks, then update `pending`, the pending-operations gauge. Timer
+    /// service first removes the registrations of sleeps dropped or completed
+    /// early on this worker since the last pass, then expires due ones. A
+    /// pool worker that is not closing also expires its peers' overdue
+    /// timers, at most once per
+    /// [`RESCUE_INTERVAL`](super::sleep::RESCUE_INTERVAL).
+    pub fn service(&mut self, defer_kernel_service: bool, pending: &Gauge) -> Service {
         // First polls of sleeps compare their deadlines with this time until
         // the next pass or idle wait.
         let now = self.clock.sample();
@@ -1475,7 +1474,6 @@ impl Local {
             timers,
             closing,
             deferred,
-            shared,
             ..
         } = self;
         let result = driver
@@ -1504,7 +1502,7 @@ impl Local {
             && !*closing
         {
             timers.rescue(
-                shared.pool.timers(),
+                seat.pool.timers(),
                 seat.index as usize,
                 now,
                 pass.nanos,
@@ -1512,7 +1510,7 @@ impl Local {
             );
         }
 
-        self.update_pending();
+        self.update_pending(pending);
         Service {
             kernel_deferred,
             behind,
@@ -1592,10 +1590,11 @@ impl Local {
     }
 
     /// Detach local and forwarded observers and close the timers, collecting
-    /// the callbacks this produces, then update the pending-operations gauge.
-    /// Admission must be closed, so later I/O handle drops find no
-    /// registration to detach and sleeps registered here release no waker.
-    pub fn close_io(&mut self) {
+    /// the callbacks this produces, then update `pending`, the
+    /// pending-operations gauge. Admission must be closed, so later I/O
+    /// handle drops find no registration to detach and sleeps registered here
+    /// release no waker.
+    pub fn close_io(&mut self, pending: &Gauge) {
         let Self {
             driver,
             timers,
@@ -1609,7 +1608,7 @@ impl Local {
         // waker. A closing worker removes a dropped sleep's registration
         // at once, so none queues from now on.
         timers.close(deferred);
-        self.update_pending();
+        self.update_pending(pending);
     }
 
     /// Take the driver after kernel retirement, so it can be dropped
@@ -1683,6 +1682,20 @@ impl Local {
         &self.timers
     }
 
+    /// This worker's end of its sleep timers, mutably.
+    pub const fn timers_mut(&mut self) -> &mut Owner {
+        &mut self.timers
+    }
+
+    /// The pool this pool worker serves. Panics on a dedicated worker.
+    pub fn pool(&self) -> &Pool {
+        &self
+            .seat
+            .as_ref()
+            .expect("the worker must be a pool worker")
+            .pool
+    }
+
     /// This worker's service time.
     pub const fn clock(&self) -> &ServiceClock {
         &self.clock
@@ -1700,7 +1713,11 @@ thread_local! {
 }
 
 /// Thread-local worker access, cleared after mandatory cleanup on every exit.
-struct Scope;
+struct Scope(
+    /// Keeps the scope on the thread whose worker it installed, and makes
+    /// [`Scope::install`] the only way to create one.
+    PhantomData<*const ()>,
+);
 
 impl Scope {
     /// Reject nesting before any directory hold, thread, or io_uring ring is
@@ -1721,7 +1738,7 @@ impl Scope {
             assert!(current.is_none(), "nested io_uring worker scope");
             *current = Some(local);
         });
-        Self
+        Self(PhantomData)
     }
 }
 
@@ -1754,6 +1771,9 @@ pub struct Worker {
     local: Rc<RefCell<Local>>,
     /// Cleared only after local cleanup, including during an unexpected unwind.
     scope: Option<Scope>,
+    /// Runner configuration, metrics, and shared adapters, released after
+    /// the worker's TLS is cleared.
+    shared: Arc<Shared>,
     /// Callback batch detached from Local and reused after draining.
     deferred: Deferred,
     /// First poll, infrastructure, or callback failure.
@@ -1792,16 +1812,17 @@ impl Worker {
     /// Install TLS only after constructing a cleanup owner. A pool worker
     /// counts itself in the pool's shutdown barrier, and its cleanup leaves it.
     /// The worker keeps `parker`, the parker of the word its `local` driver
-    /// and mailbox notify. Panics if this thread already has a worker
-    /// installed.
-    fn new(local: Local, parker: Parker) -> Self {
+    /// and mailbox notify, and `shared`, the runner's state. Panics if this
+    /// thread already has a worker installed.
+    fn new(shared: Arc<Shared>, local: Local, parker: Parker) -> Self {
         if local.role().is_pool() {
-            local.shared.pool.enter();
+            shared.pool.enter();
         }
         let local = Rc::new(RefCell::new(local));
         let mut worker = Self {
             local: local.clone(),
             scope: None,
+            shared,
             deferred: Deferred::default(),
             panics: Panics::default(),
             inbox: Vec::new(),
@@ -1844,16 +1865,34 @@ impl Worker {
         // resume_unwind, which skips the hook, or hand it to the panicker like
         // a task panic, so the hook reports it exactly once. Returning the
         // payload instead of unwinding drops `build` and `service` outside any
-        // unwind, since their destructors may panic.
-        let local = Local::new(shared.clone(), role, &parker).map_err(|error| {
-            catch_unwind(AssertUnwindSafe(|| {
-                panic!(
-                    "failed to create native io_uring worker: {error} (the runtime requires Linux 7.0 or newer)"
+        // unwind, since their destructors may panic. A test can inject a
+        // startup error before the ring is created.
+        #[cfg(test)]
+        let fault = tests::before_startup(&shared.workers);
+        #[cfg(not(test))]
+        let fault: std::io::Result<()> = Ok(());
+        let pool = role
+            .is_pool()
+            .then(|| (shared.pool.clone(), shared.tasks.id()));
+        let local = fault
+            .and_then(|()| {
+                Local::new(
+                    role,
+                    &parker,
+                    shared.cfg.ring_size,
+                    shared.cfg.storage_queue_depth as usize,
+                    pool,
                 )
-            }))
-            .expect_err("a startup error must panic")
-        })?;
-        let mut worker = Self::new(local, parker);
+            })
+            .map_err(|error| {
+                catch_unwind(AssertUnwindSafe(|| {
+                    panic!(
+                        "failed to create native io_uring worker: {error} (the runtime requires Linux 7.0 or newer)"
+                    )
+                }))
+                .expect_err("a startup error must panic")
+            })?;
+        let mut worker = Self::new(shared.clone(), local, parker);
         let mailbox = worker.local.borrow().mailbox().clone();
 
         // Register the background service as an ordinary task before constructing
@@ -1973,8 +2012,8 @@ impl Worker {
             // the task of every runnable the closed queue discards. Cleanup
             // drains the set. Closing again does nothing.
             if role.owns_runner() {
-                local.shared.tasks.close();
-                local.shared.pool.close();
+                self.shared.tasks.close();
+                self.shared.pool.close();
             }
             local.begin_closing();
             if role.is_pool() {
@@ -2017,10 +2056,8 @@ impl Worker {
         // A pool worker that stopped early, after a failure, waits for the
         // runner to close the pool, so the set it drains below is closed and
         // retains the task of every runnable it discards.
-        let (role, shared) = {
-            let local = self.local.borrow();
-            (local.role(), local.shared.clone())
-        };
+        let role = self.local.borrow().role();
+        let shared = self.shared.clone();
         if role.is_pool() {
             // The drive loop withdrew this worker from the idle set and
             // returned its search count when it ended, unwinding included, so
@@ -2078,7 +2115,9 @@ impl Worker {
         // to detach and sleeps registered here release no waker. Driver service
         // can still produce deferred work, and so can callbacks that drop
         // sleeps registered on other workers' open timers.
-        self.local.borrow_mut().close_io();
+        self.local
+            .borrow_mut()
+            .close_io(&self.shared.pending_operations);
         self.callbacks(None);
 
         // Retained writes, syncs, and resizes still need to finish. Cancelled
@@ -2167,7 +2206,10 @@ impl Worker {
         let Service {
             kernel_deferred,
             behind,
-        } = self.local.borrow_mut().service(defer_kernel_service);
+        } = self
+            .local
+            .borrow_mut()
+            .service(defer_kernel_service, &self.shared.pending_operations);
         self.backlog = behind;
         kernel_deferred
     }
@@ -2243,15 +2285,12 @@ impl Worker {
         root_waker: &Waker,
         mut shift: Option<&mut Shift<'_>>,
     ) -> Option<Fut::Output> {
-        let (mailbox, shared, spinner_cfg, role) = {
+        let (mailbox, role) = {
             let local = self.local.borrow();
-            (
-                local.mailbox().clone(),
-                local.shared.clone(),
-                local.shared.cfg.idle_spinner.clone(),
-                local.role(),
-            )
+            (local.mailbox().clone(), local.role())
         };
+        let shared = self.shared.clone();
+        let spinner_cfg = shared.cfg.idle_spinner.clone();
         let (pool, index) = match role {
             Role::Pool(index) => (Some(&*shared.pool), Some(index)),
             Role::Dedicated => (None, None),
