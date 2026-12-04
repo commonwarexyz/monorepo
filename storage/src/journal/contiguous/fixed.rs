@@ -1721,8 +1721,9 @@ impl<E: Context, A: CodecFixedShared> Journal<E, A> {
     /// Capture an owned snapshot ([`Reader`]) over the current journal. Bounds are frozen at
     /// creation, and the snapshot stays readable across concurrent appends and prunes.
     ///
-    /// Capture writes to the journal's blobs and keeps them open, as
-    /// [`Snapshottable::snapshot`](super::Snapshottable::snapshot) describes.
+    /// Capture writes buffered full pages to the journal's blobs without making them durable. The
+    /// snapshot keeps those blobs open, so an initialization that reopens one of them fails
+    /// while the snapshot is alive.
     ///
     /// # Errors
     ///

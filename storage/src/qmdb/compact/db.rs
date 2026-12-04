@@ -593,6 +593,8 @@ where
     ///
     /// Capture writes to the witness journal's blobs and keeps them open, as
     /// [`Snapshottable::snapshot`](crate::journal::contiguous::Snapshottable::snapshot) describes.
+    /// A db whose import has not yet replaced its partition has no open journal, so its capture
+    /// writes nothing and holds no blob.
     ///
     /// # Errors
     ///
