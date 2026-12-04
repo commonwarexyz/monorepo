@@ -50,7 +50,9 @@ use self::{
 use crate::{
     index::{
         Cursor as CursorTrait, Factory, Ordered, Unordered,
-        partitioned::{PartitionRange, Partitioned, partition_index_and_sub_key},
+        partitioned::{
+            PartitionRange, Partitioned, partition_index_and_sub_key, sub_keys_of_partition,
+        },
     },
     translator::{OrderedTranslator, Translator},
 };
@@ -347,55 +349,18 @@ impl<T: Translator, V: Send + Sync, const P: usize, G: GaugeHandle, C: CounterHa
         None
     }
 
-    /// Insert `value` for sub-key `sub` in the partition at local slot `i` (see
-    /// [Unordered::insert]).
-    fn insert_slot(&mut self, i: usize, sub: &[u8], value: V) {
-        let k = self.translator.transform(sub);
-        self.maybe_spill(i);
-        if !self.partitions[i].is_empty() {
-            let run = self.partitions[i].run_range(&k);
-            let new_key = run.is_empty();
-            self.partitions[i].insert_at(run.end, k, value);
-            self.items.inc();
-            if new_key {
-                self.keys.inc();
-            }
-            self.maybe_spill(i);
-            return;
-        }
-
-        // Route into the spilled partition's `BTreeMap`.
-        if !self.spilled.is_empty()
-            && let hash_map::Entry::Occupied(mut partition) = self.spilled.entry(i)
-        {
-            match partition.get_mut().entry(k) {
-                btree_map::Entry::Occupied(mut run) => run.get_mut().push(value),
-                btree_map::Entry::Vacant(run) => {
-                    run.insert(vec![value]);
-                    self.keys.inc();
-                }
-            }
-            self.items.inc();
-            return;
-        }
-
-        // Genuinely empty partition: start a fresh sorted array.
-        self.partitions[i].insert_at(0, k, value);
-        self.items.inc();
-        self.keys.inc();
-        self.maybe_spill(i);
-    }
-
-    /// Insert every `(sub-key, value)` of `entries` in the partition at local slot `i`, as
-    /// [Self::insert_slot] would one at a time. A partition that holds nothing yet gets arrays
-    /// of exactly the entries' size, written in one pass.
+    /// Insert every `(sub-key, value)` of `entries` into the partition at local slot `i`, which
+    /// must be empty, as [Unordered::insert] would. The partition gets arrays of exactly the
+    /// entries' size, written in one pass.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the partition is not empty.
     fn load_slot<'a>(&mut self, i: usize, entries: impl ExactSizeIterator<Item = (&'a [u8], V)>) {
-        if !self.partitions[i].is_empty() || self.spilled_partition(i).is_some() {
-            for (sub, value) in entries {
-                self.insert_slot(i, sub, value);
-            }
-            return;
-        }
+        assert!(
+            self.partitions[i].is_empty() && self.spilled_partition(i).is_none(),
+            "load target must be empty"
+        );
         let mut keys = Vec::with_capacity(entries.len());
         let mut vals = Vec::with_capacity(entries.len());
         for (sub, value) in entries {
@@ -495,19 +460,9 @@ impl<T: Translator, V: Send + Sync, const P: usize> PartitionRange for RangeInde
     type Value = V;
 
     fn load<'a>(&mut self, entries: impl ExactSizeIterator<Item = (&'a [u8], V)>) {
-        let mut entries = entries.peekable();
-        let Some((first, _)) = entries.peek() else {
-            return;
-        };
-        let (i, _) = partition_index_and_sub_key::<P>(first);
-        self.index.load_slot(
-            i - self.offset,
-            entries.map(|(key, value)| {
-                let (partition, sub_key) = partition_index_and_sub_key::<P>(key);
-                debug_assert_eq!(partition, i);
-                (sub_key, value)
-            }),
-        );
+        if let Some((i, entries)) = sub_keys_of_partition::<P, _>(entries) {
+            self.index.load_slot(i - self.offset, entries);
+        }
     }
 }
 
@@ -621,7 +576,40 @@ impl<T: Translator, V: Send + Sync, const P: usize, G: GaugeHandle, C: CounterHa
 
     fn insert(&mut self, key: &[u8], value: Self::Value) {
         let (i, sub) = partition_index_and_sub_key::<P>(key);
-        self.insert_slot(i, sub, value);
+        let k = self.translator.transform(sub);
+        self.maybe_spill(i);
+        if !self.partitions[i].is_empty() {
+            let run = self.partitions[i].run_range(&k);
+            let new_key = run.is_empty();
+            self.partitions[i].insert_at(run.end, k, value);
+            self.items.inc();
+            if new_key {
+                self.keys.inc();
+            }
+            self.maybe_spill(i);
+            return;
+        }
+
+        // Route into the spilled partition's `BTreeMap`.
+        if !self.spilled.is_empty()
+            && let hash_map::Entry::Occupied(mut partition) = self.spilled.entry(i)
+        {
+            match partition.get_mut().entry(k) {
+                btree_map::Entry::Occupied(mut run) => run.get_mut().push(value),
+                btree_map::Entry::Vacant(run) => {
+                    run.insert(vec![value]);
+                    self.keys.inc();
+                }
+            }
+            self.items.inc();
+            return;
+        }
+
+        // Genuinely empty partition: start a fresh sorted array.
+        self.partitions[i].insert_at(0, k, value);
+        self.items.inc();
+        self.keys.inc();
+        self.maybe_spill(i);
     }
 
     fn insert_and_retain(
@@ -1210,9 +1198,9 @@ mod tests {
         });
     }
 
-    /// Loading a range must leave the index as inserting the same entries one at a time would,
-    /// whether a partition is loaded once or again, stays inline or spills, and whether or not
-    /// its keys collide.
+    /// Loading a range one partition at a time must leave the index as inserting the same entries
+    /// one at a time would, whether a partition stays inline or spills, and whether or not its
+    /// keys collide.
     #[test_traced]
     fn test_range_load_matches_inserts() {
         deterministic::Runner::default().start(|context| async move {
@@ -1221,22 +1209,25 @@ mod tests {
             let mut inserted =
                 Index::<OneCap, u64, 1>::with_threshold(context.child("inserted"), OneCap, 4);
 
-            // Each load holds one partition's entries in ascending key order. Partition 0x80
-            // has keys that share a translated sub-key and is loaded again once it holds
-            // entries, staying inline. Partition 0x81 is loaded with enough entries to spill at
-            // once, and then again.
-            let loads: [&[(&[u8], u64)]; 6] = [
-                &[(&[0x80, 0x01], 1), (&[0x80, 0x01, 0xAA], 2)],
+            // Each load holds one partition's entries in ascending key order. Partition 0x80 has
+            // keys that share a translated sub-key and stays inline. Partition 0x81 holds enough
+            // entries to spill.
+            let loads: [&[(&[u8], u64)]; 4] = [
                 &[
+                    (&[0x80, 0x00], 9),
+                    (&[0x80, 0x01], 1),
+                    (&[0x80, 0x01, 0xAA], 2),
+                ],
+                &[
+                    (&[0x81, 0x00], 11),
                     (&[0x81, 0x01], 4),
                     (&[0x81, 0x02], 5),
                     (&[0x81, 0x02, 0xAA], 6),
+                    (&[0x81, 0x02, 0xBB], 12),
                     (&[0x81, 0x03], 7),
                     (&[0x81, 0x04], 8),
                 ],
                 &[],
-                &[(&[0x80, 0x00], 9)],
-                &[(&[0x81, 0x00], 11), (&[0x81, 0x02, 0xBB], 12)],
                 &[(&[0x82], 13)],
             ];
             let mut range = loaded.new_range(0x80, 3);
@@ -1258,6 +1249,18 @@ mod tests {
                     inserted.get(key).collect::<Vec<_>>()
                 );
             }
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "load target must be empty")]
+    fn test_range_load_into_loaded_partition_panics() {
+        deterministic::Runner::default().start(|context| async move {
+            let index = Index::<OneCap, u64, 1>::new(context, OneCap);
+            let mut range = index.new_range(0x80, 1);
+            let entries: [(&[u8], u64); 1] = [(&[0x80, 0x01], 1)];
+            range.load(entries.into_iter());
+            range.load(entries.into_iter());
         });
     }
 

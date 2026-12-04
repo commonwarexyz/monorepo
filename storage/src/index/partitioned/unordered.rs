@@ -3,7 +3,9 @@
 use crate::{
     index::{
         Unordered as UnorderedTrait,
-        partitioned::{PartitionRange, Partitioned, partition_index_and_sub_key},
+        partitioned::{
+            PartitionRange, Partitioned, partition_index_and_sub_key, sub_keys_of_partition,
+        },
         unordered::Index as UnorderedIndex,
     },
     translator::Translator,
@@ -95,16 +97,9 @@ impl<T: Translator, V: Send + Sync, const P: usize> PartitionRange for RangeInde
     type Value = V;
 
     fn load<'a>(&mut self, entries: impl ExactSizeIterator<Item = (&'a [u8], V)>) {
-        let mut entries = entries.peekable();
-        let Some((first, _)) = entries.peek() else {
-            return;
-        };
-        let (i, _) = partition_index_and_sub_key::<P>(first);
-        self.partitions[i - self.offset].load(entries.map(|(key, value)| {
-            let (partition, sub_key) = partition_index_and_sub_key::<P>(key);
-            debug_assert_eq!(partition, i);
-            (sub_key, value)
-        }));
+        if let Some((i, entries)) = sub_keys_of_partition::<P, _>(entries) {
+            self.partitions[i - self.offset].load(entries);
+        }
     }
 }
 
@@ -217,26 +212,27 @@ mod tests {
         Index::new(ctx, OneCap)
     }
 
-    /// Loading a range must leave the index as inserting the same entries one at a time would,
-    /// whether a partition is loaded once or again, and whether or not its keys collide.
+    /// Loading a range one partition at a time must leave the index as inserting the same entries
+    /// one at a time would, whether or not their keys collide.
     #[test_traced]
     fn test_range_load_matches_inserts() {
         deterministic::Runner::default().start(|context| async move {
             let mut loaded = new_index(context.child("loaded"));
             let mut inserted = new_index(context.child("inserted"));
 
-            // Each load holds one partition's entries in ascending key order. Partition 0x80
-            // has keys that share a translated sub-key and is loaded twice.
-            let loads: [&[(&[u8], u64)]; 4] = [
+            // Each load holds one partition's entries in ascending key order. Partition 0x80 has
+            // keys that share a translated sub-key.
+            let loads: [&[(&[u8], u64)]; 3] = [
                 &[
                     (&[0x80, 0x01], 1),
                     (&[0x80, 0x01, 0xAA], 2),
                     (&[0x80, 0x01, 0xBB], 3),
+                    (&[0x80, 0x01, 0xCC], 6),
                     (&[0x80, 0x02], 4),
+                    (&[0x80, 0x03], 7),
                 ],
                 &[(&[0x81, 0x07], 5)],
                 &[],
-                &[(&[0x80, 0x01, 0xCC], 6), (&[0x80, 0x03], 7)],
             ];
             let mut range = loaded.new_range(0x80, 2);
             for entries in loads {
@@ -254,6 +250,18 @@ mod tests {
                     inserted.get(key).collect::<Vec<_>>()
                 );
             }
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "load target must be empty")]
+    fn test_range_load_into_loaded_partition_panics() {
+        deterministic::Runner::default().start(|context| async move {
+            let index = new_index(context);
+            let mut range = index.new_range(0x80, 1);
+            let entries: [(&[u8], u64); 1] = [(&[0x80, 0x01], 1)];
+            range.load(entries.into_iter());
+            range.load(entries.into_iter());
         });
     }
 

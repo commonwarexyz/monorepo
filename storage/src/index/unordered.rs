@@ -108,14 +108,19 @@ impl<T: Translator, V: Send + Sync> Index<T, V> {
         self.overflow = other.overflow;
     }
 
-    /// Insert every entry of `entries` as [Unordered::insert] would, updating the metrics once.
-    /// An empty index grows its map once for all of them, and keeps no more room than their
-    /// translated keys need.
+    /// Insert every entry of `entries` into self, which must be empty, as [Unordered::insert]
+    /// would, updating the metrics once. The map grows once for all of them, and keeps no more
+    /// room than their translated keys need.
+    ///
+    /// # Panics
+    ///
+    /// Panics if self is not empty.
     pub(crate) fn load<'a>(&mut self, entries: impl ExactSizeIterator<Item = (&'a [u8], V)>) {
-        let empty = self.map.is_empty();
-        if empty {
-            self.map.reserve(entries.len());
-        }
+        assert!(
+            self.map.is_empty() && self.overflow.is_empty(),
+            "load target must be empty"
+        );
+        self.map.reserve(entries.len());
         let mut keys = 0;
         let mut items = 0;
         for (key, v) in entries {
@@ -135,9 +140,7 @@ impl<T: Translator, V: Send + Sync> Index<T, V> {
 
         // Entries that share a translated key take one slot of the map between them, so the map
         // gives back the room they left unused.
-        if empty {
-            self.map.shrink_to_fit();
-        }
+        self.map.shrink_to_fit();
         self.keys.inc_by(keys);
         self.items.inc_by(items);
     }
@@ -361,57 +364,19 @@ mod tests {
         });
     }
 
-    /// Loading must leave the index as inserting the same entries one at a time would, whether
-    /// the index is empty or not, whether or not keys share a translated key, and whatever
-    /// order the entries are in.
+    /// Loading entries into an empty index leaves it as inserting them one at a time would.
     #[test_traced]
     fn test_load_matches_inserts() {
         deterministic::Runner::default().start(|context| async move {
-            let mut loaded = Index::new(context.child("loaded"), OneCap);
-            let mut inserted = Index::new(context.child("inserted"), OneCap);
-            let loads: [&[(&[u8], u64)]; 4] = [
-                &[(&[0x01], 1), (&[0x01, 0xAA], 2), (&[0x02], 3), (&[0x04], 4)],
-                &[],
-                &[(&[0x03], 5), (&[0x01, 0xBB], 6), (&[0x00], 7)],
-                &[(&[0x05], 8)],
-            ];
-            for entries in loads {
-                loaded.load(entries.iter().copied());
-                for &(key, value) in entries {
-                    inserted.insert(key, value);
-                }
-            }
-            assert_eq!(loaded.keys(), inserted.keys());
-            assert_eq!(loaded.items(), inserted.items());
-            for &(key, _) in loads.iter().copied().flatten() {
-                assert_eq!(
-                    loaded.get(key).collect::<Vec<_>>(),
-                    inserted.get(key).collect::<Vec<_>>()
-                );
-            }
+            crate::index::tests::check_load_matches_inserts::<Index<OneCap, u64>>(context);
+        });
+    }
 
-            // Loading an empty index out of order matches inserts.
-            let mut loaded = Index::new(context.child("loaded_unordered"), OneCap);
-            let mut inserted = Index::new(context.child("inserted_unordered"), OneCap);
-            let entries: [(&[u8], u64); 5] = [
-                (&[0x03], 1),
-                (&[0x01], 2),
-                (&[0x03, 0xAA], 3),
-                (&[0x02], 4),
-                (&[0x01, 0xBB], 5),
-            ];
-            loaded.load(entries.into_iter());
-            for (key, value) in entries {
-                inserted.insert(key, value);
-            }
-            assert_eq!(loaded.keys(), inserted.keys());
-            assert_eq!(loaded.items(), inserted.items());
-            for (key, _) in entries {
-                assert_eq!(
-                    loaded.get(key).collect::<Vec<_>>(),
-                    inserted.get(key).collect::<Vec<_>>()
-                );
-            }
+    #[test]
+    #[should_panic(expected = "load target must be empty")]
+    fn test_load_into_nonempty_index_panics() {
+        deterministic::Runner::default().start(|context| async move {
+            crate::index::tests::load_twice::<Index<OneCap, u64>>(context);
         });
     }
 }

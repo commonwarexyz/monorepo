@@ -115,27 +115,32 @@ impl<T: Translator, V: Send + Sync> Index<T, V> {
         self.overflow = other.overflow;
     }
 
-    /// Insert every entry of `entries` as [Unordered::insert] would, updating the metrics once.
-    /// An empty index takes the entries whose translated keys ascend in one pass that packs its
-    /// map densely.
+    /// Insert every entry of `entries` into self, which must be empty, as [Unordered::insert]
+    /// would, updating the metrics once. The entries whose translated keys ascend fill the map in
+    /// one pass that packs it densely.
+    ///
+    /// # Panics
+    ///
+    /// Panics if self is not empty.
     pub(crate) fn load<'a>(&mut self, entries: impl ExactSizeIterator<Item = (&'a [u8], V)>) {
+        assert!(
+            self.map.is_empty() && self.overflow.is_empty(),
+            "load target must be empty"
+        );
         let items = entries.len();
-        let mut entries = entries.map(|(key, v)| (self.translator.transform(key), v));
-        let mut keys = 0;
+        let mut ascending: Vec<(T::Key, V)> = Vec::with_capacity(items);
         let mut rest = Vec::new();
-        if self.map.is_empty() {
-            let mut ascending: Vec<(T::Key, V)> = Vec::with_capacity(items);
-            for (k, v) in entries.by_ref() {
-                if ascending.last().is_none_or(|(last, _)| *last < k) {
-                    ascending.push((k, v));
-                } else {
-                    rest.push((k, v));
-                }
+        for (key, v) in entries {
+            let k = self.translator.transform(key);
+            if ascending.last().is_none_or(|(last, _)| *last < k) {
+                ascending.push((k, v));
+            } else {
+                rest.push((k, v));
             }
-            keys += ascending.len();
-            self.map = ascending.into_iter().collect();
         }
-        for (k, v) in rest.into_iter().chain(entries) {
+        let mut keys = ascending.len();
+        self.map = ascending.into_iter().collect();
+        for (k, v) in rest {
             match self.map.entry(k) {
                 BTreeEntry::Occupied(mut entry) => {
                     let old = std::mem::replace(entry.get_mut(), v);
@@ -453,7 +458,7 @@ mod tests {
     use crate::translator::OneCap;
     use commonware_formatting::hex;
     use commonware_macros::test_traced;
-    use commonware_runtime::{Runner, Supervisor as _, deterministic};
+    use commonware_runtime::{Runner, deterministic};
 
     #[test_traced]
     fn test_ordered_empty_index() {
@@ -560,57 +565,19 @@ mod tests {
         });
     }
 
-    /// Loading must leave the index as inserting the same entries one at a time would, whether
-    /// the index is empty or not, whether or not keys share a translated key, and whatever
-    /// order the entries are in.
+    /// Loading entries into an empty index leaves it as inserting them one at a time would.
     #[test_traced]
     fn test_load_matches_inserts() {
         deterministic::Runner::default().start(|context| async move {
-            let mut loaded = Index::new(context.child("loaded"), OneCap);
-            let mut inserted = Index::new(context.child("inserted"), OneCap);
-            let loads: [&[(&[u8], u64)]; 4] = [
-                &[(&[0x01], 1), (&[0x01, 0xAA], 2), (&[0x02], 3), (&[0x04], 4)],
-                &[],
-                &[(&[0x03], 5), (&[0x01, 0xBB], 6), (&[0x00], 7)],
-                &[(&[0x05], 8)],
-            ];
-            for entries in loads {
-                loaded.load(entries.iter().copied());
-                for &(key, value) in entries {
-                    inserted.insert(key, value);
-                }
-            }
-            assert_eq!(loaded.keys(), inserted.keys());
-            assert_eq!(loaded.items(), inserted.items());
-            for &(key, _) in loads.iter().copied().flatten() {
-                assert_eq!(
-                    loaded.get(key).collect::<Vec<_>>(),
-                    inserted.get(key).collect::<Vec<_>>()
-                );
-            }
+            crate::index::tests::check_load_matches_inserts::<Index<OneCap, u64>>(context);
+        });
+    }
 
-            // An empty index loaded out of order takes the same path as one that holds entries.
-            let mut loaded = Index::new(context.child("loaded_unordered"), OneCap);
-            let mut inserted = Index::new(context.child("inserted_unordered"), OneCap);
-            let entries: [(&[u8], u64); 5] = [
-                (&[0x03], 1),
-                (&[0x01], 2),
-                (&[0x03, 0xAA], 3),
-                (&[0x02], 4),
-                (&[0x01, 0xBB], 5),
-            ];
-            loaded.load(entries.into_iter());
-            for (key, value) in entries {
-                inserted.insert(key, value);
-            }
-            assert_eq!(loaded.keys(), inserted.keys());
-            assert_eq!(loaded.items(), inserted.items());
-            for (key, _) in entries {
-                assert_eq!(
-                    loaded.get(key).collect::<Vec<_>>(),
-                    inserted.get(key).collect::<Vec<_>>()
-                );
-            }
+    #[test]
+    #[should_panic(expected = "load target must be empty")]
+    fn test_load_into_nonempty_index_panics() {
+        deterministic::Runner::default().start(|context| async move {
+            crate::index::tests::load_twice::<Index<OneCap, u64>>(context);
         });
     }
 }

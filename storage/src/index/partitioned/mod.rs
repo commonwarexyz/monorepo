@@ -63,9 +63,24 @@ pub(crate) trait PartitionRange: Sized {
     type Value: Send + Sync;
 
     /// Insert every entry of `entries` as [Unordered::insert] would. The entries' keys must
-    /// ascend and share one partition, which must fall within this range. Loading a partition
-    /// that holds nothing yet sizes it for exactly these entries.
+    /// ascend and share one partition, which must fall within this range and hold nothing yet. The
+    /// partition is sized for exactly these entries.
     fn load<'a>(&mut self, entries: impl ExactSizeIterator<Item = (&'a [u8], Self::Value)>);
+}
+
+/// The partition of `entries`, whose keys must all fall in one, and the entries with their keys
+/// cut to sub-keys within it. Returns `None` if there are no entries.
+pub(crate) fn sub_keys_of_partition<'a, const P: usize, V>(
+    entries: impl ExactSizeIterator<Item = (&'a [u8], V)>,
+) -> Option<(usize, impl ExactSizeIterator<Item = (&'a [u8], V)>)> {
+    let mut entries = entries.peekable();
+    let (i, _) = partition_index_and_sub_key::<P>(entries.peek()?.0);
+    let sub_keys = entries.map(move |(key, value)| {
+        let (partition, sub_key) = partition_index_and_sub_key::<P>(key);
+        debug_assert_eq!(partition, i);
+        (sub_key, value)
+    });
+    Some((i, sub_keys))
 }
 
 /// Get the partition index for the given key, along with the prefix-stripped key for probing
