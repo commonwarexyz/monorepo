@@ -129,7 +129,6 @@ use crate::{
             Operation, Update,
             update::{Ordered as OrderedUpdate, Unordered as UnorderedUpdate},
         },
-        bitmap::Shared,
         metrics::Metrics,
         operation::{Committable as _, Key},
         single_operation_root,
@@ -142,8 +141,8 @@ use commonware_cryptography::Hasher;
 use commonware_macros::boxed;
 use commonware_parallel::Strategy;
 use commonware_runtime::Spawner;
+use commonware_utils::bitmap;
 use core::num::NonZeroUsize;
-use std::sync::Arc;
 use tracing::warn;
 
 pub mod batch;
@@ -190,7 +189,7 @@ pub struct Config<T: Translator, J, S: Strategy> {
     pub translator: T,
 
     /// Maximum number of entries in the `(location -> key)` cache used during init to resolve
-    /// snapshot collisions without re-reading the log; `None` disables it.
+    /// index collisions without re-reading the log; `None` disables it.
     pub init_cache: Option<NonZeroUsize>,
 
     /// Size (in bytes) of the read buffer used to replay the log during init.
@@ -210,7 +209,7 @@ where
     K: Key,
     V: ValueEncoding,
     C: authenticated::Backing<E, Item = Operation<F, UnorderedUpdate<K, V>>> + 'static,
-    I: IndexFactory<Value = Location<F>> + crate::qmdb::SnapshotBuild<F>,
+    I: IndexFactory<Value = Location<F>> + crate::qmdb::IndexBuild<F>,
     H: Hasher,
     S: Strategy,
     Operation<F, UnorderedUpdate<K, V>>: Codec,
@@ -237,7 +236,7 @@ where
     K: Key,
     V: ValueEncoding,
     C: authenticated::Backing<E, Item = Operation<F, OrderedUpdate<K, V>>> + 'static,
-    I: IndexFactory<Value = Location<F>> + OrderedIndex + crate::qmdb::SnapshotBuild<F>,
+    I: IndexFactory<Value = Location<F>> + OrderedIndex + crate::qmdb::IndexBuild<F>,
     H: Hasher,
     S: Strategy,
     Operation<F, OrderedUpdate<K, V>>: Codec,
@@ -263,7 +262,7 @@ where
 pub(crate) async fn init_with_bitmap<F, E, U, H, I, J, S, const N: usize>(
     context: E,
     cfg: Config<I::Translator, J::Config, S>,
-    bitmap: Option<Arc<Shared<N>>>,
+    bitmap: Option<bitmap::Prunable<N>>,
     max_size: Option<Location<F>>,
     pair_absorption_threshold: Option<u64>,
 ) -> Result<db::Db<F, E, J, I, H, U, S, N>, QmdbError<F>>
@@ -272,7 +271,7 @@ where
     E: Context + Spawner,
     U: Update,
     H: Hasher,
-    I: IndexFactory<Value = Location<F>> + crate::qmdb::SnapshotBuild<F>,
+    I: IndexFactory<Value = Location<F>> + crate::qmdb::IndexBuild<F>,
     J: authenticated::Backing<E, Item = Operation<F, U>> + 'static,
     S: Strategy,
     Operation<F, U>: Codec,
@@ -287,7 +286,7 @@ where
     )
     .await?;
 
-    // Snapshot replay requires both the selected commit and its floor to remain above the bitmap
+    // Index replay requires both the selected commit and its floor to remain above the bitmap
     // boundary. Current also requires every absorbed chunk pair to exist at the selected size.
     let size = pending.bounds().end;
     if bitmap
@@ -306,10 +305,10 @@ where
         return Err(QmdbError::HistoricalFloorPruned(Location::new(size)));
     }
 
-    // Build the snapshot while the journal rebuilds its digests.
+    // Build the index while the journal rebuilds its digests.
     if let Some(floor) = floor {
         let index = I::new(context.child("index"), cfg.translator);
-        let snapshot_context = context.child("snapshot");
+        let index_context = context.child("index_build");
         let metrics = Metrics::new(context);
         let (concurrency, buffer, cache) = (cfg.init_concurrency, cfg.init_buffer, cfg.init_cache);
 
@@ -322,8 +321,8 @@ where
                     .finish_hashing(|journal, leaves| async move {
                         let mut index = index;
                         let (active_keys, activity) = index
-                            .build_snapshot_hashing(
-                                snapshot_context,
+                            .build_index_hashing(
+                                index_context,
                                 floor,
                                 &journal,
                                 plan,
@@ -340,21 +339,14 @@ where
                     .finish_with(concurrency, |journal| async move {
                         let mut index = index;
                         let (active_keys, activity) = index
-                            .build_snapshot(
-                                snapshot_context,
-                                floor,
-                                &journal,
-                                concurrency,
-                                buffer,
-                                cache,
-                            )
+                            .build_index(index_context, floor, &journal, concurrency, buffer, cache)
                             .await?;
                         Ok::<_, QmdbError<F>>((index, active_keys, activity))
                     })
                     .await?
             }
         };
-        return db::Db::from_snapshot(log, index, floor, active_keys, &activity, bitmap, metrics);
+        return db::Db::from_index(log, index, floor, active_keys, &activity, bitmap, metrics);
     }
 
     // Only a fresh journal has no selected commit.
@@ -364,12 +356,12 @@ where
     (log, _) = log.append(&Operation::initial_commit()).await?;
     log = log.sync().await?;
 
-    // Rebuild the volatile snapshot and bitmap from the selected commit's retained floor.
+    // Rebuild the volatile index and bitmap from the selected commit's retained floor.
     let index = I::new(context.child("index"), cfg.translator);
-    let snapshot_context = context.child("snapshot");
+    let index_context = context.child("index_build");
     let metrics = Metrics::new(context);
     db::Db::init_from_log(
-        snapshot_context,
+        index_context,
         index,
         log,
         bitmap,
@@ -401,15 +393,12 @@ pub(crate) mod test {
     use commonware_codec::{Codec, CodecShared, Encode as _};
     use commonware_cryptography::{Hasher, Sha256, sha256::Digest};
     use commonware_runtime::{Supervisor as _, buffer::paged::CacheRef, deterministic::Context};
-    use commonware_utils::{
-        NZU16, NZU64, NZUsize, Widen,
-        bitmap::{Prunable, Readable as _},
-    };
+    use commonware_utils::{NZU16, NZU64, NZUsize, Widen, bitmap::Prunable};
     use core::{fmt::Debug, future::Future, ops::RangeInclusive, pin::Pin};
     use std::{
         collections::{BTreeMap, BTreeSet, HashMap},
         num::{NonZeroU16, NonZeroUsize},
-        sync::Weak,
+        sync::{Arc, Weak},
     };
 
     pub(crate) fn colliding_digest(prefix: u8, suffix: u64) -> Digest {
@@ -871,7 +860,7 @@ pub(crate) mod test {
         let initial_size = db.bounds().end;
         let initial_floor = db.inactivity_floor();
 
-        // Selecting the earlier empty commit must rebuild an empty snapshot.
+        // Selecting the earlier empty commit must rebuild an empty index.
         let merkleized = db.new_batch().merkleize(&db).await.unwrap();
         let db = db.apply_batch(merkleized).await.unwrap();
         let db = db.commit().await.unwrap();
@@ -1413,7 +1402,7 @@ pub(crate) mod test {
     struct Observed<F: Family, D, V> {
         /// Number of active keys.
         active_keys: usize,
-        /// Sorted snapshot locations in the translated bucket of each observed key.
+        /// Sorted index locations in the translated bucket of each observed key.
         locs: Vec<Vec<GenericLocation<F>>>,
         /// Active locations of the bitmap in `[pruned_bits, len)`.
         bits: Vec<u64>,
@@ -1451,7 +1440,7 @@ pub(crate) mod test {
             locs: keys
                 .iter()
                 .map(|key| {
-                    let mut locs: Vec<_> = db.snapshot.get(key.as_ref()).copied().collect();
+                    let mut locs: Vec<_> = db.index.get(key.as_ref()).copied().collect();
                     locs.sort();
                     locs
                 })
@@ -1467,8 +1456,8 @@ pub(crate) mod test {
     }
 
     /// Commit and drop `db`, await `reopen` to rebuild it from the log, and assert the rebuilt
-    /// snapshot locations, bitmap, inactivity floor, root, and values of `keys` equal the live
-    /// ones. The live snapshot must also hold as many entries as active keys. Returns the rebuilt
+    /// index locations, bitmap, inactivity floor, root, and values of `keys` equal the live
+    /// ones. The live index must also hold as many entries as active keys. Returns the rebuilt
     /// db.
     ///
     /// The rebuilt pruned prefix is the retained log start rounded down to a chunk boundary, so it
@@ -1489,9 +1478,9 @@ pub(crate) mod test {
         Operation<F, U>: Codec,
     {
         assert_eq!(
-            db.snapshot.items(),
+            db.index.items(),
             db.active_keys,
-            "live snapshot entries diverged from active keys",
+            "live index entries diverged from active keys",
         );
         assert_exact(&db).await;
 
@@ -1522,7 +1511,7 @@ pub(crate) mod test {
         );
         assert_eq!(
             rebuilt.locs, live.locs,
-            "snapshot locations diverged on reopen",
+            "index locations diverged on reopen",
         );
         assert_eq!(rebuilt.len, live.len, "bitmap len diverged on reopen");
         assert_eq!(
@@ -1583,7 +1572,7 @@ pub(crate) mod test {
     /// Assert that the activity bitmap of `db` is exact against a replay of its retained log.
     /// The bitmap covers the log. Every unpruned bit is set if and only if its location holds a
     /// live update or the last commit, and every live update lies at or above the inactivity
-    /// floor. The active key count matches the live keys, and the snapshot maps each live key to
+    /// floor. The active key count matches the live keys, and the index maps each live key to
     /// its update and holds no other entry.
     pub(crate) async fn assert_exact<F, C, I, H, U, const N: usize, S>(
         db: &Db<F, Context, C, I, H, U, S, N>,
@@ -1604,21 +1593,21 @@ pub(crate) mod test {
             "a live update lies below the inactivity floor",
         );
         assert_eq!(db.bitmap.len(), size, "bitmap length diverged from the log");
-        assert_bits(db.bitmap.as_ref(), &live);
+        assert_bits(&db.bitmap, &live);
         assert_eq!(
             db.active_keys,
             live.len(),
             "active keys diverged from the log"
         );
         assert_eq!(
-            db.snapshot.items(),
+            db.index.items(),
             live.len(),
-            "snapshot entries diverged from the log",
+            "index entries diverged from the log",
         );
         for (key, loc) in &live {
             assert!(
-                db.snapshot.get(key.as_ref()).any(|entry| entry == loc),
-                "snapshot misses the live update at {loc}",
+                db.index.get(key.as_ref()).any(|entry| entry == loc),
+                "index misses the live update at {loc}",
             );
         }
     }
@@ -1925,9 +1914,9 @@ pub(crate) mod test {
         assert_rebuild_matches(db, reopen, &keys).await
     }
 
-    /// Batches applied across dropped, applied, and pending ancestors must leave a live snapshot,
+    /// Batches applied across dropped, applied, and pending ancestors must leave a live index,
     /// bitmap, floor, root, and values equal to a rebuild from the log. A superseded location
-    /// misresolved to `None` leaves a duplicate snapshot entry and a stale bitmap bit.
+    /// misresolved to `None` leaves a duplicate index entry and a stale bitmap bit.
     pub(crate) async fn test_any_db_chained_rebuild<F, C, I, U, const N: usize, S, Fut>(
         context: Context,
         db: Db<F, Context, C, I, Sha256, U, S, N>,
@@ -1992,7 +1981,7 @@ pub(crate) mod test {
         db.destroy().await.unwrap();
 
         // Shape 4: rewrite the seed eight times so the floor passes a bitmap chunk, then prune to
-        // the sync boundary and reopen. Shape 3 then runs over a rebuilt snapshot and a pruned
+        // the sync boundary and reopen. Shape 3 then runs over a rebuilt index and a pruned
         // bitmap.
         let db = reopen(context.child("shape").with_attribute("index", 4)).await;
         let mut model = Model::default();
@@ -3821,7 +3810,7 @@ pub(crate) mod test {
     /// Writes staged in the batch supersede their keys' updates, so the policy passes those updates
     /// as inactive and decides the staged writes themselves. It evicts a staged update that won by
     /// last-write-wins and replaces an unstaged write. The batch matches an unstaged batch with the
-    /// same writes and policy. A staged key resolves in the applied snapshot or in a live parent.
+    /// same writes and policy. A staged key resolves in the applied index or in a live parent.
     pub(crate) async fn test_any_policy_after_staged_writes<F, C, I, U, const N: usize, S>(
         _context: Context,
         db: Db<F, Context, C, I, Sha256, U, S, N>,
@@ -3862,7 +3851,7 @@ pub(crate) mod test {
             (keys[3], Some(make_value(103))),
         ];
 
-        // The staged keys resolve in the applied snapshot.
+        // The staged keys resolve in the applied index.
         let decided =
             staged_matches_writes(&db, &[], || db.new_batch(), &writes, &make_value).await;
         assert_eq!(decided[..2], [1, 5].map(GenericLocation::<F>::new));
@@ -5079,10 +5068,7 @@ pub(crate) mod test {
     }
 
     /// Return each entry `diff` holds for `key`, as [`Changes::changes`] returns them.
-    fn changes<F: Family>(
-        diff: &[(Digest, batch::DiffEntry<F, Digest>)],
-        key: &Digest,
-    ) -> Vec<Change<F>> {
+    fn changes<F: Family>(diff: &[(Digest, batch::DiffEntry<F>)], key: &Digest) -> Vec<Change<F>> {
         diff.iter()
             .filter(|(k, _)| k == key)
             .map(|(_, entry)| (entry.base_old_loc(), entry.loc()))
@@ -6066,7 +6052,7 @@ pub(crate) mod test {
     }
 
     /// Dropping an in-flight parallel init (e.g. losing a select against a timeout) aborts
-    /// its snapshot workers and decoders rather than leaving them running until they happen
+    /// its index workers and decoders rather than leaving them running until they happen
     /// to observe a closed channel.
     #[test_traced("INFO")]
     fn test_parallel_init_aborted_on_cancel() {
@@ -6090,7 +6076,7 @@ pub(crate) mod test {
             drop(db);
 
             {
-                // Poll until snapshot tasks own the pending build, then cancel before init returns.
+                // Poll until index tasks own the pending build, then cancel before init returns.
                 let init = UnorderedFixedP1::init(ctx.child("storage"), cfg(), None);
                 pin_mut!(init);
                 let mut spawned = false;
@@ -6100,8 +6086,8 @@ pub(crate) mod test {
                     }
                     context.sleep(Duration::from_millis(1)).await;
                     let metrics = context.encode();
-                    if tasks(&metrics, RUNNING, "snapshot_worker")
-                        + tasks(&metrics, RUNNING, "snapshot_decoder")
+                    if tasks(&metrics, RUNNING, "index_worker")
+                        + tasks(&metrics, RUNNING, "index_decoder")
                         > 0
                     {
                         spawned = true;
@@ -6115,12 +6101,12 @@ pub(crate) mod test {
             // the aborted tasks.
             context.sleep(Duration::from_millis(10)).await;
             let metrics = context.encode();
-            assert_eq!(tasks(&metrics, RUNNING, "snapshot_worker"), 0, "{metrics}");
-            assert_eq!(tasks(&metrics, RUNNING, "snapshot_decoder"), 0, "{metrics}");
+            assert_eq!(tasks(&metrics, RUNNING, "index_worker"), 0, "{metrics}");
+            assert_eq!(tasks(&metrics, RUNNING, "index_decoder"), 0, "{metrics}");
         });
     }
 
-    /// With a partitioned index, initialization spawns snapshot decode tasks and none of the
+    /// With a partitioned index, initialization spawns index decode tasks and none of the
     /// journal's own replay tasks.
     #[test_traced("INFO")]
     fn test_hashing_build_spawns_no_journal_replay() {
@@ -6145,13 +6131,13 @@ pub(crate) mod test {
             // The reopen spawns decode tasks and none of the journal's own replay tasks.
             let metrics = context.encode();
             let chunks = tasks(&metrics, SPAWNED, "replay_chunk");
-            let decoders = tasks(&metrics, SPAWNED, "snapshot_decoder");
+            let decoders = tasks(&metrics, SPAWNED, "index_decoder");
             let db = UnorderedFixedP1::init(ctx.child("storage"), cfg(), None)
                 .await
                 .unwrap();
             let metrics = context.encode();
             assert_eq!(tasks(&metrics, SPAWNED, "replay_chunk"), chunks);
-            assert!(tasks(&metrics, SPAWNED, "snapshot_decoder") > decoders);
+            assert!(tasks(&metrics, SPAWNED, "index_decoder") > decoders);
             db.destroy().await.unwrap();
         });
     }
@@ -6188,16 +6174,16 @@ pub(crate) mod test {
             // while this task builds the index.
             let metrics = context.encode();
             let chunks = tasks(&metrics, SPAWNED, "replay_chunk");
-            let builders = tasks(&metrics, SPAWNED, "snapshot_decoder")
-                + tasks(&metrics, SPAWNED, "snapshot_worker");
+            let builders = tasks(&metrics, SPAWNED, "index_decoder")
+                + tasks(&metrics, SPAWNED, "index_worker");
             let db: UnorderedFixed = UnorderedFixedDb::init(ctx.child("storage"), cfg(3), None)
                 .await
                 .unwrap();
             let metrics = context.encode();
             assert!(tasks(&metrics, SPAWNED, "replay_chunk") > chunks);
             assert_eq!(
-                tasks(&metrics, SPAWNED, "snapshot_decoder")
-                    + tasks(&metrics, SPAWNED, "snapshot_worker"),
+                tasks(&metrics, SPAWNED, "index_decoder")
+                    + tasks(&metrics, SPAWNED, "index_worker"),
                 builders
             );
             drop(db);
@@ -7505,7 +7491,7 @@ pub(crate) mod test {
 #[cfg(test)]
 mod bitmap_tests {
     //! Regression tests for activity-bitmap maintenance in `any::Db`. The mutation code in
-    //! `apply_batch`, `prune_bitmap`, and initialization is independent of the snapshot index
+    //! `apply_batch`, `prune_bitmap`, and initialization is independent of the key index
     //! variant, so one variant (`unordered::variable`) suffices as the test bed.
     use crate::{
         merkle::Location,
@@ -7521,7 +7507,7 @@ mod bitmap_tests {
         Runner as _, Supervisor as _,
         deterministic::{self, Context},
     };
-    use commonware_utils::bitmap::{Prunable, Readable as _};
+    use commonware_utils::bitmap::Prunable;
 
     /// Bits per chunk of the test database's activity bitmap.
     const CHUNK_BITS: u64 = Prunable::<BITMAP_CHUNK_BYTES>::CHUNK_SIZE_BITS;
@@ -7655,7 +7641,7 @@ mod bitmap_tests {
                 .unwrap();
             let db = db.apply_batch(b).await.unwrap();
 
-            // Setup sanity: anchor in committed snapshot.
+            // Setup sanity: anchor in committed index.
             assert_eq!(db.get(&anchor).await.unwrap(), Some(vec![1]));
             let committed_bitmap_len = db.bitmap.len();
 

@@ -32,7 +32,7 @@ pub mod partitioned {
         index::partitioned::unordered::Index, journal::contiguous::fixed::Journal, merkle::Location,
     };
 
-    /// A key-value QMDB with a partitioned snapshot index.
+    /// A key-value QMDB with a partitioned key index.
     ///
     /// This is the partitioned variant of [super::Db]. The const generic `P` specifies
     /// the number of prefix bytes used for partitioning:
@@ -93,7 +93,8 @@ pub(crate) mod test {
             },
             cache::Cache,
             floor::{Bounded, Proportional},
-            snapshot::{Rebuild, delete_key, update_key},
+            index_build::{Rebuild, delete_key, update_key},
+            sync::source::tests::{assert_snapshot_serves, serve_encoded, snapshot_requests},
         },
         translator::{OneCap, TwoCap},
     };
@@ -486,7 +487,7 @@ pub(crate) mod test {
     /// A merkleize future dropped mid-flight leaves the database fully usable.
     ///
     /// With a parallel strategy, merkleize's hashing job may keep running detached against its
-    /// snapshot of committed Merkle state after the future is dropped. Later mutations must not
+    /// view of committed Merkle state after the future is dropped. Later mutations must not
     /// observe it (they copy-on-write instead), and its discarded result must not corrupt
     /// anything.
     ///
@@ -510,7 +511,7 @@ pub(crate) mod test {
             let cfg = fixed_db_config_with_strategy::<TwoCap, Rayon>("cancel", strategy);
             let db = ParTest::init(context.child("db"), cfg, None).await.unwrap();
 
-            // Populate and commit so later snapshots carry committed nodes.
+            // Populate and commit so later views carry committed nodes.
             let mut rng = TestRng::new(11);
             let mut keys = Vec::with_capacity(1024);
             let mut batch = db.new_batch();
@@ -661,7 +662,7 @@ pub(crate) mod test {
         Sha256::hash(&[&(i + 10000).to_be_bytes()])
     }
 
-    /// The init-time `(location -> key)` cache only memoizes log reads, so rebuilding the snapshot
+    /// The init-time `(location -> key)` cache only memoizes log reads, so rebuilding the index
     /// with the cache disabled (`init_cache = None`) or enabled must produce the identical
     /// root and key-value state.
     #[test_traced("WARN")]
@@ -675,7 +676,7 @@ pub(crate) mod test {
                 .unwrap();
 
             // Track the expected key-value state alongside the applied ops. The `any` root is a
-            // pure function of the immutable log, so only a state check can catch a snapshot
+            // pure function of the immutable log, so only a state check can catch an index
             // rebuilt into the wrong index.
             let ops = create_test_ops(10_000);
             let mut expected = HashMap::new();
@@ -697,7 +698,7 @@ pub(crate) mod test {
             drop(db);
 
             // Reopen with the cache disabled, with a tiny multi-entry cache that evicts throughout
-            // replay, and with a large cache. All rebuild the snapshot from the same immutable log,
+            // replay, and with a large cache. All rebuild the index from the same immutable log,
             // so every root and key-value result must match the pre-drop state.
             for cache_size in [None, Some(NZUsize!(2)), Some(NZUsize!(1 << 20))] {
                 let mut cfg = fixed_db_config::<TwoCap>("cache_equiv");
@@ -992,7 +993,7 @@ pub(crate) mod test {
             drop(db);
 
             // Reopen the op log directly (init's reads run before faults are enabled) and build
-            // against a fresh index, mirroring init's parallel snapshot build.
+            // against a fresh index, mirroring init's parallel index build.
             let cfg = fixed_db_config_partitioned::<OneCap>("unordered_parallel_replay_fail");
             let log = Journal::<Context, Operation<mmr::Family, Digest, Digest>>::init(
                 context.child("log"),
@@ -1011,7 +1012,7 @@ pub(crate) mod test {
             // Failing that read leaves workers idle because no batches have been routed.
             context.storage_fault_config().write().read_rate = Some(probability!(1.0));
             let result = index
-                .build_snapshot(
+                .build_index(
                     context.child("build"),
                     floor,
                     &log,
@@ -1125,7 +1126,7 @@ pub(crate) mod test {
                 OneCap,
             );
             let result = index
-                .build_snapshot(
+                .build_index(
                     context.child("build"),
                     floor,
                     &log,
@@ -1169,7 +1170,7 @@ pub(crate) mod test {
                         OneCap,
                     );
                 let result = index
-                    .build_snapshot(
+                    .build_index(
                         context
                             .child("build")
                             .with_attribute("concurrency", concurrency),
@@ -1256,7 +1257,7 @@ pub(crate) mod test {
         deterministic::Runner::default().start(|ctx| async move {
             let db = create_test_db(ctx.child("db")).await;
 
-            // Seed 2000 keys and commit so they live in the committed snapshot.
+            // Seed 2000 keys and commit so they live in the committed index.
             let mut seed = db.new_batch();
             for i in 0..2000u64 {
                 seed = seed.write(key(i), Some(val(i)));
@@ -1590,7 +1591,7 @@ pub(crate) mod test {
             .unwrap();
         let expected_root = c.root();
 
-        // Applying C directly also applies B. The snapshot location must be rebased from
+        // Applying C directly also applies B. The index location must be rebased from
         // the original DB location to A's now-committed update.
         let db = db.apply_batch(c).await.unwrap();
         assert_eq!(db.root(), expected_root);
@@ -1621,7 +1622,7 @@ pub(crate) mod test {
         // Simulate a failed commit and test that the log replay doesn't leave behind old data.
         drop(db);
         let db: AnyTestGeneric<F> = open_db_generic::<F>(db_context.child("reopened")).await;
-        let iter = db.snapshot.get(&k);
+        let iter = db.index.get(&k);
         assert_eq!(iter.cloned().collect::<Vec<_>>().len(), 1);
         assert_eq!(db.root(), root);
 
@@ -1861,6 +1862,33 @@ pub(crate) mod test {
                 .await
                 .unwrap();
             serves(&db).await;
+            db.destroy().await.unwrap();
+        });
+    }
+
+    /// A snapshot serves what the database served at capture while the database rewrites every
+    /// captured key and prunes past it, so it carries neither the keyed index nor the activity
+    /// bitmap.
+    #[test]
+    fn test_any_fixed_snapshot() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let db = create_test_db(context.child("storage")).await;
+            let db = apply_ops(db, create_test_ops(10)).await;
+            let earlier = db.bounds().end;
+            let db = apply_ops(db, create_test_ops_seeded(10, 1)).await;
+            let latest = db.bounds().end;
+            let requests = snapshot_requests(earlier, latest);
+            let expected = serve_encoded(&db, &requests).await;
+            let (db, snapshot) = db.snapshot().await.unwrap();
+
+            let db = apply_ops(db, create_test_ops(10)).await;
+            let db = apply_ops(db, create_test_ops_seeded(10, 1)).await;
+            let boundary = db.sync_boundary();
+            let db = db.prune(boundary).await.unwrap();
+            assert!(db.bounds().start > Location::new(4));
+            assert_snapshot_serves(&snapshot, &requests, &expected, latest).await;
+
             db.destroy().await.unwrap();
         });
     }

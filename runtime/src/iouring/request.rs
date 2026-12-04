@@ -7,19 +7,18 @@
 //! external destructor runs while runtime state is borrowed. Consumed write
 //! chunks therefore stay owned until retirement.
 //!
-//! A cancel acknowledgement never retires resources. Once an operation SQE is
+//! A cancellation CQE never retires resources. Once an operation SQE is
 //! in flight, only its CQE establishes that the kernel has stopped accessing them.
 
 use super::{
     sockaddr::SockAddr,
+    sys::SqueueEntry,
     waiter::{WaiterId, WaiterState},
 };
 use crate::{BLOB_PAGE_SIZE, Error, IoBuf, IoBufMut, IoBufs, storage::iouring::Shared};
 use bytes::Buf as _;
 use commonware_utils::{NZUsize, sync::AsyncMutex};
-use io_uring::{opcode, squeue::Entry as SqueueEntry, types::Fd};
 use std::{
-    fs::File,
     net::TcpListener,
     os::fd::{AsRawFd, OwnedFd, RawFd},
     sync::{
@@ -218,6 +217,14 @@ impl Request {
         matches!(self, Self::WriteAt(_) | Self::Sync(_) | Self::Resize(_))
     }
 
+    /// Return whether this request reads, writes, syncs or resizes a file.
+    pub const fn is_storage(&self) -> bool {
+        match self {
+            Self::ReadAt(_) | Self::WriteAt(_) | Self::Sync(_) | Self::Resize(_) => true,
+            Self::Send(_) | Self::Recv(_) | Self::Connect(_) | Self::Poll(_) => false,
+        }
+    }
+
     /// Gate shared by every durability operation on this open.
     pub fn durability(&self) -> Option<&Arc<AsyncMutex<()>>> {
         match self {
@@ -252,7 +259,7 @@ impl Request {
             Self::Connect(r) => r.build_sqe(),
             Self::Poll(r) => r.build_sqe(),
         };
-        sqe.user_data(waiter_id.user_data())
+        sqe.with_user_data(waiter_id.user_data())
     }
 
     /// Evaluate a CQE result against this request's progress and state.
@@ -318,19 +325,35 @@ impl Request {
                 )
             }
             Self::WriteAt(r) => {
-                // Only plain writes stay in `Writing`. Settle here so a caller that stopped
-                // waiting still leaves the open's debt correct.
-                let result = r.file.wrote(
-                    r.state != WriteAtState::Writing,
-                    matches!(r.state, WriteAtState::WritingSync | WriteAtState::Syncing),
-                    result,
-                );
-
-                // A successful trailing sync also covers the mutations completed before the
-                // request. Credit them before the durability permit is released.
-                let result = match result {
-                    Ok(()) if r.state == WriteAtState::Syncing => r.file.tracker.end_sync(r.seen),
-                    result => result,
+                // Settle here so a caller that stopped waiting still leaves the open's debt
+                // correct.
+                let result = match (&r.state, result) {
+                    // A plain write recorded its mutation before submission.
+                    (WriteAtState::Writing, Ok(())) => {
+                        r.file.tracker.complete();
+                        Ok(())
+                    }
+                    (WriteAtState::Writing, Err(error)) => Err(error),
+                    // The data sync also covers the mutations completed before the request.
+                    // Credit them before the durability permit is released.
+                    (WriteAtState::Syncing, Ok(())) => r.file.tracker.end_sync(r.seen),
+                    (WriteAtState::WritingBeforeSync, Ok(())) => {
+                        unreachable!("durable write finished before its data sync")
+                    }
+                    // A durable write covers itself, so a failure records a mutation. Either
+                    // phase may have consumed the kernel's writeback error: the data sync, and
+                    // also a write when the filesystem syncs within it, as on a synchronous file
+                    // or mount. The open retains either failure, and the caller of a failed
+                    // write gets the kernel's error as is.
+                    (WriteAtState::WritingBeforeSync, Err(error)) => {
+                        r.file.tracker.write();
+                        r.file.sync_failed(&error);
+                        Err(error)
+                    }
+                    (WriteAtState::Syncing, Err(error)) => {
+                        r.file.tracker.write();
+                        Err(r.file.sync_failed(&error))
+                    }
                 };
                 (
                     RequestOutput::WriteAt(result),
@@ -343,10 +366,7 @@ impl Request {
             Self::Sync(r) => {
                 let result = match result {
                     Ok(()) => r.file.tracker.end_sync(r.seen),
-                    Err(error) => {
-                        r.file.sync_failed(&error);
-                        Err(error)
-                    }
+                    Err(error) => Err(r.file.sync_failed(&error)),
                 };
                 (
                     RequestOutput::Sync(result),
@@ -493,11 +513,6 @@ impl CqeResult {
     }
 }
 
-/// Return the byte count capped at the SQE length limit.
-fn scalar_len(remaining: usize) -> u32 {
-    remaining.min(u32::MAX as usize) as u32
-}
-
 /// Logical network send request and its in-loop state.
 pub struct SendRequest {
     /// Socket used by the current send SQE.
@@ -511,13 +526,13 @@ pub struct SendRequest {
 impl SendRequest {
     /// Build the next socket send SQE for the remaining bytes.
     fn build_sqe(&mut self) -> SqueueEntry {
-        let fd = Fd(self.fd.as_raw_fd());
+        let fd = self.fd.as_raw_fd();
         match &mut self.write {
             WriteBuffers::Single { buf, offset } => {
                 let bytes = &buf.as_ref()[*offset..];
                 let ptr = bytes.as_ptr();
                 let remaining = bytes.len();
-                opcode::Send::new(fd, ptr, scalar_len(remaining)).build()
+                SqueueEntry::send(fd, ptr, remaining)
             }
             WriteBuffers::Vectored {
                 bufs,
@@ -528,10 +543,10 @@ impl SendRequest {
             } => {
                 let iovecs_len = fill_iovecs(bufs, *chunk, *offset, iovecs);
 
-                // `Writev` is sufficient here because network sends only need
-                // ordered byte delivery. This layer does not need sendmsg
-                // ancillary data or zerocopy completion management.
-                opcode::Writev::new(fd, iovecs.as_ptr(), iovecs_len).build()
+                // Network sends only need ordered byte delivery, so this
+                // layer needs no sendmsg ancillary data or zerocopy completion
+                // management.
+                SqueueEntry::send_vectored(fd, iovecs.as_ptr(), iovecs_len)
             }
         }
     }
@@ -574,7 +589,7 @@ pub struct RecvRequest {
 impl RecvRequest {
     /// Build the next socket recv SQE for the unread suffix of the target.
     fn build_sqe(&mut self) -> SqueueEntry {
-        let fd = Fd(self.fd.as_raw_fd());
+        let fd = self.fd.as_raw_fd();
         assert!(
             self.offset <= self.len && self.len <= self.buf.capacity(),
             "recv invariant violated: need offset <= len <= capacity"
@@ -583,7 +598,7 @@ impl RecvRequest {
         // offset <= len <= capacity.
         let ptr = unsafe { self.buf.as_mut_ptr().add(self.offset) };
         let remaining = self.len - self.offset;
-        opcode::Recv::new(fd, ptr, scalar_len(remaining)).build()
+        SqueueEntry::recv(fd, ptr, remaining)
     }
 
     /// Classify one recv CQE and decide whether the logical request completes
@@ -697,7 +712,7 @@ impl ReadAtRequest {
 
     /// Build the next positioned read SQE for the unread suffix of the target.
     fn build_sqe(&mut self) -> SqueueEntry {
-        let fd = Fd(self.file.as_raw_fd());
+        let fd = self.file.as_raw_fd();
         let len = self.buf.len();
         assert!(
             self.read <= len,
@@ -719,17 +734,12 @@ impl ReadAtRequest {
                     && offset.is_multiple_of(DIRECT_ALIGN as u64),
                 "a direct read must be nonempty and aligned"
             );
-            return opcode::Read::new(Fd(direct.fd), ptr, scalar_len(len))
-                .offset(offset)
-                .build();
+            return SqueueEntry::read(direct.fd, ptr, len, offset, 0);
         }
 
         // A buffered read submits its unread suffix with the request's cache policy.
         let rw_flags = self.cache.rw_flag(&self.file.dont_cache_supported);
-        opcode::Read::new(fd, ptr, scalar_len(remaining))
-            .offset(offset)
-            .rw_flags(rw_flags)
-            .build()
+        SqueueEntry::read(fd, ptr, remaining, offset, rw_flags)
     }
 
     /// Classify one read CQE and decide whether the logical request completes
@@ -851,21 +861,12 @@ impl Cache {
 /// Progress and durability policy for one positioned write request.
 #[derive(Eq, PartialEq)]
 pub enum WriteAtState {
-    /// Submit writes without per-write durability.
+    /// Submit plain writes with no data sync.
     Writing,
-    /// Submit writes with `RWF_DSYNC`.
-    WritingSync,
-    /// Submit plain writes, then issue one trailing data sync.
+    /// Submit plain writes, then issue one whole-file data sync.
     WritingBeforeSync,
-    /// Issue the trailing data sync.
+    /// Issue the whole-file data sync.
     Syncing,
-}
-
-/// Build a data-only fsync SQE.
-fn build_datasync_sqe(file: &File) -> SqueueEntry {
-    opcode::Fsync::new(Fd(file.as_raw_fd()))
-        .flags(io_uring::types::FsyncFlags::DATASYNC)
-        .build()
 }
 
 /// Return the terminal status of an operation that completes with zero or an errno, or
@@ -897,12 +898,12 @@ pub struct WriteAtRequest {
     pub state: WriteAtState,
     /// Page-cache policy for this request.
     pub cache: Cache,
-    /// Completed mutations that preceded this request, which a trailing sync covers.
+    /// Completed mutations that preceded this request, which its whole-file sync covers.
     seen: u64,
 }
 
 impl WriteAtRequest {
-    /// Record the mutation frontier a trailing sync can cover before ring submission.
+    /// Record the mutation frontier the whole-file sync can cover before ring submission.
     pub fn new(
         file: Arc<Shared>,
         offset: u64,
@@ -921,32 +922,20 @@ impl WriteAtRequest {
         }
     }
 
-    /// Use `RWF_DSYNC` because the write contract does not require timestamp-only metadata.
-    fn rw_flags(&mut self) -> i32 {
-        let sync = if self.state == WriteAtState::WritingSync {
-            libc::RWF_DSYNC
-        } else {
-            0
-        };
-        sync | self.cache.rw_flag(&self.file.dont_cache_supported)
-    }
-
     /// Build the next positioned write SQE for the remaining bytes.
     fn build_sqe(&mut self) -> SqueueEntry {
         if self.state == WriteAtState::Syncing {
-            return build_datasync_sqe(&self.file);
+            return SqueueEntry::fdatasync(self.file.as_raw_fd());
         }
 
-        let fd = Fd(self.file.as_raw_fd());
-        let rw_flags = self.rw_flags();
+        // Durability comes from the data sync, so writes carry only the cache hint.
+        let fd = self.file.as_raw_fd();
+        let rw_flags = self.cache.rw_flag(&self.file.dont_cache_supported);
         match &mut self.write {
             WriteBuffers::Single { buf, offset } => {
                 let bytes = &buf.as_ref()[*offset..];
                 let ptr = bytes.as_ptr();
-                opcode::Write::new(fd, ptr, scalar_len(bytes.len()))
-                    .offset(self.offset)
-                    .rw_flags(rw_flags)
-                    .build()
+                SqueueEntry::write(fd, ptr, bytes.len(), self.offset, rw_flags)
             }
             WriteBuffers::Vectored {
                 bufs,
@@ -957,10 +946,7 @@ impl WriteAtRequest {
             } => {
                 let iovecs_len = fill_iovecs(bufs, *chunk, *offset, iovecs);
 
-                opcode::Writev::new(fd, iovecs.as_ptr(), iovecs_len)
-                    .offset(self.offset)
-                    .rw_flags(rw_flags)
-                    .build()
+                SqueueEntry::writev(fd, iovecs.as_ptr(), iovecs_len, self.offset, rw_flags)
             }
         }
     }
@@ -979,7 +965,8 @@ impl WriteAtRequest {
             {
                 None
             }
-            CqeResult::Error(code) if self.state == WriteAtState::WritingSync => Some(Err(
+            // A failed durable write poisons the open, which retains the kernel's error.
+            CqeResult::Error(code) if self.state == WriteAtState::WritingBeforeSync => Some(Err(
                 Error::Io(std::io::Error::from_raw_os_error(-code).into()),
             )),
             CqeResult::Cancelled | CqeResult::Error(_) | CqeResult::Zero => {
@@ -990,7 +977,7 @@ impl WriteAtRequest {
                 self.offset += n as u64;
                 if self.write.is_complete() {
                     if self.state == WriteAtState::WritingBeforeSync {
-                        // All batches must finish before the trailing sync starts.
+                        // All bytes must be written before the data sync starts.
                         self.state = WriteAtState::Syncing;
                         None
                     } else {
@@ -1021,7 +1008,7 @@ impl SyncRequest {
 
     /// Build the fsync SQE for this request.
     fn build_sqe(&self) -> SqueueEntry {
-        build_datasync_sqe(&self.file)
+        SqueueEntry::fdatasync(self.file.as_raw_fd())
     }
 
     /// Classify one fsync CQE and decide whether the logical request completes
@@ -1047,7 +1034,7 @@ impl ResizeRequest {
 
     /// Build the ftruncate SQE for this request.
     fn build_sqe(&self) -> SqueueEntry {
-        opcode::Ftruncate::new(Fd(self.file.as_raw_fd()), self.len).build()
+        SqueueEntry::ftruncate(self.file.as_raw_fd(), self.len)
     }
 
     /// Classify one ftruncate CQE and decide whether the logical request completes
@@ -1071,7 +1058,7 @@ impl ConnectRequest {
     /// Build a connection SQE pointing into the boxed native address.
     fn build_sqe(&self) -> SqueueEntry {
         let (address, len) = self.address.as_raw();
-        opcode::Connect::new(Fd(self.fd.as_raw_fd()), address, len).build()
+        SqueueEntry::connect(self.fd.as_raw_fd(), address, len)
     }
 
     /// Preserve connection success when it races a cancellation request.
@@ -1109,7 +1096,7 @@ pub struct PollRequest {
 impl PollRequest {
     /// Build one readiness SQE, leaving multishot mode disabled.
     fn build_sqe(&self) -> SqueueEntry {
-        opcode::PollAdd::new(Fd(self.fd.as_raw_fd()), libc::POLLIN as u32).build()
+        SqueueEntry::poll_add(self.fd.as_raw_fd(), libc::POLLIN as u32)
     }
 
     /// Treat readiness as a hint, allowing the caller to retry the actual syscall.
@@ -1131,6 +1118,7 @@ mod tests {
     use crate::{iouring::waiter::tests::waiter_id, storage::hold::Hold};
     use bytes::Bytes;
     use std::{
+        fs::File,
         net::SocketAddr,
         os::unix::net::UnixStream,
         panic::{AssertUnwindSafe, catch_unwind},
@@ -1242,21 +1230,13 @@ mod tests {
     /// Positioned read fields of an SQE: opcode, descriptor, offset, address, length and RWF
     /// flags.
     fn read_fields(sqe: &SqueueEntry) -> (u8, i32, u64, u64, u32, i32) {
-        const _: () = assert!(size_of::<SqueueEntry>() == 64);
-
-        // SAFETY: SqueueEntry is a repr(C) wrapper of the kernel's 64-byte io_uring_sqe. Its fields
-        // are integers without padding, and opcode builders zero it before setting them, so every
-        // byte is initialized.
-        let bytes: [u8; 64] = unsafe { std::mem::transmute_copy(sqe) };
-        let u32_at = |at: usize| u32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap());
-        let u64_at = |at: usize| u64::from_ne_bytes(bytes[at..at + 8].try_into().unwrap());
         (
-            bytes[0],
-            u32_at(4) as i32,
-            u64_at(8),
-            u64_at(16),
-            u32_at(24),
-            u32_at(28) as i32,
+            sqe.opcode(),
+            sqe.fd(),
+            sqe.off(),
+            sqe.addr(),
+            sqe.len(),
+            sqe.op_flags().cast_signed(),
         )
     }
 
@@ -1517,46 +1497,46 @@ mod tests {
             // Every request tags its SQE. Only network requests have deadlines,
             // and only storage mutations continue after their observer disappears.
             let requests = [
-                (Request::Send(send), opcode::Send::CODE, deadline, false),
-                (Request::Recv(recv), opcode::Recv::CODE, deadline, false),
+                (Request::Send(send), SqueueEntry::SEND, deadline, false),
+                (Request::Recv(recv), SqueueEntry::RECV, deadline, false),
                 (
                     Request::ReadAt(make_read_request(make_file(), Cache::Enabled)),
-                    opcode::Read::CODE,
+                    SqueueEntry::READ,
                     None,
                     false,
                 ),
                 (
                     Request::WriteAt(make_write_request(make_file(), Cache::Enabled)),
-                    opcode::Write::CODE,
+                    SqueueEntry::WRITE,
                     None,
                     true,
                 ),
                 (
                     Request::Sync(SyncRequest::new(make_file())),
-                    opcode::Fsync::CODE,
+                    SqueueEntry::FSYNC,
                     None,
                     true,
                 ),
                 (
                     Request::Resize(ResizeRequest::new(make_file(), 4096)),
-                    opcode::Ftruncate::CODE,
+                    SqueueEntry::FTRUNCATE,
                     None,
                     true,
                 ),
                 (
                     Request::Connect(connect),
-                    opcode::Connect::CODE,
+                    SqueueEntry::CONNECT,
                     deadline,
                     false,
                 ),
-                (Request::Poll(poll), opcode::PollAdd::CODE, deadline, false),
+                (Request::Poll(poll), SqueueEntry::POLL_ADD, deadline, false),
             ];
             for (mut request, opcode, deadline, retained) in requests {
                 assert_eq!(request.deadline(), deadline);
                 assert_eq!(request.retains_on_orphan(), retained);
                 let sqe = request.build_sqe(id);
-                assert_eq!(sqe.get_opcode(), opcode as u32);
-                assert_eq!(sqe.get_user_data(), id.user_data());
+                assert_eq!(sqe.opcode(), opcode);
+                assert_eq!(sqe.user_data(), id.user_data());
             }
         }
     }
@@ -1575,17 +1555,6 @@ mod tests {
         let mut read = make_read_request(make_file(), Cache::Enabled);
         read.read = 6;
         assert!(catch_unwind(AssertUnwindSafe(|| read.build_sqe())).is_err());
-    }
-
-    #[test]
-    fn test_scalar_length_prefix_boundary() {
-        for len in [0, 1, u32::MAX as usize - 1, u32::MAX as usize] {
-            assert_eq!(scalar_len(len), len as u32);
-        }
-
-        for len in [u32::MAX as usize + 1, usize::MAX] {
-            assert_eq!(scalar_len(len), u32::MAX);
-        }
     }
 
     #[test]
@@ -1609,9 +1578,9 @@ mod tests {
 
         // Real buffers remain valid while each builder advances to its suffix.
         for progress in [2, 3] {
-            assert_eq!(send.build_sqe().get_opcode(), opcode::Send::CODE as u32);
-            assert_eq!(recv.build_sqe().get_opcode(), opcode::Recv::CODE as u32);
-            assert_eq!(read.build_sqe().get_opcode(), opcode::Read::CODE as u32);
+            assert_eq!(send.build_sqe().opcode(), SqueueEntry::SEND);
+            assert_eq!(recv.build_sqe().opcode(), SqueueEntry::RECV);
+            assert_eq!(read.build_sqe().opcode(), SqueueEntry::READ);
             assert_eq!(send.on_cqe(ACTIVE, progress).is_some(), progress == 3);
             assert_eq!(recv.on_cqe(ACTIVE, progress).is_some(), progress == 3);
             assert_eq!(read.on_cqe(ACTIVE, progress).is_some(), progress == 3);
@@ -1630,11 +1599,20 @@ mod tests {
         let mut request = Request::Send(make_send_request());
         assert!(request.on_cqe(ACTIVE, -libc::EAGAIN).is_none());
 
-        // Vectored progress crosses a chunk boundary before completing.
+        // A vectored send is encoded as a socket write that cannot raise
+        // SIGPIPE.
         let mut send = make_send_request();
         let mut bufs = IoBufs::from(IoBuf::from(b"abc"));
         bufs.append(IoBuf::from(b"de"));
         send.write = bufs.into();
+        let sqe = send.build_sqe();
+        let expected = SqueueEntry::send_vectored(sqe.fd(), std::ptr::null(), 0);
+        assert_eq!(
+            (sqe.opcode(), sqe.op_flags()),
+            (expected.opcode(), expected.op_flags())
+        );
+
+        // Vectored progress crosses a chunk boundary before completing.
         let mut request = Request::Send(send);
         assert!(request.on_cqe(ACTIVE, 3).is_none());
         assert!(matches!(
@@ -1759,11 +1737,24 @@ mod tests {
 
         // Capability loss is shared in both directions across sibling requests.
         let mut sibling_write = make_write_request(file, Cache::Disabled);
-        assert_eq!(sibling_write.rw_flags(), 0);
+        assert_eq!(read_fields(&sibling_write.build_sqe()).5, 0);
+
+        // A vectored write carries the hint as a single-buffer write does.
+        let mut bufs = IoBufs::from(IoBuf::from(b"abc"));
+        bufs.append(IoBuf::from(b"de"));
+        let mut vectored = WriteAtRequest::new(
+            make_file(),
+            0,
+            bufs.into(),
+            WriteAtState::Writing,
+            Cache::Disabled,
+        );
+        let (opcode, _, _, _, _, flags) = read_fields(&vectored.build_sqe());
+        assert_eq!((opcode, flags), (SqueueEntry::WRITEV, libc::RWF_DONTCACHE));
 
         let file = make_file();
         let mut write = make_write_request(file.clone(), Cache::Disabled);
-        assert_eq!(write.rw_flags(), libc::RWF_DONTCACHE);
+        assert_eq!(read_fields(&write.build_sqe()).5, libc::RWF_DONTCACHE);
         assert!(write.on_cqe(ACTIVE, -libc::EOPNOTSUPP).is_none());
         let mut sibling_read = make_read_request(file.clone(), Cache::Disabled);
         assert_eq!(sibling_read.cache.rw_flag(&file.dont_cache_supported), 0);
@@ -1839,7 +1830,7 @@ mod tests {
             assert_eq!(
                 read_fields(&read.build_sqe()),
                 (
-                    opcode::Read::CODE,
+                    SqueueEntry::READ,
                     fd,
                     aligned_offset,
                     base,
@@ -2150,7 +2141,7 @@ mod tests {
         assert_eq!(
             read_fields(&read.build_sqe()),
             (
-                opcode::Read::CODE,
+                SqueueEntry::READ,
                 buffered_fd,
                 4196,
                 base + 100,
@@ -2168,7 +2159,7 @@ mod tests {
         assert_eq!(read.read, 3);
         assert_eq!(
             read_fields(&read.build_sqe()),
-            (opcode::Read::CODE, buffered_fd, 4199, base + 103, 4093, 0)
+            (SqueueEntry::READ, buffered_fd, 4199, base + 103, 4093, 0)
         );
 
         // The rest of the range completes the read in the narrowed buffer.
@@ -2182,12 +2173,8 @@ mod tests {
         // Simulated CQEs advance cursors without reading the large payload.
         let len = u32::MAX as usize + 1;
         let buf = IoBuf::from(vec![0; len]);
-        for state in [
-            WriteAtState::Writing,
-            WriteAtState::WritingSync,
-            WriteAtState::WritingBeforeSync,
-        ] {
-            let trailing_sync = state == WriteAtState::WritingBeforeSync;
+        for state in [WriteAtState::Writing, WriteAtState::WritingBeforeSync] {
+            let durable = state == WriteAtState::WritingBeforeSync;
             let mut write = WriteAtRequest::new(
                 make_file(),
                 17,
@@ -2196,21 +2183,27 @@ mod tests {
                 Cache::Enabled,
             );
 
-            // A signed CQE cannot report the entire u32-sized prefix at once.
+            // Each write submits at most i32::MAX bytes, then advances to the
+            // remaining suffix.
             for _ in 0..2 {
-                assert_eq!(write.build_sqe().get_opcode(), opcode::Write::CODE as u32);
+                let sqe = write.build_sqe();
+                assert_eq!(
+                    (sqe.opcode(), sqe.len()),
+                    (SqueueEntry::WRITE, i32::MAX as u32)
+                );
                 assert!(write.on_cqe(ACTIVE, i32::MAX).is_none());
             }
 
             assert_eq!(write.write.remaining_len(), 2);
-            assert_eq!(write.build_sqe().get_opcode(), opcode::Write::CODE as u32);
+            let sqe = write.build_sqe();
+            assert_eq!((sqe.opcode(), sqe.len()), (SqueueEntry::WRITE, 2));
             let mut result = write.on_cqe(ACTIVE, 2);
             assert_eq!(write.offset, 17 + len as u64);
             assert!(write.write.is_complete());
 
-            if trailing_sync {
+            if durable {
                 assert!(result.is_none());
-                assert_eq!(write.build_sqe().get_opcode(), opcode::Fsync::CODE as u32);
+                assert_eq!(write.build_sqe().opcode(), SqueueEntry::FSYNC);
                 result = write.on_cqe(ACTIVE, 0);
             }
 
@@ -2221,7 +2214,7 @@ mod tests {
     #[test]
     fn test_active_write_at_paths() {
         let mut write = make_write_request(make_file(), Cache::Enabled);
-        assert_eq!(write.rw_flags(), 0);
+        assert_eq!(read_fields(&write.build_sqe()).5, 0);
         let mut request = Request::WriteAt(write);
         assert!(request.on_cqe(ACTIVE, -libc::EAGAIN).is_none());
 
@@ -2252,57 +2245,72 @@ mod tests {
             ));
         }
 
+        // A durable write that fails before its sync returns the kernel's error and poisons the
+        // open under the name later durability requests report.
         let mut write = make_write_request(make_file(), Cache::Enabled);
         write.state = WriteAtState::WritingBeforeSync;
-        assert!(matches!(
-            complete(Request::WriteAt(write), ACTIVE, -libc::EIO),
-            RequestOutput::WriteAt(Err(Error::WriteFailed))
-        ));
-
-        // A fused write retains the kernel errno through its durability failure.
-        let mut write = make_write_request(make_file(), Cache::Enabled);
-        write.state = WriteAtState::WritingSync;
-        assert_eq!(write.rw_flags(), libc::RWF_DSYNC);
         let file = write.file.clone();
         assert!(matches!(
-            complete(Request::WriteAt(write), ACTIVE, -libc::EINVAL),
+            complete(Request::WriteAt(write), ACTIVE, -libc::EIO),
             RequestOutput::WriteAt(Err(Error::Io(error)))
-                if error.raw_os_error() == Some(libc::EINVAL)
+                if error.raw_os_error() == Some(libc::EIO)
         ));
+        assert!(file.tracker.is_dirty());
         assert!(matches!(
             file.tracker.failure(),
-            Some(Error::BlobSyncFailed(_, _, error))
-                if error.raw_os_error() == Some(libc::EINVAL)
+            Some(Error::BlobSyncFailed(_, _, error)) if error.raw_os_error() == Some(libc::EIO)
         ));
 
+        // Without a kernel error, it also dirties and poisons the open.
         for (state, result) in [
             (ACTIVE, 0),
             (WaiterState::CancelRequested, -libc::ECANCELED),
         ] {
             let mut write = make_write_request(make_file(), Cache::Enabled);
-            write.state = WriteAtState::WritingSync;
+            write.state = WriteAtState::WritingBeforeSync;
+            let file = write.file.clone();
             assert!(matches!(
                 complete(Request::WriteAt(write), state, result),
                 RequestOutput::WriteAt(Err(Error::WriteFailed))
+            ));
+            assert!(file.tracker.is_dirty());
+            assert!(matches!(file.tracker.failure(), Some(Error::WriteFailed)));
+        }
+
+        // A failed sync retains the kernel errno and poisons the open.
+        for code in [libc::EINVAL, libc::ECANCELED] {
+            let mut write = make_write_request(make_file(), Cache::Enabled);
+            write.state = WriteAtState::Syncing;
+            let file = write.file.clone();
+            assert!(matches!(
+                complete(Request::WriteAt(write), ACTIVE, -code),
+                RequestOutput::WriteAt(Err(Error::BlobSyncFailed(_, _, error)))
+                    if error.raw_os_error() == Some(code)
+            ));
+            assert!(file.tracker.is_dirty());
+            assert!(matches!(
+                file.tracker.failure(),
+                Some(Error::BlobSyncFailed(_, _, error))
+                    if error.raw_os_error() == Some(code)
             ));
         }
     }
 
     #[test]
-    fn test_uncached_sync_write_retries_without_hint_when_unsupported() {
+    fn test_uncached_durable_write_retries_without_hint_when_unsupported() {
         let mut request = WriteAtRequest::new(
             make_file(),
             0,
             IoBufs::from(IoBuf::from(b"hello")).into(),
-            WriteAtState::WritingSync,
+            WriteAtState::WritingBeforeSync,
             Cache::Disabled,
         );
 
-        assert_eq!(request.rw_flags(), libc::RWF_DSYNC | libc::RWF_DONTCACHE);
+        assert_eq!(read_fields(&request.build_sqe()).5, libc::RWF_DONTCACHE);
         assert!(request.on_cqe(ACTIVE, -libc::EOPNOTSUPP).is_none());
         assert!(!request.file.dont_cache_supported.load(Ordering::Relaxed));
         request.cache = Cache::Disabled;
-        assert_eq!(request.rw_flags(), libc::RWF_DSYNC);
+        assert_eq!(read_fields(&request.build_sqe()).5, 0);
         assert!(
             !request
                 .cache
@@ -2315,10 +2323,12 @@ mod tests {
         let mut request = Request::Sync(SyncRequest::new(make_file()));
         assert!(request.on_cqe(ACTIVE, -libc::EINTR).is_none());
 
-        // A sync exposes the kernel error code, including unsolicited ECANCELED.
+        // A failed sync reports the kernel's error as `BlobSyncFailed`, including unsolicited
+        // ECANCELED.
         for code in [libc::ECANCELED, libc::EIO] {
             let request = Request::Sync(SyncRequest::new(make_file()));
-            let RequestOutput::Sync(Err(Error::Io(error))) = complete(request, ACTIVE, -code)
+            let RequestOutput::Sync(Err(Error::BlobSyncFailed(_, _, error))) =
+                complete(request, ACTIVE, -code)
             else {
                 panic!("expected sync I/O error");
             };
@@ -2372,15 +2382,15 @@ mod tests {
 
     #[test]
     fn test_sync_completion_credits_only_its_successful_barrier() {
-        for trailing in [false, true] {
+        for write in [false, true] {
             for success in [false, true] {
                 for later_write in [false, true] {
                     let file = make_file();
                     file.tracker.write();
                     file.tracker.complete();
 
-                    // A multi-batch write reaches its trailing sync after its last batch.
-                    let mut request = if trailing {
+                    // A durable write reaches its data sync after its last write.
+                    let mut request = if write {
                         Request::WriteAt(WriteAtRequest::new(
                             file.clone(),
                             0,
@@ -2391,7 +2401,7 @@ mod tests {
                     } else {
                         Request::Sync(SyncRequest::new(file.clone()))
                     };
-                    if trailing {
+                    if write {
                         assert!(request.on_cqe(ACTIVE, 5).is_none());
                     }
 
@@ -2411,33 +2421,24 @@ mod tests {
 
     #[test]
     fn test_durability_completion_retains_failure() {
-        for state in [
-            None,
-            Some(WriteAtState::WritingSync),
-            Some(WriteAtState::Syncing),
-        ] {
+        for write in [false, true] {
             for failure_first in [false, true] {
                 let file = make_file();
                 file.tracker.write();
                 file.tracker.complete();
                 let mut failed = Request::Sync(SyncRequest::new(file.clone()));
-                let mut successful = state.as_ref().map_or_else(
-                    || Request::Sync(SyncRequest::new(file.clone())),
-                    |state| {
-                        Request::WriteAt(WriteAtRequest::new(
-                            file.clone(),
-                            0,
-                            IoBufs::from(IoBuf::from(b"hello")).into(),
-                            if *state == WriteAtState::Syncing {
-                                WriteAtState::WritingBeforeSync
-                            } else {
-                                WriteAtState::WritingSync
-                            },
-                            Cache::Enabled,
-                        ))
-                    },
-                );
-                if state == Some(WriteAtState::Syncing) {
+                let mut successful = if write {
+                    Request::WriteAt(WriteAtRequest::new(
+                        file.clone(),
+                        0,
+                        IoBufs::from(IoBuf::from(b"hello")).into(),
+                        WriteAtState::WritingBeforeSync,
+                        Cache::Enabled,
+                    ))
+                } else {
+                    Request::Sync(SyncRequest::new(file.clone()))
+                };
+                if write {
                     assert!(successful.on_cqe(ACTIVE, 5).is_none());
                 }
 
@@ -2446,7 +2447,10 @@ mod tests {
                 let finish_failure = || {
                     let result = failed.on_cqe(ACTIVE, -libc::EIO).unwrap();
                     let (output, retired) = failed.complete(result);
-                    assert!(matches!(output, RequestOutput::Sync(Err(Error::Io(_)))));
+                    assert!(matches!(
+                        output,
+                        RequestOutput::Sync(Err(Error::BlobSyncFailed(..)))
+                    ));
                     assert!(matches!(
                         file.tracker.failure(),
                         Some(Error::BlobSyncFailed(_, _, error))
@@ -2455,16 +2459,7 @@ mod tests {
                     drop(retired);
                 };
                 let finish_success = || {
-                    let result = successful
-                        .on_cqe(
-                            ACTIVE,
-                            if state == Some(WriteAtState::WritingSync) {
-                                5
-                            } else {
-                                0
-                            },
-                        )
-                        .unwrap();
+                    let result = successful.on_cqe(ACTIVE, 0).unwrap();
                     let (output, retired) = successful.complete(result);
                     let result = match output {
                         RequestOutput::Sync(result) | RequestOutput::WriteAt(result) => result,
@@ -2480,12 +2475,8 @@ mod tests {
                     } else {
                         result.unwrap();
 
-                        // A trailing sync credits the write completed before the request. A
-                        // fused write covers only its own range.
-                        assert_eq!(
-                            file.tracker.is_dirty(),
-                            state == Some(WriteAtState::WritingSync)
-                        );
+                        // The whole-file sync credits the write completed before the request.
+                        assert!(!file.tracker.is_dirty());
                     }
                     drop(retired);
                 };
