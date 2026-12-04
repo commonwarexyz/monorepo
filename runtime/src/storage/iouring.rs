@@ -2164,8 +2164,8 @@ mod tests {
     }
 
     /// Resizes dropped by their caller before the driver serves them finish at shutdown in
-    /// registration order, including one queued behind a full ring, and keep the file and
-    /// directory hold until they do.
+    /// registration order, including one queued behind the storage queue depth, and keep the file
+    /// and directory hold until they do.
     #[test]
     fn test_orphaned_resize_finishes_at_shutdown() {
         let (storage, directory) = create_test_storage();
@@ -2189,7 +2189,8 @@ mod tests {
                 .await
                 .unwrap();
 
-            // With a ring of one, the second resize waits for the first to complete.
+            // With a storage queue depth of one, the second resize waits for the first to
+            // complete.
             let mut resizes = Vec::new();
             for len in [3, 7] {
                 let mut resize = Box::pin(blob.resize(len));
