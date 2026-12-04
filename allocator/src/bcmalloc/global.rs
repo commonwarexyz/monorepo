@@ -39,7 +39,7 @@
 
 use crate::bcmalloc::{
     chunks::CHUNK_SHIFT,
-    config::{Commit, Config},
+    config::Config,
     heap::{HeapData, ZERO_CHECK_MIN},
     region::{Entry, Error, Forks, Mapping, Region, Stats},
     size_class::{MAX_SMALL, MIN_ALIGN, TABLE_MAX},
@@ -105,7 +105,7 @@ const SPARE_HEAPS_PER_CPU: usize = 4;
 const MIN_SPARE_HEAPS: usize = 8;
 const MAX_SPARE_HEAPS: usize = 1024;
 
-/// The value of [`Bcmalloc::creating`] while no thread is backing a region.
+/// The value of [`Bcmalloc::creating`] while no thread is creating a region.
 const NOBODY: usize = 0;
 
 /// The value of [`Bcmalloc::creating`] once the configuration has been refused. No later attempt
@@ -145,9 +145,7 @@ fn set_out_of_memory() {
 ///
 /// The region is reserved on first use with the default [`Config`], whose capacity the allocator
 /// picks so that the program does not run out of it. Use [`Bcmalloc::with_config`] to give the
-/// program a hard ceiling. Threads that start together may each reserve
-/// a region, of which one is kept, but a region that is backed up front with
-/// [`Commit::Populate`] or [`Commit::Lock`] is backed by one thread while the others wait.
+/// program a hard ceiling. Threads that start together wait for one of them to create the region.
 /// A `Bcmalloc` that is not a `static` keeps its region and its thread-specific key for the
 /// life of the process when it is dropped.
 ///
@@ -190,10 +188,10 @@ fn set_out_of_memory() {
 pub struct Bcmalloc {
     config: Config,
     region: AtomicPtr<Region<'static>>,
-    /// [`NOBODY`], [`REFUSED`], or two more than the id of the process whose thread is backing
-    /// a region with memory before it publishes it. See [`Bcmalloc::create`].
+    /// [`NOBODY`], [`REFUSED`], or two more than the id of the process whose thread is creating
+    /// a region before it publishes it. See [`Bcmalloc::create`].
     creating: AtomicUsize,
-    /// How many times a thread marked as backing backed a region with memory up front.
+    /// How many times a thread marked as creating a region got a reservation to back.
     #[cfg(test)]
     backings: AtomicUsize,
     /// How many times a region was asked for.
@@ -544,31 +542,20 @@ impl Bcmalloc {
 
     /// Creates the region, or returns the one another thread created first.
     ///
-    /// Reserving a region costs a system call or two, so threads that start together each
-    /// reserve one, the first to publish its own wins, and the others unmap theirs. Nobody waits.
-    /// Backing a region or its pin with memory up front costs as much as what it backs, so that
-    /// is done by one thread at a time, before the region is published, and the others wait for
-    /// it. A thread that waits makes sure the one it waits for is in its own process: the child
-    /// of a fork has only the thread that forked, and takes over from a parent thread that was
-    /// backing a region then.
+    /// One thread at a time creates the region, and the others wait for it, so that a limit on
+    /// address space with room for one region is not spent on several reservations at once. A
+    /// thread that waits checks by process id that the one it waits for is in its own process:
+    /// the child of a fork has only the thread that forked, and takes over from a parent thread
+    /// that was creating a region then unless the two have the same id.
     ///
     /// Only a refused configuration is remembered. A reservation or a lock that the operating
     /// system refuses is tried again by the next allocation, since limits can change.
     ///
-    /// An allocation that the backing thread makes while it backs, as a call into the system
+    /// An allocation that the creating thread makes while it creates, as a call into the system
     /// may when this allocator is the program's `malloc`, gets no memory instead of waiting
     /// for its own thread.
     #[cold]
     fn create(&self) -> Option<&'static Region<'static>> {
-        if self.config.commit_mode() == Commit::Lazy && !self.config.prefaults_pin() {
-            if let Some(region) = self.existing() {
-                return Some(region);
-            }
-            if self.creating.load(Ordering::Acquire) == REFUSED {
-                return None;
-            }
-            return self.publish(self.reserve());
-        }
         // SAFETY: getpid has no preconditions and cannot fail.
         let me = unsafe { libc::getpid() } as usize + 2;
         loop {
@@ -614,17 +601,19 @@ impl Bcmalloc {
         });
         tls::set_backing(false);
         let region = self.publish(created);
-        // The thread that was backing lets go. A refused configuration stays refused.
+        // The thread that was creating lets go. A refused configuration stays refused.
         let _ = self
             .creating
             .compare_exchange(me, NOBODY, Ordering::Release, Ordering::Relaxed);
         region
     }
 
-    /// Publishes the region of the mapping that this thread made, or returns the one that another
-    /// thread published first. A thread whose own region the operating system refused uses a
-    /// region that another thread got meanwhile, since threads that start together each ask for
-    /// one and a limit may have room for only the first.
+    /// Publishes the region of the mapping that this thread made while it holds the turn to create
+    /// one, and remembers a refused configuration. A reservation that the operating system
+    /// refused publishes nothing and is not remembered, so the next allocation asks again.
+    ///
+    /// No other thread of the process publishes while the turn is held, so the compare-exchange
+    /// cannot fail. If it did, the mapping is dropped and the region that is there is returned.
     fn publish(&self, created: Result<Mapping, Error>) -> Option<&'static Region<'static>> {
         match created {
             Ok(mapping) => {
@@ -648,8 +637,8 @@ impl Bcmalloc {
                 if published {
                     Some(mapping.leak())
                 } else {
-                    // Another thread got there first. Our mapping has no users, so dropping it
-                    // unmaps it.
+                    // A region is there already. Our mapping has no users, so dropping it unmaps
+                    // it.
                     drop(mapping);
                     self.existing()
                 }
@@ -658,7 +647,7 @@ impl Bcmalloc {
                 self.creating.store(REFUSED, Ordering::Release);
                 None
             }
-            Err(_) => self.existing(),
+            Err(_) => None,
         }
     }
 
@@ -765,6 +754,7 @@ impl Bcmalloc {
     #[cold]
     #[inline(never)]
     unsafe fn dealloc_unbound(&self, ptr: NonNull<u8>, layout: Layout) {
+        let _errno = sys::KeepErrno::new();
         if let Some(data) = self.bound_heap() {
             // SAFETY: a thread's bound heap is claimed by that thread alone, and the caller vouches
             // for the block.
@@ -1017,20 +1007,78 @@ mod tests {
     }
 
     #[test]
-    fn the_child_of_a_fork_takes_over_from_a_parent_that_was_backing_the_region() {
+    fn the_child_of_a_fork_takes_over_from_a_parent_that_was_creating_the_region() {
+        for commit in [Commit::Lazy, Commit::Populate] {
+            let config = Config::new()
+                .capacity(Capacity::Fixed(1 << 26))
+                .max_heaps(4)
+                .commit(commit);
+            let allocator: &'static Bcmalloc = Box::leak(Box::new(Bcmalloc::with_config(config)));
+            // What the child sees: a holder from another process, which has no thread here.
+            // SAFETY: getpid has no preconditions.
+            let parent = unsafe { libc::getpid() } as usize + 3;
+            allocator.creating.store(parent, Ordering::Release);
+            let block = NonNull::new(allocator.malloc(16)).expect("the region was never created");
+            // SAFETY: the block is live and freed once.
+            unsafe { allocator.free_unsized(block) };
+            assert_eq!(
+                allocator.creating.load(Ordering::Relaxed),
+                NOBODY,
+                "{commit:?}"
+            );
+            assert_eq!(allocator.reserves.load(Ordering::Relaxed), 1, "{commit:?}");
+        }
+    }
+
+    #[test]
+    fn a_first_allocation_waits_for_the_thread_that_is_creating_the_region() {
+        use std::{sync::mpsc, time::Duration};
+        let allocator = instance();
+
+        // Another thread of this process is creating the region.
+        // SAFETY: getpid has no preconditions.
+        let sibling = unsafe { libc::getpid() } as usize + 2;
+        allocator.creating.store(sibling, Ordering::Release);
+        let (sender, receiver) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            sender
+                .send(allocator.malloc(16).expose_provenance())
+                .unwrap();
+        });
+        let early = receiver.recv_timeout(Duration::from_millis(200));
+        assert_eq!(
+            allocator.reserves.load(Ordering::Relaxed),
+            0,
+            "a thread reserved a region of its own while another was creating one"
+        );
+        assert!(early.is_err(), "the allocation did not wait");
+
+        // The sibling lets go without a region, and the waiter creates one.
+        allocator.creating.store(NOBODY, Ordering::Release);
+        let block = receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the waiter never got its turn");
+        waiter.join().unwrap();
+        assert_ne!(block, 0);
+        assert_eq!(allocator.reserves.load(Ordering::Relaxed), 1);
+        // SAFETY: the block is live and freed once.
+        unsafe {
+            allocator.free_unsized(NonNull::new(ptr::with_exposed_provenance_mut(block)).unwrap())
+        };
+    }
+
+    #[test]
+    fn threads_that_start_together_reserve_one_region_between_them() {
         let config = Config::new()
             .capacity(Capacity::Fixed(1 << 26))
-            .max_heaps(4)
-            .commit(Commit::Populate);
-        let allocator: &'static Bcmalloc = Box::leak(Box::new(Bcmalloc::with_config(config)));
-        // What the child sees: a holder from another process, which has no thread here.
-        // SAFETY: getpid has no preconditions.
-        let parent = unsafe { libc::getpid() } as usize + 3;
-        allocator.creating.store(parent, Ordering::Release);
-        let block = NonNull::new(allocator.malloc(16)).expect("the region was never created");
-        // SAFETY: the block is live and freed once.
-        unsafe { allocator.free_unsized(block) };
-        assert_eq!(allocator.creating.load(Ordering::Relaxed), NOBODY);
+            .max_heaps(8)
+            .commit(Commit::Lazy);
+        let allocator = start_together(config, 8);
+        assert_eq!(
+            allocator.reserves.load(Ordering::Relaxed),
+            1,
+            "threads that raced for the region reserved regions of their own"
+        );
     }
 
     #[test]
@@ -1067,17 +1115,16 @@ mod tests {
     }
 
     #[test]
-    fn a_thread_whose_region_was_refused_uses_the_one_another_thread_got() {
-        // Nobody has a region, so the allocation fails and the next one asks again.
+    fn a_refused_reservation_publishes_nothing_and_the_next_allocation_asks_again() {
+        // The refusal is not remembered.
         let allocator = instance();
         assert!(allocator.publish(Err(Error::OutOfAddressSpace)).is_none());
+        assert!(allocator.existing().is_none());
         assert_eq!(allocator.creating.load(Ordering::Relaxed), NOBODY);
-        // Another thread published its region while the system refused this thread's.
+
+        // The next allocation reserves a region.
         let block = NonNull::new(allocator.malloc(16)).unwrap();
-        let region = allocator
-            .publish(Err(Error::OutOfAddressSpace))
-            .expect("the region that is there");
-        assert!(ptr::eq(region, allocator.existing().unwrap()));
+        assert!(allocator.existing().is_some());
         // SAFETY: the block is live and freed once.
         unsafe { allocator.free_unsized(block) };
     }

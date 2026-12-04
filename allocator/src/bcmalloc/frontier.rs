@@ -71,8 +71,9 @@
 //! what it needs.
 //!
 //! The turn is a word that holds the process id of the thread that has it. The child of a fork
-//! has none of the other threads of its parent, so a turn that names another process is one that
-//! nobody will give back, and the child takes it over.
+//! has none of the other threads of its parent, so a turn that names another process id is one
+//! that nobody will give back, and the child takes it over. A child whose id is that of the
+//! holder cannot tell the turn from one of its own, and waits for it without end.
 
 use crate::bcmalloc::sync::{AtomicBool, AtomicU64, Ordering, yield_now};
 use core::ops::Range;

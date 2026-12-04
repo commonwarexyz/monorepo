@@ -83,6 +83,7 @@ use crate::bcmalloc::{
     size_class::{CLASSES, Class, MAX_SMALL, Request, STEP, TABLE_MAX, TABLE_STEPS, classify},
     slab::{Block, List, Owned, Slab},
     sync::{AtomicPtr, AtomicU64, Ordering},
+    sys::{KeepErrno, keeping_errno},
 };
 use core::{alloc::Layout, cell::Cell, fmt, marker::PhantomData, ptr, ptr::NonNull};
 
@@ -348,8 +349,11 @@ struct Private {
     /// its chunks come from the zone of transparent huge pages. A slab that was never filled may
     /// have most of its pages untouched, so counting it would move heaps that are small in memory.
     held: Cell<usize>,
-    /// How many chunks the blocks of whole chunks that this heap handed out and did not free take
-    /// up. It counts towards the size of the heap as `held` does.
+    /// How many chunks this heap has handed out in blocks of whole chunks, less those it has taken
+    /// back by freeing or shrinking such blocks, and never below zero. A block counts where it is
+    /// allocated and comes off where it is freed, so the count is exact only for a heap that frees
+    /// what it allocates. It starts at zero when a thread claims the slot to keep, and a spare heap
+    /// keeps it across borrows. It counts towards the size of the heap as `held` does.
     runs: Cell<usize>,
     /// Whether the heap counted as big the last time it was asked. See [`HeapData::is_big`].
     big: Cell<bool>,
@@ -568,6 +572,8 @@ impl HeapData {
         private.slabs.set(region.slabs_ptr());
         private.map.set(region.map_ptr());
         private.slots.set(slots);
+        // The blocks of whole chunks that the slot's last thread handed out are not this thread's.
+        private.runs.set(0);
         self.settle_on(region, region.current_node());
         self.init_bins();
         true
@@ -980,7 +986,7 @@ impl HeapData {
         // SAFETY: the claim keeps the region alive.
         let region = unsafe { self.region() };
         // SAFETY: the caller holds the claim.
-        if unsafe { self.read_mail(region) }
+        if unsafe { self.read_mail(region, false) }
             && let Some(block) = self.pop(class)
         {
             return block;
@@ -1193,6 +1199,10 @@ impl HeapData {
                     unsafe { self.flush(region) };
                     (block, zeroed) = self.alloc_huge_zeroed(region, chunks, align);
                 }
+                #[cfg(feature = "bcmalloc-metrics")]
+                if !block.is_null() && zeroed {
+                    count!(self, ZeroedFresh, 1);
+                }
                 if !block.is_null() && !zeroed {
                     // SAFETY: as above.
                     unsafe { block.write_bytes(0, size) };
@@ -1287,6 +1297,9 @@ impl HeapData {
                 let first = region.chunk_index(ptr.as_ptr());
                 if wants <= had {
                     if wants < had {
+                        self.private
+                            .runs
+                            .set(self.private.runs.get().saturating_sub(had - wants));
                         count!(self, HugeBytesFreed, (had - wants) << CHUNK_SHIFT);
                         region.set_huge(first, wants);
                         region.free_chunks(first + wants, had - wants);
@@ -1295,6 +1308,9 @@ impl HeapData {
                     return ptr.as_ptr();
                 }
                 if region.grow_in_place(first, had, wants) {
+                    self.private
+                        .runs
+                        .set(self.private.runs.get() + (wants - had));
                     count!(self, HugeBytesAllocated, (wants - had) << CHUNK_SHIFT);
                     region.set_huge(first, wants);
                     return ptr.as_ptr();
@@ -1346,6 +1362,7 @@ impl HeapData {
         // SAFETY: the claim keeps the region alive.
         let region = unsafe { self.region() };
         let Some(Request::Huge { chunks, .. }) = classify(layout) else {
+            // No caller passes the layout of a small block, so the region frees nothing here.
             // SAFETY: forwarded.
             return unsafe { region.dealloc(ptr, layout) };
         };
@@ -1377,8 +1394,11 @@ impl HeapData {
                 return;
             }
         }
-        region.free_chunks(region.chunk_index(ptr.as_ptr()), chunks);
-        region.purge_if_due();
+        // Giving the chunks back can call the system.
+        keeping_errno(move || {
+            region.free_chunks(region.chunk_index(ptr.as_ptr()), chunks);
+            region.purge_if_due();
+        });
     }
 
     /// Frees a block of at most [`MAX_SMALL`] bytes, which is a block of a slab unless it was
@@ -1489,11 +1509,12 @@ impl HeapData {
     #[cold]
     #[inline(never)]
     unsafe fn free_full(&self, block: *mut Block, class: Class) {
+        let _errno = KeepErrno::new();
         // SAFETY: the claim keeps the region alive.
         let region = unsafe { self.region() };
         // A thread that only frees never refills, so this is where it takes in its mail.
         // SAFETY: the caller holds the claim.
-        unsafe { self.read_mail(region) };
+        unsafe { self.read_mail(region, false) };
         if self.note_miss(class, OVERFLOW) && self.push(class, block) {
             return;
         }
@@ -1721,11 +1742,18 @@ impl HeapData {
         // SAFETY: the claim keeps the region alive.
         let region = unsafe { self.region() };
         let outbox = &self.private.outboxes[owner as usize % OUTBOXES];
-        // SAFETY: the caller holds the claim.
-        let message = unsafe { self.open_outbox(region, outbox, class, owner) };
+        // Opening a message, sending the block on its own and posting a full message can call the
+        // system. Appending to a message that is open for the owner and has room cannot.
+        let message = if outbox.message.get().is_null() || outbox.dest.get() != owner {
+            // SAFETY: the caller holds the claim.
+            keeping_errno(move || unsafe { self.open_outbox(region, outbox, class, owner) })
+        } else {
+            // SAFETY: as above.
+            unsafe { self.open_outbox(region, outbox, class, owner) }
+        };
         if message.is_null() {
             // SAFETY: the caller gives the block up, and it belongs to `owner`.
-            return unsafe { region.post_blocks(owner, &[block]) };
+            return keeping_errno(move || unsafe { region.post_blocks(owner, &[block]) });
         }
         // SAFETY: an open message is ours until it is posted, and it is never left full.
         let count = unsafe {
@@ -1741,7 +1769,7 @@ impl HeapData {
         outbox.bytes.set(bytes as u32);
         if count == MESSAGE_BLOCKS || bytes >= OUTBOX_BYTES {
             // SAFETY: the caller holds the claim.
-            unsafe { self.post_outbox(region, outbox) };
+            keeping_errno(move || unsafe { self.post_outbox(region, outbox) });
         }
     }
 
@@ -1799,11 +1827,13 @@ impl HeapData {
 
     /// Readies `outbox` to take blocks of `class` for heap `owner` and returns its message, or null
     /// if the blocks must travel on their own because they are too big to wait in an outbox or
-    /// there is no memory for a message.
+    /// there is no memory for a message. It is inlined, so a caller that tested the outbox already,
+    /// as [`send`](Self::send) does, does not test it again.
     ///
     /// # Safety
     ///
     /// The caller must hold the claim.
+    #[inline(always)]
     unsafe fn open_outbox(
         &self,
         region: &Region<'_>,
@@ -1816,7 +1846,7 @@ impl HeapData {
             // otherwise never take them in and keep allocating new ones. Reading the inbox may
             // send blocks too, so the outbox is looked at only after it.
             // SAFETY: the caller holds the claim.
-            unsafe { self.read_mail(region) };
+            unsafe { self.read_mail(region, false) };
         }
         let mut message = outbox.message.get();
         if !message.is_null() && outbox.dest.get() != owner {
@@ -1904,13 +1934,13 @@ impl HeapData {
     ///
     /// The caller must hold the claim, and must not be in the middle of returning blocks to one of
     /// this heap's slabs, which reading the inbox may also do.
-    unsafe fn read_mail(&self, region: &Region<'_>) -> bool {
+    unsafe fn read_mail(&self, region: &Region<'_>, rescued: bool) -> bool {
         if self.private.draining.get() || !self.has_mail() {
             return false;
         }
         self.private.draining.set(true);
         // SAFETY: forwarded.
-        unsafe { self.drain_inbox(region) };
+        unsafe { self.drain_inbox(region, rescued) };
         self.private.draining.set(false);
         true
     }
@@ -1927,7 +1957,7 @@ impl HeapData {
         // SAFETY: forwarded.
         unsafe {
             if spare {
-                self.read_mail(region);
+                self.read_mail(region, true);
             } else {
                 self.empty_caches(region);
             }
@@ -1942,12 +1972,13 @@ impl HeapData {
     }
 
     /// Takes everything in the inbox and files each block in its bin, or in its slab if the bin is
-    /// full. Messages are then freed like any other block.
+    /// full. Messages are then freed like any other block, except where `rescued`: a heap that is
+    /// read for nobody sends a message that finds its bin full home on its own.
     ///
     /// # Safety
     ///
     /// The caller must hold the claim.
-    unsafe fn drain_inbox(&self, region: &Region<'_>) {
+    unsafe fn drain_inbox(&self, region: &Region<'_>, rescued: bool) {
         // The inbox is left empty and still claimed, which it is by the caller.
         let empty = ptr::without_provenance_mut(HELD);
         let mut node = self
@@ -1979,7 +2010,19 @@ impl HeapData {
                         MIXED => blocks.iter().for_each(|&block| self.file(region, block)),
                         class => self.file_run(region, Class::from_index(class as usize), blocks),
                     }
-                    self.free_small(message.cast());
+                    if rescued {
+                        // A spare heap that is read for nobody flushes none of its bins. A
+                        // message that finds its bin full goes home on its own. Flushing the bin
+                        // could send a run to the next heap that nobody holds, which would be
+                        // read from inside this call.
+                        #[cfg(feature = "bcmalloc-metrics")]
+                        self.bin(MESSAGE_CLASS).frees.add(1);
+                        if !self.push(MESSAGE_CLASS, message.cast()) {
+                            self.give_back(region, MESSAGE_CLASS, &[message.cast()], true);
+                        }
+                    } else {
+                        self.free_small(message.cast());
+                    }
                 }
             }
             node = next;
@@ -2036,7 +2079,7 @@ impl HeapData {
     /// The caller must hold the claim.
     unsafe fn empty_caches(&self, region: &Region<'_>) {
         // SAFETY: forwarded.
-        unsafe { self.drain_inbox(region) };
+        unsafe { self.drain_inbox(region, false) };
         // Before the bins, because returning a spill frees its batches, which are blocks too.
         for index in 0..CLASSES {
             // SAFETY: forwarded.
@@ -2338,10 +2381,6 @@ impl HeapData {
         };
         self.note_huge_alloc(chunks);
         region.set_huge(first, chunks);
-        #[cfg(feature = "bcmalloc-metrics")]
-        if zeroed {
-            count!(self, ZeroedFresh, 1);
-        }
         (region.chunk_ptr(first), zeroed)
     }
 
@@ -3760,6 +3799,128 @@ mod tests {
     }
 
     #[test]
+    fn a_block_shrunk_in_place_and_freed_leaves_its_heap_small() {
+        // Four bitmap words: chunks 0 to 127 are the small zone and 128 up the huge one.
+        let test = TestRegion::new(256, 1).with_huge_zone();
+        let region = test.region();
+        let heap = region.heap().unwrap();
+        let chunk = |block: NonNull<u8>| region.chunk_index(block.as_ptr());
+
+        // A block of 40 chunks shrinks in place to 2 and is freed.
+        let old = layout(40 * CHUNK_SIZE, 8);
+        let block = heap.alloc(old).unwrap();
+        // SAFETY: allocated above with this layout.
+        let shrunk = unsafe { heap.realloc(block, old, 2 * CHUNK_SIZE) }.unwrap();
+        assert_eq!(shrunk, block, "a block of whole chunks shrinks in place");
+        // SAFETY: the block now has this layout and is freed once.
+        unsafe { heap.dealloc(shrunk, layout(2 * CHUNK_SIZE, 8)) };
+        heap.flush();
+
+        // The heap holds nothing, so its next slab uses small pages.
+        let slab = heap.alloc(layout(8192, 8)).unwrap();
+        assert!(
+            chunk(slab) < 128,
+            "a heap that holds nothing put its slab at chunk {}",
+            chunk(slab)
+        );
+        // SAFETY: allocated above with this layout and freed once.
+        unsafe { heap.dealloc(slab, layout(8192, 8)) };
+        heap.validate();
+    }
+
+    #[test]
+    fn a_block_grown_in_place_makes_its_heap_big() {
+        // Four bitmap words: chunks 0 to 127 are the small zone and 128 up the huge one.
+        let test = TestRegion::new(256, 1).with_huge_zone();
+        let region = test.region();
+        let heap = region.heap().unwrap();
+        let chunk = |block: NonNull<u8>| region.chunk_index(block.as_ptr());
+
+        // A block of 10 chunks grows in place to 20, which makes the heap big.
+        let old = layout(10 * CHUNK_SIZE, 8);
+        let block = heap.alloc(old).unwrap();
+        // SAFETY: allocated above with this layout.
+        let grown = unsafe { heap.realloc(block, old, 20 * CHUNK_SIZE) }.unwrap();
+        assert_eq!(grown, block, "the block grows in place");
+
+        // The next block of whole chunks uses huge pages.
+        let run = heap.alloc(layout(9 * CHUNK_SIZE, 8)).unwrap();
+        assert!(
+            chunk(run) >= 128,
+            "a heap that holds 20 chunks put its run at chunk {}",
+            chunk(run)
+        );
+        // SAFETY: allocated above with these layouts and freed once.
+        unsafe {
+            heap.dealloc(run, layout(9 * CHUNK_SIZE, 8));
+            heap.dealloc(grown, layout(20 * CHUNK_SIZE, 8));
+        }
+        heap.validate();
+    }
+
+    #[test]
+    fn a_slot_claimed_again_starts_small_after_the_region_frees_its_blocks() {
+        // Four bitmap words: chunks 0 to 127 are the small zone and 128 up the huge one.
+        let test = TestRegion::new(256, 1).with_huge_zone();
+        let region = test.region();
+        let chunk = |block: NonNull<u8>| region.chunk_index(block.as_ptr());
+
+        // A heap allocates 16 chunks, which a thread without a heap frees.
+        let first = region.heap().unwrap();
+        let huge = layout(16 * CHUNK_SIZE, 8);
+        let block = first.alloc(huge).unwrap();
+        // SAFETY: allocated above with this layout and freed once.
+        unsafe { region.dealloc(block, huge) };
+        drop(first);
+
+        // The next thread on the slot holds nothing, so its first slab uses small pages.
+        let again = region.heap().unwrap();
+        let slab = again.alloc(layout(8192, 8)).unwrap();
+        assert!(
+            chunk(slab) < 128,
+            "a heap that holds nothing put its slab at chunk {}",
+            chunk(slab)
+        );
+        // SAFETY: allocated above with this layout and freed once.
+        unsafe { again.dealloc(slab, layout(8192, 8)) };
+        again.validate();
+    }
+
+    #[test]
+    fn a_slot_claimed_again_starts_small_after_another_heap_frees_its_blocks() {
+        // Four bitmap words: chunks 0 to 127 are the small zone and 128 up the huge one.
+        let test = TestRegion::new(256, 2).with_huge_zone();
+        let region = test.region();
+        let chunk = |block: NonNull<u8>| region.chunk_index(block.as_ptr());
+
+        // A heap allocates 16 chunks, which another heap frees.
+        let (first, other) = (region.heap().unwrap(), region.heap().unwrap());
+        let huge = layout(16 * CHUNK_SIZE, 8);
+        let block = first.alloc(huge).unwrap();
+        // SAFETY: allocated above with this layout and freed once.
+        unsafe { other.dealloc(block, huge) };
+        other.flush();
+        drop(first);
+
+        // The next thread on the slot holds nothing, so its first slab uses small pages.
+        let again = region.heap().unwrap();
+        assert_eq!(
+            again.data.private.id.get(),
+            0,
+            "the first slot is claimed again"
+        );
+        let slab = again.alloc(layout(8192, 8)).unwrap();
+        assert!(
+            chunk(slab) < 128,
+            "a heap that holds nothing put its slab at chunk {}",
+            chunk(slab)
+        );
+        // SAFETY: allocated above with this layout and freed once.
+        unsafe { again.dealloc(slab, layout(8192, 8)) };
+        again.validate();
+    }
+
+    #[test]
     fn a_dropped_heaps_slot_and_slabs_pass_to_the_next_claimant() {
         let test = TestRegion::new(128, 2);
         let region = test.region();
@@ -3820,6 +3981,111 @@ mod tests {
         drop(bound);
         region.trim();
         assert_eq!(used(&region), 0, "the spare gave its slab back");
+    }
+
+    /// Frees into a chain of `n` idle spare heaps and checks that the rescue nests `depth` deep.
+    /// Spare `i` holds a full message bin of blocks of spare `i + 1`, whose last miss was an
+    /// overflow, and a bound heap posts two blocks to spare 0. If `foreign`, the message that
+    /// carries them is a block of spare 1.
+    fn free_into_a_chain_of_idle_spares(n: usize, foreign: bool, depth: usize) {
+        let test = TestRegion::new(320, 1).with_spare_heaps(n);
+        let region = test.region();
+        let bound = region.heap().unwrap();
+        let message = layout(MESSAGE_BYTES, 8);
+        let homebound = layout(HOMEBOUND, 8);
+
+        // Borrow every spare, and have each allocate messages until its bin is empty.
+        let spares: Vec<&HeapData> = (0..n)
+            .map(|i| {
+                let (index, data) = region.borrow_spare(i).unwrap();
+                assert_eq!(index, i);
+                data
+            })
+            .collect();
+        let mut own: Vec<Vec<NonNull<u8>>> = Vec::new();
+        for data in &spares {
+            let mut blocks = Vec::new();
+            while blocks.len() < 129 || data.bin_len(MESSAGE_CLASS) != 0 {
+                // SAFETY: the spare is borrowed.
+                blocks.push(NonNull::new(unsafe { data.alloc(message) }).unwrap());
+            }
+            own.push(blocks);
+        }
+        // SAFETY: as above.
+        let home: Vec<NonNull<u8>> = (0..2)
+            .map(|_| NonNull::new(unsafe { spares[0].alloc(homebound) }).unwrap())
+            .collect();
+
+        // Spare i frees 128 blocks of spare i + 1, which fill its bin after one overflow.
+        for i in 0..n - 1 {
+            for block in own[i + 1].drain(..128) {
+                // SAFETY: the block is live with this layout and freed once.
+                unsafe { spares[i].dealloc(block, message) };
+            }
+            let bin = spares[i].bin(MESSAGE_CLASS);
+            assert_eq!(spares[i].bin_len(MESSAGE_CLASS), 128);
+            assert_eq!(usize::from(bin.capacity.get()), 128);
+            assert_eq!(bin.misses.get() & (UNDERFLOW | OVERFLOW), OVERFLOW);
+        }
+        for data in &spares {
+            assert!(!data.release_claim(), "no mail waits");
+        }
+        for data in &spares {
+            assert!(!data.is_claimed() && !data.has_mail());
+        }
+        let before: Vec<usize> = spares.iter().map(|d| d.bin_len(MESSAGE_CLASS)).collect();
+
+        // The bound heap sends the two blocks home and flushes. Its message is the newest block
+        // of its message bin.
+        if foreign {
+            let block = own[1].pop().unwrap();
+            // SAFETY: the block is live with this layout and freed once.
+            unsafe { bound.dealloc(block, message) };
+            assert_eq!(bound.data.bin_len(MESSAGE_CLASS), 1);
+        }
+        region.deepest_rescue.store(0, Ordering::Relaxed);
+        free_all(&bound, homebound, home);
+        bound.flush();
+        assert_eq!(
+            region.deepest_rescue.load(Ordering::Relaxed),
+            depth,
+            "how deep the rescues nested"
+        );
+
+        // Look at every spare, check the heaps together, and give everything back.
+        let mut seen = std::collections::BTreeSet::new();
+        for (i, data) in spares.iter().enumerate() {
+            let (index, borrowed) = region.borrow_spare(i).unwrap();
+            assert_eq!(index, i);
+            assert!(core::ptr::eq(*data, borrowed));
+            assert!(
+                i < 2 || data.bin_len(MESSAGE_CLASS) == before[i],
+                "the rescue went on to spare {i}"
+            );
+            // SAFETY: the spare is borrowed and no thread frees remotely.
+            unsafe { data.validate(&mut seen) };
+            data.release_claim();
+        }
+        bound.validate_into(&mut seen);
+        for blocks in own {
+            free_all(&bound, message, blocks);
+        }
+        bound.flush();
+        drop(bound);
+        // One trim leaves a slab per spare here, which a second returns.
+        region.trim();
+        region.trim();
+        assert_eq!(used(&region), 0, "every block went back");
+    }
+
+    #[test]
+    fn a_free_into_a_chain_of_idle_spares_reads_one_at_a_time() {
+        free_into_a_chain_of_idle_spares(16, false, 1);
+    }
+
+    #[test]
+    fn a_message_of_an_idle_spare_goes_home_on_its_own() {
+        free_into_a_chain_of_idle_spares(16, true, 2);
     }
 
     #[test]
@@ -4322,11 +4588,11 @@ mod loom_tests {
                 unsafe { two.dealloc(y.0, layout) };
             });
             // SAFETY: this thread holds the owner's claim.
-            unsafe { owner.data.drain_inbox(&region) };
+            unsafe { owner.data.drain_inbox(&region, false) };
             first.join().unwrap();
             second.join().unwrap();
             // SAFETY: as above.
-            unsafe { owner.data.drain_inbox(&region) };
+            unsafe { owner.data.drain_inbox(&region, false) };
             let mut seen = std::collections::BTreeSet::new();
             owner.validate_into(&mut seen);
             assert!(
