@@ -75,11 +75,11 @@ use super::{Generation, Layout, Pending, create_header, hold::Hold, resolve_head
 use crate::{
     BlobVersion, Buf, Error, Handle, IoBufMut, IoBufs, IoBufsMut, ReadOptions, WriteOptions,
     iouring::{
-        operation::{self, Operation},
-        request::{
+        engine::request::{
             Cache, ReadAtRequest, Request, RequestOutput, ResizeRequest, SyncRequest,
             WriteAtRequest, WriteIntent,
         },
+        operation::{self, Operation},
     },
 };
 use commonware_formatting::{from_hex, hex};
@@ -731,8 +731,8 @@ mod tests {
         buffer::paged::{CHECKSUM_SIZE, CacheRef, Writer},
         iouring::{
             self,
+            engine::request::IOVEC_BATCH_SIZE,
             operation::tests::{admitted, close_current_worker},
-            request::IOVEC_BATCH_SIZE,
         },
         storage::{Header, Layout, shared, tests::run_storage_tests},
     };

@@ -124,20 +124,20 @@
 //! begins with an acquiring one (see [`super::task`]), so the poll observes
 //! everything that the waking thread wrote before the wake.
 //!
-//! A root has no such state. One thread polls it, and its waker matches only
-//! on that thread, while the worker there drives it. An ending on that thread
+//! A root has no such state. One thread polls it, and its waker matches only on
+//! that thread, while the worker there drives it. An ending on that thread
 //! precedes every later poll there. An ending on any other thread wakes the
 //! root with a message, sent after the advance under the lock of its worker's
-//! [mailbox](super::mailbox). The root's thread takes the message under the
-//! same lock before it polls the root for that wake. A matching poll that
+//! [mailbox](super::engine::mailbox). The root's thread takes the message under
+//! the same lock before it polls the root for that wake. A matching poll that
 //! follows the take observes the advance. One that precedes the take is
-//! followed by that root poll, whether the root or another future on its
-//! thread polled with its waker. A wake reaches no root poll only if the
-//! worker stops driving its root first. Such a wake sets a flag that the
-//! worker no longer reads, finds the worker closing or its mailbox closed or
-//! gone, or leaves a message that the worker discards, and the waker matches
-//! nothing once the worker has stopped. A clone of a root's waker that
-//! another thread polls with never matches.
+//! followed by that root poll, whether the root or another future on its thread
+//! polled with its waker. A wake reaches no root poll only if the worker stops
+//! driving its root first. Such a wake sets a flag that the worker no longer
+//! reads, finds the worker closing or its mailbox closed or gone, or leaves a
+//! message that the worker discards, and the waker matches nothing once the
+//! worker has stopped. A clone of a root's waker that another thread polls with
+//! never matches.
 //!
 //! A poll with any other waker locks and compares it with the stored one. An
 //! equivalent waker stays pending without a clone. A changed one is cloned
@@ -251,7 +251,7 @@
 //! output.
 
 use super::{
-    deferred::Deferred,
+    engine::deferred::Deferred,
     local::{Local, RootWaker},
     slab::{Id, Slab},
     task::Task,
@@ -2655,8 +2655,10 @@ pub mod tests {
 mod loom_tests {
     use super::*;
     use crate::iouring::{
-        mailbox::{Mailbox, Message},
-        park::Parker,
+        engine::{
+            mailbox::{Mailbox, Message},
+            park::Parker,
+        },
         pool::Pool,
         queues::Ready,
         task::AfterPoll,
