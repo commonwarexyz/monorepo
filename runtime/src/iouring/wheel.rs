@@ -64,6 +64,10 @@ pub const BUDGET: u32 = 256;
 /// otherwise hold back the due slots behind them for many passes.
 pub const REFILES_PER_UNIT: u32 = 16;
 
+/// Largest network timeout and sleep, 30 years of 365 days, which keeps every
+/// request and sleep deadline representable. A longer sleep is clamped to it.
+pub const MAX_TIMEOUT: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
+
 /// Number of wheel levels.
 const LEVELS: usize = 9;
 
