@@ -12,7 +12,7 @@
 //! recoverable.
 
 use super::Error;
-use commonware_runtime::{Handle, ReadOptions};
+use commonware_runtime::{Handle, ReadOptions, Removal};
 use futures::{Stream, stream};
 use std::{future::Future, num::NonZeroUsize, ops::Range};
 
@@ -314,7 +314,7 @@ pub trait Mutable: Contiguous + Sized {
 
     /// Prune items at positions strictly less than `min_position`.
     ///
-    /// Returns `true` if any blobs were removed, `false` otherwise.
+    /// Returns `true` if any blobs were released, `false` otherwise.
     ///
     /// # Behavior
     ///
@@ -326,6 +326,22 @@ pub trait Mutable: Contiguous + Sized {
     /// - This operation is not atomic, but implementations guarantee the journal is left in a
     ///   recoverable state if a crash occurs during pruning
     ///
+    /// # Removal
+    ///
+    /// The prune's effect on reads through this journal is settled when it returns. The storage
+    /// layer deletes the released storage in order, once every earlier prune's deletions have
+    /// succeeded, and deletion may continue after the prune returns. The [Removal] from
+    /// [Self::removals] completes when deletion finishes.
+    ///
+    /// A deletion failure is fatal. Deletions of later prunes of this journal do not run, and the
+    /// failure surfaces from that [Removal] and from the next prune, commit, start_sync, sync, and
+    /// destroy. Those calls read the completion of the latest prune, which reports an earlier
+    /// prune's failure only once storage has passed it on, so the call right after a failure can
+    /// still succeed. A crash before deletion finishes leaves a prefix of the released storage
+    /// removed, and recovery may expose the rest again until the next prune releases it. Deletion
+    /// still queued when the runtime shuts down may be abandoned the same way, so a process that
+    /// needs it before it exits awaits [Self::removals].
+    ///
     /// # Errors
     ///
     /// Returns an error if the underlying storage operation fails.
@@ -333,6 +349,9 @@ pub trait Mutable: Contiguous + Sized {
         self,
         min_position: u64,
     ) -> impl std::future::Future<Output = Result<(Self, bool), Error>> + Send;
+
+    /// A [Removal] that completes once the storage released by every earlier prune is deleted.
+    fn removals(&self) -> Removal;
 
     /// Return the retained start that [Self::prune] with `min_position` would leave. The retained
     /// start is the oldest position the journal still stores, at most the start of
@@ -362,7 +381,10 @@ pub trait Mutable: Contiguous + Sized {
     fn commit(self) -> impl std::future::Future<Output = Result<Self, Error>> + Send;
 
     /// Durably persist the journal, guaranteeing the current state will survive a crash, and that
-    /// no recovery will be needed on startup.
+    /// no recovery will be needed on startup. The exception is storage an earlier prune released:
+    /// a crash before its deletion finishes can leave some of it for recovery on startup (see
+    /// [Self::prune]). The pruning boundary is not persisted either, so a reopened journal starts
+    /// at its oldest retained item.
     ///
     /// This provides a stronger guarantee than [Self::commit] but may be slower.
     fn sync(self) -> impl std::future::Future<Output = Result<Self, Error>> + Send;
