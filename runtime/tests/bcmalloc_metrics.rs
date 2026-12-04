@@ -20,8 +20,9 @@ use std::hint::black_box;
 
 const CAPACITY: usize = 1 << 30;
 
-/// Larger than the largest size class, so each block is a huge allocation.
-const HUGE_BYTES: usize = 1 << 20;
+/// A whole 2 MiB page, the least that the zone of huge pages gives back, so that a freed block
+/// can go back whatever shares the zone with it.
+const HUGE_BYTES: usize = 2 << 20;
 
 #[global_allocator]
 static GLOBAL: Bcmalloc = Bcmalloc::with_config(Config::new().capacity(Capacity::Fixed(CAPACITY)));
@@ -53,7 +54,9 @@ fn allocator_metrics_are_exported() {
         let metrics = context.encode();
         let read = |name| value(&metrics, name).unwrap_or_else(|| panic!("{name} missing"));
         assert_eq!(read("runtime_allocator_reserved_bytes"), CAPACITY as u64);
+        assert_eq!(read("runtime_allocator_pinned_bytes"), 0);
         assert!(read("runtime_allocator_committed_bytes") > 0);
+        assert!(read("runtime_allocator_resident_bytes") >= HUGE_BYTES as u64);
         assert!(read("runtime_allocator_allocated_bytes") >= HUGE_BYTES as u64);
         assert!(read("runtime_allocator_heaps") >= 1);
         assert!(read("runtime_allocator_huge_allocations_total") >= 2);

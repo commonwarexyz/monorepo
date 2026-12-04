@@ -391,7 +391,9 @@ impl<'a> Chunks<'a> {
     /// memory of its own NUMA node.
     ///
     /// Returns `None` if no run is free anywhere, or if a run is free only in memory that is not
-    /// committed and the operating system refused the smallest step that would commit it.
+    /// committed and the operating system refused the smallest step that would commit it. A run
+    /// of up to 64 chunks counts only within one bitmap word, and a longer one only from the start
+    /// of a word. After a refused step, a longer one is looked for in committed memory alone.
     pub(crate) fn alloc_near(
         &self,
         n: usize,

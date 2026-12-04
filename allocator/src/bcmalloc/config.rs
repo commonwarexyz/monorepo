@@ -11,11 +11,12 @@ pub enum Commit {
     /// backed before the region is returned and stays backed: idle memory is never given back,
     /// so an allocation never waits for a page fault. The bin slots of a heap, about 281 KiB,
     /// are backed when a thread first claims the heap, so that heaps nobody uses cost nothing.
-    /// The whole capacity counts as resident from the start.
+    /// The whole capacity is in the process's memory from the start.
     Populate,
     /// As `Populate`, and the pages are also pinned in RAM so they are never swapped out, along
     /// with the allocator's metadata. This needs a high enough `RLIMIT_MEMLOCK`, and creating the
-    /// region fails without it.
+    /// region fails without it. A fork does not copy memory locks, so in the child the pages stay
+    /// but are not pinned.
     Lock,
 }
 
@@ -37,11 +38,13 @@ pub enum Capacity {
         /// Idle memory goes back to the operating system only while the region holds more than
         /// this, counting the 64 KiB chunks that are in use or were freed and not given back
         /// since, wherever they lie. Up to 4 MiB above the pin stay as well. Where the region
-        /// is made usable in steps, as on Linux, about this much of it is made usable when the
-        /// region is created, shared evenly between the places where memory is first taken,
-        /// so that a program that starts does not wait for those steps. If the system refuses,
-        /// that memory is made usable as it is needed, like the rest. The allocator does not
-        /// touch it, so its pages come on first use.
+        /// is made usable in steps, as on Linux, the pin is made usable when the region is
+        /// created, in equal shares of whole 4 MiB at the places where memory is first taken,
+        /// four of them on a machine with one NUMA node, so that a program that starts does not
+        /// wait for those steps. A pin too small for a share at each place makes nothing usable
+        /// early. If the system refuses a share, that memory is made usable as it is needed,
+        /// like the rest. The allocator does not touch it, so its pages come on first use,
+        /// unless the program has locked its future memory, which backs them at once.
         pinned: usize,
     },
     /// Exactly this many bytes, rounded down to a multiple of 64 KiB. Allocations fail once it
@@ -63,13 +66,16 @@ pub enum Purge {
     /// Threads that allocate run the purge clock from their slower operations, a bounded amount
     /// of work at a time. Nothing else is needed, and a program that stops allocating keeps what
     /// it freed until it calls [`Bcmalloc::maintain`](crate::bcmalloc::Bcmalloc::maintain) or
-    /// [`Bcmalloc::trim`](crate::bcmalloc::Bcmalloc::trim).
+    /// [`Bcmalloc::trim`](crate::bcmalloc::Bcmalloc::trim). What the heap of a thread that lives
+    /// keeps for reuse stays until that thread calls
+    /// [`Bcmalloc::flush_thread`](crate::bcmalloc::Bcmalloc::flush_thread) or exits.
     #[default]
     Inline,
     /// Threads that allocate never give memory back. The program calls
     /// [`Bcmalloc::maintain`](crate::bcmalloc::Bcmalloc::maintain) from a thread or a task of its
     /// own instead, as TCMalloc and jemalloc run their release from a background thread, so that
-    /// no allocation ever waits for the kernel to unmap pages.
+    /// no allocation gives pages back itself. An allocation that finds nothing else free can still
+    /// wait for the 4 MiB of chunks that a call of `maintain` is giving back.
     Manual,
 }
 
@@ -127,8 +133,10 @@ impl Config {
     ///
     /// Each running thread holds one heap. Through [`Bcmalloc`](crate::bcmalloc::Bcmalloc), threads past
     /// this many share a few spare heaps, one call at a time, which is slower, and a
-    /// [`Region`](crate::bcmalloc::Region) used directly hands out no more heaps than this. Set it to the
-    /// most threads the program runs at once, with some room to spare.
+    /// [`Region`](crate::bcmalloc::Region) used directly hands out no more heaps than this.
+    /// Below this many, [`Region::heap`](crate::bcmalloc::Region::heap) can still return `None`
+    /// while another thread holds a free heap for a moment, and a later call may succeed. Set it
+    /// to the most threads the program runs at once, with some room to spare.
     #[must_use]
     pub const fn max_heaps(mut self, heaps: usize) -> Self {
         self.max_heaps = heaps;

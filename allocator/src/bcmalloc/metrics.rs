@@ -8,8 +8,10 @@
 //! already touches. Everything else is counted on slow paths.
 //!
 //! Live bytes come from the counts and not from walking slabs, so a snapshot never reads state
-//! that belongs to another thread. A snapshot taken while threads run sums counters that each only
-//! move forward, so it is a consistent view of each counter, not an instant of the whole allocator.
+//! that belongs to another thread. A snapshot taken while threads run reads one heap slot after
+//! another, so it is not an instant of the whole allocator. Most counters only move forward. The
+//! slabs held of a class also go down, and the free of a small block aligned past a chunk is
+//! counted for the smallest class and then taken back.
 //!
 //! [`METRICS`] names each statistic a runtime exports with its help text and kind, so a runtime
 //! can register every series by iterating it. Names and help text follow the `mimalloc` module's
@@ -289,12 +291,18 @@ pub struct Metric {
 }
 
 /// The exported statistics.
-pub const METRICS: [Metric; 7] = [
+pub const METRICS: [Metric; 9] = [
     Metric {
         name: "reserved_bytes",
         help: "Bytes the allocator reserved from the operating system for blocks",
         kind: Kind::Gauge,
         read: |stats, _| stats.capacity as u64,
+    },
+    Metric {
+        name: "pinned_bytes",
+        help: "Bytes the allocator holds before it purges any",
+        kind: Kind::Gauge,
+        read: |stats, _| stats.pinned as u64,
     },
     Metric {
         name: "committed_bytes",
@@ -303,14 +311,20 @@ pub const METRICS: [Metric; 7] = [
         read: |stats, _| stats.committed as u64,
     },
     Metric {
+        name: "resident_bytes",
+        help: "Bytes of chunks in use or freed and not yet purged",
+        kind: Kind::Gauge,
+        read: |stats, _| stats.resident as u64,
+    },
+    Metric {
         name: "allocated_bytes",
-        help: "Bytes of blocks handed out to callers and not yet freed",
+        help: "Bytes of blocks in use, counted at their block sizes",
         kind: Kind::Gauge,
         read: |_, metrics| metrics.small_live_bytes() + metrics.huge_live_bytes,
     },
     Metric {
         name: "heaps",
-        help: "Heaps currently claimed by threads",
+        help: "Heaps currently bound to threads",
         kind: Kind::Gauge,
         read: |stats, _| stats.heaps_in_use as u64,
     },

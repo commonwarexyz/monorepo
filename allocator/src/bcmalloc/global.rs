@@ -27,8 +27,8 @@
 //! The region has a few spare heaps past `max_heaps` that no thread binds. A thread that finds
 //! every heap taken, or that gave its heap back at exit, borrows a spare for each allocation with
 //! one compare-and-swap and gives it back when the call returns. Its frees go home through
-//! [`Region::dealloc`], which needs no heap. Such a thread binds a heap of its own on its first
-//! call after one is given back. The spares are shared, so these threads allocate more slowly than
+//! [`Region::dealloc`], which needs no heap. Such a thread binds a heap of its own on a call that
+//! finds one free. The spares are shared, so these threads allocate more slowly than
 //! threads with a heap, but they do not fail for want of one.
 //!
 //! # Failure
@@ -148,6 +148,8 @@ fn set_out_of_memory() {
 /// program a hard ceiling. Threads that start together may each reserve
 /// a region, of which one is kept, but a region that is backed up front with
 /// [`Commit::Populate`] or [`Commit::Lock`] is backed by one thread while the others wait.
+/// A `Bcmalloc` that is not a `static` keeps its region and its thread-specific key for the
+/// life of the process when it is dropped.
 ///
 /// ```
 /// use commonware_allocator::bcmalloc::{Bcmalloc, Capacity, Config};
@@ -325,8 +327,8 @@ impl Bcmalloc {
         self.existing().map(Region::metrics)
     }
 
-    /// Returns the memory of idle heaps and free chunks to the operating system. See
-    /// [`Region::trim`] for what that costs.
+    /// Returns the memory of heaps that no thread holds and of free chunks to the operating
+    /// system. See [`Region::trim`] for what that costs.
     pub fn trim(&self) {
         if let Some(region) = self.existing() {
             region.trim();
@@ -515,7 +517,8 @@ impl Bcmalloc {
     }
 
     /// Hands back the blocks that the calling thread's heap keeps for reuse: its bins, its
-    /// outboxes and what other threads sent it, and then its empty slabs.
+    /// outboxes, what other threads sent it and its freed blocks of whole chunks, and then its
+    /// empty slabs.
     ///
     /// A thread that is about to go quiet for a while calls this so that its cached memory is not
     /// held while it sleeps, as jemalloc offers with its thread cache flush. Heaps of exited

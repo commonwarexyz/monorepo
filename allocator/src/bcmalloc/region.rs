@@ -93,8 +93,8 @@ const SPARE_SPINS: u32 = 16;
 const PURGE_SPINS: u32 = 16;
 
 /// How many times a trim yields to the pass that holds the purge lock before it leaves the free
-/// chunks to the purge clock. A pass ends on its own, so only a holder that no longer exists, as
-/// in the child of a fork, is waited for this long.
+/// chunks to the purge clock. A holder that no longer exists, as in the child of a fork, never
+/// lets go, so the wait is bounded. A long pass can outlast it.
 const TRIM_WAITS: u32 = 1 << 16;
 
 /// Why a region could not be created.
@@ -488,9 +488,10 @@ unsafe impl Sync for Region<'_> {}
 ///   accessible where the backing has committed them, and must read as zeros when they first
 ///   are.
 /// * `heaps` must point to `heap_count` unclaimed heap slots, the last `spare_heaps` of which
-///   are spare heaps, and `bin_slots` to `bin_stride` pointers for each of them. If `steps`, the
-///   spare heaps are accessible and the rest becomes so when [`sys::commit`] is called on its
-///   pages, where the bin slots of a heap fill whole pages of their own. Otherwise all of it is.
+///   are spare heaps, and `bin_slots` to `bin_stride` pointers for each of them, where
+///   `bin_stride` is at least [`BIN_SLOTS`]. If `steps`, the spare heaps are accessible and the
+///   rest becomes so when [`sys::commit`] is called on its pages, where the bin slots of a heap
+///   fill whole pages of their own. Otherwise all of it is.
 pub(crate) struct Parts<'a> {
     pub(crate) base: *mut u8,
     pub(crate) bitmap: *const AtomicU64,
@@ -618,7 +619,9 @@ impl<'a> Region<'a> {
     }
 
     /// Claims a free heap, or returns `None` if every one is in use, or if the operating system
-    /// refuses the memory that a heap which was never used needs for its slot and its bins.
+    /// refuses the memory that a heap which was never used needs for its slot and its bins. It
+    /// also returns `None` while another thread holds a free heap for a moment, as a trim or a
+    /// free sent to a heap that nobody holds does, and a later call may then succeed.
     pub fn heap(&self) -> Option<Heap<'_>> {
         if !self.take_vacancy() {
             return None;
@@ -640,7 +643,7 @@ impl<'a> Region<'a> {
                 Claim::Refused => break,
             }
         }
-        // A trim was holding the free slot for a moment, or the memory was refused.
+        // A trim or a rescue was holding the free slot for a moment, or the memory was refused.
         self.vacate();
         None
     }
@@ -812,8 +815,9 @@ impl<'a> Region<'a> {
     /// Frees a block without a heap, from any thread.
     ///
     /// This is what a thread uses when it has no heap of its own, for instance because it is being
-    /// torn down. The block is sent to the heap that owns its slab, which takes it back the next
-    /// time it looks at its inbox.
+    /// torn down. A block of a slab is sent to the heap that owns the slab, which takes it back the
+    /// next time it looks at its inbox, or this call reads that inbox at once if nobody holds the
+    /// heap. A block of whole chunks is freed at once.
     ///
     /// # Safety
     ///
@@ -871,9 +875,8 @@ impl<'a> Region<'a> {
     /// that arrives during the read is found when this caller lets go, and read in turn.
     ///
     /// A heap that is read this way may send blocks on to a heap that nobody holds either, which
-    /// is then read from inside this call. That cannot go deep: a heap that nobody holds has no
-    /// mail unless a thread is on its way to read it, so there are no more such heaps than there
-    /// are threads at this point at once.
+    /// is then read from inside this call. The calls nest at most about as deep as there are
+    /// spare heaps, whose bins keep blocks across borrows and overflow into the next one.
     #[cold]
     pub(crate) fn rescue(&self, heap: &HeapData) {
         while heap.borrow_used() {
@@ -902,7 +905,9 @@ impl<'a> Region<'a> {
     ///
     /// Heaps that are in use are skipped, and a thread trims its own slabs with [`Heap::flush`].
     /// Only chunks that were used since their pages last went back hold pages, so only those are
-    /// given back, and in the zone of transparent huge pages only whole huge pages.
+    /// given back, and in the zone of transparent huge pages only whole huge pages. A purge pass
+    /// that runs longer than the trim waits for it can leave the chunks that the trim freed for
+    /// the next pass.
     pub fn trim(&self) {
         let heaps = self.used_heaps();
         // Flushing one heap can send blocks to another that was flushed before it, so a few more
@@ -928,8 +933,8 @@ impl<'a> Region<'a> {
             return;
         }
         // A pass that is running may have looked at a word before the flushes above freed its
-        // chunks, so the trim waits for it and makes a pass of its own, which does not wait for
-        // chunks to age.
+        // chunks, so the trim waits for it, up to `TRIM_WAITS` yields, and then makes a pass of
+        // its own, which does not wait for chunks to age.
         let mut waits = 0;
         while self.pass(u64::MAX, 0, None).is_none() {
             if waits == TRIM_WAITS {
@@ -1290,7 +1295,8 @@ impl<'a> Region<'a> {
         // The chunks of the run that count as holding pages. A huge page that goes back whole
         // has others, which were never used or went back before.
         let dirty = self.chunks.dirty(run.start, run.len());
-        // SAFETY: the caller holds the run, so no allocation overlaps it.
+        // SAFETY: the caller holds the run, so no allocation overlaps it, and chunks are whole
+        // pages.
         let given = unsafe {
             sys::discard(
                 NonNull::new_unchecked(self.chunk_ptr(run.start)),
@@ -1312,11 +1318,10 @@ impl<'a> Region<'a> {
         (self.occupancy.resident.load(Ordering::Relaxed) as isize).max(0) as usize
     }
 
-    /// Whether the region holds more chunks that may hold pages than it keeps, which is when a
-    /// purge pass may give some back. A region without a pin keeps none, and every chunk that
-    /// a pass could take is one that is counted.
+    /// Whether a purge pass may give chunks back: always in a region without a pin, and in one
+    /// with a pin while it holds more chunks that may hold pages than it keeps.
     fn is_above_floor(&self) -> bool {
-        self.resident() > self.floor
+        self.floor == 0 || self.resident() > self.floor
     }
 
     /// Runs the purge clock if free chunks are ageing and an interval has passed. Chunks that stay
@@ -1378,14 +1383,14 @@ impl<'a> Region<'a> {
         // Take the flag first so that a free that races with the pass sets it again. Taking it
         // acquires the bits of every free that set it.
         self.clock.aging.swap(false, Ordering::Acquire);
-        #[cfg(feature = "bcmalloc-metrics")]
-        self.counters.purge_passes.add(1);
         // A region that holds no more than it keeps gives nothing back, and its free chunks do
         // not keep the clock running: the flag stays clear until the next free.
         if !self.is_above_floor() {
             self.clock.purging.store(false, Ordering::Release);
             return Some(false);
         }
+        #[cfg(feature = "bcmalloc-metrics")]
+        self.counters.purge_passes.add(1);
         let deadline = budget.map(|budget| sys::monotonic_ns().saturating_add(budget));
         let more = || {
             self.is_above_floor() && deadline.is_none_or(|deadline| sys::monotonic_ns() < deadline)
@@ -1633,7 +1638,8 @@ impl Entry {
 /// usual 47 bits and less on a system with fewer. Under a limit on the address space, the whole
 /// reservation of a region with `heaps` heap slots, its chunks, their metadata and the slots,
 /// takes no more than half of what the limit leaves, so that the program's own mappings and
-/// stacks still fit.
+/// stacks still fit. The capacity is never less than `AUTO_CAPACITY_MIN`, even where that
+/// takes more than half.
 #[cfg_attr(
     not(target_os = "linux"),
     allow(
@@ -2925,7 +2931,9 @@ mod tests {
         let capacity = Capacity::Auto {
             pinned: 16 * MIB + 1,
         };
-        let mapping = Mapping::new(&Config::new().capacity(capacity).max_heaps(4)).unwrap();
+        // One node, so that every end of the region gets a whole word of the pin.
+        let config = Config::new().capacity(capacity).max_heaps(4).numa(false);
+        let mapping = Mapping::new(&config).unwrap();
         let region = mapping.region();
         let stats = region.stats();
         assert_eq!(stats.pinned, 16 * MIB, "the pin is whole chunks");

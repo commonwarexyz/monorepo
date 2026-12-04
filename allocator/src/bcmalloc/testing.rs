@@ -77,7 +77,8 @@ pub const fn stepped(config: Config, stepped: bool) -> Config {
 
 /// What a test's memory would look like to the operating system, were it committed in steps: a
 /// record of the bitmap words whose memory has been committed, which every use of a bitmap word,
-/// a descriptor or a map entry is checked against.
+/// a descriptor or a map entry through the region and the bitmap is checked against. A free
+/// that loads its map entry directly is not.
 ///
 /// The memory itself is ordinary memory, so a use of a word that was never committed does not
 /// fault as it would on Linux. It fails an assertion instead, on any system and under Miri. The

@@ -123,46 +123,55 @@
 //!   On Linux it is less where the process has less: an eighth of its address space, what makes
 //!   the whole reservation, with the slots of every heap, half of what a limit on the address
 //!   space (`RLIMIT_AS`) leaves, and half of what the program may still lock if it has asked
-//!   for its future memory to be locked. If the system still refuses,
-//!   half is tried each time down to 64 MiB. [`Stats::capacity`] tells what the region got. A
-//!   [`Capacity::Fixed`] region is the size it was asked to be or is not created at all. Under
-//!   a small limit on locked memory, lower `max_heaps` too: every heap slot reserves about
-//!   290 KiB for its slot and its bins, which the limit counts.
+//!   for its future memory to be locked. It is never less than 64 MiB, even where that is more
+//!   than half. If the system still refuses, half is tried each time down to 64 MiB.
+//!   [`Stats::capacity`] tells what the region got. A [`Capacity::Fixed`] region is the size it
+//!   was asked to be or is not created at all. Under a small limit on locked memory, lower
+//!   `max_heaps` too: every heap slot reserves about 290 KiB for its slot and its bins, which the
+//!   limit counts.
 //! - On Linux the region is reserved as memory that cannot be used and is made usable in steps as
 //!   it is needed, so strict overcommit (`vm.overcommit_memory=2`), a limit on the process's
-//!   data and locked memory only see what the program has used, in steps of at least 4 MiB.
+//!   data and locked memory only see what the program has used or pinned, in steps of at least
+//!   4 MiB.
 //!   Where the system only counts memory that is touched, which is how Linux comes, an end of
 //!   the heap that grows a second time is made usable 64 MiB at a time. That costs nothing
 //!   until it is touched, but a core dump lists it and an `mlockall(MCL_CURRENT)` that comes
 //!   later backs it. Memory that was made usable stays so, which means that the commit charge
 //!   follows the peak of the heap, and address space is never returned. [`Stats::committed`]
-//!   tells how much is usable.
+//!   tells how much is usable. A request for more than 4 MiB whose first place the system
+//!   refuses to make usable is not tried in another place that is not usable yet.
 //! - A program that locks the memory it has (`mlockall(MCL_CURRENT)`) under a finite
 //!   `RLIMIT_MEMLOCK` needs a [`Capacity::Fixed`] region below that limit, because the kernel
 //!   counts the whole reservation whether or not it holds pages.
 //! - The parts of the region are fixed fractions of it, one for each NUMA node and on Linux two
-//!   zones in each, so the largest single block is about a zone: 8 TiB of the default region on
-//!   a Linux machine with one node.
+//!   zones in each. A block of up to about a zone, 8 TiB of the default region on a Linux machine
+//!   with one node, fits in its own part, and a larger one needs free chunks of the parts next
+//!   to it.
 //! - Alignments above 4 MiB are refused, and the allocation fails. A request aligned to more than
 //!   64 KiB takes a run of whole chunks of its own, at least 128 KiB, whatever its size.
 //! - Threads past `max_heaps` share a few spare heaps, one call at a time. They do not fail, but
 //!   they allocate more slowly than threads with a heap of their own, so set `max_heaps` to the
 //!   most threads the program runs at once.
 //! - Idle memory goes back to the operating system from the allocator's slower operations, such as
-//!   refilling a thread's cache, at most a millisecond of work every 10 ms, and not from a thread
-//!   of the allocator's own. A program that goes quiet keeps what it freed until it allocates
-//!   enough to reach one of them, or until it calls [`Bcmalloc::maintain`] or [`Bcmalloc::trim`].
-//!   A program with a thread or a task to spare calls [`Bcmalloc::maintain`] from it every 10 ms
-//!   or so, and with [`Purge::Manual`] no allocation ever waits for memory to go back.
+//!   refilling a thread's cache, at most a millisecond of work and the rest of the 4 MiB of chunks
+//!   it is on every 10 ms, and not from a thread of the allocator's own. A program that goes quiet
+//!   keeps what it freed until it allocates enough to reach one of them, or until it calls
+//!   [`Bcmalloc::maintain`] or [`Bcmalloc::trim`]. Neither reaches the heap of a thread that
+//!   lives: its caches and up to 16 MiB of freed blocks of whole chunks stay until that thread's
+//!   own slower operations return them, or it calls [`Bcmalloc::flush_thread`] or exits. A program with a thread or a task to spare calls
+//!   [`Bcmalloc::maintain`] from it every 10 ms or so, and with [`Purge::Manual`] no allocation
+//!   gives memory back itself. An allocation that finds nothing else free can still wait for the
+//!   4 MiB of chunks that such a call is giving back.
 //! - A pin, the `pinned` bytes of [`Capacity::Auto`], is a count and not a place. The region
 //!   gives nothing back while its chunks that are in use, or were freed and not given back since,
 //!   are no more than the pin and 4 MiB, wherever they lie. Memory that was free while the region
 //!   held no more goes back after the next free of chunks, [`Bcmalloc::maintain`] or
-//!   [`Bcmalloc::trim`] that finds it holding more. On Linux about as much as the pin is made
-//!   usable when the region is created, an equal share at each place where memory is first
-//!   taken, and strict overcommit or a limit on the process's data counts it from then on. A
-//!   share that the system refuses is made usable in steps, like the rest. [`Stats::pinned`]
-//!   and [`Stats::resident`] tell the pin and the count.
+//!   [`Bcmalloc::trim`] that finds it holding more. On Linux the pin is made usable when the
+//!   region is created, in equal shares of whole 4 MiB at each place where memory is first
+//!   taken, and strict overcommit, a limit on the process's data or memory that the program
+//!   locked ahead counts it from then on. A pin too small for a share at each place makes
+//!   nothing usable early, and a share that the system refuses is made usable in steps, like
+//!   the rest. [`Stats::pinned`] and [`Stats::resident`] tell the pin and the count.
 //! - A region backed up front with `Commit::Populate` or `Commit::Lock` keeps every page and
 //!   gives nothing back. So does any region once the kernel refuses to take pages back, as it does
 //!   for memory the program has locked, for example with `mlockall`.
@@ -170,11 +179,17 @@
 //!   no thread is giving pages back just then, so the child gives memory back and allocates as
 //!   its parent does. What stays behind are the heaps of the parent's other threads, which the
 //!   child has no thread for: they and the blocks in their caches stay taken, a fixed amount
-//!   that the child cannot use. A [`Region`] that a program maps itself is not watched: a
+//!   that the child cannot use. If threads of the parent held every spare heap at the fork, a
+//!   thread of the child that has no heap of its own waits for one without end. A fork does not
+//!   copy memory locks, so the pages of a [`Commit::Lock`] region are not pinned in the child.
+//!   A [`Region`] that a program maps itself is not watched: a
 //!   child forked while one of its threads was in a purge pass gives no memory back from then
 //!   on, and a request for chunks that fails there may wait without end. A child that calls
 //!   `exec` right away, as most do, is not affected either way. A fork from a signal handler
 //!   that interrupted the allocator is not supported.
+//! - A library that holds the allocator must not be unloaded while a thread that used it lives.
+//! - A [`Bcmalloc`] that is not a `static` keeps its region and its thread-specific key for the
+//!   life of the process when it is dropped.
 //! - It builds for 64-bit Linux and macOS. Other Unix systems are untested, and other systems,
 //!   Windows among them, are refused at compile time.
 //! - The `bcmalloc-allocator-api` feature needs Rust 1.100, where the standard library's

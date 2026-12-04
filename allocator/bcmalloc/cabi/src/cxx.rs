@@ -513,6 +513,8 @@ mod test {
     use crate::{MIN_ALIGN, malloc_usable_size};
     use core::ptr;
 
+    // The throwing forms exist only where they have assembly entry points.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn every_new_pairs_with_every_delete() {
         let nothrow = ptr::from_ref(&NOTHROW).cast::<c_void>();

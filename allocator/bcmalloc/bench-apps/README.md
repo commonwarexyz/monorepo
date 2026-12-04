@@ -6,7 +6,7 @@ It is a member of the workspace that is never published. It depends on bcmalloc 
 
 ## Workloads
 
-All of them are in the group `apps`, generate deterministic inputs in memory and use no network beyond loopback. The KV workload uses a temporary directory, removed after each pass. Full passes target roughly 0.3–1.5 seconds on an Apple M4 Max; setup and teardown can add wall time.
+All of them are in the group `apps`, generate deterministic inputs in memory and use no network beyond loopback. The KV workload uses a temporary directory, removed after each pass. Full passes target roughly 0.3-1.5 seconds on an Apple M4 Max; setup and teardown can add wall time.
 
 | Workload       | Program                                                                  | Unit   |
 | -------------- | ------------------------------------------------------------------------ | ------ |
@@ -41,7 +41,7 @@ The binaries speak version 2 of the benchmark protocol.
 
 A result line has the allocator, the workload, the metric, the value, the unit and the peak memory of the process in MiB, separated by tabs. Higher is better for throughput. `http many` also prints `p99` in `us` (lower is better), the nearest-rank 99th percentile of individual warm-pass requests, including JSON encoding and decoding. Connection setup is outside the clock.
 
-`kv store` preloads 65,536 records of 4 KiB outside the clock, then performs 160,000 mixed operations (40% inserts, 40% point reads, 10% scans, 10% deletes). A scan counts as one operation. Writes use Fjall’s buffered journal; fsync and directory cleanup are outside the clock. Quick mode quarters measured operations while preserving the live set. `http many` sends 256 requests per connection (64 quick); `rayon` processes 1,200,000 records (300,000 quick). Runtime and pool creation are outside the clock; the Rayon clock includes dropping the grouped records on the caller thread.
+`kv store` preloads 65,536 records of 4 KiB outside the clock, then performs 160,000 mixed operations (40% inserts, 40% point reads, 10% scans, 10% deletes). A scan counts as one operation. Writes use Fjall's buffered journal; fsync and directory cleanup are outside the clock. Quick mode quarters measured operations while preserving the live set. `http many` sends 256 requests per connection (64 quick); `rayon` processes 1,200,000 records (300,000 quick). Runtime and pool creation are outside the clock; the Rayon clock includes dropping the grouped records on the caller thread.
 
 ```text
 bcmalloc	json	cold	287.756	MB/s	54.8

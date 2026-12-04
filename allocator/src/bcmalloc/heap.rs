@@ -73,7 +73,8 @@
 //!
 //! A heap is a claimable object and not a property of a thread. When a thread exits, its heap
 //! empties its bins and outboxes and is released with all its slabs intact, and the next thread to
-//! start picks it up. Messages that arrive in between wait in its inbox.
+//! start picks it up. Messages that arrive in between are read by a thread that sends one, which
+//! borrows the heap for a moment.
 
 use crate::bcmalloc::{
     cache::CacheLine,
@@ -1259,8 +1260,8 @@ impl HeapData {
     /// # Safety
     ///
     /// The caller must hold the claim on this slot, the block must be live with exactly the old
-    /// layout, and the new size must be non-zero and not overflow when rounded up to the
-    /// alignment.
+    /// layout, and the new size must be non-zero and, rounded up to the alignment, at most
+    /// `isize::MAX`.
     pub(crate) unsafe fn realloc(&self, ptr: NonNull<u8>, old: Layout, new_size: usize) -> *mut u8 {
         // SAFETY: the caller guarantees the size is valid for the alignment.
         let new = unsafe { Layout::from_size_align_unchecked(new_size, old.align()) };
@@ -2711,8 +2712,8 @@ impl<'r> Heap<'r> {
     ///
     /// # Safety
     ///
-    /// A pointer inside the region must be a live block of it, and must not be used or freed
-    /// again.
+    /// A pointer inside the region must be the start of a live block of it, and must not be used
+    /// or freed again.
     pub unsafe fn free_unsized(&self, ptr: NonNull<u8>) {
         // SAFETY: this handle holds the claim, and the caller vouches for the block.
         unsafe { self.data.free_unsized(ptr) };
@@ -2728,7 +2729,7 @@ impl<'r> Heap<'r> {
     /// # Safety
     ///
     /// `ptr` must be a live block of this region allocated with exactly `old`, and `new_size` must
-    /// be non-zero and not overflow when rounded up to `old.align()`.
+    /// be non-zero and, rounded up to `old.align()`, at most `isize::MAX`.
     pub unsafe fn realloc(
         &self,
         ptr: NonNull<u8>,

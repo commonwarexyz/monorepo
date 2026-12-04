@@ -317,7 +317,8 @@ pub(crate) const DISCARD_ZEROES: bool = cfg!(all(target_os = "linux", not(miri))
 ///
 /// # Safety
 ///
-/// The range must lie within a live reservation, and no live allocation may overlap it.
+/// The range must lie within a live reservation, start on a page and be whole pages, since the
+/// kernel acts on whole pages, and no live allocation may overlap it.
 #[must_use]
 pub(crate) unsafe fn discard(ptr: NonNull<u8>, len: usize) -> Discard {
     #[cfg(test)]
@@ -338,8 +339,8 @@ pub(crate) unsafe fn discard(ptr: NonNull<u8>, len: usize) -> Discard {
         if unsafe { libc::madvise(ptr.as_ptr().cast(), len, ADVICE) } == 0 {
             return Discard::Done;
         }
-        // The kernel answers EINVAL for pages that are locked in memory, and nothing else here
-        // can make the arguments invalid.
+        // The kernel answers EINVAL for pages that are locked in memory, and nothing else can
+        // make whole pages of a live reservation invalid.
         let refused = if errno() == libc::EINVAL {
             Discard::Locked
         } else {
@@ -582,8 +583,8 @@ fn status_kilobytes(status: &[u8], key: &[u8]) -> usize {
         .map_or(0, |value| first_number(value.trim_ascii_start()))
 }
 
-/// How many CPUs are online, or 1 if the system does not say. It reads no files and allocates
-/// nothing, so the allocator can ask while it sets itself up.
+/// How many CPUs are online, or 1 if the system does not say. It allocates nothing, so the
+/// allocator can ask while it sets itself up.
 #[cfg(not(feature = "loom"))]
 pub(crate) fn online_cpus() -> usize {
     // SAFETY: sysconf has no preconditions.

@@ -1,6 +1,7 @@
 // Checks the C++ operators of the C library from a C++ program that preloads it: a throwing new
 // that cannot allocate runs the new-handler and throws std::bad_alloc, or what the handler throws,
-// through the library, and a nothrow new runs the handler and returns null. Run by `just cabi-cxx`.
+// through the library, and a nothrow new runs the handler and returns null. Run by
+// `just bcmalloc-cabi-cxx`.
 #include <cstdint>
 #include <cstdio>
 #include <cstring>

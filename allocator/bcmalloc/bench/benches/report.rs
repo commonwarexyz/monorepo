@@ -18,6 +18,7 @@
 //! | --compare OLD NEW  | Compare two saved sample files. Runs no benchmarks. Shows bcmalloc.   |
 //! | --load PATH        | Print the report of a saved sample file instead of running.           |
 //! | --self-test        | Check the statistics helpers and exit.                                |
+//! | --no-record        | Do not record a complete run in benchmarks.json.                      |
 //!
 //! Each run is a fresh process, so no workload sees the heap that an earlier one left behind. The
 //! allocators take turns within every run, in a rotating order, so that drift in the machine hits
