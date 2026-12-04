@@ -89,12 +89,7 @@ pub(super) const fn hasher<F: Graftable, H: Hasher>(
 ///
 /// - For MMR, this is always the same as the number of complete_chunks.
 /// - For MMB, this is either complete_chunks or complete_chunks - 1.
-///
-/// # Panics
-///
-/// Panics if `grafting_height == 0`.
 pub fn graftable_chunks<F: Graftable>(ops_leaves: u64, grafting_height: u32) -> u64 {
-    assert!(grafting_height >= 1, "grafting_height must be >= 1");
     let pos = F::subtree_root_position(Location::<F>::new(0), grafting_height);
     let birth_chunk_0 = F::peak_birth_size(pos, grafting_height);
     if ops_leaves < birth_chunk_0 {
@@ -613,7 +608,7 @@ mod tests {
     }
 
     fn graftable_chunks_matches_oracle<F: Graftable>() {
-        for grafting_height in 1u32..=8 {
+        for grafting_height in 0u32..=8 {
             let chunk_size = 1u64 << grafting_height;
             let n_max = (chunk_size * 80).min(2000);
             for ops_leaves in 0u64..=n_max {
@@ -681,12 +676,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    #[should_panic(expected = "grafting_height must be >= 1")]
-    fn test_graftable_chunks_rejects_height_zero() {
-        let _ = graftable_chunks::<mmr::Family>(100, 0);
     }
 
     /// When `graftable_chunks: 0` is passed to a `Verifier`, every chunk index is treated as

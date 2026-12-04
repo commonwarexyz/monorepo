@@ -27,7 +27,7 @@ use commonware_runtime::{
     telemetry::metrics::{MetricsExt as _, status, status::Status},
 };
 use commonware_utils::{
-    Span,
+    NonZeroDuration, Span,
     futures::{AbortablePool, Aborter},
     vec::NonEmptyVec,
 };
@@ -171,7 +171,7 @@ pub fn init<E, F, Con, P>(
     fetcher: F,
     consumer: Con,
     mailbox_size: NonZeroUsize,
-    fetch_retry_delay: Duration,
+    fetch_retry_delay: NonZeroDuration,
 ) -> Resolver<F::Key, Con::Subscriber, P>
 where
     E: Clock + Spawner + Metrics,
@@ -187,7 +187,7 @@ where
         fetcher,
         mailbox_rx,
         consumer,
-        fetch_retry_delay,
+        fetch_retry_delay.get(),
     )
     .start();
     Resolver::new(mailbox_tx)
@@ -534,7 +534,7 @@ mod tests {
         ed25519::{PrivateKey, PublicKey},
     };
     use commonware_runtime::{Runner as _, Supervisor as _, deterministic, deterministic::Runner};
-    use commonware_utils::{channel::oneshot, non_empty_vec, sync::Mutex};
+    use commonware_utils::{NZDuration, channel::oneshot, non_empty_vec, sync::Mutex};
     use futures::{FutureExt as _, future::Aborted};
     use std::{
         collections::{HashMap, VecDeque},
@@ -677,7 +677,7 @@ mod tests {
             fetcher,
             consumer,
             NonZeroUsize::new(16).unwrap(),
-            RETRY_DELAY,
+            NZDuration!(RETRY_DELAY),
         )
     }
 

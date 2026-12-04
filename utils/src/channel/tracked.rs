@@ -19,9 +19,9 @@
 //!
 //! ```
 //! use futures::executor::block_on;
-//! use commonware_utils::channel::tracked;
+//! use commonware_utils::{NZUsize, channel::tracked};
 //! block_on(async {
-//!     let (sender, mut receiver) = tracked::bounded::<String, u64>(10);
+//!     let (sender, mut receiver) = tracked::bounded::<String, u64>(NZUsize!(10));
 //
 //!     // Send a message with batch ID
 //!     let sequence = sender.send(Some(1), "hello".into()).await.unwrap();
@@ -55,6 +55,7 @@ use futures::Stream;
 use std::{
     collections::{HashMap, VecDeque},
     hash::Hash,
+    num::NonZeroUsize,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -257,8 +258,8 @@ impl<T, B: Eq + Hash> Stream for Receiver<T, B> {
 }
 
 /// Create a new bounded channel with delivery tracking.
-pub fn bounded<T, B: Eq + Hash + Clone>(buffer: usize) -> (Sender<T, B>, Receiver<T, B>) {
-    let (tx, rx) = mpsc::channel(buffer);
+pub fn bounded<T, B: Eq + Hash + Clone>(buffer: NonZeroUsize) -> (Sender<T, B>, Receiver<T, B>) {
+    let (tx, rx) = mpsc::channel(buffer.get());
     let sender = Sender {
         inner: tx,
         tracker: Tracker::new(),
@@ -270,6 +271,7 @@ pub fn bounded<T, B: Eq + Hash + Clone>(buffer: usize) -> (Sender<T, B>, Receive
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::NZUsize;
     use futures::executor::block_on;
 
     /// A batch whose destructor runs a callback.
@@ -305,7 +307,7 @@ mod tests {
         let (observed, observations) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
             block_on(async move {
-                let (sender, mut receiver) = bounded::<(), Arc<CallbackBatch>>(1);
+                let (sender, mut receiver) = bounded::<(), Arc<CallbackBatch>>(NZUsize!(1));
                 let observer = sender.clone();
                 let batch = Arc::new(CallbackBatch {
                     id: 1,
@@ -327,7 +329,7 @@ mod tests {
     #[test]
     fn test_basic() {
         block_on(async move {
-            let (sender, mut receiver) = bounded::<i32, u64>(10);
+            let (sender, mut receiver) = bounded::<i32, u64>(NZUsize!(10));
 
             // Send a message without batch ID
             let watermark = sender.send(None, 42).await.unwrap();
@@ -348,7 +350,7 @@ mod tests {
     #[test]
     fn test_out_of_order_delivery() {
         block_on(async move {
-            let (sender, mut receiver) = bounded::<i32, u64>(4);
+            let (sender, mut receiver) = bounded::<i32, u64>(NZUsize!(4));
             for value in 1..=4 {
                 sender.send(Some(1), value).await.unwrap();
             }
@@ -396,7 +398,7 @@ mod tests {
     #[test]
     fn test_batch_tracking() {
         block_on(async move {
-            let (sender, mut receiver) = bounded::<String, u64>(10);
+            let (sender, mut receiver) = bounded::<String, u64>(NZUsize!(10));
 
             // Send messages with different batch IDs
             let watermark1 = sender.send(Some(100), "msg1".into()).await.unwrap();
@@ -432,7 +434,7 @@ mod tests {
     #[test]
     fn test_cloned_guards() {
         block_on(async move {
-            let (sender, mut receiver) = bounded::<&str, u64>(10);
+            let (sender, mut receiver) = bounded::<&str, u64>(NZUsize!(10));
 
             let watermark = sender.send(Some(1), "test").await.unwrap();
             assert_eq!(watermark, 1);
@@ -464,7 +466,7 @@ mod tests {
     #[test]
     fn test_try_send() {
         block_on(async move {
-            let (sender, mut receiver) = bounded::<i32, u64>(2);
+            let (sender, mut receiver) = bounded::<i32, u64>(NZUsize!(2));
 
             // Try send should work when buffer has space
             let watermark1 = sender.try_send(Some(10), 1).unwrap();
@@ -491,7 +493,7 @@ mod tests {
     #[test]
     fn test_channel_closure() {
         block_on(async move {
-            let (sender, receiver) = bounded::<i32, u64>(10);
+            let (sender, receiver) = bounded::<i32, u64>(NZUsize!(10));
 
             let _guard = sender.send(None, 1).await.unwrap();
 

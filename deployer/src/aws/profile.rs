@@ -10,6 +10,7 @@ use crate::aws::{
 use aws_sdk_ec2::types::Filter;
 use std::{
     fs::File,
+    num::NonZeroU64,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -20,7 +21,7 @@ use tracing::info;
 pub async fn profile(
     config_path: &PathBuf,
     instance_name: &str,
-    duration: u64,
+    duration: NonZeroU64,
     binary_path: &Path,
 ) -> Result<(), Error> {
     // Load config

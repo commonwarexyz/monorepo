@@ -234,7 +234,7 @@ impl<B: Blob> Recovery<B> {
             current_page * page_size,
             partial_data.unwrap_or_default().as_ref(),
             capacity,
-            page_size as usize,
+            NonZeroUsize::from(cache_ref.page_size()),
         );
 
         Ok(Self {
@@ -4411,7 +4411,7 @@ mod tests {
 
             // Span several allocations with 17 full pages and a partial tail without flushing.
             let data: Vec<_> = (0..page_size * 17 + 17).map(|i| (i % 251) as u8).collect();
-            let mut buffer = Buffer::from(0, &[], capacity, page_size);
+            let mut buffer = Buffer::from(0, &[], capacity, NZUsize!(page_size));
             for chunk in data.chunks(page_size) {
                 assert!(!buffer.append(chunk));
             }

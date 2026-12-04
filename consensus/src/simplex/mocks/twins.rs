@@ -115,7 +115,7 @@ mod tests {
         types::{Epoch, TermLength, View, ViewDelta},
     };
     use commonware_cryptography::{Sha256, Signer, ed25519::PrivateKey};
-    use commonware_utils::{NZU32, Widen, test_rng};
+    use commonware_utils::{NZDuration, NZU32, Widen, test_rng};
     use std::time::Duration;
 
     #[test]
@@ -178,7 +178,7 @@ mod tests {
             Elector::new(
                 RoundRobin::<Sha256>::default().with_term(
                     term_length,
-                    Duration::from_secs(10),
+                    NZDuration!(Duration::from_secs(10)),
                     ViewDelta::new(0),
                 ),
                 &scenario,
@@ -189,7 +189,7 @@ mod tests {
         let fallback = <RoundRobin<Sha256> as elector::Config<ed25519::Scheme>>::build(
             RoundRobin::<Sha256>::default().with_term(
                 term_length,
-                Duration::from_secs(10),
+                NZDuration!(Duration::from_secs(10)),
                 ViewDelta::new(0),
             ),
             &participants,

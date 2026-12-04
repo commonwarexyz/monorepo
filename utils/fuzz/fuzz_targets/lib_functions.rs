@@ -7,7 +7,7 @@ use commonware_utils::{
     union_unique,
 };
 use libfuzzer_sys::fuzz_target;
-use std::time::Duration;
+use std::{num::NonZeroU64, time::Duration};
 
 #[derive(Arbitrary, Debug)]
 enum FuzzInput {
@@ -156,19 +156,19 @@ fn fuzz(input: FuzzInput) {
         }
 
         FuzzInput::Modulo { bytes, n } => {
-            if n == 0 {
+            let Some(n) = NonZeroU64::new(n) else {
                 return;
-            }
+            };
 
             let result = modulo(&bytes, n);
 
-            assert!(result < n);
+            assert!(result < n.get());
             assert_eq!(modulo(&[], n), 0);
 
             let result2 = modulo(&bytes, n);
             assert_eq!(result, result2);
 
-            if n == 1 {
+            if n.get() == 1 {
                 assert_eq!(result, 0);
             }
 

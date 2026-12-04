@@ -3,7 +3,7 @@
 use arbitrary::Arbitrary;
 use commonware_runtime::{Runner, Supervisor as _, buffer::paged::CacheRef, deterministic};
 use commonware_storage::freezer::{Config, Freezer, Identifier};
-use commonware_utils::{NZU16, NZUsize, sequence::FixedBytes};
+use commonware_utils::{NZU8, NZU16, NZU32, NZUsize, sequence::FixedBytes};
 use libfuzzer_sys::fuzz_target;
 use std::{
     collections::HashMap,
@@ -60,8 +60,8 @@ fn fuzz(input: FuzzInput) {
             value_target_size: 10 * 1024 * 1024,
             table_partition: "fuzz-table".into(),
             table_initial_size: 256,
-            table_resize_frequency: 4,
-            table_resize_chunk_size: 128,
+            table_resize_frequency: NZU8!(4),
+            table_resize_chunk_size: NZU32!(128),
             table_replay_buffer: NZUsize!(64 * 1024),
             codec_config: (),
         };

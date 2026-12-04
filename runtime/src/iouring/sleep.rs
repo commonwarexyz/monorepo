@@ -1204,7 +1204,7 @@ pub mod tests {
         },
         utils::{extract_panic_message, reschedule},
     };
-    use commonware_utils::channel::oneshot;
+    use commonware_utils::{NZUsize, channel::oneshot};
     use futures::{FutureExt as _, poll};
     use std::{
         cell::Cell,
@@ -2288,7 +2288,7 @@ pub mod tests {
 
     #[test]
     fn test_first_poll_after_an_idle_wait_completes_a_passed_deadline() {
-        let cfg = Config::default().with_worker_threads(1);
+        let cfg = Config::default().with_worker_threads(NZUsize!(1));
         Runner::new(cfg).start(|context| async move {
             // Another thread creates a sleep once the worker is about to wait
             // idle, so after its latest service time, and wakes the task with
@@ -2323,7 +2323,7 @@ pub mod tests {
 
     #[test]
     fn test_busy_peer_rescues_a_stalled_owner() {
-        let cfg = Config::default().with_worker_threads(2);
+        let cfg = Config::default().with_worker_threads(NZUsize!(2));
         Runner::new(cfg).start(|context| async move {
             // Two self-waking tasks keep the pool busy without any service of
             // their own. Once one of them runs on the other worker, that
