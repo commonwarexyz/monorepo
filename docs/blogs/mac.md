@@ -11,8 +11,6 @@ image: "https://commonware.xyz/imgs/mac.png"
 katex: true
 ---
 
-<!-- we should also talk about how to deal with spam tx somewhere -->
-
 The NSA has advised an [<em>immediate</em>](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/) transition to post-quantum cryptography. For blockchains, the biggest hurdle is signature size: standardized schemes like ML-DSA are over $10\times$ larger than elliptic-curve signatures. 
 For a block of $B$ transactions among $n$ validators, each validator downloads $B$ user signatures and only $O(n)$ validator signatures, so **user transaction signatures** dominate bandwidth whenever $B \gg n$.
 
@@ -111,5 +109,14 @@ At peak throughput, neither build is CPU-bound. MACs reach 217K TPS (within 3.2%
 
 </div>
 
-**Tradeoffs.** Moving away from user signatures comes with a few clear costs. Transactions no longer carry per-tx public non-repudiation (authenticity rests on $2f + 1$ validator reports). Consensus requires $n \ge 5f + 1$ instead of $3f + 1$. Validators need the full block before checking tags, adding one round relative to DispersedSimplex. Finally, a sender's first transaction with a validator in an epoch (or a cache miss) pays the one-time cost of establishing a shared key. Even compared against Ed25519, however, symmetric tags cut validator cost, and in the post-quantum setting the bandwidth gap is orders of magnitude larger.
+## Tradeoffs
+
+Dropping user signatures changes a few system assumptions compared to signature-based chains:
+
+- **Fault tolerance.** Consensus requires $n \ge 5f + 1$ instead of $3f + 1$, lowering Byzantine fault tolerance from $1/3$ to $1/5$ so that a forger must simultaneously guess $f + 1$ honest tags.
+- **No public non-repudiation.** Transactions are no longer individually self-authenticating to an outside observer. Authenticity is attested by the validators ($2f + 1$ reports) rather than a publicly verifiable user signature.
+- **Spam filtering.** With signatures, any node can verify a transaction before forwarding or proposing it. With short tags, a proposer can only check its own tag before including a transaction, so a malicious sender could attach a valid tag for the proposer and garbage tags for other validators. A proposer still filters spoofed senders using its own tag (alongside balance and nonce checks) and can locally rate-limit accounts whose transactions are repeatedly rejected by the committee.
+- **Full-block voting and key setup.** Validators must reconstruct the full block before checking tags and voting (adding one round relative to dispersed voting), and a user's first transaction in an epoch pays the one-time cost of establishing a shared key with each validator.
+
+Even against Ed25519, these tradeoffs already cut validator CPU and bandwidth nearly in half. Against post-quantum signatures like ML-DSA, the bandwidth savings are orders of magnitude larger.
 
