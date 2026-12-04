@@ -815,7 +815,7 @@ jobs:
       - name: Install just & cargo-hack
         uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
-          tool: just@1.59.0,cargo-hack@0.6.43
+          tool: just@1.59.0,cargo-hack@0.6.46
       - name: Print Rust version
         run: rustc --version
       - name: Check feature powerset
