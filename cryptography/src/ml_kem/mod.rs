@@ -1,19 +1,21 @@
-//! ML-KEM-768 (FIPS 203) implementation of the [crate::Kem] trait, backed by aws-lc.
+//! ML-KEM (FIPS 203) implementation of the [crate::Kem] trait, backed by aws-lc.
 //!
-//! Key generation and encapsulation draw their randomness from the supplied RNG and pass it to
-//! aws-lc's derandomized FIPS 203 functions, so a deterministic RNG reproduces every key,
-//! ciphertext, and shared secret.
+//! [MlKem512], [MlKem768], and [MlKem1024] each implement [crate::Kem] for one parameter set
+//! ([Variant]). Key generation and encapsulation draw their randomness from the supplied RNG and
+//! pass it to aws-lc's derandomized FIPS 203 functions, so a deterministic RNG reproduces every
+//! key, ciphertext, and shared secret. Sizes are in bytes:
 //!
 //! ```text
-//!   value                 bytes   origin
-//!   -------------------   -----   ----------------------------------------
-//!   key seed d || z          64   RNG, zeroized after key generation
-//!   encapsulation seed m     32   RNG, zeroized after encapsulation
-//!   encapsulation key      1184   generate
-//!   decapsulation key      2400   generate, zeroized on drop
-//!   ciphertext             1088   encapsulate
-//!   shared secret            32   encapsulate and decapsulate
+//!   KEM         NIST category   encapsulation key   decapsulation key   ciphertext
+//!   ---------   -------------   -----------------   -----------------   ----------
+//!   MlKem512                1                 800                1632          768
+//!   MlKem768                3                1184                2400         1088
+//!   MlKem1024               5                1568                3168         1568
 //! ```
+//!
+//! Every parameter set draws a 64 byte key seed `d || z` and a 32 byte encapsulation seed `m` from
+//! the RNG and zeroizes each after use. The decapsulation key is zeroized on drop, and the shared
+//! secret is 32 bytes.
 //!
 //! Encapsulation rejects a key that fails the FIPS 203 modulus check. Decapsulation rejects
 //! implicitly by yielding an unrelated shared secret for a well-formed but invalid ciphertext.
@@ -44,16 +46,21 @@ use aws_lc_sys::{
     EVP_PKEY, EVP_PKEY_CTX, EVP_PKEY_CTX_free, EVP_PKEY_CTX_kem_set_params, EVP_PKEY_CTX_new,
     EVP_PKEY_CTX_new_id, EVP_PKEY_KEM, EVP_PKEY_decapsulate, EVP_PKEY_free,
     EVP_PKEY_get_raw_private_key, EVP_PKEY_get_raw_public_key, EVP_PKEY_kem_new_raw_public_key,
-    EVP_PKEY_kem_new_raw_secret_key, EVP_PKEY_keygen_init, NID_MLKEM768,
+    EVP_PKEY_kem_new_raw_secret_key, EVP_PKEY_keygen_init, NID_MLKEM512, NID_MLKEM768,
+    NID_MLKEM1024,
 };
-use commonware_utils::sequence::FixedBytes;
-use core::ptr::{self, NonNull};
+use commonware_codec::{DecodeExt as _, FixedSize};
+use commonware_utils::{Array, sequence::FixedBytes};
+use core::{
+    ffi::c_int,
+    fmt::Debug,
+    hash::Hash,
+    marker::PhantomData,
+    ptr::{self, NonNull},
+};
 use rand_core::CryptoRng;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
-const ENCAPSULATION_KEY_LENGTH: usize = 1184;
-const DECAPSULATION_KEY_LENGTH: usize = 2400;
-const CIPHERTEXT_LENGTH: usize = 1088;
 const SHARED_SECRET_LENGTH: usize = 32;
 
 /// Length of the key generation seed `d || z`.
@@ -62,54 +69,116 @@ const KEY_SEED_LENGTH: usize = 64;
 /// Length of the encapsulation seed `m`.
 const ENCAPSULATION_SEED_LENGTH: usize = 32;
 
-/// ML-KEM-768 encapsulation key.
-pub type EncapsulationKey = FixedBytes<ENCAPSULATION_KEY_LENGTH>;
+/// A FIPS 203 parameter set.
+///
+/// The trait is sealed, so [MlKem512], [MlKem768], and [MlKem1024] are its only implementations.
+/// Each of them is the [Kem] of its parameter set.
+pub trait Variant: Clone + Send + Sync + Hash + Eq + Debug + 'static + private::Sealed {
+    /// Encapsulation key `ek`.
+    type EncapsulationKey: Array;
 
-/// ML-KEM-768 ciphertext.
-pub type Ciphertext = FixedBytes<CIPHERTEXT_LENGTH>;
+    /// Ciphertext `c`.
+    type Ciphertext: Array;
+}
 
-/// ML-KEM-768 decapsulation key, the FIPS 203 `dk` held on the heap.
-pub struct DecapsulationKey(Zeroizing<Box<[u8]>>);
+mod private {
+    use super::c_int;
+
+    /// Parameters of a [super::Variant] that only this crate uses.
+    pub trait Sealed {
+        /// aws-lc identifier of the parameter set.
+        const NID: c_int;
+
+        /// Length of the decapsulation key `dk`.
+        const DECAPSULATION_KEY_LENGTH: usize;
+    }
+}
+
+/// Encapsulation key of the parameter set `V`.
+pub type EncapsulationKey<V> = <V as Variant>::EncapsulationKey;
+
+/// Ciphertext of the parameter set `V`.
+pub type Ciphertext<V> = <V as Variant>::Ciphertext;
+
+/// Decapsulation key of the parameter set `V`, the FIPS 203 `dk` held on the heap.
+pub struct DecapsulationKey<V: Variant>(Zeroizing<Box<[u8]>>, PhantomData<V>);
 
 // The inner `Zeroizing` zeroizes the key on drop.
-impl ZeroizeOnDrop for DecapsulationKey {}
+impl<V: Variant> ZeroizeOnDrop for DecapsulationKey<V> {}
 
-/// ML-KEM-768 as a key encapsulation mechanism.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// ML-KEM-512 as a key encapsulation mechanism, NIST security category 1.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub struct MlKem512;
+
+impl Variant for MlKem512 {
+    type EncapsulationKey = FixedBytes<800>;
+    type Ciphertext = FixedBytes<768>;
+}
+
+impl private::Sealed for MlKem512 {
+    const NID: c_int = NID_MLKEM512;
+    const DECAPSULATION_KEY_LENGTH: usize = 1632;
+}
+
+/// ML-KEM-768 as a key encapsulation mechanism, NIST security category 3.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct MlKem768;
 
-impl Kem for MlKem768 {
-    type DecapsulationKey = DecapsulationKey;
-    type EncapsulationKey = EncapsulationKey;
-    type Ciphertext = Ciphertext;
+impl Variant for MlKem768 {
+    type EncapsulationKey = FixedBytes<1184>;
+    type Ciphertext = FixedBytes<1088>;
+}
+
+impl private::Sealed for MlKem768 {
+    const NID: c_int = NID_MLKEM768;
+    const DECAPSULATION_KEY_LENGTH: usize = 2400;
+}
+
+/// ML-KEM-1024 as a key encapsulation mechanism, NIST security category 5.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub struct MlKem1024;
+
+impl Variant for MlKem1024 {
+    type EncapsulationKey = FixedBytes<1568>;
+    type Ciphertext = FixedBytes<1568>;
+}
+
+impl private::Sealed for MlKem1024 {
+    const NID: c_int = NID_MLKEM1024;
+    const DECAPSULATION_KEY_LENGTH: usize = 3168;
+}
+
+impl<V: Variant> Kem for V {
+    type DecapsulationKey = DecapsulationKey<V>;
+    type EncapsulationKey = EncapsulationKey<V>;
+    type Ciphertext = Ciphertext<V>;
     type SharedSecret = [u8; SHARED_SECRET_LENGTH];
 
-    fn generate(&self, mut rng: impl CryptoRng) -> (DecapsulationKey, EncapsulationKey) {
+    fn generate(&self, mut rng: impl CryptoRng) -> (DecapsulationKey<V>, EncapsulationKey<V>) {
         let mut seed = Zeroizing::new([0u8; KEY_SEED_LENGTH]);
         rng.fill_bytes(&mut *seed);
-        generate_from_seed(&seed)
+        generate_from_seed::<V>(&seed)
     }
 
     fn encapsulate(
         &self,
         mut rng: impl CryptoRng,
-        ek: &EncapsulationKey,
-    ) -> Option<(Ciphertext, Secret<Self::SharedSecret>)> {
+        ek: &EncapsulationKey<V>,
+    ) -> Option<(Ciphertext<V>, Secret<Self::SharedSecret>)> {
         let mut seed = Zeroizing::new([0u8; ENCAPSULATION_SEED_LENGTH]);
         rng.fill_bytes(&mut *seed);
-        encapsulate_from_seed(ek, &seed)
+        encapsulate_from_seed::<V>(ek, &seed)
     }
 
     fn decapsulate(
         &self,
-        dk: DecapsulationKey,
-        ct: &Ciphertext,
+        dk: DecapsulationKey<V>,
+        ct: &Ciphertext<V>,
     ) -> Option<Secret<Self::SharedSecret>> {
         // Import the decapsulation key
         // SAFETY: `dk` holds `dk.0.len()` readable bytes, and aws-lc copies them. The result is an
         // owned key or null.
-        let raw =
-            unsafe { EVP_PKEY_kem_new_raw_secret_key(NID_MLKEM768, dk.0.as_ptr(), dk.0.len()) };
+        let raw = unsafe { EVP_PKEY_kem_new_raw_secret_key(V::NID, dk.0.as_ptr(), dk.0.len()) };
         let pkey = Pkey::new(raw)?;
         let ctx = pkey.context()?;
 
@@ -135,9 +204,11 @@ impl Kem for MlKem768 {
     }
 }
 
-/// Derives the key pair of the FIPS 203 seed `d || z`.
-fn generate_from_seed(seed: &[u8; KEY_SEED_LENGTH]) -> (DecapsulationKey, EncapsulationKey) {
-    // Configure a context for ML-KEM-768 key generation
+/// Derives the key pair of the parameter set `V` from the FIPS 203 seed `d || z`.
+fn generate_from_seed<V: Variant>(
+    seed: &[u8; KEY_SEED_LENGTH],
+) -> (DecapsulationKey<V>, EncapsulationKey<V>) {
+    // Configure a context for key generation of the parameter set
     // SAFETY: A null engine selects the built-in implementation. The result is an owned context or
     // null.
     let raw = unsafe { EVP_PKEY_CTX_new_id(EVP_PKEY_KEM, ptr::null_mut()) };
@@ -145,13 +216,10 @@ fn generate_from_seed(seed: &[u8; KEY_SEED_LENGTH]) -> (DecapsulationKey, Encaps
 
     // SAFETY: `ctx` is a live KEM context.
     let configured = unsafe {
-        EVP_PKEY_CTX_kem_set_params(ctx.as_ptr(), NID_MLKEM768) == 1
+        EVP_PKEY_CTX_kem_set_params(ctx.as_ptr(), V::NID) == 1
             && EVP_PKEY_keygen_init(ctx.as_ptr()) == 1
     };
-    assert!(
-        configured,
-        "aws-lc must configure ML-KEM-768 key generation"
-    );
+    assert!(configured, "aws-lc must configure ML-KEM key generation");
 
     // Expand the seed into a key pair
     let mut raw = ptr::null_mut();
@@ -163,13 +231,13 @@ fn generate_from_seed(seed: &[u8; KEY_SEED_LENGTH]) -> (DecapsulationKey, Encaps
         evp_pkey_keygen_deterministic(ctx.as_ptr(), &mut raw, seed.as_ptr(), &mut seed_len)
     };
     let pkey = Pkey::new(raw);
-    assert_eq!(ok, 1, "aws-lc must derive an ML-KEM-768 key pair");
+    assert_eq!(ok, 1, "aws-lc must derive an ML-KEM key pair");
     let pkey = pkey.expect("aws-lc must return the derived key pair");
 
     // Export both keys
-    let mut dk = Zeroizing::new(vec![0u8; DECAPSULATION_KEY_LENGTH].into_boxed_slice());
+    let mut dk = Zeroizing::new(vec![0u8; V::DECAPSULATION_KEY_LENGTH].into_boxed_slice());
     let mut dk_len = dk.len();
-    let mut ek = [0u8; ENCAPSULATION_KEY_LENGTH];
+    let mut ek = vec![0u8; EncapsulationKey::<V>::SIZE];
     let mut ek_len = ek.len();
     // SAFETY: `pkey` is a live key, and each buffer holds as many writable bytes as its length
     // says. aws-lc writes at most that many and keeps no pointer to either buffer.
@@ -178,27 +246,29 @@ fn generate_from_seed(seed: &[u8; KEY_SEED_LENGTH]) -> (DecapsulationKey, Encaps
             && EVP_PKEY_get_raw_public_key(pkey.as_ptr(), ek.as_mut_ptr(), &mut ek_len) == 1
     };
     assert!(
-        exported && dk_len == DECAPSULATION_KEY_LENGTH && ek_len == ENCAPSULATION_KEY_LENGTH,
-        "aws-lc must export an ML-KEM-768 key pair"
+        exported && dk_len == V::DECAPSULATION_KEY_LENGTH && ek_len == ek.len(),
+        "aws-lc must export an ML-KEM key pair of the parameter set's sizes"
     );
-    (DecapsulationKey(dk), FixedBytes::new(ek))
+    let ek = EncapsulationKey::<V>::decode(ek)
+        .expect("an encapsulation key of the parameter set's size must decode");
+    (DecapsulationKey(dk, PhantomData), ek)
 }
 
 /// Encapsulates a shared secret to `ek` with the FIPS 203 seed `m`, or returns `None` if aws-lc
 /// rejects the key.
-fn encapsulate_from_seed(
-    ek: &EncapsulationKey,
+fn encapsulate_from_seed<V: Variant>(
+    ek: &EncapsulationKey<V>,
     seed: &[u8; ENCAPSULATION_SEED_LENGTH],
-) -> Option<(Ciphertext, Secret<[u8; SHARED_SECRET_LENGTH]>)> {
+) -> Option<(Ciphertext<V>, Secret<[u8; SHARED_SECRET_LENGTH]>)> {
     // Import the encapsulation key
     // SAFETY: `ek` holds `ek.len()` readable bytes, and aws-lc copies them. The result is an owned
     // key or null.
-    let raw = unsafe { EVP_PKEY_kem_new_raw_public_key(NID_MLKEM768, ek.as_ptr(), ek.len()) };
+    let raw = unsafe { EVP_PKEY_kem_new_raw_public_key(V::NID, ek.as_ptr(), ek.len()) };
     let pkey = Pkey::new(raw)?;
     let ctx = pkey.context()?;
 
     // Encapsulate. aws-lc first applies the FIPS 203 modulus check to the key.
-    let mut ct = [0u8; CIPHERTEXT_LENGTH];
+    let mut ct = vec![0u8; Ciphertext::<V>::SIZE];
     let mut ct_len = ct.len();
     let mut shared = Zeroizing::new([0u8; SHARED_SECRET_LENGTH]);
     let mut shared_len = shared.len();
@@ -217,10 +287,12 @@ fn encapsulate_from_seed(
             &mut seed_len,
         )
     };
-    if ok != 1 || ct_len != CIPHERTEXT_LENGTH || shared_len != SHARED_SECRET_LENGTH {
+    if ok != 1 || ct_len != ct.len() || shared_len != SHARED_SECRET_LENGTH {
         return None;
     }
-    Some((FixedBytes::new(ct), Secret::new(*shared)))
+    let ct =
+        Ciphertext::<V>::decode(ct).expect("a ciphertext of the parameter set's size must decode");
+    Some((ct, Secret::new(*shared)))
 }
 
 /// Owned reference to an aws-lc key, released on drop.
@@ -281,8 +353,12 @@ mod conformance {
     use commonware_codec::conformance::CodecConformance;
 
     commonware_conformance::conformance_tests! {
-        CodecConformance<EncapsulationKey>,
-        CodecConformance<Ciphertext>,
+        CodecConformance<EncapsulationKey<MlKem512>>,
+        CodecConformance<Ciphertext<MlKem512>>,
+        CodecConformance<EncapsulationKey<MlKem768>>,
+        CodecConformance<Ciphertext<MlKem768>>,
+        CodecConformance<EncapsulationKey<MlKem1024>>,
+        CodecConformance<Ciphertext<MlKem1024>>,
     }
 }
 
@@ -290,26 +366,68 @@ mod conformance {
 mod tests {
     use super::*;
     use aws_lc_rs::kem::{
-        Ciphertext as AwsCiphertext, DecapsulationKey as AwsDecapsulationKey,
-        EncapsulationKey as AwsEncapsulationKey, ML_KEM_768,
+        Algorithm, Ciphertext as AwsCiphertext, DecapsulationKey as AwsDecapsulationKey,
+        EncapsulationKey as AwsEncapsulationKey, ML_KEM_512, ML_KEM_768, ML_KEM_1024,
     };
     use commonware_codec::DecodeExt;
     use commonware_formatting::from_hex;
     use commonware_utils::{TestRng, test_rng};
     use rand_core::Rng as _;
+    use rstest::rstest;
 
-    // Source: https://github.com/usnistgov/ACVP-Server/blob/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-KEM-keyGen-FIPS203/internalProjection.json
-    // ML-KEM-768 group (tgId 2), tcId 26 and 27, as `d:z:ek:dk`.
-    const KEY_GEN_VECTORS: &str = include_str!("test_vectors/key_gen.txt");
+    /// NIST ACVP vectors of a parameter set.
+    trait Vectors: Variant {
+        /// Key generation cases as `d:z:ek:dk`.
+        const KEY_GEN: &'static str;
 
-    // Source: https://github.com/usnistgov/ACVP-Server/blob/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-KEM-encapDecap-FIPS203/internalProjection.json
-    // ML-KEM-768 encapsulation group (tgId 2), tcId 26 and 27, as `ek:dk:m:c:k`.
-    const ENCAPSULATE_VECTORS: &str = include_str!("test_vectors/encapsulate.txt");
+        /// Encapsulation cases as `ek:dk:m:c:k`.
+        const ENCAPSULATE: &'static str;
 
-    // Source: https://github.com/usnistgov/ACVP-Server/blob/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-KEM-encapDecap-FIPS203/internalProjection.json
-    // ML-KEM-768 decapsulation group (tgId 5), tcId 86 (valid) and 87 (modified ciphertext), as
-    // `dk:c:k`.
-    const DECAPSULATE_VECTORS: &str = include_str!("test_vectors/decapsulate.txt");
+        /// Decapsulation cases as `dk:c:k`, one valid and one with a modified ciphertext.
+        const DECAPSULATE: &'static str;
+    }
+
+    impl Vectors for MlKem512 {
+        // Source: https://github.com/usnistgov/ACVP-Server/blob/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-KEM-keyGen-FIPS203/internalProjection.json
+        // ML-KEM-512 group (tgId 1), tcId 1 and 2.
+        const KEY_GEN: &'static str = include_str!("test_vectors/512/key_gen.txt");
+
+        // Source: https://github.com/usnistgov/ACVP-Server/blob/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-KEM-encapDecap-FIPS203/internalProjection.json
+        // ML-KEM-512 encapsulation group (tgId 1), tcId 1 and 2.
+        const ENCAPSULATE: &'static str = include_str!("test_vectors/512/encapsulate.txt");
+
+        // Source: https://github.com/usnistgov/ACVP-Server/blob/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-KEM-encapDecap-FIPS203/internalProjection.json
+        // ML-KEM-512 decapsulation group (tgId 4), tcId 76 (modified ciphertext) and 77 (valid).
+        const DECAPSULATE: &'static str = include_str!("test_vectors/512/decapsulate.txt");
+    }
+
+    impl Vectors for MlKem768 {
+        // Source: https://github.com/usnistgov/ACVP-Server/blob/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-KEM-keyGen-FIPS203/internalProjection.json
+        // ML-KEM-768 group (tgId 2), tcId 26 and 27.
+        const KEY_GEN: &'static str = include_str!("test_vectors/768/key_gen.txt");
+
+        // Source: https://github.com/usnistgov/ACVP-Server/blob/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-KEM-encapDecap-FIPS203/internalProjection.json
+        // ML-KEM-768 encapsulation group (tgId 2), tcId 26 and 27.
+        const ENCAPSULATE: &'static str = include_str!("test_vectors/768/encapsulate.txt");
+
+        // Source: https://github.com/usnistgov/ACVP-Server/blob/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-KEM-encapDecap-FIPS203/internalProjection.json
+        // ML-KEM-768 decapsulation group (tgId 5), tcId 86 (valid) and 87 (modified ciphertext).
+        const DECAPSULATE: &'static str = include_str!("test_vectors/768/decapsulate.txt");
+    }
+
+    impl Vectors for MlKem1024 {
+        // Source: https://github.com/usnistgov/ACVP-Server/blob/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-KEM-keyGen-FIPS203/internalProjection.json
+        // ML-KEM-1024 group (tgId 3), tcId 51 and 52.
+        const KEY_GEN: &'static str = include_str!("test_vectors/1024/key_gen.txt");
+
+        // Source: https://github.com/usnistgov/ACVP-Server/blob/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-KEM-encapDecap-FIPS203/internalProjection.json
+        // ML-KEM-1024 encapsulation group (tgId 3), tcId 51 and 52.
+        const ENCAPSULATE: &'static str = include_str!("test_vectors/1024/encapsulate.txt");
+
+        // Source: https://github.com/usnistgov/ACVP-Server/blob/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-KEM-encapDecap-FIPS203/internalProjection.json
+        // ML-KEM-1024 decapsulation group (tgId 6), tcId 96 (valid) and 97 (modified ciphertext).
+        const DECAPSULATE: &'static str = include_str!("test_vectors/1024/decapsulate.txt");
+    }
 
     /// Decodes the colon-separated hex fields of a vector line.
     fn fields<const N: usize>(line: &str) -> [Vec<u8>; N] {
@@ -321,45 +439,58 @@ mod tests {
     }
 
     /// Returns the decapsulation key of `bytes`.
-    fn decapsulation_key(bytes: Vec<u8>) -> DecapsulationKey {
-        DecapsulationKey(Zeroizing::new(bytes.into_boxed_slice()))
+    fn decapsulation_key<V: Variant>(bytes: Vec<u8>) -> DecapsulationKey<V> {
+        DecapsulationKey(Zeroizing::new(bytes.into_boxed_slice()), PhantomData)
     }
 
-    /// Runs one exchange from the RNG stream `seed` and returns every output.
-    fn exchange(
+    /// Runs one exchange of `kem` from the RNG stream `seed` and returns every output.
+    fn exchange<V: Variant>(
+        kem: &V,
         seed: u64,
     ) -> (
         Vec<u8>,
-        EncapsulationKey,
-        Ciphertext,
+        EncapsulationKey<V>,
+        Ciphertext<V>,
         [u8; SHARED_SECRET_LENGTH],
     ) {
         let mut rng = TestRng::new(seed);
-        let (dk, ek) = MlKem768.generate(&mut rng);
-        let (ct, shared) = MlKem768.encapsulate(&mut rng, &ek).unwrap();
+        let (dk, ek) = kem.generate(&mut rng);
+        let (ct, shared) = kem.encapsulate(&mut rng, &ek).unwrap();
         (dk.0.to_vec(), ek, ct, shared.expose(|shared| *shared))
     }
 
     /// Checks that decapsulation recovers the encapsulated secret.
-    #[test]
-    fn roundtrip() {
+    #[rstest]
+    // NIST security category 1
+    #[case::ml_kem_512(MlKem512)]
+    // NIST security category 3
+    #[case::ml_kem_768(MlKem768)]
+    // NIST security category 5
+    #[case::ml_kem_1024(MlKem1024)]
+    fn roundtrip<V: Variant>(#[case] kem: V) {
         let mut rng = test_rng();
-        let (dk, ek) = MlKem768.generate(&mut rng);
-        let (ct, sent) = MlKem768.encapsulate(&mut rng, &ek).unwrap();
-        let received = MlKem768.decapsulate(dk, &ct).unwrap();
+        let (dk, ek) = kem.generate(&mut rng);
+        let (ct, sent) = kem.encapsulate(&mut rng, &ek).unwrap();
+        let received = kem.decapsulate(dk, &ct).unwrap();
         sent.expose(|sent| received.expose(|received| assert_eq!(sent, received)));
     }
 
     /// Checks that every output comes from the RNG alone. The same stream reproduces every byte,
     /// another stream changes every output, and the bytes drawn are `d || z` followed by `m`.
-    #[test]
-    fn deterministic() {
+    #[rstest]
+    // NIST security category 1
+    #[case::ml_kem_512(MlKem512)]
+    // NIST security category 3
+    #[case::ml_kem_768(MlKem768)]
+    // NIST security category 5
+    #[case::ml_kem_1024(MlKem1024)]
+    fn deterministic<V: Variant>(#[case] kem: V) {
         // The same stream reproduces the exchange
-        let first = exchange(1);
-        assert_eq!(first, exchange(1));
+        let first = exchange(&kem, 1);
+        assert_eq!(first, exchange(&kem, 1));
 
         // Another stream changes every output
-        let other = exchange(2);
+        let other = exchange(&kem, 2);
         assert_ne!(first.0, other.0);
         assert_ne!(first.1, other.1);
         assert_ne!(first.2, other.2);
@@ -371,8 +502,8 @@ mod tests {
         rng.fill_bytes(&mut key_seed);
         let mut encapsulation_seed = [0u8; ENCAPSULATION_SEED_LENGTH];
         rng.fill_bytes(&mut encapsulation_seed);
-        let (dk, ek) = generate_from_seed(&key_seed);
-        let (ct, shared) = encapsulate_from_seed(&ek, &encapsulation_seed).unwrap();
+        let (dk, ek) = generate_from_seed::<V>(&key_seed);
+        let (ct, shared) = encapsulate_from_seed::<V>(&ek, &encapsulation_seed).unwrap();
         assert_eq!(
             (dk.0.to_vec(), ek, ct, shared.expose(|shared| *shared)),
             first
@@ -380,52 +511,71 @@ mod tests {
     }
 
     /// Checks that a modified ciphertext decapsulates to an unrelated secret instead of failing.
-    #[test]
-    fn implicit_rejection() {
+    #[rstest]
+    // NIST security category 1
+    #[case::ml_kem_512(MlKem512)]
+    // NIST security category 3
+    #[case::ml_kem_768(MlKem768)]
+    // NIST security category 5
+    #[case::ml_kem_1024(MlKem1024)]
+    fn implicit_rejection<V: Variant>(#[case] kem: V) {
         let mut rng = test_rng();
-        let (dk, ek) = MlKem768.generate(&mut rng);
-        let (ct, sent) = MlKem768.encapsulate(&mut rng, &ek).unwrap();
-        let mut modified: [u8; CIPHERTEXT_LENGTH] = ct.into();
+        let (dk, ek) = kem.generate(&mut rng);
+        let (ct, sent) = kem.encapsulate(&mut rng, &ek).unwrap();
+        let mut modified = ct.to_vec();
         modified[0] ^= 1;
-        let received = MlKem768
-            .decapsulate(dk, &Ciphertext::from(modified))
-            .unwrap();
+        let modified = Ciphertext::<V>::decode(modified).unwrap();
+        let received = kem.decapsulate(dk, &modified).unwrap();
         sent.expose(|sent| received.expose(|received| assert_ne!(sent, received)));
     }
 
     /// Checks that encapsulation rejects a key whose coefficients are not reduced modulo q, as the
     /// FIPS 203 modulus check requires. Every 12 bit coefficient of an all-ones key is 4095.
-    #[test]
-    fn rejects_unreduced_key() {
-        let ek = EncapsulationKey::from([0xFF; ENCAPSULATION_KEY_LENGTH]);
-        assert!(MlKem768.encapsulate(test_rng(), &ek).is_none());
+    #[rstest]
+    // NIST security category 1
+    #[case::ml_kem_512(MlKem512)]
+    // NIST security category 3
+    #[case::ml_kem_768(MlKem768)]
+    // NIST security category 5
+    #[case::ml_kem_1024(MlKem1024)]
+    fn rejects_unreduced_key<V: Variant>(#[case] kem: V) {
+        let bytes = vec![u8::MAX; EncapsulationKey::<V>::SIZE];
+        let ek = EncapsulationKey::<V>::decode(bytes).unwrap();
+        assert!(kem.encapsulate(test_rng(), &ek).is_none());
     }
 
-    /// Checks that aws-lc's randomized ML-KEM-768 interoperates with [MlKem768] in both directions.
-    #[test]
-    fn interop_with_aws_lc() {
+    /// Checks that aws-lc's randomized ML-KEM interoperates with this module in both directions.
+    /// Each case names the aws-lc algorithm of its parameter set.
+    #[rstest]
+    // NIST security category 1
+    #[case::ml_kem_512(MlKem512, &ML_KEM_512)]
+    // NIST security category 3
+    #[case::ml_kem_768(MlKem768, &ML_KEM_768)]
+    // NIST security category 5
+    #[case::ml_kem_1024(MlKem1024, &ML_KEM_1024)]
+    fn interop_with_aws_lc<V: Variant>(#[case] kem: V, #[case] algorithm: &'static Algorithm) {
         let mut rng = test_rng();
 
         // aws-lc encapsulates to a key pair from this module, and both implementations decapsulate
-        let (dk, ek) = MlKem768.generate(&mut rng);
-        let (ct, expected) = AwsEncapsulationKey::new(&ML_KEM_768, &ek)
+        let (dk, ek) = kem.generate(&mut rng);
+        let (ct, expected) = AwsEncapsulationKey::new(algorithm, ek.as_ref())
             .unwrap()
             .encapsulate()
             .unwrap();
-        let aws_dk = AwsDecapsulationKey::new(&ML_KEM_768, &dk.0).unwrap();
+        let aws_dk = AwsDecapsulationKey::new(algorithm, &dk.0).unwrap();
         let shared = aws_dk
             .decapsulate(AwsCiphertext::from(ct.as_ref()))
             .unwrap();
         assert_eq!(shared.as_ref(), expected.as_ref());
-        let ct = Ciphertext::decode(ct.as_ref().to_vec()).unwrap();
-        let shared = MlKem768.decapsulate(dk, &ct).unwrap();
+        let ct = Ciphertext::<V>::decode(ct.as_ref().to_vec()).unwrap();
+        let shared = kem.decapsulate(dk, &ct).unwrap();
         shared.expose(|shared| assert_eq!(shared.as_slice(), expected.as_ref()));
 
         // This module encapsulates to a key pair from aws-lc, and aws-lc decapsulates
-        let aws_dk = AwsDecapsulationKey::generate(&ML_KEM_768).unwrap();
+        let aws_dk = AwsDecapsulationKey::generate(algorithm).unwrap();
         let aws_ek = aws_dk.encapsulation_key().unwrap().key_bytes().unwrap();
-        let ek = EncapsulationKey::decode(aws_ek.as_ref().to_vec()).unwrap();
-        let (ct, sent) = MlKem768.encapsulate(&mut rng, &ek).unwrap();
+        let ek = EncapsulationKey::<V>::decode(aws_ek.as_ref().to_vec()).unwrap();
+        let (ct, sent) = kem.encapsulate(&mut rng, &ek).unwrap();
         let received = aws_dk
             .decapsulate(AwsCiphertext::from(ct.as_ref()))
             .unwrap();
@@ -433,12 +583,18 @@ mod tests {
     }
 
     /// Checks key generation from `d || z` against NIST ACVP vectors.
-    #[test]
-    fn acvp_key_gen() {
-        for line in KEY_GEN_VECTORS.lines() {
+    #[rstest]
+    // NIST security category 1
+    #[case::ml_kem_512(MlKem512)]
+    // NIST security category 3
+    #[case::ml_kem_768(MlKem768)]
+    // NIST security category 5
+    #[case::ml_kem_1024(MlKem1024)]
+    fn acvp_key_gen<V: Vectors>(#[case] _kem: V) {
+        for line in V::KEY_GEN.lines() {
             let [d, z, ek, dk] = fields(line);
             let seed: [u8; KEY_SEED_LENGTH] = [d, z].concat().try_into().unwrap();
-            let (computed_dk, computed_ek) = generate_from_seed(&seed);
+            let (computed_dk, computed_ek) = generate_from_seed::<V>(&seed);
             assert_eq!(computed_ek.as_ref(), ek.as_slice());
             assert_eq!(&computed_dk.0[..], dk.as_slice());
         }
@@ -446,31 +602,44 @@ mod tests {
 
     /// Checks encapsulation with `m` against NIST ACVP vectors, and that decapsulation recovers
     /// each secret.
-    #[test]
-    fn acvp_encapsulate() {
-        for line in ENCAPSULATE_VECTORS.lines() {
+    #[rstest]
+    // NIST security category 1
+    #[case::ml_kem_512(MlKem512)]
+    // NIST security category 3
+    #[case::ml_kem_768(MlKem768)]
+    // NIST security category 5
+    #[case::ml_kem_1024(MlKem1024)]
+    fn acvp_encapsulate<V: Vectors>(#[case] kem: V) {
+        for line in V::ENCAPSULATE.lines() {
             let [ek, dk, m, c, k] = fields(line);
 
             // Encapsulation yields the expected ciphertext and secret
-            let ek = EncapsulationKey::decode(ek).unwrap();
-            let (ct, shared) = encapsulate_from_seed(&ek, &m.try_into().unwrap()).unwrap();
+            let ek = EncapsulationKey::<V>::decode(ek).unwrap();
+            let m = m.try_into().unwrap();
+            let (ct, shared) = encapsulate_from_seed::<V>(&ek, &m).unwrap();
             assert_eq!(ct.as_ref(), c.as_slice());
             shared.expose(|shared| assert_eq!(shared.as_slice(), k.as_slice()));
 
             // Decapsulation recovers the secret
-            let shared = MlKem768.decapsulate(decapsulation_key(dk), &ct).unwrap();
+            let shared = kem.decapsulate(decapsulation_key(dk), &ct).unwrap();
             shared.expose(|shared| assert_eq!(shared.as_slice(), k.as_slice()));
         }
     }
 
     /// Checks decapsulation against NIST ACVP vectors, including the implicit rejection secret of
     /// a modified ciphertext.
-    #[test]
-    fn acvp_decapsulate() {
-        for line in DECAPSULATE_VECTORS.lines() {
+    #[rstest]
+    // NIST security category 1
+    #[case::ml_kem_512(MlKem512)]
+    // NIST security category 3
+    #[case::ml_kem_768(MlKem768)]
+    // NIST security category 5
+    #[case::ml_kem_1024(MlKem1024)]
+    fn acvp_decapsulate<V: Vectors>(#[case] kem: V) {
+        for line in V::DECAPSULATE.lines() {
             let [dk, c, k] = fields(line);
-            let ct = Ciphertext::decode(c).unwrap();
-            let shared = MlKem768.decapsulate(decapsulation_key(dk), &ct).unwrap();
+            let ct = Ciphertext::<V>::decode(c).unwrap();
+            let shared = kem.decapsulate(decapsulation_key(dk), &ct).unwrap();
             shared.expose(|shared| assert_eq!(shared.as_slice(), k.as_slice()));
         }
     }

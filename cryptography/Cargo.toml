@@ -49,8 +49,8 @@ zeroize = { workspace = true, features = ["zeroize_derive"] }
 
 [target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
 # aws-lc-rs provides optimized P-256 verification, ChaCha20-Poly1305, and ML-DSA on x86_64 and
-# aarch64. aws-lc-sys provides the raw ML-KEM functions and the deterministic ML-DSA signer of the
-# same library. Three of them are declared by hand under names that embed the aws-lc-sys version,
+# aarch64. aws-lc-sys provides the raw ML-KEM functions and the deterministic ML-DSA signers of the
+# same library. Five of them are declared by hand under names that embed the aws-lc-sys version,
 # so the workspace pins it exactly.
 aws-lc-rs.workspace = true
 aws-lc-sys.workspace = true
