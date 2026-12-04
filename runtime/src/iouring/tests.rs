@@ -3562,14 +3562,14 @@ fn test_cleanup_runs_released_wakers_before_waiting_for_retained_io() {
                     let mut local = local.borrow_mut();
                     let Local {
                         driver,
-                        now,
+                        clock,
                         deferred,
                         ..
                     } = &mut *local;
                     driver.as_mut().unwrap().admit(
                         Request::Sync(SyncRequest::new(file)),
                         Observer::Orphaned,
-                        *now,
+                        clock.now(),
                         deferred,
                     );
                 },
