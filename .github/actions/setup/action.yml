@@ -194,7 +194,7 @@ runs:
       # A failed setup leaves the job uncached instead of failing it.
       continue-on-error: true
       with:
-        version: v2.0.0
+        version: v2.4.0
         s3-region: auto
         s3-prefix: kache
         s3-bucket: ${{ inputs.kache-r2-bucket }}
