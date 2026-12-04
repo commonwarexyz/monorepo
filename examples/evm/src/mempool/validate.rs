@@ -884,6 +884,7 @@ mod tests {
         tx.data = Bytes::from(
             IValidatorManager::addValidatorCall {
                 pubkey: B256::repeat_byte(1),
+                consensusPubkey: Bytes::new(),
             }
             .abi_encode(),
         );

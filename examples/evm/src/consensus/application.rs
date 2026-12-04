@@ -3,7 +3,7 @@
 
 use crate::{
     consensus::provider::{
-        CachedExecution, EvmThresholdScheme, FinalizedBlockEvent, FinalizedHeightTracker,
+        CachedExecution, EvmConsensusScheme, FinalizedBlockEvent, FinalizedHeightTracker,
         GenesisState, PendingExecutionCache,
     },
     evm::{BlockContext, VALIDATOR_PRECOMPILE_ADDRESS},
@@ -20,8 +20,7 @@ use crate::{
     types::{
         Block, DEFAULT_BLOCKS_PER_EPOCH, DEFAULT_TERM_LENGTH, Header, MAX_BLOCK_BODY_BYTES,
         MAX_BLOCK_TXS, MAX_PARTICIPANTS, MAX_TIMESTAMP_STEP_SECS, VerifiedTxRef, derive_address,
-        max_validators_for_epoch, receipts_root_compact_eoa_chunks_parallel,
-        receipts_root_parallel, txs_root_from_hashes,
+        receipts_root_compact_eoa_chunks_parallel, receipts_root_parallel, txs_root_from_hashes,
     },
 };
 use ahash::AHashMap;
@@ -33,24 +32,15 @@ use commonware_consensus::{
     simplex::types::Context,
     types::{Epoch, Height, TermLength, coding::Commitment},
 };
-use commonware_cryptography::{
-    BatchVerifier, Digestible as _, Hasher, Signer,
-    bls12381::primitives::variant::{MinSig, Variant},
-};
-use commonware_glue::{
-    dkg::{network::Directory, reshare::Input as ReshareInput},
-    stateful::{
-        Application, Finality, Input, Proposed,
-        db::{DatabaseSet, Merkleized as _},
-    },
+use commonware_cryptography::{BatchVerifier, Digestible as _, Hasher, Signer};
+use commonware_glue::stateful::{
+    Application, Finality, Input, Proposed,
+    db::{DatabaseSet, Merkleized as _},
 };
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, Spawner};
 use commonware_storage::Context as StorageContext;
-use commonware_utils::{
-    channel::{mpsc, oneshot},
-    sequence::Unit,
-};
+use commonware_utils::channel::{mpsc, oneshot};
 use futures::StreamExt as _;
 use rand_core::CryptoRng;
 use std::{
@@ -61,8 +51,8 @@ use std::{
 };
 use tracing::{Instrument as _, debug, info_span, warn};
 
-/// Stateful EVM application driven by `glue::stateful`, `glue::dkg`, and
-/// erasure-coded Simplex.
+/// Stateful EVM application driven by `glue::stateful` and erasure-coded
+/// Falcon-512 Simplex.
 fn elapsed_secs(clock: &impl Clock, start: std::time::SystemTime) -> f64 {
     clock
         .current()
@@ -72,23 +62,13 @@ fn elapsed_secs(clock: &impl Clock, start: std::time::SystemTime) -> f64 {
 }
 
 /// Finalized block event paired with a durability acknowledgement channel.
-pub type IndexerDelivery<H, P, CS, V = MinSig, Dir = Unit> =
-    (FinalizedBlockEvent<H, P, CS, V, Dir>, oneshot::Sender<()>);
+pub type IndexerDelivery<H, P, CS> = (FinalizedBlockEvent<H, P, CS>, oneshot::Sender<()>);
 
 /// Bounded channel sender delivering finalized blocks to the Secondary Indexer.
-pub type FinalizedEventSender<H, P, CS, V = MinSig, Dir = Unit> =
-    mpsc::Sender<IndexerDelivery<H, P, CS, V, Dir>>;
+pub type FinalizedEventSender<H, P, CS> = mpsc::Sender<IndexerDelivery<H, P, CS>>;
 
-pub struct EvmApplication<
-    E,
-    H: Hasher,
-    C: Signer,
-    CS: CodingScheme,
-    S: Strategy,
-    V: Variant = MinSig,
-    Dir: Directory<C::PublicKey> = Unit,
-> {
-    genesis_block: Block<H, C::PublicKey, CS, V, Dir>,
+pub struct EvmApplication<E, H: Hasher, C: Signer, CS: CodingScheme, S: Strategy> {
+    genesis_block: Block<H, C::PublicKey, CS>,
     genesis_state: GenesisState<C::PublicKey>,
     blocks_per_epoch: NonZeroU64,
     term_length: TermLength,
@@ -101,19 +81,17 @@ pub struct EvmApplication<
     /// Bounded cache of verified transaction digests shared with mempool (when present).
     sig_cache: Arc<VerifiedSigCache<H, C::PublicKey>>,
     /// Optional finalized-block stream consumed by the Secondary Indexer node.
-    indexer_tx: Option<FinalizedEventSender<H, C::PublicKey, CS, V, Dir>>,
+    indexer_tx: Option<FinalizedEventSender<H, C::PublicKey, CS>>,
     metrics: EvmAppMetrics,
     _marker: PhantomData<(E, C)>,
 }
 
-impl<E, H, C, CS, S, V, Dir> Clone for EvmApplication<E, H, C, CS, S, V, Dir>
+impl<E, H, C, CS, S> Clone for EvmApplication<E, H, C, CS, S>
 where
     H: Hasher,
     C: Signer,
     CS: CodingScheme,
     S: Strategy,
-    V: Variant,
-    Dir: Directory<C::PublicKey>,
 {
     fn clone(&self) -> Self {
         Self {
@@ -134,24 +112,22 @@ where
     }
 }
 
-impl<E, H, C, CS, S, V, Dir> EvmApplication<E, H, C, CS, S, V, Dir>
+impl<E, H, C, CS, S> EvmApplication<E, H, C, CS, S>
 where
     E: Spawner + StorageContext,
     H: Hasher,
     C: Signer,
     CS: CodingScheme,
     S: Strategy,
-    V: Variant,
-    Dir: Directory<C::PublicKey>,
 {
     /// Creates a new [`EvmApplication`] instance with unregistered default metrics.
     pub fn new(
-        genesis_block: Block<H, C::PublicKey, CS, V, Dir>,
+        genesis_block: Block<H, C::PublicKey, CS>,
         genesis_state: GenesisState<C::PublicKey>,
         strategy: S,
         finalized_tracker: FinalizedHeightTracker,
         mempool: Option<Mempool<H, C::PublicKey>>,
-        indexer_tx: Option<FinalizedEventSender<H, C::PublicKey, CS, V, Dir>>,
+        indexer_tx: Option<FinalizedEventSender<H, C::PublicKey, CS>>,
     ) -> Self {
         Self::with_metrics(
             genesis_block,
@@ -168,13 +144,13 @@ where
     /// Creates a new [`EvmApplication`] wired to registered Prometheus [`EvmAppMetrics`].
     #[allow(clippy::too_many_arguments)]
     pub fn with_metrics(
-        genesis_block: Block<H, C::PublicKey, CS, V, Dir>,
+        genesis_block: Block<H, C::PublicKey, CS>,
         genesis_state: GenesisState<C::PublicKey>,
         blocks_per_epoch: NonZeroU64,
         strategy: S,
         finalized_tracker: FinalizedHeightTracker,
         mempool: Option<Mempool<H, C::PublicKey>>,
-        indexer_tx: Option<FinalizedEventSender<H, C::PublicKey, CS, V, Dir>>,
+        indexer_tx: Option<FinalizedEventSender<H, C::PublicKey, CS>>,
         metrics: EvmAppMetrics,
     ) -> Self {
         Self {
@@ -197,8 +173,7 @@ where
         }
     }
 
-    /// Sets the stable-leader term length used to compute the on-chain
-    /// validator-set cap for the epoch's DKG inclusion window.
+    /// Sets the stable-leader term length metadata on the application.
     pub const fn with_term_length(mut self, term_length: TermLength) -> Self {
         self.term_length = term_length;
         self
@@ -227,10 +202,7 @@ where
             gas_limit: self.genesis_state.block_gas_limit,
             base_fee: self.genesis_state.base_fee,
             beneficiary: derive_address::<H, C::PublicKey>(leader),
-            max_participants: max_validators_for_epoch(
-                self.blocks_per_epoch.get(),
-                self.term_length.get(),
-            ),
+            max_participants: MAX_PARTICIPANTS.get() as usize,
         }
     }
 
@@ -256,7 +228,7 @@ where
     async fn execute_and_merkleize_verify(
         &self,
         runtime_ctx: &E,
-        block: &Block<H, C::PublicKey, CS, V, Dir>,
+        block: &Block<H, C::PublicKey, CS>,
         batches: EvmUnmerkleized<E, H, S>,
         verified_txs: &[VerifiedTxRef<'_, H, C::PublicKey>],
     ) -> Option<(EvmMerkleized<E, H, S>, H::Digest, CachedExecution<H>, u64)> {
@@ -511,7 +483,7 @@ where
     }
 }
 
-impl<E, H, C, CS, S, V, Dir> Application<E> for EvmApplication<E, H, C, CS, S, V, Dir>
+impl<E, H, C, CS, S> Application<E> for EvmApplication<E, H, C, CS, S>
 where
     E: Spawner + StorageContext + CryptoRng,
     H: Hasher,
@@ -519,16 +491,14 @@ where
     C::PublicKey: BatchVerifier,
     CS: CodingScheme,
     S: Strategy,
-    V: Variant,
-    Dir: Directory<C::PublicKey>,
 {
-    type SigningScheme = EvmThresholdScheme<C::PublicKey, V>;
-    type Context = Context<Commitment<Block<H, C::PublicKey, CS, V, Dir>, CS, H>, C::PublicKey>;
-    type Block = Block<H, C::PublicKey, CS, V, Dir>;
+    type SigningScheme = EvmConsensusScheme<C::PublicKey>;
+    type Context = Context<Commitment<Block<H, C::PublicKey, CS>, CS, H>, C::PublicKey>;
+    type Block = Block<H, C::PublicKey, CS>;
     type Databases = EvmDatabases<E, H, S>;
     type Captured = Option<CachedExecution<H>>;
     type Provider = Mempool<H, C::PublicKey>;
-    type Input = ReshareInput<(), V, C, Dir>;
+    type Input = ();
 
     fn sync_targets(block: &Self::Block) -> <Self::Databases as DatabaseSet<E>>::SyncTargets {
         (
@@ -799,7 +769,7 @@ where
                             receipts_root_parallel::<H, S>(&comm_strategy, &receipts)
                         };
                         let (signed_txs, preencoded_bytes) =
-                            Block::<H, C::PublicKey, CS, V, Dir>::clone_and_encode_txs_parallel(
+                            Block::<H, C::PublicKey, CS>::clone_and_encode_txs_parallel(
                                 &comm_strategy,
                                 &candidate_arcs,
                                 &accepted_indices,
@@ -909,7 +879,6 @@ where
                 receipts_root: computed_receipts_root,
             },
             transactions: signed_txs,
-            payload: input.upstream.payload,
             preencoded_txs,
         };
         let digest = block.digest();

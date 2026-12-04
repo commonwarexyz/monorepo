@@ -1,15 +1,14 @@
-//! Custom header and block types for erasure-coded Simplex + DKG + 3-QMDB state.
+//! Custom header and block types for erasure-coded Falcon-512 Simplex + 3-QMDB state.
 //!
 //! Each block commits to:
 //! - Consensus context (epoch, view, leader, parent coding commitment)
 //! - Canonical roots of both `qmdb::current` databases (accounts and storage)
 //! - State-sync [`Target`]s (ops root + operation range) for all 3 QMDBs
 //! - Transaction and receipt commitments
-//! - Optional DKG reshare [`Payload`] (dealer log or epoch boundary artifact)
 
 use crate::types::{
-    DEFAULT_BASE_FEE, DEFAULT_BLOCK_GAS_LIMIT, MAX_BLOCK_TXS, MAX_PARTICIPANTS, MAX_SUPPORTED_MODE,
-    MAX_TX_ENCODED_SIZE, SignedTx, receipts_root, txs_root,
+    DEFAULT_BASE_FEE, DEFAULT_BLOCK_GAS_LIMIT, MAX_BLOCK_TXS, MAX_TX_ENCODED_SIZE, SignedTx,
+    receipts_root, txs_root,
 };
 use bytes::{BufMut, Bytes, BytesMut};
 use commonware_codec::{
@@ -22,20 +21,11 @@ use commonware_consensus::{
     simplex::types::Context,
     types::{Epoch, Height, Round, View, coding::Commitment},
 };
-use commonware_cryptography::{
-    Digest, Digestible, Hasher, PublicKey,
-    bls12381::primitives::variant::{MinSig, Variant},
-};
-use commonware_glue::dkg::{
-    ReshareBlock,
-    network::Directory,
-    types::{EpochInfo, Payload},
-};
+use commonware_cryptography::{Digest, Digestible, Hasher, PublicKey};
 use commonware_parallel::Strategy;
 use commonware_storage::{mmr, qmdb::sync::Target};
-use commonware_utils::sequence::Unit;
 
-/// Bounded maximum encoded block transaction body size (8 MiB).
+/// Bounded maximum encoded block transaction body size (16 MiB).
 pub const MAX_BLOCK_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Block header committing to all three QMDB instances and execution metadata.
@@ -200,75 +190,49 @@ impl<H: Hasher, P: PublicKey, K: Digest> Header<H, P, K> {
     }
 }
 
-/// Complete block carrying a header, ordered custom transactions, and an
-/// optional DKG reshare payload.
-pub struct Block<
-    H: Hasher,
-    P: PublicKey,
-    C: CodingScheme,
-    V: Variant = MinSig,
-    Dir: Directory<P> = Unit,
-> {
+/// Complete block carrying a header and ordered custom transactions.
+pub struct Block<H: Hasher, P: PublicKey, C: CodingScheme> {
     /// Block header with consensus context and 3-QMDB commitments.
     pub header: Header<H, P, Commitment<Self, C, H>>,
     /// Ordered list of signed custom transactions.
     pub transactions: Vec<SignedTx<P>>,
-    /// Optional Feldman-Desmedt DKG dealer log or epoch boundary artifact.
-    pub payload: Option<Payload<V, P, Dir>>,
     /// Optional pre-encoded bytes for transactions computed in parallel during
     /// proposal so Reed-Solomon coding avoids a serial re-encode pass.
     pub(crate) preencoded_txs: Option<Bytes>,
 }
 
-impl<H: Hasher, P: PublicKey, C: CodingScheme, V: Variant, Dir: Directory<P>> Clone
-    for Block<H, P, C, V, Dir>
-{
+impl<H: Hasher, P: PublicKey, C: CodingScheme> Clone for Block<H, P, C> {
     fn clone(&self) -> Self {
         Self {
             header: self.header.clone(),
             transactions: self.transactions.clone(),
-            payload: self.payload.clone(),
             preencoded_txs: self.preencoded_txs.clone(),
         }
     }
 }
 
-impl<H: Hasher, P: PublicKey, C: CodingScheme, V: Variant, Dir: Directory<P>> PartialEq
-    for Block<H, P, C, V, Dir>
-{
+impl<H: Hasher, P: PublicKey, C: CodingScheme> PartialEq for Block<H, P, C> {
     fn eq(&self, other: &Self) -> bool {
-        self.header == other.header
-            && self.transactions == other.transactions
-            && self.payload == other.payload
+        self.header == other.header && self.transactions == other.transactions
     }
 }
 
-impl<H: Hasher, P: PublicKey, C: CodingScheme, V: Variant, Dir: Directory<P>> Eq
-    for Block<H, P, C, V, Dir>
-{
-}
+impl<H: Hasher, P: PublicKey, C: CodingScheme> Eq for Block<H, P, C> {}
 
-impl<H: Hasher, P: PublicKey, C: CodingScheme, V: Variant, Dir: Directory<P>> std::fmt::Debug
-    for Block<H, P, C, V, Dir>
-{
+impl<H: Hasher, P: PublicKey, C: CodingScheme> std::fmt::Debug for Block<H, P, C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Block")
             .field("header", &self.header)
             .field("tx_count", &self.transactions.len())
-            .field("has_payload", &self.payload.is_some())
             .finish()
     }
 }
 
-impl<H: Hasher, P: PublicKey, C: CodingScheme, V: Variant, Dir: Directory<P>>
-    Block<H, P, C, V, Dir>
-{
-    /// Constructs the genesis block (height 0) from initial empty QMDB targets
-    /// and the epoch-0 DKG [`EpochInfo`].
+impl<H: Hasher, P: PublicKey, C: CodingScheme> Block<H, P, C> {
+    /// Constructs the genesis block (height 0) from initial empty QMDB targets.
     #[allow(clippy::too_many_arguments)]
     pub fn genesis(
         leader: P,
-        epoch_info: EpochInfo<V, P, Dir>,
         accounts_root: H::Digest,
         accounts_target: Target<mmr::Family, H::Digest>,
         storage_root: H::Digest,
@@ -309,7 +273,6 @@ impl<H: Hasher, P: PublicKey, C: CodingScheme, V: Variant, Dir: Directory<P>>
                 receipts_root: receipts_root::<H>(&[]),
             },
             transactions: Vec::new(),
-            payload: Some(Payload::EpochInfo(epoch_info)),
             preencoded_txs: None,
         }
     }
@@ -386,9 +349,7 @@ impl<H: Hasher, P: PublicKey, C: CodingScheme, V: Variant, Dir: Directory<P>>
     }
 }
 
-impl<H: Hasher, P: PublicKey, C: CodingScheme, V: Variant, Dir: Directory<P>> Write
-    for Block<H, P, C, V, Dir>
-{
+impl<H: Hasher, P: PublicKey, C: CodingScheme> Write for Block<H, P, C> {
     fn write(&self, buf: &mut impl BufMut) {
         self.header.write(buf);
         if let Some(ref preencoded) = self.preencoded_txs {
@@ -396,75 +357,58 @@ impl<H: Hasher, P: PublicKey, C: CodingScheme, V: Variant, Dir: Directory<P>> Wr
         } else {
             self.transactions.write(buf);
         }
-        self.payload.write(buf);
     }
 }
 
-impl<H: Hasher, P: PublicKey, C: CodingScheme, V: Variant, Dir: Directory<P>> EncodeSize
-    for Block<H, P, C, V, Dir>
-{
+impl<H: Hasher, P: PublicKey, C: CodingScheme> EncodeSize for Block<H, P, C> {
     fn encode_size(&self) -> usize {
         let txs_size = self
             .preencoded_txs
             .as_ref()
             .map_or_else(|| self.transactions.encode_size(), Bytes::len);
-        self.header.encode_size() + txs_size + self.payload.encode_size()
+        self.header.encode_size() + txs_size
     }
 }
 
-impl<H: Hasher, P: PublicKey, C: CodingScheme, V: Variant, Dir: Directory<P>> Read
-    for Block<H, P, C, V, Dir>
-{
+impl<H: Hasher, P: PublicKey, C: CodingScheme> Read for Block<H, P, C> {
     type Cfg = ();
 
     fn read_cfg(buf: &mut impl Buf, _: &Self::Cfg) -> Result<Self, CodecError> {
         let header = Header::read(buf)?;
         let transactions =
             Vec::<SignedTx<P>>::read_cfg(buf, &(RangeCfg::from(0..=MAX_BLOCK_TXS), ()))?;
-        let payload =
-            Option::<Payload<V, P, Dir>>::read_cfg(buf, &(MAX_PARTICIPANTS, MAX_SUPPORTED_MODE))?;
         Ok(Self {
             header,
             transactions,
-            payload,
             preencoded_txs: None,
         })
     }
 }
 
-impl<H: Hasher, P: PublicKey, C: CodingScheme, V: Variant, Dir: Directory<P>> Digestible
-    for Block<H, P, C, V, Dir>
-{
+impl<H: Hasher, P: PublicKey, C: CodingScheme> Digestible for Block<H, P, C> {
     type Digest = H::Digest;
 
     fn digest(&self) -> H::Digest {
         // Header commits to `txs_root`, `receipts_root`, and all 3 QMDB targets;
-        // hashing header + payload avoids re-encoding megabytes of transactions on every digest call.
+        // hashing only the header avoids re-encoding megabytes of transactions on every digest call.
         let header_bytes = self.header.encode();
-        let payload_bytes = self.payload.encode();
-        H::hash(&[header_bytes.as_ref(), payload_bytes.as_ref()])
+        H::hash(&[header_bytes.as_ref()])
     }
 }
 
-impl<H: Hasher, P: PublicKey, C: CodingScheme, V: Variant, Dir: Directory<P>> Heightable
-    for Block<H, P, C, V, Dir>
-{
+impl<H: Hasher, P: PublicKey, C: CodingScheme> Heightable for Block<H, P, C> {
     fn height(&self) -> Height {
         self.header.height
     }
 }
 
-impl<H: Hasher, P: PublicKey, C: CodingScheme, V: Variant, Dir: Directory<P>> ConsensusBlock
-    for Block<H, P, C, V, Dir>
-{
+impl<H: Hasher, P: PublicKey, C: CodingScheme> ConsensusBlock for Block<H, P, C> {
     fn parent(&self) -> H::Digest {
         self.header.parent
     }
 }
 
-impl<H: Hasher, P: PublicKey, C: CodingScheme, V: Variant, Dir: Directory<P>> CertifiableBlock
-    for Block<H, P, C, V, Dir>
-{
+impl<H: Hasher, P: PublicKey, C: CodingScheme> CertifiableBlock for Block<H, P, C> {
     type Context = Context<Commitment<Self, C, H>, P>;
 
     fn context(&self) -> Self::Context {
@@ -472,28 +416,10 @@ impl<H: Hasher, P: PublicKey, C: CodingScheme, V: Variant, Dir: Directory<P>> Ce
     }
 }
 
-impl<H: Hasher, P: PublicKey, C: CodingScheme, V: Variant, Dir: Directory<P>> BoundedBlock
-    for Block<H, P, C, V, Dir>
-{
+impl<H: Hasher, P: PublicKey, C: CodingScheme> BoundedBlock for Block<H, P, C> {
     fn max_encode_size(_: &Self::Cfg) -> usize {
         let body_bound = MAX_BLOCK_BODY_BYTES.max(MAX_TX_ENCODED_SIZE);
-        Header::<H, P, Commitment<Self, C, H>>::max_encode_size()
-            + 5
-            + body_bound
-            + bool::SIZE
-            + Payload::<V, P, Dir>::max_encode_size(MAX_PARTICIPANTS)
-    }
-}
-
-impl<H: Hasher, P: PublicKey, C: CodingScheme, V: Variant, Dir: Directory<P>> ReshareBlock
-    for Block<H, P, C, V, Dir>
-{
-    type Variant = V;
-    type PublicKey = P;
-    type Directory = Dir;
-
-    fn payload(&self) -> Option<Payload<Self::Variant, Self::PublicKey, Self::Directory>> {
-        self.payload.clone()
+        Header::<H, P, Commitment<Self, C, H>>::max_encode_size() + 5 + body_bound
     }
 }
 
@@ -502,36 +428,20 @@ mod tests {
     use super::*;
     use commonware_codec::DecodeExt as _;
     use commonware_coding::ReedSolomon;
-    use commonware_cryptography::{
-        Sha256, Signer as _, bls12381::dkg::feldman_desmedt::deal, ed25519,
-    };
-    use commonware_glue::dkg::types::EpochOutcome;
-    use commonware_utils::{N3f1, TestRng, non_empty_range, ordered::Set};
+    use commonware_cryptography::{Sha256, Signer as _, ed25519};
+    use commonware_utils::non_empty_range;
 
-    type TestBlock = Block<Sha256, ed25519::PublicKey, ReedSolomon<Sha256>, MinSig, Unit>;
+    type TestBlock = Block<Sha256, ed25519::PublicKey, ReedSolomon<Sha256>>;
 
     #[test]
     fn block_genesis_codec_roundtrip() {
         let signers: Vec<_> = (0..4).map(ed25519::PrivateKey::from_seed).collect();
-        let players = Set::from_iter_dedup(signers.iter().map(|s| s.public_key()));
-        let (output, _) =
-            deal::<MinSig, _, N3f1>(TestRng::new(0), crate::types::SHARING_MODE, players.clone())
-                .expect("deal");
-        let epoch_info = EpochInfo {
-            outcome: EpochOutcome::Success,
-            epoch: Epoch::zero(),
-            output,
-            players: players.clone(),
-            next_players: players,
-            directory: Unit,
-        };
         let target = Target {
             root: Sha256::hash(&[b"root"]),
             range: non_empty_range!(mmr::Location::new(0), mmr::Location::new(1)),
         };
         let block = TestBlock::genesis(
             signers[0].public_key(),
-            epoch_info,
             Sha256::hash(&[b"acc"]),
             target.clone(),
             Sha256::hash(&[b"sto"]),
@@ -552,25 +462,12 @@ mod tests {
         use alloy_primitives::{Address, Bytes as AlloyBytes, U256};
 
         let signers: Vec<_> = (0..4).map(ed25519::PrivateKey::from_seed).collect();
-        let players = Set::from_iter_dedup(signers.iter().map(|s| s.public_key()));
-        let (output, _) =
-            deal::<MinSig, _, N3f1>(TestRng::new(0), crate::types::SHARING_MODE, players.clone())
-                .expect("deal");
-        let epoch_info = EpochInfo {
-            outcome: EpochOutcome::Success,
-            epoch: Epoch::zero(),
-            output,
-            players: players.clone(),
-            next_players: players,
-            directory: Unit,
-        };
         let target = Target {
             root: Sha256::hash(&[b"root"]),
             range: non_empty_range!(mmr::Location::new(0), mmr::Location::new(1)),
         };
         let mut block = TestBlock::genesis(
             signers[0].public_key(),
-            epoch_info,
             Sha256::hash(&[b"acc"]),
             target.clone(),
             Sha256::hash(&[b"sto"]),

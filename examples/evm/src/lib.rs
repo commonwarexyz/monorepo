@@ -7,9 +7,9 @@
 //!                             |
 //!                             v
 //!  +-----------------------------------------------------------------------------+
-//!  |  Erasure-Coded Simplex (Reed-Solomon + Stable Leaders) + Threshold DKG      |
-//!  |  - BLS12-381 threshold signatures & continuous epoch resharing (glue::dkg)  |
-//!  |  - On-chain Validator Set Precompile (0x...0100) drives next committee      |
+//!  |  Erasure-Coded Simplex (Reed-Solomon + Stable Leaders) + Falcon-512         |
+//!  |  - Post-quantum Falcon-512 attributable signatures (no DKG resharing)       |
+//!  |  - On-chain Validator Set Precompile (0x...0200) drives fixed-epoch set     |
 //!  +-----------------------------------------------------------------------------+
 //!                             |  glue::stateful::Application
 //!                             v
