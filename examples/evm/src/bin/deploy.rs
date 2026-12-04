@@ -171,8 +171,8 @@ fn main() -> anyhow::Result<()> {
                     println!("Generated local bundle in {}", bundle.output_dir.display());
                     println!("  Admin address:        {}", bundle.admin_address);
                     println!(
-                        "  Threshold public key: {}",
-                        bundle.threshold_public_key_hex
+                        "  Consensus scheme:     Falcon-512 ({} validators)",
+                        bundle.validator_count
                     );
                     println!("  Config files:         {}", bundle.config_files.len());
                     if let Some(cmd) = bundle.mprocs_command {
@@ -221,8 +221,8 @@ fn main() -> anyhow::Result<()> {
                     println!("  Deployment tag:       {tag}");
                     println!("  Admin address:        {}", bundle.admin_address);
                     println!(
-                        "  Threshold public key: {}",
-                        bundle.threshold_public_key_hex
+                        "  Consensus scheme:     Falcon-512 ({} validators)",
+                        bundle.validator_count
                     );
                     if let Some(cfg) = bundle.deployer_config_path {
                         println!("  Deployer config:      {}", cfg.display());

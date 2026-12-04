@@ -15,38 +15,44 @@
 //! Each EC2 instance launches `/home/ubuntu/binary --hosts=/home/ubuntu/hosts.yaml --config=/home/ubuntu/config.conf`
 //! and exposes Prometheus metrics on `:9090/metrics`.
 
-use crate::types::{
-    DEFAULT_BLOCK_GAS_LIMIT, DEFAULT_BLOCKS_PER_EPOCH, DEFAULT_CHAIN_ID, DEFAULT_TERM_LENGTH,
-    SHARING_MODE, derive_address,
-};
-use alloy_primitives::Address;
-use commonware_codec::{Copying, Decode as _, DecodeExt as _, Encode as _};
-use commonware_cryptography::{
-    Sha256, Signer as _,
-    bls12381::{
-        dkg::feldman_desmedt::deal,
-        primitives::{group::Share, variant::MinSig},
+use crate::{
+    consensus::Committee,
+    types::{
+        DEFAULT_BLOCK_GAS_LIMIT, DEFAULT_BLOCKS_PER_EPOCH, DEFAULT_CHAIN_ID, DEFAULT_TERM_LENGTH,
+        derive_address,
     },
 };
+use alloy_primitives::Address;
+use commonware_codec::{Copying, DecodeExt as _, Encode as _};
+use commonware_cryptography::{
+    Sha256, Signer as _,
+    falcon::{self, Falcon512},
+};
 use commonware_cryptography_curve25519::signing as curve25519;
-
-fn signing_key_from_seed(seed: u64) -> curve25519::SigningKey {
-    let mut bytes = [0u8; 32];
-    bytes[..8].copy_from_slice(&seed.to_le_bytes());
-    curve25519::SigningKey::decode(Copying(bytes.as_slice())).expect("32-byte ed25519 seed")
-}
 use commonware_deployer::aws::{
     BandwidthWeighting, Config as DeployerConfig, Hosts, InstanceConfig, METRICS_PORT,
     MonitoringConfig, PortConfig,
 };
-use commonware_glue::dkg::types::{EpochInfo, EpochOutcome};
-use commonware_utils::{N3f1, TestRng, ordered::Set, sequence::Unit};
+use commonware_utils::ordered::BiMap;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
 };
+
+fn signing_key_from_seed(seed: u64) -> curve25519::SigningKey {
+    let mut bytes = [0u8; 32];
+    bytes[..8].copy_from_slice(&seed.to_le_bytes());
+    curve25519::SigningKey::decode(Copying(bytes.as_slice())).expect("32-byte ed25519 seed")
+}
+
+fn falcon_key_from_seed(seed: u64) -> falcon::PrivateKey<Falcon512> {
+    let mut bytes = [0u8; 32];
+    bytes[..8].copy_from_slice(&seed.to_le_bytes());
+    falcon::PrivateKey::<Falcon512>::decode(Copying(bytes.as_slice()))
+        .expect("32-byte falcon-512 seed")
+}
 
 /// Embedded default Grafana dashboard provisioned on the `commonware-deployer`
 /// monitoring instance.
@@ -62,22 +68,25 @@ pub const DEFAULT_EXOWARE_PORT: u16 = 8090;
 pub const DEFAULT_RPC_PORT: u16 = 8545;
 
 /// Identity entry shared across all nodes in a cluster so P2P discovery agrees
-/// on the exact primary and secondary peer sets.
+/// on the exact primary and secondary peer sets and genesis Falcon-512 committee.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerKey {
     pub name: String,
     pub public_key_hex: String,
+    /// Hex-encoded 897-byte Falcon-512 consensus public key (present for validators).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub falcon_public_key_hex: Option<String>,
 }
 
 /// Role-specific runtime parameters for a single deployed `commonware-evm` instance.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DeploymentRole {
-    /// Primary voting validator running erasure-coded Simplex + DKG + closed mempool.
+    /// Primary voting validator running erasure-coded Falcon-512 Simplex + closed mempool.
     Validator {
         private_key_hex: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        epoch0_share_hex: Option<String>,
+        /// Hex-encoded 32-byte Falcon-512 private key seed used for Simplex consensus.
+        falcon_private_key_hex: String,
         p2p_port: u16,
         /// Optional private local HTTP mempool ingress port (never gossiped).
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -152,7 +161,7 @@ pub struct NodeConfig {
     pub name: String,
     /// EVM chain ID.
     pub chain_id: u64,
-    /// Blocks per consensus epoch.
+    /// Blocks per fixed consensus epoch.
     pub blocks_per_epoch: u64,
     /// Stable-leader term length in Simplex views.
     #[serde(default = "default_leader_term_views")]
@@ -162,14 +171,12 @@ pub struct NodeConfig {
     pub block_gas_limit: u64,
     /// Genesis Validator Set precompile administrator address.
     pub admin_address: Address,
-    /// Hex-encoded genesis `EpochInfo<MinSig, ed25519::PublicKey, Unit>`.
-    pub epoch0_info_hex: String,
     /// Primary consensus validators (identical across every node).
     pub validators: Vec<PeerKey>,
     /// Non-voting secondary nodes (identical across every node).
     #[serde(default)]
     pub secondaries: Vec<PeerKey>,
-    /// Directory for QMDB, Marshal archives, DKG secrets, or Exoware data.
+    /// Directory for QMDB, Marshal archives, epoch metadata, or Exoware data.
     pub storage_dir: PathBuf,
     /// Port serving Prometheus `/metrics` (`9090` in `commonware-deployer` remote mode).
     pub metrics_port: u16,
@@ -199,24 +206,30 @@ impl NodeConfig {
         Ok(())
     }
 
-    /// Decodes the embedded genesis `EpochInfo`.
-    pub fn decode_epoch0_info(
-        &self,
-    ) -> anyhow::Result<EpochInfo<MinSig, curve25519::VerifyingKey, Unit>> {
-        let raw = commonware_formatting::from_hex(&self.epoch0_info_hex)
-            .ok_or_else(|| anyhow::anyhow!("invalid epoch0_info_hex"))?;
-        Ok(EpochInfo::decode_cfg(
-            Copying(raw.as_slice()),
-            &(
-                crate::types::MAX_PARTICIPANTS,
-                crate::types::MAX_SUPPORTED_MODE,
-            ),
-        )?)
-    }
-
-    /// Decodes all primary validator public keys.
+    /// Decodes all primary validator identity public keys.
     pub fn validator_pubkeys(&self) -> anyhow::Result<Vec<(String, curve25519::VerifyingKey)>> {
         decode_peer_keys(&self.validators)
+    }
+
+    /// Decodes the genesis Falcon-512 validator committee mapping identity keys to
+    /// Falcon-512 consensus public keys.
+    pub fn validator_committee(&self) -> anyhow::Result<Committee<curve25519::VerifyingKey>> {
+        let mut pairs = Vec::with_capacity(self.validators.len());
+        for p in &self.validators {
+            let raw_id = commonware_formatting::from_hex(&p.public_key_hex)
+                .ok_or_else(|| anyhow::anyhow!("invalid hex pubkey for {}", p.name))?;
+            let id_pk = curve25519::VerifyingKey::decode(Copying(raw_id.as_slice()))?;
+            let falcon_hex = p
+                .falcon_public_key_hex
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("missing falcon_public_key_hex for {}", p.name))?;
+            let raw_falcon = commonware_formatting::from_hex(falcon_hex)
+                .ok_or_else(|| anyhow::anyhow!("invalid falcon_public_key_hex for {}", p.name))?;
+            let falcon_pk = falcon::PublicKey::<Falcon512>::decode(Copying(raw_falcon.as_slice()))?;
+            pairs.push((id_pk, falcon_pk));
+        }
+        BiMap::try_from(pairs)
+            .map_err(|_| anyhow::anyhow!("duplicate identity or Falcon-512 key in validators"))
     }
 
     /// Decodes all secondary peer public keys.
@@ -260,9 +273,15 @@ impl PeersFile {
 
 /// Returns the name of the validator elected for epoch 0, term 1 (`view = 1..=term_length`).
 ///
-/// `RoundRobin` orders participants by public key (`OrderedSet`) and selects
+/// `RoundRobin` orders participants by identity public key (`OrderedSet`) and selects
 /// `(epoch + term_index) % n = 1 % n` for view 1.
-fn initial_term_leader_name(validator_keys: &[(String, curve25519::SigningKey, Share)]) -> String {
+fn initial_term_leader_name(
+    validator_keys: &[(
+        String,
+        curve25519::SigningKey,
+        falcon::PrivateKey<Falcon512>,
+    )],
+) -> String {
     let mut ordered: Vec<_> = validator_keys
         .iter()
         .map(|(name, sk, _)| (sk.public_key(), name.clone()))
@@ -380,7 +399,7 @@ pub struct GeneratedBundle {
     pub output_dir: PathBuf,
     pub admin_address: Address,
     pub admin_private_key_hex: String,
-    pub threshold_public_key_hex: String,
+    pub validator_count: usize,
     pub config_files: Vec<PathBuf>,
     pub mprocs_command: Option<String>,
     pub deployer_config_path: Option<PathBuf>,
@@ -389,9 +408,11 @@ pub struct GeneratedBundle {
 struct GeneratedKeys {
     admin_address: Address,
     admin_private_key_hex: String,
-    epoch0_info_hex: String,
-    threshold_public_key_hex: String,
-    validator_keys: Vec<(String, curve25519::SigningKey, Share)>,
+    validator_keys: Vec<(
+        String,
+        curve25519::SigningKey,
+        falcon::PrivateKey<Falcon512>,
+    )>,
     indexer_key: Option<(String, curve25519::SigningKey)>,
     validators_pub: Vec<PeerKey>,
     secondaries_pub: Vec<PeerKey>,
@@ -400,30 +421,8 @@ struct GeneratedKeys {
 fn generate_cluster_keys(spec: &ClusterSpec) -> anyhow::Result<GeneratedKeys> {
     anyhow::ensure!(
         spec.validators >= 4,
-        "at least 4 validators are required for BFT threshold DKG"
+        "at least 4 validators are required for BFT consensus"
     );
-    let mut signers = Vec::with_capacity(spec.validators);
-    let mut pks = Vec::with_capacity(spec.validators);
-    for i in 0..spec.validators {
-        let sk = signing_key_from_seed(spec.seed.wrapping_add(i as u64 + 1));
-        pks.push(sk.public_key());
-        signers.push(sk);
-    }
-    let pk_set = Set::from_iter_dedup(pks);
-    let mut rng = TestRng::new(spec.seed.wrapping_add(1000));
-    let (output, shares) = deal::<MinSig, _, N3f1>(&mut rng, SHARING_MODE, pk_set.clone())
-        .map_err(|e| anyhow::anyhow!("initial threshold deal failed: {e:?}"))?;
-
-    let epoch0_info = EpochInfo {
-        outcome: EpochOutcome::Success,
-        epoch: commonware_consensus::types::Epoch::zero(),
-        output: output.clone(),
-        players: pk_set.clone(),
-        next_players: pk_set,
-        directory: Unit,
-    };
-    let epoch0_info_hex = commonware_formatting::hex(&epoch0_info.encode());
-    let threshold_public_key_hex = commonware_formatting::hex(&output.public().public().encode());
 
     let admin_sk = signing_key_from_seed(spec.seed.wrapping_add(99_999));
     let admin_address = derive_address::<Sha256, _>(&admin_sk.public_key());
@@ -431,18 +430,18 @@ fn generate_cluster_keys(spec: &ClusterSpec) -> anyhow::Result<GeneratedKeys> {
 
     let mut validator_keys = Vec::with_capacity(spec.validators);
     let mut validators_pub = Vec::with_capacity(spec.validators);
-    for (i, sk) in signers.into_iter().enumerate() {
+    for i in 0..spec.validators {
         let name = format!("validator-{i}");
+        let sk = signing_key_from_seed(spec.seed.wrapping_add(i as u64 + 1));
+        let fsk = falcon_key_from_seed(spec.seed.wrapping_add(10_000 + i as u64 + 1));
         let pk = sk.public_key();
-        let share = shares
-            .get_value(&pk)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("missing threshold share for {name}"))?;
+        let fpk = fsk.public_key();
         validators_pub.push(PeerKey {
             name: name.clone(),
             public_key_hex: commonware_formatting::hex(&pk.encode()),
+            falcon_public_key_hex: Some(commonware_formatting::hex(&fpk.encode())),
         });
-        validator_keys.push((name, sk, share));
+        validator_keys.push((name, sk, fsk));
     }
 
     let mut secondaries_pub = Vec::new();
@@ -452,6 +451,7 @@ fn generate_cluster_keys(spec: &ClusterSpec) -> anyhow::Result<GeneratedKeys> {
         secondaries_pub.push(PeerKey {
             name: name.clone(),
             public_key_hex: commonware_formatting::hex(&idx_sk.public_key().encode()),
+            falcon_public_key_hex: None,
         });
         Some((name, idx_sk))
     } else {
@@ -461,8 +461,6 @@ fn generate_cluster_keys(spec: &ClusterSpec) -> anyhow::Result<GeneratedKeys> {
     Ok(GeneratedKeys {
         admin_address,
         admin_private_key_hex,
-        epoch0_info_hex,
-        threshold_public_key_hex,
         validator_keys,
         indexer_key,
         validators_pub,
@@ -471,8 +469,7 @@ fn generate_cluster_keys(spec: &ClusterSpec) -> anyhow::Result<GeneratedKeys> {
 }
 
 /// Generates a complete local cluster bundle (`validator-*.yaml`, `secondary-0.yaml`,
-/// `exoware.yaml`, `rpc.yaml`, `peers.yaml`, `threshold-public-key.hex`) and an
-/// `mprocs` launch command.
+/// `exoware.yaml`, `rpc.yaml`, `peers.yaml`) and an `mprocs` launch command.
 pub fn generate_local_bundle(
     spec: &ClusterSpec,
     local: &LocalSpec,
@@ -534,7 +531,6 @@ pub fn generate_local_bundle(
             leader_term_views: spec.leader_term_views,
             block_gas_limit: spec.block_gas_limit,
             admin_address: keys.admin_address,
-            epoch0_info_hex: keys.epoch0_info_hex.clone(),
             validators: keys.validators_pub.clone(),
             secondaries: keys.secondaries_pub.clone(),
             storage_dir: spec.output_dir.join("data-exoware"),
@@ -558,7 +554,7 @@ pub fn generate_local_bundle(
         config_files.push(path);
     }
 
-    for (i, (name, sk, share)) in keys.validator_keys.iter().enumerate() {
+    for (i, (name, sk, fsk)) in keys.validator_keys.iter().enumerate() {
         let p2p_port = local.base_p2p_port + i as u16;
         let http_port = local.base_http_port + i as u16;
         let metrics_port = local.base_metrics_port + i as u16;
@@ -574,7 +570,6 @@ pub fn generate_local_bundle(
             leader_term_views: spec.leader_term_views,
             block_gas_limit: spec.block_gas_limit,
             admin_address: keys.admin_address,
-            epoch0_info_hex: keys.epoch0_info_hex.clone(),
             validators: keys.validators_pub.clone(),
             secondaries: keys.secondaries_pub.clone(),
             storage_dir: spec.output_dir.join(format!("data-{name}")),
@@ -585,7 +580,7 @@ pub fn generate_local_bundle(
             log_json: false,
             role: DeploymentRole::Validator {
                 private_key_hex: commonware_formatting::hex(&sk.encode()),
-                epoch0_share_hex: Some(commonware_formatting::hex(&share.encode())),
+                falcon_private_key_hex: commonware_formatting::hex(&fsk.encode()),
                 p2p_port,
                 mempool_http_port: Some(http_port),
             },
@@ -615,7 +610,6 @@ pub fn generate_local_bundle(
             leader_term_views: spec.leader_term_views,
             block_gas_limit: spec.block_gas_limit,
             admin_address: keys.admin_address,
-            epoch0_info_hex: keys.epoch0_info_hex.clone(),
             validators: keys.validators_pub.clone(),
             secondaries: keys.secondaries_pub.clone(),
             storage_dir: spec.output_dir.join(format!("data-{name}")),
@@ -653,7 +647,6 @@ pub fn generate_local_bundle(
             leader_term_views: spec.leader_term_views,
             block_gas_limit: spec.block_gas_limit,
             admin_address: keys.admin_address,
-            epoch0_info_hex: keys.epoch0_info_hex.clone(),
             validators: keys.validators_pub.clone(),
             secondaries: keys.secondaries_pub.clone(),
             storage_dir: spec.output_dir.join("data-rpc"),
@@ -685,10 +678,6 @@ pub fn generate_local_bundle(
 
     let peers_path = spec.output_dir.join("peers.yaml");
     peers.save(&peers_path)?;
-    std::fs::write(
-        spec.output_dir.join("threshold-public-key.hex"),
-        format!("{}\n", keys.threshold_public_key_hex),
-    )?;
     let admin_key_path = spec.output_dir.join("admin-key.txt");
     std::fs::write(
         &admin_key_path,
@@ -707,7 +696,7 @@ pub fn generate_local_bundle(
         output_dir: spec.output_dir.clone(),
         admin_address: keys.admin_address,
         admin_private_key_hex: keys.admin_private_key_hex,
-        threshold_public_key_hex: keys.threshold_public_key_hex,
+        validator_count: spec.validators,
         config_files,
         mprocs_command: Some(format!("mprocs {}", mprocs_entries.join(" "))),
         deployer_config_path: None,
@@ -715,7 +704,7 @@ pub fn generate_local_bundle(
 }
 
 /// Generates a remote AWS `commonware-deployer` bundle (`config.yaml`, per-instance
-/// configs, `dashboard.json`, and `threshold-public-key.hex`).
+/// configs, and `dashboard.json`).
 pub fn generate_remote_bundle(
     spec: &ClusterSpec,
     remote: &RemoteSpec,
@@ -750,7 +739,7 @@ pub fn generate_remote_bundle(
         profiling: remote.profiling,
     };
 
-    for (i, (name, sk, share)) in keys.validator_keys.iter().enumerate() {
+    for (i, (name, sk, fsk)) in keys.validator_keys.iter().enumerate() {
         let region = remote.regions[i % remote.regions.len()].clone();
         let cfg_filename = format!("{name}.yaml");
         let cfg = NodeConfig {
@@ -760,7 +749,6 @@ pub fn generate_remote_bundle(
             leader_term_views: spec.leader_term_views,
             block_gas_limit: spec.block_gas_limit,
             admin_address: keys.admin_address,
-            epoch0_info_hex: keys.epoch0_info_hex.clone(),
             validators: keys.validators_pub.clone(),
             secondaries: keys.secondaries_pub.clone(),
             storage_dir: data_root.join(name),
@@ -771,7 +759,7 @@ pub fn generate_remote_bundle(
             log_json: true,
             role: DeploymentRole::Validator {
                 private_key_hex: commonware_formatting::hex(&sk.encode()),
-                epoch0_share_hex: Some(commonware_formatting::hex(&share.encode())),
+                falcon_private_key_hex: commonware_formatting::hex(&fsk.encode()),
                 p2p_port: DEFAULT_REMOTE_P2P_PORT,
                 mempool_http_port: Some(DEFAULT_REMOTE_MEMPOOL_PORT),
             },
@@ -792,7 +780,6 @@ pub fn generate_remote_bundle(
             leader_term_views: spec.leader_term_views,
             block_gas_limit: spec.block_gas_limit,
             admin_address: keys.admin_address,
-            epoch0_info_hex: keys.epoch0_info_hex.clone(),
             validators: keys.validators_pub.clone(),
             secondaries: keys.secondaries_pub.clone(),
             storage_dir: data_root.join(name),
@@ -827,7 +814,6 @@ pub fn generate_remote_bundle(
             leader_term_views: spec.leader_term_views,
             block_gas_limit: spec.block_gas_limit,
             admin_address: keys.admin_address,
-            epoch0_info_hex: keys.epoch0_info_hex.clone(),
             validators: keys.validators_pub.clone(),
             secondaries: keys.secondaries_pub.clone(),
             storage_dir: data_root.join("exoware"),
@@ -858,7 +844,6 @@ pub fn generate_remote_bundle(
             leader_term_views: spec.leader_term_views,
             block_gas_limit: spec.block_gas_limit,
             admin_address: keys.admin_address,
-            epoch0_info_hex: keys.epoch0_info_hex.clone(),
             validators: keys.validators_pub.clone(),
             secondaries: keys.secondaries_pub.clone(),
             storage_dir: data_root.join("rpc"),
@@ -938,10 +923,6 @@ pub fn generate_remote_bundle(
 
     let deployer_config_path = spec.output_dir.join("config.yaml");
     std::fs::write(&deployer_config_path, serde_yaml::to_string(&deployer_cfg)?)?;
-    std::fs::write(
-        spec.output_dir.join("threshold-public-key.hex"),
-        format!("{}\n", keys.threshold_public_key_hex),
-    )?;
     let admin_key_path = spec.output_dir.join("admin-key.txt");
     std::fs::write(
         &admin_key_path,
@@ -960,7 +941,7 @@ pub fn generate_remote_bundle(
         output_dir: spec.output_dir.clone(),
         admin_address: keys.admin_address,
         admin_private_key_hex: keys.admin_private_key_hex,
-        threshold_public_key_hex: keys.threshold_public_key_hex,
+        validator_count: spec.validators,
         config_files,
         mprocs_command: None,
         deployer_config_path: Some(deployer_config_path),
@@ -985,7 +966,7 @@ mod tests {
         let v0 = NodeConfig::load(&tmp_local.path().join("validator-0.yaml")).expect("load v0");
         assert_eq!(v0.validators.len(), 4);
         assert_eq!(v0.secondaries.len(), 1);
-        assert!(v0.decode_epoch0_info().is_ok());
+        assert_eq!(v0.validator_committee().expect("falcon committee").len(), 4);
         let peers = PeersFile::load(&tmp_local.path().join("peers.yaml")).expect("load peers");
         assert_eq!(peers.p2p.len(), 5);
 

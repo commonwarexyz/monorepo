@@ -5,8 +5,8 @@
 //!  +------------------------------------+      +------------------------------------+
 //!  | Private HTTP POST /tx (local only) |      | (No mempool ingress, no tx gossip) |
 //!  |   -> Closed Mempool                |      |                                    |
-//!  | DynamicRegistrar::new (Signer)     |      | DynamicRegistrar::verifier_only    |
-//!  | Erasure-Coded Simplex + DKG        | <==> | P2P Shard Reconstruction + Verify  |
+//!  | Falcon-512 Signer Scheme           |      | Falcon-512 Verifier-Only Scheme    |
+//!  | Erasure-Coded Simplex (Fixed Epoch)| <==> | P2P Shard Reconstruction + Verify  |
 //!  | 3-QMDB Stateful + Pre-Warming      |      | 3-QMDB Stateful + Pre-Warming      |
 //!  +------------------------------------+      +-----------------+------------------+
 //!                                                                | FinalizedBlockEvent
@@ -19,17 +19,16 @@
 
 use crate::{
     consensus::{
-        DynamicProvider, DynamicRegistrar, EvmApplication, EvmThresholdScheme,
-        FinalizedHeightTracker, GenesisState, OnChainParticipantsProvider,
-        application::IndexerDelivery, build_threshold_scheme, stable_leader_elector,
+        DynamicProvider, EpochCommitteeStore, EvmApplication, EvmConsensusScheme,
+        FinalizedHeightTracker, GenesisState, OnChainCommitteeProvider,
+        application::IndexerDelivery, build_falcon_scheme, orchestrator, stable_leader_elector,
     },
     indexer::ExowarePublisher,
     mempool::{Mempool, MempoolConfig, MempoolError, validate::validate_txs_batch_cached},
     state::{EvmDatabases, EvmDbConfigs, db_configs},
     types::{
-        Block, CONSENSUS_NAMESPACE, DEFAULT_BLOCKS_PER_EPOCH, DEFAULT_OPTIMISTIC_VIEWS,
-        DEFAULT_STALL_TIMEOUT, Header, MAX_BLOCK_TXS, MAX_PARTICIPANTS, SignedTx, derive_address,
-        receipts_root, txs_root,
+        Block, DEFAULT_BLOCKS_PER_EPOCH, DEFAULT_OPTIMISTIC_VIEWS, DEFAULT_STALL_TIMEOUT, Header,
+        MAX_BLOCK_TXS, MAX_PARTICIPANTS, SignedTx, derive_address, receipts_root, txs_root,
     },
 };
 use alloy_primitives::{Address, B256, Bytes, U256};
@@ -55,6 +54,7 @@ use commonware_consensus::{
         resolver::p2p as marshal_resolver,
     },
     simplex::{
+        self,
         config::{ForwardPolicy, SkipBudget, SkipPolicy},
         types::Context,
     },
@@ -62,38 +62,17 @@ use commonware_consensus::{
 };
 use commonware_cryptography::{
     BatchVerifier, Digest as _, Digested, Digestible as _, Hasher, PublicKey, Sha256, Signer,
-    bls12381::{
-        dkg::feldman_desmedt::{DealerPrivMsg, DealerPubMsg, Reveal, deal},
-        primitives::{
-            group::Share,
-            sharing::{Mode as SharingMode, ModeVersion},
-            variant::{MinSig, Variant},
-        },
-    },
-    transcript::Summary,
+    falcon::{self, Falcon512},
 };
 use commonware_cryptography_curve25519::signing as curve25519;
-
-fn signing_key_from_seed(seed: u64) -> curve25519::SigningKey {
-    let mut bytes = [0u8; 32];
-    bytes[..8].copy_from_slice(&seed.to_le_bytes());
-    curve25519::SigningKey::decode(Copying(bytes.as_slice())).expect("32-byte ed25519 seed")
-}
-use commonware_glue::{
-    dkg::{
-        SecretStore,
-        fence::Fence,
-        network::{Directory, Manager as DkgManager},
-        orchestrator, probe as dkg_probe, reshare,
-        state_sync::{Config as DkgStateSyncConfig, Plan as DkgStateSyncPlan},
-        types::{EpochInfo, EpochOutcome, Payload, SchemeInfo},
-    },
-    stateful::{
-        Config as StatefulConfig, Stateful as StatefulActor, SyncPlan,
-        db::{SyncEngineConfig, p2p as qmdb_resolver},
-    },
+use commonware_glue::stateful::{
+    Config as StatefulConfig, Stateful as StatefulActor, SyncPlan,
+    db::{SyncEngineConfig, p2p as qmdb_resolver},
 };
-use commonware_p2p::{Blocker, Provider as PeerProvider, Receiver, Sender, utils::mux::Muxer};
+use commonware_p2p::{
+    Blocker, Manager as P2pManager, Provider as PeerProvider, Receiver, Sender, TrackedPeers,
+    utils::mux::Muxer,
+};
 use commonware_parallel::Strategy;
 use commonware_runtime::{
     Clock, Handle, Metrics, Network as RuntimeNetwork, Quota, Spawner, Storage,
@@ -101,10 +80,9 @@ use commonware_runtime::{
 };
 use commonware_storage::archive::prunable;
 use commonware_utils::{
-    N3f1, NZDuration, NZU16, NZU32, NZU64, NZUsize, TestRng,
+    NZDuration, NZU16, NZU32, NZU64, NZUsize, TestRng,
     channel::mpsc,
-    ordered::{Map, Set},
-    sequence::Unit,
+    ordered::{BiMap, Set},
 };
 use rand_chacha::ChaCha20Rng;
 use rand_core::{CryptoRng, SeedableRng as _};
@@ -118,6 +96,19 @@ use std::{
 };
 use tracing::{info, info_span};
 
+fn signing_key_from_seed(seed: u64) -> curve25519::SigningKey {
+    let mut bytes = [0u8; 32];
+    bytes[..8].copy_from_slice(&seed.to_le_bytes());
+    curve25519::SigningKey::decode(Copying(bytes.as_slice())).expect("32-byte ed25519 seed")
+}
+
+fn falcon_key_from_seed(seed: u64) -> falcon::PrivateKey<Falcon512> {
+    let mut bytes = [0u8; 32];
+    bytes[..8].copy_from_slice(&seed.to_le_bytes());
+    falcon::PrivateKey::<Falcon512>::decode(Copying(bytes.as_slice()))
+        .expect("32-byte falcon-512 seed")
+}
+
 /// P2P channel IDs shared by validators and secondary indexers.
 /// Note: there is intentionally NO transaction gossip channel.
 pub const VOTE_CHANNEL: u64 = 0;
@@ -126,8 +117,6 @@ pub const RESOLVER_CHANNEL: u64 = 2;
 pub const BACKFILL_CHANNEL: u64 = 3;
 pub const SHARDS_CHANNEL: u64 = 4;
 pub const QMDB_CHANNEL: u64 = 5;
-pub const DKG_CHANNEL: u64 = 6;
-pub const DKG_PROBE_CHANNEL: u64 = 7;
 
 /// Smallest valid coding configuration used to commit to the genesis block.
 pub const GENESIS_CODING_CONFIG: CodingConfig = CodingConfig {
@@ -138,7 +127,7 @@ pub const GENESIS_CODING_CONFIG: CodingConfig = CodingConfig {
 /// Role played by a node in the network.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NodeRole {
-    /// Primary voting validator running erasure-coded Simplex + DKG + closed mempool.
+    /// Primary voting validator running erasure-coded Falcon-512 Simplex + closed mempool.
     Validator,
     /// Non-voting secondary observer that verifies finalized blocks and publishes
     /// them atomically to Exoware Store (Constantinople pattern).
@@ -146,28 +135,24 @@ pub enum NodeRole {
 }
 
 /// Constructs the canonical genesis [`Block`] (height 0, empty QMDB sync targets).
-pub fn build_genesis_block<E, H, P, S, V, Dir>(
+pub fn build_genesis_block<E, H, P, S>(
     leader: P,
     genesis_state: &GenesisState<P>,
-    epoch_info: EpochInfo<V, P, Dir>,
-) -> Block<H, P, ReedSolomon<H>, V, Dir>
+) -> Block<H, P, ReedSolomon<H>>
 where
     E: commonware_storage::Context + Spawner,
     H: Hasher,
     P: PublicKey,
     S: Strategy,
-    V: Variant,
-    Dir: Directory<P>,
 {
     let (accounts_target, storage_target, code_target) =
         <EvmDatabases<E, H, S> as commonware_glue::stateful::db::DatabaseSet<E>>::initial_sync_targets();
-    let empty_commitment =
-        Commitment::<Block<H, P, ReedSolomon<H>, V, Dir>, ReedSolomon<H>, H>::from((
-            H::Digest::EMPTY,
-            H::Digest::EMPTY,
-            H::Digest::EMPTY,
-            GENESIS_CODING_CONFIG,
-        ));
+    let empty_commitment = Commitment::<Block<H, P, ReedSolomon<H>>, ReedSolomon<H>, H>::from((
+        H::Digest::EMPTY,
+        H::Digest::EMPTY,
+        H::Digest::EMPTY,
+        GENESIS_CODING_CONFIG,
+    ));
     Block {
         header: Header {
             context: Context {
@@ -190,24 +175,18 @@ where
             receipts_root: receipts_root::<H>(&[]),
         },
         transactions: Vec::new(),
-        payload: Some(Payload::EpochInfo(epoch_info)),
         preencoded_txs: None,
     }
 }
 
 /// Coded block alias used by the Reed-Solomon Marshal stack.
-pub type CodedEvmBlock<H, P, V = MinSig, Dir = Unit> =
-    CodedBlock<Block<H, P, ReedSolomon<H>, V, Dir>, ReedSolomon<H>, H>;
+pub type CodedEvmBlock<H, P> = CodedBlock<Block<H, P, ReedSolomon<H>>, ReedSolomon<H>, H>;
 
 /// Wraps the genesis [`Block`] into a precomputed [`CodedBlock`] for coding Marshal.
-pub fn genesis_coded_block<H, P, V, Dir>(
-    genesis: Block<H, P, ReedSolomon<H>, V, Dir>,
-) -> Arc<CodedEvmBlock<H, P, V, Dir>>
+pub fn genesis_coded_block<H, P>(genesis: Block<H, P, ReedSolomon<H>>) -> Arc<CodedEvmBlock<H, P>>
 where
     H: Hasher,
     P: PublicKey,
-    V: Variant,
-    Dir: Directory<P>,
 {
     let digest = genesis.digest();
     let commitment = Commitment::from((
@@ -220,147 +199,6 @@ where
         Digested::precomputed(genesis, digest),
         commitment,
     ))
-}
-
-/// Durable [`SecretStore`] backed by `commonware_storage::metadata::Metadata`
-/// over [`commonware_runtime::Storage`].
-///
-/// Every write is durably synced through Commonware's atomic ping-pong metadata
-/// blobs (no raw `std::fs` workarounds), so it works identically in production
-/// (`tokio`) and deterministic crash-recovery simulations.
-pub struct StorageSecretStore<E: Storage + Metrics + Clock> {
-    meta: Option<
-        commonware_storage::metadata::Metadata<
-            E,
-            commonware_utils::sequence::FixedBytes<41>,
-            Vec<u8>,
-        >,
-    >,
-}
-
-impl<E: Storage + Metrics + Clock> StorageSecretStore<E> {
-    const KIND_SHARE: u8 = 0;
-    const KIND_SEED: u8 = 1;
-    const KIND_DEALING: u8 = 2;
-    const MAX_SECRET_VALUE_LEN: usize = 64 * 1024;
-
-    /// Opens or creates the durable DKG secret store in `partition`.
-    pub async fn init(context: E, partition: impl Into<String>) -> Self {
-        let meta = commonware_storage::metadata::Metadata::init(
-            context,
-            commonware_storage::metadata::Config {
-                partition: partition.into(),
-                codec_config: ((..=Self::MAX_SECRET_VALUE_LEN).into(), ()),
-            },
-        )
-        .await
-        .expect("failed to initialize DKG secret store");
-        Self { meta: Some(meta) }
-    }
-
-    fn make_key(
-        kind: u8,
-        epoch: Epoch,
-        tag: [u8; 32],
-    ) -> commonware_utils::sequence::FixedBytes<41> {
-        let mut buf = [0u8; 41];
-        buf[0] = kind;
-        buf[1..9].copy_from_slice(&epoch.get().to_be_bytes());
-        buf[9..41].copy_from_slice(&tag);
-        commonware_utils::sequence::FixedBytes::new(buf)
-    }
-
-    fn dealing_tag<V: Variant, P: PublicKey>(dealer: &P, public: &DealerPubMsg<V>) -> [u8; 32] {
-        let mut h = Sha256::default();
-        h.update(dealer.as_ref());
-        h.update(&public.encode());
-        let digest = h.finalize().1;
-        let mut out = [0u8; 32];
-        out.copy_from_slice(digest.as_ref());
-        out
-    }
-
-    async fn put_bytes(&mut self, key: commonware_utils::sequence::FixedBytes<41>, val: Vec<u8>) {
-        let meta = self.meta.take().expect("secret store poisoned");
-        let meta = meta
-            .put_sync(key, val)
-            .await
-            .expect("failed to durably persist DKG secret");
-        self.meta = Some(meta);
-    }
-
-    fn get_bytes(&self, key: &commonware_utils::sequence::FixedBytes<41>) -> Option<&[u8]> {
-        self.meta
-            .as_ref()
-            .expect("secret store poisoned")
-            .get(key)
-            .map(Vec::as_slice)
-    }
-}
-
-impl<E: Storage + Metrics + Clock> SecretStore for StorageSecretStore<E> {
-    async fn put_share(&mut self, epoch: Epoch, share: Share) {
-        let key = Self::make_key(Self::KIND_SHARE, epoch, [0u8; 32]);
-        self.put_bytes(key, share.encode().to_vec()).await;
-    }
-
-    async fn get_share(&mut self, epoch: Epoch) -> Option<Share> {
-        let key = Self::make_key(Self::KIND_SHARE, epoch, [0u8; 32]);
-        let raw = self.get_bytes(&key)?;
-        Share::decode(Copying(raw)).ok()
-    }
-
-    async fn put_seed(&mut self, epoch: Epoch, seed: Summary) {
-        let key = Self::make_key(Self::KIND_SEED, epoch, [0u8; 32]);
-        self.put_bytes(key, seed.encode().to_vec()).await;
-    }
-
-    async fn get_seed(&mut self, epoch: Epoch) -> Option<Summary> {
-        let key = Self::make_key(Self::KIND_SEED, epoch, [0u8; 32]);
-        let raw = self.get_bytes(&key)?;
-        Summary::decode(Copying(raw)).ok()
-    }
-
-    async fn put_dealing<V: Variant, P: PublicKey>(
-        &mut self,
-        epoch: Epoch,
-        dealer: P,
-        public: &DealerPubMsg<V>,
-        private: DealerPrivMsg,
-    ) {
-        let key = Self::make_key(
-            Self::KIND_DEALING,
-            epoch,
-            Self::dealing_tag(&dealer, public),
-        );
-        self.put_bytes(key, private.encode().to_vec()).await;
-    }
-
-    async fn get_dealing<V: Variant, P: PublicKey>(
-        &mut self,
-        epoch: Epoch,
-        dealer: &P,
-        public: &DealerPubMsg<V>,
-    ) -> Option<DealerPrivMsg> {
-        let key = Self::make_key(Self::KIND_DEALING, epoch, Self::dealing_tag(dealer, public));
-        let raw = self.get_bytes(&key)?;
-        DealerPrivMsg::decode(Copying(raw)).ok()
-    }
-
-    async fn prune(&mut self, min: Epoch) {
-        let mut meta = self.meta.take().expect("secret store poisoned");
-        let min_epoch = min.get();
-        meta.retain(|k, _| {
-            let bytes: &[u8] = k.as_ref();
-            let epoch = u64::from_be_bytes(bytes[1..9].try_into().expect("8 bytes"));
-            epoch >= min_epoch
-        });
-        let meta = meta
-            .sync()
-            .await
-            .expect("failed to sync pruned DKG secret store");
-        self.meta = Some(meta);
-    }
 }
 
 /// Private local HTTP transaction submission body for `POST /tx`.
@@ -577,16 +415,14 @@ pub async fn serve_mempool_ingress_with_rng<
     axum::serve(listener, app).await
 }
 
-/// Portable on-disk devnet cluster specification written by `commonware-evm setup`.
+/// Portable on-disk devnet cluster specification.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DevnetConfig {
     pub chain_id: u64,
     pub blocks_per_epoch: u64,
     pub admin_address: Address,
     pub admin_private_key_hex: String,
-    /// Hex-encoded `EpochInfo<MinSig, ed25519::PublicKey, Unit>`.
-    pub epoch0_info_hex: String,
-    /// Validator records (index, public key hex, private key hex, epoch-0 share hex, p2p port).
+    /// Validator records (index, identity keys, Falcon-512 keys, p2p port).
     pub validators: Vec<DevnetNodeEntry>,
     /// Non-voting secondary indexer identity.
     pub indexer: DevnetNodeEntry,
@@ -599,13 +435,15 @@ pub struct DevnetNodeEntry {
     pub role: NodeRole,
     pub public_key_hex: String,
     pub private_key_hex: String,
-    pub share_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub falcon_public_key_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub falcon_private_key_hex: Option<String>,
     pub p2p_port: u16,
 }
 
 /// Generates a local devnet configuration with `num_validators` voting validators,
-/// 1 non-voting secondary indexer, an initial threshold BLS12-381 keyset via
-/// Feldman-Desmedt dealing, and a funded admin account.
+/// 1 non-voting secondary indexer, Falcon-512 consensus keys, and a funded admin account.
 pub fn generate_devnet_config(
     out_dir: &Path,
     num_validators: usize,
@@ -617,40 +455,24 @@ pub fn generate_devnet_config(
         "need at least 4 validators for BFT (3f+1)"
     );
     std::fs::create_dir_all(out_dir)?;
-    let mut rng = TestRng::new(seed);
 
     let admin_signer = signing_key_from_seed(seed.wrapping_add(999_999));
     let admin_address =
         derive_address::<Sha256, curve25519::VerifyingKey>(&admin_signer.public_key());
 
-    let val_signers: Vec<curve25519::SigningKey> = (0..num_validators)
-        .map(|i| signing_key_from_seed(seed.wrapping_add(i as u64 + 1)))
-        .collect();
-    let val_pks: Set<curve25519::VerifyingKey> =
-        Set::from_iter_dedup(val_signers.iter().map(|s| s.public_key()));
-    let (output, shares): (_, Map<curve25519::VerifyingKey, Share>) =
-        deal::<MinSig, _, N3f1>(&mut rng, SharingMode::NonZeroCounter, val_pks.clone())
-            .expect("trusted devnet deal");
-
-    let epoch0_info: EpochInfo<MinSig, curve25519::VerifyingKey, Unit> = EpochInfo {
-        outcome: EpochOutcome::Success,
-        epoch: Epoch::zero(),
-        output,
-        players: val_pks.clone(),
-        next_players: val_pks,
-        directory: Unit,
-    };
-
     let mut validators = Vec::with_capacity(num_validators);
-    for (i, signer) in val_signers.iter().enumerate() {
+    for i in 0..num_validators {
+        let signer = signing_key_from_seed(seed.wrapping_add(i as u64 + 1));
+        let falcon_signer = falcon_key_from_seed(seed.wrapping_add(10_000 + i as u64 + 1));
         let pk = signer.public_key();
-        let share = shares.get_value(&pk).expect("validator share");
+        let fpk = falcon_signer.public_key();
         validators.push(DevnetNodeEntry {
             index: i,
             role: NodeRole::Validator,
             public_key_hex: commonware_formatting::hex(pk.as_ref()),
             private_key_hex: commonware_formatting::hex(&signer.encode()),
-            share_hex: Some(commonware_formatting::hex(&share.encode())),
+            falcon_public_key_hex: Some(commonware_formatting::hex(&fpk.encode())),
+            falcon_private_key_hex: Some(commonware_formatting::hex(&falcon_signer.encode())),
             p2p_port: 20_000 + i as u16,
         });
     }
@@ -661,7 +483,8 @@ pub fn generate_devnet_config(
         role: NodeRole::SecondaryIndexer,
         public_key_hex: commonware_formatting::hex(indexer_signer.public_key().as_ref()),
         private_key_hex: commonware_formatting::hex(&indexer_signer.encode()),
-        share_hex: None,
+        falcon_public_key_hex: None,
+        falcon_private_key_hex: None,
         p2p_port: 20_000 + num_validators as u16,
     };
 
@@ -670,7 +493,6 @@ pub fn generate_devnet_config(
         blocks_per_epoch,
         admin_address,
         admin_private_key_hex: commonware_formatting::hex(&admin_signer.encode()),
-        epoch0_info_hex: commonware_formatting::hex(&epoch0_info.encode()),
         validators,
         indexer,
     };
@@ -702,44 +524,36 @@ pub fn archive_config<C>(
 }
 
 /// Parameters for initializing a single node's complete consensus + execution stack.
-pub struct StackParams<C, M, X, SS, S, Dir = Unit>
+pub struct StackParams<C, M, X, S>
 where
     C: Signer,
-    Dir: Directory<C::PublicKey>,
 {
     pub role: NodeRole,
     pub signer: C,
+    pub falcon_signer: Option<falcon::PrivateKey<Falcon512>>,
     pub partition_prefix: String,
     pub blocks_per_epoch: NonZeroU64,
     pub term_length: TermLength,
     pub genesis_state: GenesisState<C::PublicKey>,
-    pub epoch0_info: EpochInfo<MinSig, C::PublicKey, Dir>,
-    pub initial_share: Option<Share>,
-    pub secret_store: SS,
     pub manager: M,
     pub blocker: X,
     pub strategy: S,
     pub page_size: NonZeroU16,
     pub page_cache_size: NonZeroUsize,
     pub mempool: Mempool<Sha256, C::PublicKey>,
-    pub indexer_tx: Option<EvmIndexerSender<C::PublicKey, Dir>>,
-    pub directory_builder: DirectoryBuilder<C::PublicKey, Dir>,
+    pub indexer_tx: Option<EvmIndexerSender<C::PublicKey>>,
     pub leader_timeout: Duration,
     pub certification_timeout: Duration,
     pub empty_block_delay: Duration,
 }
 
 /// Finalized-block channel sender type for the default SHA-256 + Reed-Solomon node stack.
-pub type EvmIndexerSender<P, Dir = Unit> =
-    mpsc::Sender<IndexerDelivery<Sha256, P, ReedSolomon<Sha256>, MinSig, Dir>>;
-
-/// Closure that constructs a consensus `Directory` from an active participant set.
-pub type DirectoryBuilder<P, Dir> = Box<dyn Fn(&Set<P>) -> Dir + Send + Sync>;
+pub type EvmIndexerSender<P> = mpsc::Sender<IndexerDelivery<Sha256, P, ReedSolomon<Sha256>>>;
 
 /// Marshal mailbox type for the default SHA-256 + Reed-Solomon node stack.
-pub type EvmMarshalMailbox<P, Dir = Unit> = commonware_consensus::marshal::core::Mailbox<
-    EvmThresholdScheme<P, MinSig>,
-    Coding<Block<Sha256, P, ReedSolomon<Sha256>, MinSig, Dir>, ReedSolomon<Sha256>, Sha256, P>,
+pub type EvmMarshalMailbox<P> = commonware_consensus::marshal::core::Mailbox<
+    EvmConsensusScheme<P>,
+    Coding<Block<Sha256, P, ReedSolomon<Sha256>>, ReedSolomon<Sha256>, Sha256, P>,
 >;
 
 /// Channel bundle required by [`init_node_stack`].
@@ -750,49 +564,44 @@ pub struct NodeChannels<S: Sender, R: Receiver> {
     pub backfill: (S, R),
     pub shards: (S, R),
     pub qmdb: (S, R),
-    pub dkg: (S, R),
-    pub dkg_probe: (S, R),
 }
 
 /// Running actor handles and inspectable mailboxes returned by [`init_node_stack`].
-pub struct StartedNodeStack<P: PublicKey, Dir: Directory<P> = Unit> {
+pub struct StartedNodeStack<P: PublicKey> {
     pub handles: Vec<Handle<()>>,
-    pub marshal: EvmMarshalMailbox<P, Dir>,
+    pub marshal: EvmMarshalMailbox<P>,
     pub finalized_tracker: FinalizedHeightTracker,
-    pub provider: DynamicProvider<P, MinSig>,
+    pub provider: DynamicProvider<P>,
 }
 
 /// Initializes and wires all Commonware actors for either a Primary Validator
-/// or a Secondary Indexer node over erasure-coded Simplex (with stable leaders),
-/// threshold BLS12-381 DKG resharing, and 3 QMDBs.
+/// or a Secondary Indexer node over erasure-coded Falcon-512 Simplex (with stable
+/// leaders), fixed-epoch on-chain committee rotation, and 3 QMDBs.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 #[commonware_macros::boxed]
-pub async fn init_node_stack<E, C, M, X, SS, S, NS, NR, Rep, Dir>(
+pub async fn init_node_stack<E, C, M, X, S, NS, NR, Rep>(
     context: E,
-    mut params: StackParams<C, M, X, SS, S, Dir>,
+    params: StackParams<C, M, X, S>,
     channels: NodeChannels<NS, NR>,
     extra_reporter: Rep,
-) -> StartedNodeStack<C::PublicKey, Dir>
+) -> StartedNodeStack<C::PublicKey>
 where
     E: Spawner + Metrics + Clock + Storage + RuntimeNetwork + CryptoRng,
     C: Signer,
     C::PublicKey: BatchVerifier,
-    M: DkgManager<PublicKey = C::PublicKey, Directory = Dir>,
+    M: P2pManager<PublicKey = C::PublicKey>,
     X: Blocker<PublicKey = C::PublicKey>,
-    SS: SecretStore,
     S: Strategy,
     NS: Sender<PublicKey = C::PublicKey>,
     NR: Receiver<PublicKey = C::PublicKey>,
-    Dir: Directory<C::PublicKey>,
     Rep: commonware_consensus::Reporter<
             Activity = commonware_consensus::marshal::Update<
-                Block<Sha256, C::PublicKey, ReedSolomon<Sha256>, MinSig, Dir>,
+                Block<Sha256, C::PublicKey, ReedSolomon<Sha256>>,
             >,
         >,
 {
-    type B<P, Dir> = Block<Sha256, P, ReedSolomon<Sha256>, MinSig, Dir>;
-    type MV<P, Dir> = Coding<B<P, Dir>, ReedSolomon<Sha256>, Sha256, P>;
-    type Sch<P> = EvmThresholdScheme<P, MinSig>;
+    type B<P> = Block<Sha256, P, ReedSolomon<Sha256>>;
+    type MV<P> = Coding<B<P>, ReedSolomon<Sha256>, Sha256, P>;
 
     let pk = params.signer.public_key();
     let page_cache = CacheRef::new(params.page_size, params.page_cache_size);
@@ -800,33 +609,37 @@ where
     let sync_batch = NZU64!(16);
     let epocher = FixedEpocher::new(params.blocks_per_epoch);
 
-    // 1. Seed epoch-0 threshold share into the durable SecretStore BEFORE starting reshare.
-    //    reshare::Actor::setup reads epoch-0's share from SecretStore and registers the
-    //    scheme with `registrar`; seeding here guarantees validators always sign epoch 0.
-    if params.role == NodeRole::Validator
-        && let Some(share) = params.initial_share.clone()
-        && params.secret_store.get_share(Epoch::zero()).await.is_none()
-    {
-        params.secret_store.put_share(Epoch::zero(), share).await;
-    }
-    let provider = DynamicProvider::<C::PublicKey, MinSig>::default();
-    let registrar = match params.role {
-        NodeRole::Validator => DynamicRegistrar::new(provider.clone()),
-        NodeRole::SecondaryIndexer => DynamicRegistrar::verifier_only(provider.clone()),
-    };
-    let epoch0_scheme_info = match params.role {
-        NodeRole::Validator => SchemeInfo::new(
-            &pk,
-            params.epoch0_info.output.players().clone(),
-            params.epoch0_info.output.public().clone(),
-            params.initial_share.clone(),
+    let active_falcon_signer = (params.role == NodeRole::Validator)
+        .then_some(params.falcon_signer)
+        .flatten();
+
+    // 1. Restore durable epoch committees and seed epoch 0 BEFORE opening Marshal archives,
+    //    so Marshal can decode and verify stored Falcon-512 certificates immediately on restart.
+    let (mut committee_store, persisted_committees) = EpochCommitteeStore::<E, C::PublicKey>::init(
+        context.child("epoch_committees"),
+        format!("{}-epoch-committees", params.partition_prefix),
+    )
+    .await;
+    committee_store
+        .put(Epoch::zero(), &params.genesis_state.validators)
+        .await;
+
+    let provider = DynamicProvider::<C::PublicKey>::default();
+    provider.register(
+        Epoch::zero(),
+        build_falcon_scheme(
+            params.genesis_state.validators.clone(),
+            active_falcon_signer.as_ref(),
         ),
-        NodeRole::SecondaryIndexer => SchemeInfo::Verifier {
-            participants: params.epoch0_info.output.players().clone(),
-            sharing: params.epoch0_info.output.public().clone(),
-        },
-    };
-    provider.register(Epoch::zero(), build_threshold_scheme(epoch0_scheme_info));
+    );
+    for (epoch, committee) in persisted_committees {
+        if epoch != Epoch::zero() {
+            provider.register(
+                epoch,
+                build_falcon_scheme(committee, active_falcon_signer.as_ref()),
+            );
+        }
+    }
 
     // 2. Marshal backfill resolver + Erasure-coded shard engine.
     let resolver = marshal_resolver::init(
@@ -865,13 +678,14 @@ where
         });
 
     // 3. Marshal archives + coding Marshal actor.
+    //    Falcon-512 certificates require max_participants as their decode codec config.
     let finalizations_by_height = prunable::Archive::init(
         context.child("finalizations_by_height"),
         archive_config(
             &params.partition_prefix,
             "finalizations",
             page_cache.clone(),
-            (),
+            MAX_PARTICIPANTS.get() as usize,
         ),
     )
     .await
@@ -886,15 +700,13 @@ where
     let genesis_leader = params
         .genesis_state
         .validators
+        .keys()
         .iter()
         .next()
         .cloned()
         .unwrap_or_else(|| pk.clone());
-    let genesis_block = build_genesis_block::<E, Sha256, C::PublicKey, S, MinSig, Dir>(
-        genesis_leader,
-        &params.genesis_state,
-        params.epoch0_info.clone(),
-    );
+    let genesis_block =
+        build_genesis_block::<E, Sha256, C::PublicKey, S>(genesis_leader, &params.genesis_state);
     let coded_genesis = genesis_coded_block(genesis_block.clone());
 
     let sync_plan = SyncPlan::init(
@@ -903,34 +715,8 @@ where
     )
     .await;
 
-    let (probe_actor, probe_mailbox) =
-        dkg_probe::Actor::<_, _, Sch<C::PublicKey>, MV<C::PublicKey, Dir>, _, _>::new(
-            dkg_probe::Config {
-                context: context.child("dkg_probe"),
-                manager: params.manager.clone(),
-                bootstrap: dkg_probe::Bootstrap {
-                    epoch: Epoch::zero(),
-                    participants: params.epoch0_info.participants(),
-                    directory: params.epoch0_info.directory.clone(),
-                },
-                floor: sync_plan.floor().cloned(),
-                verifier: Sch::<C::PublicKey>::certificate_verifier(
-                    CONSENSUS_NAMESPACE,
-                    *params.epoch0_info.output.public().public(),
-                ),
-                genesis: params.epoch0_info.clone(),
-                strategy: params.strategy.clone(),
-                blocker: params.blocker.clone(),
-                blocks_per_epoch: params.blocks_per_epoch,
-                retry_timeout: NZDuration!(Duration::from_millis(500)),
-                mailbox_size: NZUsize!(64),
-                block_codec_config: (),
-            },
-        );
-    let probe_handle = probe_actor.start(channels.dkg_probe);
-
     let (marshal_actor, marshal_mailbox, floor) =
-        MarshalActor::<_, MV<C::PublicKey, Dir>, _, _, _, _, _>::init(
+        MarshalActor::<_, MV<C::PublicKey>, _, _, _, _, _>::init(
             context.child("marshal"),
             finalizations_by_height,
             finalized_blocks,
@@ -1019,24 +805,23 @@ where
     let sto_res_handle = sto_res_actor.start(sto_net);
     let code_res_handle = code_res_actor.start(code_net);
 
-    // 5. Stateful 3-QMDB application actor (created before reshare so OnChainParticipantsProvider
-    //    can lazily subscribe to StorageQmdb with zero circular dependency).
+    // 5. Stateful 3-QMDB application actor (created before the orchestrator so
+    //    OnChainCommitteeProvider can lazily subscribe to StorageQmdb with zero cycle).
     let finalized_tracker = FinalizedHeightTracker::default();
     let evm_ctx = context.child("evm");
     let evm_metrics = crate::metrics::EvmAppMetrics::register(&evm_ctx);
-    let evm_app =
-        EvmApplication::<E, Sha256, C, ReedSolomon<Sha256>, S, MinSig, Dir>::with_metrics(
-            genesis_block,
-            params.genesis_state.clone(),
-            params.blocks_per_epoch,
-            params.strategy.clone(),
-            finalized_tracker.clone(),
-            (params.role == NodeRole::Validator).then(|| params.mempool.clone()),
-            params.indexer_tx,
-            evm_metrics,
-        )
-        .with_term_length(params.term_length)
-        .with_empty_block_delay(params.empty_block_delay);
+    let evm_app = EvmApplication::<E, Sha256, C, ReedSolomon<Sha256>, S>::with_metrics(
+        genesis_block,
+        params.genesis_state.clone(),
+        params.blocks_per_epoch,
+        params.strategy.clone(),
+        finalized_tracker.clone(),
+        (params.role == NodeRole::Validator).then(|| params.mempool.clone()),
+        params.indexer_tx,
+        evm_metrics,
+    )
+    .with_term_length(params.term_length)
+    .with_empty_block_delay(params.empty_block_delay);
     let cfgs: EvmDbConfigs<S> = db_configs(
         &params.partition_prefix,
         page_cache.clone(),
@@ -1062,71 +847,22 @@ where
         },
     );
 
-    // 6. On-chain ParticipantsProvider + DKG reshare actor.
+    // 6. On-chain committee provider + erasure-coded Marshaled + fixed-epoch Falcon-512 orchestrator.
     let sub_mb = stateful_mailbox.clone();
-    let participants_provider =
-        OnChainParticipantsProvider::<E, Sha256, C::PublicKey, S, Dir>::with_directory(
-            params.genesis_state.validators.clone(),
-            params.blocks_per_epoch,
-            finalized_tracker.clone(),
-            move || {
-                let mb = sub_mb.clone();
-                async move { mb.subscribe_databases().await }
-            },
-            params.directory_builder,
-        );
-
-    let (fence, gate) = Fence::new();
-    let dkg_state_sync = DkgStateSyncPlan::init(
-        context.child("dkg_state_sync_plan"),
-        DkgStateSyncConfig {
-            partition_prefix: params.partition_prefix.clone(),
-            max_participants: MAX_PARTICIPANTS,
-            max_supported_mode: ModeVersion::v0(),
-            block_codec_config: (),
-        },
-        None,
-    )
-    .await;
-    let probe_plan = dkg_state_sync.clone();
-
-    let (reshare_actor, reshare_mailbox) = reshare::Actor::new(
-        context.child("reshare"),
-        reshare::Config {
-            signer: params.signer,
-            manager: params.manager.clone(),
-            blocker: params.blocker.clone(),
-            participants_provider,
-            secret_store: params.secret_store,
-            strategy: params.strategy.clone(),
-            registrar,
-            marshal: marshal_mailbox.clone(),
-            state_sync: dkg_state_sync.clone(),
-            fence,
-            namespace: CONSENSUS_NAMESPACE,
-            sharing_mode: SharingMode::NonZeroCounter,
-            reveal: Reveal::V1,
-            mailbox_size: NZUsize!(128),
-            partition_prefix: format!("{}-reshare", params.partition_prefix),
-            page_cache: page_cache.clone(),
-            write_buffer: io_buf,
-            replay_buffer: io_buf,
-            max_participants: MAX_PARTICIPANTS,
-            blocks_per_epoch: params.blocks_per_epoch,
-        },
-    );
-    let reshare_handle = reshare_actor.start(channels.dkg);
-
-    // 7. Wrap Stateful -> reshare::Application -> erasure-coded Marshaled -> Orchestrator.
-    let reshare_app = reshare::Application::new(
-        stateful_mailbox.clone(),
-        reshare_mailbox.clone(),
+    let committee_provider = OnChainCommitteeProvider::<E, Sha256, C::PublicKey, S>::new(
+        params.genesis_state.validators,
         params.blocks_per_epoch,
+        finalized_tracker.clone(),
+        move || {
+            let mb = sub_mb.clone();
+            async move { mb.subscribe_databases().await }
+        },
     );
+
     let marshaled_app = Marshaled::new(
         context.child("marshaled"),
         MarshaledConfig {
-            application: reshare_app,
+            application: stateful_mailbox.clone(),
             marshal: marshal_mailbox.clone(),
             shards: shards_mailbox.clone(),
             scheme_provider: provider.clone(),
@@ -1138,9 +874,12 @@ where
     let (orchestrator_actor, orchestrator_mailbox) = orchestrator::Actor::new(
         context.child("orchestrator"),
         orchestrator::Config {
-            oracle: params.blocker,
+            blocker: params.blocker,
             manager: params.manager,
             provider: provider.clone(),
+            committee_store,
+            committee_provider,
+            falcon_signer: active_falcon_signer,
             marshal: marshal_mailbox.clone(),
             application: marshaled_app,
             strategy: params.strategy,
@@ -1173,8 +912,6 @@ where
                 forward: ForwardPolicy::Disabled,
                 track_historical_votes: false,
             },
-            gate,
-            state_sync: dkg_state_sync,
             blocks_per_epoch: params.blocks_per_epoch,
             mailbox_size: NZUsize!(128),
             partition_prefix: format!("{}-orchestrator", params.partition_prefix),
@@ -1185,32 +922,23 @@ where
 
     let reporters = Reporters::from((
         extra_reporter,
-        Reporters::from((
-            stateful_mailbox,
-            Reporters::from((orchestrator_mailbox, reshare_mailbox)),
-        )),
+        Reporters::from((stateful_mailbox, orchestrator_mailbox)),
     ));
     let marshal_handle = marshal_actor.start(reporters, shards_mailbox, resolver);
-    // Seed FinalizedHeightTracker from persisted marshal tip so restarts right before
+    // Seed FinalizedHeightTracker from persisted processed tip so restarts right at
     // an epoch boundary never stall waiting for an already-applied height.
-    if let Some((latest_height, _)) = marshal_mailbox
-        .get_info(commonware_consensus::marshal::Identifier::Latest)
-        .await
-    {
-        finalized_tracker.advance(latest_height);
+    if let Some(processed) = marshal_mailbox.get_processed().await {
+        finalized_tracker.advance(processed.height());
     }
-    probe_mailbox.attach(marshal_mailbox.clone(), probe_plan);
     let stateful_handle = stateful_actor.start();
 
     StartedNodeStack {
         handles: vec![
             shards_handle,
-            probe_handle,
             qmdb_mux_handle_task,
             acc_res_handle,
             sto_res_handle,
             code_res_handle,
-            reshare_handle,
             orchestrator_handle,
             marshal_handle,
             stateful_handle,
@@ -1234,19 +962,17 @@ pub fn default_mempool_for_genesis<H: Hasher, P: PublicKey>(
 
 /// Launches a standalone [`ExowarePublisher`] task on Commonware's runtime
 /// consuming finalized blocks emitted by a Secondary Indexer node.
-pub fn spawn_exoware_indexer<E, H, P, C, V, Dir>(
+pub fn spawn_exoware_indexer<E, H, P, C>(
     context: E,
     exoware_url: &str,
     chain_id: u64,
-    rx: mpsc::Receiver<IndexerDelivery<H, P, C, V, Dir>>,
+    rx: mpsc::Receiver<IndexerDelivery<H, P, C>>,
 ) -> Handle<()>
 where
     E: Spawner + Clock + Metrics,
     H: Hasher,
     P: PublicKey,
     C: commonware_coding::Scheme,
-    V: Variant,
-    Dir: Directory<P>,
 {
     let metrics = crate::metrics::IndexerMetrics::register(&context);
     spawn_exoware_indexer_with_metrics(context, exoware_url, None, chain_id, metrics, rx)
@@ -1254,21 +980,19 @@ where
 
 /// Launches a standalone [`ExowarePublisher`] task on Commonware's runtime
 /// wired to registered [`crate::metrics::IndexerMetrics`] and an optional API key.
-pub fn spawn_exoware_indexer_with_metrics<E, H, P, C, V, Dir>(
+pub fn spawn_exoware_indexer_with_metrics<E, H, P, C>(
     context: E,
     exoware_url: &str,
     exoware_api_key: Option<&str>,
     chain_id: u64,
     metrics: crate::metrics::IndexerMetrics,
-    rx: mpsc::Receiver<IndexerDelivery<H, P, C, V, Dir>>,
+    rx: mpsc::Receiver<IndexerDelivery<H, P, C>>,
 ) -> Handle<()>
 where
     E: Spawner + Clock,
     H: Hasher,
     P: PublicKey,
     C: commonware_coding::Scheme,
-    V: Variant,
-    Dir: Directory<P>,
 {
     let publisher =
         ExowarePublisher::with_metrics_and_key(exoware_url, exoware_api_key, chain_id, metrics);
@@ -1288,8 +1012,6 @@ pub fn standard_channels(quota: Quota) -> Vec<(u64, Quota)> {
         (BACKFILL_CHANNEL, quota),
         (SHARDS_CHANNEL, quota),
         (QMDB_CHANNEL, quota),
-        (DKG_CHANNEL, quota),
-        (DKG_PROBE_CHANNEL, quota),
     ]
 }
 
@@ -1297,16 +1019,26 @@ pub fn standard_channels(quota: Quota) -> Vec<(u64, Quota)> {
 pub fn default_genesis_state_from_devnet(
     cfg: &DevnetConfig,
 ) -> anyhow::Result<GenesisState<curve25519::VerifyingKey>> {
-    let mut validators = Vec::with_capacity(cfg.validators.len());
+    let mut pairs = Vec::with_capacity(cfg.validators.len());
     for v in &cfg.validators {
-        let raw = commonware_formatting::from_hex(&v.public_key_hex)
+        let raw_id = commonware_formatting::from_hex(&v.public_key_hex)
             .ok_or_else(|| anyhow::anyhow!("invalid validator pubkey hex"))?;
-        validators.push(curve25519::VerifyingKey::decode(Copying(raw.as_slice()))?);
+        let id_pk = curve25519::VerifyingKey::decode(Copying(raw_id.as_slice()))?;
+        let falcon_hex = v
+            .falcon_public_key_hex
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("missing falcon_public_key_hex"))?;
+        let raw_falcon = commonware_formatting::from_hex(falcon_hex)
+            .ok_or_else(|| anyhow::anyhow!("invalid falcon_public_key_hex"))?;
+        let falcon_pk = falcon::PublicKey::<Falcon512>::decode(Copying(raw_falcon.as_slice()))?;
+        pairs.push((id_pk, falcon_pk));
     }
+    let committee = BiMap::try_from(pairs)
+        .map_err(|_| anyhow::anyhow!("duplicate identity or Falcon-512 key in devnet"))?;
     let one_million_eth = U256::from(1_000_000u64) * U256::from(10u64).pow(U256::from(18u64));
     let mut gs = GenesisState::new(
         cfg.admin_address,
-        Set::from_iter_dedup(validators),
+        committee,
         vec![(cfg.admin_address, one_million_eth)],
     );
     gs.chain_id = cfg.chain_id;
@@ -1323,30 +1055,30 @@ pub const fn default_p2p_quota() -> Quota {
     Quota::per_second(NZU32!(8_192))
 }
 
-/// Wraps any P2P [`DkgManager`] so configured non-voting secondary nodes
-/// (such as the Secondary Indexer) remain tracked in the secondary peer set
-/// across every epoch transition and DKG reshare.
+/// Wraps any P2P [`P2pManager`] so configured non-voting secondary nodes
+/// (such as the Secondary Indexer or standby validators) remain tracked in the
+/// secondary peer set across every fixed-epoch committee transition.
 #[derive(Clone, Debug)]
-pub struct ObserverAwareDkgManager<M, P: PublicKey> {
+pub struct ObserverAwareManager<M, P: PublicKey> {
     inner: M,
     observers: Set<P>,
 }
 
-impl<M, P: PublicKey> ObserverAwareDkgManager<M, P> {
+impl<M, P: PublicKey> ObserverAwareManager<M, P> {
     /// Creates a manager wrapper that preserves `observers` as secondary peers.
     pub const fn new(inner: M, observers: Set<P>) -> Self {
         Self { inner, observers }
     }
 }
 
-impl<M, P> PeerProvider for ObserverAwareDkgManager<M, P>
+impl<M, P> PeerProvider for ObserverAwareManager<M, P>
 where
     M: PeerProvider<PublicKey = P>,
     P: PublicKey,
 {
     type PublicKey = P;
 
-    async fn peer_set(&mut self, id: u64) -> Option<commonware_p2p::TrackedPeers<Self::PublicKey>> {
+    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Self::PublicKey>> {
         self.inner.peer_set(id).await
     }
 
@@ -1355,24 +1087,20 @@ where
     }
 }
 
-impl<M, P> DkgManager for ObserverAwareDkgManager<M, P>
+impl<M, P> P2pManager for ObserverAwareManager<M, P>
 where
-    M: DkgManager<PublicKey = P, Directory = Unit>,
+    M: P2pManager<PublicKey = P>,
     P: PublicKey,
 {
-    type Directory = Unit;
-    type Error = M::Error;
-
-    fn track(
-        &mut self,
-        epoch: Epoch,
-        peers: commonware_p2p::TrackedPeers<Self::PublicKey>,
-        directory: &Self::Directory,
-    ) -> Result<(), Self::Error> {
+    fn track<R>(&mut self, id: u64, peers: R) -> commonware_actor::Feedback
+    where
+        R: Into<TrackedPeers<Self::PublicKey>> + Send,
+    {
+        let peers = peers.into();
         let merged_secondary =
             Set::from_iter_dedup(peers.secondary.iter().chain(self.observers.iter()).cloned());
-        let expanded = commonware_p2p::TrackedPeers::new(peers.primary, merged_secondary);
-        self.inner.track(epoch, expanded, directory)
+        let expanded = TrackedPeers::new(peers.primary, merged_secondary);
+        self.inner.track(id, expanded)
     }
 }
 
@@ -1381,7 +1109,7 @@ struct NoopMarshalReporter;
 
 impl commonware_consensus::Reporter for NoopMarshalReporter {
     type Activity = commonware_consensus::marshal::Update<
-        Block<Sha256, curve25519::VerifyingKey, ReedSolomon<Sha256>, MinSig, Unit>,
+        Block<Sha256, curve25519::VerifyingKey, ReedSolomon<Sha256>>,
     >;
 
     fn report(&mut self, activity: Self::Activity) -> commonware_actor::Feedback {
@@ -1404,24 +1132,20 @@ fn parse_log_level(level: &str) -> tracing::Level {
 }
 
 fn p2p_max_message_size() -> u32 {
-    type B = Block<Sha256, curve25519::VerifyingKey, ReedSolomon<Sha256>, MinSig, Unit>;
+    type B = Block<Sha256, curve25519::VerifyingKey, ReedSolomon<Sha256>>;
     type MV = Coding<B, ReedSolomon<Sha256>, Sha256, curve25519::VerifyingKey>;
-    type Sch = EvmThresholdScheme<curve25519::VerifyingKey, MinSig>;
+    type Sch = EvmConsensusScheme<curve25519::VerifyingKey>;
 
     let participants = MAX_PARTICIPANTS.get();
     let qmdb = qmdb_resolver::max_payload_size::<
         commonware_storage::mmr::Family,
         commonware_cryptography::sha256::Digest,
     >(NZU64!(16), 32 * 1024);
+    let simplex_payload =
+        simplex::max_payload_size::<Sch, Commitment<B, ReedSolomon<Sha256>, Sha256>>(participants);
     commonware_p2p::max_message_size([
-        orchestrator::max_payload_size::<Sch, Commitment<B, ReedSolomon<Sha256>, Sha256>>(
-            participants,
-        ),
+        commonware_p2p::utils::mux::prefixed(simplex_payload),
         marshal::max_payload_size::<MV, Sch>(participants, &()),
-        dkg_probe::max_payload_size::<MV, Sch>(participants, &()),
-        commonware_glue::dkg::max_payload_size::<MinSig, curve25519::VerifyingKey>(
-            MAX_PARTICIPANTS,
-        ),
         commonware_p2p::utils::mux::prefixed(qmdb),
     ])
 }
@@ -1549,7 +1273,7 @@ pub fn run_configured_node(
         }
         DeploymentRole::Validator {
             private_key_hex,
-            epoch0_share_hex,
+            falcon_private_key_hex,
             p2p_port,
             mempool_http_port,
         } => run_p2p_node(
@@ -1558,7 +1282,7 @@ pub fn run_configured_node(
             peers,
             NodeRole::Validator,
             private_key_hex,
-            epoch0_share_hex,
+            Some(falcon_private_key_hex),
             p2p_port,
             mempool_http_port,
             None,
@@ -1606,7 +1330,7 @@ fn run_p2p_node(
     peers: Option<crate::deploy::PeersFile>,
     role: NodeRole,
     private_key_hex: String,
-    epoch0_share_hex: Option<String>,
+    falcon_private_key_hex: Option<String>,
     p2p_port: u16,
     mempool_http_port: Option<u16>,
     exoware_url: Option<String>,
@@ -1633,19 +1357,20 @@ fn run_p2p_node(
     let signer = curve25519::SigningKey::decode(Copying(raw_sk.as_slice()))?;
     let local_pk = signer.public_key();
 
-    let initial_share = match epoch0_share_hex {
+    let falcon_signer = match falcon_private_key_hex {
         Some(hex_str) => {
             let raw = commonware_formatting::from_hex(&hex_str)
-                .ok_or_else(|| anyhow::anyhow!("invalid epoch0_share_hex"))?;
-            Some(Share::decode(Copying(raw.as_slice()))?)
+                .ok_or_else(|| anyhow::anyhow!("invalid falcon_private_key_hex"))?;
+            Some(falcon::PrivateKey::<Falcon512>::decode(Copying(
+                raw.as_slice(),
+            ))?)
         }
         None => None,
     };
 
-    let epoch0_info = cfg.decode_epoch0_info()?;
+    let committee = cfg.validator_committee()?;
     let validators = cfg.validator_pubkeys()?;
     let secondaries = cfg.secondary_pubkeys()?;
-    let validator_set = Set::from_iter_dedup(validators.iter().map(|(_, pk)| pk.clone()));
     let secondary_set = Set::from_iter_dedup(secondaries.iter().map(|(_, pk)| pk.clone()));
     let all_peers: Vec<(String, curve25519::VerifyingKey)> =
         validators.into_iter().chain(secondaries).collect();
@@ -1684,7 +1409,7 @@ fn run_p2p_node(
     let one_million_eth = U256::from(1_000_000u64) * U256::from(10u64).pow(U256::from(18u64));
     let mut genesis_state = GenesisState::new(
         cfg.admin_address,
-        validator_set,
+        committee,
         vec![(cfg.admin_address, one_million_eth)],
     );
     genesis_state.chain_id = cfg.chain_id;
@@ -1732,7 +1457,9 @@ fn run_p2p_node(
 
         let handshake = Cups::<_, ChaCha20Poly1305>::new(
             Sake {
+                name: local_pk.clone(),
                 signer: signer.clone(),
+                kem: sake::X25519,
                 synchrony_bound: Duration::from_secs(5),
                 max_handshake_age: Duration::from_secs(10),
                 version: sake::Version::V1,
@@ -1772,8 +1499,6 @@ fn run_p2p_node(
             backfill: p2p.register(BACKFILL_CHANNEL, quota),
             shards: p2p.register(SHARDS_CHANNEL, quota),
             qmdb: p2p.register(QMDB_CHANNEL, quota),
-            dkg: p2p.register(DKG_CHANNEL, quota),
-            dkg_probe: p2p.register(DKG_PROBE_CHANNEL, quota),
         };
         let p2p_handle = p2p.start();
 
@@ -1827,24 +1552,17 @@ fn run_p2p_node(
             (None, None)
         };
 
-        let secret_store = StorageSecretStore::init(
-            context.child("dkg_secrets"),
-            format!("{}-dkg-secrets", cfg.name),
-        )
-        .await;
-        let manager = ObserverAwareDkgManager::new(oracle.clone(), secondary_set);
+        let manager = ObserverAwareManager::new(oracle.clone(), secondary_set);
         let stack = init_node_stack(
             context,
             StackParams {
                 role,
                 signer,
+                falcon_signer,
                 partition_prefix: cfg.name.clone(),
                 blocks_per_epoch,
                 term_length,
                 genesis_state,
-                epoch0_info,
-                initial_share,
-                secret_store,
                 manager,
                 blocker: oracle,
                 strategy,
@@ -1852,7 +1570,6 @@ fn run_p2p_node(
                 page_cache_size: NZUsize!(131_072),
                 mempool,
                 indexer_tx,
-                directory_builder: Box::new(|_| Unit),
                 leader_timeout: Duration::from_secs(2),
                 certification_timeout: Duration::from_secs(4),
                 empty_block_delay: Duration::from_millis(25),

@@ -20,8 +20,7 @@ use crate::{
 use bytes::Bytes;
 use commonware_coding::Scheme as CodingScheme;
 use commonware_consensus::Heightable as _;
-use commonware_cryptography::{Hasher, PublicKey, bls12381::primitives::variant::Variant};
-use commonware_glue::dkg::network::Directory;
+use commonware_cryptography::{Hasher, PublicKey};
 use commonware_parallel::{Rayon, Strategy as _};
 use commonware_utils::channel::mpsc;
 use exoware_sdk::{
@@ -125,16 +124,14 @@ impl ExowarePublisher {
 
     /// Converts a [`FinalizedBlockEvent`] into indexed records and commits them
     /// to Exoware, returning the final committed Store sequence number.
-    pub async fn publish_event<H, P, C, V, Dir>(
+    pub async fn publish_event<H, P, C>(
         &self,
-        event: &FinalizedBlockEvent<H, P, C, V, Dir>,
+        event: &FinalizedBlockEvent<H, P, C>,
     ) -> Result<u64, PublisherError>
     where
         H: Hasher,
         P: PublicKey,
         C: CodingScheme,
-        V: Variant,
-        Dir: Directory<P>,
     {
         let header = &event.block.header;
         let height = event.block.height().get();
@@ -418,17 +415,15 @@ impl ExowarePublisher {
     /// height contiguity against Exoware, retrying only transient transport/store
     /// failures with bounded exponential backoff on `clock`, and acknowledging each
     /// block only after Exoware commits so Marshal never advances past an unpublished block.
-    pub async fn run_loop<E, H, P, C, V, Dir>(
+    pub async fn run_loop<E, H, P, C>(
         self,
         clock: E,
-        mut rx: mpsc::Receiver<crate::consensus::application::IndexerDelivery<H, P, C, V, Dir>>,
+        mut rx: mpsc::Receiver<crate::consensus::application::IndexerDelivery<H, P, C>>,
     ) where
         E: commonware_runtime::Clock,
         H: Hasher,
         P: PublicKey,
         C: CodingScheme,
-        V: Variant,
-        Dir: Directory<P>,
     {
         info!("Exoware secondary indexer publisher started");
         let mut last_published: Option<u64> = match self.current_head().await {

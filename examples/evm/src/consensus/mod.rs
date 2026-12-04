@@ -1,7 +1,8 @@
-//! Consensus integration: erasure-coded Simplex with stable leaders, threshold
-//! BLS12-381 DKG + continuous resharing, and 3-QMDB `glue::stateful`.
+//! Consensus integration: erasure-coded Falcon-512 Simplex with stable leaders,
+//! fixed-epoch on-chain committee management, and 3-QMDB `glue::stateful`.
 
 pub mod application;
+pub mod orchestrator;
 pub mod participants;
 pub mod provider;
 
@@ -12,10 +13,10 @@ use commonware_consensus::{
     types::{TermLength, ViewDelta},
 };
 use commonware_cryptography::Hasher;
-pub use participants::OnChainParticipantsProvider;
+pub use participants::{EpochCommitteeStore, OnChainCommitteeProvider};
 pub use provider::{
-    DynamicProvider, DynamicRegistrar, EvmThresholdScheme, FinalizedBlockEvent,
-    FinalizedHeightTracker, GenesisState, MemorySecretStore, build_threshold_scheme,
+    Committee, DynamicProvider, EvmConsensusScheme, FinalizedBlockEvent, FinalizedHeightTracker,
+    GenesisState, build_falcon_scheme,
 };
 use std::time::Duration;
 

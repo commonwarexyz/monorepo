@@ -1,5 +1,5 @@
-//! Consensus certificate provider, DKG registrar, secret stores, genesis
-//! configuration, and finalized-block event hooks.
+//! Falcon-512 consensus certificate provider, genesis configuration, execution
+//! caches, and finalized-block event hooks.
 
 use crate::{
     evm::{VALIDATOR_PRECOMPILE_ADDRESS, genesis_storage_entries},
@@ -14,29 +14,23 @@ use ahash::AHashMap;
 use alloy_primitives::{Address, U256};
 use commonware_coding::Scheme as CodingScheme;
 use commonware_consensus::{
-    simplex::scheme::bls12381_threshold::vrf::Scheme as ThresholdScheme,
+    simplex::scheme::falcon::Scheme as FalconScheme,
     types::{Epoch, Height},
 };
 use commonware_cryptography::{
     Hasher, PublicKey,
-    bls12381::{
-        dkg::feldman_desmedt::{DealerPrivMsg, DealerPubMsg},
-        primitives::{
-            group::Share,
-            variant::{MinSig, Variant},
-        },
-    },
     certificate::{Provider as CertificateProvider, Scoped},
-    transcript::Summary,
+    falcon::{self, Falcon512},
 };
-use commonware_glue::dkg::{
-    Registrar as RegistrarTrait, SecretStore, network::Directory, types::SchemeInfo,
-};
-use commonware_utils::{channel::watch, ordered::Set, sequence::Unit, sync::Mutex};
+use commonware_utils::{channel::watch, ordered::BiMap, sync::Mutex};
 use std::{collections::HashMap, sync::Arc};
 
-/// Threshold BLS12-381 consensus scheme parameterized by public key and BLS variant.
-pub type EvmThresholdScheme<P, V = MinSig> = ThresholdScheme<P, V>;
+/// Falcon-512 Simplex consensus scheme parameterized by identity public key.
+pub type EvmConsensusScheme<P> = FalconScheme<P, Falcon512>;
+
+/// Active validator committee mapping each validator's 32-byte identity public key
+/// to its 897-byte Falcon-512 consensus public key.
+pub type Committee<P> = BiMap<P, falcon::PublicKey<Falcon512>>;
 
 /// Genesis state seeded deterministically at block height 1.
 ///
@@ -55,15 +49,19 @@ pub struct GenesisState<P: PublicKey> {
     pub timestamp: u64,
     /// Initial administrator account allowed to mutate the validator precompile.
     pub admin: Address,
-    /// Initial active validator public keys (written into precompile storage).
-    pub validators: Set<P>,
+    /// Initial active validator committee (written into precompile storage).
+    pub validators: Committee<P>,
     /// Initial funded EOA balances.
     pub balances: Vec<(Address, U256)>,
 }
 
 impl<P: PublicKey> GenesisState<P> {
-    /// Creates a default genesis state with the given admin, validators, and funded accounts.
-    pub const fn new(admin: Address, validators: Set<P>, balances: Vec<(Address, U256)>) -> Self {
+    /// Creates a default genesis state with the given admin, committee, and funded accounts.
+    pub const fn new(
+        admin: Address,
+        validators: Committee<P>,
+        balances: Vec<(Address, U256)>,
+    ) -> Self {
         Self {
             chain_id: DEFAULT_CHAIN_ID,
             block_gas_limit: DEFAULT_BLOCK_GAS_LIMIT,
@@ -118,38 +116,32 @@ impl<P: PublicKey> GenesisState<P> {
     }
 }
 
-/// Builds an [`EvmThresholdScheme`] from a DKG [`SchemeInfo`].
-pub fn build_threshold_scheme<P: PublicKey, V: Variant>(
-    info: SchemeInfo<V, P>,
-) -> EvmThresholdScheme<P, V> {
-    match info {
-        SchemeInfo::Verifier {
-            participants,
-            sharing,
-        } => EvmThresholdScheme::verifier(CONSENSUS_NAMESPACE, participants, sharing),
-        SchemeInfo::Member {
-            participants,
-            sharing,
-            public_key,
-        } => EvmThresholdScheme::member(CONSENSUS_NAMESPACE, participants, sharing, &public_key)
-            .expect("member public key must be in participants"),
-        SchemeInfo::Signer {
-            participants,
-            sharing,
-            share,
-        } => EvmThresholdScheme::signer(CONSENSUS_NAMESPACE, participants, sharing, share)
-            .expect("signer share must match participants"),
+/// Builds an [`EvmConsensusScheme`] for `committee`.
+///
+/// If `signer` is `Some` and its public key is present in `committee`, returns a
+/// voting signer scheme; otherwise returns a verifier-only scheme.
+pub fn build_falcon_scheme<P: PublicKey>(
+    committee: Committee<P>,
+    signer: Option<&falcon::PrivateKey<Falcon512>>,
+) -> EvmConsensusScheme<P> {
+    if let Some(sk) = signer
+        && let Some(scheme) =
+            EvmConsensusScheme::signer(CONSENSUS_NAMESPACE, committee.clone(), sk.clone())
+    {
+        return scheme;
     }
+    EvmConsensusScheme::verifier(CONSENSUS_NAMESPACE, committee)
 }
 
-type EpochSchemeMap<P, V> = HashMap<Epoch, Arc<EvmThresholdScheme<P, V>>>;
+type EpochSchemeMap<P> = HashMap<Epoch, Arc<EvmConsensusScheme<P>>>;
 
-/// Epoch-scoped threshold certificate provider populated by the DKG reshare actor.
-pub struct DynamicProvider<P: PublicKey, V: Variant = MinSig> {
-    schemes: Arc<Mutex<EpochSchemeMap<P, V>>>,
+/// Epoch-scoped Falcon-512 certificate provider populated on startup and at fixed
+/// epoch boundaries from the on-chain Validator Set precompile.
+pub struct DynamicProvider<P: PublicKey> {
+    schemes: Arc<Mutex<EpochSchemeMap<P>>>,
 }
 
-impl<P: PublicKey, V: Variant> Default for DynamicProvider<P, V> {
+impl<P: PublicKey> Default for DynamicProvider<P> {
     fn default() -> Self {
         Self {
             schemes: Arc::new(Mutex::new(HashMap::new())),
@@ -157,7 +149,7 @@ impl<P: PublicKey, V: Variant> Default for DynamicProvider<P, V> {
     }
 }
 
-impl<P: PublicKey, V: Variant> Clone for DynamicProvider<P, V> {
+impl<P: PublicKey> Clone for DynamicProvider<P> {
     fn clone(&self) -> Self {
         Self {
             schemes: Arc::clone(&self.schemes),
@@ -165,16 +157,16 @@ impl<P: PublicKey, V: Variant> Clone for DynamicProvider<P, V> {
     }
 }
 
-impl<P: PublicKey, V: Variant> DynamicProvider<P, V> {
-    /// Registers the threshold signing/verifying scheme for `epoch`.
-    pub fn register(&self, epoch: Epoch, scheme: EvmThresholdScheme<P, V>) {
+impl<P: PublicKey> DynamicProvider<P> {
+    /// Registers the Falcon-512 signing/verifying scheme for `epoch`.
+    pub fn register(&self, epoch: Epoch, scheme: EvmConsensusScheme<P>) {
         self.schemes.lock().insert(epoch, Arc::new(scheme));
     }
 }
 
-impl<P: PublicKey, V: Variant> CertificateProvider for DynamicProvider<P, V> {
+impl<P: PublicKey> CertificateProvider for DynamicProvider<P> {
     type Scope = Epoch;
-    type Scheme = EvmThresholdScheme<P, V>;
+    type Scheme = EvmConsensusScheme<P>;
 
     fn scoped(&self, scope: Self::Scope) -> Option<Scoped<Self::Scheme>> {
         self.schemes.lock().get(&scope).cloned().map(Scoped::scheme)
@@ -185,156 +177,12 @@ impl<P: PublicKey, V: Variant> CertificateProvider for DynamicProvider<P, V> {
     }
 }
 
-/// [`RegistrarTrait`] adapter installing DKG ceremony outputs into [`DynamicProvider`].
-pub struct DynamicRegistrar<P: PublicKey, V: Variant = MinSig> {
-    provider: DynamicProvider<P, V>,
-    force_verifier: bool,
-}
-
-impl<P: PublicKey, V: Variant> Clone for DynamicRegistrar<P, V> {
-    fn clone(&self) -> Self {
-        Self {
-            provider: self.provider.clone(),
-            force_verifier: self.force_verifier,
-        }
-    }
-}
-
-impl<P: PublicKey, V: Variant> DynamicRegistrar<P, V> {
-    /// Creates a registrar for a primary voting validator.
-    pub const fn new(provider: DynamicProvider<P, V>) -> Self {
-        Self {
-            provider,
-            force_verifier: false,
-        }
-    }
-
-    /// Creates a registrar for a non-voting secondary observer/indexer node
-    /// (always installs a verifier scheme without signing authority).
-    pub const fn verifier_only(provider: DynamicProvider<P, V>) -> Self {
-        Self {
-            provider,
-            force_verifier: true,
-        }
-    }
-}
-
-impl<P: PublicKey, V: Variant> RegistrarTrait for DynamicRegistrar<P, V> {
-    type Variant = V;
-    type PublicKey = P;
-
-    async fn register(&self, epoch: Epoch, info: SchemeInfo<Self::Variant, Self::PublicKey>) {
-        let info = if self.force_verifier {
-            match info {
-                SchemeInfo::Verifier { .. } => info,
-                SchemeInfo::Member {
-                    participants,
-                    sharing,
-                    ..
-                }
-                | SchemeInfo::Signer {
-                    participants,
-                    sharing,
-                    ..
-                } => SchemeInfo::Verifier {
-                    participants,
-                    sharing,
-                },
-            }
-        } else {
-            info
-        };
-        self.provider.register(epoch, build_threshold_scheme(info));
-    }
-}
-
-/// In-memory [`SecretStore`] used by deterministic simulations and tests.
-#[derive(Clone, Default)]
-pub struct MemorySecretStore {
-    inner: Arc<Mutex<MemorySecretState>>,
-}
-
-#[derive(Default)]
-struct MemorySecretState {
-    shares: HashMap<Epoch, Share>,
-    seeds: HashMap<Epoch, Summary>,
-    dealings: HashMap<(Epoch, Vec<u8>, Vec<u8>), DealerPrivMsg>,
-}
-
-impl MemorySecretStore {
-    /// Pre-seeds epoch-0 threshold share (e.g. from bootstrap).
-    pub fn with_initial_share(epoch: Epoch, share: Share) -> Self {
-        let store = Self::default();
-        store.inner.lock().shares.insert(epoch, share);
-        store
-    }
-}
-
-impl SecretStore for MemorySecretStore {
-    async fn put_share(&mut self, epoch: Epoch, share: Share) {
-        self.inner.lock().shares.insert(epoch, share);
-    }
-
-    async fn get_share(&mut self, epoch: Epoch) -> Option<Share> {
-        self.inner.lock().shares.get(&epoch).cloned()
-    }
-
-    async fn put_seed(&mut self, epoch: Epoch, seed: Summary) {
-        self.inner.lock().seeds.insert(epoch, seed);
-    }
-
-    async fn get_seed(&mut self, epoch: Epoch) -> Option<Summary> {
-        self.inner.lock().seeds.get(&epoch).cloned()
-    }
-
-    async fn put_dealing<V: Variant, P: PublicKey>(
-        &mut self,
-        epoch: Epoch,
-        dealer: P,
-        public: &DealerPubMsg<V>,
-        private: DealerPrivMsg,
-    ) {
-        use commonware_codec::Encode as _;
-        self.inner.lock().dealings.insert(
-            (epoch, dealer.as_ref().to_vec(), public.encode().to_vec()),
-            private,
-        );
-    }
-
-    async fn get_dealing<V: Variant, P: PublicKey>(
-        &mut self,
-        epoch: Epoch,
-        dealer: &P,
-        public: &DealerPubMsg<V>,
-    ) -> Option<DealerPrivMsg> {
-        use commonware_codec::Encode as _;
-        self.inner
-            .lock()
-            .dealings
-            .get(&(epoch, dealer.as_ref().to_vec(), public.encode().to_vec()))
-            .cloned()
-    }
-
-    async fn prune(&mut self, min: Epoch) {
-        let mut state = self.inner.lock();
-        state.shares.retain(|&e, _| e >= min);
-        state.seeds.retain(|&e, _| e >= min);
-        state.dealings.retain(|(e, _, _), _| *e >= min);
-    }
-}
-
 /// Finalized block artifact emitted by [`EvmApplication`](super::EvmApplication) to
 /// downstream observers (specifically the Secondary Indexer node's Exoware publisher).
 #[derive(Clone, Debug)]
-pub struct FinalizedBlockEvent<
-    H: Hasher,
-    P: PublicKey,
-    C: CodingScheme,
-    V: Variant = MinSig,
-    Dir: Directory<P> = Unit,
-> {
+pub struct FinalizedBlockEvent<H: Hasher, P: PublicKey, C: CodingScheme> {
     /// Finalized block.
-    pub block: Block<H, P, C, V, Dir>,
+    pub block: Block<H, P, C>,
     /// Block digest under `H`.
     pub block_hash: H::Digest,
     /// Ordered execution receipts for `block.transactions`.
@@ -344,7 +192,7 @@ pub struct FinalizedBlockEvent<
 }
 
 /// Shared tracker of the highest finalized height applied to QMDB, used to
-/// synchronize [`OnChainParticipantsProvider`](super::OnChainParticipantsProvider).
+/// synchronize [`OnChainCommitteeProvider`](super::OnChainCommitteeProvider).
 #[derive(Clone)]
 pub struct FinalizedHeightTracker {
     tx: Arc<watch::Sender<Height>>,
@@ -387,11 +235,6 @@ impl FinalizedHeightTracker {
 }
 
 /// Execution summary cached between `propose`/`process` and `finalized`.
-///
-/// Primary validators (`indexer_tx.is_none()`) store only lightweight counters
-/// and committed sender nonces (`full: None`), eliminating `StateDiff` and
-/// `Vec<Receipt>` retention and synchronous drop stalls inside `finalized()`.
-/// Secondary indexers retain `full: Some((receipts, state_diff))` for Exoware.
 pub struct CachedExecution<H: Hasher> {
     pub ok_count: u64,
     pub reverted_count: u64,
@@ -410,13 +253,6 @@ struct NonceLayer<D> {
 
 type PendingNonceMap<D> = AHashMap<D, NonceLayer<D>>;
 
-/// Height-indexed cache retaining execution artifacts from `propose`/`process`
-/// so `capture` can forward them to `finalized` without re-executing the block,
-/// plus ancestor-indexed next sender nonces so optimistic pipelined proposals
-/// never re-select transactions already included in unfinalized ancestor blocks.
-///
-/// Entries are only pruned once their height is at or below a finalized height,
-/// so an in-flight block that later finalizes is never evicted.
 #[derive(Default)]
 struct PruneTracker {
     max_finalized: Height,
@@ -432,6 +268,8 @@ impl PruneTracker {
     }
 }
 
+/// Height-indexed cache retaining execution artifacts from `propose`/`process`
+/// plus ancestor-indexed next sender nonces for pipelined block proposals.
 pub struct PendingExecutionCache<H: Hasher> {
     entries: Arc<Mutex<ExecutionOutcomeMap<H>>>,
     pending_nonces: Arc<Mutex<PendingNonceMap<H::Digest>>>,
@@ -504,8 +342,7 @@ impl<H: Hasher> PendingExecutionCache<H> {
         self.record_next_nonces_sharded(digest, height, parent, Arc::new(deltas));
     }
 
-    /// Returns the unfinalized sharded ancestor nonce delta layers starting at `parent`
-    /// (newest first, typically 0..=8 layers), with zero map cloning.
+    /// Returns the unfinalized sharded ancestor nonce delta layers starting at `parent`.
     pub fn next_nonce_layers_sharded(&self, parent: &H::Digest) -> Vec<Arc<ShardedNonceMap>> {
         let guard = self.pending_nonces.lock();
         let mut layers = Vec::with_capacity(8);
@@ -526,9 +363,7 @@ impl<H: Hasher> PendingExecutionCache<H> {
         self.entries.lock().remove(digest).map(|(_, entry)| entry)
     }
 
-    /// Drops speculative/forked execution artifacts at or below `finalized_height`
-    /// and advances non-mempool nonce pruning up to the highest height with no
-    /// earlier async mempool prune still in flight.
+    /// Drops speculative/forked execution artifacts at or below `finalized_height`.
     pub fn prune_through(&self, finalized_height: Height) {
         self.entries
             .lock()
@@ -547,9 +382,7 @@ impl<H: Hasher> PendingExecutionCache<H> {
         }
     }
 
-    /// Marks `height` as having an asynchronous mempool prune in flight so its
-    /// ancestor nonce layer (and all newer layers) stay visible to `propose()`
-    /// until [`Self::finish_async_prune`] is called.
+    /// Marks `height` as having an asynchronous mempool prune in flight.
     pub fn begin_async_prune(&self, height: Height) {
         self.entries.lock().retain(|_, (h, _)| *h > height);
         let mut tracker = self.prune_tracker.lock();
@@ -559,8 +392,7 @@ impl<H: Hasher> PendingExecutionCache<H> {
         tracker.in_flight.insert(height);
     }
 
-    /// Completes an asynchronous mempool prune for `height` and drops all
-    /// pending nonce layers below the lowest remaining in-flight prune height.
+    /// Completes an asynchronous mempool prune for `height`.
     pub fn finish_async_prune(&self, height: Height) {
         let cutoff = {
             let mut tracker = self.prune_tracker.lock();
@@ -595,15 +427,12 @@ mod tests {
 
         cache.begin_async_prune(Height::new(1));
         cache.begin_async_prune(Height::new(2));
-        // Height 2 finishes before height 1: neither layer 1 nor layer 2 may be dropped.
         cache.finish_async_prune(Height::new(2));
         assert_eq!(cache.next_nonce_layers_sharded(&d3).len(), 3);
 
-        // Once height 1 finishes, both 1 and 2 drop cleanly while 3 remains.
         cache.finish_async_prune(Height::new(1));
         assert_eq!(cache.next_nonce_layers_sharded(&d3).len(), 1);
 
-        // Non-mempool empty block 3 prunes through 3 immediately.
         cache.prune_through(Height::new(3));
         assert!(cache.next_nonce_layers_sharded(&d3).is_empty());
     }

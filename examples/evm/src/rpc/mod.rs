@@ -1274,8 +1274,13 @@ mod tests {
     };
     use alloy_primitives::keccak256;
     use alloy_sol_types::SolCall as _;
-    use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
-    use commonware_utils::ordered::Set;
+    use commonware_codec::{Copying, DecodeExt as _};
+    use commonware_cryptography::{
+        Signer as _,
+        ed25519::PrivateKey,
+        falcon::{self, Falcon512},
+    };
+    use commonware_utils::ordered::BiMap;
     use serde_json::json;
 
     async fn rpc_call(client: &reqwest::Client, url: &str, method: &str, params: Value) -> Value {
@@ -1305,7 +1310,13 @@ mod tests {
         let admin = Address::repeat_byte(0xAA);
         let v1 = PrivateKey::from_seed(1).public_key();
         let v2 = PrivateKey::from_seed(2).public_key();
-        let validators = Set::from_iter_dedup([v1.clone(), v2.clone()]);
+        let f1 = falcon::PrivateKey::<Falcon512>::decode(Copying([1u8; 32].as_slice()))
+            .expect("falcon key 1")
+            .public_key();
+        let f2 = falcon::PrivateKey::<Falcon512>::decode(Copying([2u8; 32].as_slice()))
+            .expect("falcon key 2")
+            .public_key();
+        let validators = BiMap::try_from(vec![(v1, f1), (v2, f2)]).expect("validator committee");
 
         // Runtime bytecode: PUSH1 0x00, SLOAD, PUSH1 0x00, MSTORE, PUSH1 0x20, PUSH1 0x00, RETURN
         let contract_code = Bytes::from_static(&[

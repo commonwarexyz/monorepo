@@ -2,23 +2,23 @@
 //! `commonware-glue::simulate`.
 //!
 //! Validates end-to-end:
-//! - Erasure-coded Simplex (`Coding` + `ReedSolomon` + `shards::Engine` + `Marshaled`)
+//! - Erasure-coded Falcon-512 Simplex (`Coding` + `ReedSolomon` + `shards::Engine` + `Marshaled`)
 //! - Stable leaders (`RoundRobin::with_term`)
-//! - BLS12-381 threshold signatures & continuous DKG resharing (`glue::dkg`)
+//! - Fixed-epoch committee transitions without DKG
 //! - 3-QMDB state layer (`AccountsQmdb`, `StorageQmdb`, `CodeQmdb`) via `glue::stateful`
 //! - Pre-warmed QMDB execution + `O(T + A)` parallel wave execution
 //! - On-chain Validator Set Precompile governance (admin-only mutations, admin transfer,
-//!   unchanged-epoch stability, and live committee rotation across DKG reshares)
+//!   unchanged-epoch stability, and live Falcon-512 committee rotation at epoch boundaries)
 //! - Non-voting Secondary Indexer node (Constantinople pattern) verifying and capturing
 //!   every finalized block and state diff
-//! - Validator crash & restart recovery
+//! - Validator crash & restart recovery across epoch boundaries
 
 use crate::{
-    consensus::{FinalizedBlockEvent, GenesisState},
+    consensus::{DynamicProvider, EvmConsensusScheme, FinalizedBlockEvent, GenesisState},
     evm::{IValidatorManager, VALIDATOR_PRECOMPILE_ADDRESS},
     node::{
-        NodeChannels, NodeRole, StackParams, default_mempool_for_genesis, init_node_stack,
-        standard_channels,
+        NodeChannels, NodeRole, ObserverAwareManager, StackParams, default_mempool_for_genesis,
+        init_node_stack, standard_channels,
     },
     types::{
         AccessListEntry, AccessMode, Block, DEFAULT_BASE_FEE, DEFAULT_CHAIN_ID, MAX_PARTICIPANTS,
@@ -27,27 +27,21 @@ use crate::{
 };
 use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_sol_types::SolCall as _;
+use commonware_codec::{Copying, DecodeExt as _};
 use commonware_coding::ReedSolomon;
 use commonware_consensus::{
     Heightable as _,
     marshal::{self, coding::Coding},
-    types::Epoch,
+    simplex,
+    types::{Epoch, coding::Commitment},
 };
 use commonware_cryptography::{
-    PublicKey, Sha256, Signer as _,
-    bls12381::{
-        dkg::feldman_desmedt::deal,
-        primitives::{group::Share, sharing::Mode as SharingMode, variant::MinSig},
-    },
+    Sha256, Signer as _,
+    certificate::{Provider as _, Scheme as _},
     ed25519,
+    falcon::{self, Falcon512},
 };
 use commonware_glue::{
-    dkg::{
-        max_payload_size as dkg_payload_size,
-        network::Manager as DkgManager,
-        orchestrator, probe as dkg_probe,
-        types::{EpochInfo, EpochOutcome, Payload},
-    },
     simulate::{
         action::Crash,
         engine::{EngineDefinition, InitContext},
@@ -58,19 +52,15 @@ use commonware_glue::{
     },
     stateful::db::p2p as qmdb_resolver,
 };
-use commonware_p2p::{
-    PeerSetSubscription, Provider as PeerProvider, TrackedPeers, max_message_size, simulated::Link,
-    utils::mux::prefixed,
-};
+use commonware_p2p::{max_message_size, simulated::Link, utils::mux::prefixed};
 use commonware_parallel::{Rayon, Sequential, Strategy, rayon::ThreadPoolBuilder};
 use commonware_runtime::{Handle, Quota, Spawner, Supervisor as _, deterministic};
 use commonware_storage::mmr;
 use commonware_utils::{
-    N3f1, NZU16, NZU32, NZU64, NZUsize, TestRng,
+    NZU16, NZU32, NZU64, NZUsize,
     channel::mpsc,
-    ordered::{Map, Set},
+    ordered::{BiMap, Set},
     probability,
-    sequence::Unit,
     sync::Mutex,
     vec::NonEmptyVec,
 };
@@ -81,55 +71,17 @@ use std::{
     time::Duration,
 };
 
-type SimBlock = Block<Sha256, ed25519::PublicKey, ReedSolomon<Sha256>, MinSig, Unit>;
+type SimBlock = Block<Sha256, ed25519::PublicKey, ReedSolomon<Sha256>>;
 type SimCoding = Coding<SimBlock, ReedSolomon<Sha256>, Sha256, ed25519::PublicKey>;
-type SimEvent = FinalizedBlockEvent<Sha256, ed25519::PublicKey, ReedSolomon<Sha256>, MinSig, Unit>;
+type SimEvent = FinalizedBlockEvent<Sha256, ed25519::PublicKey, ReedSolomon<Sha256>>;
 
 const SIM_QUOTA: Quota = Quota::per_second(NZU32!(4_096));
 
-/// Wraps a P2P [`DkgManager`] so non-voting observers (such as the Secondary Indexer)
-/// remain tracked as secondary peers across every epoch transition and DKG reshare.
-#[derive(Clone, Debug)]
-struct ObserverAwareManager<M, P: PublicKey> {
-    inner: M,
-    observers: Set<P>,
-}
-
-impl<M, P> PeerProvider for ObserverAwareManager<M, P>
-where
-    M: PeerProvider<PublicKey = P>,
-    P: PublicKey,
-{
-    type PublicKey = P;
-
-    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Self::PublicKey>> {
-        self.inner.peer_set(id).await
-    }
-
-    async fn subscribe(&mut self) -> PeerSetSubscription<Self::PublicKey> {
-        self.inner.subscribe().await
-    }
-}
-
-impl<M, P> DkgManager for ObserverAwareManager<M, P>
-where
-    M: DkgManager<PublicKey = P, Directory = Unit>,
-    P: PublicKey,
-{
-    type Directory = Unit;
-    type Error = M::Error;
-
-    fn track(
-        &mut self,
-        epoch: Epoch,
-        peers: TrackedPeers<Self::PublicKey>,
-        directory: &Self::Directory,
-    ) -> Result<(), Self::Error> {
-        let merged_secondary =
-            Set::from_iter_dedup(peers.secondary.iter().chain(self.observers.iter()).cloned());
-        let expanded = TrackedPeers::new(peers.primary, merged_secondary);
-        self.inner.track(epoch, expanded, directory)
-    }
+fn sim_falcon_key(seed: u64) -> falcon::PrivateKey<Falcon512> {
+    let mut bytes = [0u8; 32];
+    bytes[..8].copy_from_slice(&seed.to_le_bytes());
+    falcon::PrivateKey::<Falcon512>::decode(Copying(bytes.as_slice()))
+        .expect("32-byte falcon-512 seed")
 }
 
 /// Per-node inspectable state tracked during simulation runs.
@@ -180,23 +132,24 @@ type RootPair = (
 #[derive(Clone)]
 struct EvmSimEngine<S: Strategy> {
     signers: Vec<ed25519::PrivateKey>,
+    falcon_signers: Vec<falcon::PrivateKey<Falcon512>>,
     participants: Vec<ed25519::PublicKey>,
     /// Index of the non-voting Secondary Indexer node, if enabled.
     indexer_index: Option<usize>,
     observers: Set<ed25519::PublicKey>,
     blocks_per_epoch: NonZeroU64,
     genesis_state: GenesisState<ed25519::PublicKey>,
-    epoch0_info: EpochInfo<MinSig, ed25519::PublicKey, Unit>,
-    initial_shares: Map<ed25519::PublicKey, Share>,
     mempools: Arc<
         Mutex<BTreeMap<ed25519::PublicKey, crate::mempool::Mempool<Sha256, ed25519::PublicKey>>>,
     >,
     /// Transactions pre-seeded into every voting validator's closed local mempool.
     initial_txs: Arc<Vec<SignedTx<ed25519::PublicKey>>>,
-    /// Finalized blocks captured by the Secondary Indexer node (and/or validator 0).
+    /// Finalized blocks captured by the Secondary Indexer node.
     indexed_events: Arc<Mutex<Vec<SimEvent>>>,
-    /// Finalized blocks captured by every voting validator (for agreement assertions).
+    /// Finalized QMDB roots captured by every node (for agreement assertions).
     validator_roots: Arc<Mutex<BTreeMap<(usize, u64), RootPair>>>,
+    /// Latest scheme provider per node index (for inspecting epoch committee transitions).
+    providers: Arc<Mutex<BTreeMap<usize, DynamicProvider<ed25519::PublicKey>>>>,
     /// Caller-provided parallel strategy shared across all blocks and nodes.
     strategy: S,
 }
@@ -219,44 +172,41 @@ impl<S: Strategy> EvmSimEngine<S> {
         let signers: Vec<ed25519::PrivateKey> = (0..total_nodes)
             .map(|i| ed25519::PrivateKey::from_seed(seed.wrapping_add(i as u64 + 1)))
             .collect();
+        let falcon_signers: Vec<falcon::PrivateKey<Falcon512>> = (0..total_nodes)
+            .map(|i| sim_falcon_key(seed.wrapping_add(10_000 + i as u64 + 1)))
+            .collect();
         let participants: Vec<ed25519::PublicKey> =
             signers.iter().map(|s| s.public_key()).collect();
-        let committee_pks: Set<ed25519::PublicKey> =
-            Set::from_iter_dedup(participants[..initial_committee].iter().cloned());
+        let committee = BiMap::try_from(
+            participants[..initial_committee]
+                .iter()
+                .zip(falcon_signers[..initial_committee].iter())
+                .map(|(pk, fsk)| (pk.clone(), fsk.public_key()))
+                .collect::<Vec<_>>(),
+        )
+        .expect("initial Falcon-512 simulation committee");
 
         // Standby validators + secondary indexer stay tracked as secondary peers so they
-        // can observe blocks and join on-chain after DKG resharing.
+        // can observe blocks and join on-chain on the next fixed epoch boundary.
         let observer_list: Vec<ed25519::PublicKey> = participants[initial_committee..].to_vec();
         let observers = Set::from_iter_dedup(observer_list);
         let indexer_index = include_indexer.then_some(total_validators);
 
-        let mut rng = TestRng::new(seed.wrapping_add(100));
-        let (output, initial_shares) =
-            deal::<MinSig, _, N3f1>(&mut rng, SharingMode::NonZeroCounter, committee_pks.clone())
-                .expect("initial simulation threshold deal");
-        let epoch0_info = EpochInfo {
-            outcome: EpochOutcome::Success,
-            epoch: Epoch::zero(),
-            output,
-            players: committee_pks.clone(),
-            next_players: committee_pks.clone(),
-            directory: Unit,
-        };
-        let genesis_state = GenesisState::new(admin, committee_pks, balances);
+        let genesis_state = GenesisState::new(admin, committee, balances);
 
         Self {
             signers,
+            falcon_signers,
             participants,
             indexer_index,
             observers,
             blocks_per_epoch,
             genesis_state,
-            epoch0_info,
-            initial_shares,
             mempools: Arc::new(Mutex::new(BTreeMap::new())),
             initial_txs: Arc::new(initial_txs),
             indexed_events: Arc::new(Mutex::new(Vec::new())),
             validator_roots: Arc::new(Mutex::new(BTreeMap::new())),
+            providers: Arc::new(Mutex::new(BTreeMap::new())),
             strategy,
         }
     }
@@ -281,24 +231,16 @@ impl<S: Strategy> EngineDefinition for EvmSimEngine<S> {
             mmr::Family,
             commonware_cryptography::sha256::Digest,
         >(NZU64!(16), 32 * 1024);
+        let simplex_payload = simplex::max_payload_size::<
+            EvmConsensusScheme<ed25519::PublicKey>,
+            Commitment<SimBlock, ReedSolomon<Sha256>, Sha256>,
+        >(participants);
         max_message_size([
-            orchestrator::max_payload_size::<
-                crate::consensus::EvmThresholdScheme<ed25519::PublicKey, MinSig>,
-                commonware_consensus::types::coding::Commitment<
-                    SimBlock,
-                    ReedSolomon<Sha256>,
-                    Sha256,
-                >,
-            >(participants),
-            marshal::max_payload_size::<
-                SimCoding,
-                crate::consensus::EvmThresholdScheme<ed25519::PublicKey, MinSig>,
-            >(participants, &()),
-            dkg_probe::max_payload_size::<
-                SimCoding,
-                crate::consensus::EvmThresholdScheme<ed25519::PublicKey, MinSig>,
-            >(participants, &()),
-            dkg_payload_size::<MinSig, ed25519::PublicKey>(MAX_PARTICIPANTS),
+            prefixed(simplex_payload),
+            marshal::max_payload_size::<SimCoding, EvmConsensusScheme<ed25519::PublicKey>>(
+                participants,
+                &(),
+            ),
             prefixed(qmdb),
         ])
     }
@@ -321,12 +263,11 @@ impl<S: Strategy> EngineDefinition for EvmSimEngine<S> {
             NodeRole::Validator
         };
         let signer = self.signers[index].clone();
+        let falcon_signer =
+            (role == NodeRole::Validator).then(|| self.falcon_signers[index].clone());
         let control = oracle.control(public_key.clone());
         control.reset_peer_sets();
-        let manager = ObserverAwareManager {
-            inner: control.manager(),
-            observers: self.observers.clone(),
-        };
+        let manager = ObserverAwareManager::new(control.manager(), self.observers.clone());
 
         let mut ch = channels.into_iter();
         let node_channels = NodeChannels {
@@ -336,8 +277,6 @@ impl<S: Strategy> EngineDefinition for EvmSimEngine<S> {
             backfill: ch.next().unwrap(),
             shards: ch.next().unwrap(),
             qmdb: ch.next().unwrap(),
-            dkg: ch.next().unwrap(),
-            dkg_probe: ch.next().unwrap(),
         };
 
         // Closed local mempool (populated on validators only; no P2P tx gossip).
@@ -364,8 +303,6 @@ impl<S: Strategy> EngineDefinition for EvmSimEngine<S> {
                 Sha256,
                 ed25519::PublicKey,
                 ReedSolomon<Sha256>,
-                MinSig,
-                Unit,
             >,
         >(32);
         let capture_indexer = role == NodeRole::SecondaryIndexer;
@@ -385,31 +322,19 @@ impl<S: Strategy> EngineDefinition for EvmSimEngine<S> {
             }
         });
 
-        let initial_share = if role == NodeRole::Validator {
-            self.initial_shares.get_value(public_key).cloned()
-        } else {
-            None
-        };
         let supervisor_ctx = context.child("supervisor");
-        let secret_store = crate::node::StorageSecretStore::init(
-            context.child("dkg_secrets"),
-            format!("evm-sim-{index}-dkg-secrets"),
-        )
-        .await;
         let stack = init_node_stack(
             context,
             StackParams {
                 role,
                 signer,
+                falcon_signer,
                 partition_prefix: format!("evm-sim-{index}"),
                 blocks_per_epoch: self.blocks_per_epoch,
                 term_length: commonware_consensus::types::TermLength::new(
                     commonware_utils::NZU32!(4),
                 ),
                 genesis_state: self.genesis_state.clone(),
-                epoch0_info: self.epoch0_info.clone(),
-                initial_share,
-                secret_store,
                 manager,
                 blocker: control,
                 strategy: self.strategy.clone(),
@@ -417,7 +342,6 @@ impl<S: Strategy> EngineDefinition for EvmSimEngine<S> {
                 page_cache_size: NZUsize!(32),
                 mempool,
                 indexer_tx: Some(ev_tx),
-                directory_builder: Box::new(|_| Unit),
                 leader_timeout: Duration::from_secs(1),
                 certification_timeout: Duration::from_secs(2),
                 empty_block_delay: Duration::ZERO,
@@ -427,6 +351,7 @@ impl<S: Strategy> EngineDefinition for EvmSimEngine<S> {
         )
         .await;
 
+        self.providers.lock().insert(index, stack.provider.clone());
         let mut handles = stack.handles;
         handles.push(collector_handle);
         (
@@ -483,7 +408,7 @@ fn make_precompile_tx(
     UnsignedTx {
         chain_id: DEFAULT_CHAIN_ID,
         nonce,
-        gas_limit: 200_000,
+        gas_limit: 300_000,
         max_fee_per_gas: DEFAULT_BASE_FEE,
         to: Some(VALIDATOR_PRECOMPILE_ADDRESS),
         value: U256::ZERO,
@@ -496,8 +421,8 @@ fn make_precompile_tx(
     .sign::<Sha256, _>(signer)
 }
 
-/// 1. End-to-end multi-epoch simulation with erasure-coded Simplex, stable leaders,
-///    continuous DKG resharing, parallel EVM execution (transfers + contract deploy + call),
+/// 1. End-to-end multi-epoch simulation with erasure-coded Falcon-512 Simplex,
+///    stable leaders, parallel EVM execution (transfers + contract deploy),
 ///    3 QMDBs, and a non-voting Secondary Indexer node.
 #[test]
 fn sim_multi_epoch_parallel_evm_and_secondary_indexer() {
@@ -540,12 +465,11 @@ fn sim_multi_epoch_parallel_evm_and_secondary_indexer() {
     txs.push(deploy_tx);
 
     let rayon = Rayon::new(ThreadPoolBuilder::new(NZUsize!(2))).expect("rayon pool");
-    // 64 blocks/epoch gives 31 inclusion-window blocks -> 7+ stable-leader terms of 4 views,
-    // guaranteeing >= 2f+1 dealers publish reshare logs in every epoch in fast simulations.
-    let engine = EvmSimEngine::new(7, 4, 0, true, NZU64!(64), admin_addr, balances, txs, rayon);
+    let engine = EvmSimEngine::new(7, 4, 0, true, NZU64!(32), admin_addr, balances, txs, rayon);
 
     let indexed = engine.indexed_events.clone();
     let roots = engine.validator_roots.clone();
+    let providers = engine.providers.clone();
 
     PlanBuilder::new(engine)
         .seed(7)
@@ -554,16 +478,16 @@ fn sim_multi_epoch_parallel_evm_and_secondary_indexer() {
             jitter: Duration::from_millis(2),
             success_rate: probability!(1.0),
         })
-        .exit_condition(ProcessedHeightAtLeast::new(130))
+        .exit_condition(ProcessedHeightAtLeast::new(70))
         .timeout(Duration::from_secs(240))
         .run()
         .expect("multi-epoch simulation succeeded");
 
-    // Verify Secondary Indexer observed blocks across 2+ epochs (0, 1, 2).
+    // Verify Secondary Indexer observed blocks across 2+ fixed epochs (0, 1, 2).
     let events = indexed.lock();
     assert!(
-        events.len() >= 128,
-        "secondary indexer should have received >= 128 finalized blocks, got {}",
+        events.len() >= 68,
+        "secondary indexer should have received >= 68 finalized blocks, got {}",
         events.len()
     );
 
@@ -586,42 +510,36 @@ fn sim_multi_epoch_parallel_evm_and_secondary_indexer() {
     );
     assert!(saw_contract_slot, "contract storage slot 0 must equal 0x42");
 
-    // Verify unchanged validator set across epoch boundaries.
-    let epoch_infos: Vec<_> = events
-        .iter()
-        .filter_map(|e| match &e.block.payload {
-            Some(Payload::EpochInfo(info)) => Some(info.clone()),
-            _ => None,
-        })
-        .collect();
-    assert!(
-        epoch_infos.len() >= 2,
-        "expected >= 2 DKG reshare boundaries"
-    );
-    for info in &epoch_infos {
-        assert_eq!(info.outcome, EpochOutcome::Success);
+    // Verify unchanged 4-validator Falcon-512 committee persisted across epochs 0, 1, and 2.
+    let prov_map = providers.lock();
+    let v0_provider = prov_map.get(&0).expect("validator 0 provider");
+    for ep in 0..=2u64 {
+        let scheme = v0_provider
+            .scheme(Epoch::new(ep))
+            .expect("epoch scheme registered");
         assert_eq!(
-            info.output.players().len(),
+            scheme.participants().len(),
             4,
-            "unchanged epoch keeps 4 validators"
+            "unchanged epoch {ep} keeps 4 validators"
         );
     }
 
-    // Verify Secondary Indexer (node 4) matches Validator 0 on canonical QMDB roots at height 128.
+    // Verify Secondary Indexer (node 4) matches Validator 0 on canonical QMDB roots at height 66.
     let roots_map = roots.lock();
-    let v0_roots = roots_map.get(&(0, 128)).expect("validator 0 at height 128");
-    let idx_roots = roots_map.get(&(4, 128)).expect("indexer at height 128");
+    let v0_roots = roots_map.get(&(0, 66)).expect("validator 0 at height 66");
+    let idx_roots = roots_map.get(&(4, 66)).expect("indexer at height 66");
     assert_eq!(
         v0_roots, idx_roots,
         "indexer and validator QMDB roots must match"
     );
 }
 
-/// 2. End-to-end on-chain Validator Set Precompile governance:
+/// 2. End-to-end on-chain Validator Set Precompile governance with Falcon-512:
 ///    - Non-admin mutation reverts
-///    - Admin adds a 5th validator and transfers admin role
+///    - Admin adds a 5th validator (with its Falcon-512 public key) and transfers admin role
 ///    - Old admin loses mutation privileges
-///    - New 5-validator committee is reshared via DKG and signs epoch 3!
+///    - New 5-validator committee activates on the next fixed epoch boundary (epoch 1)
+///      without any DKG ceremony!
 #[test]
 fn sim_onchain_validator_precompile_rotation_and_admin_transfer() {
     let one_eth = U256::from(1_000_000_000_000_000_000u128);
@@ -632,11 +550,14 @@ fn sim_onchain_validator_precompile_rotation_and_admin_transfer() {
     let new_admin_addr = derive_address::<Sha256, _>(&new_admin_sk.public_key());
     let outsider_addr = derive_address::<Sha256, _>(&outsider_sk.public_key());
 
-    // Pre-derive the 5th (standby) validator's public key matching EvmSimEngine::new(seed=19, 4, 1, ...).
+    // Pre-derive the 5th (standby) validator's identity + Falcon-512 keys matching
+    // EvmSimEngine::new(seed=19, 4, 1, ...).
     let seed = 19u64;
     let standby_pk = ed25519::PrivateKey::from_seed(seed + 5).public_key();
+    let standby_falcon_pk = sim_falcon_key(seed + 10_005).public_key();
     let v0_pk = ed25519::PrivateKey::from_seed(seed + 1).public_key();
     let standby_b256 = B256::from_slice(standby_pk.as_ref());
+    let standby_falcon_bytes = Bytes::copy_from_slice(standby_falcon_pk.as_ref());
     let v0_b256 = B256::from_slice(v0_pk.as_ref());
 
     let txs = vec![
@@ -646,15 +567,17 @@ fn sim_onchain_validator_precompile_rotation_and_admin_transfer() {
             0,
             IValidatorManager::addValidatorCall {
                 pubkey: standby_b256,
+                consensusPubkey: standby_falcon_bytes.clone(),
             }
             .abi_encode(),
         ),
-        // Admin adds 5th validator -> MUST SUCCEED
+        // Admin adds 5th validator with its Falcon-512 consensus key -> MUST SUCCEED
         make_precompile_tx(
             &admin_sk,
             0,
             IValidatorManager::addValidatorCall {
                 pubkey: standby_b256,
+                consensusPubkey: standby_falcon_bytes,
             }
             .abi_encode(),
         ),
@@ -685,19 +608,20 @@ fn sim_onchain_validator_precompile_rotation_and_admin_transfer() {
         4,
         1,
         true,
-        NZU64!(40),
+        NZU64!(24),
         admin_addr,
         balances,
         txs,
         Sequential,
     );
     let indexed = engine.indexed_events.clone();
+    let providers = engine.providers.clone();
+    let roots = engine.validator_roots.clone();
 
-    // Epoch 0: blocks 0..=39 (mutation occurs in epoch 0, frozen at last(0)=39)
-    // Epoch 1: blocks 40..=79 (last(1)=79 announces 5-validator next_players in EpochInfo(2))
-    // Epoch 2: blocks 80..=119 (last(2)=119 commits 5-validator players in EpochInfo(3))
-    // Epoch 3: blocks 120..=159 (DKG reshare deals shares to all 5 validators)
-    // Epoch 4: blocks 160..=199 (all 5 validators actively sign!)
+    // Fixed 1-epoch schedule (no DKG delay):
+    // Epoch 0: blocks 0..=23 (mutation occurs in epoch 0, frozen at last(0)=23)
+    // Epoch 1: blocks 24..=47 (all 5 Falcon-512 validators actively sign!)
+    // Epoch 2: blocks 48..=71 (5-validator committee carries forward unchanged)
     PlanBuilder::new(engine)
         .seed(seed)
         .link(Link {
@@ -705,8 +629,8 @@ fn sim_onchain_validator_precompile_rotation_and_admin_transfer() {
             jitter: Duration::from_millis(2),
             success_rate: probability!(1.0),
         })
-        .exit_condition(ProcessedHeightAtLeast::new(164))
-        .timeout(Duration::from_secs(300))
+        .exit_condition(ProcessedHeightAtLeast::new(54))
+        .timeout(Duration::from_secs(240))
         .run()
         .expect("precompile governance simulation succeeded");
 
@@ -742,35 +666,40 @@ fn sim_onchain_validator_precompile_rotation_and_admin_transfer() {
         ]
     );
 
-    // Check EpochInfo(3) schedules the 5-validator DKG and EpochInfo(4) activates all 5 signers.
-    let epoch3_info = events
-        .iter()
-        .find_map(|e| match &e.block.payload {
-            Some(Payload::EpochInfo(info)) if info.epoch == Epoch::new(3) => Some(info.clone()),
-            _ => None,
-        })
-        .expect("epoch 3 EpochInfo must be finalized");
-    assert_eq!(epoch3_info.outcome, EpochOutcome::Success);
+    // Verify epoch 0 had 4 validators and epochs 1 & 2 activated all 5 Falcon-512 validators,
+    // including the newly added 5th validator acting as an active signer!
+    let prov_map = providers.lock();
+    let standby_provider = prov_map.get(&4).expect("standby validator provider");
+    let epoch0 = standby_provider
+        .scheme(Epoch::zero())
+        .expect("epoch 0 scheme");
+    assert_eq!(epoch0.participants().len(), 4);
+    assert!(epoch0.me().is_none(), "standby must not sign in epoch 0");
+
+    let epoch1 = standby_provider
+        .scheme(Epoch::new(1))
+        .expect("epoch 1 scheme");
     assert_eq!(
-        epoch3_info.players.len(),
+        epoch1.participants().len(),
         5,
-        "epoch 3 reshare targets all 5 validators"
+        "epoch 1 active Falcon-512 committee must include the newly added 5th validator"
+    );
+    assert!(epoch1.participants().position(&standby_pk).is_some());
+    assert!(
+        epoch1.me().is_some(),
+        "standby validator must be an active Falcon-512 signer in epoch 1"
     );
 
-    let epoch4_info = events
-        .iter()
-        .find_map(|e| match &e.block.payload {
-            Some(Payload::EpochInfo(info)) if info.epoch == Epoch::new(4) => Some(info.clone()),
-            _ => None,
-        })
-        .expect("epoch 4 EpochInfo must be finalized");
-    assert_eq!(epoch4_info.outcome, EpochOutcome::Success);
-    assert_eq!(
-        epoch4_info.output.players().len(),
-        5,
-        "epoch 4 active threshold committee must include the newly added 5th validator"
-    );
-    assert!(epoch4_info.output.players().position(&standby_pk).is_some());
+    let epoch2 = standby_provider
+        .scheme(Epoch::new(2))
+        .expect("epoch 2 scheme");
+    assert_eq!(epoch2.participants().len(), 5);
+    assert!(epoch2.me().is_some());
+
+    let roots_map = roots.lock();
+    let v0 = roots_map.get(&(0, 50)).expect("v0 at height 50");
+    let v4 = roots_map.get(&(4, 50)).expect("new v4 at height 50");
+    assert_eq!(v0, v4, "new 5th validator must match canonical QMDB roots");
 }
 
 /// 3. Validator crash & restart recovery across an epoch boundary.
@@ -785,7 +714,7 @@ fn sim_validator_crash_and_restart_recovery() {
         4,
         0,
         false,
-        NZU64!(40),
+        NZU64!(24),
         admin_addr,
         vec![(admin_addr, one_eth * U256::from(10u64))],
         Vec::new(),
@@ -806,14 +735,14 @@ fn sim_validator_crash_and_restart_recovery() {
             heights: 4..=8,
             downtime: Duration::from_secs(3),
         })
-        .exit_condition(ProcessedHeightAtLeast::new(45))
+        .exit_condition(ProcessedHeightAtLeast::new(32))
         .timeout(Duration::from_secs(180))
         .run()
         .expect("crash/restart recovery simulation succeeded");
 
     let roots_map = roots.lock();
-    let v0 = roots_map.get(&(0, 42)).expect("v0 at height 42");
-    let v3 = roots_map.get(&(3, 42)).expect("restarted v3 at height 42");
+    let v0 = roots_map.get(&(0, 28)).expect("v0 at height 28");
+    let v3 = roots_map.get(&(3, 28)).expect("restarted v3 at height 28");
     assert_eq!(
         v0, v3,
         "crashed and restarted validator must converge to identical QMDB roots"

@@ -3,9 +3,8 @@
 //! All core block, header, transaction, and storage-key types are generic over
 //! the Commonware [`Hasher`](commonware_cryptography::Hasher) and
 //! [`PublicKey`](commonware_cryptography::PublicKey) (and therefore its
-//! [`Signature`](commonware_cryptography::Signature)). The EVM itself still
-//! uses Keccak-256 where required by the EVM specification (such as the
-//! `KECCAK256` opcode, `CREATE2` address derivation, and bytecode hashes),
+//! [`Signature`](commonware_cryptography::Signature)). The EVM itself uses
+//! SHA-256 for `KECCAK256`, `EXTCODEHASH`, and log blooms in this experiment,
 //! while QMDB merkleization, storage-slot keying, erasure coding, block
 //! digests, and transaction digests use the caller's chosen `H: Hasher`.
 
@@ -15,10 +14,6 @@ pub mod state;
 pub mod tx;
 
 use commonware_consensus::types::{TermLength, ViewDelta};
-use commonware_cryptography::bls12381::{
-    dkg::feldman_desmedt::Reveal,
-    primitives::sharing::{Mode, ModeVersion},
-};
 use commonware_utils::{NZU16, NZU32, NZU64, NZUsize};
 pub use header::{Block, Header, MAX_BLOCK_BODY_BYTES};
 pub use receipt::{
@@ -71,12 +66,10 @@ pub const MAX_LOG_TOPICS: usize = 4;
 /// Maximum data bytes per EVM log.
 pub const MAX_LOG_DATA_SIZE: usize = 32 * 1024;
 
-/// Default number of blocks per epoch (~24 hours at ~100 ms/block).
+/// Default number of blocks per fixed consensus epoch (~24 hours at ~100 ms/block).
 ///
-/// Paired with [`DEFAULT_TERM_LENGTH`] of 36,000 views (~1 hour per stable
-/// leader term), the 431,999-block dealer-log inclusion window provides 11
-/// full leader terms (enough for up to 16 validators at `3f + 1` with margin
-/// for timeouts). Deterministic simulations override both to shorter values.
+/// Deterministic simulations override this to shorter values to exercise
+/// on-chain validator committee rotations across epoch boundaries.
 pub const DEFAULT_BLOCKS_PER_EPOCH: NonZeroU64 = NZU64!(864_000);
 
 /// Default stable-leader term length in Simplex views (~1 hour at ~100 ms/block).
@@ -91,39 +84,8 @@ pub const DEFAULT_OPTIMISTIC_VIEWS: ViewDelta = ViewDelta::new(2);
 /// Maximum allowed forward timestamp jump (in seconds) relative to the parent block.
 pub const MAX_TIMESTAMP_STEP_SECS: u64 = 60;
 
-/// Maximum validators permitted in the on-chain validator set and DKG ceremonies.
+/// Maximum validators permitted in the on-chain validator committee.
 pub const MAX_PARTICIPANTS: NonZeroU32 = NZU32!(64);
-
-/// Computes the largest validator set size whose `N3f1` quorum (`2f + 1`) fits
-/// inside the epoch's DKG dealer-log inclusion window given `blocks_per_epoch`
-/// and stable-leader `term_length`, capped at [`MAX_PARTICIPANTS`].
-pub const fn max_validators_for_epoch(blocks_per_epoch: u64, term_length: u64) -> usize {
-    let inclusion_blocks = (blocks_per_epoch / 2).saturating_sub(1);
-    let term = if term_length == 0 { 1 } else { term_length };
-    let max_terms = inclusion_blocks / term;
-    let cap = MAX_PARTICIPANTS.get() as usize;
-    let mut n = 1usize;
-    let mut best = 1usize;
-    while n <= cap {
-        let quorum = n - (n - 1) / 3;
-        if (quorum as u64) <= max_terms {
-            best = n;
-        } else {
-            break;
-        }
-        n += 1;
-    }
-    best
-}
-
-/// Feldman-Desmedt share derivation mode for bootstrap and reshare ceremonies.
-pub const SHARING_MODE: Mode = Mode::NonZeroCounter;
-
-/// Revealed-share format used by bootstrap and reshare ceremonies.
-pub const REVEAL: Reveal = Reveal::V1;
-
-/// Maximum sharing mode version accepted on the wire.
-pub const MAX_SUPPORTED_MODE: ModeVersion = ModeVersion::v0();
 
 /// Default page size for QMDB and archive page caches.
 pub const PAGE_SIZE: NonZeroU16 = NZU16!(4096);
