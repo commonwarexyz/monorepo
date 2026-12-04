@@ -23,7 +23,7 @@ use crate::{
     qmdb::operation::Operation,
 };
 use commonware_codec::{Encode, EncodeSize};
-use commonware_runtime::{Handle, ReadOptions, Spawner, reschedule};
+use commonware_runtime::{Error as RuntimeError, Handle, ReadOptions, Spawner, reschedule};
 use commonware_utils::{
     bitmap::{Atomic, BitMap},
     sync::Mutex,
@@ -839,16 +839,14 @@ impl<T: Send + 'static> Tasks<T> {
         self.abort();
         while self.0.next().await.is_some() {}
     }
-}
 
-impl<T: Send + 'static, F: Family> Tasks<Result<T, Error<F>>> {
     /// Wait for the tasks and return what they produced, in the order they finished. The first
     /// to fail aborts those still running. Every task has ended when this returns.
-    async fn join(mut self) -> Result<Vec<T>, Error<F>> {
+    async fn join(mut self) -> Result<Vec<T>, RuntimeError> {
         let mut outputs = Vec::with_capacity(self.0.len());
         let joined = async {
             while let Some(output) = self.0.next().await {
-                outputs.push(output??);
+                outputs.push(output?);
             }
             Ok(())
         }
@@ -1123,9 +1121,9 @@ where
                 .child("index_sorter")
                 .with_attribute("sorter", sorter)
                 .dedicated()
-                .spawn(move |_| async move {
-                    Ok::<_, Error<F>>(sort_and_load::<F, _>(&shared, &next, &active).await)
-                });
+                .spawn(
+                    move |_| async move { sort_and_load::<F, _>(&shared, &next, &active).await },
+                );
             running.0.push(handle);
         }
         running.join().await?
@@ -1240,9 +1238,7 @@ mod tests {
         qmdb::operation::{Committable, Key},
         translator::{EightCap, OneCap},
     };
-    use commonware_runtime::{
-        Clock as _, Error as RuntimeError, Runner as _, Supervisor as _, deterministic,
-    };
+    use commonware_runtime::{Clock as _, Runner as _, Supervisor as _, deterministic};
     use commonware_utils::{NZUsize, TestRng, sequence::FixedBytes, test_rng};
     use core::{ops::Range, time::Duration};
     use futures::{
@@ -2014,7 +2010,8 @@ mod tests {
 
     #[test]
     fn test_tasks_join() {
-        deterministic::Runner::default().start(|context| async move {
+        let config = deterministic::Config::default().with_catch_panics(true);
+        deterministic::Runner::new(config).start(|context| async move {
             // Every task's output is returned.
             let tasks = Tasks(FuturesUnordered::new());
             for output in 0..3 {
@@ -2023,7 +2020,7 @@ mod tests {
                     for _ in output..3 {
                         reschedule().await;
                     }
-                    Ok::<_, Error<mmr::Family>>(output)
+                    output
                 }));
             }
             let mut outputs = tasks.join().await.unwrap();
@@ -2040,20 +2037,16 @@ mod tests {
                 .push(context.child("stuck").spawn(move |_| async move {
                     let _stuck = stuck;
                     pending::<()>().await;
-                    Ok::<_, Error<mmr::Family>>(())
                 }));
             tasks.0.push(context.child("failed").spawn(|_| async move {
                 reschedule().await;
-                Err(Error::Runtime(RuntimeError::ReadFailed))
+                panic!("task failed");
             }));
             let result = context
                 .timeout(Duration::from_secs(1), tasks.join())
                 .await
                 .expect("join waited on a task");
-            assert!(matches!(
-                result,
-                Err(Error::Runtime(RuntimeError::ReadFailed))
-            ));
+            assert!(matches!(result, Err(RuntimeError::Exited)));
             assert_eq!(Arc::strong_count(&held), 1);
         });
     }
