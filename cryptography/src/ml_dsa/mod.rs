@@ -499,7 +499,7 @@ mod tests {
     use super::*;
     use crate::{Signer as _, Verifier as _};
     use commonware_codec::{DecodeExt, Encode};
-    use commonware_formatting::from_hex;
+    use commonware_formatting::{from_hex, hex};
     use commonware_utils::TestRng;
     use core::marker::PhantomData;
     use rand_core::Rng as _;
@@ -711,7 +711,36 @@ mod tests {
         check_codec(&key.sign(NAMESPACE, MESSAGE));
     }
 
-    /// Checks that formatting a private key reveals nothing.
+    /// Checks the byte array conversions of a public key and a signature. Any bytes of the
+    /// encoded size convert to either.
+    #[test]
+    fn fixed_array() {
+        let key = PrivateKey::<MlDsa44>::from_seed(0);
+
+        // A public key converts to its encoding and back
+        let public_key = key.public_key();
+        let raw: [u8; 1312] = (&public_key).into();
+        assert_eq!(raw[..], *public_key.as_ref());
+        assert_eq!(PublicKey::<MlDsa44>::from(&raw), public_key);
+        assert_eq!(
+            PublicKey::<MlDsa44>::try_from(&raw[..]).unwrap(),
+            public_key
+        );
+        assert!(PublicKey::<MlDsa44>::try_from(&raw[1..]).is_err());
+        assert_eq!(<[u8; 1312]>::from(public_key), raw);
+
+        // A signature converts to its encoding and back
+        let signature = key.sign(NAMESPACE, MESSAGE);
+        let raw: [u8; 2420] = (&signature).into();
+        assert_eq!(raw[..], *signature.as_ref());
+        assert_eq!(Signature::<MlDsa44>::from(&raw), signature);
+        assert_eq!(Signature::<MlDsa44>::try_from(&raw[..]).unwrap(), signature);
+        assert!(Signature::<MlDsa44>::try_from(&raw[1..]).is_err());
+        assert_eq!(<[u8; 2420]>::from(signature), raw);
+    }
+
+    /// Checks that formatting a private key reveals nothing and that a public key and a signature
+    /// format as the hex of their encodings.
     #[rstest]
     // NIST security category 2
     #[case::ml_dsa_44(PhantomData::<MlDsa44>)]
@@ -719,10 +748,18 @@ mod tests {
     #[case::ml_dsa_65(PhantomData::<MlDsa65>)]
     // NIST security category 5
     #[case::ml_dsa_87(PhantomData::<MlDsa87>)]
-    fn private_key_redacted<V: Variant>(#[case] _variant: PhantomData<V>) {
+    fn formatting<V: Variant>(#[case] _variant: PhantomData<V>) {
         let key = PrivateKey::<V>::from_seed(0);
-        assert!(format!("{:?}", key).contains("REDACTED"));
-        assert!(format!("{}", key).contains("REDACTED"));
+        assert_eq!(format!("{:?}", key), "PrivateKey(Secret([REDACTED]))");
+        assert_eq!(format!("{}", key), "PrivateKey(Secret([REDACTED]))");
+
+        let public_key = key.public_key();
+        assert_eq!(format!("{:?}", public_key), hex(&public_key));
+        assert_eq!(format!("{}", public_key), hex(&public_key));
+
+        let signature = key.sign(NAMESPACE, MESSAGE);
+        assert_eq!(format!("{:?}", signature), hex(&signature));
+        assert_eq!(format!("{}", signature), hex(&signature));
     }
 
     /// Checks that a private key converts to its public key.
