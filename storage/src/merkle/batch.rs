@@ -778,6 +778,11 @@ fn collect_ancestor_batches<F: Family, D: Digest, S: Strategy>(
     parent: &Arc<MerkleizedBatch<F, D, S>>,
     base: &Mem<F, D>,
 ) -> Vec<Arc<BatchData<F, D>>> {
+    let own = (!parent.data.is_empty()).then(|| Arc::clone(&parent.data));
+    if parent.ancestors.is_empty() {
+        return own.into_iter().collect();
+    }
+
     // The earliest state of the chain that `base` matches decides what it has applied. A base
     // that matches only `parent`'s tip has applied every record `parent` retains, and a base at no
     // state of the chain is treated as having applied none.
@@ -788,8 +793,6 @@ fn collect_ancestor_batches<F: Family, D: Digest, S: Strategy>(
                 .then_some(parent.ancestors.len())
         })
         .unwrap_or(0);
-
-    let own = (!parent.data.is_empty()).then(|| Arc::clone(&parent.data));
     parent.ancestors[applied..]
         .iter()
         .cloned()

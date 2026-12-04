@@ -455,8 +455,7 @@ impl<F: Family, D: Digest> Mem<F, D> {
     /// Check that `batch` can be applied and return the index of the first retained ancestor to
     /// replay.
     ///
-    /// The structure must be at one of the states [`Self::applied_ancestors`] matches. A batch
-    /// applies once: a structure already at its tip is stale.
+    /// The structure must be at one of the states [`Self::applied_ancestors`] matches.
     ///
     /// # Errors
     ///
