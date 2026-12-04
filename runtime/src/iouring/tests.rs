@@ -16,8 +16,10 @@ use super::{
         request::{RecvRequest, Request, RequestOutput, SyncRequest},
         slab::Id,
         sleep,
-        task::{Task, tests::cancelled},
-        tasks::tests::AFTER_INSERT,
+        task::{
+            Task,
+            tests::{AFTER_INSERT, cancelled},
+        },
         waiter::{Observer, WaiterId},
         wheel::BUDGET,
     },
@@ -2696,12 +2698,12 @@ fn test_shutdown_cancels_tasks_before_destruction() {
                         let pool = Arc::downgrade(&shared.pool);
                         if matches!(placement, Placement::Foreign) {
                             thread::spawn(move || {
-                                assert!(shared.tasks.register(future, pool).is_ok())
+                                assert!(Task::register(future, &shared.tasks, pool).is_ok())
                             })
                             .join()
                             .unwrap();
                         } else {
-                            assert!(shared.tasks.register(future, pool).is_ok());
+                            assert!(Task::register(future, &shared.tasks, pool).is_ok());
                         }
 
                         handles.push(handle);
@@ -5365,10 +5367,7 @@ fn test_wake_from_a_destructor_during_teardown_leaves_no_runnable() {
                 });
                 let shared = context.shared.clone();
                 assert!(
-                    shared
-                        .tasks
-                        .register(future, Arc::downgrade(&shared.pool))
-                        .is_ok()
+                    Task::register(future, &shared.tasks, Arc::downgrade(&shared.pool)).is_ok()
                 );
             }
             while slots.iter().any(|slot| slot.lock().is_none()) {
