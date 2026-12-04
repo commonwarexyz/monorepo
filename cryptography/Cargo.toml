@@ -86,6 +86,8 @@ commonware-parallel = { workspace = true, features = ["test-utils"] }
 crc.workspace = true
 criterion.workspace = true
 ecdsa = { workspace = true, features = ["alloc"] }
+num-bigint.workspace = true
+num-traits.workspace = true
 rstest.workspace = true
 
 [lib]
