@@ -1,7 +1,7 @@
 //! Listener
 
 use crate::authenticated::{
-    Mailbox, Named,
+    Mailbox, Suite,
     discovery::actors::{spawner, tracker},
     stream::Config as StreamConfig,
 };
@@ -52,7 +52,7 @@ pub struct Actor<E: Spawner + Clock + Network + CryptoRng + Metrics, U: Upgrader
 impl<E: Spawner + Clock + Network + CryptoRng + Metrics, U: Upgrader> Actor<E, U>
 where
     U::Name: PublicKey,
-    U::Suite: Named<U::Name>,
+    U::Suite: Suite,
 {
     pub fn new(context: E, cfg: Config<U>) -> Self {
         // Create metrics
