@@ -524,7 +524,7 @@ where
 
     /// Iterate over ancestor batches (parent first, then grandparent, etc.).
     pub(super) fn ancestors(&self) -> impl Iterator<Item = Arc<Self>> + use<F, D, K, V, S> {
-        chain::ancestors(self.parent.clone(), |batch| batch.parent.as_ref())
+        chain::ancestors(self.parent.as_ref(), |batch| batch.parent.as_ref())
     }
 
     /// The [`Commitment`] this batch commits to.

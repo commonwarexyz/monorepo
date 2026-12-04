@@ -2124,19 +2124,26 @@ where
         Option<U::Value>,
         Merkleizer<F, H, U, S>,
     ) {
-        let ancestors: Vec<_> =
-            chain::parent_and_ancestors(self.base.parent(), |parent| parent.ancestors()).collect();
-        let db_state = chain::effective_boundary(
-            self.base.db(),
-            ancestors.last().map(|oldest| oldest.bounds.base),
-        );
+        let base_state = self.base.base_state();
+        let db = self.base.db();
+        let base_inactivity_floor_loc = self.base.inactivity_floor();
+        let base_active_keys = self.base.active_keys();
+        let ancestors: Vec<_> = match self.base {
+            Base::Db { .. } => Vec::new(),
+            Base::Child(parent) => {
+                let rest = parent.ancestors();
+                iter::once(parent).chain(rest).collect()
+            }
+        };
+        let db_state =
+            chain::effective_boundary(db, ancestors.last().map(|oldest| oldest.bounds.base));
         let m = Merkleizer {
             journal_batch: self.journal_batch,
             ancestors,
-            base_state: self.base.base_state(),
+            base_state,
             db_state,
-            base_inactivity_floor_loc: self.base.inactivity_floor(),
-            base_active_keys: self.base.active_keys(),
+            base_inactivity_floor_loc,
+            base_active_keys,
         };
         (self.mutations, self.metadata, m)
     }
@@ -2388,8 +2395,8 @@ where
             db,
             &mut results,
             |data, loc| {
-                let payload = data.cached();
-                (data.into_value(), loc, payload)
+                let (value, payload) = data.into_value_and_cached();
+                (value, loc, payload)
             },
             |slot, (value, loc, payload)| {
                 resolutions[slot] = Some((StagedLoc::Committed(loc), payload));
@@ -3112,7 +3119,7 @@ where
             return Ok(None);
         }
         if let Some(next) = self.find_cyclic_neighbor::<true>(key, db.bounds().end) {
-            return Ok((next > *key).then_some(next));
+            return Ok((next > key).then(|| next.clone()));
         }
         db.get_next_key(key).await
     }
@@ -3141,13 +3148,13 @@ where
             return Ok(None);
         }
         if let Some(prev) = self.find_cyclic_neighbor::<false>(key, db.bounds().end) {
-            return Ok((prev < *key).then_some(prev));
+            return Ok((prev < key).then(|| prev.clone()));
         }
         db.get_prev_key(key).await
     }
 
     /// Find a cyclic neighbor in the diffs `read_diffs` yields, if one owns the query's span.
-    fn find_cyclic_neighbor<const NEXT: bool>(&self, key: &K, db_size: Location<F>) -> Option<K> {
+    fn find_cyclic_neighbor<const NEXT: bool>(&self, key: &K, db_size: Location<F>) -> Option<&K> {
         // Diffs and their operation chunks are both visited newest first, so one cursor over the
         // chunks serves every diff.
         let mut chunks = self.chunks();
@@ -3184,13 +3191,7 @@ where
             } else {
                 (Excluded(&data.key), Included(&data.next_key))
             };
-            contains_cyclic(bounds, key).then(|| {
-                if NEXT {
-                    data.next_key.clone()
-                } else {
-                    data.key.clone()
-                }
-            })
+            contains_cyclic(bounds, key).then_some(if NEXT { &data.next_key } else { &data.key })
         };
 
         // Membership changes emit affected predecessors and created keys, so the newest
@@ -3274,7 +3275,7 @@ impl<F: Family, D: Digest, U: update::Update, S: Strategy> MerkleizedBatch<F, D,
     /// Iterate over reachable ancestor batches (parent first, then grandparent, etc.). Stops at
     /// the first dropped ancestor.
     pub(crate) fn ancestors(&self) -> impl Iterator<Item = Arc<Self>> + use<F, D, U, S> {
-        chain::ancestors(self.parent.clone(), |batch| batch.parent.as_ref())
+        chain::ancestors(self.parent.as_ref(), |batch| batch.parent.as_ref())
     }
 
     /// The [`Commitment`] this batch commits to.

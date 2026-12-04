@@ -40,6 +40,14 @@ pub enum Operation<F: Family, V: ValueEncoding> {
 }
 
 impl<F: Family, V: ValueEncoding> Operation<F, V> {
+    /// Returns a reference to the value (if any) wrapped by this operation.
+    pub(super) const fn as_value(&self) -> Option<&V::Value> {
+        match self {
+            Self::Append(value) => Some(value),
+            Self::Commit(value, _) => value.as_ref(),
+        }
+    }
+
     /// Returns the value (if any) wrapped by this operation.
     pub fn into_value(self) -> Option<V::Value> {
         match self {
