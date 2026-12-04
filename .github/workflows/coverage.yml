@@ -123,7 +123,7 @@ jobs:
       with:
         tool: cargo-llvm-cov@0.9.3,cargo-nextest@0.9.152
     - name: Download tests
-      uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
         name: coverage-tests
         path: ${{ runner.temp }}
@@ -153,7 +153,7 @@ jobs:
     - name: Checkout repository
       uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
     - name: Download coverage reports
-      uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
         pattern: coverage-lcov-*
         merge-multiple: true
