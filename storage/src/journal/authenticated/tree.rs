@@ -947,6 +947,7 @@ impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
     /// The copy shares the sealed resident segments and owns its `mem`, pinned at the peaks of
     /// the current size and the boundary pins alone. This tree keeps its other pins, peaks of
     /// earlier sizes, for applied batches until the next [Self::flush].
+    #[commonware_macros::stability(ALPHA)]
     pub(crate) fn snapshot(&self) -> Self {
         let mut pinned = self.mem.nodes_to_pin(self.leaves());
         pinned.extend(&self.pins);
