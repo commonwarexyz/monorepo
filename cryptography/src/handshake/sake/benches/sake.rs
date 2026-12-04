@@ -17,25 +17,23 @@ fn connect() -> Result<(Transcript, Transcript), Error> {
 
     let (d_state, msg1) = dial_start(
         &mut rng,
-        Context::new(
+        Context::<_, _, X25519>::new(
             b"bench_namespace",
             0,
             0..1,
             dialer_crypto.clone(),
             listener_crypto.public_key(),
-            X25519,
             Version::V1,
         ),
     );
     let (l_state, msg2) = listen_start(
         &mut rng,
-        Context::new(
+        Context::<_, _, X25519>::new(
             b"bench_namespace",
             0,
             0..1,
             listener_crypto,
             dialer_crypto.public_key(),
-            X25519,
             Version::V1,
         ),
         msg1,

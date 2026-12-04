@@ -6,6 +6,7 @@ use commonware_runtime::{Clock, Sink, Stream};
 #[cfg(test)]
 use commonware_stream::SakeCups;
 use commonware_stream::Upgrader;
+use commonware_utils::vec::NonEmptyVec;
 use rand_core::CryptoRng;
 use std::future::Future;
 
@@ -81,7 +82,7 @@ impl<U: Upgrader> Config<U> {
         I: Stream,
         O: Sink,
         B: FnOnce(U::Name) -> F + Send,
-        F: Future<Output = Vec<U::Suite>> + Send,
+        F: Future<Output = Option<NonEmptyVec<U::Suite>>> + Send,
     {
         self.upgrader.clone().listen(
             context,
@@ -99,7 +100,8 @@ mod tests {
     use super::*;
     use commonware_cryptography::{ChaCha20Poly1305, ed25519::PrivateKey};
     use commonware_runtime::{Runner as _, Spawner as _, Supervisor as _, deterministic, mocks};
-    use commonware_stream::{cups, cups::Cups, sake, sake::Sake};
+    use commonware_stream::{SakeCupsSuite, cups, cups::Cups, sake, sake::Sake};
+    use commonware_utils::non_empty_vec;
     use std::time::Duration;
 
     const NAMESPACE: &[u8] = b"test_namespace";
@@ -154,7 +156,7 @@ mod tests {
                         context,
                         NAMESPACE,
                         LIMIT,
-                        |peer| async move { vec![peer.into()] },
+                        |peer| async move { Some(non_empty_vec![SakeCupsSuite::self_named(peer)]) },
                         listener_stream,
                         listener_sink,
                     )
@@ -163,7 +165,7 @@ mod tests {
                     .dial(
                         context.child("dialer"),
                         listener_key.clone(),
-                        listener_key.into(),
+                        SakeCupsSuite::self_named(listener_key),
                         dialer_stream,
                         dialer_sink,
                     )

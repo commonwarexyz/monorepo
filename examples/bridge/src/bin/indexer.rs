@@ -26,7 +26,7 @@ use commonware_formatting::from_hex;
 use commonware_parallel::Sequential;
 use commonware_runtime::{Listener, Network, Runner, Spawner, Supervisor as _, tokio};
 use commonware_stream::{
-    Upgrader as _,
+    SakeCupsSuite, Upgrader as _,
     cups::{self, Cups},
     sake::{self, Sake},
     utils::Timeout,
@@ -36,6 +36,7 @@ use commonware_utils::{
     channel::{mpsc, oneshot},
     ordered::Set,
     union,
+    vec::NonEmptyVec,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -267,7 +268,9 @@ fn main() {
                 INDEXER_NAMESPACE,
                 MAX_MESSAGE_SIZE,
                 |peer| {
-                    let out = Vec::from_iter(validators.position(&peer).map(|_| peer.into()));
+                    let out = validators
+                        .position(&peer)
+                        .map(|_| NonEmptyVec::new(SakeCupsSuite::self_named(peer)));
                     async move { out }
                 },
                 stream,

@@ -26,7 +26,7 @@ use commonware_runtime::{
     Network, Quota, Runner, Strategizer, Supervisor as _, buffer::paged::CacheRef, tokio,
 };
 use commonware_stream::{
-    Upgrader as _,
+    SakeCupsSuite, Upgrader as _,
     cups::{self, Cups},
     sake::{self, Sake},
     utils::Timeout,
@@ -219,7 +219,7 @@ fn main() {
             INDEXER_NAMESPACE,
             MAX_MESSAGE_SIZE,
             indexer.clone(),
-            indexer.into(),
+            SakeCupsSuite::self_named(indexer),
             stream,
             sink,
         ))

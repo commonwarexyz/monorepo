@@ -36,10 +36,11 @@
 //! ```
 //!
 //! The peer sets are the only source of the key for a name, so every peer must register the
-//! same one. Peers that register different keys for a name fail to connect. A peer set must not
-//! register one key under two names, since the holder of the key would be accepted as either.
-//! With `SakeCups`, [`AddressableManager::track`](crate::AddressableManager::track) registers
-//! each peer as the holder of the key it is named by.
+//! same one. Peers that register different keys for a name fail to connect. No two names may
+//! share a key in the tracked peer sets, since a connection to the holder of the key could be
+//! filed under either name. Nothing checks this. With `SakeCups`,
+//! [`AddressableManager::track`](crate::AddressableManager::track) registers each peer as the
+//! holder of the key it is named by.
 //!
 //! ## Discovery
 //!
@@ -301,7 +302,7 @@ mod tests {
         tokio,
     };
     use commonware_stream::{
-        Receiver as StreamReceiver, SakeCups, Sender as StreamSender, Upgrader,
+        Receiver as StreamReceiver, SakeCups, SakeCupsSuite, Sender as StreamSender, Upgrader,
         cups::{self, Cups},
         sake::{self, Sake},
     };
@@ -311,6 +312,7 @@ mod tests {
         hostname,
         ordered::{Map, Set},
         sync::Mutex,
+        vec::NonEmptyVec,
     };
     use rand_core::{CryptoRng, Rng};
     use std::{
@@ -2465,7 +2467,7 @@ mod tests {
                 namespace,
                 max_message_size,
                 transport_peer.clone(),
-                transport_peer.into(),
+                SakeCupsSuite::self_named(transport_peer),
                 stream,
                 sink,
             )
@@ -2499,7 +2501,7 @@ mod tests {
             I: Stream,
             O: Sink,
             B: FnOnce(ed25519::PublicKey) -> F + Send,
-            F: Future<Output = Vec<Self::Suite>> + Send,
+            F: Future<Output = Option<NonEmptyVec<Self::Suite>>> + Send,
         {
             assert!(
                 max_message_size <= Self::MAX_SIZE,
@@ -2523,13 +2525,10 @@ mod tests {
                 namespace,
                 max_message_size,
                 move |transport_peer| async move {
-                    let Some(application_peer) =
-                        handshake.transport_to_application.get(&transport_peer)
-                    else {
-                        return Vec::new();
-                    };
+                    let application_peer =
+                        handshake.transport_to_application.get(&transport_peer)?;
                     let acceptable = bouncer(application_peer.clone()).await;
-                    if acceptable.is_empty()
+                    if acceptable.is_none()
                         || handshake
                             .observations
                             .reject_inbound
@@ -2539,15 +2538,13 @@ mod tests {
                             .observations
                             .rejections
                             .fetch_add(1, Ordering::Relaxed);
-                        return Vec::new();
+                        return None;
                     }
-                    Vec::from_iter(
-                        handshake
-                            .authenticate()
-                            .await
-                            .ok()
-                            .map(|()| transport_peer.into()),
-                    )
+                    handshake
+                        .authenticate()
+                        .await
+                        .ok()
+                        .map(|()| NonEmptyVec::new(SakeCupsSuite::self_named(transport_peer)))
                 },
                 stream,
                 sink,

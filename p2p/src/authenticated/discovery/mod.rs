@@ -303,6 +303,7 @@ pub trait Handshake: commonware_stream::Handshake<Name: PublicKey> {
 }
 
 /// Gossip is verified under a peer's name, so the name must be the signer's public key.
+/// [Network::new] panics otherwise.
 impl<S: Signer, K: Kem> Handshake for Sake<S, K> {
     fn sign(&self, namespace: &[u8], message: &[u8]) -> S::Signature {
         self.signer.sign(namespace, message)
@@ -318,7 +319,7 @@ pub trait Upgrader: commonware_stream::Upgrader<Name: PublicKey> {
 
 impl<H: Handshake, C: Cipher> Upgrader for Cups<H, C>
 where
-    H::Suite: Clone + PartialEq + Send,
+    H::Suite: Send,
 {
     fn sign(&self, namespace: &[u8], message: &[u8]) -> <H::Name as Verifier>::Signature {
         self.handshake.sign(namespace, message)
