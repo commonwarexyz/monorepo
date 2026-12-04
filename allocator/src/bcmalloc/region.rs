@@ -383,6 +383,22 @@ impl Forks {
         self.forking.store(false, Ordering::Release);
     }
 
+    /// The published region whose managed memory holds `ptr`, if any.
+    #[cfg(not(feature = "loom"))]
+    pub(crate) fn containing(&self, ptr: *const u8) -> Option<&Region<'static>> {
+        // The first region is read under `links`, as a fork reads it: a region that was not
+        // published has left the list by the time `links` is given back.
+        let mut next = self.linking(|| self.first.load(Ordering::Acquire));
+        // SAFETY: a published region stays in the list and alive for as long as `self` is used.
+        while let Some(region) = unsafe { next.as_ref() } {
+            if region.contains(ptr) {
+                return Some(region);
+            }
+            next = region.next_at_fork.load(Ordering::Acquire);
+        }
+        None
+    }
+
     /// Whether the fork that is under way took the purge lock of `region`.
     #[cfg(all(test, not(miri)))]
     pub(crate) fn paused(&self, region: &Region<'_>) -> bool {

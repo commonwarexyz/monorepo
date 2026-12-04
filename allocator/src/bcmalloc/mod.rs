@@ -100,6 +100,10 @@
 //! The C library in `allocator/bcmalloc/cabi` prints the same report at exit when it is built
 //! with the feature and `BCMALLOC_SHOW_METRICS` is set.
 //!
+//! To export the statistics as metrics, `Bcmalloc::global` finds the region of the process's
+//! global allocator, and each row of `METRICS` names a series with its help text and kind and
+//! reads its value from that region's snapshots.
+//!
 //! # Configuration
 //!
 //! | Option       | Default  | What it does                                                                     |
@@ -213,6 +217,6 @@ pub use config::{Capacity, Commit, Config, Purge};
 pub use global::Bcmalloc;
 pub use heap::Heap;
 #[cfg(feature = "bcmalloc-metrics")]
-pub use metrics::{ClassMetrics, Events, Metrics};
+pub use metrics::{ClassMetrics, Events, Kind, METRICS, Metric, Metrics};
 pub use region::{Error, Mapping, Region, Stats};
 pub use size_class::{MAX_ALIGN, MAX_SMALL};

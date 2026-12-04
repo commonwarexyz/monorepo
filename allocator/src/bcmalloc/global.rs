@@ -301,6 +301,14 @@ impl Bcmalloc {
         &self.config
     }
 
+    /// Returns the region of the process's global allocator if it is a `Bcmalloc`, installed
+    /// directly or wrapped by another allocator. It looks for a probe allocation among the regions
+    /// of every `Bcmalloc` in the process.
+    pub fn global() -> Option<&'static Region<'static>> {
+        let probe = core::hint::black_box(Box::new(0_u8));
+        FORKS.containing(ptr::from_ref::<u8>(&probe))
+    }
+
     /// A snapshot of the region, or `None` if nothing has been allocated yet.
     pub fn stats(&self) -> Option<Stats> {
         self.existing().map(Region::stats)
@@ -903,6 +911,18 @@ mod tests {
         // SAFETY: the block came from this allocator with this layout.
         unsafe { allocator.deallocate(empty.cast(), Layout::from_size_align(0, 32).unwrap()) };
         assert!(allocator.stats().is_none());
+    }
+
+    #[test]
+    fn the_global_allocator_is_found_by_the_region_that_holds_a_probe() {
+        let allocator = instance();
+        let block = NonNull::new(allocator.malloc(16)).unwrap();
+        let found = FORKS.containing(block.as_ptr());
+        assert!(found.is_some_and(|region| ptr::eq(region, allocator.existing().unwrap())));
+        // The global allocator of this binary is the system's, whose blocks no region holds.
+        assert!(Bcmalloc::global().is_none());
+        // SAFETY: the block is live and freed once.
+        unsafe { allocator.free_unsized(block) };
     }
 
     #[test]
