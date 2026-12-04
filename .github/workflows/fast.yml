@@ -722,7 +722,7 @@ jobs:
       with:
         tool: just@1.59.0
     - name: Install UV
-      uses: astral-sh/setup-uv@85856786d1ce8acfbcc2f13a5f3fbd6b938f9f41 # v7.1.2
+      uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       with:
         cache-dependency-glob: .github/scripts/lint_cargo_toml.py
     - name: Check Cargo.toml formatting
