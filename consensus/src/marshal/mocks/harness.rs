@@ -6011,8 +6011,8 @@ pub fn scheme_change<H: TestHarness>() {
             .assert_finalized(&context, &handle.mailbox, 20..=30, either::Side::Right)
             .await;
 
-        // Start a peer that fetches a notarization of the second scheme, which the first
-        // validator serves from the cache it reopened.
+        // Start a peer that fetches a notarization of the second scheme. The first validator
+        // serves it from the cache it reopened.
         let peer_schedule = either::Schedule::new();
         peer_schedule.set(Epoch::new(0), either::Side::Left);
         peer_schedule.set(Epoch::new(1), either::Side::Right);
