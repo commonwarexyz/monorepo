@@ -3503,7 +3503,8 @@ pub mod tests {
                 Some(first)
             );
             assert!(
-                !harness.driver.state.ready_queue.queue.contains(&second),
+                !harness.driver.state.ready_queue.queue.contains(&second)
+                    && !harness.driver.state.ready_queue.backlog.contains(&second),
                 "durability request became ready before its predecessor was accounted"
             );
 
@@ -3601,6 +3602,7 @@ pub mod tests {
                     Some(first)
                 );
                 assert!(harness.driver.state.ready_queue.queue.is_empty());
+                assert!(harness.driver.state.ready_queue.backlog.is_empty());
                 harness.driver.state.waiters.stage(first);
                 harness
                     .driver
@@ -3614,6 +3616,7 @@ pub mod tests {
                 if index + 1 < completions.len() {
                     assert_eq!(harness.driver.state.acquiring.len(), 1);
                     assert!(!harness.driver.state.ready_queue.queue.contains(&second));
+                    assert!(!harness.driver.state.ready_queue.backlog.contains(&second));
                     assert!(file.gate().try_lock().is_err());
                 }
             }
@@ -3624,6 +3627,7 @@ pub mod tests {
             // The whole-file sync credits the write completed before it under the permit, so the
             // successor resolves without an SQE.
             assert!(harness.driver.state.ready_queue.queue.is_empty());
+            assert!(harness.driver.state.ready_queue.backlog.is_empty());
             assert!(!harness.driver.state.waiters.is_pending(second));
             if !multibatch {
                 assert!(matches!(
@@ -3642,6 +3646,214 @@ pub mod tests {
             drop(harness);
             drop(file);
             fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    #[test]
+    fn test_durable_write_at_depth_one_blocks_only_its_successor() {
+        for poison in [false, true] {
+            // A storage queue depth of one on a ring with room to spare, so
+            // only the depth holds storage requests back.
+            let mut harness = Harness::new(4);
+            harness.driver.state.ready_queue.storage_limit = 1;
+
+            // The open under test. To poison it, reopen its file read-only,
+            // so the kernel refuses the write. Otherwise give it a completed
+            // mutation that no sync covers, so it is dirty until a data sync
+            // settles.
+            let (directory, mut file) = make_file("depth_one");
+            if poison {
+                drop(file);
+                let hold = Hold::acquire(&directory).unwrap();
+                file = Shared::detached(fs::File::open(directory.join("blob")).unwrap(), hold);
+            } else {
+                file.record_mutation();
+                file.complete_mutation();
+                assert!(file.is_dirty());
+            }
+
+            // Another file, with eight bytes to read.
+            let (other_directory, other) = make_file("depth_one_other");
+            fs::write(other_directory.join("blob"), [7_u8; 8]).unwrap();
+
+            // Build a durable write to the open under test. It takes a write
+            // SQE and then a data sync SQE.
+            let durable = |bytes: &'static [u8]| {
+                Request::WriteAt(WriteAtRequest::new(
+                    file.clone(),
+                    0,
+                    IoBufs::from(IoBuf::from(bytes)).into(),
+                    WriteAtState::WritingBeforeSync,
+                    Cache::Enabled,
+                ))
+            };
+
+            // Stage as a service turn does, without a flush, returning
+            // whether requests remain queued for want of SQ space.
+            let stage = |harness: &mut Harness| {
+                harness.driver.state.stage_ready_requests(
+                    &mut harness.driver.ring.submission(),
+                    None,
+                    &mut harness.deferred,
+                )
+            };
+
+            // Submit the one staged SQE, wait for its completion, reap it
+            // and let a released permit pass to its waiter.
+            let complete = |harness: &mut Harness| {
+                Driver::enter(&mut harness.driver.ring, Enter::Flush).unwrap();
+                let limit = Instant::now() + Duration::from_secs(10);
+                while harness.driver.ring.completion().is_empty() {
+                    assert!(Instant::now() < limit, "storage completion stalled");
+                    Driver::enter(&mut harness.driver.ring, Enter::TaskWork).unwrap();
+                    thread::yield_now();
+                }
+                let reaped = harness
+                    .driver
+                    .state
+                    .reap(harness.driver.ring.completion(), &mut harness.deferred);
+                assert_eq!(reaped, 1);
+                harness
+                    .driver
+                    .state
+                    .poll_acquisitions(&mut harness.deferred);
+                harness.collect();
+            };
+
+            // Whether either staging queue holds the request.
+            let queued = |harness: &Harness, id: WaiterId| {
+                let ready_queue = &harness.driver.state.ready_queue;
+                ready_queue.queue.contains(&id) || ready_queue.backlog.contains(&id)
+            };
+
+            // The write takes the permit and queues. Its successor waits for
+            // the permit, and the read of the other file queues behind the
+            // write.
+            let write = harness.admit(durable(b"hello"), 0);
+            let successor = harness.admit(durable(b"world"), 1);
+            let read = harness.admit(
+                Request::ReadAt(ReadAtRequest::new(
+                    other.clone(),
+                    0,
+                    IoBufMut::zeroed(8),
+                    Cache::Enabled,
+                )),
+                2,
+            );
+            assert_eq!(harness.driver.state.ready_queue.queue, [write, read]);
+            assert_eq!(harness.driver.state.acquiring.len(), 1);
+            assert!(!queued(&harness, successor));
+
+            // The write's first SQE takes the depth, so the read moves to
+            // the backlog. The successor is in neither queue.
+            assert!(!stage(&mut harness));
+            assert!(harness.driver.state.waiters.is_in_flight(write));
+            assert!(harness.driver.state.ready_queue.queue.is_empty());
+            assert_eq!(harness.driver.state.ready_queue.backlog, [read]);
+            assert!(!queued(&harness, successor));
+
+            complete(&mut harness);
+            if poison {
+                // The kernel refused the write, which poisons the open. The
+                // successor takes the permit and resolves with the retained
+                // failure and no SQE: nothing is in flight, and the read
+                // still waits in the backlog.
+                assert!(file.retained_failure().is_some());
+                assert!(harness.driver.state.acquiring.is_empty());
+                assert!(!harness.driver.state.waiters.is_pending(successor));
+                assert!(!queued(&harness, successor));
+                assert_eq!(harness.driver.state.waiters.in_flight(), 0);
+                assert_eq!(harness.driver.state.ready_queue.backlog, [read]);
+                assert_eq!(harness.completed.len(), 2);
+                assert!(matches!(
+                    &harness.completed[0],
+                    Completed {
+                        observer: TestObserver::Local(0),
+                        output: RequestOutput::WriteAt(Err(Error::Io(_))),
+                    }
+                ));
+                assert!(matches!(
+                    &harness.completed[1],
+                    Completed {
+                        observer: TestObserver::Local(1),
+                        output: RequestOutput::WriteAt(Err(Error::BlobSyncFailed(_, _, error))),
+                    } if error.raw_os_error() == Some(libc::EBADF)
+                ));
+            } else {
+                // The write still needs its data sync, so it rejoins the
+                // queue and keeps the permit. The open stays dirty.
+                assert_eq!(harness.driver.state.ready_queue.queue, [write]);
+                assert_eq!(harness.driver.state.ready_queue.backlog, [read]);
+                assert!(!queued(&harness, successor));
+                assert!(file.gate().try_lock().is_err());
+                assert!(file.is_dirty());
+
+                // The depth has room again and the backlog goes first: the
+                // read stages ahead of the data sync, which takes its place
+                // in the backlog.
+                assert!(!stage(&mut harness));
+                assert!(harness.driver.state.waiters.is_in_flight(read));
+                assert!(!harness.driver.state.waiters.is_in_flight(write));
+                assert_eq!(harness.driver.state.ready_queue.backlog, [write]);
+                assert!(!queued(&harness, successor));
+
+                // The read completes between the write's two SQEs.
+                complete(&mut harness);
+                assert_eq!(harness.completed.len(), 1);
+                assert!(matches!(
+                    &harness.completed[0],
+                    Completed {
+                        observer: TestObserver::Local(2),
+                        output: RequestOutput::ReadAt(Ok(_)),
+                    }
+                ));
+
+                // The data sync stages. The successor still waits for the
+                // permit, and the open is dirty until the sync settles.
+                assert!(!stage(&mut harness));
+                assert!(harness.driver.state.waiters.is_in_flight(write));
+                assert_eq!(harness.driver.state.acquiring.len(), 1);
+                assert!(!queued(&harness, successor));
+                assert!(file.is_dirty());
+
+                // The data sync settles the write, which leaves the open
+                // clean, and releases the permit. Only now does the
+                // successor queue.
+                complete(&mut harness);
+                assert!(!file.is_dirty());
+                assert!(!harness.driver.state.waiters.is_pending(write));
+                assert!(harness.driver.state.acquiring.is_empty());
+                assert_eq!(harness.driver.state.ready_queue.queue, [successor]);
+                assert!(harness.driver.state.ready_queue.backlog.is_empty());
+                assert_eq!(harness.completed.len(), 2);
+                assert!(matches!(
+                    &harness.completed[1],
+                    Completed {
+                        observer: TestObserver::Local(0),
+                        output: RequestOutput::WriteAt(Ok(())),
+                    }
+                ));
+            }
+
+            // What remains completes: the read after the poisoned write, or
+            // the successor after the settled one.
+            harness.until(3);
+            match (&harness.completed[2].observer, &harness.completed[2].output) {
+                (TestObserver::Local(2), RequestOutput::ReadAt(Ok(buf))) if poison => {
+                    assert_eq!(buf.as_ref(), [7_u8; 8]);
+                }
+                (TestObserver::Local(1), RequestOutput::WriteAt(Ok(()))) if !poison => {
+                    assert!(!file.is_dirty());
+                }
+                _ => panic!("unexpected last completion"),
+            }
+
+            harness.drain();
+            drop(harness);
+            drop(file);
+            drop(other);
+            fs::remove_dir_all(directory).unwrap();
+            fs::remove_dir_all(other_directory).unwrap();
         }
     }
 
