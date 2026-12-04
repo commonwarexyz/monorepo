@@ -16,9 +16,9 @@
 //! never before it, and one expiry pass spends at most one [`BUDGET`] on
 //! firing and refiling slots.
 //!
-//! [`MAX_TIMEOUT`]: super::super::wheel::MAX_TIMEOUT
+//! [`MAX_TIMEOUT`]: crate::iouring::wheel::MAX_TIMEOUT
 
-use super::super::wheel::{BUDGET, InstantExt as _, Wheel};
+use crate::iouring::wheel::{BUDGET, InstantExt as _, Wheel};
 use std::time::{Duration, Instant};
 
 /// Resolution of request deadlines in nanoseconds, about a millisecond.
@@ -154,17 +154,17 @@ mod tests {
 
     impl Deadlines {
         /// Number of installed deadlines.
-        pub(in crate::iouring::driver) const fn len(&self) -> usize {
+        pub(in crate::iouring::engine::driver) const fn len(&self) -> usize {
             self.wheel.len()
         }
 
         /// Whether `slot` holds a deadline.
-        pub(in crate::iouring::driver) fn contains(&self, slot: u32) -> bool {
+        pub(in crate::iouring::engine::driver) fn contains(&self, slot: u32) -> bool {
             self.wheel.contains(slot)
         }
 
         /// The instant at which a deadline installed for `deadline` fires.
-        pub(in crate::iouring::driver) fn fires_at(&self, deadline: Instant) -> Instant {
+        pub(in crate::iouring::engine::driver) fn fires_at(&self, deadline: Instant) -> Instant {
             let nanos = Wheel::<RESOLUTION>::rounded(deadline.nanos_since(self.origin));
             self.origin.after_nanos(nanos).unwrap()
         }

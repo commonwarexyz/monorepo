@@ -118,7 +118,7 @@
 //! on that thread, while the worker there drives it. An ending on that thread
 //! precedes every later poll there. An ending on any other thread wakes the
 //! root with a message, sent after the advance under the lock of its worker's
-//! [mailbox](super::mailbox). The root's thread takes the message under the
+//! [mailbox](super::engine::mailbox). The root's thread takes the message under the
 //! same lock before it polls the root for that wake. A matching poll that
 //! follows the take observes the advance. One that precedes the take is
 //! followed by that root poll, whether the root or another future on its
@@ -243,7 +243,7 @@
 //! output.
 
 use super::{
-    deferred::Deferred,
+    engine::deferred::Deferred,
     local::{Local, RootWaker},
     slab::{Id, Slab},
     task::Task,
@@ -2653,8 +2653,10 @@ pub mod tests {
 mod loom_tests {
     use super::*;
     use crate::iouring::{
-        mailbox::{Mailbox, Message},
-        park::Parker,
+        engine::{
+            mailbox::{Mailbox, Message},
+            park::Parker,
+        },
         pool::Pool,
         queues::Ready,
         task::AfterPoll,

@@ -32,10 +32,10 @@
 //! worker ends its publication through [`Searcher::finish_park`] before user
 //! code and keeps the count a claim brought.
 //!
-//! [`Driver::park`]: super::driver::Driver::park
-//! [`Parker`]: super::park::Parker
-//! [`Parker::park`]: super::park::Parker::park
-//! [`Unparker`]: super::park::Unparker
+//! [`Driver::park`]: super::engine::driver::Driver::park
+//! [`Parker`]: super::engine::park::Parker
+//! [`Parker::park`]: super::engine::park::Parker::park
+//! [`Unparker`]: super::engine::park::Unparker
 //!
 //! # Waking a parked worker
 //!
@@ -151,7 +151,7 @@
 //! without this cap, so the search count can exceed half the worker count.
 
 use super::{
-    park::Unparker,
+    engine::park::Unparker,
     queues::{Queues, Ready},
 };
 use std::{mem, thread};
@@ -753,7 +753,7 @@ impl Drop for Searcher<'_> {
 pub mod tests {
     use super::*;
     use crate::iouring::{
-        park::{Parker, tests::notifications},
+        engine::park::{Parker, tests::notifications},
         pool::{
             Pool,
             tests::{pool, push, ready, task},
@@ -1598,7 +1598,7 @@ mod loom_tests {
         *,
     };
     use crate::iouring::{
-        park::Parker,
+        engine::park::Parker,
         pool::{Pool, tests::pool},
         task::{AfterPoll, Task, tests::refs},
         tasks::Tasks,

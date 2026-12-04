@@ -149,9 +149,11 @@
 //! and the last finish.
 
 use super::{
+    engine::{
+        mailbox::{Mailbox, Message},
+        park::Parker,
+    },
     idle::{Idle, MAX_WORKERS, Searcher},
-    mailbox::{Mailbox, Message},
-    park::Parker,
     queue::{Overflow, Push, STEALABLE},
     queues::{LocalQueue, Queues, Ready},
     sleep::Timers,
@@ -600,8 +602,8 @@ impl<'a> Shift<'a> {
 pub mod tests {
     use super::*;
     use crate::iouring::{
+        engine::park::tests::notifications,
         idle::Searcher,
-        park::tests::notifications,
         queue::CAPACITY,
         queues::HALF,
         task::{

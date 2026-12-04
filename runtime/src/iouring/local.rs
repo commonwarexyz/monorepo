@@ -10,15 +10,17 @@
 //! the mailbox elsewhere.
 
 use super::{
-    deferred::Deferred,
-    driver::Driver,
-    mailbox::{Mailbox, Message},
-    park::Parker,
+    engine::{
+        deferred::Deferred,
+        driver::Driver,
+        mailbox::{Mailbox, Message},
+        park::Parker,
+        request::Request,
+        waiter::{Observation, Observer, WaiterId},
+    },
     pool::Pool,
     queues::Ready,
-    request::Request,
     sleep::{Owner, ServiceClock, Sleeper, Timers},
-    waiter::{Observation, Observer, WaiterId},
 };
 use crate::telemetry::metrics::{Gauge, GaugeValue};
 use std::{

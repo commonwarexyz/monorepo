@@ -6,8 +6,8 @@
 //! [`Parker::new`] creates the word with its only [`Parker`], which the worker
 //! keeps to wait, and [`Parker::unparker`] hands out [`Unparker`]s, with which
 //! other threads notify it. An unpark is what this module calls a
-//! notification. [`Idle`](super::idle::Idle) selects which pool worker to
-//! unpark. See [`super::idle`] for the parking sequence.
+//! notification. [`Idle`](super::super::idle::Idle) selects which pool worker to
+//! unpark. See [`super::super::idle`] for the parking sequence.
 //!
 //! Bits 0 and 1 of the word are the waiter bits, one per place the worker can
 //! block: the thread bit while it may block in a thread futex wait, and the
@@ -227,7 +227,7 @@ impl ArmGuard<'_> {
     /// On kernels without upstream fix 3eff68bce255, a private wait queued
     /// before the process creates its first thread lands in the global futex
     /// hash, while every wake after that thread looks in the process's private
-    /// hash. So [`Runner`](super::Runner) creates and joins a guard thread on
+    /// hash. So [`Runner`](super::super::Runner) creates and joins a guard thread on
     /// every start, before any worker can install a wait.
     #[cfg(not(feature = "loom"))]
     pub fn ring_target(&self) -> RingTarget<'_> {
@@ -1082,7 +1082,7 @@ pub mod tests {
 
         mod ring_wait {
             use super::*;
-            use crate::iouring::{
+            use crate::iouring::engine::{
                 sys::{CqueueEntry, IoUring, SqueueEntry},
                 waiter::RING_WAIT,
             };
@@ -1350,9 +1350,11 @@ mod loom_tests {
         *,
     };
     use crate::iouring::{
-        mailbox::{Mailbox, Message},
+        engine::{
+            mailbox::{Mailbox, Message},
+            waiter::WaiterId,
+        },
         slab::Id,
-        waiter::WaiterId,
     };
     use loom::{
         sync::{

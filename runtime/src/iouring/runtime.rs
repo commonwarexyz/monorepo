@@ -189,11 +189,13 @@
 //! once the pool is joined. Only the first failure is delivered.
 
 use super::{
-    deferred::{Deferred, Panic, Panics},
+    engine::{
+        deferred::{Deferred, Panic, Panics},
+        mailbox::{Mailbox, Message},
+        park::Parker,
+    },
     idle::{MAX_WORKERS, Searcher},
     local::{Local, Role, RootWaker, Scope, Service, Snapshot},
-    mailbox::{Mailbox, Message},
-    park::Parker,
     pool::{Pick, Pool, Shift},
     sleep::Sleep,
     spinner::{Config as SpinnerConfig, Spinner},

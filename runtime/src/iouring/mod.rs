@@ -99,27 +99,20 @@
 //! });
 //! ```
 
-mod deferred;
-mod driver;
+pub(crate) mod engine;
 mod idle;
 mod local;
-mod mailbox;
 pub(crate) mod operation;
-mod park;
 mod pool;
 mod queue;
 mod queues;
-pub(crate) mod request;
 mod runtime;
 mod slab;
 mod sleep;
-pub(crate) mod sockaddr;
 mod spinner;
 mod sync;
-mod sys;
 mod task;
 mod tasks;
-mod waiter;
 mod wheel;
 
 pub use runtime::{Config, Context, Runner};

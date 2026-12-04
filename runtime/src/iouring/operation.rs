@@ -15,10 +15,12 @@
 //! request or finish retained work such as writes, syncs, and resizes.
 
 use super::{
+    engine::{
+        mailbox::{Mailbox, Message},
+        request::{Request, RequestOutput, SyncRequest},
+        waiter::{Observation, Observer, WaiterId},
+    },
     local::Local,
-    mailbox::{Mailbox, Message},
-    request::{Request, RequestOutput, SyncRequest},
-    waiter::{Observation, Observer, WaiterId},
 };
 use crate::Error;
 use commonware_utils::channel::oneshot;
@@ -222,7 +224,7 @@ pub mod tests {
         WriteOptions,
         iouring::{
             Config, Runner,
-            request::{RecvRequest, SendRequest},
+            engine::request::{RecvRequest, SendRequest},
             sleep::Sleep,
         },
         storage::{hold::Hold, iouring::open::Shared},

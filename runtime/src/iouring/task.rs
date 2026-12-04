@@ -70,7 +70,7 @@
 //! can send it to the global queue, and another worker can steal it.
 
 use super::{
-    deferred::Panics,
+    engine::deferred::Panics,
     local::Local,
     pool::{Origin, Pool},
     sync::UnsafeCell,
@@ -2004,11 +2004,11 @@ mod loom_tests {
         tests::queue,
     };
     use crate::iouring::{
+        engine::park::Parker,
         idle::{
             Park, Searcher,
             tests::{WakePoint, on_wake_point},
         },
-        park::Parker,
         queue::{CAPACITY, STEALABLE},
         queues::Ready,
     };
