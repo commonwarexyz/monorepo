@@ -1,7 +1,21 @@
 //! Forks a program whose other thread is giving memory back, and uses the allocator in the child.
 //! The fork is of the whole test process, so this is a test binary of its own.
 
-#![cfg(all(feature = "bcmalloc", unix, not(feature = "loom"), not(miri)))]
+#![cfg(all(
+    feature = "bcmalloc",
+    unix,
+    not(feature = "loom"),
+    not(miri),
+    commonware_stability_WIP,
+    not(any(
+        commonware_stability_ALPHA,
+        commonware_stability_BETA,
+        commonware_stability_GAMMA,
+        commonware_stability_DELTA,
+        commonware_stability_EPSILON,
+        commonware_stability_RESERVED
+    ))
+))]
 
 use commonware_allocator::bcmalloc::{Bcmalloc, Capacity, Commit, Config};
 use core::ptr::NonNull;

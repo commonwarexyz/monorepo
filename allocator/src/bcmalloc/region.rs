@@ -420,8 +420,8 @@ impl Forks {
     /// publishing a region when the process was copied leaves it in the copy.
     #[cfg(all(test, not(feature = "loom"), not(miri)))]
     pub(crate) fn strand_a_publisher(&self) {
-        self.linking(|| ());
-        // Free a moment ago, and no process has this number.
+        // Taken only from nobody, so that a thread that holds it keeps it. No process has this
+        // number.
         while self
             .links
             .compare_exchange(0, usize::MAX, Ordering::Acquire, Ordering::Relaxed)
@@ -1528,9 +1528,11 @@ impl<'a> Region<'a> {
 
     /// The layout of the whole block that `ptr` points to, as the allocator holds it, or None if
     /// `ptr` is outside the region or in memory of it that was never made usable. It is only
-    /// meaningful for the start of a live block.
+    /// meaningful for the start of a live block. The alignment is 16, or 8 for a block whose size
+    /// is not a multiple of 16, since blocks of a slab start on multiples of their size.
     #[cfg(not(feature = "loom"))]
     pub(crate) fn block_layout(&self, ptr: *const u8) -> Option<Layout> {
+        use crate::bcmalloc::size_class::{MIN_ALIGN, STEP};
         // A chunk that was never committed holds no block, and its map entry cannot be read.
         if !self.contains(ptr) || !self.chunks.is_committed(self.chunk_index(ptr)) {
             return None;
@@ -1540,7 +1542,12 @@ impl<'a> Region<'a> {
             || entry.class().block_size(),
             |chunks| chunks << CHUNK_SHIFT,
         );
-        Layout::from_size_align(size, 16).ok()
+        let align = if size.is_multiple_of(MIN_ALIGN) {
+            MIN_ALIGN
+        } else {
+            STEP
+        };
+        Layout::from_size_align(size, align).ok()
     }
 
     /// Records that the `n` chunks from `first` hold a slab of `class` owned by heap `owner`.
@@ -1671,25 +1678,6 @@ fn capacity_within(bytes: usize, heaps: usize, page: usize) -> usize {
     bytes.saturating_sub(fixed) / each * CHUNK_SIZE
 }
 
-/// How much more memory the process may lock, where the system says.
-#[cfg_attr(
-    not(all(target_os = "linux", not(miri))),
-    allow(
-        clippy::missing_const_for_fn,
-        reason = "only Linux asks the system here"
-    )
-)]
-fn lockable_left() -> Option<usize> {
-    #[cfg(all(target_os = "linux", not(miri)))]
-    {
-        sys::lockable_left()
-    }
-    #[cfg(not(all(target_os = "linux", not(miri))))]
-    {
-        None
-    }
-}
-
 /// The capacity to try after the operating system refused to reserve a region of `capacity`
 /// bytes with `errno`, or None once there is nothing smaller worth trying.
 ///
@@ -1817,7 +1805,7 @@ impl Mapping {
         loop {
             match Self::reserve_sized(config, spares, capacity) {
                 Err((Error::OutOfAddressSpace, errno)) => {
-                    capacity = smaller_capacity(capacity, errno, lockable_left())
+                    capacity = smaller_capacity(capacity, errno, sys::lockable_left())
                         .ok_or(Error::OutOfAddressSpace)?;
                 }
                 result => return result.map_err(|(error, _)| error),
@@ -1992,15 +1980,18 @@ impl Mapping {
             small(0, geometry.map / page * page);
             small(geometry.words, geometry.data);
         }
-        let small_zones = config.wants_huge_pages() && sys::huge_pages_always();
+        // A region has zones only where it wants huge pages.
+        let small_zones = region.zones > 1 && sys::huge_pages_always();
+        // The split gives every part at least one bitmap word, and the first chunk of every word
+        // exists, so none of the ranges below is empty.
         for node in 0..region.nodes {
             let chunks = |words: Range<usize>| {
                 (words.start * WORD).min(region.chunks.len())
                     ..(words.end * WORD).min(region.chunks.len())
             };
             let all = chunks(region.node_words(node));
-            if region.nodes > 1 && !all.is_empty() {
-                // SAFETY: the range is inside the data range.
+            if region.nodes > 1 {
+                // SAFETY: the range is inside the data range, and not empty.
                 unsafe {
                     sys::prefer_node(
                         NonNull::new_unchecked(region.chunk_ptr(all.start)),
@@ -2010,7 +2001,7 @@ impl Mapping {
                 }
             }
             let huge = chunks(region.home(region.part(node, true)));
-            if region.zones > 1 && !huge.is_empty() {
+            if region.zones > 1 {
                 // SAFETY: as above.
                 unsafe {
                     sys::advise_huge(
@@ -2020,7 +2011,7 @@ impl Mapping {
                 }
             }
             let low = chunks(region.home(region.part(node, false)));
-            if small_zones && !(region.zones == 1 && config.wants_huge_pages()) && !low.is_empty() {
+            if small_zones {
                 small(
                     geometry.data + (low.start << CHUNK_SHIFT),
                     geometry.data + (low.end << CHUNK_SHIFT),

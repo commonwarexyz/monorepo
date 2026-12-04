@@ -191,6 +191,16 @@
 //! [DESIGN.md]: https://github.com/commonwarexyz/monorepo/blob/main/allocator/bcmalloc/DESIGN.md
 //! [BENCHMARKS.md]: https://github.com/commonwarexyz/monorepo/blob/main/allocator/bcmalloc/BENCHMARKS.md
 
+// A mapping takes zeroed memory for its atomics, and a zeroed loom atomic is not valid. So loom
+// builds export no mapping, only the models build regions, and the code that sets one up is unused.
+#![cfg_attr(
+    feature = "loom",
+    allow(
+        dead_code,
+        reason = "loom builds have no mapping to build a region with"
+    )
+)]
+
 #[cfg(feature = "bcmalloc-allocator-api")]
 mod allocator;
 mod cache;
@@ -218,5 +228,7 @@ pub use global::Bcmalloc;
 pub use heap::Heap;
 #[cfg(feature = "bcmalloc-metrics")]
 pub use metrics::{ClassMetrics, Events, Kind, METRICS, Metric, Metrics};
-pub use region::{Error, Mapping, Region, Stats};
+#[cfg(not(feature = "loom"))]
+pub use region::Mapping;
+pub use region::{Error, Region, Stats};
 pub use size_class::{MAX_ALIGN, MAX_SMALL};

@@ -17,7 +17,6 @@ http-body-util.workspace = true
 hyper = { workspace = true, features = ["client", "http1", "server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 libc.workspace = true
-proc-macro2.workspace = true
 quote.workspace = true
 rayon.workspace = true
 regex.workspace = true

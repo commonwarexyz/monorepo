@@ -333,7 +333,6 @@ unsafe impl Sync for Buffer {}
 
 /// A [`Region`] built over ordinary memory instead of a mapping, so that tests can create small
 /// regions cheaply and loom can model the atomics inside them.
-#[derive(Debug)]
 pub struct TestRegion {
     words: Box<[AtomicU64]>,
     control: Box<[AtomicU64]>,
@@ -349,6 +348,27 @@ pub struct TestRegion {
     huge_zone: bool,
     purge: Purge,
     pinned: usize,
+}
+
+impl core::fmt::Debug for TestRegion {
+    /// Formats everything but the bins, which belong to the heaps and may be changing.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TestRegion")
+            .field("words", &self.words)
+            .field("control", &self.control)
+            .field("recorder", &self.recorder)
+            .field("slabs", &self.slabs)
+            .field("map", &self.map)
+            .field("heaps", &self.heaps)
+            .field("spare_heaps", &self.spare_heaps)
+            .field("memory", &self.memory)
+            .field("chunks", &self.chunks)
+            .field("nodes", &self.nodes)
+            .field("huge_zone", &self.huge_zone)
+            .field("purge", &self.purge)
+            .field("pinned", &self.pinned)
+            .finish_non_exhaustive()
+    }
 }
 
 impl TestRegion {

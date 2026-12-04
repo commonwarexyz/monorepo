@@ -95,6 +95,7 @@ pub struct Config {
     purge: Purge,
     /// Whether the region commits its memory in steps, if a test says so. See
     /// [`Config::commits_in_steps`].
+    #[cfg(any(test, feature = "fuzz"))]
     stepped: Option<bool>,
 }
 
@@ -110,6 +111,7 @@ impl Config {
             numa: true,
             commit: Commit::Lazy,
             purge: Purge::Inline,
+            #[cfg(any(test, feature = "fuzz"))]
             stepped: None,
         }
     }
@@ -208,10 +210,13 @@ impl Config {
     /// it is needed, which is what Linux does. A region that is backed up front has nothing left
     /// to commit, and Miri has no memory protection.
     pub(crate) const fn commits_in_steps(&self) -> bool {
+        #[cfg(any(test, feature = "fuzz"))]
         let wanted = match self.stepped {
             Some(stepped) => stepped,
             None => cfg!(target_os = "linux"),
         };
+        #[cfg(not(any(test, feature = "fuzz")))]
+        let wanted = cfg!(target_os = "linux");
         wanted && matches!(self.commit, Commit::Lazy) && !cfg!(miri)
     }
 

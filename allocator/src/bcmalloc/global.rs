@@ -40,7 +40,7 @@
 use crate::bcmalloc::{
     chunks::CHUNK_SHIFT,
     config::{Commit, Config},
-    heap::HeapData,
+    heap::{HeapData, ZERO_CHECK_MIN},
     region::{Entry, Error, Forks, Mapping, Region, Stats},
     size_class::{MAX_SMALL, MIN_ALIGN, TABLE_MAX},
     sync::{AtomicPtr, AtomicU64, AtomicUsize, Ordering, yield_now},
@@ -112,9 +112,8 @@ const NOBODY: usize = 0;
 /// can do better, so none is made.
 const REFUSED: usize = 1;
 
-/// Zeroed requests below this many bytes are cleared without asking whether the memory is fresh,
-/// as [`HeapData::alloc_zeroed`] does.
-const SMALL_ZEROED: usize = 1024;
+// `calloc` takes requests below this off the bins, which end at `TABLE_MAX`.
+const _: () = assert!(ZERO_CHECK_MIN <= TABLE_MAX);
 
 /// Sets the calling thread's `errno` to `ENOMEM`, as C's allocation functions do when they fail.
 fn set_out_of_memory() {
@@ -192,9 +191,12 @@ pub struct Bcmalloc {
     /// [`NOBODY`], [`REFUSED`], or two more than the id of the process whose thread is backing
     /// a region with memory before it publishes it. See [`Bcmalloc::create`].
     creating: AtomicUsize,
-    /// How many times a region was backed with memory up front.
+    /// How many times a thread marked as backing backed a region with memory up front.
     #[cfg(test)]
     backings: AtomicUsize,
+    /// How many times a region was asked for.
+    #[cfg(test)]
+    reserves: AtomicUsize,
     /// The thread-specific key under which threads keep their heap, or `tls::NO_KEY`.
     key: AtomicUsize,
     directory: Directory,
@@ -291,6 +293,8 @@ impl Bcmalloc {
             creating: AtomicUsize::new(NOBODY),
             #[cfg(test)]
             backings: AtomicUsize::new(0),
+            #[cfg(test)]
+            reserves: AtomicUsize::new(0),
             key: AtomicUsize::new(tls::NO_KEY),
             directory: Directory::new(),
         }
@@ -337,8 +341,8 @@ impl Bcmalloc {
     }
 
     /// The layout of the whole block that `ptr` points to: its full usable size, and an alignment
-    /// of 16. It is None if `ptr` is not in this allocator's region, or is in memory of it that
-    /// the allocator has never made usable.
+    /// of 16, or of 8 if the size is not a multiple of 16. It is None if `ptr` is not in this
+    /// allocator's region, or is in memory of it that the allocator has never made usable.
     ///
     /// The answer is only meaningful when `ptr` is the start of a live block from this allocator.
     /// It is what a C interface needs to implement `free` and `malloc_usable_size`, which get no
@@ -391,7 +395,7 @@ impl Bcmalloc {
         // Small blocks are cleared without asking whether they are fresh, which costs less than
         // finding out, so they come straight off a bin.
         if let Some(bytes) = count.checked_mul(size)
-            && bytes < SMALL_ZEROED
+            && bytes < ZERO_CHECK_MIN
             && let Some(data) = self.thread_heap()
             && let Some(block) = data.pop_table(bytes, true)
         {
@@ -437,9 +441,10 @@ impl Bcmalloc {
         )
     }
 
-    /// Resizes the block that `ptr` points to without its layout, as C's `realloc` does, keeping
-    /// an alignment of 16. Returns null, and leaves the block as it was, if there is no room or
-    /// the size is too large, or if `ptr` is not in this allocator's region.
+    /// Resizes the block that `ptr` points to without its layout, as C's `realloc` does, and
+    /// returns a block aligned to 16. A block aligned to less, which only a layout asking for less
+    /// gets, moves. Returns null, and leaves the block as it was, if there is no room or the size
+    /// is too large, or if `ptr` is not in this allocator's region.
     ///
     /// # Safety
     ///
@@ -453,12 +458,29 @@ impl Bcmalloc {
         if Layout::from_size_align(new_size, MIN_ALIGN).is_err() {
             return ptr::null_mut();
         }
-        // SAFETY: the block holds `size` bytes at an alignment of at least 16, which is a layout it
-        // can be freed and resized with, and the new size is valid for that alignment.
-        unsafe {
-            let old = Layout::from_size_align_unchecked(size, MIN_ALIGN);
-            GlobalAlloc::realloc(self, ptr.as_ptr(), old, new_size)
+        if size.is_multiple_of(MIN_ALIGN) {
+            // SAFETY: the block holds `size` bytes, and a block whose size is a multiple of 16 is
+            // aligned to 16, so that is a layout it can be freed and resized with. The new size is
+            // valid for that alignment.
+            return unsafe {
+                let old = Layout::from_size_align_unchecked(size, MIN_ALIGN);
+                GlobalAlloc::realloc(self, ptr.as_ptr(), old, new_size)
+            };
         }
+        // A block aligned to 8 moves to one that `malloc` would give.
+        // SAFETY: the new size is not zero and is valid for an alignment of 16.
+        let block = unsafe {
+            GlobalAlloc::alloc(self, Layout::from_size_align_unchecked(new_size, MIN_ALIGN))
+        };
+        if !block.is_null() {
+            // SAFETY: both blocks are live and distinct, the smaller size fits in each, and the
+            // caller gives the old block up.
+            unsafe {
+                ptr::copy_nonoverlapping(ptr.as_ptr(), block, size.min(new_size));
+                self.free_unsized(ptr);
+            }
+        }
+        block
     }
 
     /// Frees the block that `ptr` points to without its layout, as C's `free` does, and ignores
@@ -535,7 +557,15 @@ impl Bcmalloc {
     /// for its own thread.
     #[cold]
     fn create(&self) -> Option<&'static Region<'static>> {
-        let eager = self.config.commit_mode() != Commit::Lazy;
+        if self.config.commit_mode() == Commit::Lazy {
+            if let Some(region) = self.existing() {
+                return Some(region);
+            }
+            if self.creating.load(Ordering::Acquire) == REFUSED {
+                return None;
+            }
+            return self.publish(self.reserve());
+        }
         // SAFETY: getpid has no preconditions and cannot fail.
         let me = unsafe { libc::getpid() } as usize + 2;
         loop {
@@ -544,7 +574,6 @@ impl Bcmalloc {
             }
             match self.creating.load(Ordering::Acquire) {
                 REFUSED => return None,
-                NOBODY if !eager => break,
                 NOBODY => {
                     if self
                         .creating
@@ -572,22 +601,20 @@ impl Bcmalloc {
                 }
             }
         }
-        tls::set_backing(eager);
+        tls::set_backing(true);
         let created = self.reserve().and_then(|mapping| {
             #[cfg(test)]
-            if eager {
+            if tls::backing() {
                 self.backings.fetch_add(1, Ordering::Relaxed);
             }
             mapping.back(&self.config).map(|()| mapping)
         });
         tls::set_backing(false);
         let region = self.publish(created);
-        if eager {
-            // The thread that was backing lets go. A refused configuration stays refused.
-            let _ =
-                self.creating
-                    .compare_exchange(me, NOBODY, Ordering::Release, Ordering::Relaxed);
-        }
+        // The thread that was backing lets go. A refused configuration stays refused.
+        let _ = self
+            .creating
+            .compare_exchange(me, NOBODY, Ordering::Release, Ordering::Relaxed);
         region
     }
 
@@ -635,6 +662,8 @@ impl Bcmalloc {
     /// Reserves a region for this allocator's configuration, with spare heaps for the threads
     /// that find none of their own.
     fn reserve(&self) -> Result<Mapping, Error> {
+        #[cfg(test)]
+        self.reserves.fetch_add(1, Ordering::Relaxed);
         let spares =
             (SPARE_HEAPS_PER_CPU * sys::online_cpus()).clamp(MIN_SPARE_HEAPS, MAX_SPARE_HEAPS);
         Mapping::reserve(&self.config, spares)
@@ -1000,9 +1029,12 @@ mod tests {
             .expect("the allocation waited for its own thread");
         inner.join().unwrap();
         assert!(refused);
-        // Once the thread is done, the region is created as usual.
+        // Once the thread is done, the region is created as usual, by a thread that is marked
+        // as backing while it backs and not after.
         allocator.creating.store(NOBODY, Ordering::Release);
         let block = NonNull::new(allocator.malloc(16)).unwrap();
+        assert_eq!(allocator.backings.load(Ordering::Relaxed), 1);
+        assert!(!tls::backing());
         // SAFETY: the block is live and freed once.
         unsafe { allocator.free_unsized(block) };
     }
@@ -1053,29 +1085,23 @@ mod tests {
 
     /// Held by a test that calls the fork handlers itself, for as long as it looks at what
     /// they did: the handlers act on every region of the process, which tests may share.
-    static HANDLERS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    #[allow(
+        clippy::disallowed_types,
+        reason = "commonware-allocator does not depend on commonware-utils, whose locks the lint prefers"
+    )]
+    static HANDLERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// The only test that is calling the fork handlers, until it is dropped.
-    struct Alone;
-
-    impl Alone {
-        fn new() -> Self {
-            while HANDLERS.swap(true, Ordering::Acquire) {
-                std::thread::yield_now();
-            }
-            Self
-        }
-    }
-
-    impl Drop for Alone {
-        fn drop(&mut self) {
-            HANDLERS.store(false, Ordering::Release);
-        }
+    /// Makes the calling test the only one that calls the fork handlers, until the guard is
+    /// dropped. A test that panics while it holds the lock does not keep the others waiting.
+    fn alone() -> std::sync::MutexGuard<'static, ()> {
+        HANDLERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     #[test]
     fn a_fork_finds_no_purge_pass_running_and_does_not_stop_allocation() {
-        let _alone = Alone::new();
+        let _alone = alone();
         let allocator = instance();
         let block = NonNull::new(allocator.malloc(16)).unwrap();
         let region = allocator.existing().unwrap();
@@ -1113,7 +1139,7 @@ mod tests {
             thread,
             time::{Duration, Instant},
         };
-        let _alone = Alone::new();
+        let _alone = alone();
         let (first, second) = (instance(), instance());
         let block = NonNull::new(first.malloc(16)).unwrap();
         // This thread is forking: glibc runs the handlers of forks that two threads make at
@@ -1156,7 +1182,7 @@ mod tests {
     #[test]
     fn a_fork_handler_of_the_program_can_make_the_first_allocation_of_an_allocator() {
         use std::{sync::mpsc, thread, time::Duration};
-        let _alone = Alone::new();
+        let _alone = alone();
         let allocator = instance();
         let (tell, told) = mpsc::channel();
         // A handler that the program registered before the allocator's own runs between them,
@@ -1185,7 +1211,7 @@ mod tests {
     #[test]
     fn the_child_of_a_fork_publishes_though_a_thread_of_its_parent_was_publishing() {
         use std::{sync::mpsc, thread, time::Duration};
-        let _alone = Alone::new();
+        let _alone = alone();
         let allocator = instance();
         before_fork();
         // What the child sees if the process was copied while another thread was publishing
@@ -1205,7 +1231,7 @@ mod tests {
     #[test]
     fn a_fork_whose_handler_allocates_does_not_wait_for_a_region_that_waits_for_the_fork() {
         use std::{sync::mpsc, thread, time::Duration};
-        let _alone = Alone::new();
+        let _alone = alone();
         let config = Config::new()
             .capacity(Capacity::Fixed(1 << 26))
             .max_heaps(4)
@@ -1247,7 +1273,7 @@ mod tests {
     #[test]
     fn the_first_allocation_of_an_allocator_does_not_wait_for_a_fork() {
         use std::{sync::mpsc, thread, time::Duration};
-        let _alone = Alone::new();
+        let _alone = alone();
         let allocator = instance();
         before_fork();
         // A thread may hold a lock that the fork takes after this handler, in a handler of a
@@ -1277,6 +1303,11 @@ mod tests {
         assert_eq!(allocator.creating.load(Ordering::Relaxed), REFUSED);
         assert!(allocator.malloc(16).is_null());
         assert!(allocator.stats().is_none());
+        assert_eq!(
+            allocator.reserves.load(Ordering::Relaxed),
+            1,
+            "the refused configuration was tried again"
+        );
     }
 
     #[test]
@@ -1305,6 +1336,58 @@ mod tests {
             None,
             "a pointer outside the region"
         );
+    }
+    #[test]
+    fn a_block_of_a_size_that_is_not_a_multiple_of_16_reports_the_alignment_it_has() {
+        let allocator = instance();
+        let layout = Layout::from_size_align(24, 8).unwrap();
+        // Blocks of 24 bytes follow each other in their slab, so every other one starts 8 bytes
+        // past a multiple of 16.
+        let blocks: Vec<_> = (0..16)
+            // SAFETY: the layout has a non-zero size.
+            .map(|_| NonNull::new(unsafe { allocator.alloc(layout) }).unwrap())
+            .collect();
+        let (odd, even): (Vec<_>, Vec<_>) = blocks
+            .into_iter()
+            .partition(|block| block.addr().get() % 16 == 8);
+        let [resized, moved, freed, ..] = odd[..] else {
+            panic!("too few blocks 8 bytes past a multiple of 16");
+        };
+        for &block in &odd {
+            let held = allocator.block_layout(block).unwrap();
+            assert_eq!(held.size(), 24);
+            assert!(
+                block.addr().get().is_multiple_of(held.align()),
+                "the block has the alignment its layout reports"
+            );
+        }
+
+        // The reported layout resizes the block in place and frees it.
+        let held = allocator.block_layout(resized).unwrap();
+        // SAFETY: the block is live, and the reported layout is valid for resizing it.
+        let same = unsafe { allocator.realloc(resized.as_ptr(), held, 16) };
+        assert_eq!(same, resized.as_ptr(), "a block that still fits stays");
+        let held = allocator.block_layout(resized).unwrap();
+        // SAFETY: the block is live, and the reported layout is valid for freeing it.
+        unsafe { allocator.dealloc(same, held) };
+
+        // A C-style resize returns a block aligned to 16 with the contents kept.
+        // SAFETY: the block holds 24 bytes.
+        unsafe { moved.as_ptr().write_bytes(7, 24) };
+        // SAFETY: the block is live and the size is not zero.
+        let realigned = NonNull::new(unsafe { allocator.realloc_unsized(moved, 16) }).unwrap();
+        assert!(realigned.addr().get().is_multiple_of(16));
+        // SAFETY: the new block holds the first 16 bytes of the old one.
+        let kept = unsafe { core::slice::from_raw_parts(realigned.as_ptr(), 16) };
+        assert!(kept.iter().all(|&byte| byte == 7));
+        // SAFETY: each block is live and freed once.
+        unsafe {
+            allocator.free_unsized(realigned);
+            allocator.dealloc(freed.as_ptr(), allocator.block_layout(freed).unwrap());
+            for &block in odd[3..].iter().chain(&even) {
+                allocator.dealloc(block.as_ptr(), layout);
+            }
+        }
     }
     #[test]
     fn frees_without_a_layout_return_everything_from_any_thread() {

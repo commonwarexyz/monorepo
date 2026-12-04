@@ -233,8 +233,10 @@ fn main() {
     choose_primary(&mut workloads, &results);
 
     let tsv = to_tsv(&results);
-    let _ = fs::create_dir_all(workspace().join("target"));
-    let _ = fs::write(workspace().join("target/bench.tsv"), &tsv);
+    if loaded.is_none() {
+        let _ = fs::create_dir_all(workspace().join("target"));
+        let _ = fs::write(workspace().join("target/bench.tsv"), &tsv);
+    }
     if let Some(path) = value_of("--save")
         && let Err(error) = fs::write(workspace().join(&path), &tsv)
     {
@@ -245,8 +247,12 @@ fn main() {
     print!("{}", markdown::report(&run));
 
     // A run of every workload under every allocator is the record of this machine. A partial or
-    // quick run is not.
-    let complete = filter.is_none() && only.is_none() && !driver.quick && !has("--no-record");
+    // quick run is not, and nor is a replay of a saved file.
+    let complete = loaded.is_none()
+        && filter.is_none()
+        && only.is_none()
+        && !driver.quick
+        && !has("--no-record");
     if complete {
         let manifest = value_of("--manifest");
         let suite = if manifest.is_some_and(|m| m.contains("bench-apps")) {

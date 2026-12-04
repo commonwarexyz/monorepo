@@ -471,6 +471,24 @@ mod tests {
     }
 
     #[test]
+    fn the_message_that_carried_one_block_home_is_counted_as_freed() {
+        let test = TestRegion::new(64, 2);
+        let region = test.region();
+        let (heap, other) = (region.heap().unwrap(), region.heap().unwrap());
+        let layout = Layout::from_size_align(48, 8).unwrap();
+        let block = heap.alloc(layout).unwrap();
+        // SAFETY: the block is live and freed once.
+        unsafe { other.dealloc(block, layout) };
+        other.flush();
+        heap.flush();
+        let metrics = region.metrics();
+        for counted in metrics.classes.iter().filter(|counted| counted.allocs != 0) {
+            assert_eq!(counted.live_blocks(), 0, "{counted:?}");
+        }
+        assert_eq!(metrics.small_live_bytes(), 0);
+    }
+
+    #[test]
     fn zeroed_requests_from_fresh_memory_are_not_cleared() {
         let test = TestRegion::new(256, 1);
         let region = test.region();

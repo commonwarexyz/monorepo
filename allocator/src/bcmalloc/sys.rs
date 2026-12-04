@@ -124,6 +124,21 @@ fn errno() -> libc::c_int {
     }
 }
 
+/// Sets the calling thread's `errno` to `value`.
+#[cfg(not(miri))]
+fn set_errno(value: libc::c_int) {
+    // SAFETY: the location is the calling thread's errno, valid for as long as the thread lives.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        *libc::__errno_location() = value;
+    }
+    // SAFETY: as above.
+    #[cfg(target_vendor = "apple")]
+    unsafe {
+        *libc::__error() = value;
+    }
+}
+
 /// Returns a reservation to the OS.
 ///
 /// # Safety
@@ -317,17 +332,21 @@ pub(crate) unsafe fn discard(ptr: NonNull<u8>, len: usize) -> Discard {
         // plain free advice waits for memory pressure. It must be undone by [`reuse`].
         #[cfg(target_os = "macos")]
         const ADVICE: libc::c_int = libc::MADV_FREE_REUSABLE;
+        // A discard can run inside `free`, which must leave the caller's errno as it was.
+        let saved = errno();
         // SAFETY: forwarded from the caller.
         if unsafe { libc::madvise(ptr.as_ptr().cast(), len, ADVICE) } == 0 {
             return Discard::Done;
         }
         // The kernel answers EINVAL for pages that are locked in memory, and nothing else here
         // can make the arguments invalid.
-        if errno() == libc::EINVAL {
+        let refused = if errno() == libc::EINVAL {
             Discard::Locked
         } else {
             Discard::Busy
-        }
+        };
+        set_errno(saved);
+        refused
     }
     // Miri has no pages to give back, and does not take discarded memory for zeros.
     #[cfg(miri)]
@@ -443,7 +462,7 @@ pub(crate) fn address_bits() -> u32 {
 /// How much more address space a limit on it leaves this process, or None if there is no limit.
 #[cfg(all(target_os = "linux", not(miri)))]
 pub(crate) fn address_space_left() -> Option<usize> {
-    let limit = soft_limit(libc::RLIMIT_AS)?;
+    let limit = soft_limit(libc::RLIMIT_AS as libc::c_int)?;
     // The first number of the file is the size of the address space in use, in pages.
     let mut buffer = [0_u8; 32];
     let read = read_file(c"/proc/self/statm", &mut buffer);
@@ -451,27 +470,42 @@ pub(crate) fn address_space_left() -> Option<usize> {
     Some(limit.saturating_sub(used))
 }
 
-/// How much more memory this process may lock, or None if there is no limit. What it has locked
-/// is read from the first 2048 bytes of its status. A process in hundreds of groups has the line
-/// further down, and then counts as having locked nothing, which is at worst too much.
-#[cfg(all(target_os = "linux", not(miri)))]
+/// How much more memory this process may lock, or None if there is no limit or the system does
+/// not say. What it has locked is read from the first 2048 bytes of its status. A process in
+/// hundreds of groups has the line further down, and then counts as having locked nothing, which
+/// is at worst too much.
+#[cfg_attr(
+    not(all(target_os = "linux", not(miri))),
+    allow(
+        clippy::missing_const_for_fn,
+        reason = "only Linux asks the system here"
+    )
+)]
 pub(crate) fn lockable_left() -> Option<usize> {
-    let limit = soft_limit(libc::RLIMIT_MEMLOCK)?;
-    let mut buffer = [0_u8; 2048];
-    let read = read_file(c"/proc/self/status", &mut buffer);
-    let locked = status_kilobytes(&buffer[..read], b"VmLck:").saturating_mul(1024);
-    Some(limit.saturating_sub(locked))
+    #[cfg(all(target_os = "linux", not(miri)))]
+    {
+        let limit = soft_limit(libc::RLIMIT_MEMLOCK as libc::c_int)?;
+        let mut buffer = [0_u8; 2048];
+        let read = read_file(c"/proc/self/status", &mut buffer);
+        let locked = status_kilobytes(&buffer[..read], b"VmLck:").saturating_mul(1024);
+        Some(limit.saturating_sub(locked))
+    }
+    #[cfg(not(all(target_os = "linux", not(miri))))]
+    {
+        None
+    }
 }
 
-/// The soft limit on `resource` in bytes, or None if there is none.
+/// The soft limit on `resource` in bytes, or None if there is none. glibc gives resources a type
+/// of their own and musl gives them `c_int`, so they come in as `c_int` and go out as either.
 #[cfg(all(target_os = "linux", not(miri)))]
-fn soft_limit(resource: libc::__rlimit_resource_t) -> Option<usize> {
+fn soft_limit(resource: libc::c_int) -> Option<usize> {
     let mut limit = libc::rlimit {
         rlim_cur: libc::RLIM_INFINITY,
         rlim_max: libc::RLIM_INFINITY,
     };
     // SAFETY: the pointer is valid for the call.
-    let known = unsafe { libc::getrlimit(resource, &raw mut limit) } == 0;
+    let known = unsafe { libc::getrlimit(resource as _, &raw mut limit) } == 0;
     (known && limit.rlim_cur != libc::RLIM_INFINITY)
         .then(|| usize::try_from(limit.rlim_cur).unwrap_or(usize::MAX))
 }
@@ -518,7 +552,7 @@ pub(crate) fn counts_commit() -> bool {
 pub(crate) fn data_is_limited() -> bool {
     #[cfg(all(target_os = "linux", not(miri)))]
     {
-        soft_limit(libc::RLIMIT_DATA).is_some()
+        soft_limit(libc::RLIMIT_DATA as libc::c_int).is_some()
     }
     #[cfg(not(all(target_os = "linux", not(miri))))]
     {
@@ -834,6 +868,26 @@ mod tests {
                     refused == Discard::Locked || cfg!(target_os = "macos"),
                     "{refused:?}"
                 );
+            }
+            release(ptr, LEN);
+        }
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn a_refused_discard_leaves_errno_as_it_was() {
+        let ptr = reservation();
+        // SAFETY: the range is a live reservation with no other users.
+        unsafe {
+            // Pinning memory needs a high enough RLIMIT_MEMLOCK, which CI cannot promise.
+            if lock(ptr, LEN) {
+                set_errno(libc::EDOM);
+                let refused = discard(ptr, LEN);
+                assert!(
+                    refused == Discard::Locked || cfg!(target_os = "macos"),
+                    "{refused:?}"
+                );
+                assert_eq!(errno(), libc::EDOM);
             }
             release(ptr, LEN);
         }
