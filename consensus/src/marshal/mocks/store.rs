@@ -7,7 +7,7 @@ use crate::{
 use commonware_cryptography::Digestible;
 use commonware_runtime::{Clock as _, Handle, deterministic};
 use commonware_storage::archive::Identifier;
-use commonware_utils::sync::Mutex;
+use commonware_utils::{channel::oneshot, sync::Mutex};
 use std::{
     sync::{
         Arc,
@@ -185,15 +185,70 @@ impl<T: Certificates> Certificates for WithheldSync<T> {
     }
 }
 
+/// Holds [`PacedStore`] reads while closed, so a test can act while a read is in flight.
+#[derive(Clone, Default)]
+pub(crate) struct ReadGate(Arc<Mutex<GateState>>);
+
+#[derive(Default)]
+struct GateState {
+    closed: bool,
+    waiters: Vec<oneshot::Sender<()>>,
+}
+
+impl ReadGate {
+    pub(crate) fn close(&self) {
+        self.0.lock().closed = true;
+    }
+
+    pub(crate) fn open(&self) {
+        let mut state = self.0.lock();
+        state.closed = false;
+        for waiter in state.waiters.drain(..) {
+            let _ = waiter.send(());
+        }
+    }
+
+    /// Reads currently held at the gate.
+    pub(crate) fn held(&self) -> usize {
+        self.0.lock().waiters.len()
+    }
+
+    async fn pass(&self) {
+        let released = {
+            let mut state = self.0.lock();
+            if !state.closed {
+                return;
+            }
+            let (waiter, released) = oneshot::channel();
+            state.waiters.push(waiter);
+            released
+        };
+        let _ = released.await;
+    }
+}
+
 /// A finalized-store wrapper that delays durability by `pace` of
 /// deterministic time to model a slow sync: `sync` blocks the caller for
 /// the pace, while `start_sync` returns immediately with a handle that
 /// completes after the pace (like an archive with a non-blocking sync
-/// path, e.g. [`commonware_storage::archive::prunable::Archive`]).
+/// path, e.g. [`commonware_storage::archive::prunable::Archive`]). Every
+/// `get` waits at `gate`, then sleeps `read_pace`.
 pub(crate) struct PacedStore<T> {
     pub(crate) inner: T,
     pub(crate) context: deterministic::Context,
     pub(crate) pace: Duration,
+    pub(crate) read_pace: Duration,
+    pub(crate) gate: ReadGate,
+}
+
+impl<T> PacedStore<T> {
+    /// Hold at the gate, then sleep `read_pace`.
+    async fn pace_read(&self) {
+        self.gate.pass().await;
+        if !self.read_pace.is_zero() {
+            self.context.sleep(self.read_pace).await;
+        }
+    }
 }
 
 impl<T: Blocks> Blocks for PacedStore<T> {
@@ -232,6 +287,7 @@ impl<T: Blocks> Blocks for PacedStore<T> {
         &self,
         id: Identifier<'_, <Self::Block as Digestible>::Digest>,
     ) -> Result<Option<Self::Block>, Self::Error> {
+        self.pace_read().await;
         self.inner.get(id).await
     }
 
@@ -292,6 +348,7 @@ impl<T: Certificates> Certificates for PacedStore<T> {
         &self,
         id: Identifier<'_, Self::BlockDigest>,
     ) -> Result<Option<Finalization<Self::Scheme, Self::Commitment>>, Self::Error> {
+        self.pace_read().await;
         self.inner.get(id).await
     }
 

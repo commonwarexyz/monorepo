@@ -97,7 +97,7 @@ mod tests {
                     parse_processed_height, seed_processed_height, setup_network_links,
                     setup_network_with_participants, wait_until,
                 },
-                store::{Op, PacedStore, Recording},
+                store::{Op, PacedStore, ReadGate, Recording},
                 strategy::{Gate, GatedStrategy},
                 verifying::{
                     MockVerifyingApp, RecordingVerifyingApp, Verification, WalkingVerifyingApp,
@@ -141,7 +141,7 @@ mod tests {
         deterministic,
         mocks::{MutationFaultContext, MutationFaults},
         telemetry::metrics::{
-            MetricsExt as _,
+            MetricsExt as _, has_metric_value,
             histogram::{Buckets, Timed},
         },
         utils::reschedule,
@@ -10819,19 +10819,41 @@ mod tests {
         partition_prefix: &str,
         pace: Duration,
     ) -> (PacedStore<Finalizations>, PacedStore<FinalizedBlocks>) {
+        let (finalizations_by_height, finalized_blocks, _) =
+            gated_finalized_stores(context, partition_prefix, pace, Duration::ZERO).await;
+        (finalizations_by_height, finalized_blocks)
+    }
+
+    /// Paced stores whose reads share one [ReadGate].
+    async fn gated_finalized_stores(
+        context: &deterministic::Context,
+        partition_prefix: &str,
+        sync_pace: Duration,
+        read_pace: Duration,
+    ) -> (
+        PacedStore<Finalizations>,
+        PacedStore<FinalizedBlocks>,
+        ReadGate,
+    ) {
         let (finalizations_by_height, finalized_blocks) =
             prunable_finalized_stores(context, partition_prefix).await;
+        let gate = ReadGate::default();
         (
             PacedStore {
                 inner: finalizations_by_height,
                 context: context.child("finalizations_pacer"),
-                pace,
+                pace: sync_pace,
+                read_pace,
+                gate: gate.clone(),
             },
             PacedStore {
                 inner: finalized_blocks,
                 context: context.child("blocks_pacer"),
-                pace,
+                pace: sync_pace,
+                read_pace,
+                gate: gate.clone(),
             },
+            gate,
         )
     }
 
@@ -11191,6 +11213,255 @@ mod tests {
                 dispatched >= PACE,
                 "block dispatched before the paced sync completed: {dispatched:?}"
             );
+        });
+    }
+
+    /// A slow backfill read must not stall the actor loop: the backfill
+    /// server performs it while marshal keeps answering unrelated mailbox messages.
+    #[test_traced("WARN")]
+    fn test_standard_paced_serve_does_not_block_mailbox() {
+        const READ_PACE: Duration = Duration::from_millis(100);
+        for seed in 0..16 {
+            let runner = deterministic::Runner::new(
+                deterministic::Config::default()
+                    .with_seed(seed)
+                    .with_timeout(Some(Duration::from_secs(30))),
+            );
+            runner.start(|mut context| async move {
+                let Fixture { schemes, .. } = bls12381_threshold_vrf::fixture::<V, _>(
+                    &mut context,
+                    NAMESPACE,
+                    NUM_VALIDATORS,
+                );
+                let config = test_config(
+                    "paced-serve",
+                    ConstantProvider::new(schemes[0].clone()),
+                    NZUsize!(1),
+                );
+
+                // Syncs are instant, but every store read sleeps READ_PACE.
+                let (finalizations_by_height, finalized_blocks, gate) =
+                    gated_finalized_stores(&context, "paced-serve", Duration::ZERO, READ_PACE)
+                        .await;
+                let (actor, mut mailbox, _) = Actor::init(
+                    context.child("actor"),
+                    finalizations_by_height,
+                    finalized_blocks,
+                    config,
+                )
+                .await;
+                let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
+                let application = Application::<B>::default();
+                let actor_handle =
+                    actor.start_unbuffered(application.clone(), (resolver_rx, resolver.clone()));
+                wait_until(
+                    &context,
+                    Duration::from_secs(5),
+                    "genesis dispatched",
+                    || application.blocks().contains_key(&Height::zero()),
+                )
+                .await;
+
+                // Finalize a block so there is something to serve.
+                let genesis = StandardHarness::genesis_block(NUM_VALIDATORS as u16);
+                let round = Round::new(Epoch::zero(), View::new(1));
+                let block = ready(make_raw_block(genesis.digest(), Height::new(1), 100));
+                assert!(mailbox.verified(round, block.clone()).await);
+                let finalization = StandardHarness::make_finalization(
+                    Proposal::new(round, View::zero(), StandardHarness::commitment(&block)),
+                    &schemes,
+                    QUORUM,
+                );
+                StandardHarness::report_finalization(&mut mailbox, finalization.clone()).await;
+
+                // Let the write settle: dispatch and the ack tail perform paced reads of their
+                // own, so wait them out and the backfill read is the only slow work in flight
+                // when the measurement starts.
+                wait_until(
+                    &context,
+                    Duration::from_secs(5),
+                    "height 1 dispatched",
+                    || application.blocks().contains_key(&Height::new(1)),
+                )
+                .await;
+                context.sleep(READ_PACE * 4).await;
+
+                // Ask for it and hold both of the serve's reads at the gate, under the read
+                // guard. Meanwhile marshal must keep answering from its cache.
+                gate.close();
+                let (response, response_rx) = oneshot::channel();
+                resolver.enqueue(handler::Message::Produce {
+                    key: handler::Key::Finalized {
+                        height: Height::new(1),
+                    },
+                    response,
+                });
+                wait_until(&context, Duration::from_secs(5), "serve reads held", || {
+                    gate.held() == 2
+                })
+                .await;
+                select! {
+                    verified = mailbox.get_verified(round) => {
+                        assert_eq!(
+                            verified.expect("verified block missing").digest(),
+                            block.digest()
+                        );
+                    },
+                    _ = context.sleep(Duration::from_secs(5)) => {
+                        panic!("get_verified queued behind the held serve");
+                    },
+                }
+                gate.open();
+
+                // The serve itself completes with the identical wire encoding.
+                let served = response_rx.await.expect("finalized height must be served");
+                assert_eq!(served, (finalization, block).encode());
+                let encoded = context.encode();
+                assert!(has_metric_value(&encoded, "served_total", 1));
+
+                // Aborting marshal must release the stores even during a held serve.
+                gate.close();
+                let (response, response_rx) = oneshot::channel();
+                resolver.enqueue(handler::Message::Produce {
+                    key: handler::Key::Finalized {
+                        height: Height::new(1),
+                    },
+                    response,
+                });
+                wait_until(&context, Duration::from_secs(5), "serve reads held", || {
+                    gate.held() == 2
+                })
+                .await;
+                actor_handle.abort();
+                let _ = actor_handle.await;
+                let _reopened = prunable_finalized_stores::<Arc<B>>(&context, "paced-serve").await;
+                assert!(response_rx.await.is_err());
+            });
+        }
+    }
+
+    /// A flood of backfill requests must not stall writes: every request
+    /// resolves or closes, and a height finalized mid-flood is dispatched long
+    /// before the flood alone would finish. The flood is three resolver batches,
+    /// forwarded before the server takes any, so the submission channel fills
+    /// and the last batch is dropped.
+    #[test_traced("WARN")]
+    fn test_standard_backfill_flood_preserves_write_liveness() {
+        const READ_PACE: Duration = Duration::from_millis(100);
+        // A resolver batch forwards up to `max_repair` requests.
+        const MAX_REPAIR: usize = 2;
+        let runner = deterministic::Runner::timed(Duration::from_secs(60));
+        runner.start(|mut context| async move {
+            let Fixture { schemes, .. } =
+                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let mut config = test_config(
+                "saturated-backfill",
+                ConstantProvider::new(schemes[0].clone()),
+                NZUsize!(1),
+            );
+            config.max_repair = NZUsize!(MAX_REPAIR);
+            let (finalizations_by_height, finalized_blocks, gate) =
+                gated_finalized_stores(&context, "saturated-backfill", Duration::ZERO, READ_PACE)
+                    .await;
+            let (actor, mut mailbox, _) = Actor::init(
+                context.child("actor"),
+                finalizations_by_height,
+                finalized_blocks,
+                config,
+            )
+            .await;
+            let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
+            let application = Application::<B>::default();
+            let _actor_handle =
+                actor.start_unbuffered(application.clone(), (resolver_rx, resolver.clone()));
+            wait_until(
+                &context,
+                Duration::from_secs(5),
+                "genesis dispatched",
+                || application.blocks().contains_key(&Height::zero()),
+            )
+            .await;
+
+            // Finalize height 1, then flood the submission channel asking for it.
+            let genesis = StandardHarness::genesis_block(NUM_VALIDATORS as u16);
+            let round = Round::new(Epoch::zero(), View::new(1));
+            let block = ready(make_raw_block(genesis.digest(), Height::new(1), 100));
+            assert!(mailbox.verified(round, block.clone()).await);
+            let finalization = StandardHarness::make_finalization(
+                Proposal::new(round, View::zero(), StandardHarness::commitment(&block)),
+                &schemes,
+                QUORUM,
+            );
+            StandardHarness::report_finalization(&mut mailbox, finalization).await;
+
+            // Settle before flooding: dispatch and the ack tail perform paced reads of their
+            // own, and a busy loop would space the resolver batches far enough apart to drain
+            // the channel without ever filling it.
+            wait_until(
+                &context,
+                Duration::from_secs(5),
+                "height 1 dispatched",
+                || application.blocks().contains_key(&Height::new(1)),
+            )
+            .await;
+            context.sleep(READ_PACE * 4).await;
+
+            const FLOOD: usize = 3 * MAX_REPAIR;
+            gate.close();
+            let mut responses = Vec::new();
+            for _ in 0..FLOOD {
+                let (response, response_rx) = oneshot::channel();
+                resolver.enqueue(handler::Message::Produce {
+                    key: handler::Key::Finalized {
+                        height: Height::new(1),
+                    },
+                    response,
+                });
+                responses.push(response_rx);
+            }
+
+            // With the first serve's reads held at the gate, finalize another height. The
+            // write waits behind at most the serve in flight, so it must complete and dispatch
+            // without waiting for the whole flood (each serve costs READ_PACE, its reads joined).
+            wait_until(&context, Duration::from_secs(5), "serve reads held", || {
+                gate.held() == 2
+            })
+            .await;
+            let round2 = Round::new(Epoch::zero(), View::new(2));
+            let block2 = ready(make_raw_block(block.digest(), Height::new(2), 200));
+            assert!(mailbox.verified(round2, block2.clone()).await);
+            let finalization2 = StandardHarness::make_finalization(
+                Proposal::new(round2, View::new(1), StandardHarness::commitment(&block2)),
+                &schemes,
+                QUORUM,
+            );
+            StandardHarness::report_finalization(&mut mailbox, finalization2).await;
+            // Let the actor queue its write behind the held serve, then release it.
+            context.sleep(READ_PACE).await;
+            gate.open();
+            wait_until(
+                &context,
+                // Liveness bound: the write waits behind at most the serve in flight, and
+                // dispatch then reads the block. Each costs READ_PACE. The flood alone takes
+                // READ_PACE * 4, so a write that waited for all of it would miss this bound.
+                READ_PACE * 3,
+                "height 2 dispatched during the flood",
+                || application.blocks().contains_key(&Height::new(2)),
+            )
+            .await;
+
+            // Every response resolves or closes: nothing hangs.
+            let mut answered = 0usize;
+            for response in responses {
+                if response.await.is_ok() {
+                    answered += 1;
+                }
+            }
+            // The channel holds two batches and the third overflows.
+            assert_eq!(answered, 2 * MAX_REPAIR);
+            let encoded = context.encode();
+            assert!(has_metric_value(&encoded, "served_total", 2 * MAX_REPAIR));
+            assert!(has_metric_value(&encoded, "dropped_total", MAX_REPAIR));
         });
     }
 
