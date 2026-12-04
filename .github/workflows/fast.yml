@@ -756,7 +756,7 @@ jobs:
       - name: Install zepter
         uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
-          tool: zepter@1.85.0
+          tool: zepter@1.88.2
       - name: Format features
         run: zepter format features
       - name: Lint feature propagation
