@@ -43,35 +43,26 @@ use commonware_codec::{
     Buf, DecodeExt, Encode, Error as CodecError, FixedSize, Read, ReadExt, Write,
 };
 use commonware_cryptography::{
-    ChaCha20Poly1305, Hasher, Kem, Sha256, Signer, ed25519,
-    handshake::sake::{
-        Ack, Context, Error as HandshakeError, ListenState, Syn, SynAck, dial_end, dial_start,
-        listen_end, listen_start,
-    },
+    ChaCha20Poly1305, Hasher, Sha256, Signer, ed25519,
     ml_dsa::{self, MlDsa65},
     ml_kem::MlKem768,
-    transcript::Transcript,
 };
 use commonware_p2p::{
     Address, AddressableManager as _, Receiver as _, Recipients, Sender as _,
     authenticated::lookup::{self, Config, Network, Oracle},
 };
 use commonware_runtime::{
-    BufMut, Clock, Handle, IoBuf, IoBufs, Quota, Runner as _, Sink, Spawner as _, Stream,
-    Supervisor as _, deterministic, mocks,
+    BufMut, Clock, Handle, IoBufs, Quota, Runner as _, Sink, Spawner as _, Stream, Supervisor as _,
+    deterministic, mocks,
 };
 use commonware_stream::{
-    Handshake, Receiver as _, SakeCups, SakeCupsSuite, Sender as StreamSender, Upgrader,
+    Receiver as _, SakeCups, SakeCupsSuite, Sender as StreamSender, Upgrader,
     cups::{self, Cups},
-    sake::{self, Sake},
-    utils::{
-        Timeout,
-        codec::{Error as FrameError, recv_frame, send_frame},
-    },
+    sake::{self, Multi, Sake, multi},
+    utils::Timeout,
 };
 use commonware_utils::{
-    Array, DurationExt as _, NZU32, NZUsize, Span, SystemTimeExt as _, non_empty_vec, ordered::Map,
-    sequence::FixedBytes, sync::Mutex, union_unique, vec::NonEmptyVec,
+    Array, NZU32, NZUsize, Span, ordered::Map, sequence::FixedBytes, sync::Mutex, vec::NonEmptyVec,
 };
 use rand_core::CryptoRng;
 use rstest::rstest;
@@ -88,7 +79,6 @@ use std::{
     },
     time::Duration,
 };
-use thiserror::Error;
 
 const NAMESPACE: &[u8] = b"handshake_rollout";
 const MAX_MESSAGE_SIZE: u32 = 1_024;
@@ -171,42 +161,30 @@ impl From<ed25519::PublicKey> for Name {
 }
 
 /// Handshake a peer set assigns to one peer. Every suite carries the key the peer must hold.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Suite {
-    /// The peer authenticates with this Ed25519 key. X25519 with SAKE V0 and CUPS V0.
-    Legacy(ed25519::PublicKey),
-    /// The peer authenticates with this Ed25519 key. X25519 with SAKE V1 and CUPS V1.
-    Current(ed25519::PublicKey),
-    /// The peer authenticates with this ML-DSA-65 key. ML-KEM-768 with SAKE V1 and CUPS V1.
-    PostQuantum(Arc<ml_dsa::PublicKey<MlDsa65>>),
+type Suite = cups::Suite<multi::Suite>;
+
+/// Returns the suite of a peer that holds the Ed25519 `key`, with X25519, SAKE V0, and CUPS V0.
+fn legacy_suite(key: ed25519::PublicKey) -> Suite {
+    cups::Suite {
+        handshake: multi::Suite::new(key, &sake::X25519, Some(sake::Version::V0)),
+        version: Some(cups::Version::V0),
+    }
 }
 
-impl Suite {
-    fn post_quantum(key: ml_dsa::PublicKey<MlDsa65>) -> Self {
-        Self::PostQuantum(Arc::new(key))
+/// Returns the suite of a peer that holds the Ed25519 `key`, with X25519, SAKE V1, and CUPS V1.
+fn current_suite(key: ed25519::PublicKey) -> Suite {
+    cups::Suite {
+        handshake: multi::Suite::new(key, &sake::X25519, Some(sake::Version::V1)),
+        version: Some(cups::Version::V1),
     }
+}
 
-    const fn sake(&self) -> sake::Version {
-        match self {
-            Self::Legacy(_) => sake::Version::V0,
-            Self::Current(_) | Self::PostQuantum(_) => sake::Version::V1,
-        }
-    }
-
-    /// Returns the size of the first SAKE message under this suite.
-    const fn syn_size(&self) -> u32 {
-        let size = match self {
-            Self::Legacy(_) | Self::Current(_) => Syn::<ed25519::Signature, sake::X25519>::SIZE,
-            Self::PostQuantum(_) => Syn::<ml_dsa::Signature<MlDsa65>, MlKem768>::SIZE,
-        };
-        size as u32
-    }
-
-    const fn cups(&self) -> cups::Version {
-        match self {
-            Self::Legacy(_) => cups::Version::V0,
-            Self::Current(_) | Self::PostQuantum(_) => cups::Version::V1,
-        }
+/// Returns the suite of a peer that holds the ML-DSA-65 `key`, with ML-KEM-768, SAKE V1, and
+/// CUPS V1.
+fn post_quantum_suite(key: ml_dsa::PublicKey<MlDsa65>) -> Suite {
+    cups::Suite {
+        handshake: multi::Suite::new(key, &MlKem768, Some(sake::Version::V1)),
+        version: Some(cups::Version::V1),
     }
 }
 
@@ -384,348 +362,25 @@ where
     }
 }
 
-#[derive(Debug, Error)]
-enum Error {
-    #[error("no key for the registered suite")]
-    MissingKey,
-    #[error("peer rejected: {0}")]
-    Rejected(Name),
-    #[error("handshake matches no registered suite")]
-    Unrecognized,
-    #[error(transparent)]
-    Frame(#[from] FrameError),
-    #[error("unable to decode: {0}")]
-    Decode(CodecError),
-    #[error("handshake error: {0}")]
-    Handshake(HandshakeError),
-}
-
-impl From<CodecError> for Error {
-    fn from(value: CodecError) -> Self {
-        Self::Decode(value)
-    }
-}
-
-impl From<HandshakeError> for Error {
-    fn from(value: HandshakeError) -> Self {
-        Self::Handshake(value)
-    }
-}
-
-/// Sends a handshake message bounded by its fixed encoded size.
-async fn send<M: Encode + FixedSize>(sink: &mut impl Sink, message: M) -> Result<(), Error> {
-    let max = u32::try_from(M::SIZE).expect("handshake frame should fit in u32");
-    Ok(send_frame(sink, message.encode(), max).await?)
-}
-
-/// Receives and decodes a handshake message bounded by its fixed encoded size.
-async fn recv<M: DecodeExt<()> + FixedSize>(stream: &mut impl Stream) -> Result<M, Error> {
-    let max = u32::try_from(M::SIZE).expect("handshake frame should fit in u32");
-    Ok(M::decode(recv_frame(stream, max).await?)?)
-}
-
-/// Runs the dialer's side of SAKE after the name frame.
-async fn sake_dial<S: Signer, K: Kem>(
-    rng: impl CryptoRng,
-    sake: Context<S, S::PublicKey, K>,
-    stream: &mut impl Stream,
-    sink: &mut impl Sink,
-) -> Result<Transcript, Error> {
-    let (state, syn) = dial_start(rng, sake);
-    send(sink, syn).await?;
-    let syn_ack = recv::<SynAck<S::Signature, K>>(stream).await?;
-    let (ack, transcript) = dial_end(state, syn_ack)?;
-    send(sink, ack).await?;
-    Ok(transcript)
-}
-
-/// Starts the listener's side of SAKE if `syn` is a Syn of this suite that verifies under its
-/// keys. Returns the listener state and the encoded SynAck, or `None` if the dialer used another
-/// suite.
-fn sake_accept<S: Signer, K: Kem>(
-    rng: impl CryptoRng,
-    sake: Context<S, S::PublicKey, K>,
-    syn: &IoBuf,
-) -> Option<(ListenState, IoBufs)> {
-    if syn.len() != Syn::<S::Signature, K>::SIZE {
-        return None;
-    }
-    let syn = Syn::<S::Signature, K>::decode(IoBufs::from(syn.clone())).ok()?;
-    let (state, syn_ack) = listen_start(rng, sake, syn).ok()?;
-    Some((state, syn_ack.encode().into()))
-}
-
-/// Handshake that already ran. It hands [Cups] the transcript, so the stream is framed under the
-/// CUPS version of the suite the handshake used.
-#[derive(Clone)]
-struct Agreed {
-    name: Name,
-    /// The peer and the transcript, taken by the one dial or listen that follows.
-    outcome: Arc<Mutex<Option<(Name, Transcript)>>>,
-}
-
-impl Agreed {
-    fn take(&self) -> (Name, Transcript) {
-        self.outcome
-            .lock()
-            .take()
-            .expect("handshake should be used once")
-    }
-}
-
-impl Handshake for Agreed {
-    type Name = Name;
-    type Suite = ();
-    type Error = Error;
-
-    fn name(&self) -> Name {
-        self.name.clone()
-    }
-
-    async fn dial<E, I, O>(
-        self,
-        _: E,
-        _: &[u8],
-        _: Name,
-        (): (),
-        _: &mut I,
-        _: &mut O,
-    ) -> Result<Transcript, Error>
-    where
-        E: Clock + CryptoRng,
-        I: Stream,
-        O: Sink,
-    {
-        Ok(self.take().1)
-    }
-
-    async fn listen<E, I, O, B, F, T>(
-        self,
-        _: E,
-        _: &[u8],
-        bouncer: B,
-        _: &mut I,
-        _: &mut O,
-    ) -> Result<(Name, (), T, Transcript), Error>
-    where
-        E: Clock + CryptoRng,
-        I: Stream,
-        O: Sink,
-        B: FnOnce(Name) -> F + Send,
-        F: Future<Output = Option<NonEmptyVec<((), T)>>> + Send,
-        T: Send,
-    {
-        let (peer, transcript) = self.take();
-        let Some(accepted) = bouncer(peer.clone()).await else {
-            return Err(Error::Rejected(peer));
-        };
-        let ((), value) = accepted.into_vec().swap_remove(0);
-        Ok((peer, (), value, transcript))
-    }
-}
-
 /// Upgrader that dials each peer under the [Suite] registered for it and accepts a peer under any
 /// of the suites registered for it.
-#[derive(Clone)]
-struct Rollout {
+type Rollout = Cups<Multi<Name>, ChaCha20Poly1305>;
+
+/// Returns the upgrader of the peer named `name`, with one configuration for each key it holds.
+/// `ed25519` is `None` for a peer that never had an Ed25519 key.
+fn rollout(
     name: Name,
-    /// `None` for a peer that never had an Ed25519 key.
     ed25519: Option<ed25519::PrivateKey>,
     key: Option<ml_dsa::PrivateKey<MlDsa65>>,
-}
-
-impl Rollout {
-    /// Returns the SAKE context for a handshake that starts now.
-    fn context<S, P, K: Kem>(
-        clock: &impl Clock,
-        namespace: &[u8],
-        signer: S,
-        peer: P,
-        _: K,
-        version: sake::Version,
-    ) -> Context<S, P, K> {
-        let now = clock.current().epoch().as_millis_u64();
-        let ok_timestamps = now.saturating_sub(MAX_HANDSHAKE_AGE.as_millis_u64())
-            ..now.saturating_add(SYNCHRONY_BOUND.as_millis_u64());
-        Context::new(namespace, now, ok_timestamps, signer, peer, version)
+) -> Rollout {
+    let mut handshake = Multi::new(name, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE);
+    if let Some(signer) = ed25519 {
+        handshake = handshake.with(signer, sake::X25519, sake::Version::V1);
     }
-
-    /// Returns the namespace of an ML-DSA handshake between the named dialer and listener.
-    ///
-    /// SAKE commits the two ML-DSA keys. The namespace adds the two names, so a session also
-    /// belongs to one pair of names when two names register the same key.
-    fn named(namespace: &[u8], dialer: &Name, listener: &Name) -> Vec<u8> {
-        let mut namespace = union_unique(namespace, b"_ML_DSA_65_ML_KEM_768");
-        namespace.extend_from_slice(dialer);
-        namespace.extend_from_slice(listener);
-        namespace
+    if let Some(signer) = key {
+        handshake = handshake.with(signer, MlKem768, sake::Version::V1);
     }
-
-    /// Returns the upgrader that frames the stream of a finished handshake with `peer`.
-    fn cups(
-        &self,
-        suite: &Suite,
-        peer: Name,
-        transcript: Transcript,
-    ) -> Cups<Agreed, ChaCha20Poly1305> {
-        let agreed = Agreed {
-            name: self.name.clone(),
-            outcome: Arc::new(Mutex::new(Some((peer, transcript)))),
-        };
-        Cups::new(agreed, suite.cups())
-    }
-}
-
-impl Upgrader for Rollout {
-    const MAX_SIZE: u32 = <Cups<Agreed, ChaCha20Poly1305> as Upgrader>::MAX_SIZE;
-
-    type Name = Name;
-    type Suite = Suite;
-    type Error = Error;
-    type Sender<I: Stream, O: Sink> = cups::Sender<ChaCha20Poly1305, O>;
-    type Receiver<I: Stream, O: Sink> = cups::Receiver<ChaCha20Poly1305, I>;
-
-    fn name(&self) -> Name {
-        self.name.clone()
-    }
-
-    async fn dial<C, I, O>(
-        self,
-        mut context: C,
-        namespace: &[u8],
-        max_message_size: u32,
-        peer: Name,
-        suite: Suite,
-        mut stream: I,
-        mut sink: O,
-    ) -> Result<(Self::Sender<I, O>, Self::Receiver<I, O>), Error>
-    where
-        C: Clock + CryptoRng,
-        I: Stream,
-        O: Sink,
-    {
-        // Send the local name in the frame where the stock handshake sends its key.
-        send(&mut sink, self.name.clone()).await?;
-
-        // Run SAKE with the key the suite carries.
-        let version = suite.sake();
-        let transcript = match &suite {
-            Suite::Legacy(key) | Suite::Current(key) => {
-                let signer = self.ed25519.clone().ok_or(Error::MissingKey)?;
-                let key = key.clone();
-                let sake = Self::context(&context, namespace, signer, key, sake::X25519, version);
-                sake_dial(&mut context, sake, &mut stream, &mut sink).await?
-            }
-            Suite::PostQuantum(key) => {
-                let signer = self.key.clone().ok_or(Error::MissingKey)?;
-                let key = ml_dsa::PublicKey::<MlDsa65>::clone(key);
-                let named = Self::named(namespace, &self.name, &peer);
-                let sake = Self::context(&context, &named, signer, key, MlKem768, version);
-                sake_dial(&mut context, sake, &mut stream, &mut sink).await?
-            }
-        };
-
-        // Frame the stream under the CUPS version of the suite.
-        let connection = self
-            .cups(&suite, peer.clone(), transcript)
-            .dial(
-                context,
-                namespace,
-                max_message_size,
-                peer,
-                cups::Suite {
-                    handshake: (),
-                    version: None,
-                },
-                stream,
-                sink,
-            )
-            .await?;
-        Ok(connection)
-    }
-
-    async fn listen<C, I, O, B, F>(
-        self,
-        mut context: C,
-        namespace: &[u8],
-        max_message_size: u32,
-        bouncer: B,
-        mut stream: I,
-        mut sink: O,
-    ) -> Result<(Name, Suite, Self::Sender<I, O>, Self::Receiver<I, O>), Error>
-    where
-        C: Clock + CryptoRng,
-        I: Stream,
-        O: Sink,
-        B: FnOnce(Name) -> F + Send,
-        F: Future<Output = Option<NonEmptyVec<Suite>>> + Send,
-    {
-        // Read the dialer's name and ask the bouncer which suites it is accepted under.
-        let dialer = recv::<Name>(&mut stream).await?;
-        let suites = bouncer(dialer.clone())
-            .await
-            .map_or_else(Vec::new, Vec::from);
-        let Some(largest) = suites.iter().map(Suite::syn_size).max() else {
-            return Err(Error::Rejected(dialer));
-        };
-
-        // The dialer used one of them without saying which. Read its Syn and start SAKE under
-        // the first suite the Syn verifies under.
-        let syn = recv_frame(&mut stream, largest).await?.coalesce();
-        let mut started = None;
-        for suite in suites {
-            let version = suite.sake();
-            let reply = match &suite {
-                Suite::Legacy(key) | Suite::Current(key) => {
-                    let Some(signer) = self.ed25519.clone() else {
-                        continue;
-                    };
-                    let key = key.clone();
-                    let sake =
-                        Self::context(&context, namespace, signer, key, sake::X25519, version);
-                    sake_accept(&mut context, sake, &syn)
-                }
-                Suite::PostQuantum(key) => {
-                    let Some(signer) = self.key.clone() else {
-                        continue;
-                    };
-                    let key = ml_dsa::PublicKey::<MlDsa65>::clone(key);
-                    let named = Self::named(namespace, &dialer, &self.name);
-                    let sake = Self::context(&context, &named, signer, key, MlKem768, version);
-                    sake_accept(&mut context, sake, &syn)
-                }
-            };
-            if let Some(reply) = reply {
-                started = Some((suite, reply));
-                break;
-            }
-        }
-        let (suite, (state, syn_ack)) = started.ok_or(Error::Unrecognized)?;
-
-        // Finish SAKE under that suite.
-        send_frame(&mut sink, syn_ack, u32::MAX).await?;
-        let ack = recv::<Ack>(&mut stream).await?;
-        let transcript = listen_end(state, ack)?;
-
-        // Frame the stream under the CUPS version of the suite.
-        let (peer, _, sender, receiver) = self
-            .cups(&suite, dialer, transcript)
-            .listen(
-                context,
-                namespace,
-                max_message_size,
-                |_| async {
-                    Some(non_empty_vec![cups::Suite {
-                        handshake: (),
-                        version: None,
-                    }])
-                },
-                stream,
-                sink,
-            )
-            .await?;
-        Ok((peer, suite, sender, receiver))
-    }
+    Cups::new(handshake, cups::Version::V1)
 }
 
 /// Stock upgrader over Ed25519.
@@ -808,9 +463,9 @@ impl Peer {
         }
         let ed25519 = || Some(other.ed25519.as_ref()?.public_key());
         Some(match level {
-            Level::Legacy => Suite::Legacy(ed25519()?),
-            Level::Current => Suite::Current(ed25519()?),
-            Level::PostQuantum => Suite::post_quantum(other.key.public_key()),
+            Level::Legacy => legacy_suite(ed25519()?),
+            Level::Current => current_suite(ed25519()?),
+            Level::PostQuantum => post_quantum_suite(other.key.public_key()),
         })
     }
 }
@@ -918,11 +573,7 @@ fn start(context: &deterministic::Context, world: &World, peer: &mut Peer, set: 
         }
     } else {
         let upgrader = Recorded {
-            inner: Rollout {
-                name: peer.name(),
-                ed25519: peer.ed25519.clone(),
-                key: Some(peer.key.clone()),
-            },
+            inner: rollout(peer.name(), peer.ed25519.clone(), Some(peer.key.clone())),
             used: world.used.clone(),
             closed: world.closed.clone(),
         };
@@ -1152,12 +803,12 @@ fn staged_rollout_keeps_peers_connected() {
                 .find(|(local, peer, _)| *local == a && *peer == b)
                 .map(|(_, _, suite)| suite.clone())
         };
-        let post_quantum = |index: usize| Some(Suite::post_quantum(peers[index].key.public_key()));
+        let post_quantum = |index: usize| Some(post_quantum_suite(peers[index].key.public_key()));
         let ed25519 = |index: usize| peers[index].ed25519.as_ref().unwrap().public_key();
-        assert!(last(2, 0) == Some(Suite::Legacy(ed25519(0))));
-        assert!(last(2, 3) == Some(Suite::Current(ed25519(3))));
-        assert!(last(4, 1) == Some(Suite::Legacy(ed25519(1))));
-        assert!(last(4, 2) == Some(Suite::Current(ed25519(2))));
+        assert!(last(2, 0) == Some(legacy_suite(ed25519(0))));
+        assert!(last(2, 3) == Some(current_suite(ed25519(3))));
+        assert!(last(4, 1) == Some(legacy_suite(ed25519(1))));
+        assert!(last(4, 2) == Some(current_suite(ed25519(2))));
         assert!(last(4, 5) == post_quantum(5));
         assert!(last(3, 4) == post_quantum(4));
         assert!(last(7, 4) == post_quantum(4));
@@ -1214,7 +865,7 @@ fn peers_change_suite_without_losing_each_other() {
         }
         let current = |from: usize, to: usize| {
             let key = peers[to].ed25519.as_ref().unwrap().public_key();
-            (peers[from].name(), peers[to].name(), Suite::Current(key))
+            (peers[from].name(), peers[to].name(), current_suite(key))
         };
         let current = [current(0, 1), current(1, 0)];
 
@@ -1245,7 +896,7 @@ fn peers_change_suite_without_losing_each_other() {
             let entry = (
                 peers[from].name(),
                 peers[to].name(),
-                Suite::post_quantum(peers[to].key.public_key()),
+                post_quantum_suite(peers[to].key.public_key()),
             );
             world.used.lock()[since..].contains(&entry)
         };
@@ -1626,20 +1277,22 @@ fn connect(dialer: Registered, listener: &[Registered], ed25519: bool) -> (bool,
                 |signer| Name::from(signer.public_key()),
             )
         });
-        let rollout = |local: usize| Rollout {
-            name: names[local].clone(),
-            ed25519: signers[local].clone(),
-            key: Some(keys[local].clone()),
+        let rollout = |local: usize| {
+            rollout(
+                names[local].clone(),
+                signers[local].clone(),
+                Some(keys[local].clone()),
+            )
         };
 
         // Resolve the suites each peer registered for the other, then connect them.
         let ed25519_key = |peer: usize| ed25519::PrivateKey::from_seed(peer as u64).public_key();
         let suite = |registered: Registered, peer: usize| match registered {
-            Registered::Legacy => Suite::Legacy(ed25519_key(peer)),
-            Registered::Current => Suite::Current(ed25519_key(peer)),
-            Registered::PostQuantum => Suite::post_quantum(keys[peer].public_key()),
+            Registered::Legacy => legacy_suite(ed25519_key(peer)),
+            Registered::Current => current_suite(ed25519_key(peer)),
+            Registered::PostQuantum => post_quantum_suite(keys[peer].public_key()),
             Registered::WrongKey => {
-                Suite::post_quantum(ml_dsa::PrivateKey::<MlDsa65>::from_seed(2).public_key())
+                post_quantum_suite(ml_dsa::PrivateKey::<MlDsa65>::from_seed(2).public_key())
             }
         };
         let suites: Vec<_> = listener
@@ -1720,20 +1373,16 @@ fn rollout_connects_to_stock(
             // upgrader.
             let signers = [0, 1].map(ed25519::PrivateKey::from_seed);
             let keys = signers.clone().map(|signer| signer.public_key());
-            let rollout = Rollout {
-                name: Name::from(keys[0].clone()),
-                ed25519: Some(signers[0].clone()),
-                key: None,
-            };
+            let rollout = rollout(Name::from(keys[0].clone()), Some(signers[0].clone()), None);
             let (stock, suite) = if current {
                 (
                     stock(signers[1].clone(), sake::Version::V1, cups::Version::V1),
-                    Suite::Current(keys[1].clone()),
+                    current_suite(keys[1].clone()),
                 )
             } else {
                 (
                     stock(signers[1].clone(), sake::Version::V0, cups::Version::V0),
-                    Suite::Legacy(keys[1].clone()),
+                    legacy_suite(keys[1].clone()),
                 )
             };
             if rollout_dials {
