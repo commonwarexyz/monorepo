@@ -471,21 +471,9 @@ pub(super) mod tests {
                         (false, true, Oldest::Pending | Oldest::Applied) => ancestors,
                         (false, ..) => ancestors + 1,
                     };
-                    let min_end = leaf.read_min_end(db.bounds().end, leaf.bounds.inactivity_floor);
-                    assert_eq!(leaf.chunks_above(min_end).count(), expected_chunks);
+                    let (db_size, floor) = (db.bounds().end, leaf.bounds.inactivity_floor);
+                    assert_eq!(leaf.read_chunks(db_size, floor).count(), expected_chunks);
                 }
-
-                // A single read walks the ancestors lazily but consults the same chunks.
-                let (db_size, floor) = (db.bounds().end, leaf.bounds.inactivity_floor);
-                let min_end = leaf.read_min_end(db_size, floor);
-                assert_eq!(
-                    leaf.read_chunks(db_size, floor)
-                        .map(|(base, _)| base)
-                        .collect::<Vec<_>>(),
-                    leaf.chunks_above(min_end)
-                        .map(|(base, _)| base)
-                        .collect::<Vec<_>>(),
-                );
                 let child = leaf.new_batch::<Sha256>();
                 for (k, v) in keys.iter().zip(&expected) {
                     assert_eq!(leaf.get(k, &db).await.unwrap(), *v);

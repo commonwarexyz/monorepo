@@ -255,7 +255,7 @@ where
         let mut db_indices = Vec::new();
         let mut db_keys = Vec::new();
         let db_size = db.bounds().end;
-        let mut min_end = None;
+        let mut consulted = None;
 
         for (i, key) in keys.iter().enumerate() {
             let key = key.borrow();
@@ -267,7 +267,7 @@ where
 
             // Check the parent's retained operation chunks.
             if let Some(parent) = self.parent.as_ref()
-                && let Some(value) = parent.read_value_bounded(key, db_size, floor, &mut min_end)
+                && let Some(value) = parent.read_value_cached(key, db_size, floor, &mut consulted)
             {
                 results.push(Some(value.clone()));
                 continue;
@@ -500,30 +500,14 @@ where
         self.chunks_above(*db_size)
     }
 
-    /// The exclusive lower bound on the end location of the chunks a read consults in memory
-    /// before falling back to a compatible database at `db_size` with inactivity floor `floor`. A
-    /// chunk is consulted only if it ends above this bound.
-    ///
-    /// The walk stops at the first ancestor that is both unreachable and applied (the database
-    /// holds that layer and every older one) and skips chunks entirely below `floor`. A reachable
-    /// applied ancestor stays in the walk so its writes resolve from memory.
-    pub(super) fn read_min_end(&self, db_size: Location<F>, floor: Location<F>) -> u64 {
-        let mut reachable = iter::once_with(|| self.ancestors()).flatten();
-        let mut min_end = *self.bounds.db.size;
-        for state in &self.bounds.ancestors {
-            if reachable.next().is_none() && state.size <= db_size {
-                min_end = *state.size;
-                break;
-            }
-        }
-        min_end.max(*floor)
-    }
-
     /// The operation chunks a read consults before a compatible database at `db_size`, newest
-    /// first: this batch's own, then each ancestor's that ends above [`Self::read_min_end`].
+    /// first: this batch's own, then each ancestor's that ends above both `floor` and the recorded
+    /// database boundary. The chunks stop at the first ancestor that is both unreachable and
+    /// applied, because the database holds its writes and every older layer's. A reachable applied
+    /// ancestor's chunk is still consulted, so its writes resolve from memory.
     ///
-    /// The ancestors are walked only down to the chunk yielded last, so a read that stops at its
-    /// first match walks no further.
+    /// The ancestor links are followed only as the chunks are yielded, at most one link past the
+    /// last, so a read that stops at its first match walks no further.
     pub(super) fn read_chunks(
         &self,
         db_size: Location<F>,
@@ -541,8 +525,8 @@ where
                     return false;
                 }
 
-                // The walk ends at the first ancestor that is both unreachable and applied, as in
-                // [`Self::read_min_end`]. Ancestors that end below this chunk are left for the next.
+                // Ancestors that end below this chunk are left for the next. `reachable` advances
+                // once per ancestor state, so it is consulted before the size check.
                 while let Some(state) = states.next_if(|state| *state.size >= end) {
                     if reachable.next().is_none() && state.size <= db_size {
                         return false;
@@ -560,26 +544,23 @@ where
 
     /// Like [`Self::read_value`], for reads that share `db_size` and `floor`.
     ///
-    /// This batch's own chunk is searched before the ancestors are walked to find
-    /// [`Self::read_min_end`], so a key this batch sets costs no walk. `min_end` holds that bound
-    /// once a read has computed it, so the reads that share it walk at most once.
-    fn read_value_bounded(
+    /// This batch's own chunk is searched before the ancestors are walked, so a key this batch
+    /// sets costs no walk. `consulted` holds the number of chunks [`Self::read_chunks`] yields once
+    /// a read has counted them, so the reads that share it walk at most once.
+    fn read_value_cached(
         &self,
         key: &K,
         db_size: Location<F>,
         floor: Location<F>,
-        min_end: &mut Option<u64>,
+        consulted: &mut Option<usize>,
     ) -> Option<&V::Value> {
-        let (base, items) = self
-            .chunks()
-            .next()
-            .expect("a batch has its own operation chunk");
+        let mut chunks = self.chunks();
+        let (base, items) = chunks.next().expect("a batch has its own operation chunk");
         lookup_active(base, items, key, floor).or_else(|| {
-            // This batch's own chunk ends above the bound unless it is empty, so it is the first
-            // chunk yielded, if any.
-            let bound = *min_end.get_or_insert_with(|| self.read_min_end(db_size, floor));
-            self.chunks_above(bound)
-                .skip(1)
+            let consulted =
+                *consulted.get_or_insert_with(|| self.read_chunks(db_size, floor).count());
+            chunks
+                .take(consulted - 1)
                 .find_map(|(base, items)| lookup_active(base, items, key, floor))
         })
     }
@@ -652,11 +633,11 @@ where
         let mut db_indices = Vec::new();
         let mut db_keys = Vec::new();
         let db_size = db.bounds().end;
-        let mut min_end = None;
+        let mut consulted = None;
 
         for (i, key) in keys.iter().enumerate() {
             let key = key.borrow();
-            if let Some(value) = self.read_value_bounded(key, db_size, floor, &mut min_end) {
+            if let Some(value) = self.read_value_cached(key, db_size, floor, &mut consulted) {
                 results.push(Some(value.clone()));
                 continue;
             }
