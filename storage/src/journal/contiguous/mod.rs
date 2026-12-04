@@ -14,7 +14,7 @@
 use super::Error;
 use commonware_runtime::{Handle, ReadOptions};
 use futures::{Stream, stream};
-use std::{future::Future, num::NonZeroUsize, ops::Range};
+use std::{borrow::Borrow, future::Future, num::NonZeroUsize, ops::Range};
 
 mod blobs;
 mod checkpoint;
@@ -218,7 +218,7 @@ pub trait Contiguous: Send + Sync {
     /// declines with one batched read. Implementations may fuse the two passes.
     fn read_many(
         &self,
-        positions: &[u64],
+        positions: &[impl Borrow<u64> + Sync],
     ) -> impl Future<Output = Result<Vec<Self::Item>, Error>> + Send;
 
     /// Read an item if it can be done synchronously (e.g. without I/O), returning `None`
@@ -229,7 +229,7 @@ pub trait Contiguous: Send + Sync {
     /// synchronously (e.g. from a page cache) and returning one slot per position. Positions
     /// that require I/O, fail to decode, or fall outside `bounds()` decline to `None`. The
     /// async read paths are the sole error authority for declined positions.
-    fn try_read_many_sync(&self, positions: &[u64]) -> Vec<Option<Self::Item>>;
+    fn try_read_many_sync(&self, positions: &[impl Borrow<u64> + Sync]) -> Vec<Option<Self::Item>>;
 
     /// Return a stream of the items in `range` as [`Batch`]es of consecutive items, in position
     /// order. `range` must fall within `bounds()`. An empty range within `bounds()` yields an

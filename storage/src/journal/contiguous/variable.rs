@@ -39,6 +39,7 @@ use futures::{FutureExt as _, Stream, future::try_join};
 #[cfg(test)]
 use std::future::pending;
 use std::{
+    borrow::Borrow,
     collections::BTreeMap,
     iter::once,
     marker::PhantomData,
@@ -649,16 +650,17 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
 
     /// Validate a batched-read request: non-empty `positions` must be strictly increasing and
     /// fall within `bounds`.
-    fn validate_read_many(&self, positions: &[u64]) -> Result<(), Error> {
-        if positions[0] < self.bounds.start {
-            return Err(Error::ItemPruned(positions[0]));
+    fn validate_read_many(&self, positions: &[impl Borrow<u64>]) -> Result<(), Error> {
+        let first_position = *positions[0].borrow();
+        if first_position < self.bounds.start {
+            return Err(Error::ItemPruned(first_position));
         }
-        let last_position = *positions.last().expect("positions is not empty");
+        let last_position = *positions.last().expect("positions is not empty").borrow();
         if last_position >= self.bounds.end {
             return Err(Error::ItemOutOfRange(last_position));
         }
         assert!(
-            positions.is_sorted_by(|a, b| a < b),
+            positions.is_sorted_by(|a, b| a.borrow() < b.borrow()),
             "positions must be strictly increasing"
         );
         Ok(())
@@ -675,7 +677,7 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
     /// Unknown ranges are skipped. Inconsistent ranges leave the batch for completion.
     fn cached_frame_extents(
         &self,
-        positions: &[u64],
+        positions: &[impl Borrow<u64>],
         lookups: &[u64],
         offsets: &[Option<u64>],
     ) -> Vec<(usize, u64, usize)> {
@@ -685,7 +687,8 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
         let mut blob = None;
         let items_per_blob = self.items_per_blob.get();
         let mut previous_end = 0;
-        for (idx, &position) in positions.iter().enumerate() {
+        for (idx, position) in positions.iter().enumerate() {
+            let position = *position.borrow();
             while lookups[lookup_idx] != position {
                 lookup_idx += 1;
             }
@@ -738,7 +741,7 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
     /// by its same-blob successor if it has one.
     fn read_many_sync_pass(
         &self,
-        positions: &[u64],
+        positions: &[impl Borrow<u64>],
         out: &mut [Option<V>],
     ) -> (Vec<u64>, Vec<Option<u64>>) {
         if positions.is_empty() {
@@ -751,7 +754,8 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
         // looks up every offset these extents need.
         let items_per_blob = self.items_per_blob.get();
         let mut lookups: Vec<u64> = Vec::with_capacity(positions.len() * 2);
-        for &position in positions {
+        for position in positions {
+            let position = *position.borrow();
             if lookups.last() != Some(&position) {
                 lookups.push(position);
             }
@@ -767,10 +771,12 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
         // Serve the resolved extents with one batched cache read per data blob.
         let mut group_start = 0;
         while group_start < extents.len() {
-            let blob_num = position_to_blob(positions[extents[group_start].0], items_per_blob);
+            let blob_num =
+                position_to_blob(*positions[extents[group_start].0].borrow(), items_per_blob);
             let mut group_end = group_start + 1;
             while group_end < extents.len()
-                && position_to_blob(positions[extents[group_end].0], items_per_blob) == blob_num
+                && position_to_blob(*positions[extents[group_end].0].borrow(), items_per_blob)
+                    == blob_num
             {
                 group_end += 1;
             }
@@ -819,7 +825,7 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
 
     /// Run the sync pass over strictly increasing `positions`, returning one item slot per
     /// position and the misses.
-    fn probe_parts(&self, positions: &[u64]) -> (Vec<Option<V>>, Vec<Miss>) {
+    fn probe_parts(&self, positions: &[impl Borrow<u64>]) -> (Vec<Option<V>>, Vec<Miss>) {
         let mut items: Vec<Option<V>> = (0..positions.len()).map(|_| None).collect();
         let (lookups, offsets) = self.read_many_sync_pass(positions, &mut items);
 
@@ -827,7 +833,8 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
         // only looks up the rest.
         let mut lookup_idx = 0;
         let mut misses = Vec::new();
-        for (idx, &position) in positions.iter().enumerate() {
+        for (idx, position) in positions.iter().enumerate() {
+            let position = *position.borrow();
             if items[idx].is_some() {
                 continue;
             }
@@ -1068,7 +1075,7 @@ impl<E: Context, V: CodecShared> super::Contiguous for Reader<'_, E, V> {
         Ok(item)
     }
 
-    async fn read_many(&self, positions: &[u64]) -> Result<Vec<V>, Error> {
+    async fn read_many(&self, positions: &[impl Borrow<u64> + Sync]) -> Result<Vec<V>, Error> {
         if positions.is_empty() {
             return Ok(Vec::new());
         }
@@ -1088,9 +1095,9 @@ impl<E: Context, V: CodecShared> super::Contiguous for Reader<'_, E, V> {
         Some(item)
     }
 
-    fn try_read_many_sync(&self, positions: &[u64]) -> Vec<Option<V>> {
+    fn try_read_many_sync(&self, positions: &[impl Borrow<u64> + Sync]) -> Vec<Option<V>> {
         assert!(
-            positions.is_sorted_by(|a, b| a < b),
+            positions.is_sorted_by(|a, b| a.borrow() < b.borrow()),
             "positions must be strictly increasing"
         );
         let mut items: Vec<Option<V>> = (0..positions.len()).map(|_| None).collect();
@@ -2578,7 +2585,7 @@ impl<E: Context, V: CodecShared> Contiguous for Journal<E, V> {
         self.0.reader().read(position).await
     }
 
-    async fn read_many(&self, positions: &[u64]) -> Result<Vec<V>, Error> {
+    async fn read_many(&self, positions: &[impl Borrow<u64> + Sync]) -> Result<Vec<V>, Error> {
         self.0.reader().read_many(positions).await
     }
 
@@ -2586,7 +2593,7 @@ impl<E: Context, V: CodecShared> Contiguous for Journal<E, V> {
         self.0.reader().try_read_sync(position)
     }
 
-    fn try_read_many_sync(&self, positions: &[u64]) -> Vec<Option<V>> {
+    fn try_read_many_sync(&self, positions: &[impl Borrow<u64> + Sync]) -> Vec<Option<V>> {
         self.0.reader().try_read_many_sync(positions)
     }
 
