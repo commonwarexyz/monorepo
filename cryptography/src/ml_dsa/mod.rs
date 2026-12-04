@@ -86,9 +86,7 @@ const PURE_EMPTY_CONTEXT: [u8; 2] = [0, 0];
 /// A FIPS 204 parameter set.
 ///
 /// The trait is sealed, so [MlDsa44], [MlDsa65], and [MlDsa87] are its only implementations.
-pub trait Variant:
-    Clone + Send + Sync + Hash + Eq + Ord + Debug + 'static + private::Sealed
-{
+pub trait Variant: Clone + Send + Sync + Hash + Ord + Debug + 'static + private::Sealed {
     /// Encoded public key `rho || t1`.
     type PublicKey: Array;
 
