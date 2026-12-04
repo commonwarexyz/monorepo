@@ -107,6 +107,7 @@ mod deadlines;
 mod deferred;
 mod driver;
 mod idle;
+mod local;
 mod mailbox;
 pub(crate) mod operation;
 mod panics;

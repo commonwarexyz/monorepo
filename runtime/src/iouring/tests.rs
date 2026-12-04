@@ -46,56 +46,15 @@ use std::{
     os::{fd::OwnedFd, unix::net::UnixStream},
     panic::panic_any,
     process::Command,
+    ptr,
     sync::{
-        OnceLock,
+        OnceLock, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     task::Wake,
     thread::{self, ThreadId},
 };
-
-impl Local {
-    /// The io_uring ring's owner. Panics once it was taken.
-    pub const fn driver(&self) -> &Driver {
-        self.driver.as_ref().unwrap()
-    }
-
-    /// Whether the io_uring ring's owner is still here, not yet taken after
-    /// kernel retirement.
-    pub const fn has_driver(&self) -> bool {
-        self.driver.is_some()
-    }
-
-    /// This worker's end of its sleep timers.
-    pub const fn timers(&self) -> &WorkerTimers {
-        &self.timers
-    }
-
-    /// This worker's end of its sleep timers, mutably.
-    pub const fn timers_mut(&mut self) -> &mut WorkerTimers {
-        &mut self.timers
-    }
-
-    /// The pool this pool worker serves. Panics on a dedicated worker.
-    pub fn pool(&self) -> &Pool {
-        &self
-            .seat
-            .as_ref()
-            .expect("the worker must be a pool worker")
-            .pool
-    }
-
-    /// This worker's service time.
-    pub const fn clock(&self) -> &ServiceClock {
-        &self.clock
-    }
-
-    /// This worker's service time, mutably.
-    pub const fn clock_mut(&mut self) -> &mut ServiceClock {
-        &mut self.clock
-    }
-}
 
 /// Bound individual synchronous channel waits within the test process.
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);

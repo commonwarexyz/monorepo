@@ -254,9 +254,9 @@
 
 use super::{
     deferred::Deferred,
-    runtime::Local,
+    local::{Local, RootWaker},
     slab::{Id, Slab},
-    task::{RootWaker, Task},
+    task::Task,
     wheel::{BUDGET, InstantExt as _, MAX_TIMEOUT, Wheel},
 };
 use crossbeam_utils::CachePadded;
