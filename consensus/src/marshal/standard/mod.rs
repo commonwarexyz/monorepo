@@ -1176,19 +1176,17 @@ mod tests {
 
     #[rstest]
     // The archived tip is the finalization of block three, above the repaired block.
-    #[case::below_tip(false)]
+    #[case::inline_below_tip(PhantomData::<InlineHarness>, false)]
+    #[case::deferred_below_tip(PhantomData::<DeferredHarness>, false)]
     // The archived tip is the finalization of the repaired block.
-    #[case::at_tip(true)]
+    #[case::inline_at_tip(PhantomData::<InlineHarness>, true)]
+    #[case::deferred_at_tip(PhantomData::<DeferredHarness>, true)]
     #[test_traced("WARN")]
-    fn test_standard_repaired_block_waits_for_durability_at_or_below_tip(
+    fn test_standard_repaired_block_waits_for_durability_at_or_below_tip<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
         #[case] repair_at_tip: bool,
     ) {
-        harness::repaired_block_waits_for_durability_at_or_below_tip::<InlineHarness>(
-            repair_at_tip,
-        );
-        harness::repaired_block_waits_for_durability_at_or_below_tip::<DeferredHarness>(
-            repair_at_tip,
-        );
+        harness::repaired_block_waits_for_durability_at_or_below_tip::<H>(repair_at_tip);
     }
 
     #[rstest]

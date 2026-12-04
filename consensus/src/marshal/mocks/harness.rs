@@ -6673,8 +6673,7 @@ pub fn restart_holds_block_until_delivered_finalization_is_stored<H: TestHarness
             assert_processed_block_is_covered(&context, &marshal, &application, &chain[0]).await;
         });
 
-    // The second crash shows that the finalization was durable by height when the block was
-    // delivered.
+    // The second crash shows that the delivered finalization became durable by height.
     deterministic::Runner::from(checkpoint).start(|context| async move {
         let (certificates, _) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
         assert!(
@@ -6775,6 +6774,9 @@ pub fn restart_dispatches_through_highest_cached_finalization<H: TestHarness>() 
 /// finalization is cached. The resolver delivers block two after a hint, and a delivered
 /// finalization is not cached. A stop then keeps both blocks and loses both finalizations by
 /// height.
+///
+/// The case also seeds the cached finalization of block three without storing its block.
+/// Startup must still restore the finalization of block one.
 pub fn restart_delivers_cached_block_below_uncached_block<H: TestHarness>() {
     // Consensus reports block one, and the resolver delivers block two after a hint. The crash
     // keeps both blocks and loses their finalizations by height. Only the finalization of
@@ -7039,25 +7041,21 @@ pub fn restart_keeps_processed_height_above_archived_tip<H: TestHarness>() {
 /// Restart restores a cached finalization even if a stored block above the gap has none.
 /// It delivers the covered block and requests only missing blocks.
 pub fn restart_delivers_covered_block_below_gap<H: TestHarness>() {
-    // Consensus reports block one, and blocks two and three never reach marshal. The crash
-    // keeps block one with no finalization by height. The finalization of block one is still
-    // in the cache.
+    // Consensus reports block one, block two never reaches marshal, and the resolver delivers
+    // block three after a hint. The crash keeps blocks one and three with no finalization by
+    // height. Only the finalization of block one is in the cache.
     const PREFIX: &str = "interrupted-sync-gap";
     let runner = deterministic::Runner::timed(Duration::from_secs(30));
     let ((provider, _, chain), checkpoint) = runner.start_and_recover(|context| {
         interrupt_finalized_sync::<H, Prunable, 3>(
             context,
             PREFIX,
-            [Origin::Reported, Origin::Missing, Origin::Missing],
+            [Origin::Reported, Origin::Missing, Origin::Delivered],
         )
     });
     deterministic::Runner::from(checkpoint).start(move |context| async move {
-        // Block three is stored above a gap with no finalization and nothing cached, as a
-        // block that marshal did not write. Restart on the two stored blocks. Block two is
-        // missing.
+        // Restart on the two stored blocks. Block two is missing.
         let [one, (two, _), three] = chain;
-        let seed = context.child("seed");
-        seed_uncached_block::<H>(&seed, PREFIX, &three.0).await;
         let stored = [one, three];
         let (marshal, application) = restart_after_interrupted_sync::<H, Prunable>(
             &context,
@@ -7598,6 +7596,11 @@ pub fn repaired_block_waits_for_durability_at_or_below_tip<H: TestHarness>(repai
         // whose tip covers block three.
         assert_eq!(application.acknowledged().await, H::height(&two.0));
         if repair_at_tip {
+            // Marshal retries dispatch before get_processed can report block two.
+            let processed = Some(Processed::Block(H::height(&two.0)));
+            while marshal.mailbox.get_processed().await != processed {
+                context.sleep(Duration::from_millis(10)).await;
+            }
             assert!(!application.blocks().contains_key(&H::height(&three.0)));
         } else {
             assert_eq!(application.acknowledged().await, H::height(&three.0));
