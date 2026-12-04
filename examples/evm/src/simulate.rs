@@ -178,7 +178,7 @@ type RootPair = (
 );
 
 #[derive(Clone)]
-struct EvmSimEngine<S: Strategy + Clone + 'static> {
+struct EvmSimEngine<S: Strategy> {
     signers: Vec<ed25519::PrivateKey>,
     participants: Vec<ed25519::PublicKey>,
     /// Index of the non-voting Secondary Indexer node, if enabled.
@@ -201,7 +201,7 @@ struct EvmSimEngine<S: Strategy + Clone + 'static> {
     strategy: S,
 }
 
-impl<S: Strategy + Clone + 'static> EvmSimEngine<S> {
+impl<S: Strategy> EvmSimEngine<S> {
     #[allow(clippy::too_many_arguments)]
     fn new(
         seed: u64,
@@ -262,7 +262,7 @@ impl<S: Strategy + Clone + 'static> EvmSimEngine<S> {
     }
 }
 
-impl<S: Strategy + Clone + 'static> EngineDefinition for EvmSimEngine<S> {
+impl<S: Strategy> EngineDefinition for EvmSimEngine<S> {
     type PublicKey = ed25519::PublicKey;
     type Engine = SimNodeEngine;
     type State = SimNodeState;

@@ -6,6 +6,7 @@
 
 use ahash::AHashMap;
 use alloy_primitives::{Address, B256, Bytes, U256};
+use commonware_allocator::mimalloc;
 use commonware_cryptography::{Sha256, Signer as _, ed25519::PrivateKey};
 use commonware_evm::{
     evm::BlockContext,
@@ -22,8 +23,11 @@ use commonware_glue::stateful::db::{DatabaseSet as _, Unmerkleized as _};
 use commonware_parallel::{Rayon, Sequential, rayon::ThreadPoolBuilder};
 use commonware_runtime::{Runner as _, buffer::paged::CacheRef, tokio as cw_tokio};
 use commonware_utils::{NZU16, NZUsize};
-use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use std::{hint::black_box, path::PathBuf};
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc::new(mimalloc::Config::DEFAULT);
 
 fn make_disjoint_txs(
     count: usize,
@@ -100,20 +104,12 @@ fn bench_wave_scheduler(c: &mut Criterion) {
             mixed.iter().map(|t| (t.sender, t.tx())).collect();
 
         group.throughput(Throughput::Elements(count as u64));
-        group.bench_with_input(
-            BenchmarkId::new("disjoint", count),
-            &disjoint_refs,
-            |b, txs| {
-                b.iter(|| black_box(WaveSchedule::build(txs)));
-            },
-        );
-        group.bench_with_input(
-            BenchmarkId::new("mixed_contention", count),
-            &mixed_refs,
-            |b, txs| {
-                b.iter(|| black_box(WaveSchedule::build(txs)));
-            },
-        );
+        group.bench_function(format!("mode=disjoint txs={count}"), |b| {
+            b.iter(|| black_box(WaveSchedule::build(&disjoint_refs)));
+        });
+        group.bench_function(format!("mode=mixed_contention txs={count}"), |b| {
+            b.iter(|| black_box(WaveSchedule::build(&mixed_refs)));
+        });
     }
     group.finish();
 }
@@ -136,7 +132,7 @@ fn bench_parallel_evm(c: &mut Criterion) {
     for &count in &[64usize, 256] {
         let (snap, txs) = make_disjoint_txs(count);
         group.throughput(Throughput::Elements(count as u64));
-        group.bench_with_input(BenchmarkId::new("sequential", count), &txs, |b, txs| {
+        group.bench_function(format!("mode=sequential txs={count}"), |b| {
             b.iter(|| {
                 let out = execute_block_propose::<Sha256, _, _>(
                     &Sequential,
@@ -144,12 +140,12 @@ fn bench_parallel_evm(c: &mut Criterion) {
                     &snap,
                     StateDiff::default(),
                     &block_hashes,
-                    txs,
+                    &txs,
                 );
                 black_box(out)
             });
         });
-        group.bench_with_input(BenchmarkId::new("rayon_4", count), &txs, |b, txs| {
+        group.bench_function(format!("mode=rayon_4 txs={count}"), |b| {
             b.iter(|| {
                 let out = execute_block_propose::<Sha256, _, _>(
                     &rayon,
@@ -157,7 +153,7 @@ fn bench_parallel_evm(c: &mut Criterion) {
                     &snap,
                     StateDiff::default(),
                     &block_hashes,
-                    txs,
+                    &txs,
                 );
                 black_box(out)
             });

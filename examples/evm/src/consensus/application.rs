@@ -8,8 +8,8 @@ use crate::{
     },
     evm::{BlockContext, VALIDATOR_PRECOMPILE_ADDRESS},
     mempool::{
-        Mempool, ShardedNonceMap, mempool_shard_index,
-        validate::{build_unchecked_block_tx_refs, validate_block_txs_batch_refs},
+        Mempool, ShardedNonceMap, VerifiedSigCache, mempool_shard_index,
+        validate::{build_unchecked_block_tx_refs, validate_block_txs_batch_refs_cached},
     },
     metrics::EvmAppMetrics,
     parallel::{
@@ -45,7 +45,7 @@ use commonware_glue::{
     },
 };
 use commonware_parallel::Strategy;
-use commonware_runtime::{Clock, Metrics, Spawner};
+use commonware_runtime::{Clock, Spawner};
 use commonware_storage::Context as StorageContext;
 use commonware_utils::{
     channel::{mpsc, oneshot},
@@ -98,6 +98,8 @@ pub struct EvmApplication<
     execution_cache: PendingExecutionCache<H>,
     /// Optional closed local mempool pruned when blocks finalize.
     mempool: Option<Mempool<H, C::PublicKey>>,
+    /// Bounded cache of verified transaction digests shared with mempool (when present).
+    sig_cache: Arc<VerifiedSigCache<H, C::PublicKey>>,
     /// Optional finalized-block stream consumed by the Secondary Indexer node.
     indexer_tx: Option<FinalizedEventSender<H, C::PublicKey, CS, V, Dir>>,
     metrics: EvmAppMetrics,
@@ -109,7 +111,7 @@ where
     H: Hasher,
     C: Signer,
     CS: CodingScheme,
-    S: Strategy + Clone,
+    S: Strategy,
     V: Variant,
     Dir: Directory<C::PublicKey>,
 {
@@ -124,6 +126,7 @@ where
             finalized_tracker: self.finalized_tracker.clone(),
             execution_cache: self.execution_cache.clone(),
             mempool: self.mempool.clone(),
+            sig_cache: Arc::clone(&self.sig_cache),
             indexer_tx: self.indexer_tx.clone(),
             metrics: self.metrics.clone(),
             _marker: PhantomData,
@@ -133,11 +136,11 @@ where
 
 impl<E, H, C, CS, S, V, Dir> EvmApplication<E, H, C, CS, S, V, Dir>
 where
-    E: Spawner + Metrics + Clock + StorageContext,
+    E: Spawner + StorageContext,
     H: Hasher,
     C: Signer,
     CS: CodingScheme,
-    S: Strategy + Clone,
+    S: Strategy,
     V: Variant,
     Dir: Directory<C::PublicKey>,
 {
@@ -183,6 +186,10 @@ where
             strategy,
             finalized_tracker,
             execution_cache: PendingExecutionCache::default(),
+            sig_cache: mempool
+                .as_ref()
+                .map(Mempool::verified_sig_cache)
+                .unwrap_or_else(|| Arc::new(VerifiedSigCache::new())),
             mempool,
             indexer_tx,
             metrics,
@@ -252,10 +259,7 @@ where
         block: &Block<H, C::PublicKey, CS, V, Dir>,
         batches: EvmUnmerkleized<E, H, S>,
         verified_txs: &[VerifiedTxRef<'_, H, C::PublicKey>],
-    ) -> Option<(EvmMerkleized<E, H, S>, H::Digest, CachedExecution<H>, u64)>
-    where
-        S: 'static,
-    {
+    ) -> Option<(EvmMerkleized<E, H, S>, H::Digest, CachedExecution<H>, u64)> {
         let height_u64 = block.height().get();
         let tx_count = verified_txs.len();
         let need_full = self.indexer_tx.is_some();
@@ -509,12 +513,12 @@ where
 
 impl<E, H, C, CS, S, V, Dir> Application<E> for EvmApplication<E, H, C, CS, S, V, Dir>
 where
-    E: Spawner + Metrics + Clock + StorageContext + CryptoRng,
+    E: Spawner + StorageContext + CryptoRng,
     H: Hasher,
     C: Signer,
     C::PublicKey: BatchVerifier,
     CS: CodingScheme,
-    S: Strategy + Clone + 'static,
+    S: Strategy,
     V: Variant,
     Dir: Directory<C::PublicKey>,
 {
@@ -991,11 +995,12 @@ where
             match info_span!("evm.tx_verify", height = height_u64, tx_count = tx_count).in_scope(
                 || {
                     if finality == Finality::Candidate {
-                        validate_block_txs_batch_refs::<H, C::PublicKey, _, _>(
+                        validate_block_txs_batch_refs_cached::<H, C::PublicKey, _, _>(
                             &mut context.0,
                             &self.strategy,
                             &block.transactions,
                             &validation_cfg,
+                            Some(&self.sig_cache),
                         )
                     } else {
                         Ok(build_unchecked_block_tx_refs::<H, C::PublicKey, _>(

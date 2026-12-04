@@ -31,7 +31,10 @@ use std::{
     },
 };
 use thiserror::Error;
-pub use validate::{StaticValidationConfig, StaticValidationError, validate_tx_static};
+pub use validate::{
+    StaticValidationConfig, StaticValidationError, VerifiedSigCache, validate_tx_static,
+    validate_tx_static_cached,
+};
 
 /// Number of sender-address shards partitioning the local mempool and
 /// ancestor nonce delta layers.
@@ -166,6 +169,7 @@ impl<H: Hasher, P: PublicKey> Default for MempoolShard<H, P> {
 
 struct MempoolShared<H: Hasher, P: PublicKey> {
     shards: [Mutex<MempoolShard<H, P>>; NUM_SHARDS],
+    sig_cache: Arc<VerifiedSigCache<H, P>>,
     total_txs: AtomicUsize,
     total_bytes: AtomicUsize,
     total_senders: AtomicUsize,
@@ -203,6 +207,7 @@ impl<H: Hasher, P: PublicKey> Mempool<H, P> {
             config,
             shared: Arc::new(MempoolShared {
                 shards,
+                sig_cache: Arc::new(VerifiedSigCache::new()),
                 total_txs: AtomicUsize::new(0),
                 total_bytes: AtomicUsize::new(0),
                 total_senders: AtomicUsize::new(0),
@@ -257,6 +262,12 @@ impl<H: Hasher, P: PublicKey> Mempool<H, P> {
     #[inline]
     pub const fn validation_config(&self) -> &StaticValidationConfig {
         &self.config.validation
+    }
+
+    /// Returns the shared cache of cryptographically verified transaction digests.
+    #[inline]
+    pub fn verified_sig_cache(&self) -> Arc<VerifiedSigCache<H, P>> {
+        Arc::clone(&self.shared.sig_cache)
     }
 
     /// Validates `signed` statically (including signature verification) and
@@ -402,7 +413,11 @@ impl<H: Hasher, P: PublicKey> Mempool<H, P> {
     }
 
     fn insert_inner(&self, signed: SignedTx<P>) -> Result<H::Digest, MempoolError> {
-        let verified = validate_tx_static::<H, P>(signed, &self.config.validation)?;
+        let verified = validate_tx_static_cached::<H, P>(
+            signed,
+            &self.config.validation,
+            Some(&self.shared.sig_cache),
+        )?;
         let encoded_size = verified.signed.encode_size();
         let s_idx = shard_index(&verified.sender);
         let res = {

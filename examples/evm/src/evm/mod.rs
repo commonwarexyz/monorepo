@@ -606,7 +606,7 @@ pub fn jit_stats() -> RuntimeStatsSnapshot {
 
 /// Constructs an `evm2` instance configured for this chain with the shared
 /// LLVM JIT interpreter runner enabled.
-pub fn build_evm<'a, P: PublicKey + 'static>(
+pub fn build_evm<'a, P: PublicKey>(
     block_ctx: &BlockContext,
     database: impl DynDatabase + 'a,
     disable_fee_and_nonce_checks: bool,
@@ -634,7 +634,7 @@ pub fn build_evm<'a, P: PublicKey + 'static>(
 }
 
 /// Executes a single recovered transaction and detaches its owned [`PendingState`](evm2::PendingState).
-pub fn execute_detached<P: PublicKey + 'static>(
+pub fn execute_detached<P: PublicKey>(
     block_ctx: &BlockContext,
     database: impl DynDatabase,
     sender: Address,

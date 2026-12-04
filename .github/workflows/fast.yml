@@ -819,7 +819,13 @@ jobs:
       - name: Print Rust version
         run: rustc --version
       - name: Check feature powerset
-        run: RUSTFLAGS="-D warnings --cfg commonware_stability_WIP" just hack ${{ matrix.partition.args }} check
+        run: |
+          args="${{ matrix.partition.args }}"
+          if [ "${{ matrix.toolchain }}" = "msrv" ] && [ "${{ matrix.partition.name }}" = "rest" ]; then
+            # commonware-evm depends on evm2 1.0.0, which requires Rust 1.100+.
+            args="$args --exclude commonware-evm"
+          fi
+          RUSTFLAGS="-D warnings --cfg commonware_stability_WIP" just hack $args check
       - name: Report nightly failure
         if: failure() && matrix.toolchain == 'nightly'
         run: |

@@ -342,7 +342,7 @@ fn reset_evm_for_next_tx(evm: &mut evm2::Evm<'_, CommonwareEvmTypes>) {
 
 /// Executes a single transaction against immutable `(snapshot, overlay)` and
 /// verifies that all resulting state writes respect its mandatory access list.
-fn execute_one<P: PublicKey + 'static>(
+fn execute_one<P: PublicKey>(
     block_ctx: &BlockContext,
     snapshot: &PrewarmSnapshot,
     overlay: &StateDiff,
@@ -372,7 +372,7 @@ struct ChunkProposeBatch {
     chunk_gas: u64,
 }
 
-fn execute_chunk_propose_generic<H: Hasher, P: PublicKey + 'static, T: AsRef<VerifiedTx<H, P>>>(
+fn execute_chunk_propose_generic<H: Hasher, P: PublicKey, T: AsRef<VerifiedTx<H, P>>>(
     block_ctx: &BlockContext,
     snapshot: &PrewarmSnapshot,
     overlay: &StateDiff,
@@ -485,7 +485,7 @@ impl<H: Hasher, P: PublicKey> VerifyTxInput<H> for VerifiedTxRef<'_, H, P> {
 
 /// Verification chunk worker: runs EOA fast path when eligible, otherwise lazily
 /// initializes one evm2 instance per chunk and folds all PendingStates in parallel.
-fn execute_chunk_verify_generic<H: Hasher, P: PublicKey + 'static, T: VerifyTxInput<H>>(
+fn execute_chunk_verify_generic<H: Hasher, P: PublicKey, T: VerifyTxInput<H>>(
     block_ctx: &BlockContext,
     snapshot: &PrewarmSnapshot,
     overlay: &StateDiff,
@@ -556,7 +556,7 @@ pub fn execute_block_propose<H, P, S>(
 ) -> BlockExecutionOutput<H, P>
 where
     H: Hasher,
-    P: PublicKey + 'static,
+    P: PublicKey,
     S: Strategy,
 {
     let schedule_inputs: Vec<(Address, &crate::types::UnsignedTx)> =
@@ -587,7 +587,7 @@ pub fn execute_block_propose_arcs<H, P, S>(
 ) -> ProposeArcExecutionOutput<H>
 where
     H: Hasher,
-    P: PublicKey + 'static,
+    P: PublicKey,
     S: Strategy,
 {
     execute_block_propose_generic(
@@ -612,7 +612,7 @@ fn execute_block_propose_generic<H, P, S, T>(
 ) -> ProposeArcExecutionOutput<H>
 where
     H: Hasher,
-    P: PublicKey + 'static,
+    P: PublicKey,
     S: Strategy,
     T: AsRef<VerifiedTx<H, P>> + Sync,
 {
@@ -630,7 +630,7 @@ where
             diff: StateDiff,
             gas_used: u64,
         }
-        let bin_results: Vec<ComponentProposeBin> = strategy.map_collect_vec(bins, |bin| {
+        let run_bin = |bin: &Vec<usize>| {
             let local_overlay = Rc::new(RefCell::new(StateDiff {
                 accounts: AHashMap::with_capacity(bin.len().saturating_mul(2)),
                 storage: AHashMap::with_capacity(bin.len()),
@@ -694,7 +694,12 @@ where
                 diff,
                 gas_used,
             }
-        });
+        };
+        let bin_results: Vec<ComponentProposeBin> = if bins.len() <= 1 {
+            bins.iter().map(run_bin).collect()
+        } else {
+            strategy.map_collect_vec(bins, run_bin)
+        };
 
         let total_gas: u64 = bin_results
             .iter()
@@ -760,7 +765,7 @@ where
         }
     }
 
-    const SEQ_WAVE_THRESHOLD: usize = 24;
+    const SEQ_WAVE_THRESHOLD: usize = 64;
     let mut initial_overlay = initial_overlay;
     initial_overlay
         .accounts
@@ -823,12 +828,12 @@ where
             continue;
         }
 
-        let chunk_size = wave.len().div_ceil(24).max(8);
+        let chunk_size = wave.len().div_ceil(24).max(32);
         let chunks: Vec<&[usize]> = wave.chunks(chunk_size).collect();
         let wave_chunks = {
             let overlay_guard = overlay.borrow();
             let overlay_ref: &StateDiff = &overlay_guard;
-            strategy.map_collect_vec(&chunks, |chunk| {
+            let run_chunk = |chunk: &&[usize]| {
                 execute_chunk_propose_generic::<H, P, T>(
                     block_ctx,
                     snapshot,
@@ -837,7 +842,12 @@ where
                     candidates,
                     chunk,
                 )
-            })
+            };
+            if chunks.len() <= 1 {
+                chunks.iter().map(run_chunk).collect()
+            } else {
+                strategy.map_collect_vec(&chunks, run_chunk)
+            }
         };
 
         for (chunk, batch) in chunks.into_iter().zip(wave_chunks) {
@@ -931,7 +941,7 @@ pub fn execute_block_propose_scheduled<H, P, S>(
 ) -> BlockExecutionOutput<H, P>
 where
     H: Hasher,
-    P: PublicKey + 'static,
+    P: PublicKey,
     S: Strategy,
 {
     let lean = execute_block_propose_generic(
@@ -973,7 +983,7 @@ pub fn execute_block_verify<H, P, S>(
 ) -> Option<BlockExecutionOutput<H, P>>
 where
     H: Hasher,
-    P: PublicKey + 'static,
+    P: PublicKey,
     S: Strategy,
 {
     let schedule_inputs: Vec<(Address, &crate::types::UnsignedTx)> =
@@ -1005,7 +1015,7 @@ pub fn execute_block_verify_refs<H, P, S>(
 ) -> Option<VerifyLeanExecutionOutput<H>>
 where
     H: Hasher,
-    P: PublicKey + 'static,
+    P: PublicKey,
     S: Strategy,
 {
     execute_block_verify_generic::<H, P, S, VerifiedTxRef<'_, H, P>>(
@@ -1030,7 +1040,7 @@ pub fn execute_block_verify_lean<H, P, S>(
 ) -> Option<VerifyLeanExecutionOutput<H>>
 where
     H: Hasher,
-    P: PublicKey + 'static,
+    P: PublicKey,
     S: Strategy,
 {
     execute_block_verify_generic::<H, P, S, VerifiedTx<H, P>>(
@@ -1055,7 +1065,7 @@ fn execute_block_verify_generic<H, P, S, T>(
 ) -> Option<VerifyLeanExecutionOutput<H>>
 where
     H: Hasher,
-    P: PublicKey + 'static,
+    P: PublicKey,
     S: Strategy,
     T: VerifyTxInput<H> + Sync,
 {
@@ -1067,53 +1077,59 @@ where
             || !initial_overlay.storage.is_empty()
             || !initial_overlay.bytecodes.is_empty();
         let base_opt = has_base.then_some(&initial_overlay);
-        let bin_results: Vec<(Vec<TxExecSummary>, StateDiff)> = strategy
-            .try_map_collect_vec(bins, |bin| {
-                let local_overlay = Rc::new(RefCell::new(StateDiff {
-                    accounts: AHashMap::with_capacity(bin.len().saturating_mul(2)),
-                    storage: AHashMap::with_capacity(bin.len()),
-                    bytecodes: AHashMap::new(),
-                }));
-                let rights = Rc::new(RefCell::new(TxAccessRights::empty(block_ctx.beneficiary)));
-                let view = SeqAccessListDbView::with_base_overlay(
-                    snapshot,
-                    base_opt,
-                    Rc::clone(&local_overlay),
-                    Rc::clone(&rights),
-                    block_hashes,
-                );
-                let mut evm = build_evm::<P>(block_ctx, DbRef::new(view), false);
-                let mut reusable_tx = EvmTx::default();
-                let mut bin_summaries = Vec::with_capacity(bin.len());
+        let run_bin = |bin: &Vec<usize>| {
+            let local_overlay = Rc::new(RefCell::new(StateDiff {
+                accounts: AHashMap::with_capacity(bin.len().saturating_mul(2)),
+                storage: AHashMap::with_capacity(bin.len()),
+                bytecodes: AHashMap::new(),
+            }));
+            let rights = Rc::new(RefCell::new(TxAccessRights::empty(block_ctx.beneficiary)));
+            let view = SeqAccessListDbView::with_base_overlay(
+                snapshot,
+                base_opt,
+                Rc::clone(&local_overlay),
+                Rc::clone(&rights),
+                block_hashes,
+            );
+            let mut evm = build_evm::<P>(block_ctx, DbRef::new(view), false);
+            let mut reusable_tx = EvmTx::default();
+            let mut bin_summaries = Vec::with_capacity(bin.len());
 
-                for &idx in bin {
-                    let vtx = &txs[idx];
-                    rights
-                        .borrow_mut()
-                        .reset_for_tx(vtx.sender(), vtx.tx(), block_ctx.beneficiary);
-                    reset_evm_for_next_tx(&mut evm);
-                    reusable_tx.reset_from(vtx.tx());
-                    let recovered =
-                        Recovered::new_unchecked(std::mem::take(&mut reusable_tx), vtx.sender());
-                    let tx_res = evm.transact(&recovered);
-                    reusable_tx = recovered.into_inner();
-                    let outcome = tx_res.map_err(|_| ())?.detach();
-                    rights
-                        .borrow()
-                        .verify_writes(&outcome.pending_state)
-                        .map_err(|_| ())?;
-                    local_overlay
-                        .borrow_mut()
-                        .apply_pending(&outcome.pending_state);
-                    bin_summaries.push(TxExecSummary::from_outcome(idx, &outcome));
-                }
-                drop(evm);
-                let diff = Rc::try_unwrap(local_overlay)
-                    .expect("unique component overlay ownership")
-                    .into_inner();
-                Ok::<_, ()>((bin_summaries, diff))
-            })
-            .ok()?;
+            for &idx in bin {
+                let vtx = &txs[idx];
+                rights
+                    .borrow_mut()
+                    .reset_for_tx(vtx.sender(), vtx.tx(), block_ctx.beneficiary);
+                reset_evm_for_next_tx(&mut evm);
+                reusable_tx.reset_from(vtx.tx());
+                let recovered =
+                    Recovered::new_unchecked(std::mem::take(&mut reusable_tx), vtx.sender());
+                let tx_res = evm.transact(&recovered);
+                reusable_tx = recovered.into_inner();
+                let outcome = tx_res.map_err(|_| ())?.detach();
+                rights
+                    .borrow()
+                    .verify_writes(&outcome.pending_state)
+                    .map_err(|_| ())?;
+                local_overlay
+                    .borrow_mut()
+                    .apply_pending(&outcome.pending_state);
+                bin_summaries.push(TxExecSummary::from_outcome(idx, &outcome));
+            }
+            drop(evm);
+            let diff = Rc::try_unwrap(local_overlay)
+                .expect("unique component overlay ownership")
+                .into_inner();
+            Ok::<_, ()>((bin_summaries, diff))
+        };
+        let bin_results: Vec<(Vec<TxExecSummary>, StateDiff)> = if bins.len() <= 1 {
+            bins.iter()
+                .map(run_bin)
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?
+        } else {
+            strategy.try_map_collect_vec(bins, run_bin).ok()?
+        };
 
         let total_acc: usize = bin_results.iter().map(|(_, d)| d.accounts.len()).sum();
         let total_sto: usize = bin_results.iter().map(|(_, d)| d.storage.len()).sum();
@@ -1174,7 +1190,7 @@ where
         });
     }
 
-    const SEQ_WAVE_THRESHOLD: usize = 24;
+    const SEQ_WAVE_THRESHOLD: usize = 64;
     let mut initial_overlay = initial_overlay;
     initial_overlay
         .accounts
@@ -1218,23 +1234,30 @@ where
             continue;
         }
 
-        let chunk_size = wave.len().div_ceil(24).max(8);
+        let chunk_size = wave.len().div_ceil(24).max(32);
         let chunks: Vec<&[usize]> = wave.chunks(chunk_size).collect();
         let wave_chunks = {
             let overlay_guard = overlay.borrow();
             let overlay_ref: &StateDiff = &overlay_guard;
-            strategy
-                .try_map_collect_vec(&chunks, |chunk| {
-                    execute_chunk_verify_generic::<H, P, T>(
-                        block_ctx,
-                        snapshot,
-                        overlay_ref,
-                        block_hashes,
-                        txs,
-                        chunk,
-                    )
-                })
-                .ok()?
+            let run_chunk = |chunk: &&[usize]| {
+                execute_chunk_verify_generic::<H, P, T>(
+                    block_ctx,
+                    snapshot,
+                    overlay_ref,
+                    block_hashes,
+                    txs,
+                    chunk,
+                )
+            };
+            if chunks.len() <= 1 {
+                chunks
+                    .iter()
+                    .map(run_chunk)
+                    .collect::<Result<Vec<_>, _>>()
+                    .ok()?
+            } else {
+                strategy.try_map_collect_vec(&chunks, run_chunk).ok()?
+            }
         };
 
         let mut overlay_mut = overlay.borrow_mut();
@@ -1424,12 +1447,12 @@ pub fn execute_block_propose_fast_eoa<H, P, S>(
 ) -> Option<FastEoaProposeOutput<H>>
 where
     H: Hasher,
-    P: PublicKey + 'static,
+    P: PublicKey,
     S: Strategy,
 {
     let n = candidates.len();
     debug_assert_eq!(eoa_fast_slots.len(), n);
-    let chunk_size = n.div_ceil(24).max(64);
+    let chunk_size = n.div_ceil(24).max(256);
     let ranges: Vec<std::ops::Range<usize>> = (0..n)
         .step_by(chunk_size)
         .map(|s| s..(s + chunk_size).min(n))
@@ -1449,7 +1472,7 @@ where
         chunk_gas: u64,
     }
 
-    let chunks: Vec<FastProposeChunk<H::Digest>> = strategy.map_collect_vec(&ranges, |range| {
+    let run_range = |range: &std::ops::Range<usize>| {
         let len = range.len();
         let mut accepted = Vec::with_capacity(len);
         let mut rejected = Vec::new();
@@ -1538,7 +1561,12 @@ where
             slab_updates,
             chunk_gas,
         }
-    });
+    };
+    let chunks: Vec<FastProposeChunk<H::Digest>> = if ranges.len() <= 1 {
+        ranges.iter().map(run_range).collect()
+    } else {
+        strategy.map_collect_vec(&ranges, run_range)
+    };
 
     let total_gas: u64 = chunks.iter().map(|c| c.chunk_gas).sum();
     if total_gas > block_ctx.gas_limit {
@@ -1636,12 +1664,12 @@ pub fn execute_block_verify_fast_eoa<H, P, S>(
 ) -> Option<FastEoaVerifyOutput<H>>
 where
     H: Hasher,
-    P: PublicKey + 'static,
+    P: PublicKey,
     S: Strategy,
 {
     let n = txs.len();
     debug_assert_eq!(eoa_fast_slots.len(), n);
-    let chunk_size = n.div_ceil(24).max(64);
+    let chunk_size = n.div_ceil(24).max(256);
     let ranges: Vec<std::ops::Range<usize>> = (0..n)
         .step_by(chunk_size)
         .map(|s| s..(s + chunk_size).min(n))
@@ -1659,88 +1687,95 @@ where
         chunk_gas: u64,
     }
 
-    let chunks: Vec<FastVerifyChunk<H::Digest>> = strategy
-        .try_map_collect_vec(&ranges, |range| {
-            let len = range.len();
-            let mut receipts = if need_state_diff {
-                Vec::with_capacity(len)
-            } else {
-                Vec::new()
-            };
-            let mut compact_receipts = if need_state_diff {
-                Vec::new()
-            } else {
-                Vec::with_capacity(len)
-            };
-            let mut updates = if use_parallel_slabs {
-                Vec::new()
-            } else {
-                Vec::with_capacity(len.saturating_mul(2))
-            };
-            let per_slab_cap = (len * 2).div_ceil(ACC_SLOT_SLABS).saturating_add(4);
-            let mut slab_updates = use_parallel_slabs
-                .then(|| Box::new(std::array::from_fn(|_| Vec::with_capacity(per_slab_cap))));
-            let mut chunk_gas = 0u64;
+    let run_range = |range: &std::ops::Range<usize>| {
+        let len = range.len();
+        let mut receipts = if need_state_diff {
+            Vec::with_capacity(len)
+        } else {
+            Vec::new()
+        };
+        let mut compact_receipts = if need_state_diff {
+            Vec::new()
+        } else {
+            Vec::with_capacity(len)
+        };
+        let mut updates = if use_parallel_slabs {
+            Vec::new()
+        } else {
+            Vec::with_capacity(len.saturating_mul(2))
+        };
+        let per_slab_cap = (len * 2).div_ceil(ACC_SLOT_SLABS).saturating_add(4);
+        let mut slab_updates = use_parallel_slabs
+            .then(|| Box::new(std::array::from_fn(|_| Vec::with_capacity(per_slab_cap))));
+        let mut chunk_gas = 0u64;
 
-            for idx in range.clone() {
-                let vtx = &txs[idx];
-                let tx = vtx.tx();
-                let (s_slot, d_slot) = eoa_fast_slots[idx];
-                let sender_acc = rw_acc_vals[s_slot as usize].unwrap_or_default();
-                let same = s_slot == d_slot;
-                let dest_acc = if same {
-                    sender_acc
-                } else {
-                    rw_acc_vals[d_slot as usize].unwrap_or_default()
-                };
-                let (gas_used, new_sender, new_dest) =
-                    eval_eoa_direct_slot(block_ctx, sender_acc, dest_acc, same, tx)?;
-                chunk_gas = chunk_gas.checked_add(gas_used).ok_or(())?;
-                if let Some(slabs) = slab_updates.as_mut() {
-                    slabs[(s_slot as usize) / slab_stride].push((s_slot, new_sender));
-                    if let Some(d_rec) = new_dest {
-                        slabs[(d_slot as usize) / slab_stride].push((d_slot, d_rec));
-                    }
-                } else {
-                    updates.push((s_slot, new_sender));
-                    if let Some(d_rec) = new_dest {
-                        updates.push((d_slot, d_rec));
-                    }
+        for idx in range.clone() {
+            let vtx = &txs[idx];
+            let tx = vtx.tx();
+            let (s_slot, d_slot) = eoa_fast_slots[idx];
+            let sender_acc = rw_acc_vals[s_slot as usize].unwrap_or_default();
+            let same = s_slot == d_slot;
+            let dest_acc = if same {
+                sender_acc
+            } else {
+                rw_acc_vals[d_slot as usize].unwrap_or_default()
+            };
+            let (gas_used, new_sender, new_dest) =
+                eval_eoa_direct_slot(block_ctx, sender_acc, dest_acc, same, tx)?;
+            chunk_gas = chunk_gas.checked_add(gas_used).ok_or(())?;
+            if let Some(slabs) = slab_updates.as_mut() {
+                slabs[(s_slot as usize) / slab_stride].push((s_slot, new_sender));
+                if let Some(d_rec) = new_dest {
+                    slabs[(d_slot as usize) / slab_stride].push((d_slot, d_rec));
                 }
-                if need_state_diff {
-                    receipts.push(Receipt {
-                        tx_hash: vtx.hash,
-                        tx_index: idx as u32,
-                        status: ReceiptStatus::Success,
-                        gas_used,
-                        cumulative_gas_used: chunk_gas,
-                        effective_gas_price: tx.max_fee_per_gas,
-                        from: vtx.sender,
-                        to: tx.to,
-                        contract_address: None,
-                        logs: Vec::new(),
-                    });
-                } else {
-                    compact_receipts.push(CompactEoaReceipt {
-                        tx_hash: vtx.hash,
-                        tx_index: idx as u32,
-                        gas_used,
-                        cumulative_gas_used: chunk_gas,
-                        effective_gas_price: tx.max_fee_per_gas,
-                        from: vtx.sender,
-                        to: tx.to.expect("fast EOA has destination"),
-                    });
+            } else {
+                updates.push((s_slot, new_sender));
+                if let Some(d_rec) = new_dest {
+                    updates.push((d_slot, d_rec));
                 }
             }
-            Ok::<_, ()>(FastVerifyChunk {
-                receipts,
-                compact_receipts,
-                updates,
-                slab_updates,
-                chunk_gas,
-            })
+            if need_state_diff {
+                receipts.push(Receipt {
+                    tx_hash: vtx.hash,
+                    tx_index: idx as u32,
+                    status: ReceiptStatus::Success,
+                    gas_used,
+                    cumulative_gas_used: chunk_gas,
+                    effective_gas_price: tx.max_fee_per_gas,
+                    from: vtx.sender,
+                    to: tx.to,
+                    contract_address: None,
+                    logs: Vec::new(),
+                });
+            } else {
+                compact_receipts.push(CompactEoaReceipt {
+                    tx_hash: vtx.hash,
+                    tx_index: idx as u32,
+                    gas_used,
+                    cumulative_gas_used: chunk_gas,
+                    effective_gas_price: tx.max_fee_per_gas,
+                    from: vtx.sender,
+                    to: tx.to.expect("fast EOA has destination"),
+                });
+            }
+        }
+        Ok::<_, ()>(FastVerifyChunk {
+            receipts,
+            compact_receipts,
+            updates,
+            slab_updates,
+            chunk_gas,
         })
-        .ok()?;
+    };
+    let chunks: Vec<FastVerifyChunk<H::Digest>> = if ranges.len() <= 1 {
+        ranges
+            .iter()
+            .map(run_range)
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?
+    } else {
+        strategy.try_map_collect_vec(&ranges, run_range).ok()?
+    };
 
     let mut total_gas = 0u64;
     for c in &chunks {
@@ -1834,7 +1869,7 @@ pub fn execute_block_verify_scheduled<H, P, S>(
 ) -> Option<BlockExecutionOutput<H, P>>
 where
     H: Hasher,
-    P: PublicKey + 'static,
+    P: PublicKey,
     S: Strategy,
 {
     let lean = execute_block_verify_lean(

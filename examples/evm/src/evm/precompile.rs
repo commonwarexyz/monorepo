@@ -265,7 +265,7 @@ impl<P: PublicKey> CustomPrecompiles<P> {
     }
 }
 
-impl<P: PublicKey + 'static> PrecompileProvider<CommonwareEvmTypes> for CustomPrecompiles<P> {
+impl<P: PublicKey> PrecompileProvider<CommonwareEvmTypes> for CustomPrecompiles<P> {
     fn addresses(&self) -> Vec<Address> {
         let mut addrs = self.base.addresses();
         addrs.push(VALIDATOR_PRECOMPILE_ADDRESS);

@@ -24,7 +24,7 @@ use crate::{
         application::IndexerDelivery, build_threshold_scheme, stable_leader_elector,
     },
     indexer::ExowarePublisher,
-    mempool::{Mempool, MempoolConfig, MempoolError, validate::validate_txs_batch},
+    mempool::{Mempool, MempoolConfig, MempoolError, validate::validate_txs_batch_cached},
     state::{EvmDatabases, EvmDbConfigs, db_configs},
     types::{
         Block, CONSENSUS_NAMESPACE, DEFAULT_BLOCKS_PER_EPOCH, DEFAULT_OPTIMISTIC_VIEWS,
@@ -298,7 +298,7 @@ impl<E: Storage + Metrics + Clock> StorageSecretStore<E> {
     }
 }
 
-impl<E: Storage + Metrics + Clock + Send + Sync + 'static> SecretStore for StorageSecretStore<E> {
+impl<E: Storage + Metrics + Clock> SecretStore for StorageSecretStore<E> {
     async fn put_share(&mut self, epoch: Epoch, share: Share) {
         let key = Self::make_key(Self::KIND_SHARE, epoch, [0u8; 32]);
         self.put_bytes(key, share.encode().to_vec()).await;
@@ -502,14 +502,16 @@ async fn handle_submit_txs_batch<H: Hasher, P: BatchVerifier, R: CryptoRng + Sen
         }
 
         let validation_cfg = *mempool.validation_config();
+        let sig_cache = mempool.verified_sig_cache();
         let batch_len = signed_txs.len();
         let (verified, static_rejected) =
             info_span!("evm.mempool.batch_verify", tx_count = batch_len).in_scope(|| {
-                validate_txs_batch::<H, P, _, _>(
+                validate_txs_batch_cached::<H, P, _, _>(
                     &mut rng,
                     &commonware_parallel::Sequential,
                     signed_txs,
                     &validation_cfg,
+                    Some(&sig_cache),
                 )
             });
         if verified.is_empty() {
@@ -775,12 +777,10 @@ where
     E: Spawner + Metrics + Clock + Storage + RuntimeNetwork + CryptoRng,
     C: Signer,
     C::PublicKey: BatchVerifier,
-    M: DkgManager<PublicKey = C::PublicKey, Directory = Dir>
-        + PeerProvider<PublicKey = C::PublicKey>
-        + Clone,
-    X: Blocker<PublicKey = C::PublicKey> + Clone,
+    M: DkgManager<PublicKey = C::PublicKey, Directory = Dir>,
+    X: Blocker<PublicKey = C::PublicKey>,
     SS: SecretStore,
-    S: Strategy + Clone + 'static,
+    S: Strategy,
     NS: Sender<PublicKey = C::PublicKey>,
     NR: Receiver<PublicKey = C::PublicKey>,
     Dir: Directory<C::PublicKey>,
@@ -1022,7 +1022,8 @@ where
     // 5. Stateful 3-QMDB application actor (created before reshare so OnChainParticipantsProvider
     //    can lazily subscribe to StorageQmdb with zero circular dependency).
     let finalized_tracker = FinalizedHeightTracker::default();
-    let evm_metrics = crate::metrics::EvmAppMetrics::register(&context.child("evm"));
+    let evm_ctx = context.child("evm");
+    let evm_metrics = crate::metrics::EvmAppMetrics::register(&evm_ctx);
     let evm_app =
         EvmApplication::<E, Sha256, C, ReedSolomon<Sha256>, S, MinSig, Dir>::with_metrics(
             genesis_block,
@@ -1240,7 +1241,7 @@ pub fn spawn_exoware_indexer<E, H, P, C, V, Dir>(
     rx: mpsc::Receiver<IndexerDelivery<H, P, C, V, Dir>>,
 ) -> Handle<()>
 where
-    E: Spawner + Clock + Metrics + commonware_runtime::Supervisor,
+    E: Spawner + Clock + Metrics,
     H: Hasher,
     P: PublicKey,
     C: commonware_coding::Scheme,
@@ -1262,7 +1263,7 @@ pub fn spawn_exoware_indexer_with_metrics<E, H, P, C, V, Dir>(
     rx: mpsc::Receiver<IndexerDelivery<H, P, C, V, Dir>>,
 ) -> Handle<()>
 where
-    E: Spawner + Clock + commonware_runtime::Supervisor,
+    E: Spawner + Clock,
     H: Hasher,
     P: PublicKey,
     C: commonware_coding::Scheme,
@@ -1776,7 +1777,8 @@ fn run_p2p_node(
         };
         let p2p_handle = p2p.start();
 
-        let mempool_metrics = crate::metrics::MempoolMetrics::register(&context.child("mempool"));
+        let mempool_ctx = context.child("mempool");
+        let mempool_metrics = crate::metrics::MempoolMetrics::register(&mempool_ctx);
         let mempool = Mempool::with_metrics(
             MempoolConfig::default_for_chain(
                 genesis_state.chain_id,
