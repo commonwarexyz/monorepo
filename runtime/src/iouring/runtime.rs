@@ -255,8 +255,8 @@ use std::{
 /// Maximum task polls or mailbox messages processed before yielding to other work.
 const BATCH_SIZE: usize = 64;
 
-/// Polling time after which a pool worker with an expiry backlog ends its
-/// batch of task polls.
+/// Polling time after which a pool worker whose latest service pass left work
+/// behind ends its batch of task polls.
 ///
 /// A service pass fires at most one [`BUDGET`] of due request deadlines, and
 /// of due sleeps no more than the run queue has room for, at least one and at
@@ -276,7 +276,7 @@ const BATCH_SIZE: usize = 64;
 ///
 /// Between two passes the worker polls a batch of up to [`BATCH_SIZE`]
 /// tasks, so with long polls a full batch would hold each further budget back
-/// by that many polls. While the latest pass left due timers behind (see
+/// by that many polls. While the latest pass left work behind (see
 /// [`Worker::backlog`]), the worker also checks the time after each poll and
 /// ends the batch once this slice has passed and its run queue has room, so
 /// the next pass follows after about one slice and one poll, plus the root
@@ -1983,12 +1983,7 @@ impl Worker {
         // A pass that ran out of budget leaves its bound at or before this
         // time, and a pass that reached every due deadline leaves it later.
         let driver = driver.as_ref().unwrap();
-        self.backlog = *timers_next <= nanos
-            || driver
-                .next_deadline()
-                .is_some_and(|deadline| deadline <= *now)
-            || driver.has_pending_cancels()
-            || driver.has_task_work_left();
+        self.backlog = *timers_next <= nanos || driver.is_behind(*now);
 
         // A peer stalled in a long poll cannot serve its own timers. A closing
         // worker runs no more tasks, so it leaves them to the others.
@@ -2121,8 +2116,9 @@ impl Worker {
             // mailbox, or io_uring service. A dedicated worker polls only its
             // root.
             if let (Some(pool), Some(searcher), Some(shift)) = (pool, &mut searcher, &mut shift) {
-                // While expiry is behind, a slice of polling ends the batch,
-                // so budgeted passes keep pace however long each poll runs.
+                // While the latest pass left work behind (see `Worker::backlog`),
+                // a slice of polling ends the batch, so budgeted passes keep
+                // pace however long each poll runs.
                 let slice_end = self.backlog.then(|| Instant::now() + BACKLOG_SLICE);
 
                 for _ in 0..BATCH_SIZE {

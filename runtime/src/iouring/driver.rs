@@ -430,15 +430,17 @@ impl Driver {
             || !self.state.pending_cancels.is_empty()
     }
 
-    /// Whether cancellations of in-flight requests wait for SQ space.
-    pub fn has_pending_cancels(&self) -> bool {
-        !self.state.pending_cancels.is_empty()
-    }
-
-    /// Whether the latest service turn stopped draining the kernel's task work
-    /// at its budget while more seemed to wait.
-    pub const fn has_task_work_left(&self) -> bool {
-        self.task_work_left
+    /// Whether the driver has work that the worker should return to soon: its
+    /// request-deadline bound is at or before `now`, a cancellation ID remains
+    /// queued, or the latest service pass stopped draining the kernel's task
+    /// work at its budget while more seemed to wait. The bound can be early
+    /// (see [`Self::next_deadline`]) and a queued ID's operation can already
+    /// have finished, so this can be true with nothing left to do.
+    #[inline]
+    pub fn is_behind(&self, now: Instant) -> bool {
+        self.next_deadline().is_some_and(|deadline| deadline <= now)
+            || !self.state.pending_cancels.is_empty()
+            || self.task_work_left
     }
 
     /// Earliest firing time of an installed request deadline, or a time never
