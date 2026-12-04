@@ -6,8 +6,11 @@
 //! [`Parker::new`] creates the word with its only [`Parker`], which the worker
 //! keeps to wait, and [`Parker::unparker`] hands out [`Unparker`]s, with which
 //! other threads notify it. An unpark is what this module calls a
-//! notification. [`Idle`](super::super::idle::Idle) selects which pool worker to
-//! unpark. See [`super::super::idle`] for the parking sequence.
+//! notification. The scheduler's [`Idle`] selects which pool worker to
+//! unpark. See its [idle] module for the parking sequence.
+//!
+//! [`Idle`]: crate::iouring::sched::idle::Idle
+//! [idle]: crate::iouring::sched::idle
 //!
 //! Bits 0 and 1 of the word are the waiter bits, one per place the worker can
 //! block: the thread bit while it may block in a thread futex wait, and the

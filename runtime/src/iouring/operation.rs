@@ -20,7 +20,7 @@ use super::{
         request::{Request, RequestOutput, SyncRequest},
         waiter::{Observation, Observer, WaiterId},
     },
-    local::Local,
+    sched::local::Local,
 };
 use crate::Error;
 use commonware_utils::channel::oneshot;
@@ -225,7 +225,7 @@ pub mod tests {
         iouring::{
             Config, Runner,
             engine::request::{RecvRequest, SendRequest},
-            sleep::Sleep,
+            sched::sleep::Sleep,
         },
         storage::{hold::Hold, iouring::open::Shared},
         utils::{extract_panic_message, reschedule},

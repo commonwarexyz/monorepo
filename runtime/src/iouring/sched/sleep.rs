@@ -130,16 +130,18 @@
 //! on that thread, while the worker there drives it. An ending on that thread
 //! precedes every later poll there. An ending on any other thread wakes the
 //! root with a message, sent after the advance under the lock of its worker's
-//! [mailbox](super::engine::mailbox). The root's thread takes the message under the
-//! same lock before it polls the root for that wake. A matching poll that
-//! follows the take observes the advance. One that precedes the take is
-//! followed by that root poll, whether the root or another future on its
-//! thread polled with its waker. A wake reaches no root poll only if the
-//! worker stops driving its root first. Such a wake sets a flag that the
-//! worker no longer reads, finds the worker closing or its mailbox closed or
-//! gone, or leaves a message that the worker discards, and the waker matches
-//! nothing once the worker has stopped. A clone of a root's waker that
-//! another thread polls with never matches.
+//! [mailbox]. The root's thread takes the message under the same lock before
+//! it polls the root for that wake. A matching poll that follows the take
+//! observes the advance. One that precedes the take is followed by that root
+//! poll, whether the root or another future on its thread polled with its
+//! waker. A wake reaches no root poll only if the worker stops driving its
+//! root first. Such a wake sets a flag that the worker no longer reads, finds
+//! the worker closing or its mailbox closed or gone, or leaves a message that
+//! the worker discards, and the waker matches nothing once the worker has
+//! stopped. A clone of a root's waker that another thread polls with never
+//! matches.
+//!
+//! [mailbox]: crate::iouring::engine::mailbox
 //!
 //! A poll with any other waker locks and compares it with the stored one. An
 //! equivalent waker stays pending without a clone. A changed one is cloned
@@ -168,9 +170,11 @@
 //! A pass that leaves due registrations behind keeps the published bound at
 //! or below its time, so the worker serves again before it parks, and a pool
 //! worker serves again after a short slice of task polls rather than a full
-//! batch, once its run queue has room (see [`super::runtime`]). Refiles wake
-//! nothing, so the room in the run queue caps only fires, and a pass whose
-//! fires are capped still refiles from its whole budget.
+//! batch, once its run queue has room (see the [runtime] module). Refiles
+//! wake nothing, so the room in the run queue caps only fires, and a pass
+//! whose fires are capped still refiles from its whole budget.
+//!
+//! [runtime]: crate::iouring::runtime
 //!
 //! A poll that does not return freezes its worker's service, timers included.
 //! A pool worker that is not closing therefore checks its peers' published
@@ -253,10 +257,12 @@
 //! output.
 
 use super::{
-    engine::deferred::Deferred,
     local::{Local, RootWaker},
-    slab::{Id, Slab},
     task::Task,
+};
+use crate::iouring::{
+    engine::deferred::Deferred,
+    slab::{Id, Slab},
     wheel::{BUDGET, InstantExt as _, MAX_TIMEOUT, Wheel},
 };
 use crossbeam_utils::CachePadded;
@@ -2664,10 +2670,7 @@ mod loom_tests {
             mailbox::{Mailbox, Message},
             park::Parker,
         },
-        pool::Pool,
-        queues::Ready,
-        task::AfterPoll,
-        tasks::Tasks,
+        sched::{pool::Pool, queues::Ready, task::AfterPoll, tasks::Tasks},
     };
     use loom::{
         sync::atomic::{AtomicBool, AtomicUsize},

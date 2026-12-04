@@ -93,7 +93,7 @@
 //!
 //! # Imports
 //!
-//! Production code here imports nothing from the scheduler, the
+//! Production code here imports nothing from the scheduler (`sched`), the
 //! runtime (`runtime`) or the operation futures (`operation`). Beyond the
 //! crate's error and buffer types it uses the three leaf modules at the
 //! root, `slab`, `wheel` and `panics`, and the storage adapter's leaf module

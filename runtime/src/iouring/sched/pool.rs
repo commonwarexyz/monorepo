@@ -40,7 +40,7 @@
 //! stays at least half full can take at most one global runnable per
 //! interval.
 //!
-//! [global queue interval]: super::Config::with_global_queue_interval
+//! [global queue interval]: crate::iouring::Config::with_global_queue_interval
 //!
 //! # Run queues
 //!
@@ -157,15 +157,15 @@
 //! and the last finish.
 
 use super::{
-    engine::{
-        mailbox::{Mailbox, Message},
-        park::Parker,
-    },
     idle::{Idle, MAX_WORKERS, Searcher},
     queue::{Overflow, Push, STEALABLE},
     queues::{LocalQueue, Queues, Ready},
     sleep::Timers,
     task::Runnable,
+};
+use crate::iouring::engine::{
+    mailbox::{Mailbox, Message},
+    park::Parker,
 };
 use crossbeam_utils::CachePadded;
 use std::{iter, sync::Arc, time::Instant};
@@ -609,14 +609,16 @@ pub mod tests {
     use super::*;
     use crate::iouring::{
         engine::park::tests::notifications,
-        idle::Searcher,
-        queue::CAPACITY,
-        queues::HALF,
-        task::{
-            Task,
-            tests::{queue, refs, task_of},
+        sched::{
+            idle::Searcher,
+            queue::CAPACITY,
+            queues::HALF,
+            task::{
+                Task,
+                tests::{queue, refs, task_of},
+            },
+            tasks::Tasks,
         },
-        tasks::Tasks,
     };
     use commonware_utils::sync::Mutex;
     use std::{
