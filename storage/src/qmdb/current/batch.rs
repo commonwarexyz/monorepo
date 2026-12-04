@@ -789,7 +789,7 @@ fn build_chunk_overlay<F: Graftable, K: Ord, B: bitmap::Readable<N>, const N: us
     overlay
 }
 
-/// Merkleize grafted chunk digests while retaining the reachable ancestors.
+/// Merkleize grafted chunk digests as one job submitted through [`Strategy::spawn`].
 async fn merkleize_grafted_batch<F, H, S, const N: usize>(
     strategy: &S,
     grafted_parent: Arc<GenericMerkleizedBatch<F, H::Digest, S>>,
@@ -804,7 +804,6 @@ where
 {
     let old_grafted_leaves = *grafted_parent.leaves() as usize;
     let mut grafted_batch = grafted_parent.new_batch();
-    let ancestors = grafted_batch.retain_ancestors();
     let grafted_tree = Arc::clone(grafted_tree);
     strategy
         .spawn(graft_inputs.len(), move |strategy| {
@@ -819,9 +818,7 @@ where
                 }
             }
             let grafted_hasher = grafting::hasher::<F, H>(grafting_height);
-            let merkleized = grafted_batch.merkleize(&grafted_tree, &grafted_hasher);
-            drop(ancestors);
-            merkleized
+            grafted_batch.merkleize(&grafted_tree, &grafted_hasher)
         })
         .await
 }
@@ -1419,20 +1416,35 @@ mod tests {
         (a, b)
     }
 
-    /// A detached grafted-tree merkleization owns the full ancestor chain after cancellation.
+    /// A grafted-tree merkleization whose ancestors are dropped while it is queued computes the
+    /// root it computes with them alive, and a detached one runs to completion.
     #[test_traced]
-    fn test_grafted_merkleize_retains_ancestors_after_cancellation() {
+    fn test_grafted_merkleize_after_ancestors_dropped() {
         let pool = Rayon::new(ThreadPoolBuilder::new(NZUsize!(2))).unwrap();
         let strategy = Explorer::parallel(&pool);
         let mem = Arc::new(Mem::<mmb::Family, <Sha256 as Hasher>::Digest>::new());
         let grafting_height = grafting::height::<1>();
+        let hasher = grafting::hasher::<mmb::Family, Sha256>(grafting_height);
         let graft_inputs = || vec![(0, Sha256::hash(&[b"replacement"]), [1u8; 1])];
         let waker = futures::task::noop_waker();
         let mut context = TaskContext::from_waker(&waker);
 
-        // Observe the worker result so a missing grandparent fails the test directly.
+        // Merkleize with both ancestors alive.
         let (a, b) = grafted_chain(&strategy, &mem);
-        let ancestor = Arc::downgrade(&a);
+        let expected =
+            futures::executor::block_on(merkleize_grafted_batch::<mmb::Family, Sha256, _, 1>(
+                &strategy,
+                Arc::clone(&b),
+                &mem,
+                graft_inputs(),
+                grafting_height,
+            ))
+            .root(&hasher, 0)
+            .unwrap();
+        drop((a, b));
+
+        // Drop both ancestors while the worker is queued and observe its result.
+        let (a, b) = grafted_chain(&strategy, &mem);
         let release = block_strategy(&pool, 2);
         let mut merkleize = Box::pin(merkleize_grafted_batch::<mmb::Family, Sha256, _, 1>(
             &strategy,
@@ -1445,12 +1457,12 @@ mod tests {
         drop(b);
         drop(a);
         drop(release);
-        let _ = futures::executor::block_on(merkleize);
-        assert!(ancestor.upgrade().is_none());
+        let merkleized = futures::executor::block_on(merkleize);
+        assert_eq!(merkleized.root(&hasher, 0).unwrap(), expected);
 
-        // Drop the waiter while the worker is queued to prove the guard moved with it.
+        // Drop the waiter as well. The queued worker owns its parent until it completes.
         let (a, b) = grafted_chain(&strategy, &mem);
-        let ancestor = Arc::downgrade(&a);
+        let parent = Arc::downgrade(&b);
         let release = block_strategy(&pool, 2);
         let mut merkleize = Box::pin(merkleize_grafted_batch::<mmb::Family, Sha256, _, 1>(
             &strategy,
@@ -1463,14 +1475,14 @@ mod tests {
         drop(merkleize);
         drop(b);
         drop(a);
-        assert!(ancestor.upgrade().is_some());
+        assert!(parent.upgrade().is_some());
 
         drop(release);
         let deadline = Instant::now() + Duration::from_secs(10);
-        while ancestor.upgrade().is_some() {
+        while parent.upgrade().is_some() {
             assert!(
                 Instant::now() < deadline,
-                "detached grafted merkleization did not release its ancestors"
+                "detached grafted merkleization did not release its parent"
             );
             std::thread::yield_now();
         }
