@@ -21,7 +21,6 @@ use crate::{
     },
     merkle::{self, Family, Location, hasher::Hasher as MerkleHasher},
     qmdb::operation::Operation,
-    translator::Translator,
 };
 use commonware_codec::{Encode, EncodeSize};
 use commonware_runtime::{Handle, ReadOptions, Spawner, reschedule};
@@ -1166,7 +1165,7 @@ pub trait IndexBuild<F: Family>: Index<Value = Location<F>> + Rebuild<F> + Sized
 
 /// Replays the log into an index owned by initialization. Implementations must drop all log
 /// clones before returning, including on error.
-pub(super) trait Rebuild<F: Family>: Index<Value = Location<F>> + Sized {
+pub(super) trait Rebuild<F: Family>: Partitioned<Value = Location<F>> + Sized {
     /// Replay `log` from `inactivity_floor_loc` on `init_concurrency` tasks, populating `self`,
     /// which must be empty. Returns the number of active keys and the activity status of every
     /// replayed location, in location order: a location's bit is set iff it holds the current
@@ -1184,7 +1183,18 @@ pub(super) trait Rebuild<F: Family>: Index<Value = Location<F>> + Sized {
     ) -> impl Future<Output = Result<(usize, BitMap), Error<F>>> + Send
     where
         E: Spawner + crate::Context,
-        C: Contiguous<Item: Operation<F>> + 'static;
+        C: Contiguous<Item: Operation<F>> + 'static,
+    {
+        build(
+            self,
+            context,
+            inactivity_floor_loc,
+            log,
+            init_concurrency,
+            init_buffer,
+            IndexOnly,
+        )
+    }
 
     /// Like [Self::build_index], but the tasks that replay the log also hash every chunk of
     /// `leaves` and send them to it in order. If `leaves` stops accepting chunks, the journal
@@ -1202,57 +1212,6 @@ pub(super) trait Rebuild<F: Family>: Index<Value = Location<F>> + Sized {
     where
         E: Spawner + crate::Context,
         C: Contiguous<Item: Operation<F> + Encode> + 'static,
-        H: MerkleHasher<F> + 'static;
-}
-
-impl<F: Family, T: Translator> IndexBuild<F> for crate::index::unordered::Index<T, Location<F>> {}
-impl<F: Family, T: Translator> IndexBuild<F> for crate::index::ordered::Index<T, Location<F>> {}
-impl<F: Family, T: Translator, const P: usize> IndexBuild<F>
-    for crate::index::partitioned::unordered::Index<T, Location<F>, P>
-{
-}
-impl<F: Family, T: Translator, const P: usize> IndexBuild<F>
-    for crate::index::partitioned::ordered::Index<T, Location<F>, P>
-{
-}
-
-impl<F: Family, I: Partitioned<Value = Location<F>>> Rebuild<F> for I {
-    async fn build_index<E, C>(
-        &mut self,
-        context: E,
-        inactivity_floor_loc: Location<F>,
-        log: &Arc<C>,
-        init_concurrency: NonZeroUsize,
-        init_buffer: NonZeroUsize,
-    ) -> Result<(usize, BitMap), Error<F>>
-    where
-        E: Spawner + crate::Context,
-        C: Contiguous<Item: Operation<F>> + 'static,
-    {
-        build(
-            self,
-            context,
-            inactivity_floor_loc,
-            log,
-            init_concurrency,
-            init_buffer,
-            IndexOnly,
-        )
-        .await
-    }
-
-    async fn build_index_hashing<E, C, H>(
-        &mut self,
-        context: E,
-        inactivity_floor_loc: Location<F>,
-        log: &Arc<C>,
-        init_concurrency: NonZeroUsize,
-        init_buffer: NonZeroUsize,
-        leaves: LeafSink<F, H>,
-    ) -> Result<(usize, BitMap), Error<F>>
-    where
-        E: Spawner + crate::Context,
-        C: Contiguous<Item: Operation<F> + Encode> + 'static,
         H: MerkleHasher<F> + 'static,
     {
         build(
@@ -1264,9 +1223,12 @@ impl<F: Family, I: Partitioned<Value = Location<F>>> Rebuild<F> for I {
             init_buffer,
             leaves,
         )
-        .await
     }
 }
+
+impl<F: Family, I: Partitioned<Value = Location<F>>> Rebuild<F> for I {}
+
+impl<F: Family, I: Rebuild<F> + 'static> IndexBuild<F> for I {}
 
 #[cfg(test)]
 mod tests {
