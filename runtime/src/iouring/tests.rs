@@ -438,7 +438,8 @@ pub enum ParkPoint {
 /// the worker's index, and the point.
 type ParkHook = (usize, u32, ParkPoint, Box<dyn FnOnce() + Send>);
 
-/// Whether a park hook was ever installed, so parks otherwise skip the lock.
+/// Whether a park hook is installed, so parks otherwise skip the lock. Set
+/// and cleared under the hook list's lock.
 static PARK_HOOKS_ARMED: AtomicBool = AtomicBool::new(false);
 
 /// Callbacks each run once by one pool worker at one point of its park.
@@ -449,9 +450,8 @@ static PARK_HOOKS: Mutex<Vec<ParkHook>> = Mutex::new(Vec::new());
 /// any borrow of the worker's local state, so it may borrow that state or
 /// install another hook.
 fn on_next_park(pool: &Pool, index: u32, point: ParkPoint, hook: impl FnOnce() + Send + 'static) {
-    PARK_HOOKS
-        .lock()
-        .push((ptr::from_ref(pool).addr(), index, point, Box::new(hook)));
+    let mut hooks = PARK_HOOKS.lock();
+    hooks.push((ptr::from_ref(pool).addr(), index, point, Box::new(hook)));
     PARK_HOOKS_ARMED.store(true, Ordering::Release);
 }
 
@@ -467,20 +467,33 @@ pub fn when_current_worker_waits(hook: impl FnOnce() + Send + 'static) {
     on_next_park(&local.shared.pool, index, ParkPoint::BeforeWait, hook);
 }
 
-/// Remove the hook installed for this worker at this point of its park, if
-/// any, and run it once the hook list is unlocked. The caller holds no borrow
-/// of the worker's local state.
-pub fn at_park(pool: &Pool, index: u32, point: ParkPoint) {
+/// Remove the hook installed for the calling pool worker at this point of its
+/// park, if any, and run it once the hook list is unlocked and the worker's
+/// local state is no longer borrowed. The caller holds no borrow of that
+/// state. Does nothing on a dedicated worker.
+pub fn at_park(point: ParkPoint) {
     if !PARK_HOOKS_ARMED.load(Ordering::Acquire) {
         return;
     }
-    let key = ptr::from_ref(pool).addr();
     let hook = {
+        let local = Local::current().expect("a park hook runs on a worker");
+        let local = local.borrow();
+        let Role::Pool(index) = local.role() else {
+            return;
+        };
+        let key = ptr::from_ref(&*local.shared.pool).addr();
         let mut hooks = PARK_HOOKS.lock();
-        hooks
+        let hook = hooks
             .iter()
             .position(|hook| hook.0 == key && hook.1 == index && hook.2 == point)
-            .map(|at| hooks.swap_remove(at).3)
+            .map(|at| hooks.swap_remove(at).3);
+
+        // Under the lock, so a concurrent registration sets the flag after
+        // this clears it.
+        if hooks.is_empty() {
+            PARK_HOOKS_ARMED.store(false, Ordering::Release);
+        }
+        hook
     };
     if let Some(hook) = hook {
         hook();
