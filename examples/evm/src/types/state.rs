@@ -1,14 +1,10 @@
 //! QMDB key and value types for the three-database EVM state model.
 //!
-//! ```text
-//! +------------------------+-----------------------------+--------------------------+
-//! | QMDB Instance          | Key                         | Value                    |
-//! +------------------------+-----------------------------+--------------------------+
-//! | Accounts (fixed cur)   | FixedBytes<20> (Address)    | AccountRecord (72 bytes) |
-//! | Storage  (fixed cur)   | H::Digest = H(addr || slot) | FixedBytes<32> (U256 BE) |
-//! | Bytecode (imm var)     | FixedBytes<32> (code_hash)  | CodeBytes (<= 24 KiB)    |
-//! +------------------------+-----------------------------+--------------------------+
-//! ```
+//! | QMDB Instance | Key | Value |
+//! | --- | --- | --- |
+//! | Accounts (fixed current) | `FixedBytes<20>` (`Address`) | `AccountRecord` (72 bytes) |
+//! | Storage (fixed current) | `H::Digest = H(addr \|\| slot)` | `FixedBytes<32>` (`U256` BE) |
+//! | Bytecode (immutable variable) | `FixedBytes<32>` (`code_hash`) | `CodeBytes` (<= 24 KiB) |
 //!
 //! Storage slots are keyed by `H::hash(&[address, slot_be])` rather than raw
 //! `address || slot` so that a prefix translator (such as `TwoCap`) distributes

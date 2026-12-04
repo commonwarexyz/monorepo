@@ -10,8 +10,8 @@
 //!    single linear pass without constructing a dependency graph or running a
 //!    topological sort.
 //! 3. **Generic cryptography**: transactions are signed with any Commonware
-//!    [`Signer`](commonware_cryptography::Signer) and hashed with any
-//!    [`Hasher`](commonware_cryptography::Hasher).
+//!    [`Signer`] and hashed with any
+//!    [`Hasher`].
 
 use crate::types::TX_NAMESPACE;
 use ahash::AHashMap;

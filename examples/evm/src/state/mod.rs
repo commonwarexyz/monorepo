@@ -95,7 +95,7 @@ pub type StorageQmdb<E, H, S> = current_fixed::Db<
 pub type CodeQmdb<E, H, S> =
     immutable_variable::Db<mmr::Family, E, CodeHashKey, CodeBytes, H, TwoCap, S>;
 
-/// Three-QMDB [`DatabaseSet`] managed by `glue::stateful`.
+/// Three-QMDB `DatabaseSet` managed by `glue::stateful`.
 pub type EvmDatabases<E, H, S> = (
     Shared<AccountsQmdb<E, H, S>>,
     Shared<StorageQmdb<E, H, S>>,

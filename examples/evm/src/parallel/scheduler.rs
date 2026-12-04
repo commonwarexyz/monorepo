@@ -8,14 +8,12 @@
 //! Instead, a single linear pass tracks `(last_write_wave, last_read_wave)`
 //! per accessed resource in a flat hash map:
 //!
-//! ```text
-//! Hazard | Previous tx i | Current tx j | Required ordering
-//! -------+---------------+--------------+--------------------------------
-//!  RAR   | Read          | Read         | NONE  -> same wave (parallel!)
-//!  RAW   | Write         | Read         | wave[j] >= wave[i] + 1
-//!  WAR   | Read          | Write        | wave[j] >= wave[i] + 1
-//!  WAW   | Write         | Write        | wave[j] >= wave[i] + 1
-//! ```
+//! | Hazard | Previous tx `i` | Current tx `j` | Required ordering |
+//! | --- | --- | --- | --- |
+//! | RAR | Read | Read | None (same wave, parallel) |
+//! | RAW | Write | Read | `wave[j] >= wave[i] + 1` |
+//! | WAR | Read | Write | `wave[j] >= wave[i] + 1` |
+//! | WAW | Write | Write | `wave[j] >= wave[i] + 1` |
 //!
 //! The resulting waves are stored in a flat Compressed Sparse Row (CSR) layout
 //! (`wave_offsets` + `ordered_tx_indices`) with zero per-wave heap allocations.
