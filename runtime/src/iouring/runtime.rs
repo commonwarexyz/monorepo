@@ -203,7 +203,7 @@ use super::{
     pool::{Pick, Pool, Shift},
     queues::Ready,
     slab::Id,
-    sleep::{RESCUE_INTERVAL, Sleep, Timers},
+    sleep::{RESCUE_INTERVAL, ServiceClock, Sleep, Timers},
     spinner::{Config as SpinnerConfig, Spinner},
     task::{AfterPoll, RootWaker, Runnable, Task},
     tasks::Tasks,
@@ -1158,18 +1158,9 @@ pub struct Local {
     /// Reject new registration and send wakes to the global queue, while
     /// allowing idempotent cancellation.
     pub closing: bool,
-    /// This worker's service time: the time at which it started or ran its
-    /// latest service pass, or at which the first poll of a sleep after an
-    /// idle wait read the clock (see `now_stale`). It never runs ahead of the
-    /// clock. A service pass samples it once for all of its work, and the
-    /// first poll of a sleep compares its deadline with it (see
+    /// This worker's service time and whether an idle wait left it stale (see
     /// [`super::sleep`]).
-    pub now: Instant,
-    /// Whether this worker has waited idle since `now`. Set after every idle
-    /// wait and cleared by the next service pass, or by the first poll of a
-    /// sleep, which then reads the clock into `now` rather than compare its
-    /// deadline with a time from before the wait.
-    pub now_stale: bool,
+    pub clock: ServiceClock,
     /// Root wake flag, set by local wakes or applied mailbox messages and
     /// taken before each root poll so a wake during the poll is kept.
     pub root_ready: bool,
@@ -1235,8 +1226,7 @@ impl Local {
             timers_next: u64::MAX,
             timers_dropped: Vec::new(),
             closing: false,
-            now,
-            now_stale: false,
+            clock: ServiceClock::new(now),
             root_ready: true,
             mailbox,
             deferred: Deferred::default(),
@@ -1936,12 +1926,10 @@ impl Worker {
 
         // First polls of sleeps compare their deadlines with this time until
         // the next pass or idle wait.
-        local.now = Instant::now();
-        local.now_stale = false;
+        let now = local.clock.sample();
 
         let Local {
             seat,
-            now,
             driver,
             timers,
             timers_next,
@@ -1954,12 +1942,12 @@ impl Worker {
         let result = driver
             .as_mut()
             .unwrap()
-            .service(*now, defer_kernel_service, deferred);
+            .service(now, defer_kernel_service, deferred);
         let outcome = result.expect("io_uring driver service failed");
 
         // The timers count this time from their origin, which all of a pool's
         // timers share, so the rescue of peers below compares it as well.
-        let nanos = timers.nanos(*now);
+        let nanos = timers.nanos(now);
 
         // Registrations of sleeps dropped here leave first, in critical
         // sections of at most one budget each that defer their wakers'
@@ -1989,15 +1977,15 @@ impl Worker {
         // A pass that ran out of budget leaves its bound at or before this
         // time, and a pass that reached every due deadline leaves it later.
         let driver = driver.as_ref().unwrap();
-        self.backlog = *timers_next <= nanos || driver.is_behind(*now);
+        self.backlog = *timers_next <= nanos || driver.is_behind(now);
 
         // A peer stalled in a long poll cannot serve its own timers. A closing
         // worker runs no more tasks, so it leaves them to the others.
         if let Some(seat) = seat
             && !*closing
-            && *now >= self.rescue_at
+            && now >= self.rescue_at
         {
-            self.rescue_at = *now + RESCUE_INTERVAL;
+            self.rescue_at = now + RESCUE_INTERVAL;
             Timers::rescue_peers(shared.pool.timers(), seat.index as usize, nanos, deferred);
         }
 
@@ -2107,7 +2095,7 @@ impl Worker {
         // The first polls precede the first service pass, so sleeps polled in
         // between compare their deadlines with the time of this start, which
         // follows the construction of the root.
-        self.local.borrow_mut().now = Instant::now();
+        self.local.borrow_mut().clock.sample();
 
         // A sleep polled with the root's waker on this thread may skip its
         // timers' lock, as with a task's waker (see [`super::sleep`]). The
@@ -2358,7 +2346,7 @@ impl Worker {
             // sleep created before the wait to be ahead. Marking the service
             // time stale leaves the clock read to such a poll, so a turn that
             // only repolls registered sleeps reads no clock for them.
-            self.local.borrow_mut().now_stale = true;
+            self.local.borrow_mut().clock.mark_stale();
         }
     }
 }
