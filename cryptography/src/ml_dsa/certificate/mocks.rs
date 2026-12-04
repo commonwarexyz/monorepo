@@ -1,24 +1,25 @@
-//! Test fixtures for ML-DSA-65 certificate signing schemes.
+//! Test fixtures for ML-DSA certificate signing schemes.
 
 use crate::{
     Signer as _,
     certificate::{Scheme, mocks::Fixture},
     ed25519,
-    ml_dsa::{PrivateKey, PublicKey},
+    ml_dsa::{PrivateKey, PublicKey, Variant},
 };
 use commonware_math::algebra::Random;
 use commonware_utils::{TryCollect as _, ordered::BiMap};
 use rand_core::CryptoRng;
 
-/// Builds ed25519 identities and matching ML-DSA-65 signing schemes.
-pub fn fixture<S, R>(
+/// Builds ed25519 identities and matching ML-DSA signing schemes.
+pub fn fixture<S, V, R>(
     rng: &mut R,
     namespace: &[u8],
     n: u32,
-    signer: impl Fn(&[u8], BiMap<ed25519::PublicKey, PublicKey>, PrivateKey) -> Option<S>,
-    verifier: impl Fn(&[u8], BiMap<ed25519::PublicKey, PublicKey>) -> S,
+    signer: impl Fn(&[u8], BiMap<ed25519::PublicKey, PublicKey<V>>, PrivateKey<V>) -> Option<S>,
+    verifier: impl Fn(&[u8], BiMap<ed25519::PublicKey, PublicKey<V>>) -> S,
 ) -> Fixture<S>
 where
+    V: Variant,
     R: CryptoRng,
     S: Scheme<PublicKey = ed25519::PublicKey>,
 {
@@ -37,7 +38,7 @@ where
         })
         .collect();
 
-    let signing_privates: Vec<_> = (0..n).map(|_| PrivateKey::random(&mut *rng)).collect();
+    let signing_privates: Vec<_> = (0..n).map(|_| PrivateKey::<V>::random(&mut *rng)).collect();
     let signing_publics: Vec<_> = signing_privates.iter().map(|sk| sk.public_key()).collect();
 
     let signers: BiMap<_, _> = participants

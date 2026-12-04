@@ -65,6 +65,7 @@ mod tests {
         bls12381::primitives::variant::{MinPk, MinSig},
         certificate::{Scoped, Verifier as _, mocks::Fixture},
         ed25519::PublicKey,
+        ml_dsa::MlDsa65,
         sha256::Digest as Sha256,
     };
     use commonware_math::algebra::Random as _;
@@ -200,7 +201,10 @@ mod tests {
             );
         }
         check_encoding::<StandardVariant, _>(secp256r1::fixture(&mut rng, NAMESPACE, 4), 0);
-        check_encoding::<StandardVariant, _>(ml_dsa::fixture(&mut rng, NAMESPACE, 4), 0);
+        check_encoding::<StandardVariant, _>(
+            ml_dsa::fixture::<MlDsa65, _>(&mut rng, NAMESPACE, 4),
+            0,
+        );
         check_encoding::<StandardVariant, _>(
             bls12381_multisig::fixture::<MinSig, _>(&mut rng, NAMESPACE, 4),
             0,

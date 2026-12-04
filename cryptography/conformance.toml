@@ -186,9 +186,17 @@ hash = "c341c1f05040d0821a58043738d4a8fc0b327b4b0aa701fa9c6adac9b9f41982"
 n_cases = 65536
 hash = "47ab8f97f2b9ff2b56e952c4e219c8c95832cf3a58d5b682cdc769c2ecb79daf"
 
-["commonware_cryptography::ml_dsa::certificate::tests::conformance::CodecConformance<Certificate>"]
+["commonware_cryptography::ml_dsa::certificate::tests::conformance::CodecConformance<Certificate<MlDsa44>>"]
+n_cases = 1024
+hash = "a143a7d413dc07d95365142c4ce8af62e97e586bb50848d12c358654eaaabfa5"
+
+["commonware_cryptography::ml_dsa::certificate::tests::conformance::CodecConformance<Certificate<MlDsa65>>"]
 n_cases = 1024
 hash = "2c899859139769c799e3c6cb77dbccc0be4992becd07bb502c18db4b71618822"
+
+["commonware_cryptography::ml_dsa::certificate::tests::conformance::CodecConformance<Certificate<MlDsa87>>"]
+n_cases = 1024
+hash = "800bf11cb6a2026555c9491df79a995de1e3c73186a8d8d7ecd0072a1a8bc39e"
 
 ["commonware_cryptography::ml_dsa::tests::conformance::CodecConformance<PrivateKey<MlDsa44>>"]
 n_cases = 1024

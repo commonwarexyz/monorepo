@@ -37,6 +37,7 @@ mod tests {
     use commonware_cryptography::{
         bls12381::primitives::variant::{MinPk, MinSig},
         certificate::{Attestation, mocks::Fixture},
+        ml_dsa::MlDsa65,
         sha256::Digest as Sha256Digest,
     };
     use commonware_math::algebra::Random;
@@ -154,7 +155,11 @@ mod tests {
     #[test]
     fn widest_encodings_ml_dsa() {
         for participants in PARTICIPANTS {
-            check(ml_dsa::fixture(&mut test_rng(), NAMESPACE, participants));
+            check(ml_dsa::fixture::<MlDsa65, _>(
+                &mut test_rng(),
+                NAMESPACE,
+                participants,
+            ));
         }
     }
 

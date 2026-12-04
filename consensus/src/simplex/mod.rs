@@ -549,10 +549,10 @@
 //!
 //! ### `scheme::ml_dsa`
 //!
-//! `commonware_cryptography::ml_dsa` signatures are ML-DSA-65 ([FIPS 204](https://csrc.nist.gov/pubs/fips/204/final)),
-//! a post-quantum scheme with 1952 byte public keys and 3309 byte signatures. Like Secp256r1, it does not benefit from
-//! batch verification, and certificates grow linearly with quorum size. For 34 signers, a certificate is about 112 KB.
-//! It is available on x86_64 and aarch64.
+//! `commonware_cryptography::ml_dsa` signatures are ML-DSA ([FIPS 204](https://csrc.nist.gov/pubs/fips/204/final)),
+//! a post-quantum scheme with three parameter sets. ML-DSA-65 has 1952 byte public keys and 3309 byte signatures.
+//! Like Secp256r1, it does not benefit from batch verification, and certificates grow linearly with quorum size.
+//! For 34 ML-DSA-65 signers, a certificate is about 112 KB. It is available on x86_64 and aarch64.
 //!
 //! ### [scheme::bls12381_threshold]
 //!
@@ -968,6 +968,7 @@ mod tests {
         bls12381::primitives::variant::{MinPk, MinSig, Variant},
         certificate::mocks::Fixture,
         ed25519::{PrivateKey, PublicKey},
+        ml_dsa::MlDsa65,
         sha256::{Digest as Sha256Digest, Digest as D},
     };
     use commonware_macros::{select, test_group, test_traced};
@@ -1586,7 +1587,11 @@ mod tests {
     #[test_group("slow")]
     #[test_traced]
     fn test_all_online_ml_dsa() {
-        all_online::<_, _, RoundRobin, _>(ml_dsa::fixture, RoundRobin::default(), |_| Sequential);
+        all_online::<_, _, RoundRobin, _>(
+            ml_dsa::fixture::<MlDsa65, _>,
+            RoundRobin::default(),
+            |_| Sequential,
+        );
     }
 
     #[test_group("slow")]

@@ -1,6 +1,6 @@
-//! ML-DSA-65 signing scheme implementation.
+//! ML-DSA signing scheme implementation.
 //!
-//! This module provides both the generic ML-DSA-65 implementation and a macro to generate
+//! This module provides both the generic ML-DSA implementation and a macro to generate
 //! protocol-specific wrappers.
 
 #[cfg(feature = "mocks")]
@@ -9,7 +9,7 @@ pub mod mocks;
 use crate::{
     Signer as _, Verifier as _,
     certificate::{AssemblyError, Attestation, Namespace, Scheme, Signers, Subject, Verification},
-    ml_dsa::{PrivateKey, PublicKey, Signature as MlDsaSignature},
+    ml_dsa::{PrivateKey, PublicKey, Signature as MlDsaSignature, Variant},
 };
 #[cfg(not(feature = "std"))]
 use alloc::{collections::BTreeSet, vec::Vec};
@@ -26,22 +26,22 @@ use rand_core::CryptoRng;
 #[cfg(feature = "std")]
 use std::collections::BTreeSet;
 
-/// Generic ML-DSA-65 signing scheme implementation parameterized by identity type.
+/// Generic ML-DSA signing scheme implementation parameterized by identity type and parameter set.
 ///
 /// This struct contains the core cryptographic operations without protocol-specific
 /// context types. It can be reused across different protocols (simplex, aggregation, etc.)
 /// by wrapping it with protocol-specific trait implementations via the macro.
 #[derive(Clone, Debug)]
-pub struct Generic<P: crate::PublicKey, N: Namespace> {
+pub struct Generic<P: crate::PublicKey, V: Variant, N: Namespace> {
     /// Participants in the committee.
-    pub participants: BiMap<P, PublicKey>,
+    pub participants: BiMap<P, PublicKey<V>>,
     /// Key used for generating signatures.
-    pub signer: Option<(Participant, PrivateKey)>,
+    pub signer: Option<(Participant, PrivateKey<V>)>,
     /// Pre-computed namespace(s) for this subject type.
     pub namespace: N,
 }
 
-impl<P: crate::PublicKey, N: Namespace> Generic<P, N> {
+impl<P: crate::PublicKey, V: Variant, N: Namespace> Generic<P, V, N> {
     /// Creates a new scheme instance with the provided key material.
     ///
     /// Participants have both an identity key and a signing key. The identity key
@@ -52,8 +52,8 @@ impl<P: crate::PublicKey, N: Namespace> Generic<P, N> {
     /// in the participant set.
     pub fn signer(
         namespace: &[u8],
-        participants: BiMap<P, PublicKey>,
-        private_key: PrivateKey,
+        participants: BiMap<P, PublicKey<V>>,
+        private_key: PrivateKey<V>,
     ) -> Option<Self> {
         let public_key = private_key.public_key();
         let signer = participants
@@ -74,7 +74,7 @@ impl<P: crate::PublicKey, N: Namespace> Generic<P, N> {
     /// Participants have both an identity key and a signing key. The identity key
     /// is used for participant set ordering and indexing, while the signing key is used for
     /// verification.
-    pub fn verifier(namespace: &[u8], participants: BiMap<P, PublicKey>) -> Self {
+    pub fn verifier(namespace: &[u8], participants: BiMap<P, PublicKey<V>>) -> Self {
         Self {
             participants,
             signer: None,
@@ -95,7 +95,7 @@ impl<P: crate::PublicKey, N: Namespace> Generic<P, N> {
     /// Signs a subject and returns the attestation.
     pub fn sign<S>(&self, subject: impl Subject<Namespace = N>) -> Option<Attestation<S>>
     where
-        S: Scheme<Signature = MlDsaSignature>,
+        S: Scheme<Signature = MlDsaSignature<V>>,
     {
         let (index, private_key) = self.signer.as_ref()?;
 
@@ -114,7 +114,7 @@ impl<P: crate::PublicKey, N: Namespace> Generic<P, N> {
         attestation: &Attestation<S>,
     ) -> bool
     where
-        S: Scheme<Signature = MlDsaSignature>,
+        S: Scheme<Signature = MlDsaSignature<V>>,
     {
         let Some(public_key) = self.participants.value(attestation.signer.into()) else {
             return false;
@@ -138,7 +138,7 @@ impl<P: crate::PublicKey, N: Namespace> Generic<P, N> {
         attestations: I,
     ) -> Verification<S>
     where
-        S: Scheme<Signature = MlDsaSignature>,
+        S: Scheme<Signature = MlDsaSignature<V>>,
         R: CryptoRng,
         I: IntoIterator<Item = Attestation<S>>,
     {
@@ -169,9 +169,9 @@ impl<P: crate::PublicKey, N: Namespace> Generic<P, N> {
     }
 
     /// Assembles a certificate from a non-empty collection of attestations.
-    pub fn assemble<S, I>(&self, attestations: NonEmpty<I>) -> Result<Certificate, AssemblyError>
+    pub fn assemble<S, I>(&self, attestations: NonEmpty<I>) -> Result<Certificate<V>, AssemblyError>
     where
-        S: Scheme<Signature = MlDsaSignature>,
+        S: Scheme<Signature = MlDsaSignature<V>>,
         I: Iterator<Item = Attestation<S>>,
     {
         // Collect the signers and signatures.
@@ -205,7 +205,7 @@ impl<P: crate::PublicKey, N: Namespace> Generic<P, N> {
         &self,
         _rng: &mut R,
         subject: impl Subject<Namespace = N>,
-        certificate: &Certificate,
+        certificate: &Certificate<V>,
     ) -> bool
     where
         S: Scheme,
@@ -254,33 +254,32 @@ impl<P: crate::PublicKey, N: Namespace> Generic<P, N> {
     /// Returns an upper bound on the encoded certificate size for at most `participants`
     /// participants.
     pub fn max_certificate_size(participants: u32) -> usize {
-        crate::certificate::max_individual_certificate_size(participants, MlDsaSignature::SIZE)
+        crate::certificate::max_individual_certificate_size(participants, MlDsaSignature::<V>::SIZE)
     }
 
-    pub const fn certificate_codec_config(&self) -> <Certificate as commonware_codec::Read>::Cfg {
+    pub const fn certificate_codec_config(&self) -> <Certificate<V> as Read>::Cfg {
         self.participants.len()
     }
 
-    pub const fn certificate_codec_config_unbounded() -> <Certificate as commonware_codec::Read>::Cfg
-    {
+    pub const fn certificate_codec_config_unbounded() -> <Certificate<V> as Read>::Cfg {
         u32::MAX as usize
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Certificate {
+pub struct Certificate<V: Variant> {
     /// Bitmap of participant indices that contributed signatures.
     pub signers: Signers,
-    /// ML-DSA-65 signatures emitted by the respective participants ordered by signer index.
-    pub signatures: Vec<Lazy<MlDsaSignature>>,
+    /// ML-DSA signatures emitted by the respective participants ordered by signer index.
+    pub signatures: Vec<Lazy<MlDsaSignature<V>>>,
 }
 
 #[cfg(feature = "arbitrary")]
-impl arbitrary::Arbitrary<'_> for Certificate {
+impl<V: Variant> arbitrary::Arbitrary<'_> for Certificate<V> {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
         let signers = Signers::arbitrary(u)?;
         let signatures = (0..signers.count())
-            .map(|_| u.arbitrary::<MlDsaSignature>().map(Lazy::from))
+            .map(|_| u.arbitrary::<MlDsaSignature<V>>().map(Lazy::from))
             .collect::<arbitrary::Result<Vec<_>>>()?;
         Ok(Self {
             signers,
@@ -289,20 +288,20 @@ impl arbitrary::Arbitrary<'_> for Certificate {
     }
 }
 
-impl Write for Certificate {
+impl<V: Variant> Write for Certificate<V> {
     fn write(&self, writer: &mut impl BufMut) {
         self.signers.write(writer);
         self.signatures.write(writer);
     }
 }
 
-impl EncodeSize for Certificate {
+impl<V: Variant> EncodeSize for Certificate<V> {
     fn encode_size(&self) -> usize {
         self.signers.encode_size() + self.signatures.encode_size()
     }
 }
 
-impl Read for Certificate {
+impl<V: Variant> Read for Certificate<V> {
     type Cfg = usize;
 
     fn read_cfg(reader: &mut impl Buf, participants: &usize) -> Result<Self, Error> {
@@ -314,7 +313,7 @@ impl Read for Certificate {
             ));
         }
 
-        let signatures = Vec::<Lazy<MlDsaSignature>>::read_range(reader, ..=*participants)?;
+        let signatures = Vec::<Lazy<MlDsaSignature<V>>>::read_range(reader, ..=*participants)?;
         if signers.count() != signatures.len() {
             return Err(Error::Invalid(
                 "cryptography::ml_dsa::certificate::Certificate",
@@ -329,7 +328,7 @@ impl Read for Certificate {
     }
 }
 
-/// Generates an ML-DSA-65 signing scheme wrapper for a specific protocol.
+/// Generates an ML-DSA signing scheme wrapper for a specific protocol.
 ///
 /// This macro creates a complete wrapper struct with constructors, `Scheme` trait
 /// implementation, and a `fixture` function for testing when this crate's `mocks` feature is
@@ -366,19 +365,20 @@ impl Read for Certificate {
 macro_rules! impl_certificate_ml_dsa {
     ($subject:ty, $namespace:ty, $faults:ty) => {
         $crate::cfg_mocks! {
-            /// Generates a test fixture with Ed25519 identities and ML-DSA-65 signing schemes.
+            /// Generates a test fixture with Ed25519 identities and ML-DSA signing schemes.
             ///
             /// Returns a [`commonware_cryptography::certificate::mocks::Fixture`] whose keys and
             /// scheme instances share a consistent ordering.
-            pub fn fixture<R>(
+            pub fn fixture<V, R>(
                 rng: &mut R,
                 namespace: &[u8],
                 n: u32,
-            ) -> $crate::certificate::mocks::Fixture<Scheme<$crate::ed25519::PublicKey>>
+            ) -> $crate::certificate::mocks::Fixture<Scheme<$crate::ed25519::PublicKey, V>>
             where
+                V: $crate::ml_dsa::Variant,
                 R: rand_core::CryptoRng,
             {
-                $crate::ml_dsa::certificate::mocks::fixture(
+                $crate::ml_dsa::certificate::mocks::fixture::<_, V, _>(
                     rng,
                     namespace,
                     n,
@@ -388,21 +388,27 @@ macro_rules! impl_certificate_ml_dsa {
             }
         }
 
-        /// ML-DSA-65 signing scheme wrapper.
+        /// ML-DSA signing scheme wrapper.
         #[derive(Clone, Debug)]
-        pub struct Scheme<P: $crate::PublicKey> {
+        pub struct Scheme<
+            P: $crate::PublicKey,
+            V: $crate::ml_dsa::Variant,
+        > {
             /// Verification state, plus the signing material of a signer.
-            generic: $crate::ml_dsa::certificate::Generic<P, $namespace>,
+            generic: $crate::ml_dsa::certificate::Generic<P, V, $namespace>,
             /// Index of the local identity key for an instance built with [`Self::member`].
             member: Option<commonware_utils::Participant>,
         }
 
-        impl<P: $crate::PublicKey> Scheme<P> {
+        impl<
+            P: $crate::PublicKey,
+            V: $crate::ml_dsa::Variant,
+        > Scheme<P, V> {
             /// Creates a new scheme instance with the provided key material.
             pub fn signer(
                 namespace: &[u8],
-                participants: commonware_utils::ordered::BiMap<P, $crate::ml_dsa::PublicKey>,
-                private_key: $crate::ml_dsa::PrivateKey,
+                participants: commonware_utils::ordered::BiMap<P, $crate::ml_dsa::PublicKey<V>>,
+                private_key: $crate::ml_dsa::PrivateKey<V>,
             ) -> Option<Self> {
                 Some(Self {
                     generic: $crate::ml_dsa::certificate::Generic::signer(
@@ -420,7 +426,7 @@ macro_rules! impl_certificate_ml_dsa {
             /// scheme reports its membership.
             pub fn verifier(
                 namespace: &[u8],
-                participants: commonware_utils::ordered::BiMap<P, $crate::ml_dsa::PublicKey>,
+                participants: commonware_utils::ordered::BiMap<P, $crate::ml_dsa::PublicKey<V>>,
             ) -> Self {
                 Self {
                     generic: $crate::ml_dsa::certificate::Generic::verifier(
@@ -442,7 +448,7 @@ macro_rules! impl_certificate_ml_dsa {
             /// [`Membership::Member`]: commonware_cryptography::certificate::Membership::Member
             pub fn member(
                 namespace: &[u8],
-                participants: commonware_utils::ordered::BiMap<P, $crate::ml_dsa::PublicKey>,
+                participants: commonware_utils::ordered::BiMap<P, $crate::ml_dsa::PublicKey<V>>,
                 public_key: &P,
             ) -> Option<Self> {
                 let member =
@@ -457,11 +463,14 @@ macro_rules! impl_certificate_ml_dsa {
             }
         }
 
-        impl<P: $crate::PublicKey> $crate::certificate::Verifier for Scheme<P> {
+        impl<
+            P: $crate::PublicKey,
+            V: $crate::ml_dsa::Variant,
+        > $crate::certificate::Verifier for Scheme<P, V> {
             type Subject<'a, D: $crate::Digest> = $subject;
             type Faults = $faults;
             type PublicKey = P;
-            type Certificate = $crate::ml_dsa::certificate::Certificate;
+            type Certificate = $crate::ml_dsa::certificate::Certificate<V>;
 
             fn verify_certificate<R, D>(
                 &self,
@@ -501,11 +510,11 @@ macro_rules! impl_certificate_ml_dsa {
             }
 
             fn is_batchable() -> bool {
-                $crate::ml_dsa::certificate::Generic::<P, $namespace>::is_batchable()
+                $crate::ml_dsa::certificate::Generic::<P, V, $namespace>::is_batchable()
             }
 
             fn max_certificate_size(participants: u32) -> usize {
-                $crate::ml_dsa::certificate::Generic::<P, $namespace>::max_certificate_size(participants)
+                $crate::ml_dsa::certificate::Generic::<P, V, $namespace>::max_certificate_size(participants)
             }
 
             fn certificate_codec_config(
@@ -515,12 +524,15 @@ macro_rules! impl_certificate_ml_dsa {
             }
 
             fn certificate_codec_config_unbounded() -> <Self::Certificate as commonware_codec::Read>::Cfg {
-                $crate::ml_dsa::certificate::Generic::<P, $namespace>::certificate_codec_config_unbounded()
+                $crate::ml_dsa::certificate::Generic::<P, V, $namespace>::certificate_codec_config_unbounded()
             }
         }
 
-        impl<P: $crate::PublicKey> $crate::certificate::Scheme for Scheme<P> {
-            type Signature = $crate::ml_dsa::Signature;
+        impl<
+            P: $crate::PublicKey,
+            V: $crate::ml_dsa::Variant,
+        > $crate::certificate::Scheme for Scheme<P, V> {
+            type Signature = $crate::ml_dsa::Signature<V>;
 
             fn me(&self) -> Option<$crate::certificate::Membership> {
                 self.generic
@@ -607,7 +619,7 @@ macro_rules! impl_certificate_ml_dsa {
             }
 
             fn is_attributable() -> bool {
-                $crate::ml_dsa::certificate::Generic::<P, $namespace>::is_attributable()
+                $crate::ml_dsa::certificate::Generic::<P, V, $namespace>::is_attributable()
             }
         }
     };
@@ -618,6 +630,7 @@ mod tests {
     use super::*;
     use crate::{
         certificate::{Membership, Scheme as _, Verifier as _},
+        ml_dsa::MlDsa65,
         sha256::Digest as Sha256Digest,
     };
     use bytes::Bytes;
@@ -634,6 +647,11 @@ mod tests {
 
     const NAMESPACE: &[u8] = b"test-ml-dsa";
     const MESSAGE: &[u8] = b"test message";
+
+    // The tests sign with ML-DSA-65.
+    type PrivateKey = crate::ml_dsa::PrivateKey<MlDsa65>;
+    type PublicKey = crate::ml_dsa::PublicKey<MlDsa65>;
+    type Certificate = super::Certificate<MlDsa65>;
 
     /// Test context type for generic scheme tests.
     #[derive(Clone, Debug)]
@@ -686,7 +704,7 @@ mod tests {
     fn setup_signers(
         rng: &mut impl CryptoRng,
         n: u32,
-    ) -> (Vec<Scheme<PublicKey>>, Scheme<PublicKey>) {
+    ) -> (Vec<Scheme<PublicKey, MlDsa65>>, Scheme<PublicKey, MlDsa65>) {
         let (private_keys, participants) = setup_keys(rng, n);
 
         let signers = private_keys
@@ -826,7 +844,7 @@ mod tests {
             message: Bytes::from_static(MESSAGE),
             calls: Arc::clone(&calls),
         };
-        let sign = |scheme: &Scheme<PublicKey>, message| {
+        let sign = |scheme: &Scheme<PublicKey, MlDsa65>, message| {
             scheme
                 .sign::<Sha256Digest>(CountingSubject {
                     message,
@@ -922,14 +940,14 @@ mod tests {
 
     #[test]
     fn test_is_attributable() {
-        assert!(Generic::<PublicKey, Vec<u8>>::is_attributable());
-        assert!(Scheme::<PublicKey>::is_attributable());
+        assert!(Generic::<PublicKey, MlDsa65, Vec<u8>>::is_attributable());
+        assert!(Scheme::<PublicKey, MlDsa65>::is_attributable());
     }
 
     #[test]
     fn test_is_not_batchable() {
-        assert!(!Generic::<PublicKey, Vec<u8>>::is_batchable());
-        assert!(!Scheme::<PublicKey>::is_batchable());
+        assert!(!Generic::<PublicKey, MlDsa65, Vec<u8>>::is_batchable());
+        assert!(!Scheme::<PublicKey, MlDsa65>::is_batchable());
     }
 
     #[test]
@@ -1188,7 +1206,9 @@ mod tests {
         let encoded = certificate.encode();
         assert!(
             encoded.len()
-                <= Scheme::<PublicKey>::max_certificate_size(u32::try_from(schemes.len()).unwrap())
+                <= Scheme::<PublicKey, MlDsa65>::max_certificate_size(
+                    u32::try_from(schemes.len()).unwrap()
+                )
         );
         let decoded = Certificate::decode_cfg(encoded, &schemes.len()).expect("decode certificate");
         assert_eq!(decoded, certificate);
@@ -1211,7 +1231,9 @@ mod tests {
         let prefix_slack = MAX_U32_VARINT_SIZE - schemes.len().encode_size();
         assert_eq!(
             certificate.encode().len() + prefix_slack,
-            Scheme::<PublicKey>::max_certificate_size(u32::try_from(schemes.len()).unwrap())
+            Scheme::<PublicKey, MlDsa65>::max_certificate_size(
+                u32::try_from(schemes.len()).unwrap()
+            )
         );
     }
 
@@ -1703,10 +1725,13 @@ mod tests {
     #[cfg(feature = "arbitrary")]
     mod conformance {
         use super::*;
+        use crate::ml_dsa::{MlDsa44, MlDsa87, certificate::Certificate};
         use commonware_codec::conformance::CodecConformance;
 
         commonware_conformance::conformance_tests! {
-            CodecConformance<Certificate> => 1024,
+            CodecConformance<Certificate<MlDsa44>> => 1024,
+            CodecConformance<Certificate<MlDsa65>> => 1024,
+            CodecConformance<Certificate<MlDsa87>> => 1024,
         }
     }
 }
