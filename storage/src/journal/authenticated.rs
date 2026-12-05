@@ -1184,11 +1184,12 @@ where
     ///
     /// History starts at the first item only while the frontier lies inside the first operation
     /// blob. Operations in a blob wholly below the frontier are pruned history whether or not
-    /// storage has deleted that blob, so the open selects and rejects as it does once the blob is
-    /// deleted. One store is the exception: a full first blob with no successor in storage and the
-    /// frontier at its end, which a prune leaves when it fails to create that successor. History
-    /// then still starts at the first item, so an open capped below the frontier that matches
-    /// nothing empties the journal.
+    /// storage has deleted that blob, so the open never passes them to `predicate` and selects and
+    /// rejects as it does once the blob is deleted. One blob is the exception: the newest blob in
+    /// storage when it is full, has no successor and the frontier is at its end, which a prune
+    /// leaves when it fails to create that successor. Its operations are still searched. When it is
+    /// also the first blob, history still starts at the first item, so an open capped below the
+    /// frontier that matches nothing empties the journal.
     #[boxed]
     pub async fn init_at_most(
         context: E,
@@ -1226,23 +1227,30 @@ where
         let bounds = journal.bounds();
 
         // An unbounded reopen preserves a fully pruned journal's append position. Other
-        // selections need a retained matching item, except for empty genesis.
+        // selections need a retained matching item, except for empty genesis. History starts
+        // where the journal starts once storage deletes every blob wholly below the frontier. The
+        // search reads nothing below that start, so a released blob that still awaits deletion
+        // changes neither the selection nor the position a rejection names.
         let (boundary, pins) = frontier.boundary();
+        let retained_start = journal.retained_start_at(*boundary);
         let fully_pruned = max_size.is_none() && *boundary == bounds.end;
         let selected_end = if fully_pruned {
             bounds.end
         } else {
-            journal
-                .last_matching(max_size.unwrap_or(u64::MAX), predicate)
-                .await?
+            last_matching_from(
+                &journal,
+                retained_start,
+                max_size.unwrap_or(u64::MAX),
+                predicate,
+            )
+            .await?
         };
 
         // A selection that is empty while history starts at position zero leaves nothing to
         // authenticate, so the frontier beside it is discarded, whatever it recorded.
-        // [Recovery::assemble] records genesis once the emptied journal is durable. History starts
-        // where the journal starts once storage deletes every blob wholly below the frontier, so a
-        // released first blob that still awaits deletion does not count.
-        let (boundary, pins) = if journal.retained_start_at(*boundary) == 0 && selected_end == 0 {
+        // [Recovery::assemble] records genesis once the emptied journal is durable. A released
+        // first blob that still awaits deletion does not count as history.
+        let (boundary, pins) = if retained_start == 0 && selected_end == 0 {
             (Location::new(0), Vec::new())
         } else {
             if *boundary < bounds.start
@@ -1709,35 +1717,49 @@ pub trait BackingRecovery: Send + Sync + Sized {
     fn last_matching<P>(
         &self,
         ceiling: u64,
-        mut predicate: P,
+        predicate: P,
     ) -> impl Future<Output = Result<u64, JournalError>> + Send
     where
         P: FnMut(&<Self::Journal as Contiguous>::Item) -> bool + Send,
     {
-        async move {
-            let bounds = self.bounds();
-
-            // A ceiling below retained history cannot select a supported prefix.
-            if ceiling < bounds.start {
-                return Err(JournalError::ItemPruned(ceiling));
-            }
-
-            // Search backward and return the exclusive end immediately after the latest match.
-            let mut end = bounds.end.min(ceiling);
-            while end > bounds.start {
-                if predicate(&self.read(end - 1).await?) {
-                    return Ok(end);
-                }
-                end -= 1;
-            }
-
-            // Only an unpruned journal can establish genesis when no retained item matches.
-            if bounds.start != 0 {
-                return Err(JournalError::ItemPruned(bounds.start));
-            }
-            Ok(0)
-        }
+        last_matching_from(self, self.bounds().start, ceiling, predicate)
     }
+}
+
+/// Select the latest item of `journal` in `floor..ceiling` satisfying `predicate`, reading
+/// nothing below `floor`, and return the exclusive end after it.
+///
+/// A `ceiling` below `floor` is rejected as pruned at `ceiling`. A search that matches nothing
+/// is rejected as pruned at `floor`, unless `floor` is zero, where it selects the empty prefix.
+async fn last_matching_from<J, P>(
+    journal: &J,
+    floor: u64,
+    ceiling: u64,
+    mut predicate: P,
+) -> Result<u64, JournalError>
+where
+    J: BackingRecovery,
+    P: FnMut(&<J::Journal as Contiguous>::Item) -> bool + Send,
+{
+    // A ceiling below retained history cannot select a supported prefix.
+    if ceiling < floor {
+        return Err(JournalError::ItemPruned(ceiling));
+    }
+
+    // Search backward and return the exclusive end immediately after the latest match.
+    let mut end = journal.bounds().end.min(ceiling);
+    while end > floor {
+        if predicate(&journal.read(end - 1).await?) {
+            return Ok(end);
+        }
+        end -= 1;
+    }
+
+    // Only an unpruned journal can establish genesis when no retained item matches.
+    if floor != 0 {
+        return Err(JournalError::ItemPruned(floor));
+    }
+    Ok(0)
 }
 
 /// A [Mutable] journal that can back an authenticated [Journal].
@@ -6263,7 +6285,7 @@ mod tests {
         fn matches(self, opened: &Opened) -> bool {
             match (self, opened) {
                 (Self::End(end), Ok((opened, _, _))) => end == *opened,
-                (Self::ItemPruned, Err(err)) => err == "ItemPruned",
+                (Self::ItemPruned, Err(err)) => err.starts_with("ItemPruned("),
                 _ => false,
             }
         }
@@ -6285,6 +6307,22 @@ mod tests {
         false
     }
 
+    /// Accepts every operation when `MATCH` is set and none otherwise. Panics on an operation the
+    /// store of [opens_after_prune_ignore_released_blobs] keeps in a released blob: an update
+    /// [create_operation] numbers below 49, or the commit tagged 1 at 48.
+    fn retained<F: Family + PartialEq, const MATCH: bool>(op: &TestOp<F>) -> bool {
+        let released = match op {
+            TestOp::<F>::Update(Update(key, _)) => key.as_ref()[0] < 49,
+            TestOp::<F>::Commit(_, floor) => **floor == 1,
+            TestOp::<F>::Delete(_) => false,
+        };
+        assert!(
+            !released,
+            "predicate called on a released operation: {op:?}"
+        );
+        MATCH
+    }
+
     /// The operations numbered `0..count`, with a commit tagged `tag` at each `(position, tag)`
     /// of `commits`.
     fn tagged_ops<F: Family + PartialEq>(count: u8, commits: &[(u8, u64)]) -> Vec<TestOp<F>> {
@@ -6302,8 +6340,7 @@ mod tests {
     }
 
     /// Open the journal over `journal_cfg` with `max_size` and `predicate` and report how the
-    /// open ended. The position a pruning error names depends on which released blobs storage
-    /// still holds, so it is left out.
+    /// open ended.
     async fn open_outcome<F, C>(
         context: ParkedContext,
         suffix: &str,
@@ -6334,7 +6371,9 @@ mod tests {
                 journal.root(0).unwrap(),
                 format!("{:?}", journal.merkle.bounds()),
             )),
-            Err(Error::Journal(JournalError::ItemPruned(_))) => Err("ItemPruned".into()),
+            Err(Error::Journal(JournalError::ItemPruned(position))) => {
+                Err(format!("ItemPruned({position})"))
+            }
             Err(err) => Err(format!("{err:?}")),
         }
     }
@@ -6342,8 +6381,9 @@ mod tests {
     /// Run every case against the store at every stage of its deletions. `store` builds the store
     /// in a fresh runtime, leaves the deletions parked and returns their queue. The deletions
     /// then run until storage refuses one, after no removal, after one, and so on until every
-    /// blob is deleted. Each open must return what the case expects, and the same at every stage.
-    /// A rejected open must leave every operation in place.
+    /// blob is deleted. Each open must return what the case expects, and the same at every stage,
+    /// down to the position a pruning error names. A rejected open must leave every operation in
+    /// place.
     fn opens_ignore_released_blobs<F, C, S, Fut>(
         suffix: &'static str,
         journal_cfg: C::Config,
@@ -6442,7 +6482,8 @@ mod tests {
     /// A prune writes the frontier at the journal's retained start, 49, and releases the blobs
     /// below it. Operations in those blobs are pruned history from then on. Every open, bounded
     /// or not, whatever it selects, returns what it returns once storage has deleted the blobs,
-    /// including a selection that ends exactly at the frontier.
+    /// including a selection that ends exactly at the frontier. No open passes an operation of
+    /// those blobs to its predicate.
     fn opens_after_prune_ignore_released_blobs<F, C>(journal_cfg: C::Config)
     where
         F: Family + PartialEq,
@@ -6473,8 +6514,38 @@ mod tests {
             (journal, removes)
         };
         let commit: fn(&TestOp<F>) -> bool = |op| op.is_commit();
-        let cases: [OpenCase<F>; 16] = [
+        let cases: [OpenCase<F>; 21] = [
             ("unbounded, any commit", None, commit, Expected::End(101)),
+            (
+                "unbounded, no retained item",
+                None,
+                retained::<F, false>,
+                Expected::ItemPruned,
+            ),
+            (
+                "cap 30, any retained item",
+                Some(30),
+                retained::<F, true>,
+                Expected::ItemPruned,
+            ),
+            (
+                "cap 49, any retained item",
+                Some(49),
+                retained::<F, true>,
+                Expected::ItemPruned,
+            ),
+            (
+                "cap 55, no retained item",
+                Some(55),
+                retained::<F, false>,
+                Expected::ItemPruned,
+            ),
+            (
+                "cap 55, any retained item",
+                Some(55),
+                retained::<F, true>,
+                Expected::End(55),
+            ),
             (
                 "unbounded, only the released commit",
                 None,
