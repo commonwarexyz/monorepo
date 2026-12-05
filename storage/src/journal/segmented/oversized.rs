@@ -761,7 +761,9 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
     /// Index sections are deleted before glob sections, in one submission that a failure stops.
     /// This order ensures crash safety:
     /// - If crash after index deletion but before glob: orphan data in glob (acceptable)
-    /// - If crash before index deletion: no change, retry works
+    /// - If crash before index deletion: every section remains and retry works. A journal with
+    ///   validation markers may already have lost its markers below `min`, so the next open
+    ///   verifies every value of those sections.
     pub async fn prune(mut self, min: u64) -> Result<(Self, bool), Error> {
         self.index.check_removals()?;
 
