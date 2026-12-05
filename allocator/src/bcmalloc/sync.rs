@@ -1,4 +1,4 @@
-//! The atomics the allocator is written against, and the one way it waits for another thread.
+//! The atomics the allocator is written against, and the ways it waits for another thread.
 //!
 //! Normal builds use `core`'s atomics. With the `loom` feature the same names resolve to loom's
 //! instrumented versions, so the model checker can explore every interleaving of the lock-free
@@ -21,6 +21,23 @@ pub(crate) use model::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize};
 pub(crate) fn yield_now() {
     // SAFETY: sched_yield has no preconditions, and its only failure is not yielding.
     unsafe { libc::sched_yield() };
+}
+
+/// How many times a waiter only pauses before it yields to other threads on every further look.
+const SPINS: u32 = 16;
+
+/// Pauses a thread that waits for another before it looks again. `spins` counts the pauses of
+/// one wait from zero. After `SPINS` of them the waiter yields instead, so that a holder that
+/// was descheduled can run. Loom has to see a yield on every look to explore the thread that is
+/// waited for.
+#[inline]
+pub(crate) fn backoff(spins: &mut u32) {
+    if cfg!(feature = "loom") || *spins == SPINS {
+        yield_now();
+    } else {
+        *spins += 1;
+        core::hint::spin_loop();
+    }
 }
 
 /// loom's atomics, with the orders that loom 0.7 leaves out.

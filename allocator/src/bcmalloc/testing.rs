@@ -32,18 +32,20 @@ use std::{
 ///
 /// Tests want reproducible pseudo-randomness without a dependency, and a failing seed is easy to
 /// replay.
+#[cfg(test)]
 #[derive(Clone, Debug)]
-pub struct Rng(u64);
+pub(crate) struct Rng(u64);
 
+#[cfg(test)]
 impl Rng {
     /// Creates a generator. Any seed works, including zero.
-    pub const fn new(seed: u64) -> Self {
+    pub(crate) const fn new(seed: u64) -> Self {
         // Zero is a fixed point of xorshift, so mix it away.
         Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
     }
 
     /// Returns the next 64 random bits.
-    pub const fn next_u64(&mut self) -> u64 {
+    pub(crate) const fn next_u64(&mut self) -> u64 {
         self.0 ^= self.0 >> 12;
         self.0 ^= self.0 << 25;
         self.0 ^= self.0 >> 27;
@@ -51,19 +53,20 @@ impl Rng {
     }
 
     /// Returns a value in `0..bound`. `bound` must be non-zero.
-    pub const fn below(&mut self, bound: usize) -> usize {
+    pub(crate) const fn below(&mut self, bound: usize) -> usize {
         (self.next_u64() % bound as u64) as usize
     }
 
     /// Returns a value in `low..=high`.
-    pub const fn between(&mut self, low: usize, high: usize) -> usize {
+    pub(crate) const fn between(&mut self, low: usize, high: usize) -> usize {
         low + self.below(high - low + 1)
     }
 }
 
 /// How many iterations a randomized test should run. Miri is orders of magnitude slower, so it gets
 /// a token amount.
-pub const fn iterations(native: usize) -> usize {
+#[cfg(test)]
+pub(crate) const fn iterations(native: usize) -> usize {
     if cfg!(miri) { native / 100 + 1 } else { native }
 }
 
@@ -95,7 +98,7 @@ pub const fn stepped(config: Config, stepped: bool) -> Config {
 /// the commit and not on each other, and nothing is stored that would give it values to
 /// choose from.
 #[derive(Debug)]
-pub struct Recorder {
+pub(crate) struct Recorder {
     committed: Box<[AtomicBool]>,
     #[cfg(feature = "loom")]
     order: Box<[loom::sync::atomic::AtomicBool]>,
@@ -177,7 +180,8 @@ impl Recorder {
 
     /// Lets `slots` more heap slots be committed with their bin slots, about 290 KiB each, and
     /// has every commit of slots beyond that refused.
-    pub fn limit_slots(&self, slots: usize) {
+    #[cfg(test)]
+    pub(crate) fn limit_slots(&self, slots: usize) {
         self.slots.store(slots, Ordering::SeqCst);
     }
 
@@ -188,7 +192,8 @@ impl Recorder {
     }
 
     /// The bitmap word whose memory a step last looked at to see whether commits back memory.
-    pub fn probed(&self) -> Option<usize> {
+    #[cfg(test)]
+    pub(crate) fn probed(&self) -> Option<usize> {
         Some(self.probed.load(Ordering::SeqCst)).filter(|&w| w != usize::MAX)
     }
 
@@ -206,7 +211,8 @@ impl Recorder {
     }
 
     /// Makes commits back memory at once from now on.
-    pub fn back_eagerly(&self) {
+    #[cfg(test)]
+    pub(crate) fn back_eagerly(&self) {
         self.eager.store(true, Ordering::SeqCst);
     }
 
@@ -218,30 +224,33 @@ impl Recorder {
 
     /// Makes committed memory free until it is touched from now on, as it is where the system
     /// overcommits and no limit counts it.
-    pub fn count_nothing(&self) {
+    #[cfg(test)]
+    pub(crate) fn count_nothing(&self) {
         self.counted.store(false, Ordering::SeqCst);
     }
 
     /// Lets `words` more bitmap words be committed, each standing for 4 MiB of chunks, and has
     /// every commit beyond that refused.
-    pub fn limit(&self, words: usize) {
+    pub(crate) fn limit(&self, words: usize) {
         self.budget.store(words, Ordering::SeqCst);
     }
 
     /// How many bitmap words have been committed.
-    pub fn committed(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn committed(&self) -> usize {
         (0..self.committed.len())
             .filter(|&w| self.is_committed(w))
             .count()
     }
 
     /// How many commits have been asked for.
-    pub fn calls(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn calls(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
     }
 
     /// How many commits have been refused.
-    pub fn refusals(&self) -> usize {
+    pub(crate) fn refusals(&self) -> usize {
         self.refusals.load(Ordering::SeqCst)
     }
 }
@@ -334,7 +343,7 @@ unsafe impl Sync for Buffer {}
 
 /// A [`Region`] built over ordinary memory instead of a mapping, so that tests can create small
 /// regions cheaply and loom can model the atomics inside them.
-pub struct TestRegion {
+pub(crate) struct TestRegion {
     words: Box<[AtomicU64]>,
     control: Box<[AtomicU64]>,
     recorder: Box<Recorder>,
@@ -378,7 +387,7 @@ impl TestRegion {
     /// # Panics
     ///
     /// Panics if `chunks` is zero.
-    pub fn new(chunks: usize, heaps: usize) -> Self {
+    pub(crate) fn new(chunks: usize, heaps: usize) -> Self {
         assert!(chunks > 0, "a region needs at least one chunk");
         // SAFETY: an all-zero value is a valid free word, unused descriptor, empty map entry and
         // unclaimed heap, which is what the region relies on for its mapping as well.
@@ -408,7 +417,8 @@ impl TestRegion {
 
     /// As [`TestRegion::new`], with the chunks split between `nodes` NUMA nodes as a machine with
     /// that many would split them.
-    pub fn with_nodes(chunks: usize, heaps: usize, nodes: usize) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_nodes(chunks: usize, heaps: usize, nodes: usize) -> Self {
         Self {
             nodes,
             ..Self::new(chunks, heaps)
@@ -418,7 +428,8 @@ impl TestRegion {
     /// This region with the part of every node split into a zone for small pages and one for
     /// transparent huge pages, as on Linux.
     #[must_use]
-    pub fn with_huge_zone(self) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_huge_zone(self) -> Self {
         Self {
             huge_zone: true,
             ..self
@@ -427,7 +438,8 @@ impl TestRegion {
 
     /// This region with the purge clock left to [`Region::maintain`], as [`Purge::Manual`] asks.
     #[must_use]
-    pub fn with_manual_purge(self) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_manual_purge(self) -> Self {
         Self {
             purge: Purge::Manual,
             ..self
@@ -439,7 +451,8 @@ impl TestRegion {
     ///
     /// [`Config::pin`]: crate::bcmalloc::Config::pin
     #[must_use]
-    pub fn with_pinned(self, chunks: usize) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_pinned(self, chunks: usize) -> Self {
         Self {
             pinned: chunks,
             ..self
@@ -449,7 +462,8 @@ impl TestRegion {
     /// This region with `spares` spare heaps after its heap slots, which threads without a heap
     /// of their own borrow, as the global allocator's region has.
     #[must_use]
-    pub fn with_spare_heaps(self, spares: usize) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_spare_heaps(self, spares: usize) -> Self {
         let slots = self.heaps.len() + spares;
         // SAFETY: as in `new`.
         unsafe {
@@ -463,13 +477,13 @@ impl TestRegion {
     }
 
     /// The record of what the region has committed, which can also refuse commits.
-    pub fn recorder(&self) -> &Recorder {
+    pub(crate) fn recorder(&self) -> &Recorder {
         &self.recorder
     }
 
     /// The region over this storage. Its chunks and their metadata are ordinary memory, and the
     /// region commits them in steps against a [`Recorder`], as it would on Linux.
-    pub fn region(&self) -> Region<'_> {
+    pub(crate) fn region(&self) -> Region<'_> {
         // SAFETY: the buffer is 4 MiB aligned and `chunks` chunks long, everything else was just
         // created empty, and the record outlives the region.
         let region = unsafe {
@@ -490,7 +504,6 @@ impl TestRegion {
                 purge: self.purge,
                 pinned: self.pinned,
                 backing: Backing::Recorded(&raw const *self.recorder),
-                steps: true,
                 prefault: false,
             })
         };
@@ -570,7 +583,7 @@ struct Live {
 /// region and for overlapping no other live block. Every block is filled with a stamp that is
 /// verified on free and realloc, which catches memory handed out twice.
 #[derive(Debug)]
-pub struct Harness<'r> {
+pub(crate) struct Harness<'r> {
     region: &'r Region<'r>,
     heaps: Vec<Heap<'r>>,
     live: Vec<Live>,
@@ -580,7 +593,7 @@ pub struct Harness<'r> {
 
 impl<'r> Harness<'r> {
     /// Claims `heaps` heaps of `region`.
-    pub fn new(region: &'r Region<'r>, heaps: usize) -> Self {
+    pub(crate) fn new(region: &'r Region<'r>, heaps: usize) -> Self {
         let heaps = (0..heaps)
             .map(|_| region.heap().expect("enough heap slots"))
             .collect();
@@ -593,23 +606,13 @@ impl<'r> Harness<'r> {
         }
     }
 
-    /// The number of live blocks.
-    pub const fn live(&self) -> usize {
-        self.live.len()
-    }
-
-    /// The heaps being driven.
-    pub fn heaps(&self) -> &[Heap<'r>] {
-        &self.heaps
-    }
-
     /// Allocates through heap number `heap` (wrapping) and returns whether it succeeded.
-    pub fn alloc(&mut self, heap: usize, size: usize, align: usize) -> bool {
+    pub(crate) fn alloc(&mut self, heap: usize, size: usize, align: usize) -> bool {
         self.alloc_with(heap, size, align, false)
     }
 
     /// As [`alloc`](Self::alloc), but asks for zeroed memory and checks that it is.
-    pub fn alloc_zeroed(&mut self, heap: usize, size: usize, align: usize) -> bool {
+    pub(crate) fn alloc_zeroed(&mut self, heap: usize, size: usize, align: usize) -> bool {
         self.alloc_with(heap, size, align, true)
     }
 
@@ -655,7 +658,7 @@ impl<'r> Harness<'r> {
 
     /// Frees a live block, chosen by `victim` (wrapping), through heap `heap`. Returns false if
     /// nothing is live.
-    pub fn free(&mut self, heap: usize, victim: usize) -> bool {
+    pub(crate) fn free(&mut self, heap: usize, victim: usize) -> bool {
         if self.live.is_empty() {
             return false;
         }
@@ -669,7 +672,7 @@ impl<'r> Harness<'r> {
     }
 
     /// As [`free`](Self::free), but without the layout, as C's `free` does.
-    pub fn free_unsized(&mut self, heap: usize, victim: usize) -> bool {
+    pub(crate) fn free_unsized(&mut self, heap: usize, victim: usize) -> bool {
         if self.live.is_empty() {
             return false;
         }
@@ -683,7 +686,7 @@ impl<'r> Harness<'r> {
 
     /// Reallocates a live block to `new_size` through heap `heap`. Returns false if nothing is
     /// live.
-    pub fn realloc(&mut self, heap: usize, victim: usize, new_size: usize) -> bool {
+    pub(crate) fn realloc(&mut self, heap: usize, victim: usize, new_size: usize) -> bool {
         if self.live.is_empty() {
             return false;
         }
@@ -725,7 +728,7 @@ impl<'r> Harness<'r> {
     /// Checks the structural invariants of every heap, that no block is held in two places at
     /// once or is held anywhere while it is live, and that the region's count of the chunks that
     /// may hold pages agrees with its bitmap.
-    pub fn validate(&self) {
+    pub(crate) fn validate(&self) {
         self.region.check_resident();
         let mut seen: std::collections::BTreeSet<usize> = self
             .live
@@ -754,7 +757,7 @@ impl<'r> Harness<'r> {
 
     /// Releases heap number `heap` (wrapping) and claims a slot again, which is the same one. The
     /// new handle inherits the slabs and hot lists that the old one left behind.
-    pub fn recycle(&mut self, heap: usize) {
+    pub(crate) fn recycle(&mut self, heap: usize) {
         let slot = heap % self.heaps.len();
         drop(self.heaps.remove(slot));
         self.heaps
@@ -762,13 +765,13 @@ impl<'r> Harness<'r> {
     }
 
     /// Flushes heap number `heap` (wrapping).
-    pub fn flush(&self, heap: usize) {
+    pub(crate) fn flush(&self, heap: usize) {
         self.heaps[heap % self.heaps.len()].flush();
     }
 
     /// Frees everything, flushes every heap and checks that the region is whole again, which proves
     /// that nothing leaked and that all free memory coalesced.
-    pub fn finish(mut self) {
+    pub(crate) fn finish(mut self) {
         self.validate();
         let mut round = 0;
         while self.free(round, 0) {
@@ -837,6 +840,7 @@ fn all_equal(bytes: &[u8], value: u8) -> bool {
 
 /// Picks a request size, weighted towards small blocks but reaching every size class, slab size
 /// and huge allocations.
+#[cfg(test)]
 const fn random_size(rng: &mut Rng) -> usize {
     match rng.below(10) {
         0..=5 => rng.between(1, 256),
@@ -848,7 +852,8 @@ const fn random_size(rng: &mut Rng) -> usize {
 
 /// Runs `steps` random operations from `seed` over three heaps of `region`, then checks the
 /// region is whole again.
-pub fn random_traffic(region: &Region<'_>, seed: u64, steps: usize) {
+#[cfg(test)]
+pub(crate) fn random_traffic(region: &Region<'_>, seed: u64, steps: usize) {
     let mut rng = Rng::new(seed);
     let mut harness = Harness::new(region, 3);
     for step in 0..steps {
@@ -887,12 +892,12 @@ pub fn random_traffic(region: &Region<'_>, seed: u64, steps: usize) {
     harness.finish();
 }
 
-/// Interprets `data` as a sequence of allocator operations and checks them with a [`Harness`].
+/// Interprets `data` as a sequence of allocator operations and checks them with a `Harness`.
 ///
 /// This is the body of the fuzz target. Every byte string is a valid program, so a fuzzer can
 /// mutate it freely. An operation cut short by the end of the input is dropped.
 ///
-/// The region commits its memory in steps against a [`Recorder`]. An operation whose byte has
+/// The region commits its memory in steps against a `Recorder`. An operation whose byte has
 /// its four high bits set first tells the record how many more bitmap words may be committed,
 /// from none to three, before it refuses, so that requests also fail for want of memory that
 /// the system will not give.

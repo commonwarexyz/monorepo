@@ -52,7 +52,7 @@ bcmalloc-allocator-api = [ "bcmalloc" ]
 # for `Region::metrics` and `Bcmalloc::metrics`. The fast paths pay one add
 # each on a cache line they already touch.
 bcmalloc-metrics = [ "bcmalloc" ]
-# Expose the reference models in `bcmalloc::testing` to the fuzz targets.
+# Expose the entry points of the reference models in `bcmalloc::testing` to the fuzz targets.
 fuzz = [ "bcmalloc" ]
 # Replace bcmalloc's atomics with loom's to model check its lock-free code.
 # This removes the global allocator front end.

@@ -1682,6 +1682,7 @@ dependencies = [
  "commonware-allocator",
  "commonware-allocator-bcmalloc-bench-data",
  "libc",
+ "serde_json",
  "snmalloc-rs",
  "tikv-jemallocator",
 ]

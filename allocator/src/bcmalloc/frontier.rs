@@ -75,12 +75,8 @@
 //! that nobody will give back, and the child takes it over. A child whose id is that of the
 //! holder cannot tell the turn from one of its own, and waits for it without end.
 
-use crate::bcmalloc::sync::{AtomicBool, AtomicU64, Ordering, yield_now};
+use crate::bcmalloc::sync::{AtomicBool, AtomicU64, Ordering, backoff};
 use core::ops::Range;
-
-/// How many times a thread that waits for its turn to commit only pauses before it yields to
-/// other threads on every further look. The holder is in the kernel for a few system calls.
-const TURN_SPINS: u32 = 16;
 
 /// The least bitmap words that an end grows by after its first step where memory that is
 /// committed and never touched costs nothing: 64 MiB of chunks, the size of the arenas in which
@@ -275,7 +271,7 @@ pub(crate) struct Frontier<'a> {
     marks: &'a [AtomicU64],
     /// How many bitmap words there are, and into how many parts they are split.
     words: usize,
-    parts: usize,
+    pub(crate) parts: usize,
     backing: Backing,
 }
 
@@ -322,7 +318,7 @@ impl<'a> Frontier<'a> {
     }
 
     /// Whether memory has to be committed before it is used.
-    const fn is_stepped(&self) -> bool {
+    pub(crate) const fn is_stepped(&self) -> bool {
         !matches!(self.backing, Backing::Ready)
     }
 
@@ -412,13 +408,8 @@ impl<'a> Frontier<'a> {
             {
                 break;
             }
-            // Loom has to see a yield on every round to explore the thread that is waited for.
-            if cfg!(feature = "loom") || spins == TURN_SPINS {
-                yield_now();
-            } else {
-                spins += 1;
-                core::hint::spin_loop();
-            }
+            // The holder is in the kernel for a few system calls.
+            backoff(&mut spins);
             if committed() {
                 return true;
             }
