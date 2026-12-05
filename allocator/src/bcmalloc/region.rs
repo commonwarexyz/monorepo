@@ -337,20 +337,13 @@ impl Forks {
     }
 
     /// Has `region` join the regions that forks pause and calls `publish`, which makes the
-    /// region known to other threads if no other region took its place, and tells which.
-    /// Returns what `publish` returned. A region that was not published has left the list
-    /// again.
+    /// region known to other threads.
     ///
     /// # Safety
     ///
-    /// `region` must be a region that no other thread knows of. It must stay alive until this
-    /// returns, and for as long as `self` is used if `publish` returns true, and `self` must
-    /// stay alive for as long as the region is used.
-    pub(crate) unsafe fn publish(
-        &self,
-        region: *mut Region<'static>,
-        publish: impl FnOnce() -> bool,
-    ) -> bool {
+    /// `region` must be a region that no other thread knows of. It must stay alive for as long as
+    /// `self` is used, and `self` must stay alive for as long as the region is used.
+    pub(crate) unsafe fn publish(&self, region: *mut Region<'static>, publish: impl FnOnce()) {
         // SAFETY: the caller keeps the region alive.
         let new = unsafe { &*region };
         new.forking
@@ -361,12 +354,8 @@ impl Forks {
             let first = self.first.load(Ordering::Acquire);
             new.next_at_fork.store(first, Ordering::Relaxed);
             self.first.store(region, Ordering::Release);
-            let published = publish();
-            if !published {
-                self.first.store(first, Ordering::Release);
-            }
-            published
-        })
+            publish();
+        });
     }
 
     /// Begins a fork: waits for the fork that is under way and for the purge passes that are
@@ -393,8 +382,8 @@ impl Forks {
     /// The published region whose managed memory holds `ptr`, if any.
     #[cfg(not(feature = "loom"))]
     pub(crate) fn containing(&self, ptr: *const u8) -> Option<&Region<'static>> {
-        // The first region is read under `links`, as a fork reads it: a region that was not
-        // published has left the list by the time `links` is given back.
+        // The first region is read under `links`, as a fork reads it: a region in the list has
+        // been published by the time `links` is given back.
         let mut next = self.linking(|| self.first.load(Ordering::Acquire));
         // SAFETY: a published region stays in the list and alive for as long as `self` is used.
         while let Some(region) = unsafe { next.as_ref() } {
@@ -924,11 +913,12 @@ impl<'a> Region<'a> {
     /// If another thread has taken the heap meanwhile, the mail is that thread's to read. Mail
     /// that arrives during the read is found when this caller lets go, and read in turn.
     ///
-    /// A spare heap that is read this way sends nothing on in runs. A message that finds the
-    /// spare's bin full goes home to its owner on its own. If nobody holds the owner either, the
-    /// owner is read from inside this call and takes back a block of its own, which sends nothing.
-    /// The calls nest deeper only while other threads post to the heaps being read, so they nest
-    /// as deep as other threads post at the same moment, whatever the number of spare heaps.
+    /// A heap that is read this way sends nothing on in runs. A message that it does not keep goes
+    /// home to its owner on its own. If nobody holds the owner either, the owner is read from
+    /// inside this call, one level deeper, and a message that it does not keep can take the read
+    /// deeper again. Messages wait unread on a heap that nobody holds only between a post, or a
+    /// holder letting go, and the read that follows, so the calls rarely nest more than a few
+    /// deep. Every level holds a different heap, so the number of heaps bounds the depth.
     #[cold]
     pub(crate) fn rescue(&self, heap: &HeapData) {
         #[cfg(all(test, not(feature = "loom")))]
@@ -3501,8 +3491,7 @@ mod loom_tests {
                     unsafe {
                         forks.publish(ptr::from_ref(region).cast_mut(), || {
                             published.store(true, Ordering::Release);
-                            true
-                        })
+                        });
                     }
                 })
             };
@@ -3519,7 +3508,7 @@ mod loom_tests {
                 "the fork holds the purge lock of a region it did not find, or a pass does"
             );
             forks.after();
-            assert!(publisher.join().unwrap());
+            publisher.join().unwrap();
             purger.join().unwrap();
             assert!(!region.purging_is_held());
         });
