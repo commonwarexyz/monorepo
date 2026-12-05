@@ -6,10 +6,10 @@
 //! so a block that was just freed is the next one handed out while it is still in the cache.
 //!
 //! ```text
-//!   size class   bin (a stack of pointers)        active slabs (have room)       full slabs
-//!   +-------+    +-----+-----+-----+-----+        +------+    +------+           +------+
-//!   | 16 B  |--> | ptr | ptr | ptr |     |        | slab |--->| slab |           | slab |
-//!   +-------+    +-----+-----+-----+-----+        +------+    +------+           +------+
+//!   size class   bin (a stack of pointers)        active slabs (have room)
+//!   +-------+    +-----+-----+-----+-----+        +------+    +------+
+//!   | 16 B  |--> | ptr | ptr | ptr |     |        | slab |--->| slab |
+//!   +-------+    +-----+-----+-----+-----+        +------+    +------+
 //!   | 32 B  |     ^ pop and push here               ^ refills take blocks here
 //!   +-------+
 //!   | ...   |
@@ -26,8 +26,9 @@
 //! 1. Pop the bin of the class. This is the whole fast path.
 //! 2. If it is empty, read the inbox, where other heaps send blocks of this heap's slabs.
 //! 3. Otherwise refill the bin to half its capacity from the front active slab, taking returned
-//!    blocks first and then fresh ones from the slab's frontier. A slab that runs out moves to the
-//!    full list, and a class with no active slab takes a fresh one from the chunk allocator.
+//!    blocks first and then fresh ones from the slab's frontier. A slab that runs out leaves the
+//!    active list until a block comes back, and a class with no active slab takes a fresh one from
+//!    the chunk allocator.
 //!
 //! # Freeing
 //!
@@ -294,11 +295,11 @@ impl Kept {
     };
 }
 
-/// The slab lists of a size class. The active list is tracked from both ends.
+/// The active slab list of a size class, tracked from both ends, and the rest of what the heap
+/// keeps per class. A slab with no free block is on no list.
 struct Lists {
     active: Cell<*const Slab>,
     active_last: Cell<*const Slab>,
-    full: Cell<*const Slab>,
     /// How many of the class's slabs that the heap holds have been filled once.
     filled: Cell<u32>,
     /// The batches that overflows of the class's bin spilled, newest first.
@@ -383,9 +384,15 @@ pub(crate) enum Claim {
 ///
 /// Everything but the inbox, which holds the claim, belongs to whichever thread has claimed the
 /// slot. An all-zero value is a valid, unclaimed, empty heap.
+///
+/// `private` comes first, so the fields that the fast paths read sit at the smallest offsets
+/// from the heap pointer, whatever the sizes of the two parts. Left to choose, the compiler may
+/// put `shared` first, which moves every one of them a cache line further. Each part starts a
+/// line of its own in either order.
+#[repr(C)]
 pub(crate) struct HeapData {
-    shared: Shared,
     private: Private,
+    shared: Shared,
 }
 
 impl fmt::Debug for HeapData {
@@ -457,7 +464,6 @@ impl HeapData {
                     Lists {
                         active: Cell::new(ptr::null()),
                         active_last: Cell::new(ptr::null()),
-                        full: Cell::new(ptr::null()),
                         filled: Cell::new(0),
                         spill: Cell::new(ptr::null_mut()),
                         unspilled: Cell::new(false),
@@ -777,15 +783,6 @@ impl HeapData {
 
     const fn lists(&self, class: Class) -> &Lists {
         &self.private.classes[class.index()]
-    }
-
-    const fn head(&self, class: Class, list: List) -> &Cell<*const Slab> {
-        let lists = self.lists(class);
-        match list {
-            List::Active => &lists.active,
-            List::Full => &lists.full,
-            List::None => unreachable!(),
-        }
     }
 
     /// The region this slot is claimed from.
@@ -1140,17 +1137,21 @@ impl HeapData {
         let owned = unsafe { slab.owned() };
         // SAFETY: the chunks are a slab-sized, slab-aligned run that is ours alone.
         unsafe { owned.init(class, region.chunk_ptr(first), zeroed) };
-        self.push_front(owned, List::Active);
+        // The validator finds this heap's slabs by this record of the maker, apart from the map.
+        #[cfg(any(test, feature = "fuzz"))]
+        owned.set_maker(Some(self.id()));
+        self.push_front(owned);
         if chunks == 1 && home.contains(&(first / 64)) {
             self.private.cursor.set(first / 64);
         }
         true
     }
 
-    /// Moves a slab that blocks were just taken from to the full list if it has none left.
+    /// Takes a slab that blocks were just taken from off the active list if it has none left.
     fn after_take(&self, slab: Owned<'_>, class: Class) {
         if slab.is_exhausted() {
-            self.move_to(slab, List::Full);
+            self.unlink(slab);
+            slab.set_list(List::Full);
             if slab.mark_filled() {
                 self.private
                     .held
@@ -1687,7 +1688,7 @@ impl HeapData {
     fn settle(&self, region: &Region<'_>, slab: Owned<'_>) {
         if slab.list() == List::Full {
             // It has free blocks again, so it belongs where refills look.
-            self.move_to(slab, List::Active);
+            self.push_back(slab);
         }
         if slab.used() == 0 {
             self.retire(region, slab);
@@ -2287,6 +2288,10 @@ impl HeapData {
             let filled = &self.lists(slab.class()).filled;
             filled.set(filled.get().saturating_sub(1));
         }
+        // A slab names its maker only while the maker owns it, which lets the validator of any
+        // heap read the record before it reads the rest of the descriptor.
+        #[cfg(any(test, feature = "fuzz"))]
+        slab.set_maker(None);
         region.free_chunks(first, chunks);
         region.purge_if_due();
         // Prefer the lowest free word of the home part next time, so slabs stay packed towards the
@@ -2312,9 +2317,9 @@ impl HeapData {
         for index in 0..CLASSES {
             let class = Class::from_index(index);
             // Only the first active slab of a class can be empty. A slab that empties is
-            // released unless it is the only active one, a slab that comes back from the full
-            // list joins the back, and a fresh slab is added only when no active slab is left.
-            // A slab on the full list has no free block.
+            // released unless it is the only active one, a slab that had run out joins the back
+            // when a block comes back, and a fresh slab is added only when no active slab is
+            // left. A slab on no list has no free block.
             // SAFETY: slabs on our active list are ours.
             if let Some(slab) = unsafe { self.lists(class).active.get().as_ref() } {
                 // SAFETY: as above.
@@ -2384,23 +2389,9 @@ impl HeapData {
         }
     }
 
-    /// Moves a slab to the full list, or to the back of the active list.
-    ///
-    /// A slab that becomes active again usually has a single free block. Refills keep using the
-    /// slab at the front until it runs dry, and by the time the returning slab gets its turn it has
-    /// collected many more blocks. At the front it would be drained and parked again after nearly
-    /// every free. It would also stand ahead of an empty slab that was kept, which
-    /// [`flush`](Self::flush) only looks for at the front.
-    fn move_to(&self, slab: Owned<'_>, list: List) {
-        self.unlink(slab);
-        match list {
-            List::Active => self.push_back(slab),
-            List::Full | List::None => self.push_front(slab, list),
-        }
-    }
-
-    fn push_front(&self, slab: Owned<'_>, list: List) {
-        let head = self.head(slab.class(), list);
+    fn push_front(&self, slab: Owned<'_>) {
+        let lists = self.lists(slab.class());
+        let head = &lists.active;
         let old = head.get();
         slab.set_prev(ptr::null());
         slab.set_next(old);
@@ -2410,18 +2401,25 @@ impl HeapData {
             unsafe { old.owned() }.set_prev(slab.slab());
         }
         head.set(slab.slab());
-        if list == List::Active && old.is_null() {
-            self.lists(slab.class()).active_last.set(slab.slab());
+        if old.is_null() {
+            lists.active_last.set(slab.slab());
         }
-        slab.set_list(list);
+        slab.set_list(List::Active);
     }
 
+    /// Puts a slab that is on no list at the back of the active list.
+    ///
+    /// A slab that becomes active again usually has a single free block. Refills keep using the
+    /// slab at the front until it runs dry, and by the time the returning slab gets its turn it has
+    /// collected many more blocks. At the front it would be drained and parked again after nearly
+    /// every free. It would also stand ahead of an empty slab that was kept, which
+    /// [`flush`](Self::flush) only looks for at the front.
     fn push_back(&self, slab: Owned<'_>) {
         let lists = self.lists(slab.class());
         let last = lists.active_last.get();
         // SAFETY: slabs on our lists are ours.
         let Some(last) = (unsafe { last.as_ref() }) else {
-            return self.push_front(slab, List::Active);
+            return self.push_front(slab);
         };
         slab.set_prev(ptr::from_ref(last));
         slab.set_next(ptr::null());
@@ -2432,23 +2430,25 @@ impl HeapData {
     }
 
     fn unlink(&self, slab: Owned<'_>) {
-        let list = slab.list();
-        if list == List::None {
+        // Only an active slab is linked.
+        if slab.list() != List::Active {
+            slab.set_list(List::None);
             return;
         }
+        let lists = self.lists(slab.class());
         let (prev, next) = (slab.prev(), slab.next());
         // SAFETY: neighbours on our lists are ours.
         match unsafe { prev.as_ref() } {
             // SAFETY: as above.
             Some(prev) => unsafe { prev.owned() }.set_next(next),
-            None => self.head(slab.class(), list).set(next),
+            None => lists.active.set(next),
         }
         // SAFETY: as above.
         if let Some(next) = unsafe { next.as_ref() } {
             // SAFETY: as above.
             unsafe { next.owned() }.set_prev(prev);
-        } else if list == List::Active {
-            self.lists(slab.class()).active_last.set(prev);
+        } else {
+            lists.active_last.set(prev);
         }
         slab.set_prev(ptr::null());
         slab.set_next(ptr::null());
@@ -2458,10 +2458,15 @@ impl HeapData {
     /// Checks every structural invariant of this heap and panics on a violation. Every block it
     /// finds outside a slab goes into `seen`, which must not hold it already.
     ///
-    /// It walks all lists, bins, outboxes and the inbox, so it is for tests. Each slab's counter
-    /// must match its free list, each slab must be on the list its occupancy calls for, an empty
-    /// slab must be the first active one of its class, every block in a bin must be of the bin's class and may belong to another heap only if the class
-    /// allows that, and every block in an outbox or in the inbox must belong to the heap it is for.
+    /// It walks the active lists, the chunks in use, bins, outboxes and the inbox, so it is for
+    /// tests. Each slab's counter must match its free list, a slab with free blocks must be active
+    /// and an exhausted one on no list, an empty slab must be the first active one of its class,
+    /// every block in a bin must be of the bin's class and may belong to another heap only if the
+    /// class allows that, and every block in an outbox or in the inbox must belong to the heap it
+    /// is for.
+    /// An active slab must name this heap as its maker, and each chunk of a slab this heap made
+    /// must have this heap's entry for the slab's class. The slabs it finds that were filled once
+    /// must be as many, per class, as the heap counts, and take up the chunks it counts as held.
     ///
     /// # Safety
     ///
@@ -2506,50 +2511,108 @@ impl HeapData {
             }
             entry
         };
+        // The descriptor of a slab's first chunk records the heap that made it, apart from the
+        // chunk map. Only the holder of that heap's claim sets the record, after it takes the
+        // chunks, and clears it, before it gives them back. So the chunks in use whose record
+        // names this heap start exactly the slabs it holds, whatever other heaps do with their
+        // chunks meanwhile, and of any other descriptor only the record is read. An exhausted
+        // slab is on no list, so only this scan finds it.
+        let mut filled = [0_u32; CLASSES];
+        let mut held = 0;
+        for first in region.chunks_in_use() {
+            let slab = region.slab(first);
+            if slab.maker() != Some(id) {
+                continue;
+            }
+            // SAFETY: this heap made the slab and has not released it, so it owns it.
+            let owned = unsafe { slab.owned() };
+            let class = owned.class();
+            for chunk in first..first + class.slab_chunks() {
+                let entry = region.entry(chunk);
+                assert_eq!(
+                    entry.owner(),
+                    id,
+                    "the chunk map disagrees with the heap that made a slab"
+                );
+                assert_eq!(
+                    entry,
+                    Entry::new(id, class),
+                    "the chunk map disagrees with a slab"
+                );
+            }
+            let list = owned.list();
+            assert_ne!(list, List::None, "slab is on the wrong list");
+            assert_eq!(
+                owned.is_exhausted(),
+                list == List::Full,
+                "a slab with free blocks must be active and an exhausted one full"
+            );
+            assert_eq!(
+                owned.start(),
+                region.chunk_ptr(first),
+                "a slab is not at its start"
+            );
+            // The walk of the active list below checks an active slab.
+            if list == List::Active {
+                continue;
+            }
+            assert!(
+                owned.prev().is_null() && owned.next().is_null(),
+                "an exhausted slab is linked"
+            );
+            assert!(owned.was_filled(), "an exhausted slab was never filled");
+            assert_ne!(owned.used(), 0, "an empty slab is on no list");
+            owned.check();
+            filled[class.index()] += 1;
+            held += class.slab_chunks();
+        }
         let mut spilled = 0;
         let mut grown = 0;
         for index in 0..CLASSES {
             let class = Class::from_index(index);
             let lists = &self.private.classes[index];
-            for (list, head) in [
-                (List::Active, lists.active.get()),
-                (List::Full, lists.full.get()),
-            ] {
-                let mut prev: *const Slab = ptr::null();
-                let mut current = head;
-                // SAFETY: slabs on our lists are ours.
-                while let Some(slab) = unsafe { current.as_ref() } {
-                    // SAFETY: as above.
-                    let owned = unsafe { slab.owned() };
-                    assert_eq!(owned.list(), list, "slab is on the wrong list");
-                    assert_eq!(owned.class(), class, "slab is on the wrong class");
-                    assert!(ptr::eq(owned.prev(), prev), "broken back link");
-                    let entry = self.entry_of(owned.start());
-                    assert_eq!(
-                        entry,
-                        Entry::new(id, class),
-                        "the chunk map disagrees with a slab"
-                    );
-                    assert_eq!(
-                        owned.is_exhausted(),
-                        list == List::Full,
-                        "a slab with free blocks must be active and an exhausted one full"
-                    );
-                    assert!(
-                        owned.used() != 0 || (list == List::Active && prev.is_null()),
-                        "an empty slab is kept behind another active slab"
-                    );
-                    owned.check();
-                    prev = current;
-                    current = owned.next();
+            let mut prev: *const Slab = ptr::null();
+            let mut current = lists.active.get();
+            // SAFETY: slabs on our lists are ours.
+            while let Some(slab) = unsafe { current.as_ref() } {
+                // SAFETY: as above.
+                let owned = unsafe { slab.owned() };
+                assert_eq!(owned.list(), List::Active, "slab is on the wrong list");
+                assert_eq!(owned.class(), class, "slab is on the wrong class");
+                assert!(ptr::eq(owned.prev(), prev), "broken back link");
+                let entry = self.entry_of(owned.start());
+                assert_eq!(
+                    entry,
+                    Entry::new(id, class),
+                    "the chunk map disagrees with a slab"
+                );
+                assert_eq!(
+                    slab.maker(),
+                    Some(id),
+                    "an active slab does not name this heap as its maker"
+                );
+                assert!(!owned.is_exhausted(), "an exhausted slab is active");
+                assert!(
+                    owned.used() != 0 || prev.is_null(),
+                    "an empty slab is kept behind another active slab"
+                );
+                owned.check();
+                if owned.was_filled() {
+                    filled[index] += 1;
+                    held += class.slab_chunks();
                 }
-                if list == List::Active {
-                    assert!(
-                        ptr::eq(lists.active_last.get(), prev),
-                        "wrong last active slab"
-                    );
-                }
+                prev = current;
+                current = owned.next();
             }
+            assert!(
+                ptr::eq(lists.active_last.get(), prev),
+                "wrong last active slab"
+            );
+            assert_eq!(
+                filled[index],
+                lists.filled.get(),
+                "the filled slabs of a class disagree with the count"
+            );
             let bin = &self.private.bins[index];
             assert!(
                 self.bin_len(class) <= usize::from(bin.capacity.get()),
@@ -2606,6 +2669,11 @@ impl HeapData {
             grown,
             self.private.grown.get(),
             "the growth budget disagrees"
+        );
+        assert_eq!(
+            held,
+            self.private.held.get(),
+            "the chunks of filled slabs disagree with the count"
         );
         for outbox in &self.private.outboxes {
             let message = outbox.message.get();
@@ -2989,7 +3057,7 @@ mod tests {
     }
 
     #[test]
-    fn a_slab_that_comes_back_from_the_full_list_stays_behind_an_empty_one() {
+    fn a_slab_that_gets_a_block_back_stays_behind_an_empty_one() {
         let test = TestRegion::new(64, 1);
         let region = test.region();
         // Blocks of 8 KiB are 8 to a slab of one chunk.

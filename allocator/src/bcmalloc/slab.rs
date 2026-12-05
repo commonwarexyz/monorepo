@@ -1,9 +1,11 @@
 //! A slab, which is a run of chunks carved into equal blocks of one size class.
 //!
 //! Every slab has a descriptor, kept outside the slab so that user memory is never metadata. Only
-//! the heap that owns the slab reads or writes it. Other threads that free a block of the slab send
-//! the block to the owning heap instead, as the [heap module](crate::bcmalloc::heap) explains, so the
-//! descriptor needs no atomic operations at all.
+//! the heap that owns the slab reads or writes what the allocator keeps in it. Other threads that
+//! free a block of the slab send the block to the owning heap instead, as the
+//! [heap module](crate::bcmalloc::heap) explains, so the allocator needs no atomic operations on
+//! it. Test and fuzz builds add a record of the heap that made the slab, which the validator of
+//! any heap reads, and that record is atomic.
 //!
 //! ```text
 //!   slab memory, one size class (64-byte blocks here)
@@ -49,15 +51,15 @@ const MAX_BLOCKS: usize = 4096;
 /// The words of a slab's free bitmap.
 const BITMAP_WORDS: usize = MAX_BLOCKS / 64;
 
-/// Which of the owner's slab lists a slab is on.
+/// Where a slab stands with its owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum List {
-    /// On neither list. This is an unused descriptor or a slab in the middle of a move.
+    /// Neither of the others. This is an unused descriptor or a slab in the middle of a move.
     None = 0,
-    /// Has free blocks, and refills draw from here.
+    /// On the active list. It has free blocks, and refills draw from here.
     Active = 1,
-    /// Every block is in use.
+    /// Every block is in use. The slab is on no list until a block comes back.
     Full = 2,
 }
 
@@ -82,6 +84,11 @@ pub(crate) struct Slab {
     list: Cell<List>,
     /// Whether every block has been handed out once since the slab was set up.
     filled: Cell<bool>,
+    /// One more than the id of the heap whose slab starts here, or 0 if no slab of a heap starts
+    /// here. Any thread may read it, so it is atomic. It is core's atomic and not one of `sync`,
+    /// so that it adds no steps to the loom models.
+    #[cfg(any(test, feature = "fuzz"))]
+    maker: core::sync::atomic::AtomicU32,
     bits: [Cell<u64>; BITMAP_WORDS],
 }
 
@@ -93,7 +100,8 @@ impl core::fmt::Debug for Slab {
 }
 
 // SAFETY: a descriptor is reachable for reading or writing only through [`Owned`], whose
-// constructor is unsafe and requires that the caller owns the slab.
+// constructor is unsafe and requires that the caller owns the slab. The maker that tests record
+// is atomic.
 unsafe impl Sync for Slab {}
 
 impl Slab {
@@ -112,6 +120,7 @@ impl Slab {
             class: Cell::new(0),
             list: Cell::new(List::None),
             filled: Cell::new(false),
+            maker: core::sync::atomic::AtomicU32::new(0),
             bits: [const { Cell::new(0) }; BITMAP_WORDS],
         }
     }
@@ -124,6 +133,16 @@ impl Slab {
     /// owns this slab, or it is initialising a descriptor whose chunks it has just claimed.
     pub(crate) const unsafe fn owned(&self) -> Owned<'_> {
         Owned(self)
+    }
+
+    /// The heap whose slab starts here, as it recorded apart from the chunk map, or None if no
+    /// slab of a heap starts here. Only the thread that holds that heap's claim sets and clears
+    /// it, so a thread holding the claim of the heap it names owns the slab.
+    #[cfg(any(test, feature = "fuzz"))]
+    pub(crate) fn maker(&self) -> Option<u32> {
+        self.maker
+            .load(core::sync::atomic::Ordering::Relaxed)
+            .checked_sub(1)
     }
 }
 
@@ -199,14 +218,23 @@ impl<'a> Owned<'a> {
         self.0.filled.get()
     }
 
-    /// The list this slab is on.
+    /// Where this slab stands with its owner.
     pub(crate) const fn list(self) -> List {
         self.0.list.get()
     }
 
-    /// Records which list this slab is on.
+    /// Records where this slab stands with its owner.
     pub(crate) fn set_list(self, list: List) {
         self.0.list.set(list);
+    }
+
+    /// Records the heap that made this slab, or None when its chunks go back.
+    #[cfg(any(test, feature = "fuzz"))]
+    pub(crate) fn set_maker(self, maker: Option<u32>) {
+        self.0.maker.store(
+            maker.map_or(0, |id| id + 1),
+            core::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     /// The next slab on this slab's list.
