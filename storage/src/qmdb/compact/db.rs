@@ -414,10 +414,6 @@ where
     ///
     /// [`Self::apply_batch`] runs the same validation but consumes the database when it
     /// fails; callers that want to reject a bad batch and keep the handle can check first.
-    ///
-    /// The check assumes `batch` was merkleized against this database, and that the database has
-    /// not been reopened at an earlier commit since. Otherwise a passing check does not mean
-    /// [`Self::apply_batch`] will succeed.
     pub fn validate_batch(
         &self,
         batch: &MerkleizedBatch<F, H::Digest, O, S>,
@@ -754,15 +750,6 @@ where
         self
     }
 
-    /// The database boundary for this batch chain.
-    ///
-    /// A batch created from the database uses its base. A child inherits its parent's `db`.
-    fn db(&self) -> Commitment<F, H::Digest> {
-        self.parent
-            .as_ref()
-            .map_or(self.base, |parent| parent.bounds.db)
-    }
-
     /// Resolve pending mutations into operations, merkleize, and return the batch.
     ///
     /// The commit records the batch's inactivity floor (see [`Self::with_inactivity_floor`]) so
@@ -789,19 +776,15 @@ where
     {
         let metadata = self.metadata.take();
         let inactivity_floor = self.inactivity_floor;
-        let live_ancestors: Vec<_> =
-            chain::parent_and_ancestors(self.parent.as_ref(), |parent| parent.ancestors())
-                .collect();
-        let boundary = chain::effective_boundary(
-            self.db(),
-            live_ancestors.last().map(|oldest| oldest.bounds.base),
-        );
-
-        let ancestors: Vec<_> = live_ancestors
-            .iter()
-            .map(|batch| batch.commitment())
-            .collect();
-        let db = chain::merkleizable(db, db.commitment(), boundary, ancestors.iter().copied())?;
+        let boundary = db.commitment();
+        let (db, unapplied) = chain::merkleizable(
+            db,
+            boundary,
+            self.base,
+            self.parent.as_ref().map(|parent| (parent, &parent.bounds)),
+            |parent| parent.ancestors(),
+        )?;
+        let ancestors: Vec<_> = unapplied.iter().map(|batch| batch.commitment()).collect();
 
         let mutations = self.mutations.into_iter().map(O::mutation);
         let mut ops = Vec::with_capacity(mutations.len() + 1);
@@ -828,7 +811,7 @@ where
         .await?;
 
         // Hold ancestor batches until their operations and nodes have been captured.
-        drop(live_ancestors);
+        drop(unapplied);
 
         Ok(Arc::new(MerkleizedBatch {
             merkle_batch: merkle,
@@ -3154,6 +3137,8 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
 
+            // The next batch records the applied ancestor's commitment as its database boundary,
+            // whether or not the ancestor is still held.
             let db = db.apply_batch(Arc::clone(&grandparent)).await.unwrap();
             let applied = parent
                 .new_batch::<Sha256>()
@@ -3161,6 +3146,7 @@ pub(crate) mod tests {
                 .merkleize(&db)
                 .await
                 .unwrap();
+            assert_eq!(applied.bounds().db, db.commitment());
             assert_eq!(pending.root(), applied.root());
 
             drop(grandparent);
