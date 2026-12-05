@@ -407,6 +407,23 @@ impl<'a> Chunks<'a> {
         self.shape.len - allocated
     }
 
+    /// The chunks in use, lowest first. This walks the whole bitmap, which only tests afford.
+    #[cfg(any(test, feature = "fuzz"))]
+    pub(crate) fn in_use(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..Self::words_for(self.shape.len))
+            .filter(|&w| self.frontier.extent_at(w).covers(w))
+            .flat_map(move |w| {
+                let mut used = self.used(w).load(Ordering::Relaxed);
+                core::iter::from_fn(move || {
+                    (used != 0).then(|| {
+                        let bit = used.trailing_zeros() as usize;
+                        used &= used - 1;
+                        w * WORD + bit
+                    })
+                })
+            })
+    }
+
     /// The number of chunks that are in use or were freed since their pages were last given
     /// back. This walks the whole bitmap, which only tests afford.
     #[cfg(any(test, feature = "fuzz"))]

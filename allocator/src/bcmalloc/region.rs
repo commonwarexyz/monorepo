@@ -1447,6 +1447,12 @@ impl<'a> Region<'a> {
         );
     }
 
+    /// The chunks in use, lowest first. This walks the whole bitmap, which only tests afford.
+    #[cfg(any(test, feature = "fuzz"))]
+    pub(crate) fn chunks_in_use(&self) -> impl Iterator<Item = usize> + '_ {
+        self.chunks.in_use()
+    }
+
     /// Panics in tests if chunk `index`, whose descriptor or map entry is about to be used, was
     /// never committed.
     #[inline(always)]
@@ -1464,12 +1470,12 @@ impl<'a> Region<'a> {
         let _ = index;
     }
 
-    /// The descriptor stored for the slab whose first chunk is chunk `first`, which the caller
-    /// holds.
+    /// The descriptor stored for the slab whose first chunk is chunk `first`, which is or was in
+    /// use.
     pub(crate) fn slab(&self, first: usize) -> &Slab {
         self.check(first);
         // SAFETY: the table has a descriptor for every chunk, and the descriptors of chunks that
-        // are held are committed.
+        // were ever in use are committed, since what is committed stays so.
         unsafe { &*self.slabs.add(first) }
     }
 
