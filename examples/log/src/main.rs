@@ -168,6 +168,7 @@ fn main() {
     let p2p_cfg = discovery::Config::local(
         Cups::<_, ChaCha20Poly1305>::new(
             Sake {
+                name: signer.public_key(),
                 signer: signer.clone(),
                 kem: sake::X25519,
                 synchrony_bound: Duration::from_secs(5),

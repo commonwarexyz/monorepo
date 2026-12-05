@@ -10,7 +10,7 @@ use commonware_cryptography::{
 };
 use commonware_formatting::hex;
 use commonware_runtime::{Clock, Sink, Stream};
-use commonware_utils::{DurationExt, SystemTimeExt, vec::NonEmptyVec};
+use commonware_utils::{Array, DurationExt, SystemTimeExt, vec::NonEmptyVec};
 use rand_core::CryptoRng;
 use std::{future::Future, time::Duration};
 use thiserror::Error;
@@ -40,14 +40,51 @@ impl From<HandshakeError> for Error {
     }
 }
 
+/// How to run SAKE with one peer.
+///
+/// A peer's name is only a label. The peer is authenticated under the key its suite carries,
+/// which the caller takes from its own configuration and never from the connection:
+///
+/// ```text
+///   name (label)    suite
+///   -------------   -----------------------------
+///   N               key K, version V1
+///
+///   dialer:    expects the listener to hold K
+///   listener:  reads the name N the dialer claims, then expects the dialer to hold K
+/// ```
+///
+/// The handshake commits both keys and neither name. A key must therefore be registered for one
+/// name only, in every suite a peer accepts. Nothing checks this. If two names share a key, a
+/// connection to its holder can be filed under either name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Suite<P> {
+    /// Key the peer must hold.
+    pub key: P,
+
+    /// SAKE version to run with the peer, or `None` for the configured
+    /// [version](Sake::version).
+    pub version: Option<Version>,
+}
+
+impl<P> Suite<P> {
+    /// Returns the suite of a peer whose name is its own key, at the configured version.
+    pub const fn self_named(key: P) -> Self {
+        Self { key, version: None }
+    }
+}
+
 /// Implements [crate::Handshake] with SAKE.
 ///
 /// `K` is the key encapsulation mechanism and defaults to [X25519]. Both peers must use the same
 /// one.
 ///
-/// Its [Suite](crate::Handshake::Suite) is the SAKE version to run with one peer, or `None` for
-/// the configured [version](Self::version). A listener that accepts several versions from a peer
-/// runs the first one the dialer's first message verifies under.
+/// `N` names a peer and defaults to the signer's public key. A name is sent in the clear as the
+/// first frame and is never used to verify anything. Each peer is authenticated under the key
+/// of its [Suite], so a peer can keep its name while its key changes.
+///
+/// A listener that accepts several suites from a peer runs the first one the dialer's first
+/// message verifies under.
 ///
 /// # Examples
 ///
@@ -56,8 +93,10 @@ impl From<HandshakeError> for Error {
 /// use commonware_stream::sake::{self, Sake};
 /// use std::time::Duration;
 ///
+/// let signer = PrivateKey::from_seed(0);
 /// let handshake = Sake {
-///     signer: PrivateKey::from_seed(0),
+///     name: signer.public_key(),
+///     signer,
 ///     kem: sake::X25519,
 ///     synchrony_bound: Duration::from_secs(5),
 ///     max_handshake_age: Duration::from_secs(10),
@@ -65,7 +104,10 @@ impl From<HandshakeError> for Error {
 /// };
 /// ```
 #[derive(Clone)]
-pub struct Sake<S, K = X25519> {
+pub struct Sake<S: Signer, K = X25519, N = <S as Signer>::PublicKey> {
+    /// Name the local peer claims. Other peers must register the signer's public key for it.
+    pub name: N,
+
     /// Signer used to authenticate the local peer.
     pub signer: S,
 
@@ -83,13 +125,14 @@ pub struct Sake<S, K = X25519> {
     pub version: Version,
 }
 
-impl<S, K: Kem> Sake<S, K> {
-    /// Returns the SAKE context for a handshake with `peer` in `namespace` at `version`.
+impl<S: Signer, K: Kem, N> Sake<S, K, N> {
+    /// Returns the SAKE context for a handshake with the holder of `key` in `namespace` at
+    /// `version`.
     fn context<P>(
         self,
         clock: &impl Clock,
         namespace: &[u8],
-        peer: P,
+        key: P,
         version: Version,
     ) -> Context<S, P, K> {
         // Accept peer timestamps from `max_handshake_age` before now up to, but excluding,
@@ -102,9 +145,23 @@ impl<S, K: Kem> Sake<S, K> {
             current_time,
             ok_timestamps,
             self.signer,
-            peer,
+            key,
             version,
         )
+    }
+
+    /// Splits off the local name, which only the cleartext prelude needs. Moving it out keeps the
+    /// name out of the dial future and the future small.
+    fn unnamed(self) -> (N, Sake<S, K, ()>) {
+        let handshake = Sake {
+            name: (),
+            signer: self.signer,
+            kem: self.kem,
+            synchrony_bound: self.synchrony_bound,
+            max_handshake_age: self.max_handshake_age,
+            version: self.version,
+        };
+        (self.name, handshake)
     }
 }
 
@@ -135,20 +192,20 @@ where
     Ok(M::decode(frame)?)
 }
 
-impl<S: Signer, K: Kem> crate::Handshake for Sake<S, K> {
-    type PublicKey = S::PublicKey;
-    type Suite = Option<Version>;
+impl<S: Signer, K: Kem, N: Array> crate::Handshake for Sake<S, K, N> {
+    type PublicKey = N;
+    type Suite = Suite<S::PublicKey>;
     type Error = Error;
 
     fn public_key(&self) -> Self::PublicKey {
-        self.signer.public_key()
+        self.name.clone()
     }
 
     async fn dial<E, I, O>(
         self,
         context: E,
         namespace: &[u8],
-        peer: S::PublicKey,
+        peer: N,
         suite: Self::Suite,
         stream: &mut I,
         sink: &mut O,
@@ -158,12 +215,16 @@ impl<S: Signer, K: Kem> crate::Handshake for Sake<S, K> {
         I: Stream,
         O: Sink,
     {
-        // Send the local identity as a cleartext prelude. The listener passes it to its bouncer and
-        // binds it into its SAKE context.
-        send_handshake_frame(sink, self.signer.public_key()).await?;
+        // The peer is authenticated under the key of its suite. Its name plays no part.
+        drop(peer);
 
-        let version = suite.unwrap_or(self.version);
-        let sake = self.context(&context, namespace, peer, version);
+        // Send the local name as a cleartext prelude. The listener passes it to its bouncer and
+        // binds the key registered for it into its SAKE context.
+        let (name, handshake) = self.unnamed();
+        send_handshake_frame(sink, name).await?;
+
+        let version = suite.version.unwrap_or(handshake.version);
+        let sake = handshake.context(&context, namespace, suite.key, version);
         let (state, syn) = dial_start(context, sake);
         send_handshake_frame(sink, syn).await?;
 
@@ -181,24 +242,24 @@ impl<S: Signer, K: Kem> crate::Handshake for Sake<S, K> {
         bouncer: B,
         stream: &mut I,
         sink: &mut O,
-    ) -> Result<(S::PublicKey, Self::Suite, T, Transcript), Self::Error>
+    ) -> Result<(N, Self::Suite, T, Transcript), Self::Error>
     where
         E: Clock + CryptoRng,
         I: Stream,
         O: Sink,
-        B: FnOnce(S::PublicKey) -> F + Send,
+        B: FnOnce(N) -> F + Send,
         F: Future<Output = Option<NonEmptyVec<(Self::Suite, T)>>> + Send,
         T: Send,
     {
         // Consult the bouncer on the unauthenticated claim before any handshake work. Only a
         // successful `listen_end` authenticates it.
-        let peer = recv_handshake_frame::<S::PublicKey, _>(stream).await?;
+        let peer = recv_handshake_frame::<N, _>(stream).await?;
         let Some(suites) = bouncer(peer.clone()).await else {
             return Err(Error::PeerRejected(peer.encode().to_vec()));
         };
 
-        // The dialer ran one of the accepted versions without saying which, and every version
-        // sends a Syn of the same size. Start under the first version the Syn verifies under.
+        // The dialer ran one of the accepted suites without saying which, and every suite sends a
+        // Syn of the same size. Start under the first suite the Syn verifies under.
         //
         // Read the clock only after the Syn arrives, so the acceptance window and the SynAck
         // timestamp reflect when the Syn is checked.
@@ -209,15 +270,16 @@ impl<S: Signer, K: Kem> crate::Handshake for Sake<S, K> {
         let mut started = None;
         let mut rejected = None;
         for (suite, value) in suites {
-            let version = suite.unwrap_or(self.version);
-            if tried.contains(&version) {
+            let version = suite.version.unwrap_or(self.version);
+            let attempt = (suite.key.clone(), version);
+            if tried.contains(&attempt) {
                 continue;
             }
-            tried.push(version);
             let msg1 = Syn::<S::Signature, K>::decode(syn.clone())?;
             let sake = self
                 .clone()
-                .context(&context, namespace, peer.clone(), version);
+                .context(&context, namespace, suite.key.clone(), version);
+            tried.push(attempt);
             match listen_start(&mut context, sake, msg1) {
                 Ok(start) => {
                     started = Some((suite, value, start));
@@ -244,13 +306,17 @@ impl<S: Signer, K: Kem> crate::Handshake for Sake<S, K> {
 mod test {
     use super::*;
     use crate::{
-        Upgrader as _,
+        SakeCupsSuite, Upgrader as _,
         cups::{self, Cups},
         sake,
         utils::{Timeout, TimeoutError},
     };
     use commonware_codec::varint::UInt;
-    use commonware_cryptography::{ChaCha20Poly1305, Signer, ed25519::PrivateKey};
+    use commonware_cryptography::{
+        ChaCha20Poly1305, Hasher as _, Sha256, Signer,
+        ed25519::{PrivateKey, PublicKey},
+        sha256::Digest,
+    };
     use commonware_runtime::{
         BufMut, Error as RuntimeError, IoBuf, IoBufMut, IoBufs, Runner as _, Spawner as _,
         Supervisor as _, deterministic, mocks,
@@ -290,7 +356,7 @@ mod test {
                 NAMESPACE,
                 MAX_MESSAGE_SIZE,
                 PrivateKey::from_seed(1).public_key(),
-                (None, None),
+                SakeCupsSuite::self_named(PrivateKey::from_seed(1).public_key()),
                 stream,
                 sink,
             )
@@ -326,7 +392,9 @@ mod test {
                                     NAMESPACE,
                                     max_message_size,
                                     PrivateKey::from_seed(1).public_key(),
-                                    (None, None),
+                                    SakeCupsSuite::self_named(
+                                        PrivateKey::from_seed(1).public_key(),
+                                    ),
                                     stream,
                                     sink,
                                 )
@@ -338,7 +406,9 @@ mod test {
                                     context.child("listener"),
                                     NAMESPACE,
                                     max_message_size,
-                                    |_| async { Some(non_empty_vec![(None, None)]) },
+                                    |peer: PublicKey| async move {
+                                        Some(non_empty_vec![SakeCupsSuite::self_named(peer)])
+                                    },
                                     stream,
                                     sink,
                                 )
@@ -367,6 +437,7 @@ mod test {
     fn upgrader(signer: PrivateKey, sake: sake::Version, cups: cups::Version) -> TestUpgrade {
         Cups::new(
             Sake {
+                name: signer.public_key(),
                 signer,
                 kem: X25519,
                 synchrony_bound: Duration::from_secs(1),
@@ -375,6 +446,18 @@ mod test {
             },
             cups,
         )
+    }
+
+    /// Returns the suite of the peer that holds `key` at the given SAKE and CUPS versions.
+    fn suite(
+        key: PublicKey,
+        sake: Option<sake::Version>,
+        cups: Option<cups::Version>,
+    ) -> SakeCupsSuite<PublicKey> {
+        cups::Suite {
+            handshake: sake::Suite { key, version: sake },
+            version: cups,
+        }
     }
 
     /// Returns a frame length prefix that declares one byte more than the encoding of `message`.
@@ -463,7 +546,9 @@ mod test {
                                     context,
                                     NAMESPACE,
                                     max_message_size,
-                                    |_| async { Some(non_empty_vec![(None, None)]) },
+                                    |peer: PublicKey| async move {
+                                        Some(non_empty_vec![SakeCupsSuite::self_named(peer)])
+                                    },
                                     listener_stream,
                                     listener_sink,
                                 )
@@ -477,7 +562,7 @@ mod test {
                                 NAMESPACE,
                                 max_message_size,
                                 listener_signer.public_key(),
-                                (None, None),
+                                SakeCupsSuite::self_named(listener_signer.public_key()),
                                 dialer_stream,
                                 dialer_sink,
                             )
@@ -540,7 +625,9 @@ mod test {
                         context,
                         NAMESPACE,
                         MAX_MESSAGE_SIZE,
-                        |_| async { Some(non_empty_vec![(None, None)]) },
+                        |peer: PublicKey| async move {
+                            Some(non_empty_vec![SakeCupsSuite::self_named(peer)])
+                        },
                         listener_stream,
                         listener_sink,
                     )
@@ -553,8 +640,8 @@ mod test {
                         context,
                         NAMESPACE,
                         MAX_MESSAGE_SIZE,
-                        listener_public_key,
-                        (None, None),
+                        listener_public_key.clone(),
+                        SakeCupsSuite::self_named(listener_public_key),
                         dialer_stream,
                         dialer_sink,
                     )
@@ -623,11 +710,11 @@ mod test {
     /// used and returns it, and that `None` stands for the configured versions.
     #[test]
     fn test_listener_runs_the_suite_the_dialer_used() {
-        type Suite = (Option<sake::Version>, Option<cups::Version>);
-        const OLD: Suite = (Some(sake::Version::V0), Some(cups::Version::V0));
-        const NEW: Suite = (Some(sake::Version::V1), Some(cups::Version::V1));
-        const CONFIGURED: Suite = (None, None);
-        let cases: [(Suite, &[Suite]); 5] = [
+        type Versions = (Option<sake::Version>, Option<cups::Version>);
+        const OLD: Versions = (Some(sake::Version::V0), Some(cups::Version::V0));
+        const NEW: Versions = (Some(sake::Version::V1), Some(cups::Version::V1));
+        const CONFIGURED: Versions = (None, None);
+        let cases: [(Versions, &[Versions]); 5] = [
             (NEW, &[NEW, OLD]),
             (OLD, &[NEW, OLD]),
             (OLD, &[OLD, NEW]),
@@ -647,16 +734,21 @@ mod test {
                     sake::Version::V0,
                     cups::Version::V0,
                 );
+                let accepted: Vec<_> = accepted
+                    .iter()
+                    .map(|(sake, cups)| suite(dialer_signer.public_key(), *sake, *cups))
+                    .collect();
+                let dialed = suite(listener_signer.public_key(), dialed.0, dialed.1);
 
                 // Run both sides of the handshake.
-                let suites = NonEmptyVec::try_from(accepted.to_vec()).ok();
+                let offered = accepted.clone();
                 let listening = context.child("listener").spawn(move |context| async move {
                     listener
                         .listen(
                             context,
                             NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async move { suites },
+                            |_| async move { NonEmptyVec::try_from(offered).ok() },
                             listener_stream,
                             listener_sink,
                         )
@@ -668,7 +760,7 @@ mod test {
                         NAMESPACE,
                         MAX_MESSAGE_SIZE,
                         listener_signer.public_key(),
-                        dialed,
+                        dialed.clone(),
                         dialer_stream,
                         dialer_sink,
                     )
@@ -679,16 +771,16 @@ mod test {
                 assert_eq!(peer, dialer_signer.public_key());
 
                 // The listener returns the accepted suite that runs the dialer's versions.
-                let versions = |suite: Suite| {
+                let versions = |suite: &SakeCupsSuite<PublicKey>| {
                     (
-                        suite.0.unwrap_or(sake::Version::V0),
-                        suite.1.unwrap_or(cups::Version::V0),
+                        suite.handshake.version.unwrap_or(sake::Version::V0),
+                        suite.version.unwrap_or(cups::Version::V0),
                     )
                 };
                 assert!(accepted.contains(&used));
                 assert_eq!(
-                    versions(used),
-                    versions(dialed),
+                    versions(&used),
+                    versions(&dialed),
                     "{dialed:?} of {accepted:?}"
                 );
 
@@ -723,10 +815,11 @@ mod test {
                         context,
                         NAMESPACE,
                         MAX_MESSAGE_SIZE,
-                        |_| async {
-                            Some(non_empty_vec![(
+                        |peer| async move {
+                            Some(non_empty_vec![suite(
+                                peer,
                                 Some(sake::Version::V1),
-                                Some(cups::Version::V1)
+                                Some(cups::Version::V1),
                             )])
                         },
                         listener_stream,
@@ -740,7 +833,7 @@ mod test {
                     NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     listener_signer.public_key(),
-                    (None, None),
+                    SakeCupsSuite::self_named(listener_signer.public_key()),
                     dialer_stream,
                     dialer_sink,
                 )
@@ -750,6 +843,94 @@ mod test {
                 listening.await.unwrap(),
                 Err(Error::HandshakeError(HandshakeError::InvalidSignature))
             ));
+        });
+    }
+
+    /// Checks that a peer is authenticated under the key its suite carries and never under its
+    /// name. Both peers are named by plain bytes. The handshake succeeds when each side registers
+    /// the key the other holds, and fails when the listener registers another key for the
+    /// dialer's name.
+    #[test]
+    fn test_peer_is_verified_under_its_suite_key() {
+        for registered in [true, false] {
+            verify_under_suite_key(registered);
+        }
+    }
+
+    /// Runs one handshake between peers named by plain bytes, where the listener registers the
+    /// dialer's key for the dialer's name only if `registered`.
+    fn verify_under_suite_key(registered: bool) {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            // Name both peers by digests that are not keys.
+            let named = |seed: u64| {
+                let signer = PrivateKey::from_seed(seed);
+                let name = Sha256::hash(&[&seed.to_be_bytes()]);
+                let upgrader: Cups<Sake<PrivateKey, X25519, Digest>, ChaCha20Poly1305> = Cups::new(
+                    Sake {
+                        name,
+                        signer: signer.clone(),
+                        kem: X25519,
+                        synchrony_bound: Duration::from_secs(1),
+                        max_handshake_age: Duration::from_secs(1),
+                        version: sake::Version::V1,
+                    },
+                    cups::Version::V1,
+                );
+                (name, signer.public_key(), upgrader)
+            };
+            let (dialer_name, dialer_key, dialer) = named(42);
+            let (listener_name, listener_key, listener) = named(24);
+            let (dialer_sink, listener_stream) = mocks::Channel::init();
+            let (listener_sink, dialer_stream) = mocks::Channel::init();
+
+            // The listener registers a key for the name the dialer claims.
+            let accepted = if registered {
+                dialer_key
+            } else {
+                PrivateKey::from_seed(7).public_key()
+            };
+            let listening = context.child("listener").spawn(move |context| async move {
+                listener
+                    .listen(
+                        context,
+                        NAMESPACE,
+                        MAX_MESSAGE_SIZE,
+                        |name| async move {
+                            assert_eq!(name, dialer_name);
+                            Some(non_empty_vec![suite(accepted, None, None)])
+                        },
+                        listener_stream,
+                        listener_sink,
+                    )
+                    .await
+            });
+            let dialed = dialer
+                .dial(
+                    context.child("dialer"),
+                    NAMESPACE,
+                    MAX_MESSAGE_SIZE,
+                    listener_name,
+                    suite(listener_key, None, None),
+                    dialer_stream,
+                    dialer_sink,
+                )
+                .await;
+            let listened = listening.await.unwrap();
+            if !registered {
+                assert!(dialed.is_err());
+                assert!(matches!(
+                    listened,
+                    Err(Error::HandshakeError(HandshakeError::InvalidSignature))
+                ));
+                return;
+            }
+
+            // The listener returns the name the dialer claimed, and records pass.
+            let (mut dialer_sender, _) = dialed.unwrap();
+            let (peer, _, _, mut listener_receiver) = listened.unwrap();
+            assert_eq!(peer, dialer_name);
+            dialer_sender.send(&b"hello"[..]).await.unwrap();
+            assert_eq!(listener_receiver.recv().await.unwrap().coalesce(), b"hello");
         });
     }
 
@@ -781,7 +962,9 @@ mod test {
                             context,
                             NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { Some(non_empty_vec![(None, None)]) },
+                            |peer: PublicKey| async move {
+                                Some(non_empty_vec![SakeCupsSuite::self_named(peer)])
+                            },
                             listener_stream,
                             listener_sink,
                         )
@@ -795,7 +978,7 @@ mod test {
                             NAMESPACE,
                             MAX_MESSAGE_SIZE,
                             listener_signer.public_key(),
-                            (None, None),
+                            SakeCupsSuite::self_named(listener_signer.public_key()),
                             dialer_stream,
                             dialer_sink,
                         )
@@ -850,7 +1033,9 @@ mod test {
                             context,
                             NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { Some(non_empty_vec![(None, None)]) },
+                            |peer: PublicKey| async move {
+                                Some(non_empty_vec![SakeCupsSuite::self_named(peer)])
+                            },
                             listener_stream,
                             listener_sink,
                         )
@@ -864,7 +1049,7 @@ mod test {
                             NAMESPACE,
                             MAX_MESSAGE_SIZE,
                             listener_signer.public_key(),
-                            (None, None),
+                            SakeCupsSuite::self_named(listener_signer.public_key()),
                             dialer_stream,
                             CountingSink::new(dialer_sink, sends.clone(), chunk_counts.clone()),
                         )
@@ -930,7 +1115,9 @@ mod test {
                             context,
                             NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { Some(non_empty_vec![(None, None)]) },
+                            |peer: PublicKey| async move {
+                                Some(non_empty_vec![SakeCupsSuite::self_named(peer)])
+                            },
                             listener_stream,
                             listener_sink,
                         )
@@ -944,7 +1131,7 @@ mod test {
                             NAMESPACE,
                             MAX_MESSAGE_SIZE,
                             listener_signer.public_key(),
-                            (None, None),
+                            SakeCupsSuite::self_named(listener_signer.public_key()),
                             dialer_stream,
                             CountingSink::new(dialer_sink, sends.clone(), chunk_counts.clone()),
                         )
@@ -1015,7 +1202,9 @@ mod test {
                     context,
                     NAMESPACE,
                     max_message_size,
-                    |_| async { Some(non_empty_vec![(None, None)]) },
+                    |peer: PublicKey| async move {
+                        Some(non_empty_vec![SakeCupsSuite::self_named(peer)])
+                    },
                     listener_stream,
                     listener_sink,
                 )
@@ -1082,8 +1271,8 @@ mod test {
                     context,
                     NAMESPACE,
                     max_message_size,
-                    listener_public_key,
-                    (None, None),
+                    listener_public_key.clone(),
+                    SakeCupsSuite::self_named(listener_public_key),
                     dialer_stream,
                     dialer_sink,
                 )

@@ -8,7 +8,7 @@ use super::{
 use crate::{
     Channel,
     authenticated::{
-        MAX_PAYLOAD_OVERHEAD, Suite,
+        MAX_PAYLOAD_OVERHEAD, Named,
         channels::{self, Channels},
         discovery::types::{Info, InfoVerifier},
         max_size, router,
@@ -50,7 +50,7 @@ pub struct Network<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metric
 
 impl<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics, U: Upgrader> Network<E, U>
 where
-    U::Suite: Suite + Default,
+    U::Suite: Named<U::PublicKey>,
 {
     /// Create a new instance of an `authenticated` network.
     ///
@@ -66,7 +66,8 @@ where
     /// # Panics
     ///
     /// Panics if the configured payload limit or the peer discovery message bound exceeds the
-    /// stream limit, or if capacity arithmetic overflows.
+    /// stream limit, or if capacity arithmetic overflows. Panics if the handshake's signatures do
+    /// not verify under its name.
     pub fn new(context: E, cfg: Config<U>) -> (Self, tracker::Oracle<U::PublicKey, U::Suite>) {
         // `max_size` subtracts framing overhead from `U::MAX_SIZE`, so this bound guarantees
         // that adding the overhead back cannot overflow.
@@ -113,6 +114,13 @@ where
             cfg.dialable.clone(),
             context.current().epoch_millis(),
             |namespace, message| cfg.handshake.sign(namespace, message),
+        );
+
+        // Peers verify this record under the local name, so a handshake that signs with another
+        // key would have every record it sends rejected.
+        assert!(
+            myself.verify(&ip_namespace),
+            "handshake must sign with the key it is named by"
         );
         let info_verifier = Info::verifier(
             local,
@@ -328,7 +336,7 @@ mod tests {
     use commonware_codec::Encode;
     use commonware_cryptography::{ChaCha20Poly1305, Signer, ed25519::PrivateKey};
     use commonware_runtime::{Runner, Supervisor as _, deterministic};
-    use commonware_stream::{cups, cups::Cups, sake, sake::Sake};
+    use commonware_stream::{SakeCupsSuite, cups, cups::Cups, sake, sake::Sake};
     use commonware_utils::NZUsize;
     use std::{net::SocketAddr, num::NonZeroUsize, time::Duration};
 
@@ -344,6 +352,7 @@ mod tests {
             let cfg = Config::local(
                 Cups::<_, ChaCha20Poly1305>::new(
                     Sake {
+                        name: signer.public_key(),
                         signer: signer.clone(),
                         kem: sake::X25519,
                         synchrony_bound: Duration::from_secs(5),
@@ -385,7 +394,7 @@ mod tests {
             oracle.track(0, Set::try_from([local.clone(), peer.clone()]).unwrap());
             let _reservation = network
                 .tracker_mailbox
-                .listen(peer.clone(), (None, None))
+                .listen(peer.clone(), SakeCupsSuite::self_named(peer.clone()))
                 .await
                 .unwrap();
             let (mailbox, _receiver) = peer::Mailbox::new(context.child("peer"), NZUsize!(1));

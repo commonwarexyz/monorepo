@@ -6,7 +6,7 @@ use super::{
 use crate::{
     PeerSetUpdate,
     authenticated::{
-        Suite,
+        Named,
         dialing::ConnectResult,
         discovery::actors::{peer, tracker::ingress::Releaser},
     },
@@ -58,7 +58,7 @@ pub struct Actor<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S = ()
     blocked_subscribers: Vec<ring::Sender<Set<C>>>,
 }
 
-impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Suite + Default> Actor<E, C, S> {
+impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Named<C>> Actor<E, C, S> {
     /// Create a new tracker [Actor] from the given `context` and `cfg`.
     pub fn new(context: E, cfg: Config<C>) -> (Self, Mailbox<C, S>, Oracle<C, S>) {
         let public_key = cfg.myself.public_key.clone();
@@ -192,7 +192,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Suite + Default
                     ConnectResult::Replacement => {
                         // The listener of a replacement closes the connection it replaces, and
                         // the replacement takes over when that connection is released. The
-                        // dialer waits for the listener to do so: only the listener knows that
+                        // dialer waits for the listener to do so. Only the listener knows that
                         // it accepted the replacement after the handshake.
                         if !dialer && let Some(replaced) = self.mailboxes.remove(&public_key) {
                             replaced.kill();
@@ -1518,7 +1518,7 @@ mod tests {
 
     /// Checks that a peer registered under different suites by two tracked peer sets is accepted
     /// under either, latest first, that a suite two sets repeat is listed once, and that a set
-    /// of names alone registers the default suite.
+    /// of names alone registers the suite that follows from each name.
     #[test]
     fn test_peer_is_accepted_under_every_tracked_suite() {
         let executor = deterministic::Runner::default();
@@ -1540,7 +1540,7 @@ mod tests {
             assert_eq!(mailbox.acceptable(pk.clone()).await, [2, 1]);
             assert!(mailbox.listen(pk.clone(), 1).await.is_some());
 
-            // A set of names alone registers the default suite.
+            // A set of names alone registers the suite that follows from each name.
             oracle.track(3, Set::try_from([local, pk.clone()]).unwrap());
             context.sleep(Duration::from_millis(10)).await;
             assert_eq!(mailbox.acceptable(pk).await, [0, 2]);
@@ -1564,7 +1564,7 @@ mod tests {
             let _reservation = mailbox
                 .listen(pk.clone(), 1)
                 .await
-                .expect("peer should reserve");
+                .expect("peer must reserve");
             let (peer_mailbox, mut peer_receiver) =
                 peer::Mailbox::new(context.child("peer_mailbox"), NZUsize!(1));
             assert!(
@@ -1605,7 +1605,7 @@ mod tests {
             let reservation = mailbox
                 .listen(pk.clone(), 1)
                 .await
-                .expect("peer should reserve");
+                .expect("peer must reserve");
 
             // Evict the suite before the reservation connects.
             oracle.track_suites(1, suited(&local, &pk, 2));
@@ -1618,7 +1618,7 @@ mod tests {
                     .connect(pk.clone(), peer_mailbox, false)
                     .await
                     .is_none(),
-                "discovery connect rejection is signaled by a missing greeting"
+                "discovery connect rejection must omit the greeting"
             );
 
             // The evicted suite is refused and the remaining one accepted.
@@ -1629,10 +1629,10 @@ mod tests {
         });
     }
 
-    /// Checks that a bootstrapper is reached under the default suite until a tracked peer set
-    /// names it, and under that set's suite afterwards.
+    /// Checks that a bootstrapper is reached under the suite that follows from its name until a
+    /// tracked peer set names it, and under that set's suite afterwards.
     #[test]
-    fn test_bootstrapper_uses_default_suite_until_a_peer_set_names_it() {
+    fn test_bootstrapper_uses_named_suite_until_a_peer_set_names_it() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let (signer, local) = new_signer_and_pk(0);
@@ -1647,7 +1647,7 @@ mod tests {
             let (reservation, suite) = mailbox
                 .dial(boot_pk.clone())
                 .await
-                .expect("bootstrapper should reserve");
+                .expect("bootstrapper must reserve");
             assert_eq!(suite, 0);
             drop(reservation);
 
@@ -1658,7 +1658,7 @@ mod tests {
             let (_reservation, suite) = mailbox
                 .dial(boot_pk)
                 .await
-                .expect("bootstrapper should reserve");
+                .expect("bootstrapper must reserve");
             assert_eq!(suite, 7);
         });
     }
@@ -1683,7 +1683,7 @@ mod tests {
         let reservation = mailbox
             .listen(pk.clone(), 1)
             .await
-            .expect("peer should reserve");
+            .expect("peer must reserve");
         let (peer_mailbox, peer_receiver) =
             peer::Mailbox::new(context.child("peer_mailbox"), NZUsize!(1));
         assert!(
@@ -1716,7 +1716,7 @@ mod tests {
             let _replacement = mailbox
                 .listen(pk.clone(), 2)
                 .await
-                .expect("peer should reserve");
+                .expect("peer must reserve");
 
             // One replacement runs at a time, and the old connection stays open meanwhile.
             assert!(mailbox.acceptable(pk.clone()).await.is_empty());

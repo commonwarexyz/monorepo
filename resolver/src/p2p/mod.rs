@@ -5078,6 +5078,7 @@ mod tests {
             lookup::Config::local(
                 Cups::<_, ChaCha20Poly1305>::new(
                     Sake {
+                        name: signer.public_key(),
                         signer,
                         kem: sake::X25519,
                         synchrony_bound: Duration::from_secs(5),
