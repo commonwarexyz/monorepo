@@ -214,7 +214,8 @@ pub(super) mod tests {
     >;
 
     /// Reads stay exact after the ancestor batches are dropped, because merkleization
-    /// retains their operations.
+    /// retains their operations. A child merkleized after the drop reaches the root it reaches
+    /// while they are held, and applying it applies the whole chain.
     #[boxed]
     pub(crate) async fn run_dropped_ancestor_reads<F: Family, V, C>(
         context: deterministic::Context,
@@ -259,6 +260,7 @@ pub(super) mod tests {
             .await
             .unwrap();
         let child = c.new_batch::<Sha256>();
+        let held_root = c.new_batch::<Sha256>().merkleize(&db).await.unwrap().root();
         drop(a);
         drop(b);
 
@@ -278,11 +280,14 @@ pub(super) mod tests {
         assert_eq!(c.get_many(&key_refs, &db).await.unwrap(), expected);
         assert_eq!(child.get_many(&key_refs, &db).await.unwrap(), expected);
 
-        // Merkleizing the child returns `StaleBatch`, because its dropped ancestors are unapplied.
-        assert!(matches!(child.merkleize(&db).await, Err(Error::StaleBatch)));
+        // Merkleizing the child takes its dropped ancestors from its parent.
+        let child = child.merkleize(&db).await.unwrap();
+        assert_eq!(child.root(), held_root);
+        drop(c);
 
-        // Applying the chain lands the same values the reads reported.
-        let db = db.apply_batch(c).await.unwrap();
+        // Applying the child applies the chain and lands the same values the reads reported.
+        let db = db.apply_batch(child).await.unwrap();
+        assert_eq!(db.root(), held_root);
         for i in 0..4u8 {
             assert_eq!(
                 db.get(&Sha256::fill(i)).await.unwrap(),
@@ -439,15 +444,11 @@ pub(super) mod tests {
                 assert_eq!(expected[8..11].iter().flatten().count(), 2);
             }
 
-            // The leaf retains the tip of each batch the database had not applied, which leaves
-            // out the batch from `to_batch`. An applied oldest batch's operations stay retained
-            // beyond `bounds.ancestors`.
+            // The leaf retains the tip and the operations of each batch the database had not
+            // applied, which leaves out the batch from `to_batch` and an applied oldest batch.
             let ancestors = leaf.bounds.ancestors.len();
             let chunks = leaf.journal_batch.ancestor_items.len();
-            match oldest {
-                Oldest::Pending => assert_eq!(chunks, ancestors),
-                Oldest::Detached | Oldest::Applied => assert_eq!(chunks, ancestors + 1),
-            }
+            assert_eq!(chunks, ancestors);
 
             // Reads stay exact with every handle held, after the other handles are dropped, and
             // after the leaf is applied.
@@ -3140,7 +3141,7 @@ pub(super) mod tests {
             .await
             .unwrap();
 
-        // Drop A and B without committing. Their Weak refs in C are now dead.
+        // Drop A and B without committing.
         drop(a);
         drop(b);
 

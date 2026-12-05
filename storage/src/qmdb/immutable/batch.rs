@@ -20,11 +20,7 @@ use commonware_cryptography::{Digest, Hasher};
 use commonware_parallel::Strategy;
 use commonware_utils::{Widen, iter::zip_eq};
 use core::borrow::Borrow;
-use std::{
-    collections::BTreeMap,
-    iter,
-    sync::{Arc, Weak},
-};
+use std::{collections::BTreeMap, iter, sync::Arc};
 
 /// Look up `key`'s value in a batch operation chunk starting at `base`, ignoring a set below
 /// the inactivity `floor`.
@@ -109,9 +105,6 @@ pub struct MerkleizedBatch<F: Family, D: Digest, K: Key, V: ValueEncoding, S: St
     /// followed by one `Operation::Commit`, so reads binary-search the chunks and `apply_batch`
     /// indexes the unapplied ones.
     pub(super) journal_batch: JournalBatch<F, D, K, V, S>,
-
-    /// The parent batch in the chain, if any.
-    pub(super) parent: Option<Weak<Self>>,
 
     /// Position and floor bounds for this batch chain.
     pub(super) bounds: chain::Bounds<F, D>,
@@ -287,8 +280,7 @@ where
     ///
     /// # Errors
     ///
-    /// - Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain or an
-    ///   unapplied ancestor was dropped.
+    /// - Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain.
     /// - Returns [`Error::FloorRegressed`] if `inactivity_floor` is below the floor this batch
     ///   builds on, and [`Error::FloorBeyondCommit`] if it is past the commit location.
     #[tracing::instrument(name = "qmdb.immutable.batch.merkleize", level = "info", skip_all)]
@@ -307,16 +299,12 @@ where
         let base = self.base.size;
 
         let boundary = db.commitment();
-        let (db, unapplied) = chain::merkleizable(
+        let (db, ancestors) = chain::merkleizable(
             db,
             boundary,
             self.base,
-            self.parent.as_ref().map(|parent| (parent, &parent.bounds)),
-            |parent| parent.ancestors(),
+            self.parent.as_ref().map(|parent| &parent.bounds),
         )?;
-
-        // Compute the batch chain bounds.
-        let ancestors: Vec<_> = unapplied.iter().map(|batch| batch.commitment()).collect();
         let start_floor = self.floor(&*db);
 
         // Build operations: one Set per key, then Commit. `self.mutations` is a BTreeMap, so
@@ -340,7 +328,6 @@ where
 
         let batch = MerkleizedBatch {
             journal_batch: journal,
-            parent: self.parent.as_ref().map(Arc::downgrade),
             bounds: chain::Bounds {
                 base: self.base,
                 db: boundary,
@@ -353,21 +340,18 @@ where
             },
         };
 
-        // Reads and `apply_batch` inspect the operation chunks the journal batch collected when it
-        // was merkleized above.
-        if let Some(oldest) = unapplied.last() {
+        // Reads and `apply_batch` inspect the operation chunks the journal batch holds. The oldest
+        // retained ancestor builds on the database's state, so the chunks must reach back to it.
+        if !batch.bounds.ancestors.is_empty() {
             let (base, _) = batch
                 .chunks()
                 .last()
                 .expect("a batch retains its own operations");
             assert!(
-                base <= *oldest.bounds.base.size,
+                base <= *boundary.size,
                 "retained ancestors must have retained operations"
             );
         }
-
-        // Hold ancestor batches until the journal has captured their operations and nodes.
-        drop(unapplied);
 
         Ok(Arc::new(batch))
     }
@@ -460,8 +444,8 @@ where
     }
 
     /// The operation chunks this batch holds, newest first, each with the location of its first
-    /// operation: this batch's own operations, then its ancestors'. The ancestors' chunks can
-    /// include those of applied ancestors beyond the retained ones.
+    /// operation: this batch's own operations, then its ancestors'. The ancestors' chunks are
+    /// those of the retained ancestors, and the parent's when the database had applied it.
     fn chunks(&self) -> impl Iterator<Item = (u64, &[Operation<F, K, V>])> {
         let mut base = *self.bounds.tip.size;
         iter::once(self.journal_batch.items())
@@ -511,11 +495,6 @@ where
     fn read_value(&self, key: &K, db_size: Location<F>, floor: Location<F>) -> Option<&V::Value> {
         self.read_chunks(db_size, floor)
             .find_map(|(base, items)| lookup_active(base, items, key, floor))
-    }
-
-    /// Iterate over ancestor batches (parent first, then grandparent, etc.).
-    pub(super) fn ancestors(&self) -> impl Iterator<Item = Arc<Self>> + use<F, D, K, V, S> {
-        chain::ancestors(self.parent.as_ref(), |batch| batch.parent.as_ref())
     }
 
     /// The [`Commitment`] this batch commits to.
@@ -604,9 +583,6 @@ where
 
     /// Create a new speculative batch of operations with this batch as its parent.
     ///
-    /// Every unapplied ancestor in the chain must be held until the child (or any descendant) is
-    /// merkleized. Otherwise, `merkleize` returns [`Error::StaleBatch`].
-    ///
     /// A child can be created from a stale parent. While the database is at none of the chain's
     /// states, the child's reads return [`Error::StaleRead`], and merkleizing it returns
     /// [`Error::StaleBatch`].
@@ -653,7 +629,6 @@ where
     pub fn to_batch(&self) -> Arc<MerkleizedBatch<F, H::Digest, K, V, S>> {
         Arc::new(MerkleizedBatch {
             journal_batch: self.journal.to_merkleized_batch(),
-            parent: None,
             bounds: chain::Bounds::from_db(self.commitment(), self.inactivity_floor_loc),
         })
     }

@@ -6,11 +6,12 @@
 //!
 //! A state is a database commitment (size and root). A batch's recorded database boundary is the
 //! database's state when the batch was merkleized, and the batch retains the ancestors that state
-//! had not applied. The states of the batch's chain are that boundary, each retained ancestor's
-//! tip, and the batch's own tip. While the database is at one of them, the database is compatible
-//! with the batch. At any other state the batch is stale, for example after a sibling or a
-//! descendant of the batch is applied, or at a state before the boundary, and reads through it
-//! return [`Error::StaleRead`].
+//! had not applied. It takes them from its parent, so a batch never depends on an ancestor's
+//! handle staying alive. The states of the batch's chain are that boundary, each retained
+//! ancestor's tip, and the batch's own tip. While the database is at one of them, the database is
+//! compatible with the batch. At any other state the batch is stale, for example after a sibling
+//! or a descendant of the batch is applied, or at a state before the boundary, and reads through
+//! it return [`Error::StaleRead`].
 //!
 //! Value reads through a batch that the database is compatible with are exact. An exact read
 //! returns the batch's writes, then its ancestors' writes newest first, then the database,
@@ -18,12 +19,11 @@
 //! and pinned-node reads likewise use the Merkle records retained from the ancestors and read
 //! older nodes from the database's Merkle store.
 //!
-//! Merkleization returns [`Error::StaleBatch`] for a stale batch, and also once an unapplied
-//! ancestor is dropped, because merkleize reads ancestor operations through weak parent links. It
-//! also checks that the batch's floor is at least the floor it builds on and at most its own
-//! commit location. Applying a batch requires the database to be at its recorded boundary or an
-//! ancestor's tip, and the root commits to the floor at each of those states, so the floor checks
-//! made at merkleize still hold at apply.
+//! Merkleization returns [`Error::StaleBatch`] for a stale batch. It also checks that the batch's
+//! floor is at least the floor it builds on and at most its own commit location. Applying a batch
+//! requires the database to be at its recorded boundary or an ancestor's tip, and the root commits
+//! to the floor at each of those states, so the floor checks made at merkleize still hold at
+//! apply.
 
 use crate::{
     merkle::{Family, Location},
@@ -32,11 +32,7 @@ use crate::{
 use commonware_codec::{Buf, EncodeSize, Error as CodecError, Read, ReadExt as _, Write};
 use commonware_cryptography::Digest;
 use commonware_runtime::BufMut;
-use core::iter;
-use std::{
-    ops::Deref,
-    sync::{Arc, Weak},
-};
+use core::{iter, ops::Deref};
 
 /// A database reference proven compatible with a batch chain.
 ///
@@ -221,25 +217,6 @@ impl<F: Family, D: Digest> Bounds<F, D> {
     }
 }
 
-/// Iterate over a batch's reachable ancestors, newest first, starting at `parent`.
-///
-/// Iteration stops at the first dropped ancestor, so an older ancestor is unreachable even while
-/// another handle holds it.
-pub(crate) fn ancestors<T, P>(
-    parent: Option<&Weak<T>>,
-    mut parent_of: P,
-) -> impl Iterator<Item = Arc<T>> + use<T, P>
-where
-    P: for<'a> FnMut(&'a T) -> Option<&'a Weak<T>>,
-{
-    let mut next = parent.and_then(Weak::upgrade);
-    iter::from_fn(move || {
-        let batch = next.take()?;
-        next = parent_of(&batch).and_then(Weak::upgrade);
-        Some(batch)
-    })
-}
-
 /// Validate that a batch can be applied to the database at the given [`Commitment`].
 ///
 /// A batch is applicable if the database has not advanced since the batch was merkleized, or if
@@ -259,45 +236,35 @@ fn validate_batch_applicable<F: Family, D: Digest>(
 }
 
 /// Validate that a batch can be merkleized against `db` at `current`. Returns the witness that
-/// database reads require and the ancestors `current` has not applied, newest first.
+/// database reads require and the tips of the ancestors `current` has not applied, newest first.
 ///
-/// `parent` is the batch's parent and its bounds, or `None` for a batch created from the database
-/// at `base`. `ancestors_of` iterates the parent's reachable ancestors. The batch records
-/// `current` as its database boundary and retains the returned ancestors. The witness holds no
-/// ancestor, so callers must hold the returned batches until merkleization finishes.
+/// `parent` is the bounds of the batch's parent, or `None` for a batch created from the database
+/// at `base`. The batch records `current` as its database boundary and retains the returned
+/// ancestors: the parent, then the newest ancestors the parent retains. A caller takes what it
+/// keeps of each one from the parent, in the same order.
 ///
 /// # Errors
 ///
-/// Returns [`Error::StaleBatch`] if `current` is not a state of the chain the batch builds on, or
-/// if an ancestor that `current` has not applied was dropped.
+/// Returns [`Error::StaleBatch`] if `current` is not a state of the chain the batch builds on.
 #[allow(clippy::type_complexity)]
-pub(crate) fn merkleizable<'a, 'p, T, B, P, I, F: Family, D: Digest>(
+pub(crate) fn merkleizable<'a, T, F: Family, D: Digest>(
     db: &'a T,
     current: Commitment<F, D>,
     base: Commitment<F, D>,
-    parent: Option<(&'p Arc<B>, &Bounds<F, D>)>,
-    ancestors_of: P,
-) -> Result<(Compatible<'a, T>, Vec<Arc<B>>), Error<F>>
-where
-    P: FnOnce(&'p Arc<B>) -> I,
-    I: IntoIterator<Item = Arc<B>>,
-{
-    let Some((parent, bounds)) = parent else {
+    parent: Option<&Bounds<F, D>>,
+) -> Result<(Compatible<'a, T>, Vec<Commitment<F, D>>), Error<F>> {
+    let Some(parent) = parent else {
         return if current == base {
             Ok((Compatible(db), Vec::new()))
         } else {
             Err(Error::StaleBatch)
         };
     };
-    let unapplied = bounds.unapplied(current).ok_or(Error::StaleBatch)?;
-    let mut ancestors = Vec::with_capacity(unapplied);
-    if unapplied > 0 {
-        ancestors.push(Arc::clone(parent));
-        ancestors.extend(ancestors_of(parent).into_iter().take(unapplied - 1));
-    }
-    if ancestors.len() < unapplied {
-        return Err(Error::StaleBatch);
-    }
+    let unapplied = parent.unapplied(current).ok_or(Error::StaleBatch)?;
+    let ancestors = iter::once(parent.tip)
+        .chain(parent.ancestors.iter().copied())
+        .take(unapplied)
+        .collect();
     Ok((Compatible(db), ancestors))
 }
 
@@ -330,15 +297,9 @@ mod tests {
     use crate::merkle::mmr;
     use commonware_codec::{DecodeExt as _, Encode as _};
     use commonware_cryptography::sha256;
-    use std::sync::{Arc, Weak};
 
     type F = mmr::Family;
     type D = sha256::Digest;
-
-    struct TestBatch {
-        id: u8,
-        parent: Option<Weak<Self>>,
-    }
 
     const fn loc(n: u64) -> Location<F> {
         Location::new(n)
@@ -452,26 +413,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn ancestors_iterates_parent_first() {
-        let grandparent = Arc::new(TestBatch {
-            id: 1,
-            parent: None,
-        });
-        let parent = Arc::new(TestBatch {
-            id: 2,
-            parent: Some(Arc::downgrade(&grandparent)),
-        });
-
-        let ids: Vec<_> = ancestors(Some(&Arc::downgrade(&parent)), |batch| {
-            batch.parent.as_ref()
-        })
-        .map(|batch| batch.id)
-        .collect();
-
-        assert_eq!(ids, vec![2, 1]);
-    }
-
     /// Bounds of `parent` in the chain `db(10) <- a(12) <- b(16) <- parent(18)`, merkleized with
     /// the database at `db`.
     fn parent_bounds() -> Bounds<F, D> {
@@ -484,90 +425,33 @@ mod tests {
         }
     }
 
-    /// The ids of the ancestors a child of `parent` retains when merkleized at `current`.
-    fn retained(parent: &Arc<TestBatch>, current: Commitment<F, D>) -> Result<Vec<u8>, Error<F>> {
+    /// The tips of the ancestors a child of `parent` retains when merkleized at `current`.
+    fn retained(current: Commitment<F, D>) -> Result<Vec<Commitment<F, D>>, Error<F>> {
         let bounds = parent_bounds();
-        merkleizable(
-            &(),
-            current,
-            bounds.tip,
-            Some((parent, &bounds)),
-            |parent| ancestors(parent.parent.as_ref(), |batch| batch.parent.as_ref()),
-        )
-        .map(|(_, ancestors)| ancestors.iter().map(|batch| batch.id).collect())
+        merkleizable(&(), current, bounds.tip, Some(&bounds)).map(|(_, ancestors)| ancestors)
     }
 
     #[test]
     fn merkleizable_retains_the_ancestors_the_database_has_not_applied() {
-        let a = Arc::new(TestBatch {
-            id: 1,
-            parent: None,
-        });
-        let b = Arc::new(TestBatch {
-            id: 2,
-            parent: Some(Arc::downgrade(&a)),
-        });
-        let parent = Arc::new(TestBatch {
-            id: 3,
-            parent: Some(Arc::downgrade(&b)),
-        });
+        let (a, b, parent) = (state(12, 12), state(16, 16), state(18, 18));
 
         // Each state of the parent's chain leaves the batches above it unapplied.
-        assert_eq!(retained(&parent, state(10, 1)).unwrap(), vec![3, 2, 1]);
-        assert_eq!(retained(&parent, state(12, 12)).unwrap(), vec![3, 2]);
-        assert_eq!(retained(&parent, state(16, 16)).unwrap(), vec![3]);
-        assert_eq!(retained(&parent, state(18, 18)).unwrap(), Vec::<u8>::new());
+        assert_eq!(retained(state(10, 1)).unwrap(), vec![parent, b, a]);
+        assert_eq!(retained(a).unwrap(), vec![parent, b]);
+        assert_eq!(retained(b).unwrap(), vec![parent]);
+        assert_eq!(retained(parent).unwrap(), Vec::new());
 
         // A state off the chain is stale, including a sibling at a size the chain reaches and a
         // state before the parent's recorded boundary.
         for current in [state(16, 99), state(9, 9), state(20, 20)] {
-            assert!(matches!(retained(&parent, current), Err(Error::StaleBatch)));
+            assert!(matches!(retained(current), Err(Error::StaleBatch)));
         }
-    }
-
-    #[test]
-    fn merkleizable_requires_each_unapplied_ancestor() {
-        let a = Arc::new(TestBatch {
-            id: 1,
-            parent: None,
-        });
-        let b = Arc::new(TestBatch {
-            id: 2,
-            parent: Some(Arc::downgrade(&a)),
-        });
-        let parent = Arc::new(TestBatch {
-            id: 3,
-            parent: Some(Arc::downgrade(&b)),
-        });
-
-        // Dropping `a` matters only while the database has not applied it.
-        drop(a);
-        assert!(matches!(
-            retained(&parent, state(10, 1)),
-            Err(Error::StaleBatch)
-        ));
-        assert_eq!(retained(&parent, state(12, 12)).unwrap(), vec![3, 2]);
-
-        // Likewise for `b`.
-        drop(b);
-        assert!(matches!(
-            retained(&parent, state(12, 12)),
-            Err(Error::StaleBatch)
-        ));
-        assert_eq!(retained(&parent, state(16, 16)).unwrap(), vec![3]);
     }
 
     #[test]
     fn merkleizable_without_a_parent_requires_the_base() {
         let merkleize = |current| {
-            merkleizable(
-                &(),
-                current,
-                state(10, 1),
-                None::<(&Arc<TestBatch>, &Bounds<F, D>)>,
-                |_| iter::empty(),
-            )
-            .map(|(_, ancestors)| ancestors.len())
+            merkleizable(&(), current, state(10, 1), None).map(|(_, ancestors)| ancestors.len())
         };
         assert_eq!(merkleize(state(10, 1)).unwrap(), 0);
         assert!(matches!(merkleize(state(10, 2)), Err(Error::StaleBatch)));
