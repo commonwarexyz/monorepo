@@ -596,7 +596,7 @@ pub(crate) mod test {
     }
 
     /// A staged read that resolved in an unapplied ancestor's diff keeps its recorded base while
-    /// that ancestor is reachable at `Staged::merkleize` (see `StagedLoc`). The full lifecycle must
+    /// that ancestor is unapplied at `Staged::merkleize` (see `StagedLoc`). The full lifecycle must
     /// hold under both apply shapes: one `apply_batch` call applying the unapplied ancestors with
     /// the staged batch (the recorded bases are used directly), and the ancestors applied first by
     /// their own calls (the staged batch's apply re-resolves each base in the applied ancestors'

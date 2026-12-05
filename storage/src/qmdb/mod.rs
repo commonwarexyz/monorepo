@@ -39,8 +39,9 @@
 //!
 //! # Batch validity
 //!
-//! An authenticated batch's chain includes the recorded database boundary, each ancestor's tip,
-//! and the batch's own tip. While the database is at one of them, value reads through the batch are
+//! An authenticated batch's chain includes its recorded database boundary, which is the database's
+//! state when the batch was merkleized, the tip of each ancestor that state had not applied, and
+//! the batch's own tip. While the database is at one of them, value reads through the batch are
 //! exact, because the batch retains the writes of every ancestor the database has not applied. At
 //! any other state, for example after a sibling or a descendant of the batch is applied, reads
 //! return [`Error::StaleRead`], and merkleize and apply return [`Error::StaleBatch`]. Merkleize
@@ -416,8 +417,6 @@ pub enum Error<F: Family> {
     /// - Merkleize only: an unapplied ancestor was dropped, so merkleize cannot read its
     ///   operations. Value reads are unaffected, because merkleized batches retain their
     ///   ancestors' writes.
-    /// - Current merkleize only: the database is at a state older than one an earlier merkleize in
-    ///   the batch's chain ran against, for example after a bounded reopen at an ancestor.
     ///
     /// See [`chain`] for more details on staleness detection, and
     /// [batch validity](self#batch-validity) for the states at which a batch stays usable.

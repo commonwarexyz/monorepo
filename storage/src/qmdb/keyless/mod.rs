@@ -770,7 +770,8 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
-        // The database may advance to a held intermediate ancestor.
+        // The database may advance to a held intermediate ancestor, whose commitment the next
+        // batch records as its database boundary.
         let db = db.apply_batch(Arc::clone(&grandparent)).await.unwrap();
         let applied = parent
             .new_batch::<Sha256>()
@@ -778,9 +779,10 @@ pub(crate) mod tests {
             .merkleize(&db)
             .await
             .unwrap();
+        assert_eq!(applied.bounds().db, db.commitment());
         assert_eq!(pending.root(), applied.root());
 
-        // Once that ancestor is dropped, its commitment becomes the effective boundary.
+        // Dropping the applied ancestor changes nothing.
         drop(grandparent);
         let retired = parent
             .new_batch::<Sha256>()

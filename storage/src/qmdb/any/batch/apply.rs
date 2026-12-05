@@ -124,9 +124,11 @@ impl<F: Family, D: Digest, U: update::Update, S: Strategy> MerkleizedBatch<F, D,
                 }
 
                 // This entry replaces the key's current location in the index, which is, in order:
-                // - the newest write of an ancestor the database has applied, from `resolver`,
-                // - else the location saved in `ancestor_base_locs` if that ancestor was dropped,
-                // - else `base_old_loc`, where the key was when the chain began.
+                // - the newest write of a retained ancestor the database has applied, from
+                //   `resolver`,
+                // - else the location saved in `ancestor_base_locs`, the write of an ancestor
+                //   applied before this batch was merkleized,
+                // - else `base_old_loc`.
                 let old = resolver
                     .resolve(key)
                     .map(DiffEntry::loc)
@@ -178,10 +180,6 @@ where
     ///
     /// [`Self::apply_batch`] runs the same validation but consumes the database when it
     /// fails; callers that want to reject a bad batch and keep the handle can check first.
-    ///
-    /// The check assumes `batch` was merkleized against this database, and that the database has
-    /// not been reopened at an earlier commit since. Otherwise a passing check does not mean
-    /// [`Self::apply_batch`] will succeed.
     pub fn validate_batch(
         &self,
         batch: &MerkleizedBatch<F, H::Digest, U, S>,
