@@ -27,10 +27,26 @@ pub const APPEND_CONTEXT: u8 = 4;
 /// A QMDB key, indexed by its `AsRef<[u8]>` bytes.
 ///
 /// For any two keys, `a.cmp(b)` must equal `a.as_ref().cmp(b.as_ref())`. This implies
-/// that two keys are equal exactly when their index bytes are equal.
+/// that two keys are equal exactly when their `as_ref()` bytes are equal.
+///
+/// If the key type encodes to a fixed size (see [EncodeSize::fixed_encode_size]), `as_ref()` must
+/// return that many bytes for every key. Writing, initializing, or syncing a database whose keys
+/// break this panics.
 pub trait Key: CodecShared + Clone + 'static + Ord + Hash + AsRef<[u8]> + Debug {}
 
 impl<T> Key for T where T: CodecShared + Clone + 'static + Ord + Hash + AsRef<[u8]> + Debug {}
+
+/// Panics if `K` encodes to a fixed size and `key.as_ref()` has another length.
+#[inline]
+pub(crate) fn assert_key_size<K: Key>(key: &K) {
+    if let Some(size) = K::fixed_encode_size() {
+        assert_eq!(
+            key.as_ref().len(),
+            size,
+            "key bytes differ from the key type's size"
+        );
+    }
+}
 
 /// An operation that may be a commit. Commits declare an inactivity floor.
 pub trait Committable<F: Family> {
@@ -130,4 +146,52 @@ pub(crate) fn read_commit_variable<F: Family, V: Read>(
     let metadata = Option::<V>::read_cfg(buf, value_cfg)?;
     let floor = Location::read(buf)?;
     Ok((metadata, floor))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonware_utils::sequence::FixedBytes;
+
+    /// A fixed-size key type whose `as_ref()` exposes fewer bytes than `FixedSize::SIZE`.
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    struct MismatchedKey([u8; 4]);
+
+    impl AsRef<[u8]> for MismatchedKey {
+        fn as_ref(&self) -> &[u8] {
+            &self.0[..3]
+        }
+    }
+
+    impl FixedSize for MismatchedKey {
+        const SIZE: usize = 4;
+    }
+
+    impl Write for MismatchedKey {
+        fn write(&self, buf: &mut impl BufMut) {
+            buf.put_slice(&self.0);
+        }
+    }
+
+    impl Read for MismatchedKey {
+        type Cfg = ();
+
+        fn read_cfg(buf: &mut impl Buf, _: &Self::Cfg) -> Result<Self, CodecError> {
+            let mut bytes = [0u8; 4];
+            buf.copy_to_slice(&mut bytes);
+            Ok(Self(bytes))
+        }
+    }
+
+    #[test]
+    fn test_assert_key_size_accepts_valid_keys() {
+        assert_key_size(&FixedBytes::new([1u8; 4]));
+        assert_key_size(&vec![1u8, 2, 3]);
+    }
+
+    #[test]
+    #[should_panic(expected = "key bytes differ from the key type's size")]
+    fn test_assert_key_size_rejects_mismatched_fixed_key() {
+        assert_key_size(&MismatchedKey([1u8; 4]));
+    }
 }

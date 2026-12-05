@@ -313,7 +313,6 @@ fn config<E: Strategizer>(ctx: &E, args: &Args) -> AnyConfig<EightCap, Rayon> {
             replay_buffer: REPLAY_BUFFER,
         },
         translator: EightCap,
-        init_cache: Some(NZUsize!(1 << 20)),
         init_buffer: NZUsize!(1 << 22),
         init_concurrency: NZUsize!(args.threads),
     }
