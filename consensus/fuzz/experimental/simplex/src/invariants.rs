@@ -1092,7 +1092,10 @@ where
 /// panics when any entry of `nullified` (one per honest reporter, as
 /// [`nullified_views`] gives) holds a view other than `startup_view`. The
 /// message starts with `quiet run: reporter <index>` and lists the judged
-/// views only. Returns when no entry holds such a view.
+/// views only. Returns when no entry holds such a view. A term start that a
+/// pipelined handoff vote lost together with the startup view is removed from
+/// `nullified` before this check (see [`handoff_vote_on_startup_view`] and
+/// [`without_handoff_loss`]).
 pub fn check_no_nullification_in_quiet_run(nullified: &[Vec<u64>], startup_view: u64) {
     for (idx, views) in nullified.iter().enumerate() {
         let judged: Vec<u64> = views
@@ -1105,6 +1108,165 @@ pub fn check_no_nullification_in_quiet_run(nullified: &[Vec<u64>], startup_view:
             "quiet run: reporter {idx} observed nullifications at views {judged:?}"
         );
     }
+}
+
+/// One entry of a node's audit history, as [`handoff_vote_proven`] reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandoffRecord {
+    /// A notarization, certification or finalization certificate of a view.
+    Certified(u64),
+    /// A nullification certificate of a view.
+    Nullified(u64),
+    /// The incoming leader's own valid notarize vote, recorded in that
+    /// leader's own history: the voted view and its proposal parent.
+    LeaderNotarize { view: u64, parent: u64 },
+}
+
+/// Whether the histories prove that the leader of `term_start` voted for it on
+/// the nullified startup ancestry, the documented cause of losing that view.
+///
+/// `histories` holds one history per node, in recording order. Returns true
+/// only when both hold:
+/// - some history holds a [`HandoffRecord::LeaderNotarize`] for `term_start`
+///   whose parent is `term_start - 1`, the last view of the outgoing term
+///   `startup_view..term_start` (the only parent a pipelined handoff may
+///   use), and that history holds no earlier certificate of that parent and
+///   no earlier nullification of a view in `startup_view..term_start`;
+/// - no history holds a [`HandoffRecord::Certified`] of `startup_view`.
+///
+/// Returns false otherwise. Reads only its arguments.
+pub fn handoff_vote_proven(
+    histories: &[Vec<HandoffRecord>],
+    startup_view: u64,
+    term_start: u64,
+) -> bool {
+    let outgoing = startup_view..term_start;
+    let mut voted = false;
+    for history in histories {
+        let mut certified = BTreeSet::new();
+        let mut term_nullified = false;
+        for record in history {
+            match *record {
+                HandoffRecord::Nullified(view) => term_nullified |= outgoing.contains(&view),
+                HandoffRecord::Certified(view) => {
+                    certified.insert(view);
+                }
+                HandoffRecord::LeaderNotarize { view, parent } if view == term_start => {
+                    voted |= parent.checked_add(1) == Some(term_start)
+                        && outgoing.contains(&parent)
+                        && !certified.contains(&parent)
+                        && !term_nullified;
+                }
+                HandoffRecord::LeaderNotarize { .. } => {}
+            }
+        }
+        if certified.contains(&startup_view) {
+            return false;
+        }
+    }
+    voted
+}
+
+/// The records of one recorder's history that [`handoff_vote_proven`] reads,
+/// in recording order. A notarize vote becomes a
+/// [`HandoffRecord::LeaderNotarize`] only when the recorder is `leader`, the
+/// vote is valid and `leader` signed it; other votes are left out.
+fn handoff_records<E, S, L>(
+    recorder: &RecordingReporter<E, S, L, Sha256Digest>,
+    leader: Participant,
+) -> Vec<HandoffRecord>
+where
+    E: CryptoRng,
+    S: Scheme<Sha256Digest>,
+    L: Elector<S>,
+{
+    let own = recorder.me() == Some(leader);
+    recorder
+        .audit()
+        .events()
+        .iter()
+        .filter_map(|recorded| {
+            let Event::Activity { valid, activity } = &recorded.event else {
+                return None;
+            };
+            match activity {
+                Activity::Nullification(certificate) => {
+                    Some(HandoffRecord::Nullified(certificate.round.view().get()))
+                }
+                Activity::Notarization(certificate) | Activity::Certification(certificate) => Some(
+                    HandoffRecord::Certified(certificate.proposal.round.view().get()),
+                ),
+                Activity::Finalization(certificate) => Some(HandoffRecord::Certified(
+                    certificate.proposal.round.view().get(),
+                )),
+                Activity::Notarize(vote) if own && *valid && vote.signer() == leader => {
+                    Some(HandoffRecord::LeaderNotarize {
+                        view: vote.proposal.round.view().get(),
+                        parent: vote.proposal.parent.get(),
+                    })
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// The term start that a pipelined handoff vote lost together with the startup
+/// view, if the recorded run proves that cause.
+///
+/// Returns `startup_view + term_length` when `handoff` is [`Handoff::Vote`],
+/// the elector names the leader of that view early (before the certificate
+/// that unlocks it exists), and [`handoff_vote_proven`] holds over the
+/// recorders' histories for that leader. Returns `None` otherwise.
+///
+/// Other validators verify a term-start proposal only on certified ancestry,
+/// and the leader, having voted, cannot propose again, so such a view ends in
+/// a timeout (see "Pipelined Handoff" in the Simplex docs).
+pub fn handoff_vote_on_startup_view<E, S, L>(
+    recorders: &[RecordingReporter<E, S, L, Sha256Digest>],
+    epoch: Epoch,
+    term_length: TermLength,
+    handoff: Handoff<()>,
+    startup_view: u64,
+) -> Option<u64>
+where
+    E: CryptoRng,
+    S: Scheme<Sha256Digest>,
+    L: Elector<S>,
+{
+    if !matches!(handoff, Handoff::Vote(())) {
+        return None;
+    }
+    let term_start = startup_view + term_length.get();
+    let input = <L::Elector as ElectorInstance<S>>::Mode::early()?;
+    let leader = recorders
+        .first()?
+        .elector()
+        .elect(Round::new(epoch, View::new(term_start)), input);
+    let histories: Vec<_> = recorders
+        .iter()
+        .map(|recorder| handoff_records(recorder, leader))
+        .collect();
+    handoff_vote_proven(&histories, startup_view, term_start).then_some(term_start)
+}
+
+/// `nullified` (one list per reporter, as [`nullified_views`] gives) with
+/// `lost` removed from each list that also holds `startup_view`. Lists without
+/// `startup_view` and a `lost` of `None` stay unchanged.
+pub fn without_handoff_loss(
+    nullified: Vec<Vec<u64>>,
+    startup_view: u64,
+    lost: Option<u64>,
+) -> Vec<Vec<u64>> {
+    nullified
+        .into_iter()
+        .map(|mut views| {
+            if views.contains(&startup_view) {
+                views.retain(|view| Some(*view) != lost);
+            }
+            views
+        })
+        .collect()
 }
 
 /// One honest reporter as [`check_no_invalid_certificates`] judged it.

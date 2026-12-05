@@ -271,7 +271,7 @@ A harness for a new protocol is usually A1 + A2 + A13 + B3 + B4 + an oracle.
 - **Path:** `consensus/fuzz/experimental/simplex/src/invariants.rs` (`check`, `SafetyObservations`, `check_basic_invariants`, `check_recorded_vote_invariants`, `check_recorded_vote_invariants_with_byzantine`, `check_no_invalid_reports`, `extract`)
 - **When to use:** Call `check` at the end of every simplex run; the observation type decides between the basic and the audit checks. Pass every engine's recorder (B10) to `check_recorded_vote_invariants`, or to `check_recorded_vote_invariants_with_byzantine` when the Byzantine set is not `0..faults`; they run the payload checks on the summaries and the exact-proposal check on the histories.
 - **Example:** `consensus/fuzz/experimental/simplex/src/byzzfuzz/runner.rs` (`run`); `consensus/fuzz/experimental/simplex/src/chaos/runner.rs` (`check_safety`)
-- **Gotchas:** A panic here is a finding, never a rejected run. New checks belong in this file, not in coverage tokens (C4).
+- **Gotchas:** A panic here is a finding, never a rejected run. New checks belong in this file, not in coverage tokens (C4). The quiet-run check (`check_no_nullification_in_quiet_run`) judges every nullification except the startup view's, and also skips the next term start only when `handoff_vote_on_startup_view` proves from the histories that its leader voted for it under `Handoff::Vote` on the outgoing term's last view, with the startup view never certified (`handoff_vote_proven`, applied by `without_handoff_loss`).
 
 ### C3. Happens-before coverage
 - **Goal:** Turns an ordered stream of protocol events, each tagged with its node, into happens-before pairs. Distinct pairs become coverage tokens and Mallory's state fingerprint.
