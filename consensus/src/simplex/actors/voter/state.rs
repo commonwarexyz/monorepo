@@ -12,7 +12,7 @@ use crate::{
         scheme::Scheme,
         types::{
             Artifact, Certificate, Context, Finalization, Finalize, Notarization, Notarize,
-            Nullification, Nullify, Proposal,
+            Nullification, Nullify, Proposal, Subject,
         },
     },
     types::{Epoch, Participant, Round as Rnd, TermLength, View, ViewDelta},
@@ -550,11 +550,19 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         if view != self.view {
             return None;
         }
+        let round_id = Rnd::new(self.epoch, view);
+        if self.scheme.me().and_then(|m| m.signer()).is_some()
+            && !self
+                .scheme
+                .can_sign::<D>(&Subject::Nullify { round: round_id })
+        {
+            return None;
+        }
         let (is_retry, leader) = {
             let round = self.create_round(view);
             (round.construct_nullify()?, round.leader().cloned())
         };
-        let nullify = Nullify::sign::<D>(&self.scheme, Rnd::new(self.epoch, view))?;
+        let nullify = Nullify::sign::<D>(&self.scheme, round_id)?;
         self.nullify_views.insert(view);
         if !is_retry && let Some(leader) = leader {
             self.timeouts
@@ -743,14 +751,18 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         if !self.verification_matches(view) {
             return None;
         }
+        if self.scheme.me().and_then(|m| m.signer()).is_some() {
+            let proposal = self.views.get(&view)?.proposal()?;
+            if !self.scheme.can_sign::<D>(&Subject::Notarize { proposal }) {
+                return None;
+            }
+        }
         let candidate = self
             .views
             .get_mut(&view)
             .and_then(|round| round.construct_notarize().cloned())?;
         self.prepare_optimistic_successor(view);
 
-        // Signing can only fail if we are a verifier, so we don't need to worry about
-        // unwinding our broadcast toggle.
         Notarize::sign(&self.scheme, candidate)
     }
 
@@ -796,10 +808,13 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         if !self.explicit_parent_ready(proposal) {
             return None;
         }
+        if self.scheme.me().and_then(|m| m.signer()).is_some()
+            && !self.scheme.can_sign::<D>(&Subject::Finalize { proposal })
+        {
+            return None;
+        }
         let candidate = self.views.get_mut(&view)?.construct_finalize()?.clone();
 
-        // Signing can only fail if we are a verifier, so we don't need to worry about
-        // unwinding our broadcast toggle.
         Finalize::sign(&self.scheme, candidate)
     }
 
