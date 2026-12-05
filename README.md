@@ -43,6 +43,7 @@ _Examples may include insecure code (i.e. deriving keypairs from an integer argu
 * [dkg](./examples/dkg/README.md): Generate and reshare a threshold secret over an epoched log.
 * [estimator](./examples/estimator/README.md): Simulate mechanism performance under realistic network conditions.
 * [log](./examples/log/README.md): Commit to a secret log and agree to its hash.
+* [upgrade](./examples/upgrade/README.md): Upgrade a running network to post-quantum cryptography at an epoch boundary.
 
 ## Miscellaneous
 

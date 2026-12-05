@@ -33,6 +33,9 @@ rand = { workspace = true, features = ["std_rng", "alloc"] }
 rand_core.workspace = true
 tracing.workspace = true
 
+[dev-dependencies]
+rstest.workspace = true
+
 [lib]
 bench = false
 

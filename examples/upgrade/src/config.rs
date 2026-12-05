@@ -1,14 +1,10 @@
-//! The plan of the upgrade and the settings every node shares.
-//!
-//! [Plan] decides the era of each epoch. Everything that depends on the era reads it from there:
+//! The upgrade plan and shared parameters. The post-quantum suite uses ML-DSA-65 for
+//! signatures and ML-KEM-768 for key exchange.
 //!
 //! ```text
-//!                         Plan::era(epoch)
-//!                                |
-//!        +-----------------+-----+-----------+--------------------+
-//!        v                 v                 v                    v
-//!   Identity::suite   Plan::peer_sets   engine's scheme   Epochs::name
-//!   (handshake)       (lookup)          (orchestrator)    (marshal's schedule)
+//!   Plan::era(epoch) --> engine's certificate scheme
+//!                    --> Epochs::name --> marshal's schedule
+//!                    --> Plan::peer_sets --> Identity::suite for each registered era
 //! ```
 
 use commonware_consensus::{
@@ -26,10 +22,7 @@ use std::{
     time::Duration,
 };
 
-/// ML-DSA key a node signs post-quantum handshakes and certificates with.
-///
-/// The aliases in this module are the only place the example names its post-quantum parameter
-/// sets, ML-DSA-65 and ML-KEM-768.
+/// ML-DSA key for authenticating handshakes and signing consensus votes.
 pub type MlDsaPrivateKey = ml_dsa::PrivateKey<MlDsa65>;
 
 /// Public key of an [MlDsaPrivateKey].
@@ -143,9 +136,8 @@ impl Plan {
     /// Returns the peer sets a node registers when it enters `epoch`, as the id of each set
     /// and the era of the suites it names, in the order to register them.
     ///
-    /// A peer is dialed under the suite of the newest set and accepted under the suite of any
-    /// tracked set. Before the upgrade an epoch registers the post-quantum suites first and
-    /// the classical ones on top:
+    /// Lookup dials with the newest suite. A disconnected peer can reconnect with any tracked
+    /// suite. Before the upgrade each epoch registers the post-quantum suites first:
     ///
     /// ```text
     ///   epoch e     set 2e          set 2e + 1     dials under
@@ -156,6 +148,8 @@ impl Plan {
     /// A node that is behind the upgrade cannot tell that the network moved on. The nodes ahead
     /// of it dial it under the post-quantum suite, and it accepts that suite in every epoch. A
     /// node accepts the classical suite until it evicts the sets of the last classical epoch.
+    /// Registering the post-quantum suite only from the upgrade on would strand such a node, as
+    /// the [lookup](commonware_p2p::authenticated::lookup) documentation describes.
     pub fn peer_sets(&self, epoch: Epoch) -> Vec<(u64, Era)> {
         let first = epoch
             .get()

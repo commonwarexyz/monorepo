@@ -30,9 +30,9 @@ mod throttle;
 ///
 /// A tracker compares suites to tell which ones a peer is accepted under and which connections
 /// an evicted peer set leaves without one.
-pub trait Suite: Clone + Debug + PartialEq + Send + Sync + 'static {}
+pub trait Suite: Clone + Debug + Eq + Send + Sync + 'static {}
 
-impl<S: Clone + Debug + PartialEq + Send + Sync + 'static> Suite for S {}
+impl<S: Clone + Debug + Eq + Send + Sync + 'static> Suite for S {}
 
 /// A [Suite] that follows from a peer's name, so a peer set may register the peer without one.
 ///
@@ -58,7 +58,7 @@ impl<N> Named<N> for () {
 ///
 /// A name that is a label of the key's type is not told apart from a key, so a network whose
 /// names are labels registers its peers with `track_suites` only.
-impl<P: Clone + Debug + PartialEq + Send + Sync + 'static> Named<P> for SakeCupsSuite<P> {
+impl<P: Clone + Debug + Eq + Send + Sync + 'static> Named<P> for SakeCupsSuite<P> {
     fn named(_: &P) -> Self {
         Self::keyed()
     }

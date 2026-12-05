@@ -340,8 +340,10 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: Array, S: Suite> Directory<E,
     /// Returns `Some` on success, `None` otherwise.
     pub fn listen(&mut self, peer: &C, source_ip: IpAddr, suite: S) -> Option<Reservation<C>> {
         // Re-check the source IP and suite when reserving. The handshake's earlier acceptability
-        // check may be stale if the peer's address changed or its suite was evicted.
-        if !self.acceptable(peer, source_ip).contains(&suite) {
+        // check may be stale if the peer's address changed or its suite was evicted. The
+        // reservation enforces the cooldown and counts a reservation it turns down for it.
+        let record = self.peers.get(peer)?;
+        if !record.acceptable(source_ip, self.bypass_ip_check) || !record.open().contains(&suite) {
             return None;
         }
         self.reserve(Metadata::Listener(peer.clone()), suite)
@@ -446,7 +448,8 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: Array, S: Suite> Directory<E,
     /// none if the peer is not acceptable (we cannot accept an incoming connection from them).
     ///
     /// A connected peer is accepted again only under a suite preferred over the one its
-    /// connection runs under, to replace that connection.
+    /// connection runs under, to replace that connection, and not under a suite that must wait
+    /// for the cooldown ([Record::cooling]).
     ///
     /// Checks eligibility (peer set membership), blocked status, egress IP match (if not bypass_ip_check),
     /// and connection status.
@@ -454,10 +457,11 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: Array, S: Suite> Directory<E,
         if self.is_blocked(peer) {
             return Vec::new();
         }
+        let now = self.context.current();
         self.peers
             .get(peer)
             .filter(|record| record.acceptable(source_ip, self.bypass_ip_check))
-            .map(Record::open)
+            .map(|record| record.admitted(now))
             .unwrap_or_default()
     }
 
@@ -630,7 +634,7 @@ mod tests {
     fn new_releaser<C: commonware_cryptography::PublicKey>(
         metrics: impl commonware_runtime::Metrics,
     ) -> super::Releaser<C> {
-        let (tx, _rx) = mailbox::new::<Message<C>>(metrics, NZUsize!(1024));
+        let (tx, _rx) = mailbox::new::<Message<C, ()>>(metrics, NZUsize!(1024));
         super::Releaser::new(tx)
     }
 

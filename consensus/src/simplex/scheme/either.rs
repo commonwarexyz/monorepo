@@ -1,33 +1,30 @@
 //! Hold the certificates of two [Scheme](certificate::Scheme)s in one scheme type.
 //!
-//! A network may change its certificate scheme from one epoch to the next. It then keeps
-//! certificates of more than one kind: in storage, in what it serves to peers that sync, and in
-//! what consensus produces next. [Scheme] lets one consumer of certificates, such as marshal, hold
-//! them all. Its certificate is the certificate of either scheme with no byte added, so everything
-//! already stored or sent stays valid. Three or more schemes nest: `Scheme<Scheme<A, B>, C>`.
+//! When a network changes certificate schemes between epochs, consumers such as marshal must
+//! handle certificates from both schemes in storage and on the wire. [Scheme] writes each
+//! certificate in its native encoding. Nest it to handle more schemes: `Scheme<Scheme<A, B>, C>`.
 //!
 //! # Choosing the scheme
 //!
 //! Nothing in a certificate says which scheme produced it, and two schemes can share an encoding
-//! prefix. The epoch does. Every notarization and finalization encodes its proposal, and with it
-//! the epoch, before the certificate.
+//! prefix. The epoch does. Every notarization, finalization and nullification encodes the epoch
+//! of its round before the certificate.
 //!
 //! ```text
-//!   [ round: epoch, view ][ parent ][ payload ][ certificate ]
-//!            |                                       ^
-//!            +--> Selector::side(epoch) --> Left or Right
+//!   notarization   [ round: epoch, view ][ parent ][ payload ][ certificate ]
+//!   finalization   [ round: epoch, view ][ parent ][ payload ][ certificate ]
+//!   nullification  [ round: epoch, view ][ certificate ]
+//!                            |
+//!                            +--> Selector::side(epoch) --> Left or Right
 //! ```
 //!
 //! The application implements [Selector] to name the scheme of each epoch, in the way it
 //! implements [Epocher](crate::types::Epocher) to name the epoch of each height. Any epoch may
 //! use either scheme.
 //!
-//! A selector must answer for every epoch whose certificates may still be read, must give the same
-//! answer for an epoch every time, and must agree with the selector of every other participant. It
-//! answers `None` for an epoch whose scheme is not decided yet, and a [Provider] then has neither
-//! a scheme nor a decoder for that epoch. An application names an epoch before it stores a
-//! certificate of that epoch. [Schedule] is a selector an application extends as epochs are
-//! decided.
+//! A selector answers `None` for an epoch whose scheme is not decided yet. A [Provider] then has
+//! neither a scheme nor a decoder for that epoch. [Schedule] is a selector an application extends
+//! as epochs are decided.
 //!
 //! # Voting
 //!
@@ -36,14 +33,20 @@
 //! a certificate of that epoch enters this type as [Certificate::Left] or [Certificate::Right].
 
 use crate::{
-    simplex::{scheme::Native, types::Subject},
+    simplex::{
+        scheme::{bls12381_multisig, bls12381_threshold, ed25519, falcon, ml_dsa, secp256r1},
+        types::Subject,
+    },
     types::Epoch,
 };
 use bytes::BufMut;
 use commonware_codec::{Buf, EncodeSize, Error, FixedSize, Read, Write};
 use commonware_cryptography::{
-    Digest,
+    Digest, PublicKey,
+    bls12381::primitives::variant::Variant as BlsVariant,
     certificate::{self, AssemblyError, Attestation, Membership, Scoped, Verification, Verifier},
+    falcon::Variant as FalconVariant,
+    ml_dsa::Variant as MlDsaVariant,
 };
 use commonware_parallel::Strategy;
 use commonware_utils::{N3f1, iter::NonEmpty, ordered::Set, sync::RwLock};
@@ -61,7 +64,8 @@ pub enum Side {
 
 /// Names the scheme each epoch uses.
 ///
-/// Participants must agree on this mapping, and the side of an epoch never changes. A
+/// Participants must agree on this mapping, and the side of an epoch never changes. A selector
+/// names an epoch before any certificate of that epoch is stored. A
 /// [Provider](certificate::Provider) may forget the keys of an old epoch, but a selector must
 /// still answer for every epoch whose certificates may be read from storage.
 pub trait Selector: Debug + Send + Sync + 'static {
@@ -113,6 +117,58 @@ impl Selector for Schedule {
     }
 }
 
+/// A scheme whose subject is [Subject] for every digest.
+///
+/// A [simplex scheme](crate::simplex::scheme::Scheme) binds its subject for one digest type at a
+/// time. [Scheme] takes the digest type in each call and converts the subject through this
+/// trait. A scheme implements it by returning the subject unchanged.
+pub trait Native: certificate::Scheme {
+    /// Returns `subject` as the subject of this scheme.
+    fn subject<'a, D: Digest>(subject: Subject<'a, D>) -> Self::Subject<'a, D>;
+}
+
+impl Native for ed25519::Scheme {
+    fn subject<'a, D: Digest>(subject: Subject<'a, D>) -> Self::Subject<'a, D> {
+        subject
+    }
+}
+
+impl<P: PublicKey> Native for secp256r1::Scheme<P> {
+    fn subject<'a, D: Digest>(subject: Subject<'a, D>) -> Self::Subject<'a, D> {
+        subject
+    }
+}
+
+impl<P: PublicKey, V: BlsVariant> Native for bls12381_multisig::Scheme<P, V> {
+    fn subject<'a, D: Digest>(subject: Subject<'a, D>) -> Self::Subject<'a, D> {
+        subject
+    }
+}
+
+impl<P: PublicKey, V: BlsVariant> Native for bls12381_threshold::standard::Scheme<P, V> {
+    fn subject<'a, D: Digest>(subject: Subject<'a, D>) -> Self::Subject<'a, D> {
+        subject
+    }
+}
+
+impl<P: PublicKey, V: BlsVariant> Native for bls12381_threshold::vrf::Scheme<P, V> {
+    fn subject<'a, D: Digest>(subject: Subject<'a, D>) -> Self::Subject<'a, D> {
+        subject
+    }
+}
+
+impl<P: PublicKey, V: MlDsaVariant> Native for ml_dsa::Scheme<P, V> {
+    fn subject<'a, D: Digest>(subject: Subject<'a, D>) -> Self::Subject<'a, D> {
+        subject
+    }
+}
+
+impl<P: PublicKey, V: FalconVariant> Native for falcon::Scheme<P, V> {
+    fn subject<'a, D: Digest>(subject: Subject<'a, D>) -> Self::Subject<'a, D> {
+        subject
+    }
+}
+
 /// The scheme of one epoch: either `A` or `B`.
 #[derive(Debug)]
 pub enum Scheme<A, B> {
@@ -134,6 +190,7 @@ impl<A, B> Clone for Scheme<A, B> {
 
 /// A certificate of either scheme, encoded exactly as that scheme encodes it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum Certificate<A, B> {
     /// A certificate of the first scheme.
     Left(A),
@@ -495,7 +552,10 @@ mod tests {
             scheme::{
                 bls12381_multisig, bls12381_threshold::vrf as bls12381_threshold_vrf, ed25519,
             },
-            types::{Finalization, Finalize, Notarization, Notarize, Proposal},
+            types::{
+                Finalization, Finalize, Notarization, Notarize, Nullification, Nullify, Proposal,
+                verify_certificates,
+            },
         },
         types::{Round, View},
     };
@@ -509,7 +569,7 @@ mod tests {
         sha256::Digest as Sha256Digest,
     };
     use commonware_parallel::Sequential;
-    use commonware_utils::{non_empty, test_rng};
+    use commonware_utils::{Participant, non_empty, test_rng};
     use rstest::rstest;
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -518,8 +578,7 @@ mod tests {
     /// First scheme of the tests. Its certificates start with a signer bitmap.
     type Ed25519 = ed25519::Scheme;
 
-    /// Second scheme of the tests. Its certificates start with the same signer bitmap, so their
-    /// bytes alone do not tell the two schemes apart.
+    /// Second scheme of the tests. Its certificates also start with a signer bitmap.
     type Multisig = bls12381_multisig::Scheme<PublicKey, MinPk>;
 
     type Both = Scheme<Ed25519, Multisig>;
@@ -593,19 +652,33 @@ mod tests {
         Notarization::from_notarizes(&schemes[0], non_empty![@&notarizes], &Sequential).unwrap()
     }
 
-    /// Returns the stored encodings of a finalization and a notarization in `epoch`, certified by
-    /// the scheme on `side`.
-    fn stored(side: Side, epoch: u64) -> (Bytes, Bytes) {
+    /// Returns the nullification of `round` that `schemes` certify.
+    fn nullification<S: crate::simplex::scheme::Scheme<Sha256Digest>>(
+        schemes: &[S],
+        round: Round,
+    ) -> Nullification<S> {
+        let nullifies: Vec<_> = schemes
+            .iter()
+            .map(|scheme| Nullify::sign::<Sha256Digest>(scheme, round).unwrap())
+            .collect();
+        Nullification::from_nullifies(&schemes[0], non_empty![@&nullifies], &Sequential).unwrap()
+    }
+
+    /// Returns the stored encodings of a finalization, a notarization, and a nullification in
+    /// `epoch`, certified by the scheme on `side`.
+    fn stored(side: Side, epoch: u64) -> (Bytes, Bytes, Bytes) {
         let (left, right) = fixtures();
         let proposal = proposal(epoch);
         match side {
             Side::Left => (
                 finalization(&left.schemes, &proposal).encode(),
                 notarization(&left.schemes, &proposal).encode(),
+                nullification(&left.schemes, proposal.round).encode(),
             ),
             Side::Right => (
                 finalization(&right.schemes, &proposal).encode(),
                 notarization(&right.schemes, &proposal).encode(),
+                nullification(&right.schemes, proposal.round).encode(),
             ),
         }
     }
@@ -618,9 +691,9 @@ mod tests {
         }
     }
 
-    /// Checks that stored certificates decode under the scheme the selector names for their
-    /// epoch, across a schedule that changes sides twice, and encode back to the bytes their own
-    /// scheme wrote.
+    /// Checks that a stored finalization, notarization, and nullification each decode under the
+    /// scheme the selector names for their epoch, across a schedule that changes sides twice, and
+    /// encode back to the bytes their own scheme wrote.
     #[rstest]
     #[case::first_epoch(Side::Left, 0)]
     #[case::before_first_change(Side::Left, 4)]
@@ -630,7 +703,7 @@ mod tests {
     #[case::later(Side::Left, 20)]
     fn test_stored_certificate_decodes_by_epoch(#[case] expected: Side, #[case] epoch: u64) {
         let cfg = provider(schedule()).certificate_codec_config_unbounded();
-        let (finalization, notarization) = stored(expected, epoch);
+        let (finalization, notarization, nullification) = stored(expected, epoch);
 
         let decoded =
             Finalization::<Both, Sha256Digest>::decode_cfg(finalization.clone(), &cfg).unwrap();
@@ -641,6 +714,10 @@ mod tests {
             Notarization::<Both, Sha256Digest>::decode_cfg(notarization.clone(), &cfg).unwrap();
         assert_eq!(side(&decoded.certificate), expected);
         assert_eq!(decoded.encode(), notarization);
+
+        let decoded = Nullification::<Both>::decode_cfg(nullification.clone(), &cfg).unwrap();
+        assert_eq!(side(&decoded.certificate), expected);
+        assert_eq!(decoded.encode(), nullification);
     }
 
     /// Checks that a schedule names no epoch until it is set, and that an epoch set after a
@@ -649,7 +726,7 @@ mod tests {
     fn test_schedule_set_after_configuration() {
         let schedule = Schedule::new();
         let cfg = provider(schedule.clone()).certificate_codec_config_unbounded();
-        let (finalization, _) = stored(Side::Right, 9);
+        let (finalization, _, _) = stored(Side::Right, 9);
         assert_eq!(schedule.side(Epoch::new(9)), None);
         assert!(
             Finalization::<Both, Sha256Digest>::decode_cfg(finalization.clone(), &cfg).is_err()
@@ -662,36 +739,29 @@ mod tests {
         assert_eq!(side(&decoded.certificate), Side::Right);
     }
 
-    /// Selector that knows no epoch.
-    #[derive(Debug)]
-    struct Unknown;
-
-    impl Selector for Unknown {
-        fn side(&self, _: Epoch) -> Option<Side> {
-            None
-        }
-    }
-
-    /// Checks that a certificate is not decoded without the scheme of its epoch: on its own
-    /// under the stored configuration, under the configuration that has no selector, and inside
-    /// a finalization whose epoch the selector does not know.
+    /// Checks that a certificate of either scheme is not decoded without the scheme of its
+    /// epoch: on its own under the stored configuration, under the configuration that has no
+    /// selector, and inside a finalization whose epoch the selector does not know.
     #[test]
     fn test_certificate_without_scheme_does_not_decode() {
-        let (left, _) = fixtures();
-        let finalization = finalization(&left.schemes, &proposal(0));
-        let certificate = finalization.certificate.encode();
+        let (left, right) = fixtures();
+        let left = finalization(&left.schemes, &proposal(0));
+        let right = finalization(&right.schemes, &proposal(5));
+        let finalizations = [
+            (left.encode(), left.certificate.encode()),
+            (right.encode(), right.certificate.encode()),
+        ];
         let stored = provider(schedule()).certificate_codec_config_unbounded();
         let unbounded = Both::certificate_codec_config_unbounded();
-        for cfg in [stored, unbounded] {
-            assert!(
-                <Both as Verifier>::Certificate::decode_cfg(certificate.clone(), &cfg).is_err()
-            );
+        let unknown = provider(Schedule::new()).certificate_codec_config_unbounded();
+        for (encoded, certificate) in finalizations {
+            for cfg in [&stored, &unbounded] {
+                assert!(
+                    <Both as Verifier>::Certificate::decode_cfg(certificate.clone(), cfg).is_err()
+                );
+            }
+            assert!(Finalization::<Both, Sha256Digest>::decode_cfg(encoded, &unknown).is_err());
         }
-        let unknown = provider(Unknown).certificate_codec_config_unbounded();
-        assert!(
-            Finalization::<Both, Sha256Digest>::decode_cfg(finalization.encode(), &unknown)
-                .is_err()
-        );
     }
 
     /// Checks that a schedule accepts the side it already names for an epoch without changing
@@ -751,6 +821,56 @@ mod tests {
         assert!(!old.verify(&mut rng, &scoped_new, &Sequential));
         assert!(!new.verify(&mut rng, &scoped_old, &Sequential));
 
+        // Neither verifies over another payload under the scheme of its own epoch.
+        for (finalization, scoped) in [(&old, &scoped_old), (&new, &scoped_new)] {
+            let mut forged = finalization.clone();
+            forged.proposal.payload = Sha256::hash(&[b"other payload"]);
+            assert!(!forged.verify(&mut rng, scoped, &Sequential));
+        }
+
+        // In a batch, each verifies under the scheme of its own epoch alone.
+        let batch = [&old, &new].map(|finalization| {
+            let proposal = &finalization.proposal;
+            (Subject::Finalize { proposal }, &finalization.certificate)
+        });
+        assert_eq!(
+            verify_certificates(&mut rng, &scoped_old, &batch, &Sequential),
+            [true, false]
+        );
+        assert_eq!(
+            verify_certificates(&mut rng, &scoped_new, &batch, &Sequential),
+            [false, true]
+        );
+
+        // On either side, a batch of an authentic finalization and a copy over another payload
+        // with the same certificate rejects the copy alone.
+        for (finalization, scoped) in [(&old, &scoped_old), (&new, &scoped_new)] {
+            let mut forged = finalization.clone();
+            forged.proposal.payload = Sha256::hash(&[b"other payload"]);
+            let batch = [finalization, &forged].map(|finalization| {
+                let proposal = &finalization.proposal;
+                (Subject::Finalize { proposal }, &finalization.certificate)
+            });
+            assert_eq!(
+                verify_certificates(&mut rng, scoped, &batch, &Sequential),
+                [true, false]
+            );
+        }
+
+        // The bounded configuration of an epoch decodes its own side, whatever epoch the
+        // message claims.
+        let claimed = Finalization::<Both, Sha256Digest>::decode_cfg(
+            finalization(&left.schemes, &proposal(5)).encode(),
+            &scoped_old.certificate_codec_config(),
+        )
+        .unwrap();
+        assert_eq!(side(&claimed.certificate), Side::Left);
+        let claimed = Finalization::<Both, Sha256Digest>::decode_cfg(
+            new.encode(),
+            &scoped_old.certificate_codec_config(),
+        );
+        assert!(!matches!(claimed, Ok(decoded) if side(&decoded.certificate) == Side::Right));
+
         // The participants are those of the epoch's scheme, and the first scheme serves again
         // once the schedule returns to it.
         let scheme = provider.scheme(Epoch::new(5)).unwrap();
@@ -760,21 +880,106 @@ mod tests {
 
         // Certificates stored by the provider's consumer decode by epoch.
         let cfg = provider.certificate_codec_config_unbounded();
-        let (finalization, _) = stored(Side::Right, 6);
+        let (finalization, _, _) = stored(Side::Right, 6);
         let decoded = Finalization::<Both, Sha256Digest>::decode_cfg(finalization, &cfg).unwrap();
         assert_eq!(side(&decoded.certificate), Side::Right);
     }
 
-    /// Checks that the scheme never signs and has no signature to decode.
+    /// Provides the scheme of each epoch it holds and none for other epochs.
+    #[derive(Clone, Debug)]
+    struct Committees<S>(BTreeMap<Epoch, Arc<S>>);
+
+    impl<S: certificate::Scheme> certificate::Provider for Committees<S> {
+        type Scope = Epoch;
+        type Scheme = S;
+
+        fn scoped(&self, epoch: Epoch) -> Option<Scoped<S>> {
+            self.0.get(&epoch).cloned().map(Scoped::scheme)
+        }
+    }
+
+    /// Returns a child that holds the committee of each fixture at its epoch.
+    fn committees<S: certificate::Scheme>(held: [(u64, &Fixture<S>); 2]) -> Committees<S> {
+        Committees(
+            held.into_iter()
+                .map(|(epoch, committee)| (Epoch::new(epoch), Arc::new(committee.verifier.clone())))
+                .collect(),
+        )
+    }
+
+    /// Asserts that the provider serves the committee of a fixture at `epoch`. Its scheme
+    /// reports the committee's participants, and its scope decodes and verifies a finalization
+    /// the committee certifies.
+    fn assert_serves<S>(
+        provider: &impl certificate::Provider<Scope = Epoch, Scheme = Both>,
+        epoch: u64,
+        committee: &Fixture<S>,
+    ) where
+        S: crate::simplex::scheme::Scheme<Sha256Digest, PublicKey = PublicKey>,
+    {
+        let scheme = provider.scheme(Epoch::new(epoch)).unwrap();
+        assert_eq!(scheme.participants(), committee.verifier.participants());
+
+        let scoped = provider.scoped(Epoch::new(epoch)).unwrap();
+        let encoded = finalization(&committee.schemes, &proposal(epoch)).encode();
+        let decoded = Finalization::<Both, Sha256Digest>::decode_cfg(
+            encoded,
+            &scoped.certificate_codec_config(),
+        )
+        .unwrap();
+        assert!(decoded.verify(&mut test_rng(), &scoped, &Sequential));
+    }
+
+    /// Checks that the provider asks each child for the requested epoch. Each epoch a child holds
+    /// gets its own committee, and an epoch it does not hold gets no scheme.
+    #[test]
+    fn test_provider_passes_the_epoch_to_its_child() {
+        let mut rng = test_rng();
+        let third = ed25519::fixture(&mut rng, NAMESPACE, 4);
+        let fourth = ed25519::fixture(&mut rng, NAMESPACE, 6);
+        let fifth = bls12381_multisig::fixture::<MinPk, _>(&mut rng, NAMESPACE, 4);
+        let sixth = bls12381_multisig::fixture::<MinPk, _>(&mut rng, NAMESPACE, 6);
+        let provider = Provider::new(
+            schedule(),
+            committees([(3, &third), (4, &fourth)]),
+            committees([(5, &fifth), (6, &sixth)]),
+        );
+
+        // Each epoch a child holds gets the committee of that epoch.
+        assert_serves(&provider, 3, &third);
+        assert_serves(&provider, 4, &fourth);
+        assert_serves(&provider, 5, &fifth);
+        assert_serves(&provider, 6, &sixth);
+
+        // An epoch the child of its side does not hold gets no scheme.
+        for epoch in [2, 7] {
+            assert!(provider.scheme(Epoch::new(epoch)).is_none());
+            assert!(provider.scoped(Epoch::new(epoch)).is_none());
+        }
+    }
+
+    /// Checks that the scheme never signs and has no signature to decode, and that on either
+    /// side it reports the membership and the participants of the scheme it holds.
     #[test]
     fn test_scheme_does_not_sign() {
-        let (left, _) = fixtures();
-        let scheme = Both::Left(Arc::new(left.schemes[0].clone()));
+        let (left, right) = fixtures();
+        let signer = &left.schemes[0];
+        let scheme = Both::Left(Arc::new(signer.clone()));
         let subject = Subject::Finalize {
             proposal: &proposal(0),
         };
         assert!(scheme.sign(subject).is_none());
         assert!(Signature::decode(Bytes::new()).is_err());
+        assert!(scheme.me().is_some());
+        assert_eq!(scheme.me(), signer.me());
+        assert_eq!(scheme.participants(), signer.participants());
+
+        // A right-hand signer at a nonzero index reports the same membership.
+        let signer = &right.schemes[1];
+        assert_ne!(signer.me().unwrap().index(), Participant::new(0));
+        let scheme = Both::Right(Arc::new(signer.clone()));
+        assert_eq!(scheme.me(), signer.me());
+        assert_eq!(scheme.participants(), signer.participants());
     }
 
     /// Checks that a provider of a provider decodes the stored certificates of three schemes,
@@ -827,5 +1032,18 @@ mod tests {
                 (Side::Right, None),
             ]
         );
+    }
+
+    #[cfg(feature = "arbitrary")]
+    mod conformance {
+        use super::*;
+        use commonware_codec::conformance::CodecConformance;
+
+        /// An Ed25519 certificate or a BLS12-381 multisig certificate.
+        type Certificate = <Both as Verifier>::Certificate;
+
+        commonware_conformance::conformance_tests! {
+            CodecConformance<Certificate>,
+        }
     }
 }

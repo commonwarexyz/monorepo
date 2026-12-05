@@ -1,7 +1,7 @@
 use crate::{
     Ingress,
     authenticated::{
-        dialing::{ConnectResult, DialStatus, ReserveResult, Sessions, Status, Teardown},
+        dialing::{ConnectResult, DialStatus, ReserveResult, Sessions, Slot, Status, Teardown},
         discovery::types::Info,
     },
 };
@@ -216,7 +216,33 @@ impl<C: PublicKey, S: Clone + PartialEq> Record<C, S> {
     /// connection runs under another suite than the latest may use any suite preferred over it,
     /// to replace that connection.
     pub fn open(&self) -> Vec<S> {
-        self.sessions.open(self.suites())
+        self.sessions.open(&self.suites()).to_vec()
+    }
+
+    /// Return the suites to start a handshake with the peer under at `now`, most preferred
+    /// first.
+    ///
+    /// These are the suites [Self::open] lists. For a peer with a connection, a suite that
+    /// [Self::cooling] makes wait is left out: [Self::reserve] could turn the replacement down
+    /// after the handshake, when its dialer may already have moved traffic to it.
+    pub fn admitted(&self, now: SystemTime) -> Vec<S> {
+        let suites = self.suites();
+        let open = self.sessions.open(&suites);
+        if matches!(self.status(), Status::Inert) || now >= self.next_reservable_at {
+            return open.to_vec();
+        }
+
+        // Both lists start at the most preferred suite, so the shorter one holds the suites
+        // that are in both.
+        let preferred = self.sessions.preferred(&suites);
+        open[..open.len().min(preferred.len())].to_vec()
+    }
+
+    /// Returns `true` if a reservation under `suite` must wait at `now` for the cooldown of the
+    /// peer's last reservation. A suite preferred over the suite of that reservation does not
+    /// wait, as [Sessions::preferred] describes.
+    pub fn cooling(&self, now: SystemTime, suite: &S) -> bool {
+        now < self.next_reservable_at && !self.sessions.preferred(&self.suites()).contains(suite)
     }
 
     /// Whether this peer should be dialed outbound (primary or persistent peers).
@@ -227,8 +253,9 @@ impl<C: PublicKey, S: Clone + PartialEq> Record<C, S> {
     /// Attempt to reserve a connection with the peer under `suite` for reservation `id`.
     ///
     /// Checks that the peer is not ourselves, that it is inert or that `suite` may replace its
-    /// connection, and that `next_reservable_at` has passed. On success, computes a jittered
-    /// `next_dial_at` and sets `next_reservable_at` to `now + interval`.
+    /// connection, and that `suite` does not have to wait for the cooldown ([Self::cooling]). On
+    /// success, computes a jittered `next_dial_at` and sets `next_reservable_at` to
+    /// `now + interval`.
     pub fn reserve(
         &mut self,
         context: &mut (impl Rng + Clock),
@@ -242,7 +269,7 @@ impl<C: PublicKey, S: Clone + PartialEq> Record<C, S> {
             return ReserveResult::Unavailable;
         }
         let now = context.current();
-        if now < self.next_reservable_at {
+        if self.cooling(now, &suite) {
             return ReserveResult::RateLimited;
         }
         self.sessions.reserve(id, suite);
@@ -267,6 +294,11 @@ impl<C: PublicKey, S: Clone + PartialEq> Record<C, S> {
     /// replacement. A replacement left behind becomes the peer's connection.
     pub fn release(&mut self, id: u64) -> bool {
         self.sessions.release(id)
+    }
+
+    /// Returns which connection reservation `id` holds, or `None` if the peer does not hold it.
+    pub fn slot(&self, id: u64) -> Option<Slot> {
+        self.sessions.slot(id)
     }
 
     /// Indicate that there was a dial failure for this peer using the given `ingress`, which is
@@ -340,7 +372,10 @@ impl<C: PublicKey, S: Clone + PartialEq> Record<C, S> {
         if !ingress.is_valid(allow_private_ips, allow_dns) {
             return DialStatus::Unavailable;
         }
-        if self.next_dial_at > now {
+
+        // A dial runs under the first suite. It waits for the last reservation unless that
+        // suite is preferred over the suite of that reservation.
+        if self.next_dial_at > now && self.sessions.preferred(&self.suites()).is_empty() {
             DialStatus::After(self.next_dial_at)
         } else {
             DialStatus::Now
@@ -1022,6 +1057,107 @@ mod tests {
         assert!(!record_disc.eligible()); // primary_sets = 0, !persistent
         record_disc.increment_primary(); // primary_sets = 1
         assert!(record_disc.eligible()); // primary_sets > 0
+    }
+
+    /// Checks the rule of [Record::cooling]. After a reservation, a preferred suite reserves at
+    /// once and the peer is dialable under it. The reserved suite, every suite below it, and a
+    /// suite the peer is not accepted under wait. A suite the peer is no longer accepted under
+    /// holds no accepted suite back.
+    #[test]
+    fn test_preferred_suite_skips_the_cooldown() {
+        deterministic::Runner::default().start(|mut context| async move {
+            let mut record = Record::<PublicKey, u8>::bootstrapper(test_socket(), 0);
+            for (index, suite) in [(0, 1), (1, 2), (2, 3)] {
+                record.register(index, suite);
+            }
+            let interval = Duration::from_secs(5);
+            let now = context.current();
+
+            // A reservation under the middle suite holds back itself and the older suite.
+            assert_eq!(
+                record.reserve(&mut context, interval, 0, 2),
+                ReserveResult::Reserved
+            );
+            record.release(0);
+            assert!(record.cooling(now, &1));
+            assert!(record.cooling(now, &2));
+            assert!(!record.cooling(now, &3));
+            assert!(record.cooling(now, &4));
+            for suite in [1, 2] {
+                assert_eq!(
+                    record.reserve(&mut context, interval, 1, suite),
+                    ReserveResult::RateLimited
+                );
+            }
+            assert_eq!(record.dialable(now, true, true), DialStatus::Now);
+
+            // The latest suite reserves at once. Every suite then waits.
+            assert_eq!(
+                record.reserve(&mut context, interval, 1, 3),
+                ReserveResult::Reserved
+            );
+            record.release(1);
+            for suite in [1, 2, 3] {
+                assert_eq!(
+                    record.reserve(&mut context, interval, 2, suite),
+                    ReserveResult::RateLimited
+                );
+            }
+            assert!(matches!(
+                record.dialable(now, true, true),
+                DialStatus::After(_)
+            ));
+
+            // Once the reserved suite is no longer accepted, the remaining suites reserve.
+            record.unregister(2);
+            assert!(!record.cooling(now, &1));
+            assert_eq!(record.dialable(now, true, true), DialStatus::Now);
+            assert_eq!(
+                record.reserve(&mut context, interval, 2, 2),
+                ReserveResult::Reserved
+            );
+        });
+    }
+
+    /// Checks which suites a peer with a connection is admitted under within the cooldown: none
+    /// while a replacement is reserved, and afterwards those preferred over both its connection
+    /// and its last reservation.
+    #[test]
+    fn test_admitted_within_the_cooldown() {
+        deterministic::Runner::default().start(|mut context| async move {
+            let mut record = Record::<PublicKey, u8>::bootstrapper(test_socket(), 0);
+            for (index, suite) in [(0, 1), (1, 2), (2, 3)] {
+                record.register(index, suite);
+            }
+            let interval = Duration::from_secs(5);
+            let now = context.current();
+
+            // Connect under the oldest suite. Both others are preferred over it.
+            assert_eq!(
+                record.reserve(&mut context, interval, 0, 1),
+                ReserveResult::Reserved
+            );
+            assert_eq!(record.connect(), ConnectResult::Session);
+            assert_eq!(record.admitted(now), [3, 2]);
+
+            // A reserved replacement takes the only free slot.
+            assert_eq!(
+                record.reserve(&mut context, interval, 1, 2),
+                ReserveResult::Reserved
+            );
+            assert!(record.admitted(now).is_empty());
+
+            // Once it is released, only the suite preferred over it is admitted until the
+            // cooldown ends.
+            assert!(!record.release(1));
+            assert_eq!(record.admitted(now), [3]);
+            assert_eq!(record.admitted(now + interval), [3, 2]);
+
+            // Once the suite of the last reservation is evicted, every suite is preferred over
+            // it. The connection still admits only the suite preferred over its own.
+            record.unregister(1);
+            assert_eq!(record.admitted(now), [3]);
+        });
     }
 
     #[test]

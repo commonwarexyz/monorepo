@@ -55,6 +55,15 @@ pub enum ConnectResult {
     Replacement,
 }
 
+/// One of the two connections a peer may hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slot {
+    /// The peer's reserved or active connection.
+    Session,
+    /// The connection reserved to replace an active session.
+    Replacement,
+}
+
 /// Which connections of a peer must be closed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Teardown {
@@ -107,15 +116,14 @@ struct Session<S> {
 ///   Reserved   A         -               handshake under A
 ///   Active     A         -               B becomes the most preferred suite
 ///   Active     A         B (reserved)    handshake under B, A carries traffic
-///   Active     A         B (connected)   the listener of B closes A, the dialer of B waits
+///   Active     A         B (connected)   each end closes A
 ///   Active     B         -               A closed
 /// ```
 ///
-/// A replacement that fails before it connects leaves the session as it was. Only the listener of
-/// a replacement closes the session, and only once the replacement connected on its side. A dialer
-/// whose replacement the listener refuses after the handshake therefore keeps its session. If the
-/// dialer drops a replacement after the listener connected it, both connections close and the
-/// peers connect again as they do after any lost connection.
+/// A replacement that fails before it connects leaves the session as it was. Each end of a
+/// replacement closes the session once the replacement connected on its side. If one end drops a
+/// replacement after the other connected it, both connections close and the peers connect again
+/// as they do after any lost connection.
 ///
 /// Methods that take `suites` expect the suites the peer is accepted under, most preferred
 /// first.
@@ -126,6 +134,9 @@ pub struct Sessions<S> {
 
     /// A connection reserved to replace an active session.
     replacement: Option<Session<S>>,
+
+    /// Suite of the last reservation, kept after the reservation is released.
+    last: Option<S>,
 }
 
 impl<S: Clone + PartialEq> Sessions<S> {
@@ -134,6 +145,7 @@ impl<S: Clone + PartialEq> Sessions<S> {
         Self {
             session: None,
             replacement: None,
+            last: None,
         }
     }
 
@@ -146,44 +158,35 @@ impl<S: Clone + PartialEq> Sessions<S> {
         }
     }
 
-    /// Returns the suites preferred over `suite`: those listed before it in `suites`, or all of
-    /// them if `suite` is not listed.
-    fn preferred<'a>(suites: &'a [S], suite: &S) -> &'a [S] {
-        let end = suites
-            .iter()
-            .position(|listed| listed == suite)
-            .unwrap_or(suites.len());
-        &suites[..end]
-    }
-
-    /// Returns `true` if the session is active under a suite other than `latest`, the most
-    /// preferred one, and no replacement is reserved.
-    pub fn replaceable(&self, latest: Option<&S>) -> bool {
-        self.replacement.is_none()
-            && self
-                .session
-                .as_ref()
-                .zip(latest)
-                .is_some_and(|(session, latest)| session.connected && session.suite != *latest)
-    }
-
     /// Returns `true` if the peer has no session or its session is replaceable.
+    ///
+    /// A session is replaceable if it is connected under a suite other than the most preferred
+    /// one (`latest`) and the replacement slot is free.
     pub fn available(&self, latest: Option<&S>) -> bool {
-        self.session.is_none() || self.replaceable(latest)
+        self.session.as_ref().is_none_or(|session| {
+            self.replacement.is_none()
+                && session.connected
+                && latest.is_some_and(|latest| session.suite != *latest)
+        })
     }
 
     /// Returns the suites a new connection may run under, most preferred first.
     ///
     /// A peer without a session may use any of `suites`. A peer with a replaceable session may
-    /// use those preferred over the suite of that session.
-    pub fn open(&self, suites: Vec<S>) -> Vec<S> {
-        match &self.session {
-            None => suites,
-            Some(session) if self.replaceable(suites.first()) => {
-                Self::preferred(&suites, &session.suite).to_vec()
-            }
-            Some(_) => Vec::new(),
+    /// use those listed before the suite of that session, or all of them if that suite is not
+    /// listed.
+    pub fn open<'a>(&self, suites: &'a [S]) -> &'a [S] {
+        let Some(session) = &self.session else {
+            return suites;
+        };
+        if !self.available(suites.first()) {
+            return &[];
         }
+        let end = suites
+            .iter()
+            .position(|suite| *suite == session.suite)
+            .unwrap_or(suites.len());
+        &suites[..end]
     }
 
     /// Returns `true` if a connection under `suite` may be reserved.
@@ -191,10 +194,32 @@ impl<S: Clone + PartialEq> Sessions<S> {
     /// A peer without a session may reserve under any suite. A peer with a replaceable session
     /// may reserve under a suite preferred over the suite of that session.
     pub fn reservable(&self, suites: &[S], suite: &S) -> bool {
-        self.session.as_ref().is_none_or(|session| {
-            self.replaceable(suites.first())
-                && Self::preferred(suites, &session.suite).contains(suite)
-        })
+        self.session.is_none() || self.open(suites).contains(suite)
+    }
+
+    /// Returns the suites preferred over the suite of the last reservation: those listed before
+    /// it, or all of `suites` if it is not among them.
+    ///
+    /// A reservation under one of these suites does not wait for the cooldown that the last
+    /// reservation started:
+    ///
+    /// ```text
+    ///   suites, most preferred first: [B, A]
+    ///
+    ///   last reservation   next under A   next under B
+    ///   A                  waits          proceeds
+    ///   B                  waits          waits
+    /// ```
+    ///
+    /// A party that keeps reconnecting under an older suite cannot hold off the holder of a
+    /// preferred one. While `suites` stays the same, a peer accepted under `n` suites is
+    /// reserved at most `n` times within one cooldown.
+    pub fn preferred<'a>(&self, suites: &'a [S]) -> &'a [S] {
+        let end = suites
+            .iter()
+            .position(|suite| Some(suite) == self.last.as_ref())
+            .unwrap_or(suites.len());
+        &suites[..end]
     }
 
     /// Reserves a connection under `suite` for reservation `id`, as the session if the peer has
@@ -204,9 +229,9 @@ impl<S: Clone + PartialEq> Sessions<S> {
     ///
     /// # Panics
     ///
-    /// Panics if the peer already holds a reservation that has not connected. A peer therefore
-    /// has at most one such reservation, and [Self::connect] marks that one.
+    /// Panics if the session has not connected or a replacement is already reserved.
     pub fn reserve(&mut self, id: u64, suite: S) {
+        self.last = Some(suite.clone());
         let reserved = Some(Session {
             id,
             suite,
@@ -270,22 +295,32 @@ impl<S: Clone + PartialEq> Sessions<S> {
     ///
     /// Panics if the peer does not hold reservation `id`.
     pub fn release(&mut self, id: u64) -> bool {
-        if self
-            .replacement
-            .as_ref()
-            .is_some_and(|replacement| replacement.id == id)
-        {
-            self.replacement = None;
-            return false;
+        let slot = self
+            .slot(id)
+            .expect("peer must hold the reservation being released");
+        match slot {
+            Slot::Session => {
+                self.session = self.replacement.take();
+                true
+            }
+            Slot::Replacement => {
+                self.replacement = None;
+                false
+            }
         }
-        assert!(
-            self.session
-                .as_ref()
-                .is_some_and(|session| session.id == id),
-            "peer must hold the reservation being released"
-        );
-        self.session = self.replacement.take();
-        true
+    }
+
+    /// Returns which connection reservation `id` holds, or `None` if the peer does not hold it.
+    pub fn slot(&self, id: u64) -> Option<Slot> {
+        let holds =
+            |session: &Option<Session<S>>| session.as_ref().is_some_and(|session| session.id == id);
+        if holds(&self.session) {
+            Some(Slot::Session)
+        } else if holds(&self.replacement) {
+            Some(Slot::Replacement)
+        } else {
+            None
+        }
     }
 
     /// Marks stale every connection whose suite fails `valid`.
@@ -352,26 +387,31 @@ mod tests {
         // Nothing may be reserved while the session runs under the most preferred suite.
         let mut sessions = active();
         assert!(!sessions.available(Some(&1)));
-        assert!(sessions.open(vec![1]).is_empty());
+        assert!(sessions.open(&[1]).is_empty());
         assert!(!sessions.reservable(&[1], &1));
 
         // A more preferred suite may replace the session. No other suite may.
         let suites = [2, 1];
         assert!(sessions.available(Some(&2)));
-        assert_eq!(sessions.open(suites.to_vec()), [2]);
+        assert_eq!(sessions.open(&suites), [2]);
         assert!(!sessions.reservable(&suites, &1));
         assert!(sessions.reservable(&suites, &2));
 
         // One replacement is reserved at a time.
+        assert_eq!(sessions.slot(1), None);
         sessions.reserve(1, 2);
+        assert_eq!(sessions.slot(0), Some(Slot::Session));
+        assert_eq!(sessions.slot(1), Some(Slot::Replacement));
         assert!(!sessions.available(Some(&2)));
-        assert!(sessions.open(suites.to_vec()).is_empty());
+        assert!(sessions.open(&suites).is_empty());
         assert!(!sessions.reservable(&suites, &2));
 
         // The replacement connects next to the session and takes over when the session is
         // released.
         assert_eq!(sessions.connect(), ConnectResult::Replacement);
         assert!(sessions.release(0));
+        assert_eq!(sessions.slot(0), None);
+        assert_eq!(sessions.slot(1), Some(Slot::Session));
         assert_eq!(sessions.status(), Status::Active);
         assert!(!sessions.available(Some(&2)));
         assert!(sessions.release(1));
@@ -442,6 +482,7 @@ mod tests {
                 replacement: false
             }
         );
+
         let mut sessions = active();
         assert_eq!(
             sessions.teardown(true),
@@ -457,6 +498,7 @@ mod tests {
                 replacement: false
             }
         );
+
         sessions.reserve(1, 2);
         assert_eq!(
             sessions.teardown(false),
@@ -465,6 +507,7 @@ mod tests {
                 replacement: true
             }
         );
+
         sessions.invalidate(|suite| *suite != 2);
         assert_eq!(
             sessions.teardown(true),
@@ -473,6 +516,7 @@ mod tests {
                 replacement: true
             }
         );
+
         sessions.invalidate(|_| false);
         assert_eq!(
             sessions.teardown(true),

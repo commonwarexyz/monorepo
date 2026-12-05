@@ -162,10 +162,8 @@ mod tests {
         vec::NonEmptyVec,
     };
     use futures::StreamExt as _;
-    use rstest::rstest;
     use std::{
         collections::BTreeMap,
-        marker::PhantomData,
         num::{NonZeroU32, NonZeroU64, NonZeroUsize},
         sync::{
             Arc, Weak,
@@ -2690,12 +2688,12 @@ mod tests {
         harness::broadcast_caches_block::<DeferredHarness>();
     }
 
-    #[rstest]
-    #[case::inline(PhantomData::<InlineHarness>)]
-    #[case::deferred(PhantomData::<DeferredHarness>)]
+    /// Runs [harness::scheme_change] once for the standard marshal. The inline and deferred
+    /// harnesses would run the same steps, since each method the case calls is a trait default
+    /// or forwards to [StandardHarness].
     #[test_traced("WARN")]
-    fn test_standard_scheme_change<H: TestHarness>(#[case] _harness: PhantomData<H>) {
-        harness::scheme_change::<H>();
+    fn test_standard_scheme_change() {
+        harness::scheme_change::<StandardHarness>();
     }
 
     #[test_traced("INFO")]
