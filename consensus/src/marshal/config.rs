@@ -23,6 +23,15 @@ pub enum Start<S: Scheme, C: Digest, B> {
     /// Start from the height-zero genesis block.
     Genesis(B),
     /// Start from a finalized commitment.
+    ///
+    /// When `Scheme::TRANSFER.finalizations()` is `true`, marshal verifies the finalization
+    /// certificate before installing the floor. When it is `false`, the floor is trusted and
+    /// installed without verification or a provider lookup, and marshal logs
+    /// a warning. Callers must obtain the floor from a trusted source such as operator
+    /// configuration, because an untrusted floor can redirect sync onto an arbitrary chain. The
+    /// floor must name a block that peers hold, or marshal waits for it forever. Its round must be
+    /// the block's true round, because a round that is too high permanently denies fetches below
+    /// it.
     Floor(Finalization<S, C>),
 }
 
