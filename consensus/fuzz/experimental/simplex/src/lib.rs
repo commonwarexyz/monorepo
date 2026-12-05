@@ -2453,10 +2453,11 @@ fn run_twins_full<P: simplex::Simplex>(
         input.required_containers,
         prefix_views,
     );
-    if terms {
-        // A secondary engine on another term length slows the honest quorum's
-        // finalizations after the scripted prefix, so the run gets twice the
-        // computed deadline; the deadline stays finite so a real stall fails.
+    if plan.is_some() {
+        // A secondary engine on its own settings (timers, lookahead or term
+        // length) slows the honest quorum's finalizations after the scripted
+        // prefix, so a planned run gets twice the computed deadline; the
+        // deadline stays finite so a real stall fails.
         cfg = cfg.with_timeout(Some(
             commonware_consensus_fuzz_core::fuzz_runtime_timeout(
                 input.required_containers,
