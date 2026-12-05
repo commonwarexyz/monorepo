@@ -11,9 +11,9 @@
 use crate::vinaigrette::{
     Error,
     distributed::{
-        eval_bdoz_mac_gf32, eval_bdoz_mac_gf64, eval_bdoz_mac_gf128, eval_mac_on_sig_vector,
-        eval_pad_on_target, eval_point, expand_verifier_pad, lagrange_weights_at,
-        shamir_deal_gf256, verifier_alpha_pows_bytes,
+        RsCode, eval_bdoz_mac_gf32, eval_bdoz_mac_gf64, eval_bdoz_mac_gf128,
+        eval_mac_on_sig_vector, eval_pad_on_target, eval_point, expand_verifier_pad,
+        lagrange_weights_at, shamir_deal_gf256, verifier_alpha_pows_bytes,
     },
     field::{Gf32, Gf64, Gf128},
     params::Params,
@@ -36,16 +36,6 @@ use rand_core::CryptoRng;
 #[cfg(feature = "std")]
 use std::{vec, vec::Vec};
 use zeroize::Zeroize;
-
-/// MPC security model for preprocessing and DKG.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum SecurityMode {
-    /// Active (malicious) security with compressed RLC verification and identifiable abort.
-    #[default]
-    Active,
-    /// Passive (semi-honest) security (omits active checks; for benchmarking/comparison only).
-    Passive,
-}
 
 /// Extension-field width used for exact GF(256)-linear per-verifier BDOZ MACs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -317,6 +307,35 @@ impl<P: Params> VerifierMacKey<P> {
         self.alpha128
     }
 
+    /// Reconstructs a verifier MAC key from raw non-zero extension-field scalars.
+    pub fn from_raw(alpha32: [u8; 4], alpha64: [u8; 8], alpha128: [u8; 16]) -> Option<Self> {
+        let a32 = Gf32(alpha32);
+        let a64 = Gf64(alpha64);
+        let a128 = Gf128(alpha128);
+        if a32 == Gf32::ZERO || a64 == Gf64::ZERO || a128 == Gf128::ZERO {
+            return None;
+        }
+        let mut key = Self {
+            alpha32: a32,
+            alpha64: a64,
+            alpha128: a128,
+            pows32: Vec::new(),
+            pows64: Vec::new(),
+            pows128: Vec::new(),
+            _marker: PhantomData,
+        };
+        key.pows32 = verifier_alpha_pows_bytes::<P>(&key, MacKeySize::Bits32);
+        key.pows64 = verifier_alpha_pows_bytes::<P>(&key, MacKeySize::Bits64);
+        key.pows128 = verifier_alpha_pows_bytes::<P>(&key, MacKeySize::Bits128);
+        Some(key)
+    }
+
+    /// Exports the raw extension-field scalars for durable encrypted/checksummed persistence.
+    #[inline]
+    pub const fn to_raw(&self) -> ([u8; 4], [u8; 8], [u8; 16]) {
+        (self.alpha32.0, self.alpha64.0, self.alpha128.0)
+    }
+
     /// Returns precomputed power vector bytes for size.
     pub fn alpha_pows_bytes(&self, size: MacKeySize) -> &[u8] {
         match size {
@@ -445,7 +464,7 @@ pub fn partial_sign_shamir_raw<P: Params>(
         }
         row
     } else {
-        vec![MacTag::default(); presig.n]
+        Vec::new()
     };
 
     (sig_share, tags)
@@ -521,6 +540,79 @@ pub fn combine_shamir_partials<P: Params>(
     Ok(sig)
 }
 
+/// Combines `partials.len() >= t` partial signatures using Reed-Solomon Berlekamp-Welch decoding
+/// over `GF(256)`, simultaneously recovering the UOV signature AND locating up to
+/// `(partials.len() - t) / 2` Byzantine signer indices whose shares deviated from the degree-`(t-1)`
+/// polynomial.
+///
+/// For `N5f1` committees (`n >= 5f + 1`) with signing polynomial threshold `t = 2f + 1` and
+/// quorum `4f + 1`, this provides `2f` parity symbols and uniquely recovers + blames up to all
+/// `f` simultaneous Byzantine voters with zero per-verifier MACs.
+pub fn combine_shamir_partials_with_blame<P: Params>(
+    n: usize,
+    t: usize,
+    partials: &[(usize, &[u8], &[u8])],
+) -> Result<(Vec<u8>, Vec<usize>), Error> {
+    if partials.len() < t || t == 0 || t > n || n > 255 {
+        return Err(Error::InvalidQuorumSize {
+            expected: t,
+            actual: partials.len(),
+        });
+    }
+    if partials.len() == t {
+        let sig = combine_shamir_partials::<P>(n, t, partials)?;
+        return Ok((sig, Vec::new()));
+    }
+
+    // Majority salt wins (honest voters >= t > f always agree on the slot's salt).
+    let mut salt_counts: Vec<(&[u8], usize)> = Vec::new();
+    for &(_, _, s) in partials {
+        if s.len() != P::SALT_BYTES {
+            continue;
+        }
+        if let Some(entry) = salt_counts.iter_mut().find(|(k, _)| *k == s) {
+            entry.1 += 1;
+        } else {
+            salt_counts.push((s, 1));
+        }
+    }
+    let Some((salt, _)) = salt_counts.into_iter().max_by_key(|(_, c)| *c) else {
+        return Err(Error::InconsistentShares);
+    };
+
+    let mut ids = Vec::with_capacity(partials.len());
+    let mut rows = Vec::with_capacity(partials.len());
+    let mut bad_salt_or_len = Vec::new();
+    for &(idx, sh, s) in partials {
+        if idx >= n {
+            return Err(Error::InvalidParticipant(idx));
+        }
+        if ids.contains(&idx) || bad_salt_or_len.contains(&idx) {
+            return Err(Error::DuplicateParticipant(idx));
+        }
+        if sh.len() != P::N || s != salt {
+            bad_salt_or_len.push(idx);
+            continue;
+        }
+        ids.push(idx);
+        rows.push(sh);
+    }
+    if ids.len() < t {
+        return Err(Error::InconsistentShares);
+    }
+
+    let code = RsCode::new(&ids, t - 1)?;
+    let max_e = code.max_correctable_errors();
+    let outcome = code.decode_with_blame(&rows, max_e)?;
+    let mut sig = outcome.secret;
+    sig.extend_from_slice(salt);
+    let mut cheaters = outcome.cheaters;
+    cheaters.extend(bad_salt_or_len);
+    cheaters.sort_unstable();
+    cheaters.dedup();
+    Ok((sig, cheaters))
+}
+
 /// Dealer-generated key share for local testing and fixtures.
 #[derive(Clone)]
 pub struct KeyShare<P: Params> {
@@ -530,8 +622,6 @@ pub struct KeyShare<P: Params> {
     pub n: usize,
     /// Signing threshold t.
     pub t: usize,
-    /// Security mode.
-    pub mode: SecurityMode,
     /// Degree-(t-1) Shamir share of secret oil matrix O.
     pub o_share: Vec<u8>,
     _marker: PhantomData<P>,
@@ -548,7 +638,6 @@ pub fn deal<P: Params, R: CryptoRng>(
     rng: &mut R,
     n: usize,
     t: usize,
-    mode: SecurityMode,
 ) -> Result<(Vec<u8>, Vec<KeyShare<P>>), Error> {
     if t == 0 || t > n || n > 255 {
         return Err(Error::InvalidThreshold { t, n });
@@ -572,7 +661,6 @@ pub fn deal<P: Params, R: CryptoRng>(
             index,
             n,
             t,
-            mode,
             o_share,
             _marker: PhantomData,
         })
@@ -726,6 +814,77 @@ impl<P: Params> CommitteeSession<P> {
         }
         Ok(out)
     }
+
+    /// Generates one complete set of `n` Shamir presignature shares with `mac_width == 0`
+    /// (optimistic no-MAC mode, e.g. for `N5f1` Reed-Solomon online blame).
+    pub fn preprocess_one_no_mac<R: CryptoRng>(
+        &self,
+        rng: &mut R,
+        poly_threshold: usize,
+    ) -> Result<Vec<ShamirPresignatureShare<P>>, Error> {
+        if poly_threshold == 0 || poly_threshold > self.n {
+            return Err(Error::InvalidThreshold {
+                t: poly_threshold,
+                n: self.n,
+            });
+        }
+        let mut salt = [0u8; 16];
+        rng.fill_bytes(&mut salt);
+
+        let mut v = vec![0u8; P::V];
+        let a_inv;
+        let y;
+        loop {
+            rng.fill_bytes(&mut v);
+            let a_mat = uov_vinegar_times_l(&v, &self.l_mat, P::V, P::O, P::M);
+            if let Some(inv) = gf256_invert_square(&a_mat, P::O) {
+                a_inv = inv;
+                y = uov_vinegar_quad_eval(self.epk.p1_bytes(), P::V, P::M, &v);
+                break;
+            }
+        }
+
+        let oa_inv = gf256_matmul(&self.o_mat, P::V, P::O, &a_inv, P::M);
+        let x_y = gf256_matmul(&a_inv, P::O, P::M, &y, 1);
+        let ox_y = gf256_matmul(&self.o_mat, P::V, P::O, &x_y, 1);
+
+        let mut m0_cm = vec![0u8; (P::M + 1) * P::N];
+        for col in 0..P::M {
+            let dst = &mut m0_cm[col * P::N..(col + 1) * P::N];
+            for r in 0..P::V {
+                dst[r] = oa_inv[r * P::M + col];
+            }
+            for r in 0..P::O {
+                dst[P::V + r] = a_inv[r * P::M + col];
+            }
+        }
+        let c_dst = &mut m0_cm[P::M * P::N..(P::M + 1) * P::N];
+        for r in 0..P::V {
+            c_dst[r] = v[r] ^ ox_y[r];
+        }
+        c_dst[P::V..P::V + P::O].copy_from_slice(&x_y[..P::O]);
+
+        let ids: Vec<usize> = (0..self.n).collect();
+        let m_shares = shamir_deal_gf256(rng, &m0_cm, poly_threshold - 1, &ids);
+        m0_cm.zeroize();
+
+        Ok(m_shares
+            .into_iter()
+            .enumerate()
+            .map(|(j, m_cm)| {
+                ShamirPresignatureShare::from_distributed(
+                    j,
+                    self.n,
+                    poly_threshold,
+                    salt,
+                    m_cm,
+                    0,
+                    Vec::new(),
+                    Vec::new(),
+                )
+            })
+            .collect())
+    }
 }
 
 #[cfg(test)]
@@ -737,7 +896,7 @@ mod tests {
 
     fn test_threshold_roundtrip<P: Params>(n: usize, t: usize, cfg: MacTagConfig) {
         let mut rng = test_rng();
-        let (cpk, shares) = deal::<P, _>(&mut rng, n, t, SecurityMode::Active).unwrap();
+        let (cpk, shares) = deal::<P, _>(&mut rng, n, t).unwrap();
         let epk = ExpandedPublicKey::<P>::from_compact(&cpk).unwrap();
         let mac_keys: Vec<_> = (0..n)
             .map(|_| VerifierMacKey::<P>::random(&mut rng))

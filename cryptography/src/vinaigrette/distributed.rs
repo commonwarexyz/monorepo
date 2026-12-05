@@ -17,7 +17,7 @@ use crate::vinaigrette::{
     field::{GF256_INV_TABLE, Gf32, Gf64, Gf128, Gf256, gf256_inv_ct, gf256_mul_ct},
     params::Params,
     simd_ops::{gf256_linear_comb_slices, gf256_matmul},
-    threshold::{MacKeySize, SecurityMode, VerifierMacKey},
+    threshold::{MacKeySize, VerifierMacKey},
     uov::{ExpandedPublicKey, compute_f2_from_o, compute_l_from_o},
 };
 #[cfg(not(feature = "std"))]
@@ -734,8 +734,6 @@ pub struct DistributedKeyShare<P: Params> {
     pub signing_threshold: usize,
     /// Zero-based participant index 0..n.
     pub index: usize,
-    /// Security mode (Active or Passive).
-    pub mode: SecurityMode,
     /// Compact UOV public key seed_pk || P3 (constant across proactive resharings).
     pub cpk: Vec<u8>,
     /// Pre-expanded public key (P1, P2, P3).
@@ -771,6 +769,243 @@ impl<P: Params> Drop for DistributedKeyShare<P> {
 pub const fn gf_check_types() -> (Gf32, Gf64, Gf128) {
     (Gf32::ONE, Gf64::ONE, Gf128::ONE)
 }
+
+#[cfg(feature = "std")]
+mod key_store {
+    use super::DistributedKeyShare;
+    use crate::vinaigrette::{
+        params::Params,
+        threshold::{MacKeySize, VerifierMacKey},
+        uov::ExpandedPublicKey,
+    };
+    use std::{
+        fs::{self, File, OpenOptions},
+        io::{self, Read as _, Write as _},
+        path::{Path, PathBuf},
+    };
+    use zeroize::Zeroize;
+
+    const KEY_STORE_DOMAIN: &[u8] = b"_COMMONWARE_VINAIGRETTE_KEY_STORE_V1";
+    const KEY_STORE_VERSION: u8 = 1;
+
+    /// Durable epoch state persisted by a validator across restarts so it rejoins background
+    /// Direct King-DN preprocessing without ever reusing a PRG salt or session ID.
+    #[derive(Clone)]
+    pub struct PersistedKeyState<P: Params> {
+        /// Consensus epoch number associated with `key_share`.
+        pub epoch: u64,
+        /// Monotonic next MPC session ID strictly greater than any previously started session.
+        pub next_session_id: u64,
+        /// Validator's isolated distributed epoch key share.
+        pub key_share: DistributedKeyShare<P>,
+    }
+
+    /// Crash-safe atomic file store for [`PersistedKeyState`].
+    ///
+    /// Writes to a sibling `.tmp` file with a 32-byte domain-separated BLAKE3 checksum, calls
+    /// `sync_data()`, and atomically renames over the target path. Loading fails closed on any
+    /// corruption, truncation, or parameter mismatch.
+    pub struct FileKeyStore<P: Params> {
+        path: PathBuf,
+        _marker: core::marker::PhantomData<P>,
+    }
+
+    impl<P: Params> FileKeyStore<P> {
+        /// Creates a key store bound to `path`.
+        pub fn new(path: impl AsRef<Path>) -> Self {
+            Self {
+                path: path.as_ref().to_path_buf(),
+                _marker: core::marker::PhantomData,
+            }
+        }
+
+        /// Returns the backing filesystem path.
+        pub fn path(&self) -> &Path {
+            &self.path
+        }
+
+        /// Atomically persists `state` with a BLAKE3 integrity checksum and `sync_data()`.
+        pub fn save(&self, state: &PersistedKeyState<P>) -> io::Result<()> {
+            if let Some(parent) = self.path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
+            let ks = &state.key_share;
+            let mac_code: u8 = match ks.mac_key_size {
+                MacKeySize::Bits32 => 1,
+                MacKeySize::Bits64 => 2,
+                MacKeySize::Bits128 => 3,
+            };
+            let (a32, a64, a128) = ks.verifier_mac_key.to_raw();
+            let alpha_len = ks.verifier_alpha_shares.first().map_or(0, Vec::len);
+
+            let mut body = Vec::with_capacity(
+                128 + ks.cpk.len() + ks.o_share.len() + ks.l_share.len() + ks.n * (alpha_len + 16),
+            );
+            body.push(KEY_STORE_VERSION);
+            body.extend_from_slice(&state.epoch.to_le_bytes());
+            body.extend_from_slice(&state.next_session_id.to_le_bytes());
+            body.extend_from_slice(&(ks.n as u16).to_le_bytes());
+            body.extend_from_slice(&(ks.degree as u16).to_le_bytes());
+            body.extend_from_slice(&(ks.signing_threshold as u16).to_le_bytes());
+            body.extend_from_slice(&(ks.index as u16).to_le_bytes());
+            body.push(mac_code);
+            body.extend_from_slice(&a32);
+            body.extend_from_slice(&a64);
+            body.extend_from_slice(&a128);
+            body.extend_from_slice(&ks.cpk);
+            body.extend_from_slice(&ks.o_share);
+            body.extend_from_slice(&ks.l_share);
+            body.extend_from_slice(&(alpha_len as u32).to_le_bytes());
+            for sh in &ks.verifier_alpha_shares {
+                body.extend_from_slice(sh);
+            }
+            for seed in &ks.pair_seeds {
+                body.extend_from_slice(seed);
+            }
+
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(KEY_STORE_DOMAIN);
+            hasher.update(P::NAME.as_bytes());
+            hasher.update(&body);
+            let sum = hasher.finalize();
+
+            let mut tmp_name = self.path.as_os_str().to_os_string();
+            tmp_name.push(".tmp");
+            let tmp_path = PathBuf::from(tmp_name);
+            let mut file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp_path)?;
+            file.write_all(&body)?;
+            file.write_all(sum.as_bytes())?;
+            file.flush()?;
+            file.sync_data()?;
+            drop(file);
+            body.zeroize();
+
+            fs::rename(&tmp_path, &self.path)?;
+            Ok(())
+        }
+
+        /// Loads and verifies `PersistedKeyState`, returning `Ok(None)` if the file does not
+        /// exist yet and `Err(InvalidData)` on any tampering or truncation.
+        pub fn load(&self) -> io::Result<Option<PersistedKeyState<P>>> {
+            if !self.path.exists() {
+                return Ok(None);
+            }
+            let mut raw = Vec::new();
+            File::open(&self.path)?.read_to_end(&mut raw)?;
+            if raw.len() < 33 {
+                raw.zeroize();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated key store",
+                ));
+            }
+            let split = raw.len() - 32;
+            let body = &raw[..split];
+            let stored_sum = &raw[split..];
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(KEY_STORE_DOMAIN);
+            hasher.update(P::NAME.as_bytes());
+            hasher.update(body);
+            if hasher.finalize().as_bytes() != stored_sum {
+                raw.zeroize();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "key store checksum mismatch",
+                ));
+            }
+
+            let invalid = || io::Error::new(io::ErrorKind::InvalidData, "malformed key store");
+            let mut cur = 0usize;
+            let take = |cur: &mut usize, len: usize| -> io::Result<&[u8]> {
+                let end = cur.checked_add(len).ok_or_else(invalid)?;
+                if end > body.len() {
+                    return Err(invalid());
+                }
+                let slice = &body[*cur..end];
+                *cur = end;
+                Ok(slice)
+            };
+
+            let ver = take(&mut cur, 1)?[0];
+            if ver != KEY_STORE_VERSION {
+                return Err(invalid());
+            }
+            let epoch = u64::from_le_bytes(take(&mut cur, 8)?.try_into().unwrap());
+            let next_session_id = u64::from_le_bytes(take(&mut cur, 8)?.try_into().unwrap());
+            let n = u16::from_le_bytes(take(&mut cur, 2)?.try_into().unwrap()) as usize;
+            let degree = u16::from_le_bytes(take(&mut cur, 2)?.try_into().unwrap()) as usize;
+            let signing_threshold =
+                u16::from_le_bytes(take(&mut cur, 2)?.try_into().unwrap()) as usize;
+            let index = u16::from_le_bytes(take(&mut cur, 2)?.try_into().unwrap()) as usize;
+            if n == 0
+                || index >= n
+                || degree >= n
+                || signing_threshold == 0
+                || signing_threshold > n
+            {
+                return Err(invalid());
+            }
+            let mac_key_size = match take(&mut cur, 1)?[0] {
+                1 => MacKeySize::Bits32,
+                2 => MacKeySize::Bits64,
+                3 => MacKeySize::Bits128,
+                _ => return Err(invalid()),
+            };
+            let a32: [u8; 4] = take(&mut cur, 4)?.try_into().unwrap();
+            let a64: [u8; 8] = take(&mut cur, 8)?.try_into().unwrap();
+            let a128: [u8; 16] = take(&mut cur, 16)?.try_into().unwrap();
+            let verifier_mac_key =
+                VerifierMacKey::<P>::from_raw(a32, a64, a128).ok_or_else(invalid)?;
+            let cpk = take(&mut cur, P::CPK_BYTES)?.to_vec();
+            let epk = ExpandedPublicKey::<P>::from_compact(&cpk).ok_or_else(invalid)?;
+            let o_share = take(&mut cur, P::V * P::O)?.to_vec();
+            let l_share = take(&mut cur, P::P2_BYTES)?.to_vec();
+            let alpha_len = u32::from_le_bytes(take(&mut cur, 4)?.try_into().unwrap()) as usize;
+            if alpha_len != 0 && alpha_len != P::N * mac_key_size.bytes() {
+                return Err(invalid());
+            }
+            let mut verifier_alpha_shares = Vec::with_capacity(n);
+            for _ in 0..n {
+                verifier_alpha_shares.push(take(&mut cur, alpha_len)?.to_vec());
+            }
+            let mut pair_seeds = Vec::with_capacity(n);
+            for _ in 0..n {
+                pair_seeds.push(take(&mut cur, 16)?.try_into().unwrap());
+            }
+            if cur != body.len() {
+                return Err(invalid());
+            }
+            raw.zeroize();
+            Ok(Some(PersistedKeyState {
+                epoch,
+                next_session_id,
+                key_share: DistributedKeyShare {
+                    n,
+                    degree,
+                    signing_threshold,
+                    index,
+                    cpk,
+                    epk,
+                    o_share,
+                    l_share,
+                    verifier_mac_key,
+                    mac_key_size,
+                    verifier_alpha_shares,
+                    pair_seeds,
+                },
+            }))
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+pub use key_store::{FileKeyStore, PersistedKeyState};
 
 #[cfg(test)]
 mod tests {
@@ -882,5 +1117,80 @@ mod tests {
             let mac_via_cols = eval_pad_on_target(&mac_cols, &target, w);
             assert_eq!(mac_direct, mac_via_cols);
         }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn file_key_store_atomic_roundtrip_and_tamper_rejected() {
+        use crate::vinaigrette::{params::UovIII, threshold::deal, uov};
+        use std::io::Write as _;
+
+        let mut rng = test_rng();
+        let (cpk, _) = deal::<UovIII, _>(&mut rng, 4, 3).unwrap();
+        let epk = uov::ExpandedPublicKey::<UovIII>::from_compact(&cpk).unwrap();
+        let n = 4usize;
+        let alpha_len = UovIII::N * MacKeySize::Bits64.bytes();
+        let state = PersistedKeyState {
+            epoch: 9,
+            next_session_id: 1_234_567,
+            key_share: DistributedKeyShare::<UovIII> {
+                n,
+                degree: 1,
+                signing_threshold: 3,
+                index: 2,
+                cpk: cpk.clone(),
+                epk,
+                o_share: vec![0x3au8; UovIII::V * UovIII::O],
+                l_share: vec![0x7cu8; UovIII::P2_BYTES],
+                verifier_mac_key: VerifierMacKey::<UovIII>::random(&mut rng),
+                mac_key_size: MacKeySize::Bits64,
+                verifier_alpha_shares: vec![vec![0x55u8; alpha_len]; n],
+                pair_seeds: vec![[0x99u8; 16]; n],
+            },
+        };
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("vinaigrette_keystore_test_{}", std::process::id()));
+        let key_path = tmp_dir.join("epoch9.key");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        let store = FileKeyStore::<UovIII>::new(&key_path);
+        assert!(store.load().unwrap().is_none());
+        store.save(&state).unwrap();
+
+        let loaded = store.load().unwrap().expect("persisted key must load");
+        assert_eq!(loaded.epoch, 9);
+        assert_eq!(loaded.next_session_id, 1_234_567);
+        assert_eq!(loaded.key_share.n, n);
+        assert_eq!(loaded.key_share.index, 2);
+        assert_eq!(loaded.key_share.cpk, cpk);
+        assert_eq!(loaded.key_share.o_share, state.key_share.o_share);
+        assert_eq!(loaded.key_share.l_share, state.key_share.l_share);
+        assert_eq!(
+            loaded.key_share.verifier_mac_key.to_raw(),
+            state.key_share.verifier_mac_key.to_raw()
+        );
+        assert_eq!(
+            loaded.key_share.verifier_alpha_shares,
+            state.key_share.verifier_alpha_shares
+        );
+        assert_eq!(loaded.key_share.pair_seeds, state.key_share.pair_seeds);
+
+        // Single-bit tamper must fail closed with InvalidData.
+        let mut raw = std::fs::read(&key_path).unwrap();
+        raw[10] ^= 0x01;
+        std::fs::write(&key_path, &raw).unwrap();
+        let err = store.load().err().expect("tampered key store must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        // Truncated file must fail closed with InvalidData.
+        {
+            let mut f = std::fs::File::create(&key_path).unwrap();
+            f.write_all(&[1, 2, 3]).unwrap();
+        }
+        let err = store.load().err().expect("truncated key store must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -3,7 +3,7 @@
 use crate::{
     certificate::{Scheme, mocks::Fixture},
     ed25519,
-    vinaigrette::{CommitteeSession, MacTagConfig, Params, SecurityMode, VerifierMacKey, deal},
+    vinaigrette::{CommitteeSession, MacTagConfig, Params, VerifierMacKey, deal},
 };
 use commonware_utils::{
     Participant,
@@ -28,7 +28,6 @@ pub fn fixture<S, P, R>(
     rng: &mut R,
     namespace: &[u8],
     n: u32,
-    mode: SecurityMode,
     tag_config: MacTagConfig,
     signer: impl Fn(
         &[u8],
@@ -62,7 +61,7 @@ where
 
     let t = participants.quorum::<S::Faults>() as usize;
     let (cpk, key_shares) =
-        deal::<P, _>(rng, n as usize, t, mode).expect("vinaigrette deal should succeed");
+        deal::<P, _>(rng, n as usize, t).expect("vinaigrette deal should succeed");
     let mac_keys: Vec<_> = (0..n as usize)
         .map(|_| VerifierMacKey::<P>::random(rng))
         .collect();

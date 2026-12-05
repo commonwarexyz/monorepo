@@ -1,8 +1,8 @@
 use commonware_cryptography::{
     BatchEntry, BatchVerifier as _, Verifier as _,
     vinaigrette::{
-        CommitteeSession, ExpandedPublicKey, MacTagConfig, Params, SecurityMode, UovIII, UovIp,
-        VerifierMacKey, combine_shamir_partials, deal, partial_sign_shamir_raw, uov_iii, uov_ip,
+        CommitteeSession, ExpandedPublicKey, MacTagConfig, Params, UovIII, UovIp, VerifierMacKey,
+        combine_shamir_partials, deal, partial_sign_shamir_raw, uov_iii, uov_ip,
         verify_partial_mac_raw,
     },
 };
@@ -30,7 +30,7 @@ where
 
 fn bench_uov_expanded<P: Params>(c: &mut Criterion, param: &str) {
     let mut rng = test_rng();
-    let (cpk, shares) = deal::<P, _>(&mut rng, 7, 5, SecurityMode::Active).unwrap();
+    let (cpk, shares) = deal::<P, _>(&mut rng, 7, 5).unwrap();
     let epk = ExpandedPublicKey::<P>::from_compact(&cpk).unwrap();
     let mac_keys: Vec<_> = (0..7)
         .map(|_| VerifierMacKey::<P>::random(&mut rng))

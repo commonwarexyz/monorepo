@@ -27,11 +27,13 @@ pub mod simd_ops;
 pub mod threshold;
 pub mod uov;
 
+#[cfg(feature = "std")]
+pub use distributed::{FileKeyStore, PersistedKeyState};
 pub use field::{Gf32, Gf64, Gf128, Gf256};
 pub use params::{Params, UovIII, UovIp};
 pub use threshold::{
-    CommitteeSession, KeyShare, MacKeySize, MacTag, MacTagConfig, SecurityMode,
-    ShamirPresignatureShare, VerifierMacKey, combine_shamir_partials, deal,
+    CommitteeSession, KeyShare, MacKeySize, MacTag, MacTagConfig, ShamirPresignatureShare,
+    VerifierMacKey, combine_shamir_partials, combine_shamir_partials_with_blame, deal,
     partial_sign_shamir_raw, verify_partial_mac_raw,
 };
 pub use uov::{ExpandedPublicKey, ExpandedSecretKey, uov_iii, uov_ip};
