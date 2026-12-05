@@ -8,6 +8,7 @@ use commonware_stream::{
     sake::{self, Sake},
     utils::Timeout,
 };
+use commonware_utils::NZDuration;
 use futures::join;
 use libfuzzer_sys::fuzz_target;
 use std::time::Duration;
@@ -100,7 +101,7 @@ fn fuzz(input: FuzzInput) {
         let max_message_size = input.max_message_size;
         let synchrony_bound = Duration::from_secs(input.synchrony_bound_secs);
         let max_handshake_age = Duration::from_secs(input.max_handshake_age_secs);
-        let handshake_timeout = Duration::from_secs(input.handshake_timeout_secs);
+        let handshake_timeout = NZDuration!(Duration::from_secs(input.handshake_timeout_secs));
 
         let dialer_signer = PrivateKey::from_seed(input.dialer_seed);
         let listener_signer = PrivateKey::from_seed(input.listener_seed);

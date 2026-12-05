@@ -8,11 +8,12 @@ use clap::Args;
 use commonware_consensus::types::Epoch;
 use commonware_cryptography::{Signer, ed25519::PrivateKey};
 use commonware_math::algebra::Random;
-use commonware_utils::{Faults as _, N3f1};
+use commonware_utils::{Faults as _, N3f1, NZUsize};
 use rand::rngs::StdRng;
 use std::{
     fs,
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    num::NonZeroUsize,
     path::PathBuf,
 };
 
@@ -24,12 +25,12 @@ pub struct Setup {
     pub node_dir: PathBuf,
 
     /// Total number of validators to generate.
-    #[arg(long, default_value_t = 6)]
-    pub peers: usize,
+    #[arg(long, default_value_t = NZUsize!(6))]
+    pub peers: NonZeroUsize,
 
     /// Number of validators in each epoch committee.
-    #[arg(long, default_value_t = 4)]
-    pub committee_size: usize,
+    #[arg(long, default_value_t = NZUsize!(4))]
+    pub committee_size: NonZeroUsize,
 
     /// First local P2P port assigned to validator-0.
     #[arg(long, default_value_t = 3000)]
@@ -56,7 +57,7 @@ fn run_inner(args: Setup) -> anyhow::Result<()> {
     fs::create_dir_all(&args.node_dir)?;
 
     let mut rng = rand::make_rng::<StdRng>();
-    let signers = (0..args.peers)
+    let signers = (0..args.peers.get())
         .map(|_| PrivateKey::random(&mut rng))
         .collect::<Vec<_>>();
     let peers = signers
@@ -93,22 +94,16 @@ fn run_inner(args: Setup) -> anyhow::Result<()> {
 }
 
 fn validate(args: &Setup) -> anyhow::Result<()> {
-    if args.peers == 0 {
-        anyhow::bail!("peers must not be zero");
-    }
-    if args.peers > MAX_PARTICIPANTS.get() as usize {
+    if args.peers.get() > MAX_PARTICIPANTS.get() as usize {
         anyhow::bail!("peers exceeds max supported participants");
-    }
-    if args.committee_size == 0 {
-        anyhow::bail!("committee size must not be zero");
     }
     if args.committee_size > args.peers {
         anyhow::bail!("committee size exceeds peer count");
     }
-    if u64::from(N3f1::quorum(args.committee_size)) > dealer_log_slots() {
+    if u64::from(N3f1::quorum(args.committee_size.get())) > dealer_log_slots() {
         anyhow::bail!("committee quorum exceeds available dealer log slots");
     }
-    port(args, args.peers - 1)?;
+    port(args, args.peers.get() - 1)?;
     Ok(())
 }
 
@@ -133,7 +128,10 @@ fn print_commands(args: &Setup, network: &NetworkConfig) -> anyhow::Result<()> {
     println!(
         "Once every bootstrap logs \"bootstrap complete\", stop them all and run the cluster with:"
     );
-    println!("mprocs {}", commands(args, "validator", 0..args.peers));
+    println!(
+        "mprocs {}",
+        commands(args, "validator", 0..args.peers.get())
+    );
     Ok(())
 }
 
@@ -176,8 +174,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&node_dir);
         run_inner(Setup {
             node_dir: node_dir.clone(),
-            peers: 3,
-            committee_size: 2,
+            peers: NZUsize!(3),
+            committee_size: NZUsize!(2),
             base_port: 4100,
             host: IpAddr::V4(Ipv4Addr::LOCALHOST),
         })
@@ -187,7 +185,7 @@ mod tests {
         let node = NodeConfig::load(&first).unwrap();
         let network = NetworkConfig::load(&first).unwrap();
         assert_eq!(network.participants.len(), 3);
-        assert_eq!(network.committee_size, 2);
+        assert_eq!(network.committee_size, NZUsize!(2));
         assert_eq!(node.listen.port(), 4100);
 
         // Genesis and secret material come only from `bootstrap`.
@@ -204,8 +202,8 @@ mod tests {
     fn setup_rejects_bad_committee_size() {
         let args = Setup {
             node_dir: PathBuf::from("unused"),
-            peers: 2,
-            committee_size: 3,
+            peers: NZUsize!(2),
+            committee_size: NZUsize!(3),
             base_port: 3000,
             host: IpAddr::V4(Ipv4Addr::LOCALHOST),
         };
@@ -216,8 +214,8 @@ mod tests {
     fn setup_rejects_committee_without_enough_dealer_log_slots() {
         let args = Setup {
             node_dir: PathBuf::from("unused"),
-            peers: 47,
-            committee_size: 47,
+            peers: NZUsize!(47),
+            committee_size: NZUsize!(47),
             base_port: 3000,
             host: IpAddr::V4(Ipv4Addr::LOCALHOST),
         };
@@ -232,7 +230,7 @@ mod tests {
             .collect::<Vec<_>>();
         let network = NetworkConfig {
             participants,
-            committee_size: 2,
+            committee_size: NZUsize!(2),
             peers: Vec::new(),
         };
 
@@ -250,8 +248,8 @@ mod tests {
         std::fs::write(node_dir.join("sentinel"), b"keep").unwrap();
         let result = run_inner(Setup {
             node_dir: node_dir.clone(),
-            peers: 1,
-            committee_size: 1,
+            peers: NZUsize!(1),
+            committee_size: NZUsize!(1),
             base_port: 3000,
             host: IpAddr::V4(Ipv4Addr::LOCALHOST),
         });

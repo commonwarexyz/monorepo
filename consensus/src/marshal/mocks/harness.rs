@@ -66,7 +66,7 @@ use commonware_storage::{
     translator::EightCap,
 };
 use commonware_utils::{
-    NZDuration, NZU16, NZU32, NZU64, NZUsize, TestRng,
+    NZDuration, NZU8, NZU16, NZU32, NZU64, NZUsize, TestRng,
     channel::{mpsc, oneshot},
     non_empty, probability,
     sequence::U64,
@@ -2005,8 +2005,8 @@ impl TestHarness for StandardHarness {
                     config.partition_prefix
                 ),
                 freezer_table_initial_size: 64,
-                freezer_table_resize_frequency: 10,
-                freezer_table_resize_chunk_size: 10,
+                freezer_table_resize_frequency: NZU8!(10),
+                freezer_table_resize_chunk_size: NZU32!(10),
                 freezer_key_partition: format!(
                     "{}-finalizations-by-height-freezer-key",
                     config.partition_prefix
@@ -2047,8 +2047,8 @@ impl TestHarness for StandardHarness {
                     config.partition_prefix
                 ),
                 freezer_table_initial_size: 64,
-                freezer_table_resize_frequency: 10,
-                freezer_table_resize_chunk_size: 10,
+                freezer_table_resize_frequency: NZU8!(10),
+                freezer_table_resize_chunk_size: NZU32!(10),
                 freezer_key_partition: format!(
                     "{}-finalized_blocks-freezer-key",
                     config.partition_prefix
@@ -2791,8 +2791,8 @@ impl TestHarness for CodingHarness {
                     config.partition_prefix
                 ),
                 freezer_table_initial_size: 64,
-                freezer_table_resize_frequency: 10,
-                freezer_table_resize_chunk_size: 10,
+                freezer_table_resize_frequency: NZU8!(10),
+                freezer_table_resize_chunk_size: NZU32!(10),
                 freezer_key_partition: format!(
                     "{}-finalizations-by-height-freezer-key",
                     config.partition_prefix
@@ -2833,8 +2833,8 @@ impl TestHarness for CodingHarness {
                     config.partition_prefix
                 ),
                 freezer_table_initial_size: 64,
-                freezer_table_resize_frequency: 10,
-                freezer_table_resize_chunk_size: 10,
+                freezer_table_resize_frequency: NZU8!(10),
+                freezer_table_resize_chunk_size: NZU32!(10),
                 freezer_key_partition: format!(
                     "{}-finalized_blocks-freezer-key",
                     config.partition_prefix
@@ -5859,8 +5859,8 @@ impl<H: TestHarness> Stores<H> for Immutable {
                     "{partition_prefix}-finalizations-by-height-freezer-table"
                 ),
                 freezer_table_initial_size: 64,
-                freezer_table_resize_frequency: 10,
-                freezer_table_resize_chunk_size: 10,
+                freezer_table_resize_frequency: NZU8!(10),
+                freezer_table_resize_chunk_size: NZU32!(10),
                 freezer_key_partition: format!(
                     "{partition_prefix}-finalizations-by-height-freezer-key"
                 ),
@@ -5889,8 +5889,8 @@ impl<H: TestHarness> Stores<H> for Immutable {
                     "{partition_prefix}-finalized_blocks-freezer-table"
                 ),
                 freezer_table_initial_size: 64,
-                freezer_table_resize_frequency: 10,
-                freezer_table_resize_chunk_size: 10,
+                freezer_table_resize_frequency: NZU8!(10),
+                freezer_table_resize_chunk_size: NZU32!(10),
                 freezer_key_partition: format!("{partition_prefix}-finalized_blocks-freezer-key"),
                 freezer_key_page_cache: page_cache,
                 freezer_value_partition: format!(

@@ -83,9 +83,8 @@ use commonware_parallel::{
     rayon::{ThreadPoolBuildError, ThreadPoolBuilder},
 };
 use commonware_utils::{
-    Cached, NZUsize, SystemTimeExt,
+    Cached, NZDuration, NZUsize, NonZeroDuration, SystemTimeExt,
     sync::{Mutex, RwLock},
-    time::SYSTEM_TIME_PRECISION,
 };
 #[cfg(feature = "external")]
 use futures::task::noop_waker;
@@ -229,7 +228,7 @@ pub struct Config {
 
     /// The cycle duration determines how much time is advanced after each iteration of the event
     /// loop. This is useful to prevent starvation if some task never yields.
-    cycle: Duration,
+    cycle: NonZeroDuration,
 
     /// Time the runtime starts at.
     start_time: SystemTime,
@@ -250,7 +249,7 @@ impl Config {
     pub fn new() -> Self {
         Self {
             rng: Box::new(StdRng::seed_from_u64(42)),
-            cycle: Duration::from_millis(1),
+            cycle: NZDuration!(Duration::from_millis(1)),
             start_time: UNIX_EPOCH,
             timeout: None,
             catch_panics: false,
@@ -276,7 +275,7 @@ impl Config {
     }
 
     /// See [Config]
-    pub const fn with_cycle(mut self, cycle: Duration) -> Self {
+    pub const fn with_cycle(mut self, cycle: NonZeroDuration) -> Self {
         self.cycle = cycle;
         self
     }
@@ -308,7 +307,7 @@ impl Config {
 
     // Getters
     /// See [Config]
-    pub const fn cycle(&self) -> Duration {
+    pub const fn cycle(&self) -> NonZeroDuration {
         self.cycle
     }
     /// See [Config]
@@ -326,14 +325,6 @@ impl Config {
 
     /// Assert that the configuration is valid.
     pub fn assert(&self) {
-        assert!(
-            self.cycle != Duration::default() || self.timeout.is_none(),
-            "cycle duration must be non-zero when timeout is set",
-        );
-        assert!(
-            self.cycle >= SYSTEM_TIME_PRECISION,
-            "cycle duration must be greater than or equal to system time precision"
-        );
         assert!(
             self.start_time >= UNIX_EPOCH,
             "start time must be greater than or equal to unix epoch"
@@ -972,7 +963,7 @@ impl Context {
 
         let executor = Arc::new(Executor {
             registry,
-            cycle: cfg.cycle,
+            cycle: cfg.cycle.get(),
             deadline,
             metrics,
             auditor,
@@ -2243,29 +2234,6 @@ mod tests {
                 context.sleep(Duration::from_secs(1)).await;
             }
         });
-    }
-
-    #[test]
-    #[should_panic(expected = "cycle duration must be non-zero when timeout is set")]
-    fn test_bad_timeout() {
-        let cfg = Config {
-            timeout: Some(Duration::default()),
-            cycle: Duration::default(),
-            ..Config::default()
-        };
-        deterministic::Runner::new(cfg);
-    }
-
-    #[test]
-    #[should_panic(
-        expected = "cycle duration must be greater than or equal to system time precision"
-    )]
-    fn test_bad_cycle() {
-        let cfg = Config {
-            cycle: SYSTEM_TIME_PRECISION - Duration::from_nanos(1),
-            ..Config::default()
-        };
-        deterministic::Runner::new(cfg);
     }
 
     /// Removing a blob frees its name while the removed handle lives.

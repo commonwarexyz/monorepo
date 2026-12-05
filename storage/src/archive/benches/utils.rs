@@ -10,7 +10,7 @@ use commonware_storage::{
     archive::{Archive as ArchiveTrait, Identifier, immutable, prunable},
     translator::TwoCap,
 };
-use commonware_utils::{NZU64, NZUsize, sequence::FixedBytes, test_rng};
+use commonware_utils::{NZU8, NZU32, NZU64, NZUsize, sequence::FixedBytes, test_rng};
 use rand::Rng;
 use std::num::{NonZeroU16, NonZeroUsize};
 
@@ -68,8 +68,8 @@ impl Archive {
                     metadata_partition: "archive-bench-metadata".into(),
                     freezer_table_partition: "archive-bench-freezer-table".into(),
                     freezer_table_initial_size: 131_072,
-                    freezer_table_resize_frequency: 4,
-                    freezer_table_resize_chunk_size: 1024,
+                    freezer_table_resize_frequency: NZU8!(4),
+                    freezer_table_resize_chunk_size: NZU32!(1024),
                     freezer_key_partition: "archive-bench-freezer-key".into(),
                     freezer_key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
                     freezer_value_partition: "archive-bench-freezer-value".into(),
