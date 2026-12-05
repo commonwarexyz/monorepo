@@ -22,14 +22,15 @@ use std::{
 
 /// Messages that can be processed by the router.
 pub enum Message<P: Array> {
-    /// Notify the router that a peer is ready to communicate.
+    /// Notify the router that connection `id` with a peer is ready to communicate.
     Ready {
         peer: P,
+        id: u64,
         relay: Relay<EncodedData>,
         channels: oneshot::Sender<Channels<P>>,
     },
-    /// Notify the router that a peer is no longer available.
-    Release { peer: P },
+    /// Notify the router that connection `id` with a peer is no longer available.
+    Release { peer: P, id: u64 },
     /// Send pre-encoded data to one or more recipients.
     Content {
         recipients: Recipients<P>,
@@ -75,25 +76,29 @@ impl<P: Array> Mailbox<P> {
         Self(sender)
     }
 
-    /// Notify the router that a peer is ready to communicate.
+    /// Notify the router that connection `id` with a peer is ready to communicate.
+    ///
+    /// `id` must be unique among the peer's connections. A peer that already has a connection
+    /// is reached over the newest one.
     ///
     /// Returns `None` if the router has shut down.
-    pub async fn ready(&self, peer: P, relay: Relay<EncodedData>) -> Option<Channels<P>> {
+    pub async fn ready(&self, peer: P, id: u64, relay: Relay<EncodedData>) -> Option<Channels<P>> {
         let (channels, receiver) = oneshot::channel();
         let _ = self.0.enqueue(Message::Ready {
             peer,
+            id,
             relay,
             channels,
         });
         receiver.await.ok()
     }
 
-    /// Notify the router that a peer is no longer available.
+    /// Notify the router that connection `id` with a peer is no longer available.
     ///
     /// This may fail during shutdown if the router has already exited,
     /// which is harmless since the router no longer tracks any peers.
-    pub fn release(&self, peer: P) -> Feedback {
-        match self.0.enqueue(Message::Release { peer }) {
+    pub fn release(&self, peer: P, id: u64) -> Feedback {
+        match self.0.enqueue(Message::Release { peer, id }) {
             Unreliable::Outcome(feedback) => feedback,
             Unreliable::Rejected => unreachable!("router release cannot be rejected"),
         }
@@ -317,7 +322,7 @@ mod tests {
                 Unreliable::Rejected
             );
             assert_eq!(
-                mailbox.release(PrivateKey::from_seed(2).public_key()),
+                mailbox.release(PrivateKey::from_seed(2).public_key(), 0),
                 Feedback::Backoff
             );
 

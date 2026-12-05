@@ -75,7 +75,7 @@ pub enum Message<C: PublicKey, S = ()> {
     /// keep-alive signal to the peer.
     ///
     /// This request is formed on a recurring interval. The tracker sends any response to the
-    /// mailbox stored by the peer's most recent [`Message::Connect`].
+    /// mailbox of the peer's current connection.
     Construct {
         /// The public key of the peer.
         public_key: C,
@@ -84,7 +84,7 @@ pub enum Message<C: PublicKey, S = ()> {
     /// Notify the tracker that a [types::Payload::BitVec] message has been received from a peer.
     ///
     /// The tracker will construct a [types::Payload::Peers] message in response and send it to the
-    /// mailbox stored by the peer's most recent [`Message::Connect`].
+    /// mailbox of the peer's current connection.
     BitVec {
         /// The public key of the peer that sent the bit vector.
         public_key: C,
@@ -108,8 +108,8 @@ pub enum Message<C: PublicKey, S = ()> {
     /// Request a reservation for a particular peer to dial.
     ///
     /// The tracker will respond with an [`Option<(Reservation<C>, S)>`], which will be `None` if
-    /// the reservation cannot be granted (e.g., if the peer is already connected, blocked or
-    /// already has an active reservation).
+    /// the reservation cannot be granted (e.g., if the peer is already connected under its latest
+    /// suite, blocked or already has an active reservation).
     Dial {
         /// The public key of the peer to reserve.
         public_key: C,
@@ -131,8 +131,9 @@ pub enum Message<C: PublicKey, S = ()> {
     /// Request a reservation for a particular peer.
     ///
     /// The tracker will respond with an [`Option<Reservation<C>>`], which will be `None` if  the
-    /// reservation cannot be granted (e.g., if the peer is already connected, blocked or already
-    /// has an active reservation).
+    /// reservation cannot be granted (e.g., if the peer is already connected and the suite is not
+    /// preferred over the one it is connected under, blocked or already has an active
+    /// reservation).
     Listen {
         /// The public key of the peer to reserve.
         public_key: C,
@@ -148,6 +149,9 @@ pub enum Message<C: PublicKey, S = ()> {
     Release {
         /// The metadata of the reservation to release.
         metadata: Metadata<C>,
+
+        /// The identifier of the reservation to release.
+        id: u64,
     },
 }
 
@@ -259,7 +263,7 @@ impl<C: PublicKey, S: Suite> Mailbox<C, S> {
 /// The tracker's suite type is erased so a reservation names only its peer.
 #[derive(Clone)]
 pub struct Releaser<C: PublicKey> {
-    release: Arc<dyn Fn(Metadata<C>) -> Feedback + Send + Sync>,
+    release: Arc<dyn Fn(Metadata<C>, u64) -> Feedback + Send + Sync>,
 }
 
 impl<C: PublicKey> fmt::Debug for Releaser<C> {
@@ -272,13 +276,15 @@ impl<C: PublicKey> Releaser<C> {
     /// Create a new releaser.
     pub(crate) fn new<S: Suite>(sender: mailbox::Sender<Message<C, S>>) -> Self {
         Self {
-            release: Arc::new(move |metadata| sender.enqueue(Message::Release { metadata })),
+            release: Arc::new(move |metadata, id| {
+                sender.enqueue(Message::Release { metadata, id })
+            }),
         }
     }
 
     /// Release a reservation.
-    pub fn release(&mut self, metadata: Metadata<C>) -> Feedback {
-        (self.release)(metadata)
+    pub fn release(&mut self, metadata: Metadata<C>, id: u64) -> Feedback {
+        (self.release)(metadata, id)
     }
 }
 

@@ -131,7 +131,10 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, O: Sender, I: Receiver, C: Public
                                 };
 
                                 // Register peer with the router (may fail during shutdown)
-                                let Some(channels) = router.ready(peer.clone(), messenger).await
+                                let connection_id = reservation.id();
+                                let Some(channels) = router
+                                    .ready(peer.clone(), connection_id, messenger)
+                                    .await
                                 else {
                                     debug!(?peer, "router shut down during peer setup");
                                     drop(reservation);
@@ -148,7 +151,7 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, O: Sender, I: Receiver, C: Public
                                     Ok(()) => debug!(?peer, "peer shutdown gracefully"),
                                     Err(e) => debug!(error = ?e, ?peer, "peer shutdown"),
                                 }
-                                let _ = router.release(peer);
+                                let _ = router.release(peer, connection_id);
                                 // Release the reservation
                                 drop(reservation);
                             }
@@ -326,7 +329,8 @@ mod tests {
                 connections(&context, peer_signer, signer).await;
             let (mut spawner, mut tracker_receiver, _router_receiver, releaser, _handle) =
                 setup(context.child("setup"), local);
-            let reservation = tracker::Reservation::new(Metadata::Listener(peer.clone()), releaser);
+            let reservation =
+                tracker::Reservation::new(Metadata::Listener(peer.clone()), 0, releaser);
 
             assert_eq!(
                 spawner.spawn(spawner_connection, reservation),
@@ -369,7 +373,8 @@ mod tests {
                 connections(&context, peer_signer, signer.clone()).await;
             let (mut spawner, mut tracker_receiver, mut router_receiver, releaser, _handle) =
                 setup(context.child("setup"), local);
-            let reservation = tracker::Reservation::new(Metadata::Listener(peer.clone()), releaser);
+            let reservation =
+                tracker::Reservation::new(Metadata::Listener(peer.clone()), 0, releaser);
 
             assert_eq!(
                 spawner.spawn(spawner_connection, reservation),

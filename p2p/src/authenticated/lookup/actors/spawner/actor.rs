@@ -110,14 +110,22 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, C: Array>
                             );
 
                             // Register peer with tracker before making it routable.
-                            if !tracker.connect(peer.clone(), peer_mailbox).accepted() {
+                            let dialer = matches!(reservation.metadata(), tracker::Metadata::Dialer(..));
+                            if !tracker
+                                .connect(peer.clone(), peer_mailbox, dialer)
+                                .accepted()
+                            {
                                 debug!(?peer, "tracker shut down during peer setup");
                                 drop(reservation);
                                 return;
                             }
 
                             // Register peer with the router (may fail during shutdown)
-                            let Some(channels) = router.ready(peer.clone(), messenger).await else {
+                            let connection_id = reservation.id();
+                            let Some(channels) = router
+                                .ready(peer.clone(), connection_id, messenger)
+                                .await
+                            else {
                                 debug!(?peer, "router shut down during peer setup");
                                 drop(reservation);
                                 return;
@@ -131,7 +139,7 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, C: Array>
                                 Ok(()) => debug!(?peer, "peer shutdown gracefully"),
                                 Err(e) => debug!(error = ?e, ?peer, "peer shutdown"),
                             }
-                            let _ = router.release(peer);
+                            let _ = router.release(peer, connection_id);
                             // Release the reservation
                             drop(reservation)
                         });

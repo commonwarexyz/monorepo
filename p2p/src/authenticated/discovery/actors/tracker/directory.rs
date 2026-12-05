@@ -3,7 +3,7 @@ use crate::{
     AddressableTrackedPeers, Ingress, PeerSetUpdate, TrackedPeers,
     authenticated::{
         Suite,
-        dialing::{DialStatus, Dialable, ReserveResult, earliest},
+        dialing::{ConnectResult, DialStatus, Dialable, ReserveResult, Status, Teardown, earliest},
         discovery::{
             actors::tracker::ingress::Releaser,
             types::{self, Info},
@@ -87,6 +87,9 @@ pub struct Directory<E: Rng + Clock + RuntimeMetrics, C: PublicKey, S> {
     /// The releaser for the tracker actor.
     releaser: Releaser<C>,
 
+    /// Number of reservations granted, which identifies the next one.
+    reservations: u64,
+
     /// The metrics for the records.
     metrics: Metrics<C>,
 }
@@ -130,19 +133,27 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Suite + Default
             peer_sets: BTreeMap::new(),
             blocked: PrioritySet::new(),
             releaser,
+            reservations: 0,
             metrics,
         }
     }
 
-    /// Releases a peer.
-    pub fn release(&mut self, metadata: Metadata<C>) {
+    /// Releases reservation `id` of a peer.
+    ///
+    /// Returns `true` if this released the peer's connection, and `false` if it released a
+    /// replacement. A replacement left behind becomes the peer's connection.
+    pub fn release(&mut self, metadata: Metadata<C>, id: u64) -> bool {
         let peer = metadata.public_key();
         let Some(record) = self.peers.get_mut(peer) else {
-            return;
+            return false;
         };
-        record.release();
-        self.metrics.connected.remove_by(peer);
         self.metrics.reserved.dec();
+        if !record.release(id) {
+            return false;
+        }
+        if record.status() != Status::Active {
+            self.metrics.connected.remove_by(peer);
+        }
 
         // If the reservation was taken by the dialer, record the failure.
         if let Metadata::Dialer(_, ingress) = &metadata {
@@ -155,37 +166,50 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Suite + Default
             entry.primary.update(peer, !want);
         }
         self.delete_if_needed(peer);
+        true
     }
 
-    /// Sets the status of a peer to `connected`.
+    /// Returns whether the connection of a peer and its replacement must be closed: the peer is
+    /// blocked or no longer tracked, or the connection is stale.
+    pub fn teardown(&self, peer: &C) -> Teardown {
+        if self.is_blocked(peer) {
+            return Teardown::ALL;
+        }
+        self.peers.get(peer).map_or(Teardown::ALL, Record::teardown)
+    }
+
+    /// Marks the reserved connection of a peer as connected.
     ///
-    /// Returns `false` if the reservation was invalidated because the peer is no longer accepted
-    /// under its suite.
+    /// Returns [ConnectResult::Replacement] if the peer was already connected. The new
+    /// connection then replaces the old one once the old one is released. Returns
+    /// [ConnectResult::Rejected] if the reservation was invalidated.
     ///
     /// # Panics
     ///
-    /// Panics if the peer has no record or if the peer is not in the reserved state.
-    pub fn connect(&mut self, peer: &C, dialer: bool) -> bool {
-        // Set the record as connected
+    /// Panics if the peer has no record or if the peer has no reserved connection.
+    pub fn connect(&mut self, peer: &C, dialer: bool) -> ConnectResult {
         let record = self.peers.get_mut(peer).unwrap();
-        if !record.connect() {
-            return false;
+        let result = record.connect();
+        if result == ConnectResult::Rejected {
+            return result;
         }
         if dialer {
             record.dial_success();
         }
-        let _ = self
-            .metrics
-            .connected
-            .get_or_create_by(peer)
-            .try_set(self.context.current().epoch_millis());
+        if result == ConnectResult::Session {
+            let _ = self
+                .metrics
+                .connected
+                .get_or_create_by(peer)
+                .try_set(self.context.current().epoch_millis());
+        }
 
         // We may have to update the primary sets.
         let want = record.want(self.dial_fail_limit);
         for entry in self.peer_sets.values_mut() {
             entry.primary.update(peer, !want);
         }
-        true
+        result
     }
 
     /// Using a list of (already-validated) peer information, update the records.
@@ -339,7 +363,8 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Suite + Default
 
     /// Attempt to reserve a peer for the dialer.
     ///
-    /// Returns the reservation with the suite to dial the peer under. Returns `None` if the peer
+    /// Returns the reservation with the suite to dial the peer under. A peer connected under
+    /// another suite is dialed again to replace that connection. Returns `None` if the peer
     /// is no longer dialable or cannot be reserved. The dialer works from a [Self::dialable]
     /// snapshot that may predate changes to the peer's record.
     pub fn dial(&mut self, peer: &C) -> Option<(Reservation<C>, S)> {
@@ -517,6 +542,9 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Suite + Default
 
     /// Returns the suites to accept this peer under, from its latest peer set to its oldest, or
     /// none if the peer is not acceptable (we cannot accept an incoming connection from them).
+    ///
+    /// A connected peer is accepted again only under a suite preferred over the one its
+    /// connection runs under, to replace that connection.
     pub fn acceptable(&self, peer: &C) -> Vec<S> {
         if self.is_blocked(peer) {
             return Vec::new();
@@ -524,7 +552,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Suite + Default
         self.peers
             .get(peer)
             .filter(|record| record.acceptable())
-            .map(Record::suites)
+            .map(Record::open)
             .unwrap_or_default()
     }
 
@@ -587,10 +615,12 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Suite + Default
 
         // Reserve
         let record = self.peers.get_mut(peer).unwrap();
-        match record.reserve(&mut self.context, self.peer_connection_cooldown, suite) {
+        let id = self.reservations;
+        match record.reserve(&mut self.context, self.peer_connection_cooldown, id, suite) {
             ReserveResult::Reserved => {
+                self.reservations += 1;
                 self.metrics.reserved.inc();
-                Some(Reservation::new(metadata, self.releaser.clone()))
+                Some(Reservation::new(metadata, id, self.releaser.clone()))
             }
             ReserveResult::RateLimited => {
                 self.metrics.limits.get_or_create_by(peer).inc();
@@ -722,7 +752,7 @@ mod tests {
             assert_eq!(kill_peers, expected);
             let record = directory.peers.get(&peer_1).unwrap();
             assert!(!record.deletable());
-            directory.release(reservation.metadata().clone());
+            directory.release(reservation.metadata().clone(), reservation.id());
             assert!(!directory.peers.contains_key(&peer_1));
             assert_eq!(reservation.metadata().public_key(), &peer_1);
         });
@@ -1181,7 +1211,7 @@ mod tests {
                 Some(connected_at)
             );
 
-            directory.release(Metadata::Listener(pk_1.clone()));
+            directory.release(Metadata::Listener(pk_1.clone()), _reservation.id());
 
             let metrics = context.encode();
             assert_eq!(
@@ -1814,10 +1844,10 @@ mod tests {
             directory.block(&peer_pk);
 
             // Release the reservation to simulate the connection being killed
-            directory.release(Metadata::Dialer(
-                peer_pk.clone(),
-                Ingress::Socket(test_socket()),
-            ));
+            directory.release(
+                Metadata::Dialer(peer_pk.clone(), Ingress::Socket(test_socket())),
+                reservation.as_ref().unwrap().0.id(),
+            );
 
             // Now info should NOT be sharable (peer is Inert after block/disconnect)
             assert!(
@@ -1965,10 +1995,10 @@ mod tests {
 
             // Block peer 1 and release their connection
             directory.block(&peer_pk_1);
-            directory.release(Metadata::Dialer(
-                peer_pk_1.clone(),
-                Ingress::Socket(test_socket()),
-            ));
+            directory.release(
+                Metadata::Dialer(peer_pk_1.clone(), Ingress::Socket(test_socket())),
+                reservation_1.as_ref().unwrap().0.id(),
+            );
 
             // Now only peer 2's info should be returned (peer 1 is Inert after disconnect)
             let infos = directory.infos(&bit_vec).unwrap();
@@ -2019,11 +2049,12 @@ mod tests {
             directory.update_peers(vec![peer_info]);
 
             let reservation = directory.dial(&peer_pk).expect("first dial should succeed");
+            let id = reservation.0.id();
             drop(reservation);
-            directory.release(Metadata::Dialer(
-                peer_pk.clone(),
-                Ingress::Socket(test_socket()),
-            ));
+            directory.release(
+                Metadata::Dialer(peer_pk.clone(), Ingress::Socket(test_socket())),
+                id,
+            );
 
             assert!(
                 directory.dial(&peer_pk).is_none(),
@@ -2079,11 +2110,12 @@ mod tests {
 
             let reservation = directory.dial(&peer_pk).expect("first dial should succeed");
             let reserved_at = context.current();
+            let id = reservation.0.id();
             drop(reservation);
-            directory.release(Metadata::Dialer(
-                peer_pk.clone(),
-                Ingress::Socket(test_socket()),
-            ));
+            directory.release(
+                Metadata::Dialer(peer_pk.clone(), Ingress::Socket(test_socket())),
+                id,
+            );
 
             // next_query_at reflects the jittered next_dial_at (between 1x and 2x interval).
             let dialable = directory.dialable();

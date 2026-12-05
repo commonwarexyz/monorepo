@@ -293,7 +293,7 @@ mod tests {
                 mailbox::new::<tracker::Message<PublicKey>>(context.child("releaser"), NZUsize!(1));
             let ingress = Ingress::from(address);
             let reservation =
-                Reservation::new(Metadata::Dialer(peer.clone()), Releaser::new(releaser));
+                Reservation::new(Metadata::Dialer(peer.clone()), 0, Releaser::new(releaser));
             let (mut supervisor, _supervisor_rx) =
                 Mailbox::<spawner::Message<_, _, PublicKey>>::new(
                     context.child("supervisor_mailbox"),
@@ -310,7 +310,7 @@ mod tests {
                 message = releases.recv() => message.expect("Releaser mailbox closed"),
                 _ = context.sleep_until(deadline) => panic!("Dial reservation was not released"),
             };
-            let tracker::Message::Release { metadata } = message else {
+            let tracker::Message::Release { metadata, .. } = message else {
                 panic!("Unexpected releaser message");
             };
 
@@ -402,7 +402,7 @@ mod tests {
                         }) => {
                             dial_count += 1;
                             let metadata = Metadata::Dialer(public_key);
-                            let res = tracker::Reservation::new(metadata, releaser.clone());
+                            let res = tracker::Reservation::new(metadata, 0, releaser.clone());
                             let ingress: Ingress =
                                 SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8000).into();
                             let _ = reservation.send(Some((res, ingress, (None, None))));
@@ -575,7 +575,7 @@ mod tests {
                         }) => {
                             dial_count += 1;
                             let metadata = Metadata::Dialer(public_key);
-                            let res = tracker::Reservation::new(metadata, releaser.clone());
+                            let res = tracker::Reservation::new(metadata, 0, releaser.clone());
                             let ingress: Ingress =
                                 SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8000).into();
                             let _ = reservation.send(Some((res, ingress, (None, None))));
