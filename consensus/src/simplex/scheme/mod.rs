@@ -132,14 +132,111 @@ impl<D: Digest, S> CertificateVerifier<D> for S where
 {
 }
 
-/// Marker trait for signing schemes compatible with `simplex`.
+/// Certificate transferability for a simplex [`Scheme`].
 ///
-/// This trait binds a [`CertificateScheme`] to the [`Subject`] subject type and
-/// [`N3f1`] fault model used by the simplex protocol. It is automatically
-/// implemented for any compatible scheme.
-pub trait Scheme<D: Digest>: CertificateVerifier<D> + CertificateScheme {}
+/// Indicates which certificate kinds verify cryptographically for third parties that did not count
+/// the votes directly over authenticated peer connections.
+#[commonware_macros::stability(ALPHA)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Transfer {
+    /// Finalization and notarization certificates both verify for third parties.
+    All,
+    /// Neither finalization nor notarization certificates verify for third parties.
+    Nothing,
+}
 
-impl<D: Digest, S> Scheme<D> for S where S: CertificateVerifier<D> + CertificateScheme {}
+#[commonware_macros::stability(ALPHA)]
+impl Transfer {
+    /// Returns whether finalization certificates verify cryptographically for third parties.
+    pub const fn finalizations(self) -> bool {
+        match self {
+            Self::All => true,
+            Self::Nothing => false,
+        }
+    }
+
+    /// Returns whether notarization certificates verify cryptographically for third parties.
+    pub const fn notarizations(self) -> bool {
+        match self {
+            Self::All => true,
+            Self::Nothing => false,
+        }
+    }
+}
+
+/// Signing scheme compatible with `simplex`.
+///
+/// Binds a [`CertificateScheme`] to the [`Subject`] subject type, [`N3f1`] fault model, and
+/// certificate transferability used by `simplex` and `marshal`.
+pub trait Scheme<D: Digest>: CertificateVerifier<D> + CertificateScheme {
+    /// Certificate transferability for this scheme.
+    #[commonware_macros::stability(ALPHA)]
+    const TRANSFER: Transfer;
+}
+
+/// Returns whether finalization certificates verify cryptographically for `S`.
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(any(
+        commonware_stability_BETA,
+        commonware_stability_GAMMA,
+        commonware_stability_DELTA,
+        commonware_stability_EPSILON,
+        commonware_stability_RESERVED
+    ))
+))]
+#[inline]
+pub(crate) const fn transfer_finalizations<D: Digest, S: Scheme<D>>() -> bool {
+    S::TRANSFER.finalizations()
+}
+
+/// Returns whether finalization certificates verify cryptographically for `S`.
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(
+        commonware_stability_BETA,
+        commonware_stability_GAMMA,
+        commonware_stability_DELTA,
+        commonware_stability_EPSILON,
+        commonware_stability_RESERVED
+    )
+))]
+#[inline]
+pub(crate) const fn transfer_finalizations<D: Digest, S: Scheme<D>>() -> bool {
+    true
+}
+
+/// Returns whether notarization certificates verify cryptographically for `S`.
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(any(
+        commonware_stability_BETA,
+        commonware_stability_GAMMA,
+        commonware_stability_DELTA,
+        commonware_stability_EPSILON,
+        commonware_stability_RESERVED
+    ))
+))]
+#[inline]
+pub(crate) const fn transfer_notarizations<D: Digest, S: Scheme<D>>() -> bool {
+    S::TRANSFER.notarizations()
+}
+
+/// Returns whether notarization certificates verify cryptographically for `S`.
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(
+        commonware_stability_BETA,
+        commonware_stability_GAMMA,
+        commonware_stability_DELTA,
+        commonware_stability_EPSILON,
+        commonware_stability_RESERVED
+    )
+))]
+#[inline]
+pub(crate) const fn transfer_notarizations<D: Digest, S: Scheme<D>>() -> bool {
+    true
+}
 
 // Constants for domain separation in signature verification
 // These are used to prevent cross-protocol attacks and message-type confusion
@@ -174,4 +271,162 @@ pub(crate) fn nullify_namespace(namespace: &[u8]) -> Vec<u8> {
 #[inline]
 pub(crate) fn finalize_namespace(namespace: &[u8]) -> Vec<u8> {
     union(namespace, FINALIZE_SUFFIX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        simplex::{
+            mocks::{scheme as mock_scheme, wrapped},
+            types::{Proposal, Subject},
+            unsigned,
+        },
+        types::{Epoch, Round, View},
+    };
+    use commonware_cryptography::{
+        bls12381::primitives::variant::{MinPk, MinSig},
+        sha256::Digest as Sha256Digest,
+    };
+    use commonware_parallel::Sequential;
+    use commonware_utils::{non_empty, test_rng};
+
+    const NAMESPACE: &[u8] = b"simplex_scheme_transfer_conformance";
+
+    /// Asserts that `S::TRANSFER` matches `verify_certificate` on a real quorum certificate for
+    /// both notarization and finalization subjects.
+    fn assert_transfer_matches_verify_certificate<S>(schemes: &[S], verifier: &S)
+    where
+        S: Scheme<Sha256Digest>,
+    {
+        let mut rng = test_rng();
+        let proposal = Proposal::new(
+            Round::new(Epoch::new(1), View::new(2)),
+            View::new(1),
+            Sha256Digest::from([9u8; 32]),
+        );
+
+        for (subject, expected) in [
+            (
+                Subject::Notarize {
+                    proposal: &proposal,
+                },
+                S::TRANSFER.notarizations(),
+            ),
+            (
+                Subject::Finalize {
+                    proposal: &proposal,
+                },
+                S::TRANSFER.finalizations(),
+            ),
+        ] {
+            let attestations: Vec<_> = schemes
+                .iter()
+                .map(|scheme| {
+                    scheme
+                        .sign::<Sha256Digest>(subject)
+                        .expect("participant signs subject")
+                })
+                .collect();
+            let certificate = verifier
+                .assemble(non_empty![@attestations], &Sequential)
+                .expect("quorum certificate assembles");
+            assert_eq!(
+                verifier.verify_certificate::<_, Sha256Digest>(
+                    &mut rng,
+                    subject,
+                    &certificate,
+                    &Sequential,
+                ),
+                expected,
+                "verify_certificate must agree with Scheme::TRANSFER",
+            );
+        }
+    }
+
+    #[test]
+    fn test_transfer_matches_verify_certificate_ed25519() {
+        let mut rng = test_rng();
+        let fx = ed25519::fixture(&mut rng, NAMESPACE, 4);
+        assert_eq!(
+            <ed25519::Scheme as Scheme<Sha256Digest>>::TRANSFER,
+            Transfer::All
+        );
+        assert_transfer_matches_verify_certificate(&fx.schemes, &fx.verifier);
+    }
+
+    #[test]
+    fn test_transfer_matches_verify_certificate_secp256r1() {
+        let mut rng = test_rng();
+        let fx = secp256r1::fixture(&mut rng, NAMESPACE, 4);
+        assert_transfer_matches_verify_certificate(&fx.schemes, &fx.verifier);
+    }
+
+    #[test]
+    fn test_transfer_matches_verify_certificate_bls12381_multisig() {
+        let mut rng = test_rng();
+        let fx_pk = bls12381_multisig::fixture::<MinPk, _>(&mut rng, NAMESPACE, 4);
+        assert_transfer_matches_verify_certificate(&fx_pk.schemes, &fx_pk.verifier);
+        let fx_sig = bls12381_multisig::fixture::<MinSig, _>(&mut rng, NAMESPACE, 4);
+        assert_transfer_matches_verify_certificate(&fx_sig.schemes, &fx_sig.verifier);
+    }
+
+    #[test]
+    fn test_transfer_matches_verify_certificate_bls12381_threshold_standard() {
+        let mut rng = test_rng();
+        let fx_pk = bls12381_threshold::standard::fixture::<MinPk, _>(&mut rng, NAMESPACE, 4);
+        assert_transfer_matches_verify_certificate(&fx_pk.schemes, &fx_pk.verifier);
+        let fx_sig = bls12381_threshold::standard::fixture::<MinSig, _>(&mut rng, NAMESPACE, 4);
+        assert_transfer_matches_verify_certificate(&fx_sig.schemes, &fx_sig.verifier);
+    }
+
+    #[test]
+    fn test_transfer_matches_verify_certificate_bls12381_threshold_vrf() {
+        let mut rng = test_rng();
+        let fx_pk = bls12381_threshold::vrf::fixture::<MinPk, _>(&mut rng, NAMESPACE, 4);
+        assert_transfer_matches_verify_certificate(&fx_pk.schemes, &fx_pk.verifier);
+        let fx_sig = bls12381_threshold::vrf::fixture::<MinSig, _>(&mut rng, NAMESPACE, 4);
+        assert_transfer_matches_verify_certificate(&fx_sig.schemes, &fx_sig.verifier);
+    }
+
+    #[test]
+    fn test_transfer_matches_verify_certificate_mock() {
+        let mut rng = test_rng();
+        let fx = mock_scheme::fixture(&mut rng, NAMESPACE, 4);
+        assert_transfer_matches_verify_certificate(&fx.schemes, &fx.verifier);
+    }
+
+    #[test]
+    fn test_transfer_matches_verify_certificate_wrapped() {
+        let mut rng = test_rng();
+        let fx_signed = ed25519::fixture(&mut rng, NAMESPACE, 4);
+        let wrapped_signed: Vec<_> = fx_signed
+            .schemes
+            .into_iter()
+            .map(|s| wrapped::Scheme::new(s, wrapped::Behavior::Honest))
+            .collect();
+        let verifier_signed = wrapped::Scheme::new(fx_signed.verifier, wrapped::Behavior::Honest);
+        assert_transfer_matches_verify_certificate(&wrapped_signed, &verifier_signed);
+
+        let fx_unsigned = unsigned::scheme::fixture(&mut rng, 4);
+        let wrapped_unsigned: Vec<_> = fx_unsigned
+            .schemes
+            .into_iter()
+            .map(|s| wrapped::Scheme::new(s, wrapped::Behavior::Honest))
+            .collect();
+        let verifier_unsigned =
+            wrapped::Scheme::new(fx_unsigned.verifier, wrapped::Behavior::Honest);
+        assert_transfer_matches_verify_certificate(&wrapped_unsigned, &verifier_unsigned);
+    }
+
+    #[test]
+    fn test_transfer_matches_verify_certificate_unsigned() {
+        let mut rng = test_rng();
+        let fx = unsigned::scheme::fixture(&mut rng, 4);
+        assert_eq!(
+            <unsigned::Scheme<commonware_cryptography::ed25519::PublicKey> as Scheme<Sha256Digest>>::TRANSFER,
+            Transfer::Nothing
+        );
+        assert_transfer_matches_verify_certificate(&fx.schemes, &fx.verifier);
+    }
 }
