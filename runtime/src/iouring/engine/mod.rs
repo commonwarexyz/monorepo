@@ -39,7 +39,7 @@
 //! - [`mailbox`]: owned messages from other threads (a root wake, a
 //!   forwarding channel, a cancellation), which notify the worker once per
 //!   batch.
-//! - [`sockaddr`]: native socket addresses for connect requests.
+//! - [`sockaddr`]: native socket addresses for connect and accept.
 //!
 //! # A request, from admission to its result
 //!
