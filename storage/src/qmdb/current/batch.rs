@@ -1002,8 +1002,8 @@ impl<'a, const N: usize> BitmapView<'a, N> {
     }
 
     /// Drop the overlays the DB's state already includes, those no longer than its bitmap. Returns
-    /// `None` when the oldest remaining overlay was not built on that state, as for a DB at a
-    /// state before the chain's recorded boundary. Reads would then mix two states.
+    /// `None` when the oldest remaining overlay was not built on that state, since reads would
+    /// then mix two states. No DB at a state of the batch's chain leaves such an overlay.
     fn trim_committed(mut self) -> Option<Self> {
         let committed = self.committed.len();
         self.overlays.retain(|overlay| overlay.len > committed);

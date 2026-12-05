@@ -459,8 +459,9 @@ where
             .map_err(Into::into)
     }
 
-    /// The retained operation chunks newest first, each with the location of its first
-    /// operation: this batch's own operations, then each retained ancestor's.
+    /// The operation chunks this batch holds, newest first, each with the location of its first
+    /// operation: this batch's own operations, then its ancestors'. The ancestors' chunks can
+    /// include those of applied ancestors beyond the retained ones.
     fn chunks(&self) -> impl Iterator<Item = (u64, &[Operation<F, K, V>])> {
         let mut base = *self.bounds.tip.size;
         iter::once(self.journal_batch.items())
