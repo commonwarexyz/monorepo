@@ -15,7 +15,7 @@ use commonware_codec::EncodeShared;
 use commonware_cryptography::{Digest, DigestOf, Hasher};
 use commonware_parallel::Strategy;
 use commonware_utils::iter::zip_eq;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 /// Strong ref to an ancestor [`MerkleizedBatch`] in the keyless-batch chain.
 type MerkleizedParent<F, H, V, S> = Arc<MerkleizedBatch<F, DigestOf<H>, V, S>>;
@@ -67,9 +67,6 @@ where
     /// Authenticated journal batch (Merkle state + local items).
     pub(super) journal_batch: Arc<authenticated::MerkleizedBatch<F, D, Operation<F, V>, S>>,
 
-    /// The parent batch in the chain, if any.
-    pub(super) parent: Option<Weak<Self>>,
-
     /// Position and floor bounds for this batch chain.
     pub(super) bounds: chain::Bounds<F, D>,
 }
@@ -77,9 +74,8 @@ where
 /// Read the operation at `loc` from this batch's items or its retained ancestor items, or return
 /// `None` when the caller must read from the database.
 ///
-/// `loc` must be at or above the chain's recorded database boundary. The retained ancestors'
-/// chunks are the newest of the journal batch's ancestor chunks, which can also hold the chunks
-/// of applied ancestors.
+/// `loc` must be at or above the chain's recorded database boundary. The journal batch holds the
+/// retained ancestors' chunks, and the parent's when the database had applied it.
 fn read_chain_op<'a, F: Family, D: Digest, V: ValueEncoding, S: Strategy>(
     batch: &'a MerkleizedBatch<F, D, V, S>,
     loc: u64,
@@ -321,8 +317,7 @@ where
     ///
     /// # Errors
     ///
-    /// - Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain or an
-    ///   unapplied ancestor was dropped.
+    /// - Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain.
     /// - Returns [`Error::FloorRegressed`] if `inactivity_floor` is below the floor this batch
     ///   builds on, and [`Error::FloorBeyondCommit`] if it is past the commit location.
     #[tracing::instrument(name = "qmdb.keyless.batch.merkleize", level = "info", skip_all)]
@@ -337,14 +332,12 @@ where
         let metadata = self.metadata.take();
         let inactivity_floor = self.inactivity_floor;
         let boundary = db.commitment();
-        let (db, unapplied) = chain::merkleizable(
+        let (db, ancestors) = chain::merkleizable(
             db,
             boundary,
             self.base,
-            self.parent.as_ref().map(|parent| (parent, &parent.bounds)),
-            |parent| parent.ancestors(),
+            self.parent.as_ref().map(|parent| &parent.bounds),
         )?;
-        let ancestors: Vec<_> = unapplied.iter().map(|batch| batch.commitment()).collect();
         let start_floor = self.floor(&*db);
 
         // Build operations: one Append per value, then Commit.
@@ -363,12 +356,8 @@ where
             .merkleize(self.journal_batch, ops, inactive_peaks)
             .await?;
 
-        // Hold ancestor batches until the journal has captured their operations and nodes.
-        drop(unapplied);
-
         Ok(Arc::new(MerkleizedBatch {
             journal_batch: journal,
-            parent: self.parent.as_ref().map(Arc::downgrade),
             bounds: chain::Bounds {
                 base: self.base,
                 db: boundary,
@@ -387,11 +376,6 @@ impl<F: Family, D: Digest, V: ValueEncoding, S: Strategy> MerkleizedBatch<F, D, 
 where
     Operation<F, V>: EncodeShared,
 {
-    /// Iterate over ancestor batches (parent first, then grandparent, etc.).
-    pub(super) fn ancestors(&self) -> impl Iterator<Item = Arc<Self>> + use<F, D, V, S> {
-        chain::ancestors(self.parent.as_ref(), |batch| batch.parent.as_ref())
-    }
-
     /// The [`Commitment`] this batch commits to.
     pub(super) const fn commitment(&self) -> Commitment<F, D> {
         self.bounds.tip
@@ -569,9 +553,6 @@ where
 
     /// Create a new speculative batch of operations with this batch as its parent.
     ///
-    /// Every unapplied ancestor in the chain must be held until the child (or any descendant) is
-    /// merkleized. Otherwise, `merkleize` returns [`Error::StaleBatch`].
-    ///
     /// A child can be created from a stale parent. While the database is at none of the chain's
     /// states, the child's reads return [`Error::StaleRead`], and merkleizing it returns
     /// [`Error::StaleBatch`].
@@ -616,7 +597,6 @@ where
     pub fn to_batch(&self) -> Arc<MerkleizedBatch<F, H::Digest, V, S>> {
         Arc::new(MerkleizedBatch {
             journal_batch: self.journal.to_merkleized_batch(),
-            parent: None,
             bounds: Bounds::from_db(self.commitment(), self.inactivity_floor_loc),
         })
     }

@@ -208,7 +208,8 @@ pub(crate) mod tests {
     pub(super) use keyless_tests;
 
     /// Reads stay exact after the ancestor batches are dropped, because the
-    /// journal batch retains every ancestor's items.
+    /// journal batch retains every ancestor's items. A child merkleized after the drop reaches the
+    /// root it reaches while they are held, and applying it applies the whole chain.
     #[boxed]
     pub(crate) async fn run_dropped_ancestor_reads<F: Family, V, C, S: Strategy>(
         mut db: TestDb<F, V, C, Sha256, S>,
@@ -253,6 +254,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let child = c.new_batch::<Sha256>();
+        let held_root = c.new_batch::<Sha256>().merkleize(&db).await.unwrap().root();
         drop(a);
         drop(b);
 
@@ -266,11 +268,14 @@ pub(crate) mod tests {
         assert_eq!(c.get_many(&locs, &db).await.unwrap(), expected);
         assert_eq!(child.get_many(&locs, &db).await.unwrap(), expected);
 
-        // Merkleizing the child returns `StaleBatch`, because its dropped ancestors are unapplied.
-        assert!(matches!(child.merkleize(&db).await, Err(Error::StaleBatch)));
+        // Merkleizing the child takes its dropped ancestors from its parent.
+        let child = child.merkleize(&db).await.unwrap();
+        assert_eq!(child.root(), held_root);
+        drop(c);
 
-        // Applying the chain lands the same values the reads reported.
-        let db = db.apply_batch(c).await.unwrap();
+        // Applying the child applies the chain and lands the same values the reads reported.
+        let db = db.apply_batch(child).await.unwrap();
+        assert_eq!(db.root(), held_root);
         for (loc, expected) in locs.iter().zip(&expected) {
             assert_eq!(&db.get(*loc).await.unwrap(), expected);
         }
