@@ -446,8 +446,10 @@ fn leader_ingress_progresses_while_data_workers_are_occupied() {
                 }))
             ));
         }
+        // The data decode runs on the pool, outside the deterministic runtime, so wait for it
+        // without yielding to a runtime that would otherwise see no runnable task and stall.
         assert!(matches!(
-            data.recv().await,
+            futures::executor::block_on(data.recv()),
             Some(IngressOutcome::Invalid {
                 reason: InvalidIngress::Decode
             })
