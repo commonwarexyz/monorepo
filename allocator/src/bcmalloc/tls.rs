@@ -46,8 +46,10 @@ thread_local! {
     /// or storing a value may itself allocate, and that allocation must not try to bind again.
     static BINDING: Cell<bool> = const { Cell::new(false) };
     /// Set while this thread creates a region. When the allocator replaces malloc, a call it makes
-    /// then may allocate, and that allocation must not wait for itself.
-    static BACKING: Cell<bool> = const { Cell::new(false) };
+    /// then may allocate, and that allocation must not wait for itself. The mark is the thread's
+    /// and not an allocator's, so it assumes that a thread which creates one region does not
+    /// create another meanwhile.
+    static CREATING_REGION: Cell<bool> = const { Cell::new(false) };
     /// The spare heap this thread borrowed last, if it has no heap of its own, or `NO_SPARE`.
     static SPARE: Cell<usize> = const { Cell::new(NO_SPARE) };
 }
@@ -63,13 +65,13 @@ pub(crate) fn set_binding(on: bool) {
 }
 
 /// Whether this thread is creating a region.
-pub(crate) fn backing() -> bool {
-    BACKING.with(Cell::get)
+pub(crate) fn creating_region() -> bool {
+    CREATING_REGION.with(Cell::get)
 }
 
 /// Marks this thread as creating a region, or as done.
-pub(crate) fn set_backing(on: bool) {
-    BACKING.with(|backing| backing.set(on));
+pub(crate) fn set_creating_region(on: bool) {
+    CREATING_REGION.with(|creating| creating.set(on));
 }
 
 /// A spare heap number that stands for a thread that has borrowed none yet.

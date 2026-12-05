@@ -16,10 +16,11 @@
 //! `nothrow` form that cannot allocate hands over to the runtime's `nothrow` form the same way,
 //! which runs the handler and returns null.
 //!
-//! `RTLD_NEXT` only searches the objects that are loaded for the whole program. A C++ runtime
-//! that came in with a library loaded with `RTLD_LOCAL` is not found. A throwing `new` that
-//! cannot allocate then ends the process, and a `nothrow` `new` returns null without running the
-//! handler.
+//! `RTLD_NEXT` only searches the objects that are loaded for the whole program. A C++ library that
+//! a C program loads with `RTLD_LOCAL` keeps its runtime in a local scope, and one loaded with
+//! `RTLD_GLOBAL` joins the program only after its constructors ran. Until then, and in a local
+//! scope, a throwing `new` that cannot allocate ends the process, and a `nothrow` `new` returns
+//! null without running the handler.
 //!
 //! The sizes that the sized forms of `delete` pass are not needed: a free reads the block's size
 //! class from the chunk map anyway.
