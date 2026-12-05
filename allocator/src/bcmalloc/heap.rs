@@ -177,14 +177,14 @@ const FLUSH_BATCH: usize = 512;
 /// The size of a bin, which [`Entry`] uses to keep the offset of a class's bin.
 pub(crate) const BIN_SIZE: usize = size_of::<Bin>();
 
-/// For every size that the class table covers, in steps of [`STEP`], the byte offset of the
-/// bin of its class in a heap's array of bins. The allocation fast path finds its bin with one load
-/// where looking the class up and then the bin would take a load and a multiplication.
+/// For every size up to [`TABLE_MAX`], in steps of [`STEP`], the byte offset of the bin of its
+/// class in a heap's array of bins. The allocation fast path finds its bin with one load, where
+/// working out the class and then the bin would take longer.
 const BIN_OFFSETS: [u16; TABLE_STEPS] = {
     let mut offsets = [0; TABLE_STEPS];
     let mut step = 0;
     while step < offsets.len() {
-        offsets[step] = (Class::from_table(step * STEP).index() * size_of::<Bin>()) as u16;
+        offsets[step] = (Class::for_size(step * STEP).index() * size_of::<Bin>()) as u16;
         step += 1;
     }
     offsets
@@ -249,7 +249,8 @@ const _: () = assert!(BATCH_CLASS.block_size() == BATCH_BYTES);
 /// The stack lives in the heap's slot array and grows down. It is empty when `top` is at the end of
 /// its range and full when it is at the start. Both ends fit in 16 bits of address, because a bin
 /// is at most 16 KiB long, so the checks compare the low bits of `top` only and the bin fits in one
-/// load of 16 bytes.
+/// load of 16 bytes. The alignment keeps that load inside one cache line.
+#[repr(align(16))]
 struct Bin {
     top: Cell<*mut *mut Block>,
     empty: Cell<u16>,
@@ -331,15 +332,14 @@ struct Private {
     /// How many bytes of blocks the spilled batches of all classes hold, against
     /// [`SPILL_BUDGET`].
     spilled: Cell<usize>,
-    /// The start of the managed memory, the slab descriptors and the chunk map of the region this
-    /// slot was claimed from, so that the fast paths reach them without loading the region. They
-    /// are set at every claim and valid while the claim lasts.
+    /// The start of the managed memory and the chunk map of the region this slot was claimed from,
+    /// so that the fast paths reach them without loading the region. They are set at every claim
+    /// and valid while the claim lasts.
     base: Cell<*mut u8>,
     /// The length of the managed memory in bytes, so that a free without a layout can tell a block
     /// of the region from any other pointer.
     span: Cell<usize>,
     map: Cell<*const AtomicU64>,
-    slabs: Cell<*const Slab>,
     region: Cell<*const Region<'static>>,
     /// The NUMA node whose part of the region this heap takes its chunks from, and the bitmap word
     /// where single-chunk searches start.
@@ -424,7 +424,6 @@ impl HeapData {
                 base: Cell::new(ptr::null_mut()),
                 span: Cell::new(0),
                 map: Cell::new(ptr::null()),
-                slabs: Cell::new(ptr::null()),
                 region: Cell::new(ptr::null()),
                 node: Cell::new(0),
                 cursor: Cell::new(0),
@@ -569,7 +568,6 @@ impl HeapData {
         private.region.set(ptr::from_ref(region).cast());
         private.base.set(region.chunk_ptr(0));
         private.span.set(region.span());
-        private.slabs.set(region.slabs_ptr());
         private.map.set(region.map_ptr());
         private.slots.set(slots);
         // The blocks of whole chunks that the slot's last thread handed out are not this thread's.
@@ -883,7 +881,7 @@ impl HeapData {
         // SAFETY: forwarded.
         unsafe { self.alloc_general(layout) }
     }
-    /// Allocates `size` bytes for a size the class table covers, zero included, aligned to 16 if
+    /// Allocates `size` bytes for a size up to [`TABLE_MAX`], zero included, aligned to 16 if
     /// `wide` and to 8 otherwise. A wide request rounds the size up to a multiple of 16, whose
     /// class's blocks are 16-byte aligned.
     ///
@@ -896,7 +894,7 @@ impl HeapData {
             return block;
         }
         // SAFETY: forwarded.
-        unsafe { self.refill(Class::from_table(Self::table_step(size, wide) * STEP)) }.cast()
+        unsafe { self.refill(Class::for_size(Self::table_step(size, wide) * STEP)) }.cast()
     }
 
     /// Pops a block of `size` bytes, as [`alloc_table`](Self::alloc_table) places it, off its bin,
@@ -916,7 +914,7 @@ impl HeapData {
         Self::pop_from(bin).map(<*mut Block>::cast)
     }
 
-    /// The index in the class table of a request of `size` bytes. A wide request rounds the size
+    /// The index in [`BIN_OFFSETS`] of a request of `size` bytes. A wide request rounds the size
     /// up to a multiple of 16, whose class's blocks are 16-byte aligned.
     #[inline(always)]
     const fn table_step(size: usize, wide: bool) -> usize {
@@ -1066,7 +1064,9 @@ impl HeapData {
                 } else {
                     misses & !MISSED
                 });
-                // Batches that no refill wanted since the last step go back to their slabs.
+                // Batches that no refill wanted since the last step go back to their slabs. A bin
+                // that shrank above has not missed since then, so no refill took one of its
+                // batches, and they all go back. Unspilling relies on that.
                 let lists = self.lists(class);
                 if !lists.unspilled.replace(false) && !lists.spill.get().is_null() {
                     // SAFETY: forwarded.
@@ -1521,14 +1521,13 @@ impl HeapData {
         if self.spill(region, class) && self.push(class, block) {
             return;
         }
-        loop {
-            let keep = usize::from(self.bin(class).capacity.get()) / 2;
-            // SAFETY: forwarded.
-            unsafe { self.flush_bin(class, keep) };
-            if self.push(class, block) {
-                return;
-            }
-        }
+        let keep = usize::from(self.bin(class).capacity.get()) / 2;
+        // SAFETY: forwarded.
+        unsafe { self.flush_bin(class, keep) };
+        // The flush leaves at most `keep` blocks, also when it files mail, and nothing it calls
+        // shrinks the bin. The capacity is at least one, so `keep` is below it.
+        let pushed = self.push(class, block);
+        assert!(pushed, "a flushed bin has room");
     }
 
     /// Takes all but the `keep` newest blocks out of the bin of `class` and gives them back to
@@ -1858,7 +1857,7 @@ impl HeapData {
             if class.block_size() >= OUTBOX_BYTES {
                 return ptr::null_mut();
             }
-            message = self.alloc_message(region);
+            message = self.alloc_internal(region, MESSAGE_CLASS).cast();
             if message.is_null() {
                 return message;
             }
@@ -1914,17 +1913,18 @@ impl HeapData {
         }
     }
 
-    /// Allocates a block for a message without looking at the inbox, which may be what is being
-    /// read. Returns null if the region is out of room.
-    fn alloc_message(&self, region: &Region<'_>) -> *mut Message {
-        if let Some(block) = self.pop(MESSAGE_CLASS) {
-            return block.cast();
+    /// Allocates a block of `class` for a message or a spilled batch from the bin or the slabs
+    /// alone, so that it never reads the inbox or touches another bin. A message may be opened
+    /// while the inbox is being read, and a batch while a full bin spills. Returns null if the
+    /// region is out of room.
+    fn alloc_internal(&self, region: &Region<'_>, class: Class) -> *mut Block {
+        if let Some(block) = self.pop(class) {
+            return block;
         }
-        if self.fill(region, MESSAGE_CLASS) == 0 {
+        if self.fill(region, class) == 0 {
             return ptr::null_mut();
         }
-        self.pop(MESSAGE_CLASS)
-            .map_or(ptr::null_mut(), <*mut Block>::cast)
+        self.pop(class).unwrap_or(ptr::null_mut())
     }
 
     /// Reads the inbox if anything waits there and it is not being read already. Returns whether
@@ -2154,7 +2154,7 @@ impl HeapData {
             unsafe { self.return_spill(region, class, false) };
             return false;
         }
-        let batch = self.alloc_batch(region);
+        let batch = self.alloc_internal(region, BATCH_CLASS).cast::<Batch>();
         if batch.is_null() {
             return false;
         }
@@ -2177,7 +2177,7 @@ impl HeapData {
     }
 
     /// Fills the empty bin of `class` from its newest spilled batch, and returns whether there was
-    /// one. A batch bigger than the bin, which can happen after the bin shrank, keeps the rest.
+    /// one.
     fn unspill(&self, region: &Region<'_>, class: Class) -> bool {
         let lists = self.lists(class);
         let batch = lists.spill.get();
@@ -2192,33 +2192,25 @@ impl HeapData {
         );
         // SAFETY: spilled batches are blocks of ours that only this heap uses.
         let count = unsafe { (*batch).count };
-        let take = count.min(usize::from(bin.capacity.get()));
-        let first = bin.top.get().wrapping_sub(take);
-        // SAFETY: the bin is empty, so the `take` slots below its end are free, and the batch
+        // A batch holds at most the capacity its bin had when it spilled. A bin shrinks only at a
+        // maintenance step that gives the batches of its class back, or when the heap empties its
+        // caches, which gives them back first.
+        assert!(count <= usize::from(bin.capacity.get()));
+        let first = bin.top.get().wrapping_sub(count);
+        // SAFETY: the bin is empty, so the `count` slots below its end are free, and the batch
         // holds `count` blocks.
         unsafe {
-            ptr::copy_nonoverlapping(
-                (&raw const (*batch).blocks)
-                    .cast::<*mut Block>()
-                    .add(count - take),
-                first,
-                take,
-            );
+            ptr::copy_nonoverlapping((&raw const (*batch).blocks).cast(), first, count);
         }
         bin.top.set(first);
-        count!(self, BlocksUnspilled, take);
+        count!(self, BlocksUnspilled, count);
         lists.unspilled.set(true);
         self.private
             .spilled
-            .set(self.private.spilled.get() - take * class.block_size());
-        if take == count {
-            // SAFETY: as above.
-            lists.spill.set(unsafe { (*batch).next });
-            self.free_batch(region, batch);
-        } else {
-            // SAFETY: as above.
-            unsafe { (*batch).count = count - take };
-        }
+            .set(self.private.spilled.get() - count * class.block_size());
+        // SAFETY: as above.
+        lists.spill.set(unsafe { (*batch).next });
+        self.free_batch(region, batch);
         true
     }
 
@@ -2256,19 +2248,6 @@ impl HeapData {
                 self.give_back(region, BATCH_CLASS, &[batch.cast()], true);
             }
         }
-    }
-
-    /// Allocates a block for a spilled batch without looking at the inbox or at spilled batches.
-    /// Returns null if the region is out of room.
-    fn alloc_batch(&self, region: &Region<'_>) -> *mut Batch {
-        if let Some(block) = self.pop(BATCH_CLASS) {
-            return block.cast();
-        }
-        if self.fill(region, BATCH_CLASS) == 0 {
-            return ptr::null_mut();
-        }
-        self.pop(BATCH_CLASS)
-            .map_or(ptr::null_mut(), <*mut Block>::cast)
     }
 
     /// Frees a batch that a refill emptied, without spilling or reading the inbox.
@@ -2809,19 +2788,20 @@ impl<'r> Heap<'r> {
 
     /// Makes this heap take its chunks from the part of the region of NUMA node `node`, as if its
     /// thread had started there.
-    #[cfg(any(test, feature = "fuzz"))]
-    pub fn settle_on(&self, node: usize) {
+    #[cfg(test)]
+    pub(crate) fn settle_on(&self, node: usize) {
         self.data.settle_on(self.region, node);
     }
 
     /// Checks the heap's structural invariants. See `HeapData::validate`.
-    #[cfg(any(test, feature = "fuzz"))]
-    pub fn validate(&self) {
+    #[cfg(test)]
+    pub(crate) fn validate(&self) {
         self.validate_into(&mut std::collections::BTreeSet::new());
     }
 
-    /// As [`validate`](Self::validate), adding every block found outside a slab to `seen`, which
-    /// must not hold it already. Checking several heaps into one set finds a block held twice.
+    /// Checks the heap's structural invariants, adding every block found outside a slab to `seen`,
+    /// which must not hold it already. Checking several heaps into one set finds a block held
+    /// twice.
     #[cfg(any(test, feature = "fuzz"))]
     pub(crate) fn validate_into(&self, seen: &mut std::collections::BTreeSet<usize>) {
         // SAFETY: this handle holds the claim. Tests do not free remotely while it runs.
@@ -2860,6 +2840,7 @@ mod tests {
     use crate::bcmalloc::{
         MAX_ALIGN,
         chunks::CHUNK_SIZE,
+        size_class::MIN_ALIGN,
         testing::{Harness, Rng, TestRegion, iterations, random_traffic},
     };
     use core::{
@@ -2913,6 +2894,23 @@ mod tests {
             reusable_anywhere(MESSAGE_CLASS),
             "messages are recycled by whoever reads them"
         );
+    }
+
+    #[test]
+    fn a_table_lookup_finds_the_bin_of_the_class_of_the_layout() {
+        for size in 0..=TABLE_MAX {
+            for align in [1, STEP, MIN_ALIGN] {
+                let Some(Request::Small(class)) = classify(layout(size, align)) else {
+                    panic!()
+                };
+                let offset = BIN_OFFSETS[HeapData::table_step(size, align > STEP)];
+                assert_eq!(
+                    usize::from(offset),
+                    class.index() * BIN_SIZE,
+                    "{size} {align}"
+                );
+            }
+        }
     }
 
     #[test]

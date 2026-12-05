@@ -14,6 +14,7 @@ workspace = true
 commonware-allocator = { workspace = true, features = ["bcmalloc", "mimalloc"] }
 commonware-allocator-bcmalloc-bench-data.workspace = true
 libc.workspace = true
+serde_json.workspace = true
 snmalloc-rs = { workspace = true, optional = true }
 tikv-jemallocator = { workspace = true, optional = true }
 
