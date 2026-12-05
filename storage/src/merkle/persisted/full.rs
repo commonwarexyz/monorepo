@@ -33,7 +33,7 @@ use crate::{
 use commonware_codec::{Copying, DecodeExt};
 use commonware_cryptography::Digest;
 use commonware_parallel::Strategy;
-use commonware_runtime::{Handle, buffer::paged::CacheRef};
+use commonware_runtime::{Handle, Removal, buffer::paged::CacheRef};
 use commonware_utils::{futures::try_join_all, range::NonEmptyRange, sequence::prefixed_u64::U64};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -787,8 +787,11 @@ impl<F: Family, E: Context, D: Digest, S: Strategy> Merkle<F, E, D, S> {
     /// This implementation ensures that no failure can leave the structure in an unrecoverable
     /// state, requiring it sync the structure to write any potential unsynced updates.
     ///
-    /// Deletion of the released node blobs may continue after this returns, and its failure is
-    /// reported by the next [Self::sync], [Self::start_sync], [Self::prune], or [Self::destroy].
+    /// Deletion of the released node blobs may continue after this returns, on the terms of
+    /// [Mutable::prune](crate::journal::contiguous::Mutable::prune). A deletion failure surfaces
+    /// from [Self::removals] and [Self::wait_for_removals], and from a later [Self::sync],
+    /// [Self::start_sync], [Self::prune], or [Self::destroy]. Of those, only the [Removal] from
+    /// [Self::removals], [Self::wait_for_removals], and [Self::destroy] wait for the deletion.
     ///
     /// Returns [Error::LocationOverflow] if `loc` exceeds [Family::MAX_LEAVES].
     /// Returns [Error::LeafOutOfBounds] if `loc` exceeds the current leaf count.
@@ -816,6 +819,18 @@ impl<F: Family, E: Context, D: Digest, S: Strategy> Merkle<F, E, D, S> {
         self.pruned_to_pos = pos;
 
         Ok(self)
+    }
+
+    /// A [Removal] that completes once every node blob released by an earlier [Self::prune] is
+    /// deleted.
+    pub fn removals(&self) -> Removal {
+        self.journal.removals()
+    }
+
+    /// Wait until every node blob released by an earlier [Self::prune] is deleted, surfacing a
+    /// deletion failure.
+    pub async fn wait_for_removals(&self) -> Result<(), Error<F>> {
+        Ok(self.journal.wait_for_removals().await?)
     }
 
     /// Compute the root of the structure using `inactive_peaks` and the bagging carried by `hasher`.
@@ -851,7 +866,7 @@ impl<F: Family, E: Context, D: Digest, S: Strategy> Merkle<F, E, D, S> {
         // A failed node blob deletion or node journal sync must surface before the metadata is
         // removed, so the store reopens as it was. The deletion is checked first, since waiting
         // for the sync can create the journal's next blob.
-        self.journal.wait_for_removals().await?;
+        self.wait_for_removals().await?;
         let merkle = self.wait_for_sync().await?;
 
         // Remove the metadata first. A node journal that outlives an interruption reopens whole
@@ -1673,7 +1688,11 @@ mod tests {
         context.storage_fault_config().write().remove_rate = Some(probability!(1.0));
         merkle = merkle.prune(Location::new(60)).await.unwrap();
         *context.storage_fault_config().write() = deterministic::FaultConfig::default();
-        assert!(merkle.journal.removals().await.is_err());
+        assert!(merkle.removals().await.is_err());
+        assert!(matches!(
+            merkle.wait_for_removals().await,
+            Err(Error::Journal(crate::journal::Error::Removal(_)))
+        ));
 
         // Every node is synced and the boundary is already at 60, so neither call writes.
         let result = if prune {

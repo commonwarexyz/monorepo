@@ -403,11 +403,13 @@ trait FuzzJournal: Sized {
         size: u64,
     ) -> impl Future<Output = Result<Self, Error>> + Send;
 
-    /// Prune and wait for the released blobs' deletion, returning a deletion failure as the
-    /// prune's error. The deterministic storage deletes inline, so the wait returns at once. A
-    /// deletion failure is fatal to the journal and leaves the same image as a prune interrupted
-    /// during its oldest-first removals.
+    /// Prune, leaving the deletion of the released blobs to [Self::wait_for_removals].
     fn prune(self, min_pos: u64) -> impl Future<Output = Result<(Self, bool), Error>> + Send;
+
+    /// Wait for the deletion of every blob an earlier prune released. The deterministic storage
+    /// deletes inline, so the wait returns at once. A deletion failure is fatal to the journal and
+    /// leaves the same image as a prune interrupted during its oldest-first removals.
+    fn wait_for_removals(&self) -> impl Future<Output = Result<(), Error>> + Send;
 
     fn replay(
         &self,
@@ -510,9 +512,11 @@ impl FuzzJournal for FixedJournal<deterministic::Context, Item> {
     }
 
     async fn prune(self, min_pos: u64) -> Result<(Self, bool), Error> {
-        let (journal, pruned) = FixedJournal::prune(self, min_pos).await?;
-        journal.wait_for_removals().await?;
-        Ok((journal, pruned))
+        FixedJournal::prune(self, min_pos).await
+    }
+
+    async fn wait_for_removals(&self) -> Result<(), Error> {
+        FixedJournal::wait_for_removals(self).await
     }
 
     async fn replay(
@@ -597,9 +601,11 @@ impl FuzzJournal for VariableJournal<deterministic::Context, Item> {
     }
 
     async fn prune(self, min_pos: u64) -> Result<(Self, bool), Error> {
-        let (journal, pruned) = VariableJournal::prune(self, min_pos).await?;
-        journal.wait_for_removals().await?;
-        Ok((journal, pruned))
+        VariableJournal::prune(self, min_pos).await
+    }
+
+    async fn wait_for_removals(&self) -> Result<(), Error> {
+        VariableJournal::wait_for_removals(self).await
     }
 
     async fn replay(
@@ -1013,7 +1019,7 @@ async fn run_ops<J: FuzzJournal>(
                 *faults.write() = params.prune_fault_config();
                 let result = journal.prune(*min_pos).await;
                 *faults.write() = params.fault_config();
-                match result {
+                let outcome = match result {
                     Ok((journal, pruned)) => {
                         // The live boundary moves to the requested position capped at the size,
                         // never backward, whether or not a section was removed.
@@ -1033,27 +1039,40 @@ async fn run_ops<J: FuzzJournal>(
                             "prune returned {pruned} with boundary {boundary} -> {new_boundary}"
                         );
 
-                        // A prune that removes sections syncs and awaits all buffered data first,
-                        // so it pins the pre-prune size and content like a commit, and the durable
-                        // floor moves to the new boundary's section. A prune that removes nothing
+                        // A prune that removes sections syncs and awaits all buffered data before
+                        // it releases any, so it pins the pre-prune size and content like a commit
+                        // whether or not the deletion succeeds. A prune that removes nothing
                         // performs no sync and leaves the durable bounds unchanged.
                         if pruned {
                             expected.committed(size);
-                            expected.pruned(floor);
+
+                            // The deterministic storage deletes inline, so the wait returns the
+                            // deletion's outcome at once. Success moves the durable floor to the
+                            // new boundary's section.
+                            journal.wait_for_removals().await.map(|()| {
+                                expected.pruned(floor);
+                                journal
+                            })
+                        } else {
+                            Ok(journal)
                         }
-                        journal
                     }
+                    Err(err) => Err(err),
+                };
+                match outcome {
+                    Ok(journal) => journal,
                     Err(err) => {
                         assert!(
                             !matches!(err, Error::Corruption(_)),
                             "prune reported corruption mid-cycle: {err:?}"
                         );
 
-                        // A failed prune advances the recovered boundary at most to the section
-                        // floor. Removals run oldest-first, so a remove fault can strand the
-                        // boundary at any blob boundary up to it (or leave it unmoved when the
-                        // failure preceded every removal). The instance is consumed, so the cycle
-                        // ends here as a crash with the boundary anywhere in that range.
+                        // A failed prune or deletion advances the recovered boundary at most to
+                        // the section floor. Removals run oldest-first, so a remove fault can
+                        // strand the boundary at any blob boundary up to it (or leave it unmoved
+                        // when the failure preceded every removal). The instance is unusable after
+                        // either failure, so the cycle ends here as a crash with the boundary
+                        // anywhere in that range.
                         let ceiling = section_floor((*min_pos).min(size), params.items_per_section);
                         expected.prune_failed(ceiling);
                         return;
@@ -1648,9 +1667,9 @@ mod tests {
     }
 
     /// A prune whose blob deletion fails returns `Ok` and reports the failure through its
-    /// completion. The adapter waits for the completion, so the model treats the prune as failed.
-    /// The durable floor stays at 0, and the recovered boundary may land anywhere up to the end of
-    /// the released blob.
+    /// completion, so the model treats the prune as failed. The prune synced every item before it
+    /// released the blob, so all six stay durable. The durable floor stays at 0, and the recovered
+    /// boundary may land anywhere up to the end of the released blob.
     fn regression_prune_with_failed_removal<J: FuzzJournal + Send + 'static>(
         partition: &'static str,
     ) where
@@ -1673,6 +1692,7 @@ mod tests {
         ops.push(JournalOperation::Prune { min_pos: 5 });
         let expected = assert_recovery::<J>(partition, params, ops);
         assert_eq!((expected.durable_prune, expected.max_prune), (0, 4));
+        assert_eq!(expected.durable_len, 6);
     }
 
     #[test]
