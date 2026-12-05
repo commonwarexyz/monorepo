@@ -1187,10 +1187,11 @@ where
     /// History starts at the first item only while the frontier lies inside the first operation
     /// blob. Operations in a blob wholly below the frontier are pruned history whether or not
     /// storage has deleted that blob, so the open never passes them to `predicate` and selects and
-    /// rejects as it does once the blob is deleted. One store is the exception: a full first blob
-    /// with no successor in storage and the frontier at its end, which a prune leaves when it fails
-    /// to create that successor. History then still starts at the first item, so an open capped
-    /// below the frontier that matches nothing empties the journal.
+    /// rejects as it does once the blob is deleted. One blob is the exception: the newest blob in
+    /// storage when it is full, has no successor and the frontier is at its end, which a prune
+    /// leaves when it fails to create that successor. Its operations are still searched. When it is
+    /// also the first blob, history still starts at the first item, so an open capped below the
+    /// frontier that matches nothing empties the journal.
     #[boxed]
     pub async fn init_at_most(
         context: E,

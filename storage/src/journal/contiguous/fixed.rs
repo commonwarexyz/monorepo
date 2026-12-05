@@ -1795,7 +1795,8 @@ impl<E: Context, A: CodecFixedShared> Journal<E, A> {
         Ok(self)
     }
 
-    /// Wait for every started sync to complete, surfacing a failure without changing storage.
+    /// Wait for every started sync and for the pending creation of the next blob, which can create
+    /// it. A failure surfaces before anything else changes storage.
     pub(crate) async fn wait_for_sync(self) -> Result<Self, Error> {
         Ok(Self(Box::new(self.0.wait_for_sync().await?)))
     }

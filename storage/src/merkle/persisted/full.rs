@@ -852,7 +852,8 @@ impl<F: Family, E: Context, D: Digest, S: Strategy> Merkle<F, E, D, S> {
         Ok(self)
     }
 
-    /// Wait for every started sync to complete, surfacing a failure without changing storage.
+    /// Wait for every started sync of the node journal and for the pending creation of its next
+    /// blob, which can create it. A failure surfaces before anything else changes storage.
     pub(crate) async fn wait_for_sync(mut self) -> Result<Self, Error<F>> {
         self.journal = self.journal.wait_for_sync().await?;
         Ok(self)
