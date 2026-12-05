@@ -2,9 +2,6 @@ use crate::{Kem, Secret};
 use commonware_codec::{Buf, FixedSize, Read, ReadExt, Write};
 use rand_core::CryptoRng;
 
-/// A shared secret derived from X25519 key exchange.
-pub(crate) type SharedSecret = Secret<x25519_dalek::SharedSecret>;
-
 /// An ephemeral X25519 public key used during SAKE.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EphemeralPublicKey {
@@ -61,46 +58,27 @@ impl Kem for X25519 {
     type Ciphertext = EphemeralPublicKey;
     type SharedSecret = x25519_dalek::SharedSecret;
 
-    fn generate(rng: impl CryptoRng) -> (SecretKey, EphemeralPublicKey) {
-        let secret = SecretKey::new(rng);
-        let public = secret.public();
-        (secret, public)
+    fn generate(mut rng: impl CryptoRng) -> (SecretKey, EphemeralPublicKey) {
+        let inner = Secret::new(x25519_dalek::EphemeralSecret::random_from_rng(&mut rng));
+        let public = inner.expose(|secret| EphemeralPublicKey {
+            inner: x25519_dalek::PublicKey::from(secret),
+        });
+        (SecretKey { inner }, public)
     }
 
     fn encapsulate(
         rng: impl CryptoRng,
         ek: &EphemeralPublicKey,
     ) -> Option<(EphemeralPublicKey, Secret<Self::SharedSecret>)> {
+        // The responder's fresh public key is the ciphertext, and both sides derive the secret
+        // with the same exchange.
         let (secret, public) = Self::generate(rng);
-        let shared = secret.exchange(ek)?;
+        let shared = Self::decapsulate(secret, ek)?;
         Some((public, shared))
     }
 
     fn decapsulate(dk: SecretKey, ct: &EphemeralPublicKey) -> Option<Secret<Self::SharedSecret>> {
-        dk.exchange(ct)
-    }
-}
-
-impl SecretKey {
-    /// Generates a new random ephemeral secret key.
-    pub(crate) fn new(mut rng: impl CryptoRng) -> Self {
-        Self {
-            inner: Secret::new(x25519_dalek::EphemeralSecret::random_from_rng(&mut rng)),
-        }
-    }
-
-    /// Derives the corresponding public key.
-    pub(crate) fn public(&self) -> EphemeralPublicKey {
-        self.inner.expose(|secret| EphemeralPublicKey {
-            inner: x25519_dalek::PublicKey::from(secret),
-        })
-    }
-
-    /// Performs X25519 key exchange with another public key.
-    /// Returns None if the exchange is non-contributory.
-    pub(crate) fn exchange(self, other: &EphemeralPublicKey) -> Option<SharedSecret> {
-        let secret = self.inner.expose_unwrap();
-        let out = secret.diffie_hellman(&other.inner);
+        let out = dk.inner.expose_unwrap().diffie_hellman(&ct.inner);
         if !out.was_contributory() {
             return None;
         }

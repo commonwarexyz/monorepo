@@ -16,8 +16,8 @@
 //! `Syn` before sending `SynAck`. The dialer returns its transcript after sending `Ack`. The
 //! listener returns the admitted name and its transcript only after verifying `Ack`.
 //!
-//! [Version::V1] commits both keys before every signature, so verifying `Syn` proves that the
-//! dialer holds the key a suite gives the name it claims. [Version::V0] signs `Syn` before
+//! [Version::V1] commits both keys before every signature, so a verified `Syn` and `Ack` prove
+//! that the dialer holds the key a suite gives the name it claims. [Version::V0] signs `Syn` before
 //! committing the dialer's key, so it proves this only if the signature scheme never lets a
 //! signature verify under a public key other than the signer's. With a scheme that admits such
 //! key substitution, like ECDSA, a dialer can complete a V0 handshake under a public key other
@@ -25,8 +25,7 @@
 //!
 //! [Version::V2] also commits the name of each peer. V0 and V1 leave names out, so they tie a
 //! connection to two keys and to no name. A peer therefore runs V0 or V1 only when its own name
-//! is its key and the other peer's suite is keyed, and V2 otherwise ([Suite]). A handshake
-//! completes at V0 or V1 only between two peers that each hold the key they are named by.
+//! is its key and the other peer's suite is keyed, and V2 otherwise ([Suite]).
 //!
 //! Every prelude or handshake message has a canonical u32 varint length prefix followed by its
 //! encoded bytes. Each frame is bounded by that type's fixed encoded size and decoded exactly.
@@ -35,8 +34,7 @@
 //! # Configuration
 //!
 //! Peers must agree on an application-specific namespace, KEM, and SAKE [Version]. These are
-//! not negotiated. The version follows from how the two peers are named, so each registers the
-//! other's kind of suite alike.
+//! not negotiated. The version follows from how the two peers are named.
 //!
 //! Each peer samples its local clock when constructing its SAKE context. The dialer does so
 //! before sending `Syn`, and the listener after receiving `Syn`. Peer timestamps must lie in
@@ -63,3 +61,5 @@ commonware_macros::stability_scope!(ALPHA {
 
 #[cfg(all(test, feature = "arbitrary"))]
 mod conformance;
+#[cfg(test)]
+mod test_utils;

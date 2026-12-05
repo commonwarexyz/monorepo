@@ -591,13 +591,36 @@ mod test {
                 b"test_namespace",
                 0,
                 0..1,
-                dialer,
+                dialer.clone(),
                 listener.public_key(),
                 Version::V1,
                 NAMES,
             ),
         );
-        assert!(Syn::<Signature, Tagged>::decode(syn.encode()).is_err());
+        assert!(
+            Syn::<Signature, Tagged>::decode(syn.encode()).is_err(),
+            "an X25519 Syn must not decode as a Tagged Syn"
+        );
+
+        // An X25519 `SynAck` is two bytes short of a `Tagged` `SynAck` and fails to decode as one.
+        let (_, syn_ack) = listen_start(
+            &mut rng,
+            Context::<_, _, X25519>::new(
+                b"test_namespace",
+                0,
+                0..1,
+                listener,
+                dialer.public_key(),
+                Version::V1,
+                NAMES,
+            ),
+            syn,
+        )
+        .unwrap();
+        assert!(
+            SynAck::<Signature, Tagged>::decode(syn_ack.encode()).is_err(),
+            "an X25519 SynAck must not decode as a Tagged SynAck"
+        );
     }
 
     /// Completes a handshake under each [Version] and checks that both peers return the same
@@ -873,7 +896,12 @@ mod test {
                 Version::V2 => exchange(version, ("a", "b"), ("a", "b")),
             }
             .unwrap();
-            assert_eq!(one == other, version != Version::V2, "{version:?}");
+            if version == Version::V2 {
+                assert_ne!(one.0, other.0, "V2 messages must depend on the names");
+                assert_ne!(one.1, other.1, "the V2 transcript must depend on the names");
+            } else {
+                assert_eq!(one, other, "{version:?}");
+            }
         }
     }
 
@@ -1024,16 +1052,19 @@ mod test {
         }
     }
 
-    /// Rejects a [SynAck] whose ciphertext is altered and re-signed, because the secret the dialer
-    /// decapsulates does not match the listener's confirmation.
+    /// Checks that the dialer rejects a [SynAck] whose ciphertext it decapsulates to another
+    /// secret than the listener committed.
     #[rstest]
     #[case(X25519)]
     #[case(Tagged)]
-    fn test_changed_ciphertext_confirmation<K: Kem>(#[case] _kem: K) {
+    fn test_changed_secret_confirmation<K: Kem>(#[case] _kem: K) {
         for version in VERSIONS {
             let mut rng = test_rng();
             let dialer = PrivateKey::random(&mut rng);
             let listener = PrivateKey::random(&mut rng);
+
+            // The listener answers a valid [Syn] with a signature and a confirmation over the
+            // secret it encapsulated.
             let (state, syn) = dial_start(
                 &mut rng,
                 Context::<_, _, K>::new(
@@ -1046,26 +1077,13 @@ mod test {
                     NAMES,
                 ),
             );
-
-            // Rebuild the transcript the listener holds before it signs its timestamp.
-            let mut signed = syn_transcript(
-                version,
-                &syn,
-                &listener.public_key(),
-                version
-                    .binds_identity_before_syn()
-                    .then_some(&dialer.public_key()),
-            );
-            if !version.binds_identity_before_syn() {
-                signed.commit(dialer.public_key().encode());
-            }
-            let (_, mut syn_ack) = listen_start(
+            let (_, syn_ack) = listen_start(
                 &mut rng,
                 Context::<_, _, K>::new(
                     b"test_namespace",
                     0,
                     0..1,
-                    listener.clone(),
+                    listener,
                     dialer.public_key(),
                     version,
                     NAMES,
@@ -1074,18 +1092,16 @@ mod test {
             )
             .unwrap();
 
-            // Flip a ciphertext bit and sign the result with the listener's key.
-            let mut bytes = syn_ack.ct.encode().to_vec();
-            bytes[0] ^= 1;
-            syn_ack.ct = K::Ciphertext::decode(bytes).unwrap();
-            syn_ack.sig = signed
-                .commit(syn_ack.time_ms.encode())
-                .commit(syn_ack.ct.encode())
-                .sign(&listener);
-            assert!(matches!(
-                dial_end(state, syn_ack),
-                Err(Error::InvalidConfirmation)
-            ));
+            // The dialer decapsulates with a key the ciphertext was not made for. It accepts the
+            // signature and rejects the confirmation.
+            let state = DialState {
+                dk: K::generate(&mut rng).0,
+                ..state
+            };
+            assert!(
+                matches!(dial_end(state, syn_ack), Err(Error::InvalidConfirmation)),
+                "{version:?}: a dialer must reject a confirmation over another shared secret"
+            );
         }
     }
 
@@ -1171,7 +1187,7 @@ mod test {
 
             // V1 and V2 fail the [Syn] signature check because the signature covers the real
             // dialer identity.
-            if version.binds_identity_before_syn() {
+            if version != Version::V0 {
                 assert!(matches!(result, Err(Error::InvalidSignature)));
                 continue;
             }
