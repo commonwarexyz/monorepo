@@ -206,6 +206,8 @@ impl<F: Family, D: Digest> Bounds<F, D> {
     /// ancestors newest first, a database at `current` has not applied. Returns `None` when
     /// `current` is not a state of the chain.
     fn unapplied(&self, current: Commitment<F, D>) -> Option<usize> {
+        // A batch from `to_batch` has `tip == db`, and a database at that state has applied it, so
+        // the tip is checked first.
         if current == self.tip {
             return Some(0);
         }

@@ -77,10 +77,9 @@ where
 /// Read the operation at `loc` from this batch's items or its retained ancestor items, or return
 /// `None` when the caller must read from the database.
 ///
-/// `loc` must be at or above the chain's recorded database boundary. Nonempty ancestor chunks
-/// align with the newest end of the journal batch's ancestor chunks, which can hold the chunks of
-/// applied ancestors beyond those. A batch from [`Db::to_batch`] has no chunk, but its tip is its
-/// recorded boundary, so no location in range selects it.
+/// `loc` must be at or above the chain's recorded database boundary. The retained ancestors'
+/// chunks are the newest of the journal batch's ancestor chunks, which can also hold the chunks
+/// of applied ancestors.
 fn read_chain_op<'a, F: Family, D: Digest, V: ValueEncoding, S: Strategy>(
     batch: &'a MerkleizedBatch<F, D, V, S>,
     loc: u64,

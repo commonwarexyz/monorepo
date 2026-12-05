@@ -39,8 +39,8 @@
 //! ancestor batches to still be alive.
 //!
 //! [`MerkleizedBatch::get_node`] reads from the retained ancestor data. A batch takes that
-//! data from its parent at merkleize: the parent's own record and every record the parent
-//! retains, except the ones committed to the base [`Mem`]. The record of an uncommitted
+//! data from its parent at merkleize: the parent's own record, and every record the parent
+//! retains except the ones committed to the base [`Mem`]. The record of an uncommitted
 //! ancestor is retained whether or not its batch is still alive.
 //!
 //! Each retained record carries the size and peaks before its changes, which are also those
@@ -66,12 +66,13 @@
 //! # Batch invalidation
 //!
 //! A batch retains the data needed for node reads and application of every ancestor its base
-//! had not applied when it was merkleized, even after those ancestors are dropped. It does not
-//! retain an ancestor that the base had applied, so it cannot be applied to a structure that
-//! lacks that ancestor. Applying a sibling fork to the base invalidates the chain. Applying a
-//! descendant can invalidate a batch's proofs by overwriting nodes those proofs read from the
-//! base. [`Mem::apply_batch`] returns an error unless the structure is at a state the chain
-//! reached before the batch: the base of its oldest retained ancestor or the tip of one of them.
+//! had not applied when it was merkleized, even after those ancestors are dropped. It always
+//! retains its parent's record. It does not retain an older ancestor that the base had applied,
+//! so it cannot be applied to a structure that lacks that ancestor. Applying a sibling fork to
+//! the base invalidates the chain. Applying a descendant can invalidate a batch's proofs by
+//! overwriting nodes those proofs read from the base. [`Mem::apply_batch`] returns an error
+//! unless the structure is at a state the chain reached before the batch: the base of its oldest
+//! retained ancestor or the tip of one of them.
 //!
 //! Pruning the base after a batch has been merkleized does not invalidate it: prune and apply
 //! commute (see [`Mem::apply_batch`]). An unmerkleized batch still reads sibling digests from the
