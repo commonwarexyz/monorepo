@@ -818,9 +818,24 @@ fn run_standard_once<P: simplex::Simplex>(
             let reporter_only = summaries(&recordings);
             invariants::check_no_invalid_certificates(&recordings);
             if quiet {
+                // A term start lost to a handoff vote on the nullified startup view is the
+                // documented cost of that vote, so it is not judged at a reporter that holds
+                // the startup nullification.
+                let startup = startup_view(term_length);
+                let lost = invariants::handoff_vote_on_startup_view(
+                    &recordings,
+                    Epoch::new(EPOCH),
+                    term_length,
+                    input.handoff,
+                    startup,
+                );
                 invariants::check_no_nullification_in_quiet_run(
-                    &invariants::nullified_views(&reporter_only),
-                    startup_view(term_length),
+                    &invariants::without_handoff_loss(
+                        invariants::nullified_views(&reporter_only),
+                        startup,
+                        lost,
+                    ),
+                    startup,
                 );
             }
             invariants::check_no_invalid_reports_if_no_faults(config.faults, &reporter_only);
