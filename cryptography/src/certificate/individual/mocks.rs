@@ -1,25 +1,23 @@
-//! Test fixtures for Falcon certificate signing schemes.
+//! Test fixtures for individual certificate signing schemes.
 
 use crate::{
-    Signer as _,
+    Signer,
     certificate::{Scheme, mocks::Fixture},
     ed25519,
-    falcon::{PrivateKey, PublicKey, Variant},
 };
-use commonware_math::algebra::Random;
 use commonware_utils::{TryCollect as _, ordered::BiMap};
 use rand_core::CryptoRng;
 
-/// Builds ed25519 identities and matching Falcon signing schemes.
-pub fn fixture<S, V, R>(
+/// Builds ed25519 identities and matching signing schemes with keys of type `K`.
+pub fn fixture<S, K, R>(
     rng: &mut R,
     namespace: &[u8],
     n: u32,
-    signer: impl Fn(&[u8], BiMap<ed25519::PublicKey, PublicKey<V>>, PrivateKey<V>) -> Option<S>,
-    verifier: impl Fn(&[u8], BiMap<ed25519::PublicKey, PublicKey<V>>) -> S,
+    signer: impl Fn(&[u8], BiMap<ed25519::PublicKey, K::PublicKey>, K) -> Option<S>,
+    verifier: impl Fn(&[u8], BiMap<ed25519::PublicKey, K::PublicKey>) -> S,
 ) -> Fixture<S>
 where
-    V: Variant,
+    K: Signer,
     R: CryptoRng,
     S: Scheme<PublicKey = ed25519::PublicKey>,
 {
@@ -38,7 +36,7 @@ where
         })
         .collect();
 
-    let signing_privates: Vec<_> = (0..n).map(|_| PrivateKey::<V>::random(&mut *rng)).collect();
+    let signing_privates: Vec<_> = (0..n).map(|_| K::random(&mut *rng)).collect();
     let signing_publics: Vec<_> = signing_privates.iter().map(|sk| sk.public_key()).collect();
 
     let signers: BiMap<_, _> = participants
