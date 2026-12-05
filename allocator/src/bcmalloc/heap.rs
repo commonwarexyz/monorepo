@@ -1934,13 +1934,13 @@ impl HeapData {
     ///
     /// The caller must hold the claim, and must not be in the middle of returning blocks to one of
     /// this heap's slabs, which reading the inbox may also do.
-    unsafe fn read_mail(&self, region: &Region<'_>, rescued: bool) -> bool {
+    unsafe fn read_mail(&self, region: &Region<'_>, directly: bool) -> bool {
         if self.private.draining.get() || !self.has_mail() {
             return false;
         }
         self.private.draining.set(true);
         // SAFETY: forwarded.
-        unsafe { self.drain_inbox(region, rescued) };
+        unsafe { self.drain_inbox(region, directly) };
         self.private.draining.set(false);
         true
     }
@@ -1972,13 +1972,13 @@ impl HeapData {
     }
 
     /// Takes everything in the inbox and files each block in its bin, or in its slab if the bin is
-    /// full. Messages are then freed like any other block, except where `rescued`: a heap that is
-    /// read for nobody sends a message that finds its bin full home on its own.
+    /// full. Messages are then freed like any other block, except where `directly`: a message that
+    /// finds its bin full goes home on its own, and no bin is flushed.
     ///
     /// # Safety
     ///
     /// The caller must hold the claim.
-    unsafe fn drain_inbox(&self, region: &Region<'_>, rescued: bool) {
+    unsafe fn drain_inbox(&self, region: &Region<'_>, directly: bool) {
         // The inbox is left empty and still claimed, which it is by the caller.
         let empty = ptr::without_provenance_mut(HELD);
         let mut node = self
@@ -2010,11 +2010,11 @@ impl HeapData {
                         MIXED => blocks.iter().for_each(|&block| self.file(region, block)),
                         class => self.file_run(region, Class::from_index(class as usize), blocks),
                     }
-                    if rescued {
-                        // A spare heap that is read for nobody flushes none of its bins. A
-                        // message that finds its bin full goes home on its own. Flushing the bin
-                        // could send a run to the next heap that nobody holds, which would be
-                        // read from inside this call.
+                    if directly {
+                        // Flushing the bin could send a run to the next heap that nobody holds,
+                        // which would be read from inside this call with the flush's buffer on
+                        // the stack. A message that finds its bin full goes home on its own
+                        // instead.
                         #[cfg(feature = "bcmalloc-metrics")]
                         self.bin(MESSAGE_CLASS).frees.add(1);
                         if !self.push(MESSAGE_CLASS, message.cast()) {
@@ -2072,14 +2072,15 @@ impl HeapData {
     }
 
     /// Hands back everything this heap holds that is not in a slab: the inbox, the bins and the
-    /// outboxes. Blocks of other heaps go to them on their own, so this allocates nothing.
+    /// outboxes. Blocks of other heaps go to them in the messages that already hold them, or else
+    /// on their own, so this allocates nothing.
     ///
     /// # Safety
     ///
     /// The caller must hold the claim.
     unsafe fn empty_caches(&self, region: &Region<'_>) {
         // SAFETY: forwarded.
-        unsafe { self.drain_inbox(region, false) };
+        unsafe { self.drain_inbox(region, true) };
         // Before the bins, because returning a spill frees its batches, which are blocks too.
         for index in 0..CLASSES {
             // SAFETY: forwarded.
@@ -4086,6 +4087,66 @@ mod tests {
     #[test]
     fn a_message_of_an_idle_spare_goes_home_on_its_own() {
         free_into_a_chain_of_idle_spares(16, true, 2);
+    }
+
+    #[test]
+    fn a_given_up_heap_that_is_read_for_nobody_flushes_no_bin() {
+        // A heap is given up while it has blocks out for one message more than its message bin
+        // holds. The owner of the envelopes stays held.
+        let test = TestRegion::new(64, 2);
+        let region = test.region();
+        let (given, owner) = (region.heap().unwrap(), region.heap().unwrap());
+        let small = layout(HOMEBOUND, 8);
+        let waiting = MESSAGE_CLASS.bin_initial() + 1;
+        let filed = alloc_many(&given, small, waiting);
+        let envelopes = alloc_many(&owner, layout(MESSAGE_BYTES, 8), waiting);
+        let trigger = given.alloc(small).unwrap();
+        let data = given.data;
+        let id = data.id();
+        drop(given);
+
+        // Senders post one message more than the given-up heap's message bin holds, each with
+        // one of its blocks in an envelope of the owner, and do not read it.
+        let class = Class::for_size(HOMEBOUND).index() as u32;
+        for (block, envelope) in filed.iter().zip(&envelopes) {
+            let envelope = envelope.as_ptr().cast::<Message>();
+            // SAFETY: the envelope is a live block of the owner that the test gives up, and the
+            // block in it is a live block of the given-up heap.
+            unsafe {
+                (*envelope).count = 1;
+                (*envelope).class = class;
+                (*envelope).blocks[0] = block.as_ptr().cast();
+                assert!(!data.post(envelope.cast(), envelope.cast()));
+            }
+        }
+
+        // One more block reads the given-up heap for nobody.
+        // SAFETY: the block is a live block of the given-up heap, given up here.
+        unsafe { region.post_blocks(id, &[trigger.as_ptr().cast()]) };
+
+        // Every envelope comes home on its own. A flushed bin would have sent a run.
+        let mut node = owner
+            .data
+            .shared
+            .inbox
+            .load(Ordering::Acquire)
+            .map_addr(|addr| addr & !HELD);
+        let mut singles = 0;
+        while !node.is_null() {
+            assert_eq!(node.addr() & SINGLE, SINGLE, "a bin was flushed into a run");
+            singles += 1;
+            // SAFETY: inbox nodes are live blocks linked through their first words, and nothing
+            // posts to the owner meanwhile.
+            node = unsafe { (*node.map_addr(|addr| addr & !SINGLE)).next };
+        }
+        assert_eq!(singles, waiting);
+
+        // The owner takes its envelopes in, and every block goes back.
+        owner.flush();
+        drop(owner);
+        region.trim();
+        region.trim();
+        assert_eq!(used(&region), 0, "every block went back");
     }
 
     #[test]
