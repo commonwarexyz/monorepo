@@ -537,6 +537,14 @@ macro_rules! impl_certificate_falcon {
         > $crate::certificate::Scheme for Scheme<P, V> {
             type Signature = $crate::falcon::Signature<V>;
 
+            fn read_signature(
+                reader: &mut impl commonware_codec::Buf,
+            ) -> Result<commonware_codec::types::lazy::Lazy<Self::Signature>, commonware_codec::Error>
+            {
+                // Defer decoding for fixed-size signatures.
+                commonware_codec::Read::read_cfg(reader, &())
+            }
+
             fn me(&self) -> Option<$crate::certificate::Membership> {
                 self.generic
                     .signer_index()

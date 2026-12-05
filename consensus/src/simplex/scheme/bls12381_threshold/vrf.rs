@@ -767,6 +767,11 @@ impl<P: PublicKey, V: Variant> Native for Scheme<P, V> {
 impl<P: PublicKey, V: Variant> certificate::Scheme for Scheme<P, V> {
     type Signature = Signature<V>;
 
+    fn read_signature(reader: &mut impl Buf) -> Result<Lazy<Self::Signature>, Error> {
+        // Defer decoding for fixed-size signatures.
+        Lazy::read_cfg(reader, &())
+    }
+
     fn me(&self) -> Option<Membership> {
         match &self.role {
             Role::Signer { share, .. } => Some(Membership::Signer(share.index)),

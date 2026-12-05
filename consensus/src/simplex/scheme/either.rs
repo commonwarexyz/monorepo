@@ -40,7 +40,7 @@ use crate::{
     types::Epoch,
 };
 use bytes::BufMut;
-use commonware_codec::{Buf, EncodeSize, Error, FixedSize, Read, Write};
+use commonware_codec::{Buf, EncodeSize, Error, FixedSize, Read, Write, types::lazy::Lazy};
 use commonware_cryptography::{
     Digest,
     certificate::{self, AssemblyError, Attestation, Membership, Scoped, Verification, Verifier},
@@ -348,6 +348,11 @@ where
     B: Native<Faults = N3f1, PublicKey = A::PublicKey>,
 {
     type Signature = Signature;
+
+    fn read_signature(reader: &mut impl Buf) -> Result<Lazy<Self::Signature>, Error> {
+        // Defer decoding for fixed-size signatures.
+        Lazy::read_cfg(reader, &())
+    }
 
     fn me(&self) -> Option<Membership> {
         match self {

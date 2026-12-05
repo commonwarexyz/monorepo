@@ -72,8 +72,8 @@ use crate::{Digest, PublicKey};
 use alloc::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
 use bytes::{BufMut, Bytes};
 use commonware_codec::{
-    Buf, Codec, CodecFixed, EncodeSize, Error as CodecError, FixedSize, MaxEncodeSize, Read,
-    ReadExt, Write, types::lazy::Lazy, util::max_items_size,
+    Buf, Codec, EncodeSize, Error as CodecError, MaxEncodeSize, Read, ReadExt, Write,
+    types::lazy::Lazy, util::max_items_size,
 };
 use commonware_parallel::Strategy;
 use commonware_utils::{Faults, Participant, Widen, bitmap::BitMap, iter::NonEmpty, ordered::Set};
@@ -148,7 +148,7 @@ impl<S: Scheme> EncodeSize for Attestation<S> {
 }
 
 impl<S: Scheme> MaxEncodeSize for Attestation<S> {
-    const MAX_ENCODE_SIZE: usize = Participant::MAX_ENCODE_SIZE + S::Signature::SIZE;
+    const MAX_ENCODE_SIZE: usize = Participant::MAX_ENCODE_SIZE + S::Signature::MAX_ENCODE_SIZE;
 }
 
 impl<S: Scheme> Read for Attestation<S> {
@@ -156,7 +156,7 @@ impl<S: Scheme> Read for Attestation<S> {
 
     fn read_cfg(reader: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         let signer = Participant::read(reader)?;
-        let signature = ReadExt::read(reader)?;
+        let signature = S::read_signature(reader)?;
 
         Ok(Self { signer, signature })
     }
@@ -399,7 +399,18 @@ pub trait Verifier: Clone + Debug + Send + Sync + 'static {
 /// provided defaults to take advantage of scheme-specific batching strategies.
 pub trait Scheme: Verifier {
     /// Signature emitted by individual participants.
-    type Signature: Clone + Debug + Eq + Hash + Send + Sync + CodecFixed<Cfg = ()>;
+    ///
+    /// The encoding may be variable-size, bounded without a configuration.
+    type Signature: Clone + Debug + Eq + Hash + Send + Sync + Codec<Cfg = ()> + MaxEncodeSize;
+
+    /// Reads one encoded signature from `reader`, leaving trailing bytes unread.
+    ///
+    /// The default implementation decodes the signature on receipt, before verification.
+    /// Implementations may override it to defer decoding and validation until the signature
+    /// is used.
+    fn read_signature(reader: &mut impl Buf) -> Result<Lazy<Self::Signature>, CodecError> {
+        Self::Signature::read(reader).map(Lazy::new)
+    }
 
     /// Returns the scheme's own [`Membership`] in [`Self::participants`], or `None` if it
     /// holds no participant identity.
@@ -962,7 +973,10 @@ mod tests {
         ed25519::{PrivateKey, Signature},
         sha256::Digest as Sha256Digest,
     };
-    use commonware_codec::{Decode, Encode, varint::MAX_U32_VARINT_SIZE};
+    use bytes::Buf as _;
+    use commonware_codec::{
+        Copying, Decode, DecodeExt, Encode, FixedSize, RangeCfg, varint::MAX_U32_VARINT_SIZE,
+    };
     use commonware_math::algebra::Random;
     use commonware_parallel::Sequential;
     use commonware_utils::{
@@ -1735,6 +1749,10 @@ mod tests {
     impl<S: Scheme> Scheme for Recording<S> {
         type Signature = S::Signature;
 
+        fn read_signature(reader: &mut impl Buf) -> Result<Lazy<Self::Signature>, CodecError> {
+            S::read_signature(reader)
+        }
+
         fn me(&self) -> Option<Membership> {
             self.inner.me()
         }
@@ -2227,6 +2245,205 @@ mod tests {
                 vec![Participant::new(2), Participant::new(3)],
             ]
         );
+    }
+
+    #[test]
+    fn test_variable_size_signature_attestation() {
+        #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+        struct VariableSignature(Vec<u8>);
+
+        impl VariableSignature {
+            const MAX_LEN: usize = 32;
+        }
+
+        impl Write for VariableSignature {
+            fn write(&self, writer: &mut impl BufMut) {
+                self.0.write(writer);
+            }
+        }
+
+        impl EncodeSize for VariableSignature {
+            fn encode_size(&self) -> usize {
+                self.0.encode_size()
+            }
+        }
+
+        impl MaxEncodeSize for VariableSignature {
+            const MAX_ENCODE_SIZE: usize = MAX_U32_VARINT_SIZE + Self::MAX_LEN;
+        }
+
+        impl Read for VariableSignature {
+            type Cfg = ();
+
+            fn read_cfg(reader: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
+                let bytes = Vec::<u8>::read_cfg(reader, &(RangeCfg::from(..=Self::MAX_LEN), ()))?;
+                Ok(Self(bytes))
+            }
+        }
+
+        #[derive(Clone, Debug)]
+        struct VariableScheme;
+
+        impl Verifier for VariableScheme {
+            type Subject<'a, D: Digest> = TestSubject;
+            type Faults = N3f1;
+            type PublicKey = crate::ed25519::PublicKey;
+            type Certificate = u8;
+
+            fn verify_certificate<R: CryptoRng, D: Digest>(
+                &self,
+                _: &mut R,
+                _: Self::Subject<'_, D>,
+                _: &Self::Certificate,
+                _: &impl Strategy,
+            ) -> bool {
+                false
+            }
+
+            fn is_batchable() -> bool {
+                false
+            }
+
+            fn max_certificate_size(_: u32) -> usize {
+                0
+            }
+
+            fn certificate_codec_config(&self) {}
+
+            fn certificate_codec_config_unbounded() {}
+        }
+
+        impl Scheme for VariableScheme {
+            type Signature = VariableSignature;
+
+            fn me(&self) -> Option<Membership> {
+                None
+            }
+
+            fn participants(&self) -> &Set<Self::PublicKey> {
+                unimplemented!()
+            }
+
+            fn sign<D: Digest>(&self, _: Self::Subject<'_, D>) -> Option<Attestation<Self>> {
+                None
+            }
+
+            fn verify_attestation<R: CryptoRng, D: Digest>(
+                &self,
+                _: &mut R,
+                _: Self::Subject<'_, D>,
+                _: &Attestation<Self>,
+                _: &impl Strategy,
+            ) -> bool {
+                false
+            }
+
+            fn optimistic_assemble<'a, R, D, I, J>(
+                &self,
+                _: &mut R,
+                _: Self::Subject<'_, D>,
+                _: I,
+                _: J,
+                _: &impl Strategy,
+            ) -> Result<Self::Certificate, Verification<Self>>
+            where
+                R: CryptoRng,
+                D: Digest,
+                I: IntoIterator<Item = Attestation<Self>>,
+                I::IntoIter: ExactSizeIterator + Send,
+                J: IntoIterator<Item = &'a Attestation<Self>>,
+                J::IntoIter: Send,
+            {
+                Err(Verification::new(Vec::new(), Vec::new()))
+            }
+
+            fn assemble<I>(
+                &self,
+                _: NonEmpty<I>,
+                _: &impl Strategy,
+            ) -> Result<Self::Certificate, AssemblyError>
+            where
+                I: Iterator<Item = Attestation<Self>> + Send,
+            {
+                Err(AssemblyError::RecoveryFailed)
+            }
+
+            fn is_attributable() -> bool {
+                true
+            }
+        }
+
+        // Round trip across signature lengths and signer indices, and check trailing bytes.
+        let trailing = [0xdeu8, 0xad, 0xbe, 0xef];
+        for signer in [0u32, 7, u32::MAX] {
+            for len in [0usize, 1, 7, VariableSignature::MAX_LEN] {
+                let sig = VariableSignature((0..len).map(|i| i as u8).collect());
+                let attestation = Attestation::<VariableScheme> {
+                    signer: Participant::new(signer),
+                    signature: Lazy::new(sig.clone()),
+                };
+
+                let encoded = attestation.encode();
+                assert!(encoded.len() <= Attestation::<VariableScheme>::MAX_ENCODE_SIZE);
+                let decoded = Attestation::<VariableScheme>::decode(encoded.clone()).unwrap();
+                assert_eq!(decoded, attestation);
+                assert_eq!(decoded.signature.get(), Some(&sig));
+
+                let mut with_trailing = encoded.to_vec();
+                with_trailing.extend_from_slice(&trailing);
+                let mut reader = Copying(&with_trailing[..]);
+                let decoded = Attestation::<VariableScheme>::read(&mut reader).unwrap();
+                assert_eq!(decoded, attestation);
+                assert_eq!(reader.remaining(), trailing.len());
+                let mut rest = vec![0u8; trailing.len()];
+                reader.copy_to_slice(&mut rest);
+                assert_eq!(rest, trailing);
+            }
+        }
+
+        // Every truncated prefix fails to decode.
+        let full = Attestation::<VariableScheme> {
+            signer: Participant::new(3),
+            signature: Lazy::new(VariableSignature(vec![0x55; 8])),
+        }
+        .encode();
+        for truncated in 0..full.len() {
+            assert!(Attestation::<VariableScheme>::decode(Copying(&full[..truncated])).is_err());
+        }
+
+        // Signatures past the type's length bound fail to decode.
+        let mut over_limit = Vec::new();
+        Participant::new(0).write(&mut over_limit);
+        vec![0xabu8; VariableSignature::MAX_LEN + 1].write(&mut over_limit);
+        assert!(Attestation::<VariableScheme>::decode(Copying(&over_limit[..])).is_err());
+    }
+
+    #[cfg(feature = "bls12381")]
+    #[test]
+    fn test_fixed_size_scheme_defers_attestation_decode() {
+        type MultisigScheme = multisig::Scheme<crate::ed25519::PublicKey, MinPk>;
+        type ThresholdScheme = threshold::Scheme<crate::ed25519::PublicKey, MinPk>;
+        type Sig = <MinPk as Variant>::Signature;
+
+        // Invalid group-element bytes fail eager signature decoding.
+        let invalid_sig = [0xffu8; Sig::SIZE];
+        assert!(Sig::decode(Copying(&invalid_sig[..])).is_err());
+
+        // Fixed-size schemes defer decoding, so the attestation decodes and fails only on use.
+        let mut raw = Vec::new();
+        Participant::new(0).write(&mut raw);
+        raw.extend_from_slice(&invalid_sig);
+
+        let multisig_att = Attestation::<MultisigScheme>::decode(Copying(&raw[..])).unwrap();
+        assert_eq!(multisig_att.signer, Participant::new(0));
+        assert!(multisig_att.signature.get().is_none());
+
+        let threshold_att = Attestation::<ThresholdScheme>::decode(Copying(&raw[..])).unwrap();
+        assert_eq!(threshold_att.signer, Participant::new(0));
+        assert!(threshold_att.signature.get().is_none());
+
+        // Truncated signature bytes still fail at decode time.
+        assert!(Attestation::<MultisigScheme>::decode(Copying(&raw[..raw.len() - 1])).is_err());
     }
 
     #[cfg(feature = "arbitrary")]
