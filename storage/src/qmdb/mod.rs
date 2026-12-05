@@ -44,10 +44,9 @@
 //! the batch's own tip. While the database is at one of them, value reads through the batch are
 //! exact, because the batch retains the writes of every ancestor the database has not applied. At
 //! any other state, for example after a sibling or a descendant of the batch is applied, reads
-//! return [`Error::StaleRead`], and merkleize and apply return [`Error::StaleBatch`]. Merkleize
-//! also returns [`Error::StaleBatch`] once an unapplied ancestor has been dropped, because it
-//! reads ancestor operations through the weak parent links, so every unapplied ancestor must be
-//! held until its descendant is merkleized. See [`chain`] for the details.
+//! return [`Error::StaleRead`], and merkleize and apply return [`Error::StaleBatch`]. A batch
+//! takes what it retains of its ancestors from its parent, so dropping an ancestor's handle never
+//! affects its descendants. See [`chain`] for the details.
 //!
 //! # Variable-size writes
 //!
@@ -410,13 +409,9 @@ pub enum Error<F: Family> {
 
     /// The batch cannot be merkleized or applied against the database's state.
     ///
-    /// This happens when:
-    /// - The database is at neither the batch's recorded database boundary nor an ancestor's tip.
-    ///   Reads then return [`Error::StaleRead`], except at the batch's own tip, where an applied
-    ///   batch still reads but cannot be applied again.
-    /// - Merkleize only: an unapplied ancestor was dropped, so merkleize cannot read its
-    ///   operations. Value reads are unaffected, because merkleized batches retain their
-    ///   ancestors' writes.
+    /// This happens when the database is at neither the batch's recorded database boundary nor an
+    /// ancestor's tip. Reads then return [`Error::StaleRead`], except at the batch's own tip,
+    /// where an applied batch still reads but cannot be applied again.
     ///
     /// See [`chain`] for more details on staleness detection, and
     /// [batch validity](self#batch-validity) for the states at which a batch stays usable.
