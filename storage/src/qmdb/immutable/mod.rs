@@ -298,10 +298,9 @@ pub(super) mod tests {
     enum Oldest {
         /// It stays unapplied and held.
         Pending,
-        /// It is applied and kept only as a detached clone, so the leaf retains its operations
-        /// but not its diff.
+        /// It is applied and kept only as a detached clone.
         Detached,
-        /// It is applied and still held, so reads still consult its diff.
+        /// It is applied and still held.
         Applied,
     }
 
@@ -396,15 +395,15 @@ pub(super) mod tests {
             }
             let leaf = held.pop().unwrap();
 
-            // The batch from `to_batch` has a diff and no operations. The detached clone's
-            // operations stay retained without its diff.
+            // The leaf retains the diff of each batch the database had not applied, which leaves
+            // out the batch from `to_batch`. An applied oldest batch's operations stay retained
+            // without its diff.
             let diffs = leaf.ancestor_diffs.len();
             let chunks = leaf.journal_batch.ancestor_items.len();
             assert_eq!(diffs, leaf.bounds.ancestors.len());
-            match (view, oldest) {
-                (false, Oldest::Pending | Oldest::Applied) => assert_eq!(chunks, diffs),
-                (true, Oldest::Pending | Oldest::Applied) => assert_eq!(chunks + 1, diffs),
-                (_, Oldest::Detached) => assert_eq!(chunks, diffs + 1),
+            match oldest {
+                Oldest::Pending => assert_eq!(chunks, diffs),
+                Oldest::Detached | Oldest::Applied => assert_eq!(chunks, diffs + 1),
             }
 
             // Reads stay exact with every handle held, after the other handles are dropped, and
@@ -417,9 +416,8 @@ pub(super) mod tests {
                     db = db.apply_batch(Arc::clone(&leaf)).await.unwrap();
                 }
 
-                // While the handles are held, reads consult every retained diff, including an
-                // applied oldest batch's.
-                if phase == 0 {
+                // Until the database applies the leaf, reads consult every retained diff.
+                if phase < 2 {
                     assert_eq!(leaf.read_diffs(db.bounds().end).count(), diffs + 1);
                 }
                 let child = leaf.new_batch::<Sha256>();
@@ -2857,7 +2855,8 @@ pub(super) mod tests {
         let expected_root = pending.root();
         let c = b.new_batch::<Sha256>().set(key3, v3);
 
-        // The database may advance to a held intermediate ancestor.
+        // The database may advance to a held intermediate ancestor, whose commitment the next
+        // batch records as its database boundary.
         let db = db.apply_batch(Arc::clone(&a)).await.unwrap();
         let live = b
             .new_batch::<Sha256>()
@@ -2865,9 +2864,10 @@ pub(super) mod tests {
             .merkleize(&db)
             .await
             .unwrap();
+        assert_eq!(live.bounds().db, db.commitment());
         assert_eq!(live.root(), expected_root);
 
-        // Retiring that ancestor advances the effective database boundary.
+        // Dropping the applied ancestor changes nothing.
         drop(a);
         let retired = c.merkleize(&db).await.unwrap();
         assert_eq!(retired.bounds().db, db.commitment());

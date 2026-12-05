@@ -449,9 +449,8 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain, an unapplied
-    /// ancestor was dropped, or `db` is at a state older than one an earlier merkleize in this
-    /// batch's chain ran against.
+    /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain or an
+    /// unapplied ancestor was dropped.
     ///
     /// # Panics
     ///
@@ -537,9 +536,8 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain, an unapplied
-    /// ancestor was dropped, or `db` is at a state older than one an earlier merkleize in this
-    /// batch's chain ran against.
+    /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain or an
+    /// unapplied ancestor was dropped.
     ///
     /// # Panics
     ///
@@ -612,9 +610,8 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain, an unapplied
-    /// ancestor was dropped, or `db` is at a state older than one an earlier merkleize in this
-    /// batch's chain ran against.
+    /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain or an
+    /// unapplied ancestor was dropped.
     pub async fn merkleize<E, C, I>(
         self,
         db: &super::db::Db<F, E, C, I, H, update::Unordered<K, V>, N, S>,
@@ -676,9 +673,8 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain, an unapplied
-    /// ancestor was dropped, or `db` is at a state older than one an earlier merkleize in this
-    /// batch's chain ran against.
+    /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain or an
+    /// unapplied ancestor was dropped.
     pub async fn merkleize<E, C, I>(
         self,
         db: &super::db::Db<F, E, C, I, H, update::Ordered<K, V>, N, S>,
@@ -1006,9 +1002,8 @@ impl<'a, const N: usize> BitmapView<'a, N> {
     }
 
     /// Drop the overlays the DB's state already includes, those no longer than its bitmap. Returns
-    /// `None` when the oldest remaining overlay was not built on that state, because the DB is at
-    /// a state older than one an earlier merkleize trimmed against (for example after a bounded
-    /// reopen at an ancestor). Reads would then mix two states.
+    /// `None` when the oldest remaining overlay was not built on that state, as for a DB at a
+    /// state before the chain's recorded boundary. Reads would then mix two states.
     fn trim_committed(mut self) -> Option<Self> {
         let committed = self.committed.len();
         self.overlays.retain(|overlay| overlay.len > committed);
@@ -2432,5 +2427,81 @@ mod tests {
     #[test_traced]
     fn test_merkleize_keeps_grafted_nodes_of_ancestor_dropped_meanwhile_mmb() {
         merkleize_keeps_grafted_nodes_of_ancestor_dropped_meanwhile::<mmb::Family>();
+    }
+
+    /// A database reopened at the commit before an applied ancestor is at a state before the
+    /// boundary of each batch merkleized after that ancestor was applied. Those batches are stale
+    /// there. Once the database applies the ancestor again it is at their boundary, and they
+    /// apply.
+    #[test_traced]
+    fn test_batch_is_stale_before_its_boundary() {
+        deterministic::Runner::default().start(|ctx| async move {
+            let partition = "stale-before-boundary";
+            let mut db = TestDb::<mmr::Family, 32>::init(
+                ctx.child("storage"),
+                fixed_config::<OneCap>(partition),
+                None,
+            )
+            .await
+            .unwrap();
+            let seed = write_keys(db.new_batch(), 0..800, 0)
+                .merkleize_with(&db, &mut Hold)
+                .await
+                .unwrap();
+            db = db.apply_batch(seed).await.unwrap();
+            db = db.commit().await.unwrap();
+            let fork = db.bounds().end;
+
+            // The grandparent overwrites grafted nodes and is applied while still held. The
+            // parent and the child are merkleized after that.
+            let grandparent = write_keys(db.new_batch(), 0..8, 1)
+                .merkleize_with(&db, &mut Hold)
+                .await
+                .unwrap();
+            assert!(!grandparent.grafted_nodes().is_empty());
+            db = db.apply_batch(Arc::clone(&grandparent)).await.unwrap();
+            db = db.commit().await.unwrap();
+            let parent = write_keys(grandparent.new_batch::<Sha256>(), 1000..1001, 2)
+                .merkleize_with(&db, &mut Hold)
+                .await
+                .unwrap();
+            let child = write_keys(parent.new_batch::<Sha256>(), 1001..1002, 3)
+                .merkleize_with(&db, &mut Hold)
+                .await
+                .unwrap();
+            db.validate_batch(&parent).unwrap();
+            db.validate_batch(&child).unwrap();
+
+            // Reopen the database at the commit before the grandparent.
+            db = db.sync().await.unwrap();
+            drop(db);
+            let mut db = TestDb::<mmr::Family, 32>::init(
+                ctx.child("reopened"),
+                fixed_config::<OneCap>(partition),
+                Some(fork),
+            )
+            .await
+            .unwrap();
+            assert_eq!(db.bounds().end, fork);
+            let key = Sha256::hash(&[&0u64.to_be_bytes()]);
+            for batch in [&parent, &child] {
+                assert!(matches!(db.validate_batch(batch), Err(Error::StaleBatch)));
+                assert!(matches!(batch.get(&key, &db).await, Err(Error::StaleRead)));
+                assert!(matches!(
+                    write_keys(batch.new_batch::<Sha256>(), 1002..1003, 4)
+                        .merkleize_with(&db, &mut Hold)
+                        .await,
+                    Err(Error::StaleBatch)
+                ));
+            }
+
+            // The grandparent was merkleized at this commit, so it applies. That puts the
+            // database at the boundary of the parent and the child.
+            db = db.apply_batch(grandparent).await.unwrap();
+            db = db.apply_batch(Arc::clone(&child)).await.unwrap();
+            assert_eq!(db.root(), child.root());
+            drop((parent, child));
+            db.destroy().await.unwrap();
+        });
     }
 }

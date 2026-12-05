@@ -99,9 +99,10 @@ pub struct MerkleizedBatch<F: Family, D: Digest, K: Key, V: ValueEncoding, S: St
     /// The parent batch in the chain, if any.
     pub(super) parent: Option<Weak<Self>>,
 
-    /// Arc refs to the diffs of the reachable ancestors, collected during `merkleize()`. Reads
-    /// consult them (see `read_diffs`), and `apply_batch` applies the unapplied ones. 1:1 with
-    /// `bounds.ancestors` (same length, same ordering).
+    /// Arc refs to the diffs of the ancestors the database had not applied when this batch was
+    /// merkleized, collected during `merkleize()`. Reads consult them (see `read_diffs`), and
+    /// `apply_batch` applies the ones still unapplied. 1:1 with `bounds.ancestors` (same length,
+    /// same ordering).
     pub(super) ancestor_diffs: Vec<Arc<DiffVec<K, F>>>,
 
     /// Position and floor bounds for this batch chain.
@@ -131,15 +132,6 @@ where
     pub const fn with_inactivity_floor(mut self, floor: Location<F>) -> Self {
         self.inactivity_floor = floor;
         self
-    }
-
-    /// The database boundary for this batch chain.
-    ///
-    /// A batch created from the database uses its base. A child inherits its parent's `db`.
-    fn db(&self) -> Commitment<F, H::Digest> {
-        self.parent
-            .as_ref()
-            .map_or(self.base, |parent| parent.bounds.db)
     }
 
     /// The inactivity floor this batch builds on: its parent's, or `db`'s for a batch with no
@@ -308,22 +300,22 @@ where
         let inactivity_floor = self.inactivity_floor;
         let base = self.base.size;
 
-        let live_ancestors: Vec<_> =
-            chain::parent_and_ancestors(self.parent.as_ref(), |parent| parent.ancestors())
-                .collect();
-        let boundary = chain::effective_boundary(
-            self.db(),
-            live_ancestors.last().map(|oldest| oldest.bounds.base),
-        );
+        let boundary = db.commitment();
+        let (db, unapplied) = chain::merkleizable(
+            db,
+            boundary,
+            self.base,
+            self.parent.as_ref().map(|parent| (parent, &parent.bounds)),
+            |parent| parent.ancestors(),
+        )?;
 
         // Compute the batch chain bounds.
-        let mut ancestor_diffs = Vec::new();
-        let mut ancestors = Vec::new();
-        for batch in &live_ancestors {
+        let mut ancestor_diffs = Vec::with_capacity(unapplied.len());
+        let mut ancestors = Vec::with_capacity(unapplied.len());
+        for batch in &unapplied {
             ancestor_diffs.push(Arc::clone(&batch.diff));
             ancestors.push(batch.commitment());
         }
-        let db = chain::merkleizable(db, db.commitment(), boundary, ancestors.iter().copied())?;
         let start_floor = self.floor(&*db);
 
         // Build operations: one Set per key, then Commit. `self.mutations` is a BTreeMap, so
@@ -369,7 +361,7 @@ where
 
         // Reads take each retained diff entry's value from the operation chunks the journal batch
         // collected when it was merkleized above (see [`MerkleizedBatch::value_at`]).
-        if let Some(oldest) = live_ancestors.last() {
+        if let Some(oldest) = unapplied.last() {
             let (base, _) = batch
                 .chunks()
                 .last()
@@ -381,7 +373,7 @@ where
         }
 
         // Hold ancestor batches until the journal has captured their operations and nodes.
-        drop(live_ancestors);
+        drop(unapplied);
 
         Ok(Arc::new(batch))
     }
@@ -474,22 +466,19 @@ where
     }
 
     /// Yield this batch's diff, then the ancestor diffs a read consults before a compatible
-    /// database at `db_size` operations: each reachable or unapplied ancestor's, newest first.
+    /// database at `db_size` operations: each unapplied ancestor's, newest first.
     ///
-    /// The walk ends at the first ancestor that is both unreachable and applied. The database
-    /// holds that ancestor's writes and every older layer's. A reachable applied ancestor stays in
-    /// the walk so its writes resolve from memory. The batch keeps every retained diff, because a
-    /// bounded initialization can make those layers unapplied again.
+    /// The walk ends at the first applied ancestor. The database holds that ancestor's writes and
+    /// every older layer's.
     pub(super) fn read_diffs(
         &self,
         db_size: Location<F>,
     ) -> impl Iterator<Item = &[(K, Location<F>)]> {
-        let mut reachable = iter::once_with(|| self.ancestors()).flatten();
         iter::once(self.diff.as_slice()).chain(
             self.ancestor_diffs
                 .iter()
                 .zip(&self.bounds.ancestors)
-                .take_while(move |(_, state)| reachable.next().is_some() || state.size > db_size)
+                .take_while(move |(_, state)| state.size > db_size)
                 .map(|(diff, _)| diff.as_slice()),
         )
     }
