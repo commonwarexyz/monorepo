@@ -133,7 +133,7 @@ mod tests {
     use super::*;
     use commonware_codec::{DecodeExt as _, Encode as _};
 
-    /// Checks that a block decodes to itself and that its digest covers every field.
+    /// Checks that a block decodes to itself and that changing its timestamp changes its digest.
     #[test]
     fn block_roundtrip() {
         let block = Block::new(Block::genesis().digest(), Height::new(1), 42);

@@ -12,7 +12,16 @@ use commonware_consensus::{
     simplex::scheme::either,
     types::{Epoch, Epocher as _, Height},
 };
+use commonware_cryptography::{
+    Signer as _, ed25519,
+    ml_dsa::{self, MlDsa65},
+    ml_kem::MlKem768,
+};
 use commonware_runtime::{Clock as _, Handle, Runner as _, Supervisor as _, deterministic};
+use commonware_stream::{
+    cups,
+    sake::{self, multi},
+};
 use commonware_utils::NZU64;
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -34,7 +43,8 @@ const PLAN: Plan = Plan {
 /// Number of validators. They take positions zero to three.
 const VALIDATORS: u64 = 4;
 
-/// Position of the validator that stops before the upgrade and restarts after it.
+/// Position of the validator that stops before the upgrade, restarts after it, and later
+/// restarts once more.
 const RESTARTED: u64 = 3;
 
 /// Position of the node that joins after the upgrade and does not vote.
@@ -75,8 +85,8 @@ struct World {
 impl World {
     /// Returns a network of [VALIDATORS] validators and one observer, with no node running.
     ///
-    /// Peers dial the validator that restarts at the address of its second run. In its first
-    /// run no peer reaches it, and it connects by dialing them.
+    /// Peers dial the validator that restarts at the address of its second run. In its other
+    /// runs no peer reaches it, and it connects by dialing them.
     fn new(context: deterministic::Context) -> Self {
         let network = Network::from_seeds(PLAN, VALIDATORS, 1, |index| {
             address(index, u64::from(index == RESTARTED))
@@ -145,16 +155,33 @@ impl World {
     }
 
     /// Returns the suite peers connect to the node at position `index` under in `era`.
+    ///
+    /// Both suites are built here, without [Identity::suite](crate::keys::Identity::suite). A
+    /// sampled handshake belongs to an era only if its suite equals the value for that era.
     fn suite(&self, index: u64, era: Era) -> Suite {
-        let peer = self.network.peers().nth(index as usize).unwrap();
-        peer.identity.suite(era)
+        match era {
+            Era::Classical => cups::Suite {
+                handshake: multi::Suite::keyed::<ed25519::PublicKey, _>(
+                    &sake::X25519,
+                    Some(sake::Version::V0),
+                ),
+                version: Some(cups::Version::V0),
+            },
+            Era::PostQuantum => {
+                let key = ml_dsa::PrivateKey::<MlDsa65>::from_seed(index).public_key();
+                cups::Suite {
+                    handshake: multi::Suite::labeled(key, &MlKem768),
+                    version: Some(cups::Version::V1),
+                }
+            }
+        }
     }
 
     /// Returns the era of the suite `connection` ran under.
     ///
     /// # Panics
     ///
-    /// Panics if the suite is neither of the two the plan gives the peer.
+    /// Panics if the suite is neither of the two [World::suite] returns for the peer.
     fn era(&self, (_, peer, suite): &Connection) -> Era {
         let index = (0..=OBSERVER)
             .find(|&index| self.name(index) == *peer)
@@ -168,13 +195,12 @@ impl World {
     /// Returns whether the last handshake each of `nodes` completed with every other was
     /// post-quantum.
     fn upgraded(&self, nodes: &[u64]) -> bool {
-        let connections = self.connections.snapshot();
+        let connections = self.connections.latest();
         nodes.iter().all(|&local| {
             nodes.iter().filter(|&&peer| peer != local).all(|&peer| {
                 let (local, peer) = (self.name(local), self.name(peer));
                 connections
                     .iter()
-                    .rev()
                     .find(|(from, to, _)| *from == local && *to == peer)
                     .is_some_and(|connection| self.era(connection) == Era::PostQuantum)
             })
@@ -217,12 +243,12 @@ impl World {
 /// Runs the network through the upgrade with `seed` and returns a digest of the run.
 ///
 /// ```text
-///   epoch         0    1    2    3    4    5    6    7 ..
-///   validator 0   ================================================
-///   validator 1   ================================================
-///   validator 2   ================================================
-///   validator 3   =======x                    ====================
-///   observer                                            ==========
+///   epoch         0    1    2    3    4    5    6    7    8    9 ..
+///   validator 0   ===================================================
+///   validator 1   ===================================================
+///   validator 2   ===================================================
+///   validator 3   =======x                 ======x===================
+///   observer                                          ===============
 ///   certificates  BLS12-381 | ML-DSA-65
 /// ```
 fn upgrade(seed: u64) -> String {
@@ -237,7 +263,7 @@ fn upgrade(seed: u64) -> String {
             world.launch(index, 0).await;
         }
         world.reach(&validators, 2).await;
-        let handshakes = world.connections.snapshot();
+        let handshakes = world.connections.latest();
         assert!(validators.iter().all(|&index| world.tip(index) < last(1)));
         assert!(!handshakes.is_empty());
         assert!(
@@ -251,16 +277,42 @@ fn upgrade(seed: u64) -> String {
         assert!(world.tip(RESTARTED) < last(1));
         world.stop(RESTARTED).await;
 
-        // The other three finalize through the upgrade and move every connection between them
-        // to the post-quantum suite. They go on to `REJOIN_EPOCH`, where none of them accepts
-        // the classical suite.
+        // The other three finalize through the upgrade. Poll until the latest handshake in each
+        // direction between them is post-quantum. Each poll checks, after reading the handshakes,
+        // that none of them has processed the last block of epoch 4. A node evicts the classical
+        // peer set of epoch 1 when it enters `REJOIN_EPOCH`, after it is delivered that block.
         let running = [0, 1, 2];
+        world.reach(&running, first(PLAN.upgrade_epoch.get())).await;
+        loop {
+            let upgraded = world.upgraded(&running);
+            assert!(
+                running
+                    .iter()
+                    .all(|&index| world.tip(index) < last(REJOIN_EPOCH - 1)),
+                "running validators must stay below the last block of epoch 4 through the poll \
+                 that finds every pair post-quantum"
+            );
+            if upgraded {
+                break;
+            }
+            world.context.sleep(Duration::from_millis(10)).await;
+        }
+
+        // Wait until each of them has processed the second height of `REJOIN_EPOCH`, then
+        // sample the classical handshake count.
         world.reach(&running, first(REJOIN_EPOCH) + 1).await;
-        assert!(world.upgraded(&running));
-        let since = world.connections.snapshot().len();
+        let classical = world.connections.classical();
 
         // Restart the stopped validator. It starts in epoch 1, before the upgrade, and catches up.
         world.launch(RESTARTED, 1).await;
+        let target = world.tip(0) + PLAN.epoch_length.get();
+        world.reach(&validators, target).await;
+
+        // Stop it again once it stores post-quantum certificates, and restart it. It names every
+        // epoch it entered with the era it stored for it, and catches up.
+        world.check_finalizations(RESTARTED, target).await;
+        world.stop(RESTARTED).await;
+        world.launch(RESTARTED, 2).await;
         let target = world.tip(0) + PLAN.epoch_length.get();
         world.reach(&validators, target).await;
 
@@ -270,15 +322,22 @@ fn upgrade(seed: u64) -> String {
         let nodes: Vec<u64> = (0..=OBSERVER).collect();
         world.reach(&nodes, target).await;
 
-        // Every handshake since the classical suite was retired is post-quantum, and every
-        // pair of nodes ends on a post-quantum connection.
+        // The observer was delivered every block from genesis in order.
+        assert_eq!(
+            world.node(OBSERVER).application.first(),
+            Some(Height::zero()),
+            "the observer must be delivered every block from genesis"
+        );
+
+        // Wait until the last handshake each node recorded with every other is post-quantum.
+        // The classical handshake count still matches the sample taken above.
         while !world.upgraded(&nodes) {
             world.context.sleep(Duration::from_millis(10)).await;
         }
-        assert!(
-            world.connections.snapshot()[since..]
-                .iter()
-                .all(|connection| world.era(connection) == Era::PostQuantum)
+        assert_eq!(
+            world.connections.classical(),
+            classical,
+            "no classical handshake may complete after the sample"
         );
 
         // Every node stores certificates of both schemes, each in the epochs of its era, and
@@ -306,8 +365,10 @@ fn upgrade(seed: u64) -> String {
 /// - every stored finalization is a certificate of the scheme of its epoch
 /// - connections run under the classical suite before the upgrade and under the
 ///   post-quantum suite after it
+/// - the running validators move to the post-quantum suite before they evict the classical one
 /// - a validator stopped before the upgrade and restarted long after it catches up
-/// - a node that joins after the upgrade syncs every block from genesis
+/// - that validator catches up again after a restart with post-quantum certificates on disk
+/// - a node that joins after the upgrade is delivered every block from genesis, in order
 /// - two runs with the same seed end in the same state
 #[test]
 fn network_upgrades_without_stopping() {

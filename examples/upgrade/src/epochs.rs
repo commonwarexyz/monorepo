@@ -66,14 +66,15 @@ impl<E: Context> Epochs<E> {
     ///
     /// # Panics
     ///
-    /// Panics if `epoch` is already named with the other era, or if the write fails.
+    /// Panics if `epoch` is already named with the other era, if the write fails, or if an
+    /// earlier call was dropped during its write.
     pub async fn name(&mut self, epoch: Epoch, era: Era) {
         let key = U64::new(epoch.get());
         let post_quantum = matches!(era, Era::PostQuantum);
         let store = self
             .store
             .take()
-            .expect("the epochs store must not be written twice at once");
+            .expect("an earlier call must not be dropped while it writes the epochs store");
 
         // Refuse another era before anything is written, so the disk keeps the first one.
         let store = match store.get(&key) {

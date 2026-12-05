@@ -1,6 +1,7 @@
 //! Observe which suite each connection of a node runs under.
 
 use crate::{
+    config::Era,
     keys::{self, Handshake, Suite},
     types::PublicKey,
 };
@@ -8,26 +9,52 @@ use commonware_runtime::{Clock, Sink, Stream};
 use commonware_stream::Upgrader;
 use commonware_utils::{sync::Mutex, vec::NonEmptyVec};
 use rand_core::CryptoRng;
-use std::{future::Future, sync::Arc};
+use std::{collections::BTreeMap, future::Future, sync::Arc};
 use tracing::info;
 
-/// One completed handshake: the node that completed it, its peer, and the suite it ran under.
+/// The latest handshake between two nodes: the node that completed it, its peer, and the suite
+/// it ran under.
 pub type Connection = (PublicKey, PublicKey, Suite);
 
-/// Log of completed handshakes. Clones share one log, so several nodes can write to it.
+/// The handshakes nodes complete. Clones share it, so several nodes can write to it.
 #[derive(Clone, Default)]
-pub struct Connections(Arc<Mutex<Vec<Connection>>>);
+pub struct Connections(Arc<Mutex<Handshakes>>);
+
+/// State shared by the clones of [Connections].
+#[derive(Default)]
+struct Handshakes {
+    /// Suite of the latest handshake of each node with each peer.
+    latest: BTreeMap<(PublicKey, PublicKey), Suite>,
+
+    /// Number of handshakes completed under a classical suite.
+    classical: u64,
+}
 
 impl Connections {
-    /// Returns every handshake completed so far, oldest first.
-    pub fn snapshot(&self) -> Vec<Connection> {
-        self.0.lock().clone()
+    /// Returns the latest handshake of each node with each peer.
+    pub fn latest(&self) -> Vec<Connection> {
+        self.0
+            .lock()
+            .latest
+            .iter()
+            .map(|((local, peer), suite)| (local.clone(), peer.clone(), suite.clone()))
+            .collect()
     }
 
-    /// Adds a completed handshake to the log.
+    /// Returns the number of handshakes completed so far under a classical suite.
+    pub fn classical(&self) -> u64 {
+        self.0.lock().classical
+    }
+
+    /// Records a completed handshake.
     fn record(&self, local: PublicKey, peer: PublicKey, suite: Suite) {
-        info!(%peer, handshake = ?keys::era(&suite), "connected");
-        self.0.lock().push((local, peer, suite));
+        let era = keys::era(&suite);
+        info!(%peer, handshake = ?era, "connected");
+        let mut handshakes = self.0.lock();
+        if era == Era::Classical {
+            handshakes.classical += 1;
+        }
+        handshakes.latest.insert((local, peer), suite);
     }
 }
 
