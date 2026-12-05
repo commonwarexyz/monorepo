@@ -40,11 +40,11 @@
 //!     .set(key_a, value_a)
 //!     .merkleize(&db).await.unwrap();
 //!
-//! let child_a = parent.new_batch::<Sha256>()
+//! let child_a = parent.new_batch()
 //!     .set(key_b, value_b)
 //!     .merkleize(&db).await.unwrap();
 //!
-//! let child_b = parent.new_batch::<Sha256>()
+//! let child_b = parent.new_batch()
 //!     .set(key_c, value_c)
 //!     .merkleize(&db).await.unwrap();
 //!
@@ -247,18 +247,18 @@ pub(super) mod tests {
             .await
             .unwrap();
         let b = a
-            .new_batch::<Sha256>()
+            .new_batch()
             .set(Sha256::fill(2u8), Sha256::fill(102u8))
             .merkleize(&db)
             .await
             .unwrap();
         let c = b
-            .new_batch::<Sha256>()
+            .new_batch()
             .set(Sha256::fill(3u8), Sha256::fill(103u8))
             .merkleize(&db)
             .await
             .unwrap();
-        let child = c.new_batch::<Sha256>();
+        let child = c.new_batch();
         drop(a);
         drop(b);
 
@@ -379,7 +379,7 @@ pub(super) mod tests {
                 }
                 let batch = held
                     .last()
-                    .map_or_else(|| db.new_batch(), |parent| parent.new_batch::<Sha256>());
+                    .map_or_else(|| db.new_batch(), |parent| parent.new_batch());
                 let batch = sets.iter().fold(batch, |batch, &i| {
                     expected[usize::from(i)] = Some(value(n, i));
                     batch.set(key(i), value(n, i))
@@ -422,7 +422,7 @@ pub(super) mod tests {
                 if phase == 0 {
                     assert_eq!(leaf.read_diffs(db.bounds().end).count(), diffs + 1);
                 }
-                let child = leaf.new_batch::<Sha256>();
+                let child = leaf.new_batch();
                 for (k, v) in keys.iter().zip(&expected) {
                     assert_eq!(leaf.get(k, &db).await.unwrap(), *v);
                     assert_eq!(child.get(k, &db).await.unwrap(), *v);
@@ -469,7 +469,7 @@ pub(super) mod tests {
         // The batch resolves its own diff, an unmerkleized child resolves it through the parent,
         // and a merkleized child resolves it as a retained ancestor diff.
         assert_eq!(parent.get_many(&key_refs, &db).await.unwrap(), expected);
-        let draft = parent.new_batch::<Sha256>();
+        let draft = parent.new_batch();
         assert_eq!(draft.get_many(&key_refs, &db).await.unwrap(), expected);
         let child = draft.merkleize(&db).await.unwrap();
         assert_eq!(child.get_many(&key_refs, &db).await.unwrap(), expected);
@@ -566,7 +566,7 @@ pub(super) mod tests {
             parent.get(&fresh, &db).await.unwrap(),
             Some(Sha256::fill(102u8))
         );
-        let child = parent.new_batch::<Sha256>();
+        let child = parent.new_batch();
         assert_eq!(child.get(&old, &db).await.unwrap(), None);
         assert_eq!(
             child.get_many(&[&old, &fresh], &db).await.unwrap(),
@@ -700,10 +700,10 @@ pub(super) mod tests {
         // Two identical children built before the apply. One merkleizes now to record the expected
         // root.
         let child = parent
-            .new_batch::<Sha256>()
+            .new_batch()
             .set(Sha256::fill(201u8), Sha256::fill(213u8));
         let twin = parent
-            .new_batch::<Sha256>()
+            .new_batch()
             .set(Sha256::fill(201u8), Sha256::fill(213u8));
         let expected = twin.merkleize(&db).await.unwrap().root();
 
@@ -751,7 +751,7 @@ pub(super) mod tests {
         assert_eq!(winner.bounds().tip.size, loser.bounds().tip.size);
         assert_ne!(winner.root(), loser.root());
 
-        let child = loser.new_batch::<Sha256>().set(k2, Sha256::fill(5u8));
+        let child = loser.new_batch().set(k2, Sha256::fill(5u8));
         let direct = db.new_batch().set(k2, Sha256::fill(6u8));
         let db = db.apply_batch(winner).await.unwrap();
 
@@ -808,7 +808,7 @@ pub(super) mod tests {
             .unwrap();
         assert_eq!(parent.get(&k1, &db).await.unwrap(), Some(Sha256::fill(3u8)));
         let child = parent
-            .new_batch::<Sha256>()
+            .new_batch()
             .set(k2, Sha256::fill(4u8))
             .merkleize(&db)
             .await
@@ -1206,7 +1206,7 @@ pub(super) mod tests {
             .await
             .unwrap();
         let child = parent
-            .new_batch::<Sha256>()
+            .new_batch()
             .set(Sha256::fill(4u8), Sha256::fill(14u8))
             .merkleize(&db)
             .await
@@ -1342,12 +1342,7 @@ pub(super) mod tests {
         let v3 = Sha256::fill(13u8);
 
         let parent = db.new_batch().set(k1, v1).merkleize(&db).await.unwrap();
-        let child = parent
-            .new_batch::<Sha256>()
-            .set(k2, v2)
-            .merkleize(&db)
-            .await
-            .unwrap();
+        let child = parent.new_batch().set(k2, v2).merkleize(&db).await.unwrap();
 
         assert_eq!(child.get(&k1, &db).await.unwrap(), Some(v1));
         assert_eq!(child.get(&k2, &db).await.unwrap(), Some(v2));
@@ -1986,7 +1981,7 @@ pub(super) mod tests {
         let parent_m = parent.merkleize(&db).await.unwrap();
 
         // Child reads parent's A.
-        let mut child = parent_m.new_batch::<Sha256>();
+        let mut child = parent_m.new_batch();
         assert_eq!(child.get(&key_a, &db).await.unwrap(), Some(val_a));
 
         // Child sets B.
@@ -2035,7 +2030,7 @@ pub(super) mod tests {
         let parent_m = parent.merkleize(&db).await.unwrap();
 
         // Child batch: set keys 5..10.
-        let mut child = parent_m.new_batch::<Sha256>();
+        let mut child = parent_m.new_batch();
         for (k, v) in &kvs_second {
             child = child.set(*k, *v);
         }
@@ -2313,7 +2308,7 @@ pub(super) mod tests {
         let key_c = Sha256::hash(&[&2u64.to_be_bytes()]);
         let val_c = Sha256::fill(2u8);
         let child_m = parent_m
-            .new_batch::<Sha256>()
+            .new_batch()
             .set(key_c, val_c)
             .merkleize(&db)
             .await
@@ -2580,9 +2575,7 @@ pub(super) mod tests {
             .merkleize(&db)
             .await
             .unwrap();
-        let child = parent
-            .new_batch::<Sha256>()
-            .set(Sha256::fill(4), Sha256::fill(44));
+        let child = parent.new_batch().set(Sha256::fill(4), Sha256::fill(44));
         let child = child.merkleize(&foreign).await;
         assert!(matches!(direct, Err(Error::StaleBatch)));
         assert!(matches!(child, Err(Error::StaleBatch)));
@@ -2620,9 +2613,7 @@ pub(super) mod tests {
             .merkleize(&db)
             .await
             .unwrap();
-        let child = parent
-            .new_batch::<Sha256>()
-            .set(Sha256::fill(4), Sha256::fill(44));
+        let child = parent.new_batch().set(Sha256::fill(4), Sha256::fill(44));
         let sibling = db
             .new_batch()
             .set(Sha256::fill(5), Sha256::fill(55))
@@ -2704,13 +2695,13 @@ pub(super) mod tests {
             .await
             .unwrap();
         let sibling_a = common_parent
-            .new_batch::<Sha256>()
+            .new_batch()
             .set(Sha256::hash(&[&[11]]), Sha256::fill(11u8))
             .merkleize(&db)
             .await
             .unwrap();
         let sibling_b = common_parent
-            .new_batch::<Sha256>()
+            .new_batch()
             .set(Sha256::hash(&[&[12]]), Sha256::fill(12u8))
             .merkleize(&db)
             .await
@@ -2735,7 +2726,7 @@ pub(super) mod tests {
             .await
             .unwrap();
         let child_b = parent_b
-            .new_batch::<Sha256>()
+            .new_batch()
             .set(key3, Sha256::fill(3u8))
             .merkleize(&db)
             .await
@@ -2773,19 +2764,9 @@ pub(super) mod tests {
 
         // Chain: DB <- A <- E <- B <- C, where E is empty.
         let a = db.new_batch().set(key1, v1).merkleize(&db).await.unwrap();
-        let e = a.new_batch::<Sha256>().merkleize(&db).await.unwrap();
-        let b = e
-            .new_batch::<Sha256>()
-            .set(key2, v2)
-            .merkleize(&db)
-            .await
-            .unwrap();
-        let c = b
-            .new_batch::<Sha256>()
-            .set(key3, v3)
-            .merkleize(&db)
-            .await
-            .unwrap();
+        let e = a.new_batch().merkleize(&db).await.unwrap();
+        let b = e.new_batch().set(key2, v2).merkleize(&db).await.unwrap();
+        let c = b.new_batch().set(key3, v3).merkleize(&db).await.unwrap();
 
         let expected_root = c.root();
 
@@ -2842,29 +2823,14 @@ pub(super) mod tests {
         let v3 = Sha256::fill(3u8);
 
         let a = db.new_batch().set(key1, v1).merkleize(&db).await.unwrap();
-        let b = a
-            .new_batch::<Sha256>()
-            .set(key2, v2)
-            .merkleize(&db)
-            .await
-            .unwrap();
-        let pending = b
-            .new_batch::<Sha256>()
-            .set(key3, v3)
-            .merkleize(&db)
-            .await
-            .unwrap();
+        let b = a.new_batch().set(key2, v2).merkleize(&db).await.unwrap();
+        let pending = b.new_batch().set(key3, v3).merkleize(&db).await.unwrap();
         let expected_root = pending.root();
-        let c = b.new_batch::<Sha256>().set(key3, v3);
+        let c = b.new_batch().set(key3, v3);
 
         // The database may advance to a held intermediate ancestor.
         let db = db.apply_batch(Arc::clone(&a)).await.unwrap();
-        let live = b
-            .new_batch::<Sha256>()
-            .set(key3, v3)
-            .merkleize(&db)
-            .await
-            .unwrap();
+        let live = b.new_batch().set(key3, v3).merkleize(&db).await.unwrap();
         assert_eq!(live.root(), expected_root);
 
         // Retiring that ancestor advances the effective database boundary.
@@ -2873,7 +2839,7 @@ pub(super) mod tests {
         assert_eq!(retired.bounds().db, db.commitment());
         assert_eq!(retired.root(), expected_root);
 
-        let c = b.new_batch::<Sha256>().set(key3, v3);
+        let c = b.new_batch().set(key3, v3);
         let db = db.apply_batch(b).await.unwrap();
         let c = c.merkleize(&db).await.unwrap();
         assert_eq!(c.root(), expected_root);
@@ -2910,7 +2876,7 @@ pub(super) mod tests {
 
         // Child batch built on parent.
         let child_m = parent_m
-            .new_batch::<Sha256>()
+            .new_batch()
             .set(key2, v2)
             .merkleize(&db)
             .await
@@ -2951,7 +2917,7 @@ pub(super) mod tests {
             .await
             .unwrap();
         let pending_child = parent
-            .new_batch::<Sha256>()
+            .new_batch()
             .set(key2, Sha256::fill(2u8))
             .merkleize(&db)
             .await
@@ -3000,7 +2966,7 @@ pub(super) mod tests {
 
         // Child batch.
         let child_m = parent_m
-            .new_batch::<Sha256>()
+            .new_batch()
             .set(key2, Sha256::fill(2u8))
             .merkleize(&db)
             .await
@@ -3042,12 +3008,7 @@ pub(super) mod tests {
         // Chain a child from `view` and apply it.
         let key2 = Sha256::hash(&[&[2]]);
         let v2 = Sha256::fill(20u8);
-        let child = view
-            .new_batch::<Sha256>()
-            .set(key2, v2)
-            .merkleize(&db)
-            .await
-            .unwrap();
+        let child = view.new_batch().set(key2, v2).merkleize(&db).await.unwrap();
         let db = db.apply_batch(child).await.unwrap();
 
         assert_eq!(db.get(&key1).await.unwrap(), Some(v1));
@@ -3080,18 +3041,8 @@ pub(super) mod tests {
 
         // Chain: DB <- A <- B <- C
         let a = db.new_batch().set(key1, v1).merkleize(&db).await.unwrap();
-        let b = a
-            .new_batch::<Sha256>()
-            .set(key2, v2)
-            .merkleize(&db)
-            .await
-            .unwrap();
-        let c = b
-            .new_batch::<Sha256>()
-            .set(key3, v3)
-            .merkleize(&db)
-            .await
-            .unwrap();
+        let b = a.new_batch().set(key2, v2).merkleize(&db).await.unwrap();
+        let c = b.new_batch().set(key3, v3).merkleize(&db).await.unwrap();
 
         // Drop A and B without committing. Their Weak refs in C are now dead.
         drop(a);
@@ -3395,7 +3346,7 @@ pub(super) mod tests {
             .unwrap();
 
         let Err(err) = a
-            .new_batch::<Sha256>()
+            .new_batch()
             .set(Sha256::fill(3u8), Sha256::fill(4u8))
             .with_inactivity_floor(Location::new(1))
             .merkleize(&db)
@@ -3440,7 +3391,7 @@ pub(super) mod tests {
         // b: 1 set + commit at loc 4, declaring floor=5 (one past its commit). The error names
         // commit location 4, so the bound counts a's operations.
         let Err(err) = a
-            .new_batch::<Sha256>()
+            .new_batch()
             .set(Sha256::fill(3u8), Sha256::fill(4u8))
             .with_inactivity_floor(Location::new(5))
             .merkleize(&db)
@@ -3774,7 +3725,7 @@ pub(super) mod tests {
         // Child of merkleized parent reads parent diff.
         let k4 = Sha256::fill(4u8);
         let v4 = Sha256::fill(14u8);
-        let child = parent.new_batch::<Sha256>().set(k4, v4);
+        let child = parent.new_batch().set(k4, v4);
         let results = child
             .get_many(&[&k1, &k3, &k4, &k_missing], &db)
             .await

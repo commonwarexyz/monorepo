@@ -46,7 +46,7 @@ pub type Db<F, E, V, H, S> = compact::Db<F, E, Operation<F, V>, H, S>;
 pub type UnmerkleizedBatch<F, H, V, S> = compact::UnmerkleizedBatch<F, H, Operation<F, V>, S>;
 
 /// A speculative batch for a keyless compact db whose root digest has been computed.
-pub type MerkleizedBatch<F, D, V, S> = compact::MerkleizedBatch<F, D, Operation<F, V>, S>;
+pub type MerkleizedBatch<F, H, V, S> = compact::MerkleizedBatch<F, H, Operation<F, V>, S>;
 
 impl<F, H, V, S> UnmerkleizedBatch<F, H, V, S>
 where
@@ -79,7 +79,6 @@ mod tests {
         },
     };
     use commonware_codec::RangeCfg;
-    use commonware_cryptography::Sha256;
     use commonware_macros::test_traced;
     use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
     use commonware_utils::sequence::U64;
@@ -162,7 +161,7 @@ mod tests {
             // The commit follows the appends, and a child appends after it.
             let merkleized = batch.merkleize(&db).await.unwrap();
             assert_eq!(merkleized.bounds().tip.size, start + 3);
-            let child = merkleized.new_batch::<Sha256>().append(U64::new(3));
+            let child = merkleized.new_batch().append(U64::new(3));
             assert_eq!(child.size(), start + 4);
 
             let db = db.apply_batch(merkleized).await.unwrap();

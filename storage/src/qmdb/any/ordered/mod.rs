@@ -1313,7 +1313,7 @@ mod test {
 
                         let child_key = layered_neighbor_key(45);
                         let child = parent
-                            .new_batch::<Sha256>()
+                            .new_batch()
                             .write(layered_neighbor_key(48), None)
                             .write(parent_key, None)
                             .write(layered_neighbor_key(40), None)
@@ -1333,7 +1333,7 @@ mod test {
                         assert_neighbors!(child, &child_active, &queries, "child merkleized", &db);
 
                         let grandchild = child
-                            .new_batch::<Sha256>()
+                            .new_batch()
                             .write(child_key, None)
                             .write(parent_key, Some(Sha256::fill(5)))
                             .write(layered_neighbor_key(44), Some(Sha256::fill(6)));

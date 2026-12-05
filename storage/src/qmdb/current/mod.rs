@@ -704,7 +704,7 @@ pub mod tests {
                                     .await
                                     .unwrap();
 
-                                let mut p = grandparent.new_batch::<Sha256>();
+                                let mut p = grandparent.new_batch();
                                 for i in 20..30u64 {
                                     p = p.write(key(i), Some(val(i + 2_000)));
                                 }
@@ -717,7 +717,7 @@ pub mod tests {
                         let new_batch = || {
                             stack
                                 .last()
-                                .map_or_else(|| db.new_batch(), |p| p.new_batch::<Sha256>())
+                                .map_or_else(|| db.new_batch(), |p| p.new_batch())
                         };
 
                         // key(60) is untouched by the depth-1/2 ancestors, so its staged read
@@ -1521,7 +1521,7 @@ pub mod tests {
                 Key = Digest,
                 Value = Digest,
                 Digest = Digest,
-                Merkleized = Arc<batch::MerkleizedBatch<M, Digest, U, N, S>>,
+                Merkleized = Arc<batch::MerkleizedBatch<M, Sha256, U, N, S>>,
                 Batch = batch::UnmerkleizedBatch<M, Sha256, U, N, S>,
             > + BitmapPrunedBits,
         F: FnMut(Context, String) -> Fut,
@@ -1609,21 +1609,21 @@ pub mod tests {
 
             // Build A <- B <- E <- C on the seeded db.
             let a_batch = build(&db, db.new_batch(), &a).await;
-            let b_batch = build(&db, a_batch.new_batch::<Sha256>(), &b).await;
-            let e_batch = build(&db, b_batch.new_batch::<Sha256>(), &e).await;
-            let c_batch = build(&db, e_batch.new_batch::<Sha256>(), &c).await;
+            let b_batch = build(&db, a_batch.new_batch(), &b).await;
+            let e_batch = build(&db, b_batch.new_batch(), &e).await;
+            let c_batch = build(&db, e_batch.new_batch(), &c).await;
 
             // Apply D under the schedule. Only S5 prunes, which moves the retained start.
             let (db, pruned) = match schedule {
                 // S1: apply D over all-unapplied ancestors.
                 1 => {
-                    let d_batch = build(&db, c_batch.new_batch::<Sha256>(), &d).await;
+                    let d_batch = build(&db, c_batch.new_batch(), &d).await;
                     (db.apply_batch(d_batch).await.unwrap(), false)
                 }
 
                 // S2: apply A, then a D built before A was applied.
                 2 => {
-                    let d_batch = build(&db, c_batch.new_batch::<Sha256>(), &d).await;
+                    let d_batch = build(&db, c_batch.new_batch(), &d).await;
                     let db = db.apply_batch(a_batch).await.unwrap();
                     (db.apply_batch(d_batch).await.unwrap(), false)
                 }
@@ -1631,14 +1631,14 @@ pub mod tests {
                 // S3: apply A and drop it, then merkleize D on C and apply it.
                 3 => {
                     let db = db.apply_batch(a_batch).await.unwrap();
-                    let d_batch = build(&db, c_batch.new_batch::<Sha256>(), &d).await;
+                    let d_batch = build(&db, c_batch.new_batch(), &d).await;
                     (db.apply_batch(d_batch).await.unwrap(), false)
                 }
 
                 // S4: as S3, but apply B before D.
                 4 => {
                     let db = db.apply_batch(a_batch).await.unwrap();
-                    let d_batch = build(&db, c_batch.new_batch::<Sha256>(), &d).await;
+                    let d_batch = build(&db, c_batch.new_batch(), &d).await;
                     let db = db.apply_batch(b_batch).await.unwrap();
                     (db.apply_batch(d_batch).await.unwrap(), false)
                 }
@@ -1646,7 +1646,7 @@ pub mod tests {
                 // S5: apply A and prune to the sync boundary, then apply a D built before the
                 // prune.
                 5 => {
-                    let d_batch = build(&db, c_batch.new_batch::<Sha256>(), &d).await;
+                    let d_batch = build(&db, c_batch.new_batch(), &d).await;
                     let db = db.apply_batch(a_batch).await.unwrap();
                     let db = db.commit().await.unwrap();
                     let boundary = db.sync_boundary();
@@ -2348,7 +2348,7 @@ pub mod tests {
                 .merkleize(&db_a)
                 .await
                 .unwrap();
-            let child = parent.new_batch::<Sha256>().write(key(4), Some(val(304)));
+            let child = parent.new_batch().write(key(4), Some(val(304)));
             let pending = db_a.new_batch().write(key(2), Some(val(302)));
             let staged_keys = [key(2)];
             let (staged, _) = db_a.new_batch().stage(&staged_keys, &db_a).await.unwrap();
@@ -2387,7 +2387,7 @@ pub mod tests {
                 .unwrap();
             assert_eq!(parent.root(), parent_b.root());
             let expected = parent_b
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(4), Some(val(304)))
                 .merkleize(&db_b)
                 .await
@@ -2462,7 +2462,7 @@ pub mod tests {
                 .merkleize(&db_a)
                 .await
                 .unwrap();
-            let child = parent.new_batch::<Sha256>().write(key(4), Some(val(304)));
+            let child = parent.new_batch().write(key(4), Some(val(304)));
             let pending = db_a.new_batch().write(key(2), Some(val(302)));
             let staged_keys = [key(2)];
             let (staged, _) = db_a.new_batch().stage(&staged_keys, &db_a).await.unwrap();
@@ -2501,7 +2501,7 @@ pub mod tests {
                 .unwrap();
             assert_eq!(parent.root(), parent_b.root());
             let expected = parent_b
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(4), Some(val(304)))
                 .merkleize(&db_b)
                 .await
@@ -4230,7 +4230,7 @@ pub mod tests {
             let parent_m = parent.merkleize(&db).await.unwrap();
 
             // Child batch writes keys 5..10 and overrides key 0.
-            let mut child = parent_m.new_batch::<Sha256>();
+            let mut child = parent_m.new_batch();
             for i in 5..10 {
                 child = child.write(key(i), Some(val(i)));
             }
@@ -4295,7 +4295,7 @@ pub mod tests {
             // the same logical child after committing the parent and compare
             // both canonical and ops roots.
             let pending_child = parent
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key_a, Some(colliding_digest(0xDD, 1)))
                 .write(key_b, Some(colliding_digest(0xDD, 0)))
                 .merkleize(&db)
@@ -4364,7 +4364,7 @@ pub mod tests {
             // Build the child while the parent is unapplied, then rebuild
             // the same logical child after committing the parent.
             let pending_child = parent
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key_a, Some(colliding_digest(0xDD, 1)))
                 .write(key_b, Some(colliding_digest(0xDD, 0)))
                 .merkleize(&db)
@@ -4503,7 +4503,7 @@ pub mod tests {
 
             // Child batch on parent: insert key(1).
             let child_m = parent_m
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(1), Some(val(1)))
                 .merkleize(&db)
                 .await
@@ -4575,7 +4575,7 @@ pub mod tests {
 
             // Chain a child batch from `view`.
             let child = view
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(1), Some(val(1)))
                 .merkleize(&db)
                 .await
@@ -4630,7 +4630,7 @@ pub mod tests {
 
             // Build c off p_m. c is held and shares the DB's bitmap via its chain.
             let c = p_m
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(250), Some(val(99_999)))
                 .merkleize(&db)
                 .await
@@ -4685,7 +4685,7 @@ pub mod tests {
             // Build B off A after A was applied. Merkleizing B trims A's now-applied overlay, so
             // B's bitmap is its own overlay directly over the DB's bitmap (now post-A).
             let b = a
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(1), Some(val(1)))
                 .merkleize(&db)
                 .await
@@ -4756,7 +4756,7 @@ pub mod tests {
             // Extend `a` into `b` AFTER the prune. `b`'s view over the DB's bitmap must see the
             // advanced pruning boundary.
             let b = a
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(300), Some(val(300)))
                 .merkleize(&db)
                 .await
@@ -4810,7 +4810,7 @@ pub mod tests {
             let db = db.commit().await.unwrap();
             let a1_size = db.bounds().end;
             let a2 = a1
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(1), Some(val(1)))
                 .merkleize(&db)
                 .await
@@ -4820,7 +4820,7 @@ pub mod tests {
 
             // `p` is merkleized at A2, so its overlay was built on the post-A2 bitmap.
             let p = a2
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(2), Some(val(2)))
                 .merkleize(&db)
                 .await
@@ -4837,7 +4837,7 @@ pub mod tests {
             assert_eq!(db.get(&key(0)).await.unwrap(), Some(val(0)));
             assert_eq!(db.get(&key(1)).await.unwrap(), None);
             let err = p
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(3), Some(val(3)))
                 .merkleize(&db)
                 .await
@@ -4883,7 +4883,7 @@ pub mod tests {
             let db = db.commit().await.unwrap();
             let a1_size = db.bounds().end;
             let a2 = a1
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(1), Some(val(1)))
                 .merkleize(&db)
                 .await
@@ -4891,7 +4891,7 @@ pub mod tests {
             let db = db.apply_batch(Arc::clone(&a2)).await.unwrap();
             let db = db.commit().await.unwrap();
             let p = a2
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(2), Some(val(2)))
                 .merkleize(&db)
                 .await
@@ -4913,7 +4913,7 @@ pub mod tests {
             assert_ne!(db.root(), a2.root());
 
             let err = p
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(3), Some(val(3)))
                 .merkleize(&db)
                 .await
@@ -4955,13 +4955,13 @@ pub mod tests {
                 .await
                 .unwrap();
             let a2 = a1
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(1), Some(val(1)))
                 .merkleize(&db)
                 .await
                 .unwrap();
             let p = a2
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(2), Some(val(2)))
                 .merkleize(&db)
                 .await
@@ -4981,7 +4981,7 @@ pub mod tests {
             assert_eq!(db.root(), a2.root());
 
             let child = p
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(3), Some(val(3)))
                 .merkleize(&db)
                 .await
@@ -4994,7 +4994,7 @@ pub mod tests {
                 .unwrap();
             assert_eq!(native.root(), p.root());
             let expected = native
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(3), Some(val(3)))
                 .merkleize(&db)
                 .await
@@ -5074,7 +5074,7 @@ pub mod tests {
                 .merkleize(&db_a)
                 .await
                 .unwrap();
-            let child = parent.new_batch::<Sha256>().write(key(1), Some(val(5_001)));
+            let child = parent.new_batch().write(key(1), Some(val(5_001)));
             let db_b = db_b.apply_batch(Arc::clone(&parent)).await.unwrap();
             assert_eq!(db_b.root(), parent.root());
 
@@ -5130,13 +5130,13 @@ pub mod tests {
             }
             let a_m = a.merkleize(&db).await.unwrap();
 
-            let mut b = a_m.new_batch::<Sha256>();
+            let mut b = a_m.new_batch();
             for i in 3..6 {
                 b = b.write(key(i), Some(val(i)));
             }
             let b_m = b.merkleize(&db).await.unwrap();
 
-            let mut c = b_m.new_batch::<Sha256>();
+            let mut c = b_m.new_batch();
             for i in 6..9 {
                 c = c.write(key(i), Some(val(i)));
             }
@@ -5206,7 +5206,7 @@ pub mod tests {
                 .unwrap();
 
             let b = a
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(12), Some(val(120)))
                 .write(key(13), Some(val(130)))
                 .merkleize(&db1)
@@ -5214,7 +5214,7 @@ pub mod tests {
                 .unwrap();
 
             let c = b
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(14), Some(val(140)))
                 .merkleize(&db1)
                 .await
@@ -5334,7 +5334,7 @@ pub mod tests {
 
             // C: built from P. Writes key(0). base_old_loc = 255 (chunk 0).
             let c_m = p_m
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(0), Some(val(9999)))
                 .merkleize(&db)
                 .await
@@ -5376,13 +5376,13 @@ pub mod tests {
                 .await
                 .unwrap();
             let b = a
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(1), Some(val(1)))
                 .merkleize(&db)
                 .await
                 .unwrap();
             let c = b
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(2), Some(val(2)))
                 .merkleize(&db)
                 .await
@@ -5426,19 +5426,19 @@ pub mod tests {
                 .await
                 .unwrap();
             let b = a
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(1), Some(val(1)))
                 .merkleize(&db)
                 .await
                 .unwrap();
             let c = b
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(2), Some(val(2)))
                 .merkleize(&db)
                 .await
                 .unwrap();
             let d = c
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(3), Some(val(3)))
                 .merkleize(&db)
                 .await
@@ -5548,7 +5548,7 @@ pub mod tests {
             //   - delete of parent's just-created key(SEED_KEYS) -> unapplied-create-child-delete
             //   - additional delete + overwrite in mixed chunks -> set-bit + clear-bit coverage
             let child = parent
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(10), Some(val(210)))
                 .write(key(SEED_KEYS), None)
                 .write(key(75), None)
@@ -5670,7 +5670,7 @@ pub mod tests {
                 }
             });
             let child = parent
-                .new_batch::<Sha256>()
+                .new_batch()
                 .merkleize_with(&db, &mut policy)
                 .await
                 .unwrap();
@@ -5818,7 +5818,7 @@ pub mod tests {
                 Choice::Keep
             });
             let child = parent
-                .new_batch::<Sha256>()
+                .new_batch()
                 .merkleize_with(&db, &mut policy)
                 .await
                 .unwrap();
@@ -5889,17 +5889,13 @@ pub mod tests {
             // A child that stages and rewrites the parent's first key has two entries, one for
             // the update it supersedes and one for the previous commit. The walk spends them on
             // the applied update at the floor and the parent's update of the second key.
-            let (staged, _) = parent
-                .new_batch::<Sha256>()
-                .stage(&[&keys[0]], &db)
-                .await
-                .unwrap();
+            let (staged, _) = parent.new_batch().stage(&[&keys[0]], &db).await.unwrap();
             let staged = staged
                 .merkleize(vec![Slot::Put(val(3))], Vec::new(), &db)
                 .await
                 .unwrap();
             let direct = parent
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(keys[0], Some(val(3)))
                 .merkleize(&db)
                 .await
@@ -6088,7 +6084,7 @@ pub mod tests {
                     let mut live = db.live().await;
                     let (start, ops) = parent.operations();
                     replay(&mut live, start, &ops);
-                    let held = write(parent.new_batch::<Sha256>())
+                    let held = write(parent.new_batch())
                         .merkleize_with(&db, &mut Hold)
                         .await
                         .unwrap();
@@ -6104,7 +6100,7 @@ pub mod tests {
                     expected.sort();
                     drop(held);
                     let mut policy = Script::new(usize::MAX, u64::MAX, choose);
-                    let child = write(parent.new_batch::<Sha256>())
+                    let child = write(parent.new_batch())
                         .merkleize_with(&db, &mut policy)
                         .await
                         .unwrap();
@@ -6261,7 +6257,7 @@ pub mod tests {
                         .unwrap();
                     let parent = parent_writes
                         .iter()
-                        .fold(grandparent.new_batch::<Sha256>(), |batch, (key, value)| {
+                        .fold(grandparent.new_batch(), |batch, (key, value)| {
                             batch.write(*key, Some(*value))
                         })
                         .merkleize_with(&db, &mut Hold)
@@ -6283,7 +6279,7 @@ pub mod tests {
                     let [held, pending, child] = [(); 3].map(|_| {
                         child_writes
                             .iter()
-                            .fold(parent.new_batch::<Sha256>(), |batch, (key, value)| {
+                            .fold(parent.new_batch(), |batch, (key, value)| {
                                 batch.write(*key, Some(*value))
                             })
                     });
@@ -6665,7 +6661,7 @@ pub mod tests {
                 Key = Digest,
                 Value = Digest,
                 Digest = Digest,
-                Merkleized = Arc<batch::MerkleizedBatch<F, Digest, U, N, S>>,
+                Merkleized = Arc<batch::MerkleizedBatch<F, Sha256, U, N, S>>,
                 Batch = batch::UnmerkleizedBatch<F, Sha256, U, N, S>,
             >,
     {
@@ -6680,7 +6676,7 @@ pub mod tests {
         }
 
         fn child(batch: &Self::Merkleized) -> Self::Batch {
-            batch.new_batch::<Sha256>()
+            batch.new_batch()
         }
 
         fn span(batch: &Self::Merkleized) -> &Bounds<F, Digest> {
@@ -6741,7 +6737,7 @@ pub mod tests {
             + DbAny<
                 Family = F,
                 Merkleized = Arc<
-                    batch::MerkleizedBatch<F, Digest, update::Ordered<Digest, V>, N, S>,
+                    batch::MerkleizedBatch<F, Sha256, update::Ordered<Digest, V>, N, S>,
                 >,
             >,
     {
