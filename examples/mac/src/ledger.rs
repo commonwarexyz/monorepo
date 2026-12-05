@@ -55,7 +55,7 @@ use commonware_storage::{
         any::unordered::fixed,
         sync::{self, Request, Source, source},
     },
-    translator::{Hashed, TwoCap},
+    translator::{EightCap, Hashed},
 };
 use commonware_utils::{NZU64, NZUsize, Participant, ordered::Set};
 use futures::StreamExt as _;
@@ -70,7 +70,10 @@ use std::{
 use tracing::info;
 
 /// Seeded hashing translator for the in-memory QMDB account index.
-pub type AccountTranslator = Hashed<TwoCap>;
+///
+/// `EightCap` indexes accounts by 64-bit keyed hash prefixes so per-bucket collision chains
+/// stay short across millions of accounts.
+pub type AccountTranslator = Hashed<EightCap>;
 
 /// Single fixed-value unordered QMDB mapping [`Account`] to [`AccountState`].
 pub type AccountDb<E> =
@@ -102,7 +105,7 @@ pub fn account_db_config(
             write_buffer,
             replay_buffer,
         },
-        translator: Hashed::from_seed(translator_seed, TwoCap),
+        translator: Hashed::from_seed(translator_seed, EightCap),
         init_cache: Some(NZUsize!(1024)),
         init_buffer: NZUsize!(64 * 1024),
         init_concurrency: NZUsize!(2),
@@ -1315,4 +1318,137 @@ mod tests {
         });
     }
 
+    #[test]
+    fn state_root_is_independent_of_index_translator() {
+        use commonware_storage::translator::OneCap;
+
+        type OneCapDb = fixed::Db<
+            mmr::Family,
+            deterministic::Context,
+            Account,
+            AccountState,
+            Sha256,
+            Hashed<OneCap>,
+            Sequential,
+        >;
+
+        deterministic::Runner::seeded(29).start(|context| async move {
+            let cache_one = CacheRef::new(NZU16!(1024), NZUsize!(16));
+            let cache_eight = CacheRef::new(NZU16!(1024), NZUsize!(16));
+            let cfg_one = fixed::Config {
+                merkle: MerkleConfig {
+                    partition: "cmp-one-qmdb-mmr".to_string(),
+                    replay_buffer: NZUsize!(4096),
+                    strategy: Sequential,
+                    resident_height: Default::default(),
+                },
+                log: FixedLogConfig {
+                    partition: "cmp-one-qmdb-log".to_string(),
+                    items_per_blob: NZU64!(64),
+                    page_cache: cache_one,
+                    write_buffer: NZUsize!(4096),
+                    replay_buffer: NZUsize!(4096),
+                },
+                translator: Hashed::from_seed(42, OneCap),
+                init_cache: Some(NZUsize!(1024)),
+                init_buffer: NZUsize!(64 * 1024),
+                init_concurrency: NZUsize!(2),
+            };
+            let cfg_eight =
+                account_db_config("cmp-eight", 42, cache_eight, NZUsize!(4096), NZUsize!(4096));
+
+            // 512 accounts across 256 one-byte buckets guarantee heavy collisions in OneCap.
+            let accounts: Vec<Account> = (0u16..512)
+                .map(|i| {
+                    let mut bytes = [0u8; 32];
+                    bytes[0..2].copy_from_slice(&i.to_be_bytes());
+                    bytes[31] = (i as u8).wrapping_mul(17);
+                    Account::from_bytes(bytes)
+                })
+                .collect();
+
+            // Open both databases, apply an initial genesis batch, then apply an update batch.
+            let db_one = OneCapDb::init(context.child("one_init"), cfg_one.clone(), None)
+                .await
+                .unwrap();
+            let db_eight = AccountDb::init(context.child("eight_init"), cfg_eight.clone(), None)
+                .await
+                .unwrap();
+            assert_eq!(db_one.root(), db_eight.root());
+
+            let mut b_one = db_one.new_batch();
+            let mut b_eight = db_eight.new_batch();
+            for (i, &acct) in accounts.iter().enumerate() {
+                let st = AccountState {
+                    balance: 1_000 + i as u64,
+                    nonce: 0,
+                };
+                b_one = b_one.write(acct, Some(st));
+                b_eight = b_eight.write(acct, Some(st));
+            }
+            let m_one = b_one.merkleize(&db_one).await.unwrap();
+            let m_eight = b_eight.merkleize(&db_eight).await.unwrap();
+            let db_one = db_one
+                .apply_batch(m_one)
+                .await
+                .unwrap()
+                .commit()
+                .await
+                .unwrap();
+            let db_eight = db_eight
+                .apply_batch(m_eight)
+                .await
+                .unwrap()
+                .commit()
+                .await
+                .unwrap();
+            assert_eq!(db_one.root(), db_eight.root());
+
+            let mut u_one = db_one.new_batch();
+            let mut u_eight = db_eight.new_batch();
+            for (i, &acct) in accounts.iter().take(100).enumerate() {
+                let st = AccountState {
+                    balance: 500 + i as u64,
+                    nonce: 1,
+                };
+                u_one = u_one.write(acct, Some(st));
+                u_eight = u_eight.write(acct, Some(st));
+            }
+            let m_one = u_one.merkleize(&db_one).await.unwrap();
+            let m_eight = u_eight.merkleize(&db_eight).await.unwrap();
+            let db_one = db_one
+                .apply_batch(m_one)
+                .await
+                .unwrap()
+                .commit()
+                .await
+                .unwrap();
+            let db_eight = db_eight
+                .apply_batch(m_eight)
+                .await
+                .unwrap()
+                .commit()
+                .await
+                .unwrap();
+            let expected_root = db_one.root();
+            assert_eq!(expected_root, db_eight.root());
+            drop((db_one, db_eight));
+
+            // Reopen both databases from disk and confirm roots and lookups still match.
+            let db_one = OneCapDb::init(context.child("one_reopen"), cfg_one, None)
+                .await
+                .unwrap();
+            let db_eight = AccountDb::init(context.child("eight_reopen"), cfg_eight, None)
+                .await
+                .unwrap();
+            assert_eq!(db_one.root(), expected_root);
+            assert_eq!(db_eight.root(), expected_root);
+            for &acct in &accounts {
+                assert_eq!(
+                    db_one.get(&acct).await.unwrap(),
+                    db_eight.get(&acct).await.unwrap()
+                );
+            }
+        });
+    }
 }

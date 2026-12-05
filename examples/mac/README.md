@@ -170,8 +170,10 @@ process.
 - Validator memory and disk retention windows bound age rather than per-epoch count (4 column
   rounds per sender, 256 report rounds, notarizations at or above the last finalized view, and
   durable rejections for at most 3 key epochs `[T - 1, T + 1]`). Active traffic is bounded by
-  pool caps and session connection and rate limits. Executed blocks, marshal archives, and QMDB
-  history are not pruned in this example.
+  pool caps and session connection and rate limits. The in-memory QMDB account index uses seeded
+  `Hashed<EightCap>` (64-bit bucket keys, keeping lookups constant-time beyond hundreds of
+  thousands of accounts). Executed blocks, marshal archives, and QMDB history are not pruned in
+  this example.
 - The local simulator is unauthenticated and listens on all interfaces (`0.0.0.0`), so anyone who
   can reach it can overwrite or prune any validator's keys (removing records or stalling a
   publisher with a junk key, never forging a valid validator signature). A real deployment gives
