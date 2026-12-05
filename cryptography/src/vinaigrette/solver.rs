@@ -12,10 +12,10 @@ use crate::vinaigrette::{
 };
 #[cfg(not(feature = "std"))]
 use alloc::{boxed::Box, vec};
-#[cfg(feature = "std")]
-use std::boxed::Box;
 use commonware_parallel::Strategy;
 use rand_core::CryptoRng;
+#[cfg(feature = "std")]
+use std::boxed::Box;
 #[cfg(feature = "std")]
 use std::vec;
 
@@ -65,8 +65,8 @@ pub fn mul_block_diag_o<R: CryptoRng>(
         for p in 0..parties {
             for r in 0..o {
                 let src = &m_shared.shares[p][(blk * o + r) * cols..(blk * o + r + 1) * cols];
-                let dst = &mut m_stacked.shares[p][r * (k_blocks * cols) + blk * cols
-                    ..r * (k_blocks * cols) + (blk + 1) * cols];
+                let dst = &mut m_stacked.shares[p]
+                    [r * (k_blocks * cols) + blk * cols..r * (k_blocks * cols) + (blk + 1) * cols];
                 dst.copy_from_slice(src);
             }
         }
@@ -82,7 +82,15 @@ pub fn mul_block_diag_o<R: CryptoRng>(
         }
     }
 
-    let prod = beaver_matmul(rng, o_shared, &m_stacked, delta_shares, mac_buf, stats, strategy);
+    let prod = beaver_matmul(
+        rng,
+        o_shared,
+        &m_stacked,
+        delta_shares,
+        mac_buf,
+        stats,
+        strategy,
+    );
 
     // Unstack `v x (k * cols)` back to `(k * v) x cols`.
     let mut out = SharedMatrix::zeros(k_blocks * v, cols, parties, prod.macs.is_some());
@@ -146,7 +154,16 @@ pub fn solve_oblivious<R: CryptoRng>(
     let ra = rab.slice_cols(0, r);
     let h = rab.slice_cols(r, r + 1);
     let s_prime = oil_fusion.map(|(o_shared, k_blocks)| {
-        mul_block_diag_o(rng, o_shared, &s_mat, k_blocks, delta_shares, mac_buf, stats, strategy)
+        mul_block_diag_o(
+            rng,
+            o_shared,
+            &s_mat,
+            k_blocks,
+            delta_shares,
+            mac_buf,
+            stats,
+            strategy,
+        )
     });
     stats.rounds += 1;
 
@@ -286,7 +303,15 @@ pub fn solve_depth_reduced<R: CryptoRng>(
             }
         }
     }
-    let r1_o_vstacked = beaver_matmul(rng, &r1_vstacked, o_shared, delta_shares, mac_buf, stats, strategy);
+    let r1_o_vstacked = beaver_matmul(
+        rng,
+        &r1_vstacked,
+        o_shared,
+        delta_shares,
+        mac_buf,
+        stats,
+        strategy,
+    );
     let mut r1_diag_o = SharedMatrix::zeros(m, ko, parties, active);
     for blk in 0..k_blocks {
         for p in 0..parties {
@@ -310,7 +335,16 @@ pub fn solve_depth_reduced<R: CryptoRng>(
     // Compute T_top = S[:kv, :] + diag_k(O) * S[kv:, :] in the same Round 1!
     let s_top = slice_rows(&s_mat, 0, kv);
     let s_bot = slice_rows(&s_mat, kv, kn);
-    let o_s_bot = mul_block_diag_o(rng, o_shared, &s_bot, k_blocks, delta_shares, mac_buf, stats, strategy);
+    let o_s_bot = mul_block_diag_o(
+        rng,
+        o_shared,
+        &s_bot,
+        k_blocks,
+        delta_shares,
+        mac_buf,
+        stats,
+        strategy,
+    );
     let t_top = s_top.add(&o_s_bot);
     stats.rounds += 1;
 

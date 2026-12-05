@@ -47,10 +47,10 @@ pub enum Error {
     #[error("invalid quorum size: expected {expected}, got {actual}")]
     InvalidQuorumSize { expected: usize, actual: usize },
     /// Participant index is out of bounds.
-    #[error("invalid participant index: {0}")] 
+    #[error("invalid participant index: {0}")]
     InvalidParticipant(usize),
     /// Duplicate participant index supplied in quorum or partial signatures.
-    #[error("duplicate participant index: {0}")] 
+    #[error("duplicate participant index: {0}")]
     DuplicateParticipant(usize),
     /// Shares disagree on `(n, t, mode)` or are missing MAC material.
     #[error("inconsistent key or signature shares")]

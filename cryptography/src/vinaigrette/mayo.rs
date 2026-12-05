@@ -9,16 +9,18 @@
 //! - Commonware `Signer`, `PrivateKey`, `Verifier`, `PublicKey`, `Signature`, and
 //!   `BatchVerifier` implementations for `mayo1`, `mayo2`, `mayo3`, and `mayo5`.
 
-use crate::vinaigrette::{
-    aes::aes128_ctr_expand,
-    field::gf16_mul_ct,
-    params::{Mayo1, Mayo2, Mayo3, Mayo5, Params},
-    simd_ops::{
-        SIMD_SLACK_BYTES, eval_sps_batched, gf16_matmul_packed_ct, gf16_sample_solution_ct,
-        mul_p1_by_matrix_ct, pack_nibbles, unpack_nibbles, xor_bytes_in_place,
+use crate::{
+    BatchEntry, BatchVerifier, Secret,
+    vinaigrette::{
+        aes::aes128_ctr_expand,
+        field::gf16_mul_ct,
+        params::{Mayo1, Mayo2, Mayo3, Mayo5, Params},
+        simd_ops::{
+            SIMD_SLACK_BYTES, eval_sps_batched, gf16_matmul_packed_ct, gf16_sample_solution_ct,
+            mul_p1_by_matrix_ct, pack_nibbles, unpack_nibbles, xor_bytes_in_place,
+        },
     },
 };
-use crate::{BatchEntry, BatchVerifier, Secret};
 #[cfg(not(feature = "std"))]
 use alloc::{vec, vec::Vec};
 use bytes::BufMut;
@@ -176,7 +178,9 @@ pub(crate) fn compute_whipped_a_packed<P: Params>(m_blocks: &[u8], col_dim: usiz
 ///
 /// `y_macs` has shape `(k * k) x m` of `Gf128` (`y_macs[(i * k + j) * m + e]`).
 /// Returns `m` elements of `Gf128`.
-pub(crate) fn whip_y_macs<P: Params>(y_macs: &[crate::vinaigrette::field::Gf128]) -> Vec<crate::vinaigrette::field::Gf128> {
+pub(crate) fn whip_y_macs<P: Params>(
+    y_macs: &[crate::vinaigrette::field::Gf128],
+) -> Vec<crate::vinaigrette::field::Gf128> {
     use crate::vinaigrette::field::Gf128;
     debug_assert_eq!(y_macs.len(), P::K * P::K * P::M);
     let mut acc = vec![Gf128::ZERO; P::M];
@@ -532,10 +536,7 @@ impl<P: Params> ExpandedSecretKey<P> {
         let mut found = false;
         for ctr in 0u8..=255 {
             let ctr_slice = [ctr];
-            shake256_into(
-                &[&m_digest, &salt, &self.seed_sk, &ctr_slice],
-                &mut v_buf,
-            );
+            shake256_into(&[&m_digest, &salt, &self.seed_sk, &ctr_slice], &mut v_buf);
             for i in 0..P::K {
                 unpack_nibbles(
                     &v_buf[i * P::V_BYTES..(i + 1) * P::V_BYTES],
@@ -549,7 +550,14 @@ impl<P: Params> ExpandedSecretKey<P> {
             }
 
             m_mat.fill(0);
-            gf16_matmul_packed_ct(&v_mat, P::K, P::V, &self.l_mat, P::O * P::M_BYTES, &mut m_mat);
+            gf16_matmul_packed_ct(
+                &v_mat,
+                P::K,
+                P::V,
+                &self.l_mat,
+                P::O * P::M_BYTES,
+                &mut m_mat,
+            );
 
             p1_vt.fill(0);
             mul_p1_by_matrix_ct(&self.p1, P::V, P::M_BYTES, &v_t, P::K, false, &mut p1_vt);
@@ -568,7 +576,10 @@ impl<P: Params> ExpandedSecretKey<P> {
                 break;
             }
         }
-        assert!(found, "MAYO signing failed to find full-rank system in 256 retries");
+        assert!(
+            found,
+            "MAYO signing failed to find full-rank system in 256 retries"
+        );
 
         let mut s_unpacked = vec![0u8; P::KN];
         for i in 0..P::K {
@@ -641,7 +652,10 @@ pub fn compact_public_key_from_seed<P: Params>(seed_sk: &[u8]) -> Vec<u8> {
 }
 
 /// Compute `P3 = Upper(O^T * (P1 * O + P2))` given `seed_pk` and `O` (used by dealer & tests).
-pub(crate) fn compact_public_key_from_o<P: Params>(seed_pk: &[u8; 16], o_unpacked: &[u8]) -> Vec<u8> {
+pub(crate) fn compact_public_key_from_o<P: Params>(
+    seed_pk: &[u8; 16],
+    o_unpacked: &[u8],
+) -> Vec<u8> {
     debug_assert_eq!(o_unpacked.len(), P::V * P::O);
     let mut p12 = vec![0u8; P::P1_BYTES + P::P2_BYTES];
     aes128_ctr_expand(seed_pk, &mut p12);

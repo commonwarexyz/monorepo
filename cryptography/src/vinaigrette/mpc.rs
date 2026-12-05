@@ -401,7 +401,12 @@ impl SharedMatrix {
     }
 
     /// Local left-multiplication by a public `pub_rows x self.rows` matrix `pub_left`.
-    pub fn left_mul_public(&self, pub_left: &[u8], pub_rows: usize, strategy: &impl Strategy) -> Self {
+    pub fn left_mul_public(
+        &self,
+        pub_left: &[u8],
+        pub_rows: usize,
+        strategy: &impl Strategy,
+    ) -> Self {
         debug_assert_eq!(pub_left.len(), pub_rows * self.rows);
         let parties = self.parties();
         let party_ids: Vec<usize> = (0..parties).collect();
@@ -422,7 +427,12 @@ impl SharedMatrix {
     }
 
     /// Local right-multiplication by a public `self.cols x pub_cols` matrix `pub_right`.
-    pub fn right_mul_public(&self, pub_right: &[u8], pub_cols: usize, strategy: &impl Strategy) -> Self {
+    pub fn right_mul_public(
+        &self,
+        pub_right: &[u8],
+        pub_cols: usize,
+        strategy: &impl Strategy,
+    ) -> Self {
         debug_assert_eq!(pub_right.len(), self.cols * pub_cols);
         let parties = self.parties();
         let party_ids: Vec<usize> = (0..parties).collect();
@@ -516,7 +526,11 @@ impl SharedMatrix {
     }
 
     /// Open the shared matrix (reconstruct plaintext sum) and record its MACs for verification.
-    pub fn open_and_record(&self, mac_buf: &mut MacCheckBuffer, stats: &mut ProtocolStats) -> Vec<u8> {
+    pub fn open_and_record(
+        &self,
+        mac_buf: &mut MacCheckBuffer,
+        stats: &mut ProtocolStats,
+    ) -> Vec<u8> {
         let len = self.rows * self.cols;
         let mut out = vec![0u8; len];
         for share in &self.shares {
@@ -573,7 +587,10 @@ impl MacCheckBuffer {
         // Derive Fiat-Shamir random weights chi_j in GF(2^128) bound to all opened values.
         let mut transcript_seed = [0u8; 32];
         {
-            use sha3::{Shake256, digest::{ExtendableOutput as _, Update as _, XofReader as _}};
+            use sha3::{
+                Shake256,
+                digest::{ExtendableOutput as _, Update as _, XofReader as _},
+            };
             let mut h = Shake256::default();
             h.update(MAC_CHECK_CHALLENGE_DOMAIN);
             for v in &self.opened {
@@ -586,7 +603,10 @@ impl MacCheckBuffer {
 
         // Expand one 16-byte GF(2^128) challenge per opened element.
         let mut chi_bytes = vec![0u8; total_elems * 16];
-        shake256_into(&[MAC_CHECK_CHALLENGE_DOMAIN, &transcript_seed], &mut chi_bytes);
+        shake256_into(
+            &[MAC_CHECK_CHALLENGE_DOMAIN, &transcript_seed],
+            &mut chi_bytes,
+        );
         let (chi_chunks, _) = chi_bytes.as_chunks::<16>();
         let chis: Vec<Gf128> = chi_chunks.iter().map(|&c| Gf128(c)).collect();
 
@@ -628,8 +648,7 @@ impl MacCheckBuffer {
                 let partials: Vec<Vec<Gf128>> = strategy.map_collect_vec(&chunk_ids, |&cid| {
                     let start = cid * MAC_CHECK_CHUNK;
                     let end = (start + MAC_CHECK_CHUNK).min(batch_len);
-                    let slices: Vec<&[Gf128]> =
-                        batch_macs.iter().map(|m| &m[start..end]).collect();
+                    let slices: Vec<&[Gf128]> = batch_macs.iter().map(|m| &m[start..end]).collect();
                     let mut local = vec![Gf128::ZERO; parties];
                     spdz_mac_inner_product_simd(&batch_chis[start..end], &slices, &mut local);
                     local
@@ -648,7 +667,10 @@ impl MacCheckBuffer {
             let d_p = g_agg ^ (dp * v_agg);
             let mut commit = [0u8; 32];
             let p_le = (p as u32).to_le_bytes();
-            shake256_into(&[MAC_CHECK_COMMIT_DOMAIN, &p_le, d_p.as_bytes()], &mut commit);
+            shake256_into(
+                &[MAC_CHECK_COMMIT_DOMAIN, &p_le, d_p.as_bytes()],
+                &mut commit,
+            );
             commits_and_ds.push((commit, d_p));
         }
 
@@ -657,7 +679,10 @@ impl MacCheckBuffer {
         for (p, (commit, d_p)) in commits_and_ds.iter().enumerate() {
             let mut expected = [0u8; 32];
             let p_le = (p as u32).to_le_bytes();
-            shake256_into(&[MAC_CHECK_COMMIT_DOMAIN, &p_le, d_p.as_bytes()], &mut expected);
+            shake256_into(
+                &[MAC_CHECK_COMMIT_DOMAIN, &p_le, d_p.as_bytes()],
+                &mut expected,
+            );
             if commit != &expected {
                 return Err(Error::MacCheckFailed);
             }
@@ -819,13 +844,19 @@ pub fn matmul_gf16_simd(a: &[u8], m: usize, k: usize, b: &[u8], n: usize) -> Vec
     let row_bytes = n.div_ceil(2);
     let mut b_packed = vec![0u8; k * row_bytes];
     for r in 0..k {
-        pack_nibbles(&b[r * n..(r + 1) * n], &mut b_packed[r * row_bytes..(r + 1) * row_bytes]);
+        pack_nibbles(
+            &b[r * n..(r + 1) * n],
+            &mut b_packed[r * row_bytes..(r + 1) * row_bytes],
+        );
     }
     let mut c_packed = vec![0u8; m * row_bytes];
     gf16_matmul_packed_ct(a, m, k, &b_packed, row_bytes, &mut c_packed);
     let mut c = vec![0u8; m * n];
     for r in 0..m {
-        unpack_nibbles(&c_packed[r * row_bytes..(r + 1) * row_bytes], &mut c[r * n..(r + 1) * n]);
+        unpack_nibbles(
+            &c_packed[r * row_bytes..(r + 1) * row_bytes],
+            &mut c[r * n..(r + 1) * n],
+        );
     }
     c
 }
@@ -874,10 +905,10 @@ pub fn transpose_gf128(src: &[Gf128], rows: usize, cols: usize) -> Vec<Gf128> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand_core::Rng as _;
     use commonware_parallel::Sequential;
     use commonware_utils::test_rng;
     use rand::RngExt as _;
+    use rand_core::Rng as _;
 
     #[test]
     fn shamir_to_additive_works_up_to_large_n() {
@@ -917,8 +948,10 @@ mod tests {
         let b_plain: Vec<u8> = (0..16 * 10).map(|_| rng.random::<u8>() & 0x0f).collect();
         let expected = matmul_gf16_simd(&a_plain, 12, 16, &b_plain, 10);
 
-        let a = SharedMatrix::from_plaintext(&mut rng, &a_plain, 12, 16, parties, Some(&delta_shares));
-        let b = SharedMatrix::from_plaintext(&mut rng, &b_plain, 16, 10, parties, Some(&delta_shares));
+        let a =
+            SharedMatrix::from_plaintext(&mut rng, &a_plain, 12, 16, parties, Some(&delta_shares));
+        let b =
+            SharedMatrix::from_plaintext(&mut rng, &b_plain, 16, 10, parties, Some(&delta_shares));
 
         let mut mac_buf = MacCheckBuffer::default();
         let mut stats = ProtocolStats::default();

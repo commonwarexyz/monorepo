@@ -19,9 +19,9 @@ use crate::vinaigrette::{
         whip_y_packed,
     },
     mpc::{
-        MacCheckBuffer, ProtocolStats, SecurityMode, SharedMatrix, beaver_matmul,
-        lagrange_weights, matmul_gf16_mac_simd, shamir_share_gf16,
-        shamir_share_gf128, shamir_to_additive_gf16, shamir_to_additive_gf128, transpose_u8,
+        MacCheckBuffer, ProtocolStats, SecurityMode, SharedMatrix, beaver_matmul, lagrange_weights,
+        matmul_gf16_mac_simd, shamir_share_gf16, shamir_share_gf128, shamir_to_additive_gf16,
+        shamir_to_additive_gf128, transpose_u8,
     },
     params::Params,
     simd_ops::{
@@ -227,14 +227,8 @@ pub fn dkg<P: Params, R: CryptoRng, S: Strategy>(
         let o_macs: Vec<Gf128> = o_plain_accum.iter().map(|&v| delta.scale_gf16(v)).collect();
         shamir_share_gf128(rng, &o_macs, t, n)
     });
-    let o_shared = SharedMatrix::from_plaintext(
-        rng,
-        &o_plain_accum,
-        P::V,
-        P::O,
-        n,
-        delta_n.as_deref(),
-    );
+    let o_shared =
+        SharedMatrix::from_plaintext(rng, &o_plain_accum, P::V, P::O, n, delta_n.as_deref());
     o_plain_accum.zeroize();
 
     // Expand public P1, P2 from seed_pk.
@@ -246,7 +240,14 @@ pub fn dkg<P: Params, R: CryptoRng, S: Strategy>(
     let p2_packed = &p12[P::P1_BYTES..];
 
     // Local Step 3: Compute [[T]] = P1 * [[O]] + P2 as a `v x (o * m)` SharedMatrix!
-    let t_shared = local_p1_mul_shared_plus_p2::<P>(&p1, Some(p2_packed), &o_shared, false, delta_n.as_deref(), strategy);
+    let t_shared = local_p1_mul_shared_plus_p2::<P>(
+        &p1,
+        Some(p2_packed),
+        &o_shared,
+        false,
+        delta_n.as_deref(),
+        strategy,
+    );
 
     // Round 3: Batched matrix Beaver multiply [[Q]] = [[O^T]] * [[T]] (`o x v` times `v x (o * m)`).
     let o_t = o_shared.transpose();
@@ -271,7 +272,8 @@ pub fn dkg<P: Params, R: CryptoRng, S: Strategy>(
                 let dst = &mut p3_shared.shares[p][p3_idx * P::M..(p3_idx + 1) * P::M];
                 dst.copy_from_slice(q_rc);
                 if r != c {
-                    let q_cr = &q_shared.shares[p][(c * P::O + r) * P::M..(c * P::O + r + 1) * P::M];
+                    let q_cr =
+                        &q_shared.shares[p][(c * P::O + r) * P::M..(c * P::O + r + 1) * P::M];
                     for e in 0..P::M {
                         dst[e] ^= q_cr[e];
                     }
@@ -348,7 +350,15 @@ fn local_p1_mul_shared_plus_p2<P: Params>(
         {
             packed.copy_from_slice(p2);
         }
-        mul_p1_by_matrix_ct(p1_padded, P::V, P::M_BYTES, &x_shared.shares[p], cols, symmetric, &mut packed);
+        mul_p1_by_matrix_ct(
+            p1_padded,
+            P::V,
+            P::M_BYTES,
+            &x_shared.shares[p],
+            cols,
+            symmetric,
+            &mut packed,
+        );
         // Unpack `v x cols` of packed m-bytes into `v x (cols * m)` unpacked nibbles.
         let mut out = vec![0u8; P::V * cols * P::M];
         for idx in 0..(P::V * cols) {
@@ -365,7 +375,10 @@ fn local_p1_mul_shared_plus_p2<P: Params>(
         let p2_unpacked: Option<Vec<u8>> = p2_packed.map(|p2| {
             let mut u = vec![0u8; P::V * cols * P::M];
             for idx in 0..(P::V * cols) {
-                unpack_nibbles(&p2[idx * P::M_BYTES..(idx + 1) * P::M_BYTES], &mut u[idx * P::M..(idx + 1) * P::M]);
+                unpack_nibbles(
+                    &p2[idx * P::M_BYTES..(idx + 1) * P::M_BYTES],
+                    &mut u[idx * P::M..(idx + 1) * P::M],
+                );
             }
             u
         });
@@ -399,7 +412,10 @@ fn local_p1_mul_shared_plus_p2<P: Params>(
                     let base_out = (r * cols + c) * P::M;
                     for d in 0..32 {
                         let idx = (r * cols + c) * 32 + d;
-                        unpack_nibbles(&packed_mac[idx * P::M_BYTES..(idx + 1) * P::M_BYTES], &mut nib);
+                        unpack_nibbles(
+                            &packed_mac[idx * P::M_BYTES..(idx + 1) * P::M_BYTES],
+                            &mut nib,
+                        );
                         let byte_pos = d >> 1;
                         let shift = (d & 1) * 4;
                         for e in 0..P::M {
@@ -668,13 +684,22 @@ impl<P: Params> QuorumSession<P> {
             let v_t = v_mat.transpose();
 
             // Local: [[P1 * V^T]] (v x (k * m))
-            let p1_vt = local_p1_mul_shared_plus_p2::<P>(&self.epk.p1, None, &v_t, false, delta, strategy);
+            let p1_vt =
+                local_p1_mul_shared_plus_p2::<P>(&self.epk.p1, None, &v_t, false, delta, strategy);
 
             match variant {
                 ThresholdVariant::ExplicitStandard | ThresholdVariant::Standard => {
                     // Round 1 (fused!): [[V]] * [[L | P1 * V^T]] -> [[M]] and [[Y]] in ONE Beaver multiply!
                     let lp1vt = self.l_shared.hstack(&p1_vt);
-                    let my = beaver_matmul(rng, &v_mat, &lp1vt, delta, &mut mac_buf, &mut stats, strategy);
+                    let my = beaver_matmul(
+                        rng,
+                        &v_mat,
+                        &lp1vt,
+                        delta,
+                        &mut mac_buf,
+                        &mut stats,
+                        strategy,
+                    );
                     stats.rounds += 1;
                     let m_shared = my.slice_cols(0, P::O * P::M);
                     let y_shared = my.slice_cols(P::O * P::M, (P::O + P::K) * P::M);
@@ -704,10 +729,7 @@ impl<P: Params> QuorumSession<P> {
                                         &sol.a_inv.expect("solve_inv returns a_inv"),
                                     ),
                                     x_y: sol.x,
-                                    b_oil: sol
-                                        .b_oil
-                                        .as_ref()
-                                        .map(PrepackedLinearMap::from_shared),
+                                    b_oil: sol.b_oil.as_ref().map(PrepackedLinearMap::from_shared),
                                     x_oil: sol.x_oil,
                                     _marker: PhantomData,
                                 },
@@ -722,14 +744,30 @@ impl<P: Params> QuorumSession<P> {
                     // Local: [[M_tilde_1]] = [[V]] * (P1 + P1^T) (k x (v * m))
                     // Local: [[M_tilde_2]] = [[V]] * P2 (k x (o * m))
                     // Interactive (in parallel with solve Round 1): [[Y]] = [[V]] * [[P1 * V^T]].
-                    let p1_sym_vt = local_p1_mul_shared_plus_p2::<P>(&self.epk.p1, None, &v_t, true, delta, strategy);
+                    let p1_sym_vt = local_p1_mul_shared_plus_p2::<P>(
+                        &self.epk.p1,
+                        None,
+                        &v_t,
+                        true,
+                        delta,
+                        strategy,
+                    );
                     let m_tilde_1 = transpose_blocks_v_to_k::<P>(&p1_sym_vt, P::V);
-                    let m_tilde_2 = local_v_mul_p2::<P>(&self.epk.p2[..P::P2_BYTES], &v_mat, strategy);
+                    let m_tilde_2 =
+                        local_v_mul_p2::<P>(&self.epk.p2[..P::P2_BYTES], &v_mat, strategy);
 
                     let a1 = whip_a_shared::<P>(&m_tilde_1, P::V, strategy);
                     let a2 = whip_a_shared::<P>(&m_tilde_2, P::O, strategy);
 
-                    let y_shared = beaver_matmul(rng, &v_mat, &p1_vt, delta, &mut mac_buf, &mut stats, strategy);
+                    let y_shared = beaver_matmul(
+                        rng,
+                        &v_mat,
+                        &p1_vt,
+                        delta,
+                        &mut mac_buf,
+                        &mut stats,
+                        strategy,
+                    );
                     stats.rounds += 1;
                     let y_part = whip_y_shared::<P>(&y_shared, strategy);
 
@@ -981,9 +1019,8 @@ impl<P: Params> QuorumSession<P> {
         strategy: &S,
     ) -> Result<(Vec<u8>, ProtocolStats), Error> {
         let party_ids: Vec<usize> = (0..self.threshold()).collect();
-        let partials: Vec<PartialSignatureShare<P>> = strategy.map_collect_vec(&party_ids, |&p| {
-            self.partial_sign_raw(presig, p, msg)
-        });
+        let partials: Vec<PartialSignatureShare<P>> =
+            strategy.map_collect_vec(&party_ids, |&p| self.partial_sign_raw(presig, p, msg));
         self.combine_partial_signatures(presig, &partials, strategy)
     }
 
@@ -1034,9 +1071,24 @@ impl<P: Params> QuorumSession<P> {
                     }
                     let v_mat = SharedMatrix::random(rng, P::K, P::V, parties, delta);
                     let v_t = v_mat.transpose();
-                    let p1_vt = local_p1_mul_shared_plus_p2::<P>(&self.epk.p1, None, &v_t, false, delta, strategy);
+                    let p1_vt = local_p1_mul_shared_plus_p2::<P>(
+                        &self.epk.p1,
+                        None,
+                        &v_t,
+                        false,
+                        delta,
+                        strategy,
+                    );
                     let lp1vt = self.l_shared.hstack(&p1_vt);
-                    let my = beaver_matmul(rng, &v_mat, &lp1vt, delta, &mut mac_buf, &mut stats, strategy);
+                    let my = beaver_matmul(
+                        rng,
+                        &v_mat,
+                        &lp1vt,
+                        delta,
+                        &mut mac_buf,
+                        &mut stats,
+                        strategy,
+                    );
                     stats.rounds += 1;
                     let m_shared = my.slice_cols(0, P::O * P::M);
                     let y_shared = my.slice_cols(P::O * P::M, (P::O + P::K) * P::M);
@@ -1059,28 +1111,29 @@ impl<P: Params> QuorumSession<P> {
                         SolveOutcome::Solved(sol) => {
                             let x_oil = sol.x_oil.expect("oil fusion produces x_oil");
                             // Assemble [[S]] locally and open
-                            let mut s_shared = SharedMatrix::zeros(P::K, P::N, parties, delta.is_some());
+                            let mut s_shared =
+                                SharedMatrix::zeros(P::K, P::N, parties, delta.is_some());
                             for p in 0..parties {
                                 for i in 0..P::K {
                                     for j in 0..P::V {
-                                        s_shared.shares[p][i * P::N + j] =
-                                            v_mat.shares[p][i * P::V + j] ^ x_oil.shares[p][i * P::V + j];
+                                        s_shared.shares[p][i * P::N + j] = v_mat.shares[p]
+                                            [i * P::V + j]
+                                            ^ x_oil.shares[p][i * P::V + j];
                                     }
                                     for j in 0..P::O {
-                                        s_shared.shares[p][i * P::N + P::V + j] = sol.x.shares[p][i * P::O + j];
+                                        s_shared.shares[p][i * P::N + P::V + j] =
+                                            sol.x.shares[p][i * P::O + j];
                                     }
                                 }
                             }
-                            if let (Some(vm), Some(xom), Some(xm), Some(sm)) = (
-                                &v_mat.macs,
-                                &x_oil.macs,
-                                &sol.x.macs,
-                                &mut s_shared.macs,
-                            ) {
+                            if let (Some(vm), Some(xom), Some(xm), Some(sm)) =
+                                (&v_mat.macs, &x_oil.macs, &sol.x.macs, &mut s_shared.macs)
+                            {
                                 for p in 0..parties {
                                     for i in 0..P::K {
                                         for j in 0..P::V {
-                                            sm[p][i * P::N + j] = vm[p][i * P::V + j] ^ xom[p][i * P::V + j];
+                                            sm[p][i * P::N + j] =
+                                                vm[p][i * P::V + j] ^ xom[p][i * P::V + j];
                                         }
                                         for j in 0..P::O {
                                             sm[p][i * P::N + P::V + j] = xm[p][i * P::O + j];
@@ -1130,7 +1183,15 @@ impl<P: Params> QuorumSession<P> {
         let ps_t = local_full_p_mul_s_t::<P>(&self.epk, shared_s, strategy);
 
         // Round 1: Interactive [[Y]] = [[S]] * [[P * S^T]] (`k x (k * m)`)
-        let y_shared = beaver_matmul(rng, shared_s, &ps_t, delta, &mut mac_buf, &mut stats, strategy);
+        let y_shared = beaver_matmul(
+            rng,
+            shared_s,
+            &ps_t,
+            delta,
+            &mut mac_buf,
+            &mut stats,
+            strategy,
+        );
         stats.rounds += 1;
 
         // Local: [[z]] = Whip([[Y]]) + [[t]] (`m x 1`), which is 0 iff P*(S) == t.
@@ -1172,32 +1233,31 @@ impl<P: Params> QuorumSession<P> {
         // Sample secret random [[R]] and a GF(2^128) Beaver triple ([[A]], [[B]], [[C]])
         // with C = A * B so we compute [[U]] = [[R]] * [[W]] without ever opening W.
         let delta_total = delta.map(|d| d.iter().copied().fold(Gf128::ZERO, |a, b| a ^ b));
-        let sample_gf128_shared =
-            |rng: &mut R, val: Gf128| -> (Vec<Gf128>, Option<Vec<Gf128>>) {
-                let mut shares = vec![Gf128::ZERO; parties];
-                let mut acc = Gf128::ZERO;
-                for slot in shares.iter_mut().skip(1) {
+        let sample_gf128_shared = |rng: &mut R, val: Gf128| -> (Vec<Gf128>, Option<Vec<Gf128>>) {
+            let mut shares = vec![Gf128::ZERO; parties];
+            let mut acc = Gf128::ZERO;
+            for slot in shares.iter_mut().skip(1) {
+                let mut b = [0u8; 16];
+                rng.fill_bytes(&mut b);
+                *slot = Gf128(b);
+                acc ^= *slot;
+            }
+            shares[0] = val ^ acc;
+            let macs = delta_total.map(|dt| {
+                let target = dt * val;
+                let mut m = vec![Gf128::ZERO; parties];
+                let mut macc = Gf128::ZERO;
+                for slot in m.iter_mut().skip(1) {
                     let mut b = [0u8; 16];
                     rng.fill_bytes(&mut b);
                     *slot = Gf128(b);
-                    acc ^= *slot;
+                    macc ^= *slot;
                 }
-                shares[0] = val ^ acc;
-                let macs = delta_total.map(|dt| {
-                    let target = dt * val;
-                    let mut m = vec![Gf128::ZERO; parties];
-                    let mut macc = Gf128::ZERO;
-                    for slot in m.iter_mut().skip(1) {
-                        let mut b = [0u8; 16];
-                        rng.fill_bytes(&mut b);
-                        *slot = Gf128(b);
-                        macc ^= *slot;
-                    }
-                    m[0] = target ^ macc;
-                    m
-                });
-                (shares, macs)
-            };
+                m[0] = target ^ macc;
+                m
+            });
+            (shares, macs)
+        };
 
         let mut raw = [0u8; 48];
         rng.fill_bytes(&mut raw);
@@ -1250,7 +1310,10 @@ impl<P: Params> QuorumSession<P> {
             chal_in[16..32].copy_from_slice(e_open.as_bytes());
             chal_in[32..48].copy_from_slice(u_open.as_bytes());
             let mut chal = [0u8; 48];
-            shake256_into(&[b"_COMMONWARE_VINAIGRETTE_VER_CHECK" as &[u8], &chal_in], &mut chal);
+            shake256_into(
+                &[b"_COMMONWARE_VINAIGRETTE_VER_CHECK" as &[u8], &chal_in],
+                &mut chal,
+            );
             let chi_d = Gf128(chal[0..16].try_into().unwrap());
             let chi_e = Gf128(chal[16..32].try_into().unwrap());
             let chi_u = Gf128(chal[32..48].try_into().unwrap());
@@ -1303,7 +1366,6 @@ impl<P: Params> QuorumSession<P> {
     }
 }
 
-
 /// Apply the linear whipping map `ComputeY` to a shared `k x (k * m)` matrix `[[Y]]`,
 /// returning a shared `m x 1` vector `[[y_part]]`.
 fn whip_y_shared<P: Params>(y_shared: &SharedMatrix, strategy: &impl Strategy) -> SharedMatrix {
@@ -1319,9 +1381,10 @@ fn whip_y_shared<P: Params>(y_shared: &SharedMatrix, strategy: &impl Strategy) -
         }
         whip_y_packed::<P>(&packed)
     });
-    let macs = y_shared.macs.as_ref().map(|ym| {
-        strategy.map_collect_vec(&party_ids, |&p| whip_y_macs::<P>(&ym[p]))
-    });
+    let macs = y_shared
+        .macs
+        .as_ref()
+        .map(|ym| strategy.map_collect_vec(&party_ids, |&p| whip_y_macs::<P>(&ym[p])));
     SharedMatrix {
         rows: P::M,
         cols: 1,
@@ -1351,7 +1414,9 @@ fn whip_a_shared<P: Params>(
         compute_whipped_a_packed::<P>(&packed, col_dim)
     });
     let macs = m_shared.macs.as_ref().map(|mm| {
-        strategy.map_collect_vec(&party_ids, |&p| compute_whipped_a_macs::<P>(&mm[p], col_dim))
+        strategy.map_collect_vec(&party_ids, |&p| {
+            compute_whipped_a_macs::<P>(&mm[p], col_dim)
+        })
     });
     SharedMatrix {
         rows: P::M,
@@ -1459,14 +1524,28 @@ fn local_full_p_mul_s_t<P: Params>(
     let s_v = SharedMatrix {
         rows: P::V,
         cols: P::K,
-        shares: s_t.shares.iter().map(|s| s[..P::V * P::K].to_vec()).collect(),
-        macs: s_t.macs.as_ref().map(|ms| ms.iter().map(|m| m[..P::V * P::K].to_vec()).collect()),
+        shares: s_t
+            .shares
+            .iter()
+            .map(|s| s[..P::V * P::K].to_vec())
+            .collect(),
+        macs: s_t
+            .macs
+            .as_ref()
+            .map(|ms| ms.iter().map(|m| m[..P::V * P::K].to_vec()).collect()),
     };
     let s_o = SharedMatrix {
         rows: P::O,
         cols: P::K,
-        shares: s_t.shares.iter().map(|s| s[P::V * P::K..].to_vec()).collect(),
-        macs: s_t.macs.as_ref().map(|ms| ms.iter().map(|m| m[P::V * P::K..].to_vec()).collect()),
+        shares: s_t
+            .shares
+            .iter()
+            .map(|s| s[P::V * P::K..].to_vec())
+            .collect(),
+        macs: s_t
+            .macs
+            .as_ref()
+            .map(|ms| ms.iter().map(|m| m[P::V * P::K..].to_vec()).collect()),
     };
 
     // Top v rows: P1 * S_v + P2 * S_o
@@ -1523,7 +1602,8 @@ fn local_full_p_mul_s_t<P: Params>(
                     }
                 }
                 unpack_nibbles(&packed_acc, &mut tmp_m);
-                let dst = &mut out[((P::V + i) * P::K + col) * P::M..((P::V + i) * P::K + col + 1) * P::M];
+                let dst = &mut out
+                    [((P::V + i) * P::K + col) * P::M..((P::V + i) * P::K + col + 1) * P::M];
                 dst.copy_from_slice(&tmp_m);
             }
             p3_idx_row += P::O - i;
@@ -1559,7 +1639,8 @@ fn local_full_p_mul_s_t<P: Params>(
                     unpack_nibbles(&epk.p3[p3_off..p3_off + P::M_BYTES], &mut tmp_m);
                     for col in 0..P::K {
                         let g = so_m[p][j * P::K + col];
-                        let dst = &mut out[((P::V + i) * P::K + col) * P::M..((P::V + i) * P::K + col + 1) * P::M];
+                        let dst = &mut out[((P::V + i) * P::K + col) * P::M
+                            ..((P::V + i) * P::K + col + 1) * P::M];
                         for e in 0..P::M {
                             if tmp_m[e] != 0 {
                                 dst[e] ^= g.scale_gf16(tmp_m[e]);
@@ -1591,7 +1672,12 @@ mod tests {
     use commonware_parallel::Sequential;
     use commonware_utils::test_rng;
 
-    fn run_threshold_suite<P: Params>(n: usize, t: usize, mode: SecurityMode, variant: ThresholdVariant) {
+    fn run_threshold_suite<P: Params>(
+        n: usize,
+        t: usize,
+        mode: SecurityMode,
+        variant: ThresholdVariant,
+    ) {
         let mut rng = test_rng();
         let (cpk, shares) = deal::<P, _>(&mut rng, n, t, mode).unwrap();
         // Pick a non-trivial quorum of t parties (last t parties)
@@ -1600,10 +1686,20 @@ mod tests {
 
         let ns = b"vinaigrette_test";
         let msg = b"threshold post-quantum message";
-        let (sig, stats) = session.sign(&mut rng, variant, ns, msg, &Sequential).unwrap();
+        let (sig, stats) = session
+            .sign(&mut rng, variant, ns, msg, &Sequential)
+            .unwrap();
         assert!(stats.rounds > 0);
-        assert!(session.expanded_public_key().verify_raw(&union_unique(ns, msg), &sig));
-        assert!(!session.expanded_public_key().verify_raw(&union_unique(ns, b"wrong"), &sig));
+        assert!(
+            session
+                .expanded_public_key()
+                .verify_raw(&union_unique(ns, msg), &sig)
+        );
+        assert!(
+            !session
+                .expanded_public_key()
+                .verify_raw(&union_unique(ns, b"wrong"), &sig)
+        );
     }
 
     #[test]
@@ -1622,7 +1718,8 @@ mod tests {
     #[test]
     fn mayo1_threshold_active_and_dkg() {
         let mut rng = test_rng();
-        let (cpk, shares, dkg_stats) = dkg::<Mayo1, _, _>(&mut rng, 4, 3, SecurityMode::Active, &Sequential).unwrap();
+        let (cpk, shares, dkg_stats) =
+            dkg::<Mayo1, _, _>(&mut rng, 4, 3, SecurityMode::Active, &Sequential).unwrap();
         assert_eq!(cpk.len(), Mayo1::CPK_BYTES);
         assert!(dkg_stats.rounds >= 4);
 
@@ -1631,11 +1728,19 @@ mod tests {
         let q2 = [shares[0].clone(), shares[2].clone(), shares[3].clone()];
         for (idx, q) in [&q1, &q2].iter().enumerate() {
             let session = QuorumSession::<Mayo1>::new(&cpk, *q, &Sequential).unwrap();
-            let (presig, _) = session.preprocess(&mut rng, ThresholdVariant::ExplicitStandard, &Sequential).unwrap();
+            let (presig, _) = session
+                .preprocess(&mut rng, ThresholdVariant::ExplicitStandard, &Sequential)
+                .unwrap();
             let msg = format!("block-{idx}");
-            let (sig, online_stats) = session.sign_online(&presig, b"ns", msg.as_bytes(), &Sequential).unwrap();
+            let (sig, online_stats) = session
+                .sign_online(&presig, b"ns", msg.as_bytes(), &Sequential)
+                .unwrap();
             assert_eq!(online_stats.rounds, 1);
-            assert!(session.expanded_public_key().verify_raw(&union_unique(b"ns", msg.as_bytes()), &sig));
+            assert!(
+                session
+                    .expanded_public_key()
+                    .verify_raw(&union_unique(b"ns", msg.as_bytes()), &sig)
+            );
         }
     }
 
@@ -1644,7 +1749,9 @@ mod tests {
         let mut rng = test_rng();
         let (cpk, shares) = deal::<Mayo2, _>(&mut rng, 5, 3, SecurityMode::Active).unwrap();
         let session = QuorumSession::<Mayo2>::new(&cpk, &shares[..3], &Sequential).unwrap();
-        let (presig, _) = session.preprocess(&mut rng, ThresholdVariant::ExplicitStandard, &Sequential).unwrap();
+        let (presig, _) = session
+            .preprocess(&mut rng, ThresholdVariant::ExplicitStandard, &Sequential)
+            .unwrap();
         let mut partials: Vec<_> = (0..3)
             .map(|p| session.partial_sign(&presig, p, b"ns", b"msg"))
             .collect();
@@ -1660,12 +1767,21 @@ mod tests {
         let (cpk, shares) = deal::<Mayo2, _>(&mut rng, 3, 2, SecurityMode::Active).unwrap();
         let session = QuorumSession::<Mayo2>::new(&cpk, &shares[..2], &Sequential).unwrap();
         let (sig, _) = session
-            .sign(&mut rng, ThresholdVariant::ExplicitStandard, b"ns", b"secret-msg", &Sequential)
+            .sign(
+                &mut rng,
+                ThresholdVariant::ExplicitStandard,
+                b"ns",
+                b"secret-msg",
+                &Sequential,
+            )
             .unwrap();
 
         let mut s_plain = vec![0u8; Mayo2::KN];
         unpack_nibbles(&sig[..Mayo2::S_BYTES], &mut s_plain);
-        let t_plain = derive_target_unpacked::<Mayo2>(&union_unique(b"ns", b"secret-msg"), &sig[Mayo2::S_BYTES..]);
+        let t_plain = derive_target_unpacked::<Mayo2>(
+            &union_unique(b"ns", b"secret-msg"),
+            &sig[Mayo2::S_BYTES..],
+        );
 
         let shared_s = SharedMatrix::from_plaintext(
             &mut rng,
@@ -1683,7 +1799,9 @@ mod tests {
             2,
             session.delta_shares.as_deref(),
         );
-        let (ok, _) = session.verify_oblivious(&mut rng, &shared_s, &shared_t, &Sequential).unwrap();
+        let (ok, _) = session
+            .verify_oblivious(&mut rng, &shared_s, &shared_t, &Sequential)
+            .unwrap();
         assert!(ok);
 
         // Flip 1 nibble in shared_t -> oblivious verification must reject
@@ -1693,19 +1811,36 @@ mod tests {
             macs[0][0] ^= ds[0].scale_gf16(1);
             macs[1][0] ^= ds[1].scale_gf16(1);
         }
-        let (ok_bad, _) = session.verify_oblivious(&mut rng, &shared_s, &bad_t, &Sequential).unwrap();
+        let (ok_bad, _) = session
+            .verify_oblivious(&mut rng, &shared_s, &bad_t, &Sequential)
+            .unwrap();
         assert!(!ok_bad);
     }
 
     #[test]
     fn mayo3_and_mayo5_threshold_sign() {
-        run_threshold_suite::<Mayo3>(3, 2, SecurityMode::Passive, ThresholdVariant::ExplicitStandard);
-        run_threshold_suite::<Mayo5>(3, 2, SecurityMode::Passive, ThresholdVariant::ExplicitStandard);
+        run_threshold_suite::<Mayo3>(
+            3,
+            2,
+            SecurityMode::Passive,
+            ThresholdVariant::ExplicitStandard,
+        );
+        run_threshold_suite::<Mayo5>(
+            3,
+            2,
+            SecurityMode::Passive,
+            ThresholdVariant::ExplicitStandard,
+        );
     }
 
     #[test]
     fn large_committee_over_gf256_shamir() {
         // n = 20 > 15 proves GF(256) Shamir sharing works smoothly beyond GF(16) size.
-        run_threshold_suite::<Mayo2>(20, 14, SecurityMode::Passive, ThresholdVariant::ExplicitStandard);
+        run_threshold_suite::<Mayo2>(
+            20,
+            14,
+            SecurityMode::Passive,
+            ThresholdVariant::ExplicitStandard,
+        );
     }
 }

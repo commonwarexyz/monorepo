@@ -617,10 +617,8 @@ const fn clmul32(a: u32, b: u32) -> u64 {
         let m1 = 0u64.wrapping_sub(((b >> (i + 1)) & 1) as u64);
         let m2 = 0u64.wrapping_sub(((b >> (i + 2)) & 1) as u64);
         let m3 = 0u64.wrapping_sub(((b >> (i + 3)) & 1) as u64);
-        res ^= ((a & m0) << i)
-            ^ ((a & m1) << (i + 1))
-            ^ ((a & m2) << (i + 2))
-            ^ ((a & m3) << (i + 3));
+        res ^=
+            ((a & m0) << i) ^ ((a & m1) << (i + 1)) ^ ((a & m2) << (i + 2)) ^ ((a & m3) << (i + 3));
         i += 4;
     }
     res
@@ -1026,9 +1024,17 @@ mod tests {
         // Verify Poly<Gf256> and Interpolator<usize, Gf256> recover polynomial constant
         let mut rng = commonware_utils::test_rng();
         let poly = Poly::new_with_constant(&mut rng, 3, Gf256::from_gf16(11));
-        let pts = [(0usize, Gf256(1)), (1, Gf256(2)), (2, Gf256(3)), (3, Gf256(4))];
+        let pts = [
+            (0usize, Gf256(1)),
+            (1, Gf256(2)),
+            (2, Gf256(3)),
+            (3, Gf256(4)),
+        ];
         let interp = Interpolator::new(pts);
         let evals = Map::from_iter_dedup(pts.iter().map(|&(i, x)| (i, poly.eval(&x))));
-        assert_eq!(interp.interpolate(&evals, &Sequential), Some(*poly.constant()));
+        assert_eq!(
+            interp.interpolate(&evals, &Sequential),
+            Some(*poly.constant())
+        );
     }
 }
