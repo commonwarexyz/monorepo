@@ -291,15 +291,15 @@ impl Waiters {
                 else {
                     panic!("request has no local observer");
                 };
-                deferred.drops.extend(waker);
+                deferred.extend_drops(waker);
             }
             Some(Entry::Ready(_)) => {
                 let Some(Entry::Ready(output)) = self.entries.remove(id.0) else {
                     unreachable!()
                 };
-                deferred.results.push((sender, Ok(output)));
+                deferred.push_result((sender, Ok(output)));
             }
-            _ => deferred.results.push((sender, Err(Error::Closed))),
+            _ => deferred.push_result((sender, Err(Error::Closed))),
         }
     }
 
@@ -317,9 +317,9 @@ impl Waiters {
                     _ => return false,
                 }
                 match mem::replace(&mut waiter.observer, Observer::Orphaned) {
-                    Observer::Local(waker) => deferred.drops.extend(waker),
+                    Observer::Local(waker) => deferred.extend_drops(waker),
                     Observer::Forwarded(sender) => {
-                        deferred.results.push((sender, Err(Error::Closed)));
+                        deferred.push_result((sender, Err(Error::Closed)));
                     }
                     _ => unreachable!(),
                 }
@@ -331,7 +331,7 @@ impl Waiters {
                 let Some(Entry::Ready(output)) = self.entries.remove(id.0) else {
                     unreachable!()
                 };
-                deferred.outputs.push(output);
+                deferred.push_output(output);
                 false
             }
             None => false,
@@ -355,7 +355,7 @@ impl Waiters {
             if let Some(waiter) = self.get_mut(id)
                 && let Observer::Local(waker) = &mut waiter.observer
             {
-                deferred.wakes.extend(waker.take());
+                deferred.extend_wakes(waker.take());
             }
 
             // Orphaning reports closure to forwarded observers and releases retained
@@ -420,14 +420,14 @@ impl Waiters {
         // buffer owners remain deferred.
         let (output, resources) = waiter.request.complete(result);
         drop(waiter.durability);
-        deferred.resources.push(resources);
+        deferred.push_resources(resources);
 
         match waiter.observer {
             Observer::Local(waker) => {
                 // The future still holds this ID and will consume the result
                 // on a later poll.
                 *entry = Entry::Ready(output);
-                deferred.wakes.extend(waker);
+                deferred.extend_wakes(waker);
             }
             Observer::DetachedSync(sender) => {
                 // The receiver no longer needs the slot. Sending may wake user
@@ -436,17 +436,17 @@ impl Waiters {
                     panic!("sync observer received other request");
                 };
                 self.entries.remove(id.0);
-                deferred.completions.push((sender, output));
+                deferred.push_completion((sender, output));
             }
             Observer::Forwarded(sender) => {
                 self.entries.remove(id.0);
-                deferred.results.push((sender, Ok(output)));
+                deferred.push_result((sender, Ok(output)));
             }
             Observer::Orphaned => {
                 // Nobody will consume the result. Its buffers may run user code
                 // when dropped, so defer their destruction after freeing the slot.
                 self.entries.remove(id.0);
-                deferred.outputs.push(output);
+                deferred.push_output(output);
             }
         }
     }
@@ -879,9 +879,9 @@ pub mod tests {
         // Completion stores the result immediately, but waking is deferred.
         waiters.finish(id, Err(Error::Closed), &mut deferred);
         assert_eq!(counter.0.load(Ordering::Relaxed), 0);
-        assert_eq!(deferred.wakes.len(), 1);
+        assert_eq!(deferred.wakes_mut().len(), 1);
 
-        deferred.wakes.pop().unwrap().wake();
+        deferred.wakes_mut().pop().unwrap().wake();
         assert_eq!(counter.0.load(Ordering::Relaxed), 1);
         assert!(matches!(
             output(&mut waiters, id),
@@ -1146,7 +1146,7 @@ pub mod tests {
         // Dropping the future after completion releases its retained output.
         assert!(!waiters.orphan(id, &mut deferred));
         assert!(matches!(
-            deferred.outputs.pop(),
+            deferred.outputs_mut().pop(),
             Some(RequestOutput::Recv(Err((_, Error::Timeout))))
         ));
 
@@ -1176,17 +1176,17 @@ pub mod tests {
         assert_eq!(cancel.len(), 2);
         assert!(cancel.contains(&local));
         assert!(cancel.contains(&forwarded));
-        assert_eq!(deferred.wakes.len(), 1);
-        assert!(deferred.wakes[0].will_wake(&waker));
-        assert!(deferred.drops.is_empty());
-        assert_eq!(deferred.results.len(), 1);
+        assert_eq!(deferred.wakes_mut().len(), 1);
+        assert!(deferred.wakes_mut()[0].will_wake(&waker));
+        assert!(deferred.drops_mut().is_empty());
+        assert_eq!(deferred.results_mut().len(), 1);
         assert_eq!(counter.0.load(Ordering::Relaxed), 0);
         assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
 
         // Run the deferred actions and verify each observer receives its notification.
-        deferred.wakes.pop().unwrap().wake();
+        deferred.wakes_mut().pop().unwrap().wake();
         assert_eq!(counter.0.load(Ordering::Relaxed), 1);
-        let (sender, result) = deferred.results.pop().unwrap();
+        let (sender, result) = deferred.results_mut().pop().unwrap();
         assert!(sender.send(result).is_ok());
         assert!(matches!(receiver.try_recv(), Ok(Err(Error::Closed))));
         assert!(deferred.is_empty());
@@ -1226,7 +1226,7 @@ pub mod tests {
         assert_eq!(waiters.entries.len(), 0);
 
         // Detached results are published after leaving the worker borrow.
-        let (sender, result) = deferred.completions.pop().unwrap();
+        let (sender, result) = deferred.completions_mut().pop().unwrap();
         sender.send(result).unwrap();
         assert!(futures::executor::block_on(receiver).unwrap().is_ok());
     }

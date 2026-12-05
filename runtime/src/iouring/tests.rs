@@ -3238,10 +3238,8 @@ fn test_callback_failure_does_not_skip_siblings() {
             panics,
         }))
     });
-    let mut deferred = Deferred {
-        wakes: callbacks.into(),
-        ..Deferred::default()
-    };
+    let mut deferred = Deferred::default();
+    deferred.extend_wakes(callbacks);
     let mut panics = Panics::default();
 
     assert!(panics.take().is_none());
@@ -3317,8 +3315,7 @@ fn test_callback_generated_work_prevents_parking() {
                     .unwrap()
                     .borrow_mut()
                     .deferred
-                    .drops
-                    .push(Waker::from(Arc::new(Self {
+                    .push_drop(Waker::from(Arc::new(Self {
                         remaining: self.remaining - 1,
                         work: Some(work),
                     })));
@@ -3366,7 +3363,7 @@ fn test_callback_generated_work_prevents_parking() {
 
                                 // Longer chains leave a fresh batch after both normal
                                 // callback passes. All progress is local to this worker.
-                                local.deferred.drops.push(Waker::from(Arc::new(Callback {
+                                local.deferred.push_drop(Waker::from(Arc::new(Callback {
                                     remaining,
                                     work: Some(work),
                                 })));
@@ -3524,8 +3521,7 @@ fn test_cleanup_runs_released_wakers_before_waiting_for_retained_io() {
                 .local
                 .borrow_mut()
                 .deferred
-                .drops
-                .push(Waker::from(Arc::new(DropSleep(Mutex::new(Some(first))))));
+                .push_drop(Waker::from(Arc::new(DropSleep(Mutex::new(Some(first))))));
 
             // Without the release, cleanup would wait for the sync forever.
             // Free the permit after a generous delay so a failure ends.
