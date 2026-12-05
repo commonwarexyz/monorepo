@@ -125,7 +125,7 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, O: Sender, I: Receiver, C: Public
                                 let Some(greeting) =
                                     tracker.connect(peer.clone(), peer_mailbox, is_dialer).await
                                 else {
-                                    debug!(?peer, "peer not eligible");
+                                    debug!(?peer, "tracker refused connection");
                                     drop(reservation);
                                     return;
                                 };
@@ -143,7 +143,14 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, O: Sender, I: Receiver, C: Public
 
                                 // Run peer (greeting is sent first before main loop)
                                 let result = peer_actor
-                                    .run(peer.clone(), greeting, connection, tracker, channels)
+                                    .run(
+                                        peer.clone(),
+                                        connection_id,
+                                        greeting,
+                                        connection,
+                                        tracker,
+                                        channels,
+                                    )
                                     .await;
 
                                 // Let the router know the peer has exited
@@ -285,12 +292,12 @@ mod tests {
         local: PublicKey,
     ) -> (
         Mailbox<Message<Sender, Receiver, PublicKey>>,
-        mailbox::Receiver<tracker::Message<PublicKey>>,
+        mailbox::Receiver<tracker::Message<PublicKey, ()>>,
         mailbox::UnreliableReceiver<router::Message<PublicKey>>,
         tracker::ingress::Releaser<PublicKey>,
         Handle<()>,
     ) {
-        let (tracker_sender, tracker_receiver) = mailbox::new::<tracker::Message<PublicKey>>(
+        let (tracker_sender, tracker_receiver) = mailbox::new::<tracker::Message<PublicKey, ()>>(
             context.child("tracker_mailbox"),
             NZUsize!(10),
         );

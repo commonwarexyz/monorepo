@@ -140,12 +140,12 @@ where
 
                     // Upgrade connection
                     let connection = stream
-                        .dial(context, peer.clone(), suite, raw_stream, sink)
+                        .dial(context, peer.clone(), suite.clone(), raw_stream, sink)
                         .await;
                     let connection = match connection {
                         Ok(connection) => connection,
                         Err(err) => {
-                            debug!(?err, "failed to upgrade connection");
+                            debug!(?err, ?peer, ?suite, "failed to upgrade connection");
                             return;
                         }
                     };
@@ -291,8 +291,10 @@ mod tests {
                 },
             );
 
-            let (releaser, mut releases) =
-                mailbox::new::<tracker::Message<PublicKey>>(context.child("releaser"), NZUsize!(1));
+            let (releaser, mut releases) = mailbox::new::<tracker::Message<PublicKey, ()>>(
+                context.child("releaser"),
+                NZUsize!(1),
+            );
             let ingress = Ingress::from(address);
             let reservation = Reservation::new(
                 Metadata::Dialer(peer.clone(), ingress),
@@ -367,7 +369,7 @@ mod tests {
             );
 
             // Create a releaser for reservations
-            let (sender, _receiver) = mailbox::new::<tracker::Message<PublicKey>>(
+            let (sender, _receiver) = mailbox::new::<tracker::Message<PublicKey, ()>>(
                 context.child("releaser"),
                 NZUsize!(1024),
             );
@@ -546,7 +548,7 @@ mod tests {
                 NZUsize!(1024),
             );
 
-            let (sender, _receiver) = mailbox::new::<tracker::Message<PublicKey>>(
+            let (sender, _receiver) = mailbox::new::<tracker::Message<PublicKey, ()>>(
                 context.child("releaser"),
                 NZUsize!(1024),
             );

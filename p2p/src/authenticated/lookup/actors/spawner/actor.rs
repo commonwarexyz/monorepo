@@ -110,11 +110,7 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, C: Array>
                             );
 
                             // Register peer with tracker before making it routable.
-                            let dialer = matches!(reservation.metadata(), tracker::Metadata::Dialer(..));
-                            if !tracker
-                                .connect(peer.clone(), peer_mailbox, dialer)
-                                .accepted()
-                            {
+                            if !tracker.connect(peer.clone(), peer_mailbox).accepted() {
                                 debug!(?peer, "tracker shut down during peer setup");
                                 drop(reservation);
                                 return;

@@ -26,7 +26,7 @@ use std::{collections::VecDeque, fmt, sync::Arc};
 
 /// Messages that can be sent to the tracker actor.
 #[derive(Debug)]
-pub enum Message<C: PublicKey, S = ()> {
+pub enum Message<C: PublicKey, S> {
     /// Register a peer set at a given index.
     Register {
         index: u64,
@@ -75,19 +75,25 @@ pub enum Message<C: PublicKey, S = ()> {
     /// keep-alive signal to the peer.
     ///
     /// This request is formed on a recurring interval. The tracker sends any response to the
-    /// mailbox of the peer's current connection.
+    /// mailbox of the connection that asks.
     Construct {
         /// The public key of the peer.
         public_key: C,
+
+        /// The reservation of the connection that asks.
+        id: u64,
     },
 
     /// Notify the tracker that a [types::Payload::BitVec] message has been received from a peer.
     ///
     /// The tracker will construct a [types::Payload::Peers] message in response and send it to the
-    /// mailbox of the peer's current connection.
+    /// mailbox of the connection that received the bit vector.
     BitVec {
         /// The public key of the peer that sent the bit vector.
         public_key: C,
+
+        /// The reservation of the connection that received the bit vector.
+        id: u64,
 
         /// The bit vector received.
         bit_vec: types::BitVec,
@@ -165,7 +171,7 @@ impl<C: PublicKey, S> Policy for Message<C, S> {
 
 /// Mailbox for sending messages to the tracker actor.
 #[derive(Clone, Debug)]
-pub struct Mailbox<C: PublicKey, S = ()>(mailbox::Sender<Message<C, S>>);
+pub struct Mailbox<C: PublicKey, S>(mailbox::Sender<Message<C, S>>);
 
 impl<C: PublicKey, S: Suite> Mailbox<C, S> {
     pub(crate) const fn new(sender: mailbox::Sender<Message<C, S>>) -> Self {
@@ -193,14 +199,15 @@ impl<C: PublicKey, S: Suite> Mailbox<C, S> {
     }
 
     /// Send a `Construct` message to the tracker.
-    pub(crate) fn construct(&self, public_key: C) -> Feedback {
-        self.0.enqueue(Message::Construct { public_key })
+    pub(crate) fn construct(&self, public_key: C, id: u64) -> Feedback {
+        self.0.enqueue(Message::Construct { public_key, id })
     }
 
     /// Send a `BitVec` message to the tracker.
-    pub(crate) fn bit_vec(&self, public_key: C, bit_vec: types::BitVec) -> Feedback {
+    pub(crate) fn bit_vec(&self, public_key: C, id: u64, bit_vec: types::BitVec) -> Feedback {
         self.0.enqueue(Message::BitVec {
             public_key,
+            id,
             bit_vec,
         })
     }
@@ -350,9 +357,10 @@ impl<C: PublicKey, S: Suite> Oracle<C, S> {
     /// peer set names it.
     ///
     /// A peer's gossip is verified under its name. With [SakeCups](commonware_stream::SakeCups)
-    /// the key a peer's suite gives it must therefore be its name, as a keyed suite ensures. A
-    /// peer registered as a label for another key completes the handshake and is dropped when
-    /// its record fails to verify.
+    /// the key a peer's suite gives it must therefore be its name, as a keyed suite ensures. A peer
+    /// registered as a label for another key is not reliably dropped: its greeting record is not
+    /// bound to the connection, so the holder of that key can present a record the name signed
+    /// earlier.
     ///
     /// # Panics
     ///
@@ -427,9 +435,12 @@ mod tests {
     fn oracle(
         local: PublicKey,
         max_peers_per_set: usize,
-    ) -> (Oracle<PublicKey, ()>, mailbox::Receiver<Message<PublicKey>>) {
+    ) -> (
+        Oracle<PublicKey, ()>,
+        mailbox::Receiver<Message<PublicKey, ()>>,
+    ) {
         let (sender, receiver) =
-            mailbox::new::<Message<PublicKey>>(crate::utils::mocks::Metrics, NZUsize!(1));
+            mailbox::new::<Message<PublicKey, ()>>(crate::utils::mocks::Metrics, NZUsize!(1));
         (Oracle::new(sender, local, max_peers_per_set), receiver)
     }
 

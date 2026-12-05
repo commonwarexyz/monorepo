@@ -15,8 +15,8 @@ use tracing::debug;
 
 /// Router actor that manages peer connections and routing messages.
 ///
-/// A peer holds two connections while one replaces the other. The router sends on the newest
-/// and falls back to the older one if the newest is released first:
+/// A peer holds two connections while one replaces the other. The router sends on the one with
+/// the greater ID, the replacement, and falls back to the other if that one is released first:
 ///
 /// ```text
 ///   Ready(P, 1)      P: [1]       send on 1
@@ -28,7 +28,7 @@ pub struct Actor<E: Spawner + Metrics, P: Array> {
 
     control: mailbox::UnreliableReceiver<Message<P>>,
 
-    /// Connections ready for each peer with their identifiers, oldest first. Never empty.
+    /// Connections ready for each peer with their identifiers, lowest first. Never empty.
     connections: BTreeMap<P, Vec<(u64, Relay<EncodedData>)>>,
     open_subscriptions: Vec<ring::Sender<Vec<P>>>,
 }
@@ -115,7 +115,8 @@ impl<E: Spawner + Metrics, P: Array> Actor<E, P> {
                     debug!(?peer, id, "peer ready");
                     let relays = self.connections.entry(peer).or_default();
                     let first = relays.is_empty();
-                    relays.push((id, relay));
+                    let position = relays.partition_point(|(ready, _)| *ready < id);
+                    relays.insert(position, (id, relay));
                     let _ = channels.send(routing.clone());
                     if first {
                         self.notify_subscribers();
@@ -195,12 +196,13 @@ mod tests {
         });
     }
 
-    /// Checks that a peer with two ready connections is sent to over the newest, over the other
-    /// once either is released, and not at all once both are.
+    /// Checks that a peer with two ready connections, in either order, is sent to over the higher
+    /// ID, over the other once either is released, and not at all once both are.
     #[rstest]
-    #[case::older_released(0)]
-    #[case::newer_released(1)]
-    fn sends_on_newest_ready_connection(#[case] released: u64) {
+    fn sends_on_newest_ready_connection(
+        #[values([0, 1], [1, 0])] ready: [u64; 2],
+        #[values(0, 1)] released: u64,
+    ) {
         deterministic::Runner::default().start(|context| async move {
             // Start a router with two connections ready for one peer.
             let (router, mailbox) = Actor::<_, PublicKey>::new(
@@ -214,12 +216,14 @@ mod tests {
             let _handle = router.start(Channels::new(messenger.clone(), 1_024, NZUsize!(2)));
             let peer = PrivateKey::from_seed(1).public_key();
             let mut receivers = Vec::new();
-            for id in 0..2 {
+            for id in ready {
                 let (relay, receiver) =
                     Relay::new(context.child("relay").with_attribute("id", id), NZUsize!(8));
                 assert!(mailbox.ready(peer.clone(), id, relay).await.is_some());
-                receivers.push(receiver);
+                receivers.push((id, receiver));
             }
+            receivers.sort_by_key(|(id, _)| *id);
+            let mut receivers: Vec<_> = receivers.into_iter().map(|(_, r)| r).collect();
             let send = || {
                 let message = IoBuf::from(b"message").into();
                 messenger.content(Recipients::One(peer.clone()), 0, message, false)

@@ -75,7 +75,7 @@
 //! ```text
 //!   dialer                                   listener
 //!     | suite = latest set[listener]            |
-//!     |-- claimed identity ------------------->| suites = tracked sets[claimed identity]
+//!     |-- claimed name ----------------------->| suites = tracked sets[claimed name]
 //!     |<------- handshake under the suite ---->| finds the suite the dialer used
 //! ```
 //!
@@ -93,13 +93,20 @@
 //!   tracked sets      set 5: P -> A      set 6: P -> B
 //!   connected to P    under A
 //!   dial P            under B, or accept P under B
-//!   B connected       the listener closes A, and messages move to B
+//!   B connected       each end closes A, and messages move to B
 //!   set 5 evicted     nothing left to close
 //! ```
 //!
-//! A replacement that the listener refuses leaves the old connection open. A connection still
-//! under a suite that no tracked set registers is closed. Messages queued on a connection when it
-//! closes may be dropped.
+//! A replacement that the listener refuses before the handshake completes leaves the old
+//! connection open. If the listener drops it later, as when both peers dial at once, the dialer
+//! may already have closed the old connection, and the peers connect again after
+//! `peer_connection_cooldown`. A connection still under a suite that no tracked set registers is
+//! closed. Messages queued on a connection when it closes may be dropped.
+//!
+//! A connection under a suite preferred over the suite last reserved does not wait for
+//! `peer_connection_cooldown`, so a party that keeps reconnecting under an older suite cannot
+//! hold off the latest one. While the tracked sets stay the same, a peer accepted under `n`
+//! suites is reserved at most `n` times within one cooldown.
 //!
 //! Secondary peers remain visible in [`PeerSetUpdate`](crate::PeerSetUpdate)
 //! notifications, are accepted for inbound connections, and may receive
@@ -108,6 +115,51 @@
 //!
 //! Any inbound connection attempts from an IP address that is not in the union of all registered
 //! primary or secondary peers will be rejected.
+//!
+//! ## Suite Overlap
+//!
+//! A suite stays accepted for a peer while a tracked set registers it, whatever suites newer
+//! sets register, and no timer ends this overlap. With `tracked_peer_sets = n`, a set is
+//! evicted when the `n`-th set after it is tracked:
+//!
+//! ```text
+//!   n = 2      tracked sets              accepted from P while P has no connection
+//!   track 5    5: P -> A                 A
+//!   track 6    5: P -> A    6: P -> B    B, A
+//!   track 7    6: P -> B    7: P -> B    B
+//! ```
+//!
+//! During the overlap:
+//!
+//! - A peer without a connection is accepted under every suite a tracked set registers for it,
+//!   so its name is as strong as the weakest of those suites. Whoever can complete the
+//!   handshake of the old suite from an address the peer is accepted from can connect under the
+//!   name while the peer has no connection.
+//! - A party on the network path can keep two peers on the old suite by dropping the handshakes
+//!   of the new one, which can differ in size. Once the old suite is evicted, the peers stay
+//!   apart while it drops them.
+//! - A peer that is behind dials the old suite, which the peers ahead of it refuse once they
+//!   evict the old sets. They reach it only if it already accepts the suite they dial under. So
+//!   register the next suite before the change, in a set older than the one that carries the
+//!   current suite, and track enough sets to keep both. After a restart, register a set that
+//!   gives the peer the next suite again.
+//!
+//! A suite also carries what the two ends of a connection must run alike. With `SakeCups`
+//! that is the SAKE version, the KEM, and the CUPS version. Each end uses the suites it
+//! registers for the other:
+//!
+//! ```text
+//!   X dials Y      X runs the suite X registers for Y
+//!                  Y accepts under a suite Y registers for X
+//! ```
+//!
+//! A peer set that every node registers alike must therefore give all peers that connect to
+//! each other the same versions and KEM. To move one peer at a time, each node registers its
+//! own sets, with the new suite for the peers it runs that suite with. A mismatch fails the
+//! handshake, often with the error a wrong key gives. Two ends that differ only in CUPS version
+//! complete the handshake and then fail to open each other's records. The listener logs a failed
+//! handshake with the claimed name and the suites it offered, and the dialer with the suite it
+//! ran, both at debug level.
 //!
 //! ## Messages
 //!
