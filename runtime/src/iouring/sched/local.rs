@@ -19,14 +19,16 @@
 //! [runtime]: crate::iouring::runtime
 
 use super::{
+    pool::Pool,
+    queues::Ready,
+    sleep::{ServiceClock, Sleeper, Timers, WorkerTimers},
+};
+use crate::iouring::engine::{
     deferred::Deferred,
     driver::Driver,
     mailbox::{Mailbox, Message},
     park::Parker,
-    pool::Pool,
-    queues::Ready,
     request::Request,
-    sleep::{ServiceClock, Sleeper, Timers, WorkerTimers},
     waiter::{Observation, Observer, WaiterId},
 };
 use std::{

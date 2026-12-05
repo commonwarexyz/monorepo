@@ -12,7 +12,7 @@
 //! it is a leaf that imports nothing from `iouring`, like the slab and the
 //! wheel.
 //!
-//! [`Deferred::run`]: crate::iouring::deferred::Deferred::run
+//! [`Deferred::run`]: crate::iouring::engine::deferred::Deferred::run
 
 use std::{
     any::Any,
