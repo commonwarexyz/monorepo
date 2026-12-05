@@ -292,9 +292,10 @@ pub enum CommitmentFallback {
     /// Use this when the caller knows a round and commitment from consensus but not the
     /// proposal height, such as proposal construction, verification of a known child, or
     /// certification of a notarized candidate. The round might not be notarized yet, as with
-    /// an uncertified parent. Under transferable schemes, peers serve the request only once they
-    /// hold its notarization, so until then only local availability completes it. Under
-    /// non-transferable schemes, marshal requests `Key::Block(commitment)` bounded by `round`,
+    /// an uncertified parent. When `Scheme::TRANSFER.notarizations()` is `true`, peers serve the
+    /// request only once they hold its notarization, so until then only local availability
+    /// completes it. When `Scheme::TRANSFER.notarizations()` is `false`, marshal requests
+    /// `Key::Block(commitment)` bounded by `round`,
     /// which any peer holding the block serves whether or not it holds a notarization. An
     /// unresolved request remains eligible
     /// until the processed round floor covers its round. Do not infer height from the
