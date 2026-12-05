@@ -72,7 +72,7 @@ use crate::{Digest, PublicKey};
 use alloc::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
 use bytes::{BufMut, Bytes};
 use commonware_codec::{
-    Buf, Codec, EncodeSize, Error as CodecError, MaxEncodeSize, Read, ReadExt, Write,
+    Buf, Codec, CodecFixed, EncodeSize, Error as CodecError, MaxEncodeSize, Read, ReadExt, Write,
     types::lazy::Lazy, util::max_items_size,
 };
 use commonware_parallel::Strategy;
@@ -156,7 +156,7 @@ impl<S: Scheme> Read for Attestation<S> {
 
     fn read_cfg(reader: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         let signer = Participant::read(reader)?;
-        let signature = S::read_signature(reader)?;
+        let signature = S::Signature::read_lazy(reader)?;
 
         Ok(Self { signer, signature })
     }
@@ -392,6 +392,23 @@ pub trait Verifier: Clone + Debug + Send + Sync + 'static {
     }
 }
 
+/// A signature carried by an [`Attestation`], with its way of being read from the wire.
+///
+/// Every fixed-size signature implements this trait and defers decoding: its bytes are taken from
+/// the wire and decoded when first used, so verification can decode them in parallel. A
+/// variable-size signature implements the trait itself. Its length is only known by decoding it,
+/// so it typically decodes on receipt.
+pub trait AttestationSignature: Codec<Cfg = ()> + MaxEncodeSize {
+    /// Reads one encoded signature from `reader`, leaving trailing bytes unread.
+    fn read_lazy(reader: &mut impl Buf) -> Result<Lazy<Self>, CodecError>;
+}
+
+impl<T: CodecFixed<Cfg = ()>> AttestationSignature for T {
+    fn read_lazy(reader: &mut impl Buf) -> Result<Lazy<Self>, CodecError> {
+        Lazy::read_cfg(reader, &())
+    }
+}
+
 /// Cryptographic surface for multi-party certificate schemes.
 ///
 /// A `Scheme` extends [`Verifier`] with the signing surface: it produces attestations, validates
@@ -401,16 +418,7 @@ pub trait Scheme: Verifier {
     /// Signature emitted by individual participants.
     ///
     /// The encoding may be variable-size, bounded without a configuration.
-    type Signature: Clone + Debug + Eq + Hash + Send + Sync + Codec<Cfg = ()> + MaxEncodeSize;
-
-    /// Reads one encoded signature from `reader`, leaving trailing bytes unread.
-    ///
-    /// The default implementation decodes the signature on receipt, before verification.
-    /// Implementations may override it to defer decoding and validation until the signature
-    /// is used.
-    fn read_signature(reader: &mut impl Buf) -> Result<Lazy<Self::Signature>, CodecError> {
-        Self::Signature::read(reader).map(Lazy::new)
-    }
+    type Signature: Clone + Debug + Eq + Hash + Send + Sync + AttestationSignature;
 
     /// Returns the scheme's own [`Membership`] in [`Self::participants`], or `None` if it
     /// holds no participant identity.
@@ -1749,10 +1757,6 @@ mod tests {
     impl<S: Scheme> Scheme for Recording<S> {
         type Signature = S::Signature;
 
-        fn read_signature(reader: &mut impl Buf) -> Result<Lazy<Self::Signature>, CodecError> {
-            S::read_signature(reader)
-        }
-
         fn me(&self) -> Option<Membership> {
             self.inner.me()
         }
@@ -2278,6 +2282,12 @@ mod tests {
             fn read_cfg(reader: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
                 let bytes = Vec::<u8>::read_cfg(reader, &(RangeCfg::from(..=Self::MAX_LEN), ()))?;
                 Ok(Self(bytes))
+            }
+        }
+
+        impl AttestationSignature for VariableSignature {
+            fn read_lazy(reader: &mut impl Buf) -> Result<Lazy<Self>, CodecError> {
+                Self::read(reader).map(Lazy::new)
             }
         }
 

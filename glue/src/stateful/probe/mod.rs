@@ -184,7 +184,7 @@ mod test {
     use bytes::BufMut;
     use commonware_actor::Feedback;
     use commonware_codec::{
-        Buf, Encode, EncodeSize, Error as CodecError, Read, ReadExt as _, Write, types::lazy::Lazy,
+        Buf, Encode, EncodeSize, Error as CodecError, Read, ReadExt as _, Write,
     };
     use commonware_consensus::{
         Block as ConsensusBlock, CertifiableBlock, Heightable, Reporter,
@@ -451,10 +451,6 @@ mod test {
 
     impl certificate::Scheme for MaybeEnumerableScheme {
         type Signature = <Scheme as certificate::Scheme>::Signature;
-
-        fn read_signature(reader: &mut impl Buf) -> Result<Lazy<Self::Signature>, CodecError> {
-            <Scheme as certificate::Scheme>::read_signature(reader)
-        }
 
         fn me(&self) -> Option<certificate::Membership> {
             self.inner.me()

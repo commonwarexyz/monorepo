@@ -13,14 +13,14 @@ use crate::report::Report;
 use bytes::BufMut;
 use commonware_codec::{
     Buf, EncodeSize, Error, FixedSize, MaxEncodeSize, Read, ReadExt, ReadRangeExt, Write,
-    util::max_items_size,
+    types::lazy::Lazy, util::max_items_size,
 };
 use commonware_consensus::{simplex::types::Subject, types::Round};
 use commonware_cryptography::{
     Digest, PublicKey,
     certificate::{
-        AssemblyError, Attestation, Membership, Scheme as CertificateScheme, Signers, Verification,
-        Verifier, verify_then_assemble,
+        AssemblyError, Attestation, AttestationSignature, Membership, Scheme as CertificateScheme,
+        Signers, Verification, Verifier, verify_then_assemble,
     },
     ml_dsa::{self, MlDsa65},
 };
@@ -119,6 +119,13 @@ impl Read for Vote {
             report: Report::read(buf)?,
             signature: MlDsaSignature::read(buf)?,
         })
+    }
+}
+
+impl AttestationSignature for Vote {
+    // A vote's length is known only once its report is decoded, so it is decoded on receipt.
+    fn read_lazy(buf: &mut impl Buf) -> Result<Lazy<Self>, Error> {
+        Self::read(buf).map(Lazy::new)
     }
 }
 
