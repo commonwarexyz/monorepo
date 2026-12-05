@@ -8,7 +8,7 @@
 use core::fmt::Debug;
 
 /// Compile-time parameter specification for a MAYO instantiation over `GF(16)`.
-pub trait Params: Clone + Copy + Debug + Default + PartialEq + Eq + Send + Sync + 'static {
+pub trait Params: Copy + Debug + Default + Eq + Send + Sync + 'static {
     /// Human-readable parameter set name (e.g. `"MAYO_1"`).
     const NAME: &'static str;
     /// NIST security category (1, 3, or 5).
