@@ -203,7 +203,7 @@ impl Default for BuiltColumns {
     }
 }
 
-/// Maximum ancestors read beyond `parent` during [`Application::propose`] exclusion.
+/// Maximum ancestors read beyond `parent` during `Application::propose` exclusion.
 ///
 /// Sized to cover the default executor pending-ack window
 /// ([`crate::validator::DEFAULT_MAX_PENDING_ACKS`] = 8) plus the unpruned `walk_floor` block
