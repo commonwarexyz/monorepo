@@ -387,9 +387,11 @@ where
             frame.extend_from_slice(&total_chunks.to_le_bytes());
             frame.extend_from_slice(slice);
             self.bytes_sent += frame.len() * remote_pks.len();
-            let _ = self
-                .sender
-                .send(Recipients::Some(remote_pks.clone()), IoBuf::from(frame), true);
+            let _ = self.sender.send(
+                Recipients::Some(remote_pks.clone()),
+                IoBuf::from(frame),
+                true,
+            );
         }
         Ok(())
     }
@@ -732,9 +734,7 @@ where
                     let mut all_valid = true;
                     let mut all_seeds = Vec::with_capacity(m * 16);
                     let mut refs: Vec<&[u8]> = Vec::with_capacity(m);
-                    for ((&id, raw), commit) in
-                        active_ids.iter().zip(&received).zip(salt_commits)
-                    {
+                    for ((&id, raw), commit) in active_ids.iter().zip(&received).zip(salt_commits) {
                         if raw.len() != 16 + share_deg2f.len() {
                             all_valid = false;
                             break;
@@ -783,7 +783,10 @@ where
         let mut batch_salt_seed = [0u8; 16];
         for (pos, (&id, commit)) in active_ids.iter().zip(salt_commits).enumerate() {
             let seed_slice = &reply[1 + pos * 16..1 + (pos + 1) * 16];
-            let expected = hash32(SALT_COMMIT_DOMAIN, &[&(id as u32).to_le_bytes(), seed_slice]);
+            let expected = hash32(
+                SALT_COMMIT_DOMAIN,
+                &[&(id as u32).to_le_bytes(), seed_slice],
+            );
             if expected.as_slice() != commit.as_slice() {
                 // King broadcast a bad salt reveal -> King provably cheated!
                 return Err(RoundFault::Blamed(vec![king_id]));
@@ -904,8 +907,6 @@ where
     }
     Ok(out)
 }
-
-
 
 /// Generates `count` uniform independent `[0]_{2f}` zero-sharings of length `len` via
 /// PRG-seeded Shamir + Vandermonde extraction (`O(1)` per validator in `n`!).
@@ -1270,7 +1271,14 @@ where
     if my_idx >= n {
         return Err(P2pError::InvalidParticipant(my_idx));
     }
-    let mut chan = P2pTransport::new(session_id, participants, Some(my_idx), sender, receiver, blocker);
+    let mut chan = P2pTransport::new(
+        session_id,
+        participants,
+        Some(my_idx),
+        sender,
+        receiver,
+        blocker,
+    );
     let mut active_ids: Vec<usize> = (0..n).collect();
     let mut round_cursor: u32 = 1;
 
@@ -1302,16 +1310,9 @@ where
             let (p1, p2) = expand_p1_p2::<P>(&seed_pk);
 
             // 2. Pairwise symmetric 16-byte PRG seeds for zero-bandwidth future sharings.
-            let pair_seeds = p2p_setup_pair_seeds(
-                &mut chan,
-                round_cursor,
-                3,
-                n,
-                my_idx,
-                &active_ids,
-                context,
-            )
-            .await?;
+            let pair_seeds =
+                p2p_setup_pair_seeds(&mut chan, round_cursor, 3, n, my_idx, &active_ids, context)
+                    .await?;
             round_cursor += 1;
 
             // 3. Deal secret oil matrix O (V x O) at degree f via PRG-seeded Vandermonde!
@@ -1915,8 +1916,10 @@ where
                 .iter()
                 .position(|&id| id == my_idx)
                 .expect("my_id active");
-            let active_seeds: Vec<[u8; 16]> =
-                active_ids.iter().map(|&id| key_share.pair_seeds[id]).collect();
+            let active_seeds: Vec<[u8; 16]> = active_ids
+                .iter()
+                .map(|&id| key_share.pair_seeds[id])
+                .collect();
 
             let mut my_salt_seed = [0u8; 16];
             context.fill_bytes(&mut my_salt_seed);
@@ -2007,7 +2010,14 @@ where
             }
 
             let recv_r1 = chan
-                .p2p_exchange_timed(context, round_cursor, 20, &send_r1, &active_ids, ROUND_TIMEOUT)
+                .p2p_exchange_timed(
+                    context,
+                    round_cursor,
+                    20,
+                    &send_r1,
+                    &active_ids,
+                    ROUND_TIMEOUT,
+                )
                 .await?;
             round_cursor += 1;
 
@@ -2203,7 +2213,8 @@ where
             let mut s1_deg_f = vec![0u8; try_b * s1_slot_len];
             for (b, dbl) in dbl_lo.iter().enumerate().take(try_b) {
                 let off = b * s1_slot_len;
-                s1_deg_f[off..off + s1_slot_len].copy_from_slice(&s1_opened[off..off + s1_slot_len]);
+                s1_deg_f[off..off + s1_slot_len]
+                    .copy_from_slice(&s1_opened[off..off + s1_slot_len]);
                 xor_bytes_in_place(&mut s1_deg_f[off..off + s1_slot_len], &dbl[..s1_slot_len]);
             }
 
@@ -2271,7 +2282,8 @@ where
             let mut s2_deg_f = vec![0u8; try_b * s2_slot_len];
             for (b, dbl) in dbl_lo.iter().enumerate().take(try_b) {
                 let off = b * s2_slot_len;
-                s2_deg_f[off..off + s2_slot_len].copy_from_slice(&s2_opened[off..off + s2_slot_len]);
+                s2_deg_f[off..off + s2_slot_len]
+                    .copy_from_slice(&s2_opened[off..off + s2_slot_len]);
                 xor_bytes_in_place(
                     &mut s2_deg_f[off..off + s2_slot_len],
                     &dbl[s1_slot_len..s1_slot_len + s2_slot_len],
@@ -2541,7 +2553,8 @@ where
                             my_pads_flat.extend_from_slice(&expand_verifier_pad::<P>(s, w));
                         }
                     }
-                    let mut send_4bc = shamir_deal_gf256(context, &my_pads_flat, degree, &active_ids);
+                    let mut send_4bc =
+                        shamir_deal_gf256(context, &my_pads_flat, degree, &active_ids);
                     let c_salt_base = salt_ns ^ 4;
                     for cb in 0..num_c_batches {
                         let mut sec_c = [0u8; 16];
@@ -2630,7 +2643,8 @@ where
                     }
 
                     let slot_deliv_bytes = m_sig_len + active_len * bdoz_col_bytes;
-                    let mut send_r8 = vec![Vec::with_capacity(k_valid * slot_deliv_bytes); active_len];
+                    let mut send_r8 =
+                        vec![Vec::with_capacity(k_valid * slot_deliv_bytes); active_len];
                     for pos in 0..k_valid {
                         let mut c_mat = Vec::with_capacity(d_sign * m_sig_len);
                         for c_d in &c_blinds {
@@ -2654,7 +2668,9 @@ where
                         );
                         for (p_pos, &signer_id) in active_ids.iter().enumerate() {
                             let dst = &mut send_r8[p_pos];
-                            dst.extend_from_slice(&all_mj[p_pos * m_sig_len..(p_pos + 1) * m_sig_len]);
+                            dst.extend_from_slice(
+                                &all_mj[p_pos * m_sig_len..(p_pos + 1) * m_sig_len],
+                            );
                             let mac_row_base = p_pos * (P::M + 1);
                             for (v_pos, recv_v) in recv_4bc.iter().enumerate().take(active_len) {
                                 let pad_off = (pos * n + signer_id) * bdoz_col_bytes;
@@ -2831,7 +2847,10 @@ where
             cheaters.insert(id);
             continue;
         }
-        let expected = hash32(SALT_COMMIT_DOMAIN, &[&(id as u32).to_le_bytes(), &msg[..16]]);
+        let expected = hash32(
+            SALT_COMMIT_DOMAIN,
+            &[&(id as u32).to_le_bytes(), &msg[..16]],
+        );
         if expected.as_slice() != commit.as_slice() {
             cheaters.insert(id);
         }
@@ -3053,7 +3072,7 @@ where
     Sch: PresignedScheme<Slot = SimplexSlot, Presignature = ShamirPresignatureShare<P>>,
     S: Sender<PublicKey = Pk>,
     R: Receiver<PublicKey = Pk>,
-    B: Blocker<PublicKey = Pk> + Clone,
+    B: Blocker<PublicKey = Pk>,
 {
     context: ContextCell<E>,
     cfg: Config<Pk, P, Sch>,
@@ -3077,7 +3096,7 @@ where
     Sch: PresignedScheme<Slot = SimplexSlot, Presignature = ShamirPresignatureShare<P>>,
     S: Sender<PublicKey = Pk>,
     R: Receiver<PublicKey = Pk>,
-    B: Blocker<PublicKey = Pk> + Clone,
+    B: Blocker<PublicKey = Pk>,
 {
     /// Creates a new [`Actor`] operating over a single `(Sender, Receiver)` P2P channel
     /// (internally multiplexed across `cfg.num_workers` subchannels via [`Muxer`]) and
@@ -3234,10 +3253,8 @@ where
                         key_store: &Option<FileKeyStore<P>>,
                         epoch: Epoch,
                         ks: &DistributedKeyShare<P>| {
-            let fresh: Vec<SimplexSlot> = slots
-                .into_iter()
-                .filter(|s| scheduled.insert(*s))
-                .collect();
+            let fresh: Vec<SimplexSlot> =
+                slots.into_iter().filter(|s| scheduled.insert(*s)).collect();
             if fresh.is_empty() {
                 return;
             }
@@ -3359,8 +3376,6 @@ where
     }
 }
 
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3384,9 +3399,8 @@ mod tests {
     };
     use commonware_parallel::Sequential;
     use commonware_runtime::{Quota, Runner, Spawner, Supervisor, deterministic};
-    use commonware_utils::{NZU32, NZUsize, probability};
+    use commonware_utils::{NZU32, NZUsize, iter::NonEmpty, probability};
     use futures::future::join_all;
-    use commonware_utils::iter::NonEmpty;
 
     async fn setup_network(
         oracle: &mut Oracle<ed25519::PublicKey, deterministic::Context>,
@@ -3458,21 +3472,23 @@ mod tests {
                 let (tx, rx) = chans[i].remove(0);
                 let blocker = oracle.control(peers[i].clone());
                 let pset = participants.clone();
-                dkg_handles.push(context.child("dkg").with_attribute("peer", i).spawn(move |ctx| async move {
-                    run_p2p_dkg::<_, _, UovIII, _, _, _>(
-                        ctx,
-                        100,
-                        pset,
-                        i,
-                        FaultModel::N3f1,
-                        MacKeySize::Bits64,
-                        tx,
-                        rx,
-                        blocker,
-                    )
-                    .await
-                    .unwrap()
-                }));
+                dkg_handles.push(context.child("dkg").with_attribute("peer", i).spawn(
+                    move |ctx| async move {
+                        run_p2p_dkg::<_, _, UovIII, _, _, _>(
+                            ctx,
+                            100,
+                            pset,
+                            i,
+                            FaultModel::N3f1,
+                            MacKeySize::Bits64,
+                            tx,
+                            rx,
+                            blocker,
+                        )
+                        .await
+                        .unwrap()
+                    },
+                ));
             }
             let dkg_out: Vec<_> = join_all(dkg_handles)
                 .await
@@ -3493,21 +3509,23 @@ mod tests {
                 let blocker = oracle.control(peers[i].clone());
                 let pset = participants.clone();
                 let ks = dkg_out[i].0.clone();
-                pre_handles.push(context.child("pre").with_attribute("peer", i).spawn(move |ctx| async move {
-                    p2p_preprocess_batch::<_, _, UovIII, _, _, _>(
-                        ctx,
-                        200,
-                        pset,
-                        &ks,
-                        4,
-                        MacMode::PerVerifier(MacTagConfig::Compact64),
-                        tx,
-                        rx,
-                        blocker,
-                    )
-                    .await
-                    .unwrap()
-                }));
+                pre_handles.push(context.child("pre").with_attribute("peer", i).spawn(
+                    move |ctx| async move {
+                        p2p_preprocess_batch::<_, _, UovIII, _, _, _>(
+                            ctx,
+                            200,
+                            pset,
+                            &ks,
+                            4,
+                            MacMode::PerVerifier(MacTagConfig::Compact64),
+                            tx,
+                            rx,
+                            blocker,
+                        )
+                        .await
+                        .unwrap()
+                    },
+                ));
             }
             let pre_out: Vec<_> = join_all(pre_handles)
                 .await
@@ -3537,20 +3555,23 @@ mod tests {
                 })
                 .collect();
 
-            let verifier =
-                Scheme::<ed25519::PublicKey, UovIII>::certificate_verifier(b"uov-iii-p2p-test", &cpk)
-                    .unwrap();
+            let verifier = Scheme::<ed25519::PublicKey, UovIII>::certificate_verifier(
+                b"uov-iii-p2p-test",
+                &cpk,
+            )
+            .unwrap();
 
             for slot_idx in 0..4u64 {
                 let round = Round::new(Epoch::new(1), View::new(slot_idx + 1));
                 let slot = SimplexSlot::new(round, VoteKind::Nullify);
                 for i in 0..n {
-                    assert!(schemes[i].install_presignature(slot, pre_out[i].0[slot_idx as usize].clone()));
+                    assert!(
+                        schemes[i]
+                            .install_presignature(slot, pre_out[i].0[slot_idx as usize].clone())
+                    );
                 }
                 let subject = crate::simplex::types::Subject::<Sha256Digest>::Nullify { round };
-                let atts: Vec<_> = (0..3)
-                    .map(|i| schemes[i].sign(subject).unwrap())
-                    .collect();
+                let atts: Vec<_> = (0..3).map(|i| schemes[i].sign(subject).unwrap()).collect();
                 // Verify per-verifier MACs locally for every pair.
                 for i in 0..3 {
                     let row = schemes[i].tag_row(&slot).unwrap();
@@ -3601,21 +3622,23 @@ mod tests {
                 let (tx, rx) = chans[i].remove(0);
                 let blocker = oracle.control(peers[i].clone());
                 let pset = participants.clone();
-                dkg_handles.push(context.child("dkg").with_attribute("peer", i).spawn(move |ctx| async move {
-                    run_p2p_dkg::<_, _, UovIp, _, _, _>(
-                        ctx,
-                        500,
-                        pset,
-                        i,
-                        FaultModel::N3f1,
-                        MacKeySize::Bits64,
-                        tx,
-                        rx,
-                        blocker,
-                    )
-                    .await
-                    .unwrap()
-                }));
+                dkg_handles.push(context.child("dkg").with_attribute("peer", i).spawn(
+                    move |ctx| async move {
+                        run_p2p_dkg::<_, _, UovIp, _, _, _>(
+                            ctx,
+                            500,
+                            pset,
+                            i,
+                            FaultModel::N3f1,
+                            MacKeySize::Bits64,
+                            tx,
+                            rx,
+                            blocker,
+                        )
+                        .await
+                        .unwrap()
+                    },
+                ));
             }
             let dkg_out: Vec<_> = join_all(dkg_handles)
                 .await
@@ -3634,21 +3657,23 @@ mod tests {
                 let blocker = oracle.control(peers[i].clone());
                 let pset = participants.clone();
                 let ks = dkg_out[i].0.clone();
-                pre_handles.push(context.child("pre").with_attribute("peer", i).spawn(move |ctx| async move {
-                    p2p_preprocess_batch::<_, _, UovIp, _, _, _>(
-                        ctx,
-                        501,
-                        pset,
-                        &ks,
-                        batch_size,
-                        MacMode::OptimisticNoMac,
-                        tx,
-                        rx,
-                        blocker,
-                    )
-                    .await
-                    .unwrap()
-                }));
+                pre_handles.push(context.child("pre").with_attribute("peer", i).spawn(
+                    move |ctx| async move {
+                        p2p_preprocess_batch::<_, _, UovIp, _, _, _>(
+                            ctx,
+                            501,
+                            pset,
+                            &ks,
+                            batch_size,
+                            MacMode::OptimisticNoMac,
+                            tx,
+                            rx,
+                            blocker,
+                        )
+                        .await
+                        .unwrap()
+                    },
+                ));
             }
             let pre_out: Vec<_> = join_all(pre_handles)
                 .await
@@ -3668,11 +3693,19 @@ mod tests {
             let msg = b"simplex n=50 post-quantum block";
             for s_idx in 0..batch_size {
                 let partials: Vec<_> = (0..n)
-                    .map(|i| partial_sign_shamir_raw(&pre_out[i].0[s_idx], msg, MacTagConfig::Compact64))
+                    .map(|i| {
+                        partial_sign_shamir_raw(&pre_out[i].0[s_idx], msg, MacTagConfig::Compact64)
+                    })
                     .collect();
                 // Pick arbitrary non-contiguous 33-of-50 quorum (last 33 validators).
                 let quorum: Vec<(usize, &[u8], &[u8])> = (17..50)
-                    .map(|i| (i, partials[i].0.as_slice(), pre_out[i].0[s_idx].salt.as_slice()))
+                    .map(|i| {
+                        (
+                            i,
+                            partials[i].0.as_slice(),
+                            pre_out[i].0[s_idx].salt.as_slice(),
+                        )
+                    })
                     .collect();
                 assert_eq!(quorum.len(), t);
                 let sig = combine_shamir_partials::<UovIp>(n, t, &quorum).unwrap();
@@ -3709,21 +3742,23 @@ mod tests {
                 let (tx, rx) = chans[i].remove(0);
                 let blocker = oracle.control(peers[i].clone());
                 let pset = participants.clone();
-                dkg_handles.push(context.child("dkg").with_attribute("peer", i).spawn(move |ctx| async move {
-                    run_p2p_dkg::<_, _, UovIp, _, _, _>(
-                        ctx,
-                        700,
-                        pset,
-                        i,
-                        FaultModel::N3f1,
-                        MacKeySize::Bits64,
-                        tx,
-                        rx,
-                        blocker,
-                    )
-                    .await
-                    .unwrap()
-                }));
+                dkg_handles.push(context.child("dkg").with_attribute("peer", i).spawn(
+                    move |ctx| async move {
+                        run_p2p_dkg::<_, _, UovIp, _, _, _>(
+                            ctx,
+                            700,
+                            pset,
+                            i,
+                            FaultModel::N3f1,
+                            MacKeySize::Bits64,
+                            tx,
+                            rx,
+                            blocker,
+                        )
+                        .await
+                        .unwrap()
+                    },
+                ));
             }
             let dkg_out: Vec<_> = join_all(dkg_handles)
                 .await
@@ -3743,21 +3778,23 @@ mod tests {
                     corrupt_king_broadcast: i == 0,
                     ..Default::default()
                 };
-                k_handles.push(context.child("king_lie").with_attribute("peer", i).spawn(move |mut ctx| async move {
-                    p2p_preprocess_batch_inner::<_, _, UovIp, _, _, _>(
-                        &mut ctx,
-                        704,
-                        pset,
-                        &ks,
-                        2,
-                        MacMode::OptimisticNoMac,
-                        tx,
-                        rx,
-                        blocker,
-                        fault,
-                    )
-                    .await
-                }));
+                k_handles.push(context.child("king_lie").with_attribute("peer", i).spawn(
+                    move |mut ctx| async move {
+                        p2p_preprocess_batch_inner::<_, _, UovIp, _, _, _>(
+                            &mut ctx,
+                            704,
+                            pset,
+                            &ks,
+                            2,
+                            MacMode::OptimisticNoMac,
+                            tx,
+                            rx,
+                            blocker,
+                            fault,
+                        )
+                        .await
+                    },
+                ));
             }
             // Only await honest validators [1, 2, 3]; Byzantine King 0 is blocked and disconnected.
             let _byz0 = k_handles.remove(0);
@@ -3809,21 +3846,23 @@ mod tests {
                     corrupt_step1_share: i == 3,
                     ..Default::default()
                 };
-                s_handles.push(context.child("share_lie").with_attribute("peer", i).spawn(move |mut ctx| async move {
-                    p2p_preprocess_batch_inner::<_, _, UovIp, _, _, _>(
-                        &mut ctx,
-                        800,
-                        pset,
-                        &ks,
-                        2,
-                        MacMode::OptimisticNoMac,
-                        tx,
-                        rx,
-                        blocker,
-                        fault,
-                    )
-                    .await
-                }));
+                s_handles.push(context.child("share_lie").with_attribute("peer", i).spawn(
+                    move |mut ctx| async move {
+                        p2p_preprocess_batch_inner::<_, _, UovIp, _, _, _>(
+                            &mut ctx,
+                            800,
+                            pset,
+                            &ks,
+                            2,
+                            MacMode::OptimisticNoMac,
+                            tx,
+                            rx,
+                            blocker,
+                            fault,
+                        )
+                        .await
+                    },
+                ));
             }
             // Only await honest validators [0, 1, 2]; Byzantine peer 3 is blocked and disconnected.
             let _byz3 = s_handles.pop().unwrap();
@@ -3883,21 +3922,23 @@ mod tests {
                 let (tx, rx) = chans[i].remove(0);
                 let blocker = oracle.control(all_peers[i].clone());
                 let pset = old_set.clone();
-                dkg_handles.push(context.child("dkg0").with_attribute("peer", i).spawn(move |ctx| async move {
-                    run_p2p_dkg::<_, _, UovIp, _, _, _>(
-                        ctx,
-                        900,
-                        pset,
-                        i,
-                        FaultModel::N3f1,
-                        MacKeySize::Bits64,
-                        tx,
-                        rx,
-                        blocker,
-                    )
-                    .await
-                    .unwrap()
-                }));
+                dkg_handles.push(context.child("dkg0").with_attribute("peer", i).spawn(
+                    move |ctx| async move {
+                        run_p2p_dkg::<_, _, UovIp, _, _, _>(
+                            ctx,
+                            900,
+                            pset,
+                            i,
+                            FaultModel::N3f1,
+                            MacKeySize::Bits64,
+                            tx,
+                            rx,
+                            blocker,
+                        )
+                        .await
+                        .unwrap()
+                    },
+                ));
             }
             let dkg0: Vec<_> = join_all(dkg_handles)
                 .await
@@ -3924,27 +3965,29 @@ mod tests {
                     corrupt_reshare_dealer: g == 0,
                     ..Default::default()
                 };
-                reshare_handles.push(context.child("reshare").with_attribute("peer", g).spawn(move |mut ctx| async move {
-                    run_p2p_reshare_inner::<_, _, UovIp, _, _, _>(
-                        &mut ctx,
-                        901,
-                        aset,
-                        &o_idx,
-                        &n_idx,
-                        g,
-                        old_sk.as_ref(),
-                        &cpk_c,
-                        FaultModel::N3f1,
-                        FaultModel::N3f1,
-                        MacKeySize::Bits64,
-                        tx,
-                        rx,
-                        blocker,
-                        fault,
-                    )
-                    .await
-                    .unwrap()
-                }));
+                reshare_handles.push(context.child("reshare").with_attribute("peer", g).spawn(
+                    move |mut ctx| async move {
+                        run_p2p_reshare_inner::<_, _, UovIp, _, _, _>(
+                            &mut ctx,
+                            901,
+                            aset,
+                            &o_idx,
+                            &n_idx,
+                            g,
+                            old_sk.as_ref(),
+                            &cpk_c,
+                            FaultModel::N3f1,
+                            FaultModel::N3f1,
+                            MacKeySize::Bits64,
+                            tx,
+                            rx,
+                            blocker,
+                            fault,
+                        )
+                        .await
+                        .unwrap()
+                    },
+                ));
             }
             let res_out: Vec<_> = join_all(reshare_handles)
                 .await
@@ -3972,21 +4015,23 @@ mod tests {
                 let blocker = oracle.control(all_peers[g].clone());
                 let nset = new_set.clone();
                 let ks = new_keys[local_i].clone();
-                pre_handles.push(context.child("pre1").with_attribute("peer", local_i).spawn(move |ctx| async move {
-                    p2p_preprocess_batch::<_, _, UovIp, _, _, _>(
-                        ctx,
-                        902,
-                        nset,
-                        &ks,
-                        2,
-                        MacMode::PerVerifier(MacTagConfig::Compact64),
-                        tx,
-                        rx,
-                        blocker,
-                    )
-                    .await
-                    .unwrap()
-                }));
+                pre_handles.push(context.child("pre1").with_attribute("peer", local_i).spawn(
+                    move |ctx| async move {
+                        p2p_preprocess_batch::<_, _, UovIp, _, _, _>(
+                            ctx,
+                            902,
+                            nset,
+                            &ks,
+                            2,
+                            MacMode::PerVerifier(MacTagConfig::Compact64),
+                            tx,
+                            rx,
+                            blocker,
+                        )
+                        .await
+                        .unwrap()
+                    },
+                ));
             }
             let pre1: Vec<_> = join_all(pre_handles)
                 .await
@@ -4044,22 +4089,24 @@ mod tests {
                 let (tx, rx) = chans[i].remove(0);
                 let blocker = oracle.control(peers[i].clone());
                 let pset = participants.clone();
-                dkg_handles.push(context.child("dkg").with_attribute("peer", i).spawn(move |ctx| async move {
-                    run_p2p_dkg::<_, _, UovIp, _, _, _>(
-                        ctx,
-                        1000,
-                        pset,
-                        i,
-                        FaultModel::N3f1,
-                        MacKeySize::Bits64,
-                        tx,
-                        rx,
-                        blocker,
-                    )
-                    .await
-                    .unwrap()
-                    .0
-                }));
+                dkg_handles.push(context.child("dkg").with_attribute("peer", i).spawn(
+                    move |ctx| async move {
+                        run_p2p_dkg::<_, _, UovIp, _, _, _>(
+                            ctx,
+                            1000,
+                            pset,
+                            i,
+                            FaultModel::N3f1,
+                            MacKeySize::Bits64,
+                            tx,
+                            rx,
+                            blocker,
+                        )
+                        .await
+                        .unwrap()
+                        .0
+                    },
+                ));
             }
             let keys: Vec<_> = join_all(dkg_handles)
                 .await
@@ -4068,10 +4115,8 @@ mod tests {
                 .collect();
             let cpk = keys[0].cpk.clone();
 
-            let tmp_dir = std::env::temp_dir().join(format!(
-                "vinaigrette_actor_keystore_{}",
-                std::process::id()
-            ));
+            let tmp_dir = std::env::temp_dir()
+                .join(format!("vinaigrette_actor_keystore_{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&tmp_dir);
 
             let schemes: Vec<_> = (0..n)
@@ -4179,22 +4224,24 @@ mod tests {
                 let (tx, rx) = chans[i].remove(0);
                 let blocker = oracle.control(peers[i].clone());
                 let pset = participants.clone();
-                dkg_handles.push(context.child("dkg").with_attribute("peer", i).spawn(move |ctx| async move {
-                    run_p2p_dkg::<_, _, UovIp, _, _, _>(
-                        ctx,
-                        1100,
-                        pset,
-                        i,
-                        FaultModel::N3f1,
-                        MacKeySize::Bits64,
-                        tx,
-                        rx,
-                        blocker,
-                    )
-                    .await
-                    .unwrap()
-                    .0
-                }));
+                dkg_handles.push(context.child("dkg").with_attribute("peer", i).spawn(
+                    move |ctx| async move {
+                        run_p2p_dkg::<_, _, UovIp, _, _, _>(
+                            ctx,
+                            1100,
+                            pset,
+                            i,
+                            FaultModel::N3f1,
+                            MacKeySize::Bits64,
+                            tx,
+                            rx,
+                            blocker,
+                        )
+                        .await
+                        .unwrap()
+                        .0
+                    },
+                ));
             }
             let keys: Vec<_> = join_all(dkg_handles)
                 .await
@@ -4214,21 +4261,23 @@ mod tests {
                     corrupt_step2_share: i == 6,
                     ..Default::default()
                 };
-                s2_handles.push(context.child("step2_lie").with_attribute("peer", i).spawn(move |mut ctx| async move {
-                    p2p_preprocess_batch_inner::<_, _, UovIp, _, _, _>(
-                        &mut ctx,
-                        1120,
-                        pset,
-                        &ks,
-                        2,
-                        MacMode::OptimisticNoMac,
-                        tx,
-                        rx,
-                        blocker,
-                        fault,
-                    )
-                    .await
-                }));
+                s2_handles.push(context.child("step2_lie").with_attribute("peer", i).spawn(
+                    move |mut ctx| async move {
+                        p2p_preprocess_batch_inner::<_, _, UovIp, _, _, _>(
+                            &mut ctx,
+                            1120,
+                            pset,
+                            &ks,
+                            2,
+                            MacMode::OptimisticNoMac,
+                            tx,
+                            rx,
+                            blocker,
+                            fault,
+                        )
+                        .await
+                    },
+                ));
             }
             let byz6 = s2_handles.pop().unwrap();
             let s2_res: Vec<_> = join_all(s2_handles).await;
@@ -4242,9 +4291,18 @@ mod tests {
             let msg = b"recovered after step2 cheater";
             let parts: Vec<_> = shares_a[..t]
                 .iter()
-                .map(|(i, sh)| (*i, partial_sign_shamir_raw(&sh[0], msg, MacTagConfig::Compact64).0, sh[0].salt.clone()))
+                .map(|(i, sh)| {
+                    (
+                        *i,
+                        partial_sign_shamir_raw(&sh[0], msg, MacTagConfig::Compact64).0,
+                        sh[0].salt.clone(),
+                    )
+                })
                 .collect();
-            let q: Vec<(usize, &[u8], &[u8])> = parts.iter().map(|(i, s, salt)| (*i, s.as_slice(), salt.as_slice())).collect();
+            let q: Vec<(usize, &[u8], &[u8])> = parts
+                .iter()
+                .map(|(i, s, salt)| (*i, s.as_slice(), salt.as_slice()))
+                .collect();
             let sig = combine_shamir_partials::<UovIp>(n, t, &q).unwrap();
             assert!(epk.verify_raw(msg, &sig));
 
@@ -4270,21 +4328,23 @@ mod tests {
                     corrupt_step3_share: i == 5,
                     ..Default::default()
                 };
-                s3_handles.push(context.child("step3_lie").with_attribute("peer", i).spawn(move |mut ctx| async move {
-                    p2p_preprocess_batch_inner::<_, _, UovIp, _, _, _>(
-                        &mut ctx,
-                        1120,
-                        pset,
-                        &ks,
-                        2,
-                        MacMode::OptimisticNoMac,
-                        tx,
-                        rx,
-                        blocker,
-                        fault,
-                    )
-                    .await
-                }));
+                s3_handles.push(context.child("step3_lie").with_attribute("peer", i).spawn(
+                    move |mut ctx| async move {
+                        p2p_preprocess_batch_inner::<_, _, UovIp, _, _, _>(
+                            &mut ctx,
+                            1120,
+                            pset,
+                            &ks,
+                            2,
+                            MacMode::OptimisticNoMac,
+                            tx,
+                            rx,
+                            blocker,
+                            fault,
+                        )
+                        .await
+                    },
+                ));
             }
             let byz5 = s3_handles.remove(5);
             let s3_res: Vec<_> = join_all(s3_handles).await;
@@ -4299,9 +4359,18 @@ mod tests {
             let msg3 = b"recovered after step3 cheater";
             let parts3: Vec<_> = shares_b[..t]
                 .iter()
-                .map(|(i, sh)| (*i, partial_sign_shamir_raw(&sh[0], msg3, MacTagConfig::Compact64).0, sh[0].salt.clone()))
+                .map(|(i, sh)| {
+                    (
+                        *i,
+                        partial_sign_shamir_raw(&sh[0], msg3, MacTagConfig::Compact64).0,
+                        sh[0].salt.clone(),
+                    )
+                })
                 .collect();
-            let q3: Vec<(usize, &[u8], &[u8])> = parts3.iter().map(|(i, s, salt)| (*i, s.as_slice(), salt.as_slice())).collect();
+            let q3: Vec<(usize, &[u8], &[u8])> = parts3
+                .iter()
+                .map(|(i, s, salt)| (*i, s.as_slice(), salt.as_slice()))
+                .collect();
             let sig3 = combine_shamir_partials::<UovIp>(n, t, &q3).unwrap();
             assert!(epk.verify_raw(msg3, &sig3));
         });
@@ -4477,22 +4546,24 @@ mod tests {
                 let (tx, rx) = chans[i].remove(0);
                 let blocker = oracle.control(peers[i].clone());
                 let pset = participants.clone();
-                dkg_handles.push(context.child("dkg_off").with_attribute("peer", i).spawn(move |ctx| async move {
-                    run_p2p_dkg::<_, _, UovIp, _, _, _>(
-                        ctx,
-                        1300,
-                        pset,
-                        i,
-                        FaultModel::N3f1,
-                        MacKeySize::Bits64,
-                        tx,
-                        rx,
-                        blocker,
-                    )
-                    .await
-                    .unwrap()
-                    .0
-                }));
+                dkg_handles.push(context.child("dkg_off").with_attribute("peer", i).spawn(
+                    move |ctx| async move {
+                        run_p2p_dkg::<_, _, UovIp, _, _, _>(
+                            ctx,
+                            1300,
+                            pset,
+                            i,
+                            FaultModel::N3f1,
+                            MacKeySize::Bits64,
+                            tx,
+                            rx,
+                            blocker,
+                        )
+                        .await
+                        .unwrap()
+                        .0
+                    },
+                ));
             }
             let keys: Vec<_> = join_all(dkg_handles)
                 .await
@@ -4508,21 +4579,23 @@ mod tests {
                 let blocker = oracle.control(peers[i].clone());
                 let pset = participants.clone();
                 let ks = keys[i].clone();
-                b1_handles.push(context.child("b1").with_attribute("peer", i).spawn(move |ctx| async move {
-                    p2p_preprocess_batch::<_, _, UovIp, _, _, _>(
-                        ctx,
-                        1301,
-                        pset,
-                        &ks,
-                        2,
-                        MacMode::OptimisticNoMac,
-                        tx,
-                        rx,
-                        blocker,
-                    )
-                    .await
-                    .unwrap()
-                }));
+                b1_handles.push(context.child("b1").with_attribute("peer", i).spawn(
+                    move |ctx| async move {
+                        p2p_preprocess_batch::<_, _, UovIp, _, _, _>(
+                            ctx,
+                            1301,
+                            pset,
+                            &ks,
+                            2,
+                            MacMode::OptimisticNoMac,
+                            tx,
+                            rx,
+                            blocker,
+                        )
+                        .await
+                        .unwrap()
+                    },
+                ));
             }
             let b1: Vec<_> = join_all(b1_handles)
                 .await
@@ -4535,9 +4608,18 @@ mod tests {
             }
             let msg = b"completed while peer 3 rebooted";
             let parts: Vec<_> = (0..3)
-                .map(|i| (i, partial_sign_shamir_raw(&b1[i].0[0], msg, MacTagConfig::Compact64).0, b1[i].0[0].salt.clone()))
+                .map(|i| {
+                    (
+                        i,
+                        partial_sign_shamir_raw(&b1[i].0[0], msg, MacTagConfig::Compact64).0,
+                        b1[i].0[0].salt.clone(),
+                    )
+                })
                 .collect();
-            let q: Vec<(usize, &[u8], &[u8])> = parts.iter().map(|(i, s, salt)| (*i, s.as_slice(), salt.as_slice())).collect();
+            let q: Vec<(usize, &[u8], &[u8])> = parts
+                .iter()
+                .map(|(i, s, salt)| (*i, s.as_slice(), salt.as_slice()))
+                .collect();
             let sig = combine_shamir_partials::<UovIp>(n, 3, &q).unwrap();
             assert!(epk.verify_raw(msg, &sig));
 
@@ -4548,21 +4630,23 @@ mod tests {
                 let blocker = oracle.control(peers[i].clone());
                 let pset = participants.clone();
                 let ks = keys[i].clone();
-                b2_handles.push(context.child("b2").with_attribute("peer", i).spawn(move |ctx| async move {
-                    p2p_preprocess_batch::<_, _, UovIp, _, _, _>(
-                        ctx,
-                        1302,
-                        pset,
-                        &ks,
-                        2,
-                        MacMode::PerVerifier(MacTagConfig::Compact64),
-                        tx,
-                        rx,
-                        blocker,
-                    )
-                    .await
-                    .unwrap()
-                }));
+                b2_handles.push(context.child("b2").with_attribute("peer", i).spawn(
+                    move |ctx| async move {
+                        p2p_preprocess_batch::<_, _, UovIp, _, _, _>(
+                            ctx,
+                            1302,
+                            pset,
+                            &ks,
+                            2,
+                            MacMode::PerVerifier(MacTagConfig::Compact64),
+                            tx,
+                            rx,
+                            blocker,
+                        )
+                        .await
+                        .unwrap()
+                    },
+                ));
             }
             let b2: Vec<_> = join_all(b2_handles)
                 .await
@@ -4575,9 +4659,18 @@ mod tests {
             let msg2 = b"peer 3 rejoined cleanly";
             let parts2: Vec<_> = [0usize, 2, 3]
                 .iter()
-                .map(|&i| (i, partial_sign_shamir_raw(&b2[i].0[0], msg2, MacTagConfig::Compact64).0, b2[i].0[0].salt.clone()))
+                .map(|&i| {
+                    (
+                        i,
+                        partial_sign_shamir_raw(&b2[i].0[0], msg2, MacTagConfig::Compact64).0,
+                        b2[i].0[0].salt.clone(),
+                    )
+                })
                 .collect();
-            let q2: Vec<(usize, &[u8], &[u8])> = parts2.iter().map(|(i, s, salt)| (*i, s.as_slice(), salt.as_slice())).collect();
+            let q2: Vec<(usize, &[u8], &[u8])> = parts2
+                .iter()
+                .map(|(i, s, salt)| (*i, s.as_slice(), salt.as_slice()))
+                .collect();
             let sig2 = combine_shamir_partials::<UovIp>(n, 3, &q2).unwrap();
             assert!(epk.verify_raw(msg2, &sig2));
         });

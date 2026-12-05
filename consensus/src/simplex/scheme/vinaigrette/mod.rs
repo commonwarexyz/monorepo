@@ -251,12 +251,12 @@ mod runtime_support {
     use commonware_p2p::{CheckedSender, LimitedSender, Message, Receiver, Recipients, Sender};
     #[cfg(any(test, feature = "mocks"))]
     use commonware_parallel::Strategy;
-    use commonware_runtime::{IoBuf, IoBufs};
     #[cfg(any(test, feature = "mocks"))]
     use commonware_runtime::{
         Clock, ContextCell, Handle, Metrics, Spawner, spawn_cell,
         telemetry::metrics::{Counter, Gauge, MetricsExt as _},
     };
+    use commonware_runtime::{IoBuf, IoBufs};
     #[cfg(any(test, feature = "mocks"))]
     use commonware_utils::channel::mpsc;
     use commonware_utils::{ordered::Quorum, sync::Mutex};
@@ -862,14 +862,14 @@ mod runtime_support {
 #[cfg(not(target_arch = "wasm32"))]
 pub mod p2p;
 
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "mocks")))]
+pub use runtime_support::{
+    CommitteePresignatureSource, PresignatureSource, Presigner, PresignerConfig, PresignerMailbox,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use runtime_support::{
     MacCheckedSender, MacVoteReceiver, MacVoteSender, PresignerHandle, PresigningReporter,
     wrap_vote_network,
-};
-#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "mocks")))]
-pub use runtime_support::{
-    CommitteePresignatureSource, PresignatureSource, Presigner, PresignerConfig, PresignerMailbox,
 };
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -1052,8 +1052,7 @@ mod tests {
 
             // Start asynchronous lookahead Presigner with initial prime.
             let source = Arc::new(CommitteePresignatureSource::<P>::new(
-                vf.session,
-                [0x42; 32],
+                vf.session, [0x42; 32],
             ));
             let (mut presigner, presigner_mailbox) = Presigner::new(
                 context.child("presigner"),
