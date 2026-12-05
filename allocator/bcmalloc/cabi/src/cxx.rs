@@ -16,6 +16,11 @@
 //! `nothrow` form that cannot allocate hands over to the runtime's `nothrow` form the same way,
 //! which runs the handler and returns null.
 //!
+//! `RTLD_NEXT` only searches the objects that are loaded for the whole program. A C++ runtime
+//! that came in with a library loaded with `RTLD_LOCAL` is not found. A throwing `new` that
+//! cannot allocate then ends the process, and a `nothrow` `new` returns null without running the
+//! handler.
+//!
 //! The sizes that the sized forms of `delete` pass are not needed: a free reads the block's size
 //! class from the chunk map anyway.
 //!
@@ -64,7 +69,8 @@ const RUNTIME_NAMES: [&CStr; 8] = [
 ];
 
 /// The C++ runtime's definition of the form of `new` at `form` in [`RUNTIME_NAMES`]: the next
-/// one after this library's, or null if there is none.
+/// one after this library's among the objects loaded for the whole program, or null if there is
+/// none there.
 fn runtime_new(form: usize) -> *mut c_void {
     // SAFETY: the name is a valid C string, and RTLD_NEXT searches the objects after this one.
     unsafe { libc::dlsym(libc::RTLD_NEXT, RUNTIME_NAMES[form].as_ptr()) }
@@ -85,8 +91,8 @@ extern "C" fn new_aligned_block(size: usize, align: usize) -> *mut c_void {
 }
 
 /// Returns the C++ runtime's definition of the throwing form of `new` at `form`, for its caller
-/// to jump to with the original arguments, or aborts if there is none. Called from the assembly of
-/// the throwing forms once the allocator has failed.
+/// to jump to with the original arguments, or aborts if [`runtime_new`] finds none. Called from
+/// the assembly of the throwing forms once the allocator has failed.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 extern "C" fn runtime_throwing_new(form: usize) -> *mut c_void {
     let runtime = runtime_new(form);
@@ -256,7 +262,8 @@ macro_rules! throwing_new_aligned {
 static NOTHROW: u8 = 0;
 
 /// Hands a `nothrow` form of `new` that could not allocate over to the runtime's, which runs the
-/// new-handler as the standard asks, and returns its result, or null if there is no runtime.
+/// new-handler as the standard asks, and returns its result, or null if [`runtime_new`] finds
+/// no runtime.
 #[cold]
 #[inline(never)]
 fn runtime_nothrow_new(form: usize, size: usize) -> *mut c_void {
