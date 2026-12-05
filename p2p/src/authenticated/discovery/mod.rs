@@ -24,11 +24,12 @@
 //! registers it with the peer set, so two peers agree on how to connect without negotiating. A
 //! peer set keeps the suite it registers for a peer until the set is evicted. A peer is dialed
 //! under the suite of the latest set that names it and accepted under the suite of any tracked
-//! set, so two peers that register a new suite at different times stay connected. Peer sets
-//! registered through [`Manager::track`](crate::Manager::track) carry the suite that follows from
-//! each peer's name ([`Named`]), and so does a bootstrapper that no tracked set names. With
-//! [`SakeCups`](commonware_stream::SakeCups) that suite says the peer holds the key it is named
-//! by.
+//! set, so two peers that register a new suite at different times stay connected.
+//!
+//! Peer sets registered through [`Manager::track`](crate::Manager::track) carry the suite that
+//! follows from each peer's name ([`Named`]), and so does a bootstrapper that no tracked set
+//! names. With [`SakeCups`](commonware_stream::SakeCups) that suite says the peer holds the key
+//! it is named by.
 //!
 //! Two peers connected under an older suite move to the latest once both register it. They
 //! connect again under the latest suite while the old connection carries traffic, and the old
@@ -294,11 +295,14 @@ pub use actors::tracker::Oracle;
 pub use config::{Bootstrapper, Config};
 pub use network::Network;
 
-/// Authenticates connections under an identity that can also sign.
-pub trait Handshake: commonware_stream::Handshake<PublicKey: PublicKey> {
-    /// Signs a namespaced message with the identity returned by
-    /// [`public_key`](commonware_stream::Handshake::public_key).
-    fn sign(&self, namespace: &[u8], message: &[u8]) -> <Self::PublicKey as Verifier>::Signature;
+/// A handshake whose local name is a public key it can sign under.
+///
+/// A connection is authenticated under the key of the peer's suite. Discovery gossip is signed
+/// and verified under the name.
+pub trait Handshake: commonware_stream::Handshake<Name: PublicKey> {
+    /// Signs a namespaced message under the key returned by
+    /// [`name`](commonware_stream::Handshake::name).
+    fn sign(&self, namespace: &[u8], message: &[u8]) -> <Self::Name as Verifier>::Signature;
 }
 
 /// Gossip is verified under a peer's name, so the name must be the signer's public key.
@@ -309,18 +313,18 @@ impl<S: Signer, K: Kem> Handshake for Sake<S, K> {
     }
 }
 
-/// Authenticates connections and signs discovery gossip under the same local identity.
-pub trait Upgrader: commonware_stream::Upgrader<PublicKey: PublicKey> {
-    /// Signs a namespaced message with the identity returned by
-    /// [`public_key`](commonware_stream::Upgrader::public_key).
-    fn sign(&self, namespace: &[u8], message: &[u8]) -> <Self::PublicKey as Verifier>::Signature;
+/// An upgrader whose local name is a public key it can sign discovery gossip under.
+pub trait Upgrader: commonware_stream::Upgrader<Name: PublicKey> {
+    /// Signs a namespaced message under the key returned by
+    /// [`name`](commonware_stream::Upgrader::name).
+    fn sign(&self, namespace: &[u8], message: &[u8]) -> <Self::Name as Verifier>::Signature;
 }
 
 impl<H: Handshake, C: Cipher> Upgrader for Cups<H, C>
 where
     H::Suite: Send,
 {
-    fn sign(&self, namespace: &[u8], message: &[u8]) -> <H::PublicKey as Verifier>::Signature {
+    fn sign(&self, namespace: &[u8], message: &[u8]) -> <H::Name as Verifier>::Signature {
         self.handshake.sign(namespace, message)
     }
 }
