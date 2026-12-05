@@ -1728,9 +1728,9 @@ impl Worker {
                     match runnable.poll(owner) {
                         AfterPoll::Done => {}
 
-                        // Queue a self-wake at the tail of the run queue, behind
-                        // the runnables already queued there. Overflow or stealing
-                        // can still move it elsewhere.
+                        // Offer the runnable woken during its poll at the
+                        // tail of this worker's run queue. A full queue or a
+                        // thief's claim can send it to the global queue.
                         AfterPoll::Requeue(runnable) => {
                             pool.enqueue(self.local.borrow_mut().ready_mut(), runnable);
                         }

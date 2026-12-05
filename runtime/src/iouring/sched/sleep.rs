@@ -122,9 +122,10 @@
 //! reads the advanced epoch and takes the lock. The wake itself, not the
 //! epoch's atomic ordering, orders that poll after the advance.
 //!
-//! A task's wake is a releasing exchange on its state, and each of its polls
-//! begins with an acquiring one (see [`super::task`]), so the poll observes
-//! everything that the waking thread wrote before the wake.
+//! An ending wakes a task by value, which is a releasing exchange on the
+//! task's state, and each of the task's polls begins with an acquiring one
+//! (see [`super::task`]), so the poll observes everything that the waking
+//! thread wrote before the wake.
 //!
 //! A root has no such state. One thread polls it, and its waker matches only
 //! on that thread, while the worker there drives it. An ending on that thread
