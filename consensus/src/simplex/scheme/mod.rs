@@ -139,6 +139,8 @@ impl<D: Digest, S> CertificateVerifier<D> for S where
 pub enum Transfer {
     /// Finalization and notarization certificates both verify for third parties.
     All,
+    /// Finalization certificates verify for third parties and notarizations do not.
+    Finalizations,
     /// Neither finalization nor notarization certificates verify for third parties.
     Nothing,
 }
@@ -148,7 +150,7 @@ impl Transfer {
     /// Returns whether finalization certificates verify cryptographically for third parties.
     pub const fn finalizations(self) -> bool {
         match self {
-            Self::All => true,
+            Self::All | Self::Finalizations => true,
             Self::Nothing => false,
         }
     }
@@ -157,7 +159,7 @@ impl Transfer {
     pub const fn notarizations(self) -> bool {
         match self {
             Self::All => true,
-            Self::Nothing => false,
+            Self::Finalizations | Self::Nothing => false,
         }
     }
 }
@@ -278,7 +280,7 @@ mod tests {
         simplex::{
             mocks::{scheme as mock_scheme, wrapped},
             types::{Proposal, Subject},
-            unsigned,
+            unsigned::{self, scheme::Finalizer as _},
         },
         types::{Epoch, Round, View},
     };
@@ -417,6 +419,92 @@ mod tests {
         assert_transfer_matches_verify_certificate(&wrapped_unsigned, &verifier_unsigned);
     }
 
+    /// Asserts that `S::TRANSFER` matches `verify_certificate` for a signed-finalize scheme
+    /// on both a real notarization receipt and a real cryptographic finalization certificate.
+    fn assert_transfer_matches_verify_certificate_signed_finalize<I>(
+        schemes: &[unsigned::Scheme<I::PublicKey, unsigned::scheme::Signed<I>>],
+        verifier: &unsigned::Scheme<I::PublicKey, unsigned::scheme::Signed<I>>,
+    ) where
+        I: CertificateScheme
+            + for<'a> Verifier<
+                Subject<'a, Sha256Digest> = unsigned::scheme::FinalizeSubject<'a>,
+                Faults = N3f1,
+            >,
+        I::Certificate: 'static,
+    {
+        let mut rng = test_rng();
+        let parent_id = unsigned::Id::new(Sha256Digest::from([4u8; 32]));
+        let proposal = Proposal::new(
+            Round::new(Epoch::new(1), View::new(2)),
+            View::new(1),
+            Sha256Digest::from([9u8; 32]),
+        );
+        let candidate = unsigned::Candidate::new(
+            proposal.round,
+            proposal.parent,
+            parent_id,
+            proposal.payload,
+        );
+        let id = candidate.id();
+
+        let notarize_atts: Vec<_> = schemes
+            .iter()
+            .map(|scheme| {
+                scheme
+                    .sign::<Sha256Digest>(Subject::Notarize {
+                        proposal: &proposal,
+                    })
+                    .expect("participant signs subject")
+            })
+            .collect();
+        let notarization_cert = verifier
+            .assemble(non_empty![@notarize_atts], &Sequential)
+            .expect("notarization receipt assembles");
+        assert_eq!(
+            verifier.verify_certificate::<_, Sha256Digest>(
+                &mut rng,
+                Subject::Notarize {
+                    proposal: &proposal,
+                },
+                &notarization_cert,
+                &Sequential,
+            ),
+            <unsigned::Scheme<I::PublicKey, unsigned::scheme::Signed<I>> as Scheme<Sha256Digest>>::TRANSFER
+                .notarizations(),
+            "notarization verify_certificate must agree with Scheme::TRANSFER",
+        );
+
+        let finalize_votes: Vec<_> = schemes
+            .iter()
+            .enumerate()
+            .map(|(i, scheme)| {
+                let sig = scheme
+                    .finalizer()
+                    .sign(&id)
+                    .expect("participant signs finalize id");
+                (commonware_utils::Participant::from_usize(i), sig)
+            })
+            .collect();
+        let inner_cert = verifier
+            .finalizer()
+            .assemble(finalize_votes.into_iter())
+            .expect("finalization certificate assembles");
+        let finalization_cert = unsigned::Certificate::finalization(parent_id, inner_cert);
+        assert_eq!(
+            verifier.verify_certificate::<_, Sha256Digest>(
+                &mut rng,
+                Subject::Finalize {
+                    proposal: &proposal,
+                },
+                &finalization_cert,
+                &Sequential,
+            ),
+            <unsigned::Scheme<I::PublicKey, unsigned::scheme::Signed<I>> as Scheme<Sha256Digest>>::TRANSFER
+                .finalizations(),
+            "finalization verify_certificate must agree with Scheme::TRANSFER",
+        );
+    }
+
     #[test]
     fn test_transfer_matches_verify_certificate_unsigned() {
         let mut rng = test_rng();
@@ -426,5 +514,68 @@ mod tests {
             Transfer::Nothing
         );
         assert_transfer_matches_verify_certificate(&fx.schemes, &fx.verifier);
+    }
+
+    #[test]
+    fn test_transfer_matches_verify_certificate_unsigned_signed_finalize() {
+        let mut rng = test_rng();
+
+        let fx_ed = unsigned::scheme::signed_ed25519_fixture(&mut rng, NAMESPACE, 4);
+        assert_eq!(
+            <unsigned::Scheme<
+                commonware_cryptography::ed25519::PublicKey,
+                unsigned::scheme::Signed<unsigned::scheme::ed25519::Scheme>,
+            > as Scheme<Sha256Digest>>::TRANSFER,
+            Transfer::Finalizations
+        );
+        assert_transfer_matches_verify_certificate_signed_finalize(
+            &fx_ed.schemes,
+            &fx_ed.verifier,
+        );
+
+        let fx_secp = unsigned::scheme::secp256r1::fixture(&mut rng, NAMESPACE, 4);
+        let secp_schemes: Vec<_> = fx_secp
+            .schemes
+            .into_iter()
+            .map(unsigned::Scheme::signed)
+            .collect();
+        let secp_verifier = unsigned::Scheme::signed(fx_secp.verifier);
+        assert_transfer_matches_verify_certificate_signed_finalize(&secp_schemes, &secp_verifier);
+
+        let fx_mpk = unsigned::scheme::bls12381_multisig::fixture::<MinPk, _>(&mut rng, NAMESPACE, 4);
+        let mpk_schemes: Vec<_> = fx_mpk
+            .schemes
+            .into_iter()
+            .map(unsigned::Scheme::signed)
+            .collect();
+        let mpk_verifier = unsigned::Scheme::signed(fx_mpk.verifier);
+        assert_transfer_matches_verify_certificate_signed_finalize(&mpk_schemes, &mpk_verifier);
+
+        let fx_msig = unsigned::scheme::bls12381_multisig::fixture::<MinSig, _>(&mut rng, NAMESPACE, 4);
+        let msig_schemes: Vec<_> = fx_msig
+            .schemes
+            .into_iter()
+            .map(unsigned::Scheme::signed)
+            .collect();
+        let msig_verifier = unsigned::Scheme::signed(fx_msig.verifier);
+        assert_transfer_matches_verify_certificate_signed_finalize(&msig_schemes, &msig_verifier);
+
+        let fx_tpk = unsigned::scheme::bls12381_threshold::fixture::<MinPk, _>(&mut rng, NAMESPACE, 4);
+        let tpk_schemes: Vec<_> = fx_tpk
+            .schemes
+            .into_iter()
+            .map(unsigned::Scheme::signed)
+            .collect();
+        let tpk_verifier = unsigned::Scheme::signed(fx_tpk.verifier);
+        assert_transfer_matches_verify_certificate_signed_finalize(&tpk_schemes, &tpk_verifier);
+
+        let fx_tsig = unsigned::scheme::bls12381_threshold::fixture::<MinSig, _>(&mut rng, NAMESPACE, 4);
+        let tsig_schemes: Vec<_> = fx_tsig
+            .schemes
+            .into_iter()
+            .map(unsigned::Scheme::signed)
+            .collect();
+        let tsig_verifier = unsigned::Scheme::signed(fx_tsig.verifier);
+        assert_transfer_matches_verify_certificate_signed_finalize(&tsig_schemes, &tsig_verifier);
     }
 }

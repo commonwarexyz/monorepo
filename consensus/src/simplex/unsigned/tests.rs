@@ -9,9 +9,10 @@ use crate::{
         mocks,
         types::{Activity, Context, Finalization, Notarization, Nullification, Proposal},
         unsigned::{
-            Batch, Candidate, Certificate, Config, Engine, Floor, MAX_BATCH_SIZE,
-            MAX_SUMMARY_BATCHES_PER_TICK, Record, Scheme, Statement, Vote, max_payload_size,
-            scheme::fixture,
+            Batch, Candidate, Certificate, Config, Engine, Finalizer, Floor, MAX_BATCH_SIZE,
+            MAX_SUMMARY_BATCHES_PER_TICK, Record, Scheme, Signature, Signed, Statement, Unsigned,
+            Vote, max_payload_size,
+            scheme::{ed25519 as u_ed25519, fixture, signed_ed25519_fixture},
         },
     },
     types::{Epoch, Participant, Round, View},
@@ -61,27 +62,33 @@ const PAGE_CACHE_SIZE: NonZeroUsize = NZUsize!(1024);
 const TEST_QUOTA: Quota = Quota::per_second(NZU32!(1000));
 const TEST_EPOCH: Epoch = Epoch::new(333);
 
-/// Mock reporter for unsigned Simplex that validates structure and codec round-trips without
-/// calling cryptographic verification (which always fails closed for unsigned schemes).
-type NotarizationMap<P, D> = Arc<Mutex<BTreeMap<View, Vec<Notarization<Scheme<P>, D>>>>>;
-type FinalizationMap<P, D> = Arc<Mutex<BTreeMap<View, (Finalization<Scheme<P>, D>, usize)>>>;
-type ReporterGenerations = Arc<Mutex<Vec<Vec<UnsignedReporter<PublicKey, Sha256Digest>>>>>;
+/// Mock reporter for unsigned and signed-finalize Simplex that validates structure, codec
+/// round-trips, and (when `F::TRANSFER.finalizations()` is true) cryptographic verification of
+/// every reported `Activity::Finalization`.
+type NotarizationMap<P, D, F = Unsigned> =
+    Arc<Mutex<BTreeMap<View, Vec<Notarization<Scheme<P, F>, D>>>>>;
+type NullificationMap<P, F = Unsigned> =
+    Arc<Mutex<BTreeMap<View, Nullification<Scheme<P, F>>>>>;
+type FinalizationMap<P, D, F = Unsigned> =
+    Arc<Mutex<BTreeMap<View, (Finalization<Scheme<P, F>, D>, usize)>>>;
+type ReporterGenerations<F = Unsigned> =
+    Arc<Mutex<Vec<Vec<UnsignedReporter<PublicKey, Sha256Digest, F>>>>>;
 type SentLog = Arc<Mutex<Vec<(Vec<Statement<Sha256Digest>>, bool)>>>;
 
 #[derive(Clone)]
-struct UnsignedReporter<P: PublicKeyTrait, D: Digest> {
-    scheme: Scheme<P>,
-    notarizations: NotarizationMap<P, D>,
-    certifications: NotarizationMap<P, D>,
-    nullifications: Arc<Mutex<BTreeMap<View, Nullification<Scheme<P>>>>>,
-    finalizations: FinalizationMap<P, D>,
+struct UnsignedReporter<P: PublicKeyTrait, D: Digest, F: Finalizer = Unsigned> {
+    scheme: Scheme<P, F>,
+    notarizations: NotarizationMap<P, D, F>,
+    certifications: NotarizationMap<P, D, F>,
+    nullifications: NullificationMap<P, F>,
+    finalizations: FinalizationMap<P, D, F>,
     latest: Arc<Mutex<View>>,
     subscribers: Arc<Mutex<Vec<ring::Sender<View>>>>,
     log: Option<Arc<Mutex<Vec<String>>>>,
 }
 
-impl<P: PublicKeyTrait, D: Digest> UnsignedReporter<P, D> {
-    fn new(scheme: Scheme<P>) -> Self {
+impl<P: PublicKeyTrait, D: Digest, F: Finalizer> UnsignedReporter<P, D, F> {
+    fn new(scheme: Scheme<P, F>) -> Self {
         Self {
             scheme,
             notarizations: Arc::new(Mutex::new(BTreeMap::new())),
@@ -136,8 +143,8 @@ impl<P: PublicKeyTrait, D: Digest> UnsignedReporter<P, D> {
     }
 }
 
-impl<P: PublicKeyTrait, D: Digest> ReporterTrait for UnsignedReporter<P, D> {
-    type Activity = Activity<Scheme<P>, D>;
+impl<P: PublicKeyTrait, D: Digest, F: Finalizer> ReporterTrait for UnsignedReporter<P, D, F> {
+    type Activity = Activity<Scheme<P, F>, D>;
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {
         let n = self.scheme.participants().len();
@@ -148,11 +155,15 @@ impl<P: PublicKeyTrait, D: Digest> ReporterTrait for UnsignedReporter<P, D> {
         match activity {
             Activity::Notarization(not) => {
                 let encoded = not.encode();
-                let decoded = Notarization::<Scheme<P>, D>::decode_cfg(encoded, &cfg)
+                let decoded = Notarization::<Scheme<P, F>, D>::decode_cfg(encoded, &cfg)
                     .expect("notarization codec round-trip");
                 assert_eq!(decoded, not);
-                assert_eq!(not.certificate.signers().len(), n);
-                assert!(not.certificate.signers().count() >= quorum);
+                let signers = not
+                    .certificate
+                    .receipt_signers()
+                    .expect("notarization carries receipt signers");
+                assert_eq!(signers.len(), n);
+                assert!(signers.count() >= quorum);
                 if let Some(log) = &self.log {
                     log.lock().push(format!("report:notarization:{}", not.view()));
                 }
@@ -164,11 +175,15 @@ impl<P: PublicKeyTrait, D: Digest> ReporterTrait for UnsignedReporter<P, D> {
             }
             Activity::Certification(c) => {
                 let encoded = c.encode();
-                let decoded = Notarization::<Scheme<P>, D>::decode_cfg(encoded, &cfg)
+                let decoded = Notarization::<Scheme<P, F>, D>::decode_cfg(encoded, &cfg)
                     .expect("certification codec round-trip");
                 assert_eq!(decoded, c);
-                assert_eq!(c.certificate.signers().len(), n);
-                assert!(c.certificate.signers().count() >= quorum);
+                let signers = c
+                    .certificate
+                    .receipt_signers()
+                    .expect("certification carries receipt signers");
+                assert_eq!(signers.len(), n);
+                assert!(signers.count() >= quorum);
                 if let Some(log) = &self.log {
                     log.lock().push(format!("report:certification:{}", c.view()));
                 }
@@ -176,11 +191,15 @@ impl<P: PublicKeyTrait, D: Digest> ReporterTrait for UnsignedReporter<P, D> {
             }
             Activity::Nullification(null) => {
                 let encoded = null.encode();
-                let decoded = Nullification::<Scheme<P>>::decode_cfg(encoded, &cfg)
+                let decoded = Nullification::<Scheme<P, F>>::decode_cfg(encoded, &cfg)
                     .expect("nullification codec round-trip");
                 assert_eq!(decoded, null);
-                assert_eq!(null.certificate.signers().len(), n);
-                assert!(null.certificate.signers().count() >= quorum);
+                let signers = null
+                    .certificate
+                    .receipt_signers()
+                    .expect("nullification carries receipt signers");
+                assert_eq!(signers.len(), n);
+                assert!(signers.count() >= quorum);
                 if let Some(log) = &self.log {
                     log.lock().push(format!("report:nullification:{}", null.view()));
                 }
@@ -188,16 +207,31 @@ impl<P: PublicKeyTrait, D: Digest> ReporterTrait for UnsignedReporter<P, D> {
             }
             Activity::Finalization(fin) => {
                 let encoded = fin.encode();
-                let decoded = Finalization::<Scheme<P>, D>::decode_cfg(encoded, &cfg)
+                let decoded = Finalization::<Scheme<P, F>, D>::decode_cfg(encoded, &cfg)
                     .expect("finalization codec round-trip");
                 assert_eq!(decoded, fin);
-                assert_eq!(fin.certificate.signers().len(), n);
-                // Finalization comes from Q Finalize votes or W Finalized statements.
-                assert!(
-                    fin.certificate.signers().count() >= weak,
-                    "finalization must carry at least W={weak} distinct in-range signers, got {}",
-                    fin.certificate.signers().count()
-                );
+                if F::TRANSFER.finalizations() {
+                    assert!(
+                        fin.certificate.is_finalization(),
+                        "signed-finalize reporter must never receive Receipt finalization"
+                    );
+                    let mut vrng = test_rng();
+                    assert!(
+                        fin.verify(&mut vrng, &self.scheme, &commonware_parallel::Sequential),
+                        "signed-finalize reported finalization must verify"
+                    );
+                } else {
+                    let signers = fin
+                        .certificate
+                        .receipt_signers()
+                        .expect("pure unsigned finalization carries receipt signers");
+                    assert_eq!(signers.len(), n);
+                    assert!(
+                        signers.count() >= weak,
+                        "finalization must carry at least W={weak} distinct in-range signers, got {}",
+                        signers.count()
+                    );
+                }
                 let view = fin.view();
                 if let Some(log) = &self.log {
                     log.lock().push(format!("report:finalization:{view}"));
@@ -227,7 +261,7 @@ impl<P: PublicKeyTrait, D: Digest> ReporterTrait for UnsignedReporter<P, D> {
     }
 }
 
-impl<P: PublicKeyTrait, D: Digest> Monitor for UnsignedReporter<P, D> {
+impl<P: PublicKeyTrait, D: Digest, F: Finalizer> Monitor for UnsignedReporter<P, D, F> {
     type Index = View;
 
     async fn subscribe(&mut self) -> (Self::Index, IndexSubscription<Self::Index>) {
@@ -239,8 +273,8 @@ impl<P: PublicKeyTrait, D: Digest> Monitor for UnsignedReporter<P, D> {
 }
 
 /// Verifies cross-node safety across all honest reporters and checks blocked peers.
-async fn assert_cluster_safety(
-    reporters: &[UnsignedReporter<PublicKey, Sha256Digest>],
+async fn assert_cluster_safety<F: Finalizer>(
+    reporters: &[UnsignedReporter<PublicKey, Sha256Digest, F>],
     oracle: &mut Oracle<PublicKey, deterministic::Context>,
     allowed_blocked: &HashSet<PublicKey>,
     require_any_blocked: bool,
@@ -351,10 +385,18 @@ async fn start_unsigned_network(
     peers: Vec<PublicKey>,
     disconnect_on_block: bool,
 ) -> Oracle<PublicKey, deterministic::Context> {
+    start_unsigned_network_for::<Unsigned>(context, peers, disconnect_on_block).await
+}
+
+async fn start_unsigned_network_for<F: Finalizer>(
+    context: deterministic::Context,
+    peers: Vec<PublicKey>,
+    disconnect_on_block: bool,
+) -> Oracle<PublicKey, deterministic::Context> {
     let (network, oracle) = Network::new_with_peers(
         context.child("network"),
         SimConfig {
-            max_size: max_message_size([max_payload_size::<Sha256Digest>()]),
+            max_size: max_message_size([max_payload_size::<Sha256Digest, F>()]),
             max_peers_per_set: NZUsize!(peers.len() + 1),
             disconnect_on_block,
             tracked_peer_sets: NZUsize!(1),
@@ -425,17 +467,17 @@ fn count_nonzero_metric_lines(encoded: &str, patterns: &[&str]) -> u32 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn spawn_honest_validator(
+fn spawn_honest_validator<F: Finalizer>(
     context: &deterministic::Context,
     oracle: &mut Oracle<PublicKey, deterministic::Context>,
     relay: &Arc<mocks::relay::Relay<Sha256Digest, PublicKey>>,
-    scheme: Scheme<PublicKey>,
+    scheme: Scheme<PublicKey, F>,
     validator: &PublicKey,
     channel: Channel,
     leader_timeout: Duration,
     certification_timeout: Duration,
     summary_interval: Duration,
-) -> (UnsignedReporter<PublicKey, Sha256Digest>, Handle<()>) {
+) -> (UnsignedReporter<PublicKey, Sha256Digest, F>, Handle<()>) {
     let vctx = context
         .child("validator")
         .with_attribute("public_key", validator);
@@ -474,9 +516,9 @@ fn spawn_honest_validator(
     (reporter, handle)
 }
 
-async fn wait_for_finalization(
+async fn wait_for_finalization<F: Finalizer>(
     context: &deterministic::Context,
-    reporters: &mut [UnsignedReporter<PublicKey, Sha256Digest>],
+    reporters: &mut [UnsignedReporter<PublicKey, Sha256Digest, F>],
     target: View,
 ) {
     let mut waiters = Vec::with_capacity(reporters.len());
@@ -876,7 +918,7 @@ impl EquivocatingLeader {
                 let cand = match stmt {
                     Statement::Notarize(c)
                     | Statement::Notarized(c)
-                    | Statement::Finalize(c)
+                    | Statement::Finalize(c, _)
                     | Statement::Finalized(c) => c,
                     _ => continue,
                 };
@@ -900,8 +942,8 @@ impl EquivocatingLeader {
 
                 let cand_a = Candidate::new(next_round, cand.view(), cand.id(), dig_a);
                 let cand_b = Candidate::new(next_round, cand.view(), cand.id(), dig_b);
-                let batch_a = Batch::new(vec![Statement::Notarize(cand_a)]).unwrap().encode();
-                let batch_b = Batch::new(vec![Statement::Notarize(cand_b)]).unwrap().encode();
+                let batch_a = Batch::<Sha256Digest>::new(vec![Statement::Notarize(cand_a)]).unwrap().encode();
+                let batch_b = Batch::<Sha256Digest>::new(vec![Statement::Notarize(cand_b)]).unwrap().encode();
 
                 // Split peers across two conflicting proposals.
                 let mid = others.len() / 2;
@@ -1005,9 +1047,9 @@ fn test_byzantine_nullify_and_finalize() {
                     if let Statement::Notarize(cand) = stmt
                         && sent_views.insert(cand.view())
                     {
-                        let attack = Batch::new(vec![
+                        let attack = Batch::<Sha256Digest>::new(vec![
                             Statement::Nullify(cand.round),
-                            Statement::Finalize(cand),
+                            Statement::Finalize(cand, Signature),
                         ])
                         .unwrap()
                         .encode();
@@ -1084,7 +1126,7 @@ impl CheckedSender for WithholdingChecked<'_> {
         let filtered: Vec<_> = batch
             .into_statements()
             .into_iter()
-            .filter(|s| !matches!(s, Statement::Finalize(_) | Statement::Finalized(_)))
+            .filter(|s| !matches!(s, Statement::Finalize(_, _) | Statement::Finalized(_)))
             .collect();
 
         let non_victim: Vec<PublicKey> = self
@@ -1559,7 +1601,7 @@ fn test_sender_blocking_and_wrong_epoch() {
             genesis.id(),
             Sha256Digest::from([1u8; 32]),
         );
-        let valid_batch = Batch::new(vec![Statement::Notarize(c1.clone())])
+        let valid_batch = Batch::<Sha256Digest>::new(vec![Statement::Notarize(c1.clone())])
             .unwrap()
             .encode();
         let _ = in_tx.send((outsider.clone(), valid_batch.into()));
@@ -1573,7 +1615,7 @@ fn test_sender_blocking_and_wrong_epoch() {
             genesis.id(),
             Sha256Digest::from([2u8; 32]),
         );
-        let wrong_epoch_batch = Batch::new(vec![Statement::Notarize(wrong_epoch_cand)])
+        let wrong_epoch_batch = Batch::<Sha256Digest>::new(vec![Statement::Notarize(wrong_epoch_cand)])
             .unwrap()
             .encode();
         let _ = in_tx.send((fx.participants[1].clone(), wrong_epoch_batch.into()));
@@ -1593,7 +1635,7 @@ fn test_sender_blocking_and_wrong_epoch() {
             genesis.id(),
             Sha256Digest::from([9u8; 32]),
         );
-        let conflict_batch = Batch::new(vec![
+        let conflict_batch = Batch::<Sha256Digest>::new(vec![
             Statement::Notarize(c1.clone()),
             Statement::Notarize(c1_alt),
         ])
@@ -1605,9 +1647,9 @@ fn test_sender_blocking_and_wrong_epoch() {
         assert_eq!(blocker.blocked()[2], fx.participants[2]);
 
         // 5. Nullify + Finalize from participant 3 blocks participant 3.
-        let nf_batch = Batch::new(vec![
+        let nf_batch = Batch::<Sha256Digest>::new(vec![
             Statement::Nullify(c1.round),
-            Statement::Finalize(c1),
+            Statement::Finalize(c1, Signature),
         ])
         .unwrap()
         .encode();
@@ -1676,7 +1718,7 @@ fn test_timers_ta_never_cancelled_and_sends_before_app_await() {
             genesis.id(),
             Sha256Digest::from([7u8; 32]),
         );
-        let b = Batch::new(vec![Statement::Notarize(c1.clone())]).unwrap().encode();
+        let b = Batch::<Sha256Digest>::new(vec![Statement::Notarize(c1.clone())]).unwrap().encode();
         let _ = in_tx.send((fx.participants[leader_idx].clone(), b.clone().into()));
         for (idx, pk) in fx.participants.iter().enumerate() {
             if idx != me_idx && idx != leader_idx {
@@ -1689,7 +1731,7 @@ fn test_timers_ta_never_cancelled_and_sends_before_app_await() {
         let sent_before_ta = fake_tx.sent_statements();
         assert!(
             sent_before_ta.iter().any(|(stmts, prio)| {
-                *prio && stmts.iter().any(|s| matches!(s, Statement::Finalize(c) if c == &c1))
+                *prio && stmts.iter().any(|s| matches!(s, Statement::Finalize(c, _) if c == &c1))
             }),
             "expected priority Finalize vote after Q1 + certify"
         );
@@ -1716,7 +1758,7 @@ fn test_timers_ta_never_cancelled_and_sends_before_app_await() {
             sent_after_ta[count_before_ta..]
                 .iter()
                 .any(|(stmts, prio)| !*prio
-                    && stmts.iter().any(|s| matches!(s, Statement::Finalize(c) if c == &c1))),
+                    && stmts.iter().any(|s| matches!(s, Statement::Finalize(c, _) if c == &c1))),
             "t_a summary must include own Finalize(c1)"
         );
         assert!(
@@ -1816,7 +1858,7 @@ fn test_dropped_app_responses_and_certify_never_retried() {
             );
             let _ = in_tx.send((
                 fx.participants[leader1].clone(),
-                Batch::new(vec![Statement::Notarize(c1)]).unwrap().encode().into(),
+                Batch::<Sha256Digest>::new(vec![Statement::Notarize(c1)]).unwrap().encode().into(),
             ));
             context.sleep(Duration::from_millis(20)).await;
             assert!(fake_tx.sent_statements().iter().any(|(stmts, _)| {
@@ -1859,8 +1901,8 @@ fn test_dropped_app_responses_and_certify_never_retried() {
                 genesis.id(),
                 Sha256Digest::from([4u8; 32]),
             );
-            let notarize_b = Batch::new(vec![Statement::Notarize(c1.clone())]).unwrap().encode();
-            let notarized_b = Batch::new(vec![Statement::Notarized(c1)]).unwrap().encode();
+            let notarize_b = Batch::<Sha256Digest>::new(vec![Statement::Notarize(c1.clone())]).unwrap().encode();
+            let notarized_b = Batch::<Sha256Digest>::new(vec![Statement::Notarized(c1)]).unwrap().encode();
             for (idx, pk) in fx.participants.iter().enumerate() {
                 if idx != follower1 {
                     let _ = in_tx.send((pk.clone(), notarize_b.clone().into()));
@@ -1935,8 +1977,8 @@ fn test_journal_replay_re_reports_and_pruning() {
         context.sleep(Duration::from_millis(10)).await;
 
         // Feed Q = 3 Finalize votes for view 1 and view 2.
-        let fin1 = Batch::new(vec![Statement::Finalize(c1_a)]).unwrap().encode();
-        let fin2 = Batch::new(vec![Statement::Finalize(c2_a)]).unwrap().encode();
+        let fin1 = Batch::<Sha256Digest>::new(vec![Statement::Finalize(c1_a, Signature)]).unwrap().encode();
+        let fin2 = Batch::<Sha256Digest>::new(vec![Statement::Finalize(c2_a, Signature)]).unwrap().encode();
         for pk in fx1.participants.iter().skip(1) {
             let _ = in_tx.send((pk.clone(), fin1.clone().into()));
         }
@@ -1959,7 +2001,7 @@ fn test_journal_replay_re_reports_and_pruning() {
                 JConfig {
                     partition: partition.clone(),
                     compression: None,
-                    codec_config: 4,
+                    codec_config: (4, ()),
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
                     write_buffer: NZUsize!(64 * 1024),
                     replay_buffer: NZUsize!(64 * 1024),
@@ -2076,7 +2118,7 @@ fn test_actor_drops_self_sent_batches() {
             genesis.id(),
             Sha256Digest::from([2u8; 32]),
         );
-        let conflict = Batch::new(vec![Statement::Notarize(c1), Statement::Notarize(c2)])
+        let conflict = Batch::<Sha256Digest>::new(vec![Statement::Notarize(c1), Statement::Notarize(c2)])
             .unwrap()
             .encode();
         let _ = in_tx.send((fx.participants[0].clone(), conflict.into()));
@@ -2233,7 +2275,7 @@ fn test_coincident_timers_respect_summary_batch_bound() {
                 JConfig {
                     partition: partition.clone(),
                     compression: None,
-                    codec_config: 4,
+                    codec_config: (4, ()),
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
                     write_buffer: NZUsize!(64 * 1024),
                     replay_buffer: NZUsize!(64 * 1024),
@@ -2415,7 +2457,7 @@ fn test_actor_dropped_live_vote_recovered_by_summary() {
         let c1 = c1_from_summary.expect("t_l summary must carry dropped live Notarize(c1)");
 
         // Feed W = 2 peer Notarized(c1) votes so actor casts live Notarized(c1) (dropped).
-        let not_batch = Batch::new(vec![Statement::Notarized(c1.clone())])
+        let not_batch = Batch::<Sha256Digest>::new(vec![Statement::Notarized(c1.clone())])
             .unwrap()
             .encode();
         let mut sent_peers = 0usize;
@@ -2604,7 +2646,7 @@ fn test_actor_end_replay_arms_tl_and_ta_timers() {
                 JConfig {
                     partition: partition.clone(),
                     compression: None,
-                    codec_config: 4,
+                    codec_config: (4, ()),
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
                     write_buffer: NZUsize!(64 * 1024),
                     replay_buffer: NZUsize!(64 * 1024),
@@ -2669,7 +2711,7 @@ fn test_actor_end_replay_arms_tl_and_ta_timers() {
                 JConfig {
                     partition: partition.clone(),
                     compression: None,
-                    codec_config: 4,
+                    codec_config: (4, ()),
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
                     write_buffer: NZUsize!(64 * 1024),
                     replay_buffer: NZUsize!(64 * 1024),
@@ -2718,7 +2760,7 @@ fn test_actor_end_replay_arms_tl_and_ta_timers() {
         );
         let _ = in_tx.send((
             fx.participants[leader2].clone(),
-            Batch::new(vec![Statement::Notarize(c2)]).unwrap().encode().into(),
+            Batch::<Sha256Digest>::new(vec![Statement::Notarize(c2)]).unwrap().encode().into(),
         ));
         // Past t_l (1s) but before t_a (3s): leader proposal held so t_l must NOT nullify.
         context.sleep(Duration::from_millis(1500)).await;
@@ -2890,7 +2932,7 @@ fn test_actor_blocking_app_propose_verify_certify() {
                 genesis.id(),
                 Sha256Digest::from([42u8; 32]),
             );
-            let nb = Batch::new(vec![Statement::Notarize(c1.clone())]).unwrap().encode();
+            let nb = Batch::<Sha256Digest>::new(vec![Statement::Notarize(c1.clone())]).unwrap().encode();
             let _ = in_tx.send((fx.participants[leader1].clone(), nb.clone().into()));
             context.sleep(Duration::from_millis(50)).await;
             assert!(fake_tx.sent_statements().is_empty(), "no Notarize while verify is blocked");
@@ -2904,13 +2946,13 @@ fn test_actor_blocking_app_propose_verify_certify() {
                 *prio && stmts.iter().any(|s| matches!(s, Statement::Notarize(c) if c == &c1))
             }));
             assert!(!fake_tx.sent_statements().iter().any(|(stmts, _)| {
-                stmts.iter().any(|s| matches!(s, Statement::Finalize(_)))
+                stmts.iter().any(|s| matches!(s, Statement::Finalize(_, _)))
             }));
             // Release certify gate -> Finalize(c1) is broadcast.
             c_tx.send_lossy(());
             context.sleep(Duration::from_millis(50)).await;
             assert!(fake_tx.sent_statements().iter().any(|(stmts, prio)| {
-                *prio && stmts.iter().any(|s| matches!(s, Statement::Finalize(c) if c == &c1))
+                *prio && stmts.iter().any(|s| matches!(s, Statement::Finalize(c, _) if c == &c1))
             }));
             handle.abort();
         }
@@ -2946,7 +2988,7 @@ fn test_actor_r3_lock_prevents_echo_for_other_candidate() {
                 JConfig {
                     partition: partition.clone(),
                     compression: None,
-                    codec_config: 4,
+                    codec_config: (4, ()),
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
                     write_buffer: NZUsize!(64 * 1024),
                     replay_buffer: NZUsize!(64 * 1024),
@@ -2956,7 +2998,7 @@ fn test_actor_r3_lock_prevents_echo_for_other_candidate() {
             .await
             .unwrap();
             let j = replay.finish().unwrap();
-            let (j, _, _) = j.append(1, &Record::Vote(Vote::Finalize(c1))).await.unwrap();
+            let (j, _, _) = j.append(1, &Record::Vote(Vote::Finalize(c1, Signature))).await.unwrap();
             let _ = j.sync([1u64]).await.unwrap();
         }
 
@@ -2987,7 +3029,7 @@ fn test_actor_r3_lock_prevents_echo_for_other_candidate() {
         context.sleep(Duration::from_millis(20)).await;
 
         // Feed W = 2 non-conflicting Notarize(c2) votes in cv = 1: locked node must NOT Echo(c2).
-        let b2 = Batch::new(vec![Statement::Notarize(c2.clone())]).unwrap().encode();
+        let b2 = Batch::<Sha256Digest>::new(vec![Statement::Notarize(c2.clone())]).unwrap().encode();
         let _ = in_tx.send((fx.participants[1].clone(), b2.clone().into()));
         let _ = in_tx.send((fx.participants[2].clone(), b2.into()));
         context.sleep(Duration::from_millis(50)).await;
@@ -3169,7 +3211,7 @@ impl<'a, C: CheckedSender<PublicKey = PublicKey>> CheckedSender for NoFinalizeCh
         let filtered: Vec<Statement<Sha256Digest>> = batch
             .into_statements()
             .into_iter()
-            .filter(|s| !matches!(s, Statement::Finalize(_) | Statement::Finalized(_)))
+            .filter(|s| !matches!(s, Statement::Finalize(_, _) | Statement::Finalized(_)))
             .collect();
         if let Some(new_batch) = Batch::new(filtered) {
             self.inner.send(new_batch.encode(), priority)
@@ -3350,8 +3392,8 @@ fn test_e2e_returning_node_transitive_finality() {
         // transitive parent_id support from peer 2's Finalized(c5) through c4.
         let (mut tx1, _rx1) = channels.remove(&fx.participants[1]).unwrap();
         let (mut tx2, _rx2) = channels.remove(&fx.participants[2]).unwrap();
-        let b1 = Batch::new(vec![Statement::Finalized(c3.clone())]).unwrap().encode();
-        let b2 = Batch::new(vec![Statement::Notarized(c4), Statement::Finalized(c5)])
+        let b1 = Batch::<Sha256Digest>::new(vec![Statement::Finalized(c3.clone())]).unwrap().encode();
+        let b2 = Batch::<Sha256Digest>::new(vec![Statement::Notarized(c4), Statement::Finalized(c5)])
             .unwrap()
             .encode();
         for _ in 0..8 {
@@ -3515,8 +3557,8 @@ fn test_e2e_dual_notarized_view() {
             .iter()
             .map(|&i| fx.participants[i].clone())
             .collect();
-        let batch_a = Batch::new(vec![Statement::Notarize(cand_a)]).unwrap().encode();
-        let batch_b = Batch::new(vec![Statement::Notarize(cand_b)]).unwrap().encode();
+        let batch_a = Batch::<Sha256Digest>::new(vec![Statement::Notarize(cand_a)]).unwrap().encode();
+        let batch_b = Batch::<Sha256Digest>::new(vec![Statement::Notarize(cand_b)]).unwrap().encode();
         context.sleep(Duration::from_millis(10)).await;
         z0_tx.send(Recipients::Some(group_a.clone()), batch_a, true);
         z0_tx.send(Recipients::Some(group_b), batch_b.clone(), true);
@@ -3535,5 +3577,594 @@ fn test_e2e_dual_notarized_view() {
         );
         let allowed = HashSet::from([fx.participants[z0_idx].clone(), fx.participants[z1_idx].clone()]);
         assert_cluster_safety(&reporters, &mut oracle, &allowed, false).await;
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Signed-finalize end-to-end cluster tests
+// ---------------------------------------------------------------------------
+
+const SIGNED_E2E_NS: &[u8] = b"unsigned_simplex_e2e_signed_finalize";
+type SignedEd = Signed<u_ed25519::Scheme>;
+
+#[test]
+fn test_signed_all_online() {
+    let n = 5;
+    let target = View::new(30);
+    let runner = deterministic::Runner::timed(Duration::from_secs(300));
+    runner.start(|mut context| async move {
+        let fx = signed_ed25519_fixture(&mut context, SIGNED_E2E_NS, n);
+        let mut oracle =
+            start_unsigned_network_for::<SignedEd>(context.child("network"), fx.participants.clone(), true).await;
+        let mut channels = register_validators(&mut oracle, &fx.participants).await;
+
+        let link = Link {
+            latency: Duration::from_millis(100),
+            jitter: Duration::from_millis(5),
+            success_rate: probability!(1.0),
+        };
+        link_validators(&mut oracle, &fx.participants, &link, None).await;
+
+        let relay = Arc::new(mocks::relay::Relay::<Sha256Digest, PublicKey>::new());
+        let mut reporters = Vec::new();
+        let mut _handles = Vec::new();
+        for (idx, pk) in fx.participants.iter().enumerate() {
+            let ch = channels.remove(pk).unwrap();
+            let (rep, h) = spawn_honest_validator(
+                &context,
+                &mut oracle,
+                &relay,
+                fx.schemes[idx].clone(),
+                pk,
+                ch,
+                Duration::from_secs(2),
+                Duration::from_secs(4),
+                Duration::from_secs(1),
+            );
+            reporters.push(rep);
+            _handles.push(h);
+        }
+
+        wait_for_finalization(&context, &mut reporters, target).await;
+        for rep in &reporters {
+            assert!(!rep.finalized_map().is_empty());
+        }
+        assert_cluster_safety(&reporters, &mut oracle, &HashSet::new(), false).await;
+    });
+}
+
+#[test]
+fn test_signed_slow_and_lossy_links() {
+    let n = 5;
+    let target = View::new(25);
+    let cfg = deterministic::Config::new()
+        .with_seed(17)
+        .with_timeout(Some(Duration::from_secs(2_000)));
+    let runner = deterministic::Runner::new(cfg);
+    runner.start(|mut context| async move {
+        let fx = signed_ed25519_fixture(&mut context, SIGNED_E2E_NS, n);
+        let mut oracle =
+            start_unsigned_network_for::<SignedEd>(context.child("network"), fx.participants.clone(), true).await;
+        let mut channels = register_validators(&mut oracle, &fx.participants).await;
+
+        let link = Link {
+            latency: Duration::from_millis(200),
+            jitter: Duration::from_millis(150),
+            success_rate: probability!(0.5),
+        };
+        link_validators(&mut oracle, &fx.participants, &link, None).await;
+
+        let relay = Arc::new(mocks::relay::Relay::<Sha256Digest, PublicKey>::new());
+        let mut reporters = Vec::new();
+        let mut _handles = Vec::new();
+        for (idx, pk) in fx.participants.iter().enumerate() {
+            let ch = channels.remove(pk).unwrap();
+            let (rep, h) = spawn_honest_validator(
+                &context,
+                &mut oracle,
+                &relay,
+                fx.schemes[idx].clone(),
+                pk,
+                ch,
+                Duration::from_secs(3),
+                Duration::from_secs(5),
+                Duration::from_millis(500),
+            );
+            reporters.push(rep);
+            _handles.push(h);
+        }
+
+        wait_for_finalization(&context, &mut reporters, target).await;
+        assert_cluster_safety(&reporters, &mut oracle, &HashSet::new(), false).await;
+    });
+}
+
+#[test]
+fn test_signed_unclean_shutdown() {
+    let n = 5;
+    let target = View::new(25);
+    let mut rng = test_rng();
+    let fx = signed_ed25519_fixture(&mut rng, SIGNED_E2E_NS, n);
+    let all_generations: ReporterGenerations<SignedEd> = Arc::new(Mutex::new(Vec::new()));
+    let mut prev_checkpoint = None;
+
+    loop {
+        let participants = fx.participants.clone();
+        let schemes = fx.schemes.clone();
+        let all_generations = all_generations.clone();
+
+        let f = |mut context: deterministic::Context| async move {
+            let mut oracle =
+                start_unsigned_network_for::<SignedEd>(context.child("network"), participants.clone(), true).await;
+            let mut channels = register_validators(&mut oracle, &participants).await;
+            let link = Link {
+                latency: Duration::from_millis(30),
+                jitter: Duration::from_millis(20),
+                success_rate: probability!(1.0),
+            };
+            link_validators(&mut oracle, &participants, &link, None).await;
+
+            let relay = Arc::new(mocks::relay::Relay::<Sha256Digest, PublicKey>::new());
+            let mut reporters = Vec::new();
+            let mut _handles = Vec::new();
+            for (idx, pk) in participants.iter().enumerate() {
+                let ch = channels.remove(pk).unwrap();
+                let (rep, h) = spawn_honest_validator(
+                    &context,
+                    &mut oracle,
+                    &relay,
+                    schemes[idx].clone(),
+                    pk,
+                    ch,
+                    Duration::from_secs(1),
+                    Duration::from_secs(2),
+                    Duration::from_millis(300),
+                );
+                reporters.push(rep);
+                _handles.push(h);
+            }
+
+            let mut waiters = Vec::new();
+            for rep in reporters.iter_mut() {
+                let (mut latest, mut monitor) = rep.subscribe().await;
+                waiters.push(context.child("finalizer").spawn(move |_| async move {
+                    while latest < target {
+                        latest = monitor.recv().await.expect("monitor closed");
+                    }
+                }));
+            }
+
+            let wait = context.random_range(Duration::from_millis(300)..Duration::from_millis(2500));
+            let done = select! {
+                _ = context.sleep(wait) => {
+                    all_generations.lock().push(reporters.clone());
+                    false
+                },
+                _ = join_all(waiters) => {
+                    all_generations.lock().push(reporters.clone());
+                    true
+                },
+            };
+
+            assert_cluster_safety(&reporters, &mut oracle, &HashSet::new(), false).await;
+            done
+        };
+
+        let (complete, checkpoint) = prev_checkpoint
+            .map_or_else(
+                || deterministic::Runner::timed(Duration::from_secs(300)),
+                deterministic::Runner::from,
+            )
+            .start_and_recover(f);
+
+        if complete {
+            break;
+        }
+        prev_checkpoint = Some(checkpoint);
+    }
+
+    let gens = all_generations.lock();
+    assert!(gens.len() >= 2, "expected at least one unclean shutdown");
+    let mut global_agreed: BTreeMap<View, Proposal<Sha256Digest>> = BTreeMap::new();
+    for generation in gens.iter() {
+        for rep in generation {
+            rep.assert_local_safety();
+            for (view, proposal) in rep.finalized_map() {
+                if let Some(prev) = global_agreed.get(&view) {
+                    assert_eq!(*prev, proposal, "cross-restart disagreement in view {view}");
+                } else {
+                    global_agreed.insert(view, proposal);
+                }
+            }
+        }
+    }
+    assert!(!global_agreed.is_empty());
+}
+
+/// Byzantine peer sends invalid Finalize signatures to all honest peers. Honest peers block
+/// only the Byzantine peer and continue finalizing safely.
+#[test]
+fn test_signed_byzantine_invalid_finalize_signature() {
+    let n = 4;
+    let target = View::new(18);
+    let runner = deterministic::Runner::timed(Duration::from_secs(300));
+    runner.start(|mut context| async move {
+        let fx = signed_ed25519_fixture(&mut context, SIGNED_E2E_NS, n);
+        let mut oracle =
+            start_unsigned_network_for::<SignedEd>(context.child("network"), fx.participants.clone(), true).await;
+        let mut channels = register_validators(&mut oracle, &fx.participants).await;
+
+        let link = Link {
+            latency: Duration::from_millis(20),
+            jitter: Duration::from_millis(5),
+            success_rate: probability!(1.0),
+        };
+        link_validators(&mut oracle, &fx.participants, &link, None).await;
+
+        let relay = Arc::new(mocks::relay::Relay::<Sha256Digest, PublicKey>::new());
+        let byz_idx = (n - 1) as usize;
+        let byz_pk = fx.participants[byz_idx].clone();
+        let byz_scheme = fx.schemes[byz_idx].clone();
+        let mut reporters = Vec::new();
+        let mut _handles = Vec::new();
+        for (idx, pk) in fx.participants.iter().enumerate().take(byz_idx) {
+            let ch = channels.remove(pk).unwrap();
+            let (rep, h) = spawn_honest_validator(
+                &context,
+                &mut oracle,
+                &relay,
+                fx.schemes[idx].clone(),
+                pk,
+                ch,
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                Duration::from_millis(400),
+            );
+            reporters.push(rep);
+            _handles.push(h);
+        }
+
+        // Byzantine peer watches incoming batches and replies with a corrupted Finalize signature.
+        let (mut byz_tx, mut byz_rx) = channels.remove(&byz_pk).unwrap();
+        let honest_pks: Vec<PublicKey> = fx.participants[..byz_idx].to_vec();
+        let _byz_handle = context.child("byzantine").spawn(move |_| async move {
+            let mut sent = 0usize;
+            while let Ok((_peer, bytes)) = byz_rx.recv().await {
+                let Ok(batch) =
+                    Batch::<Sha256Digest, <SignedEd as Finalizer>::Signature>::decode_cfg(
+                        bytes,
+                        &MAX_BATCH_SIZE,
+                    )
+                else {
+                    continue;
+                };
+                for stmt in batch.into_statements() {
+                    let Statement::Notarize(cand) = stmt else {
+                        continue;
+                    };
+                    let good = byz_scheme.finalizer().sign(&cand.id()).unwrap();
+                    let mut raw = good.encode().to_vec();
+                    raw[0] ^= 0xFF;
+                    let bad = commonware_cryptography::ed25519::Signature::decode_cfg(bytes::Bytes::from(raw), &()).unwrap();
+                    // Alternate single-vote and multi-statement summary-style batches.
+                    let stmts = if sent.is_multiple_of(2) {
+                        vec![Statement::Finalize(cand, bad)]
+                    } else {
+                        vec![Statement::Notarized(cand.clone()), Statement::Finalize(cand, bad)]
+                    };
+                    let msg = Batch::new(stmts).unwrap().encode();
+                    byz_tx.send(Recipients::Some(honest_pks.clone()), msg, true);
+                    sent += 1;
+                    if sent >= 3 {
+                        return;
+                    }
+                }
+            }
+        });
+
+        wait_for_finalization(&context, &mut reporters, target).await;
+        let allowed = HashSet::from([byz_pk.clone()]);
+        assert_cluster_safety(&reporters, &mut oracle, &allowed, true).await;
+        let blocked = oracle.blocked().await.unwrap();
+        assert!(
+            blocked.iter().all(|(_, p)| p == &byz_pk) && blocked.len() == byz_idx,
+            "every honest peer must block only the Byzantine peer: {blocked:?}"
+        );
+    });
+}
+
+/// Under signed-finalize, a node returning after many views follows consensus finality through
+/// statements, participates in later views, and its reporter emits finalizations ONLY when
+/// real certificates are assembled (never for views jumped by statements).
+#[test]
+fn test_signed_returning_node_statements_vs_certificates() {
+    let n = 4;
+    let gap_target = View::new(16);
+    let final_target = View::new(26);
+    let runner = deterministic::Runner::timed(Duration::from_secs(300));
+    runner.start(|mut context| async move {
+        let fx = signed_ed25519_fixture(&mut context, SIGNED_E2E_NS, n);
+        let mut oracle =
+            start_unsigned_network_for::<SignedEd>(context.child("network"), fx.participants.clone(), true).await;
+        let mut channels = register_validators(&mut oracle, &fx.participants).await;
+
+        let link = Link {
+            latency: Duration::from_millis(20),
+            jitter: Duration::from_millis(5),
+            success_rate: probability!(1.0),
+        };
+        // Start with validator 0 disconnected.
+        link_validators(
+            &mut oracle,
+            &fx.participants,
+            &link,
+            Some(|_, i, j| i != 0 && j != 0),
+        )
+        .await;
+
+        let relay = Arc::new(mocks::relay::Relay::<Sha256Digest, PublicKey>::new());
+        let mut reporters = Vec::new();
+        let mut _handles = Vec::new();
+        for (idx, pk) in fx.participants.iter().enumerate() {
+            let ch = channels.remove(pk).unwrap();
+            let (rep, h) = spawn_honest_validator(
+                &context,
+                &mut oracle,
+                &relay,
+                fx.schemes[idx].clone(),
+                pk,
+                ch,
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                Duration::from_millis(300),
+            );
+            reporters.push(rep);
+            _handles.push(h);
+        }
+
+        // Validators 1..4 finalize past gap_target while validator 0 is cut off.
+        wait_for_finalization(&context, &mut reporters[1..], gap_target).await;
+        assert!(
+            reporters[0].finalized_map().is_empty(),
+            "disconnected node 0 must not have reported any finalization"
+        );
+
+        // Reconnect validator 0. Consensus catches up via Finalized statements without reporting
+        // skipped views, then validator 0 assembles real certificates on new views.
+        let returning = fx.participants[0].clone();
+        for peer in &fx.participants[1..] {
+            oracle
+                .add_link(returning.clone(), peer.clone(), link.clone())
+                .await
+                .unwrap();
+            oracle
+                .add_link(peer.clone(), returning.clone(), link.clone())
+                .await
+                .unwrap();
+        }
+
+        wait_for_finalization(&context, &mut reporters, final_target).await;
+        assert_cluster_safety(&reporters, &mut oracle, &HashSet::new(), false).await;
+
+        let node0_fins = reporters[0].finalized_map();
+        assert!(!node0_fins.is_empty());
+        let first_node0_view = *node0_fins.keys().next().unwrap();
+        assert!(
+            first_node0_view >= gap_target,
+            "returning node 0 must not report statement-derived jumped views below {gap_target}, got first report at {first_node0_view}"
+        );
+        for (fin, _) in reporters[0].finalizations.lock().values() {
+            assert!(fin.certificate.is_finalization());
+            assert!(fin.verify(&mut context, &fx.verifier, &commonware_parallel::Sequential));
+        }
+    });
+}
+
+#[derive(Clone)]
+struct SignedWithholdingFinalizeSender {
+    inner: Sender<PublicKey, deterministic::Context>,
+    participants: Vec<PublicKey>,
+    me: PublicKey,
+    victim: PublicKey,
+    stripped: Arc<AtomicUsize>,
+}
+
+struct SignedWithholdingFinalizeChecked<'a> {
+    inner: &'a mut Sender<PublicKey, deterministic::Context>,
+    participants: &'a [PublicKey],
+    me: &'a PublicKey,
+    victim: &'a PublicKey,
+    stripped: &'a Arc<AtomicUsize>,
+}
+
+impl CheckedSender for SignedWithholdingFinalizeChecked<'_> {
+    type PublicKey = PublicKey;
+
+    fn recipients(&self) -> Vec<Self::PublicKey> {
+        self.participants
+            .iter()
+            .filter(|pk| *pk != self.me)
+            .cloned()
+            .collect()
+    }
+
+    fn send(
+        self,
+        message: impl Into<IoBufs> + Send,
+        priority: bool,
+    ) -> Unreliable<Feedback> {
+        let bytes = message.into().coalesce();
+        let Ok(batch) = Batch::<Sha256Digest, <SignedEd as Finalizer>::Signature>::decode_cfg(
+            bytes.clone(),
+            &MAX_BATCH_SIZE,
+        ) else {
+            let _ = self.inner.send(Recipients::All, bytes, priority);
+            return Unreliable::new(Feedback::Ok);
+        };
+        let mut kept = Vec::new();
+        for stmt in batch.into_statements() {
+            if matches!(stmt, Statement::Finalize(_, _)) {
+                self.stripped.fetch_add(1, Ordering::SeqCst);
+            } else {
+                kept.push(stmt);
+            }
+        }
+        let non_victim: Vec<PublicKey> = self
+            .participants
+            .iter()
+            .filter(|pk| *pk != self.me && *pk != self.victim)
+            .cloned()
+            .collect();
+        let _ = self.inner.send(Recipients::Some(non_victim), bytes, priority);
+        if let Some(victim_batch) = Batch::new(kept) {
+            let _ = self.inner.send(
+                Recipients::One(self.victim.clone()),
+                victim_batch.encode(),
+                priority,
+            );
+        }
+        Unreliable::new(Feedback::Ok)
+    }
+}
+
+impl LimitedSender for SignedWithholdingFinalizeSender {
+    type PublicKey = PublicKey;
+    type Checked<'a> = SignedWithholdingFinalizeChecked<'a>;
+
+    fn check(
+        &mut self,
+        _recipients: Recipients<Self::PublicKey>,
+    ) -> Result<Self::Checked<'_>, SystemTime> {
+        Ok(SignedWithholdingFinalizeChecked {
+            inner: &mut self.inner,
+            participants: &self.participants,
+            me: &self.me,
+            victim: &self.victim,
+            stripped: &self.stripped,
+        })
+    }
+}
+
+/// Under signed-finalize, a returning node whose Byzantine peer withholds every Finalize vote
+/// catches up via statements, verifies and certifies blocks above its pre-outage finalized tip,
+/// and certifies new views by casting its own Finalize vote.
+#[test]
+fn test_signed_returning_node_withheld_finalize_e2e() {
+    let n = 4;
+    let gap_target = View::new(12);
+    let final_target = View::new(22);
+    let runner = deterministic::Runner::timed(Duration::from_secs(300));
+    runner.start(|mut context| async move {
+        let fx = signed_ed25519_fixture(&mut context, SIGNED_E2E_NS, n);
+        let mut oracle =
+            start_unsigned_network_for::<SignedEd>(context.child("network"), fx.participants.clone(), true).await;
+        let mut channels = register_validators(&mut oracle, &fx.participants).await;
+
+        let link = Link {
+            latency: Duration::from_millis(20),
+            jitter: Duration::from_millis(5),
+            success_rate: probability!(1.0),
+        };
+        // Start with validator 0 disconnected while validators 1, 2, 3 advance.
+        link_validators(
+            &mut oracle,
+            &fx.participants,
+            &link,
+            Some(|_, i, j| i != 0 && j != 0),
+        )
+        .await;
+
+        let relay = Arc::new(mocks::relay::Relay::<Sha256Digest, PublicKey>::new());
+        let mut reporters = Vec::new();
+        let mut _handles = Vec::new();
+        for (idx, pk) in fx.participants.iter().enumerate().take(3) {
+            let ch = channels.remove(pk).unwrap();
+            let (rep, h) = spawn_honest_validator(
+                &context,
+                &mut oracle,
+                &relay,
+                fx.schemes[idx].clone(),
+                pk,
+                ch,
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                Duration::from_millis(300),
+            );
+            reporters.push(rep);
+            _handles.push(h);
+        }
+
+        // Validator 3 withholds all Finalize votes (live and summary) from validator 0.
+        let byz_pk = fx.participants[3].clone();
+        let (byz_tx, byz_rx) = channels.remove(&byz_pk).unwrap();
+        let stripped = Arc::new(AtomicUsize::new(0));
+        let wrapped_tx = SignedWithholdingFinalizeSender {
+            inner: byz_tx,
+            participants: fx.participants.clone(),
+            me: byz_pk.clone(),
+            victim: fx.participants[0].clone(),
+            stripped: stripped.clone(),
+        };
+        let vctx = context
+            .child("validator")
+            .with_attribute("public_key", &byz_pk);
+        let byz_rep = UnsignedReporter::new(fx.schemes[3].clone());
+        let app_cfg = mocks::application::Config::<Sha256, _> {
+            relay: relay.clone(),
+            me: byz_pk.clone(),
+            propose_latency: (10.0, 5.0),
+            verify_latency: (10.0, 5.0),
+            certify_latency: (10.0, 5.0),
+            should_certify: mocks::application::Certifier::Always,
+        };
+        let (app_actor, application) =
+            mocks::application::Application::new(vctx.child("application"), app_cfg);
+        app_actor.start();
+        let blocker = oracle.control(byz_pk.clone());
+        let byz_cfg = Config {
+            scheme: fx.schemes[3].clone(),
+            elector: RoundRobin::<Sha256>::default(),
+            blocker,
+            automaton: application.clone(),
+            relay: application,
+            reporter: byz_rep.clone(),
+            partition: byz_pk.to_string(),
+            epoch: TEST_EPOCH,
+            floor: Floor::Genesis(mocks::application::genesis::<Sha256>(TEST_EPOCH)),
+            replay_buffer: NZUsize!(1024 * 1024),
+            write_buffer: NZUsize!(1024 * 1024),
+            page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
+            leader_timeout: Duration::from_secs(1),
+            certification_timeout: Duration::from_secs(2),
+            summary_interval: Duration::from_millis(300),
+        };
+        let byz_handle = Engine::new(vctx.child("engine"), byz_cfg).start((wrapped_tx, byz_rx));
+        reporters.push(byz_rep);
+        _handles.push(byz_handle);
+
+        // Validators 1, 2, 3 advance past gap_target while node 0 is cut off.
+        wait_for_finalization(&context, &mut reporters[1..], gap_target).await;
+        assert!(reporters[0].finalized_map().is_empty());
+
+        // Reconnect node 0. With peer 3 withholding every Finalize from node 0, node 0 must
+        // certify new views by casting its own Finalize votes.
+        let returning = fx.participants[0].clone();
+        for peer in &fx.participants[1..] {
+            oracle.add_link(returning.clone(), peer.clone(), link.clone()).await.unwrap();
+            oracle.add_link(peer.clone(), returning.clone(), link.clone()).await.unwrap();
+        }
+
+        wait_for_finalization(&context, &mut reporters, final_target).await;
+        assert_cluster_safety(&reporters, &mut oracle, &HashSet::new(), false).await;
+        assert!(
+            stripped.load(Ordering::SeqCst) > 0,
+            "withholding peer must have stripped Finalize votes from returning node 0"
+        );
+        let node0_fins = reporters[0].finalized_map();
+        assert!(!node0_fins.is_empty());
+        for (fin, _) in reporters[0].finalizations.lock().values() {
+            assert!(fin.certificate.is_finalization());
+            assert!(fin.verify(&mut context, &fx.verifier, &commonware_parallel::Sequential));
+        }
     });
 }

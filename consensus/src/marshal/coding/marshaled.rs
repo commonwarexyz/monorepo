@@ -36,10 +36,11 @@
 //!
 //! A certificate can form for a block this participant was never asked to verify. Certification
 //! then recovers the block and verifies it under its embedded context, so the application can be
-//! asked to verify more than one block of a round. Under transferable schemes, certifying a block
-//! stops the verification of any conflicting block of its round because at most one block of a
-//! round is notarized. Under non-transferable schemes, sibling gates of the round stay live until
-//! finalization because consensus can certify more than one payload in a round.
+//! asked to verify more than one block of a round. When `Scheme::TRANSFER.notarizations()` is
+//! `true`, certifying a block stops the verification of any conflicting block of its round because
+//! at most one block of a round is notarized. When `Scheme::TRANSFER.notarizations()` is `false`,
+//! sibling gates of the round stay live until finalization because consensus can certify more than
+//! one payload in a round.
 //!
 //! # Usage
 //!
