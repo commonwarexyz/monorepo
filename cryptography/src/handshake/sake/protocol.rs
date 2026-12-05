@@ -23,9 +23,13 @@ pub enum Version {
     V0,
     /// Commits both identities before every signature and uses injective transcript framing.
     V1,
-    /// Commits what [Version::V1] commits and, before it, the [Names] of both peers. A handshake
-    /// then completes only between peers that agree on who dialed whom by name.
-    V2,
+    /// Commits what [Version::V1] commits and, before it, the scheme byte and the [Names] of both
+    /// peers. A handshake then completes only between peers that agree on the scheme and on who
+    /// dialed whom by name.
+    ///
+    /// The scheme byte is chosen by the application. Both peers agree on it out of band, as they
+    /// do on the version.
+    V2(u8),
 }
 
 impl From<Version> for Mode {
@@ -33,7 +37,7 @@ impl From<Version> for Mode {
         match version {
             Version::V0 => mode!(0),
             Version::V1 => mode!(1),
-            Version::V2 => mode!(2),
+            Version::V2(_) => mode!(2),
         }
     }
 }
@@ -46,7 +50,7 @@ impl Version {
     const fn namespace(self) -> &'static [u8] {
         match self {
             Self::V0 => b"_COMMONWARE_CRYPTOGRAPHY_HANDSHAKE",
-            Self::V1 | Self::V2 => b"_COMMONWARE_CRYPTOGRAPHY_SAKE",
+            Self::V1 | Self::V2(_) => b"_COMMONWARE_CRYPTOGRAPHY_SAKE",
         }
     }
 
@@ -58,7 +62,7 @@ impl Version {
     const fn transcript(self) -> transcript::Version {
         match self {
             Self::V0 => transcript::Version::V0,
-            Self::V1 | Self::V2 => transcript::Version::V1,
+            Self::V1 | Self::V2(_) => transcript::Version::V1,
         }
     }
 
@@ -66,15 +70,7 @@ impl Version {
     const fn binds_identity_before_syn(self) -> bool {
         match self {
             Self::V0 => false,
-            Self::V1 | Self::V2 => true,
-        }
-    }
-
-    /// Returns whether the [Names] of both peers are committed.
-    const fn binds_names(self) -> bool {
-        match self {
-            Self::V0 | Self::V1 => false,
-            Self::V2 => true,
+            Self::V1 | Self::V2(_) => true,
         }
     }
 }
@@ -287,8 +283,11 @@ impl<S, P, K: Kem> Context<S, P, K> {
         if let Some(modes) = modes![version] {
             transcript.commit(modes.encode());
         }
-        if version.binds_names() {
-            transcript.commit(names.dialer).commit(names.listener);
+        if let Version::V2(scheme) = version {
+            transcript
+                .commit(&[scheme][..])
+                .commit(names.dialer)
+                .commit(names.listener);
         }
         Self {
             kem: PhantomData,
@@ -491,7 +490,7 @@ mod test {
     use rstest::rstest;
     use sha2::{Digest, Sha256};
 
-    const VERSIONS: [Version; 3] = [Version::V0, Version::V1, Version::V2];
+    const VERSIONS: [Version; 3] = [Version::V0, Version::V1, Version::V2(0)];
 
     /// Names both peers of a test handshake supply unless the test is about names.
     const NAMES: Names<'static> = Names::dialing(b"dialer", b"listener");
@@ -877,7 +876,7 @@ mod test {
         #[case] listener: (&str, &str),
         #[case] completes: bool,
     ) {
-        let result = exchange(Version::V2, dialer, listener);
+        let result = exchange(Version::V2(0), dialer, listener);
         if completes {
             assert!(result.is_ok());
         } else {
@@ -893,14 +892,54 @@ mod test {
             let one = exchange(version, ("d", "l"), ("d", "l")).unwrap();
             let other = match version {
                 Version::V0 | Version::V1 => exchange(version, ("a", "b"), ("c", "e")),
-                Version::V2 => exchange(version, ("a", "b"), ("a", "b")),
+                Version::V2(_) => exchange(version, ("a", "b"), ("a", "b")),
             }
             .unwrap();
-            if version == Version::V2 {
+            if matches!(version, Version::V2(_)) {
                 assert_ne!(one.0, other.0, "V2 messages must depend on the names");
                 assert_ne!(one.1, other.1, "the V2 transcript must depend on the names");
             } else {
                 assert_eq!(one, other, "{version:?}");
+            }
+        }
+    }
+
+    /// Checks that V2 completes only between peers that run the same scheme byte.
+    #[test]
+    fn test_v2_binds_the_scheme() {
+        for (dialer_scheme, listener_scheme) in [(1, 1), (1, 2)] {
+            let mut rng = test_rng();
+            let dialer_crypto = PrivateKey::random(&mut rng);
+            let listener_crypto = PrivateKey::random(&mut rng);
+            let (_, syn) = dial_start(
+                &mut rng,
+                Context::<_, _, X25519>::new(
+                    b"test_namespace",
+                    0,
+                    0..1,
+                    dialer_crypto.clone(),
+                    listener_crypto.public_key(),
+                    Version::V2(dialer_scheme),
+                    NAMES,
+                ),
+            );
+            let result = listen_start(
+                &mut rng,
+                Context::<_, _, X25519>::new(
+                    b"test_namespace",
+                    0,
+                    0..1,
+                    listener_crypto,
+                    dialer_crypto.public_key(),
+                    Version::V2(listener_scheme),
+                    NAMES,
+                ),
+                syn,
+            );
+            if dialer_scheme == listener_scheme {
+                assert!(result.is_ok());
+            } else {
+                assert!(matches!(result, Err(Error::InvalidSignature)));
             }
         }
     }
@@ -920,7 +959,7 @@ mod test {
                 0..1,
                 dialer_crypto.clone(),
                 listener_crypto.public_key(),
-                Version::V2,
+                Version::V2(0),
                 empty,
             ),
         );
@@ -983,8 +1022,8 @@ mod test {
     }
 
     /// Reconstructs the transcript a listener verifies a [Syn] against, with the dialer identity
-    /// included or omitted before the encapsulation key. Under V2 it commits the names of [NAMES]
-    /// packet by packet, dialer first.
+    /// included or omitted before the encapsulation key. Under V2 it commits the scheme byte and
+    /// then the names of [NAMES], packet by packet, dialer first.
     fn syn_transcript<P: PublicKey, K: Kem>(
         version: Version,
         syn: &Syn<P::Signature, K>,
@@ -998,9 +1037,10 @@ mod test {
             Version::V1 => {
                 transcript.commit(&[1][..]);
             }
-            Version::V2 => {
+            Version::V2(scheme) => {
                 transcript
                     .commit(&[2][..])
+                    .commit(&[scheme][..])
                     .commit(&b"dialer"[..])
                     .commit(&b"listener"[..]);
             }
@@ -1023,7 +1063,8 @@ mod test {
         for (version, covers) in [
             (Version::V0, false),
             (Version::V1, true),
-            (Version::V2, true),
+            (Version::V2(0), true),
+            (Version::V2(7), true),
         ] {
             let mut rng = test_rng();
             let dialer_crypto = PrivateKey::random(&mut rng);

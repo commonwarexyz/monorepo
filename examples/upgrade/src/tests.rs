@@ -170,7 +170,7 @@ impl World {
             Era::PostQuantum => {
                 let key = ml_dsa::PrivateKey::<MlDsa65>::from_seed(index).public_key();
                 cups::Suite {
-                    handshake: multi::Suite::labeled(key, &MlKem768),
+                    handshake: multi::Suite::labeled(key, &MlKem768, 0),
                     version: Some(cups::Version::V1),
                 }
             }

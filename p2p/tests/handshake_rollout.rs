@@ -123,7 +123,7 @@ fn current_suite() -> Suite {
 /// and CUPS V1. A labeled suite runs SAKE V2.
 fn post_quantum_suite(key: ml_dsa::PublicKey<MlDsa65>) -> Suite {
     cups::Suite {
-        handshake: multi::Suite::labeled(key, &MlKem768),
+        handshake: multi::Suite::labeled(key, &MlKem768, 0),
         version: Some(cups::Version::V1),
     }
 }
@@ -321,7 +321,7 @@ fn rollout(
     if let Some(signer) = ed25519 {
         handshake = handshake.with(signer, sake::X25519, sake::Version::V1);
     }
-    handshake = handshake.with(key, MlKem768, sake::Version::V2);
+    handshake = handshake.with(key, MlKem768, sake::Version::V2(0));
     Cups::new(handshake, cups::Version::V1)
 }
 
@@ -1442,7 +1442,7 @@ fn stock_peer_changes_key_and_keeps_name() {
                         kem: sake::X25519,
                         synchrony_bound: SYNCHRONY_BOUND,
                         max_handshake_age: MAX_HANDSHAKE_AGE,
-                        version: sake::Version::V2,
+                        version: sake::Version::V2(0),
                     },
                     cups::Version::V1,
                 ),
@@ -1470,7 +1470,7 @@ fn stock_peer_changes_key_and_keeps_name() {
                         Address::Symmetric(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), *port));
                     (
                         names[index].clone(),
-                        (address, SakeCupsSuite::labeled(key.clone())),
+                        (address, SakeCupsSuite::labeled(key.clone(), 0)),
                     )
                 })
                 .collect();
@@ -1486,7 +1486,7 @@ fn stock_peer_changes_key_and_keeps_name() {
         assert!(used.lock().contains(&(
             names[0].clone(),
             names[2].clone(),
-            SakeCupsSuite::labeled(old.clone())
+            SakeCupsSuite::labeled(old.clone(), 0)
         )));
 
         // A second node takes the name with a new key, and every peer registers it. The node that
@@ -1502,7 +1502,7 @@ fn stock_peer_changes_key_and_keeps_name() {
         assert!(used.lock()[since..].contains(&(
             names[0].clone(),
             names[2].clone(),
-            SakeCupsSuite::labeled(new)
+            SakeCupsSuite::labeled(new, 0)
         )));
 
         // Stop the holder of the new key. Set 0 is still tracked, so the holder of the old key
@@ -1516,7 +1516,11 @@ fn stock_peer_changes_key_and_keeps_name() {
             used.lock()[since..].iter().any(|(local, peer, suite)| {
                 *local != names[2]
                     && *peer == names[2]
-                    && suite.handshake == (sake::Suite::Labeled { key: old.clone() })
+                    && suite.handshake
+                        == (sake::Suite::Labeled {
+                            key: old.clone(),
+                            scheme: 0,
+                        })
             })
         };
         assert!(
@@ -1532,7 +1536,11 @@ fn stock_peer_changes_key_and_keeps_name() {
             closed.lock()[closes..].iter().any(|(l, peer, suite, _)| {
                 l == local
                     && *peer == names[2]
-                    && suite.handshake == (sake::Suite::Labeled { key: old.clone() })
+                    && suite.handshake
+                        == (sake::Suite::Labeled {
+                            key: old.clone(),
+                            scheme: 0,
+                        })
             })
         };
         while !(closed_old(&names[0]) && closed_old(&names[1])) {

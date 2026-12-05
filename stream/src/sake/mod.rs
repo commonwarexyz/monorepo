@@ -8,9 +8,17 @@
 //!
 //! A [Suite] says which key a peer must hold. Either the peer is named by that key or the suite
 //! carries it. The dialer knows the listener's key from the listener's suite. It first sends its
-//! own name in a cleartext prelude. The listener passes this unauthenticated claim to its bouncer
-//! and proceeds only if accepted, trying the key of each suite the bouncer returns as the expected
-//! peer in SAKE.
+//! own name in a cleartext prelude, followed under [Version::V2] by the scheme byte:
+//!
+//! ```text
+//!   version   prelude
+//!   V0, V1    name
+//!   V2(s)     name | s
+//! ```
+//!
+//! The listener passes the claimed name to its bouncer and proceeds only if accepted.
+//! Of the suites the bouncer returns, it keeps those that run the claimed scheme, or V0 and V1
+//! when no scheme is claimed, and tries the key of each as the expected peer in SAKE.
 //!
 //! The peers then exchange SAKE's `Syn`, `SynAck`, and `Ack`. The listener verifies the signed
 //! `Syn` before sending `SynAck`. The dialer returns its transcript after sending `Ack`. The
@@ -28,7 +36,8 @@
 //! is its key and the other peer's suite is keyed, and V2 otherwise ([Suite]).
 //!
 //! Every prelude or handshake message has a canonical u32 varint length prefix followed by its
-//! encoded bytes. Each frame is bounded by that type's fixed encoded size and decoded exactly.
+//! encoded bytes. Each frame is decoded exactly and bounded by that type's fixed encoded size, or
+//! for the prelude by the size of a name and a scheme byte.
 //! Successful completion leaves subsequent bytes for the record protocol.
 //!
 //! # Configuration

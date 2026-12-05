@@ -130,7 +130,7 @@ pub struct Suite<H> {
 /// Its [Suite] pairs the handshake's suite with the record version to run with one peer. A
 /// listener cannot tell apart two accepted suites whose handshake suites run the same handshake,
 /// so it runs the record version of the more preferred one. Change the record version of a peer
-/// together with its handshake suite.
+/// together with its handshake suite. Under SAKE V2 a different scheme byte is enough.
 pub struct Cups<H, C> {
     /// Handshake used to authenticate peers and agree on a secret transcript.
     pub handshake: H,

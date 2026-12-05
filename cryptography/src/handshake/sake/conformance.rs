@@ -14,9 +14,9 @@ use commonware_math::algebra::Random;
 use commonware_utils::TestRng;
 use rand::RngExt as _;
 
-/// Runs a full handshake for `version`, logging every message and the summary of the resulting
-/// transcript.
-fn exchange(seed: u64, version: Version) -> Vec<u8> {
+/// Runs a full handshake for the version `version` draws, logging every message and the summary of
+/// the resulting transcript.
+fn exchange(seed: u64, version: impl FnOnce(&mut TestRng) -> Version) -> Vec<u8> {
     let mut rng = TestRng::new(seed);
     let mut log = Vec::new();
 
@@ -31,11 +31,12 @@ fn exchange(seed: u64, version: Version) -> Vec<u8> {
     let dialer_key = PrivateKey::random(&mut rng);
     let listener_key = PrivateKey::random(&mut rng);
 
-    // Only V2 commits names, so earlier versions draw none. The two names differ in length. That
-    // pins their order and their framing.
+    // Only V2 commits a scheme byte and names, so earlier versions draw none. The two names
+    // differ in length. That pins their order and their framing.
+    let version = version(&mut rng);
     let mut dialer_name = Vec::new();
     let mut listener_name = Vec::new();
-    if version == Version::V2 {
+    if matches!(version, Version::V2(_)) {
         dialer_name.resize(rng.random_range(0..=48), 0);
         rng.fill(&mut dialer_name[..]);
         listener_name.resize(dialer_name.len() + rng.random_range(1..=48), 0);
@@ -87,7 +88,7 @@ struct SakeV0;
 
 impl Conformance for SakeV0 {
     async fn commit(seed: u64) -> Vec<u8> {
-        exchange(seed, Version::V0)
+        exchange(seed, |_| Version::V0)
     }
 }
 
@@ -95,7 +96,7 @@ struct SakeV1;
 
 impl Conformance for SakeV1 {
     async fn commit(seed: u64) -> Vec<u8> {
-        exchange(seed, Version::V1)
+        exchange(seed, |_| Version::V1)
     }
 }
 
@@ -103,7 +104,7 @@ struct SakeV2;
 
 impl Conformance for SakeV2 {
     async fn commit(seed: u64) -> Vec<u8> {
-        exchange(seed, Version::V2)
+        exchange(seed, |rng| Version::V2(rng.random_range(1..=u8::MAX)))
     }
 }
 
