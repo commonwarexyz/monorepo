@@ -4,34 +4,43 @@
 //!               Simplex engine
 //!                     |
 //!    propose/verify   |  Relay::broadcast         Reporter::report
-//!    prepare/certify  |  (Plan::Propose/Forward)  (Notarization/Certification/Finalization)
+//!    certify          |  (Plan::Propose/Forward)  (verified certificates)
 //!                     v
 //!                   Gated  ---> column_sender (per-validator columns)
 //!                     |    ---> NotarizationCache (insert / prune below finalized)
+//!                     |    ---> SessionMailbox (rising verified views)
 //!                     v
 //!              marshal Inline
 //! ```
 //!
 //! Every [`Automaton`] and [`CertifiableAutomaton`] call forwards straight to `Inline` and
-//! returns immediately without waiting.
+//! returns immediately without waiting. View observations run on `propose`, `verify`, `certify`,
+//! and verified certificates in `report`, never on speculative `prepare` calls.
 
 use crate::{
     application::{BuiltColumns, NotarizationCache},
     column::ColumnSender,
+    session::server::Mailbox as SessionMailbox,
     types::{ConsensusScheme, ValidatorKey},
 };
 use commonware_actor::Feedback;
 use commonware_consensus::{
-    Automaton, CertifiableAutomaton, Handoff, Relay, Reporter,
+    Automaton, CertifiableAutomaton, Handoff, Relay, Reporter, Viewable as _,
     simplex::{
         Plan,
         types::{Activity, Context as SimplexContext},
     },
-    types::Round,
+    types::{Round, View},
 };
 use commonware_cryptography::sha256::Digest as Sha256Digest;
 use commonware_p2p::Recipients;
 use commonware_utils::channel::oneshot;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+
+type ViewHook = Arc<dyn Fn(View) + Send + Sync>;
 
 /// Wrapper sitting between Simplex and marshal `Inline`.
 #[derive(Clone)]
@@ -41,11 +50,13 @@ pub struct Gated<I, S: ColumnSender> {
     built: BuiltColumns,
     notarizations: NotarizationCache,
     column_sender: S,
+    highest_view: Arc<AtomicU64>,
+    on_view: Option<ViewHook>,
 }
 
 impl<I, S: ColumnSender> Gated<I, S> {
     /// Wraps `inner` with column relay and notarization cache hooks.
-    pub const fn new(
+    pub fn new(
         inner: I,
         me: ValidatorKey,
         built: BuiltColumns,
@@ -58,6 +69,31 @@ impl<I, S: ColumnSender> Gated<I, S> {
             built,
             notarizations,
             column_sender,
+            highest_view: Arc::new(AtomicU64::new(0)),
+            on_view: None,
+        }
+    }
+
+    /// Attaches the session server mailbox so rising consensus views are pushed to subscribed
+    /// user sessions.
+    pub fn with_sessions(mut self, sessions: SessionMailbox) -> Self {
+        self.on_view = Some(Arc::new(move |view| sessions.view_changed(view)));
+        self
+    }
+
+    #[cfg(test)]
+    fn with_view_recorder(mut self, views: Arc<commonware_utils::sync::Mutex<Vec<View>>>) -> Self {
+        self.on_view = Some(Arc::new(move |view| views.lock().push(view)));
+        self
+    }
+
+    fn observe_view(&self, view: View) {
+        let raw = view.get();
+        let prev = self.highest_view.fetch_max(raw, Ordering::AcqRel);
+        if raw > prev
+            && let Some(on_view) = &self.on_view
+        {
+            on_view(view);
         }
     }
 }
@@ -74,6 +110,7 @@ where
         &mut self,
         context: Self::Context,
     ) -> impl std::future::Future<Output = oneshot::Receiver<Self::Digest>> + Send {
+        self.observe_view(context.round.view());
         self.inner.propose(context)
     }
 
@@ -82,6 +119,7 @@ where
         context: Self::Context,
         payload: Self::Digest,
     ) -> impl std::future::Future<Output = oneshot::Receiver<bool>> + Send {
+        self.observe_view(context.round.view());
         self.inner.verify(context, payload)
     }
 }
@@ -98,6 +136,8 @@ where
         &mut self,
         context: Self::Context,
     ) -> impl std::future::Future<Output = oneshot::Receiver<Handoff<Self::Digest>>> + Send {
+        // Speculative handoff prepares for view v + 1 before view v has a quorum, so do not
+        // advance the pushed view here.
         self.inner.prepare(context)
     }
 
@@ -106,6 +146,7 @@ where
         round: Round,
         payload: Self::Digest,
     ) -> impl std::future::Future<Output = oneshot::Receiver<bool>> + Send {
+        self.observe_view(round.view());
         self.inner.certify(round, payload)
     }
 }
@@ -162,6 +203,9 @@ where
     type Activity = Activity<ConsensusScheme, Sha256Digest>;
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {
+        if activity.verified() {
+            self.observe_view(activity.view());
+        }
         match &activity {
             Activity::Notarization(notarization) | Activity::Certification(notarization) => {
                 self.notarizations.insert(notarization.clone());
@@ -459,5 +503,128 @@ mod tests {
         assert_eq!(*inner.verifies.lock(), 1);
         assert_eq!(*inner.prepares.lock(), 1);
         assert_eq!(*inner.certifies.lock(), 1);
+    }
+
+    #[test]
+    fn gated_view_stream_ignores_unverified_votes_and_tracks_contexts_and_certs() {
+        use commonware_consensus::simplex::types::{Finalize, Notarize, Nullification, Nullify};
+
+        let mut rng = test_rng();
+        let fix = fixture(&mut rng, b"_COMMONWARE_MAC_GATE_VIEW_TEST", 6);
+        let me = fix.participants[0].clone();
+        let inner = MockInner::default();
+        let sender = RecordingSender::default();
+        let cache = NotarizationCache::new();
+        let pushed = Arc::new(Mutex::new(Vec::new()));
+        let mut gated = Gated::new(inner, me.clone(), BuiltColumns::new(), cache, sender)
+            .with_view_recorder(Arc::clone(&pushed));
+
+        let d = Sha256Digest::from([9u8; 32]);
+        let make_proposal = |v: u64| Proposal {
+            round: Round::new(Epoch::zero(), View::new(v)),
+            parent: View::new(v.saturating_sub(1)),
+            payload: d,
+        };
+
+        // Unverified vote activities for higher views must not move the view or push anything.
+        let prop10 = make_proposal(10);
+        fix.schemes[1]
+            .reports()
+            .insert(prop10.round, prop10.payload.as_ref(), Report::empty());
+        let vote_notarize = Notarize::sign(&fix.schemes[1], prop10).unwrap();
+        let vote_nullify = Nullify::sign::<Sha256Digest>(
+            &fix.schemes[1],
+            Round::new(Epoch::zero(), View::new(11)),
+        )
+        .unwrap();
+        let vote_finalize = Finalize::sign(&fix.schemes[1], make_proposal(12)).unwrap();
+        assert_eq!(
+            gated.report(Activity::Notarize(vote_notarize)),
+            Feedback::Ok
+        );
+        assert_eq!(gated.report(Activity::Nullify(vote_nullify)), Feedback::Ok);
+        assert_eq!(
+            gated.report(Activity::Finalize(vote_finalize)),
+            Feedback::Ok
+        );
+        assert!(
+            pushed.lock().is_empty(),
+            "unverified votes must not push views, got {:?}",
+            *pushed.lock()
+        );
+
+        // Verified certificates advance the view and push.
+        let n2 = make_notarization(&fix, 2, d);
+        let c3 = make_notarization(&fix, 3, d);
+        let null4 = {
+            let r4 = Round::new(Epoch::zero(), View::new(4));
+            let votes: Vec<_> = fix
+                .schemes
+                .iter()
+                .map(|s| Nullify::sign::<Sha256Digest>(s, r4).unwrap())
+                .collect();
+            Nullification::from_owned_nullifies(&fix.verifier, non_empty![@votes], &Sequential)
+                .unwrap()
+        };
+        let f5 = make_finalization(&fix, 5, d);
+        assert_eq!(gated.report(Activity::Notarization(n2)), Feedback::Ok);
+        assert_eq!(gated.report(Activity::Certification(c3)), Feedback::Ok);
+        assert_eq!(gated.report(Activity::Nullification(null4)), Feedback::Ok);
+        assert_eq!(gated.report(Activity::Finalization(f5)), Feedback::Ok);
+
+        // Equal or lower views never push.
+        assert_eq!(
+            gated.report(Activity::Notarization(make_notarization(&fix, 3, d))),
+            Feedback::Ok
+        );
+        assert_eq!(
+            gated.report(Activity::Finalization(make_finalization(&fix, 5, d))),
+            Feedback::Ok
+        );
+
+        // Entered/certified contexts (propose, verify, certify) advance the view and push.
+        // Lower views and speculative prepare calls for a higher view push nothing.
+        let make_ctx = |v: u64| SimplexContext {
+            round: Round::new(Epoch::zero(), View::new(v)),
+            leader: me.clone(),
+            parent: (View::new(v.saturating_sub(1)), d),
+        };
+        futures::executor::block_on(async {
+            let _ = gated.propose(make_ctx(5)).await.await;
+            let _ = gated.propose(make_ctx(6)).await.await;
+            let _ = gated.verify(make_ctx(4), d).await.await;
+            let _ = gated.verify(make_ctx(7), d).await.await;
+            let _ = gated.prepare(make_ctx(7)).await.await;
+            let _ = gated.prepare(make_ctx(8)).await.await;
+            let _ = gated
+                .certify(Round::new(Epoch::zero(), View::new(6)), d)
+                .await
+                .await;
+            let _ = gated
+                .certify(Round::new(Epoch::zero(), View::new(9)), d)
+                .await
+                .await;
+        });
+
+        // A later unverified vote above the current view still pushes nothing.
+        let prop20 = make_proposal(20);
+        fix.schemes[1]
+            .reports()
+            .insert(prop20.round, prop20.payload.as_ref(), Report::empty());
+        let vote_late = Notarize::sign(&fix.schemes[1], prop20).unwrap();
+        assert_eq!(gated.report(Activity::Notarize(vote_late)), Feedback::Ok);
+
+        assert_eq!(
+            *pushed.lock(),
+            vec![
+                View::new(2),
+                View::new(3),
+                View::new(4),
+                View::new(5),
+                View::new(6),
+                View::new(7),
+                View::new(9),
+            ]
+        );
     }
 }

@@ -16,7 +16,7 @@ use crate::{
     types::{Account, AccountState, ValidatorKey},
 };
 use commonware_codec::{Copying, Decode, EncodeSize as _, MaxEncodeSize, Write as _};
-use commonware_consensus::types::Epoch;
+use commonware_consensus::types::{Epoch, View};
 use commonware_cryptography::{
     Digestible as _,
     ml_dsa::{MlDsa65, PrivateKey as MlDsaPrivateKey},
@@ -147,13 +147,59 @@ impl Config<AdmitAll> {
         }
     }
 }
+/// Single-slot coalescing notifier for pushed consensus views.
+///
+/// A newer view overwrites any unsent older view so a slow session receives the latest view
+/// without building a backlog or consuming slots in the epoch notice queue.
+struct ViewSlot {
+    pending: Mutex<Option<View>>,
+    wake_tx: mpsc::Sender<()>,
+}
+
+impl ViewSlot {
+    fn new() -> (Arc<Self>, mpsc::Receiver<()>) {
+        let (wake_tx, wake_rx) = mpsc::channel(1);
+        (
+            Arc::new(Self {
+                pending: Mutex::new(None),
+                wake_tx,
+            }),
+            wake_rx,
+        )
+    }
+
+    fn push(&self, view: View) -> bool {
+        *self.pending.lock() = Some(view);
+        !matches!(
+            self.wake_tx.try_send(()),
+            Err(mpsc::error::TrySendError::Closed(_))
+        )
+    }
+
+    fn take(&self) -> Option<View> {
+        self.pending.lock().take()
+    }
+}
+
 struct SessionHandle {
     notice_tx: mpsc::Sender<Response>,
     close_tx: Option<oneshot::Sender<()>>,
+    view_slot: Arc<ViewSlot>,
+    view_subscribed: bool,
 }
+
+type RegisteredSession = (
+    u64,
+    Epoch,
+    mpsc::Receiver<Response>,
+    Arc<ViewSlot>,
+    mpsc::Receiver<()>,
+    oneshot::Receiver<()>,
+);
 
 struct Sessions {
     current_epoch: Epoch,
+    current_view: View,
     next_id: u64,
     next_conn_id: u64,
     closed: bool,
@@ -166,6 +212,7 @@ impl Sessions {
     fn new(initial_epoch: Epoch) -> Self {
         Self {
             current_epoch: initial_epoch,
+            current_view: View::zero(),
             next_id: 0,
             next_conn_id: 0,
             closed: false,
@@ -175,10 +222,7 @@ impl Sessions {
         }
     }
 
-    fn register(
-        &mut self,
-        queue_cap: NonZeroUsize,
-    ) -> Option<(u64, Epoch, mpsc::Receiver<Response>, oneshot::Receiver<()>)> {
+    fn register(&mut self, queue_cap: NonZeroUsize) -> Option<RegisteredSession> {
         if self.closed {
             return None;
         }
@@ -186,14 +230,35 @@ impl Sessions {
         self.next_id = self.next_id.wrapping_add(1);
         let (notice_tx, notice_rx) = mpsc::channel(queue_cap.get());
         let (close_tx, close_rx) = oneshot::channel();
+        let (view_slot, view_wake_rx) = ViewSlot::new();
         self.by_id.insert(
             id,
             SessionHandle {
                 notice_tx,
                 close_tx: Some(close_tx),
+                view_slot: Arc::clone(&view_slot),
+                view_subscribed: false,
             },
         );
-        Some((id, self.current_epoch, notice_rx, close_rx))
+        Some((
+            id,
+            self.current_epoch,
+            notice_rx,
+            view_slot,
+            view_wake_rx,
+            close_rx,
+        ))
+    }
+
+    fn subscribe_views(&mut self, id: u64) {
+        let current = self.current_view;
+        let closed = self.by_id.get_mut(&id).is_some_and(|handle| {
+            handle.view_subscribed = true;
+            !handle.view_slot.push(current)
+        });
+        if closed {
+            self.unregister(id);
+        }
     }
 
     fn unregister(&mut self, id: u64) {
@@ -219,6 +284,22 @@ impl Sessions {
         }
     }
 
+    fn push_view(&mut self, view: View) {
+        if view <= self.current_view {
+            return;
+        }
+        self.current_view = view;
+        let mut drop_ids = Vec::new();
+        for (&id, handle) in &self.by_id {
+            if handle.view_subscribed && !handle.view_slot.push(view) {
+                drop_ids.push(id);
+            }
+        }
+        for id in drop_ids {
+            self.unregister(id);
+        }
+    }
+
     fn close_all(&mut self) {
         self.closed = true;
         self.account_reader = None;
@@ -230,7 +311,7 @@ impl Sessions {
     }
 }
 
-/// Non-blocking handle for pushing epoch notices to connected user sessions.
+/// Non-blocking handle for pushing epoch and view notices to connected user sessions.
 #[derive(Clone)]
 pub struct Mailbox {
     local_addr: SocketAddr,
@@ -284,6 +365,14 @@ impl Mailbox {
         sessions.push_to(&Response::Epoch { current });
     }
 
+    /// Updates the validator's highest observed consensus view and notifies subscribed sessions
+    /// when `view` rises.
+    ///
+    /// Never blocks. Pending unsent views for a session are replaced by the latest view.
+    pub fn view_changed(&self, view: View) {
+        self.sessions.lock().push_view(view);
+    }
+
     /// Returns the number of currently authenticated, established sessions.
     pub fn session_count(&self) -> usize {
         self.sessions.lock().by_id.len()
@@ -302,7 +391,7 @@ struct SharedConfig<P: AdmissionPolicy> {
     notice_queue_size: NonZeroUsize,
 }
 
-/// Actor listening for authenticated user sessions and serving `Online`, `Submit`, and `Account`.
+/// Actor listening for authenticated user sessions and serving `Online`, `Submit`, `Account`, and `Views`.
 pub struct Server<E: Spawner + Clock + Network + CryptoRng, P: AdmissionPolicy = AdmitAll> {
     context: ContextCell<E>,
     listener: E::Listener,
@@ -472,7 +561,7 @@ async fn handle_connection<E: Spawner + Clock + Network + CryptoRng, P: Admissio
     // Register the authenticated session and immediately report the current tip epoch.
     // If shutdown began during the handshake, refuse registration and exit immediately.
     let account = Account::from_public_key(&peer_key);
-    let Some((session_id, initial_epoch, notice_rx, mut close_rx)) =
+    let Some((session_id, initial_epoch, notice_rx, view_slot, view_wake_rx, mut close_rx)) =
         sessions.lock().register(shared.notice_queue_size)
     else {
         return;
@@ -504,6 +593,8 @@ async fn handle_connection<E: Spawner + Clock + Network + CryptoRng, P: Admissio
             &mut sender,
             reply_rx,
             notice_rx,
+            view_slot,
+            view_wake_rx,
             write_timeout,
             session_id,
             &sessions_w,
@@ -573,6 +664,10 @@ async fn handle_connection<E: Spawner + Clock + Network + CryptoRng, P: Admissio
                     None => (Response::Account(None), false),
                 }
             }
+            Request::Views => {
+                sessions.lock().subscribe_views(session_id);
+                continue;
+            }
         };
         if reply_tx.send((resp, close_after)).await.is_err() || close_after {
             break;
@@ -628,11 +723,14 @@ async fn handle_submit<P: AdmissionPolicy>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_writer<C: Clock, S: commonware_stream::Sender>(
     clock: &C,
     sender: &mut S,
     mut reply_rx: mpsc::Receiver<(Response, bool)>,
     mut notice_rx: mpsc::Receiver<Response>,
+    view_slot: Arc<ViewSlot>,
+    mut view_wake_rx: mpsc::Receiver<()>,
     write_timeout: Duration,
     session_id: u64,
     sessions: &Mutex<Sessions>,
@@ -646,6 +744,11 @@ async fn run_writer<C: Clock, S: commonware_stream::Sender>(
             notice = notice_rx.recv() => {
                 let Some(resp) = notice else { break; };
                 (resp, false)
+            },
+            wake = view_wake_rx.recv() => {
+                let Some(()) = wake else { break; };
+                let Some(view) = view_slot.take() else { continue; };
+                (Response::View { view }, false)
             },
         };
         if !send_response(clock, sender, &resp, write_timeout).await || close_after {
@@ -1254,7 +1357,7 @@ mod tests {
                 }
             }
             let sessions_w = Mutex::new(Sessions::new(Epoch::zero()));
-            let (sid, _, notice_rx, _close_rx) = sessions_w
+            let (sid, _, notice_rx, view_slot, view_wake_rx, _close_rx) = sessions_w
                 .lock()
                 .register(NZUsize!(2))
                 .expect("open session registry");
@@ -1274,6 +1377,8 @@ mod tests {
                 &mut stalled,
                 reply_rx,
                 notice_rx,
+                view_slot,
+                view_wake_rx,
                 Duration::from_millis(120),
                 sid,
                 &sessions_w,
@@ -1282,6 +1387,178 @@ mod tests {
             let elapsed = context.current().duration_since(start).unwrap_or_default();
             assert!(elapsed >= Duration::from_millis(120));
             assert!(sessions_w.lock().by_id.is_empty());
+        });
+    }
+
+    #[test]
+    fn view_stream_subscribe_push_coalescing_and_unsubscribed_isolation() {
+        let mut rng = test_rng();
+        let val_sk = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+        let val_pk = val_sk.public_key();
+        let alice_sk = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+        let bob_sk = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+        let max_size = Request::max_encode_size(6, 64) as u32;
+
+        deterministic::Runner::seeded(49).start(move |context| async move {
+            let (checker, checker_mb) =
+                Checker::init(context.child("chk"), checker_cfg("vstream", 64)).await;
+            let _ch = checker.start();
+            let cfg = Config::default_with(addr(10_301), Participant::new(0), 6, 64, val_sk);
+            let (server, srv_mb) = Server::init(
+                context.child("srv"),
+                cfg,
+                checker_mb,
+                SharedPool::new(4, 16),
+            )
+            .await
+            .unwrap();
+            let _sh = server.start();
+
+            // Advance view before Alice subscribes so subscribe immediately delivers View(3).
+            srv_mb.view_changed(View::new(3));
+
+            let (mut a_tx, mut a_rx) =
+                raw_dial(&context, alice_sk, val_pk.clone(), addr(10_301), max_size)
+                    .await
+                    .unwrap();
+            let (mut b_tx, mut b_rx) = raw_dial(&context, bob_sk, val_pk, addr(10_301), max_size)
+                .await
+                .unwrap();
+            assert!(matches!(
+                recv_resp(&mut a_rx).await,
+                Some(Response::Epoch { .. })
+            ));
+            assert!(matches!(
+                recv_resp(&mut b_rx).await,
+                Some(Response::Epoch { .. })
+            ));
+
+            // Only Alice subscribes to view updates.
+            a_tx.send(Request::Views.encode()).await.unwrap();
+            assert!(matches!(
+                recv_resp(&mut a_rx).await,
+                Some(Response::View { view }) if view == View::new(3)
+            ));
+
+            // Non-increasing views do not push. A rising view pushes only to subscribed Alice.
+            srv_mb.view_changed(View::new(2));
+            srv_mb.view_changed(View::new(3));
+            srv_mb.view_changed(View::new(7));
+            assert!(matches!(
+                recv_resp(&mut a_rx).await,
+                Some(Response::View { view }) if view == View::new(7)
+            ));
+
+            // Unsubscribed Bob receives no view frames ahead of his Account reply.
+            b_tx.send(Request::Account.encode()).await.unwrap();
+            assert!(matches!(
+                recv_resp(&mut b_rx).await,
+                Some(Response::Account(None))
+            ));
+
+            // Coalescing under a stalled writer: 50 view updates while blocked collapse to the
+            // latest view without filling or dropping notices in the epoch notice queue.
+            struct GatedSender {
+                first_started: Option<oneshot::Sender<()>>,
+                release: Option<oneshot::Receiver<()>>,
+                sent: Arc<Mutex<Vec<Response>>>,
+            }
+            impl commonware_stream::Sender for GatedSender {
+                type Error = commonware_runtime::Error;
+                async fn send(
+                    &mut self,
+                    msg: impl Into<commonware_runtime::IoBufs> + Send,
+                ) -> Result<(), Self::Error> {
+                    let raw = msg.into().coalesce();
+                    let resp = Response::decode(Copying(raw.as_ref())).unwrap();
+                    self.sent.lock().push(resp);
+                    if let Some(tx) = self.first_started.take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.release.take() {
+                        let _ = rx.await;
+                    }
+                    Ok(())
+                }
+            }
+
+            let sessions_c = Arc::new(Mutex::new(Sessions::new(Epoch::zero())));
+            let (sid, _, notice_rx, view_slot, view_wake_rx, _close_rx) = sessions_c
+                .lock()
+                .register(NZUsize!(2))
+                .expect("open session registry");
+            sessions_c.lock().subscribe_views(sid);
+
+            let (reply_tx, reply_rx) = mpsc::channel(2);
+            let (first_tx, first_rx) = oneshot::channel();
+            let (rel_tx, rel_rx) = oneshot::channel();
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let mut gated_sender = GatedSender {
+                first_started: Some(first_tx),
+                release: Some(rel_rx),
+                sent: Arc::clone(&sent),
+            };
+            let sessions_w = Arc::clone(&sessions_c);
+            let writer_h = context.child("coal_writer").spawn(move |wctx| async move {
+                run_writer(
+                    &wctx,
+                    &mut gated_sender,
+                    reply_rx,
+                    notice_rx,
+                    view_slot,
+                    view_wake_rx,
+                    Duration::from_secs(5),
+                    sid,
+                    &sessions_w,
+                )
+                .await;
+            });
+
+            // Wait until the initial View(0) send blocks in GatedSender.
+            first_rx.await.unwrap();
+
+            // Push 50 rising views and 2 epoch notices while the writer is stalled.
+            for v in 1..=50u64 {
+                sessions_c.lock().push_view(View::new(v));
+            }
+            sessions_c.lock().push_to(&Response::Epoch {
+                current: Epoch::new(1),
+            });
+            sessions_c.lock().push_to(&Response::Epoch {
+                current: Epoch::new(2),
+            });
+
+            // Release the writer, let it drain pending notices and the coalesced view, then close.
+            let _ = rel_tx.send(());
+            context.sleep(Duration::from_millis(20)).await;
+            drop(reply_tx);
+            writer_h.await.unwrap();
+
+            let frames = sent.lock().clone();
+            let views: Vec<u64> = frames
+                .iter()
+                .filter_map(|r| match r {
+                    Response::View { view } => Some(view.get()),
+                    _ => None,
+                })
+                .collect();
+            let epochs: Vec<u64> = frames
+                .iter()
+                .filter_map(|r| match r {
+                    Response::Epoch { current } => Some(current.get()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                views,
+                vec![0, 50],
+                "stalled writer must coalesce intermediate views to the latest view"
+            );
+            assert_eq!(
+                epochs,
+                vec![1, 2],
+                "view updates must never consume or drop epoch notice queue slots"
+            );
         });
     }
 }

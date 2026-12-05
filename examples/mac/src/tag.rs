@@ -27,9 +27,9 @@ const TAG_BYTES: usize = (MAX_TAG_BITS / 8) as usize;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Binding {
     /// Algorithm 1: tag covers the epoch and transaction digest only.
+    #[default]
     None,
     /// Section 4 optimization: tag also covers the proposer's participant index.
-    #[default]
     Proposer,
 }
 

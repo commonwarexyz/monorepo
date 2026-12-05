@@ -203,6 +203,14 @@ impl Default for BuiltColumns {
     }
 }
 
+/// Maximum ancestors read beyond `parent` during [`Application::propose`] exclusion.
+///
+/// Sized to cover the default executor pending-ack window
+/// ([`crate::validator::DEFAULT_MAX_PENDING_ACKS`] = 8) plus the unpruned `walk_floor` block
+/// and one notarized tip above finalization. Exclusion is an optimization: a transfer included
+/// twice settles once as `Applied` and once as `Dropped` under the nonce rule.
+pub(crate) const MAX_ANCESTRY_WALK_STEPS: usize = crate::validator::DEFAULT_MAX_PENDING_ACKS + 2;
+
 /// Configuration for [`Application`].
 #[derive(Clone)]
 pub struct Config<C: TagChecker> {
@@ -222,8 +230,10 @@ pub struct Config<C: TagChecker> {
     pub tag_bits: u32,
     /// Local validator submission pool.
     ///
-    /// `Application::propose` bounds its ancestry exclusion walk by the higher of
-    /// `pool.processed_height()` and the lowest parent height this process has proposed on.
+    /// `Application::propose` skips ancestry reads when no submission is eligible for the block's
+    /// allowed key epochs, and otherwise walks down through `pool.processed_height()` (inclusive,
+    /// seeded from the resumed executed tip on restart) up to `MAX_ANCESTRY_WALK_STEPS` ancestors
+    /// beyond the parent.
     pub pool: SharedPool,
     /// Durable MAC tag checker.
     pub checker: C,
@@ -251,9 +261,6 @@ pub struct Application<C: TagChecker> {
     columns: Columns,
     notarizations: NotarizationCache,
     built: BuiltColumns,
-    // Lowest parent height this process has been asked to propose on. Blocks at or below
-    // this height predate this process's pool and cannot hold post-restart submissions.
-    min_parent_height: Arc<Mutex<Option<Height>>>,
 }
 
 impl<C: TagChecker> Application<C> {
@@ -282,7 +289,6 @@ impl<C: TagChecker> Application<C> {
             columns: config.columns,
             notarizations: config.notarizations,
             built: config.built,
-            min_parent_height: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -303,39 +309,10 @@ where
         mut ancestry: impl Ancestry<Self::Block>,
         (): Self::Input,
     ) -> Option<Digested<Self::Block>> {
-        // Walk ancestry from parent down to walk_floor to exclude our own still-unprocessed
-        // proposed transactions. Walk rules:
-        // 1. An empty pool needs no walk beyond reading parent for height.
-        // 2. walk_floor = max(pool.processed_height(), min_parent_height seen in this process).
-        //    Blocks at or below min_parent_height existed before this process first proposed,
-        //    so after a restart on a long chain the first proposals read O(1) ancestors.
+        // Read parent for height, then wait for its notarization R unless building on genesis.
         let parent = ancestry.next().await?;
         let parent_height = parent.height();
         let height = parent_height.next();
-        let process_floor = {
-            let mut guard = self.min_parent_height.lock();
-            let next = guard.map_or(parent_height, |prev| prev.min(parent_height));
-            *guard = Some(next);
-            next
-        };
-        let walk_floor = self.pool.processed_height().max(process_floor);
-        let mut exclude = HashSet::new();
-        if !self.pool.is_empty() {
-            let mut cursor = Some(parent);
-            while let Some(ancestor) = cursor {
-                if ancestor.height() <= walk_floor || ancestor.height() == Height::zero() {
-                    break;
-                }
-                if ancestor.inner().context.leader == self.me {
-                    for tx in &ancestor.inner().transactions {
-                        exclude.insert(tx.digest());
-                    }
-                }
-                cursor = ancestry.next().await;
-            }
-        }
-
-        // Wait for the parent's notarization R unless building on genesis (view 0).
         let notarization = if consensus_context.parent.0 == View::zero() {
             None
         } else {
@@ -345,14 +322,75 @@ where
             Some(rx.await.ok()?)
         };
 
-        // Select submissions whose key epoch is in [E(height) - 1, E(height)].
+        // Determine the allowed key-epoch window [E(height) - 1, E(height)].
+        // When no submission in the pool is eligible for this window, skip both the ancestry walk
+        // and pool selection so lagging nodes propose empty blocks in O(1) without selecting a
+        // later arrival unchecked.
         let block_key_epoch = self.key_epocher.containing(height)?.epoch();
         let min_key_epoch = block_key_epoch.saturating_sub(EpochDelta::new(1));
-        let submissions = self.pool.select(
-            self.max_transactions,
-            min_key_epoch..=block_key_epoch,
-            &exclude,
-        );
+        let submissions = if self.max_transactions == 0
+            || !self.pool.has_any_in_epochs(min_key_epoch..=block_key_epoch)
+        {
+            Vec::new()
+        } else {
+            // Walk ancestry from parent down through walk_floor (inclusive), bounded to at most
+            // MAX_ANCESTRY_WALK_STEPS additional reads beyond parent so deep execution lag cannot
+            // exceed the leader timeout. Transactions ordered at height h settle one block later
+            // at h + 1, so another leader's block at walk_floor is unpruned until walk_floor + 1
+            // executes. Own ancestors exclude every transaction, while other leaders' ancestors
+            // exclude only transactions whose notarization R reached 2f + 1 yes.
+            let walk_floor = self.pool.processed_height();
+            let stop_height = walk_floor.max(Height::new(1));
+            let mut exclude = HashSet::new();
+            let n = u32::try_from(self.participants.len()).expect("participant count fits u32");
+            let record_excluded =
+                |ancestor: &Digested<Block>,
+                 child_r: Option<&Notarization<ConsensusScheme, Sha256Digest>>,
+                 exclude: &mut HashSet<Sha256Digest>| {
+                    if ancestor.height() == Height::zero()
+                        || ancestor.inner().transactions.is_empty()
+                    {
+                        return;
+                    }
+                    if ancestor.inner().context.leader == self.me {
+                        for tx in &ancestor.inner().transactions {
+                            exclude.insert(tx.digest());
+                        }
+                        return;
+                    }
+                    if let Some(r) = child_r {
+                        let statuses = crate::report::status(
+                            r.certificate.reports(),
+                            n,
+                            ancestor.inner().transactions.len(),
+                        );
+                        for (tx, ok) in ancestor.inner().transactions.iter().zip(statuses) {
+                            if ok {
+                                exclude.insert(tx.digest());
+                            }
+                        }
+                    }
+                };
+            record_excluded(&parent, notarization.as_ref(), &mut exclude);
+            let mut cursor = parent;
+            let mut steps = 0usize;
+            while cursor.height() > stop_height && steps < MAX_ANCESTRY_WALK_STEPS {
+                let Some(older) = ancestry.next().await else {
+                    break;
+                };
+                steps += 1;
+                if older.height() < walk_floor || older.height() == Height::zero() {
+                    break;
+                }
+                record_excluded(&older, cursor.inner().notarization.as_ref(), &mut exclude);
+                cursor = older;
+            }
+            self.pool.select(
+                self.max_transactions,
+                min_key_epoch..=block_key_epoch,
+                &exclude,
+            )
+        };
         let transactions: Vec<Transaction> = submissions.iter().map(|s| s.transaction).collect();
 
         let block = Block {
@@ -1425,10 +1463,14 @@ mod tests {
                 vec![false],
             );
 
-            // Part B: Ancestry walk excludes own unprocessed ancestor (b1) but not another leader's ancestor (b2).
-            let (sub_other, _) = make_sub(1, true);
-            let (sub_fresh, _) = make_sub(2, true);
-            pool.insert(sub_other.clone());
+            // Part B: Ancestry walk excludes own unprocessed ancestor (b1) and another leader's
+            // accepted transaction (sub_other_ok), while keeping another leader's rejected
+            // transaction (sub_other_rej) so an honest leader can rescue it.
+            let (sub_other_ok, _) = make_sub(1, true);
+            let (sub_other_rej, _) = make_sub(2, true);
+            let (sub_fresh, _) = make_sub(3, true);
+            pool.insert(sub_other_ok.clone());
+            pool.insert(sub_other_rej.clone());
             pool.insert(sub_fresh.clone());
             let r_b1 = sign_r(1, b1.digest());
             let ctx2 = SimplexContext {
@@ -1441,12 +1483,38 @@ mod tests {
                     context: ctx2,
                     height: Height::new(2),
                     notarization: Some(r_b1),
-                    transactions: vec![sub_other.transaction],
+                    transactions: vec![sub_other_ok.transaction, sub_other_rej.transaction],
                 },
                 &Sequential,
             )
             .await;
-            let r_b2 = sign_r(2, b2.digest());
+            let r_b2 = {
+                let proposal = Proposal {
+                    round: Round::new(Epoch::zero(), View::new(2)),
+                    parent: View::new(1),
+                    payload: b2.digest(),
+                };
+                let subject = Subject::Notarize {
+                    proposal: &proposal,
+                };
+                let mut votes = Vec::new();
+                for s in &fix.schemes {
+                    s.reports().insert(
+                        proposal.round,
+                        proposal.payload.as_ref(),
+                        Report::new(&[true, false]),
+                    );
+                    votes.push(s.sign(subject).unwrap());
+                }
+                let cert = fix
+                    .verifier
+                    .assemble(non_empty![@votes], &Sequential)
+                    .unwrap();
+                Notarization {
+                    proposal,
+                    certificate: cert,
+                }
+            };
             notarizations.insert(r_b2);
             let ctx3 = SimplexContext {
                 round: Round::new(Epoch::zero(), View::new(3)),
@@ -1463,10 +1531,10 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 b3.inner().transactions,
-                vec![sub_other.transaction, sub_fresh.transaction]
+                vec![sub_other_rej.transaction, sub_fresh.transaction]
             );
 
-            // Part C: Restarted Application (processed_height == 0) on a 40-block chain reads O(1) ancestors.
+            // Part C: Restarted Application seeded with resumed executed tip 40 reads O(1) ancestors.
             let mut chain = vec![genesis];
             for h in 1..=40u64 {
                 let parent_d = chain.last().unwrap().digest();
@@ -1491,6 +1559,7 @@ mod tests {
             let restart_notarizations = NotarizationCache::new();
             restart_notarizations.insert(r_40);
             let restart_pool = SharedPool::new(16, 64);
+            restart_pool.on_executed(Height::new(40), std::iter::empty());
             // Use key_epoch_length = 20 so height 41 sits in key epoch 2 (allowed: epochs 1 and 2).
             let mut restarted_app = Application::new(Config {
                 me: fix.participants[0].clone(),
@@ -1625,6 +1694,478 @@ mod tests {
                 .unwrap();
             assert_eq!(reads_next.load(Ordering::SeqCst), 3);
             assert!(b43.inner().transactions.is_empty());
+        });
+    }
+
+    #[test]
+    fn propose_checks_other_led_grandparent_at_walk_floor() {
+        use crate::types::{Account, Submission};
+
+        let mut rng = test_rng();
+        let fix = fixture(&mut rng, b"_COMMONWARE_MAC_APP_D1", 6);
+        let participants: Set<ValidatorKey> = fix.participants.clone().try_into().unwrap();
+        let alice = Account::from_bytes([11u8; 32]);
+        let bob = Account::from_bytes([22u8; 32]);
+
+        deterministic::Runner::seeded(201).start(move |context| async move {
+            let (checker, checker_mb) = Checker::init(
+                context.child("checker"),
+                CheckerConfig {
+                    partition_prefix: "app_d1_chk".to_string(),
+                    binding: Binding::None,
+                    tag_bits: 64,
+                    page_cache: CacheRef::new(NZU16!(1024), NZUsize!(16)),
+                    write_buffer: NZUsize!(4096),
+                    replay_buffer: NZUsize!(4096),
+                    mailbox_size: NZUsize!(64),
+                },
+            )
+            .await;
+            let _chk_h = checker.start();
+
+            let sign_report = |view: u64, digest: Sha256Digest, report: Report| {
+                let proposal = Proposal {
+                    round: Round::new(Epoch::zero(), View::new(view)),
+                    parent: View::new(view - 1),
+                    payload: digest,
+                };
+                let subject = Subject::Notarize {
+                    proposal: &proposal,
+                };
+                let mut votes = Vec::new();
+                for s in &fix.schemes {
+                    s.reports()
+                        .insert(proposal.round, proposal.payload.as_ref(), report.clone());
+                    votes.push(s.sign(subject).unwrap());
+                }
+                let certificate = fix
+                    .verifier
+                    .assemble(non_empty![@votes], &Sequential)
+                    .unwrap();
+                Notarization {
+                    proposal,
+                    certificate,
+                }
+            };
+
+            let zero_tags = {
+                let mut t = Tags::new(64);
+                let z = Tag::zero();
+                for _ in 0..6 {
+                    t.push(&z);
+                }
+                t
+            };
+            let sub_yes = Submission {
+                transaction: Transaction {
+                    account: alice,
+                    epoch: Epoch::zero(),
+                    nonce: 0,
+                    to: bob,
+                    amount: 10,
+                },
+                tags: zero_tags.clone(),
+            };
+            let sub_no = Submission {
+                transaction: Transaction {
+                    account: alice,
+                    epoch: Epoch::zero(),
+                    nonce: 1,
+                    to: bob,
+                    amount: 20,
+                },
+                tags: zero_tags,
+            };
+
+            let genesis = Digested::compute(Block::genesis(), &Sequential).await;
+            let b1 = Digested::compute(
+                Block {
+                    context: SimplexContext {
+                        round: Round::new(Epoch::zero(), View::new(1)),
+                        leader: fix.participants[1].clone(),
+                        parent: (View::zero(), genesis.digest()),
+                    },
+                    height: Height::new(1),
+                    notarization: None,
+                    transactions: vec![sub_yes.transaction, sub_no.transaction],
+                },
+                &Sequential,
+            )
+            .await;
+            let r_b1 = sign_report(1, b1.digest(), Report::new(&[true, false]));
+            let b2 = Digested::compute(
+                Block {
+                    context: SimplexContext {
+                        round: Round::new(Epoch::zero(), View::new(2)),
+                        leader: fix.participants[2].clone(),
+                        parent: (View::new(1), b1.digest()),
+                    },
+                    height: Height::new(2),
+                    notarization: Some(r_b1),
+                    transactions: Vec::new(),
+                },
+                &Sequential,
+            )
+            .await;
+            let r_b2 = sign_report(2, b2.digest(), Report::empty());
+
+            for (label, executed_grandparent) in
+                [("with_on_executed", true), ("without_on_executed", false)]
+            {
+                let pool = SharedPool::new(16, 64);
+                pool.insert(sub_yes.clone());
+                pool.insert(sub_no.clone());
+                if executed_grandparent {
+                    // Block 1 executed locally, but its transactions settle one block later at height 2.
+                    pool.on_executed(Height::new(1), std::iter::empty());
+                }
+                let notarizations = NotarizationCache::new();
+                notarizations.insert(r_b2.clone());
+                let mut app = Application::new(Config {
+                    me: fix.participants[0].clone(),
+                    participants: participants.clone(),
+                    scheme: fix.schemes[0].clone(),
+                    engine_epoch: Epoch::zero(),
+                    key_epocher: FixedEpocher::new(NZU64!(100)),
+                    max_transactions: 16,
+                    tag_bits: 64,
+                    pool,
+                    checker: checker_mb.clone(),
+                    columns: Columns::new(),
+                    notarizations,
+                    built: BuiltColumns::new(),
+                });
+                let ctx3 = SimplexContext {
+                    round: Round::new(Epoch::zero(), View::new(3)),
+                    leader: fix.participants[0].clone(),
+                    parent: (View::new(2), b2.digest()),
+                };
+                let b3 = app
+                    .propose(
+                        (context.child(label), ctx3),
+                        from_iter([b2.clone(), b1.clone(), genesis.clone()]),
+                        (),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    b3.inner().transactions,
+                    vec![sub_no.transaction],
+                    "case {label}: accepted grandparent tx must be excluded and rejected tx kept",
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn restarted_propose_with_non_empty_pool_reads_bounded_ancestors() {
+        use crate::types::{Account, Submission};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut rng = test_rng();
+        let fix = fixture(&mut rng, b"_COMMONWARE_MAC_APP_D2", 6);
+        let participants: Set<ValidatorKey> = fix.participants.clone().try_into().unwrap();
+        let alice = Account::from_bytes([11u8; 32]);
+        let bob = Account::from_bytes([22u8; 32]);
+
+        deterministic::Runner::seeded(202).start(move |context| async move {
+            let (checker, checker_mb) = Checker::init(
+                context.child("checker"),
+                CheckerConfig {
+                    partition_prefix: "app_d2_chk".to_string(),
+                    binding: Binding::None,
+                    tag_bits: 64,
+                    page_cache: CacheRef::new(NZU16!(1024), NZUsize!(16)),
+                    write_buffer: NZUsize!(4096),
+                    replay_buffer: NZUsize!(4096),
+                    mailbox_size: NZUsize!(64),
+                },
+            )
+            .await;
+            let _chk_h = checker.start();
+
+            let genesis = Digested::compute(Block::genesis(), &Sequential).await;
+            let mut chain = vec![genesis];
+            for h in 1..=40u64 {
+                let parent_d = chain.last().unwrap().digest();
+                let blk = Digested::compute(
+                    Block {
+                        context: SimplexContext {
+                            round: Round::new(Epoch::zero(), View::new(h)),
+                            leader: fix.participants[(h as usize) % 6].clone(),
+                            parent: (View::new(h - 1), parent_d),
+                        },
+                        height: Height::new(h),
+                        notarization: None,
+                        transactions: Vec::new(),
+                    },
+                    &Sequential,
+                )
+                .await;
+                chain.push(blk);
+            }
+            let top40 = chain.last().unwrap().clone();
+            let proposal = Proposal {
+                round: Round::new(Epoch::zero(), View::new(40)),
+                parent: View::new(39),
+                payload: top40.digest(),
+            };
+            let subject = Subject::Notarize {
+                proposal: &proposal,
+            };
+            let mut votes = Vec::new();
+            for s in &fix.schemes {
+                s.reports()
+                    .insert(proposal.round, proposal.payload.as_ref(), Report::empty());
+                votes.push(s.sign(subject).unwrap());
+            }
+            let r_40 = Notarization {
+                proposal,
+                certificate: fix
+                    .verifier
+                    .assemble(non_empty![@votes], &Sequential)
+                    .unwrap(),
+            };
+            let notarizations = NotarizationCache::new();
+            notarizations.insert(r_40);
+            let pool = SharedPool::new(16, 64);
+            // Executor::init seeds the pool with the resumed executed tip before sessions start.
+            pool.on_executed(Height::new(40), std::iter::empty());
+            let mut zero_tags = Tags::new(64);
+            for _ in 0..6 {
+                zero_tags.push(&Tag::zero());
+            }
+            // Submission arrives before the first proposal after restart.
+            pool.insert(Submission {
+                transaction: Transaction {
+                    account: alice,
+                    epoch: Epoch::new(2),
+                    nonce: 0,
+                    to: bob,
+                    amount: 5,
+                },
+                tags: zero_tags,
+            });
+            let mut app = Application::new(Config {
+                me: fix.participants[0].clone(),
+                participants,
+                scheme: fix.schemes[0].clone(),
+                engine_epoch: Epoch::zero(),
+                key_epocher: FixedEpocher::new(NZU64!(20)),
+                max_transactions: 16,
+                tag_bits: 64,
+                pool,
+                checker: checker_mb,
+                columns: Columns::new(),
+                notarizations,
+                built: BuiltColumns::new(),
+            });
+            let rev_chain: VecDeque<Digested<Block>> = chain.iter().rev().cloned().collect();
+            let reads = Arc::new(AtomicUsize::new(0));
+            let ctx41 = SimplexContext {
+                round: Round::new(Epoch::zero(), View::new(41)),
+                leader: fix.participants[0].clone(),
+                parent: (View::new(40), top40.digest()),
+            };
+            let _ = app
+                .propose(
+                    (context.child("pr_nonempty"), ctx41),
+                    CountingAncestry::new(rev_chain, Arc::clone(&reads)),
+                    (),
+                )
+                .await
+                .unwrap();
+            assert!(
+                reads.load(Ordering::SeqCst) <= 2,
+                "first propose with a non-empty pool after restart must not walk to height 1 (reads={})",
+                reads.load(Ordering::SeqCst),
+            );
+        });
+    }
+
+    #[test]
+    fn propose_bounds_ancestry_walk_when_execution_lags() {
+        use crate::types::{Account, Submission};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut rng = test_rng();
+        let fix = fixture(&mut rng, b"_COMMONWARE_MAC_APP_R1", 6);
+        let participants: Set<ValidatorKey> = fix.participants.clone().try_into().unwrap();
+        let alice = Account::from_bytes([11u8; 32]);
+        let bob = Account::from_bytes([22u8; 32]);
+
+        deterministic::Runner::seeded(203).start(move |context| async move {
+            let (checker, checker_mb) = Checker::init(
+                context.child("checker"),
+                CheckerConfig {
+                    partition_prefix: "app_r1_chk".to_string(),
+                    binding: Binding::None,
+                    tag_bits: 64,
+                    page_cache: CacheRef::new(NZU16!(1024), NZUsize!(16)),
+                    write_buffer: NZUsize!(4096),
+                    replay_buffer: NZUsize!(4096),
+                    mailbox_size: NZUsize!(64),
+                },
+            )
+            .await;
+            let _chk_h = checker.start();
+
+            // Chain is at height 50 while local execution is lagging at height 5 (45 blocks behind).
+            let genesis = Digested::compute(Block::genesis(), &Sequential).await;
+            let mut chain = vec![genesis];
+            for h in 1..=50u64 {
+                let parent_d = chain.last().unwrap().digest();
+                let blk = Digested::compute(
+                    Block {
+                        context: SimplexContext {
+                            round: Round::new(Epoch::zero(), View::new(h)),
+                            leader: fix.participants[(h as usize) % 6].clone(),
+                            parent: (View::new(h - 1), parent_d),
+                        },
+                        height: Height::new(h),
+                        notarization: None,
+                        transactions: Vec::new(),
+                    },
+                    &Sequential,
+                )
+                .await;
+                chain.push(blk);
+            }
+            let top50 = chain.last().unwrap().clone();
+            let proposal = Proposal {
+                round: Round::new(Epoch::zero(), View::new(50)),
+                parent: View::new(49),
+                payload: top50.digest(),
+            };
+            let subject = Subject::Notarize {
+                proposal: &proposal,
+            };
+            let mut votes = Vec::new();
+            for s in &fix.schemes {
+                s.reports()
+                    .insert(proposal.round, proposal.payload.as_ref(), Report::empty());
+                votes.push(s.sign(subject).unwrap());
+            }
+            let r_50 = Notarization {
+                proposal,
+                certificate: fix
+                    .verifier
+                    .assemble(non_empty![@votes], &Sequential)
+                    .unwrap(),
+            };
+            let notarizations = NotarizationCache::new();
+            notarizations.insert(r_50);
+            let pool = SharedPool::new(16, 64);
+            pool.on_executed(Height::new(5), std::iter::empty());
+
+            // key_epoch_length = 20 => height 51 is in epoch 2, allowed epochs = [1, 2].
+            let mut app = Application::new(Config {
+                me: fix.participants[0].clone(),
+                participants,
+                scheme: fix.schemes[0].clone(),
+                engine_epoch: Epoch::zero(),
+                key_epocher: FixedEpocher::new(NZU64!(20)),
+                max_transactions: 16,
+                tag_bits: 64,
+                pool: pool.clone(),
+                checker: checker_mb,
+                columns: Columns::new(),
+                notarizations,
+                built: BuiltColumns::new(),
+            });
+            let rev_chain: VecDeque<Digested<Block>> = chain.iter().rev().cloned().collect();
+            let ctx51 = SimplexContext {
+                round: Round::new(Epoch::zero(), View::new(51)),
+                leader: fix.participants[0].clone(),
+                parent: (View::new(50), top50.digest()),
+            };
+
+            // (i) Empty pool: must read only parent (1 read) and propose an empty block.
+            let reads_empty = Arc::new(AtomicUsize::new(0));
+            let b_empty = app
+                .propose(
+                    (context.child("r1_empty"), ctx51.clone()),
+                    CountingAncestry::new(rev_chain.clone(), Arc::clone(&reads_empty)),
+                    (),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                reads_empty.load(Ordering::SeqCst),
+                1,
+                "(i) empty pool must not walk past parent"
+            );
+            assert!(b_empty.inner().transactions.is_empty());
+
+            // (ii) Pool with only out-of-window epochs (0 and 3): must read only parent (1 read).
+            let mut zero_tags = Tags::new(64);
+            for _ in 0..6 {
+                zero_tags.push(&Tag::zero());
+            }
+            pool.insert(Submission {
+                transaction: Transaction {
+                    account: alice,
+                    epoch: Epoch::zero(),
+                    nonce: 0,
+                    to: bob,
+                    amount: 1,
+                },
+                tags: zero_tags.clone(),
+            });
+            pool.insert(Submission {
+                transaction: Transaction {
+                    account: bob,
+                    epoch: Epoch::new(3),
+                    nonce: 0,
+                    to: alice,
+                    amount: 1,
+                },
+                tags: zero_tags.clone(),
+            });
+            let reads_ineligible = Arc::new(AtomicUsize::new(0));
+            let b_ineligible = app
+                .propose(
+                    (context.child("r1_ineligible"), ctx51.clone()),
+                    CountingAncestry::new(rev_chain.clone(), Arc::clone(&reads_ineligible)),
+                    (),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                reads_ineligible.load(Ordering::SeqCst),
+                1,
+                "(ii) pool with only ineligible epochs must not walk past parent"
+            );
+            assert!(b_ineligible.inner().transactions.is_empty());
+
+            // (iii) Pool with one eligible submission (epoch 2): must cap ancestry reads well
+            // below the 45-block execution lag and still include the eligible submission.
+            let eligible = Submission {
+                transaction: Transaction {
+                    account: alice,
+                    epoch: Epoch::new(2),
+                    nonce: 1,
+                    to: bob,
+                    amount: 5,
+                },
+                tags: zero_tags,
+            };
+            pool.insert(eligible.clone());
+            let reads_eligible = Arc::new(AtomicUsize::new(0));
+            let b_eligible = app
+                .propose(
+                    (context.child("r1_eligible"), ctx51),
+                    CountingAncestry::new(rev_chain, Arc::clone(&reads_eligible)),
+                    (),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                reads_eligible.load(Ordering::SeqCst),
+                1 + MAX_ANCESTRY_WALK_STEPS,
+                "(iii) eligible pool must cap ancestry reads at 1 + MAX_ANCESTRY_WALK_STEPS",
+            );
+            assert_eq!(b_eligible.inner().transactions, vec![eligible.transaction]);
         });
     }
 }

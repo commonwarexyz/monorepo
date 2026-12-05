@@ -8,7 +8,7 @@ use bytes::BufMut;
 use commonware_codec::{
     Buf, EncodeSize, Error, FixedSize, MaxEncodeSize, RangeCfg, Read, ReadExt as _, Write,
 };
-use commonware_consensus::types::Epoch;
+use commonware_consensus::types::{Epoch, View};
 use commonware_cryptography::sha256::Digest as Sha256Digest;
 use zeroize::Zeroizing;
 
@@ -24,6 +24,8 @@ pub enum Request {
     Submit(Submission),
     /// Queries the nonce and balance of the session's authenticated account in applied state.
     Account,
+    /// Subscribes this session to pushed consensus view updates starting with the current view.
+    Views,
 }
 
 impl Request {
@@ -48,6 +50,9 @@ impl Write for Request {
             Self::Account => {
                 2u8.write(buf);
             }
+            Self::Views => {
+                3u8.write(buf);
+            }
         }
     }
 }
@@ -58,7 +63,7 @@ impl EncodeSize for Request {
             + match self {
                 Self::Online { epoch } => epoch.encode_size(),
                 Self::Submit(submission) => submission.encode_size(),
-                Self::Account => 0,
+                Self::Account | Self::Views => 0,
             }
     }
 }
@@ -79,6 +84,7 @@ impl Read for Request {
                 &(RangeCfg::from(..=participants), tag_bits),
             )?)),
             2 => Ok(Self::Account),
+            3 => Ok(Self::Views),
             tag => Err(Error::InvalidEnum(tag)),
         }
     }
@@ -162,6 +168,11 @@ pub enum Response {
     /// Replies to [`Request::Account`] with the session account's applied state, or `None`
     /// until the validator's account database is open.
     Account(Option<AccountState>),
+    /// Pushes the validator's latest observed consensus view to a subscribed session.
+    View {
+        /// Latest observed consensus view.
+        view: View,
+    },
 }
 
 impl MaxEncodeSize for Response {
@@ -199,6 +210,10 @@ impl Write for Response {
                 4u8.write(buf);
                 state.write(buf);
             }
+            Self::View { view } => {
+                5u8.write(buf);
+                view.write(buf);
+            }
         }
     }
 }
@@ -219,6 +234,7 @@ impl EncodeSize for Response {
                         }
                 }
                 Self::Account(state) => state.encode_size(),
+                Self::View { view } => view.encode_size(),
             }
     }
 }
@@ -252,6 +268,9 @@ impl Read for Response {
                 Ok(Self::Submitted { digest, result })
             }
             4 => Ok(Self::Account(Option::<AccountState>::read(buf)?)),
+            5 => Ok(Self::View {
+                view: View::read(buf)?,
+            }),
             tag => Err(Error::InvalidEnum(tag)),
         }
     }
@@ -313,7 +332,13 @@ mod tests {
         assert!(acct_enc.len() <= max_size);
         assert_eq!(Request::decode_cfg(acct_enc, &cfg).unwrap(), acct_req);
         assert!(Request::decode_cfg(Copying(&[2u8, 0u8]), &cfg).is_err());
-        assert!(Request::decode_cfg(Copying(&[3u8]), &cfg).is_err());
+        let views_req = Request::Views;
+        let views_enc = views_req.encode();
+        assert_eq!(views_enc.len(), views_req.encode_size());
+        assert!(views_enc.len() <= max_size);
+        assert_eq!(Request::decode_cfg(views_enc, &cfg).unwrap(), views_req);
+        assert!(Request::decode_cfg(Copying(&[3u8, 0u8]), &cfg).is_err());
+        assert!(Request::decode_cfg(Copying(&[4u8]), &cfg).is_err());
 
         // Submit with exact count and fewer tags (for BadTagCount) decode cleanly.
         for count in [0usize, 5, 6] {
@@ -410,6 +435,12 @@ mod tests {
                     nonce: u64::MAX,
                 })),
             ),
+            (
+                5,
+                Response::View {
+                    view: View::new(u64::MAX),
+                },
+            ),
         ];
 
         for (expected_tag, resp) in variants {
@@ -430,12 +461,12 @@ mod tests {
             Err(Error::InvalidEnum(5))
         ));
         assert!(matches!(
-            Response::decode(Copying(&[5u8])),
-            Err(Error::InvalidEnum(5))
+            Response::decode(Copying(&[6u8])),
+            Err(Error::InvalidEnum(6))
         ));
         assert!(matches!(
-            Response::decode(Copying(&[5u8, 0u8])),
-            Err(Error::InvalidEnum(5))
+            Response::decode(Copying(&[6u8, 0u8])),
+            Err(Error::InvalidEnum(6))
         ));
         let mut bad_sub = vec![3u8];
         bad_sub.extend_from_slice(&[0u8; 32]);

@@ -1,6 +1,6 @@
 #![doc = include_str!("../README.md")]
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use commonware_cryptography::{
     Signer as _,
     ml_dsa::{MlDsa65, PrivateKey as MlDsaPrivateKey},
@@ -41,6 +41,24 @@ const BINARY_MAX_TRANSACTIONS: usize = 64;
 
 /// Default local Exoware simulator URL.
 const DEFAULT_EXOWARE_URL: &str = "http://127.0.0.1:8080";
+
+/// CLI tag binding option (chain parameter shared by validators and users).
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum TagBindingArg {
+    /// Algorithm 1 unbound tags (default, allows submitting to upcoming leaders).
+    None,
+    /// Section 4 proposer-bound tags (single fixed target per submission).
+    Proposer,
+}
+
+impl From<TagBindingArg> for Binding {
+    fn from(arg: TagBindingArg) -> Self {
+        match arg {
+            TagBindingArg::None => Self::None,
+            TagBindingArg::Proposer => Self::Proposer,
+        }
+    }
+}
 
 #[derive(Parser)]
 struct Cli {
@@ -108,6 +126,10 @@ struct ValidatorArgs {
     #[arg(long, default_value = "100")]
     key_epoch_length: NonZeroU64,
 
+    /// MAC tag binding mode (chain parameter: must match across validators and users).
+    #[arg(long, value_enum, default_value_t = TagBindingArg::None)]
+    tag_binding: TagBindingArg,
+
     /// Number of demo user accounts (0..funded_accounts) funded at genesis.
     #[arg(long, default_value_t = 4)]
     funded_accounts: u64,
@@ -163,7 +185,15 @@ struct UserArgs {
     #[arg(long, default_value_t = 0)]
     start_nonce: u64,
 
-    /// Starting proposer participant index (rotates across validators on rejection or timeout).
+    /// MAC tag binding mode (chain parameter: must match validators).
+    #[arg(long, value_enum, default_value_t = TagBindingArg::None)]
+    tag_binding: TagBindingArg,
+
+    /// Number of upcoming leaders targeted per submission (defaults to 3 with unbound tags, 1 with proposer binding).
+    #[arg(long)]
+    fanout: Option<usize>,
+
+    /// Optional starting proposer participant index (bypasses upcoming-leader targeting when set).
     #[arg(long)]
     proposer: Option<usize>,
 
@@ -315,8 +345,9 @@ fn run_validator(log_level: Level, worker_threads: usize, args: ValidatorArgs) {
         "validator index must be less than validator count"
     );
     let n = u32::try_from(args.validators).expect("validators must fit in u32");
-    let bits = tag_bits(n, SECURITY_BITS, LOG2_TRANSACTIONS, Binding::Proposer)
-        .expect("committee size must support 128-bit proposer-bound tags");
+    let binding: Binding = args.tag_binding.into();
+    let bits = tag_bits(n, SECURITY_BITS, LOG2_TRANSACTIONS, binding)
+        .expect("committee size must support derived tag_bits");
     let (participants, peers) = build_validator_committee(args.validators, args.p2p_base_port);
     let signer = validator_signer(args.index);
     let me = signer.public_key();
@@ -337,6 +368,7 @@ fn run_validator(log_level: Level, worker_threads: usize, args: ValidatorArgs) {
         participants,
         format!("mac-{}", args.index),
         session_addr,
+        binding,
         bits,
         BINARY_MAX_TRANSACTIONS,
         args.key_epoch_length,
@@ -372,6 +404,7 @@ fn run_validator(log_level: Level, worker_threads: usize, args: ValidatorArgs) {
             %p2p_listen,
             %session_addr,
             exoware_url = %args.exoware_url,
+            ?binding,
             tag_bits = bits,
             key_epoch_length = args.key_epoch_length.get(),
             "starting mac validator"
@@ -391,8 +424,9 @@ fn run_validator(log_level: Level, worker_threads: usize, args: ValidatorArgs) {
 
 fn run_user(log_level: Level, worker_threads: usize, args: UserArgs) {
     let n = u32::try_from(args.validators).expect("validators must fit in u32");
-    let bits = tag_bits(n, SECURITY_BITS, LOG2_TRANSACTIONS, Binding::Proposer)
-        .expect("committee size must support 128-bit proposer-bound tags");
+    let binding: Binding = args.tag_binding.into();
+    let bits = tag_bits(n, SECURITY_BITS, LOG2_TRANSACTIONS, binding)
+        .expect("committee size must support derived tag_bits");
     let client_validators = build_client_validators(args.validators, args.session_base_port);
     let signer = user_signer(args.index);
     let sender = Account::from_public_key(&signer.public_key());
@@ -416,8 +450,12 @@ fn run_user(log_level: Level, worker_threads: usize, args: UserArgs) {
         let store = ExowareStore::new(&args.exoware_url, args.exoware_api_key.as_deref())
             .expect("failed to build exoware store client");
         let mut client_cfg =
-            ClientConfig::default_with(signer, client_validators, Binding::Proposer, bits);
+            ClientConfig::default_with(signer, client_validators, binding, bits);
         client_cfg.max_transactions = BINARY_MAX_TRANSACTIONS;
+        if let Some(fanout) = args.fanout {
+            assert!(fanout >= 1, "--fanout must be >= 1");
+            client_cfg.fanout = fanout;
+        }
         let (client, runner) =
             ClientRunner::with_store(context.child("client"), client_cfg, Some(store));
         let runner_h = runner.start();
@@ -452,19 +490,32 @@ fn run_user(log_level: Level, worker_threads: usize, args: UserArgs) {
         let mut sent = 0u64;
         let mut nonce = args.start_nonce;
         while args.count == 0 || sent < args.count {
-            let start_proposer = args
-                .proposer
-                .unwrap_or_else(|| (sent as usize) % (args.validators as usize));
-            match client
-                .submit_until_applied_from(
-                    start_proposer,
-                    recipient,
-                    nonce,
-                    args.amount,
-                    resubmit_timeout,
-                    deadline,
-                )
-                .await
+            let result = match args.proposer {
+                Some(start_proposer) => {
+                    client
+                        .submit_until_applied_from(
+                            start_proposer,
+                            recipient,
+                            nonce,
+                            args.amount,
+                            resubmit_timeout,
+                            deadline,
+                        )
+                        .await
+                }
+                None => {
+                    client
+                        .submit_until_applied(
+                            recipient,
+                            nonce,
+                            args.amount,
+                            resubmit_timeout,
+                            deadline,
+                        )
+                        .await
+                }
+            };
+            match result
             {
                 Ok(tx) => {
                     info!(

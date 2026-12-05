@@ -162,17 +162,25 @@ impl Reporter for TestLedger {
             return Feedback::Ok;
         };
         let height = block.height();
-        let own_digests: Vec<Sha256Digest> = if block.inner().context.leader == self.me {
-            block
-                .inner()
-                .transactions
-                .iter()
-                .map(|t| t.digest())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        self.pool.on_executed(height, own_digests);
+        let mut prune_digests = Vec::new();
+        if let (Some(prev_h), Some(r)) = (height.previous(), block.inner().notarization.as_ref())
+            && let Some(parent) = self.blocks.lock().get(&prev_h).cloned()
+        {
+            let statuses = report::status(
+                r.certificate.reports(),
+                N,
+                parent.inner().transactions.len(),
+            );
+            for (tx, ok) in parent.inner().transactions.iter().zip(statuses) {
+                if ok {
+                    prune_digests.push(tx.digest());
+                }
+            }
+        }
+        if block.inner().context.leader == self.me {
+            prune_digests.extend(block.inner().transactions.iter().map(|t| t.digest()));
+        }
+        self.pool.on_executed(height, prune_digests);
         self.blocks.lock().insert(height, block);
         ack.acknowledge();
         Feedback::Ok

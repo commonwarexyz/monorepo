@@ -33,6 +33,8 @@ use crate::{
 };
 use commonware_broadcast::buffered;
 use commonware_consensus::{
+    Heightable as _,
+    ancestry::Ancestry,
     marshal::{
         self,
         core::{Actor as MarshalActor, Mailbox as MarshalMailbox},
@@ -47,13 +49,13 @@ use commonware_consensus::{
     types::{Epoch, FixedEpocher, ViewDelta},
 };
 use commonware_cryptography::{
-    Digested, Digestible as _, Sha256, Signer as _,
+    Digested, Digestible, Sha256, Signer as _,
     certificate::ConstantProvider,
     ml_dsa::{MlDsa65, PrivateKey as MlDsaPrivateKey},
     sha256::Digest as Sha256Digest,
 };
 use commonware_glue::{
-    executor::{self, Executor, Halt, StoreConfig},
+    executor::{self, Execute, Executor, Halt, StoreConfig, Update},
     stateful::{db::SyncEngineConfig, ordered},
 };
 use commonware_p2p::{
@@ -66,10 +68,12 @@ use commonware_storage::{Context as StorageContext, archive::prunable, translato
 use commonware_utils::{
     NZDuration, NZU16, NZU32, NZU64, NZUsize, NonZeroDuration, Participant,
     acknowledgement::Exact,
+    channel::ring,
     ordered::{BiMap, Map, Set},
 };
 use rand_core::CryptoRng;
 use std::{
+    future::Future,
     net::SocketAddr,
     num::{NonZeroU64, NonZeroUsize},
     sync::Arc,
@@ -86,6 +90,11 @@ use thiserror::Error;
 /// `commonware_runtime::tokio::Config::with_thread_stack_size` or test helper threads) with at
 /// least this stack size.
 pub const RECOMMENDED_STACK_SIZE: usize = 8 * 1024 * 1024;
+
+/// Returns the Simplex leader elector configuration shared by validators and session clients.
+pub fn committee_elector_config() -> RoundRobin<Sha256> {
+    RoundRobin::<Sha256>::default()
+}
 
 /// Computes the shared p2p maximum message size covering Simplex, marshal, and column channels.
 pub fn max_p2p_message_size(participants: u32, max_transactions: usize, tag_bits: u32) -> u32 {
@@ -176,6 +185,7 @@ impl Config<ExowareStore> {
         participants: Set<ValidatorKey>,
         partition_prefix: String,
         session_addr: SocketAddr,
+        binding: Binding,
         tag_bits: u32,
         max_transactions: usize,
         key_epoch_length: NonZeroU64,
@@ -186,14 +196,14 @@ impl Config<ExowareStore> {
             participants,
             partition_prefix,
             session_addr,
-            binding: Binding::Proposer,
+            binding,
             tag_bits,
             max_transactions: Report::clamp_entries(max_transactions),
             key_epoch_length,
             genesis_balances,
             pool_max_per_account: 32,
             pool_max_total: 256,
-            max_pending_acks: NZUsize!(8),
+            max_pending_acks: NZUsize!(DEFAULT_MAX_PENDING_ACKS),
             leader_timeout: Duration::from_secs(2),
             certification_timeout: Duration::from_secs(3),
             timeout_retry: Duration::from_secs(10),
@@ -250,6 +260,9 @@ pub struct Validator<E: StorageContext> {
     pub pool: SharedPool,
     /// Session server handle for pushing notices or checking session counts.
     pub sessions: SessionMailbox,
+    /// Marshal mailbox for reading archived consensus blocks in tests.
+    #[cfg(test)]
+    pub(crate) marshal: MarshalMailbox<ConsensusScheme, Standard<Block>>,
     session_handle: Handle<()>,
     handles: Vec<Handle<()>>,
     executor_handle: Handle<Result<(), Halt>>,
@@ -318,8 +331,58 @@ const BACKFILL_CHANNEL: u64 = 3;
 const BROADCAST_CHANNEL: u64 = 4;
 const COLUMN_CHANNEL: u64 = 5;
 
+/// Default maximum number of finalized blocks waiting for executor acknowledgments.
+pub(crate) const DEFAULT_MAX_PENDING_ACKS: usize = 8;
+
 /// Per-channel message rate quota for authenticated lookup p2p.
 const P2P_MESSAGE_RATE: Quota = Quota::per_second(NZU32!(1000));
+
+/// Wraps an [`Execute`] implementation so [`Executor::init`] seeds the submission pool's
+/// processed height from the resumed executed tip before sessions accept submissions.
+#[derive(Clone)]
+struct PoolResumingExecute<X> {
+    inner: X,
+    pool: SharedPool,
+}
+
+impl<E, X> Execute<E> for PoolResumingExecute<X>
+where
+    E: StorageContext + CryptoRng + Spawner,
+    X: Execute<E>,
+{
+    type Input = X::Input;
+    type Block = X::Block;
+
+    fn genesis(&mut self) -> impl Future<Output = Self::Block> + Send {
+        self.inner.genesis()
+    }
+
+    fn resume(&mut self, tip: Digested<Self::Block>) {
+        self.pool.on_executed(tip.height(), std::iter::empty());
+        self.inner.resume(tip);
+    }
+
+    fn certified(&mut self, block: Digested<Self::Block>) {
+        self.inner.certified(block);
+    }
+
+    fn sync(
+        &mut self,
+        target: Digested<Self::Block>,
+        updates: ring::Receiver<Update<Self::Block>>,
+    ) -> impl Future<Output = Digested<Self::Block>> + Send {
+        self.inner.sync(target, updates)
+    }
+
+    fn execute(
+        self,
+        context: (E, executor::Context<<Self::Input as Digestible>::Digest>),
+        ancestry: impl Ancestry<Self::Block>,
+        input: Digested<Self::Input>,
+    ) -> impl Future<Output = Digested<Self::Block>> + Send {
+        self.inner.execute(context, ancestry, input)
+    }
+}
 
 /// Post-quantum p2p stream upgrader: SAKE V1 (ML-KEM-768 + ML-DSA-65) over CUPS V1
 /// (ChaCha20-Poly1305).
@@ -571,7 +634,10 @@ where
         Executor::<_, _, MarshalMb, _, TwoCap, Exact, Sequential>::init(
             context.child("executor"),
             executor::Config {
-                execute: stateful_mb.clone(),
+                execute: PoolResumingExecute {
+                    inner: stateful_mb.clone(),
+                    pool: pool.clone(),
+                },
                 consumer: stateful_mb.clone(),
                 ack_window: config.max_pending_acks,
                 epoch: Epoch::zero(),
@@ -719,12 +785,13 @@ where
         marshal.clone(),
         consensus_epocher,
     );
-    let gated = Gated::new(inline, me, built, notarizations, col_sender);
+    let gated =
+        Gated::new(inline, me, built, notarizations, col_sender).with_sessions(session_mb.clone());
     let engine = Engine::new(
         context.child("simplex"),
         simplex_config::Config {
             scheme,
-            elector: RoundRobin::<Sha256>::default(),
+            elector: committee_elector_config(),
             blocker,
             automaton: gated.clone(),
             relay: gated.clone(),
@@ -764,6 +831,8 @@ where
     let broadcast_h = broadcast_engine.start(channels.marshal_broadcast);
     let marshal_h = marshal_actor.start(executor_inbox, buffer, resolver);
     let engine_h = engine.start(channels.pending, channels.recovered, channels.resolver);
+    #[cfg(test)]
+    let marshal_for_tests = marshal.clone();
     let executor_handle = executor_actor.start(marshal);
     let stateful_h = stateful_actor.start(chain.clone());
 
@@ -801,6 +870,8 @@ where
         checker: checker_mb,
         pool,
         sessions: session_mb,
+        #[cfg(test)]
+        marshal: marshal_for_tests,
         session_handle: session_h,
         handles,
         executor_handle,

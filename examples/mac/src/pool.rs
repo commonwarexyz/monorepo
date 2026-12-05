@@ -145,20 +145,20 @@ impl Pool {
         }
     }
 
-    /// Records that executed block `height` has been processed, removes `own_digests`, and
+    /// Records that executed block `height` has been processed, removes `executed_digests`, and
     /// rotates every served account that still holds remaining submissions to the back of the
     /// round-robin order so refilling accounts cannot starve later arrivals.
     pub fn on_executed(
         &mut self,
         height: Height,
-        own_digests: impl IntoIterator<Item = Sha256Digest>,
+        executed_digests: impl IntoIterator<Item = Sha256Digest>,
     ) {
         if height > self.processed_height {
             self.processed_height = height;
         }
         let mut served_set = HashSet::new();
         let mut served_order = Vec::new();
-        for digest in own_digests {
+        for digest in executed_digests {
             if let Some(sub) = self.entries.remove(&digest) {
                 let account = sub.transaction.account;
                 if served_set.insert(account) {
@@ -213,6 +213,14 @@ impl Pool {
     /// Returns `true` if the pool holds no submissions.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Returns `true` if the pool holds at least one submission whose epoch lies in
+    /// `allowed_epochs`.
+    pub fn has_any_in_epochs(&self, allowed_epochs: RangeInclusive<Epoch>) -> bool {
+        self.entries
+            .values()
+            .any(|sub| allowed_epochs.contains(&sub.transaction.epoch))
     }
 
     /// Returns the number of submissions currently held for `account`.
@@ -271,9 +279,13 @@ impl SharedPool {
         self.0.lock().select(max, allowed_epochs, exclude)
     }
 
-    /// Records executed `height` and removes `own_digests`.
-    pub fn on_executed(&self, height: Height, own_digests: impl IntoIterator<Item = Sha256Digest>) {
-        self.0.lock().on_executed(height, own_digests);
+    /// Records executed `height` and removes `executed_digests`.
+    pub fn on_executed(
+        &self,
+        height: Height,
+        executed_digests: impl IntoIterator<Item = Sha256Digest>,
+    ) {
+        self.0.lock().on_executed(height, executed_digests);
     }
 
     /// Drops submissions below `floor`.
@@ -294,6 +306,11 @@ impl SharedPool {
     /// Returns `true` if the pool is empty.
     pub fn is_empty(&self) -> bool {
         self.0.lock().is_empty()
+    }
+
+    /// Returns `true` if the pool holds at least one submission in `allowed_epochs`.
+    pub fn has_any_in_epochs(&self, allowed_epochs: RangeInclusive<Epoch>) -> bool {
+        self.0.lock().has_any_in_epochs(allowed_epochs)
     }
 
     /// Returns the number of submissions held for `account`.

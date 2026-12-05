@@ -2,8 +2,9 @@
 //!
 //! Maintains one reconnecting connection task per validator, automatically fetches epoch MAC
 //! keys for each reported epoch and the next one, chooses the tagging epoch under the
-//! `(f + 1, 4f + 1)` threshold rule, constructs per-validator authenticators, submits to a
-//! chosen proposer, and confirms execution through an optional [`BlockStream`] and the
+//! `(f + 1, 4f + 1)` threshold rule, constructs per-validator authenticators, submits to
+//! upcoming leaders (or a chosen proposer under proposer binding), and confirms execution
+//! through an optional [`BlockStream`] and the
 //! `Request::Account` nonce bound.
 
 use crate::{
@@ -16,14 +17,17 @@ use crate::{
         wire::{Rejection, Request, Response},
     },
     tag::{Binding, MAX_TAG_BITS, Tag, TagKey, Tags},
-    types::{Account, AccountState, Submission, Transaction, ValidatorKey},
+    types::{Account, AccountState, ConsensusScheme, Submission, Transaction, ValidatorKey},
 };
 use commonware_codec::{Copying, DecodeExt as _, Encode, MaxEncodeSize};
-use commonware_consensus::types::{Epoch, EpochDelta};
+use commonware_consensus::{
+    simplex::elector::{Config as ElectorConfig, Elector as _, RoundRobin, RoundRobinElector},
+    types::{Epoch, EpochDelta, Round, View},
+};
 use commonware_cryptography::{
     Digestible as _, Signer as _,
     ml_dsa::{MlDsa65, PrivateKey as MlDsaPrivateKey},
-    sha256::Digest as Sha256Digest,
+    sha256::{Digest as Sha256Digest, Sha256},
 };
 use commonware_macros::{select, select_loop};
 use commonware_runtime::{Clock, ContextCell, Handle, Network, Spawner, spawn_cell};
@@ -34,8 +38,8 @@ use commonware_utils::{
     ordered::Set,
     sync::Mutex,
 };
-use futures::{StreamExt as _, stream::FuturesUnordered};
-use rand_core::CryptoRng;
+use futures::{StreamExt as _, future::join_all, stream::FuturesUnordered};
+use rand_core::{CryptoRng, Rng};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     future::Future,
@@ -46,6 +50,20 @@ use std::{
 use thiserror::Error;
 use tracing::{debug, info, warn};
 use zeroize::Zeroize as _;
+
+/// Default number of upcoming leaders targeted per transfer under [`Binding::None`].
+pub const DEFAULT_UNBOUND_FANOUT: usize = 3;
+
+/// Receiver for a single queued submission's validator admission reply.
+pub type SubmitReplyReceiver = oneshot::Receiver<Result<Result<(), Rejection>, ClientError>>;
+
+/// Builds the round-robin leader elector matching the validators' Simplex configuration.
+pub fn committee_elector(participants: &Set<ValidatorKey>) -> RoundRobinElector<ConsensusScheme> {
+    <RoundRobin<Sha256> as ElectorConfig<ConsensusScheme>>::build(
+        crate::validator::committee_elector_config(),
+        participants,
+    )
+}
 
 /// Maximum number of submitted transactions whose observed stream outcome is retained.
 const MAX_TRACKED_TXS: usize = 1024;
@@ -58,6 +76,16 @@ const STREAM_RESTART_MAX: Duration = Duration::from_secs(5);
 
 /// Maximum number of pipelined `Request::Account` queries in flight on one connection.
 const MAX_INFLIGHT_ACCOUNT: usize = 32;
+
+/// Maximum number of pipelined `Request::Submit` queries in flight on one connection.
+///
+/// Bounds per-connection waiter memory against a validator that reads submits and never replies.
+/// Additional submits beyond this cap fail immediately with `ClientError::Timeout` without
+/// writing to the wire so `pending` stays 1-to-1 with written frames.
+const MAX_INFLIGHT_SUBMIT: usize = 1024;
+
+/// Minimum wait from `attempt_start` before retrying an unadmitted attempt.
+const RETRY_FLOOR: Duration = Duration::from_millis(50);
 
 /// Number of `Request::Account` polls after an accepted block reports a transaction dropped
 /// before returning [`ClientError::NotConfirmed`] early.
@@ -146,6 +174,21 @@ pub struct Config {
     pub reconnect_max: Duration,
     /// Maximum transactions per block accepted by the optional `BlockStream`.
     pub max_transactions: usize,
+    /// Number of upcoming leaders targeted per submission under [`Binding::None`].
+    ///
+    /// Defaults to [`DEFAULT_UNBOUND_FANOUT`] for unbound tags and `1` for proposer-bound tags.
+    /// When the view advances between two consecutive transfers from the same sender, their
+    /// target sets differ by one leader, so a later nonce can be ordered alone if every earlier
+    /// target failed to include the first. That later transfer is dropped at settlement and
+    /// must be sent again.
+    pub fanout: usize,
+    /// Whether each validator session subscribes to pushed consensus view updates via
+    /// `Request::Views`. Defaults to `true`.
+    pub subscribe_views: bool,
+    /// Maximum idle time on a session before the client sends a keepalive request (`None`
+    /// disables keepalives). Each session adds per-session jitter so `n` sessions do not fire
+    /// together. Defaults to `Some(20s)`.
+    pub keepalive_interval: Option<Duration>,
 }
 
 impl Config {
@@ -156,6 +199,10 @@ impl Config {
         binding: Binding,
         tag_bits: u32,
     ) -> Self {
+        let fanout = match binding {
+            Binding::None => DEFAULT_UNBOUND_FANOUT,
+            Binding::Proposer => 1,
+        };
         Self {
             signer,
             validators,
@@ -168,6 +215,9 @@ impl Config {
             reconnect_initial: Duration::from_millis(50),
             reconnect_max: Duration::from_secs(2),
             max_transactions: Report::MAX_ENTRIES,
+            fanout,
+            subscribe_views: true,
+            keepalive_interval: Some(Duration::from_secs(20)),
         }
     }
 }
@@ -192,6 +242,7 @@ enum TrackedOutcome {
 struct ClientState {
     addresses: HashMap<Participant, SocketAddr>,
     reported_epochs: HashMap<Participant, Epoch>,
+    reported_views: HashMap<Participant, View>,
     account_states: HashMap<Participant, AccountState>,
     keys: BTreeMap<Epoch, HashMap<Participant, TagKey>>,
     active_conns: BTreeMap<Participant, mpsc::UnboundedSender<ConnCmd>>,
@@ -208,6 +259,7 @@ impl ClientState {
         Self {
             addresses,
             reported_epochs: HashMap::new(),
+            reported_views: HashMap::new(),
             account_states: HashMap::new(),
             keys: BTreeMap::new(),
             active_conns: BTreeMap::new(),
@@ -289,6 +341,19 @@ impl ClientState {
         Some(nonces[threshold - 1])
     }
 
+    // Returns the (f + 1)-th highest consensus view pushed across distinct validators.
+    // Because at most f validators are Byzantine, this never exceeds the highest view reported
+    // by a correct validator.
+    fn established_view(&self, participants: usize) -> Option<View> {
+        let threshold = f_plus_one(participants);
+        if self.reported_views.len() < threshold {
+            return None;
+        }
+        let mut views: Vec<u64> = self.reported_views.values().map(|v| v.get()).collect();
+        views.sort_unstable_by(|a, b| b.cmp(a));
+        Some(View::new(views[threshold - 1]))
+    }
+
     // Records outcomes from an accepted PublishedBlock (already verified by f + 1 validators)
     // for tracked transactions compared by whole value. Applied is final and never replaced by
     // Dropped within a block or across blocks.
@@ -336,8 +401,10 @@ pub struct Client<E: Clock> {
     clock: Arc<E>,
     account: Account,
     validators: Arc<Vec<Validator>>,
+    elector: Arc<RoundRobinElector<ConsensusScheme>>,
     binding: Binding,
     tag_bits: u32,
+    fanout: usize,
     request_timeout: Duration,
     state: Arc<Mutex<ClientState>>,
 }
@@ -348,8 +415,10 @@ impl<E: Clock> Clone for Client<E> {
             clock: Arc::clone(&self.clock),
             account: self.account,
             validators: Arc::clone(&self.validators),
+            elector: Arc::clone(&self.elector),
             binding: self.binding,
             tag_bits: self.tag_bits,
+            fanout: self.fanout,
             request_timeout: self.request_timeout,
             state: Arc::clone(&self.state),
         }
@@ -389,8 +458,8 @@ impl<E: Spawner + Clock + Network + CryptoRng, S: Store> Runner<E, S> {
     /// Creates a user [`Client`] and its background [`Runner`] with an optional execution block
     /// store.
     ///
-    /// When `store` is `Some`, validator public keys must be in ascending key order so committee
-    /// participant indices match the store's validator keys.
+    /// Validator public keys must be in ascending key order so participant indices match the
+    /// round-robin leader elector, MAC tag positions, and published block store records.
     ///
     /// # Panics
     ///
@@ -405,6 +474,7 @@ impl<E: Spawner + Clock + Network + CryptoRng, S: Store> Runner<E, S> {
             (1..=MAX_TAG_BITS).contains(&config.tag_bits),
             "tag_bits must be in 1..={MAX_TAG_BITS}"
         );
+        assert!(config.fanout >= 1, "fanout must be at least 1");
         let mut seen_keys = HashSet::with_capacity(config.validators.len());
         for (i, v) in config.validators.iter().enumerate() {
             let expected = Participant::new(u32::try_from(i).expect("validator count fits u32"));
@@ -423,14 +493,24 @@ impl<E: Spawner + Clock + Network + CryptoRng, S: Store> Runner<E, S> {
                 "validators must be sorted by public key when a store is configured"
             );
         }
+        let participant_keys: Set<ValidatorKey> = config
+            .validators
+            .iter()
+            .map(|v| v.key.clone())
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("unique validator keys");
+        let elector = Arc::new(committee_elector(&participant_keys));
         let account = Account::from_public_key(&config.signer.public_key());
         let state = Arc::new(Mutex::new(ClientState::new(&config.validators)));
         let client = Client {
             clock: Arc::new(context.child("client_clock")),
             account,
             validators: Arc::new(config.validators.clone()),
+            elector,
             binding: config.binding,
             tag_bits: config.tag_bits,
+            fanout: config.fanout,
             request_timeout: config.request_timeout,
             state: Arc::clone(&state),
         };
@@ -471,6 +551,8 @@ impl<E: Spawner + Clock + Network + CryptoRng, S: Store> Runner<E, S> {
         let max_transactions = self.config.max_transactions;
 
         let mut handles = Vec::with_capacity(participants + 1);
+        let subscribe_views = self.config.subscribe_views;
+        let keepalive_interval = self.config.keepalive_interval.filter(|d| !d.is_zero());
         for validator in self.config.validators {
             let upgrader = upgrader.clone();
             let state = Arc::clone(&self.state);
@@ -492,6 +574,8 @@ impl<E: Spawner + Clock + Network + CryptoRng, S: Store> Runner<E, S> {
                         write_timeout,
                         reconnect_initial,
                         reconnect_max,
+                        subscribe_views,
+                        keepalive_interval,
                         state,
                     )
                     .await;
@@ -544,9 +628,88 @@ impl<E: Clock> Client<E> {
             .cloned()
     }
 
+    /// Returns the tag binding mode configured for this client.
+    pub const fn binding(&self) -> Binding {
+        self.binding
+    }
+
+    /// Returns the tag bit length configured for this client.
+    pub const fn tag_bits(&self) -> u32 {
+        self.tag_bits
+    }
+
+    /// Returns the configured upcoming-leader fanout.
+    pub const fn fanout(&self) -> usize {
+        self.fanout
+    }
+
     /// Returns the latest tip epoch reported by `validator`, if any.
     pub fn reported_epoch(&self, validator: Participant) -> Option<Epoch> {
         self.state.lock().reported_epochs.get(&validator).copied()
+    }
+
+    /// Returns the latest consensus view pushed by `validator`, if any.
+    pub fn reported_view(&self, validator: Participant) -> Option<View> {
+        self.state.lock().reported_views.get(&validator).copied()
+    }
+
+    /// Returns the `(f + 1)`-th highest consensus view pushed across distinct validators.
+    pub fn established_view(&self) -> Option<View> {
+        self.state.lock().established_view(self.validators.len())
+    }
+
+    /// Returns the leader elected for `view` under the validators' round-robin elector.
+    pub fn leader_for_view(&self, view: View) -> Participant {
+        self.elector.elect(Round::new(Epoch::zero(), view), ())
+    }
+
+    /// Selects target validators for a submission given the current view estimate.
+    ///
+    /// With [`Binding::None`], targets the leaders of views `v + 1 ..= v + fanout` when
+    /// `current_view` is `Some(v)`, or falls back to `f + 1` validators spread evenly across
+    /// the committee when `current_view` is `None`. With [`Binding::Proposer`], tags bind to
+    /// one proposer, so this returns a single target (`v + 1` if known, else validator `0`).
+    pub fn select_targets(&self, current_view: Option<View>, fanout: usize) -> Vec<Participant> {
+        let n = self.validators.len();
+        if self.binding == Binding::Proposer {
+            return current_view.map_or_else(
+                || vec![self.validators[0].index],
+                |v| vec![self.leader_for_view(View::new(v.get().saturating_add(1)))],
+            );
+        }
+        current_view.map_or_else(
+            || {
+                let count = f_plus_one(n);
+                (0..count)
+                    .map(|i| self.validators[(i * n) / count].index)
+                    .collect()
+            },
+            |v| {
+                let count = fanout.clamp(1, n);
+                let mut targets = Vec::with_capacity(count);
+                for offset in 1..=(count as u64) {
+                    let leader = self.leader_for_view(View::new(v.get().saturating_add(offset)));
+                    if !targets.contains(&leader) {
+                        targets.push(leader);
+                    }
+                }
+                targets
+            },
+        )
+    }
+
+    /// Submits `submission` concurrently over the active sessions to every validator in
+    /// `targets`, returning replies in target order.
+    pub async fn submit_to_targets(
+        &self,
+        targets: &[Participant],
+        submission: Submission,
+    ) -> Vec<(Participant, Result<Result<(), Rejection>, ClientError>)> {
+        let futs = targets.iter().map(|&target| {
+            let sub = submission.clone();
+            async move { (target, self.submit(target, sub).await) }
+        });
+        join_all(futs).await
     }
 
     /// Returns how many validators currently have an established session.
@@ -609,16 +772,41 @@ impl<E: Clock> Client<E> {
     }
 
     /// Reads stopped, applied, dropped, and the state version under one lock.
+    #[cfg(test)]
     fn snapshot_tx_wait(&self, tx: &Transaction) -> (bool, bool, bool, u64) {
+        let (stopped, applied_tx, dropped, version) =
+            self.snapshot_submitted_wait(std::slice::from_ref(tx));
+        (stopped, applied_tx.is_some(), dropped, version)
+    }
+
+    /// Reads stopped, the first applied transaction among `submitted`, whether the latest
+    /// transaction was observed dropped while none applied, and the state version under one lock.
+    fn snapshot_submitted_wait(
+        &self,
+        submitted: &[Transaction],
+    ) -> (bool, Option<Transaction>, bool, u64) {
         let n = self.validators.len();
         let st = self.state.lock();
-        let tracked = st.tracked_txs.get(tx).copied();
-        let applied = tracked == Some(TrackedOutcome::Applied)
-            || st
-                .established_nonce(n)
-                .is_some_and(|nonce| nonce > tx.nonce);
-        let dropped = tracked == Some(TrackedOutcome::Dropped);
+        let applied = submitted
+            .iter()
+            .copied()
+            .find(|tx| st.tracked_txs.get(tx) == Some(&TrackedOutcome::Applied))
+            .or_else(|| {
+                let latest = submitted.last().copied()?;
+                st.established_nonce(n)
+                    .filter(|&nonce| nonce > latest.nonce)
+                    .map(|_| latest)
+            });
+        let dropped = applied.is_none()
+            && submitted
+                .last()
+                .is_some_and(|tx| st.tracked_txs.get(tx) == Some(&TrackedOutcome::Dropped));
         (st.stopped, applied, dropped, st.state_version)
+    }
+
+    /// Returns whichever transaction in `submitted` is confirmed applied, if any.
+    fn any_applied(&self, submitted: &[Transaction]) -> Option<Transaction> {
+        self.snapshot_submitted_wait(submitted).1
     }
 
     /// Builds a [`Submission`] for `transaction` targeted at `proposer`.
@@ -653,12 +841,16 @@ impl<E: Clock> Client<E> {
         Some(Submission { transaction, tags })
     }
 
-    /// Submits `submission` over `proposer`'s active session and awaits its `Submitted` reply.
-    pub async fn submit(
+    /// Enqueues `submission` onto `proposer`'s active session without waiting for the reply.
+    ///
+    /// Returning `Err` guarantees the frame was never queued onto the connection. Once `Ok` is
+    /// returned, the connection writer sends the frame even if the returned receiver is dropped,
+    /// unless the connection drops or reaches the in-flight submit cap.
+    pub fn enqueue_submit(
         &self,
         proposer: Participant,
         submission: Submission,
-    ) -> Result<Result<(), Rejection>, ClientError> {
+    ) -> Result<SubmitReplyReceiver, ClientError> {
         if !self.validators.iter().any(|v| v.index == proposer) {
             return Err(ClientError::UnknownValidator(proposer));
         }
@@ -683,6 +875,16 @@ impl<E: Clock> Client<E> {
         {
             return Err(ClientError::Disconnected(proposer));
         }
+        Ok(reply_rx)
+    }
+
+    /// Submits `submission` over `proposer`'s active session and awaits its `Submitted` reply.
+    pub async fn submit(
+        &self,
+        proposer: Participant,
+        submission: Submission,
+    ) -> Result<Result<(), Rejection>, ClientError> {
+        let reply_rx = self.enqueue_submit(proposer, submission)?;
         select! {
             res = reply_rx => res.unwrap_or(Err(ClientError::Disconnected(proposer))),
             _ = self.clock.sleep(self.request_timeout) => Err(ClientError::Timeout(proposer)),
@@ -750,6 +952,7 @@ impl<E: Clock> Client<E> {
 
     /// Positive rule: applied iff an accepted block marked `tx` Applied or `f + 1` validators
     /// reported an account nonce strictly above `tx.nonce`.
+    #[cfg(test)]
     pub(crate) fn is_applied(&self, tx: &Transaction) -> bool {
         let n = self.validators.len();
         let st = self.state.lock();
@@ -765,23 +968,28 @@ impl<E: Clock> Client<E> {
         self.state.lock().tracked_txs.get(tx) == Some(&TrackedOutcome::Dropped)
     }
 
-    /// Polls account state a bounded number of times after an accepted block reports `tx` as
-    /// Dropped so execution lag or a missed stream frame can still confirm through the nonce rule,
-    /// then stops early with [`ClientError::NotConfirmed`].
+    /// Polls account state a bounded number of times after an accepted block reports the latest
+    /// transaction as Dropped so execution lag or a missed stream frame can still confirm through
+    /// the nonce rule or an earlier re-tagged copy, then stops early with
+    /// [`ClientError::NotConfirmed`].
     async fn poll_after_dropped(
         &self,
-        tx: Transaction,
+        submitted: &[Transaction],
         overall_deadline: SystemTime,
     ) -> Result<Transaction, ClientError> {
         for poll in 0..DROPPED_ACCOUNT_POLLS {
-            if self.state.lock().stopped {
+            let (stopped, applied, _, _) = self.snapshot_submitted_wait(submitted);
+            if stopped {
                 return Err(ClientError::Stopped);
+            }
+            if let Some(tx) = applied {
+                return Ok(tx);
             }
             if self.clock.current() >= overall_deadline {
                 break;
             }
             self.fetch_fresh_accounts(Some(overall_deadline)).await;
-            if self.is_applied(&tx) {
+            if let Some(tx) = self.any_applied(submitted) {
                 return Ok(tx);
             }
             if poll + 1 == DROPPED_ACCOUNT_POLLS || self.clock.current() >= overall_deadline {
@@ -790,11 +998,11 @@ impl<E: Clock> Client<E> {
             let next_poll = add_deadline_saturating(self.clock.current(), DROPPED_POLL_INTERVAL)
                 .min(overall_deadline);
             loop {
-                let (stopped, applied, _, seen_version) = self.snapshot_tx_wait(&tx);
+                let (stopped, applied, _, seen_version) = self.snapshot_submitted_wait(submitted);
                 if stopped {
                     return Err(ClientError::Stopped);
                 }
-                if applied {
+                if let Some(tx) = applied {
                     return Ok(tx);
                 }
                 select! {
@@ -803,25 +1011,33 @@ impl<E: Clock> Client<E> {
                 }
             }
         }
-        if self.state.lock().stopped {
+        let (stopped, applied, _, _) = self.snapshot_submitted_wait(submitted);
+        if stopped {
             return Err(ClientError::Stopped);
         }
-        if self.is_applied(&tx) {
+        if let Some(tx) = applied {
             return Ok(tx);
         }
         Err(ClientError::NotConfirmed {
-            transaction: tx,
+            transaction: *submitted
+                .last()
+                .expect("poll_after_dropped requires a transaction"),
             observed_dropped: true,
             observed_nonce: self.established_nonce(),
         })
     }
 
-    /// Submits a transfer and retries across validators until the positive rule fires (an accepted
-    /// block marks the transaction Applied or `f + 1` validators report an account nonce strictly
-    /// above `nonce`), stopping early after an accepted block reports Dropped and bounded account
+    /// Submits a transfer to the next `fanout` upcoming leaders (derived from the streamed
+    /// consensus view estimate, or `f + 1` evenly spaced validators before a view is known)
+    /// and retries on `resubmit_timeout` until the positive rule fires (an accepted block marks
+    /// the transaction Applied or `f + 1` validators report an account nonce strictly above
+    /// `nonce`), stopping early after an accepted block reports Dropped and bounded account
     /// polls do not confirm application, or when `deadline` passes.
     ///
-    /// Precondition: the user issues at most one distinct transfer per account nonce.
+    /// Precondition: the user issues at most one distinct transfer per account nonce. Under
+    /// `fanout > 1`, if the view advances between two consecutive nonces, a leader in the later
+    /// target set can order the later nonce alone if earlier targets failed to include the
+    /// first. The later transfer then settles as Dropped and must be resent.
     pub async fn submit_until_applied(
         &self,
         to: Account,
@@ -830,14 +1046,14 @@ impl<E: Clock> Client<E> {
         resubmit_timeout: Duration,
         deadline: Duration,
     ) -> Result<Transaction, ClientError> {
-        self.submit_until_applied_from(0, to, nonce, amount, resubmit_timeout, deadline)
+        self.submit_until_applied_inner(None, to, nonce, amount, resubmit_timeout, deadline)
             .await
     }
 
     /// Submits a transfer starting from proposer index `start_proposer` and rotating across
-    /// validators on admission rejection or `resubmit_timeout` until the positive rule confirms
-    /// application, an accepted Dropped plus bounded account polls stop early, or `deadline`
-    /// passes.
+    /// single validators on admission rejection or `resubmit_timeout` until the positive rule
+    /// confirms application, an accepted Dropped plus bounded account polls stop early, or
+    /// `deadline` passes.
     ///
     /// Precondition: the user issues at most one distinct transfer per account nonce.
     pub async fn submit_until_applied_from(
@@ -849,14 +1065,37 @@ impl<E: Clock> Client<E> {
         resubmit_timeout: Duration,
         deadline: Duration,
     ) -> Result<Transaction, ClientError> {
+        self.submit_until_applied_inner(
+            Some(start_proposer),
+            to,
+            nonce,
+            amount,
+            resubmit_timeout,
+            deadline,
+        )
+        .await
+    }
+
+    async fn submit_until_applied_inner(
+        &self,
+        pinned_start: Option<usize>,
+        to: Account,
+        nonce: u64,
+        amount: u64,
+        resubmit_timeout: Duration,
+        deadline: Duration,
+    ) -> Result<Transaction, ClientError> {
         let n = self.validators.len();
-        let mut cursor = start_proposer % n;
+        let mut cursor = pinned_start.unwrap_or(0) % n;
+        let mut last_target_view: Option<View> = None;
+        let mut view_shift: usize = 0;
         let mut current: Option<Transaction> = None;
+        let mut submitted: Vec<Transaction> = Vec::new();
         let start_time = self.clock.current();
         let overall_deadline = add_deadline_saturating(start_time, deadline);
 
-        let not_confirmed = |current: Option<Transaction>| {
-            let (transaction, observed_dropped) = current.map_or_else(
+        let not_confirmed = |submitted: &[Transaction]| {
+            let (transaction, observed_dropped) = submitted.last().copied().map_or_else(
                 || {
                     (
                         Transaction {
@@ -869,7 +1108,7 @@ impl<E: Clock> Client<E> {
                         false,
                     )
                 },
-                |tx| (tx, self.is_dropped_observed(&tx)),
+                |tx| (tx, submitted.iter().any(|t| self.is_dropped_observed(t))),
             );
             ClientError::NotConfirmed {
                 transaction,
@@ -878,38 +1117,54 @@ impl<E: Clock> Client<E> {
             }
         };
 
+        // Retry rule: every iteration that ends without an admission waits until at least
+        // RETRY_FLOOR past attempt_start (capped by overall_deadline), or awaits a state change
+        // when no open epoch has 4f + 1 keys.
         loop {
-            if self.state.lock().stopped {
+            let (stopped, applied, dropped, _) = self.snapshot_submitted_wait(&submitted);
+            if stopped {
                 return Err(ClientError::Stopped);
             }
-            if let Some(tx) = current
-                && self.is_applied(&tx)
-            {
+            if let Some(tx) = applied {
                 return Ok(tx);
             }
+            if dropped {
+                return self.poll_after_dropped(&submitted, overall_deadline).await;
+            }
             if self.clock.current() >= overall_deadline {
-                return Err(not_confirmed(current));
+                return Err(not_confirmed(&submitted));
             }
             let tx = match current {
                 Some(tx) => tx,
                 None => {
                     let epoch = loop {
-                        let (stopped, chosen, seen_version) = {
-                            let st = self.state.lock();
-                            (st.stopped, st.choose_epoch(n), st.state_version)
-                        };
+                        let (stopped, applied, dropped, _) =
+                            self.snapshot_submitted_wait(&submitted);
                         if stopped {
                             return Err(ClientError::Stopped);
                         }
+                        if let Some(tx) = applied {
+                            return Ok(tx);
+                        }
+                        if dropped {
+                            return self.poll_after_dropped(&submitted, overall_deadline).await;
+                        }
+                        let (chosen, seen_version) = {
+                            let st = self.state.lock();
+                            (st.choose_epoch(n), st.state_version)
+                        };
                         if let Some(e) = chosen {
                             break e;
                         }
                         if self.clock.current() >= overall_deadline {
-                            return Err(not_confirmed(None));
+                            return Err(not_confirmed(&submitted));
                         }
                         select! {
                             _ = self.clock.sleep_until(overall_deadline) => {
-                                return Err(not_confirmed(None));
+                                if let Some(tx) = self.any_applied(&submitted) {
+                                    return Ok(tx);
+                                }
+                                return Err(not_confirmed(&submitted));
                             },
                             _ = self.wait_for_state_change_since(seen_version) => {},
                         }
@@ -921,70 +1176,184 @@ impl<E: Clock> Client<E> {
                         to,
                         amount,
                     };
-                    self.state.lock().reset_stale_dropped(&tx);
+                    if !submitted.contains(&tx) {
+                        self.state.lock().reset_stale_dropped(&tx);
+                        submitted.push(tx);
+                    }
                     current = Some(tx);
                     tx
                 }
             };
 
-            let proposer = self.validators[cursor % n].index;
-            let seen_before_build = self.state.lock().state_version;
-            let Some(submission) = self.build_submission(tx, proposer) else {
-                current = None;
-                select! {
-                    _ = self.clock.sleep_until(overall_deadline) => {
-                        return Err(not_confirmed(None));
+            let targets: Vec<Participant> = if pinned_start.is_some() {
+                vec![self.validators[cursor % n].index]
+            } else {
+                let live_view = self.established_view().filter(|&v| v > View::zero());
+                live_view.map_or_else(
+                    || {
+                        if self.binding == Binding::Proposer {
+                            vec![self.validators[cursor % n].index]
+                        } else {
+                            // Rotate by one validator per retry so every validator is reached
+                            // within n retries regardless of committee size or fanout.
+                            self.select_targets(None, self.fanout)
+                                .into_iter()
+                                .map(|p| {
+                                    let shifted = (p.get() as usize + cursor) % n;
+                                    self.validators[shifted].index
+                                })
+                                .collect()
+                        }
                     },
-                    _ = self.wait_for_state_change_since(seen_before_build) => {},
-                }
+                    |v| {
+                        if last_target_view.is_some_and(|prev| v > prev) {
+                            view_shift = 0;
+                        }
+                        last_target_view = Some(v);
+                        let base = View::new(v.get().saturating_add(view_shift as u64));
+                        self.select_targets(Some(base), self.fanout)
+                    },
+                )
+            };
+            let proposer = targets[0];
+            let Some(submission) = self.build_submission(tx, proposer) else {
+                // This epoch lost its 4f + 1 keys. Clear current so the next iteration
+                // immediately selects another usable epoch or waits on state_version if none
+                // is ready.
+                current = None;
                 continue;
             };
 
-            // Any single validator's rejection proves nothing about the transaction. Rotate to
-            // another validator with backoff and re-tag if the epoch moved on.
-            let submit_res = select! {
-                _ = self.clock.sleep_until(overall_deadline) => {
-                    if self.is_applied(&tx) {
+            // Compute attempt_deadline once from attempt_start and share it across the reply
+            // wait, the last-attempt check, and the confirmation wait. Queue onto every connected
+            // target before awaiting replies so dropping receivers never cancels any send.
+            let attempt_start = self.clock.current();
+            let attempt_deadline = if resubmit_timeout.is_zero() {
+                overall_deadline
+            } else {
+                add_deadline_saturating(attempt_start, resubmit_timeout).min(overall_deadline)
+            };
+            let reply_deadline =
+                add_deadline_saturating(attempt_start, self.request_timeout).min(attempt_deadline);
+            let retry_floor =
+                add_deadline_saturating(attempt_start, RETRY_FLOOR).min(overall_deadline);
+            let mut pending_replies = FuturesUnordered::new();
+            let mut fatal_err: Option<ClientError> = None;
+            for &target in &targets {
+                match self.enqueue_submit(target, submission.clone()) {
+                    Ok(reply_rx) => {
+                        pending_replies.push(async move {
+                            reply_rx
+                                .await
+                                .unwrap_or(Err(ClientError::Disconnected(target)))
+                        });
+                    }
+                    Err(
+                        err @ (ClientError::UnknownValidator(_)
+                        | ClientError::Stopped
+                        | ClientError::NotConfirmed { .. }),
+                    ) => {
+                        fatal_err.get_or_insert(err);
+                    }
+                    Err(ClientError::Disconnected(_) | ClientError::Timeout(_)) => {}
+                }
+            }
+            let mut admitted = false;
+            let mut any_epoch_not_open = false;
+            while !admitted && !pending_replies.is_empty() {
+                let (stopped, applied, dropped, seen_version) =
+                    self.snapshot_submitted_wait(&submitted);
+                if stopped {
+                    return Err(ClientError::Stopped);
+                }
+                if let Some(tx) = applied {
+                    return Ok(tx);
+                }
+                if dropped {
+                    drop(pending_replies);
+                    return self.poll_after_dropped(&submitted, overall_deadline).await;
+                }
+                if self.clock.current() >= reply_deadline {
+                    break;
+                }
+                select! {
+                    _ = self.clock.sleep_until(reply_deadline) => break,
+                    _ = self.wait_for_state_change_since(seen_version) => {},
+                    res = pending_replies.next() => {
+                        let Some(reply) = res else { break; };
+                        match reply {
+                            Ok(Ok(())) => admitted = true,
+                            Ok(Err(Rejection::EpochNotOpen)) => any_epoch_not_open = true,
+                            Ok(Err(_))
+                            | Err(ClientError::Disconnected(_) | ClientError::Timeout(_)) => {}
+                            Err(
+                                err @ (ClientError::UnknownValidator(_)
+                                | ClientError::Stopped
+                                | ClientError::NotConfirmed { .. }),
+                            ) => {
+                                fatal_err.get_or_insert(err);
+                            }
+                        }
+                    },
+                }
+            }
+            drop(pending_replies);
+
+            if !admitted {
+                let (stopped, applied, dropped, _) = self.snapshot_submitted_wait(&submitted);
+                if stopped {
+                    return Err(ClientError::Stopped);
+                }
+                if let Some(tx) = applied {
+                    return Ok(tx);
+                }
+                if dropped {
+                    return self.poll_after_dropped(&submitted, overall_deadline).await;
+                }
+                if let Some(err) = fatal_err {
+                    return Err(err);
+                }
+                let step = if self.binding == Binding::Proposer || pinned_start.is_some() {
+                    1
+                } else {
+                    self.fanout.clamp(1, n)
+                };
+                cursor = cursor.wrapping_add(1);
+                view_shift = view_shift.wrapping_add(step);
+                if (any_epoch_not_open && self.choose_epoch() != Some(tx.epoch))
+                    || self.is_epoch_expired(tx.epoch)
+                {
+                    current = None;
+                }
+                while self.clock.current() < retry_floor {
+                    let (stopped, applied, dropped, seen_version) =
+                        self.snapshot_submitted_wait(&submitted);
+                    if stopped {
+                        return Err(ClientError::Stopped);
+                    }
+                    if let Some(tx) = applied {
                         return Ok(tx);
                     }
-                    return Err(not_confirmed(current));
-                },
-                res = self.submit(proposer, submission) => res,
-            };
-            match submit_res {
-                Ok(Ok(())) => {}
-                Ok(Err(Rejection::EpochNotOpen)) => {
-                    current = None;
-                    cursor = cursor.wrapping_add(1);
-                    let wake = self
-                        .clock
-                        .current()
-                        .checked_add(Duration::from_millis(50))
-                        .map_or(overall_deadline, |t| t.min(overall_deadline));
-                    self.clock.sleep_until(wake).await;
-                    continue;
-                }
-                Ok(Err(_)) | Err(ClientError::Disconnected(_) | ClientError::Timeout(_)) => {
-                    cursor = cursor.wrapping_add(1);
-                    if self.is_epoch_expired(tx.epoch) {
-                        current = None;
+                    if dropped {
+                        return self.poll_after_dropped(&submitted, overall_deadline).await;
                     }
-                    let wake = self
-                        .clock
-                        .current()
-                        .checked_add(Duration::from_millis(50))
-                        .map_or(overall_deadline, |t| t.min(overall_deadline));
-                    self.clock.sleep_until(wake).await;
-                    continue;
+                    select! {
+                        _ = self.clock.sleep_until(retry_floor) => break,
+                        _ = self.wait_for_state_change_since(seen_version) => {},
+                    }
                 }
-                Err(err) => return Err(err),
+                continue;
             }
 
-            if self.is_applied(&tx) {
+            let (stopped, applied, dropped, _) = self.snapshot_submitted_wait(&submitted);
+            if stopped {
+                return Err(ClientError::Stopped);
+            }
+            if let Some(tx) = applied {
                 return Ok(tx);
             }
-            if self.is_dropped_observed(&tx) {
-                return self.poll_after_dropped(tx, overall_deadline).await;
+            if dropped {
+                return self.poll_after_dropped(&submitted, overall_deadline).await;
             }
 
             let now = self.clock.current();
@@ -993,27 +1362,28 @@ impl<E: Clock> Client<E> {
                 .ok()
                 .filter(|d| !d.is_zero())
             else {
-                if self.is_applied(&tx) {
+                if let Some(tx) = self.any_applied(&submitted) {
                     return Ok(tx);
                 }
-                return Err(not_confirmed(current));
+                return Err(not_confirmed(&submitted));
             };
 
-            if resubmit_timeout.is_zero() || resubmit_timeout >= time_left {
+            if attempt_deadline >= overall_deadline {
                 // Last attempt reserves time for one final account refresh before overall_deadline,
                 // checks the positive rule, waits until overall_deadline, and never resubmits.
                 let reserve = self.request_timeout.min(time_left / 2);
                 let refresh_at = overall_deadline.checked_sub(reserve).unwrap_or(now);
                 loop {
-                    let (stopped, applied, dropped, seen_version) = self.snapshot_tx_wait(&tx);
+                    let (stopped, applied, dropped, seen_version) =
+                        self.snapshot_submitted_wait(&submitted);
                     if stopped {
                         return Err(ClientError::Stopped);
                     }
-                    if applied {
+                    if let Some(tx) = applied {
                         return Ok(tx);
                     }
                     if dropped {
-                        return self.poll_after_dropped(tx, overall_deadline).await;
+                        return self.poll_after_dropped(&submitted, overall_deadline).await;
                     }
                     select! {
                         _ = self.clock.sleep_until(refresh_at) => break,
@@ -1022,12 +1392,16 @@ impl<E: Clock> Client<E> {
                 }
                 self.fetch_fresh_accounts(Some(overall_deadline)).await;
                 loop {
-                    let (stopped, applied, _, seen_version) = self.snapshot_tx_wait(&tx);
+                    let (stopped, applied, dropped, seen_version) =
+                        self.snapshot_submitted_wait(&submitted);
                     if stopped {
                         return Err(ClientError::Stopped);
                     }
-                    if applied {
+                    if let Some(tx) = applied {
                         return Ok(tx);
+                    }
+                    if dropped {
+                        return self.poll_after_dropped(&submitted, overall_deadline).await;
                     }
                     if self.clock.current() >= overall_deadline {
                         break;
@@ -1037,46 +1411,51 @@ impl<E: Clock> Client<E> {
                         _ = self.wait_for_state_change_since(seen_version) => {},
                     }
                 }
-                let (stopped, applied, _, _) = self.snapshot_tx_wait(&tx);
+                let (stopped, applied, _, _) = self.snapshot_submitted_wait(&submitted);
                 if stopped {
                     return Err(ClientError::Stopped);
                 }
-                if applied {
+                if let Some(tx) = applied {
                     return Ok(tx);
                 }
-                return Err(not_confirmed(current));
+                return Err(not_confirmed(&submitted));
             }
-
-            let attempt_deadline =
-                add_deadline_saturating(now, resubmit_timeout).min(overall_deadline);
             loop {
-                let (stopped, applied, dropped, seen_version) = self.snapshot_tx_wait(&tx);
+                let (stopped, applied, dropped, seen_version) =
+                    self.snapshot_submitted_wait(&submitted);
                 if stopped {
                     return Err(ClientError::Stopped);
                 }
-                if applied {
+                if let Some(tx) = applied {
                     return Ok(tx);
                 }
                 if dropped {
-                    return self.poll_after_dropped(tx, overall_deadline).await;
+                    return self.poll_after_dropped(&submitted, overall_deadline).await;
                 }
                 select! {
                     _ = self.clock.sleep_until(attempt_deadline) => {
                         self.fetch_fresh_accounts(Some(overall_deadline)).await;
-                        let (stopped, applied, dropped, _) = self.snapshot_tx_wait(&tx);
+                        let (stopped, applied, dropped, _) =
+                            self.snapshot_submitted_wait(&submitted);
                         if stopped {
                             return Err(ClientError::Stopped);
                         }
-                        if applied {
+                        if let Some(tx) = applied {
                             return Ok(tx);
                         }
                         if dropped {
-                            return self.poll_after_dropped(tx, overall_deadline).await;
+                            return self.poll_after_dropped(&submitted, overall_deadline).await;
                         }
                         if self.clock.current() >= overall_deadline {
-                            return Err(not_confirmed(current));
+                            return Err(not_confirmed(&submitted));
                         }
+                        let step = if self.binding == Binding::Proposer || pinned_start.is_some() {
+                            1
+                        } else {
+                            self.fanout.clamp(1, n)
+                        };
                         cursor = cursor.wrapping_add(1);
+                        view_shift = view_shift.wrapping_add(step);
                         if self.is_epoch_expired(tx.epoch) {
                             current = None;
                         }
@@ -1088,6 +1467,67 @@ impl<E: Clock> Client<E> {
         }
     }
 }
+/// Picks a jittered keepalive delay in `[interval / 2, interval]` so sessions spread out.
+fn jittered_keepalive(rng: &mut impl Rng, interval: Duration) -> Duration {
+    let half = interval / 2;
+    let span = interval.saturating_sub(half).as_nanos();
+    if span == 0 {
+        return interval;
+    }
+    let span_u64 = u64::try_from(span).unwrap_or(u64::MAX);
+    let offset = if span_u64 == u64::MAX {
+        rng.next_u64()
+    } else {
+        rng.next_u64() % (span_u64 + 1)
+    };
+    half.saturating_add(Duration::from_nanos(offset))
+}
+
+async fn sleep_until_opt<C: Clock>(clock: &C, deadline: Option<SystemTime>) {
+    match deadline {
+        Some(deadline) => clock.sleep_until(deadline).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+type SubmitReply = oneshot::Sender<Result<Result<(), Rejection>, ClientError>>;
+
+#[derive(Default)]
+struct PendingSubmits {
+    queues: HashMap<Sha256Digest, VecDeque<SubmitReply>>,
+    total: usize,
+}
+
+impl PendingSubmits {
+    fn try_push(&mut self, digest: Sha256Digest, reply: SubmitReply) -> Result<(), SubmitReply> {
+        if self.total >= MAX_INFLIGHT_SUBMIT {
+            return Err(reply);
+        }
+        self.queues.entry(digest).or_default().push_back(reply);
+        self.total += 1;
+        Ok(())
+    }
+
+    fn pop(&mut self, digest: &Sha256Digest) -> Option<SubmitReply> {
+        let queue = self.queues.get_mut(digest)?;
+        let waiter = queue.pop_front()?;
+        self.total -= 1;
+        if queue.is_empty() {
+            self.queues.remove(digest);
+        }
+        Some(waiter)
+    }
+
+    fn drain_disconnect(&mut self, val_idx: Participant) {
+        self.total = 0;
+        for (_, mut queue) in self.queues.drain() {
+            while let Some(waiter) = queue.pop_front() {
+                waiter.send_lossy(Err(ClientError::Disconnected(val_idx)));
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_validator_connection<E: Spawner + Clock + Network + CryptoRng>(
     context: E,
@@ -1099,6 +1539,8 @@ async fn run_validator_connection<E: Spawner + Clock + Network + CryptoRng>(
     write_timeout: Duration,
     reconnect_initial: Duration,
     reconnect_max: Duration,
+    subscribe_views: bool,
+    keepalive_interval: Option<Duration>,
     state: Arc<Mutex<ClientState>>,
 ) {
     let mut backoff = reconnect_initial;
@@ -1149,9 +1591,7 @@ async fn run_validator_connection<E: Spawner + Clock + Network + CryptoRng>(
         // Split reader and writer tasks so CUPS receiver and sender are never canceled mid-I/O.
         // Online requests live in a 2-slot queue polled AFTER ConnCmd so inbound Epoch frames
         // can never grow memory or starve Submit/Account/Reconnect commands.
-        type SubmitReply = oneshot::Sender<Result<Result<(), Rejection>, ClientError>>;
-        let pending: Arc<Mutex<HashMap<Sha256Digest, VecDeque<SubmitReply>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending: Arc<Mutex<PendingSubmits>> = Arc::new(Mutex::new(PendingSubmits::default()));
         let pending_account: Arc<Mutex<VecDeque<oneshot::Sender<Option<AccountState>>>>> =
             Arc::new(Mutex::new(VecDeque::new()));
         let online_queue: Arc<Mutex<VecDeque<Epoch>>> = Arc::new(Mutex::new(VecDeque::new()));
@@ -1162,7 +1602,20 @@ async fn run_validator_connection<E: Spawner + Clock + Network + CryptoRng>(
         let pending_acct_w = Arc::clone(&pending_account);
         let online_w = Arc::clone(&online_queue);
         let val_idx = validator.index;
-        let writer = context.child("writer").spawn(move |wctx| async move {
+        let writer = context.child("writer").spawn(move |mut wctx| async move {
+            if subscribe_views {
+                let sent = select! {
+                    res = sender.send(Request::Views.encode()) => res.is_ok(),
+                    _ = wctx.sleep(write_timeout) => false,
+                };
+                if !sent {
+                    writer_done_tx.send_lossy(());
+                    return;
+                }
+            }
+            let mut keepalive_at = keepalive_interval.map(|iv| {
+                add_deadline_saturating(wctx.current(), jittered_keepalive(&mut wctx, iv))
+            });
             loop {
                 let encoded = select! {
                     // Poll user commands first so inbound Epoch floods never starve them.
@@ -1172,12 +1625,15 @@ async fn run_validator_connection<E: Spawner + Clock + Network + CryptoRng>(
                             ConnCmd::Reconnect => break,
                             ConnCmd::Submit { submission, reply } => {
                                 let digest = submission.transaction.digest();
+                                // Keep strict 1-to-1 FIFO correspondence between written
+                                // Request::Submit frames and received Response::Submitted replies
+                                // even when a waiter is closed so stale replies are discarded
+                                // instead of shifting onto a later resend of the same digest.
                                 let mut map = pending_w.lock();
-                                map.retain(|_, q| {
-                                    q.retain(|w| !w.is_closed());
-                                    !q.is_empty()
-                                });
-                                map.entry(digest).or_default().push_back(reply);
+                                if let Err(reply) = map.try_push(digest, reply) {
+                                    reply.send_lossy(Err(ClientError::Timeout(val_idx)));
+                                    continue;
+                                }
                                 Request::Submit(submission).encode()
                             }
                             ConnCmd::Account { reply } => {
@@ -1202,6 +1658,19 @@ async fn run_validator_connection<E: Spawner + Clock + Network + CryptoRng>(
                         };
                         Request::Online { epoch }.encode()
                     },
+                    _ = sleep_until_opt(&wctx, keepalive_at) => {
+                        // Use Request::Views on view-subscribed sessions (O(1) in-memory
+                        // server handling) and an out-of-window Online probe on unsubscribed
+                        // sessions so keepalives never subscribe them to view pushes.
+                        if subscribe_views {
+                            Request::Views.encode()
+                        } else {
+                            Request::Online {
+                                epoch: Epoch::new(u64::MAX),
+                            }
+                            .encode()
+                        }
+                    },
                 };
                 let sent = select! {
                     res = sender.send(encoded) => res.is_ok(),
@@ -1210,6 +1679,9 @@ async fn run_validator_connection<E: Spawner + Clock + Network + CryptoRng>(
                 if !sent {
                     break;
                 }
+                keepalive_at = keepalive_interval.map(|iv| {
+                    add_deadline_saturating(wctx.current(), jittered_keepalive(&mut wctx, iv))
+                });
                 if !online_w.lock().is_empty() {
                     let _ = online_wake_w.try_send(());
                 }
@@ -1218,6 +1690,7 @@ async fn run_validator_connection<E: Spawner + Clock + Network + CryptoRng>(
         });
 
         let mut last_epoch: Option<Epoch> = None;
+        let mut last_view: Option<View> = None;
         let mut requested_epochs: BTreeSet<Epoch> = BTreeSet::new();
         loop {
             let frame = select! {
@@ -1280,14 +1753,8 @@ async fn run_validator_connection<E: Spawner + Clock + Network + CryptoRng>(
                 }
                 Response::Unavailable { .. } => {}
                 Response::Submitted { digest, result } => {
-                    let mut map = pending.lock();
-                    if let Some(queue) = map.get_mut(&digest) {
-                        if let Some(waiter) = queue.pop_front() {
-                            waiter.send_lossy(Ok(result));
-                        }
-                        if queue.is_empty() {
-                            map.remove(&digest);
-                        }
+                    if let Some(waiter) = pending.lock().pop(&digest) {
+                        waiter.send_lossy(Ok(result));
                     }
                 }
                 Response::Account(maybe_acct) => {
@@ -1301,19 +1768,29 @@ async fn run_validator_connection<E: Spawner + Clock + Network + CryptoRng>(
                         waiter.send_lossy(maybe_acct);
                     }
                 }
+                Response::View { view } => {
+                    if last_view.is_some_and(|prev| view <= prev) {
+                        continue;
+                    }
+                    last_view = Some(view);
+                    let mut st = state.lock();
+                    st.reported_views.insert(val_idx, view);
+                    st.notify_state();
+                }
             }
         }
 
-        // Tear down writer, fail any in-flight requests, and schedule a reconnect.
+        // Tear down writer, forget stale reported view, fail in-flight requests, and reconnect.
         drop(online_wake_tx);
-        state.lock().active_conns.remove(&val_idx);
+        {
+            let mut st = state.lock();
+            st.active_conns.remove(&val_idx);
+            st.reported_views.remove(&val_idx);
+            st.notify_state();
+        }
         writer.abort();
         let _ = writer.await;
-        for (_, mut queue) in pending.lock().drain() {
-            while let Some(waiter) = queue.pop_front() {
-                waiter.send_lossy(Err(ClientError::Disconnected(val_idx)));
-            }
-        }
+        pending.lock().drain_disconnect(val_idx);
         for waiter in pending_account.lock().drain(..) {
             waiter.send_lossy(None);
         }
@@ -2002,6 +2479,16 @@ mod tests {
                                     balance: u64::MAX,
                                     nonce: u64::MAX,
                                 }))
+                                .encode(),
+                            )
+                            .await
+                            .unwrap();
+                        }
+                        Request::Views => {
+                            tx.send(
+                                Response::View {
+                                    view: View::new(u64::MAX),
+                                }
                                 .encode(),
                             )
                             .await
@@ -2793,6 +3280,11 @@ mod tests {
                             .await
                             .unwrap();
                         }
+                        Request::Views => {
+                            tx.send(Response::View { view: View::zero() }.encode())
+                                .await
+                                .unwrap();
+                        }
                     }
                 }
             });
@@ -3479,6 +3971,1674 @@ mod tests {
                 "wait_for_state_change_since lost wakeup after state_version advanced"
             );
             assert!(client.is_applied(&tx));
+        });
+    }
+
+    #[test]
+    fn client_view_stream_f_plus_one_resists_f_liars_and_selects_elector_targets() {
+        let mut rng = test_rng();
+        for n in [6usize, 11usize] {
+            let f = N5f1::max_faults(n) as usize;
+            let (_val_sks, validators) = sorted_committee(n, 16_800 + (n as u16) * 20, &mut rng);
+            let participants: Set<ValidatorKey> = validators
+                .iter()
+                .map(|v| v.key.clone())
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            let expected_elector = <RoundRobin<Sha256> as ElectorConfig<ConsensusScheme>>::build(
+                crate::validator::committee_elector_config(),
+                &participants,
+            );
+            let user_sk = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+            let cfg = Config::default_with(user_sk, validators, Binding::None, 64);
+            assert_eq!(cfg.fanout, DEFAULT_UNBOUND_FANOUT);
+            deterministic::Runner::seeded(131 + n as u64).start(move |context| async move {
+                let (client, _runner) = Runner::new(context.child("client"), cfg);
+
+                // Before f + 1 validators report, established_view is None.
+                for i in 0..f {
+                    client
+                        .state
+                        .lock()
+                        .reported_views
+                        .insert(Participant::new(i as u32), View::new(999_999));
+                }
+                assert_eq!(client.established_view(), None);
+
+                // With f liars reporting u64::MAX and honest validators at views 40..42,
+                // the (f + 1)-th highest never exceeds the highest honest view (42).
+                {
+                    let mut st = client.state.lock();
+                    st.reported_views.clear();
+                    for i in 0..f {
+                        st.reported_views
+                            .insert(Participant::new(i as u32), View::new(u64::MAX));
+                    }
+                    for i in f..n {
+                        let honest_v = 40 + ((i - f) % 3) as u64;
+                        st.reported_views
+                            .insert(Participant::new(i as u32), View::new(honest_v));
+                    }
+                }
+                assert_eq!(client.established_view(), Some(View::new(42)));
+
+                // With f liars reporting 0 and honest validators at 50, estimate stays 50.
+                {
+                    let mut st = client.state.lock();
+                    st.reported_views.clear();
+                    for i in 0..f {
+                        st.reported_views
+                            .insert(Participant::new(i as u32), View::zero());
+                    }
+                    for i in f..n {
+                        st.reported_views
+                            .insert(Participant::new(i as u32), View::new(50));
+                    }
+                }
+                assert_eq!(client.established_view(), Some(View::new(50)));
+
+                // Target selection matches the validators' RoundRobin elector across 2 full rotations.
+                for fanout in [1usize, 3] {
+                    for v in 0..(2 * n as u64) {
+                        let got = client.select_targets(Some(View::new(v)), fanout);
+                        let expected: Vec<Participant> = (1..=fanout as u64)
+                            .map(|off| {
+                                expected_elector
+                                    .elect(Round::new(Epoch::zero(), View::new(v + off)), ())
+                            })
+                            .collect();
+                        assert_eq!(got, expected, "n={n} fanout={fanout} v={v}");
+                    }
+                }
+
+                // Without a view estimate, fallback picks f + 1 evenly spaced validators.
+                let fallback = client.select_targets(None, 3);
+                let k = f + 1;
+                let expected_fb: Vec<Participant> = (0..k)
+                    .map(|i| Participant::new(((i * n) / k) as u32))
+                    .collect();
+                assert_eq!(fallback, expected_fb);
+            });
+        }
+    }
+
+    #[test]
+    fn client_double_inclusion_applied_and_dropped_reports_applied() {
+        let mut rng = test_rng();
+        let n = 6usize;
+        let tag_bits = 64u32;
+        let (val_sks, validators) = sorted_committee(n, 16_950, &mut rng);
+        let user_sk = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+        let user_acct = Account::from_public_key(&user_sk.public_key());
+
+        deterministic::Runner::seeded(137).start(move |context| async move {
+            let mut nodes = Vec::new();
+            for i in 0..n {
+                let (checker, checker_mb) = Checker::init(
+                    context.child("chk"),
+                    checker_cfg(&format!("dbl_{i}"), Binding::None, tag_bits),
+                )
+                .await;
+                let checker_h = checker.start();
+                let pool = SharedPool::new(16, 64);
+                let cfg = ServerConfig::default_with(
+                    validators[i].address,
+                    Participant::new(i as u32),
+                    n,
+                    tag_bits,
+                    val_sks[i].clone(),
+                );
+                let (srv, server_mb) =
+                    Server::init(context.child("srv"), cfg, checker_mb.clone(), pool.clone())
+                        .await
+                        .unwrap();
+                let server_h = srv.start();
+                nodes.push(ValidatorNode {
+                    checker: checker_mb,
+                    server: server_mb,
+                    pool,
+                    checker_h,
+                    server_h,
+                });
+            }
+            let store = MemoryStore::new();
+            let mut cfg = Config::default_with(user_sk, validators, Binding::None, tag_bits);
+            cfg.reconnect_initial = Duration::from_millis(20);
+            let (client, runner) =
+                Runner::with_store(context.child("client"), cfg, Some(store.clone()));
+            let _rh = runner.start();
+
+            while client.connected_count() < n || client.choose_epoch() != Some(Epoch::zero()) {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+
+            // Order 1: Applied in height 1, then Dropped in height 2 (fork/nullification duplicate).
+            let to = Account::from_bytes([21u8; 32]);
+            let tx0 = Transaction {
+                account: user_acct,
+                epoch: Epoch::zero(),
+                nonce: 0,
+                to,
+                amount: 10,
+            };
+            let store1 = store.clone();
+            let sks1 = val_sks.clone();
+            context.child("pub_dbl1").spawn(move |c| async move {
+                c.sleep(Duration::from_millis(30)).await;
+                publish_record(&store1, &sks1, &[0, 1], 1, vec![(tx0, true)]).await;
+                publish_record(&store1, &sks1, &[0, 1], 2, vec![(tx0, false)]).await;
+            });
+            let confirmed0 = client
+                .submit_until_applied(to, 0, 10, Duration::from_secs(2), Duration::from_secs(5))
+                .await
+                .expect("Applied followed by Dropped must confirm Applied");
+            assert_eq!(confirmed0, tx0);
+            context.sleep(Duration::from_millis(50)).await;
+            assert!(client.is_applied(&tx0));
+
+            // Order 2: Same block carries both Dropped and Applied -> Applied wins.
+            let tx1 = Transaction {
+                account: user_acct,
+                epoch: Epoch::zero(),
+                nonce: 1,
+                to,
+                amount: 15,
+            };
+            let store2 = store.clone();
+            let sks2 = val_sks.clone();
+            context.child("pub_dbl2").spawn(move |c| async move {
+                c.sleep(Duration::from_millis(30)).await;
+                publish_record(&store2, &sks2, &[0, 1], 3, vec![(tx1, false), (tx1, true)]).await;
+            });
+            let confirmed1 = client
+                .submit_until_applied(to, 1, 15, Duration::from_secs(2), Duration::from_secs(5))
+                .await
+                .expect("Dropped and Applied in same block must confirm Applied");
+            assert_eq!(confirmed1, tx1);
+            assert!(client.is_applied(&tx1));
+        });
+    }
+
+    #[test]
+    fn client_silent_target_does_not_stall_admission_or_rotation() {
+        use crate::session::server::AccountReader;
+        use std::{future::Future, pin::Pin};
+
+        struct FixedReader(AccountState);
+        impl AccountReader for FixedReader {
+            fn read_account(
+                &self,
+                _account: Account,
+            ) -> Pin<Box<dyn Future<Output = AccountState> + Send + '_>> {
+                let state = self.0;
+                Box::pin(async move { state })
+            }
+        }
+
+        let mut rng = test_rng();
+        let n = 6usize;
+        let tag_bits = 64u32;
+        let base_port = 17_100u16;
+        let (val_sks, validators) = sorted_committee(n, base_port, &mut rng);
+        let user_sk = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+        let user_acct = Account::from_public_key(&user_sk.public_key());
+        let nostore_sk = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+        let nostore_acct = Account::from_public_key(&nostore_sk.public_key());
+
+        deterministic::Runner::seeded(141).start(move |context| async move {
+            // Silent validator v0 completes handshake, delivers keys and view, reads Submit,
+            // and never replies to Submit.
+            let silent_sk = val_sks[0].clone();
+            let max_msg =
+                Request::max_encode_size(n, tag_bits).max(Response::MAX_ENCODE_SIZE) as u32;
+            let mut listener = context.bind(addr(base_port)).await.unwrap();
+            let silent_received = Arc::new(Mutex::new(Vec::<Sha256Digest>::new()));
+            let silent_rx_log = Arc::clone(&silent_received);
+            let participants: Set<ValidatorKey> = validators
+                .iter()
+                .map(|v| v.key.clone())
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            let elector = committee_elector(&participants);
+            // Pick a view v such that v0 is inside the first fanout-3 target set (v+1..=v+3).
+            let base_view = (1..=20u64)
+                .find(|&v| {
+                    (1..=3).any(|k| {
+                        elector.elect(Round::new(Epoch::zero(), View::new(v + k)), ())
+                            == Participant::new(0)
+                    })
+                })
+                .expect("v0 appears in round-robin rotation");
+            let _silent_h = context.child("silent_v0").spawn(move |sctx| async move {
+                let upgrader = build_upgrader(
+                    silent_sk,
+                    DEFAULT_SYNCHRONY_BOUND,
+                    DEFAULT_MAX_HANDSHAKE_AGE,
+                    DEFAULT_HANDSHAKE_TIMEOUT,
+                );
+                let mut conn_id = 0usize;
+                while let Ok((_, sink, stream)) = listener.accept().await {
+                    let upg = upgrader.clone();
+                    let rx_log = Arc::clone(&silent_rx_log);
+                    let id = conn_id;
+                    conn_id += 1;
+                    sctx.child("conn").with_attribute("id", id).spawn(move |cctx| async move {
+                        let Ok((_, _, mut tx, mut rx)) = upg
+                            .listen(
+                                cctx.child("hs"),
+                                SESSION_NAMESPACE,
+                                max_msg,
+                                |_| async { Some(commonware_utils::non_empty_vec![session_suite()]) },
+                                stream,
+                                sink,
+                            )
+                            .await
+                        else {
+                            return;
+                        };
+                        if tx
+                            .send(
+                                Response::Epoch {
+                                    current: Epoch::zero(),
+                                }
+                                .encode(),
+                            )
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        while let Ok(bufs) = rx.recv().await {
+                            let raw = bufs.coalesce();
+                            let req =
+                                Request::decode_cfg(Copying(raw.as_ref()), &(n, tag_bits)).unwrap();
+                            match req {
+                                Request::Online { epoch } => {
+                                    let _ = tx
+                                        .send(
+                                            Response::Online {
+                                                epoch,
+                                                key: TagKey::new([7u8; 32]),
+                                            }
+                                            .encode(),
+                                        )
+                                        .await;
+                                }
+                                Request::Views => {
+                                    let _ = tx
+                                        .send(
+                                            Response::View {
+                                                view: View::new(base_view),
+                                            }
+                                            .encode(),
+                                        )
+                                        .await;
+                                }
+                                Request::Submit(sub) => {
+                                    rx_log.lock().push(sub.transaction.digest());
+                                    // Intentionally never reply.
+                                }
+                                Request::Account => {
+                                    let _ = tx.send(Response::Account(None).encode()).await;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+
+            let mut nodes = Vec::new();
+            for i in 1..n {
+                let (checker, checker_mb) = Checker::init(
+                    context.child("chk").with_attribute("i", i),
+                    checker_cfg(&format!("csil_{i}"), Binding::None, tag_bits),
+                )
+                .await;
+                let checker_h = checker.start();
+                let pool = SharedPool::new(16, 64);
+                let cfg = ServerConfig::default_with(
+                    addr(base_port + i as u16),
+                    Participant::new(i as u32),
+                    n,
+                    tag_bits,
+                    val_sks[i].clone(),
+                );
+                let (srv, server_mb) = Server::init(
+                    context.child("srv").with_attribute("i", i),
+                    cfg,
+                    checker_mb.clone(),
+                    pool.clone(),
+                )
+                .await
+                .unwrap();
+                server_mb.view_changed(View::new(base_view));
+                server_mb.set_account_reader(Arc::new(FixedReader(AccountState {
+                    balance: 100,
+                    nonce: 1,
+                })));
+                let server_h = srv.start();
+                nodes.push(ValidatorNode {
+                    checker: checker_mb,
+                    server: server_mb,
+                    pool,
+                    checker_h,
+                    server_h,
+                });
+            }
+
+            // (ia) Admission ends the reply wait: no-store client confirms via Account nonces.
+            // With resubmit_timeout=0 and deadline=1s < request_timeout=5s, exiting on first
+            // admission is required to reach the pre-deadline Account refresh.
+            let mut cfg_ns =
+                Config::default_with(nostore_sk, validators.clone(), Binding::None, tag_bits);
+            cfg_ns.request_timeout = Duration::from_secs(5);
+            cfg_ns.reconnect_initial = Duration::from_millis(20);
+            let (client_ns, runner_ns) = Runner::new(context.child("client_ns"), cfg_ns);
+            let h_ns = runner_ns.start();
+            while client_ns.connected_count() < n
+                || client_ns.choose_epoch() != Some(Epoch::zero())
+                || client_ns.established_view() != Some(View::new(base_view))
+            {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+            let to = Account::from_bytes([31u8; 32]);
+            let tx_admit = Transaction {
+                account: nostore_acct,
+                epoch: Epoch::zero(),
+                nonce: 0,
+                to,
+                amount: 10,
+            };
+            let t_ns = context.current();
+            let got_ns = client_ns
+                .submit_until_applied(to, 0, 10, Duration::ZERO, Duration::from_secs(1))
+                .await
+                .expect("first admission must exit reply wait to reach Account refresh");
+            let elapsed_ns = context.current().duration_since(t_ns).unwrap();
+            assert_eq!(got_ns, tx_admit);
+            assert!(
+                elapsed_ns < Duration::from_secs(1),
+                "first admission stalled past deadline ({elapsed_ns:?})"
+            );
+            context.sleep(Duration::from_millis(20)).await;
+            assert!(silent_received.lock().contains(&tx_admit.digest()));
+            h_ns.abort();
+            let _ = h_ns.await;
+
+            let store = MemoryStore::new();
+            let mut cfg = Config::default_with(user_sk, validators, Binding::None, tag_bits);
+            cfg.request_timeout = Duration::from_secs(5);
+            cfg.reconnect_initial = Duration::from_millis(20);
+            let (client, runner) =
+                Runner::with_store(context.child("client"), cfg, Some(store.clone()));
+            let _rh = runner.start();
+            while client.connected_count() < n
+                || client.choose_epoch() != Some(Epoch::zero())
+                || client.established_view() != Some(View::new(base_view))
+            {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+
+            // (ib) Applied observation ends the reply wait while all targets are silent
+            // (pinned to silent v0 alone, so admitted stays false throughout).
+            let tx0 = Transaction {
+                account: user_acct,
+                epoch: Epoch::zero(),
+                nonce: 0,
+                to,
+                amount: 10,
+            };
+            let store1 = store.clone();
+            let sks1 = val_sks.clone();
+            context.child("pub_sil1").spawn(move |c| async move {
+                c.sleep(Duration::from_millis(100)).await;
+                publish_record(&store1, &sks1, &[1, 2], 1, vec![(tx0, true)]).await;
+            });
+            let t0 = context.current();
+            let got0 = client
+                .submit_until_applied_from(
+                    0,
+                    to,
+                    0,
+                    10,
+                    Duration::from_secs(2),
+                    Duration::from_secs(10),
+                )
+                .await
+                .unwrap();
+            let elapsed0 = context.current().duration_since(t0).unwrap();
+            assert_eq!(got0, tx0);
+            assert!(
+                elapsed0 < Duration::from_secs(1),
+                "applied observation failed to end silent reply wait ({elapsed0:?})"
+            );
+            context.sleep(Duration::from_millis(20)).await;
+            assert!(silent_received.lock().contains(&tx0.digest()));
+
+            // (ii) Silent v0 plus refusing honest targets (pool full): rotates at resubmit_timeout (300ms << 5s).
+            let first_targets = client.select_targets(Some(View::new(base_view)), 3);
+            assert!(first_targets.contains(&Participant::new(0)));
+            let mut dummy_tags = Tags::new(tag_bits);
+            for _ in 0..n {
+                dummy_tags.push(&Tag::zero());
+            }
+            for &t in &first_targets {
+                if t == Participant::new(0) {
+                    continue;
+                }
+                let node = &nodes[t.get() as usize - 1];
+                for k in 0..16u64 {
+                    node.pool.insert(Submission {
+                        transaction: Transaction {
+                            account: user_acct,
+                            epoch: Epoch::zero(),
+                            nonce: 100 + k,
+                            to,
+                            amount: 1,
+                        },
+                        tags: dummy_tags.clone(),
+                    });
+                }
+            }
+            let tx1 = Transaction {
+                account: user_acct,
+                epoch: Epoch::zero(),
+                nonce: 1,
+                to,
+                amount: 20,
+            };
+            let other_pools: Vec<SharedPool> = (1..n)
+                .filter(|&i| !first_targets.contains(&Participant::new(i as u32)))
+                .map(|i| nodes[i - 1].pool.clone())
+                .collect();
+            let store2 = store.clone();
+            let sks2 = val_sks.clone();
+            context.child("pub_sil2").spawn(move |c| async move {
+                while !other_pools.iter().any(|p| p.contains(&tx1.digest())) {
+                    c.sleep(Duration::from_millis(10)).await;
+                }
+                publish_record(&store2, &sks2, &[1, 2], 2, vec![(tx1, true)]).await;
+            });
+            let t1 = context.current();
+            let got1 = client
+                .submit_until_applied(
+                    to,
+                    1,
+                    20,
+                    Duration::from_millis(300),
+                    Duration::from_secs(10),
+                )
+                .await
+                .unwrap();
+            let elapsed1 = context.current().duration_since(t1).unwrap();
+            assert_eq!(got1, tx1);
+            assert!(
+                elapsed1 < Duration::from_secs(2),
+                "silent target stalled rotation for {elapsed1:?} (resubmit_timeout=300ms, request_timeout=5s)"
+            );
+        });
+    }
+
+    #[test]
+    fn client_retag_keeps_earlier_tx_applied_confirmation() {
+        let mut rng = test_rng();
+        let n = 6usize;
+        let tag_bits = 64u32;
+        let base_port = 17_200u16;
+        let (val_sks, validators) = sorted_committee(n, base_port, &mut rng);
+        let user_sk = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+        let user_acct = Account::from_public_key(&user_sk.public_key());
+
+        deterministic::Runner::seeded(142).start(move |context| async move {
+            let mut nodes = Vec::new();
+            for i in 0..n {
+                let (checker, checker_mb) = Checker::init(
+                    context.child("chk").with_attribute("i", i),
+                    checker_cfg(&format!("cretag_{i}"), Binding::None, tag_bits),
+                )
+                .await;
+                let checker_h = checker.start();
+                let pool = SharedPool::new(16, 64);
+                let cfg = ServerConfig::default_with(
+                    addr(base_port + i as u16),
+                    Participant::new(i as u32),
+                    n,
+                    tag_bits,
+                    val_sks[i].clone(),
+                );
+                let (srv, server_mb) = Server::init(
+                    context.child("srv").with_attribute("i", i),
+                    cfg,
+                    checker_mb.clone(),
+                    pool.clone(),
+                )
+                .await
+                .unwrap();
+                let server_h = srv.start();
+                nodes.push(ValidatorNode {
+                    checker: checker_mb,
+                    server: server_mb,
+                    pool,
+                    checker_h,
+                    server_h,
+                });
+            }
+            let store = MemoryStore::new();
+            let mut cfg = Config::default_with(user_sk, validators, Binding::None, tag_bits);
+            cfg.reconnect_initial = Duration::from_millis(20);
+            let (client, runner) =
+                Runner::with_store(context.child("client"), cfg, Some(store.clone()));
+            let _rh = runner.start();
+            while client.connected_count() < n || client.choose_epoch() != Some(Epoch::zero()) {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+
+            let to = Account::from_bytes([32u8; 32]);
+            let tx_ep0 = Transaction {
+                account: user_acct,
+                epoch: Epoch::zero(),
+                nonce: 0,
+                to,
+                amount: 10,
+            };
+            let tx_ep2 = Transaction {
+                account: user_acct,
+                epoch: Epoch::new(2),
+                nonce: 0,
+                to,
+                amount: 10,
+            };
+            let c_sub = client.clone();
+            let sub_h = context.child("sub").spawn(move |_| async move {
+                c_sub
+                    .submit_until_applied(
+                        to,
+                        0,
+                        10,
+                        Duration::from_millis(200),
+                        Duration::from_secs(3),
+                    )
+                    .await
+            });
+
+            // Wait for attempt 1 (epoch 0) to reach a validator pool, then expire epoch 0.
+            while !nodes.iter().any(|v| v.pool.contains(&tx_ep0.digest())) {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+            for node in &nodes {
+                assert!(node.checker.raise(Epoch::new(2)).await.unwrap());
+                node.server.epoch_changed(Epoch::new(2));
+            }
+            while client.choose_epoch() != Some(Epoch::new(2)) {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+
+            // Wait for attempt 2 (re-tagged at epoch 2) to reach a validator pool.
+            while !nodes.iter().any(|v| v.pool.contains(&tx_ep2.digest())) {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+
+            // Now the earlier tx_ep0 applies (while tx_ep2 is dropped): call must return Ok(tx_ep0).
+            publish_record(
+                &store,
+                &val_sks,
+                &[0, 1],
+                1,
+                vec![(tx_ep0, true), (tx_ep2, false)],
+            )
+            .await;
+            let res = sub_h.await.unwrap();
+            assert_eq!(
+                res.expect("earlier applied tx_ep0 must confirm"),
+                tx_ep0,
+                "must return the earlier epoch-0 transaction that actually applied"
+            );
+
+            // (b) Separate blocks: older copy (epoch 2) Dropped first, then newer copy (epoch 4)
+            // Applied after >350 ms (exceeding poll_after_dropped's 300 ms window). Dropping the
+            // older copy must not trigger poll_after_dropped while the newer copy is still pending.
+            let tx1_ep2 = Transaction {
+                account: user_acct,
+                epoch: Epoch::new(2),
+                nonce: 1,
+                to,
+                amount: 11,
+            };
+            let tx1_ep4 = Transaction {
+                account: user_acct,
+                epoch: Epoch::new(4),
+                nonce: 1,
+                to,
+                amount: 11,
+            };
+            let c_sub1 = client.clone();
+            let sub1_h = context.child("sub_sep_old").spawn(move |_| async move {
+                c_sub1
+                    .submit_until_applied(
+                        to,
+                        1,
+                        11,
+                        Duration::from_millis(200),
+                        Duration::from_secs(3),
+                    )
+                    .await
+            });
+            while !nodes.iter().any(|v| v.pool.contains(&tx1_ep2.digest())) {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+            for node in &nodes {
+                assert!(node.checker.raise(Epoch::new(4)).await.unwrap());
+                node.server.epoch_changed(Epoch::new(4));
+            }
+            while client.choose_epoch() != Some(Epoch::new(4)) {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+            while !nodes.iter().any(|v| v.pool.contains(&tx1_ep4.digest())) {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+            publish_record(&store, &val_sks, &[0, 1], 2, vec![(tx1_ep2, false)]).await;
+            context.sleep(Duration::from_millis(350)).await;
+            publish_record(&store, &val_sks, &[0, 1], 3, vec![(tx1_ep4, true)]).await;
+            let res1 = sub1_h.await.unwrap();
+            assert_eq!(
+                res1.expect("older Dropped must not abort wait for newer tx1_ep4"),
+                tx1_ep4
+            );
+
+            // (c) Separate blocks: newer copy (epoch 6) Dropped first (entering poll_after_dropped),
+            // then older copy (epoch 4) Applied during the dropped polling window.
+            let tx2_ep4 = Transaction {
+                account: user_acct,
+                epoch: Epoch::new(4),
+                nonce: 2,
+                to,
+                amount: 12,
+            };
+            let tx2_ep6 = Transaction {
+                account: user_acct,
+                epoch: Epoch::new(6),
+                nonce: 2,
+                to,
+                amount: 12,
+            };
+            let c_sub2 = client.clone();
+            let sub2_h = context.child("sub_sep_new").spawn(move |_| async move {
+                c_sub2
+                    .submit_until_applied(
+                        to,
+                        2,
+                        12,
+                        Duration::from_millis(200),
+                        Duration::from_secs(3),
+                    )
+                    .await
+            });
+            while !nodes.iter().any(|v| v.pool.contains(&tx2_ep4.digest())) {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+            for node in &nodes {
+                assert!(node.checker.raise(Epoch::new(6)).await.unwrap());
+                node.server.epoch_changed(Epoch::new(6));
+            }
+            while client.choose_epoch() != Some(Epoch::new(6)) {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+            while !nodes.iter().any(|v| v.pool.contains(&tx2_ep6.digest())) {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+            publish_record(&store, &val_sks, &[0, 1], 4, vec![(tx2_ep6, false)]).await;
+            context.sleep(Duration::from_millis(50)).await;
+            publish_record(&store, &val_sks, &[0, 1], 5, vec![(tx2_ep4, true)]).await;
+            let res2 = sub2_h.await.unwrap();
+            assert_eq!(
+                res2.expect("poll_after_dropped must confirm earlier tx2_ep4 when applied"),
+                tx2_ep4
+            );
+        });
+    }
+
+    #[test]
+    fn client_no_view_estimate_fallback_rotates_past_first_set() {
+        let mut rng = test_rng();
+        let n = 6usize;
+        let tag_bits = 64u32;
+        let base_port = 17_300u16;
+        let (val_sks, validators) = sorted_committee(n, base_port, &mut rng);
+        let user_sk = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+        let user_acct = Account::from_public_key(&user_sk.public_key());
+
+        deterministic::Runner::seeded(143).start(move |context| async move {
+            let mut nodes = Vec::new();
+            for i in 0..n {
+                let (checker, checker_mb) = Checker::init(
+                    context.child("chk").with_attribute("i", i),
+                    checker_cfg(&format!("crot_{i}"), Binding::None, tag_bits),
+                )
+                .await;
+                let checker_h = checker.start();
+                let pool = SharedPool::new(16, 64);
+                let cfg = ServerConfig::default_with(
+                    addr(base_port + i as u16),
+                    Participant::new(i as u32),
+                    n,
+                    tag_bits,
+                    val_sks[i].clone(),
+                );
+                let (srv, server_mb) = Server::init(
+                    context.child("srv").with_attribute("i", i),
+                    cfg,
+                    checker_mb.clone(),
+                    pool.clone(),
+                )
+                .await
+                .unwrap();
+                let server_h = srv.start();
+                nodes.push(ValidatorNode {
+                    checker: checker_mb,
+                    server: server_mb,
+                    pool,
+                    checker_h,
+                    server_h,
+                });
+            }
+            let store = MemoryStore::new();
+            let mut cfg = Config::default_with(user_sk, validators, Binding::None, tag_bits);
+            cfg.subscribe_views = false;
+            cfg.reconnect_initial = Duration::from_millis(20);
+            let (client, runner) =
+                Runner::with_store(context.child("client"), cfg, Some(store.clone()));
+            let _rh = runner.start();
+            while client.connected_count() < n || client.choose_epoch() != Some(Epoch::zero()) {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(client.established_view(), None);
+
+            // Fill {0, 1, 3, 4} so only the third fallback set {2, 5} can admit.
+            let first_set = client.select_targets(None, 3);
+            assert_eq!(first_set, vec![Participant::new(0), Participant::new(3)]);
+            let blocked: [usize; 4] = [0, 1, 3, 4];
+            let to = Account::from_bytes([33u8; 32]);
+            let mut dummy_tags = Tags::new(tag_bits);
+            for _ in 0..n {
+                dummy_tags.push(&Tag::zero());
+            }
+            for &idx in &blocked {
+                for k in 0..16u64 {
+                    nodes[idx].pool.insert(Submission {
+                        transaction: Transaction {
+                            account: user_acct,
+                            epoch: Epoch::zero(),
+                            nonce: 200 + k,
+                            to,
+                            amount: 1,
+                        },
+                        tags: dummy_tags.clone(),
+                    });
+                }
+            }
+
+            let tx = Transaction {
+                account: user_acct,
+                epoch: Epoch::zero(),
+                nonce: 0,
+                to,
+                amount: 10,
+            };
+            let outside_pools: Vec<SharedPool> = [2usize, 5]
+                .into_iter()
+                .map(|i| nodes[i].pool.clone())
+                .collect();
+            let store1 = store.clone();
+            let sks1 = val_sks.clone();
+            context.child("pub_rot").spawn(move |c| async move {
+                while !outside_pools.iter().any(|p| p.contains(&tx.digest())) {
+                    c.sleep(Duration::from_millis(10)).await;
+                }
+                publish_record(&store1, &sks1, &[0, 1], 1, vec![(tx, true)]).await;
+            });
+            let got = client
+                .submit_until_applied(to, 0, 10, Duration::from_millis(50), Duration::from_secs(2))
+                .await
+                .expect("fallback rotation must reach a validator outside {0, 3}");
+            assert_eq!(got, tx);
+        });
+    }
+
+    #[test]
+    fn client_keepalive_preserves_idle_sessions_and_disabled_closes() {
+        use crate::session::server::AdmissionPolicy;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone)]
+        struct CountingAdmit(Arc<AtomicUsize>);
+        impl AdmissionPolicy for CountingAdmit {
+            fn admit(&self, _: &ValidatorKey) -> bool {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                true
+            }
+        }
+
+        let mut rng = test_rng();
+        let n = 6usize;
+        let tag_bits = 64u32;
+        let base_port = 17_400u16;
+        let (val_sks, validators) = sorted_committee(n, base_port, &mut rng);
+        let user_sk_ka = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+        let user_sk_ka_noview = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+        let user_sk_noka = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+
+        deterministic::Runner::seeded(144).start(move |context| async move {
+            let server_idle = Duration::from_millis(300);
+            let mut handshakes = Vec::new();
+            let mut nodes = Vec::new();
+            for i in 0..n {
+                let (checker, checker_mb) = Checker::init(
+                    context.child("chk").with_attribute("i", i),
+                    checker_cfg(&format!("cka_{i}"), Binding::None, tag_bits),
+                )
+                .await;
+                let checker_h = checker.start();
+                let pool = SharedPool::new(16, 64);
+                let count = Arc::new(AtomicUsize::new(0));
+                let mut base_cfg = ServerConfig::default_with(
+                    addr(base_port + i as u16),
+                    Participant::new(i as u32),
+                    n,
+                    tag_bits,
+                    val_sks[i].clone(),
+                );
+                base_cfg.idle_timeout = server_idle;
+                let cfg = ServerConfig {
+                    address: base_cfg.address,
+                    validator_index: base_cfg.validator_index,
+                    participants: base_cfg.participants,
+                    tag_bits: base_cfg.tag_bits,
+                    signer: base_cfg.signer,
+                    policy: CountingAdmit(Arc::clone(&count)),
+                    max_connections: base_cfg.max_connections,
+                    accept_rate: base_cfg.accept_rate,
+                    request_rate: base_cfg.request_rate,
+                    max_request_size: base_cfg.max_request_size,
+                    synchrony_bound: base_cfg.synchrony_bound,
+                    max_handshake_age: base_cfg.max_handshake_age,
+                    handshake_timeout: base_cfg.handshake_timeout,
+                    idle_timeout: base_cfg.idle_timeout,
+                    write_timeout: base_cfg.write_timeout,
+                    notice_queue_size: base_cfg.notice_queue_size,
+                };
+                let (srv, server_mb) = Server::init(
+                    context.child("srv").with_attribute("i", i),
+                    cfg,
+                    checker_mb.clone(),
+                    pool.clone(),
+                )
+                .await
+                .unwrap();
+                let server_h = srv.start();
+                handshakes.push(count);
+                nodes.push(ValidatorNode {
+                    checker: checker_mb,
+                    server: server_mb,
+                    pool,
+                    checker_h,
+                    server_h,
+                });
+            }
+
+            // Keepalive enabled (both subscribe_views=true and false): idle for 3x server_idle keeps sessions with 1 handshake each.
+            let mut cfg_ka = Config::default_with(user_sk_ka, validators.clone(), Binding::None, tag_bits);
+            cfg_ka.keepalive_interval = Some(Duration::from_millis(120));
+            cfg_ka.reconnect_initial = Duration::from_millis(20);
+            let (c_ka, r_ka) = Runner::new(context.child("c_ka"), cfg_ka);
+            let h_ka = r_ka.start();
+            let mut cfg_ka_nv = Config::default_with(user_sk_ka_noview, validators.clone(), Binding::None, tag_bits);
+            cfg_ka_nv.subscribe_views = false;
+            cfg_ka_nv.keepalive_interval = Some(Duration::from_millis(120));
+            cfg_ka_nv.reconnect_initial = Duration::from_millis(20);
+            let (c_ka_nv, r_ka_nv) = Runner::new(context.child("c_ka_nv"), cfg_ka_nv);
+            let h_ka_nv = r_ka_nv.start();
+            while c_ka.connected_count() < n
+                || c_ka.choose_epoch() != Some(Epoch::zero())
+                || c_ka_nv.connected_count() < n
+                || c_ka_nv.choose_epoch() != Some(Epoch::zero())
+            {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+            context.sleep(server_idle * 3 + Duration::from_millis(100)).await;
+            assert_eq!(c_ka.connected_count(), n);
+            assert_eq!(c_ka_nv.connected_count(), n);
+            for (i, cnt) in handshakes.iter().enumerate() {
+                assert_eq!(
+                    cnt.load(Ordering::SeqCst),
+                    2,
+                    "validator {i} saw redial/re-handshake under keepalive (expected 2 total for 2 clients, got {})",
+                    cnt.load(Ordering::SeqCst),
+                );
+            }
+            // Push a view on every server after keepalives: subscribed client receives it while
+            // unsubscribed client's keepalives must never have subscribed it to view pushes.
+            for node in &nodes {
+                node.server.view_changed(View::new(42));
+            }
+            context.sleep(Duration::from_millis(50)).await;
+            assert_eq!(c_ka.established_view(), Some(View::new(42)));
+            assert_eq!(
+                c_ka_nv.established_view(),
+                None,
+                "unsubscribed keepalive must not subscribe the session to view pushes"
+            );
+            h_ka.abort();
+            h_ka_nv.abort();
+            let _ = h_ka.await;
+            let _ = h_ka_nv.await;
+
+            // Keepalive disabled: server idle timeout still closes sessions and client redials.
+            for cnt in &handshakes {
+                cnt.store(0, Ordering::SeqCst);
+            }
+            let mut cfg_noka = Config::default_with(user_sk_noka, validators, Binding::None, tag_bits);
+            cfg_noka.keepalive_interval = None;
+            cfg_noka.reconnect_initial = Duration::from_millis(20);
+            let (c_noka, r_noka) = Runner::new(context.child("c_noka"), cfg_noka);
+            let _h_noka = r_noka.start();
+            while c_noka.connected_count() < n || c_noka.choose_epoch() != Some(Epoch::zero()) {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+            context.sleep(server_idle * 3 + Duration::from_millis(100)).await;
+            for (i, cnt) in handshakes.iter().enumerate() {
+                assert!(
+                    cnt.load(Ordering::SeqCst) >= 3,
+                    "validator {i} should close and redial idle client without keepalive (got {} handshakes)",
+                    cnt.load(Ordering::SeqCst),
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn client_zero_request_timeout_returns_not_confirmed_at_deadline() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let handle = std::thread::spawn(move || {
+            let res = std::panic::catch_unwind(|| {
+                let mut rng = test_rng();
+                let n = 6usize;
+                let tag_bits = 64u32;
+                let base_port = 17_500u16;
+                let (val_sks, validators) = sorted_committee(n, base_port, &mut rng);
+                let user_sk = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+                let user_acct = Account::from_public_key(&user_sk.public_key());
+
+                deterministic::Runner::seeded(145).start(move |context| async move {
+                    let mut nodes = Vec::new();
+                    for i in 0..n {
+                        let (checker, checker_mb) = Checker::init(
+                            context.child("chk").with_attribute("i", i),
+                            checker_cfg(&format!("czero_{i}"), Binding::None, tag_bits),
+                        )
+                        .await;
+                        let checker_h = checker.start();
+                        let pool = SharedPool::new(16, 64);
+                        let cfg = ServerConfig::default_with(
+                            addr(base_port + i as u16),
+                            Participant::new(i as u32),
+                            n,
+                            tag_bits,
+                            val_sks[i].clone(),
+                        );
+                        let (srv, server_mb) = Server::init(
+                            context.child("srv").with_attribute("i", i),
+                            cfg,
+                            checker_mb.clone(),
+                            pool.clone(),
+                        )
+                        .await
+                        .unwrap();
+                        let server_h = srv.start();
+                        nodes.push(ValidatorNode {
+                            checker: checker_mb,
+                            server: server_mb,
+                            pool,
+                            checker_h,
+                            server_h,
+                        });
+                    }
+                    // Fill every validator pool so every Submit is refused.
+                    let to = Account::from_bytes([35u8; 32]);
+                    let mut dummy_tags = Tags::new(tag_bits);
+                    for _ in 0..n {
+                        dummy_tags.push(&Tag::zero());
+                    }
+                    for node in &nodes {
+                        for k in 0..16u64 {
+                            node.pool.insert(Submission {
+                                transaction: Transaction {
+                                    account: user_acct,
+                                    epoch: Epoch::zero(),
+                                    nonce: 500 + k,
+                                    to,
+                                    amount: 1,
+                                },
+                                tags: dummy_tags.clone(),
+                            });
+                        }
+                    }
+
+                    let mut cfg =
+                        Config::default_with(user_sk, validators, Binding::None, tag_bits);
+                    cfg.request_timeout = Duration::ZERO;
+                    cfg.subscribe_views = false;
+                    cfg.reconnect_initial = Duration::from_millis(20);
+                    let (client, runner) = Runner::new(context.child("client"), cfg);
+                    let _rh = runner.start();
+                    while client.connected_count() < n
+                        || client.choose_epoch() != Some(Epoch::zero())
+                    {
+                        context.sleep(Duration::from_millis(10)).await;
+                    }
+
+                    let deadline = Duration::from_millis(250);
+                    let t0 = context.current();
+                    let err = client
+                        .submit_until_applied(to, 0, 10, Duration::from_millis(100), deadline)
+                        .await
+                        .expect_err(
+                            "refusing targets with zero request_timeout must return NotConfirmed",
+                        );
+                    let elapsed = context.current().duration_since(t0).unwrap();
+                    assert!(
+                        matches!(
+                            err,
+                            ClientError::NotConfirmed {
+                                observed_dropped: false,
+                                ..
+                            }
+                        ),
+                        "expected NotConfirmed, got {err:?}"
+                    );
+                    assert!(
+                        elapsed >= deadline && elapsed < Duration::from_secs(1),
+                        "expected return at overall deadline ({deadline:?}), got {elapsed:?}"
+                    );
+                });
+            });
+            let _ = done_tx.send(res.map_err(|e| format!("{e:?}")));
+        });
+        match done_rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(Ok(())) => handle.join().unwrap(),
+            Ok(Err(msg)) => panic!("inner test panicked: {msg}"),
+            Err(_) => panic!(
+                "submit_until_applied spun without advancing time under zero request_timeout"
+            ),
+        }
+    }
+
+    #[test]
+    fn client_same_digest_resend_does_not_receive_stale_reply_from_dropped_waiter() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut rng = test_rng();
+        let n = 6usize;
+        let tag_bits = 64u32;
+        let base_port = 17_600u16;
+        let (val_sks, validators) = sorted_committee(n, base_port, &mut rng);
+        let user_sk = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+        let user_acct = Account::from_public_key(&user_sk.public_key());
+
+        deterministic::Runner::seeded(146).start(move |context| async move {
+            let v0_sk = val_sks[0].clone();
+            let max_msg =
+                Request::max_encode_size(n, tag_bits).max(Response::MAX_ENCODE_SIZE) as u32;
+            let mut listener = context.bind(addr(base_port)).await.unwrap();
+            let submit_seen = Arc::new(AtomicUsize::new(0));
+            let submit_seen_srv = Arc::clone(&submit_seen);
+            let _v0_h = context.child("scripted_v0").spawn(move |sctx| async move {
+                let upgrader = build_upgrader(
+                    v0_sk,
+                    DEFAULT_SYNCHRONY_BOUND,
+                    DEFAULT_MAX_HANDSHAKE_AGE,
+                    DEFAULT_HANDSHAKE_TIMEOUT,
+                );
+                let (_, sink, stream) = listener.accept().await.unwrap();
+                let (_, _, mut tx, mut rx) = upgrader
+                    .listen(
+                        sctx.child("hs"),
+                        SESSION_NAMESPACE,
+                        max_msg,
+                        |_| async { Some(commonware_utils::non_empty_vec![session_suite()]) },
+                        stream,
+                        sink,
+                    )
+                    .await
+                    .unwrap();
+                tx.send(
+                    Response::Epoch {
+                        current: Epoch::zero(),
+                    }
+                    .encode(),
+                )
+                .await
+                .unwrap();
+                let mut first_digest = None;
+                while let Ok(bufs) = rx.recv().await {
+                    let raw = bufs.coalesce();
+                    let req = Request::decode_cfg(Copying(raw.as_ref()), &(n, tag_bits)).unwrap();
+                    match req {
+                        Request::Online { epoch } => {
+                            tx.send(
+                                Response::Online {
+                                    epoch,
+                                    key: TagKey::new([7u8; 32]),
+                                }
+                                .encode(),
+                            )
+                            .await
+                            .unwrap();
+                        }
+                        Request::Views => {
+                            tx.send(Response::View { view: View::new(1) }.encode())
+                                .await
+                                .unwrap();
+                        }
+                        Request::Submit(sub) => {
+                            let d = sub.transaction.digest();
+                            let prev = submit_seen_srv.fetch_add(1, Ordering::SeqCst);
+                            if prev == 0 {
+                                first_digest = Some(d);
+                                // Hold reply 1 until request 2 for the same digest arrives.
+                            } else {
+                                assert_eq!(first_digest, Some(d));
+                                // Reply 1 (refused) for dropped waiter 1, then reply 2 (admitted) for waiter 2.
+                                tx.send(
+                                    Response::Submitted {
+                                        digest: d,
+                                        result: Err(Rejection::PoolFull),
+                                    }
+                                    .encode(),
+                                )
+                                .await
+                                .unwrap();
+                                tx.send(
+                                    Response::Submitted {
+                                        digest: d,
+                                        result: Ok(()),
+                                    }
+                                    .encode(),
+                                )
+                                .await
+                                .unwrap();
+                            }
+                        }
+                        Request::Account => {
+                            tx.send(Response::Account(None).encode()).await.unwrap();
+                        }
+                    }
+                }
+            });
+
+            let mut _nodes = Vec::new();
+            for i in 1..n {
+                let (checker, checker_mb) = Checker::init(
+                    context.child("chk").with_attribute("i", i),
+                    checker_cfg(&format!("cfifo_{i}"), Binding::None, tag_bits),
+                )
+                .await;
+                let checker_h = checker.start();
+                let pool = SharedPool::new(16, 64);
+                let cfg = ServerConfig::default_with(
+                    addr(base_port + i as u16),
+                    Participant::new(i as u32),
+                    n,
+                    tag_bits,
+                    val_sks[i].clone(),
+                );
+                let (srv, server_mb) = Server::init(
+                    context.child("srv").with_attribute("i", i),
+                    cfg,
+                    checker_mb.clone(),
+                    pool.clone(),
+                )
+                .await
+                .unwrap();
+                let server_h = srv.start();
+                _nodes.push(ValidatorNode {
+                    checker: checker_mb,
+                    server: server_mb,
+                    pool,
+                    checker_h,
+                    server_h,
+                });
+            }
+
+            let mut cfg = Config::default_with(user_sk, validators, Binding::None, tag_bits);
+            cfg.reconnect_initial = Duration::from_millis(20);
+            let (client, runner) = Runner::new(context.child("client"), cfg);
+            let _rh = runner.start();
+            while client.connected_count() < n || client.choose_epoch() != Some(Epoch::zero()) {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+
+            let tx = Transaction {
+                account: user_acct,
+                epoch: Epoch::zero(),
+                nonce: 0,
+                to: Account::from_bytes([36u8; 32]),
+                amount: 10,
+            };
+            let sub = client.build_submission(tx, Participant::new(0)).unwrap();
+
+            // Request 1 written, then receiver dropped before reply 1 arrives.
+            let rx1 = client
+                .enqueue_submit(Participant::new(0), sub.clone())
+                .unwrap();
+            while submit_seen.load(Ordering::SeqCst) < 1 {
+                context.sleep(Duration::from_millis(5)).await;
+            }
+            drop(rx1);
+            context.sleep(Duration::from_millis(10)).await;
+
+            // Request 2 written for the same digest. Waiter 2 must see reply 2 (admitted).
+            let rx2 = client.enqueue_submit(Participant::new(0), sub).unwrap();
+            let got = rx2
+                .await
+                .expect("waiter 2 channel must stay open")
+                .expect("no client error");
+            assert_eq!(
+                got,
+                Ok(()),
+                "waiter 2 received stale reply 1 (refused) instead of reply 2 (admitted)"
+            );
+
+            // Verify PendingSubmits caps in-flight entries at MAX_INFLIGHT_SUBMIT so a silent
+            // validator cannot grow per-connection waiter state without bound.
+            let mut bounded = PendingSubmits::default();
+            let d = tx.digest();
+            let mut held = Vec::with_capacity(MAX_INFLIGHT_SUBMIT);
+            for _ in 0..MAX_INFLIGHT_SUBMIT {
+                let (wtx, wrx) = oneshot::channel();
+                assert!(bounded.try_push(d, wtx).is_ok());
+                held.push(wrx);
+            }
+            let (extra_tx, _extra_rx) = oneshot::channel();
+            assert!(bounded.try_push(d, extra_tx).is_err());
+            assert_eq!(bounded.total, MAX_INFLIGHT_SUBMIT);
+        });
+    }
+
+    #[test]
+    fn client_carried_over_tx_switches_epoch_immediately_after_key_prune() {
+        let mut rng = test_rng();
+        let n = 6usize;
+        let tag_bits = 64u32;
+        let base_port = 17_700u16;
+        let (val_sks, validators) = sorted_committee(n, base_port, &mut rng);
+        let user_sk = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+        let user_acct = Account::from_public_key(&user_sk.public_key());
+
+        deterministic::Runner::seeded(147).start(move |context| async move {
+            // Only 5 of 6 validators are reachable (v5 stays offline).
+            let mut nodes = Vec::new();
+            for i in 0..5usize {
+                let (checker, checker_mb) = Checker::init(
+                    context.child("chk").with_attribute("i", i),
+                    checker_cfg(&format!("cprune_{i}"), Binding::None, tag_bits),
+                )
+                .await;
+                let checker_h = checker.start();
+                let pool = SharedPool::new(16, 64);
+                let cfg = ServerConfig::default_with(
+                    addr(base_port + i as u16),
+                    Participant::new(i as u32),
+                    n,
+                    tag_bits,
+                    val_sks[i].clone(),
+                );
+                let (srv, server_mb) = Server::init(
+                    context.child("srv").with_attribute("i", i),
+                    cfg,
+                    checker_mb.clone(),
+                    pool.clone(),
+                )
+                .await
+                .unwrap();
+                let server_h = srv.start();
+                nodes.push(ValidatorNode {
+                    checker: checker_mb,
+                    server: server_mb,
+                    pool,
+                    checker_h,
+                    server_h,
+                });
+            }
+
+            let store = MemoryStore::new();
+            let mut cfg = Config::default_with(user_sk, validators, Binding::None, tag_bits);
+            cfg.subscribe_views = false;
+            cfg.reconnect_initial = Duration::from_millis(20);
+            let (client, runner) =
+                Runner::with_store(context.child("client"), cfg, Some(store.clone()));
+            let _rh = runner.start();
+            while client.connected_count() < 5
+                || client.choose_epoch() != Some(Epoch::zero())
+                || (0..5u32).any(|i| client.key(Participant::new(i), Epoch::new(1)).is_none())
+            {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+
+            let to = Account::from_bytes([37u8; 32]);
+            let tx_ep0 = Transaction {
+                account: user_acct,
+                epoch: Epoch::zero(),
+                nonce: 0,
+                to,
+                amount: 10,
+            };
+            let tx_ep1 = Transaction {
+                account: user_acct,
+                epoch: Epoch::new(1),
+                nonce: 0,
+                to,
+                amount: 10,
+            };
+            let t0 = context.current();
+            let c_sub = client.clone();
+            let sub_h = context.child("sub").spawn(move |_| async move {
+                c_sub
+                    .submit_until_applied(
+                        to,
+                        0,
+                        10,
+                        Duration::from_millis(200),
+                        Duration::from_secs(3),
+                    )
+                    .await
+            });
+
+            // Wait for attempt 1 (epoch 0) to be admitted by a reachable validator.
+            while !nodes.iter().any(|v| v.pool.contains(&tx_ep0.digest())) {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+
+            // Advance v1..v4 to epoch 1 and v0 to epoch 2: v0 prunes its epoch 0 key
+            // (leaving only 4 keys < 4f + 1 for epoch 0), while epoch 1 retains all 5 keys
+            // and choose_epoch() == Some(Epoch(1)) (< 2 so epoch 0 is not yet "expired").
+            for node in &nodes[1..] {
+                assert!(node.checker.raise(Epoch::new(1)).await.unwrap());
+                node.server.epoch_changed(Epoch::new(1));
+            }
+            assert!(nodes[0].checker.raise(Epoch::new(2)).await.unwrap());
+            nodes[0].server.epoch_changed(Epoch::new(2));
+            while client.choose_epoch() != Some(Epoch::new(1))
+                || client.key(Participant::new(0), Epoch::zero()).is_some()
+            {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+
+            // Publish tx_ep1 as soon as attempt 2 switches to epoch 1 and reaches a pool.
+            let pools: Vec<SharedPool> = nodes.iter().map(|v| v.pool.clone()).collect();
+            let store1 = store.clone();
+            let sks1 = val_sks.clone();
+            context.child("pub_ep1").spawn(move |c| async move {
+                while !pools.iter().any(|p| p.contains(&tx_ep1.digest())) {
+                    c.sleep(Duration::from_millis(10)).await;
+                }
+                publish_record(&store1, &sks1, &[0, 1], 1, vec![(tx_ep1, true)]).await;
+            });
+
+            let got = sub_h
+                .await
+                .unwrap()
+                .expect("client must switch to usable epoch 1 instead of blocking until deadline");
+            let elapsed = context.current().duration_since(t0).unwrap();
+            assert_eq!(got, tx_ep1);
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "client stalled for {elapsed:?} instead of switching to epoch 1 immediately"
+            );
+        });
+    }
+
+    #[test]
+    fn client_dropped_tx_not_erased_by_epoch_not_open_and_refusals() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut rng = test_rng();
+        let n = 6usize;
+        let tag_bits = 64u32;
+        let base_port = 17_800u16;
+        let (val_sks, validators) = sorted_committee(n, base_port, &mut rng);
+        let user_sk = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+        let user_acct = Account::from_public_key(&user_sk.public_key());
+
+        deterministic::Runner::seeded(148).start(move |context| async move {
+            // Custom v1 (targeted on attempt 2 alongside v4 when subscribe_views=false):
+            // delivers keys and nonce=0, holds attempt 2's Submit until the test publishes
+            // Dropped, then replies EpochNotOpen.
+            let v1_sk = val_sks[1].clone();
+            let max_msg =
+                Request::max_encode_size(n, tag_bits).max(Response::MAX_ENCODE_SIZE) as u32;
+            let mut listener = context.bind(addr(base_port + 1)).await.unwrap();
+            let v1_saw_submit = Arc::new(AtomicBool::new(false));
+            let v1_release = Arc::new(AtomicBool::new(false));
+            let saw_srv = Arc::clone(&v1_saw_submit);
+            let rel_srv = Arc::clone(&v1_release);
+            let _v1_h = context.child("byz_v1").spawn(move |sctx| async move {
+                let upgrader = build_upgrader(
+                    v1_sk,
+                    DEFAULT_SYNCHRONY_BOUND,
+                    DEFAULT_MAX_HANDSHAKE_AGE,
+                    DEFAULT_HANDSHAKE_TIMEOUT,
+                );
+                let (_, sink, stream) = listener.accept().await.unwrap();
+                let (_, _, mut tx, mut rx) = upgrader
+                    .listen(
+                        sctx.child("hs"),
+                        SESSION_NAMESPACE,
+                        max_msg,
+                        |_| async { Some(commonware_utils::non_empty_vec![session_suite()]) },
+                        stream,
+                        sink,
+                    )
+                    .await
+                    .unwrap();
+                tx.send(
+                    Response::Epoch {
+                        current: Epoch::zero(),
+                    }
+                    .encode(),
+                )
+                .await
+                .unwrap();
+                while let Ok(bufs) = rx.recv().await {
+                    let raw = bufs.coalesce();
+                    let req = Request::decode_cfg(Copying(raw.as_ref()), &(n, tag_bits)).unwrap();
+                    match req {
+                        Request::Online { epoch } => {
+                            tx.send(
+                                Response::Online {
+                                    epoch,
+                                    key: TagKey::new([9u8; 32]),
+                                }
+                                .encode(),
+                            )
+                            .await
+                            .unwrap();
+                        }
+                        Request::Views => {
+                            tx.send(Response::View { view: View::new(1) }.encode())
+                                .await
+                                .unwrap();
+                        }
+                        Request::Submit(sub) => {
+                            saw_srv.store(true, Ordering::SeqCst);
+                            while !rel_srv.load(Ordering::SeqCst) {
+                                sctx.sleep(Duration::from_millis(5)).await;
+                            }
+                            tx.send(
+                                Response::Submitted {
+                                    digest: sub.transaction.digest(),
+                                    result: Err(Rejection::EpochNotOpen),
+                                }
+                                .encode(),
+                            )
+                            .await
+                            .unwrap();
+                        }
+                        Request::Account => {
+                            tx.send(
+                                Response::Account(Some(AccountState {
+                                    balance: 1000,
+                                    nonce: 0,
+                                }))
+                                .encode(),
+                            )
+                            .await
+                            .unwrap();
+                        }
+                    }
+                }
+            });
+
+            let mut nodes: HashMap<usize, ValidatorNode> = HashMap::new();
+            for i in 0..n {
+                if i == 1 {
+                    continue;
+                }
+                let (checker, checker_mb) = Checker::init(
+                    context.child("chk").with_attribute("i", i),
+                    checker_cfg(&format!("cdrop_{i}"), Binding::None, tag_bits),
+                )
+                .await;
+                let checker_h = checker.start();
+                let pool = SharedPool::new(16, 64);
+                let cfg = ServerConfig::default_with(
+                    addr(base_port + i as u16),
+                    Participant::new(i as u32),
+                    n,
+                    tag_bits,
+                    val_sks[i].clone(),
+                );
+                let (srv, server_mb) = Server::init(
+                    context.child("srv").with_attribute("i", i),
+                    cfg,
+                    checker_mb.clone(),
+                    pool.clone(),
+                )
+                .await
+                .unwrap();
+                let server_h = srv.start();
+                nodes.insert(
+                    i,
+                    ValidatorNode {
+                        checker: checker_mb,
+                        server: server_mb,
+                        pool,
+                        checker_h,
+                        server_h,
+                    },
+                );
+            }
+
+            // Fill v2, v4, v5 pools so attempt 2 ({1, 4}) gets EpochNotOpen + PoolFull
+            // and later attempts also get PoolFull.
+            let to = Account::from_bytes([38u8; 32]);
+            let mut dummy_tags = Tags::new(tag_bits);
+            for _ in 0..n {
+                dummy_tags.push(&Tag::zero());
+            }
+            let fill_pool = |pool: &SharedPool| {
+                for k in 0..16u64 {
+                    pool.insert(Submission {
+                        transaction: Transaction {
+                            account: user_acct,
+                            epoch: Epoch::zero(),
+                            nonce: 600 + k,
+                            to,
+                            amount: 1,
+                        },
+                        tags: dummy_tags.clone(),
+                    });
+                }
+            };
+            for &i in &[2usize, 4, 5] {
+                fill_pool(&nodes[&i].pool);
+            }
+
+            let store = MemoryStore::new();
+            let mut cfg = Config::default_with(user_sk, validators, Binding::None, tag_bits);
+            cfg.subscribe_views = false;
+            cfg.reconnect_initial = Duration::from_millis(20);
+            let (client, runner) =
+                Runner::with_store(context.child("client"), cfg, Some(store.clone()));
+            let _rh = runner.start();
+            while client.connected_count() < n || client.choose_epoch() != Some(Epoch::zero()) {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+
+            let tx = Transaction {
+                account: user_acct,
+                epoch: Epoch::zero(),
+                nonce: 0,
+                to,
+                amount: 10,
+            };
+            let t0 = context.current();
+            let c_sub = client.clone();
+            let sub_h = context.child("sub").spawn(move |_| async move {
+                c_sub
+                    .submit_until_applied(
+                        to,
+                        0,
+                        10,
+                        Duration::from_millis(200),
+                        Duration::from_secs(5),
+                    )
+                    .await
+            });
+
+            // Wait for attempt 1 ({0, 3}) to admit tx, then fill v0 and v3 pools too.
+            while !nodes[&0].pool.contains(&tx.digest()) {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+            fill_pool(&nodes[&0].pool);
+            fill_pool(&nodes[&3].pool);
+
+            // Wait for attempt 2 to reach v1, publish Dropped for attempt 1's tx, then release
+            // v1's EpochNotOpen reply.
+            while !v1_saw_submit.load(Ordering::SeqCst) {
+                context.sleep(Duration::from_millis(5)).await;
+            }
+            publish_record(&store, &val_sks, &[0, 2], 1, vec![(tx, false)]).await;
+            while !client.is_dropped_observed(&tx) {
+                context.sleep(Duration::from_millis(5)).await;
+            }
+            v1_release.store(true, Ordering::SeqCst);
+
+            let err = sub_h
+                .await
+                .unwrap()
+                .expect_err("dropped tx must not confirm");
+            let elapsed = context.current().duration_since(t0).unwrap();
+            assert!(
+                matches!(
+                    err,
+                    ClientError::NotConfirmed {
+                        transaction,
+                        observed_dropped: true,
+                        ..
+                    } if transaction == tx
+                ),
+                "expected NotConfirmed with observed_dropped=true, got {err:?}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(3),
+                "expected early exit via dropped path, stalled for {elapsed:?}"
+            );
+            assert!(
+                client.is_dropped_observed(&tx),
+                "dropped observation must remain set after call"
+            );
         });
     }
 }

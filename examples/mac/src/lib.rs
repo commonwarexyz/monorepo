@@ -1,10 +1,17 @@
 //! Short signature-free transactions on commonware Simplex.
 //!
 //! This crate implements the MAC-based transaction authentication protocol of
-//! "Short Signature-Free Transactions in Byzantine Consensus" (Algorithm 1 and
-//! the proposer binding of Section 4) on top of commonware Simplex under the `n >= 5f + 1`
-//! fault model with post-quantum cryptography from genesis (ML-DSA-65, ML-KEM-768,
-//! ChaCha20-Poly1305, and keyed BLAKE3).
+//! "Short Signature-Free Transactions in Byzantine Consensus" on top of commonware Simplex
+//! under the `n >= 5f + 1` fault model with post-quantum cryptography from genesis (ML-DSA-65,
+//! ML-KEM-768, ChaCha20-Poly1305, and keyed BLAKE3).
+//!
+//! Algorithm 1's unbound tags ([`tag::Binding::None`]) are the default so a user submits each
+//! transfer over its existing sessions to the next few upcoming leaders (default fanout 3)
+//! rather than waiting for one fixed proposer. Validators push rising consensus views to
+//! subscribed sessions (`Request::Views` / `Response::View`), and clients take the `(f + 1)`-th
+//! highest view to compute upcoming leaders with the validators' round-robin elector. Section
+//! 4's proposer binding ([`tag::Binding::Proposer`]) remains an option that saves 2 bits per
+//! tag at `n = 50` (23 vs 25 bits) at the cost of binding each submission to one proposer.
 //!
 //! # Protocol overview
 //!
@@ -104,6 +111,18 @@
 //!    than a negative outcome.
 //! 10. **Two notions of epoch** keep consensus epochs (fixed at epoch 0 here) separate from key
 //!     epochs over executed heights.
+//! 11. **Upcoming-leader fanout and pushed view stream** let clients subscribe to consensus
+//!     view changes (`Request::Views` -> coalesced `Response::View`) over their existing
+//!     sessions and submit unbound transfers to the next `fanout` leaders (default 3) using
+//!     the validators' `RoundRobin` elector. While proposing, a validator excludes every
+//!     transaction from its own unprocessed ancestors, and excludes from other leaders'
+//!     unprocessed ancestors only the transactions whose notarization `R` reached `2f + 1` yes
+//!     votes. After execution, each validator prunes its own block's ordered transactions and
+//!     every transaction settled as `Applied` or `Dropped`. A transfer rejected under another
+//!     leader stays eligible so a faulty leader cannot burn it. If the view advances between
+//!     two consecutive nonces from the same sender, a leader in the later target set can order
+//!     the later nonce alone when earlier targets did not include the first. The later
+//!     transfer then settles as `Dropped` and must be resent.
 //!
 //! # Executed block publishing
 //!

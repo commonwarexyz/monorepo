@@ -411,12 +411,18 @@ where
             "executed block"
         );
 
-        let own_digests: Vec<Sha256Digest> = if block.leader == Some(self.my_index) {
-            block.pending.iter().map(|tx| tx.digest()).collect()
-        } else {
-            Vec::new()
-        };
-        self.pool.on_executed(block.height, own_digests);
+        // Prune every non-rejected settled transaction regardless of leader (so another
+        // leader's accepted block clears our pool while a Byzantine leader's rejected block
+        // leaves our copy intact), plus our own pending block's transactions immediately.
+        let mut prune_digests: Vec<Sha256Digest> = block
+            .settled
+            .iter()
+            .filter_map(|&(_, digest, outcome)| (outcome != Outcome::Rejected).then_some(digest))
+            .collect();
+        if block.leader == Some(self.my_index) {
+            prune_digests.extend(block.pending.iter().map(|tx| tx.digest()));
+        }
+        self.pool.on_executed(block.height, prune_digests);
 
         if let Some(info) = self.key_epocher.containing(block.height) {
             let epoch = info.epoch();
@@ -1159,8 +1165,8 @@ mod tests {
                 Some(wake_tx),
             );
 
-            // Seed two epoch-0 submissions in the pool: own_tx (ordered by this validator) and
-            // stale_tx (left to be pruned when epoch reaches 2).
+            // Seed three epoch-0 submissions in the pool: own_tx (ordered by this validator),
+            // other_tx (ordered by another leader), and stale_tx (pruned when epoch reaches 2).
             let mut dummy_tags = Tags::new(64);
             for _ in 0..6 {
                 dummy_tags.push(&Tag::zero());
@@ -1172,10 +1178,17 @@ mod tests {
                 to: bob,
                 amount: 10,
             };
-            let stale_tx = Transaction {
+            let other_tx = Transaction {
                 account: alice,
                 epoch: Epoch::zero(),
                 nonce: 1,
+                to: bob,
+                amount: 7,
+            };
+            let stale_tx = Transaction {
+                account: alice,
+                epoch: Epoch::zero(),
+                nonce: 2,
                 to: bob,
                 amount: 5,
             };
@@ -1184,10 +1197,14 @@ mod tests {
                 tags: dummy_tags.clone(),
             });
             pool.insert(Submission {
+                transaction: other_tx,
+                tags: dummy_tags.clone(),
+            });
+            pool.insert(Submission {
                 transaction: stale_tx,
                 tags: dummy_tags,
             });
-            assert_eq!(pool.len(), 2);
+            assert_eq!(pool.len(), 3);
 
             let block_ep1 = Executed {
                 height: Height::new(100),
@@ -1206,6 +1223,7 @@ mod tests {
             // epoch 1, and publisher wake fired.
             assert_eq!(pool.processed_height(), Height::new(100));
             assert!(!pool.contains(&own_tx.digest()));
+            assert!(pool.contains(&other_tx.digest()));
             assert!(pool.contains(&stale_tx.digest()));
             assert_eq!(checker_mb.tip().await.unwrap(), Epoch::new(1));
             let ep1 =
@@ -1219,6 +1237,33 @@ mod tests {
                 .finalized(context.child("f1_dup"), &block_ep1, (), shared.readers())
                 .await;
             assert_eq!(pool.processed_height(), Height::new(100));
+            assert!(pool.contains(&other_tx.digest()));
+
+            // Another leader settling other_tx Applied prunes it from this validator's pool,
+            // while a Rejected settlement for stale_tx leaves stale_tx intact.
+            let block_other_leader = Executed {
+                height: Height::new(101),
+                parent: block_ep1.digest(),
+                input: Some(Sha256Digest::from([11u8; 32])),
+                leader: Some(Participant::new(1)),
+                state: target.clone(),
+                settled: vec![
+                    (alice, other_tx.digest(), Outcome::Applied),
+                    (alice, stale_tx.digest(), Outcome::Rejected),
+                ],
+                pending: Vec::new(),
+            };
+            ledger
+                .finalized(
+                    context.child("f1_other"),
+                    &block_other_leader,
+                    (),
+                    shared.readers(),
+                )
+                .await;
+            assert_eq!(pool.processed_height(), Height::new(101));
+            assert!(!pool.contains(&other_tx.digest()));
+            assert!(pool.contains(&stale_tx.digest()));
             assert_eq!(checker_mb.tip().await.unwrap(), Epoch::new(1));
             assert_eq!(wake_rx.try_recv(), Ok(()));
             tx.send(Request::Account.encode()).await.unwrap();
@@ -1269,4 +1314,5 @@ mod tests {
             assert!(wake_rx.try_recv().is_err());
         });
     }
+
 }

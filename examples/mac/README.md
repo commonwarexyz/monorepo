@@ -41,14 +41,33 @@ over a QMDB.
  +---------------------------------+
 ```
 
-A user opens an ML-KEM-768 / ML-DSA-65 session to each validator to obtain per-epoch MAC keys
-derived from each validator's per-epoch seed. Once the user holds keys for an epoch from at least
-`4f + 1` validators, it builds a compact bit-packed authenticator and submits the transfer directly
-to one proposer (no mempool gossip). The proposer embeds the parent block's notarization `R` and
-sends each peer its column of tags. Peers compare tags through the durable `Checker` and attach a
-compact yes/no report to their Simplex notarize vote. After finalization, the ledger settles the
-parent block's pending transactions from the `2f + 1` yes rule over `R` and applies valid transfers
-in order to the QMDB.
+A user opens one long-lived ML-KEM-768 / ML-DSA-65 session to each validator to obtain per-epoch
+MAC keys derived from each validator's per-epoch seed and subscribes to pushed consensus view
+updates (`Request::Views`). When a session has sent nothing for its keepalive interval (default
+20 seconds with per-session jitter), the client sends a lightweight keepalive request so idle
+sessions stay open past server and socket idle timeouts without redialing, while servers still
+close silent sessions. Algorithm 1's unbound tags (`Binding::None`) are the default: once the user
+holds keys for an epoch from at least `4f + 1` validators, it builds one compact bit-packed
+authenticator and submits the transfer over its existing sessions to the next `fanout` upcoming
+leaders (default 3), computed from the `(f + 1)`-th highest pushed view using the validators'
+round-robin elector (or `f + 1` evenly spaced validators before a view is known). Section 4's
+proposer binding (`Binding::Proposer`) remains available via `--tag-binding proposer`, trading
+2 fewer bits per tag at `n = 50` (23 vs 25 bits) for binding each submission to one proposer.
+There is no mempool gossip. While proposing, a validator excludes every transaction from its own
+unprocessed ancestors, and excludes from other leaders' unprocessed ancestors only the transactions
+whose notarization `R` reached `2f + 1` yes votes. It embeds the parent block's notarization `R`
+and sends each peer its column of tags. Peers compare tags through the durable `Checker` and attach
+a compact yes/no report to their Simplex notarize vote. After finalization, each validator settles
+the parent block's pending transactions from the `2f + 1` yes rule over `R`, applies valid
+transfers in order to the QMDB, and prunes from its local pool its own block's ordered transactions
+and every transaction settled as `Applied` or `Dropped`. A transfer rejected under another leader
+stays eligible so a faulty leader cannot burn it.
+
+A sender's transfers travel in order on each session, so a leader never holds a later nonce
+without the earlier one from the same target set. When the view moves between two sends, the
+target sets differ by one leader, and that leader can order the later nonce alone if every
+earlier target failed to include the first. The later transfer then settles as `Dropped` and must
+be sent again.
 
 The running example confirms transactions by the executed record produced in the next block (way 2
 in the paper). Way 1 (`report::fast_path`) is implemented and unit tested in the library but is
@@ -105,12 +124,13 @@ transfers of `10` units to user `1`:
 cargo run --release --bin commonware-mac -- user --index 0 --to 1 --amount 10 --count 3
 ```
 
-All validators must pass the same `--validators`, `--p2p-base-port`, `--key-epoch-length`,
-`--funded-accounts`, and `--genesis-balance` values. The `validator`, `user`, and `stream`
-subcommands all accept `--exoware-url` and `--exoware-api-key`, and must agree on
-`--validators`. The `user` subcommand must also match `--session-base-port`, and accepts
-`--index`, `--to`, `--amount`, `--count`, `--start-nonce`, `--proposer`,
-`--resubmit-timeout-ms`, `--deadline-ms`, and `--interval-ms`. Running `user` a second time
+All validators must pass the same chain parameters: `--validators`, `--p2p-base-port`,
+`--key-epoch-length`, `--tag-binding` (`none` default, or `proposer`), `--funded-accounts`, and
+`--genesis-balance`. The `validator`, `user`, and `stream` subcommands all accept `--exoware-url`
+and `--exoware-api-key`, and must agree on `--validators`. The `user` subcommand must also match
+`--session-base-port` and `--tag-binding`, and accepts `--index`, `--to`, `--amount`, `--count`,
+`--start-nonce`, `--fanout`, `--proposer`, `--resubmit-timeout-ms`, `--deadline-ms`, and
+`--interval-ms`. Running `user` a second time
 on the same network requires `--start-nonce` set to the next unused nonce (for example
 `--start-nonce 3` after a first run with `--count 3`). Validators and `user` also run if the
 simulator is offline, confirming transfers through `Request::Account` nonces and publishing the

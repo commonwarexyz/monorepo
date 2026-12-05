@@ -25,7 +25,7 @@ use crate::{
 };
 use bytes::Bytes;
 use commonware_codec::Decode as _;
-use commonware_consensus::types::{Epoch, EpochDelta, Height};
+use commonware_consensus::types::{Epoch, EpochDelta, Height, View};
 use commonware_cryptography::{
     Digestible as _, Signer as _,
     ml_dsa::{MlDsa65, PrivateKey as MlDsaPrivateKey},
@@ -175,17 +175,17 @@ async fn spawn_node(
         marshal_broadcast: control.register(4, quota).await.unwrap(),
         columns: control.register(5, quota).await.unwrap(),
     };
-    let mut cfg = ValidatorConfig::default_with(
+    let cfg = ValidatorConfig::default_with(
         keys.signers[idx].clone(),
         keys.participants.clone(),
         format!("{prefix}-v{idx}"),
         localhost(port),
+        binding,
         tag_bits,
         MAX_TXS,
         key_epoch_length,
         genesis_balances.to_vec(),
     );
-    cfg.binding = binding;
     let cfg = cfg.with_store(store);
     let vctx = context
         .child("validator")
@@ -486,7 +486,7 @@ fn e2e_honest_4f1_and_transfers() {
                         "e2e1",
                         "r1",
                         20_000 + i as u16,
-                        Binding::Proposer,
+                        Binding::None,
                         TAG_BITS,
                         NZU64!(100),
                         &genesis,
@@ -510,7 +510,7 @@ fn e2e_honest_4f1_and_transfers() {
                 "alice",
                 alice_sk,
                 all_vals.clone(),
-                Binding::Proposer,
+                Binding::None,
                 TAG_BITS,
                 Some(store.clone()),
             );
@@ -519,7 +519,7 @@ fn e2e_honest_4f1_and_transfers() {
                 "bob",
                 bob_sk,
                 bob_vals,
-                Binding::Proposer,
+                Binding::None,
                 TAG_BITS,
                 Some(store.clone()),
             );
@@ -528,7 +528,7 @@ fn e2e_honest_4f1_and_transfers() {
                 "carol",
                 carol_sk,
                 all_vals,
-                Binding::Proposer,
+                Binding::None,
                 TAG_BITS,
                 Some(store.clone()),
             );
@@ -823,7 +823,7 @@ fn e2e_tightness_4f_partial_tags_and_lying_validators() {
                         "e2e_no",
                         "r1",
                         21_000 + i as u16,
-                        Binding::Proposer,
+                        Binding::None,
                         TAG_BITS,
                         NZU64!(100),
                         &genesis1,
@@ -846,7 +846,7 @@ fn e2e_tightness_4f_partial_tags_and_lying_validators() {
                 "alice",
                 alice_sk1,
                 alice_vals,
-                Binding::Proposer,
+                Binding::None,
                 TAG_BITS,
                 Some(store.clone()),
             );
@@ -874,7 +874,7 @@ fn e2e_tightness_4f_partial_tags_and_lying_validators() {
                         .key(Participant::new(i), Epoch::zero())
                         .map_or_else(Tag::zero, |k| {
                             k.tag(
-                                Binding::Proposer,
+                                Binding::None,
                                 Epoch::zero(),
                                 Participant::new(0),
                                 &d0,
@@ -925,7 +925,7 @@ fn e2e_tightness_4f_partial_tags_and_lying_validators() {
                 "bob",
                 bob_sk1,
                 bob_vals,
-                Binding::Proposer,
+                Binding::None,
                 TAG_BITS,
                 Some(store.clone()),
             );
@@ -944,7 +944,7 @@ fn e2e_tightness_4f_partial_tags_and_lying_validators() {
             for i in 0..6u32 {
                 let tag = if i < 3 {
                     bob_c.key(Participant::new(i), Epoch::zero()).unwrap().tag(
-                        Binding::Proposer,
+                        Binding::None,
                         Epoch::zero(),
                         Participant::new(0),
                         &dp,
@@ -1017,7 +1017,7 @@ fn e2e_tightness_4f_partial_tags_and_lying_validators() {
                         "e2e_yes",
                         "r1",
                         21_100 + i as u16,
-                        Binding::Proposer,
+                        Binding::None,
                         TAG_BITS,
                         NZU64!(100),
                         &genesis,
@@ -1034,7 +1034,7 @@ fn e2e_tightness_4f_partial_tags_and_lying_validators() {
                 "alice_y",
                 alice_sk,
                 vals,
-                Binding::Proposer,
+                Binding::None,
                 TAG_BITS,
                 Some(store.clone()),
             );
@@ -1094,7 +1094,7 @@ fn e2e_tightness_4f_partial_tags_and_lying_validators() {
                 .unwrap()
                 .unwrap();
             let valid_forged_tag = k0.tag(
-                Binding::Proposer,
+                Binding::None,
                 Epoch::zero(),
                 Participant::new(1),
                 &forged_d,
@@ -1183,7 +1183,7 @@ fn e2e_restart_one_and_restart_all() {
                             "e2e_re",
                             "r1",
                             22_000 + i as u16,
-                            Binding::Proposer,
+                            Binding::None,
                             TAG_BITS,
                             NZU64!(100),
                             &genesis1,
@@ -1199,7 +1199,7 @@ fn e2e_restart_one_and_restart_all() {
                     "alice",
                     alice_sk1,
                     vals,
-                    Binding::Proposer,
+                    Binding::None,
                     TAG_BITS,
                     Some(store1.clone()),
                 );
@@ -1259,7 +1259,7 @@ fn e2e_restart_one_and_restart_all() {
                     "e2e_re",
                     "r2",
                     22_105,
-                    Binding::Proposer,
+                    Binding::None,
                     TAG_BITS,
                     NZU64!(100),
                     &genesis1,
@@ -1267,6 +1267,11 @@ fn e2e_restart_one_and_restart_all() {
                     Some(store1.clone()),
                 )
                 .await;
+                assert!(
+                    v5_re.pool.processed_height() >= Height::new(h0),
+                    "restarted validator pool must be seeded from resumed executed tip (got {}, expected >= {h0})",
+                    v5_re.pool.processed_height().get(),
+                );
                 nodes.push(v5_re);
                 alice_c.set_validator_address(Participant::new(5), nodes[5].session_addr);
                 while alice_c.connected_count() < 6 {
@@ -1281,7 +1286,7 @@ fn e2e_restart_one_and_restart_all() {
                     .unwrap();
                 assert_eq!(k5_after.as_bytes(), v5_key_before.as_bytes());
                 let valid_forged_tag = k5_after.tag(
-                    Binding::Proposer,
+                    Binding::None,
                     Epoch::zero(),
                     Participant::new(0),
                     &forged.digest(),
@@ -1356,24 +1361,28 @@ fn e2e_restart_one_and_restart_all() {
             let (_net, oracle) = setup_p2p(&context, &keys.participants, None, TAG_BITS).await;
             let mut nodes = Vec::new();
             for i in 0..6usize {
-                nodes.push(
-                    spawn_node(
-                        &context,
-                        &oracle,
-                        &keys,
-                        i,
-                        "e2e_re",
-                        "all2",
-                        22_200 + i as u16,
-                        Binding::Proposer,
-                        TAG_BITS,
-                        NZU64!(100),
-                        &genesis,
-                        None,
-                        Some(store.clone()),
-                    )
-                    .await,
+                let node = spawn_node(
+                    &context,
+                    &oracle,
+                    &keys,
+                    i,
+                    "e2e_re",
+                    "all2",
+                    22_200 + i as u16,
+                    Binding::None,
+                    TAG_BITS,
+                    NZU64!(100),
+                    &genesis,
+                    None,
+                    Some(store.clone()),
+                )
+                .await;
+                assert!(
+                    node.pool.processed_height() >= Height::new(h_before_all),
+                    "restarted validator {i} pool must be seeded from resumed executed tip (got {}, expected >= {h_before_all})",
+                    node.pool.processed_height().get(),
                 );
+                nodes.push(node);
             }
             let vals = client_validators(&keys, &nodes, &HashMap::new());
             let (alice_c, _ah) = spawn_client(
@@ -1381,7 +1390,7 @@ fn e2e_restart_one_and_restart_all() {
                 "alice2",
                 alice_sk,
                 vals,
-                Binding::Proposer,
+                Binding::None,
                 TAG_BITS,
                 Some(store.clone()),
             );
@@ -1397,7 +1406,7 @@ fn e2e_restart_one_and_restart_all() {
             );
             // Forged rejection also survived full-committee restart.
             let valid_forged_tag = v5_key_before.tag(
-                Binding::Proposer,
+                Binding::None,
                 Epoch::zero(),
                 Participant::new(0),
                 &forged_tx.digest(),
@@ -1638,7 +1647,7 @@ fn e2e_short_key_epochs_and_bounded_state() {
                         "e2e_ep",
                         "r1",
                         24_000 + i as u16,
-                        Binding::Proposer,
+                        Binding::None,
                         TAG_BITS,
                         NZU64!(8),
                         &genesis,
@@ -1654,7 +1663,7 @@ fn e2e_short_key_epochs_and_bounded_state() {
                 "alice_ep",
                 alice_sk,
                 vals,
-                Binding::Proposer,
+                Binding::None,
                 TAG_BITS,
                 Some(store.clone()),
             );
@@ -1697,7 +1706,7 @@ fn e2e_short_key_epochs_and_bounded_state() {
                         "e2e_ep",
                         "r2",
                         24_105,
-                        Binding::Proposer,
+                        Binding::None,
                         TAG_BITS,
                         NZU64!(8),
                         &genesis,
@@ -1910,6 +1919,7 @@ fn e2e_lookup_network_six_validators_and_user() {
                     keys.participants.clone(),
                     format!("e2e_lookup_v{i}"),
                     localhost(26_000 + i as u16),
+                    Binding::None,
                     TAG_BITS,
                     MAX_TXS,
                     NZU64!(100),
@@ -1939,7 +1949,7 @@ fn e2e_lookup_network_six_validators_and_user() {
                 "alice_lookup",
                 alice_sk,
                 vals,
-                Binding::Proposer,
+                Binding::None,
                 TAG_BITS,
                 Some(store.clone()),
             );
@@ -2142,6 +2152,507 @@ fn e2e_store_down_confirms_by_nonce_then_catches_up_store() {
                         bob,
                         AccountState {
                             balance: 200,
+                            nonce: 0,
+                        },
+                    ),
+                ],
+                &allowed,
+            )
+            .await;
+        });
+    });
+}
+
+// Pins unbound multi-target submission under Binding::None:
+// (a) one target cut off from consensus while keeping its session server up admits the
+//     transfer, yet it still applies through another target with no client resubmit timeout,
+// (b) a Byzantine target proposing corrupted tags does not suppress or prune valid copies
+//     already held by honest leaders (both before and after Rejected settlement),
+// (c) the same submission held by three consecutive leaders or a non-consecutive pair
+//     (v + 2 and v + 4, with an unrelated leader in between) is included once,
+// (d) with fanout 3 across every starting offset of the 6-leader rotation, each transfer is
+//     ordered by one of the selected targets for that starting view.
+#[test]
+fn e2e_unbound_fanout_faults_dedup_and_view_latency() {
+    run_with_stack(|| {
+        let mut rng = test_rng();
+        let keys = CommitteeKeys::generate(6, &mut rng);
+        let alice_sk = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+        let bob_sk = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+        let alice = Account::from_public_key(&alice_sk.public_key());
+        let bob = Account::from_public_key(&bob_sk.public_key());
+        let genesis = vec![(alice, 2000), (bob, 0)];
+
+        deterministic::Runner::timed(Duration::from_secs(180)).start(move |context| async move {
+            let store = MemoryStore::new();
+            let (_net, oracle) = setup_p2p(&context, &keys.participants, None, TAG_BITS).await;
+            let mut nodes = Vec::new();
+            for i in 0..6usize {
+                nodes.push(
+                    spawn_node(
+                        &context,
+                        &oracle,
+                        &keys,
+                        i,
+                        "e2e_ub",
+                        "r1",
+                        28_000 + i as u16,
+                        Binding::None,
+                        TAG_BITS,
+                        NZU64!(100),
+                        &genesis,
+                        None,
+                        Some(store.clone()),
+                    )
+                    .await,
+                );
+            }
+            let vals = client_validators(&keys, &nodes, &HashMap::new());
+            let (alice_c, _ah) = spawn_client(
+                &context,
+                "alice_ub",
+                alice_sk,
+                vals,
+                Binding::None,
+                TAG_BITS,
+                Some(store.clone()),
+            );
+            while alice_c.connected_count() < 6
+                || alice_c.choose_epoch() != Some(Epoch::zero())
+                || alice_c.established_view().is_none_or(|v| v < View::new(2))
+            {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+
+            let mut allowed: HashMap<Account, HashSet<Sha256Digest>> =
+                HashMap::from([(alice, HashSet::new()), (bob, HashSet::new())]);
+
+            // (d) Target selection across every starting offset of the 6-leader rotation:
+            // each transfer must be ordered by one of the three upcoming leaders selected
+            // for its starting view, so a client hardcoded to any single validator fails.
+            let mut seen_offsets = HashSet::new();
+            let mut nonce = 0u64;
+            while seen_offsets.len() < 6 {
+                let v_sub = loop {
+                    let v = alice_c.established_view().unwrap();
+                    if !seen_offsets.contains(&(v.get() % 6)) {
+                        break v;
+                    }
+                    context.sleep(Duration::from_millis(10)).await;
+                };
+                seen_offsets.insert(v_sub.get() % 6);
+                let expected_targets: Vec<Participant> = (1..=3)
+                    .map(|k| alice_c.leader_for_view(View::new(v_sub.get() + k)))
+                    .collect();
+                let tx_lat = alice_c
+                    .submit_until_applied(
+                        bob,
+                        nonce,
+                        100,
+                        Duration::from_secs(10),
+                        Duration::from_secs(15),
+                    )
+                    .await
+                    .unwrap();
+                nonce += 1;
+                assert_stream_confirmed(&alice_c, &tx_lat);
+                allowed.entry(alice).or_default().insert(tx_lat.digest());
+                let (order_leader, order_view) = {
+                    let mut h = 1u64;
+                    loop {
+                        if let Some(blk) = nodes[0].chain.block_at(Height::new(h)).await {
+                            if blk.inner().pending.iter().any(|t| t.digest() == tx_lat.digest()) {
+                                let consensus_blk = nodes[0]
+                                    .marshal
+                                    .get_block(Height::new(h))
+                                    .await
+                                    .expect("finalized consensus block archived");
+                                break (
+                                    blk.inner().leader.expect("ordering block has a leader"),
+                                    consensus_blk.inner().context.round.view(),
+                                );
+                            }
+                            h += 1;
+                        } else {
+                            context.sleep(Duration::from_millis(10)).await;
+                        }
+                    }
+                };
+                assert!(
+                    expected_targets.contains(&order_leader),
+                    "expected transfer ordered by one of selected targets {expected_targets:?} for v_sub={}, got {order_leader:?}",
+                    v_sub.get(),
+                );
+                assert!(
+                    order_view <= View::new(v_sub.get() + 4),
+                    "expected ordering view <= {} (v_sub={} + fanout(3) + 1), got {}",
+                    v_sub.get() + 4,
+                    v_sub.get(),
+                    order_view.get(),
+                );
+            }
+
+            // (c1) Same submission held by three consecutive leaders is included once.
+            let v_dedup = alice_c.established_view().unwrap();
+            let l1 = alice_c.leader_for_view(View::new(v_dedup.get() + 2));
+            let l2 = alice_c.leader_for_view(View::new(v_dedup.get() + 3));
+            let l3 = alice_c.leader_for_view(View::new(v_dedup.get() + 4));
+            assert_ne!(l1, l2);
+            assert_ne!(l2, l3);
+            assert_ne!(l1, l3);
+            let tx_dedup3 = Transaction {
+                account: alice,
+                epoch: Epoch::zero(),
+                nonce: 6,
+                to: bob,
+                amount: 100,
+            };
+            allowed.entry(alice).or_default().insert(tx_dedup3.digest());
+            let sub_dedup3 = alice_c.build_submission(tx_dedup3, l1).unwrap();
+            let replies = alice_c.submit_to_targets(&[l1, l2, l3], sub_dedup3).await;
+            assert!(replies.iter().all(|(_, r)| matches!(r, Ok(Ok(())))));
+            wait_client_stream_applied(&context, &alice_c, &tx_dedup3).await;
+            let all_refs: Vec<&Validator<deterministic::Context>> = nodes.iter().collect();
+            let h_after_dedup3 = highest_common_height(&all_refs).await + 6;
+            wait_executed_height(&context, &all_refs, h_after_dedup3).await;
+            let mut dedup3_inclusions = 0usize;
+            for h in 1..=h_after_dedup3 {
+                let blk = nodes[0].chain.block_at(Height::new(h)).await.unwrap();
+                dedup3_inclusions += blk
+                    .inner()
+                    .pending
+                    .iter()
+                    .filter(|t| t.digest() == tx_dedup3.digest())
+                    .count();
+            }
+            assert_eq!(
+                dedup3_inclusions, 1,
+                "submission held by three consecutive leaders must be included once"
+            );
+
+            // (c2) Same submission held by a non-consecutive pair (two views apart, with an
+            // unrelated leader in between) is included once even when the first block has
+            // already executed at the second leader (grandparent at walk_floor).
+            let v_gap = alice_c.established_view().unwrap();
+            let (gap_a, gap_b) = (1..=6u64)
+                .find_map(|offset| {
+                    let va = v_gap.get() + offset;
+                    let la = alice_c.leader_for_view(View::new(va));
+                    let lmid = alice_c.leader_for_view(View::new(va + 1));
+                    let lb = alice_c.leader_for_view(View::new(va + 2));
+                    let prior_free = (v_gap.get()..va)
+                        .all(|v| alice_c.leader_for_view(View::new(v)) != la
+                            && alice_c.leader_for_view(View::new(v)) != lb);
+                    (offset >= 2 && prior_free && la != lmid && lb != lmid && la != lb)
+                        .then_some((la, lb))
+                })
+                .expect("find non-consecutive upcoming leader pair");
+            let tx_gap = Transaction {
+                account: alice,
+                epoch: Epoch::zero(),
+                nonce: 7,
+                to: bob,
+                amount: 100,
+            };
+            allowed.entry(alice).or_default().insert(tx_gap.digest());
+            let sub_gap = alice_c.build_submission(tx_gap, gap_a).unwrap();
+            let replies = alice_c.submit_to_targets(&[gap_a, gap_b], sub_gap).await;
+            assert!(replies.iter().all(|(_, r)| matches!(r, Ok(Ok(())))));
+            wait_client_stream_applied(&context, &alice_c, &tx_gap).await;
+            let all_refs: Vec<&Validator<deterministic::Context>> = nodes.iter().collect();
+            let h_after_gap = highest_common_height(&all_refs).await + 6;
+            wait_executed_height(&context, &all_refs, h_after_gap).await;
+            let mut gap_inclusions = 0usize;
+            for h in 1..=h_after_gap {
+                let blk = nodes[0].chain.block_at(Height::new(h)).await.unwrap();
+                gap_inclusions += blk
+                    .inner()
+                    .pending
+                    .iter()
+                    .filter(|t| t.digest() == tx_gap.digest())
+                    .count();
+            }
+            assert_eq!(
+                gap_inclusions, 1,
+                "submission held by non-consecutive leaders (v+k, v+k+2) must be included once"
+            );
+
+            // (b) Byzantine target proposes corrupted tags while honest upcoming leaders
+            // already hold the valid copies in their pools beforehand. Both transfers settle
+            // Rejected for the Byzantine block and Applied through the honest leaders with no
+            // new submission: honest_next rescues tx_byz1 while the corrupted block is still
+            // an unsettled ancestor, and honest_later rescues tx_byz2 after Rejected settled.
+            let v_byz_base = alice_c.established_view().unwrap();
+            let vb = v_byz_base.get() + 2;
+            let byz = alice_c.leader_for_view(View::new(vb));
+            let honest_next = alice_c.leader_for_view(View::new(vb + 1));
+            let honest_later = alice_c.leader_for_view(View::new(vb + 3));
+            assert_ne!(byz, honest_next);
+            assert_ne!(byz, honest_later);
+            assert_ne!(honest_next, honest_later);
+            let tx_byz1 = Transaction {
+                account: alice,
+                epoch: Epoch::zero(),
+                nonce: 8,
+                to: bob,
+                amount: 100,
+            };
+            let tx_byz2 = Transaction {
+                account: alice,
+                epoch: Epoch::zero(),
+                nonce: 9,
+                to: bob,
+                amount: 100,
+            };
+            allowed.entry(alice).or_default().insert(tx_byz1.digest());
+            allowed.entry(alice).or_default().insert(tx_byz2.digest());
+            let mut zero_tags = Tags::new(TAG_BITS);
+            for _ in 0..6 {
+                zero_tags.push(&Tag::zero());
+            }
+            // Submit valid copies to honest leaders BEFORE the Byzantine block is proposed.
+            let sub_good1 = alice_c.build_submission(tx_byz1, honest_next).unwrap();
+            let sub_good2 = alice_c.build_submission(tx_byz2, honest_later).unwrap();
+            assert_eq!(alice_c.submit(honest_next, sub_good1).await.unwrap(), Ok(()));
+            assert_eq!(
+                alice_c.submit(honest_later, sub_good2).await.unwrap(),
+                Ok(())
+            );
+            assert!(nodes[honest_next.get() as usize].pool.contains(&tx_byz1.digest()));
+            assert!(nodes[honest_later.get() as usize].pool.contains(&tx_byz2.digest()));
+            assert_eq!(
+                nodes[byz.get() as usize].pool.insert(Submission {
+                    transaction: tx_byz1,
+                    tags: zero_tags.clone(),
+                }),
+                InsertResult::Inserted,
+            );
+            assert_eq!(
+                nodes[byz.get() as usize].pool.insert(Submission {
+                    transaction: tx_byz2,
+                    tags: zero_tags,
+                }),
+                InsertResult::Inserted,
+            );
+            let (h_rej1, out_byz1) =
+                wait_block_tx_outcome(&context, &nodes[0].chain, h_after_gap, tx_byz1.digest())
+                    .await;
+            assert_eq!(out_byz1, Outcome::Rejected);
+            let (h_rej2, out_byz2) =
+                wait_block_tx_outcome(&context, &nodes[0].chain, h_after_gap, tx_byz2.digest())
+                    .await;
+            assert_eq!(out_byz2, Outcome::Rejected);
+            // With no further submissions, both transfers apply through the honest leaders.
+            wait_client_stream_applied(&context, &alice_c, &tx_byz1).await;
+            wait_client_stream_applied(&context, &alice_c, &tx_byz2).await;
+            let (_, out_app1) =
+                wait_block_tx_outcome(&context, &nodes[0].chain, h_rej1 + 1, tx_byz1.digest())
+                    .await;
+            assert_eq!(out_app1, Outcome::Applied);
+            let (_, out_app2) =
+                wait_block_tx_outcome(&context, &nodes[0].chain, h_rej2 + 1, tx_byz2.digest())
+                    .await;
+            assert_eq!(out_app2, Outcome::Applied);
+
+            // (a) One target isolated from consensus while keeping its session server up: it
+            // admits the transfer over its open session but never proposes, yet with fanout 3
+            // the transfer still applies via another target without hitting resubmit_timeout.
+            let v_part = alice_c.established_view().unwrap();
+            let part_idx = alice_c
+                .leader_for_view(View::new(v_part.get() + 1))
+                .get() as usize;
+            let part_key = keys.participants[part_idx].clone();
+            for (i, peer) in keys.participants.iter().enumerate() {
+                if i != part_idx {
+                    oracle.remove_link(part_key.clone(), peer.clone()).await.unwrap();
+                    oracle.remove_link(peer.clone(), part_key.clone()).await.unwrap();
+                }
+            }
+            let started_a = context.current();
+            let tx_a = alice_c
+                .submit_until_applied(
+                    bob,
+                    10,
+                    100,
+                    Duration::from_secs(12),
+                    Duration::from_secs(15),
+                )
+                .await
+                .unwrap();
+            let elapsed_a = context.current().duration_since(started_a).unwrap();
+            assert!(
+                elapsed_a < Duration::from_secs(10),
+                "transfer with one partitioned target must apply without hitting resubmit_timeout (took {elapsed_a:?})"
+            );
+            assert!(
+                nodes[part_idx].pool.contains(&tx_a.digest()),
+                "partitioned target session server must stay up and admit tx_a"
+            );
+            allowed.entry(alice).or_default().insert(tx_a.digest());
+
+            let live_refs: Vec<&Validator<deterministic::Context>> = nodes
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != part_idx)
+                .map(|(_, node)| node)
+                .collect();
+            let h_final = highest_common_height(&live_refs).await + 1;
+            wait_executed_height(&context, &live_refs, h_final).await;
+            assert_honest_convergence(
+                &live_refs,
+                h_final,
+                &[
+                    (
+                        alice,
+                        AccountState {
+                            balance: 900,
+                            nonce: 11,
+                        },
+                    ),
+                    (
+                        bob,
+                        AccountState {
+                            balance: 1100,
+                            nonce: 0,
+                        },
+                    ),
+                ],
+                &allowed,
+            )
+            .await;
+        });
+    });
+}
+
+// Pins duplicate chain inclusion: when the same transfer is ordered in two finalized blocks,
+// the chain records one Applied and one Dropped, state changes once, and the client reports
+// the transfer applied even after observing the later Dropped block.
+#[test]
+fn e2e_duplicate_inclusion_produces_applied_and_dropped_and_client_confirms() {
+    run_with_stack(|| {
+        let mut rng = test_rng();
+        let keys = CommitteeKeys::generate(6, &mut rng);
+        let alice_sk = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+        let bob_sk = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+        let alice = Account::from_public_key(&alice_sk.public_key());
+        let bob = Account::from_public_key(&bob_sk.public_key());
+        let genesis = vec![(alice, 1000), (bob, 0)];
+
+        deterministic::Runner::timed(Duration::from_secs(180)).start(move |context| async move {
+            let store = MemoryStore::new();
+            let (_net, oracle) = setup_p2p(&context, &keys.participants, None, TAG_BITS).await;
+            let mut nodes = Vec::new();
+            for i in 0..6usize {
+                nodes.push(
+                    spawn_node(
+                        &context,
+                        &oracle,
+                        &keys,
+                        i,
+                        "e2e_dup",
+                        "r1",
+                        28_500 + i as u16,
+                        Binding::None,
+                        TAG_BITS,
+                        NZU64!(100),
+                        &genesis,
+                        None,
+                        Some(store.clone()),
+                    )
+                    .await,
+                );
+            }
+            let vals = client_validators(&keys, &nodes, &HashMap::new());
+            let (alice_c, _ah) = spawn_client(
+                &context,
+                "alice_dup",
+                alice_sk,
+                vals,
+                Binding::None,
+                TAG_BITS,
+                Some(store.clone()),
+            );
+            while alice_c.connected_count() < 6 || alice_c.choose_epoch() != Some(Epoch::zero()) {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+
+            // First inclusion applies nonce 0.
+            let tx0 = Transaction {
+                account: alice,
+                epoch: Epoch::zero(),
+                nonce: 0,
+                to: bob,
+                amount: 100,
+            };
+            let sub0 = alice_c.build_submission(tx0, Participant::new(0)).unwrap();
+            assert_eq!(
+                alice_c
+                    .submit(Participant::new(0), sub0.clone())
+                    .await
+                    .unwrap(),
+                Ok(())
+            );
+            wait_client_stream_applied(&context, &alice_c, &tx0).await;
+            let (h_app, out_app) =
+                wait_block_tx_outcome(&context, &nodes[0].chain, 1, tx0.digest()).await;
+            assert_eq!(out_app, Outcome::Applied);
+            let refs: Vec<&Validator<deterministic::Context>> = nodes.iter().collect();
+            wait_executed_height(&context, &refs, h_app + 1).await;
+
+            // Re-insert the same valid submission into a later leader's pool so it is ordered
+            // in a second block and settles as Dropped.
+            assert_eq!(nodes[1].pool.insert(sub0), InsertResult::Inserted);
+            let (h_drop, out_drop) =
+                wait_block_tx_outcome(&context, &nodes[0].chain, h_app + 1, tx0.digest()).await;
+            assert_eq!(out_drop, Outcome::Dropped);
+            assert!(h_drop > h_app);
+
+            // Settle a subsequent transfer so alice_c's live BlockStream is guaranteed to have
+            // processed the Dropped block before checking client state.
+            let tx1 = alice_c
+                .submit_until_applied(bob, 1, 50, Duration::from_secs(10), Duration::from_secs(15))
+                .await
+                .unwrap();
+            assert_stream_confirmed(&alice_c, &tx1);
+            assert!(alice_c.is_applied(&tx0));
+
+            let h_final = highest_common_height(&refs).await + 1;
+            wait_executed_height(&context, &refs, h_final).await;
+            let mut applied_count = 0usize;
+            let mut dropped_count = 0usize;
+            for h in 1..=h_final {
+                let blk = nodes[0].chain.block_at(Height::new(h)).await.unwrap();
+                for &(_, d, out) in &blk.inner().settled {
+                    if d == tx0.digest() {
+                        match out {
+                            Outcome::Applied => applied_count += 1,
+                            Outcome::Dropped => dropped_count += 1,
+                            Outcome::Rejected => panic!("unexpected Rejected for valid tx0"),
+                        }
+                    }
+                }
+            }
+            assert_eq!((applied_count, dropped_count), (1, 1));
+
+            let mut allowed: HashMap<Account, HashSet<Sha256Digest>> =
+                HashMap::from([(alice, HashSet::new()), (bob, HashSet::new())]);
+            allowed.entry(alice).or_default().insert(tx0.digest());
+            allowed.entry(alice).or_default().insert(tx1.digest());
+            assert_honest_convergence(
+                &refs,
+                h_final,
+                &[
+                    (
+                        alice,
+                        AccountState {
+                            balance: 850,
+                            nonce: 2,
+                        },
+                    ),
+                    (
+                        bob,
+                        AccountState {
+                            balance: 150,
                             nonce: 0,
                         },
                     ),
