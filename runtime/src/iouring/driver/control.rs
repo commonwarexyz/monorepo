@@ -8,6 +8,10 @@
 //! on a request by its tag and posts no CQE when it succeeds. A failed one
 //! posts a CQE with the reserved tag [`CANCEL`], which the driver matches
 //! before it looks up a waiter.
+//!
+//! The ring's futex wait is not a [`Control`] SQE. It names the worker's
+//! futex word, so the driver stages it itself, under a keepalive of that
+//! word.
 
 use crate::iouring::{
     sys::{SqueueEntry, SqueueFlags, SubmissionQueue},
