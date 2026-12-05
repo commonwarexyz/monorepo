@@ -121,11 +121,13 @@ impl Deadlines {
         });
     }
 
-    /// The latest deadline that an expiry pass at `now` finds due, since
-    /// firing times round up to whole ticks, or `None` when the bound shows
-    /// that no deadline is due. A pass that runs out of budget leaves the
-    /// bound at or before `now`, so this is `Some` while due deadlines
-    /// remain.
+    /// The cutoff of an expiry pass at `now`: `now` rounded down to a tick,
+    /// at or before which every deadline is due, since firing times round up
+    /// to whole ticks. `None` when empty or when the bound is later than
+    /// `now`, which shows that no deadline is due. The bound can be early
+    /// (see [`Self::next_deadline`]), so `Some` does not mean that a deadline
+    /// is due. A pass that runs out of budget leaves the bound at or before
+    /// `now`, so this is `Some` while due deadlines remain.
     pub fn latest_due(&self, now: Instant) -> Option<Instant> {
         self.next.filter(|next| *next <= now).map(|_| {
             let ticks = now.nanos_since(self.origin) / RESOLUTION;
