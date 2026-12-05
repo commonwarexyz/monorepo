@@ -1135,7 +1135,7 @@ impl Cache {
     /// Adding (rather than hashing in) the page number keeps consecutive pages in consecutive
     /// hint entries, so the sorted batches issued by [CacheRef::read_cached_many] walk the
     /// array sequentially instead of taking a cache miss per lookup. Shifting down the top bits
-    /// of the golden-ratio product spaces sequential blob IDs across the array; two blobs whose
+    /// of the golden-ratio product spaces sequential blob IDs across the array. Two blobs whose
     /// ranges still overlap only evict each other's hints, which [Self::get_page] resolves
     /// through the fallback lookup.
     #[inline]
@@ -4050,23 +4050,16 @@ mod tests {
     #[test_traced]
     fn test_hint_index_spaces_sequential_blobs() {
         // Sequential blob IDs take the top bits of the golden-ratio product, so moderate runs
-        // across consecutive blobs stay disjoint instead of clustering in the low bits.
+        // across consecutive blobs stay disjoint.
         let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(256));
-        let page_size = PAGE_SIZE.get() as usize;
-        let blobs: Vec<u64> = (0..8).map(|_| cache_ref.next_id()).collect();
-        let mut cache = cache_ref.cache.write();
-        for &blob_id in &blobs {
-            for page_num in 0..32 {
-                cache.cache(blob_id, &vec![0x5A; page_size], page_num);
-            }
-        }
-        for &blob_id in &blobs {
-            for page_num in 0..32 {
-                let hint = cache.hint_index(blob_id, page_num);
-                let slot = Widen::widen(cache.hints[hint]);
-                assert!(cache.cache.get_at(slot, &(blob_id, page_num)).is_some());
-            }
-        }
+        let cache = &*cache_ref.cache.read();
+        let indices: AHashSet<usize> = (0..8)
+            .flat_map(|_| {
+                let blob_id = cache_ref.next_id();
+                (0..32).map(move |page_num| cache.hint_index(blob_id, page_num))
+            })
+            .collect();
+        assert_eq!(indices.len(), 8 * 32);
     }
 
     #[test_traced]
