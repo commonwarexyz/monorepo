@@ -5550,6 +5550,127 @@ mod tests {
         leader_inactivity_reported_after_quorum_activity(secp256r1::fixture);
     }
 
+    /// Under N5f1 at n = 7, quorum is 6 so a signer needs 5 active peers before skipping an
+    /// inactive leader (under N3f1 it would skip at 4).
+    #[test_traced]
+    fn test_n5f1_inactivity_uses_scheme_quorum() {
+        mod ed25519_n5f1 {
+            use crate::simplex::{scheme::Namespace, types::Subject};
+            use commonware_cryptography::impl_certificate_ed25519;
+            use commonware_utils::N5f1;
+
+            impl_certificate_ed25519!(Subject<'a, D>, Namespace, N5f1);
+        }
+
+        let n = 7;
+        let namespace = b"batcher_n5f1_inactivity_quorum".to_vec();
+        let epoch = Epoch::new(333);
+        let skip_timeout = 5u64;
+        let executor = deterministic::Runner::timed(Duration::from_secs(10));
+        executor.start(|mut context| async move {
+            let Fixture {
+                participants,
+                schemes,
+                ..
+            } = ed25519_n5f1::fixture(&mut context, &namespace, n);
+
+            let oracle =
+                start_test_network_with_peers(context.child("network"), participants.clone()).await;
+            let reporter = test_reporter(&mut context, &schemes[0]);
+            let me = participants[0].clone();
+            let batcher_cfg = test_config(
+                schemes[0].clone(),
+                oracle.control(me.clone()),
+                reporter,
+                MockRelay::new(),
+                epoch,
+                BatcherOptions {
+                    skip: SkipPolicy::Enabled {
+                        timeout: Duration::from_secs(skip_timeout),
+                        budget: SkipBudget::Participants,
+                    },
+                    ..Default::default()
+                },
+            );
+            let (batcher, mut batcher_mailbox) = Actor::new(context.child("actor"), batcher_cfg);
+            let (voter_sender, mut voter_receiver) = mailbox::new::<
+                voter::Message<ed25519_n5f1::Scheme, Sha256Digest>,
+            >(
+                context.child("mailbox"), NZUsize!(1024)
+            );
+            let voter_mailbox = voter::Mailbox::new(voter_sender);
+
+            let (_vote_sender, vote_receiver) = oracle
+                .control(me.clone())
+                .register(0, TEST_QUOTA)
+                .await
+                .unwrap();
+            let (_certificate_sender, certificate_receiver) = oracle
+                .control(me.clone())
+                .register(1, TEST_QUOTA)
+                .await
+                .unwrap();
+
+            let mut peer_senders = Vec::new();
+            for (i, pk) in participants.iter().enumerate().skip(2) {
+                let sender = register_and_link_peer(
+                    &oracle,
+                    pk.clone(),
+                    me.clone(),
+                    0,
+                    Duration::from_millis(1),
+                )
+                .await;
+                peer_senders.push((i, sender));
+            }
+            batcher.start(voter_mailbox, vote_receiver, certificate_receiver);
+
+            // Start view 1 with silent leader 1 and observe 4 active peers (enough for N3f1,
+            // short of N5f1's required_active = 5).
+            let leader = Participant::new(1);
+            let view = View::new(1);
+            batcher_mailbox.update(Span::none(), view, leader, View::zero(), None);
+            expect_no_timeout(&mut context, &mut voter_receiver).await;
+
+            for (i, mut sender) in peer_senders.drain(..4) {
+                let vote = Nullify::sign::<Sha256Digest>(&schemes[i], Round::new(epoch, view))
+                    .expect("peer nullify");
+                sender.send(
+                    Recipients::One(me.clone()),
+                    Vote::<ed25519_n5f1::Scheme, Sha256Digest>::Nullify(vote).encode(),
+                    true,
+                );
+            }
+            context.sleep(Duration::from_millis(50)).await;
+
+            // With only 4 active peers, the batcher must not report leader inactivity.
+            let view2 = view.next();
+            batcher_mailbox.update(Span::none(), view2, leader, View::zero(), None);
+            expect_no_timeout(&mut context, &mut voter_receiver).await;
+
+            // Once the 5th peer is active, required_active = 5 is met and inactivity fires.
+            let (last_idx, mut last_sender) = peer_senders.pop().expect("fifth peer");
+            let vote = Nullify::sign::<Sha256Digest>(&schemes[last_idx], Round::new(epoch, view2))
+                .expect("fifth peer nullify");
+            last_sender.send(
+                Recipients::One(me.clone()),
+                Vote::<ed25519_n5f1::Scheme, Sha256Digest>::Nullify(vote).encode(),
+                true,
+            );
+            context.sleep(Duration::from_millis(50)).await;
+
+            let view3 = view2.next();
+            batcher_mailbox.update(Span::none(), view3, leader, View::zero(), None);
+            expect_timeout(
+                &mut context,
+                &mut voter_receiver,
+                view3,
+                TimeoutReason::Inactivity,
+            )
+            .await;
+        });
+    }
+
     /// Test that an inactivity hint does not suppress the later leader-nullify
     /// fast path for the same view.
     ///

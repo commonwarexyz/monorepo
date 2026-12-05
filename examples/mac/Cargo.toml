@@ -1,0 +1,54 @@
+[package]
+name = "commonware-mac"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+version.workspace = true
+license.workspace = true
+description = "Short signature-free transactions on Simplex using MAC authenticators."
+readme = "README.md"
+homepage.workspace = true
+repository = "https://github.com/commonwarexyz/monorepo/tree/main/examples/mac"
+
+[lints]
+workspace = true
+
+[dependencies]
+blake3 = { workspace = true, features = ["zeroize"] }
+bytes.workspace = true
+clap = { workspace = true, features = ["derive"] }
+commonware-actor.workspace = true
+commonware-broadcast.workspace = true
+commonware-codec.workspace = true
+commonware-consensus.workspace = true
+commonware-cryptography = { workspace = true, features = ["std"] }
+commonware-glue.workspace = true
+commonware-macros.workspace = true
+commonware-p2p.workspace = true
+commonware-parallel = { workspace = true, features = ["std"] }
+commonware-runtime.workspace = true
+commonware-storage.workspace = true
+commonware-stream.workspace = true
+commonware-utils.workspace = true
+exoware-sdk = { git = "https://github.com/exowarexyz/monorepo", rev = "7da62f53b30265b26f2b0d1ec1ce8e0c5fc652fd" }
+exoware-simulator = { git = "https://github.com/exowarexyz/monorepo", rev = "7da62f53b30265b26f2b0d1ec1ce8e0c5fc652fd" }
+futures.workspace = true
+num-bigint.workspace = true
+rand_core.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+zeroize = { workspace = true, features = ["zeroize_derive"] }
+
+[dev-dependencies]
+commonware-consensus = { workspace = true, features = ["mocks"] }
+commonware-math.workspace = true
+commonware-runtime = { workspace = true, features = ["test-utils"] }
+rand = { workspace = true, features = ["alloc", "std_rng"] }
+
+[lib]
+bench = false
+
+[[bin]]
+name = "commonware-mac"
+bench = false
