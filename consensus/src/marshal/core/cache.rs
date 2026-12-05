@@ -458,6 +458,11 @@ where
     }
 
     /// Add a notarized block to the prunable archive and start syncing it.
+    ///
+    /// Some consensus engines can notarize multiple candidates in one view. Entries are
+    /// stored with multi-put semantics deduplicated by `(view, digest)`, so a second
+    /// candidate at the same view is persisted alongside the first and a duplicate put
+    /// returns the covering sync handle.
     pub(crate) async fn put_notarized(
         mut self,
         round: Round,
@@ -468,14 +473,26 @@ where
         let handle;
         (self, handle) = self
             .with_epoch(round.epoch(), |mut cache| async move {
-                let stored: V::StoredBlock = block.clone().into();
-                let result = cache
-                    .notarized_blocks
-                    .put_start_sync(view, digest, &stored)
-                    .await;
+                let exists = match cache.notarized_blocks.has_at(view, &digest).await {
+                    Ok(exists) => exists,
+                    Err(e) => panic!("failed to check notarized blocks: {e}"),
+                };
                 let handle;
-                (cache.notarized_blocks, handle) =
-                    Self::handle_start_result(result, round, "notarized");
+                if exists {
+                    (cache.notarized_blocks, handle) = Self::handle_start_result(
+                        cache.notarized_blocks.start_sync().await,
+                        round,
+                        "notarized",
+                    );
+                } else {
+                    let stored: V::StoredBlock = block.clone().into();
+                    let result = cache
+                        .notarized_blocks
+                        .put_multi_start_sync(view, digest, &stored)
+                        .await;
+                    (cache.notarized_blocks, handle) =
+                        Self::handle_start_result(result, round, "notarized");
+                }
                 (cache, handle)
             })
             .await;
