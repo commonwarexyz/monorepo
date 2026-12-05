@@ -675,8 +675,8 @@ mod tests {
                     }
 
                     // Apply the oldest batch and keep only a detached clone. The clone holds its
-                    // journal chunk while the QMDB weak link to the original fails, so the next
-                    // batch records only the reachable ancestors.
+                    // journal chunk, which the next batch's journal batch collects, while the
+                    // next batch records only the unapplied ancestors.
                     let detached = if detach_oldest {
                         let oldest = held.remove(usize::from(view));
                         db = db.apply_batch(Arc::clone(&oldest)).await.unwrap();

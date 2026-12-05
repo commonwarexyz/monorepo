@@ -142,15 +142,6 @@ where
         self
     }
 
-    /// The database boundary for this batch chain.
-    ///
-    /// A batch created from the database uses its base. A child inherits its parent's `db`.
-    fn db(&self) -> Commitment<F, H::Digest> {
-        self.parent
-            .as_ref()
-            .map_or(self.base, |parent| parent.bounds.db)
-    }
-
     /// The inactivity floor this batch builds on: its parent's, or `db`'s for a batch with no
     /// parent.
     fn floor<E, C, T>(&self, db: &Db<F, E, K, V, C, H, T, S>) -> Location<F>
@@ -258,7 +249,6 @@ where
         let mut results: Vec<Option<V::Value>> = vec![None; keys.len()];
         let mut unresolved = Vec::new();
         let db_size = db.bounds().end;
-        let mut consulted = None;
 
         for (slot, key) in keys.iter().enumerate() {
             let key = key.borrow();
@@ -270,7 +260,7 @@ where
 
             // Check the parent's retained operation chunks.
             if let Some(parent) = self.parent.as_ref()
-                && let Some(value) = parent.read_value_cached(key, db_size, floor, &mut consulted)
+                && let Some(value) = parent.read_value(key, db_size, floor)
             {
                 results[slot] = Some(value.clone());
                 continue;
@@ -316,20 +306,17 @@ where
         let inactivity_floor = self.inactivity_floor;
         let base = self.base.size;
 
-        let live_ancestors: Vec<_> =
-            chain::parent_and_ancestors(self.parent.as_ref(), |parent| parent.ancestors())
-                .collect();
-        let boundary = chain::effective_boundary(
-            self.db(),
-            live_ancestors.last().map(|oldest| oldest.bounds.base),
-        );
+        let boundary = db.commitment();
+        let (db, unapplied) = chain::merkleizable(
+            db,
+            boundary,
+            self.base,
+            self.parent.as_ref().map(|parent| (parent, &parent.bounds)),
+            |parent| parent.ancestors(),
+        )?;
 
         // Compute the batch chain bounds.
-        let ancestors: Vec<_> = live_ancestors
-            .iter()
-            .map(|batch| batch.commitment())
-            .collect();
-        let db = chain::merkleizable(db, db.commitment(), boundary, ancestors.iter().copied())?;
+        let ancestors: Vec<_> = unapplied.iter().map(|batch| batch.commitment()).collect();
         let start_floor = self.floor(&*db);
 
         // Build operations: one Set per key, then Commit. `self.mutations` is a BTreeMap, so
@@ -368,7 +355,7 @@ where
 
         // Reads and `apply_batch` inspect the operation chunks the journal batch collected when it
         // was merkleized above.
-        if let Some(oldest) = live_ancestors.last() {
+        if let Some(oldest) = unapplied.last() {
             let (base, _) = batch
                 .chunks()
                 .last()
@@ -380,7 +367,7 @@ where
         }
 
         // Hold ancestor batches until the journal has captured their operations and nodes.
-        drop(live_ancestors);
+        drop(unapplied);
 
         Ok(Arc::new(batch))
     }
@@ -502,68 +489,27 @@ where
     }
 
     /// The operation chunks a read consults before a compatible database at `db_size`, newest
-    /// first: this batch's own, then each ancestor's that ends above both `floor` and the recorded
-    /// database boundary. The chunks stop at the first ancestor that is both unreachable and
-    /// applied, because the database holds its writes and every older layer's. A reachable applied
-    /// ancestor's chunk is still consulted, so its writes resolve from memory.
+    /// first: this batch's own, then each unapplied ancestor's that ends above `floor`.
     ///
-    /// The ancestor links are followed only as the chunks are yielded, at most one link past the
-    /// last, so a read that stops at its first match walks no further.
+    /// The chunks stop at the first applied ancestor, because the database holds its writes and
+    /// every older layer's.
     pub(super) fn read_chunks(
         &self,
         db_size: Location<F>,
         floor: Location<F>,
     ) -> impl Iterator<Item = (u64, &[Operation<F, K, V>])> {
-        let lowest_end = (*self.bounds.db.size).max(*floor);
-        let mut reachable = iter::once_with(|| self.ancestors()).flatten();
-        let mut states = self.bounds.ancestors.iter().peekable();
+        let lowest_end = (*db_size).max(*floor);
         let mut chunks = self.chunks();
         let own = chunks.next();
-        own.into_iter()
-            .chain(chunks.take_while(move |(base, items)| {
-                let end = base + Widen::widen(items.len());
-                if end <= lowest_end {
-                    return false;
-                }
-
-                // Ancestors that end below this chunk are left for the next. `reachable` advances
-                // once per ancestor state, so it is consulted before the size check.
-                while let Some(state) = states.next_if(|state| *state.size >= end) {
-                    if reachable.next().is_none() && state.size <= db_size {
-                        return false;
-                    }
-                }
-                true
-            }))
+        own.into_iter().chain(
+            chunks.take_while(move |(base, items)| base + Widen::widen(items.len()) > lowest_end),
+        )
     }
 
     /// The value set for `key`, at or above `floor`, in the chunks [`Self::read_chunks`] yields.
     fn read_value(&self, key: &K, db_size: Location<F>, floor: Location<F>) -> Option<&V::Value> {
         self.read_chunks(db_size, floor)
             .find_map(|(base, items)| lookup_active(base, items, key, floor))
-    }
-
-    /// Like [`Self::read_value`], for reads that share `db_size` and `floor`.
-    ///
-    /// This batch's own chunk is searched before the ancestors are walked, so a key this batch
-    /// sets costs no walk. `consulted` holds the number of chunks [`Self::read_chunks`] yields once
-    /// a read has counted them, so the reads that share it walk at most once.
-    fn read_value_cached(
-        &self,
-        key: &K,
-        db_size: Location<F>,
-        floor: Location<F>,
-        consulted: &mut Option<usize>,
-    ) -> Option<&V::Value> {
-        let mut chunks = self.chunks();
-        let (base, items) = chunks.next().expect("a batch has its own operation chunk");
-        lookup_active(base, items, key, floor).or_else(|| {
-            let consulted =
-                *consulted.get_or_insert_with(|| self.read_chunks(db_size, floor).count());
-            chunks
-                .take(consulted - 1)
-                .find_map(|(base, items)| lookup_active(base, items, key, floor))
-        })
     }
 
     /// Iterate over ancestor batches (parent first, then grandparent, etc.).
@@ -633,11 +579,10 @@ where
         let mut results: Vec<Option<V::Value>> = vec![None; keys.len()];
         let mut unresolved = Vec::new();
         let db_size = db.bounds().end;
-        let mut consulted = None;
 
         for (slot, key) in keys.iter().enumerate() {
             let key = key.borrow();
-            if let Some(value) = self.read_value_cached(key, db_size, floor, &mut consulted) {
+            if let Some(value) = self.read_value(key, db_size, floor) {
                 results[slot] = Some(value.clone());
                 continue;
             }

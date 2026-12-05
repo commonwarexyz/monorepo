@@ -78,8 +78,8 @@ where
 /// `None` when the caller must read from the database.
 ///
 /// `loc` must be at or above the chain's recorded database boundary. Nonempty ancestor chunks
-/// align with the newest end of the journal batch's ancestor chunks, and detached clones can hold
-/// older chunks beyond those. A batch from [`Db::to_batch`] has no chunk, but its tip is its
+/// align with the newest end of the journal batch's ancestor chunks, which can hold the chunks of
+/// applied ancestors beyond those. A batch from [`Db::to_batch`] has no chunk, but its tip is its
 /// recorded boundary, so no location in range selects it.
 fn read_chain_op<'a, F: Family, D: Digest, V: ValueEncoding, S: Strategy>(
     batch: &'a MerkleizedBatch<F, D, V, S>,
@@ -165,15 +165,6 @@ where
     pub const fn with_inactivity_floor(mut self, floor: Location<F>) -> Self {
         self.inactivity_floor = floor;
         self
-    }
-
-    /// The recorded database boundary for this batch chain.
-    ///
-    /// A batch created from the database uses its base. A child inherits its parent's `db`.
-    fn db(&self) -> Commitment<F, H::Digest> {
-        self.parent
-            .as_ref()
-            .map_or(self.base, |parent| parent.bounds.db)
     }
 
     /// The inactivity floor this batch builds on: its parent's, or `db`'s for a batch with no
@@ -346,19 +337,15 @@ where
     {
         let metadata = self.metadata.take();
         let inactivity_floor = self.inactivity_floor;
-        let live_ancestors: Vec<_> =
-            chain::parent_and_ancestors(self.parent.as_ref(), |parent| parent.ancestors())
-                .collect();
-        let boundary = chain::effective_boundary(
-            self.db(),
-            live_ancestors.last().map(|oldest| oldest.bounds.base),
-        );
-
-        let ancestors: Vec<_> = live_ancestors
-            .iter()
-            .map(|batch| batch.commitment())
-            .collect();
-        let db = chain::merkleizable(db, db.commitment(), boundary, ancestors.iter().copied())?;
+        let boundary = db.commitment();
+        let (db, unapplied) = chain::merkleizable(
+            db,
+            boundary,
+            self.base,
+            self.parent.as_ref().map(|parent| (parent, &parent.bounds)),
+            |parent| parent.ancestors(),
+        )?;
+        let ancestors: Vec<_> = unapplied.iter().map(|batch| batch.commitment()).collect();
         let start_floor = self.floor(&*db);
 
         // Build operations: one Append per value, then Commit.
@@ -378,7 +365,7 @@ where
             .await?;
 
         // Hold ancestor batches until the journal has captured their operations and nodes.
-        drop(live_ancestors);
+        drop(unapplied);
 
         Ok(Arc::new(MerkleizedBatch {
             journal_batch: journal,
