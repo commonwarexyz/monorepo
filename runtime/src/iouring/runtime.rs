@@ -10,7 +10,7 @@
 //!
 //! ```text
 //! Context
-//!   +-- Shared (Arc) <-------------------------- Local.shared
+//!   +-- Shared (Arc) <-------------------------- Worker.shared
 //!   |     +-- Config, metrics, stop/panic signals
 //!   |     +-- Network, Storage
 //!   |     +-- Pool <--------------------------- task headers (Weak)
@@ -26,17 +26,25 @@
 //!   +-- Scope --------------------------------> CURRENT (TLS)
 //!   |                                               |
 //!   +-- Rc<RefCell<Local>> <------------------------+
-//!   |     +-- Shared (Arc)
-//!   |     +-- Ready (owner's end of a pool worker's run queue)
-//!   |     +-- Timers (Arc, the pool's on a pool worker: sleep
-//!   |     |       registrations and their deadlines)
-//!   |     +-- cached timers bound, IDs of sleeps dropped here
+//!   |     +-- seat (pool workers only)
+//!   |     |     +-- Ready (owner's end of the worker's run queue)
+//!   |     |     `-- Pool (Arc)
+//!   |     +-- sleep::WorkerTimers (this worker's end of its timers)
+//!   |     |     +-- Timers (Arc, the pool's on a pool worker: sleep
+//!   |     |     |       registrations and their deadlines)
+//!   |     |     `-- cached timers bound, IDs of sleeps dropped here,
+//!   |     |           time of the next check of the peers' timers
+//!   |     +-- ServiceClock (service time, stale after an idle wait)
 //!   |     +-- Driver
 //!   |     |     +-- io_uring ring (SQ/CQ)
 //!   |     |     +-- Waiters (requests and unconsumed results)
-//!   |     |     `-- ready queue, deadlines, cancellations (IDs)
+//!   |     |     +-- ready queue and storage backlog, permit waits,
+//!   |     |     |     deadlines, cancellations (IDs)
+//!   |     |     `-- RingWait (keepalive of the worker's word, whether a
+//!   |     |           wait must be staged)
 //!   |     +-- Mailbox (messages, mail flag, unparker of the worker's word)
 //!   |     `-- Deferred (callbacks and retired owners)
+//!   +-- Shared (Arc)
 //!   +-- parker (the only handle that waits on the worker's word)
 //!   +-- inbox (batch taken from Mailbox)
 //!   +-- deferred (batch detached from Local)
@@ -197,18 +205,16 @@
 
 use super::{
     deferred::Deferred,
-    driver::Driver,
     idle::{MAX_WORKERS, Searcher},
+    local::{Local, Role, RootWaker, Scope, Service, Snapshot},
     mailbox::{Mailbox, Message},
     panics::{Panic, Panics},
     park::Parker,
     pool::{Pick, Pool, Shift},
-    queues::Ready,
-    sleep::{ServiceClock, Sleep, Sleeper, Timers, WorkerTimers},
+    sleep::Sleep,
     spinner::{Config as SpinnerConfig, Spinner},
-    task::{AfterPoll, RootWaker, Runnable, Task},
+    task::{AfterPoll, Runnable, Task},
     tasks::Tasks,
-    waiter::WaiterId,
     wheel::MAX_TIMEOUT,
 };
 #[cfg(feature = "external")]
@@ -228,8 +234,8 @@ use crate::{
         metered::Storage as MeteredStorage,
     },
     telemetry::metrics::{
-        CounterFamily, Gauge, GaugeFamily, Metric, Register, Registered, Registry, add_attribute,
-        raw, task::Label, validate_label,
+        CounterFamily, Gauge, GaugeFamily, GaugeValue, Metric, Register, Registered, Registry,
+        add_attribute, raw, task::Label, validate_label,
     },
     utils::{self, FactoryGuard, MetricHandle, Panicker, signal::Stopper, supervision::Tree},
 };
@@ -248,14 +254,13 @@ use std::{
     future::{Future, poll_fn},
     mem,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
-    num::{NonZeroU64, NonZeroUsize},
+    num::NonZeroUsize,
     ops::RangeInclusive,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::PathBuf,
     pin::{Pin, pin},
-    ptr,
     rc::Rc,
-    sync::{Arc, Weak, mpsc},
+    sync::{Arc, mpsc},
     task::{Context as TaskContext, Poll, Waker},
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime},
@@ -1082,375 +1087,6 @@ impl crate::Storage for Context {
     }
 }
 
-/// Which work a worker thread runs.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Role {
-    /// Pool worker at this index, polling ordinary tasks. Worker zero runs on
-    /// the thread calling [`crate::Runner::start`] and shuts the runner down.
-    Pool(u32),
-    /// A worker with a thread and io_uring ring of its own, started for one
-    /// dedicated or blocking task that it polls as its root.
-    Dedicated,
-}
-
-impl Role {
-    /// Whether this worker polls the pool's ordinary tasks.
-    pub const fn is_pool(self) -> bool {
-        matches!(self, Self::Pool(_))
-    }
-
-    /// Whether this is worker zero, which polls the runner's root and shuts the
-    /// runner down.
-    pub const fn owns_runner(self) -> bool {
-        matches!(self, Self::Pool(0))
-    }
-}
-
-/// A pool worker's seat in the pool: its index, the task set whose tasks it
-/// polls, and its run queue. Dedicated workers have no seat.
-struct Seat {
-    /// Index of this worker in the pool, as in [`Role::Pool`].
-    index: u32,
-    /// Identity of the pool's task set, which [`Local::seat_for`] compares with a
-    /// task's owner.
-    tasks: NonZeroU64,
-    /// The owner's end of this worker's FIFO run queue, whose shared end the
-    /// pool keeps for thieves.
-    ready: Ready,
-}
-
-/// Mutable execution state accessed only by its owning worker thread.
-///
-/// Polls and callbacks obtain this state through [`Self::current`] or
-/// [`Self::with_current`]. They release each borrow before running user code,
-/// including waker methods and destructors.
-pub struct Local {
-    /// This worker's seat, or `None` on a dedicated worker, which polls only
-    /// its root.
-    seat: Option<Seat>,
-    /// The io_uring ring's owner, taken only after kernel retirement so it can
-    /// be dropped unborrowed.
-    pub driver: Option<Driver>,
-    /// This worker's end of its sleep timers: the timers, their cached bound,
-    /// the registrations of sleeps dropped here, and the rescue pacing.
-    pub timers: WorkerTimers,
-    /// Reject new registration and send wakes to the global queue, while
-    /// allowing idempotent cancellation.
-    pub closing: bool,
-    /// This worker's service time and whether an idle wait left it stale (see
-    /// [`super::sleep`]).
-    pub clock: ServiceClock,
-    /// Root wake flag, set by local wakes or applied mailbox messages and
-    /// taken before each root poll so a wake during the poll is kept.
-    pub root_ready: bool,
-    /// Strong mailbox ownership retained through kernel retirement.
-    pub mailbox: Arc<Mailbox>,
-    /// Callbacks and retired owners collected while Local is borrowed.
-    pub deferred: Deferred,
-    /// Runner configuration, metrics, and shared adapters.
-    shared: Arc<Shared>,
-    /// This worker's contribution currently included in the aggregate gauge.
-    reported_pending: usize,
-}
-
-impl Local {
-    /// Construct an io_uring ring on the thread that will own all its
-    /// submissions, for a worker that waits through `parker`. A pool worker
-    /// uses the mailbox and timers the pool created for it and takes the
-    /// owner's end of its run queue. It panics if its index is out of range,
-    /// if `parker` is not the parker the pool created for it, or if that end
-    /// was already taken. A dedicated worker creates a mailbox for its word and
-    /// its own timers, and has no run queue. An I/O error at startup returns
-    /// before the run queue's owner is taken.
-    fn new(shared: Arc<Shared>, role: Role, parker: &Parker) -> std::io::Result<Self> {
-        #[cfg(test)]
-        tests::before_startup(&shared.workers)?;
-
-        let (mailbox, timers) = match role {
-            Role::Pool(index) => {
-                let mailbox = shared.pool.mailbox(index).clone();
-                assert!(
-                    mailbox.unparker.unparks(parker),
-                    "a pool worker must start with the parker the pool created for it"
-                );
-                (mailbox, shared.pool.timers()[index as usize].clone())
-            }
-            Role::Dedicated => (
-                Arc::new(Mailbox::new(parker.unparker())),
-                Arc::new(Timers::new(Instant::now())),
-            ),
-        };
-        let now = Instant::now();
-        let driver = Driver::new(
-            shared.cfg.ring_size,
-            shared.cfg.storage_queue_depth as usize,
-            parker.unparker(),
-            now,
-        )?;
-
-        // Only this worker pushes and pops, while the pool keeps the shared
-        // end for thieves.
-        let seat = match role {
-            Role::Pool(index) => Some(Seat {
-                index,
-                tasks: shared.tasks.id(),
-                ready: shared.pool.queue(index).owner(),
-            }),
-            Role::Dedicated => None,
-        };
-        Ok(Self {
-            seat,
-            driver: Some(driver),
-            timers: WorkerTimers::new(timers, now),
-            closing: false,
-            clock: ServiceClock::new(now),
-            root_ready: true,
-            mailbox,
-            deferred: Deferred::default(),
-            shared,
-            reported_pending: 0,
-        })
-    }
-
-    /// Return the worker installed on this thread, including during cleanup.
-    /// Returns `None` when no worker is installed or its TLS key has been destroyed.
-    pub fn current() -> Option<Rc<RefCell<Self>>> {
-        // Escaped wakers can run from native TLS destructors after this key is gone.
-        CURRENT
-            .try_with(|current| current.borrow().clone())
-            .ok()
-            .flatten()
-    }
-
-    /// Return the current worker if it owns `mailbox`, including during shutdown.
-    #[inline(always)]
-    pub fn owner(mailbox: &Weak<Mailbox>) -> Option<Rc<RefCell<Self>>> {
-        let local = Self::current()?;
-
-        // The weak reference preserves allocation identity without retaining a worker.
-        let matches = ptr::eq(Arc::as_ptr(&local.borrow().mailbox), mailbox.as_ptr());
-        matches.then_some(local)
-    }
-
-    /// Run `f` with the worker installed on this thread, or with `None` when
-    /// no worker is installed or its TLS key has been destroyed. The worker is
-    /// borrowed in place rather than through a clone of its handle, so the
-    /// caller must hold no `Local` borrow, and `f` must run no user code while
-    /// it holds the worker.
-    #[inline]
-    pub fn with_current<R>(f: impl FnOnce(Option<&mut Self>) -> R) -> R {
-        let mut f = Some(f);
-
-        // Escaped wakers can run from native TLS destructors after this key is gone.
-        let result = CURRENT.try_with(|current| {
-            let current = current.borrow();
-            let local = current.as_ref()?;
-            let f = f.take().expect("the closure must be taken only once");
-            Some(f(Some(&mut local.borrow_mut())))
-        });
-
-        if let Ok(Some(result)) = result {
-            return result;
-        }
-
-        // Without a worker, `f` runs outside the TLS borrow.
-        let f = f.take().expect("the closure must be taken only once");
-        f(None)
-    }
-
-    /// This worker's run queue and pool, for a runnable of the task set
-    /// `owner`, when this worker is a pool worker that polls that set's tasks
-    /// and is not closing. A closing worker polls nothing more, so it serves no
-    /// task set.
-    #[inline]
-    pub fn seat_for(&mut self, owner: NonZeroU64) -> Option<(&mut Ready, &Pool)> {
-        let Self {
-            seat,
-            shared,
-            closing,
-            ..
-        } = self;
-        match seat {
-            Some(seat) if seat.tasks == owner && !*closing => Some((&mut seat.ready, &shared.pool)),
-            _ => None,
-        }
-    }
-
-    /// Which work this worker runs.
-    pub const fn role(&self) -> Role {
-        match &self.seat {
-            Some(seat) => Role::Pool(seat.index),
-            None => Role::Dedicated,
-        }
-    }
-
-    /// This pool worker's run queue. Panics on a dedicated worker.
-    pub const fn ready(&self) -> &Ready {
-        &self
-            .seat
-            .as_ref()
-            .expect("the worker must be a pool worker")
-            .ready
-    }
-
-    /// This pool worker's run queue, mutably. Panics on a dedicated worker.
-    const fn ready_mut(&mut self) -> &mut Ready {
-        &mut self
-            .seat
-            .as_mut()
-            .expect("the worker must be a pool worker")
-            .ready
-    }
-
-    /// Release an operation on its worker, directly or through its mailbox.
-    ///
-    /// A worker whose mailbox is closed or gone has already taken responsibility
-    /// for cleanup.
-    pub fn cancel(mailbox: &Weak<Mailbox>, id: WaiterId) {
-        if let Some(local) = Self::owner(mailbox) {
-            // Owner-local drops also reach this path after the mailbox has closed.
-            local.borrow_mut().release(id);
-            return;
-        }
-
-        if let Some(mailbox) = mailbox.upgrade() {
-            // If closure wins the race, worker cleanup will release the operation.
-            let _ = mailbox.send(Message::Cancel(id));
-        }
-    }
-
-    /// Detach observation without running callbacks under the local borrow.
-    fn release(&mut self, id: WaiterId) {
-        self.driver.as_mut().unwrap().orphan(id, &mut self.deferred);
-    }
-
-    /// Update aggregate pending-operation metrics using only this worker's delta.
-    fn update_pending(&mut self) {
-        // Count active requests, including queued ones. Completed results waiting
-        // for their callers no longer contribute to the pending count.
-        let pending = self.driver.as_ref().unwrap().len();
-
-        // Other workers update the same gauge. Apply only our change so their
-        // contributions remain intact.
-        if pending > self.reported_pending {
-            self.shared
-                .pending_operations
-                .inc_by((pending - self.reported_pending) as _);
-        } else if pending < self.reported_pending {
-            self.shared
-                .pending_operations
-                .dec_by((self.reported_pending - pending) as _);
-        }
-        self.reported_pending = pending;
-    }
-
-    /// Whether task polling or callbacks prevent the worker from parking. A
-    /// pool worker also has the pool's global queue to take from.
-    fn is_ready(&self) -> bool {
-        let seat = self.seat.as_ref();
-        seat.is_some_and(|seat| !seat.ready.is_empty())
-            || self.root_ready
-            || !self.deferred.is_empty()
-            || (seat.is_some() && self.shared.pool.has_global())
-    }
-
-    /// Whether the deadline of a sleep's first poll on this worker has passed,
-    /// given `created`, the sleep's creation time if it kept one (see
-    /// [`ServiceClock::passed`]).
-    #[inline]
-    pub fn sleep_passed(&mut self, deadline: Instant, created: Option<Instant>) -> bool {
-        self.clock.passed(deadline, created)
-    }
-
-    /// Register a sleep's `waker` at `deadline` in this worker's timers. The
-    /// worker must not be closing.
-    #[inline]
-    pub fn register_sleep(&mut self, waker: Waker, deadline: Instant) -> Sleeper {
-        self.timers.register(waker, deadline)
-    }
-
-    /// Queue the registration of a dropped sleep, or of one that a poll
-    /// completed early, for removal without the timers' lock, if `sleeper`
-    /// registered on this worker and the worker is not closing (see
-    /// [`WorkerTimers::abandon`]). True means that the registration is queued
-    /// for removal by the next service pass or by cleanup, and a peer's
-    /// rescue may still fire it before then, not that the sleep has ended.
-    /// The caller removes the registration itself otherwise.
-    #[inline]
-    pub fn abandon_sleep(&mut self, sleeper: &Sleeper) -> bool {
-        self.timers.abandon(sleeper, self.closing)
-    }
-
-    /// Destroy `waker` in this worker's next callback batch, outside any
-    /// borrow of the worker.
-    #[inline]
-    pub fn defer_drop(&mut self, waker: Waker) {
-        self.deferred.push_drop(waker);
-    }
-
-    /// Earliest firing time across request deadlines and sleeps, or a time
-    /// never later than it.
-    fn next_deadline(&self) -> Option<Instant> {
-        [
-            self.driver.as_ref().unwrap().next_deadline(),
-            self.timers.next_deadline(),
-        ]
-        .into_iter()
-        .flatten()
-        .min()
-    }
-
-    /// [`Self::next_deadline`] for an idle park, after taking the timers'
-    /// bound again. Drops and early completions leave the cached bound where
-    /// it was, so without this a dropped timeout would cost the idle worker
-    /// a timed wake at its firing time. Only a worker whose cached bound is
-    /// finite takes the timers' lock for it.
-    fn park_deadline(&mut self) -> Option<Instant> {
-        self.timers.refresh();
-        self.next_deadline()
-    }
-}
-
-thread_local! {
-    /// Checked access to the one worker allowed on the current thread.
-    static CURRENT: RefCell<Option<Rc<RefCell<Local>>>> = const { RefCell::new(None) };
-}
-
-/// Thread-local worker access, cleared after mandatory cleanup on every exit.
-struct Scope;
-
-impl Scope {
-    /// Reject nesting before any directory hold, thread, or io_uring ring is
-    /// created.
-    fn assert_vacant() {
-        CURRENT.with(|current| {
-            assert!(
-                current.borrow().is_none(),
-                "nested io_uring runtime entry is not supported"
-            );
-        });
-    }
-
-    /// Install one worker, retaining the entry check as a defensive invariant.
-    fn install(local: Rc<RefCell<Local>>) -> Self {
-        CURRENT.with(|current| {
-            let mut current = current.borrow_mut();
-            assert!(current.is_none(), "nested io_uring worker scope");
-            *current = Some(local);
-        });
-        Self
-    }
-}
-
-impl Drop for Scope {
-    fn drop(&mut self) {
-        CURRENT.with(|current| {
-            // Worker still owns Local, so clearing TLS cannot destroy it under this borrow.
-            current.borrow_mut().take();
-        });
-    }
-}
-
 /// Abort if cleanup exits before kernel-visible resources can be released.
 /// Forget this guard only after all outstanding operations have retired.
 struct RetirementGuard;
@@ -1471,6 +1107,9 @@ pub struct Worker {
     local: Rc<RefCell<Local>>,
     /// Cleared only after local cleanup, including during an unexpected unwind.
     scope: Option<Scope>,
+    /// Runner configuration, metrics, and shared adapters, released after
+    /// the worker's TLS is cleared.
+    shared: Arc<Shared>,
     /// Callback batch detached from Local and reused after draining.
     deferred: Deferred,
     /// First poll, infrastructure, or callback failure.
@@ -1500,6 +1139,10 @@ pub struct Worker {
     ///
     /// [`Wheel::bound`]: super::wheel::Wheel::bound
     backlog: bool,
+    /// This worker's share of the pending-operations gauge as last reported:
+    /// the requests its driver tracked after its latest service pass or its
+    /// closure.
+    reported_pending: usize,
     /// False until kernel retirement and callback cleanup have finished.
     finished: bool,
 }
@@ -1508,22 +1151,24 @@ impl Worker {
     /// Install TLS only after constructing a cleanup owner. A pool worker
     /// counts itself in the pool's shutdown barrier, and its cleanup leaves it.
     /// The worker keeps `parker`, the parker of the word its `local` driver
-    /// and mailbox notify. Panics if this thread already has a worker
-    /// installed.
-    fn new(local: Local, parker: Parker) -> Self {
+    /// and mailbox notify, and `shared`, the runner's state. Panics if this
+    /// thread already has a worker installed.
+    fn new(shared: Arc<Shared>, local: Local, parker: Parker) -> Self {
         if local.role().is_pool() {
-            local.shared.pool.enter();
+            shared.pool.enter();
         }
         let local = Rc::new(RefCell::new(local));
         let mut worker = Self {
             local: local.clone(),
             scope: None,
+            shared,
             deferred: Deferred::default(),
             panics: Panics::default(),
             inbox: Vec::new(),
             parker,
             seen_seq: 0,
             backlog: false,
+            reported_pending: 0,
             finished: false,
         };
         worker.scope = Some(Scope::install(local));
@@ -1555,22 +1200,45 @@ impl Worker {
         F: FnOnce() -> Fut,
         Fut: Future,
     {
+        // A test can inject a startup error before the ring is created.
+        cfg_if::cfg_if! {
+            if #[cfg(test)] {
+                let fault = tests::before_startup(&shared.workers);
+            } else {
+                let fault: std::io::Result<()> = Ok(());
+            }
+        }
+
+        let seat = match role {
+            Role::Pool(index) => Some((index, shared.pool.clone(), shared.tasks.id())),
+            Role::Dedicated => None,
+        };
+
         // Raise a startup error as a panic and catch it at once, so the panic
         // hook reports it here. Callers propagate the payload with
         // resume_unwind, which skips the hook, or hand it to the panicker like
         // a task panic, so the hook reports it exactly once. Returning the
         // payload instead of unwinding drops `build` and `service` outside any
         // unwind, since their destructors may panic.
-        let local = Local::new(shared.clone(), role, &parker).map_err(|error| {
-            catch_unwind(AssertUnwindSafe(|| {
-                panic!(
-                    "failed to create native io_uring worker: {error} (the runtime requires Linux 7.0 or newer)"
+        let local = fault
+            .and_then(|()| {
+                Local::new(
+                    &parker,
+                    shared.cfg.ring_size,
+                    shared.cfg.storage_queue_depth as usize,
+                    seat,
                 )
-            }))
-            .expect_err("a startup error must panic")
-        })?;
-        let mut worker = Self::new(local, parker);
-        let mailbox = worker.local.borrow().mailbox.clone();
+            })
+            .map_err(|error| {
+                catch_unwind(AssertUnwindSafe(|| {
+                    panic!(
+                        "failed to create native io_uring worker: {error} (the runtime requires Linux 7.0 or newer)"
+                    )
+                }))
+                .expect_err("a startup error must panic")
+            })?;
+        let mut worker = Self::new(shared.clone(), local, parker);
+        let mailbox = worker.local.borrow().mailbox().clone();
 
         // Register the background service as an ordinary task before constructing
         // the separately polled root.
@@ -1650,7 +1318,7 @@ impl Worker {
     fn callbacks(&mut self, searcher: Option<&mut Searcher<'_>>) {
         // An empty batch runs no user code, so a searching worker keeps its
         // count rather than hand the search on.
-        if self.local.borrow().deferred.is_empty() {
+        if !self.local.borrow().has_deferred() {
             return;
         }
 
@@ -1662,7 +1330,7 @@ impl Worker {
         }
 
         // Reuse the emptied batch while callbacks collect more work in Local.
-        mem::swap(&mut self.deferred, &mut self.local.borrow_mut().deferred);
+        self.local.borrow_mut().swap_deferred(&mut self.deferred);
         self.deferred.run(&mut self.panics);
     }
 
@@ -1688,14 +1356,14 @@ impl Worker {
             // the task of every runnable the closed queue discards. Cleanup
             // drains the set. Closing again does nothing.
             if role.owns_runner() {
-                local.shared.tasks.close();
-                local.shared.pool.close();
+                self.shared.tasks.close();
+                self.shared.pool.close();
             }
-            local.closing = true;
+            local.begin_closing();
             if role.is_pool() {
                 return;
             }
-            local.mailbox.clone()
+            local.mailbox().clone()
         };
         self.close_mailbox(&mailbox);
     }
@@ -1732,10 +1400,8 @@ impl Worker {
         // A pool worker that stopped early, after a failure, waits for the
         // runner to close the pool, so the set it drains below is closed and
         // retains the task of every runnable it discards.
-        let (role, shared) = {
-            let local = self.local.borrow();
-            (local.role(), local.shared.clone())
-        };
+        let role = self.local.borrow().role();
+        let shared = self.shared.clone();
         if role.is_pool() {
             // The drive loop withdrew this worker from the idle set and
             // returned its search count when it ended, unwinding included, so
@@ -1776,7 +1442,7 @@ impl Worker {
             shared.pool.finish();
 
             // No pool task can run from here on, so the mailbox can close.
-            let mailbox = self.local.borrow().mailbox.clone();
+            let mailbox = self.local.borrow().mailbox().clone();
             self.close_mailbox(&mailbox);
         }
 
@@ -1793,23 +1459,8 @@ impl Worker {
         // to detach and sleeps registered here release no waker. Driver service
         // can still produce deferred work, and so can callbacks that drop
         // sleeps registered on other workers' open timers.
-        {
-            let mut local = self.local.borrow_mut();
-            let Local {
-                driver,
-                timers,
-                deferred,
-                ..
-            } = &mut *local;
-            driver.as_mut().unwrap().close(deferred);
-
-            // Registrations queued by sleeps dropped here before the worker
-            // began closing leave first, so closure wakes no dropped sleep's
-            // waker. A closing worker removes a dropped sleep's registration
-            // at once, so none queues from now on.
-            timers.close(deferred);
-            local.update_pending();
-        }
+        let pending = self.local.borrow_mut().close_io();
+        self.report_pending(pending);
         self.callbacks(None);
 
         // Retained writes, syncs, and resizes still need to finish. Cancelled
@@ -1828,11 +1479,11 @@ impl Worker {
             // A callback can still drop a sleep registered on another worker's
             // open timers, releasing its waker into this batch. Run it before
             // finishing or waiting, since it may be what retained work awaits.
-            if !local.deferred.is_empty() {
+            if local.has_deferred() {
                 continue;
             }
 
-            if local.driver.as_ref().unwrap().is_empty() {
+            if !local.has_requests() {
                 break;
             }
 
@@ -1840,19 +1491,17 @@ impl Worker {
 
             // Parking only enters the kernel and invokes no user callbacks.
             // Keeping the driver in Local preserves the cleanup owner on unwind.
-            let parked = local
-                .driver
-                .as_mut()
-                .unwrap()
-                .park(&self.parker, self.seen_seq, deadline);
+            let parked = local.park(&self.parker, self.seen_seq, deadline);
             drop(local);
             parked.expect("io_uring shutdown wait failed");
         }
 
-        // No SQE can reference request resources now. Driver destruction can
-        // unwind normally, and TLS remains available until that destruction ends.
+        // No SQE can reference request resources now. Taking the driver checks
+        // that while the guard is still armed, so a failed check aborts rather
+        // than unwinding into a second cleanup. Driver destruction can unwind
+        // normally, and TLS remains available until that destruction ends.
+        let driver = self.local.borrow_mut().take_driver();
         mem::forget(retirement);
-        let driver = self.local.borrow_mut().driver.take();
         self.panics.run(|| drop(driver));
         self.finished = true;
         self.scope.take();
@@ -1891,80 +1540,36 @@ impl Worker {
             let Some(message) = self.inbox.pop() else {
                 break;
             };
-            match message {
-                // Taken under the inbox lock, which orders the root's next
-                // poll after the waking thread's writes. Sleeps rely on this
-                // (see `RootWaker::is_current`).
-                Message::WakeRoot => self.local.borrow_mut().root_ready = true,
-                Message::Forward(id, sender) => {
-                    let mut local = self.local.borrow_mut();
-                    let Local {
-                        driver, deferred, ..
-                    } = &mut *local;
-                    driver.as_mut().unwrap().forward(id, sender, deferred);
-                }
-                Message::Cancel(id) => self.local.borrow_mut().release(id),
-            }
+            self.local.borrow_mut().apply(message);
         }
     }
 
-    /// Service the io_uring ring and timers using one time sample, collecting
-    /// callbacks, and return whether kernel service was deferred to an idle
-    /// wait. Timer service first removes the registrations of sleeps dropped
-    /// or completed early on this worker since the last pass, then expires due
-    /// ones. A pool worker that is not closing also expires its peers' overdue
-    /// timers, at most once per [`RESCUE_INTERVAL`](super::sleep::RESCUE_INTERVAL).
+    /// Run a service pass (see [`Local::service`]), record whether it left a
+    /// backlog, report the requests still pending, and return whether kernel
+    /// service was deferred to an idle wait.
     fn service(&mut self, defer_kernel_service: bool) -> bool {
-        let mut local = self.local.borrow_mut();
+        let Service {
+            kernel_deferred,
+            behind,
+            pending,
+        } = self.local.borrow_mut().service(defer_kernel_service);
+        self.backlog = behind;
+        self.report_pending(pending);
+        kernel_deferred
+    }
 
-        // First polls of sleeps compare their deadlines with this time until
-        // the next pass or idle wait.
-        let now = local.clock.sample();
-
-        let Local {
-            seat,
-            driver,
-            timers,
-            closing,
-            deferred,
-            shared,
-            ..
-        } = &mut *local;
-        let result = driver
-            .as_mut()
-            .unwrap()
-            .service(now, defer_kernel_service, deferred);
-        let outcome = result.expect("io_uring driver service failed");
-
-        // A pool worker caps its fires at its run queue's room, clamped to at
-        // least one, and a dedicated worker, which has none, at a full budget.
-        let pass = timers.service(
-            now,
-            || seat.as_ref().map_or(usize::MAX, |seat| seat.ready.room()),
-            deferred,
-        );
-
-        // Both backlog checks are conservative. An early deadline bound or
-        // a stale cancellation ID can keep the flag set.
-        let driver = driver.as_ref().unwrap();
-        self.backlog = pass.behind || driver.is_behind(now);
-
-        // A peer stalled in a long poll cannot serve its own timers. A closing
-        // worker runs no more tasks, so it leaves them to the others.
-        if let Some(seat) = seat
-            && !*closing
-        {
-            timers.rescue(
-                shared.pool.timers(),
-                seat.index as usize,
-                now,
-                pass.nanos,
-                deferred,
-            );
+    /// Bring this worker's share of the pending-operations gauge to
+    /// `pending`, the requests its driver still tracks.
+    fn report_pending(&mut self, pending: usize) {
+        // Other workers update the same gauge. Apply only our change, as one
+        // signed delta, so their contributions remain intact. Both counts
+        // convert to the gauge's width before the subtraction, so the delta
+        // is the one a separate increment or decrement would apply.
+        if pending != self.reported_pending {
+            let delta = (pending as GaugeValue).wrapping_sub(self.reported_pending as GaugeValue);
+            self.shared.pending_operations.inc_by(delta);
         }
-
-        local.update_pending();
-        outcome
+        self.reported_pending = pending;
     }
 
     /// Take the next runnable to poll, as `shift` picks it: a share of the
@@ -2039,15 +1644,12 @@ impl Worker {
         root_waker: &Waker,
         mut shift: Option<&mut Shift<'_>>,
     ) -> Option<Fut::Output> {
-        let (mailbox, shared, spinner_cfg, role) = {
+        let (mailbox, role) = {
             let local = self.local.borrow();
-            (
-                local.mailbox.clone(),
-                local.shared.clone(),
-                local.shared.cfg.idle_spinner.clone(),
-                local.role(),
-            )
+            (local.mailbox().clone(), local.role())
         };
+        let shared = self.shared.clone();
+        let spinner_cfg = shared.cfg.idle_spinner.clone();
         let (pool, index) = match role {
             Role::Pool(index) => (Some(&*shared.pool), Some(index)),
             Role::Dedicated => (None, None),
@@ -2068,7 +1670,7 @@ impl Worker {
         // The first polls precede the first service pass, so sleeps polled in
         // between compare their deadlines with the time of this start, which
         // follows the construction of the root.
-        self.local.borrow_mut().clock.sample();
+        self.local.borrow_mut().sample_clock();
 
         // A sleep polled with the root's waker on this thread may skip its
         // timers' lock, as with a task's waker (see [`super::sleep`]). The
@@ -2128,7 +1730,7 @@ impl Worker {
 
             // The root has no runnable. Its flag also records notifications
             // forwarded from other workers through the mailbox.
-            let poll_root = mem::take(&mut self.local.borrow_mut().root_ready);
+            let poll_root = self.local.borrow_mut().take_root_ready();
 
             if poll_root {
                 // The root can wake work and block waiting for it just as a
@@ -2190,14 +1792,11 @@ impl Worker {
             // the pre-service idle decision alone is not enough to permit parking.
             // They can also drop sleeps registered here, whose removal and
             // released wakers wait for a service pass, which runs first.
-            let (ready, needs_kernel, pending_submissions) = {
-                let local = self.local.borrow();
-                (
-                    local.is_ready() || local.timers.has_dropped(),
-                    !local.driver.as_ref().unwrap().is_empty(),
-                    local.driver.as_ref().unwrap().has_pending_submissions(),
-                )
-            };
+            let Snapshot {
+                ready,
+                needs_kernel,
+                pending_submissions,
+            } = self.local.borrow().snapshot();
 
             // Whether a turn that goes round again owes a catch-up: an idle
             // turn must stage work introduced by its callbacks, and a wake
@@ -2272,11 +1871,10 @@ impl Worker {
             // Unfinished requests need the io_uring wait to run deferred kernel
             // work. A futex wake alone cannot advance their I/O.
             if needs_kernel {
-                let result = self.local.borrow_mut().driver.as_mut().unwrap().park(
-                    &self.parker,
-                    self.seen_seq,
-                    deadline,
-                );
+                let result = self
+                    .local
+                    .borrow_mut()
+                    .park(&self.parker, self.seen_seq, deadline);
 
                 // Withdraw before callbacks so their kicks cannot spend a wake
                 // on this already running worker. A claim's count stays held
@@ -2319,7 +1917,7 @@ impl Worker {
             // sleep created before the wait to be ahead. Marking the service
             // time stale leaves the clock read to such a poll, so a turn that
             // only repolls registered sleeps reads no clock for them.
-            self.local.borrow_mut().clock.mark_stale();
+            self.local.borrow_mut().mark_clock_stale();
         }
     }
 }
