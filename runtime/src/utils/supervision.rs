@@ -144,9 +144,25 @@ impl Tree {
 
     /// Aborts the task and all descendants rooted at this node.
     pub(crate) fn abort(self: &Arc<Self>) {
+        // This node first, as the walk below would take it. A leaf, the
+        // common case for a finished task, then needs no work list.
+        let result = {
+            let mut inner = self.inner.lock();
+            inner.abort()
+        };
+        let Some((task, children)) = result else {
+            return;
+        };
+        if let Some(aborter) = task {
+            aborter.abort();
+        }
+
         // Walk the supervision tree iteratively so deep clone/spawn chains do
         // not exhaust the thread stack while propagating aborts.
-        let mut pending = vec![Arc::clone(self)];
+        let mut pending: Vec<Arc<Self>> = children
+            .into_iter()
+            .filter_map(|child| child.upgrade())
+            .collect();
         while let Some(node) = pending.pop() {
             // Keep the parent link until `Drop` so stale-child accounting
             // stays centralized in one place.
@@ -174,6 +190,12 @@ impl Tree {
     /// Drops a strong ancestry chain iteratively to avoid recursive `Arc`
     /// teardown.
     fn drop_ancestry(parent: Arc<Self>) {
+        // Usually another owner keeps the parent, and dropping this handle is
+        // all the walk below would do.
+        if Arc::strong_count(&parent) != 1 {
+            return;
+        }
+
         let mut pending = vec![parent];
         while let Some(node) = pending.pop() {
             // Only continue walking upward when this loop owns the final strong
