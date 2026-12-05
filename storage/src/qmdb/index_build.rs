@@ -1240,7 +1240,7 @@ mod tests {
     };
     use commonware_runtime::{Clock as _, Runner as _, Supervisor as _, deterministic};
     use commonware_utils::{NZUsize, TestRng, sequence::FixedBytes, test_rng};
-    use core::{ops::Range, time::Duration};
+    use core::{borrow::Borrow, ops::Range, time::Duration};
     use futures::{
         Stream,
         future::{pending, ready},
@@ -1338,11 +1338,11 @@ mod tests {
 
         fn read_many(
             &self,
-            positions: &[u64],
+            positions: &[impl Borrow<u64> + Sync],
         ) -> impl Future<Output = Result<Vec<Self::Item>, JournalError>> + Send {
             ready(Ok(positions
                 .iter()
-                .map(|&position| self.ops[position as usize].clone())
+                .map(|position| self.ops[*position.borrow() as usize].clone())
                 .collect()))
         }
 
@@ -1350,10 +1350,13 @@ mod tests {
             self.ops.get(position as usize).cloned()
         }
 
-        fn try_read_many_sync(&self, positions: &[u64]) -> Vec<Option<Self::Item>> {
+        fn try_read_many_sync(
+            &self,
+            positions: &[impl Borrow<u64> + Sync],
+        ) -> Vec<Option<Self::Item>> {
             positions
                 .iter()
-                .map(|&position| self.try_read_sync(position))
+                .map(|position| self.try_read_sync(*position.borrow()))
                 .collect()
         }
 
