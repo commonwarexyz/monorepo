@@ -1,0 +1,172 @@
+# commonware-mac
+
+Short signature-free transactions on commonware Simplex.
+
+This example implements the MAC-based transaction authentication protocol of "Short Signature-Free
+Transactions in Byzantine Consensus" (Algorithm 1 and the proposer-bound optimization of Section 4)
+on top of commonware Simplex under the `n >= 5f + 1` fault model. Validators and users use
+post-quantum cryptography from genesis (ML-DSA-65 identities, consensus votes, and published block
+records, ML-KEM-768 authenticated sessions and p2p links via SAKE V1 + CUPS V1 with
+ChaCha20-Poly1305, and keyed BLAKE3 MAC authenticators). Execution runs strictly after
+finalization on `commonware-glue`'s executor, ordered stateful mode, and `transfers::Selection`
+over a QMDB.
+
+## Architecture
+
+```text
+ users --TCP, SAKE(ML-KEM-768, ML-DSA-65)+CUPS--> session server --> pool        checker
+   ^                                                   ^  epoch notices      (seeds, floor,
+   |  BlockStream (f + 1 signed records)               |                       rejections)
+   |  Exoware Store <--- Publisher <---+               |                         ^   ^
+ validators --p2p lookup, SAKE+CUPS----+---------------+-------------------------+   |
+        | votes, certs, resolver       | blocks        | columns                 |   |
+ +------v------------------------------v---------------v-------+                 |   |
+ | simplex engine (Scheme = reports + ML-DSA-65, N5f1)         |                 |   |
+ +------+---------------------------------------------+--------+                 |   |
+        | automaton, relay, reporter                  | activity                 |   |
+ +------v---------+                                   |                          |   |
+ | Gated          |<--- notarizations (R cache) ------+                          |   |
+ +------+---------+     columns out on broadcast                                 |   |
+ +------v--------------------------+                                             |   |
+ | marshal standard Inline         |  propose (R + submissions from the pool)    |   |
+ |   application.rs                |  verify (context, R, column, tags) ---------+   |
+ +------+--------------------------+                                                 |
+        | finalized blocks, in order (the log)                                       |
+ +------v--------------------------+                                                 |
+ | glue::executor                  |  one executed block per finalized block         |
+ +------+--------------------------+                                                 |
+ +------v--------------------------+                                                 |
+ | stateful ordered mode           |  ledger.rs (glue::transfers against QMDB)       |
+ |   finalized hook ---------------+--> pool prune, checker raise, epoch, wake ------+
+ +---------------------------------+
+```
+
+A user opens an ML-KEM-768 / ML-DSA-65 session to each validator to obtain per-epoch MAC keys
+derived from each validator's per-epoch seed. Once the user holds keys for an epoch from at least
+`4f + 1` validators, it builds a compact bit-packed authenticator and submits the transfer directly
+to one proposer (no mempool gossip). The proposer embeds the parent block's notarization `R` and
+sends each peer its column of tags. Peers compare tags through the durable `Checker` and attach a
+compact yes/no report to their Simplex notarize vote. After finalization, the ledger settles the
+parent block's pending transactions from the `2f + 1` yes rule over `R` and applies valid transfers
+in order to the QMDB.
+
+The running example confirms transactions by the executed record produced in the next block (way 2
+in the paper). Way 1 (`report::fast_path`) is implemented and unit tested in the library but is
+not wired into the running node. After each block executes, every validator's `Publisher` signs a
+`PublishedBlock` containing the settled transactions (applied or dropped, with rejected entries
+omitted) and writes it to an Exoware store. Clients and standalone readers run `BlockStream` to
+accept each height once `f + 1` distinct validators sign the identical record. Clients also confirm
+application when `f + 1` validators report an applied account nonce strictly above the transfer's
+nonce via `Request::Account`, so transfers still confirm when the store is unavailable. The submit
+helpers require the caller to issue at most one distinct transfer per account nonce.
+
+The session server uses `AdmitAll` in this demo, admitting every ML-DSA-65 user key. A production
+deployment should supply an `AdmissionPolicy` restricting which user keys may open sessions.
+
+## Usage
+
+_To run this example, you must first install [Rust](https://www.rust-lang.org/tools/install)._
+
+First, start a local Exoware simulator in one terminal (stores data under `./data/exoware`,
+is unauthenticated, and listens on all interfaces at `0.0.0.0:8080` by default):
+
+```bash
+cargo run --release --bin commonware-mac -- simulator
+```
+
+Next, start six validators, each in its own terminal. Every validator derives its ML-DSA-65 key
+from `--index`, listens for peers on `3000 + index`, listens for user sessions on
+`4000 + index`, and publishes executed blocks to `--exoware-url` (default
+`http://127.0.0.1:8080`):
+
+```bash
+cargo run --release --bin commonware-mac -- validator --index 0
+cargo run --release --bin commonware-mac -- validator --index 1
+cargo run --release --bin commonware-mac -- validator --index 2
+cargo run --release --bin commonware-mac -- validator --index 3
+cargo run --release --bin commonware-mac -- validator --index 4
+cargo run --release --bin commonware-mac -- validator --index 5
+```
+
+Never derive keys from sequential integers outside a demo.
+
+In another terminal, start a standalone reader to follow and print every verified executed block
+from sequence 1 (add `--live` to follow only new records):
+
+```bash
+cargo run --release --bin commonware-mac -- stream
+```
+
+In another terminal, start a demo user. User `0` connects to all six validator session ports,
+fetches keys for the open epochs, follows the live executed block stream, and submits three
+transfers of `10` units to user `1`:
+
+```bash
+cargo run --release --bin commonware-mac -- user --index 0 --to 1 --amount 10 --count 3
+```
+
+All validators must pass the same `--validators`, `--p2p-base-port`, `--key-epoch-length`,
+`--funded-accounts`, and `--genesis-balance` values. The `validator`, `user`, and `stream`
+subcommands all accept `--exoware-url` and `--exoware-api-key`, and must agree on
+`--validators`. The `user` subcommand must also match `--session-base-port`, and accepts
+`--index`, `--to`, `--amount`, `--count`, `--start-nonce`, `--proposer`,
+`--resubmit-timeout-ms`, `--deadline-ms`, and `--interval-ms`. Running `user` a second time
+on the same network requires `--start-nonce` set to the next unused nonce (for example
+`--start-nonce 3` after a first run with `--count 3`). Validators and `user` also run if the
+simulator is offline, confirming transfers through `Request::Account` nonces and publishing the
+backlog once the store returns.
+
+### Resetting a local network
+
+Each validator stores its state under `./data/mac-<index>` and the simulator stores its state
+under `./data/exoware`. To start a fresh network, stop all validators and the simulator, remove
+`./data` so validator state and the store reset together, and restart every `stream` and `user`
+process.
+
+## What the logs show
+
+- Each validator logs `starting mac validator` with its participant index, ports, store URL,
+  derived tag length, and key epoch length, followed by `executed block` with the executed
+  height, executed block digest, QMDB state target, settled count, and pending count as blocks
+  finalize. A transfer appears as `pending=1` in the block that orders it and `settled=1` in
+  the next block once `R` arrives.
+- The user logs `user online` once it holds keys for an open epoch from at least `4f + 1`
+  validators, logs `accepted block` for each block accepted by its live `BlockStream`,
+  and logs `transfer applied` once an accepted block marks the transfer applied or `f + 1`
+  validators report an applied account nonce above the transfer's nonce. If it stops before
+  confirming application, it logs `transfer not confirmed` with what it observed (whether an
+  accepted block reported `Dropped` and the highest nonce `f + 1` validators reported), which is
+  an observation rather than a negative outcome.
+- The `stream` subcommand prints one summary line per accepted height with its executed digest
+  and transaction count, followed by each applied or dropped transaction in that block.
+
+## Limits
+
+- Committee size is at least 6 validators (`N5f1`, `f = (n - 1) / 5`).
+- Block size is capped at 64 transactions per block in the demo binary, while the library ceiling
+  is `Report::MAX_ENTRIES` (8,192). Every remote decode (p2p, blocks, columns, reports, session
+  frames, and published records) is bounded by configuration. One Exoware stream frame is bounded
+  only by the Exoware SDK.
+- Validator memory and disk retention windows bound age rather than per-epoch count (4 column
+  rounds per sender, 256 report rounds, notarizations at or above the last finalized view, and
+  durable rejections for at most 3 key epochs `[T - 1, T + 1]`). Active traffic is bounded by
+  pool caps and session connection and rate limits. Executed blocks, marshal archives, and QMDB
+  history are not pruned in this example.
+- The local simulator is unauthenticated and listens on all interfaces (`0.0.0.0`), so anyone who
+  can reach it can overwrite or prune any validator's keys (removing records or stalling a
+  publisher with a junk key, never forging a valid validator signature). A real deployment gives
+  each validator an authenticated credential scoped to its own key prefix `0x01 || index`.
+- Published records carry no chain or run identity. Reusing validator keys across runs without
+  resetting validator data and the store together mixes runs or stalls publishing until the new run
+  reaches the old store tip.
+- Replacing or wiping the store under running validators is not detected or repaired. Stop all
+  validators and remove `./data` (validator state and store) together.
+- `BlockStream` subscribes to the store log and reads no key-value ranges, so history evicted by
+  a store retention rule is not recoverable through `BlockStream`.
+- `BlockStream` holds up to `max_pending` (default 16,384) pending heights per validator. If
+  validators publish a backlog one after another with more than `max_pending` heights of spread,
+  excess heights cannot accumulate `f + 1` claims on live or replay streams, while the client's
+  `Request::Account` nonce rule still confirms transfers.
+- Debug builds embed ML-DSA-65 public keys (1,952 bytes) in Simplex consensus contexts, producing
+  large unoptimized async state machines. The binary configures worker threads with
+  `validator::RECOMMENDED_STACK_SIZE` (8 MiB).

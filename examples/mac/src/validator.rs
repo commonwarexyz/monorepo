@@ -1,0 +1,808 @@
+//! Full validator assembly wiring Checker, sessions, pool, columns, Simplex, marshal, executor,
+//! and ordered stateful execution.
+//!
+//! Startup follows the order required by the protocol:
+//! 1. Seed genesis balances into an empty account QMDB (skipped on restart).
+//! 2. Initialize and start the durable [`Checker`].
+//! 3. Create the local [`SharedPool`] and bind the session [`Server`].
+//! 4. Initialize [`ordered::Stateful`] and [`Executor`] (no checkpoints, no pruning).
+//! 5. Initialize marshal `Actor` and create [`Gated`] (creating [`NotarizationCache`] before
+//!    Simplex replays its journal).
+//! 6. Start session server, column receiver, broadcast, marshal, Simplex, executor,
+//!    and ordered stateful actor, await the opened [`Databases`] handle, then start the
+//!    optional executed block [`Publisher`].
+
+use crate::{
+    CONSENSUS_NAMESPACE, P2P_NAMESPACE,
+    application::{Application, BuiltColumns, Config as AppConfig, NotarizationCache, TagChecker},
+    checker::{Checker, Config as CheckerConfig, Mailbox as CheckerMailbox},
+    column::{NetworkSender, ReceiverActor as ColumnReceiver},
+    gate::Gated,
+    ledger::{Databases, Ledger, NoopResolver, account_db_config, seed_genesis},
+    pool::SharedPool,
+    publish::{ExowareStore, Publisher, Store, wake_channel},
+    report::Report,
+    scheme::{Reports, Scheme},
+    session::{
+        CupsUpgrader, DEFAULT_MAX_HANDSHAKE_AGE, DEFAULT_SYNCHRONY_BOUND, SessionSuite, build_cups,
+        server::{Config as SessionConfig, Mailbox as SessionMailbox, Server},
+        session_suite,
+    },
+    tag::Binding,
+    types::{Account, Block, BlockCfg, Column, ConsensusScheme, Executed, ValidatorKey},
+};
+use commonware_broadcast::buffered;
+use commonware_consensus::{
+    marshal::{
+        self,
+        core::{Actor as MarshalActor, Mailbox as MarshalMailbox},
+        resolver::p2p as marshal_resolver,
+        standard::{Inline, Standard},
+    },
+    simplex::{
+        self, Engine, SkipBudget,
+        config::{self as simplex_config, ForwardPolicy, SkipPolicy},
+        elector::RoundRobin,
+    },
+    types::{Epoch, FixedEpocher, ViewDelta},
+};
+use commonware_cryptography::{
+    Digested, Digestible as _, Sha256, Signer as _,
+    certificate::ConstantProvider,
+    ml_dsa::{MlDsa65, PrivateKey as MlDsaPrivateKey},
+    sha256::Digest as Sha256Digest,
+};
+use commonware_glue::{
+    executor::{self, Executor, Halt, StoreConfig},
+    stateful::{db::SyncEngineConfig, ordered},
+};
+use commonware_p2p::{
+    Address, Blocker, Provider, Receiver as P2pReceiver, Sender as P2pSender,
+    authenticated::{self, lookup},
+};
+use commonware_parallel::Sequential;
+use commonware_runtime::{Handle, Network, Quota, Resolver, Spawner, buffer::paged::CacheRef};
+use commonware_storage::{Context as StorageContext, archive::prunable, translator::TwoCap};
+use commonware_utils::{
+    NZDuration, NZU16, NZU32, NZU64, NZUsize, NonZeroDuration, Participant,
+    acknowledgement::Exact,
+    ordered::{BiMap, Map, Set},
+};
+use rand_core::CryptoRng;
+use std::{
+    net::SocketAddr,
+    num::{NonZeroU64, NonZeroUsize},
+    sync::Arc,
+    time::Duration,
+};
+use thiserror::Error;
+
+/// Recommended per-thread stack size (8 MiB) when running a validator in debug builds.
+///
+/// ML-DSA-65 public keys (1,952 bytes) embedded in Simplex consensus contexts produce unoptimized
+/// async state machines that exceed Rust's default 2 MiB thread stack in debug builds. The stack
+/// usage is a fixed function of the by-value key and signature types and is not input dependent.
+/// Configure worker threads (for example via
+/// `commonware_runtime::tokio::Config::with_thread_stack_size` or test helper threads) with at
+/// least this stack size.
+pub const RECOMMENDED_STACK_SIZE: usize = 8 * 1024 * 1024;
+
+/// Computes the shared p2p maximum message size covering Simplex, marshal, and column channels.
+pub fn max_p2p_message_size(participants: u32, max_transactions: usize, tag_bits: u32) -> u32 {
+    let block_cfg = BlockCfg {
+        participants: participants as usize,
+        max_transactions: Report::clamp_entries(max_transactions),
+    };
+    commonware_p2p::max_message_size([
+        simplex::max_payload_size::<ConsensusScheme, Sha256Digest>(participants),
+        marshal::max_payload_size::<Standard<Block>, ConsensusScheme>(participants, &block_cfg),
+        Column::max_encode_size(tag_bits, max_transactions),
+    ])
+}
+
+/// Six p2p channel pairs consumed by a running validator.
+pub struct Channels<S, R> {
+    /// Simplex pending votes.
+    pub pending: (S, R),
+    /// Simplex recovered certificates.
+    pub recovered: (S, R),
+    /// Simplex certificate resolver.
+    pub resolver: (S, R),
+    /// Marshal backfill resolver.
+    pub marshal_resolver: (S, R),
+    /// Marshal block broadcast.
+    pub marshal_broadcast: (S, R),
+    /// Per-validator MAC tag columns.
+    pub columns: (S, R),
+}
+
+/// Configuration for a single validator node.
+///
+/// Chain-defining parameters (`participants`, `genesis_balances`, `max_transactions`, `binding`,
+/// `tag_bits`, and `key_epoch_length`) are fixed at genesis and must not be changed across
+/// restarts on existing storage.
+#[derive(Clone)]
+pub struct Config<St: Store = ExowareStore> {
+    /// Validator ML-DSA-65 private key (signs consensus votes, p2p and session handshakes, and
+    /// published records).
+    pub signer: MlDsaPrivateKey<MlDsa65>,
+    /// Ordered committee public keys.
+    pub participants: Set<ValidatorKey>,
+    /// Storage partition prefix for this validator.
+    pub partition_prefix: String,
+    /// Socket address to bind for user sessions.
+    pub session_addr: SocketAddr,
+    /// MAC tag binding mode.
+    pub binding: Binding,
+    /// MAC tag length in bits (`1..=256`).
+    pub tag_bits: u32,
+    /// Maximum transactions per block (clamped to [`Report::MAX_ENTRIES`]).
+    pub max_transactions: usize,
+    /// Heights per key epoch (`FixedEpocher` over heights).
+    pub key_epoch_length: NonZeroU64,
+    /// Initial genesis balances seeded into an empty database.
+    pub genesis_balances: Vec<(Account, u64)>,
+    /// Local submission pool cap per account.
+    pub pool_max_per_account: usize,
+    /// Local submission pool global cap.
+    pub pool_max_total: usize,
+    /// Acknowledgement window shared by marshal and the executor.
+    pub max_pending_acks: NonZeroUsize,
+    /// Simplex leader timeout.
+    pub leader_timeout: Duration,
+    /// Simplex certification timeout.
+    pub certification_timeout: Duration,
+    /// Simplex timeout retry interval.
+    pub timeout_retry: Duration,
+    /// Fetch timeout for Simplex and marshal resolvers.
+    pub fetch_timeout: NonZeroDuration,
+    /// Fetch retry delay for Simplex and marshal resolvers.
+    pub fetch_retry_delay: Duration,
+    /// Shared page cache for storage partitions.
+    pub page_cache: CacheRef,
+    /// Write buffer size for journals and QMDB.
+    pub write_buffer: NonZeroUsize,
+    /// Replay buffer size for journals and QMDB.
+    pub replay_buffer: NonZeroUsize,
+    /// Optional store for publishing signed executed block records.
+    pub store: Option<St>,
+}
+
+impl Config<ExowareStore> {
+    /// Creates a validator configuration with standard timeouts and storage buffer sizes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn default_with(
+        signer: MlDsaPrivateKey<MlDsa65>,
+        participants: Set<ValidatorKey>,
+        partition_prefix: String,
+        session_addr: SocketAddr,
+        tag_bits: u32,
+        max_transactions: usize,
+        key_epoch_length: NonZeroU64,
+        genesis_balances: Vec<(Account, u64)>,
+    ) -> Self {
+        Self {
+            signer,
+            participants,
+            partition_prefix,
+            session_addr,
+            binding: Binding::Proposer,
+            tag_bits,
+            max_transactions: Report::clamp_entries(max_transactions),
+            key_epoch_length,
+            genesis_balances,
+            pool_max_per_account: 32,
+            pool_max_total: 256,
+            max_pending_acks: NZUsize!(8),
+            leader_timeout: Duration::from_secs(2),
+            certification_timeout: Duration::from_secs(3),
+            timeout_retry: Duration::from_secs(10),
+            fetch_timeout: NZDuration!(Duration::from_secs(2)),
+            fetch_retry_delay: Duration::from_millis(100),
+            page_cache: CacheRef::new(NZU16!(1024), NZUsize!(32)),
+            write_buffer: NZUsize!(4096),
+            replay_buffer: NZUsize!(4096),
+            store: None,
+        }
+    }
+}
+
+impl<St: Store> Config<St> {
+    /// Attaches or replaces the optional executed block store.
+    pub fn with_store<T: Store>(self, store: Option<T>) -> Config<T> {
+        Config {
+            signer: self.signer,
+            participants: self.participants,
+            partition_prefix: self.partition_prefix,
+            session_addr: self.session_addr,
+            binding: self.binding,
+            tag_bits: self.tag_bits,
+            max_transactions: self.max_transactions,
+            key_epoch_length: self.key_epoch_length,
+            genesis_balances: self.genesis_balances,
+            pool_max_per_account: self.pool_max_per_account,
+            pool_max_total: self.pool_max_total,
+            max_pending_acks: self.max_pending_acks,
+            leader_timeout: self.leader_timeout,
+            certification_timeout: self.certification_timeout,
+            timeout_retry: self.timeout_retry,
+            fetch_timeout: self.fetch_timeout,
+            fetch_retry_delay: self.fetch_retry_delay,
+            page_cache: self.page_cache,
+            write_buffer: self.write_buffer,
+            replay_buffer: self.replay_buffer,
+            store,
+        }
+    }
+}
+
+/// Running validator handles exposed to callers and tests.
+pub struct Validator<E: StorageContext> {
+    /// Local bound session server address.
+    pub session_addr: SocketAddr,
+    /// Executed chain mailbox for reading archived [`Executed`] blocks.
+    pub chain: executor::Mailbox<Executed>,
+    /// Shared account QMDB handle for reading applied account balances and nonces.
+    pub databases: Databases<E>,
+    /// Durable MAC tag checker mailbox.
+    pub checker: CheckerMailbox,
+    /// Local validator submission pool.
+    pub pool: SharedPool,
+    /// Session server handle for pushing notices or checking session counts.
+    pub sessions: SessionMailbox,
+    session_handle: Handle<()>,
+    handles: Vec<Handle<()>>,
+    executor_handle: Handle<Result<(), Halt>>,
+}
+
+impl<E: StorageContext> Validator<E> {
+    /// Stops the session listener, detaches the account reader and drains active session
+    /// tasks before aborting the remaining validator tasks.
+    pub async fn stop(self) {
+        self.session_handle.abort();
+        let _ = self.session_handle.await;
+        self.sessions.shutdown().await;
+        self.executor_handle.abort();
+        for handle in &self.handles {
+            handle.abort();
+        }
+        let _ = self.executor_handle.await;
+        for handle in self.handles {
+            let _ = handle.await;
+        }
+    }
+
+    /// Waits until the executor finishes or exits abnormally, then shuts down sessions and
+    /// all remaining tasks.
+    pub async fn wait(self) -> Result<(), WaitError> {
+        let Self {
+            sessions,
+            session_handle,
+            handles,
+            executor_handle,
+            ..
+        } = self;
+        let res = match executor_handle.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(halt)) => Err(WaitError::Halted(halt)),
+            Err(err) => Err(WaitError::Task(err)),
+        };
+        session_handle.abort();
+        let _ = session_handle.await;
+        sessions.shutdown().await;
+        for handle in &handles {
+            handle.abort();
+        }
+        for handle in handles {
+            let _ = handle.await;
+        }
+        res
+    }
+}
+
+/// Error returned by [`Validator::wait`] when the executor halts or exits abnormally.
+#[derive(Debug, Error)]
+pub enum WaitError {
+    /// Executor halted due to a fatal invariant violation or shutdown halt.
+    #[error("executor halted: {0:?}")]
+    Halted(Halt),
+    /// Executor task panicked or was aborted.
+    #[error("executor task exited abnormally: {0}")]
+    Task(#[from] commonware_runtime::Error),
+}
+
+const VOTE_CHANNEL: u64 = 0;
+const CERTIFICATE_CHANNEL: u64 = 1;
+const RESOLVER_CHANNEL: u64 = 2;
+const BACKFILL_CHANNEL: u64 = 3;
+const BROADCAST_CHANNEL: u64 = 4;
+const COLUMN_CHANNEL: u64 = 5;
+
+/// Per-channel message rate quota for authenticated lookup p2p.
+const P2P_MESSAGE_RATE: Quota = Quota::per_second(NZU32!(1000));
+
+/// Post-quantum p2p stream upgrader: SAKE V1 (ML-KEM-768 + ML-DSA-65) over CUPS V1
+/// (ChaCha20-Poly1305).
+pub type P2pUpgrader = CupsUpgrader;
+
+/// Builds the post-quantum p2p upgrader for `signer`.
+pub fn p2p_upgrader(signer: MlDsaPrivateKey<MlDsa65>) -> P2pUpgrader {
+    build_cups(signer, DEFAULT_SYNCHRONY_BOUND, DEFAULT_MAX_HANDSHAKE_AGE)
+}
+
+/// Configuration for starting one validator over real authenticated lookup p2p networking.
+#[derive(Clone)]
+pub struct NetworkConfig<St: Store = ExowareStore> {
+    /// Core validator configuration.
+    pub validator: Config<St>,
+    /// Socket address to bind for validator-to-validator p2p connections.
+    pub p2p_listen: SocketAddr,
+    /// Dial address of every validator in the committee, keyed by its ML-DSA-65 public key.
+    pub peers: Map<ValidatorKey, SocketAddr>,
+}
+
+/// Starts a complete validator backed by real authenticated lookup p2p networking (SAKE V1 +
+/// ML-KEM-768 + ML-DSA-65 keyed suites + CUPS V1 ChaCha20-Poly1305 under [`P2P_NAMESPACE`]).
+#[commonware_macros::boxed]
+pub async fn start_network<E, St>(
+    context: E,
+    config: NetworkConfig<St>,
+) -> Result<Validator<E>, commonware_runtime::Error>
+where
+    E: StorageContext + Network + Resolver + Spawner + CryptoRng,
+    St: Store,
+{
+    let me = config.validator.signer.public_key();
+    let participants =
+        u32::try_from(config.validator.participants.len()).expect("committee size must fit in u32");
+    let max_msg = max_p2p_message_size(
+        participants,
+        config.validator.max_transactions,
+        config.validator.tag_bits,
+    );
+    let peer_names: Vec<ValidatorKey> = config.validator.participants.iter().cloned().collect();
+    let p2p_cfg = lookup::Config::local(
+        p2p_upgrader(config.validator.signer.clone()),
+        P2P_NAMESPACE,
+        config.p2p_listen,
+        authenticated::peer_set_limit(&peer_names, &me),
+        max_msg,
+        NZUsize!(128),
+    );
+    let (mut p2p, mut oracle) = lookup::Network::new(context.child("p2p"), p2p_cfg);
+    let channels = Channels {
+        pending: p2p.register(VOTE_CHANNEL, P2P_MESSAGE_RATE),
+        recovered: p2p.register(CERTIFICATE_CHANNEL, P2P_MESSAGE_RATE),
+        resolver: p2p.register(RESOLVER_CHANNEL, P2P_MESSAGE_RATE),
+        marshal_resolver: p2p.register(BACKFILL_CHANNEL, P2P_MESSAGE_RATE),
+        marshal_broadcast: p2p.register(BROADCAST_CHANNEL, P2P_MESSAGE_RATE),
+        columns: p2p.register(COLUMN_CHANNEL, P2P_MESSAGE_RATE),
+    };
+    let peer_set: Map<ValidatorKey, (Address, SessionSuite)> = Map::try_from(
+        config
+            .peers
+            .iter_pairs()
+            .map(|(k, &addr)| (k.clone(), (Address::Symmetric(addr), session_suite())))
+            .collect::<Vec<_>>(),
+    )
+    .expect("peer map keys are unique");
+    let _ = oracle.track_suites(0, peer_set);
+    let p2p_h = p2p.start();
+
+    match start(context, config.validator, oracle.clone(), oracle, channels).await {
+        Ok(mut validator) => {
+            validator.handles.push(p2p_h);
+            Ok(validator)
+        }
+        Err(err) => {
+            p2p_h.abort();
+            let _ = p2p_h.await;
+            Err(err)
+        }
+    }
+}
+
+fn archive_cfg<C>(
+    prefix: &str,
+    name: &str,
+    page_cache: CacheRef,
+    write_buffer: NonZeroUsize,
+    replay_buffer: NonZeroUsize,
+    codec_config: C,
+) -> prunable::Config<TwoCap, C> {
+    prunable::Config {
+        translator: TwoCap,
+        metadata_partition: format!("{prefix}-{name}-meta"),
+        key_partition: format!("{prefix}-{name}-key"),
+        key_page_cache: page_cache,
+        value_partition: format!("{prefix}-{name}-val"),
+        compression: None,
+        codec_config,
+        items_per_section: NZU64!(16),
+        key_write_buffer: write_buffer,
+        value_write_buffer: write_buffer,
+        replay_buffer,
+    }
+}
+
+/// Starts a complete validator over the supplied p2p channels.
+pub async fn start<E, S, R, P, B, St>(
+    context: E,
+    config: Config<St>,
+    peer_provider: P,
+    blocker: B,
+    channels: Channels<S, R>,
+) -> Result<Validator<E>, commonware_runtime::Error>
+where
+    E: StorageContext + Network + Spawner + CryptoRng,
+    S: P2pSender<PublicKey = ValidatorKey>,
+    R: P2pReceiver<PublicKey = ValidatorKey>,
+    P: Provider<PublicKey = ValidatorKey>,
+    B: Blocker<PublicKey = ValidatorKey>,
+    St: Store,
+{
+    start_with_checker(context, config, peer_provider, blocker, channels, |mb| mb).await
+}
+
+/// Starts a validator with a customizable [`TagChecker`] wrapper (used in tests for lying reports).
+#[commonware_macros::boxed]
+pub(crate) async fn start_with_checker<E, S, R, P, B, C, St>(
+    mut context: E,
+    config: Config<St>,
+    peer_provider: P,
+    blocker: B,
+    channels: Channels<S, R>,
+    make_checker: impl FnOnce(CheckerMailbox) -> C + Send,
+) -> Result<Validator<E>, commonware_runtime::Error>
+where
+    E: StorageContext + Network + Spawner + CryptoRng,
+    S: P2pSender<PublicKey = ValidatorKey>,
+    R: P2pReceiver<PublicKey = ValidatorKey>,
+    P: Provider<PublicKey = ValidatorKey>,
+    B: Blocker<PublicKey = ValidatorKey>,
+    C: TagChecker,
+    St: Store,
+{
+    let me = config.signer.public_key();
+    let pos = config
+        .participants
+        .position(&me)
+        .expect("validator public key must be in participants");
+    let my_index = Participant::new(u32::try_from(pos).expect("participant index fits u32"));
+    let n = config.participants.len();
+    let max_transactions = Report::clamp_entries(config.max_transactions);
+    let prefix = &config.partition_prefix;
+    let key_epocher = FixedEpocher::new(config.key_epoch_length);
+    let db_config = account_db_config(
+        prefix,
+        context.next_u64(),
+        config.page_cache.clone(),
+        config.write_buffer,
+        config.replay_buffer,
+    );
+
+    // 1. Seed genesis accounts on an empty database before ordered::Stateful opens it.
+    let genesis_target = seed_genesis(
+        context.child("genesis"),
+        db_config.clone(),
+        &config.genesis_balances,
+    )
+    .await;
+
+    // 2. Open and start the durable Checker so sessions and verify can query it.
+    let (checker_actor, checker_mb) = Checker::init(
+        context.child("checker"),
+        CheckerConfig {
+            partition_prefix: format!("{prefix}-chk"),
+            binding: config.binding,
+            tag_bits: config.tag_bits,
+            page_cache: config.page_cache.clone(),
+            write_buffer: config.write_buffer,
+            replay_buffer: config.replay_buffer,
+            mailbox_size: NZUsize!(128),
+        },
+    )
+    .await;
+    let checker_h = checker_actor.start();
+    let tag_checker = make_checker(checker_mb.clone());
+
+    // 3. Create the local pool, bind the session server, and set up the optional publisher wake.
+    let pool = SharedPool::new(config.pool_max_per_account, config.pool_max_total);
+    let session_cfg = SessionConfig::default_with(
+        config.session_addr,
+        my_index,
+        n,
+        config.tag_bits,
+        config.signer.clone(),
+    );
+    let (session_server, session_mb) = match Server::init(
+        context.child("sessions"),
+        session_cfg,
+        checker_mb.clone(),
+        pool.clone(),
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(err) => {
+            checker_h.abort();
+            let _ = checker_h.await;
+            return Err(err);
+        }
+    };
+    let session_addr = session_mb.local_addr();
+    let (publisher_wake, publisher_setup) = match config.store {
+        Some(store) => {
+            let (wake_tx, wake_rx) = wake_channel();
+            (Some(wake_tx), Some((store, wake_rx, config.signer.clone())))
+        }
+        None => (None, None),
+    };
+
+    // 4. Initialize ordered::Stateful and Executor (Start::Genesis, no checkpoints, no pruning).
+    let ledger = Ledger::new(
+        config.participants.clone(),
+        genesis_target,
+        my_index,
+        key_epocher.clone(),
+        pool.clone(),
+        checker_mb.clone(),
+        session_mb.clone(),
+        publisher_wake,
+    );
+    let (stateful_actor, stateful_mb) = ordered::Stateful::init(
+        context.child("stateful"),
+        ordered::Config {
+            application: ledger,
+            db_config,
+            resolvers: NoopResolver::<E>::default(),
+            sync_config: SyncEngineConfig {
+                fetch_batch_size: NZU64!(16),
+                apply_batch_size: NZU64!(64),
+                max_outstanding_requests: NZUsize!(4),
+            },
+            mailbox_size: NZUsize!(128),
+            prune_config: None,
+            strategy: Sequential,
+        },
+    );
+    type MarshalMb = MarshalMailbox<ConsensusScheme, Standard<Block>>;
+    let (executor_actor, executor_inbox, chain) =
+        Executor::<_, _, MarshalMb, _, TwoCap, Exact, Sequential>::init(
+            context.child("executor"),
+            executor::Config {
+                execute: stateful_mb.clone(),
+                consumer: stateful_mb.clone(),
+                ack_window: config.max_pending_acks,
+                epoch: Epoch::zero(),
+                start: executor::Start::Genesis,
+                store: StoreConfig {
+                    partition_prefix: format!("{prefix}-exec"),
+                    translator: TwoCap,
+                    page_cache: config.page_cache.clone(),
+                    items_per_section: NZU64!(16),
+                    write_buffer: config.write_buffer,
+                    replay_buffer: config.replay_buffer,
+                    codec_config: max_transactions,
+                },
+                mailbox_size: NZUsize!(128),
+                strategy: Sequential,
+            },
+        )
+        .await;
+
+    // 5. Initialize marshal, column receiver, consensus Application, Inline, and Gated.
+    let block_cfg = BlockCfg {
+        participants: n,
+        max_transactions,
+    };
+    let reports = Reports::default();
+    let participant_map: BiMap<ValidatorKey, ValidatorKey> = config
+        .participants
+        .iter()
+        .map(|pk| (pk.clone(), pk.clone()))
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("unique committee keys");
+    let scheme = Scheme::signer(CONSENSUS_NAMESPACE, participant_map, config.signer, reports)
+        .expect("validator is a committee participant");
+
+    let (col_tx, col_rx) = channels.columns;
+    let (col_actor, columns) = ColumnReceiver::new(
+        context.child("columns"),
+        col_rx,
+        blocker.clone(),
+        config.participants.clone(),
+        config.tag_bits,
+        max_transactions,
+    );
+    let col_sender = NetworkSender::new(col_tx);
+
+    let resolver = marshal_resolver::init(
+        context.child("marshal_resolver"),
+        marshal_resolver::Config {
+            public_key: me.clone(),
+            peer_provider: peer_provider.clone(),
+            blocker: blocker.clone(),
+            mailbox_size: NZUsize!(128),
+            fetch_timeout: config.fetch_timeout,
+            fetch_retry_delay: config.fetch_retry_delay,
+            priority_requests: false,
+            priority_responses: false,
+        },
+        channels.marshal_resolver,
+    );
+    let (broadcast_engine, buffer) = buffered::Engine::new(
+        context.child("broadcast"),
+        buffered::Config {
+            public_key: me.clone(),
+            mailbox_size: NZUsize!(128),
+            deque_size: 16,
+            priority: false,
+            codec_config: block_cfg,
+            peer_provider,
+            blocker: blocker.clone(),
+            strategy: Sequential,
+        },
+    );
+    let finalizations = prunable::Archive::init(
+        context.child("finalizations"),
+        archive_cfg(
+            prefix,
+            "fin",
+            config.page_cache.clone(),
+            config.write_buffer,
+            config.replay_buffer,
+            n,
+        ),
+    )
+    .await
+    .expect("finalizations archive must open");
+    let finalized_blocks = prunable::Archive::init(
+        context.child("blocks"),
+        archive_cfg(
+            prefix,
+            "blk",
+            config.page_cache.clone(),
+            config.write_buffer,
+            config.replay_buffer,
+            block_cfg,
+        ),
+    )
+    .await
+    .expect("finalized blocks archive must open");
+    let consensus_epocher = FixedEpocher::new(NZU64!(u64::MAX));
+    let genesis_block = Digested::compute(Block::genesis(), &Sequential).await;
+    let (marshal_actor, marshal, _) = MarshalActor::init(
+        context.child("marshal"),
+        finalizations,
+        finalized_blocks,
+        marshal::Config {
+            provider: ConstantProvider::new(scheme.clone()),
+            epocher: consensus_epocher.clone(),
+            start: marshal::Start::Genesis(genesis_block.clone()),
+            partition_prefix: format!("{prefix}-marshal"),
+            mailbox_size: NZUsize!(128),
+            view_retention: ViewDelta::new(10),
+            prunable_items_per_section: NZU64!(16),
+            page_cache: config.page_cache.clone(),
+            replay_buffer: config.replay_buffer,
+            key_write_buffer: config.write_buffer,
+            value_write_buffer: config.write_buffer,
+            block_codec_config: block_cfg,
+            max_repair: NZUsize!(10),
+            max_pending_acks: config.max_pending_acks,
+            strategy: Sequential,
+        },
+    )
+    .await;
+
+    let notarizations = NotarizationCache::new();
+    let built = BuiltColumns::new();
+    let app = Application::new(AppConfig {
+        me: me.clone(),
+        participants: config.participants,
+        scheme: scheme.clone(),
+        engine_epoch: Epoch::zero(),
+        key_epocher,
+        max_transactions,
+        tag_bits: config.tag_bits,
+        pool: pool.clone(),
+        checker: tag_checker,
+        columns,
+        notarizations: notarizations.clone(),
+        built: built.clone(),
+    });
+    let inline = Inline::new(
+        context.child("inline"),
+        app,
+        marshal.clone(),
+        consensus_epocher,
+    );
+    let gated = Gated::new(inline, me, built, notarizations, col_sender);
+    let engine = Engine::new(
+        context.child("simplex"),
+        simplex_config::Config {
+            scheme,
+            elector: RoundRobin::<Sha256>::default(),
+            blocker,
+            automaton: gated.clone(),
+            relay: gated.clone(),
+            reporter: gated,
+            strategy: Sequential,
+            partition: format!("{prefix}-simplex"),
+            mailbox_size: NZUsize!(128),
+            epoch: Epoch::zero(),
+            floor: simplex_config::Floor::Genesis(genesis_block.digest()),
+            leader_timeout: config.leader_timeout,
+            certification_timeout: config.certification_timeout,
+            timeout_retry: config.timeout_retry,
+            fetch_timeout: config.fetch_timeout,
+            fetch_retry_delay: config.fetch_retry_delay,
+            view_retention: ViewDelta::new(5),
+            // Enable inactive-leader skipping (timeout must exceed certification_timeout and
+            // timeout_retry) and SilentVoters forwarding so already-notarized proposals and, when
+            // this validator proposed the block, their columns are forwarded to silent peers when
+            // advancing views.
+            skip: SkipPolicy::Enabled {
+                timeout: config.certification_timeout.max(config.timeout_retry)
+                    + Duration::from_secs(1),
+                budget: SkipBudget::Participants,
+            },
+            replay_buffer: config.replay_buffer,
+            write_buffer: config.write_buffer,
+            page_cache: config.page_cache,
+            forward: ForwardPolicy::SilentVoters,
+            track_historical_votes: false,
+        },
+    );
+
+    // 6. Start all actors: sessions, columns, broadcast, marshal, Simplex, executor, stateful,
+    // and the optional executed block publisher.
+    let session_h = session_server.start();
+    let col_h = col_actor.start();
+    let broadcast_h = broadcast_engine.start(channels.marshal_broadcast);
+    let marshal_h = marshal_actor.start(executor_inbox, buffer, resolver);
+    let engine_h = engine.start(channels.pending, channels.recovered, channels.resolver);
+    let executor_handle = executor_actor.start(marshal);
+    let stateful_h = stateful_actor.start(chain.clone());
+
+    let databases = stateful_mb
+        .subscribe_databases()
+        .await
+        .expect("stateful actor must open databases");
+    session_mb.set_account_reader(Arc::new(databases.clone()));
+
+    let mut handles = vec![
+        engine_h,
+        marshal_h,
+        broadcast_h,
+        col_h,
+        stateful_h,
+        checker_h,
+    ];
+    if let Some((store, wake_rx, publisher_signer)) = publisher_setup {
+        let publisher = Publisher::new(
+            context.child("publisher"),
+            store,
+            chain.clone(),
+            my_index,
+            publisher_signer,
+            max_transactions,
+            wake_rx,
+        );
+        handles.push(publisher.start());
+    }
+
+    Ok(Validator {
+        session_addr,
+        chain,
+        databases,
+        checker: checker_mb,
+        pool,
+        sessions: session_mb,
+        session_handle: session_h,
+        handles,
+        executor_handle,
+    })
+}
