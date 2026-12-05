@@ -2741,7 +2741,7 @@ mod loom_tests {
                     reach(&gate, 2);
                     await_stage(&gate, 3);
                     assert_eq!(pool.idle().search_count(), 2);
-                    pool.kick();
+                    pool.idle().kick();
                     assert!(pool.idle().is_idle(3));
                 }
             });

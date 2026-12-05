@@ -12,7 +12,7 @@
 //! [`Threads`]: crate::iouring::runtime::Threads
 //!
 //! [`Idle`] tracks idle publications and search responsibility, and selects
-//! pool workers to wake. The unparkers in their mailboxes deliver the
+//! pool workers to wake, holding the unparkers that deliver the
 //! notifications. [`super::idle`] describes the parking sequence and wake
 //! policy.
 //!
@@ -92,13 +92,13 @@
 //!
 //! # Stealing
 //!
-//! A worker with nothing to run, before it parks, scans every other worker's
-//! run queue once, starting at a random one, and takes half of the first
-//! unclaimed backlog it finds, rounded down, so a runnable queued alone stays
-//! with its worker. It queues what it took in its own run queue and runs again.
-//! [`super::queue`] describes how a thief claims and copies the runnables it
-//! takes. [`super::idle`] describes how many workers search at once and how a
-//! backlog wakes a parked worker to steal it.
+//! A pool worker with peers can search when it holds or obtains a search
+//! count ([`Searcher::search`]). [`Queues::steal`] scans the other workers'
+//! run queues from a random starting point and stops at the first successful
+//! steal. It takes half of an unclaimed backlog, rounded down, when the
+//! destination has at least half its slots free. A lone runnable stays on
+//! its worker's queue. [`super::queue`] describes the claim and copy, and
+//! [`super::idle`] describes the search cap and how a backlog wakes a worker.
 //!
 //! # Lifecycle
 //!
@@ -154,7 +154,7 @@
 //! and the last finish.
 
 use super::{
-    idle::Idle,
+    idle::{Idle, MAX_WORKERS, Searcher},
     mailbox::{Mailbox, Message},
     park::Parker,
     queue::{Overflow, Push, STEALABLE},
@@ -167,19 +167,11 @@ use std::{iter, sync::Arc, time::Instant};
 
 cfg_if::cfg_if! {
     if #[cfg(feature = "loom")] {
-        use loom::sync::{
-            Condvar, Mutex, MutexGuard,
-            atomic::{Ordering, fence},
-        };
+        use loom::sync::{Condvar, Mutex, MutexGuard};
     } else {
         use commonware_utils::sync::{Condvar, Mutex, MutexGuard};
-        use std::sync::atomic::{Ordering, fence};
     }
 }
-
-/// Maximum number of workers in one pool, since the idle set gives each worker
-/// one bit of a `u64`.
-pub const MAX_WORKERS: usize = 64;
 
 /// Progress of the pool's shutdown, guarded by its own lock and signaled
 /// through the pool's `progress` condition variable.
@@ -202,8 +194,7 @@ pub struct Pool {
     /// before the other fields drop. Padded, like the global queue and its
     /// length, so parks, pushes, and takes do not contend for one cache line.
     idle: CachePadded<Idle>,
-    /// Every pool worker's mailbox, indexed by worker. All exist before any
-    /// worker starts, so a push can wake any worker from the first spawn on.
+    /// Every pool worker's mailbox, indexed by worker.
     mailboxes: Box<[Arc<Mailbox>]>,
     /// The global queue and the shared end of every pool worker's run queue.
     queues: Queues,
@@ -248,7 +239,7 @@ impl Pool {
         let origin = Instant::now();
 
         let pool = Self {
-            idle: CachePadded::new(Idle::new()),
+            idle: CachePadded::new(Idle::new(parkers.iter().map(Parker::unparker).collect())),
             mailboxes,
             queues: Queues::new(workers),
             timers: (0..workers)
@@ -269,10 +260,11 @@ impl Pool {
         self.mailboxes.len()
     }
 
-    /// The pool's idle state, through which its workers park and search and
-    /// its pushes and kicks wake them.
-    pub fn idle(&self) -> &Idle {
-        &self.idle
+    /// The part of worker `index` in searching and waking, unpublished and
+    /// holding no count. Panics if `index` is outside the pool. The caller
+    /// must not create a second live searcher for the same worker.
+    pub fn searcher(&self, index: u32) -> Searcher<'_> {
+        Searcher::for_worker(&self.idle, &self.queues, index)
     }
 
     /// Mailbox of worker `index`. Panics if the index is outside the pool.
@@ -342,21 +334,12 @@ impl Pool {
     /// discard.
     fn push_batch<I: Iterator<Item = Runnable>>(&self, runnables: I) -> Result<(), I> {
         self.queues.global().push(runnables)?;
-
-        // Pairs with the fence in `Searcher::prepare_park`, which a worker
-        // puts between publishing its bit and its last look. Either the loads
-        // in `Idle::notify_global` see the bit, or that look sees the length
-        // the push stored. The pair alone forbids both sides missing the other's
-        // store, so the loads that follow need no ordering of their own.
-        fence(Ordering::SeqCst);
-        self.idle.notify_global(&self.mailboxes);
+        self.idle.notify_global();
         Ok(())
     }
 
-    /// Whether the global queue holds runnables, read without the lock. After
-    /// a worker publishes itself idle, the fence pairing with [`Self::inject`]
-    /// ensures that a push it misses here leaves some worker, not necessarily
-    /// this one, woken or running to take it.
+    /// Whether the mirror reports runnables in the global queue. This hint
+    /// takes no queue lock, and either answer can be stale.
     pub fn has_global(&self) -> bool {
         !self.queues.global().is_empty()
     }
@@ -387,7 +370,7 @@ impl Pool {
         match ready.push(runnable) {
             Push::Pushed(len) => {
                 if len >= STEALABLE && self.workers() > 1 {
-                    self.kick();
+                    self.idle.kick();
                 }
             }
             Push::Overflow(batch, runnable) => self.overflow(batch, runnable),
@@ -403,37 +386,6 @@ impl Pool {
         #[cfg(test)]
         tests::before_overflow(self);
         self.inject_batch(batch.chain(iter::once(runnable)));
-    }
-
-    /// Scan every run queue but worker `index`'s once, from `start`, and steal
-    /// half of the first backlog found into `ready`. Returns whether a steal
-    /// moved any runnable. The caller holds a search count and supplies worker
-    /// `index`'s empty run queue, with `start` inside the pool. A pending claim
-    /// can leave insufficient room even in an empty destination.
-    #[inline]
-    pub fn steal(&self, index: u32, start: usize, ready: &mut Ready) -> bool {
-        self.queues.steal(index, start, ready)
-    }
-
-    /// Ask [`Idle::notify`] to wake a parked worker for a run queue's backlog
-    /// or to carry on the last returned count's search. A held search count
-    /// suppresses the request. See [`super::idle`] for the wake policy.
-    #[inline]
-    pub fn kick(&self) {
-        // Pairs with the fence in `Searcher::prepare_park`. Either the loads
-        // in `Idle::notify` see the worker's bit, or its last look sees what
-        // the caller published before this fence: the run queue's new tail or
-        // the return of the last search count.
-        fence(Ordering::SeqCst);
-        self.idle.notify(&self.mailboxes);
-    }
-
-    /// Whether a run queue other than worker `index`'s holds an unclaimed
-    /// backlog that a steal would take from. The answer is a snapshot, and
-    /// another worker can pop or claim the backlog before a later steal.
-    #[inline]
-    pub fn has_stealable(&self, index: u32) -> bool {
-        self.queues.has_stealable(index)
     }
 
     /// Count one more pool worker that shutdown waits for. Each worker enters
@@ -550,7 +502,11 @@ pub mod tests {
         future::pending,
         panic::{AssertUnwindSafe, catch_unwind},
         ptr,
-        sync::{Weak, atomic::AtomicBool, mpsc},
+        sync::{
+            Weak,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
         thread,
         time::Duration,
     };
@@ -622,9 +578,17 @@ pub mod tests {
             self.queues.global().is_closed()
         }
 
-        /// Every pool worker's mailbox, indexed by worker.
-        pub fn mailboxes(&self) -> &[Arc<Mailbox>] {
-            &self.mailboxes
+        /// The pool's idle state, through which its workers park and search
+        /// and its pushes and kicks wake them.
+        pub fn idle(&self) -> &Idle {
+            &self.idle
+        }
+
+        /// Steal from the other run queues into worker `index`'s, as
+        /// [`Queues::steal`] does.
+        #[cfg(feature = "loom")]
+        pub fn steal(&self, index: u32, start: usize, ready: &mut Ready) -> bool {
+            self.queues.steal(index, start, ready)
         }
     }
 
