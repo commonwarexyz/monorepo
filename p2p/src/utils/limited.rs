@@ -2,14 +2,13 @@
 
 use crate::{Recipients, UnlimitedSender};
 use commonware_actor::{Feedback, Unreliable};
-use commonware_cryptography::PublicKey;
 use commonware_runtime::{Clock, IoBufs, KeyedRateLimiter, Quota};
-use commonware_utils::{channel::ring, sync::Mutex};
+use commonware_utils::{Array, channel::ring, sync::Mutex};
 use std::{cmp, fmt, sync::Arc, time::SystemTime};
 
 /// Provides peer snapshots for resolving [`Recipients::All`].
 pub trait Connected: Clone + Send + Sync + 'static {
-    type PublicKey: PublicKey;
+    type PublicKey: Array;
 
     /// Return the current peer snapshot.
     fn peers(&self) -> Vec<Self::PublicKey> {
@@ -36,7 +35,7 @@ where
     peers: P,
 }
 
-struct State<P: PublicKey, E: Clock> {
+struct State<P: Array, E: Clock> {
     // Per-peer rate limiter shared by all clones
     rate_limit: KeyedRateLimiter<P, E>,
     // Latest peer updates from the source used for Recipients::All
@@ -156,7 +155,7 @@ pub(crate) fn filter_rate_limited<'a, K, C>(
     rate_limit: &KeyedRateLimiter<K, C>,
 ) -> (Vec<K>, Option<SystemTime>)
 where
-    K: PublicKey,
+    K: Array,
     C: Clock,
 {
     peers.fold(

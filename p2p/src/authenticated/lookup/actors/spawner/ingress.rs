@@ -1,11 +1,11 @@
 use crate::authenticated::{Mailbox, lookup::actors::tracker::Reservation};
 use commonware_actor::{Feedback, Unreliable, mailbox::UnreliablePolicy};
-use commonware_cryptography::PublicKey;
 use commonware_stream::{Receiver, Sender};
+use commonware_utils::Array;
 use std::collections::VecDeque;
 
 /// Messages that can be processed by the spawner actor.
-pub enum Message<S: Sender, R: Receiver, P: PublicKey> {
+pub enum Message<S: Sender, R: Receiver, P: Array> {
     /// Notify the spawner to create a new task for the given peer.
     Spawn {
         /// The peer's public key.
@@ -17,7 +17,7 @@ pub enum Message<S: Sender, R: Receiver, P: PublicKey> {
     },
 }
 
-impl<S: Sender, R: Receiver, P: PublicKey> UnreliablePolicy for Message<S, R, P> {
+impl<S: Sender, R: Receiver, P: Array> UnreliablePolicy for Message<S, R, P> {
     type Overflow = VecDeque<Self>;
 
     fn handle(_overflow: &mut Self::Overflow, _message: Self) -> bool {
@@ -28,7 +28,7 @@ impl<S: Sender, R: Receiver, P: PublicKey> UnreliablePolicy for Message<S, R, P>
     }
 }
 
-impl<S: Sender, R: Receiver, P: PublicKey> Mailbox<Message<S, R, P>> {
+impl<S: Sender, R: Receiver, P: Array> Mailbox<Message<S, R, P>> {
     /// Send a message to the actor to spawn a new task for the given peer.
     ///
     /// This may be rejected when the spawner is backlogged, or return closed after shutdown, which
@@ -62,7 +62,7 @@ mod tests {
         sake::{self, Sake},
         utils::Timeout,
     };
-    use commonware_utils::NZUsize;
+    use commonware_utils::{NZUsize, non_empty_vec};
     use futures::FutureExt as _;
     use std::time::Duration;
 
@@ -107,12 +107,12 @@ mod tests {
                         context,
                         STREAM_NAMESPACE,
                         MAX_MESSAGE_SIZE,
-                        |_| async { true },
+                        |_| async { Some(non_empty_vec![(None, None)]) },
                         remote_stream,
                         remote_sink,
                     )
                     .await
-                    .map(|(peer, sender, receiver)| {
+                    .map(|(peer, _, sender, receiver)| {
                         assert_eq!(peer, expected);
                         (sender, receiver)
                     })
@@ -125,6 +125,7 @@ mod tests {
                 STREAM_NAMESPACE,
                 MAX_MESSAGE_SIZE,
                 remote_pk,
+                (None, None),
                 local_stream,
                 local_sink,
             )

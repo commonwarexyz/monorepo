@@ -10,7 +10,7 @@ use commonware_cryptography::{
 };
 use commonware_formatting::hex;
 use commonware_runtime::{Clock, Sink, Stream};
-use commonware_utils::{DurationExt, SystemTimeExt};
+use commonware_utils::{DurationExt, SystemTimeExt, vec::NonEmptyVec};
 use rand_core::CryptoRng;
 use std::{future::Future, time::Duration};
 use thiserror::Error;
@@ -45,6 +45,10 @@ impl From<HandshakeError> for Error {
 /// `K` is the key encapsulation mechanism and defaults to [X25519]. Both peers must use the same
 /// one.
 ///
+/// Its [Suite](crate::Handshake::Suite) is the SAKE version to run with one peer, or `None` for
+/// the configured [version](Self::version). A listener that accepts several versions from a peer
+/// runs the first one the dialer's first message verifies under.
+///
 /// # Examples
 ///
 /// ```
@@ -75,13 +79,19 @@ pub struct Sake<S, K = X25519> {
     /// Maximum age of handshake messages before rejection.
     pub max_handshake_age: Duration,
 
-    /// SAKE version.
+    /// SAKE version to run with a peer whose suite names none.
     pub version: Version,
 }
 
 impl<S, K: Kem> Sake<S, K> {
-    /// Returns the SAKE context for a handshake with `peer` in `namespace`.
-    fn context<P>(self, clock: &impl Clock, namespace: &[u8], peer: P) -> Context<S, P, K> {
+    /// Returns the SAKE context for a handshake with `peer` in `namespace` at `version`.
+    fn context<P>(
+        self,
+        clock: &impl Clock,
+        namespace: &[u8],
+        peer: P,
+        version: Version,
+    ) -> Context<S, P, K> {
         // Accept peer timestamps from `max_handshake_age` before now up to, but excluding,
         // `synchrony_bound` after now.
         let current_time = clock.current().epoch().as_millis_u64();
@@ -93,7 +103,7 @@ impl<S, K: Kem> Sake<S, K> {
             ok_timestamps,
             self.signer,
             peer,
-            self.version,
+            version,
         )
     }
 }
@@ -127,6 +137,7 @@ where
 
 impl<S: Signer, K: Kem> crate::Handshake for Sake<S, K> {
     type PublicKey = S::PublicKey;
+    type Suite = Option<Version>;
     type Error = Error;
 
     fn public_key(&self) -> Self::PublicKey {
@@ -138,6 +149,7 @@ impl<S: Signer, K: Kem> crate::Handshake for Sake<S, K> {
         context: E,
         namespace: &[u8],
         peer: S::PublicKey,
+        suite: Self::Suite,
         stream: &mut I,
         sink: &mut O,
     ) -> Result<Transcript, Self::Error>
@@ -150,7 +162,8 @@ impl<S: Signer, K: Kem> crate::Handshake for Sake<S, K> {
         // binds it into its SAKE context.
         send_handshake_frame(sink, self.signer.public_key()).await?;
 
-        let sake = self.context(&context, namespace, peer);
+        let version = suite.unwrap_or(self.version);
+        let sake = self.context(&context, namespace, peer, version);
         let (state, syn) = dial_start(context, sake);
         send_handshake_frame(sink, syn).await?;
 
@@ -161,40 +174,69 @@ impl<S: Signer, K: Kem> crate::Handshake for Sake<S, K> {
         Ok(transcript)
     }
 
-    async fn listen<E, I, O, B, F>(
+    async fn listen<E, I, O, B, F, T>(
         self,
-        context: E,
+        mut context: E,
         namespace: &[u8],
         bouncer: B,
         stream: &mut I,
         sink: &mut O,
-    ) -> Result<(S::PublicKey, Transcript), Self::Error>
+    ) -> Result<(S::PublicKey, Self::Suite, T, Transcript), Self::Error>
     where
         E: Clock + CryptoRng,
         I: Stream,
         O: Sink,
         B: FnOnce(S::PublicKey) -> F + Send,
-        F: Future<Output = bool> + Send,
+        F: Future<Output = Option<NonEmptyVec<(Self::Suite, T)>>> + Send,
+        T: Send,
     {
         // Consult the bouncer on the unauthenticated claim before any handshake work. Only a
         // successful `listen_end` authenticates it.
         let peer = recv_handshake_frame::<S::PublicKey, _>(stream).await?;
-        if !bouncer(peer.clone()).await {
+        let Some(suites) = bouncer(peer.clone()).await else {
             return Err(Error::PeerRejected(peer.encode().to_vec()));
-        }
+        };
 
-        let msg1 = recv_handshake_frame::<Syn<S::Signature, K>, _>(stream).await?;
-
+        // The dialer ran one of the accepted versions without saying which, and every version
+        // sends a Syn of the same size. Start under the first version the Syn verifies under.
+        //
         // Read the clock only after the Syn arrives, so the acceptance window and the SynAck
         // timestamp reflect when the Syn is checked.
-        let sake = self.context(&context, namespace, peer.clone());
-        let (state, syn_ack) = listen_start(context, sake, msg1)?;
+        let max_size =
+            u32::try_from(Syn::<S::Signature, K>::SIZE).expect("handshake frame should fit in u32");
+        let syn = recv_frame(stream, max_size).await?.coalesce();
+        let mut tried = Vec::new();
+        let mut started = None;
+        let mut rejected = None;
+        for (suite, value) in suites {
+            let version = suite.unwrap_or(self.version);
+            if tried.contains(&version) {
+                continue;
+            }
+            tried.push(version);
+            let msg1 = Syn::<S::Signature, K>::decode(syn.clone())?;
+            let sake = self
+                .clone()
+                .context(&context, namespace, peer.clone(), version);
+            match listen_start(&mut context, sake, msg1) {
+                Ok(start) => {
+                    started = Some((suite, value, start));
+                    break;
+                }
+                Err(err) => {
+                    rejected.get_or_insert(err);
+                }
+            }
+        }
+        let Some((suite, value, (state, syn_ack))) = started else {
+            return Err(rejected.expect("an accepted suite must be tried").into());
+        };
         send_handshake_frame(sink, syn_ack).await?;
 
         let ack = recv_handshake_frame::<Ack, _>(stream).await?;
 
         let transcript = listen_end(state, ack)?;
-        Ok((peer, transcript))
+        Ok((peer, suite, value, transcript))
     }
 }
 
@@ -213,7 +255,7 @@ mod test {
         BufMut, Error as RuntimeError, IoBuf, IoBufMut, IoBufs, Runner as _, Spawner as _,
         Supervisor as _, deterministic, mocks,
     };
-    use commonware_utils::sync::Mutex;
+    use commonware_utils::{non_empty_vec, sync::Mutex};
     use futures::FutureExt as _;
     use std::{
         ops::Range,
@@ -248,6 +290,7 @@ mod test {
                 NAMESPACE,
                 MAX_MESSAGE_SIZE,
                 PrivateKey::from_seed(1).public_key(),
+                (None, None),
                 stream,
                 sink,
             )
@@ -283,6 +326,7 @@ mod test {
                                     NAMESPACE,
                                     max_message_size,
                                     PrivateKey::from_seed(1).public_key(),
+                                    (None, None),
                                     stream,
                                     sink,
                                 )
@@ -294,7 +338,7 @@ mod test {
                                     context.child("listener"),
                                     NAMESPACE,
                                     max_message_size,
-                                    |_| async { true },
+                                    |_| async { Some(non_empty_vec![(None, None)]) },
                                     stream,
                                     sink,
                                 )
@@ -419,7 +463,7 @@ mod test {
                                     context,
                                     NAMESPACE,
                                     max_message_size,
-                                    |_| async { true },
+                                    |_| async { Some(non_empty_vec![(None, None)]) },
                                     listener_stream,
                                     listener_sink,
                                 )
@@ -433,12 +477,13 @@ mod test {
                                 NAMESPACE,
                                 max_message_size,
                                 listener_signer.public_key(),
+                                (None, None),
                                 dialer_stream,
                                 dialer_sink,
                             )
                             .await?;
 
-                    let (listener_peer, mut listener_sender, mut listener_receiver) =
+                    let (listener_peer, _, mut listener_sender, mut listener_receiver) =
                         listener_handle.await.unwrap()?;
                     assert_eq!(listener_peer, dialer_signer.public_key());
 
@@ -495,7 +540,7 @@ mod test {
                         context,
                         NAMESPACE,
                         MAX_MESSAGE_SIZE,
-                        |_| async { true },
+                        |_| async { Some(non_empty_vec![(None, None)]) },
                         listener_stream,
                         listener_sink,
                     )
@@ -509,6 +554,7 @@ mod test {
                         NAMESPACE,
                         MAX_MESSAGE_SIZE,
                         listener_public_key,
+                        (None, None),
                         dialer_stream,
                         dialer_sink,
                     )
@@ -516,7 +562,7 @@ mod test {
             });
 
             // The listener verifies the first signed message, so its error is the informative one.
-            let (peer, mut listener_sender, mut listener_receiver) =
+            let (peer, _, mut listener_sender, mut listener_receiver) =
                 listener_handle.await.unwrap()?;
             assert_eq!(peer, dialer_signer.public_key());
             let (mut dialer_sender, mut dialer_receiver) = dialer_handle.await.unwrap()?;
@@ -573,6 +619,140 @@ mod test {
         }
     }
 
+    /// Checks that a listener that accepts several suites from a peer runs the one the dialer
+    /// used and returns it, and that `None` stands for the configured versions.
+    #[test]
+    fn test_listener_runs_the_suite_the_dialer_used() {
+        type Suite = (Option<sake::Version>, Option<cups::Version>);
+        const OLD: Suite = (Some(sake::Version::V0), Some(cups::Version::V0));
+        const NEW: Suite = (Some(sake::Version::V1), Some(cups::Version::V1));
+        const CONFIGURED: Suite = (None, None);
+        let cases: [(Suite, &[Suite]); 5] = [
+            (NEW, &[NEW, OLD]),
+            (OLD, &[NEW, OLD]),
+            (OLD, &[OLD, NEW]),
+            (CONFIGURED, &[NEW, OLD]),
+            (OLD, &[NEW, CONFIGURED]),
+        ];
+        for (dialed, accepted) in cases {
+            deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+                // Configure both peers at V0, so `None` stands for the old suite.
+                let dialer_signer = PrivateKey::from_seed(42);
+                let listener_signer = PrivateKey::from_seed(24);
+                let (dialer_sink, listener_stream) = mocks::Channel::init();
+                let (listener_sink, dialer_stream) = mocks::Channel::init();
+                let dialer = upgrader(dialer_signer.clone(), sake::Version::V0, cups::Version::V0);
+                let listener = upgrader(
+                    listener_signer.clone(),
+                    sake::Version::V0,
+                    cups::Version::V0,
+                );
+
+                // Run both sides of the handshake.
+                let suites = NonEmptyVec::try_from(accepted.to_vec()).ok();
+                let listening = context.child("listener").spawn(move |context| async move {
+                    listener
+                        .listen(
+                            context,
+                            NAMESPACE,
+                            MAX_MESSAGE_SIZE,
+                            |_| async move { suites },
+                            listener_stream,
+                            listener_sink,
+                        )
+                        .await
+                });
+                let (mut dialer_sender, mut dialer_receiver) = dialer
+                    .dial(
+                        context.child("dialer"),
+                        NAMESPACE,
+                        MAX_MESSAGE_SIZE,
+                        listener_signer.public_key(),
+                        dialed,
+                        dialer_stream,
+                        dialer_sink,
+                    )
+                    .await
+                    .unwrap();
+                let (peer, used, mut listener_sender, mut listener_receiver) =
+                    listening.await.unwrap().unwrap();
+                assert_eq!(peer, dialer_signer.public_key());
+
+                // The listener returns the accepted suite that runs the dialer's versions.
+                let versions = |suite: Suite| {
+                    (
+                        suite.0.unwrap_or(sake::Version::V0),
+                        suite.1.unwrap_or(cups::Version::V0),
+                    )
+                };
+                assert!(accepted.contains(&used));
+                assert_eq!(
+                    versions(used),
+                    versions(dialed),
+                    "{dialed:?} of {accepted:?}"
+                );
+
+                // Records pass in both directions only if both sides frame them alike.
+                dialer_sender.send(&b"hello"[..]).await.unwrap();
+                assert_eq!(listener_receiver.recv().await.unwrap().coalesce(), b"hello");
+                listener_sender.send(&b"world"[..]).await.unwrap();
+                assert_eq!(dialer_receiver.recv().await.unwrap().coalesce(), b"world");
+            });
+        }
+    }
+
+    /// Checks that a listener rejects a dialer that used a suite it does not accept.
+    #[test]
+    fn test_listener_rejects_a_suite_it_does_not_accept() {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            let dialer_signer = PrivateKey::from_seed(42);
+            let listener_signer = PrivateKey::from_seed(24);
+            let (dialer_sink, listener_stream) = mocks::Channel::init();
+            let (listener_sink, dialer_stream) = mocks::Channel::init();
+            let dialer = upgrader(dialer_signer, sake::Version::V0, cups::Version::V0);
+            let listener = upgrader(
+                listener_signer.clone(),
+                sake::Version::V0,
+                cups::Version::V0,
+            );
+
+            // Dial at the configured V0 a listener that accepts V1 alone.
+            let listening = context.child("listener").spawn(move |context| async move {
+                listener
+                    .listen(
+                        context,
+                        NAMESPACE,
+                        MAX_MESSAGE_SIZE,
+                        |_| async {
+                            Some(non_empty_vec![(
+                                Some(sake::Version::V1),
+                                Some(cups::Version::V1)
+                            )])
+                        },
+                        listener_stream,
+                        listener_sink,
+                    )
+                    .await
+            });
+            let dialed = dialer
+                .dial(
+                    context.child("dialer"),
+                    NAMESPACE,
+                    MAX_MESSAGE_SIZE,
+                    listener_signer.public_key(),
+                    (None, None),
+                    dialer_stream,
+                    dialer_sink,
+                )
+                .await;
+            assert!(dialed.is_err());
+            assert!(matches!(
+                listening.await.unwrap(),
+                Err(Error::HandshakeError(HandshakeError::InvalidSignature))
+            ));
+        });
+    }
+
     /// Checks that the listener decrypts each record in place, inside the buffer its stream read
     /// returned.
     #[test]
@@ -601,7 +781,7 @@ mod test {
                             context,
                             NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { true },
+                            |_| async { Some(non_empty_vec![(None, None)]) },
                             listener_stream,
                             listener_sink,
                         )
@@ -615,12 +795,13 @@ mod test {
                             NAMESPACE,
                             MAX_MESSAGE_SIZE,
                             listener_signer.public_key(),
+                            (None, None),
                             dialer_stream,
                             dialer_sink,
                         )
                         .await?;
 
-                let (_, _, mut listener_receiver) = listener_handle.await.unwrap()?;
+                let (_, _, _, mut listener_receiver) = listener_handle.await.unwrap()?;
 
                 // Buffer both records so V0 also exercises in-place decryption of a frame sliced
                 // past its length prefix.
@@ -669,7 +850,7 @@ mod test {
                             context,
                             NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { true },
+                            |_| async { Some(non_empty_vec![(None, None)]) },
                             listener_stream,
                             listener_sink,
                         )
@@ -683,12 +864,13 @@ mod test {
                             NAMESPACE,
                             MAX_MESSAGE_SIZE,
                             listener_signer.public_key(),
+                            (None, None),
                             dialer_stream,
                             CountingSink::new(dialer_sink, sends.clone(), chunk_counts.clone()),
                         )
                         .await?;
 
-                let (_listener_peer, _listener_sender, mut listener_receiver) =
+                let (_listener_peer, _, _listener_sender, mut listener_receiver) =
                     listener_handle.await.unwrap()?;
 
                 // Send batches of zero through nine 60,000-byte messages, so the largest batches
@@ -748,7 +930,7 @@ mod test {
                             context,
                             NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { true },
+                            |_| async { Some(non_empty_vec![(None, None)]) },
                             listener_stream,
                             listener_sink,
                         )
@@ -762,12 +944,13 @@ mod test {
                             NAMESPACE,
                             MAX_MESSAGE_SIZE,
                             listener_signer.public_key(),
+                            (None, None),
                             dialer_stream,
                             CountingSink::new(dialer_sink, sends.clone(), chunk_counts.clone()),
                         )
                         .await?;
 
-                let (_listener_peer, _listener_sender, mut listener_receiver) =
+                let (_listener_peer, _, _listener_sender, mut listener_receiver) =
                     listener_handle.await.unwrap()?;
 
                 // Discard the counts from the handshake frames.
@@ -832,7 +1015,7 @@ mod test {
                     context,
                     NAMESPACE,
                     max_message_size,
-                    |_| async { true },
+                    |_| async { Some(non_empty_vec![(None, None)]) },
                     listener_stream,
                     listener_sink,
                 )
@@ -875,11 +1058,13 @@ mod test {
                 &context,
                 NAMESPACE,
                 listener_public_key.clone(),
+                sake::Version::V1,
             );
             let listener_context = listener_handshake.handshake.clone().context(
                 &context,
                 NAMESPACE,
                 dialer_handshake.public_key(),
+                sake::Version::V1,
             );
             let (_, syn) = dial_start(context.child("dialer"), dialer_context);
             let (_, syn_ack) = listen_start(context.child("listener"), listener_context, syn)
@@ -898,6 +1083,7 @@ mod test {
                     NAMESPACE,
                     max_message_size,
                     listener_public_key,
+                    (None, None),
                     dialer_stream,
                     dialer_sink,
                 )

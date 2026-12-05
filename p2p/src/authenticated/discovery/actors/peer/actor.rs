@@ -1,5 +1,6 @@
 use super::{Config, Error, Mailbox, Message};
 use crate::authenticated::{
+    Suite,
     channels::Channels,
     connection::{self, Inbox, Outbox},
     data::EncodedData,
@@ -99,12 +100,12 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, C: PublicKey> Actor<E, C> {
         )
     }
 
-    pub async fn run<S: Sender, R: Receiver>(
+    pub async fn run<S: Sender, R: Receiver, T: Suite>(
         self,
         peer: C,
         greeting: types::Info<C>,
         (mut conn_sender, mut conn_receiver): (S, R),
-        tracker: tracker::Mailbox<C>,
+        tracker: tracker::Mailbox<C, T>,
         channels: Channels<C>,
     ) -> Result<(), Error<S::Error, R::Error>> {
         // Create per-connection counters and rate limiters
@@ -300,7 +301,7 @@ mod tests {
         sake::{self, Sake},
         utils::Timeout,
     };
-    use commonware_utils::{NZU32, NZUsize, SystemTimeExt, bitmap::BitMap};
+    use commonware_utils::{NZU32, NZUsize, SystemTimeExt, bitmap::BitMap, non_empty_vec};
     use std::{
         net::{IpAddr, Ipv4Addr, SocketAddr},
         time::Duration,
@@ -374,7 +375,7 @@ mod tests {
                         context,
                         STREAM_NAMESPACE,
                         MAX_MESSAGE_SIZE,
-                        |_| async { true },
+                        |_| async { Some(non_empty_vec![(None, None)]) },
                         remote_stream,
                         remote_sink,
                     )
@@ -387,12 +388,13 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     public_keys[1].clone(),
+                    (None, None),
                     local_stream,
                     local_sink,
                 )
                 .await
                 .unwrap();
-            let (authenticated, remote_sender, remote_receiver) = listener.await.unwrap();
+            let (authenticated, _, remote_sender, remote_receiver) = listener.await.unwrap();
             assert_eq!(authenticated, public_keys[0]);
 
             // Queue application data before startup so greeting ordering is exercised too.
@@ -505,12 +507,12 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { true },
+                            |_| async { Some(non_empty_vec![(None, None)]) },
                             remote_stream,
                             remote_sink,
                         )
                         .await
-                        .map(|(pk, sender, receiver)| {
+                        .map(|(pk, _, sender, receiver)| {
                             assert_eq!(pk, local_pk_clone);
                             (sender, receiver)
                         })
@@ -523,6 +525,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
+                    (None, None),
                     local_stream,
                     local_sink,
                 )
@@ -612,12 +615,12 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { true },
+                            |_| async { Some(non_empty_vec![(None, None)]) },
                             remote_stream,
                             remote_sink,
                         )
                         .await
-                        .map(|(pk, sender, receiver)| {
+                        .map(|(pk, _, sender, receiver)| {
                             assert_eq!(pk, local_pk_clone);
                             (sender, receiver)
                         })
@@ -630,6 +633,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
+                    (None, None),
                     local_stream,
                     local_sink,
                 )
@@ -726,12 +730,12 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { true },
+                            |_| async { Some(non_empty_vec![(None, None)]) },
                             remote_stream,
                             remote_sink,
                         )
                         .await
-                        .map(|(pk, sender, receiver)| {
+                        .map(|(pk, _, sender, receiver)| {
                             assert_eq!(pk, local_pk_clone);
                             (sender, receiver)
                         })
@@ -744,6 +748,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
+                    (None, None),
                     local_stream,
                     local_sink,
                 )
@@ -838,12 +843,12 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { true },
+                            |_| async { Some(non_empty_vec![(None, None)]) },
                             remote_stream,
                             remote_sink,
                         )
                         .await
-                        .map(|(pk, sender, receiver)| {
+                        .map(|(pk, _, sender, receiver)| {
                             assert_eq!(pk, local_pk_clone);
                             (sender, receiver)
                         })
@@ -856,6 +861,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
+                    (None, None),
                     local_stream,
                     local_sink,
                 )
@@ -985,12 +991,12 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { true },
+                            |_| async { Some(non_empty_vec![(None, None)]) },
                             remote_stream,
                             remote_sink,
                         )
                         .await
-                        .map(|(_, sender, receiver)| (sender, receiver))
+                        .map(|(_, _, sender, receiver)| (sender, receiver))
                 }
             });
             let (mut local_sender, _local_receiver) = local_handshake
@@ -999,6 +1005,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
+                    (None, None),
                     local_stream,
                     local_sink,
                 )

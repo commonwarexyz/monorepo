@@ -1,6 +1,6 @@
 use super::{Config, ingress::Message};
 use crate::authenticated::{
-    Mailbox,
+    Mailbox, Suite,
     discovery::{
         actors::{
             peer,
@@ -69,11 +69,15 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, O: Sender, I: Receiver, C: Public
         )
     }
 
-    pub fn start(mut self, tracker: tracker::Mailbox<C>, router: router::Mailbox<C>) -> Handle<()> {
+    pub fn start<T: Suite>(
+        mut self,
+        tracker: tracker::Mailbox<C, T>,
+        router: router::Mailbox<C>,
+    ) -> Handle<()> {
         spawn_cell!(self.context, self.run(tracker, router))
     }
 
-    async fn run(mut self, tracker: tracker::Mailbox<C>, router: router::Mailbox<C>) {
+    async fn run<T: Suite>(mut self, tracker: tracker::Mailbox<C, T>, router: router::Mailbox<C>) {
         select_loop! {
             self.context,
             on_stopped => {
@@ -173,7 +177,7 @@ mod tests {
         sake::{self, Sake},
         utils::Timeout,
     };
-    use commonware_utils::{NZUsize, SystemTimeExt};
+    use commonware_utils::{NZUsize, SystemTimeExt, non_empty_vec};
     use std::{
         net::{IpAddr, Ipv4Addr, SocketAddr},
         time::Duration,
@@ -238,12 +242,12 @@ mod tests {
                         context,
                         STREAM_NAMESPACE,
                         MAX_MESSAGE_SIZE,
-                        |_| async { true },
+                        |_| async { Some(non_empty_vec![(None, None)]) },
                         local_stream,
                         local_sink,
                     )
                     .await
-                    .map(|(connected_peer, sender, receiver)| {
+                    .map(|(connected_peer, _, sender, receiver)| {
                         assert_eq!(connected_peer, expected);
                         (sender, receiver)
                     })
@@ -256,6 +260,7 @@ mod tests {
                 STREAM_NAMESPACE,
                 MAX_MESSAGE_SIZE,
                 local,
+                (None, None),
                 peer_stream,
                 peer_sink,
             )

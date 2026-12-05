@@ -1,4 +1,4 @@
-use commonware_cryptography::PublicKey;
+use commonware_utils::Array;
 use std::time::SystemTime;
 
 /// Merges `b` into `a`, keeping the earliest time.
@@ -30,7 +30,7 @@ pub enum ReserveResult {
 
 /// Dialable peers and the next time it is worth querying again.
 #[derive(Clone, Debug)]
-pub struct Dialable<C: PublicKey> {
+pub struct Dialable<C: Array> {
     /// Peers that can be dialed immediately.
     pub peers: Vec<C>,
 
@@ -38,7 +38,7 @@ pub struct Dialable<C: PublicKey> {
     pub next_query_at: Option<SystemTime>,
 }
 
-impl<C: PublicKey> Default for Dialable<C> {
+impl<C: Array> Default for Dialable<C> {
     fn default() -> Self {
         Self {
             peers: Vec::new(),

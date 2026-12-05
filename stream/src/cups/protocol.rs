@@ -9,7 +9,7 @@ use commonware_cryptography::{Cipher, transcript::Transcript};
 use commonware_runtime::{
     BufMut, Clock, Error as RuntimeError, IoBuf, IoBufMut, IoBufs, Sink, Stream,
 };
-use commonware_utils::Widen;
+use commonware_utils::{Widen, vec::NonEmptyVec};
 use rand_core::CryptoRng;
 use std::{future::Future, marker::PhantomData};
 use thiserror::Error;
@@ -116,11 +116,16 @@ impl From<Version> for Mode {
 }
 
 /// [Upgrader] that runs handshake `H`, then exchanges records of one [Version] sealed by `C`.
+///
+/// Its [Suite](Upgrader::Suite) pairs the handshake's suite with the record version to run with
+/// one peer, or `None` for the configured version. A listener cannot tell apart two accepted
+/// suites that share a handshake suite, so it runs the record version of the more preferred one.
+/// Change the record version of a peer together with its handshake suite.
 pub struct Cups<H, C> {
     /// Handshake used to authenticate peers and agree on a secret transcript.
     pub handshake: H,
 
-    /// Version used for key derivation and record framing.
+    /// Version used for key derivation and record framing with a peer whose suite names none.
     version: Version,
 
     // `fn() -> C` keeps `Cups` `Send` and `Sync` for any `C`.
@@ -222,10 +227,14 @@ impl<H, C: Cipher> Cups<H, C> {
     }
 }
 
-impl<H: Handshake, C: Cipher> Upgrader for Cups<H, C> {
+impl<H: Handshake, C: Cipher> Upgrader for Cups<H, C>
+where
+    H::Suite: Send,
+{
     const MAX_SIZE: u32 = max_size::<C>();
 
     type PublicKey = H::PublicKey;
+    type Suite = (H::Suite, Option<Version>);
     type Error = H::Error;
     type Sender<I: Stream, O: Sink> = Sender<C, O>;
     type Receiver<I: Stream, O: Sink> = Receiver<C, I>;
@@ -240,6 +249,7 @@ impl<H: Handshake, C: Cipher> Upgrader for Cups<H, C> {
         namespace: &[u8],
         max_message_size: u32,
         peer: Self::PublicKey,
+        suite: Self::Suite,
         mut stream: I,
         mut sink: O,
     ) -> Result<(Self::Sender<I, O>, Self::Receiver<I, O>), Self::Error>
@@ -252,10 +262,10 @@ impl<H: Handshake, C: Cipher> Upgrader for Cups<H, C> {
             max_message_size <= Self::MAX_SIZE,
             "maximum message size exceeds stream limit"
         );
-        let version = self.version;
+        let version = suite.1.unwrap_or(self.version);
         let transcript = self
             .handshake
-            .dial(context, namespace, peer, &mut stream, &mut sink)
+            .dial(context, namespace, peer, suite.0, &mut stream, &mut sink)
             .await?;
         let (recv, send) = Self::ciphers(transcript, version);
         Ok(Self::split(
@@ -276,26 +286,38 @@ impl<H: Handshake, C: Cipher> Upgrader for Cups<H, C> {
         bouncer: B,
         mut stream: I,
         mut sink: O,
-    ) -> Result<(Self::PublicKey, Self::Sender<I, O>, Self::Receiver<I, O>), Self::Error>
+    ) -> Result<
+        (
+            Self::PublicKey,
+            Self::Suite,
+            Self::Sender<I, O>,
+            Self::Receiver<I, O>,
+        ),
+        Self::Error,
+    >
     where
         E: Clock + CryptoRng,
         I: Stream,
         O: Sink,
         B: FnOnce(Self::PublicKey) -> F + Send,
-        F: Future<Output = bool> + Send,
+        F: Future<Output = Option<NonEmptyVec<Self::Suite>>> + Send,
     {
         assert!(
             max_message_size <= Self::MAX_SIZE,
             "maximum message size exceeds stream limit"
         );
-        let version = self.version;
-        let (peer, transcript) = self
+        // The handshake returns the suite the dialer used with the record version the caller
+        // accepted it under.
+        let configured = self.version;
+        let (peer, used, version, transcript) = self
             .handshake
             .listen(context, namespace, bouncer, &mut stream, &mut sink)
             .await?;
+        let suite = (used, version);
+        let version = version.unwrap_or(configured);
         let (send, recv) = Self::ciphers(transcript, version);
         let (sender, receiver) = Self::split(version, send, recv, stream, sink, max_message_size);
-        Ok((peer, sender, receiver))
+        Ok((peer, suite, sender, receiver))
     }
 }
 
@@ -556,7 +578,7 @@ mod test {
     use commonware_cryptography::{ChaCha20Poly1305, transcript::Version as TranscriptVersion};
     use commonware_math::algebra::Random;
     use commonware_runtime::{Runner as _, Supervisor as _, deterministic, mocks};
-    use commonware_utils::TestRng;
+    use commonware_utils::{TestRng, non_empty_vec};
     use futures::FutureExt as _;
 
     /// Message limit, in bytes, of the test senders and receivers.
@@ -583,6 +605,7 @@ mod test {
 
     impl Handshake for TestHandshake {
         type PublicKey = ();
+        type Suite = ();
         type Error = std::io::Error;
 
         fn public_key(&self) -> Self::PublicKey {}
@@ -592,6 +615,7 @@ mod test {
             _context: E,
             namespace: &[u8],
             _peer: (),
+            _suite: (),
             _stream: &mut I,
             _sink: &mut O,
         ) -> Result<Transcript, Self::Error>
@@ -604,26 +628,28 @@ mod test {
             self.transcript(namespace)
         }
 
-        async fn listen<E, I, O, B, F>(
+        async fn listen<E, I, O, B, F, T>(
             self,
             _context: E,
             namespace: &[u8],
             bouncer: B,
             _stream: &mut I,
             _sink: &mut O,
-        ) -> Result<(Self::PublicKey, Transcript), Self::Error>
+        ) -> Result<(Self::PublicKey, Self::Suite, T, Transcript), Self::Error>
         where
             E: Clock + CryptoRng,
             I: Stream,
             O: Sink,
             B: FnOnce(Self::PublicKey) -> F + Send,
-            F: Future<Output = bool> + Send,
+            F: Future<Output = Option<NonEmptyVec<(Self::Suite, T)>>> + Send,
+            T: Send,
         {
             assert_eq!(namespace, b"application");
-            if !bouncer(()).await {
+            let Some(accepted) = bouncer(()).await else {
                 return Err(std::io::Error::other("rejected"));
-            }
-            Ok(((), self.transcript(namespace)?))
+            };
+            let ((), value) = accepted.into_vec().swap_remove(0);
+            Ok(((), (), value, self.transcript(namespace)?))
         }
     }
 
@@ -682,17 +708,18 @@ mod test {
                             b"application",
                             64,
                             (),
+                            ((), None),
                             dial_stream,
                             dial_sink,
                         )
                         .await
                         .unwrap();
-                    let (_, mut listen_sender, mut listen_receiver) = cups
+                    let (_, _, mut listen_sender, mut listen_receiver) = cups
                         .listen(
                             context.child("listen"),
                             b"application",
                             64,
-                            |_| async { true },
+                            |_| async { Some(non_empty_vec![((), None)]) },
                             listen_stream,
                             listen_sink,
                         )
@@ -720,7 +747,15 @@ mod test {
                 let (sink, stream) = mocks::Channel::init();
                 assert!(
                     cups.clone()
-                        .dial(context.child("dial"), b"application", 1, (), stream, sink)
+                        .dial(
+                            context.child("dial"),
+                            b"application",
+                            1,
+                            (),
+                            ((), None),
+                            stream,
+                            sink
+                        )
                         .await
                         .is_err()
                 );
@@ -732,7 +767,7 @@ mod test {
                         context.child("listen"),
                         b"application",
                         1,
-                        |_| async { true },
+                        |_| async { Some(non_empty_vec![((), None)]) },
                         stream,
                         sink
                     )

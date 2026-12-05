@@ -8,6 +8,7 @@ use commonware_stream::{
     sake::{self, Sake, X25519},
     utils::Timeout,
 };
+use commonware_utils::non_empty_vec;
 use libfuzzer_sys::fuzz_target;
 use std::time::Duration;
 
@@ -61,7 +62,7 @@ fn fuzz(input: FuzzInput) {
                     context,
                     NAMESPACE,
                     MAX_MESSAGE_SIZE,
-                    |_| async { true },
+                    |_| async { Some(non_empty_vec![(None, None)]) },
                     listener_stream,
                     listener_sink,
                 )
@@ -74,13 +75,14 @@ fn fuzz(input: FuzzInput) {
                 NAMESPACE,
                 MAX_MESSAGE_SIZE,
                 listener_signer.public_key(),
+                (None, None),
                 dialer_stream,
                 dialer_sink,
             )
             .await
             .unwrap();
 
-        let (listener_peer, mut listener_sender, mut listener_receiver) =
+        let (listener_peer, _, mut listener_sender, mut listener_receiver) =
             listener_handle.await.unwrap().unwrap();
         assert_eq!(listener_peer, dialer_signer.public_key());
 

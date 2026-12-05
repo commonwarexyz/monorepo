@@ -31,13 +31,15 @@ use commonware_codec::{
     Encode, Error as CodecError, ReadExt,
     varint::{MAX_U64_VARINT_SIZE, UInt},
 };
-use commonware_cryptography::PublicKey;
 use commonware_macros::select_loop;
 use commonware_runtime::{ContextCell, Handle, IoBuf, IoBufs, Spawner, spawn_cell};
-use commonware_utils::channel::{
-    fallible::FallibleExt,
-    mpsc::{self, error::TrySendError},
-    oneshot,
+use commonware_utils::{
+    Array,
+    channel::{
+        fallible::FallibleExt,
+        mpsc::{self, error::TrySendError},
+        oneshot,
+    },
 };
 use std::{collections::HashMap, fmt::Debug, num::NonZeroUsize, time::SystemTime};
 use thiserror::Error;
@@ -61,7 +63,7 @@ pub fn parse(mut buf: IoBuf) -> Result<(Channel, IoBuf), CodecError> {
 }
 
 /// Control messages for the [Muxer].
-enum Control<P: PublicKey> {
+enum Control<P: Array> {
     Register {
         subchannel: Channel,
         sender: oneshot::Sender<mpsc::Receiver<Message<P>>>,
@@ -263,14 +265,14 @@ impl<S: Sender> LimitedSender for SubSender<S> {
 }
 
 /// Receiver that yields messages for a specific subchannel.
-pub struct SubReceiver<P: PublicKey> {
+pub struct SubReceiver<P: Array> {
     receiver: mpsc::Receiver<Message<P>>,
     control_tx: Option<mpsc::UnboundedSender<Control<P>>>,
     subchannel: Channel,
     capacity: NonZeroUsize,
 }
 
-impl<P: PublicKey> Receiver for SubReceiver<P> {
+impl<P: Array> Receiver for SubReceiver<P> {
     type Error = Error;
     type PublicKey = P;
 
@@ -283,13 +285,13 @@ impl<P: PublicKey> Receiver for SubReceiver<P> {
     }
 }
 
-impl<P: PublicKey> Debug for SubReceiver<P> {
+impl<P: Array> Debug for SubReceiver<P> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "SubReceiver({})", self.subchannel)
     }
 }
 
-impl<P: PublicKey> Drop for SubReceiver<P> {
+impl<P: Array> Drop for SubReceiver<P> {
     fn drop(&mut self) {
         // Take the control channel to avoid cloning.
         let control_tx = self

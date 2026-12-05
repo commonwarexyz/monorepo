@@ -1,7 +1,10 @@
 //! Implementation of an `authenticated` network.
 
 use super::{
-    actors::{dialer, listener, spawner, tracker},
+    actors::{
+        dialer, listener, spawner,
+        tracker::{self, Suite},
+    },
     config::Config,
 };
 use crate::{
@@ -14,13 +17,12 @@ use crate::{
     },
     sizing::max_retained_peers,
 };
-use commonware_cryptography::PublicKey;
 use commonware_macros::select;
 use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics, Network as RNetwork, Quota, Resolver, Spawner, spawn_cell,
 };
 use commonware_stream::{Upgrader, utils::Timeout};
-use commonware_utils::union;
+use commonware_utils::{Array, union};
 use rand_core::CryptoRng;
 use std::sync::Arc;
 use tracing::{debug, info};
@@ -31,21 +33,22 @@ const STREAM_SUFFIX: &[u8] = b"_STREAM";
 /// Implementation of an `authenticated` network.
 pub struct Network<E: Spawner + Clock + CryptoRng + RNetwork + Metrics, U: Upgrader>
 where
-    U::PublicKey: PublicKey,
+    U::PublicKey: Array,
 {
     context: ContextCell<E>,
     cfg: Config<U>,
     max_frame_size: u32,
 
     channels: Channels<U::PublicKey>,
-    tracker: tracker::Actor<E, U::PublicKey>,
-    tracker_mailbox: tracker::Mailbox<U::PublicKey>,
+    tracker: tracker::Actor<E, U::PublicKey, U::Suite>,
+    tracker_mailbox: tracker::Mailbox<U::PublicKey, U::Suite>,
     listener: listener::Updates,
 }
 
 impl<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics, U: Upgrader> Network<E, U>
 where
-    U::PublicKey: PublicKey,
+    U::PublicKey: Array,
+    U::Suite: Suite,
 {
     /// Create a new instance of an `authenticated` network.
     ///
@@ -61,7 +64,7 @@ where
     /// # Panics
     ///
     /// Panics if the configured frame size exceeds the stream limit or capacity arithmetic overflows.
-    pub fn new(context: E, cfg: Config<U>) -> (Self, tracker::Oracle<U::PublicKey>) {
+    pub fn new(context: E, cfg: Config<U>) -> (Self, tracker::Oracle<U::PublicKey, U::Suite>) {
         // `max_size` subtracts framing overhead from `U::MAX_SIZE`, so this bound guarantees
         // that adding the overhead back cannot overflow.
         assert!(
