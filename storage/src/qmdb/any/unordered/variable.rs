@@ -345,7 +345,7 @@ pub(crate) mod test {
     }
 
     /// A staged read that resolved in an unapplied ancestor's diff keeps its recorded base while
-    /// that ancestor is reachable at `Staged::merkleize` (see `StagedLoc`). The full lifecycle must
+    /// that ancestor is unapplied at `Staged::merkleize` (see `StagedLoc`). The full lifecycle must
     /// hold under both apply shapes: one `apply_batch` call applying the unapplied ancestors with
     /// the staged batch (the recorded bases are used directly), and the ancestors applied first by
     /// their own calls (the staged batch's apply re-resolves each base in the applied ancestors'
@@ -1619,8 +1619,8 @@ pub(crate) mod test {
                 .await
                 .unwrap();
 
-            // With a's Weak reference gone, c's effective boundary moves forward from the chain's
-            // recorded database boundary to b's base, the authenticated state committed by a.
+            // c is merkleized after a is applied, so its recorded database boundary is b's base,
+            // the authenticated state committed by a.
             assert_eq!(c.bounds().db.size, *db.bounds().end);
             assert_eq!(c.bounds().db.root, db.root());
 
