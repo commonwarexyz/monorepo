@@ -1,310 +1,191 @@
-use commonware_allocator::mimalloc;
 use commonware_cryptography::{
-    BatchVerifier as _, Signer as _, Verifier as _,
+    BatchEntry, BatchVerifier as _, Verifier as _,
     vinaigrette::{
-        ExpandedPublicKey, ExpandedSecretKey, Mayo1, Mayo2, Mayo3, Mayo5, Params, QuorumSession,
-        SecurityMode, ThresholdVariant, deal, dkg, mayo1, mayo2, mayo3, mayo5,
+        CommitteeSession, ExpandedPublicKey, MacTagConfig, Params, SecurityMode, UovIII, UovIp,
+        VerifierMacKey, combine_shamir_partials, deal, partial_sign_shamir_raw, uov_iii, uov_ip,
+        verify_partial_mac_raw,
     },
 };
-use commonware_math::algebra::Random;
-use commonware_parallel::{Rayon, Sequential, Strategy, rayon::ThreadPoolBuilder};
-use commonware_utils::{NZUsize, test_rng};
+use commonware_parallel::{Rayon, Sequential, rayon::ThreadPoolBuilder};
+use commonware_utils::test_rng;
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
-use std::hint::black_box;
+use std::num::NonZeroUsize;
 
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc::new(mimalloc::Config::DEFAULT);
-
-const NS: &[u8] = b"bench_ns";
-const MSG: &[u8] = b"commonware vinaigrette threshold mayo benchmark payload";
-
-fn bench_mayo_single(c: &mut Criterion) {
+fn bench_uov_single<C: commonware_cryptography::PrivateKey>(c: &mut Criterion, param: &str)
+where
+    C::PublicKey: commonware_cryptography::BatchVerifier,
+{
     let mut rng = test_rng();
+    let sk = C::random(&mut rng);
+    let pk = sk.public_key();
+    let ns = b"bench_uov";
+    let msg = b"commonware simplex block digest 32 bytes";
+    let sig = sk.sign(ns, msg);
 
-    macro_rules! bench_level {
-        ($mod_name:ident, $param:ty, $label:literal) => {{
-            c.bench_function(
-                &format!("{}::mayo_keygen/param={}", module_path!(), $label),
-                |b| {
-                    b.iter(|| black_box($mod_name::PrivateKey::random(&mut rng)));
-                },
-            );
-
-            let sk = $mod_name::PrivateKey::random(&mut rng);
-            let pk = sk.public_key();
-            let esk = sk.expand();
-            let epk = pk.expand();
-            let sig = sk.sign(NS, MSG);
-
-            c.bench_function(
-                &format!("{}::mayo_expand_pk/param={}", module_path!(), $label),
-                |b| {
-                    b.iter(|| {
-                        black_box(ExpandedPublicKey::<$param>::from_compact(pk.as_ref()).unwrap())
-                    });
-                },
-            );
-
-            c.bench_function(
-                &format!("{}::mayo_sign/param={} key=compact", module_path!(), $label),
-                |b| {
-                    b.iter(|| black_box(sk.sign(NS, MSG)));
-                },
-            );
-
-            c.bench_function(
-                &format!(
-                    "{}::mayo_sign/param={} key=expanded",
-                    module_path!(),
-                    $label
-                ),
-                |b| {
-                    b.iter(|| black_box(esk.sign_raw(MSG, None)));
-                },
-            );
-
-            c.bench_function(
-                &format!(
-                    "{}::mayo_verify/param={} key=compact",
-                    module_path!(),
-                    $label
-                ),
-                |b| {
-                    b.iter(|| black_box(pk.verify(NS, MSG, &sig)));
-                },
-            );
-
-            let raw_sig = esk.sign_raw(MSG, None);
-            c.bench_function(
-                &format!(
-                    "{}::mayo_verify/param={} key=expanded",
-                    module_path!(),
-                    $label
-                ),
-                |b| {
-                    b.iter(|| black_box(epk.verify_raw(MSG, &raw_sig)));
-                },
-            );
-        }};
-    }
-
-    bench_level!(mayo1, Mayo1, "mayo1");
-    bench_level!(mayo2, Mayo2, "mayo2");
-    bench_level!(mayo3, Mayo3, "mayo3");
-    bench_level!(mayo5, Mayo5, "mayo5");
+    c.bench_function(
+        &format!("{}::verify_single/param={param}", module_path!()),
+        |b| b.iter(|| pk.verify(ns, msg, &sig)),
+    );
 }
 
-fn bench_mayo_batch_verify(c: &mut Criterion) {
+fn bench_uov_expanded<P: Params>(c: &mut Criterion, param: &str) {
     let mut rng = test_rng();
-    let rayon8 = Rayon::new(ThreadPoolBuilder::new(NZUsize!(8))).unwrap();
+    let (cpk, shares) = deal::<P, _>(&mut rng, 7, 5, SecurityMode::Active).unwrap();
+    let epk = ExpandedPublicKey::<P>::from_compact(&cpk).unwrap();
+    let mac_keys: Vec<_> = (0..7)
+        .map(|_| VerifierMacKey::<P>::random(&mut rng))
+        .collect();
+    let session = CommitteeSession::<P>::new_with_mac_size(
+        &cpk,
+        &shares[..5],
+        mac_keys.clone(),
+        MacTagConfig::Compact64.key_size(),
+    )
+    .unwrap();
+    let presigs = session.preprocess_one(&mut rng, &Sequential).unwrap();
+    let msg = b"commonware simplex proposal payload";
+    let partials: Vec<_> = presigs
+        .iter()
+        .map(|ps| partial_sign_shamir_raw(ps, msg, MacTagConfig::Compact64))
+        .collect();
+    let quorum: Vec<(usize, &[u8], &[u8])> = (0..5)
+        .map(|j| (j, partials[j].0.as_slice(), presigs[j].salt.as_slice()))
+        .collect();
+    let cert = combine_shamir_partials::<P>(7, 5, &quorum).unwrap();
+    assert!(epk.verify_raw(msg, &cert));
 
-    macro_rules! bench_batch {
-        ($mod_name:ident, $param:ty, $label:literal) => {{
-            let sk = $mod_name::PrivateKey::random(&mut rng);
-            let pk = sk.public_key();
-            let esk = ExpandedSecretKey::<$param>::from_seed(&[0x42u8; 24]);
-            let epk = pk.expand();
-            let _ = &esk;
+    c.bench_function(
+        &format!("{}::partial_sign/param={param}", module_path!()),
+        |b| b.iter(|| partial_sign_shamir_raw(&presigs[0], msg, MacTagConfig::Compact64)),
+    );
+    c.bench_function(
+        &format!("{}::verify_mac/param={param}", module_path!()),
+        |b| {
+            b.iter(|| {
+                verify_partial_mac_raw::<P>(
+                    &mac_keys[0],
+                    &presigs[0].verifier_pad_seeds[1],
+                    &presigs[1].salt,
+                    msg,
+                    &partials[1].0,
+                    &partials[1].1[0],
+                    MacTagConfig::Compact64,
+                )
+            })
+        },
+    );
+    c.bench_function(
+        &format!("{}::combine_and_verify/param={param}", module_path!()),
+        |b| {
+            b.iter(|| {
+                let sig = combine_shamir_partials::<P>(7, 5, &quorum).unwrap();
+                epk.verify_raw(msg, &sig)
+            })
+        },
+    );
+    c.bench_function(
+        &format!("{}::verify_warm/param={param}", module_path!()),
+        |b| b.iter(|| epk.verify_raw(msg, &cert)),
+    );
+    c.bench_function(
+        &format!("{}::verify_cold/param={param}", module_path!()),
+        |b| {
+            b.iter(|| {
+                let e = ExpandedPublicKey::<P>::from_compact(&cpk).unwrap();
+                e.verify_raw(msg, &cert)
+            })
+        },
+    );
 
-            for &batch in &[16usize, 64, 256] {
-                let msgs: Vec<Vec<u8>> = (0..batch)
-                    .map(|i| format!("batch-msg-{i}").into_bytes())
-                    .collect();
-                let sigs: Vec<$mod_name::Signature> = msgs.iter().map(|m| sk.sign(NS, m)).collect();
-                let raw_sigs: Vec<Vec<u8>> = sigs.iter().map(|s| s.as_ref().to_vec()).collect();
-                let raw_msgs: Vec<Vec<u8>> = msgs
-                    .iter()
-                    .map(|m| commonware_utils::union_unique(NS, m))
-                    .collect();
-                let raw_pairs: Vec<(&[u8], &[u8])> = raw_msgs
-                    .iter()
-                    .zip(raw_sigs.iter())
-                    .map(|(m, s)| (m.as_slice(), s.as_slice()))
-                    .collect();
-
-                for &(conc, use_rayon) in &[(1usize, false), (8usize, true)] {
-                    c.bench_function(
-                        &format!(
-                            "{}::mayo_batch_verify/param={} key=compact batch={} conc={}",
-                            module_path!(),
-                            $label,
-                            batch,
-                            conc
-                        ),
-                        |b| {
-                            b.iter(|| {
-                                if use_rayon {
-                                    black_box($mod_name::PublicKey::verify_batch(
-                                        &mut rng,
-                                        &msgs,
-                                        |idx, m| commonware_cryptography::BatchEntry {
-                                            namespace: NS,
-                                            message: m,
-                                            public_key: &pk,
-                                            signature: &sigs[idx],
-                                        },
-                                        &rayon8,
-                                    ))
-                                } else {
-                                    black_box($mod_name::PublicKey::verify_batch(
-                                        &mut rng,
-                                        &msgs,
-                                        |idx, m| commonware_cryptography::BatchEntry {
-                                            namespace: NS,
-                                            message: m,
-                                            public_key: &pk,
-                                            signature: &sigs[idx],
-                                        },
-                                        &Sequential,
-                                    ))
-                                }
-                            });
-                        },
-                    );
-
-                    c.bench_function(
-                        &format!(
-                            "{}::mayo_batch_verify/param={} key=expanded batch={} conc={}",
-                            module_path!(),
-                            $label,
-                            batch,
-                            conc
-                        ),
-                        |b| {
-                            b.iter(|| {
-                                if use_rayon {
-                                    black_box(epk.verify_batch_raw(
-                                        &raw_pairs,
-                                        |_, &(m, s)| (m, s),
-                                        &rayon8,
-                                    ))
-                                } else {
-                                    black_box(epk.verify_batch_raw(
-                                        &raw_pairs,
-                                        |_, &(m, s)| (m, s),
-                                        &Sequential,
-                                    ))
-                                }
-                            });
-                        },
-                    );
-                }
-            }
-        }};
-    }
-
-    bench_batch!(mayo1, Mayo1, "mayo1");
-    bench_batch!(mayo2, Mayo2, "mayo2");
+    let batch_items: Vec<(Vec<u8>, Vec<u8>)> =
+        (0..64).map(|_| (msg.to_vec(), cert.clone())).collect();
+    let rayon = Rayon::new(ThreadPoolBuilder::new(NonZeroUsize::new(4).unwrap())).unwrap();
+    c.bench_function(
+        &format!(
+            "{}::verify_batch/param={param} n=64 threads=1",
+            module_path!()
+        ),
+        |b| {
+            b.iter(|| {
+                epk.verify_batch_raw(
+                    &batch_items,
+                    |_, (m, s)| (m.as_slice(), s.as_slice()),
+                    &Sequential,
+                )
+            })
+        },
+    );
+    c.bench_function(
+        &format!(
+            "{}::verify_batch/param={param} n=64 threads=4",
+            module_path!()
+        ),
+        |b| {
+            b.iter(|| {
+                epk.verify_batch_raw(
+                    &batch_items,
+                    |_, (m, s)| (m.as_slice(), s.as_slice()),
+                    &rayon,
+                )
+            })
+        },
+    );
 }
 
-fn run_threshold_benches<P: Params, S: Strategy>(
+fn bench_uov_multisig_verify<C: commonware_cryptography::PrivateKey>(
     c: &mut Criterion,
-    label: &str,
-    n: usize,
-    t: usize,
-    conc: usize,
-    strategy: &S,
-) {
+    param: &str,
+    quorum: usize,
+) where
+    C::PublicKey: commonware_cryptography::BatchVerifier,
+{
     let mut rng = test_rng();
-    let quorum: Vec<usize> = (0..t).collect();
-
-    for &(mode, mode_str) in &[
-        (SecurityMode::Passive, "passive"),
-        (SecurityMode::Active, "active"),
-    ] {
-        c.bench_function(
-            &format!(
-                "{}::threshold_dkg/param={} mode={} n={} t={} conc={}",
-                module_path!(),
-                label,
-                mode_str,
-                n,
-                t,
-                conc
-            ),
-            |b| {
-                b.iter(|| black_box(dkg::<P, _, _>(&mut rng, n, t, mode, strategy).unwrap()));
-            },
-        );
-
-        let (cpk, shares) = deal::<P, _>(&mut rng, n, t, mode).unwrap();
-        let quorum_shares: Vec<_> = quorum.iter().map(|&id| shares[id].clone()).collect();
-        let session = QuorumSession::<P>::new(&cpk, &quorum_shares, strategy).unwrap();
-
-        for &(variant, var_str) in &[
-            (ThresholdVariant::ExplicitStandard, "explicit_std"),
-            (ThresholdVariant::ExplicitDepthReduced, "explicit_dr"),
-        ] {
-            c.bench_function(
-                &format!(
-                    "{}::threshold_preprocess/param={} var={} mode={} n={} t={} conc={}",
-                    module_path!(),
-                    label,
-                    var_str,
-                    mode_str,
-                    n,
-                    t,
-                    conc
-                ),
-                |b| {
-                    b.iter(|| black_box(session.preprocess(&mut rng, variant, strategy).unwrap()));
+    let ns = b"bench_uov_multisig";
+    let msg = b"commonware simplex view 42";
+    let items: Vec<(C::PublicKey, C::Signature)> = (0..quorum)
+        .map(|_| {
+            let sk = C::random(&mut rng);
+            let pk = sk.public_key();
+            let sig = sk.sign(ns, msg);
+            (pk, sig)
+        })
+        .collect();
+    let rayon = Rayon::new(ThreadPoolBuilder::new(NonZeroUsize::new(4).unwrap())).unwrap();
+    c.bench_function(
+        &format!(
+            "{}::multisig_verify/param={param} t={quorum} threads=4",
+            module_path!()
+        ),
+        |b| {
+            b.iter_batched(
+                || &items,
+                |it| {
+                    C::PublicKey::verify_batch(
+                        &mut test_rng(),
+                        it,
+                        |_, (pk, sig)| BatchEntry {
+                            public_key: pk,
+                            namespace: ns,
+                            message: msg,
+                            signature: sig,
+                        },
+                        &rayon,
+                    )
                 },
-            );
-
-            let (presig, _) = session.preprocess(&mut rng, variant, strategy).unwrap();
-
-            if conc == 1 && n == 5 {
-                c.bench_function(
-                    &format!(
-                        "{}::threshold_partial_sign/param={} var={} mode={}",
-                        module_path!(),
-                        label,
-                        var_str,
-                        mode_str
-                    ),
-                    |b| {
-                        b.iter(|| black_box(session.partial_sign(&presig, 0, NS, MSG)));
-                    },
-                );
-            }
-
-            c.bench_function(
-                &format!(
-                    "{}::threshold_sign_online/param={} var={} mode={} n={} t={} conc={}",
-                    module_path!(),
-                    label,
-                    var_str,
-                    mode_str,
-                    n,
-                    t,
-                    conc
-                ),
-                |b| {
-                    b.iter_batched(
-                        || presig.clone(),
-                        |ps| black_box(session.sign_online(&ps, NS, MSG, strategy).unwrap()),
-                        BatchSize::SmallInput,
-                    );
-                },
-            );
-        }
-    }
+                BatchSize::SmallInput,
+            )
+        },
+    );
 }
 
-fn bench_vinaigrette_threshold(c: &mut Criterion) {
-    let rayon8 = Rayon::new(ThreadPoolBuilder::new(NZUsize!(8))).unwrap();
-    run_threshold_benches::<Mayo1, _>(c, "mayo1", 5, 4, 1, &Sequential);
-    run_threshold_benches::<Mayo1, _>(c, "mayo1", 5, 4, 8, &rayon8);
-    run_threshold_benches::<Mayo1, _>(c, "mayo1", 10, 7, 8, &rayon8);
-    run_threshold_benches::<Mayo2, _>(c, "mayo2", 5, 4, 1, &Sequential);
-    run_threshold_benches::<Mayo2, _>(c, "mayo2", 5, 4, 8, &rayon8);
-    run_threshold_benches::<Mayo2, _>(c, "mayo2", 10, 7, 8, &rayon8);
+fn benches(c: &mut Criterion) {
+    bench_uov_single::<uov_ip::PrivateKey>(c, "uov_ip");
+    bench_uov_single::<uov_iii::PrivateKey>(c, "uov_iii");
+    bench_uov_expanded::<UovIp>(c, "uov_ip");
+    bench_uov_expanded::<UovIII>(c, "uov_iii");
+    bench_uov_multisig_verify::<uov_ip::PrivateKey>(c, "uov_ip", 34);
+    bench_uov_multisig_verify::<uov_iii::PrivateKey>(c, "uov_iii", 34);
 }
 
-criterion_group!(
-    benches,
-    bench_mayo_single,
-    bench_mayo_batch_verify,
-    bench_vinaigrette_threshold,
-);
-criterion_main!(benches);
+criterion_group!(vinaigrette_benches, benches);
+criterion_main!(vinaigrette_benches);

@@ -226,6 +226,42 @@ hash = "9115bb89c941947d7bfabb3c67b7812c842c3ab8be196a61e3378a873e2e5837"
 n_cases = 4096
 hash = "8b67a5feb9019c290bb51a632a042cf302a66eb16f69a91c45f599602ce27fcf"
 
+["commonware_cryptography::vinaigrette::certificate::conformance::CodecConformance<Certificate<UovIII>>"]
+n_cases = 65536
+hash = "14aa763db0095385389e5086471f81da22ba7c5b645a4d260cb9df110d35483e"
+
+["commonware_cryptography::vinaigrette::certificate::conformance::CodecConformance<Certificate<UovIp>>"]
+n_cases = 65536
+hash = "7dac2e439ae13e47a8c2f11be99c36a30b7e1315d77254ed34580a6aa78ff423"
+
+["commonware_cryptography::vinaigrette::certificate::conformance::CodecConformance<MacTag>"]
+n_cases = 65536
+hash = "2c072b941ef9753bc2e339274564e05850aae99243f468e3e7b5b1f0ce464f4b"
+
+["commonware_cryptography::vinaigrette::certificate::conformance::CodecConformance<PartialSignature<UovIII>>"]
+n_cases = 65536
+hash = "14aa763db0095385389e5086471f81da22ba7c5b645a4d260cb9df110d35483e"
+
+["commonware_cryptography::vinaigrette::certificate::conformance::CodecConformance<PartialSignature<UovIp>>"]
+n_cases = 65536
+hash = "7dac2e439ae13e47a8c2f11be99c36a30b7e1315d77254ed34580a6aa78ff423"
+
+["commonware_cryptography::vinaigrette::uov::tests::conformance::CodecConformance<uov_iii::PublicKey>"]
+n_cases = 65536
+hash = "2429d2e12491825d5240a1b341db27ff20510b2d10281be2f84e50774382e2aa"
+
+["commonware_cryptography::vinaigrette::uov::tests::conformance::CodecConformance<uov_iii::Signature>"]
+n_cases = 65536
+hash = "14aa763db0095385389e5086471f81da22ba7c5b645a4d260cb9df110d35483e"
+
+["commonware_cryptography::vinaigrette::uov::tests::conformance::CodecConformance<uov_ip::PublicKey>"]
+n_cases = 65536
+hash = "b3e074b44986b58bc5544acaf479605186e4fb1fed8e9ffcddf10ca4d44db624"
+
+["commonware_cryptography::vinaigrette::uov::tests::conformance::CodecConformance<uov_ip::Signature>"]
+n_cases = 65536
+hash = "7dac2e439ae13e47a8c2f11be99c36a30b7e1315d77254ed34580a6aa78ff423"
+
 ["commonware_cryptography::zk::bulletproofs::ipa::conformance::CodecConformance<Claim<TestF,TestG>>"]
 n_cases = 65536
 hash = "e21188fc5031748fd25a5804f268ec5887612b7c78d5bc5fe97f0fb62be69f45"
