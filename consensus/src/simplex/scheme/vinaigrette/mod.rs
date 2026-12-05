@@ -21,9 +21,9 @@
 //!   `optimistic_assemble` interpolates `t` shares and checks the single standard UOV
 //!   certificate directly (~20-50 us). On failure, fallback checks per-verifier MACs locally
 //!   (<1 us each) so `simplex` immediately blocks the exact Byzantine peer(s).
-//! - **Lookahead presignature pipeline (`Presigner` + `PresigningReporter`)**: Asynchronously
-//!   provisions upcoming `(Epoch, View, VoteKind)` slots ahead of consensus and prunes old
-//!   slots below finalized watermarks.
+//! - **Lookahead presignature pipeline (`p2p::Actor` + `PresigningReporter`)**: Asynchronously
+//!   provisions upcoming `(Epoch, View, VoteKind)` slots over a single multiplexed P2P channel
+//!   ahead of consensus and prunes old slots below finalized watermarks.
 
 use crate::{
     simplex::{scheme::Namespace, types::Subject},
@@ -192,7 +192,7 @@ mod mocks {
     use commonware_cryptography::{
         ed25519,
         vinaigrette::{
-            MacTagConfig, Params, SecurityMode,
+            MacTagConfig, Params,
             certificate::mocks::{VinaigretteFixture, fixture as generic_fixture},
         },
     };
@@ -204,28 +204,20 @@ mod mocks {
         namespace: &[u8],
         n: u32,
     ) -> VinaigretteFixture<Scheme<ed25519::PublicKey, P>, P> {
-        fixture_with_config(
-            rng,
-            namespace,
-            n,
-            SecurityMode::Active,
-            MacTagConfig::Compact64,
-        )
+        fixture_with_config(rng, namespace, n, MacTagConfig::Compact64)
     }
 
-    /// Builds a Vinaigrette `simplex` test fixture with explicit security mode and MAC tag config.
+    /// Builds a Vinaigrette `simplex` test fixture with explicit MAC tag config.
     pub fn fixture_with_config<P: Params, R: CryptoRng>(
         rng: &mut R,
         namespace: &[u8],
         n: u32,
-        mode: SecurityMode,
         tag_config: MacTagConfig,
     ) -> VinaigretteFixture<Scheme<ed25519::PublicKey, P>, P> {
         generic_fixture::<Scheme<ed25519::PublicKey, P>, P, R>(
             rng,
             namespace,
             n,
-            mode,
             tag_config,
             Scheme::signer,
             Scheme::certificate_verifier,
@@ -236,28 +228,43 @@ mod mocks {
 #[cfg(not(target_arch = "wasm32"))]
 mod runtime_support {
     use super::{SimplexSlot, decode_vote_slot};
+    #[cfg(any(test, feature = "mocks"))]
+    use crate::types::Epoch;
     use crate::{
         Reporter, Viewable,
         simplex::types::Activity,
-        types::{Epoch, View, ViewDelta},
+        types::{View, ViewDelta},
     };
     use commonware_actor::{Feedback, Unreliable};
     use commonware_cryptography::{
         Digest,
-        certificate::{MacScheme, PresignedScheme, Scheme as CertificateScheme},
-        vinaigrette::{CommitteeSession, MacTag, Params, ShamirPresignatureShare},
+        certificate::{MacScheme, Scheme as CertificateScheme},
+        vinaigrette::MacTag,
     };
+    #[cfg(any(test, feature = "mocks"))]
+    use commonware_cryptography::{
+        certificate::PresignedScheme,
+        vinaigrette::{CommitteeSession, Params, ShamirPresignatureShare},
+    };
+    #[cfg(any(test, feature = "mocks"))]
     use commonware_macros::select_loop;
     use commonware_p2p::{CheckedSender, LimitedSender, Message, Receiver, Recipients, Sender};
+    #[cfg(any(test, feature = "mocks"))]
     use commonware_parallel::Strategy;
+    use commonware_runtime::{IoBuf, IoBufs};
+    #[cfg(any(test, feature = "mocks"))]
     use commonware_runtime::{
-        Clock, ContextCell, Handle, IoBuf, IoBufs, Metrics, Spawner, spawn_cell,
+        Clock, ContextCell, Handle, Metrics, Spawner, spawn_cell,
         telemetry::metrics::{Counter, Gauge, MetricsExt as _},
     };
-    use commonware_utils::{channel::mpsc, ordered::Quorum, sync::Mutex};
+    #[cfg(any(test, feature = "mocks"))]
+    use commonware_utils::channel::mpsc;
+    use commonware_utils::{ordered::Quorum, sync::Mutex};
+    #[cfg(any(test, feature = "mocks"))]
     use rand::{RngExt as _, SeedableRng as _, rngs::StdRng};
+    #[cfg(any(test, feature = "mocks"))]
+    use std::collections::BTreeSet;
     use std::{
-        collections::BTreeSet,
         fmt::{self, Debug},
         num::NonZeroUsize,
         sync::Arc,
@@ -470,7 +477,15 @@ mod runtime_support {
         }
     }
 
+    /// Handle notified by [`PresigningReporter`] whenever consensus advances views or finalizes.
+    pub trait PresignerHandle: Clone + Send + Sync + 'static {
+        /// Notifies the background presigner of the latest observed `tip` view and finalized
+        /// pruning `floor` view.
+        fn advance(&self, tip: View, floor: View);
+    }
+
     /// Source of single-use presignatures for a committee of [`PresignedScheme`] participants.
+    #[cfg(any(test, feature = "mocks"))]
     ///
     /// Implementations may run local MPC simulation, distributed P2P preprocessing, or
     /// hardware-assisted offline batching.
@@ -485,12 +500,14 @@ mod runtime_support {
         ) -> Vec<(S::Slot, Vec<S::Presignature>)>;
     }
 
-    /// Built-in [`PresignatureSource`] backed by a Vinaigrette [`CommitteeSession`].
+    /// Built-in mock [`PresignatureSource`] backed by a local Vinaigrette [`CommitteeSession`].
+    #[cfg(any(test, feature = "mocks"))]
     pub struct CommitteePresignatureSource<P: Params> {
         session: Arc<CommitteeSession<P>>,
         rng: Mutex<StdRng>,
     }
 
+    #[cfg(any(test, feature = "mocks"))]
     impl<P: Params> CommitteePresignatureSource<P> {
         /// Creates a new committee presignature source seeded from `seed`.
         pub fn new(session: CommitteeSession<P>, seed: [u8; 32]) -> Self {
@@ -501,6 +518,7 @@ mod runtime_support {
         }
     }
 
+    #[cfg(any(test, feature = "mocks"))]
     impl<S, P> PresignatureSource<S> for CommitteePresignatureSource<P>
     where
         P: Params,
@@ -533,19 +551,22 @@ mod runtime_support {
         }
     }
 
-    /// Control messages accepted by [`Presigner`].
+    /// Control messages accepted by the local mock [`Presigner`].
+    #[cfg(any(test, feature = "mocks"))]
     #[derive(Clone, Copy, Debug)]
     enum PresignerMessage {
         /// Consensus observed progress up to `tip` and finalized watermark `floor`.
         Advance { tip: View, floor: View },
     }
 
-    /// Handle for notifying a running [`Presigner`] of Simplex view progress.
+    /// Handle for notifying a running local mock [`Presigner`] of Simplex view progress.
+    #[cfg(any(test, feature = "mocks"))]
     #[derive(Clone)]
     pub struct PresignerMailbox {
         sender: mpsc::UnboundedSender<PresignerMessage>,
     }
 
+    #[cfg(any(test, feature = "mocks"))]
     impl PresignerMailbox {
         /// Notifies the presigner of the latest observed consensus view and finalized floor.
         pub fn advance(&self, tip: View, floor: View) {
@@ -553,7 +574,15 @@ mod runtime_support {
         }
     }
 
-    /// Configuration for the asynchronous Simplex lookahead [`Presigner`] actor.
+    #[cfg(any(test, feature = "mocks"))]
+    impl PresignerHandle for PresignerMailbox {
+        fn advance(&self, tip: View, floor: View) {
+            Self::advance(self, tip, floor);
+        }
+    }
+
+    /// Configuration for the local mock lookahead [`Presigner`] actor.
+    #[cfg(any(test, feature = "mocks"))]
     pub struct PresignerConfig<S: PresignedScheme<Slot = SimplexSlot>, Src, T: Strategy> {
         /// Consensus epoch.
         pub epoch: Epoch,
@@ -567,8 +596,11 @@ mod runtime_support {
         pub strategy: T,
     }
 
-    /// Runtime-agnostic actor that maintains a sliding lookahead window of ready
-    /// `(Epoch, View, VoteKind)` presignatures ahead of Simplex and prunes finalized slots.
+    /// Local mock lookahead actor that maintains a sliding window of ready
+    /// `(Epoch, View, VoteKind)` presignatures in tests.
+    ///
+    /// Production deployments should use [`super::p2p::Actor`] instead.
+    #[cfg(any(test, feature = "mocks"))]
     pub struct Presigner<E, S, Src, T>
     where
         E: Clock + Spawner + Metrics,
@@ -590,6 +622,7 @@ mod runtime_support {
         buffered_gauge: Gauge,
     }
 
+    #[cfg(any(test, feature = "mocks"))]
     impl<E, S, Src, T> Presigner<E, S, Src, T>
     where
         E: Clock + Spawner + Metrics,
@@ -732,20 +765,21 @@ mod runtime_support {
     }
 
     /// [`Reporter`] wrapper that forwards every Simplex [`Activity`] unchanged while
-    /// driving a [`PresignerMailbox`] as views advance and finalize.
+    /// driving a [`PresignerHandle`] (by default [`super::p2p::Mailbox`]) as views advance
+    /// and finalize.
     #[derive(Clone)]
-    pub struct PresigningReporter<R> {
+    pub struct PresigningReporter<R, M = super::p2p::Mailbox> {
         inner: R,
-        presigner: PresignerMailbox,
+        presigner: M,
         prune_lag: ViewDelta,
         highest_tip: Arc<Mutex<View>>,
         highest_finalized: Arc<Mutex<View>>,
     }
 
-    impl<R> PresigningReporter<R> {
+    impl<R, M: PresignerHandle> PresigningReporter<R, M> {
         /// Wraps `inner` and notifies `presigner` on every notarization, nullification,
         /// or finalization, retaining `prune_lag` finalized views before pruning.
-        pub fn new(inner: R, presigner: PresignerMailbox, prune_lag: ViewDelta) -> Self {
+        pub fn new(inner: R, presigner: M, prune_lag: ViewDelta) -> Self {
             Self {
                 inner,
                 presigner,
@@ -761,8 +795,9 @@ mod runtime_support {
         }
     }
 
-    impl<R, S, D> Reporter for PresigningReporter<R>
+    impl<R, M, S, D> Reporter for PresigningReporter<R, M>
     where
+        M: PresignerHandle,
         S: CertificateScheme,
         D: Digest,
         R: Reporter<Activity = Activity<S, D>>,
@@ -829,9 +864,12 @@ pub mod p2p;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use runtime_support::{
-    CommitteePresignatureSource, MacCheckedSender, MacVoteReceiver, MacVoteSender,
-    PresignatureSource, Presigner, PresignerConfig, PresignerMailbox, PresigningReporter,
+    MacCheckedSender, MacVoteReceiver, MacVoteSender, PresignerHandle, PresigningReporter,
     wrap_vote_network,
+};
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "mocks")))]
+pub use runtime_support::{
+    CommitteePresignatureSource, PresignatureSource, Presigner, PresignerConfig, PresignerMailbox,
 };
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -857,8 +895,7 @@ mod tests {
         ed25519,
         sha256::Digest as Sha256Digest,
         vinaigrette::{
-            CommitteeSession, MacTag, MacTagConfig, Params, SecurityMode, UovIII, UovIp,
-            VerifierMacKey, deal,
+            CommitteeSession, MacTag, MacTagConfig, Params, UovIII, UovIp, VerifierMacKey, deal,
         },
     };
     use commonware_macros::test_traced;
@@ -1008,13 +1045,7 @@ mod tests {
         let namespace = b"simplex_vinaigrette_test".to_vec();
         let executor = deterministic::Runner::timed(Duration::from_secs(120));
         executor.start(|mut context| async move {
-            let vf = fixture_with_config::<P, _>(
-                &mut context,
-                &namespace,
-                n,
-                SecurityMode::Passive,
-                tag_config,
-            );
+            let vf = fixture_with_config::<P, _>(&mut context, &namespace, n, tag_config);
             let participants = vf.fixture.participants;
             let schemes = vf.fixture.schemes;
             let external_verifier = vf.fixture.verifier;
@@ -1261,8 +1292,7 @@ mod tests {
             let tag_cfg = MacTagConfig::recommended_short(2, 64);
             assert_eq!(tag_cfg.bytes(), 4);
 
-            let (cpk, key_shares) =
-                deal::<UovIp, _>(&mut context, 6, t, SecurityMode::Active).unwrap();
+            let (cpk, key_shares) = deal::<UovIp, _>(&mut context, 6, t).unwrap();
             let mac_keys: Vec<_> = (0..6)
                 .map(|_| VerifierMacKey::<UovIp>::random(&mut context))
                 .collect();

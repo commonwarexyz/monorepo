@@ -21,19 +21,21 @@
 //!   - [`MacMode::PerVerifier`]: Adds 1-round zero-triple BDOZ per-verifier MAC delivery
 //!     (`Compact64` 8 B default, `Short` 4 B, or `Full` 16 B) for instant `<1 us` synchronous
 //!     `verify_attestation` blame in Simplex.
-//! - **Multi-worker pipelined [`P2pPresignerActor`]**: Overlaps `num_workers` concurrent
-//!   Direct King-DN sessions on disjoint session IDs and rotating Kings so WAN RTTs are hidden.
+//! - **Unified multiplexed [`Actor`]**: Multiplexes `num_workers` concurrent Direct King-DN
+//!   sessions over ONE single P2P channel via [`commonware_p2p::utils::mux::Muxer`], wired
+//!   directly to [`super::PresigningReporter`] for lookahead refills, WAL/RAM pruning, lazy
+//!   `Nullify` scheduling, durable epoch state via [`FileKeyStore`], and Prometheus metrics.
 
-use super::SimplexSlot;
+use super::{PresignerHandle, SimplexSlot, VoteKind};
+use crate::types::{Epoch, Round, View, ViewDelta};
 use commonware_cryptography::{
     Hasher as _, PublicKey, Sha256,
     certificate::PresignedScheme,
     vinaigrette::{
-        Error as VinaigretteError, MacKeySize, MacTagConfig, Params, SecurityMode,
-        ShamirPresignatureShare, VerifierMacKey,
+        Error as VinaigretteError, FileKeyStore, MacKeySize, MacTagConfig, Params,
+        PersistedKeyState, ShamirPresignatureShare, VerifierMacKey,
         distributed::{
-            DistributedKeyShare, RsCode, eval_bdoz_mac_gf32, eval_bdoz_mac_gf64,
-            eval_bdoz_mac_gf128, eval_point, expand_verifier_pad, lagrange_weights_at,
+            DistributedKeyShare, RsCode, eval_point, expand_verifier_pad, lagrange_weights_at,
             local_f2_from_o_share, local_l_from_o_share, prg_double_share_deal_gf256, prg_expand,
             prg_shamir_deal_random_gf256, prg_shamir_deal_zero_gf256, rlc_gf256_128,
             shamir_deal_gf256, vandermonde_extract_gf256, verifier_alpha_pows_bytes,
@@ -46,9 +48,12 @@ use commonware_cryptography::{
         uov::{ExpandedPublicKey, compute_p3_from_f2, expand_p1_p2},
     },
 };
-use commonware_macros::select;
-use commonware_p2p::{Blocker, Receiver, Recipients, Sender};
-use commonware_runtime::{Clock, ContextCell, Handle, IoBuf, Metrics, Spawner, spawn_cell};
+use commonware_macros::{select, select_loop};
+use commonware_p2p::{Blocker, Receiver, Recipients, Sender, utils::mux::Muxer};
+use commonware_runtime::{
+    Clock, ContextCell, Handle, IoBuf, Metrics, Spawner, spawn_cell,
+    telemetry::metrics::{Counter, Gauge, MetricsExt as _},
+};
 use commonware_utils::{
     channel::mpsc,
     ordered::{Quorum, Set},
@@ -56,13 +61,15 @@ use commonware_utils::{
 use rand_core::CryptoRng;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    sync::Arc,
     time::Duration,
 };
 use thiserror::Error;
 
 const P2P_CHUNK_BYTES: usize = 256 * 1024;
 const P2P_HEADER_BYTES: usize = 17;
-const KING_TIMEOUT: Duration = Duration::from_secs(3);
+const ROUND_TIMEOUT: Duration = Duration::from_secs(2);
+const KING_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_PROTOCOL_RETRIES: usize = 16;
 
 const SEED_COMMIT_DOMAIN: &[u8] = b"_COMMONWARE_VINAIGRETTE_UOV_SEED_COMMIT";
@@ -130,6 +137,25 @@ pub enum P2pError {
     ReshareKeyMismatch,
 }
 
+/// Fault-tolerance model selecting the MPC Shamir polynomial degree `f`.
+///
+/// Both models assume strictly `<= f` Byzantine faults (exceeding `f` is undefined behavior):
+/// - [`FaultModel::N3f1`]: `n >= 3f + 1` (33% fault tolerance), `f = (n - 1) / 3`, online
+///   signing threshold `t = 2f + 1`. Pair with [`MacMode::PerVerifier`] for instant `<1 us`
+///   local MAC blame.
+/// - [`FaultModel::N5f1`]: `n >= 5f + 1` (20% fault tolerance), `f = (n - 1) / 5`, signing
+///   polynomial threshold `t_poly = 2f + 1` with Simplex `n5f1::Scheme` quorum `4f + 1`.
+///   Pair with [`MacMode::OptimisticNoMac`] for flat `O(1)` bandwidth AND exact `<= f`
+///   Reed-Solomon Berlekamp-Welch online blame with zero per-verifier MACs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FaultModel {
+    /// Classical 33% BFT (`n >= 3f + 1`, `f = (n - 1) / 3`).
+    #[default]
+    N3f1,
+    /// 20% BFT (`n >= 5f + 1`, `f = (n - 1) / 5`) enabling zero-MAC Reed-Solomon online blame.
+    N5f1,
+}
+
 /// Per-verifier MAC delivery mode for Direct King-DN presignature generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MacMode {
@@ -179,12 +205,17 @@ pub(crate) struct TestFaultConfig {
     pub corrupt_king_broadcast: bool,
     /// Corrupt this peer's degree-`2f` share sent to the King in Step 1.
     pub corrupt_step1_share: bool,
+    /// Corrupt this peer's degree-`2f` share sent to the King in Step 2.
+    pub corrupt_step2_share: bool,
+    /// Corrupt this peer's degree-`2f` share sent to the King in Step 3.
+    pub corrupt_step3_share: bool,
     /// Corrupt this old dealer's reshared `O` share during proactive resharing.
     pub corrupt_reshare_dealer: bool,
 }
 
 enum RoundFault {
     Blamed(Vec<usize>),
+    TimedOut(Vec<usize>),
     KingDispute { king_id: usize },
     Fatal(P2pError),
 }
@@ -439,6 +470,56 @@ where
         Ok(out.into_iter().map(Option::unwrap).collect())
     }
 
+    /// Receives messages from all `expected_ids` up to `timeout`.
+    ///
+    /// Returns `Ok(Ok(messages))` when every expected peer delivers before `timeout`, or
+    /// `Ok(Err(missing_ids))` naming only the peers that did not arrive in time so callers
+    /// can exclude lagging/offline peers from the current batch without permanently banning them.
+    async fn recv_from_set_timed<E: Clock>(
+        &mut self,
+        clock: &E,
+        round: u32,
+        tag: u8,
+        expected_ids: &[usize],
+        timeout: Duration,
+    ) -> Result<Result<Vec<Vec<u8>>, Vec<usize>>, P2pError> {
+        let mut out: Vec<Option<Vec<u8>>> = expected_ids
+            .iter()
+            .map(|&id| self.completed.remove(&(self.session_id, round, tag, id)))
+            .collect();
+        let mut remaining = out.iter().filter(|x| x.is_none()).count();
+        if remaining == 0 {
+            return Ok(Ok(out.into_iter().map(Option::unwrap).collect()));
+        }
+        let sleep = clock.sleep(timeout);
+        futures::pin_mut!(sleep);
+        while remaining > 0 {
+            select! {
+                _ = &mut sleep => {
+                    let missing: Vec<usize> = expected_ids
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(pos, &id)| out[pos].is_none().then_some(id))
+                        .collect();
+                    return Ok(Err(missing));
+                },
+                res = self.receiver.recv() => {
+                    let (pk, buf) = res.map_err(|_| P2pError::TransportClosed)?;
+                    self.ingest_raw(&pk, buf.as_ref());
+                    for (pos, &id) in expected_ids.iter().enumerate() {
+                        if out[pos].is_none()
+                            && let Some(msg) = self.completed.remove(&(self.session_id, round, tag, id))
+                        {
+                            out[pos] = Some(msg);
+                            remaining -= 1;
+                        }
+                    }
+                },
+            }
+        }
+        Ok(Ok(out.into_iter().map(Option::unwrap).collect()))
+    }
+
     async fn recv_one_timed<E: Clock>(
         &mut self,
         clock: &E,
@@ -481,6 +562,26 @@ where
         self.recv_from_set(round, tag, active_ids).await
     }
 
+    async fn p2p_broadcast_timed<E: Clock>(
+        &mut self,
+        clock: &E,
+        round: u32,
+        tag: u8,
+        payload: &[u8],
+        active_ids: &[usize],
+        timeout: Duration,
+    ) -> Result<Vec<Vec<u8>>, RoundFault> {
+        self.rounds += 1;
+        self.broadcast_framed(active_ids, round, tag, payload)?;
+        match self
+            .recv_from_set_timed(clock, round, tag, active_ids, timeout)
+            .await?
+        {
+            Ok(msgs) => Ok(msgs),
+            Err(missing) => Err(RoundFault::TimedOut(missing)),
+        }
+    }
+
     async fn p2p_exchange(
         &mut self,
         round: u32,
@@ -493,6 +594,28 @@ where
             self.send_framed(id, round, tag, msg)?;
         }
         self.recv_from_set(round, tag, active_ids).await
+    }
+
+    async fn p2p_exchange_timed<E: Clock>(
+        &mut self,
+        clock: &E,
+        round: u32,
+        tag: u8,
+        per_peer: &[Vec<u8>],
+        active_ids: &[usize],
+        timeout: Duration,
+    ) -> Result<Vec<Vec<u8>>, RoundFault> {
+        self.rounds += 1;
+        for (&id, msg) in active_ids.iter().zip(per_peer.iter()) {
+            self.send_framed(id, round, tag, msg)?;
+        }
+        match self
+            .recv_from_set_timed(clock, round, tag, active_ids, timeout)
+            .await?
+        {
+            Ok(msgs) => Ok(msgs),
+            Err(missing) => Err(RoundFault::TimedOut(missing)),
+        }
     }
 
     /// Sparse exchange: sends only non-empty messages in `per_peer`, and waits only for peers
@@ -533,17 +656,26 @@ where
         self.send_framed(king_id, round, tag, share_deg2f)?;
         let my_id = self.my_idx.expect("king_open requires active participant");
         if my_id == king_id {
-            let received = self.recv_from_set(round, tag, active_ids).await?;
-            let refs: Vec<&[u8]> = received.iter().map(Vec::as_slice).collect();
             let mut reply = Vec::with_capacity(1 + share_deg2f.len());
-            if let Ok(mut secret) = code_2f.check_and_interpolate(&refs) {
-                if corrupt_king_output && !secret.is_empty() {
-                    secret[0] ^= 0x55;
+            match self
+                .recv_from_set_timed(clock, round, tag, active_ids, ROUND_TIMEOUT)
+                .await?
+            {
+                Ok(received) => {
+                    let refs: Vec<&[u8]> = received.iter().map(Vec::as_slice).collect();
+                    if let Ok(mut secret) = code_2f.check_and_interpolate(&refs) {
+                        if corrupt_king_output && !secret.is_empty() {
+                            secret[0] ^= 0x55;
+                        }
+                        reply.push(KING_OK);
+                        reply.extend_from_slice(&secret);
+                    } else {
+                        reply.push(KING_DISPUTE);
+                    }
                 }
-                reply.push(KING_OK);
-                reply.extend_from_slice(&secret);
-            } else {
-                reply.push(KING_DISPUTE);
+                Err(_) => {
+                    reply.push(KING_DISPUTE);
+                }
             }
             self.broadcast_framed(active_ids, round + 1, tag, &reply)?;
         }
@@ -552,7 +684,8 @@ where
             .await?
         else {
             self.king_rotations += 1;
-            return Err(RoundFault::KingDispute { king_id });
+            // King stalled (e.g. rebooting/partitioned): exclude for this batch without banning.
+            return Err(RoundFault::TimedOut(vec![king_id]));
         };
         if reply.first().copied() != Some(KING_OK) || reply.len() != 1 + share_deg2f.len() {
             self.king_rotations += 1;
@@ -560,20 +693,125 @@ where
         }
         Ok(reply[1..].to_vec())
     }
+
+    /// Direct King-DN star opening with piggybacked 16-byte salt commitment reveals.
+    ///
+    /// Every peer sends `my_salt_seed (16 B) || share_deg2f` to `king_id`. `king_id` verifies
+    /// all `m` reveals against `salt_commits`, interpolates `share_deg2f` via `code_2f`, and
+    /// broadcasts `KING_OK || all_seeds (m * 16 B) || opened`. Every peer locally verifies
+    /// every reveal against `salt_commits` and XORs all seeds into `batch_salt_seed`.
+    #[allow(clippy::too_many_arguments)]
+    async fn p2p_king_open_with_salt<E: Clock>(
+        &mut self,
+        clock: &E,
+        round: u32,
+        tag: u8,
+        king_id: usize,
+        my_salt_seed: &[u8; 16],
+        salt_commits: &[[u8; 32]],
+        share_deg2f: &[u8],
+        active_ids: &[usize],
+        code_2f: &RsCode,
+        corrupt_king_output: bool,
+    ) -> Result<([u8; 16], Vec<u8>), RoundFault> {
+        self.rounds += 2;
+        let mut msg = Vec::with_capacity(16 + share_deg2f.len());
+        msg.extend_from_slice(my_salt_seed);
+        msg.extend_from_slice(share_deg2f);
+        self.send_framed(king_id, round, tag, &msg)?;
+
+        let m = active_ids.len();
+        let my_id = self.my_idx.expect("king_open requires active participant");
+        if my_id == king_id {
+            let mut reply = Vec::with_capacity(1 + m * 16 + share_deg2f.len());
+            match self
+                .recv_from_set_timed(clock, round, tag, active_ids, ROUND_TIMEOUT)
+                .await?
+            {
+                Ok(received) => {
+                    let mut all_valid = true;
+                    let mut all_seeds = Vec::with_capacity(m * 16);
+                    let mut refs: Vec<&[u8]> = Vec::with_capacity(m);
+                    for ((&id, raw), commit) in
+                        active_ids.iter().zip(&received).zip(salt_commits)
+                    {
+                        if raw.len() != 16 + share_deg2f.len() {
+                            all_valid = false;
+                            break;
+                        }
+                        let expected = hash32(
+                            SALT_COMMIT_DOMAIN,
+                            &[&(id as u32).to_le_bytes(), &raw[..16]],
+                        );
+                        if expected.as_slice() != commit.as_slice() {
+                            all_valid = false;
+                            break;
+                        }
+                        all_seeds.extend_from_slice(&raw[..16]);
+                        refs.push(&raw[16..]);
+                    }
+                    if all_valid && let Ok(mut secret) = code_2f.check_and_interpolate(&refs) {
+                        if corrupt_king_output && !secret.is_empty() {
+                            secret[0] ^= 0x55;
+                        }
+                        reply.push(KING_OK);
+                        reply.extend_from_slice(&all_seeds);
+                        reply.extend_from_slice(&secret);
+                    } else {
+                        reply.push(KING_DISPUTE);
+                    }
+                }
+                Err(_) => {
+                    reply.push(KING_DISPUTE);
+                }
+            }
+            self.broadcast_framed(active_ids, round + 1, tag, &reply)?;
+        }
+        let Some(reply) = self
+            .recv_one_timed(clock, round + 1, tag, king_id, KING_TIMEOUT)
+            .await?
+        else {
+            self.king_rotations += 1;
+            return Err(RoundFault::TimedOut(vec![king_id]));
+        };
+        let expected_len = 1 + m * 16 + share_deg2f.len();
+        if reply.first().copied() != Some(KING_OK) || reply.len() != expected_len {
+            self.king_rotations += 1;
+            return Err(RoundFault::KingDispute { king_id });
+        }
+        // Every peer independently verifies all m piggybacked salt reveals against Round 1 commits!
+        let mut batch_salt_seed = [0u8; 16];
+        for (pos, (&id, commit)) in active_ids.iter().zip(salt_commits).enumerate() {
+            let seed_slice = &reply[1 + pos * 16..1 + (pos + 1) * 16];
+            let expected = hash32(SALT_COMMIT_DOMAIN, &[&(id as u32).to_le_bytes(), seed_slice]);
+            if expected.as_slice() != commit.as_slice() {
+                // King broadcast a bad salt reveal -> King provably cheated!
+                return Err(RoundFault::Blamed(vec![king_id]));
+            }
+            for (dst, &b) in batch_salt_seed.iter_mut().zip(seed_slice.iter()) {
+                *dst ^= b;
+            }
+        }
+        Ok((batch_salt_seed, reply[1 + m * 16..].to_vec()))
+    }
 }
 
-/// Validates committee parameters (`4 <= n <= 255`, `f = (n - 1) / 3`, `t = 2f + 1`).
-fn validate_committee(n: usize) -> Result<(usize, usize), P2pError> {
-    if !(4..=255).contains(&n) {
+/// Validates committee parameters for the chosen [`FaultModel`].
+const fn validate_committee(n: usize, fault_model: FaultModel) -> Result<(usize, usize), P2pError> {
+    let (min_n, denom) = match fault_model {
+        FaultModel::N3f1 => (4usize, 3usize),
+        FaultModel::N5f1 => (6usize, 5usize),
+    };
+    if n < min_n || n > 255 {
         return Err(P2pError::InvalidCommittee {
             n,
             degree: 0,
             signing_threshold: 0,
         });
     }
-    let f = (n - 1) / 3;
+    let f = (n - 1) / denom;
     let t = 2 * f + 1;
-    if n < 3 * f + 1 {
+    if f == 0 || n < denom * f + 1 {
         return Err(P2pError::InvalidCommittee {
             n,
             degree: f,
@@ -667,121 +905,7 @@ where
     Ok(out)
 }
 
-/// Generates `count` uniform independent `([R]_f, [R]_{2f})` double-sharings of length `len`
-/// via PRG-seeded Shamir + Vandermonde extraction (`O(1)` per validator in `n`!).
-#[allow(clippy::too_many_arguments)]
-async fn p2p_prg_double_share_batch<Pk, S, R, B>(
-    chan: &mut P2pTransport<Pk, S, R, B>,
-    round: u32,
-    tag: u8,
-    salt_base: u64,
-    my_id: usize,
-    pair_seeds: &[[u8; 16]],
-    active_ids: &[usize],
-    degree: usize,
-    len: usize,
-    count: usize,
-    rng: &mut impl CryptoRng,
-) -> Result<(Vec<Vec<u8>>, Vec<Vec<u8>>), P2pError>
-where
-    Pk: PublicKey,
-    S: Sender<PublicKey = Pk>,
-    R: Receiver<PublicKey = Pk>,
-    B: Blocker<PublicKey = Pk>,
-{
-    if count == 0 || len == 0 {
-        return Ok((vec![Vec::new(); count], vec![Vec::new(); count]));
-    }
-    let m = active_ids.len();
-    let deg_hi = 2 * degree;
-    let per_batch = (m - deg_hi).max(1);
-    let num_batches = count.div_ceil(per_batch);
-    let my_pos = active_ids
-        .iter()
-        .position(|&id| id == my_id)
-        .expect("my_id active");
 
-    let active_seeds: Vec<[u8; 16]> = active_ids.iter().map(|&id| pair_seeds[id]).collect();
-    let mut send_to: Vec<(usize, Vec<u8>)> = active_ids[degree..]
-        .iter()
-        .enumerate()
-        .map(|(off, &id)| {
-            let p = degree + off;
-            let mult = if p >= deg_hi { 2 } else { 1 };
-            (id, Vec::with_capacity(num_batches * mult * len))
-        })
-        .collect();
-
-    for b in 0..num_batches {
-        let mut sec_seed = [0u8; 16];
-        rng.fill_bytes(&mut sec_seed);
-        let (wire_lo, wire_hi) = prg_double_share_deal_gf256(
-            PRG_DBL_LO_DOMAIN,
-            PRG_DBL_HI_DOMAIN,
-            &sec_seed,
-            &active_seeds,
-            salt_base + b as u64,
-            len,
-            degree,
-            deg_hi,
-            active_ids,
-        );
-        for (off, dst) in send_to.iter_mut().enumerate() {
-            let p = degree + off;
-            dst.1.extend_from_slice(&wire_lo[p]);
-            if p >= deg_hi {
-                dst.1.extend_from_slice(&wire_hi[p]);
-            }
-        }
-    }
-
-    let expect_from: &[usize] = if my_pos < degree { &[] } else { active_ids };
-    let received = chan
-        .p2p_sparse_exchange(round, tag, &send_to, expect_from)
-        .await?;
-
-    let mut out_lo = Vec::with_capacity(count);
-    let mut out_hi = Vec::with_capacity(count);
-    for b in 0..num_batches {
-        let need = (count - out_lo.len()).min(per_batch);
-        let mut lo_dealers = Vec::with_capacity(m);
-        let mut hi_dealers = Vec::with_capacity(m);
-        for (d_pos, &d_id) in active_ids.iter().enumerate() {
-            if my_pos < degree {
-                lo_dealers.push(prg_expand(
-                    PRG_DBL_LO_DOMAIN,
-                    &pair_seeds[d_id],
-                    salt_base + b as u64,
-                    len,
-                ));
-                hi_dealers.push(prg_expand(
-                    PRG_DBL_HI_DOMAIN,
-                    &pair_seeds[d_id],
-                    salt_base + b as u64,
-                    len,
-                ));
-            } else if my_pos < deg_hi {
-                let off = b * len;
-                lo_dealers.push(received[d_pos][off..off + len].to_vec());
-                hi_dealers.push(prg_expand(
-                    PRG_DBL_HI_DOMAIN,
-                    &pair_seeds[d_id],
-                    salt_base + b as u64,
-                    len,
-                ));
-            } else {
-                let off = b * 2 * len;
-                lo_dealers.push(received[d_pos][off..off + len].to_vec());
-                hi_dealers.push(received[d_pos][off + len..off + 2 * len].to_vec());
-            }
-        }
-        let lo_refs: Vec<&[u8]> = lo_dealers.iter().map(Vec::as_slice).collect();
-        let hi_refs: Vec<&[u8]> = hi_dealers.iter().map(Vec::as_slice).collect();
-        out_lo.extend(vandermonde_extract_gf256(&lo_refs, need));
-        out_hi.extend(vandermonde_extract_gf256(&hi_refs, need));
-    }
-    Ok((out_lo, out_hi))
-}
 
 /// Generates `count` uniform independent `[0]_{2f}` zero-sharings of length `len` via
 /// PRG-seeded Shamir + Vandermonde extraction (`O(1)` per validator in `n`!).
@@ -963,7 +1087,8 @@ where
 /// 2. Every King's opened secret matches the true degree-`2f` polynomial (`rlc_gf256_128`).
 /// 3. All degree-`f` shares lie on valid degree-`f` polynomials (`code_f.decode_with_blame`).
 #[allow(clippy::too_many_arguments)]
-async fn p2p_active_audit<Pk, S, R, B>(
+async fn p2p_active_audit<E, Pk, S, R, B>(
+    clock: &E,
     chan: &mut P2pTransport<Pk, S, R, B>,
     round: u32,
     tag: u8,
@@ -971,9 +1096,11 @@ async fn p2p_active_audit<Pk, S, R, B>(
     code_f: &RsCode,
     code_2f: &RsCode,
     deg_f_concat: &[u8],
+    audit_blind_16: Option<&[u8]>,
     king_checks: &[(usize, &[u8], &[u8])],
 ) -> Result<(), RoundFault>
 where
+    E: Clock,
     Pk: PublicKey,
     S: Sender<PublicKey = Pk>,
     R: Receiver<PublicKey = Pk>,
@@ -994,9 +1121,15 @@ where
         .try_into()
         .expect("sha256 is 32 bytes");
 
-    // Derive independent 128-bit RLC tags for degree-f shares and each King opening.
+    // Derive independent 128-bit RLC tags for degree-f shares (masked by fresh 16 B degree-f
+    // blind when supplied so zero bits leak) and each King opening.
     let chal_f = hash32(AUDIT_CHAL_DOMAIN, &[b"deg_f", &transcript_hash]);
-    let my_rlc_f = rlc_gf256_128(&chal_f, deg_f_concat);
+    let mut my_rlc_f = rlc_gf256_128(&chal_f, deg_f_concat);
+    if let Some(blind) = audit_blind_16
+        && blind.len() == 16
+    {
+        xor_bytes_in_place(&mut my_rlc_f, blind);
+    }
 
     let mut payload = Vec::with_capacity(32 + 16 + king_checks.len() * 16);
     payload.extend_from_slice(&transcript_hash);
@@ -1013,7 +1146,9 @@ where
         expected_king_rlcs.push(pub_tag);
     }
 
-    let recv = chan.p2p_broadcast(round, tag, &payload, active_ids).await?;
+    let recv = chan
+        .p2p_broadcast_timed(clock, round, tag, &payload, active_ids, ROUND_TIMEOUT)
+        .await?;
     let expected_len = payload.len();
     let mut bad_format = Vec::new();
     for (&id, msg) in active_ids.iter().zip(&recv) {
@@ -1079,7 +1214,7 @@ pub async fn run_p2p_dkg<E, Pk, P, S, R, B>(
     session_id: u64,
     participants: Set<Pk>,
     my_idx: usize,
-    mode: SecurityMode,
+    fault_model: FaultModel,
     mac_key_size: MacKeySize,
     sender: S,
     receiver: R,
@@ -1098,7 +1233,7 @@ where
         session_id,
         participants,
         my_idx,
-        mode,
+        fault_model,
         mac_key_size,
         sender,
         receiver,
@@ -1115,7 +1250,7 @@ async fn run_p2p_dkg_inner<E, Pk, P, S, R, B>(
     session_id: u64,
     participants: Set<Pk>,
     my_idx: usize,
-    mode: SecurityMode,
+    fault_model: FaultModel,
     mac_key_size: MacKeySize,
     sender: S,
     receiver: R,
@@ -1131,7 +1266,7 @@ where
     B: Blocker<PublicKey = Pk>,
 {
     let n = participants.len();
-    let (degree, signing_threshold) = validate_committee(n)?;
+    let (degree, signing_threshold) = validate_committee(n, fault_model)?;
     if my_idx >= n {
         return Err(P2pError::InvalidParticipant(my_idx));
     }
@@ -1140,6 +1275,9 @@ where
     let mut round_cursor: u32 = 1;
 
     for attempt in 0..MAX_PROTOCOL_RETRIES {
+        if !active_ids.contains(&my_idx) {
+            return Err(P2pError::InvalidParticipant(my_idx));
+        }
         if active_ids.len() < signing_threshold {
             return Err(P2pError::InsufficientHonest {
                 remaining: active_ids.len(),
@@ -1253,26 +1391,26 @@ where
                 .await?;
             round_cursor += 2;
 
-            // 7. Active 128-bit RLC audit checking O, alpha_v, and King's opened P3!
-            if mode == SecurityMode::Active {
-                let mut deg_f_all = Vec::with_capacity(o_share.len() + active_ids.len() * alpha_len);
-                deg_f_all.extend_from_slice(&o_share);
-                for &id in &active_ids {
-                    deg_f_all.extend_from_slice(&verifier_alpha_shares[id]);
-                }
-                p2p_active_audit(
-                    &mut chan,
-                    round_cursor,
-                    8,
-                    &active_ids,
-                    &code_f,
-                    &code_2f,
-                    &deg_f_all,
-                    &[(king_id, &p3_share, &p3_pub)],
-                )
-                .await?;
-                round_cursor += 1;
+            // 7. Always-on 128-bit RLC audit checking O, alpha_v, and King's opened P3!
+            let mut deg_f_all = Vec::with_capacity(o_share.len() + active_ids.len() * alpha_len);
+            deg_f_all.extend_from_slice(&o_share);
+            for &id in &active_ids {
+                deg_f_all.extend_from_slice(&verifier_alpha_shares[id]);
             }
+            p2p_active_audit(
+                context,
+                &mut chan,
+                round_cursor,
+                8,
+                &active_ids,
+                &code_f,
+                &code_2f,
+                &deg_f_all,
+                None,
+                &[(king_id, &p3_share, &p3_pub)],
+            )
+            .await?;
+            round_cursor += 1;
 
             let mut cpk = Vec::with_capacity(P::CPK_BYTES);
             cpk.extend_from_slice(&seed_pk);
@@ -1285,7 +1423,6 @@ where
                 degree,
                 signing_threshold,
                 index: my_idx,
-                mode,
                 cpk,
                 epk,
                 o_share,
@@ -1304,6 +1441,12 @@ where
             Err(RoundFault::Blamed(cheaters)) => {
                 for id in cheaters {
                     chan.block_peer(id);
+                    active_ids.retain(|&x| x != id);
+                }
+                round_cursor += 16;
+            }
+            Err(RoundFault::TimedOut(missing)) => {
+                for id in missing {
                     active_ids.retain(|&x| x != id);
                 }
                 round_cursor += 16;
@@ -1340,7 +1483,8 @@ pub async fn run_p2p_reshare<E, Pk, P, S, R, B>(
     my_global_idx: usize,
     old_share: Option<&DistributedKeyShare<P>>,
     cpk: &[u8],
-    mode: SecurityMode,
+    old_fault_model: FaultModel,
+    new_fault_model: FaultModel,
     mac_key_size: MacKeySize,
     sender: S,
     receiver: R,
@@ -1363,7 +1507,8 @@ where
         my_global_idx,
         old_share,
         cpk,
-        mode,
+        old_fault_model,
+        new_fault_model,
         mac_key_size,
         sender,
         receiver,
@@ -1384,7 +1529,8 @@ async fn run_p2p_reshare_inner<E, Pk, P, S, R, B>(
     my_global_idx: usize,
     old_share: Option<&DistributedKeyShare<P>>,
     cpk: &[u8],
-    mode: SecurityMode,
+    old_fault_model: FaultModel,
+    new_fault_model: FaultModel,
     mac_key_size: MacKeySize,
     sender: S,
     receiver: R,
@@ -1401,8 +1547,8 @@ where
 {
     let n_old = old_indices.len();
     let n_new = new_indices.len();
-    let (old_deg, _) = validate_committee(n_old)?;
-    let (new_deg, new_t) = validate_committee(n_new)?;
+    let (old_deg, _) = validate_committee(n_old, old_fault_model)?;
+    let (new_deg, new_t) = validate_committee(n_new, new_fault_model)?;
     let epk = ExpandedPublicKey::<P>::from_compact(cpk)
         .ok_or(P2pError::Crypto(VinaigretteError::InvalidPublicKey))?;
 
@@ -1615,7 +1761,6 @@ where
             degree: new_deg,
             signing_threshold: new_t,
             index: my_new_idx,
-            mode,
             cpk: cpk.to_vec(),
             epk,
             o_share,
@@ -1725,6 +1870,9 @@ where
             let (rep, s, r) = chan.into_parts();
             return Ok((collected, rep, s, r));
         }
+        if !active_ids.contains(&my_idx) {
+            return Err(P2pError::InvalidParticipant(my_idx));
+        }
         if active_ids.len() < t_sign {
             return Err(P2pError::InsufficientHonest {
                 remaining: active_ids.len(),
@@ -1741,38 +1889,12 @@ where
             .wrapping_add((attempt as u64) << 24);
 
         let step_res: Result<Vec<ShamirPresignatureShare<P>>, RoundFault> = async {
-            // --- Round 1: Joint batch salt seed (commit-reveal) ---
-            let batch_salt_seed = p2p_commit_reveal_seed16(
-                &mut chan,
-                round_cursor,
-                20,
-                SALT_COMMIT_DOMAIN,
-                my_idx,
-                &active_ids,
-                context,
-            )
-            .await?;
-            round_cursor += 2;
-
-            // --- Round 2: PRG-seeded Vandermonde random masks (v_b, R_b, S_b) ---
+            // =====================================================================
+            // FUSED ROUND 1 (1 hop instead of 5!): Salt commit + PRG-seeded
+            // Vandermonde random masks (v_b, R_b, S_b) + 16 B audit blind +
+            // double-sharings ([D]_f, [D]_{2f}) + zero-sharings [0]_{2f}!
+            // =====================================================================
             let mask_slot_len = P::V + P::M * P::M + P::O * P::O;
-            let masks = p2p_prg_random_batch(
-                &mut chan,
-                round_cursor,
-                22,
-                salt_ns ^ 1,
-                my_idx,
-                &key_share.pair_seeds,
-                &active_ids,
-                degree,
-                mask_slot_len,
-                try_b,
-                context,
-            )
-            .await?;
-            round_cursor += 1;
-
-            // --- Round 3: PRG-seeded Vandermonde double-sharings for Steps 1 & 2 (+ Step 4 if PerVerifier) ---
             let s1_slot_len = P::M + P::M * P::O + P::V * P::O;
             let s2_slot_len = P::M * (P::O + 1);
             let m_sig_len = (P::M + 1) * P::N;
@@ -1780,44 +1902,235 @@ where
                 MacMode::OptimisticNoMac => s1_slot_len + s2_slot_len,
                 MacMode::PerVerifier(_) => s1_slot_len + s2_slot_len + m_sig_len,
             };
-            let (dbl_lo, dbl_hi) = p2p_prg_double_share_batch(
-                &mut chan,
-                round_cursor,
-                23,
-                salt_ns ^ 2,
-                my_idx,
-                &key_share.pair_seeds,
-                &active_ids,
-                degree,
-                dbl_slot_len,
-                try_b,
-                context,
-            )
-            .await?;
-            round_cursor += 1;
-
-            // --- Round 4: PRG-seeded Vandermonde zero-sharings [0]_{2f} for Step 3 T_b (and Step 4 if OptimisticNoMac) ---
             let zero_slot_len = match mac_mode {
                 MacMode::OptimisticNoMac => P::O * P::O + m_sig_len,
                 MacMode::PerVerifier(_) => P::O * P::O,
             };
-            let zeros_2f = p2p_prg_zero_share_batch(
-                &mut chan,
-                round_cursor,
-                24,
-                salt_ns ^ 3,
-                my_idx,
-                &key_share.pair_seeds,
-                &active_ids,
-                degree,
-                zero_slot_len,
-                try_b,
-            )
-            .await?;
+
+            let m = active_ids.len();
+            let deg_hi = 2 * degree;
+            let per_batch = (m - deg_hi).max(1);
+            let num_batches = try_b.div_ceil(per_batch);
+            let my_pos = active_ids
+                .iter()
+                .position(|&id| id == my_idx)
+                .expect("my_id active");
+            let active_seeds: Vec<[u8; 16]> =
+                active_ids.iter().map(|&id| key_share.pair_seeds[id]).collect();
+
+            let mut my_salt_seed = [0u8; 16];
+            context.fill_bytes(&mut my_salt_seed);
+            let my_salt_commit = hash32(
+                SALT_COMMIT_DOMAIN,
+                &[&(my_idx as u32).to_le_bytes(), &my_salt_seed],
+            );
+
+            let mut send_r1: Vec<Vec<u8>> = (0..m)
+                .map(|p_pos| {
+                    let cap = if p_pos < degree {
+                        32
+                    } else if p_pos < deg_hi {
+                        32 + 16 + num_batches * (mask_slot_len + dbl_slot_len)
+                    } else {
+                        32 + 16 + num_batches * (mask_slot_len + 2 * dbl_slot_len + zero_slot_len)
+                    };
+                    let mut buf = Vec::with_capacity(cap);
+                    buf.extend_from_slice(&my_salt_commit);
+                    buf
+                })
+                .collect();
+
+            // 16-byte fresh degree-f blind for zero-leakage active RLC audit.
+            let audit_salt = salt_ns ^ 0xA0;
+            {
+                let mut sec_seed = [0u8; 16];
+                context.fill_bytes(&mut sec_seed);
+                let (_, wire_audit) = prg_shamir_deal_random_gf256(
+                    PRG_RAND_DOMAIN,
+                    &sec_seed,
+                    &active_seeds,
+                    audit_salt,
+                    16,
+                    degree,
+                    &active_ids,
+                );
+                for p_pos in degree..m {
+                    send_r1[p_pos].extend_from_slice(&wire_audit[p_pos]);
+                }
+            }
+
+            // PRG random masks, double-sharings, and zero-sharings packed per batch.
+            let rand_salt_base = salt_ns ^ 1;
+            let dbl_salt_base = salt_ns ^ 2;
+            let zero_salt_base = salt_ns ^ 3;
+            for b in 0..num_batches {
+                let mut sec_r = [0u8; 16];
+                let mut sec_d = [0u8; 16];
+                context.fill_bytes(&mut sec_r);
+                context.fill_bytes(&mut sec_d);
+                let (_, wire_r) = prg_shamir_deal_random_gf256(
+                    PRG_RAND_DOMAIN,
+                    &sec_r,
+                    &active_seeds,
+                    rand_salt_base + b as u64,
+                    mask_slot_len,
+                    degree,
+                    &active_ids,
+                );
+                let (wire_dlo, wire_dhi) = prg_double_share_deal_gf256(
+                    PRG_DBL_LO_DOMAIN,
+                    PRG_DBL_HI_DOMAIN,
+                    &sec_d,
+                    &active_seeds,
+                    dbl_salt_base + b as u64,
+                    dbl_slot_len,
+                    degree,
+                    deg_hi,
+                    &active_ids,
+                );
+                let (_, wire_z) = prg_shamir_deal_zero_gf256(
+                    PRG_ZERO_DOMAIN,
+                    &active_seeds,
+                    zero_salt_base + b as u64,
+                    zero_slot_len,
+                    deg_hi,
+                    &active_ids,
+                );
+                for p_pos in degree..m {
+                    send_r1[p_pos].extend_from_slice(&wire_r[p_pos]);
+                    send_r1[p_pos].extend_from_slice(&wire_dlo[p_pos]);
+                    if p_pos >= deg_hi {
+                        send_r1[p_pos].extend_from_slice(&wire_dhi[p_pos]);
+                        send_r1[p_pos].extend_from_slice(&wire_z[p_pos]);
+                    }
+                }
+            }
+
+            let recv_r1 = chan
+                .p2p_exchange_timed(context, round_cursor, 20, &send_r1, &active_ids, ROUND_TIMEOUT)
+                .await?;
             round_cursor += 1;
 
+            let expected_my_len = if my_pos < degree {
+                32
+            } else if my_pos < deg_hi {
+                32 + 16 + num_batches * (mask_slot_len + dbl_slot_len)
+            } else {
+                32 + 16 + num_batches * (mask_slot_len + 2 * dbl_slot_len + zero_slot_len)
+            };
+            let mut bad_r1 = Vec::new();
+            for (&d_id, msg) in active_ids.iter().zip(&recv_r1) {
+                if msg.len() != expected_my_len {
+                    bad_r1.push(d_id);
+                }
+            }
+            if !bad_r1.is_empty() {
+                return Err(RoundFault::Blamed(bad_r1));
+            }
+
+            let salt_commits: Vec<[u8; 32]> = recv_r1
+                .iter()
+                .map(|m| m[..32].try_into().expect("32 bytes"))
+                .collect();
+
+            // Extract 16-byte audit blind.
+            let mut audit_dealers = Vec::with_capacity(m);
+            for (d_pos, &d_id) in active_ids.iter().enumerate() {
+                if my_pos < degree {
+                    audit_dealers.push(prg_expand(
+                        PRG_RAND_DOMAIN,
+                        &key_share.pair_seeds[d_id],
+                        audit_salt,
+                        16,
+                    ));
+                } else {
+                    audit_dealers.push(recv_r1[d_pos][32..48].to_vec());
+                }
+            }
+            let audit_refs: Vec<&[u8]> = audit_dealers.iter().map(Vec::as_slice).collect();
+            let audit_blind_16 = vandermonde_extract_gf256(&audit_refs, 1).pop().unwrap();
+
+            // Extract masks, double-sharings, and zero-sharings via Vandermonde.
+            let mut masks = Vec::with_capacity(try_b);
+            let mut dbl_lo = Vec::with_capacity(try_b);
+            let mut dbl_hi = Vec::with_capacity(try_b);
+            let mut zeros_2f = Vec::with_capacity(try_b);
+            let per_b_stride_mid = mask_slot_len + dbl_slot_len;
+            let per_b_stride_hi = mask_slot_len + 2 * dbl_slot_len + zero_slot_len;
+            for b in 0..num_batches {
+                let need = (try_b - masks.len()).min(per_batch);
+                let mut r_dealers = Vec::with_capacity(m);
+                let mut dlo_dealers = Vec::with_capacity(m);
+                let mut dhi_dealers = Vec::with_capacity(m);
+                let mut z_dealers = Vec::with_capacity(m);
+                for (d_pos, &d_id) in active_ids.iter().enumerate() {
+                    if my_pos < degree {
+                        r_dealers.push(prg_expand(
+                            PRG_RAND_DOMAIN,
+                            &key_share.pair_seeds[d_id],
+                            rand_salt_base + b as u64,
+                            mask_slot_len,
+                        ));
+                        dlo_dealers.push(prg_expand(
+                            PRG_DBL_LO_DOMAIN,
+                            &key_share.pair_seeds[d_id],
+                            dbl_salt_base + b as u64,
+                            dbl_slot_len,
+                        ));
+                        dhi_dealers.push(prg_expand(
+                            PRG_DBL_HI_DOMAIN,
+                            &key_share.pair_seeds[d_id],
+                            dbl_salt_base + b as u64,
+                            dbl_slot_len,
+                        ));
+                        z_dealers.push(prg_expand(
+                            PRG_ZERO_DOMAIN,
+                            &key_share.pair_seeds[d_id],
+                            zero_salt_base + b as u64,
+                            zero_slot_len,
+                        ));
+                    } else if my_pos < deg_hi {
+                        let base = 48 + b * per_b_stride_mid;
+                        r_dealers.push(recv_r1[d_pos][base..base + mask_slot_len].to_vec());
+                        dlo_dealers.push(
+                            recv_r1[d_pos][base + mask_slot_len..base + per_b_stride_mid].to_vec(),
+                        );
+                        dhi_dealers.push(prg_expand(
+                            PRG_DBL_HI_DOMAIN,
+                            &key_share.pair_seeds[d_id],
+                            dbl_salt_base + b as u64,
+                            dbl_slot_len,
+                        ));
+                        z_dealers.push(prg_expand(
+                            PRG_ZERO_DOMAIN,
+                            &key_share.pair_seeds[d_id],
+                            zero_salt_base + b as u64,
+                            zero_slot_len,
+                        ));
+                    } else {
+                        let base = 48 + b * per_b_stride_hi;
+                        let o1 = base + mask_slot_len;
+                        let o2 = o1 + dbl_slot_len;
+                        let o3 = o2 + dbl_slot_len;
+                        r_dealers.push(recv_r1[d_pos][base..o1].to_vec());
+                        dlo_dealers.push(recv_r1[d_pos][o1..o2].to_vec());
+                        dhi_dealers.push(recv_r1[d_pos][o2..o3].to_vec());
+                        z_dealers.push(recv_r1[d_pos][o3..o3 + zero_slot_len].to_vec());
+                    }
+                }
+                let r_refs: Vec<&[u8]> = r_dealers.iter().map(Vec::as_slice).collect();
+                let dlo_refs: Vec<&[u8]> = dlo_dealers.iter().map(Vec::as_slice).collect();
+                let dhi_refs: Vec<&[u8]> = dhi_dealers.iter().map(Vec::as_slice).collect();
+                let z_refs: Vec<&[u8]> = z_dealers.iter().map(Vec::as_slice).collect();
+                masks.extend(vandermonde_extract_gf256(&r_refs, need));
+                dbl_lo.extend(vandermonde_extract_gf256(&dlo_refs, need));
+                dbl_hi.extend(vandermonde_extract_gf256(&dhi_refs, need));
+                zeros_2f.extend(vandermonde_extract_gf256(&z_refs, need));
+            }
+
             // =====================================================================
-            // STEP 1 (Direct King-DN): y_b = v_b^T P1 v_b, A_b = v_b^T L, S'_b = O * S_b
+            // STEP 1 (Direct King-DN + piggybacked salt reveal):
+            // y_b = v_b^T P1 v_b, A_b = v_b^T L, S'_b = O * S_b
             // =====================================================================
             let mut s1_local_2f = Vec::with_capacity(try_b * s1_slot_len);
             for b in 0..try_b {
@@ -1832,7 +2145,10 @@ where
                 s1_local_2f.extend_from_slice(&y_2f);
                 s1_local_2f.extend_from_slice(&a_2f);
                 s1_local_2f.extend_from_slice(&sp_2f);
-                xor_bytes_in_place(&mut s1_local_2f[start..start + s1_slot_len], &dbl_hi[b][..s1_slot_len]);
+                xor_bytes_in_place(
+                    &mut s1_local_2f[start..start + s1_slot_len],
+                    &dbl_hi[b][..s1_slot_len],
+                );
             }
             #[cfg(test)]
             if fault.corrupt_step1_share && !s1_local_2f.is_empty() {
@@ -1845,12 +2161,14 @@ where
             #[cfg(not(test))]
             let corrupt_k1 = false;
 
-            let s1_opened = match chan
-                .p2p_king_open(
+            let (batch_salt_seed, s1_opened) = match chan
+                .p2p_king_open_with_salt(
                     context,
                     round_cursor,
                     25,
                     king1,
+                    &my_salt_seed,
+                    &salt_commits,
                     &s1_local_2f,
                     &active_ids,
                     &code_2f,
@@ -1860,18 +2178,20 @@ where
             {
                 Ok(v) => v,
                 Err(RoundFault::KingDispute { king_id }) => {
-                    // Zero-leakage dispute: open ephemeral v_b, S_b, and double-sharing mask!
-                    // Because v_b, S_b are fresh & discarded on abort, O and L leak ZERO bits!
-                    return Err(run_step1_zero_leakage_dispute::<P, _, _, _, _>(
+                    return Err(run_step1_zero_leakage_dispute::<P, _, _, _, _, _>(
+                        context,
                         &mut chan,
                         round_cursor + 2,
                         &active_ids,
                         &code_f,
+                        &code_2f,
                         king_id,
                         key_share,
-                        &masks[0],
-                        &dbl_hi[0][..s1_slot_len],
-                        &s1_local_2f[..s1_slot_len],
+                        &my_salt_seed,
+                        &salt_commits,
+                        &masks[0][..P::V],
+                        &dbl_hi[0][..P::M],
+                        &s1_local_2f,
                     )
                     .await);
                 }
@@ -1911,9 +2231,13 @@ where
                 );
                 s2_local_2f.extend_from_slice(&rah_2f);
             }
+            #[cfg(test)]
+            if fault.corrupt_step2_share && !s2_local_2f.is_empty() {
+                s2_local_2f[0] ^= 0x44;
+            }
 
             let king2 = active_ids[(attempt + (session_id as usize) + 1) % active_ids.len()];
-            let s2_opened = chan
+            let s2_opened = match chan
                 .p2p_king_open(
                     context,
                     round_cursor,
@@ -1924,7 +2248,24 @@ where
                     &code_2f,
                     false,
                 )
-                .await?;
+                .await
+            {
+                Ok(v) => v,
+                Err(RoundFault::KingDispute { king_id }) => {
+                    return Err(run_king_zero_leakage_dispute(
+                        context,
+                        &mut chan,
+                        round_cursor + 2,
+                        97,
+                        &active_ids,
+                        &code_2f,
+                        king_id,
+                        &s2_local_2f,
+                    )
+                    .await);
+                }
+                Err(e) => return Err(e),
+            };
             round_cursor += 2;
 
             let mut s2_deg_f = vec![0u8; try_b * s2_slot_len];
@@ -1961,9 +2302,13 @@ where
                 ra_shares.push(ra_f);
                 h_shares.push(h_f);
             }
+            #[cfg(test)]
+            if fault.corrupt_step3_share && !s3_local_2f.is_empty() {
+                s3_local_2f[0] ^= 0x55;
+            }
 
             let king3 = active_ids[(attempt + (session_id as usize) + 2) % active_ids.len()];
-            let s3_opened = chan
+            let s3_opened = match chan
                 .p2p_king_open(
                     context,
                     round_cursor,
@@ -1974,38 +2319,55 @@ where
                     &code_2f,
                     false,
                 )
-                .await?;
+                .await
+            {
+                Ok(v) => v,
+                Err(RoundFault::KingDispute { king_id }) => {
+                    return Err(run_king_zero_leakage_dispute(
+                        context,
+                        &mut chan,
+                        round_cursor + 2,
+                        98,
+                        &active_ids,
+                        &code_2f,
+                        king_id,
+                        &s3_local_2f,
+                    )
+                    .await);
+                }
+                Err(e) => return Err(e),
+            };
             round_cursor += 2;
 
             // =====================================================================
-            // ACTIVE AUDIT (1 tiny 64-byte round catches any King lie/equivocation or bad share!)
+            // ALWAYS-ON ACTIVE AUDIT (1 tiny 64-byte round, zero-leakage blinded!)
             // =====================================================================
-            if key_share.mode == SecurityMode::Active {
-                let mut deg_f_concat =
-                    Vec::with_capacity(try_b * (mask_slot_len + s1_slot_len + s2_slot_len));
-                for m in masks.iter().take(try_b) {
-                    deg_f_concat.extend_from_slice(m);
-                }
-                deg_f_concat.extend_from_slice(&s1_deg_f);
-                deg_f_concat.extend_from_slice(&s2_deg_f);
-
-                p2p_active_audit(
-                    &mut chan,
-                    round_cursor,
-                    28,
-                    &active_ids,
-                    &code_f,
-                    &code_2f,
-                    &deg_f_concat,
-                    &[
-                        (king1, &s1_local_2f, &s1_opened),
-                        (king2, &s2_local_2f, &s2_opened),
-                        (king3, &s3_local_2f, &s3_opened),
-                    ],
-                )
-                .await?;
-                round_cursor += 1;
+            let mut deg_f_concat =
+                Vec::with_capacity(try_b * (mask_slot_len + s1_slot_len + s2_slot_len));
+            for mask_b in masks.iter().take(try_b) {
+                deg_f_concat.extend_from_slice(mask_b);
             }
+            deg_f_concat.extend_from_slice(&s1_deg_f);
+            deg_f_concat.extend_from_slice(&s2_deg_f);
+
+            p2p_active_audit(
+                context,
+                &mut chan,
+                round_cursor,
+                28,
+                &active_ids,
+                &code_f,
+                &code_2f,
+                &deg_f_concat,
+                Some(&audit_blind_16),
+                &[
+                    (king1, &s1_local_2f, &s1_opened),
+                    (king2, &s2_local_2f, &s2_opened),
+                    (king3, &s3_local_2f, &s3_opened),
+                ],
+            )
+            .await?;
+            round_cursor += 1;
 
             // Publicly invert each T_b (O x O over GF(256), ~99.61% invertible).
             let mut valid_slots: Vec<(usize, Vec<u8>)> = Vec::with_capacity(try_b);
@@ -2086,7 +2448,10 @@ where
                     for ((&(b, _), mut m_cm), salt) in
                         valid_slots.iter().zip(m_sig_local_cm).zip(slot_salts)
                     {
-                        xor_bytes_in_place(&mut m_cm, &zeros_2f[b][t_slot_len..t_slot_len + m_sig_len]);
+                        xor_bytes_in_place(
+                            &mut m_cm,
+                            &zeros_2f[b][t_slot_len..t_slot_len + m_sig_len],
+                        );
                         out.push(ShamirPresignatureShare::from_distributed(
                             my_idx,
                             n,
@@ -2122,7 +2487,7 @@ where
                     }
                     let king4 =
                         active_ids[(attempt + (session_id as usize) + 3) % active_ids.len()];
-                    let s4_opened = chan
+                    let s4_opened = match chan
                         .p2p_king_open(
                             context,
                             round_cursor,
@@ -2133,7 +2498,24 @@ where
                             &code_2f,
                             false,
                         )
-                        .await?;
+                        .await
+                    {
+                        Ok(v) => v,
+                        Err(RoundFault::KingDispute { king_id }) => {
+                            return Err(run_king_zero_leakage_dispute(
+                                context,
+                                &mut chan,
+                                round_cursor + 2,
+                                96,
+                                &active_ids,
+                                &code_2f,
+                                king_id,
+                                &s4_local_2f,
+                            )
+                            .await);
+                        }
+                        Err(e) => return Err(e),
+                    };
                     round_cursor += 2;
 
                     let mut m_sig_deg_f = Vec::with_capacity(k_valid);
@@ -2144,97 +2526,175 @@ where
                         m_sig_deg_f.push(mf);
                     }
 
-                    // 4b. Generate d_sign = 2f uniform degree-f blind polynomials C_1..C_{2f}
-                    // per slot via PRG-seeded Vandermonde (only 2 Vandermonde batches for any n!).
+                    // 4bc (FUSED 1 hop instead of 2!): simultaneously exchange PRG-seeded
+                    // Vandermonde blind polynomials C_1..C_{2f} AND degree-f verifier pads!
                     let d_sign = t_sign - 1;
-                    let c_blinds = p2p_prg_random_batch(
-                        &mut chan,
-                        round_cursor,
-                        30,
-                        salt_ns ^ 4,
-                        my_idx,
-                        &key_share.pair_seeds,
-                        &active_ids,
-                        degree,
-                        k_valid * m_sig_len,
-                        d_sign,
-                        context,
-                    )
-                    .await?;
-                    round_cursor += 1;
-
-                    // 4c. Each verifier v generates local per-signer pad seeds and shares expanded
-                    // pads at degree f (only (M + 1)*w bytes per signer -> tiny!).
+                    let c_len = k_valid * m_sig_len;
+                    let num_c_batches = d_sign.div_ceil(per_batch);
                     let bdoz_col_bytes = (P::M + 1) * w;
+                    let pads_len = k_valid * n * bdoz_col_bytes;
                     let mut my_pad_seeds = vec![vec![[0u8; 16]; n]; k_valid];
-                    let mut my_pads_flat = Vec::with_capacity(k_valid * n * bdoz_col_bytes);
+                    let mut my_pads_flat = Vec::with_capacity(pads_len);
                     for seeds_slot in &mut my_pad_seeds {
                         for s in seeds_slot.iter_mut() {
                             context.fill_bytes(s);
                             my_pads_flat.extend_from_slice(&expand_verifier_pad::<P>(s, w));
                         }
                     }
-                    let dealt_pads = shamir_deal_gf256(context, &my_pads_flat, degree, &active_ids);
-                    let recv_pads = chan
-                        .p2p_exchange(round_cursor, 31, &dealt_pads, &active_ids)
+                    let mut send_4bc = shamir_deal_gf256(context, &my_pads_flat, degree, &active_ids);
+                    let c_salt_base = salt_ns ^ 4;
+                    for cb in 0..num_c_batches {
+                        let mut sec_c = [0u8; 16];
+                        context.fill_bytes(&mut sec_c);
+                        let (_, wire_c) = prg_shamir_deal_random_gf256(
+                            PRG_RAND_DOMAIN,
+                            &sec_c,
+                            &active_seeds,
+                            c_salt_base + cb as u64,
+                            c_len,
+                            degree,
+                            &active_ids,
+                        );
+                        for p_pos in degree..m {
+                            send_4bc[p_pos].extend_from_slice(&wire_c[p_pos]);
+                        }
+                    }
+                    let recv_4bc = chan
+                        .p2p_exchange_timed(
+                            context,
+                            round_cursor,
+                            30,
+                            &send_4bc,
+                            &active_ids,
+                            ROUND_TIMEOUT,
+                        )
                         .await?;
                     round_cursor += 1;
 
-                    // 4d. Zero-triple 1-round BDOZ MAC delivery: evaluate M_sig(omega_j) and
-                    // T_{j, v} = eval_bdoz_mac(M_sig(omega_j), [alpha_v]_f) ^ [pad_{v, j}]_f
-                    // for each signer j and send directly to signer j!
-                    let slot_deliv_bytes = m_sig_len + active_ids.len() * bdoz_col_bytes;
-                    let mut send_r8 = vec![Vec::with_capacity(k_valid * slot_deliv_bytes); active_ids.len()];
-                    for pos in 0..k_valid {
-                        let m0 = &m_sig_deg_f[pos];
-                        for (p_pos, &signer_id) in active_ids.iter().enumerate() {
-                            let mut mj_f = m0.clone();
-                            let alpha = Gf256(eval_point(signer_id));
-                            let mut apow = alpha;
-                            for c_d in &c_blinds {
-                                let c_slice = &c_d[pos * m_sig_len..(pos + 1) * m_sig_len];
-                                let a_u8 = apow.0;
-                                for (dst, &src) in mj_f.iter_mut().zip(c_slice.iter()) {
-                                    *dst ^= (Gf256(a_u8) * Gf256(src)).0;
-                                }
-                                apow *= alpha;
+                    let expected_4bc_len = if my_pos < degree {
+                        pads_len
+                    } else {
+                        pads_len + num_c_batches * c_len
+                    };
+                    let mut bad_4bc = Vec::new();
+                    for (&d_id, msg) in active_ids.iter().zip(&recv_4bc) {
+                        if msg.len() != expected_4bc_len {
+                            bad_4bc.push(d_id);
+                        }
+                    }
+                    if !bad_4bc.is_empty() {
+                        return Err(RoundFault::Blamed(bad_4bc));
+                    }
+                    let mut c_blinds = Vec::with_capacity(d_sign);
+                    for cb in 0..num_c_batches {
+                        let need = (d_sign - c_blinds.len()).min(per_batch);
+                        let mut c_dealers = Vec::with_capacity(m);
+                        for (d_pos, &d_id) in active_ids.iter().enumerate() {
+                            if my_pos < degree {
+                                c_dealers.push(prg_expand(
+                                    PRG_RAND_DOMAIN,
+                                    &key_share.pair_seeds[d_id],
+                                    c_salt_base + cb as u64,
+                                    c_len,
+                                ));
+                            } else {
+                                let off = pads_len + cb * c_len;
+                                c_dealers.push(recv_4bc[d_pos][off..off + c_len].to_vec());
                             }
+                        }
+                        let c_refs: Vec<&[u8]> = c_dealers.iter().map(Vec::as_slice).collect();
+                        c_blinds.extend(vandermonde_extract_gf256(&c_refs, need));
+                    }
+
+                    // 4d. SIMD-VECTORIZED zero-triple 1-round BDOZ MAC delivery:
+                    //   1) ONE gf256_matmul evaluates M_sig(omega_j) for all m signers at once.
+                    //   2) ONE gf256_matmul computes ALL m * m verifier BDOZ MACs at once!
+                    let active_len = active_ids.len();
+                    let mut vand = vec![0u8; active_len * d_sign];
+                    for (p_pos, &signer_id) in active_ids.iter().enumerate() {
+                        let alpha = Gf256(eval_point(signer_id));
+                        let mut apow = alpha;
+                        for d in 0..d_sign {
+                            vand[p_pos * d_sign + d] = apow.0;
+                            apow *= alpha;
+                        }
+                    }
+                    let alpha_cols = active_len * w;
+                    let mut alpha_all = vec![0u8; P::N * alpha_cols];
+                    for (v_pos, &v_id) in active_ids.iter().enumerate() {
+                        let av = &key_share.verifier_alpha_shares[v_id];
+                        for r in 0..P::N {
+                            alpha_all[r * alpha_cols + v_pos * w..r * alpha_cols + (v_pos + 1) * w]
+                                .copy_from_slice(&av[r * w..(r + 1) * w]);
+                        }
+                    }
+
+                    let slot_deliv_bytes = m_sig_len + active_len * bdoz_col_bytes;
+                    let mut send_r8 = vec![Vec::with_capacity(k_valid * slot_deliv_bytes); active_len];
+                    for pos in 0..k_valid {
+                        let mut c_mat = Vec::with_capacity(d_sign * m_sig_len);
+                        for c_d in &c_blinds {
+                            c_mat.extend_from_slice(&c_d[pos * m_sig_len..(pos + 1) * m_sig_len]);
+                        }
+                        let mut all_mj = gf256_matmul(&vand, active_len, d_sign, &c_mat, m_sig_len);
+                        let m0 = &m_sig_deg_f[pos];
+                        for p_pos in 0..active_len {
+                            xor_bytes_in_place(
+                                &mut all_mj[p_pos * m_sig_len..(p_pos + 1) * m_sig_len],
+                                m0,
+                            );
+                        }
+                        // Single SIMD GEMM: (active_len * (M + 1)) x N  *  N x (active_len * w).
+                        let macs_all = gf256_matmul(
+                            &all_mj,
+                            active_len * (P::M + 1),
+                            P::N,
+                            &alpha_all,
+                            alpha_cols,
+                        );
+                        for (p_pos, &signer_id) in active_ids.iter().enumerate() {
                             let dst = &mut send_r8[p_pos];
-                            dst.extend_from_slice(&mj_f);
-                            for (v_pos, &v_id) in active_ids.iter().enumerate() {
-                                let mut mac_2f = match key_size {
-                                    MacKeySize::Bits32 => eval_bdoz_mac_gf32::<P>(
-                                        &mj_f,
-                                        P::M + 1,
-                                        &key_share.verifier_alpha_shares[v_id],
-                                    ),
-                                    MacKeySize::Bits64 => eval_bdoz_mac_gf64::<P>(
-                                        &mj_f,
-                                        P::M + 1,
-                                        &key_share.verifier_alpha_shares[v_id],
-                                    ),
-                                    MacKeySize::Bits128 => eval_bdoz_mac_gf128::<P>(
-                                        &mj_f,
-                                        P::M + 1,
-                                        &key_share.verifier_alpha_shares[v_id],
-                                    ),
-                                };
+                            dst.extend_from_slice(&all_mj[p_pos * m_sig_len..(p_pos + 1) * m_sig_len]);
+                            let mac_row_base = p_pos * (P::M + 1);
+                            for (v_pos, recv_v) in recv_4bc.iter().enumerate().take(active_len) {
                                 let pad_off = (pos * n + signer_id) * bdoz_col_bytes;
+                                let pad_slice = &recv_v[pad_off..pad_off + bdoz_col_bytes];
+                                let dst_start = dst.len();
+                                for col in 0..=P::M {
+                                    let src_off = (mac_row_base + col) * alpha_cols + v_pos * w;
+                                    dst.extend_from_slice(&macs_all[src_off..src_off + w]);
+                                }
                                 xor_bytes_in_place(
-                                    &mut mac_2f,
-                                    &recv_pads[v_pos][pad_off..pad_off + bdoz_col_bytes],
+                                    &mut dst[dst_start..dst_start + bdoz_col_bytes],
+                                    pad_slice,
                                 );
-                                dst.extend_from_slice(&mac_2f);
                             }
                         }
                     }
 
                     let recv_r8 = chan
-                        .p2p_exchange(round_cursor, 32, &send_r8, &active_ids)
+                        .p2p_exchange_timed(
+                            context,
+                            round_cursor,
+                            32,
+                            &send_r8,
+                            &active_ids,
+                            ROUND_TIMEOUT,
+                        )
                         .await?;
                     round_cursor += 1;
 
                     // Reconstruct my own presignature share M_sig,my and per-verifier MAC columns!
+                    let expected_r8_len = k_valid * slot_deliv_bytes;
+                    let mut bad_r8 = Vec::new();
+                    for (&d_id, msg) in active_ids.iter().zip(&recv_r8) {
+                        if msg.len() != expected_r8_len {
+                            bad_r8.push(d_id);
+                        }
+                    }
+                    if !bad_r8.is_empty() {
+                        return Err(RoundFault::Blamed(bad_r8));
+                    }
                     let mut out = Vec::with_capacity(k_valid);
                     let mut r8_cheaters = BTreeSet::new();
                     let max_e = code_f.max_correctable_errors();
@@ -2291,6 +2751,14 @@ where
                 }
                 round_cursor += 32;
             }
+            Err(RoundFault::TimedOut(missing)) => {
+                // Temporarily offline/lagging peer(s): exclude from THIS batch only so
+                // rebooting honest validators automatically rejoin subsequent batches.
+                for id in missing {
+                    active_ids.retain(|&x| x != id);
+                }
+                round_cursor += 32;
+            }
             Err(RoundFault::KingDispute { king_id }) => {
                 chan.block_peer(king_id);
                 active_ids.retain(|&x| x != king_id);
@@ -2311,124 +2779,273 @@ where
     }
 }
 
-/// Zero-leakage dispute resolution for a Step-1 degree-`2f` fault:
+/// Zero-leakage dispute resolution for a Step-1 degree-`2f` fault (or bad piggybacked salt).
 ///
-/// Opens ONLY the aborted batch's fresh ephemeral masks (`v_0`, `S_0`) and fresh double-sharing
-/// mask `d1_hi_0` (NEVER `O` or `L`!), reducing `(y_0, A_0, S'_0)` to linear functions of the
-/// degree-`f` secret shares. `code_f.decode_with_blame` then mathematically pinpoints the exact
-/// Byzantine validator(s) who corrupted their Step-1 share!
+/// 1. Broadcasts `(my_salt_seed, s1_local_2f)` all-to-all (zero leakage: `s1_local_2f` is
+///    one-time-padded at every point by the fresh degree-`2f` mask `dbl_hi`).
+/// 2. Catches any missing/offline peer (without blaming the honest King) and any bad salt reveal.
+/// 3. Checks `code_2f`: if valid, King provably lied -> blame King; if `code_2f` can decode
+///    errors (`N5f1` for all `<= f`, or `N3f1` for `<= floor(f/2)`), directly pinpoints the
+///    exact cheater(s) with ZERO leakage.
+/// 4. Falls back (e.g. `n = 4, f = 1`) to opening ONLY ephemeral `v_0` and the `P::M`-byte
+///    `d1_y_0` mask (depends ONLY on public `P1`; NEVER opens `S_0`, `d1_A`, or `d1_Sp` so
+///    `O` and `L` leak literally ZERO bits!).
 #[allow(clippy::too_many_arguments)]
-async fn run_step1_zero_leakage_dispute<P, Pk, S, R, B>(
+async fn run_step1_zero_leakage_dispute<P, E, Pk, S, R, B>(
+    clock: &E,
     chan: &mut P2pTransport<Pk, S, R, B>,
     round: u32,
     active_ids: &[usize],
     code_f: &RsCode,
+    code_2f: &RsCode,
     king_id: usize,
     key_share: &DistributedKeyShare<P>,
-    mask_0: &[u8],
-    dbl_hi_0: &[u8],
-    s1_local_0: &[u8],
+    my_salt_seed: &[u8; 16],
+    salt_commits: &[[u8; 32]],
+    v_0: &[u8],
+    d1_y_0: &[u8],
+    s1_local_2f: &[u8],
 ) -> RoundFault
 where
     P: Params,
+    E: Clock,
     Pk: PublicKey,
     S: Sender<PublicKey = Pk>,
     R: Receiver<PublicKey = Pk>,
     B: Blocker<PublicKey = Pk>,
 {
-    let v_len = P::V;
-    let s_len = P::O * P::O;
-    let s1_len = s1_local_0.len();
-    let v_share = &mask_0[..v_len];
-    let s_share = &mask_0[v_len + P::M * P::M..];
+    let mut payload = Vec::with_capacity(16 + s1_local_2f.len());
+    payload.extend_from_slice(my_salt_seed);
+    payload.extend_from_slice(s1_local_2f);
 
-    let mut payload = Vec::with_capacity(v_len + s_len + s1_len + s1_len);
-    payload.extend_from_slice(v_share);
-    payload.extend_from_slice(s_share);
-    payload.extend_from_slice(dbl_hi_0);
-    payload.extend_from_slice(s1_local_0);
-
-    let recv = match chan.p2p_broadcast(round, 99, &payload, active_ids).await {
+    let recv = match chan
+        .p2p_broadcast_timed(clock, round, 99, &payload, active_ids, ROUND_TIMEOUT)
+        .await
+    {
         Ok(r) => r,
-        Err(e) => return RoundFault::Fatal(e),
+        Err(fault) => return fault,
     };
-    let max_e = code_f.max_correctable_errors();
     let mut cheaters = BTreeSet::new();
-
-    // 1. Decode v_0 and S_0 at degree f -> catches any share corruption in masks.
-    let v_refs: Vec<&[u8]> = recv.iter().map(|m| &m[..v_len]).collect();
-    let s_refs: Vec<&[u8]> = recv.iter().map(|m| &m[v_len..v_len + s_len]).collect();
-    let Ok(dec_v) = code_f.decode_with_blame(&v_refs, max_e) else {
-        return RoundFault::Blamed(vec![king_id]);
-    };
-    let Ok(dec_s) = code_f.decode_with_blame(&s_refs, max_e) else {
-        return RoundFault::Blamed(vec![king_id]);
-    };
-    cheaters.extend(dec_v.cheaters);
-    cheaters.extend(dec_s.cheaters);
-
-    // 2. Check y_0 = v_0^T P1 v_0 against each party's reported (s1_local_0 ^ dbl_hi_0)[..P::M]:
-    // Notice (v_i^T P1 v_i) is computable directly from each party's verified v_i!
-    for (pos, &id) in active_ids.iter().enumerate() {
-        let vi = &recv[pos][..v_len];
-        let dhi = &recv[pos][v_len + s_len..v_len + s_len + s1_len];
-        let reported = &recv[pos][v_len + s_len + s1_len..];
-        let mut expected_y = uov_vinegar_quad_eval(key_share.epk.p1_bytes(), P::V, P::M, vi);
-        xor_bytes_in_place(&mut expected_y, &dhi[..P::M]);
-        if expected_y.as_slice() != &reported[..P::M] {
+    for ((&id, msg), commit) in active_ids.iter().zip(&recv).zip(salt_commits) {
+        if msg.len() != payload.len() {
+            cheaters.insert(id);
+            continue;
+        }
+        let expected = hash32(SALT_COMMIT_DOMAIN, &[&(id as u32).to_le_bytes(), &msg[..16]]);
+        if expected.as_slice() != commit.as_slice() {
             cheaters.insert(id);
         }
     }
-
-    if cheaters.is_empty() {
-        // Every non-King share was consistent, so the King falsely raised a dispute!
-        cheaters.insert(king_id);
+    if !cheaters.is_empty() {
+        return RoundFault::Blamed(cheaters.into_iter().collect());
     }
-    RoundFault::Blamed(cheaters.into_iter().collect())
+
+    let s1_refs: Vec<&[u8]> = recv.iter().map(|m| &m[16..]).collect();
+    if code_2f.check_and_interpolate(&s1_refs).is_ok() {
+        // All non-King shares and salt reveals were valid: King provably lied!
+        return RoundFault::Blamed(vec![king_id]);
+    }
+    let max_e2 = code_2f.max_correctable_errors();
+    if max_e2 >= 1
+        && let Ok(dec) = code_2f.decode_with_blame(&s1_refs, max_e2)
+        && !dec.cheaters.is_empty()
+    {
+        return RoundFault::Blamed(dec.cheaters);
+    }
+
+    // Zero-leakage y_0 check (opens ONLY ephemeral v_0 and P::M-byte d1_y_0; NEVER O/L/S_0!).
+    let v_len = P::V;
+    let mut y_payload = Vec::with_capacity(v_len + P::M);
+    y_payload.extend_from_slice(v_0);
+    y_payload.extend_from_slice(d1_y_0);
+    let recv_y = match chan
+        .p2p_broadcast_timed(clock, round + 1, 95, &y_payload, active_ids, ROUND_TIMEOUT)
+        .await
+    {
+        Ok(r) => r,
+        Err(fault) => return fault,
+    };
+    for (&id, msg) in active_ids.iter().zip(&recv_y) {
+        if msg.len() != y_payload.len() {
+            cheaters.insert(id);
+        }
+    }
+    if !cheaters.is_empty() {
+        return RoundFault::Blamed(cheaters.into_iter().collect());
+    }
+    let v_refs: Vec<&[u8]> = recv_y.iter().map(|m| &m[..v_len]).collect();
+    if let Ok(dec_v) = code_f.decode_with_blame(&v_refs, code_f.max_correctable_errors()) {
+        cheaters.extend(dec_v.cheaters);
+    }
+    for (pos, &id) in active_ids.iter().enumerate() {
+        let vi = &recv_y[pos][..v_len];
+        let dhi_y = &recv_y[pos][v_len..];
+        let reported_y = &recv[pos][16..16 + P::M];
+        let mut expected_y = uov_vinegar_quad_eval(key_share.epk.p1_bytes(), P::V, P::M, vi);
+        xor_bytes_in_place(&mut expected_y, dhi_y);
+        if expected_y.as_slice() != reported_y {
+            cheaters.insert(id);
+        }
+    }
+    if !cheaters.is_empty() {
+        return RoundFault::Blamed(cheaters.into_iter().collect());
+    }
+    // Unresolved at n = 4 on non-y bytes: rotate King without banning or leaking secrets.
+    RoundFault::TimedOut(vec![king_id])
+}
+
+/// Generic zero-leakage dispute resolution for any Direct King-DN degree-`2f` opening
+/// (Steps 2, 3, and 4a).
+///
+/// Broadcasts only the masked degree-`2f` shares `local_2f` (one-time-padded at every point by
+/// uniform `D_hi` or `[0]_{2f}`, so ZERO bits of `O`, `L`, `AY`, or `RA` ever leak):
+/// - Any timed-out peer is excluded for this batch only (`TimedOut`), never blaming honest King.
+/// - If `code_2f.check_and_interpolate` succeeds, King provably lied -> `Blamed([king_id])`.
+/// - If `code_2f.decode_with_blame` locates cheaters (all `1..=f` in `N5f1`, and `1..=floor(f/2)`
+///   in `N3f1` for `n >= 7`), those exact non-King cheaters are blamed and blocked!
+#[allow(clippy::too_many_arguments)]
+async fn run_king_zero_leakage_dispute<E, Pk, S, R, B>(
+    clock: &E,
+    chan: &mut P2pTransport<Pk, S, R, B>,
+    round: u32,
+    tag: u8,
+    active_ids: &[usize],
+    code_2f: &RsCode,
+    king_id: usize,
+    local_2f: &[u8],
+) -> RoundFault
+where
+    E: Clock,
+    Pk: PublicKey,
+    S: Sender<PublicKey = Pk>,
+    R: Receiver<PublicKey = Pk>,
+    B: Blocker<PublicKey = Pk>,
+{
+    let recv = match chan
+        .p2p_broadcast_timed(clock, round, tag, local_2f, active_ids, ROUND_TIMEOUT)
+        .await
+    {
+        Ok(r) => r,
+        Err(fault) => return fault,
+    };
+    let mut bad_len = Vec::new();
+    for (&id, msg) in active_ids.iter().zip(&recv) {
+        if msg.len() != local_2f.len() {
+            bad_len.push(id);
+        }
+    }
+    if !bad_len.is_empty() {
+        return RoundFault::Blamed(bad_len);
+    }
+    let refs: Vec<&[u8]> = recv.iter().map(Vec::as_slice).collect();
+    if code_2f.check_and_interpolate(&refs).is_ok() {
+        // Every non-King share lay on a valid degree-2f polynomial -> King provably lied!
+        return RoundFault::Blamed(vec![king_id]);
+    }
+    let max_e = code_2f.max_correctable_errors();
+    if max_e >= 1
+        && let Ok(dec) = code_2f.decode_with_blame(&refs, max_e)
+        && !dec.cheaters.is_empty()
+    {
+        return RoundFault::Blamed(dec.cheaters);
+    }
+    // Honest King is never wrongly banned; rotate King for this batch without leaking secrets.
+    RoundFault::TimedOut(vec![king_id])
 }
 
 // =========================================================================
-// Multi-Worker Pipelined P2P Presigner Actor
+// Unified Commonware-Idiomatic P2P Presigner Actor (Single Muxed Channel)
 // =========================================================================
 
-enum P2pActorMsg {
+/// Which Simplex vote phases [`Actor`] pre-cooks on its sliding lookahead belt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PreCookPolicy {
+    /// Pre-cook all 3 vote phases (`Notarize`, `Nullify`, `Finalize`) per lookahead view.
+    #[default]
+    AllPhases,
+    /// Pre-cook only the 2 happy-path phases (`Notarize`, `Finalize`) per view (-33% MPC
+    /// bandwidth, CPU, and WAL writes). `Nullify` slots are scheduled lazily via
+    /// [`Mailbox::request_nullify`] or [`Mailbox::request_slots`].
+    HappyPathOnly,
+}
+
+enum ActorMsg {
+    Advance { tip: View, floor: View },
     RequestSlots(Vec<SimplexSlot>),
 }
 
-/// Mailbox for scheduling slots on a multi-worker pipelined [`P2pPresignerActor`].
+/// Mailbox for driving a running [`Actor`].
+///
+/// Implements [`PresignerHandle`] so it plugs directly into [`super::PresigningReporter`].
 #[derive(Clone)]
-pub struct P2pPresignerMailbox {
-    sender: mpsc::UnboundedSender<P2pActorMsg>,
+pub struct Mailbox {
+    sender: mpsc::UnboundedSender<ActorMsg>,
 }
 
-impl P2pPresignerMailbox {
-    /// Queues `slots` for asynchronous Direct King-DN generation and installation into the
-    /// local validator's scheme.
+impl Mailbox {
+    /// Notifies the actor of the latest observed consensus `tip` view and finalized pruning
+    /// `floor` view.
+    pub fn advance(&self, tip: View, floor: View) {
+        let _ = self.sender.send(ActorMsg::Advance { tip, floor });
+    }
+
+    /// Queues explicit `slots` for asynchronous Direct King-DN generation and installation
+    /// into the local validator's scheme.
     pub fn request_slots(&self, slots: Vec<SimplexSlot>) {
-        let _ = self.sender.send(P2pActorMsg::RequestSlots(slots));
+        let _ = self.sender.send(ActorMsg::RequestSlots(slots));
+    }
+
+    /// Lazily schedules the `Nullify` slot for `(epoch, view)` when running with
+    /// [`PreCookPolicy::HappyPathOnly`].
+    pub fn request_nullify(&self, epoch: Epoch, view: View) {
+        let slot = SimplexSlot::new(Round::new(epoch, view), VoteKind::Nullify);
+        self.request_slots(vec![slot]);
     }
 }
 
-/// Configuration for a multi-worker pipelined [`P2pPresignerActor`].
-pub struct P2pPresignerConfig<Pk: PublicKey, P: Params, Sch> {
-    /// Base session ID (each batch increments deterministically so parallel workers stay disjoint).
+impl PresignerHandle for Mailbox {
+    fn advance(&self, tip: View, floor: View) {
+        Self::advance(self, tip, floor);
+    }
+}
+
+/// Configuration for the unified multiplexed [`Actor`].
+pub struct Config<Pk: PublicKey, P: Params, Sch> {
+    /// Consensus epoch associated with `key_share`.
+    pub epoch: Epoch,
+    /// Starting MPC session ID (incremented monotonically per batch and persisted if
+    /// `key_store` is configured so restarts never reuse PRG salts).
     pub base_session_id: u64,
     /// Ordered validator committee.
     pub participants: Set<Pk>,
-    /// This validator's isolated distributed key share.
+    /// This validator's isolated distributed epoch key share.
     pub key_share: DistributedKeyShare<P>,
-    /// Target scheme into which generated presignature shares are installed.
+    /// Target scheme into which generated presignature shares are installed and pruned.
     pub scheme: Sch,
+    /// Number of future views to keep pre-populated ahead of the latest observed tip.
+    pub lookahead: ViewDelta,
     /// Number of slots generated per amortized Direct King-DN batch.
     pub batch_size: usize,
-    /// Per-verifier MAC delivery mode.
+    /// Number of concurrent Direct King-DN worker subchannels multiplexed onto the single
+    /// underlying P2P channel via [`Muxer`].
+    pub num_workers: usize,
+    /// Per-verifier MAC delivery mode (`PerVerifier` for `N3f1`, `OptimisticNoMac` for `N5f1`).
     pub mac_mode: MacMode,
+    /// Controls whether `Nullify` slots are eagerly pre-cooked or scheduled lazily.
+    pub pre_cook_policy: PreCookPolicy,
+    /// Optional crash-safe [`FileKeyStore`] persisting monotonic `next_session_id` across restarts.
+    pub key_store: Option<FileKeyStore<P>>,
 }
 
-/// Runtime-agnostic multi-worker pipelined background actor that drives `num_workers`
-/// concurrent Direct King-DN presignature sessions over separate P2P channels, hiding WAN RTTs
-/// and continuously installing ready shares into the local [`PresignedScheme`].
-pub struct P2pPresignerActor<E, Pk, P, Sch, S, R, B>
+/// Commonware-idiomatic background presigner actor.
+///
+/// Multiplexes `num_workers` concurrent Direct King-DN sessions onto **one** P2P channel via
+/// [`Muxer`], offloads SIMD matrix operations via `context.shared(true).spawn(...)`, drives
+/// lookahead refills and WAL/RAM pruning from [`super::PresigningReporter`], and exports
+/// Prometheus telemetry (`pantry_depth`, `pantry_starvation_total`, `batches_completed_total`,
+/// `batch_latency_ms`, `king_rotations_total`, `byzantine_peers_blocked_total`,
+/// `slots_pruned_total`).
+pub struct Actor<E, Pk, P, Sch, S, R, B>
 where
     E: Clock + CryptoRng + Spawner + Metrics,
     Pk: PublicKey,
@@ -2439,13 +3056,20 @@ where
     B: Blocker<PublicKey = Pk> + Clone,
 {
     context: ContextCell<E>,
-    cfg: P2pPresignerConfig<Pk, P, Sch>,
-    worker_channels: Vec<(S, R)>,
+    cfg: Config<Pk, P, Sch>,
+    network: (S, R),
     blocker: B,
-    mailbox: mpsc::UnboundedReceiver<P2pActorMsg>,
+    mailbox: mpsc::UnboundedReceiver<ActorMsg>,
+    pantry_depth: Gauge,
+    pantry_starvation_total: Counter,
+    batches_completed_total: Counter,
+    batch_latency_ms: Gauge,
+    king_rotations_total: Counter,
+    byzantine_peers_blocked_total: Counter,
+    slots_pruned_total: Counter,
 }
 
-impl<E, Pk, P, Sch, S, R, B> P2pPresignerActor<E, Pk, P, Sch, S, R, B>
+impl<E, Pk, P, Sch, S, R, B> Actor<E, Pk, P, Sch, S, R, B>
 where
     E: Clock + CryptoRng + Spawner + Metrics,
     Pk: PublicKey,
@@ -2455,61 +3079,106 @@ where
     R: Receiver<PublicKey = Pk>,
     B: Blocker<PublicKey = Pk> + Clone,
 {
-    /// Creates a new multi-worker [`P2pPresignerActor`] (one parallel pipeline worker per
-    /// `(Sender, Receiver)` pair in `worker_channels`) and its [`P2pPresignerMailbox`].
+    /// Creates a new [`Actor`] operating over a single `(Sender, Receiver)` P2P channel
+    /// (internally multiplexed across `cfg.num_workers` subchannels via [`Muxer`]) and
+    /// returns `(Actor, Mailbox)`.
     pub fn new(
         context: E,
-        cfg: P2pPresignerConfig<Pk, P, Sch>,
-        worker_channels: Vec<(S, R)>,
+        cfg: Config<Pk, P, Sch>,
+        network: (S, R),
         blocker: B,
-    ) -> (Self, P2pPresignerMailbox) {
+    ) -> (Self, Mailbox) {
+        let pantry_depth = context.gauge("pantry_depth", "ready buffered presignature slots");
+        let pantry_starvation_total = context.counter(
+            "pantry_starvation_total",
+            "times consensus tip caught up to or outran pre-cooked lookahead",
+        );
+        let batches_completed_total = context.counter(
+            "batches_completed_total",
+            "completed Direct King-DN presignature batches",
+        );
+        let batch_latency_ms =
+            context.gauge("batch_latency_ms", "most recent batch wall latency in ms");
+        let king_rotations_total = context.counter(
+            "king_rotations_total",
+            "King rotations caused by timeouts or Byzantine disputes",
+        );
+        let byzantine_peers_blocked_total = context.counter(
+            "byzantine_peers_blocked_total",
+            "Byzantine peers cryptographically blamed and blocked",
+        );
+        let slots_pruned_total =
+            context.counter("slots_pruned_total", "finalized presignature slots pruned");
         let (sender, mailbox) = mpsc::unbounded_channel();
         (
             Self {
                 context: ContextCell::new(context),
                 cfg,
-                worker_channels,
+                network,
                 blocker,
                 mailbox,
+                pantry_depth,
+                pantry_starvation_total,
+                batches_completed_total,
+                batch_latency_ms,
+                king_rotations_total,
+                byzantine_peers_blocked_total,
+                slots_pruned_total,
             },
-            P2pPresignerMailbox { sender },
+            Mailbox { sender },
         )
     }
 
-    /// Starts the multi-worker pipelined presigner actor.
+    /// Starts the multiplexed background presigner actor.
     pub fn start(mut self) -> Handle<()> {
         spawn_cell!(self.context, self.run())
     }
 
     async fn run(mut self) {
-        let num_workers = self.worker_channels.len().max(1);
+        let (net_tx, net_rx) = self.network;
+        let (muxer, mut mux_handle) = Muxer::new(self.context.child("muxer"), net_tx, net_rx);
+        let _muxer_handle = muxer.start();
+
+        let num_workers = self.cfg.num_workers.max(1);
         let mut worker_txs = Vec::with_capacity(num_workers);
         let mut worker_handles = Vec::with_capacity(num_workers);
 
-        for (w_idx, (tx, rx)) in self.worker_channels.into_iter().enumerate() {
+        let key_share = Arc::new(self.cfg.key_share.clone());
+        for w_idx in 0..num_workers {
+            let Ok((sub_tx, sub_rx)) = mux_handle.register(w_idx as u64).await else {
+                return;
+            };
             let (w_tx, mut w_rx) = mpsc::unbounded_channel::<(u64, Vec<SimplexSlot>)>();
             worker_txs.push(w_tx);
             let participants = self.cfg.participants.clone();
-            let key_share = self.cfg.key_share.clone();
+            let ks = Arc::clone(&key_share);
             let scheme = self.cfg.scheme.clone();
             let mac_mode = self.cfg.mac_mode;
             let blocker = self.blocker.clone();
+            let pantry_depth = self.pantry_depth.clone();
+            let batches_completed = self.batches_completed_total.clone();
+            let batch_latency = self.batch_latency_ms.clone();
+            let king_rotations = self.king_rotations_total.clone();
+            let byzantine_blocked = self.byzantine_peers_blocked_total.clone();
+
             let handle = self
                 .context
-                .child("p2p_worker").with_attribute("worker", w_idx)
+                .child("p2p_worker")
+                .with_attribute("worker", w_idx)
+                .shared(true)
                 .spawn(move |mut wctx| async move {
-                    let mut sender = tx;
-                    let mut receiver = rx;
+                    let mut sender = sub_tx;
+                    let mut receiver = sub_rx;
                     while let Some((sid, slots)) = w_rx.recv().await {
                         if slots.is_empty() {
                             continue;
                         }
-                        // Reuse the worker's P2P channel across sequential batches.
-                        let (shares, _, next_s, next_r) = match p2p_preprocess_batch_inner(
+                        let start_time = wctx.current();
+                        let (shares, report, next_s, next_r) = match p2p_preprocess_batch_inner(
                             &mut wctx,
                             sid,
                             participants.clone(),
-                            &key_share,
+                            &ks,
                             slots.len(),
                             mac_mode,
                             sender,
@@ -2528,21 +3197,161 @@ where
                         for (slot, share) in slots.into_iter().zip(shares) {
                             scheme.install_presignature(slot, share);
                         }
+                        let elapsed_ms = wctx
+                            .current()
+                            .duration_since(start_time)
+                            .unwrap_or_default()
+                            .as_millis() as i64;
+                        batch_latency.set(elapsed_ms);
+                        batches_completed.inc();
+                        king_rotations.inc_by(report.king_rotations as u64);
+                        byzantine_blocked.inc_by(report.blamed.len() as u64);
+                        pantry_depth.set(scheme.buffered_slots() as i64);
                     }
                 });
             worker_handles.push(handle);
         }
 
-        let mut next_batch_id: u64 = 0;
-        let batch_size = self.cfg.batch_size.max(1);
-        while let Some(P2pActorMsg::RequestSlots(slots)) = self.mailbox.recv().await {
-            for chunk in slots.chunks(batch_size) {
-                let w_idx = (next_batch_id as usize) % worker_txs.len();
-                let sid = self.cfg.base_session_id.wrapping_add(next_batch_id);
-                next_batch_id += 1;
-                let _ = worker_txs[w_idx].send((sid, chunk.to_vec()));
-            }
+        // Recover monotonic session ID from durable FileKeyStore when present.
+        let mut next_session_id = self.cfg.base_session_id;
+        if let Some(store) = &self.cfg.key_store
+            && let Ok(Some(persisted)) = store.load()
+            && persisted.epoch == self.cfg.epoch.get()
+        {
+            next_session_id = next_session_id.max(persisted.next_session_id);
         }
+        let mut next_worker: usize = 0;
+        let batch_size = self.cfg.batch_size.max(1);
+        let mut scheduled_slots: BTreeSet<SimplexSlot> = BTreeSet::new();
+        let mut pruned_floor = View::zero();
+        let mut highest_scheduled_view = View::zero();
+
+        let dispatch = |slots: Vec<SimplexSlot>,
+                        scheduled: &mut BTreeSet<SimplexSlot>,
+                        next_sid: &mut u64,
+                        next_w: &mut usize,
+                        worker_txs: &[mpsc::UnboundedSender<(u64, Vec<SimplexSlot>)>],
+                        key_store: &Option<FileKeyStore<P>>,
+                        epoch: Epoch,
+                        ks: &DistributedKeyShare<P>| {
+            let fresh: Vec<SimplexSlot> = slots
+                .into_iter()
+                .filter(|s| scheduled.insert(*s))
+                .collect();
+            if fresh.is_empty() {
+                return;
+            }
+            let chunks: Vec<Vec<SimplexSlot>> =
+                fresh.chunks(batch_size).map(|c| c.to_vec()).collect();
+            let end_sid = next_sid.wrapping_add(chunks.len() as u64);
+            if let Some(store) = key_store {
+                let state = PersistedKeyState {
+                    epoch: epoch.get(),
+                    next_session_id: end_sid,
+                    key_share: ks.clone(),
+                };
+                if store.save(&state).is_err() {
+                    // Fail closed if durable session ID monotonicity cannot be persisted.
+                    return;
+                }
+            }
+            for chunk in chunks {
+                let w_idx = *next_w % worker_txs.len();
+                let sid = *next_sid;
+                *next_sid = next_sid.wrapping_add(1);
+                *next_w = next_w.wrapping_add(1);
+                let _ = worker_txs[w_idx].send((sid, chunk));
+            }
+        };
+
+        select_loop! {
+            self.context,
+            on_stopped => {},
+            msg = self.mailbox.recv() => {
+                let Some(first) = msg else {
+                    break;
+                };
+                let mut pending_adv: Option<(View, View)> = None;
+                let mut pending_explicit: Vec<SimplexSlot> = Vec::new();
+                match first {
+                    ActorMsg::Advance { tip, floor } => pending_adv = Some((tip, floor)),
+                    ActorMsg::RequestSlots(slots) => pending_explicit.extend(slots),
+                }
+                // Coalesce any burst of queued mailbox messages.
+                while let Ok(next_msg) = self.mailbox.try_recv() {
+                    match next_msg {
+                        ActorMsg::Advance { tip, floor } => {
+                            pending_adv = Some(match pending_adv {
+                                Some((t0, f0)) => (t0.max(tip), f0.max(floor)),
+                                None => (tip, floor),
+                            });
+                        }
+                        ActorMsg::RequestSlots(slots) => pending_explicit.extend(slots),
+                    }
+                }
+
+                if !pending_explicit.is_empty() {
+                    dispatch(
+                        pending_explicit,
+                        &mut scheduled_slots,
+                        &mut next_session_id,
+                        &mut next_worker,
+                        &worker_txs,
+                        &self.cfg.key_store,
+                        self.cfg.epoch,
+                        &key_share,
+                    );
+                }
+
+                if let Some((tip, floor)) = pending_adv {
+                    if floor > pruned_floor {
+                        let min_slot = SimplexSlot::view_floor(self.cfg.epoch, floor);
+                        let pruned = self.cfg.scheme.prune_slots(&min_slot);
+                        self.slots_pruned_total.inc_by(pruned as u64);
+                        scheduled_slots.retain(|s| s >= &min_slot);
+                        pruned_floor = floor;
+                    }
+                    if tip > highest_scheduled_view && !scheduled_slots.is_empty() {
+                        self.pantry_starvation_total.inc();
+                    }
+                    let start = tip.max(View::new(1));
+                    let end = start.saturating_add(self.cfg.lookahead);
+                    let phases: &[VoteKind] = match self.cfg.pre_cook_policy {
+                        PreCookPolicy::AllPhases => &VoteKind::ALL,
+                        PreCookPolicy::HappyPathOnly => &[VoteKind::Notarize, VoteKind::Finalize],
+                    };
+                    let mut to_cook = Vec::new();
+                    let mut v = start;
+                    while v <= end {
+                        let round = Round::new(self.cfg.epoch, v);
+                        for &kind in phases {
+                            let slot = SimplexSlot::new(round, kind);
+                            if !scheduled_slots.contains(&slot)
+                                && !self.cfg.scheme.has_presignature(&slot)
+                            {
+                                to_cook.push(slot);
+                            }
+                        }
+                        v = v.next();
+                    }
+                    if end > highest_scheduled_view {
+                        highest_scheduled_view = end;
+                    }
+                    dispatch(
+                        to_cook,
+                        &mut scheduled_slots,
+                        &mut next_session_id,
+                        &mut next_worker,
+                        &worker_txs,
+                        &self.cfg.key_store,
+                        self.cfg.epoch,
+                        &key_share,
+                    );
+                    self.pantry_depth.set(self.cfg.scheme.buffered_slots() as i64);
+                }
+            },
+        }
+
         drop(worker_txs);
         for h in worker_handles {
             let _ = h.await;
@@ -2655,7 +3464,7 @@ mod tests {
                         100,
                         pset,
                         i,
-                        SecurityMode::Active,
+                        FaultModel::N3f1,
                         MacKeySize::Bits64,
                         tx,
                         rx,
@@ -2798,7 +3607,7 @@ mod tests {
                         500,
                         pset,
                         i,
-                        SecurityMode::Active,
+                        FaultModel::N3f1,
                         MacKeySize::Bits64,
                         tx,
                         rx,
@@ -2906,7 +3715,7 @@ mod tests {
                         700,
                         pset,
                         i,
-                        SecurityMode::Active,
+                        FaultModel::N3f1,
                         MacKeySize::Bits64,
                         tx,
                         rx,
@@ -3080,7 +3889,7 @@ mod tests {
                         900,
                         pset,
                         i,
-                        SecurityMode::Active,
+                        FaultModel::N3f1,
                         MacKeySize::Bits64,
                         tx,
                         rx,
@@ -3125,7 +3934,8 @@ mod tests {
                         g,
                         old_sk.as_ref(),
                         &cpk_c,
-                        SecurityMode::Active,
+                        FaultModel::N3f1,
+                        FaultModel::N3f1,
                         MacKeySize::Bits64,
                         tx,
                         rx,
@@ -3226,8 +4036,8 @@ mod tests {
                 },
             );
             network.start();
-            // Channel 0 = DKG, Channels 1 & 2 = 2 concurrent pipelined Direct King-DN workers!
-            let mut chans = setup_network(&mut oracle, &peers, &[0, 1, 2], 10).await;
+            // Channel 0 = DKG, Channel 1 = ONE single P2P channel multiplexed across 2 concurrent workers!
+            let mut chans = setup_network(&mut oracle, &peers, &[0, 1], 10).await;
 
             let mut dkg_handles = Vec::new();
             for i in 0..n {
@@ -3240,7 +4050,7 @@ mod tests {
                         1000,
                         pset,
                         i,
-                        SecurityMode::Active,
+                        FaultModel::N3f1,
                         MacKeySize::Bits64,
                         tx,
                         rx,
@@ -3257,6 +4067,12 @@ mod tests {
                 .map(|r| r.unwrap())
                 .collect();
             let cpk = keys[0].cpk.clone();
+
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "vinaigrette_actor_keystore_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp_dir);
 
             let schemes: Vec<_> = (0..n)
                 .map(|i| {
@@ -3275,42 +4091,495 @@ mod tests {
             let mut mailboxes = Vec::new();
             let mut actor_handles = Vec::new();
             for i in 0..n {
-                let worker_chans = std::mem::take(&mut chans[i]);
-                let (actor, mb) = P2pPresignerActor::new(
+                let single_chan = chans[i].remove(0);
+                let key_store = FileKeyStore::<UovIp>::new(tmp_dir.join(format!("peer_{i}.key")));
+                let (actor, mb) = Actor::new(
                     context.child("presigner").with_attribute("peer", i),
-                    P2pPresignerConfig {
+                    Config {
+                        epoch: Epoch::new(1),
                         base_session_id: 2000,
                         participants: participants.clone(),
                         key_share: keys[i].clone(),
                         scheme: schemes[i].clone(),
+                        lookahead: ViewDelta::new(2),
                         batch_size: 2,
+                        num_workers: 2,
                         mac_mode: MacMode::PerVerifier(MacTagConfig::Compact64),
+                        pre_cook_policy: PreCookPolicy::HappyPathOnly,
+                        key_store: Some(key_store),
                     },
-                    worker_chans,
+                    single_chan,
                     oracle.control(peers[i].clone()),
                 );
                 mailboxes.push(mb);
                 actor_handles.push(actor.start());
             }
 
-            // Schedule 6 slots -> distributed across the 2 concurrent Direct King-DN workers!
-            let slots: Vec<SimplexSlot> = (1..=6)
-                .map(|v| SimplexSlot::new(Round::new(Epoch::new(1), View::new(v)), VoteKind::Notarize))
-                .collect();
+            // Advance to tip=1 (cooks views 1..=3 Notarize+Finalize = 6 slots across 2 muxed workers)
+            // plus lazily request Nullify for view 2!
             for mb in &mailboxes {
-                mb.request_slots(slots.clone());
+                mb.advance(View::new(1), View::zero());
+                mb.request_nullify(Epoch::new(1), View::new(2));
             }
-            // Close mailboxes so workers drain all 6 slots and exit cleanly.
+            // Close mailboxes so workers drain all queued batches and exit cleanly.
             drop(mailboxes);
             for h in actor_handles {
                 h.await.unwrap();
             }
 
-            for slot in &slots {
+            for v in 1..=3 {
+                let round = Round::new(Epoch::new(1), View::new(v));
+                let notarize = SimplexSlot::new(round, VoteKind::Notarize);
+                let finalize = SimplexSlot::new(round, VoteKind::Finalize);
+                let nullify = SimplexSlot::new(round, VoteKind::Nullify);
                 for s in &schemes {
-                    assert!(s.has_presignature(slot));
+                    assert!(s.has_presignature(&notarize));
+                    assert!(s.has_presignature(&finalize));
+                    // HappyPathOnly cooks Nullify ONLY for view 2 (lazily requested)!
+                    assert_eq!(s.has_presignature(&nullify), v == 2);
                 }
             }
+            // Verify FileKeyStore atomically persisted monotonic next_session_id > 2000!
+            for i in 0..n {
+                let ks_store = FileKeyStore::<UovIp>::new(tmp_dir.join(format!("peer_{i}.key")));
+                let persisted = ks_store.load().unwrap().expect("key state persisted");
+                assert_eq!(persisted.epoch, 1);
+                assert!(persisted.next_session_id > 2000);
+            }
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        });
+    }
+
+    #[test_traced]
+    fn p2p_step2_and_step3_non_king_cheaters_blamed_without_blaming_king() {
+        let executor = deterministic::Runner::timed(Duration::from_secs(180));
+        executor.start(|mut context| async move {
+            // n = 7, f = 2 (N3f1): code_2f has max_correctable_errors = 1, so zero-leakage
+            // dispute resolution catches non-King Step 2 & Step 3 share corruption directly!
+            let n = 7usize;
+            let t = 5usize;
+            let associated = ed25519::certificate::mocks::participants(&mut context, n as u32);
+            let participants = associated.keys().clone();
+            let peers: Vec<_> = participants.clone().into();
+
+            let (network, mut oracle) = Network::new(
+                context.child("network"),
+                simulated::Config {
+                    max_size: 4 * 1024 * 1024,
+                    disconnect_on_block: true,
+                    tracked_peer_sets: NZUsize!(1),
+                    max_peers_per_set: NZUsize!(16),
+                },
+            );
+            network.start();
+            let mut chans = setup_network(&mut oracle, &peers, &[0, 1], 5).await;
+
+            let mut dkg_handles = Vec::new();
+            for i in 0..n {
+                let (tx, rx) = chans[i].remove(0);
+                let blocker = oracle.control(peers[i].clone());
+                let pset = participants.clone();
+                dkg_handles.push(context.child("dkg").with_attribute("peer", i).spawn(move |ctx| async move {
+                    run_p2p_dkg::<_, _, UovIp, _, _, _>(
+                        ctx,
+                        1100,
+                        pset,
+                        i,
+                        FaultModel::N3f1,
+                        MacKeySize::Bits64,
+                        tx,
+                        rx,
+                        blocker,
+                    )
+                    .await
+                    .unwrap()
+                    .0
+                }));
+            }
+            let keys: Vec<_> = join_all(dkg_handles)
+                .await
+                .into_iter()
+                .map(|r| r.unwrap())
+                .collect();
+            let epk = ExpandedPublicKey::<UovIp>::from_compact(&keys[0].cpk).unwrap();
+
+            // Case A: Non-King peer 6 corrupts its Step 2 share (session 1120 -> king2 = 1).
+            let mut s2_handles = Vec::new();
+            for i in 0..n {
+                let (tx, rx) = chans[i].remove(0);
+                let blocker = oracle.control(peers[i].clone());
+                let pset = participants.clone();
+                let ks = keys[i].clone();
+                let fault = TestFaultConfig {
+                    corrupt_step2_share: i == 6,
+                    ..Default::default()
+                };
+                s2_handles.push(context.child("step2_lie").with_attribute("peer", i).spawn(move |mut ctx| async move {
+                    p2p_preprocess_batch_inner::<_, _, UovIp, _, _, _>(
+                        &mut ctx,
+                        1120,
+                        pset,
+                        &ks,
+                        2,
+                        MacMode::OptimisticNoMac,
+                        tx,
+                        rx,
+                        blocker,
+                        fault,
+                    )
+                    .await
+                }));
+            }
+            let byz6 = s2_handles.pop().unwrap();
+            let s2_res: Vec<_> = join_all(s2_handles).await;
+            let mut shares_a = Vec::new();
+            for (i, r) in s2_res.into_iter().enumerate() {
+                let (sh, rep, _, _) = r.unwrap().unwrap();
+                assert_eq!(rep.blamed, vec![peers[6].clone()]);
+                shares_a.push((i, sh));
+            }
+            byz6.abort();
+            let msg = b"recovered after step2 cheater";
+            let parts: Vec<_> = shares_a[..t]
+                .iter()
+                .map(|(i, sh)| (*i, partial_sign_shamir_raw(&sh[0], msg, MacTagConfig::Compact64).0, sh[0].salt.clone()))
+                .collect();
+            let q: Vec<(usize, &[u8], &[u8])> = parts.iter().map(|(i, s, salt)| (*i, s.as_slice(), salt.as_slice())).collect();
+            let sig = combine_shamir_partials::<UovIp>(n, t, &q).unwrap();
+            assert!(epk.verify_raw(msg, &sig));
+
+            // Case B: Non-King peer 5 corrupts its Step 3 share (session 1120 -> king3 = 2).
+            let (net2, mut oracle2) = Network::new(
+                context.child("network2"),
+                simulated::Config {
+                    max_size: 4 * 1024 * 1024,
+                    disconnect_on_block: true,
+                    tracked_peer_sets: NZUsize!(1),
+                    max_peers_per_set: NZUsize!(16),
+                },
+            );
+            net2.start();
+            let mut chans2 = setup_network(&mut oracle2, &peers, &[0], 5).await;
+            let mut s3_handles = Vec::new();
+            for i in 0..n {
+                let (tx, rx) = chans2[i].remove(0);
+                let blocker = oracle2.control(peers[i].clone());
+                let pset = participants.clone();
+                let ks = keys[i].clone();
+                let fault = TestFaultConfig {
+                    corrupt_step3_share: i == 5,
+                    ..Default::default()
+                };
+                s3_handles.push(context.child("step3_lie").with_attribute("peer", i).spawn(move |mut ctx| async move {
+                    p2p_preprocess_batch_inner::<_, _, UovIp, _, _, _>(
+                        &mut ctx,
+                        1120,
+                        pset,
+                        &ks,
+                        2,
+                        MacMode::OptimisticNoMac,
+                        tx,
+                        rx,
+                        blocker,
+                        fault,
+                    )
+                    .await
+                }));
+            }
+            let byz5 = s3_handles.remove(5);
+            let s3_res: Vec<_> = join_all(s3_handles).await;
+            let mut shares_b = Vec::new();
+            for (pos, r) in s3_res.into_iter().enumerate() {
+                let peer_i = if pos < 5 { pos } else { pos + 1 };
+                let (sh, rep, _, _) = r.unwrap().unwrap();
+                assert_eq!(rep.blamed, vec![peers[5].clone()]);
+                shares_b.push((peer_i, sh));
+            }
+            byz5.abort();
+            let msg3 = b"recovered after step3 cheater";
+            let parts3: Vec<_> = shares_b[..t]
+                .iter()
+                .map(|(i, sh)| (*i, partial_sign_shamir_raw(&sh[0], msg3, MacTagConfig::Compact64).0, sh[0].salt.clone()))
+                .collect();
+            let q3: Vec<(usize, &[u8], &[u8])> = parts3.iter().map(|(i, s, salt)| (*i, s.as_slice(), salt.as_slice())).collect();
+            let sig3 = combine_shamir_partials::<UovIp>(n, t, &q3).unwrap();
+            assert!(epk.verify_raw(msg3, &sig3));
+        });
+    }
+
+    #[test_traced]
+    fn p2p_n5f1_optimistic_no_mac_rs_blame_end_to_end() {
+        // Full N5f1 (n = 11, f = 2, t_poly = 5, quorum = 9) P2P DKG + Direct King-DN
+        // OptimisticNoMac (ZERO MACs!) + 2 simultaneous Byzantine online voters pinpointed
+        // by optimistic_assemble via Reed-Solomon Berlekamp-Welch!
+        let executor = deterministic::Runner::timed(Duration::from_secs(180));
+        executor.start(|mut context| async move {
+            let n = 11usize;
+            let f = 2usize;
+            let quorum = 4 * f + 1;
+            let associated = ed25519::certificate::mocks::participants(&mut context, n as u32);
+            let participants = associated.keys().clone();
+            let peers: Vec<_> = participants.clone().into();
+
+            let (network, mut oracle) = Network::new(
+                context.child("network"),
+                simulated::Config {
+                    max_size: 4 * 1024 * 1024,
+                    disconnect_on_block: true,
+                    tracked_peer_sets: NZUsize!(1),
+                    max_peers_per_set: NZUsize!(16),
+                },
+            );
+            network.start();
+            let mut chans = setup_network(&mut oracle, &peers, &[0, 1], 5).await;
+
+            let mut dkg_handles = Vec::new();
+            for i in 0..n {
+                let (tx, rx) = chans[i].remove(0);
+                let blocker = oracle.control(peers[i].clone());
+                let pset = participants.clone();
+                dkg_handles.push(context.child("dkg_n5f1").with_attribute("peer", i).spawn(move |ctx| async move {
+                    run_p2p_dkg::<_, _, UovIp, _, _, _>(
+                        ctx,
+                        1200,
+                        pset,
+                        i,
+                        FaultModel::N5f1,
+                        MacKeySize::Bits64,
+                        tx,
+                        rx,
+                        blocker,
+                    )
+                    .await
+                    .unwrap()
+                    .0
+                }));
+            }
+            let keys: Vec<_> = join_all(dkg_handles)
+                .await
+                .into_iter()
+                .map(|r| r.unwrap())
+                .collect();
+            assert_eq!(keys[0].degree, 2);
+            assert_eq!(keys[0].signing_threshold, 5);
+            let cpk = keys[0].cpk.clone();
+
+            let mut pre_handles = Vec::new();
+            for i in 0..n {
+                let (tx, rx) = chans[i].remove(0);
+                let blocker = oracle.control(peers[i].clone());
+                let pset = participants.clone();
+                let ks = keys[i].clone();
+                pre_handles.push(context.child("pre_n5f1").with_attribute("peer", i).spawn(move |ctx| async move {
+                    p2p_preprocess_batch::<_, _, UovIp, _, _, _>(
+                        ctx,
+                        1201,
+                        pset,
+                        &ks,
+                        2,
+                        MacMode::OptimisticNoMac,
+                        tx,
+                        rx,
+                        blocker,
+                    )
+                    .await
+                    .unwrap()
+                    .0
+                }));
+            }
+            let pre: Vec<_> = join_all(pre_handles)
+                .await
+                .into_iter()
+                .map(|r| r.unwrap())
+                .collect();
+
+            let schemes: Vec<_> = (0..n)
+                .map(|i| {
+                    crate::simplex::scheme::vinaigrette::n5f1::Scheme::<ed25519::PublicKey, UovIp>::signer(
+                        b"n5f1-p2p-no-mac",
+                        participants.clone(),
+                        &cpk,
+                        Participant::new(i as u32),
+                        keys[i].verifier_mac_key.clone(),
+                        MacTagConfig::Compact64,
+                    )
+                    .unwrap()
+                })
+                .collect();
+            let verifier = crate::simplex::scheme::vinaigrette::n5f1::Scheme::<ed25519::PublicKey, UovIp>::certificate_verifier(
+                b"n5f1-p2p-no-mac",
+                &cpk,
+            )
+            .unwrap();
+
+            let round = Round::new(Epoch::new(1), View::new(7));
+            let slot = SimplexSlot::new(round, VoteKind::Nullify);
+            for i in 0..n {
+                assert_eq!(pre[i][0].mac_width, 0);
+                assert!(schemes[i].install_presignature(slot, pre[i][0].clone()));
+            }
+            let subject = crate::simplex::types::Subject::<Sha256Digest>::Nullify { round };
+            let mut atts: Vec<_> = (0..quorum)
+                .map(|i| schemes[i].sign(subject).unwrap())
+                .collect();
+            // Corrupt ALL f = 2 simultaneous Byzantine voters (indices 2 and 7)!
+            for &bad in &[2usize, 7usize] {
+                let orig = atts[bad].signature.get().unwrap();
+                let mut bad_s = orig.s_share().to_vec();
+                bad_s[0] ^= 0xff;
+                atts[bad].signature =
+                    commonware_cryptography::vinaigrette::certificate::PartialSignature::<UovIp>::from_parts(
+                        &bad_s,
+                        orig.salt(),
+                    )
+                    .unwrap()
+                    .into();
+            }
+            let err = schemes[0]
+                .optimistic_assemble(&mut context, subject, atts, core::iter::empty(), &Sequential)
+                .expect_err("2 corrupted voters must trigger N5f1 RS blame");
+            assert_eq!(err.invalid, vec![Participant::new(2), Participant::new(7)]);
+            assert_eq!(err.verified.len(), quorum - 2);
+            let cert = schemes[0]
+                .assemble(NonEmpty::try_new(err.verified.into_iter()).unwrap(), &Sequential)
+                .unwrap();
+            assert_eq!(cert.as_bytes().len(), UovIp::SIG_BYTES);
+            assert!(verifier.verify_certificate(&mut context, subject, &cert, &Sequential));
+        });
+    }
+
+    #[test_traced]
+    fn p2p_offline_peer_excluded_for_batch_without_banning() {
+        // Peer 3 is offline during Batch 1 -> peers {0, 1, 2} time out peer 3 without
+        // permanently banning it and still complete Batch 1 cleanly. Peer 3 then rejoins
+        // and all 4 peers complete Batch 2 together!
+        let executor = deterministic::Runner::timed(Duration::from_secs(120));
+        executor.start(|mut context| async move {
+            let n = 4usize;
+            let associated = ed25519::certificate::mocks::participants(&mut context, n as u32);
+            let participants = associated.keys().clone();
+            let peers: Vec<_> = participants.clone().into();
+
+            let (network, mut oracle) = Network::new(
+                context.child("network"),
+                simulated::Config {
+                    max_size: 4 * 1024 * 1024,
+                    disconnect_on_block: true,
+                    tracked_peer_sets: NZUsize!(1),
+                    max_peers_per_set: NZUsize!(16),
+                },
+            );
+            network.start();
+            let mut chans = setup_network(&mut oracle, &peers, &[0, 1, 2], 5).await;
+
+            let mut dkg_handles = Vec::new();
+            for i in 0..n {
+                let (tx, rx) = chans[i].remove(0);
+                let blocker = oracle.control(peers[i].clone());
+                let pset = participants.clone();
+                dkg_handles.push(context.child("dkg_off").with_attribute("peer", i).spawn(move |ctx| async move {
+                    run_p2p_dkg::<_, _, UovIp, _, _, _>(
+                        ctx,
+                        1300,
+                        pset,
+                        i,
+                        FaultModel::N3f1,
+                        MacKeySize::Bits64,
+                        tx,
+                        rx,
+                        blocker,
+                    )
+                    .await
+                    .unwrap()
+                    .0
+                }));
+            }
+            let keys: Vec<_> = join_all(dkg_handles)
+                .await
+                .into_iter()
+                .map(|r| r.unwrap())
+                .collect();
+            let epk = ExpandedPublicKey::<UovIp>::from_compact(&keys[0].cpk).unwrap();
+
+            // Batch 1: ONLY peers 0, 1, 2 participate (peer 3 is offline/rebooting!).
+            let mut b1_handles = Vec::new();
+            for i in 0..3 {
+                let (tx, rx) = chans[i].remove(0);
+                let blocker = oracle.control(peers[i].clone());
+                let pset = participants.clone();
+                let ks = keys[i].clone();
+                b1_handles.push(context.child("b1").with_attribute("peer", i).spawn(move |ctx| async move {
+                    p2p_preprocess_batch::<_, _, UovIp, _, _, _>(
+                        ctx,
+                        1301,
+                        pset,
+                        &ks,
+                        2,
+                        MacMode::OptimisticNoMac,
+                        tx,
+                        rx,
+                        blocker,
+                    )
+                    .await
+                    .unwrap()
+                }));
+            }
+            let b1: Vec<_> = join_all(b1_handles)
+                .await
+                .into_iter()
+                .map(|r| r.unwrap())
+                .collect();
+            // Offline peer 3 was NOT banned (blamed is empty) and 3-of-4 produced valid UOV sig!
+            for (_, rep) in &b1 {
+                assert!(rep.blamed.is_empty());
+            }
+            let msg = b"completed while peer 3 rebooted";
+            let parts: Vec<_> = (0..3)
+                .map(|i| (i, partial_sign_shamir_raw(&b1[i].0[0], msg, MacTagConfig::Compact64).0, b1[i].0[0].salt.clone()))
+                .collect();
+            let q: Vec<(usize, &[u8], &[u8])> = parts.iter().map(|(i, s, salt)| (*i, s.as_slice(), salt.as_slice())).collect();
+            let sig = combine_shamir_partials::<UovIp>(n, 3, &q).unwrap();
+            assert!(epk.verify_raw(msg, &sig));
+
+            // Batch 2: Peer 3 is back online -> all 4 peers participate cleanly on channel 2!
+            let mut b2_handles = Vec::new();
+            for i in 0..n {
+                let (tx, rx) = chans[i].pop().unwrap();
+                let blocker = oracle.control(peers[i].clone());
+                let pset = participants.clone();
+                let ks = keys[i].clone();
+                b2_handles.push(context.child("b2").with_attribute("peer", i).spawn(move |ctx| async move {
+                    p2p_preprocess_batch::<_, _, UovIp, _, _, _>(
+                        ctx,
+                        1302,
+                        pset,
+                        &ks,
+                        2,
+                        MacMode::PerVerifier(MacTagConfig::Compact64),
+                        tx,
+                        rx,
+                        blocker,
+                    )
+                    .await
+                    .unwrap()
+                }));
+            }
+            let b2: Vec<_> = join_all(b2_handles)
+                .await
+                .into_iter()
+                .map(|r| r.unwrap())
+                .collect();
+            for (_, rep) in &b2 {
+                assert!(rep.blamed.is_empty());
+            }
+            let msg2 = b"peer 3 rejoined cleanly";
+            let parts2: Vec<_> = [0usize, 2, 3]
+                .iter()
+                .map(|&i| (i, partial_sign_shamir_raw(&b2[i].0[0], msg2, MacTagConfig::Compact64).0, b2[i].0[0].salt.clone()))
+                .collect();
+            let q2: Vec<(usize, &[u8], &[u8])> = parts2.iter().map(|(i, s, salt)| (*i, s.as_slice(), salt.as_slice())).collect();
+            let sig2 = combine_shamir_partials::<UovIp>(n, 3, &q2).unwrap();
+            assert!(epk.verify_raw(msg2, &sig2));
         });
     }
 }
