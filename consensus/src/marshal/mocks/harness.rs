@@ -7507,6 +7507,7 @@ pub(crate) async fn paced_stores<H: TestHarness>(
             pace,
             read_pace: Duration::ZERO,
             gate: ReadGate::default(),
+            fail_next_read: Default::default(),
         },
         PacedStore {
             inner: blocks,
@@ -7514,6 +7515,7 @@ pub(crate) async fn paced_stores<H: TestHarness>(
             pace,
             read_pace: Duration::ZERO,
             gate: ReadGate::default(),
+            fail_next_read: Default::default(),
         },
     )
 }
