@@ -32,6 +32,8 @@ use commonware_cryptography::Digest;
 use core::fmt::Debug;
 pub use location::{Location, LocationRangeExt};
 pub use position::Position;
+#[cfg(feature = "std")]
+pub(crate) use proof::WriteLeaf;
 pub use proof::{
     ElementPlan, MAX_PROOF_DIGESTS_PER_ELEMENT, Proof, RangePlan, multi_proof_positions,
 };
