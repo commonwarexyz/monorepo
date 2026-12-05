@@ -1,85 +1,13 @@
-//! Falcon implementation of the [crate::Verifier] and [crate::Signer] traits, backed by a
-//! vendored [fn-dsa](https://crates.io/crates/fn-dsa) 0.4.0.
-//!
-//! Every type takes its parameter set as a [Variant]. Sizes are in bytes:
-//!
-//! ```text
-//!   variant      NIST category   private key   public key   signature
-//!   ----------   -------------   -----------   ----------   ---------
-//!   Falcon512                1            32          897         666
-//!   Falcon1024               5            32         1793        1280
-//! ```
-//!
-//! Falcon is not yet a NIST standard. Keys and signatures are the ones fn-dsa 0.4.0 defines and
-//! may not interoperate with the final FN-DSA (FIPS 206).
-//!
-//! A private key encodes as a 32 byte seed and is expanded by fn-dsa's key generation when decoded.
-//! A public key encodes as a header byte and the number-theoretic transform of `h`, packed in 14
-//! bits per value, and is checked when decoded. A signature encodes as a header byte, a 40 byte
-//! salt, and the compressed `s2` padded with zeros to a fixed size. It is checked when verified,
-//! and the verifier accepts one encoding of a signature only.
-//!
-//! Signatures are over [commonware_utils::union_unique] of the namespace and message, with
-//! fn-dsa's empty domain context and no pre-hashing.
-//!
-//! # Determinism
-//!
-//! A private key draws its seed from the supplied RNG. Signing draws no randomness. fn-dsa
-//! derives the salt and the sampler's coins from the private key, the message, and 40 bytes
-//! `rnd`:
-//!
-//! ```text
-//!   mu   = SHAKE256(hashed public key || 0x00 || 0x00 || message)    no pre-hash, empty context
-//!   seed = SHAKE256(hashed signing key || mu || rnd)
-//!   attempt k = 0, 1, ...: PRNG(seed || k) -> salt, then the sampler's coins
-//! ```
-//!
-//! This module passes 40 zero bytes as `rnd`, as `ml_dsa` passes 32, so a key always produces
-//! the same signature for a message.
-//!
-//! Falcon signs with floating-point arithmetic. If one key ever signs the same message with two
-//! signers that do not compute identical results, the two signatures can reveal the private key
-//! (see [Do Not Disturb a Sleeping Falcon](https://eprint.iacr.org/2024/1709)). The vendored
-//! signer therefore computes floating-point values with integer operations only, which give
-//! the same result on every target. No hardware floating point or rounding mode takes part, at
-//! the cost of slower signing.
-//!
-//! # Warning
-//!
-//! Two versions of this module must also sign alike. The conformance tests of this module pin
-//! the keys and signatures it produces. A change that changes signatures must not sign under
-//! existing keys with the same `rnd`. Change the `rnd` constant in the same commit, so that the
-//! new signer signs other hash targets than the old one. A validator that signs a vote again
-//! across that upgrade then sends other bytes for it, which a peer that holds the first ones
-//! treats as a conflicting vote. A change that alters key generation changes public keys, and
-//! every key it changes must be registered again.
-//!
-//! # Example
-//! ```rust
-//! use commonware_cryptography::{falcon::{self, Falcon512}, Signer as _, Verifier as _};
-//! use commonware_math::algebra::Random;
-//! use commonware_utils::test_rng;
-//!
-//! let mut rng = test_rng();
-//!
-//! // Generate a new private key
-//! let signer = falcon::PrivateKey::<Falcon512>::random(&mut rng);
-//!
-//! // Create a message to sign
-//! let namespace = b"demo";
-//! let msg = b"hello, world!";
-//!
-//! // Sign the message
-//! let signature = signer.sign(namespace, msg);
-//!
-//! // Verify the signature
-//! assert!(signer.public_key().verify(namespace, msg, &signature));
-//! ```
+//! Falcon keys and signatures of both parameter sets.
 
-pub mod certificate;
-mod fn_dsa;
-
-use crate::Secret;
+use crate::fn_dsa::{
+    DOMAIN_NONE, FN_DSA_LOGN_512, FN_DSA_LOGN_1024, HASH_ID_RAW,
+    kgen::{KeyPairGenerator, KeyPairGenerator512, KeyPairGenerator1024},
+    sign::{SigningKey, SigningKey512, SigningKey1024},
+    sign_key_size, signature_size,
+    vrfy::{VerifyingKey, VerifyingKey512, VerifyingKey1024},
+    vrfy_key_size,
+};
 #[cfg(not(feature = "std"))]
 use alloc::{boxed::Box, sync::Arc, vec};
 use bytes::BufMut;
@@ -87,6 +15,7 @@ use commonware_codec::{
     Buf, Copying, DecodeExt as _, DecodeFixed as _, EncodeFixed as _, Error as CodecError,
     FixedSize, Read, ReadExt, Write,
 };
+use commonware_cryptography::{Secret, Signer, Verifier};
 use commonware_formatting::Hex;
 use commonware_math::algebra::Random;
 use commonware_utils::{Array, Span, sequence::FixedBytes, union_unique};
@@ -94,14 +23,6 @@ use core::{
     fmt::{Debug, Display},
     hash::Hash,
     ops::Deref,
-};
-use fn_dsa::{
-    DOMAIN_NONE, FN_DSA_LOGN_512, FN_DSA_LOGN_1024, HASH_ID_RAW,
-    kgen::{KeyPairGenerator, KeyPairGenerator512, KeyPairGenerator1024},
-    sign::{SigningKey, SigningKey512, SigningKey1024},
-    sign_key_size, signature_size,
-    vrfy::{VerifyingKey, VerifyingKey512, VerifyingKey1024},
-    vrfy_key_size,
 };
 use rand_core::CryptoRng;
 #[cfg(feature = "std")]
@@ -116,7 +37,7 @@ const RND_LENGTH: usize = 40;
 /// Signing randomness `rnd` that fn-dsa hashes with the private key and the message.
 ///
 /// With a constant, signing is deterministic. Change the constant when a change to the signer
-/// changes signatures (see the module warning).
+/// changes signatures (see the crate warning).
 const RND: [u8; RND_LENGTH] = [0; RND_LENGTH];
 
 // The encodings must have the sizes fn-dsa reads and writes
@@ -230,9 +151,9 @@ impl<V: Variant> PrivateKey<V> {
     }
 }
 
-impl<V: Variant> crate::PrivateKey for PrivateKey<V> {}
+impl<V: Variant> commonware_cryptography::PrivateKey for PrivateKey<V> {}
 
-impl<V: Variant> crate::Signer for PrivateKey<V> {
+impl<V: Variant> Signer for PrivateKey<V> {
     type Signature = Signature<V>;
     type PublicKey = PublicKey<V>;
 
@@ -326,9 +247,9 @@ impl<V: Variant> From<PrivateKey<V>> for PublicKey<V> {
     }
 }
 
-impl<V: Variant> crate::PublicKey for PublicKey<V> {}
+impl<V: Variant> commonware_cryptography::PublicKey for PublicKey<V> {}
 
-impl<V: Variant> crate::Verifier for PublicKey<V> {
+impl<V: Variant> Verifier for PublicKey<V> {
     type Signature = Signature<V>;
 
     fn verify(&self, namespace: &[u8], msg: &[u8], sig: &Self::Signature) -> bool {
@@ -410,7 +331,7 @@ pub struct Signature<V: Variant> {
     raw: V::Signature,
 }
 
-impl<V: Variant> crate::Signature for Signature<V> {}
+impl<V: Variant> commonware_cryptography::Signature for Signature<V> {}
 
 impl<V: Variant> Write for Signature<V> {
     fn write(&self, buf: &mut impl BufMut) {
@@ -470,7 +391,7 @@ impl<V: Variant> arbitrary::Arbitrary<'_> for Signature<V> {
             .take(len)
             .collect::<Result<Vec<_>, _>>()?;
 
-        Ok(crate::Signer::sign(&private_key, &[], &message))
+        Ok(private_key.sign(&[], &message))
     }
 }
 
@@ -540,7 +461,6 @@ impl_fixed_array!(infallible: Signature<Falcon512>, Signature<Falcon1024>);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Signer as _, Verifier as _};
     use commonware_codec::{DecodeExt, Encode};
     use commonware_formatting::{from_hex, hex};
     use commonware_utils::TestRng;
@@ -555,7 +475,7 @@ mod tests {
     const S2_OFFSET: usize = 41;
 
     /// Known answers of a parameter set. fn-dsa 0.4.0 produced the signatures with hardware
-    /// floating point, and this module must reproduce them on every target.
+    /// floating point, and this crate must reproduce them on every target.
     trait Vectors: Variant {
         /// Degree of the parameter set.
         const DEGREE: usize;
@@ -935,7 +855,7 @@ mod tests {
         ///
         /// Its digest must be the same on every target. Its inputs are fixed bytes, so only a
         /// change of key generation or signing can change it. If it changes, see the warning in
-        /// the module documentation before recording the new one.
+        /// the crate documentation before recording the new one.
         struct Sign<V>(PhantomData<V>);
 
         impl<V: Signers> Conformance for Sign<V> {

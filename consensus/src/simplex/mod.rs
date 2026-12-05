@@ -557,11 +557,11 @@
 //!
 //! ### `scheme::falcon`
 //!
-//! `commonware_cryptography::falcon` signatures are Falcon, a post-quantum scheme that NIST has selected and not yet
+//! `commonware_cryptography_falcon` signatures are Falcon, a post-quantum scheme that NIST has selected and not yet
 //! standardized (as FN-DSA). Falcon-512 has 897 byte public keys and 666 byte signatures, and Falcon-1024 has 1793 and
 //! 1280. Like Secp256r1, it does not benefit from batch verification, and certificates grow linearly with quorum size.
 //! For 34 Falcon-512 signers, a certificate is about 23 KB. Signing is deterministic and computes with integers only,
-//! so every target produces the same signatures (see `commonware_cryptography::falcon`).
+//! so every target produces the same signatures (see `commonware_cryptography_falcon`).
 //!
 //! ### [scheme::bls12381_threshold]
 //!
@@ -977,10 +977,10 @@ mod tests {
         bls12381::primitives::variant::{MinPk, MinSig, Variant},
         certificate::mocks::Fixture,
         ed25519::{PrivateKey, PublicKey},
-        falcon::Falcon512,
         ml_dsa::MlDsa65,
         sha256::{Digest as Sha256Digest, Digest as D},
     };
+    use commonware_cryptography_falcon::Falcon512;
     use commonware_macros::{select, test_group, test_traced};
     use commonware_p2p::{
         Manager as _, Recipients, Sender as _, TrackedPeers, max_message_size,

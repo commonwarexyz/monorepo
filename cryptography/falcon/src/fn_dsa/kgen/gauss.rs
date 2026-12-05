@@ -1,7 +1,7 @@
 #![allow(non_snake_case)]
 #![allow(non_upper_case_globals)]
 
-use crate::falcon::fn_dsa::PRNG;
+use crate::fn_dsa::PRNG;
 
 // ========================================================================
 // Gaussian sampling for (f,g)

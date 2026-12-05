@@ -37,10 +37,10 @@ mod tests {
     use commonware_cryptography::{
         bls12381::primitives::variant::{MinPk, MinSig},
         certificate::{Attestation, mocks::Fixture},
-        falcon::Falcon512,
         ml_dsa::MlDsa65,
         sha256::Digest as Sha256Digest,
     };
+    use commonware_cryptography_falcon::Falcon512;
     use commonware_math::algebra::Random;
     use commonware_parallel::Sequential;
     use commonware_resolver::p2p::{MAX_RESPONSE_OVERHEAD, REQUEST_OVERHEAD};

@@ -6,6 +6,7 @@ no_std_packages=(
   commonware-utils
   commonware-cryptography
   commonware-cryptography-curve25519
+  commonware-cryptography-falcon
   commonware-math
   commonware-storage
   commonware-parallel

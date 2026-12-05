@@ -303,7 +303,7 @@ pub fn comp_decode(d: &[u8], v: &mut [i16]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::falcon::fn_dsa::{PRNG, shake::SHAKE256_PRNG};
+    use crate::fn_dsa::{PRNG, shake::SHAKE256_PRNG};
 
     #[test]
     fn modq() {

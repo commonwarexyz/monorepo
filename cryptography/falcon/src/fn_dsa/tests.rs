@@ -1,4 +1,4 @@
-use crate::falcon::fn_dsa::{
+use crate::fn_dsa::{
     DOMAIN_NONE, DomainContext, HASH_ID_RAW, HASH_ID_SHA3_256,
     kgen::{KeyPairGenerator, KeyPairGeneratorStandard, KeyPairGeneratorWeak},
     shake::{SHA3_256, SHAKE256},

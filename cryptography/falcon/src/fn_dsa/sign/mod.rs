@@ -47,7 +47,7 @@ mod flr;
 mod poly;
 mod sampler;
 
-use crate::falcon::fn_dsa::{
+use crate::fn_dsa::{
     DomainContext, HashIdentifier, PRNG, codec, compute_mu, hash_to_point, mq,
     shake::{SHAKE256, SHAKE256_PRNG},
     sign_key_size, signature_size, vrfy_key_size,
@@ -654,7 +654,7 @@ fn sign_inner<P: PRNG>(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::falcon::fn_dsa::{
+    use crate::fn_dsa::{
         DOMAIN_NONE, HASH_ID_EXTMU, HASH_ID_RAW, hashed_vrfykey_from_signkey,
         hashed_vrfykey_from_vrfykey, shake::SHAKE256_PRNG,
     };

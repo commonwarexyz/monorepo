@@ -37,7 +37,7 @@
 //! FN-DSA standard. This implementation is expected to be adjusted to
 //! the FN-DSA standard when published (before the 1.0 version release).**
 
-use crate::falcon::fn_dsa::{
+use crate::fn_dsa::{
     DomainContext, HashIdentifier, codec, compute_mu, hash_to_point, hashed_vrfykey_from_vrfykey,
     mq, signature_size, vrfy_key_size,
 };
@@ -234,7 +234,7 @@ fn verify_inner(
 mod tests {
 
     use super::*;
-    use crate::falcon::fn_dsa::{DOMAIN_NONE, HASH_ID_EXTMU, HASH_ID_RAW};
+    use crate::fn_dsa::{DOMAIN_NONE, HASH_ID_EXTMU, HASH_ID_RAW};
 
     #[test]
     fn verify_kat_512() {

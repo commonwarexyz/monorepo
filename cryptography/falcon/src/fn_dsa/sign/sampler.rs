@@ -2,7 +2,7 @@
 #![allow(non_upper_case_globals)]
 
 use super::{flr::FLR, poly::*};
-use crate::falcon::fn_dsa::PRNG;
+use crate::fn_dsa::PRNG;
 
 // ========================================================================
 // Gaussian sampling
@@ -419,7 +419,7 @@ impl<T: PRNG> Sampler<T> {
 pub(crate) mod tests {
 
     use super::*;
-    use crate::falcon::fn_dsa::{shake::SHAKE256_PRNG, sign::flr::FLR};
+    use crate::fn_dsa::{shake::SHAKE256_PRNG, sign::flr::FLR};
 
     #[test]
     fn sampler() {

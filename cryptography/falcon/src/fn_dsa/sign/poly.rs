@@ -2488,7 +2488,7 @@ pub(crate) const GM: [FLR; 2048] = [
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::falcon::fn_dsa::{
+    use crate::fn_dsa::{
         PRNG,
         shake::{SHAKE256, SHAKE256_PRNG},
         sign::flr::FLR,
