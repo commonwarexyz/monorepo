@@ -72,6 +72,8 @@ commonware_macros::stability_scope!(ALPHA {
     pub mod sha512;
     pub use crate::sha512::{CoreSha512, Sha512};
 
+    pub mod vinaigrette;
+
     pub mod zk;
 });
 commonware_macros::stability_scope!(BETA {
