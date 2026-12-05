@@ -1118,7 +1118,7 @@ pub(super) async fn read_graft_inputs<F: merkle::Graftable, D: Digest, const N: 
     assert_eq!(
         nodes.len(),
         inputs.len(),
-        "get_nodes returns one node per position"
+        "get_nodes must return one node per position"
     );
     for (input, digest) in inputs.iter_mut().zip(nodes) {
         input.1 = digest;
