@@ -173,6 +173,8 @@ pub struct Config<St: Store = ExowareStore> {
     pub write_buffer: NonZeroUsize,
     /// Replay buffer size for journals and QMDB.
     pub replay_buffer: NonZeroUsize,
+    /// Per-peer, per-channel p2p message rate quota (also bounds channel mailbox capacity).
+    pub p2p_message_rate: Quota,
     /// Optional store for publishing signed executed block records.
     pub store: Option<St>,
 }
@@ -212,6 +214,7 @@ impl Config<ExowareStore> {
             page_cache: CacheRef::new(NZU16!(1024), NZUsize!(32)),
             write_buffer: NZUsize!(4096),
             replay_buffer: NZUsize!(4096),
+            p2p_message_rate: P2P_MESSAGE_RATE,
             store: None,
         }
     }
@@ -241,6 +244,7 @@ impl<St: Store> Config<St> {
             page_cache: self.page_cache,
             write_buffer: self.write_buffer,
             replay_buffer: self.replay_buffer,
+            p2p_message_rate: self.p2p_message_rate,
             store,
         }
     }
@@ -331,11 +335,14 @@ const BACKFILL_CHANNEL: u64 = 3;
 const BROADCAST_CHANNEL: u64 = 4;
 const COLUMN_CHANNEL: u64 = 5;
 
-/// Default maximum number of finalized blocks waiting for executor acknowledgments.
-pub(crate) const DEFAULT_MAX_PENDING_ACKS: usize = 8;
+/// Default per-peer, per-channel message rate quota for authenticated lookup p2p.
+///
+/// Lookup p2p sizes each registered channel's inbound capacity from its peer budget and rate
+/// burst. Keeping the rate bounded keeps large committees within practical RAM.
+const P2P_MESSAGE_RATE: Quota = Quota::per_second(NZU32!(256));
 
-/// Per-channel message rate quota for authenticated lookup p2p.
-const P2P_MESSAGE_RATE: Quota = Quota::per_second(NZU32!(1000));
+/// Default acknowledgement window shared by marshal and the block executor.
+pub(crate) const DEFAULT_MAX_PENDING_ACKS: usize = 8;
 
 /// Wraps an [`Execute`] implementation so [`Executor::init`] seeds the submission pool's
 /// processed height from the resumed executed tip before sessions accept submissions.
@@ -393,6 +400,57 @@ pub fn p2p_upgrader(signer: MlDsaPrivateKey<MlDsa65>) -> P2pUpgrader {
     build_cups(signer, DEFAULT_SYNCHRONY_BOUND, DEFAULT_MAX_HANDSHAKE_AGE)
 }
 
+/// Builds the authenticated lookup p2p configuration for a fixed genesis committee.
+///
+/// The committee never rotates (peer set 0 only), so retaining a single peer set keeps channel
+/// and router mailbox reservations proportional to `n` rather than `4 * n`.
+fn build_p2p_config<St: Store>(config: &NetworkConfig<St>) -> lookup::Config<P2pUpgrader> {
+    let me = config.validator.signer.public_key();
+    let participants =
+        u32::try_from(config.validator.participants.len()).expect("committee size must fit in u32");
+    let max_msg = max_p2p_message_size(
+        participants,
+        config.validator.max_transactions,
+        config.validator.tag_bits,
+    );
+    let peer_names: Vec<ValidatorKey> = config.validator.participants.iter().cloned().collect();
+    let mut p2p_cfg = lookup::Config::local(
+        p2p_upgrader(config.validator.signer.clone()),
+        P2P_NAMESPACE,
+        config.p2p_listen,
+        authenticated::peer_set_limit(&peer_names, &me),
+        max_msg,
+        NZUsize!(128),
+    );
+    p2p_cfg.tracked_peer_sets = NZUsize!(1);
+    p2p_cfg
+}
+
+type LookupChannels<E> = Channels<lookup::Sender<ValidatorKey, E>, lookup::Receiver<ValidatorKey>>;
+
+/// Registers all validator p2p channels with their configured quotas.
+///
+/// Shared by [`start_network`] and channel-capacity tests so any new channel or quota change
+/// is covered automatically.
+fn register_p2p_channels<E, St>(
+    p2p: &mut lookup::Network<E, P2pUpgrader>,
+    config: &Config<St>,
+) -> LookupChannels<E>
+where
+    E: StorageContext + Network + Resolver + Spawner + CryptoRng,
+    St: Store,
+{
+    let rate = config.p2p_message_rate;
+    Channels {
+        pending: p2p.register(VOTE_CHANNEL, rate),
+        recovered: p2p.register(CERTIFICATE_CHANNEL, rate),
+        resolver: p2p.register(RESOLVER_CHANNEL, rate),
+        marshal_resolver: p2p.register(BACKFILL_CHANNEL, rate),
+        marshal_broadcast: p2p.register(BROADCAST_CHANNEL, rate),
+        columns: p2p.register(COLUMN_CHANNEL, rate),
+    }
+}
+
 /// Configuration for starting one validator over real authenticated lookup p2p networking.
 #[derive(Clone)]
 pub struct NetworkConfig<St: Store = ExowareStore> {
@@ -415,32 +473,9 @@ where
     E: StorageContext + Network + Resolver + Spawner + CryptoRng,
     St: Store,
 {
-    let me = config.validator.signer.public_key();
-    let participants =
-        u32::try_from(config.validator.participants.len()).expect("committee size must fit in u32");
-    let max_msg = max_p2p_message_size(
-        participants,
-        config.validator.max_transactions,
-        config.validator.tag_bits,
-    );
-    let peer_names: Vec<ValidatorKey> = config.validator.participants.iter().cloned().collect();
-    let p2p_cfg = lookup::Config::local(
-        p2p_upgrader(config.validator.signer.clone()),
-        P2P_NAMESPACE,
-        config.p2p_listen,
-        authenticated::peer_set_limit(&peer_names, &me),
-        max_msg,
-        NZUsize!(128),
-    );
+    let p2p_cfg = build_p2p_config(&config);
     let (mut p2p, mut oracle) = lookup::Network::new(context.child("p2p"), p2p_cfg);
-    let channels = Channels {
-        pending: p2p.register(VOTE_CHANNEL, P2P_MESSAGE_RATE),
-        recovered: p2p.register(CERTIFICATE_CHANNEL, P2P_MESSAGE_RATE),
-        resolver: p2p.register(RESOLVER_CHANNEL, P2P_MESSAGE_RATE),
-        marshal_resolver: p2p.register(BACKFILL_CHANNEL, P2P_MESSAGE_RATE),
-        marshal_broadcast: p2p.register(BROADCAST_CHANNEL, P2P_MESSAGE_RATE),
-        columns: p2p.register(COLUMN_CHANNEL, P2P_MESSAGE_RATE),
-    };
+    let channels = register_p2p_channels(&mut p2p, &config.validator);
     let peer_set: Map<ValidatorKey, (Address, SessionSuite)> = Map::try_from(
         config
             .peers
@@ -876,4 +911,82 @@ where
         handles,
         executor_handle,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tag;
+    use commonware_math::algebra::Random as _;
+    use commonware_runtime::{IoBuf, Runner as _, Supervisor as _, deterministic};
+    use commonware_utils::test_rng;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn p2p_registered_channel_capacity_at_50_validators_is_bounded() {
+        let mut rng = test_rng();
+        let n = 50usize;
+        let signers: Vec<MlDsaPrivateKey<MlDsa65>> =
+            (0..n).map(|_| MlDsaPrivateKey::random(&mut rng)).collect();
+        let participants: Set<ValidatorKey> = signers
+            .iter()
+            .map(|s| s.public_key())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let peers: Map<ValidatorKey, SocketAddr> = participants
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                (
+                    k.clone(),
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3000 + i as u16),
+                )
+            })
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let val_cfg = Config::default_with(
+            signers[0].clone(),
+            participants,
+            "val0".to_string(),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4000),
+            Binding::None,
+            tag::tag_bits(n as u32, 128, 32, Binding::None).unwrap(),
+            64,
+            NZU64!(100),
+            Vec::new(),
+        );
+        let net_cfg = NetworkConfig {
+            validator: val_cfg,
+            p2p_listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3000),
+            peers,
+        };
+        let p2p_cfg = build_p2p_config(&net_cfg);
+        assert_eq!(p2p_cfg.tracked_peer_sets, NZUsize!(1));
+        let val_cfg = net_cfg.validator;
+
+        deterministic::Runner::seeded(0).start(move |context| async move {
+            let (mut p2p, _oracle) = lookup::Network::new(context.child("p2p"), p2p_cfg);
+            let Channels {
+                pending: (_, r0),
+                recovered: (_, r1),
+                resolver: (_, r2),
+                marshal_resolver: (_, r3),
+                marshal_broadcast: (_, r4),
+                columns: (_, r5),
+            } = register_p2p_channels(&mut p2p, &val_cfg);
+            let total_inbound_slots: usize = [r0, r1, r2, r3, r4, r5]
+                .into_iter()
+                .map(|rx| rx.capacity().get())
+                .sum();
+            assert!(total_inbound_slots > 0);
+            let inbound_bytes = total_inbound_slots * size_of::<(ValidatorKey, IoBuf)>();
+            const MAX_INBOUND_BYTES: usize = 256 * 1024 * 1024;
+            assert!(
+                inbound_bytes < MAX_INBOUND_BYTES,
+                "p2p inbound channel reservation for n={n} ({inbound_bytes} bytes, {total_inbound_slots} slots) exceeds 256 MiB cap"
+            );
+        });
+    }
 }
