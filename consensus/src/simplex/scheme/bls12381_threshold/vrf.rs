@@ -53,7 +53,7 @@ use crate::simplex::scheme::seed_namespace;
 use crate::{
     Epochable, Viewable,
     simplex::{
-        scheme::{Namespace, Native},
+        scheme::Namespace,
         types::{Finalization, Notarization, Subject},
     },
     types::{Epoch, Participant, Round, View},
@@ -756,12 +756,6 @@ impl<P: PublicKey, V: Variant> certificate::Verifier for Scheme<P, V> {
     fn certificate_codec_config(&self) -> <Self::Certificate as Read>::Cfg {}
 
     fn certificate_codec_config_unbounded() -> <Self::Certificate as Read>::Cfg {}
-}
-
-impl<P: PublicKey, V: Variant> Native for Scheme<P, V> {
-    fn subject<'a, D: Digest>(subject: Subject<'a, D>) -> Self::Subject<'a, D> {
-        subject
-    }
 }
 
 impl<P: PublicKey, V: Variant> certificate::Scheme for Scheme<P, V> {

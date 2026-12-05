@@ -180,11 +180,9 @@
 //!
 //! ## Scheme Changes
 //!
-//! Marshal runs on one certificate scheme type and reads the scheme of each epoch from its
-//! provider. A network that changes its scheme between epochs runs marshal on
-//! `simplex::scheme::either`. That scheme holds a certificate of either of two schemes and
-//! encodes it exactly as its own scheme does. Stores and peers of a marshal that ran on one of the
-//! two schemes stay readable:
+//! Marshal uses one certificate scheme type. With `simplex::scheme::either::Scheme<A, B>`, its
+//! provider selects A or B by epoch. The wrapper preserves each scheme's certificate encoding,
+//! so marshal can read certificates stored or served by peers running the original schemes.
 //!
 //! ```text
 //!   epochs         0..5                5..9                9..

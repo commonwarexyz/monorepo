@@ -654,6 +654,7 @@ impl<S: Scheme> Scoped<S> {
     }
 
     /// Wraps the scheme in another one, keeping whether it may sign.
+    #[commonware_macros::stability(ALPHA)]
     pub fn map<T: Scheme>(self, f: impl FnOnce(Arc<S>) -> T) -> Scoped<T> {
         Scoped {
             scheme: Arc::new(f(self.scheme)),

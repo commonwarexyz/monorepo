@@ -58,6 +58,10 @@ hash = "a9fce1350322f848f62aaa67572eb6d510d88ebfa272b6b13371084aae1c3e51"
 n_cases = 65536
 hash = "16b2dec188a1bd12146d62909bffdbb560f5a54e81de57aec8ec4aef2e8a5e88"
 
+["commonware_consensus::simplex::scheme::either::tests::conformance::CodecConformance<Certificate>"]
+n_cases = 65536
+hash = "c4161ce0c80aac71815200d7e72ff5a3d02829341147f819fc2a89ebc58bf064"
+
 ["commonware_consensus::simplex::types::tests::conformance::CodecConformance<Activity<Scheme,Sha256Digest>>"]
 n_cases = 65536
 hash = "e65856d6552c849b4a0aca45f794e17968cf18cda7f93e7d1ecab3dbd3958b51"

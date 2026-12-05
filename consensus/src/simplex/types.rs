@@ -1318,8 +1318,10 @@ impl<S: Scheme> Read for Nullification<S> {
     type Cfg = <S::Certificate as Read>::Cfg;
 
     fn read_cfg(reader: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, Error> {
+        // The round names the epoch. A scheme may need it to decode the certificate.
         let round = Round::read(reader)?;
-        let certificate = S::Certificate::read_cfg(reader, cfg)?;
+        let cfg = S::certificate_codec_config_scoped(cfg, &round.epoch());
+        let certificate = S::Certificate::read_cfg(reader, &cfg)?;
 
         Ok(Self { round, certificate })
     }
