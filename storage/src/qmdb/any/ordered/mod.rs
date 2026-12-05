@@ -1972,7 +1972,10 @@ mod test {
             Ok(item)
         }
 
-        async fn read_many(&self, positions: &[u64]) -> Result<Vec<Self::Item>, JournalError> {
+        async fn read_many(
+            &self,
+            positions: &[impl core::borrow::Borrow<u64> + Sync],
+        ) -> Result<Vec<Self::Item>, JournalError> {
             self.inner.read_many(positions).await
         }
 
@@ -1980,7 +1983,10 @@ mod test {
             self.inner.try_read_sync(position)
         }
 
-        fn try_read_many_sync(&self, positions: &[u64]) -> Vec<Option<Self::Item>> {
+        fn try_read_many_sync(
+            &self,
+            positions: &[impl core::borrow::Borrow<u64> + Sync],
+        ) -> Vec<Option<Self::Item>> {
             self.inner.try_read_many_sync(positions)
         }
 

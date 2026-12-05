@@ -497,11 +497,10 @@ where
     }
 
     let strategy = cfg.merkle.strategy.clone();
-    let metadata_partition = cfg.grafted_metadata_partition.clone();
 
     // Load bitmap metadata (pruned_chunks + pinned nodes for the grafted tree).
     let (mut metadata, mut pruned_chunks, mut pinned_nodes) =
-        db::init_metadata(context.child("metadata"), &metadata_partition).await?;
+        db::init_metadata(context.child("metadata"), &cfg.grafted_metadata_partition).await?;
 
     // An interrupted destroy can leave pruning metadata from the old database beside a log reset
     // to position zero. Normal pruning never produces that combination.

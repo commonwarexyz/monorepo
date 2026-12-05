@@ -7,7 +7,7 @@ use crate::{
     merkle::{Family, Location, Proof},
     qmdb::{
         Error,
-        any::batch::lookup_sorted,
+        any::batch::{PendingRead, lookup_sorted},
         chain::{self, Bounds, Commitment, Compatible},
         immutable::operation::Operation,
         operation::{Key, assert_key_size},
@@ -244,16 +244,18 @@ where
             return Ok(Vec::new());
         }
         let floor = self.floor(&*db);
+        if self.mutations.is_empty() && self.parent.is_none() {
+            return db.get_many_from(keys, floor).await;
+        }
 
-        let mut results: Vec<Option<V::Value>> = Vec::with_capacity(keys.len());
-        let mut db_indices = Vec::new();
-        let mut db_keys = Vec::new();
+        let mut results: Vec<Option<V::Value>> = vec![None; keys.len()];
+        let mut unresolved = Vec::new();
 
-        for (i, key) in keys.iter().enumerate() {
+        for (slot, key) in keys.iter().enumerate() {
             let key = key.borrow();
             // Check local mutations.
             if let Some(value) = self.mutations.get(key) {
-                results.push(Some(value.clone()));
+                results[slot] = Some(value.clone());
                 continue;
             }
 
@@ -263,20 +265,18 @@ where
                     .read_diffs(db.bounds().end)
                     .find_map(|diff| lookup_active(diff, key, floor))
             {
-                results.push(Some(parent.value_at(loc).clone()));
+                results[slot] = Some(parent.value_at(loc).clone());
                 continue;
             }
 
             // Need DB fallthrough.
-            db_indices.push(i);
-            db_keys.push(key);
-            results.push(None);
+            unresolved.push(PendingRead { slot, key });
         }
 
-        if !db_keys.is_empty() {
-            let db_results = db.get_many_from(&db_keys, floor).await?;
-            for (slot, value) in zip_eq(db_indices, db_results) {
-                results[slot] = value;
+        if !unresolved.is_empty() {
+            let db_results = db.get_many_from(&unresolved, floor).await?;
+            for (pending, value) in zip_eq(unresolved, db_results) {
+                results[pending.slot] = value;
             }
         }
 
@@ -525,7 +525,7 @@ where
 
     /// Iterate over ancestor batches (parent first, then grandparent, etc.).
     pub(super) fn ancestors(&self) -> impl Iterator<Item = Arc<Self>> + use<F, D, K, V, S> {
-        chain::ancestors(self.parent.clone(), |batch| batch.parent.as_ref())
+        chain::ancestors(self.parent.as_ref(), |batch| batch.parent.as_ref())
     }
 
     /// The [`Commitment`] this batch commits to.
@@ -588,30 +588,27 @@ where
         }
         let floor = self.bounds.inactivity_floor;
 
-        let mut results: Vec<Option<V::Value>> = Vec::with_capacity(keys.len());
-        let mut db_indices = Vec::new();
-        let mut db_keys = Vec::new();
+        let mut results: Vec<Option<V::Value>> = vec![None; keys.len()];
+        let mut unresolved = Vec::new();
 
-        for (i, key) in keys.iter().enumerate() {
+        for (slot, key) in keys.iter().enumerate() {
             let key = key.borrow();
             if let Some(loc) = self
                 .read_diffs(db.bounds().end)
                 .find_map(|diff| lookup_active(diff, key, floor))
             {
-                results.push(Some(self.value_at(loc).clone()));
+                results[slot] = Some(self.value_at(loc).clone());
                 continue;
             }
 
             // Need DB fallthrough.
-            db_indices.push(i);
-            db_keys.push(key);
-            results.push(None);
+            unresolved.push(PendingRead { slot, key });
         }
 
-        if !db_keys.is_empty() {
-            let db_results = db.get_many_from(&db_keys, floor).await?;
-            for (slot, value) in zip_eq(db_indices, db_results) {
-                results[slot] = value;
+        if !unresolved.is_empty() {
+            let db_results = db.get_many_from(&unresolved, floor).await?;
+            for (pending, value) in zip_eq(unresolved, db_results) {
+                results[pending.slot] = value;
             }
         }
 

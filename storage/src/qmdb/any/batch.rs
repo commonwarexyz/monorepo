@@ -150,7 +150,20 @@ impl<V> Slot<V> {
 }
 
 /// Unresolved read slot paired with its original key.
-type PendingRead<'a, K> = (usize, &'a K);
+///
+/// Implements [`Borrow<K>`] so a slice of pending reads can be passed to database batch-read
+/// methods as their keys.
+pub(crate) struct PendingRead<'a, K> {
+    pub(crate) slot: usize,
+    pub(crate) key: &'a K,
+}
+
+impl<K> Borrow<K> for PendingRead<'_, K> {
+    #[inline]
+    fn borrow(&self) -> &K {
+        self.key
+    }
+}
 
 /// Values resolved from in-memory batches plus the slots that still need database reads.
 type UncommittedReadResolution<'a, K, V> = (Vec<Option<V>>, Vec<PendingRead<'a, K>>);
@@ -776,11 +789,11 @@ fn resolve_pending_from_diffs<'a, K, F: Family, V, S: Strategy>(
     let resolve = |chunk: &[PendingRead<'a, K>]| -> Vec<(usize, &'a DiffEntry<F>)> {
         chunk
             .iter()
-            .filter_map(|(slot, key)| {
+            .filter_map(|pending| {
                 diffs
                     .iter()
-                    .find_map(|diff| lookup_sorted(diff, key))
-                    .map(|entry| (*slot, entry))
+                    .find_map(|diff| lookup_sorted(diff, pending.key))
+                    .map(|entry| (pending.slot, entry))
             })
             .collect()
     };
@@ -823,7 +836,7 @@ where
         if let Some(value) = local(key) {
             results[i] = value;
         } else {
-            pending.push((i, key));
+            pending.push(PendingRead { slot: i, key });
         }
     }
 
@@ -842,8 +855,8 @@ where
         value_at,
     );
 
-    let unresolved = pending.into_iter().filter(|(i, _)| !resolved[*i]).collect();
-    (results, unresolved)
+    pending.retain(|pending| !resolved[pending.slot]);
+    (results, pending)
 }
 
 /// k-way sorted merge over diff slices in priority order. On equal keys, the lowest-indexed
@@ -1011,8 +1024,7 @@ where
         // position order.
         let (committed, in_memory) =
             locations.split_at(locations.partition_point(|loc| *loc < self.db_state.size));
-        let positions: Vec<u64> = committed.iter().map(|loc| **loc).collect();
-        let mut ops = reader.read_many(&positions).await?;
+        let mut ops = reader.read_many(committed).await?;
 
         // The remaining locations lie in reachable ancestors and resolve in memory. Appending their
         // operations keeps the result in input order.
@@ -1111,8 +1123,7 @@ where
 
         // Read the committed candidates in one batch.
         let split = candidates.partition_point(|loc| *loc < self.db_state.size);
-        let positions: Vec<u64> = candidates[..split].iter().map(|loc| **loc).collect();
-        let committed = log.read_many_sharded(&positions).await?;
+        let committed = log.read_many_sharded(&candidates[..split]).await?;
         Ok(Round {
             candidates,
             committed,
@@ -2125,19 +2136,26 @@ where
         Option<U::Value>,
         Merkleizer<F, H, U, S>,
     ) {
-        let ancestors: Vec<_> =
-            chain::parent_and_ancestors(self.base.parent(), |parent| parent.ancestors()).collect();
-        let db_state = chain::effective_boundary(
-            self.base.db(),
-            ancestors.last().map(|oldest| oldest.bounds.base),
-        );
+        let base_state = self.base.base_state();
+        let db = self.base.db();
+        let base_inactivity_floor_loc = self.base.inactivity_floor();
+        let base_active_keys = self.base.active_keys();
+        let ancestors: Vec<_> = match self.base {
+            Base::Db { .. } => Vec::new(),
+            Base::Child(parent) => {
+                let rest = parent.ancestors();
+                iter::once(parent).chain(rest).collect()
+            }
+        };
+        let db_state =
+            chain::effective_boundary(db, ancestors.last().map(|oldest| oldest.bounds.base));
         let m = Merkleizer {
             journal_batch: self.journal_batch,
             ancestors,
-            base_state: self.base.base_state(),
+            base_state,
             db_state,
-            base_inactivity_floor_loc: self.base.inactivity_floor(),
-            base_active_keys: self.base.active_keys(),
+            base_inactivity_floor_loc,
+            base_active_keys,
         };
         (self.mutations, self.metadata, m)
     }
@@ -2243,10 +2261,9 @@ where
             return Ok(());
         }
 
-        let db_keys: Vec<_> = unresolved.iter().map(|(_, key)| *key).collect();
-        let db_results = db.get_many_map(&db_keys, map).await?;
-        for ((slot, _), result) in unresolved.into_iter().zip(db_results) {
-            results[slot] = result.map(|value| apply(slot, value));
+        let db_results = db.get_many_map(&unresolved, map).await?;
+        for (pending, result) in unresolved.into_iter().zip(db_results) {
+            results[pending.slot] = result.map(|value| apply(pending.slot, value));
         }
         Ok(())
     }
@@ -2389,8 +2406,8 @@ where
             db,
             &mut results,
             |data, loc| {
-                let payload = data.cached();
-                (data.into_value(), loc, payload)
+                let (value, payload) = data.into_value_and_cached();
+                (value, loc, payload)
             },
             |slot, (value, loc, payload)| {
                 resolutions[slot] = Some((StagedLoc::Committed(loc), payload));
@@ -3113,7 +3130,7 @@ where
             return Ok(None);
         }
         if let Some(next) = self.find_cyclic_neighbor::<true>(key, db.bounds().end) {
-            return Ok((next > *key).then_some(next));
+            return Ok((next > key).then(|| next.clone()));
         }
         db.get_next_key(key).await
     }
@@ -3142,13 +3159,13 @@ where
             return Ok(None);
         }
         if let Some(prev) = self.find_cyclic_neighbor::<false>(key, db.bounds().end) {
-            return Ok((prev < *key).then_some(prev));
+            return Ok((prev < key).then(|| prev.clone()));
         }
         db.get_prev_key(key).await
     }
 
     /// Find a cyclic neighbor in the diffs `read_diffs` yields, if one owns the query's span.
-    fn find_cyclic_neighbor<const NEXT: bool>(&self, key: &K, db_size: Location<F>) -> Option<K> {
+    fn find_cyclic_neighbor<const NEXT: bool>(&self, key: &K, db_size: Location<F>) -> Option<&K> {
         // Diffs and their operation chunks are both visited newest first, so one cursor over the
         // chunks serves every diff.
         let mut chunks = self.chunks();
@@ -3185,13 +3202,7 @@ where
             } else {
                 (Excluded(&data.key), Included(&data.next_key))
             };
-            contains_cyclic(bounds, key).then(|| {
-                if NEXT {
-                    data.next_key.clone()
-                } else {
-                    data.key.clone()
-                }
-            })
+            contains_cyclic(bounds, key).then_some(if NEXT { &data.next_key } else { &data.key })
         };
 
         // Membership changes emit affected predecessors and created keys, so the newest
@@ -3275,7 +3286,7 @@ impl<F: Family, D: Digest, U: update::Update, S: Strategy> MerkleizedBatch<F, D,
     /// Iterate over reachable ancestor batches (parent first, then grandparent, etc.). Stops at
     /// the first dropped ancestor.
     pub(crate) fn ancestors(&self) -> impl Iterator<Item = Arc<Self>> + use<F, D, U, S> {
-        chain::ancestors(self.parent.clone(), |batch| batch.parent.as_ref())
+        chain::ancestors(self.parent.as_ref(), |batch| batch.parent.as_ref())
     }
 
     /// The [`Commitment`] this batch commits to.
@@ -3440,10 +3451,9 @@ where
         );
 
         if !unresolved.is_empty() {
-            let db_keys: Vec<_> = unresolved.iter().map(|(_, key)| *key).collect();
-            let db_results = db.get_many(&db_keys).await?;
-            for ((slot, _), value) in unresolved.into_iter().zip(db_results) {
-                results[slot] = value;
+            let db_results = db.get_many(&unresolved).await?;
+            for (pending, value) in unresolved.into_iter().zip(db_results) {
+                results[pending.slot] = value;
             }
         }
 
@@ -9183,7 +9193,10 @@ pub(crate) mod tests {
             let pending: Vec<PendingRead<'_, u64>> = keys[..len]
                 .iter()
                 .enumerate()
-                .map(|(i, key)| (2 * i + 1, key))
+                .map(|(i, key)| PendingRead {
+                    slot: 2 * i + 1,
+                    key,
+                })
                 .collect();
             let mut resolved = vec![false; 2 * len + 1];
             let mut results = vec![Some(u64::MAX); 2 * len + 1];
@@ -9201,20 +9214,21 @@ pub(crate) mod tests {
             );
 
             let mut expected_hits = Vec::new();
-            for (slot, key) in &pending {
-                let value = expected(**key);
+            for pending in &pending {
+                let slot = pending.slot;
+                let value = expected(*pending.key);
                 assert_eq!(
-                    resolved[*slot],
+                    resolved[slot],
                     value.is_some(),
                     "slot {slot} of {len} reads must resolve exactly when a diff holds its key"
                 );
                 assert_eq!(
-                    results[*slot],
+                    results[slot],
                     value.unwrap_or(Some(u64::MAX)),
                     "slot {slot} of {len} reads must hold the nearest update's value or be untouched"
                 );
                 if let Some(Some(value)) = value {
-                    expected_hits.push((*slot, value, Some(value + 1)));
+                    expected_hits.push((slot, value, Some(value + 1)));
                 }
             }
             for slot in (0..=2 * len).step_by(2) {
