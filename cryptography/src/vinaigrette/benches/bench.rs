@@ -1,3 +1,4 @@
+use commonware_allocator::mimalloc;
 use commonware_cryptography::{
     BatchEntry, BatchVerifier as _, Verifier as _,
     vinaigrette::{
@@ -186,6 +187,9 @@ fn benches(c: &mut Criterion) {
     bench_uov_multisig_verify::<uov_ip::PrivateKey>(c, "uov_ip", 34);
     bench_uov_multisig_verify::<uov_iii::PrivateKey>(c, "uov_iii", 34);
 }
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc::new(mimalloc::Config::DEFAULT);
 
 criterion_group!(vinaigrette_benches, benches);
 criterion_main!(vinaigrette_benches);
