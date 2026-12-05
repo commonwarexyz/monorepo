@@ -116,6 +116,17 @@ impl<P> Suite<P> {
 }
 
 impl<P: PublicKey> Suite<P> {
+    /// Returns the key the peer whose name encodes to `name` must hold: the key the name encodes
+    /// under a keyed suite, and the key the suite carries under a labeled one.
+    ///
+    /// Fails under a keyed suite if `name` is not the encoding of a key.
+    pub fn key(&self, name: &[u8]) -> Result<P, CodecError> {
+        match self {
+            Self::Keyed { .. } => named(name),
+            Self::Labeled { key, .. } => Ok(key.clone()),
+        }
+    }
+
     /// Returns the key the peer named `name` must hold and the version to run with it. `keyed`
     /// says whether the local peer is named by its key.
     fn resolve(
@@ -124,12 +135,7 @@ impl<P: PublicKey> Suite<P> {
         keyed: bool,
         configured: Version,
     ) -> Result<(P, Version), CodecError> {
-        let version = self.version(keyed, configured);
-        let key = match self {
-            Self::Keyed { .. } => named(name)?,
-            Self::Labeled { key, .. } => key,
-        };
-        Ok((key, version))
+        Ok((self.key(name)?, self.version(keyed, configured)))
     }
 }
 

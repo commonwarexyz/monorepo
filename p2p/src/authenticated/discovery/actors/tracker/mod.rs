@@ -1,6 +1,6 @@
 //! Tracker
 
-use crate::authenticated::discovery::{config::Bootstrapper, types::Info};
+use crate::authenticated::discovery::{config::Bootstrapper, types::Myself};
 use commonware_cryptography::PublicKey;
 use std::{num::NonZeroUsize, time::Duration};
 
@@ -21,8 +21,8 @@ pub use metadata::Metadata;
 pub use reservation::Reservation;
 
 #[derive(Clone, Debug)]
-pub struct Config<C: PublicKey> {
-    pub myself: Info<C>,
+pub struct Config<C: PublicKey, S, G> {
+    pub myself: Myself<C, S, G>,
     pub bootstrappers: Vec<Bootstrapper<C>>,
     pub allow_private_ips: bool,
     pub allow_dns: bool,

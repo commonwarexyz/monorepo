@@ -166,17 +166,24 @@ where
     pub block_duration: Duration,
 }
 
+impl<U: super::Upgrader> Config<U> {
+    /// Returns an upper bound on the encoded size of a peer discovery message under this
+    /// configuration's [`Config::max_peers_per_set`] and [`Config::peer_gossip_max_count`], with
+    /// signatures of the handshake.
+    pub(crate) fn max_gossip_size(&self) -> usize {
+        let max_peers_per_set: u64 = Widen::widen(self.max_peers_per_set.get());
+        types::max_gossip_size::<U::Name>(
+            max_peers_per_set,
+            self.peer_gossip_max_count,
+            self.handshake.max_signature_size(),
+        )
+    }
+}
+
 impl<U: Upgrader> Config<U>
 where
     U::Name: PublicKey,
 {
-    /// Returns an upper bound on the encoded size of a peer discovery message under this
-    /// configuration's [`Config::max_peers_per_set`] and [`Config::peer_gossip_max_count`].
-    pub(crate) fn max_gossip_size(&self) -> usize {
-        let max_peers_per_set: u64 = Widen::widen(self.max_peers_per_set.get());
-        types::max_gossip_size::<U::Name>(max_peers_per_set, self.peer_gossip_max_count)
-    }
-
     /// Generates a configuration with reasonable defaults for usage in production.
     #[allow(clippy::too_many_arguments)]
     pub fn recommended(
