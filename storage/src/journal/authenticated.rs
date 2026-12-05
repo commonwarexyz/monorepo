@@ -49,10 +49,7 @@ use crate::{
         hasher::Standard as StandardHasher, mem::Mem,
     },
 };
-use alloc::{
-    sync::{Arc, Weak},
-    vec::Vec,
-};
+use alloc::{sync::Arc, vec::Vec};
 use commonware_codec::{Encode, EncodeShared};
 use commonware_cryptography::{Digest, Hasher};
 use commonware_macros::boxed;
@@ -119,24 +116,6 @@ impl<F: Family, H: Hasher, Item: Encode + Send + Sync, S: Strategy>
         self
     }
 
-    /// Collect the items of `parent` and the ancestors still reachable through its parent chain,
-    /// in root-to-tip order. Skips ancestors without items.
-    fn collect_ancestor_items(parent: &MerkleizedParent<F, H, Item, S>) -> Vec<Arc<Vec<Item>>> {
-        let mut items = Vec::new();
-        if !parent.items.is_empty() {
-            items.push(Arc::clone(&parent.items));
-        }
-        let mut current = parent.parent.as_ref().and_then(Weak::upgrade);
-        while let Some(batch) = current {
-            if !batch.items.is_empty() {
-                items.push(Arc::clone(&batch.items));
-            }
-            current = batch.parent.as_ref().and_then(Weak::upgrade);
-        }
-        items.reverse();
-        items
-    }
-
     /// Merkleize the batch.
     /// `base` provides committed node data as fallback during hash computation.
     pub fn merkleize(self, base: &Mem<F, H::Digest>) -> MerkleizedBatchArc<F, H, Item, S> {
@@ -147,16 +126,26 @@ impl<F: Family, H: Hasher, Item: Encode + Send + Sync, S: Strategy>
             parent,
         } = self;
 
-        let ancestor_items = parent
-            .as_ref()
-            .map_or_else(Vec::new, Self::collect_ancestor_items);
         let items = Arc::new(items);
         let merkle = inner.merkleize(base, &hasher);
+
+        // The inner batch retains its parent's record and the records the parent retains that
+        // `base` had not applied. A batch has a record exactly when it has items, so keeping the
+        // items of the same ancestors pairs the two lists one for one.
+        let ancestor_items = parent.map_or_else(Vec::new, |parent| {
+            let own = (!parent.items.is_empty()).then(|| Arc::clone(&parent.items));
+            let inherited = merkle.ancestor_count() - usize::from(own.is_some());
+            let first = parent.ancestor_items.len() - inherited;
+            parent.ancestor_items[first..]
+                .iter()
+                .cloned()
+                .chain(own)
+                .collect()
+        });
         Arc::new(MerkleizedBatch {
             inner: merkle,
             bagging: hasher.root_bagging(),
             items,
-            parent: parent.as_ref().map(Arc::downgrade),
             ancestor_items,
         })
     }
@@ -187,9 +176,7 @@ pub struct MerkleizedBatch<F: Family, D: Digest, Item: Send + Sync, S: Strategy>
     bagging: Bagging,
     /// The items to append from this batch.
     items: Arc<Vec<Item>>,
-    /// This batch's parent, or None if the parent is the journal itself.
-    parent: Option<Weak<Self>>,
-    /// Ancestor item batches collected at merkleize time (root-to-tip order).
+    /// The items of each ancestor whose record `inner` retains, in root-to-tip order.
     pub(crate) ancestor_items: Vec<Arc<Vec<Item>>>,
 }
 
@@ -238,8 +225,7 @@ impl<F: Family, D: Digest, Item: Send + Sync, S: Strategy> MerkleizedBatch<F, D,
 
     /// Create a new speculative batch of operations with this batch as its parent.
     ///
-    /// The child must be merkleized before unapplied ancestor batches are dropped. Applying a
-    /// sibling fork to the base invalidates it.
+    /// Applying a sibling fork to the base invalidates it.
     pub fn new_batch<H: Hasher<Digest = D>>(self: &Arc<Self>) -> UnmerkleizedBatch<F, H, Item, S>
     where
         Item: Encode,
@@ -388,7 +374,6 @@ where
             inner: self.merkle.to_batch(),
             bagging: self.hasher.root_bagging(),
             items: Arc::new(Vec::new()),
-            parent: None,
             ancestor_items: Vec::new(),
         })
     }
@@ -703,27 +688,13 @@ where
         // Validate before appending any item, so a rejected batch writes nothing.
         let start = self.merkle.mem().validate_batch(&batch.inner)?;
 
-        // Items are collected from the ancestors still reachable through the journal batch
-        // chain, while the inner batch retains the record of every ancestor that was unapplied
-        // when it was merkleized. The lists can therefore differ in length, but both end at this
-        // batch's parent, so the ancestors still to replay are the newest `remaining` entries of
-        // each. Reject the batch before appending anything if their items are gone.
-        let remaining = batch.inner.ancestor_count() - start;
-        let first = batch.ancestor_items.len().checked_sub(remaining).ok_or(
-            merkle::Error::AncestorDropped {
-                expected: batch.inner.size(),
-                actual: self.merkle.size(),
-            },
-        )?;
-
-        // Append the remaining ancestor items in root-to-tip order, then this batch's items, in
-        // one append_many call so the journal's write lock is taken once.
-        let mut batches: Vec<&[C::Item]> = Vec::with_capacity(remaining + 1);
-        batches.extend(
-            batch.ancestor_items[first..]
-                .iter()
-                .map(|items| items.as_slice()),
-        );
+        // The batch holds the items of each ancestor whose record the inner batch retains, in
+        // the same order, so the ancestors still to replay are the entries from `start` on.
+        // Append them in root-to-tip order, then this batch's items, in one append_many call so
+        // the journal's write lock is taken once.
+        let remaining = &batch.ancestor_items[start..];
+        let mut batches: Vec<&[C::Item]> = Vec::with_capacity(remaining.len() + 1);
+        batches.extend(remaining.iter().map(|items| items.as_slice()));
         if !batch.items.is_empty() {
             batches.push(&batch.items);
         }
@@ -4612,9 +4583,9 @@ mod tests {
         executor.start(test_apply_batch_empty_child_after_parent_inner::<mmb::Family>);
     }
 
-    /// A descendant must be rejected with `AncestorDropped` when an ancestor's journal batch was
-    /// dropped before the descendant was merkleized, even though its Merkle batch was retained.
-    async fn test_apply_batch_rejects_dropped_journal_ancestor_inner<F: Family + PartialEq>(
+    /// A descendant replays the items of an ancestor whose journal batch was dropped before the
+    /// descendant was merkleized.
+    async fn test_apply_batch_replays_dropped_ancestor_inner<F: Family + PartialEq>(
         context: Context,
     ) {
         let mut journal =
@@ -4627,11 +4598,10 @@ mod tests {
             .merkleize(journal.merkle.mem());
         journal = journal.apply_batch(&seed).await.unwrap();
         journal = journal.sync().await.unwrap();
-        let root = journal_root(&journal);
-        let size = journal.size();
+        let size = *journal.size();
 
-        // In the chain A -> B -> C, A's Merkle batch outlives its journal batch, so C retains
-        // A's Merkle data but not A's items.
+        // In the chain A -> B -> C, A is dropped before C is merkleized. C takes A's items from
+        // B, which holds them beside A's Merkle record.
         let a = journal
             .new_batch()
             .add(create_operation::<F>(10))
@@ -4640,43 +4610,47 @@ mod tests {
             .new_batch::<Sha256>()
             .add(create_operation::<F>(20))
             .merkleize(journal.merkle.mem());
-        let a_merkle = Arc::clone(&a.inner);
         drop(a);
         let c = b
             .new_batch::<Sha256>()
             .add(create_operation::<F>(30))
-            .add(commit_op)
+            .add(commit_op.clone())
             .merkleize(journal.merkle.mem());
+        drop(b);
+        assert_eq!(c.ancestor_items.len(), 2);
+        assert_eq!(c.inner.ancestor_count(), 2);
 
-        // The Merkle structure is at C's fork point, but the journal lacks A's items and must
-        // reject C before appending anything.
-        let result = journal.apply_batch(&c).await;
-        assert!(
-            matches!(
-                result,
-                Err(super::Error::Merkle(merkle::Error::AncestorDropped { .. }))
-            ),
-            "applying C must fail with AncestorDropped, got {result:?}"
-        );
-        drop(a_merkle);
+        journal = journal.apply_batch(&c).await.unwrap();
+        assert_eq!(*journal.size(), size + 4);
 
-        // Reopening recovers the state from before the rejected batch.
-        let journal = create_empty_journal::<F>(context.child("reopen"), "dropped-items").await;
-        assert_eq!(journal_root(&journal), root);
-        assert_eq!(journal.size(), size);
+        // A journal that appends the same items one at a time reaches the same root.
+        let mut reference =
+            create_journal_with_ops::<F>(context.child("ref"), "dropped-items-ref", 4).await;
+        for op in [
+            create_operation::<F>(5),
+            commit_op.clone(),
+            create_operation::<F>(10),
+            create_operation::<F>(20),
+            create_operation::<F>(30),
+            commit_op,
+        ] {
+            (reference, _) = reference.append(&op).await.unwrap();
+        }
+        assert_eq!(journal_root(&journal), journal_root(&reference));
         journal.destroy().await.unwrap();
+        reference.destroy().await.unwrap();
     }
 
     #[test_traced("INFO")]
-    fn test_apply_batch_rejects_dropped_journal_ancestor_mmr() {
+    fn test_apply_batch_replays_dropped_ancestor_mmr() {
         let executor = deterministic::Runner::default();
-        executor.start(test_apply_batch_rejects_dropped_journal_ancestor_inner::<mmr::Family>);
+        executor.start(test_apply_batch_replays_dropped_ancestor_inner::<mmr::Family>);
     }
 
     #[test_traced("INFO")]
-    fn test_apply_batch_rejects_dropped_journal_ancestor_mmb() {
+    fn test_apply_batch_replays_dropped_ancestor_mmb() {
         let executor = deterministic::Runner::default();
-        executor.start(test_apply_batch_rejects_dropped_journal_ancestor_inner::<mmb::Family>);
+        executor.start(test_apply_batch_replays_dropped_ancestor_inner::<mmb::Family>);
     }
 
     #[test_traced("INFO")]
@@ -4950,12 +4924,11 @@ mod tests {
         executor.start(test_apply_batch_skips_only_committed_ancestor_items_inner::<mmb::Family>);
     }
 
-    /// A descendant whose uncommitted ancestor was dropped must fail before
-    /// appending any of its retained journal items.
-    async fn test_apply_batch_detects_dropped_uncommitted_ancestor_inner<F: Family + PartialEq>(
+    /// A descendant whose uncommitted ancestors were dropped still appends their items.
+    async fn test_apply_batch_after_uncommitted_ancestors_dropped_inner<F: Family + PartialEq>(
         context: Context,
     ) {
-        let journal =
+        let mut journal =
             create_empty_journal::<F>(context.child("storage"), "dropped-uncommitted").await;
 
         let a_batch = journal.new_batch().add(create_operation::<F>(1));
@@ -4968,23 +4941,23 @@ mod tests {
         let c = c_batch.merkleize(journal.merkle.mem());
         drop(b);
 
-        assert_eq!(c.ancestor_items.len(), 1);
+        assert_eq!(c.ancestor_items.len(), 2);
 
-        let result = journal.apply_batch(&c).await;
-        assert!(
-            matches!(
-                result,
-                Err(super::Error::Merkle(merkle::Error::AncestorDropped { expected, .. }))
-                    if expected == c.inner.size()
-            ),
-            "expected AncestorDropped, got {result:?}"
-        );
+        journal = journal.apply_batch(&c).await.unwrap();
+        assert_eq!(*journal.size(), 3);
+
+        let mut reference =
+            create_empty_journal::<F>(context.child("ref"), "dropped-uncommitted-ref").await;
+        for i in 1..=3u8 {
+            (reference, _) = reference.append(&create_operation::<F>(i)).await.unwrap();
+        }
+        assert_eq!(journal_root(&journal), journal_root(&reference));
     }
 
     #[test_traced("INFO")]
-    fn test_apply_batch_detects_dropped_uncommitted_ancestor_mmb() {
+    fn test_apply_batch_after_uncommitted_ancestors_dropped_mmb() {
         let executor = deterministic::Runner::default();
-        executor.start(test_apply_batch_detects_dropped_uncommitted_ancestor_inner::<mmb::Family>);
+        executor.start(test_apply_batch_after_uncommitted_ancestors_dropped_inner::<mmb::Family>);
     }
 
     /// A dropped committed prefix must not shift the remaining uncommitted

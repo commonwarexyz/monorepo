@@ -674,9 +674,9 @@ mod tests {
                         held.push(batch.merkleize(&db).await.unwrap());
                     }
 
-                    // Apply the oldest batch and keep only a detached clone. The clone holds its
-                    // journal chunk, which the next batch's journal batch collects, while the
-                    // next batch records only the unapplied ancestors.
+                    // Apply the oldest batch and keep only a detached clone. The next batch
+                    // records only the unapplied ancestors, and its journal batch holds only
+                    // their chunks.
                     let detached = if detach_oldest {
                         let oldest = held.remove(usize::from(view));
                         db = db.apply_batch(Arc::clone(&oldest)).await.unwrap();
@@ -687,12 +687,10 @@ mod tests {
                     let batch = held.last().unwrap().new_batch::<Sha256>();
                     expected.push((batch.size(), None));
                     let leaf = batch.merkleize(&db).await.unwrap();
-                    if detach_oldest {
-                        assert!(
-                            leaf.journal_batch.ancestor_items.len() > leaf.bounds.ancestors.len(),
-                            "the journal batch must hold the detached ancestor's chunk"
-                        );
-                    }
+                    assert_eq!(
+                        leaf.journal_batch.ancestor_items.len(),
+                        leaf.bounds.ancestors.len()
+                    );
                     let (locations, values): (Vec<_>, Vec<_>) = expected.into_iter().unzip();
 
                     // Reads stay exact with every handle held, after the held handles are

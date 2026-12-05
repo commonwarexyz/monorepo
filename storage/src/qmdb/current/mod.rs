@@ -5142,7 +5142,7 @@ pub mod tests {
             }
             let c_m = c.merkleize(&db).await.unwrap();
 
-            // Drop A and B without committing. Their Weak refs in C are now dead.
+            // Drop A and B without committing.
             drop(a_m);
             drop(b_m);
 
@@ -5156,6 +5156,77 @@ pub mod tests {
                     Some(val(i)),
                     "key({i}) missing after apply_batch with dropped ancestors"
                 );
+            }
+
+            db.destroy().await.unwrap();
+        });
+    }
+
+    /// A child merkleizes after the handles of its unapplied ancestors are dropped, to the root
+    /// it reaches while they are held, and applying it applies the whole chain.
+    #[test_traced("WARN")]
+    fn test_current_merkleize_after_ancestor_dropped() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let ctx = context.child("db");
+            let db: UnorderedVariableDb = UnorderedVariableDb::init(
+                ctx.child("storage"),
+                variable_config::<OneCap>("mdrop"),
+                None,
+            )
+            .await
+            .unwrap();
+
+            // Chain: DB <- A <- B <- C, each overwriting a key of its parent.
+            let a = db
+                .new_batch()
+                .write(key(0), Some(val(0)))
+                .write(key(1), Some(val(1)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            let b = a
+                .new_batch::<Sha256>()
+                .write(key(1), Some(val(11)))
+                .write(key(2), Some(val(2)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            let c = b
+                .new_batch::<Sha256>()
+                .write(key(2), Some(val(12)))
+                .write(key(3), Some(val(3)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            let held_root = c
+                .new_batch::<Sha256>()
+                .write(key(0), Some(val(10)))
+                .write(key(4), Some(val(4)))
+                .merkleize(&db)
+                .await
+                .unwrap()
+                .root();
+
+            // Drop A and B without committing, then build the same child.
+            drop(a);
+            drop(b);
+            let d = c
+                .new_batch::<Sha256>()
+                .write(key(0), Some(val(10)))
+                .write(key(4), Some(val(4)))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            assert_eq!(d.root(), held_root);
+            drop(c);
+
+            // Applying the child applies all four batches.
+            let db = db.apply_batch(d).await.unwrap().commit().await.unwrap();
+            assert_eq!(db.root(), held_root);
+            let expected = [val(10), val(11), val(12), val(3), val(4)];
+            for (i, value) in expected.into_iter().enumerate() {
+                assert_eq!(db.get(&key(i as u64)).await.unwrap(), Some(value));
             }
 
             db.destroy().await.unwrap();
