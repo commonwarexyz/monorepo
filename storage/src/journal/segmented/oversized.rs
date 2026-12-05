@@ -61,7 +61,7 @@ use crate::{
     metadata::{Config as MetadataConfig, Error as MetadataError, Metadata},
 };
 use commonware_codec::{Codec, CodecFixedShared, CodecShared};
-use commonware_runtime::{Error as RError, Handle, ReadOptions};
+use commonware_runtime::{Handle, ReadOptions};
 use commonware_utils::sequence::U64 as SectionKey;
 use futures::{FutureExt as _, future::try_join};
 use std::{
@@ -113,11 +113,6 @@ pub struct Config<C> {
 
     /// Codec configuration for values.
     pub codec_config: C,
-}
-
-/// Wrap a failed marker generation sync.
-const fn marker_sync_error(err: RError) -> Error {
-    Error::Metadata(MetadataError::Runtime(err))
 }
 
 /// Durable recovery state for a journal that validates every uncommitted value during replay.
@@ -181,11 +176,17 @@ impl<E: Context> Tracking<E> {
         let Some(result) = completion.now_or_never() else {
             return Ok(true);
         };
-        result.map_err(marker_sync_error)?;
+        result.map_err(|err| Error::Metadata(MetadataError::Runtime(err)))?;
         self.marker_sync_pending = None;
+        self.retire_published();
+        Ok(false)
+    }
 
-        // Retire only barriers whose proof is fully published. A barrier still awaiting a
-        // sync outcome protects a boundary beyond its marker and must survive to observe it.
+    /// Discard barriers whose proof the persisted markers fully publish.
+    ///
+    /// A barrier still awaiting a sync outcome protects a boundary beyond its marker and must
+    /// survive to observe it.
+    fn retire_published(&mut self) {
         let metadata = &self.metadata;
         self.barriers.retain(|section, barrier| {
             let published = metadata
@@ -194,7 +195,6 @@ impl<E: Context> Tracking<E> {
                 .unwrap_or(0);
             barrier.boundary() > published || !barrier.settled()
         });
-        Ok(false)
     }
 }
 
@@ -834,23 +834,27 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
         Ok(self)
     }
 
-    /// Make all accepted entries durable, persist their tracked recovery markers, and close. A
-    /// journal opened without tracked recovery has no markers, so closing it only syncs every
-    /// section.
+    /// Make all accepted entries durable and persist their tracked recovery markers, so a reopen
+    /// trusts every entry without revalidating its value. A journal opened without tracked
+    /// recovery has no markers, so this only syncs every section.
     #[commonware_macros::stability(ALPHA)]
-    pub async fn close(self) -> Result<(), Error> {
+    pub async fn sync_markers(self) -> Result<Self, Error> {
         let mut journal = self.sync_all().await?;
         let Some(mut tracking) = journal.tracking.take() else {
-            return Ok(());
+            return Ok(journal);
         };
 
         if let Some(marker) = tracking.marker_sync_pending.take() {
-            marker.await.map_err(marker_sync_error)?;
+            marker
+                .await
+                .map_err(|err| Error::Metadata(MetadataError::Runtime(err)))?;
         }
         if tracking.stage_markers(section_lengths(&journal.index)?) {
-            tracking.metadata.sync().await?;
+            tracking.metadata = tracking.metadata.sync().await?;
         }
-        Ok(())
+        tracking.retire_published();
+        journal.tracking = Some(tracking);
+        Ok(journal)
     }
 
     /// Prune both journals. Returns true if any sections were pruned.
@@ -1400,7 +1404,7 @@ mod tests {
     }
 
     #[test_traced]
-    fn test_close_reuses_completed_data_sync_and_waits_for_marker() {
+    fn test_sync_markers_reuses_completed_data_sync_and_waits_for_marker() {
         deterministic::Runner::default().start(|context| async move {
             let pending = PendingSyncs::default();
             pending.unblock();
@@ -1423,8 +1427,8 @@ mod tests {
             pending.arm();
             let completed = Arc::new(AtomicUsize::new(0));
             let completed_clone = completed.clone();
-            let task = context.child("close").spawn(|_| async move {
-                let result = journal.close().await;
+            let task = context.child("sync_markers").spawn(|_| async move {
+                let result = journal.sync_markers().await.map(drop);
                 completed_clone.store(1, Ordering::Relaxed);
                 result
             });
@@ -1436,17 +1440,17 @@ mod tests {
             assert_eq!(
                 pending.calls(),
                 1,
-                "close must reuse the completed data cut and sync only its marker"
+                "sync_markers must reuse the completed data cut and sync only its marker"
             );
             assert_eq!(
                 completed.load(Ordering::Relaxed),
                 0,
-                "close must wait for marker durability"
+                "sync_markers must wait for marker durability"
             );
             release_pending_syncs(&pending);
             task.await
-                .expect("close task failed")
-                .expect("close failed");
+                .expect("sync_markers task failed")
+                .expect("sync_markers failed");
 
             let reopen = context.child("reopen");
             let journal = init_tracked(&reopen, cfg, metadata_partition).await;
@@ -1459,7 +1463,7 @@ mod tests {
     }
 
     #[test_traced]
-    fn test_close_untracked_syncs_data() {
+    fn test_sync_markers_untracked_syncs_data() {
         let (_, checkpoint) =
             deterministic::Runner::default().start_and_recover(|context| async move {
                 let cfg = test_cfg();
@@ -1474,7 +1478,12 @@ mod tests {
                     .append(1, TestEntry::new(1, 0, 0), &[1; 16])
                     .await
                     .expect("failed to append");
-                journal.close().await.expect("failed to close");
+                drop(
+                    journal
+                        .sync_markers()
+                        .await
+                        .expect("failed to sync markers"),
+                );
             });
         deterministic::Runner::from(checkpoint).start(|context| async move {
             let cfg = test_cfg();
@@ -1485,7 +1494,7 @@ mod tests {
             )
             .await
             .expect("failed to reopen");
-            let entry = journal.get(1, 0).await.expect("closed entry was lost");
+            let entry = journal.get(1, 0).await.expect("synced entry was lost");
             assert_eq!(entry.id, 1);
             let (offset, size) = entry.value_location();
             assert_eq!(journal.get_value(1, offset, size).await.unwrap(), [1; 16]);
@@ -1493,7 +1502,7 @@ mod tests {
     }
 
     #[test_traced]
-    fn test_close_surfaces_pending_marker_failure() {
+    fn test_sync_markers_surfaces_pending_marker_failure() {
         deterministic::Runner::default().start(|context| async move {
             let cfg = test_cfg();
             let metadata_partition = "close-error-metadata";
@@ -1511,12 +1520,80 @@ mod tests {
                 fail_partition: metadata_partition.into(),
             };
             let journal = init_tracked(&faulty, cfg, metadata_partition).await;
-            assert!(matches!(journal.close().await, Err(Error::Metadata(_))));
+            assert!(matches!(
+                journal.sync_markers().await,
+                Err(Error::Metadata(_))
+            ));
         });
     }
 
+    /// Syncing markers waits for the marker generation a reopen left in flight, then returns a
+    /// usable journal, or surfaces that generation's failure.
     #[test_traced]
-    fn test_close_marker_skips_value_revalidation() {
+    fn test_sync_markers_waits_for_startup_marker() {
+        for fail in [false, true] {
+            deterministic::Runner::default().start(|context| async move {
+                // Leave durable data whose marker was never published.
+                let cfg = test_cfg();
+                let metadata_partition = "startup-marker-metadata";
+                let seed = context.child("seed");
+                let mut journal = init_tracked(&seed, cfg.clone(), metadata_partition).await;
+                (journal, _, _, _) = journal
+                    .append(1, TestEntry::new(1, 0, 0), &[1; 16])
+                    .await
+                    .expect("failed to append");
+                drop(journal.sync_all().await.expect("failed to sync data"));
+
+                // Reopening starts that marker's write, which stays held. Later syncs proceed.
+                let pending = PendingSyncs::default();
+                let delayed = DelayedSyncContext {
+                    inner: context.child("delayed"),
+                    pending: pending.clone(),
+                };
+                let journal = init_tracked(&delayed, cfg.clone(), metadata_partition).await;
+                assert_eq!(pending.lock().len(), 1, "only the startup marker is held");
+                let marker = next_pending_sync(&pending);
+                pending.unblock();
+
+                let completed = Arc::new(AtomicUsize::new(0));
+                let completed_clone = completed.clone();
+                let task = context.child("sync_markers").spawn(|_| async move {
+                    let result = journal.sync_markers().await;
+                    completed_clone.store(1, Ordering::Relaxed);
+                    result
+                });
+                context.sleep(Duration::from_secs(1)).await;
+                assert_eq!(
+                    completed.load(Ordering::Relaxed),
+                    0,
+                    "sync_markers must wait for the startup marker"
+                );
+
+                let result = if fail {
+                    Err(RError::Io(
+                        std::io::Error::other("injected marker failure").into(),
+                    ))
+                } else {
+                    Ok(())
+                };
+                let _ = marker.release.send(result);
+                let result = task.await.expect("sync_markers task failed");
+                if fail {
+                    assert!(matches!(result, Err(Error::Metadata(_))));
+                    return;
+                }
+                let journal = result.expect("sync_markers failed");
+                assert_eq!(
+                    journal.size(1).expect("missing section"),
+                    TestEntry::SIZE as u64
+                );
+                journal.destroy().await.expect("failed to destroy");
+            });
+        }
+    }
+
+    #[test_traced]
+    fn test_sync_markers_marker_skips_value_revalidation() {
         deterministic::Runner::default().start(|context| async move {
             let cfg = test_cfg();
             let metadata_partition = "close-skip-metadata";
@@ -1531,7 +1608,12 @@ mod tests {
                 .append(1, TestEntry::new(2, 0, 0), &[2; 16])
                 .await
                 .expect("failed to append second entry");
-            journal.close().await.expect("failed to close");
+            drop(
+                journal
+                    .sync_markers()
+                    .await
+                    .expect("failed to sync markers"),
+            );
 
             let (values, _) = context
                 .open(&cfg.value_partition, &1u64.to_be_bytes())
@@ -1573,7 +1655,7 @@ mod tests {
     }
 
     #[test_traced]
-    fn test_close_marker_rejects_lost_durable_value_without_repair() {
+    fn test_sync_markers_marker_rejects_lost_durable_value_without_repair() {
         deterministic::Runner::default().start(|context| async move {
             let cfg = test_cfg();
             let metadata_partition = "close-corrupt-metadata";
@@ -1583,7 +1665,12 @@ mod tests {
                 .append(1, TestEntry::new(1, 0, 0), &[1; 16])
                 .await
                 .expect("failed to append");
-            journal.close().await.expect("failed to close");
+            drop(
+                journal
+                    .sync_markers()
+                    .await
+                    .expect("failed to sync markers"),
+            );
 
             let (index, index_size) = context
                 .open(&cfg.index_partition, &1u64.to_be_bytes())
@@ -1620,7 +1707,7 @@ mod tests {
 
     /// Check that sections 1 and 2 hold consistent prefixes within the given entry counts,
     /// returning their counts.
-    async fn assert_close_prefixes(
+    async fn assert_marker_prefixes(
         journal: &Oversized<deterministic::Context, TestEntry, TestValue>,
         minimum: u64,
         maximum: u64,
@@ -1646,7 +1733,7 @@ mod tests {
     #[rstest]
     #[case::data_sync(false)]
     #[case::marker_sync(true)]
-    fn test_close_recovers_from_interrupted_sync(
+    fn test_sync_markers_recovers_from_interrupted_sync(
         #[case] data_durable: bool,
         #[values(PartialWriteMode::Prefix, PartialWriteMode::Subset)] mode: PartialWriteMode,
         #[values(probability!(0.0), probability!(0.5), probability!(1.0))] retention: Probability,
@@ -1672,7 +1759,7 @@ mod tests {
                         <= u64::from(cfg.index_page_cache.page_size().get())
                 );
                 let mut journal = init_tracked(&delayed, cfg, "close-crash-metadata").await;
-                // Keep Metadata open across publications so close exercises both full
+                // Keep Metadata open across publications so sync_markers exercises both full
                 // rewrites and stable-key delta updates of its alternate copy.
                 for generation in 1..=generations {
                     for section in [1, 2] {
@@ -1711,7 +1798,9 @@ mod tests {
                     journal = journal.sync_all().await.unwrap();
                 }
                 pending.arm();
-                let _task = context.child("close").spawn(|_| journal.close());
+                let _task = context
+                    .child("sync_markers")
+                    .spawn(|_| journal.sync_markers());
                 // Leave one sync blocked: either one of four data blobs or the marker copy.
                 let syncs = if data_durable { 1 } else { 4 };
                 while pending.calls() < syncs {
@@ -1726,16 +1815,16 @@ mod tests {
                     *context.storage_fault_config().write() = FaultConfig::default();
                     let cfg = test_cfg();
                     let journal = init_tracked(&context, cfg, "close-crash-metadata").await;
-                    assert_close_prefixes(&journal, minimum, maximum).await
+                    assert_marker_prefixes(&journal, minimum, maximum).await
                 });
             deterministic::Runner::from(checkpoint).start(|context| async move {
                 let cfg = test_cfg();
                 let journal = init_tracked(&context, cfg, "close-crash-metadata").await;
                 assert_eq!(
-                    assert_close_prefixes(&journal, minimum, maximum).await,
+                    assert_marker_prefixes(&journal, minimum, maximum).await,
                     counts
                 );
-                journal.close().await.unwrap();
+                drop(journal.sync_markers().await.unwrap());
             });
         }
     }
