@@ -3961,10 +3961,10 @@ pub(crate) mod test {
         expected
     }
 
-    /// A batch whose parent is applied before merkleize decides the same updates, reads only the
-    /// decided updates below the parent's operations, and produces the same batch as a twin over
-    /// the pending parent. A batch whose chain a fork replaced returns `StaleBatch` before
-    /// deciding any update.
+    /// A batch whose parent is applied before merkleize decides the same updates, reads each
+    /// decided update from the database once, and produces the same batch as a twin over the
+    /// pending parent. A batch whose chain a fork replaced returns `StaleBatch` before deciding
+    /// any update.
     pub(crate) async fn test_any_policy_after_ancestor_applied<F, C, I, U, const N: usize, S, Fut>(
         context: Context,
         db: Db<F, Context, C, I, Sha256, U, S, N>,
@@ -4005,19 +4005,18 @@ pub(crate) mod test {
         let (twin, expected) = decide(&db, parent.new_batch::<Sha256>(), keep).await;
         assert!(!expected.contains(&superseded));
 
-        // Apply the parent, then merkleize a batch started before the apply. The parent's
-        // update resolves in memory.
+        // Apply the parent, then merkleize a batch started before the apply. The database then
+        // holds the parent's update, which the batch decides with the others.
         let batch = parent.new_batch::<Sha256>();
         let base = parent.bounds().base.size;
         let db = db.apply_batch(parent).await.unwrap();
         let before = counter(&context, "log_journal_items_read_total");
         let (merkleized, decided) = decide(&db, batch, keep).await;
         assert_eq!(decided, expected);
-        let below_base = expected.iter().filter(|loc| **loc < base).count() as u64;
-        assert!(below_base < expected.len() as u64);
+        assert!(expected.iter().any(|loc| *loc >= base));
         assert_eq!(
             counter(&context, "log_journal_items_read_total"),
-            before + below_base
+            before + expected.len() as u64
         );
         assert_same(&db, &twin, &merkleized);
         drop(twin);
