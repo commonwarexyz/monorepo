@@ -57,7 +57,7 @@ pub const MAX_SMALL: usize = 64 << 10;
 /// [`Class::reusable_anywhere`].
 const ANYWHERE_MAX: usize = 256;
 
-/// Requests of up to this many bytes are classified by a table lookup.
+/// Requests of up to this many bytes find their bin by a table lookup.
 pub(crate) const TABLE_MAX: usize = 8192;
 
 /// The number of size classes: fifteen up to 128 bytes, and eight per doubling up to
@@ -199,31 +199,12 @@ const RECIPROCALS: [u64; CLASSES] = {
     table
 };
 
-/// How many entries the class table has: one for every [`STEP`] up to [`TABLE_MAX`].
+/// How many entries a table indexed by size has: one for every [`STEP`] up to [`TABLE_MAX`].
 pub(crate) const TABLE_STEPS: usize = TABLE_MAX / STEP + 1;
 
-/// The class of every size up to [`TABLE_MAX`], indexed by the size in steps of [`STEP`] rounded
-/// up.
-const TABLE: [u8; TABLE_STEPS] = {
-    let mut table = [0; TABLE_STEPS];
-    let mut step = 0;
-    while step < table.len() {
-        table[step] = Class::for_size(step * STEP).0;
-        step += 1;
-    }
-    table
-};
-
 impl Class {
-    /// The class of a size of at most [`TABLE_MAX`], for a request that needs no more than 8 bytes
-    /// of alignment, or for one that needs 16 once the size is rounded up to a multiple of 16.
-    #[inline(always)]
-    pub(crate) const fn from_table(size: usize) -> Self {
-        Self(TABLE[size.div_ceil(STEP)])
-    }
-
-    /// Whether the layout is small and aligned loosely enough to be classified by the table,
-    /// which is the common case and a single load.
+    /// Whether the layout is small and aligned loosely enough for its bin to come from the table
+    /// of bin offsets, which is the common case and a single load.
     #[inline(always)]
     pub(crate) const fn is_table_request(layout: Layout) -> bool {
         layout.size() <= TABLE_MAX && layout.align() <= MIN_ALIGN
@@ -403,17 +384,10 @@ mod tests {
     }
 
     #[test]
-    fn the_table_agrees_with_the_arithmetic() {
-        for size in 0..=TABLE_MAX {
-            assert_eq!(Class::from_table(size), Class::for_size(size), "{size}");
-        }
-    }
-
-    #[test]
     fn table_classes_have_one_chunk_slabs() {
         // The inlined free path finds a descriptor by chunk index alone, which needs this.
         for size in 0..=TABLE_MAX {
-            assert_eq!(Class::from_table(size).slab_chunks(), 1, "{size}");
+            assert_eq!(Class::for_size(size).slab_chunks(), 1, "{size}");
         }
     }
 
@@ -499,12 +473,10 @@ mod tests {
                 panic!()
             };
             assert_eq!(class.block_size() % MIN_ALIGN, 0, "{size}");
-            assert_eq!(Class::from_table(size.next_multiple_of(MIN_ALIGN)), class);
             let Some(Request::Small(loose)) = classify(layout(size, STEP)) else {
                 panic!()
             };
             assert!(loose.block_size() <= class.block_size());
-            assert_eq!(Class::from_table(size), loose);
         }
         assert_eq!(
             Class::for_size(24).block_size(),

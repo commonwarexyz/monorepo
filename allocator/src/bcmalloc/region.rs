@@ -32,7 +32,7 @@ use crate::bcmalloc::{
     heap::{Claim, Heap, HeapData},
     size_class::{BIN_SLOTS, Class, Request, classify},
     slab::{Block, Slab},
-    sync::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering, fence, yield_now},
+    sync::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering, backoff, fence, yield_now},
     sys,
 };
 use core::{
@@ -81,16 +81,6 @@ const AUTO_CAPACITY: usize = 1 << 40;
 
 /// The least such a region settles for when the system refuses more, 64 MiB.
 const AUTO_CAPACITY_MIN: usize = 64 << 20;
-
-/// How many passes over the spare heaps a borrower makes, pausing between them, before it yields
-/// to other threads.
-#[cfg(any(test, not(feature = "loom")))]
-const SPARE_SPINS: u32 = 16;
-
-/// How many times a claim that a purge pass may have beaten looks again, pausing between the
-/// looks, before it yields to other threads on every further look. A pass holds the chunks of
-/// one bitmap word at a time, for as long as the kernel takes to unmap them.
-const PURGE_SPINS: u32 = 16;
 
 /// How many times a trim yields to the pass that holds the purge lock before it leaves the free
 /// chunks to the purge clock. A holder that no longer exists, as in the child of a fork, never
@@ -179,15 +169,12 @@ pub struct Region<'a> {
     /// How many bin slots apart the slots of two heaps are: [`BIN_SLOTS`], or more where the slots
     /// of a heap fill whole pages of their own.
     bin_stride: usize,
-    /// Whether heap slots and bin slots have to be committed before their first use.
-    steps: bool,
     /// Whether the bin slots of a heap are backed with memory when it is first claimed.
     prefault: bool,
-    /// How many NUMA nodes the region is split between, into how many zones the part of each node
-    /// is split, and how many bitmap words there are. See [`Region::part`].
+    /// How many NUMA nodes the region is split between, and into how many zones the part of each
+    /// node is split. See [`Region::part`].
     nodes: usize,
     zones: usize,
-    words: usize,
     /// How many heap slots may have been claimed. Slots at or beyond it are untouched, so the
     /// operations that visit every slot stop here.
     claimed_mark: AtomicUsize,
@@ -486,9 +473,9 @@ unsafe impl Sync for Region<'_> {}
 ///   are.
 /// * `heaps` must point to `heap_count` unclaimed heap slots, the last `spare_heaps` of which
 ///   are spare heaps, and `bin_slots` to `bin_stride` pointers for each of them, where
-///   `bin_stride` is at least [`BIN_SLOTS`]. If `steps`, the spare heaps are accessible and the
-///   rest becomes so when [`sys::commit`] is called on its pages, where the bin slots of a heap
-///   fill whole pages of their own. Otherwise all of it is.
+///   `bin_stride` is at least [`BIN_SLOTS`]. Unless the backing is [`Backing::Ready`], the spare
+///   heaps are accessible and the rest becomes so when [`sys::commit`] is called on its pages,
+///   where the bin slots of a heap fill whole pages of their own. Otherwise all of it is.
 pub(crate) struct Parts<'a> {
     pub(crate) base: *mut u8,
     pub(crate) bitmap: *const AtomicU64,
@@ -511,7 +498,6 @@ pub(crate) struct Parts<'a> {
     pub(crate) pinned: usize,
     /// How the chunks and the arrays that describe them become accessible.
     pub(crate) backing: Backing,
-    pub(crate) steps: bool,
     pub(crate) prefault: bool,
 }
 
@@ -549,7 +535,6 @@ impl<'a> Region<'a> {
         debug_assert!(parts.heap_count <= Entry::HUGE_OWNER as usize);
         debug_assert!(parts.chunk_count < Entry::HUGE_OWNER as usize);
         debug_assert!(parts.spare_heaps <= parts.heap_count);
-        let words = Chunks::words_for(parts.chunk_count);
         let (nodes, zones) = Self::split(parts.chunk_count, parts.nodes, parts.huge_zone);
         // Huge pages go back whole, and small pages one chunk at a time.
         let shape = Shape {
@@ -561,6 +546,11 @@ impl<'a> Region<'a> {
         // SAFETY: forwarded from the caller.
         let chunks = unsafe { Chunks::new(parts.bitmap, parts.control, shape, parts.backing) };
         let slots = parts.heap_count - parts.spare_heaps;
+        let backed = if chunks.frontier.is_stepped() {
+            0
+        } else {
+            slots
+        };
         let pinned = parts.pinned.min(parts.chunk_count);
         Self {
             base: parts.base,
@@ -570,14 +560,12 @@ impl<'a> Region<'a> {
             heaps: parts.heaps,
             heap_count: parts.heap_count,
             spares: parts.spare_heaps,
-            heaps_backed: AtomicUsize::new(if parts.steps { 0 } else { slots }),
+            heaps_backed: AtomicUsize::new(backed),
             bin_slots: parts.bin_slots,
             bin_stride: parts.bin_stride,
-            steps: parts.steps,
             prefault: parts.prefault,
             nodes,
             zones,
-            words,
             claimed_mark: AtomicUsize::new(0),
             vacant: AtomicUsize::new(slots),
             purge_inline: parts.purge == Purge::Inline,
@@ -702,7 +690,8 @@ impl<'a> Region<'a> {
     /// returns whether the operating system agreed. The bin slots of a heap that a thread keeps
     /// were committed with its slot, and those of a spare heap are committed here.
     pub(crate) fn back_bins(&self, id: u32) -> bool {
-        if !self.steps && !self.prefault {
+        let steps = self.chunks.frontier.is_stepped();
+        if !steps && !self.prefault {
             return true;
         }
         let slots = self.bin_slots(id).cast::<u8>();
@@ -720,8 +709,9 @@ impl<'a> Region<'a> {
         // SAFETY: a region that prefaults gives the bin slots of every heap whole pages of their
         // own in its reservation too, and nothing is stored in these yet.
         unsafe {
-            // Nobody else commits the bin slots of a heap that this thread has taken.
-            if self.steps && spare && !self.chunks.alone(|| false, commit) {
+            // Nobody else commits the bin slots of a heap that this thread has taken, so the
+            // commit waits for no turn.
+            if steps && spare && !commit() {
                 return false;
             }
             if self.prefault {
@@ -793,14 +783,8 @@ impl<'a> Region<'a> {
                 return None;
             }
             // A borrower holds a spare for one operation, but threads past the cap often outnumber
-            // the cores, so a waiter soon lets the holder run. Loom has to see a yield on every
-            // pass to explore the thread it waits for.
-            if cfg!(feature = "loom") || spins == SPARE_SPINS {
-                yield_now();
-            } else {
-                spins += 1;
-                core::hint::spin_loop();
-            }
+            // the cores, so a waiter soon lets the holder run.
+            backoff(&mut spins);
         }
     }
 
@@ -947,7 +931,7 @@ impl<'a> Region<'a> {
         // chunks, so the trim waits for it, up to `TRIM_WAITS` yields, and then makes a pass of
         // its own, which does not wait for chunks to age.
         let mut waits = 0;
-        while self.pass(u64::MAX, 0, None).is_none() {
+        while !self.pass(u64::MAX, 0, None) {
             if waits == TRIM_WAITS {
                 return;
             }
@@ -974,7 +958,7 @@ impl<'a> Region<'a> {
             return false;
         }
         let ran = self.pass(sys::monotonic_ms(), PURGE_INTERVAL_MS, None);
-        ran.is_none() || self.clock.aging.load(Ordering::Relaxed)
+        !ran || self.clock.aging.load(Ordering::Relaxed)
     }
 
     /// A snapshot of how full the region is. It reads three counters and the marks of the
@@ -1149,9 +1133,8 @@ impl<'a> Region<'a> {
 
     /// The bitmap words of part `part`. The parts of a node are next to each other.
     pub(crate) const fn home(&self, part: usize) -> Range<usize> {
-        let parts = self.nodes * self.zones;
-        let part = part % parts;
-        part * self.words / parts..(part + 1) * self.words / parts
+        let frontier = &self.chunks.frontier;
+        frontier.bounds(part % frontier.parts)
     }
 
     /// The bitmap words of all the parts of NUMA node `node`.
@@ -1189,15 +1172,16 @@ impl<'a> Region<'a> {
             if self.unbeaten(holds) {
                 return false;
             }
-            Self::wait_for_purge(&mut spins);
+            backoff(&mut spins);
         }
         self.count_claim(start, more);
         true
     }
 
     /// Looks again for chunks after a claim failed that read the hold count as `holds` before
-    /// it tried, in case a purge pass was holding the free ones. The region is only reported full
-    /// when no pass held chunks during a failed attempt.
+    /// it tried, in case a purge pass was holding the free ones. A pass holds the chunks of one
+    /// bitmap word at a time, for as long as the kernel takes to unmap them. The region is only
+    /// reported full when no pass held chunks during a failed attempt.
     #[cold]
     fn alloc_chunks_after_purge(
         &self,
@@ -1209,7 +1193,7 @@ impl<'a> Region<'a> {
     ) -> Option<usize> {
         let mut spins = 0;
         while !self.unbeaten(holds) {
-            Self::wait_for_purge(&mut spins);
+            backoff(&mut spins);
             holds = self.chunks.holds();
             // Every round looks at the bitmap, so chunks that are free for some other reason can
             // be used even while a pass that was descheduled is still holding its own.
@@ -1259,18 +1243,6 @@ impl<'a> Region<'a> {
     fn unbeaten(&self, holds: u64) -> bool {
         fence(Ordering::Acquire);
         holds.is_multiple_of(2) && self.chunks.holds() == holds
-    }
-
-    /// Pauses a claim that a purge pass may have beaten before it looks again. The pass may have
-    /// been descheduled while it holds the chunks, so after a few pauses the claim lets it run.
-    /// Loom has to see a yield on every round to explore the pass it waits for.
-    fn wait_for_purge(spins: &mut u32) {
-        if cfg!(feature = "loom") || *spins == PURGE_SPINS {
-            yield_now();
-        } else {
-            *spins += 1;
-            core::hint::spin_loop();
-        }
     }
 
     /// Frees chunks as `Chunks`::free_at does, and starts them ageing towards a purge unless the
@@ -1382,14 +1354,14 @@ impl<'a> Region<'a> {
 
     /// Gives back the pages of the free chunks that have gone unused for `delay` milliseconds at
     /// time `now`, for at most `budget` nanoseconds if there is one, and only while the region
-    /// holds more than it keeps. Returns whether chunks are still waiting for a later pass, which
-    /// those that the region keeps are not, or None if another pass holds the purge lock, in
-    /// which case this one did nothing.
-    fn pass(&self, now: u64, delay: u64, budget: Option<u64>) -> Option<bool> {
+    /// holds more than it keeps. Chunks that it leaves waiting for a later pass, which those that
+    /// the region keeps are not, set the clock's aging flag. Returns whether the pass ran, which it
+    /// does not while another pass holds the purge lock.
+    fn pass(&self, now: u64, delay: u64, budget: Option<u64>) -> bool {
         // A fork that is under way holds the lock of every region it found, and has not seen
         // a region that was published since.
         if self.forks_are_under_way() || !try_take(&self.clock.purging) {
-            return None;
+            return false;
         }
         // Take the flag first so that a free that races with the pass sets it again. Taking it
         // acquires the bits of every free that set it.
@@ -1398,7 +1370,7 @@ impl<'a> Region<'a> {
         // not keep the clock running: the flag stays clear until the next free.
         if !self.is_above_floor() {
             self.clock.purging.store(false, Ordering::Release);
-            return Some(false);
+            return true;
         }
         #[cfg(feature = "bcmalloc-metrics")]
         self.counters.purge_passes.add(1);
@@ -1423,7 +1395,7 @@ impl<'a> Region<'a> {
             self.clock.aging.fetch_or(true, Ordering::Release);
         }
         self.clock.purging.store(false, Ordering::Release);
-        Some(waiting)
+        true
     }
 
     /// Panics if the count of chunks that may hold pages disagrees with the bitmap, which it
@@ -1461,11 +1433,6 @@ impl<'a> Region<'a> {
         // SAFETY: the table has a descriptor for every chunk, and the descriptors of chunks that
         // are held are committed.
         unsafe { &*self.slabs.add(first) }
-    }
-
-    /// The first descriptor, with provenance over the whole table.
-    pub(crate) const fn slabs_ptr(&self) -> *const Slab {
-        self.slabs
     }
 
     /// The address of chunk `index`.
@@ -1800,16 +1767,20 @@ impl Mapping {
     /// Fails if the configuration is unusable, the operating system refuses the reservation or
     /// the first memory of the region, or [`Commit::Lock`] cannot be honoured.
     pub fn new(config: &Config) -> Result<Self, Error> {
-        let mapping = Self::reserve(config, 0)?;
+        Self::with_spares(config, 0)
+    }
+
+    /// As [`new`](Self::new), with `spares` more heap slots that [`Region::heap`] never hands
+    /// out, for threads without a heap of their own to borrow.
+    pub(crate) fn with_spares(config: &Config, spares: usize) -> Result<Self, Error> {
+        let mapping = Self::reserve(config, spares)?;
         mapping.back(config)?;
         Ok(mapping)
     }
 
-    /// Reserves a region as described by `config`, with `spares` more heap slots that
-    /// [`Region::heap`] never hands out, for threads without a heap of their own to borrow. This
-    /// touches only the header, and the pin if the configuration prefaults it. The region is
-    /// ready once [`back`](Self::back) has returned.
-    pub(crate) fn reserve(config: &Config, spares: usize) -> Result<Self, Error> {
+    /// Reserves a region as [`with_spares`](Self::with_spares) describes it. This touches only
+    /// the header, and the pin if the configuration prefaults it.
+    fn reserve(config: &Config, spares: usize) -> Result<Self, Error> {
         let mut capacity = match config.capacity_mode() {
             Capacity::Fixed(bytes) => {
                 return Self::reserve_sized(config, spares, bytes).map_err(|(error, _)| error);
@@ -1944,7 +1915,6 @@ impl Mapping {
                 purge: config.purge_mode(),
                 pinned: config.pinned() / CHUNK_SIZE,
                 backing,
-                steps,
                 prefault: config.commit_mode() == Commit::Populate,
             });
             ptr::write(base.as_ptr().cast::<Region<'static>>(), region);
@@ -2060,7 +2030,7 @@ impl Mapping {
     /// claims the heap, which keeps the memory of the heaps that are never used out of the
     /// program. A locked region pins everything here, the bin slots of every heap included, so
     /// that whether it fits is known at start-up.
-    pub(crate) fn back(&self, config: &Config) -> Result<(), Error> {
+    fn back(&self, config: &Config) -> Result<(), Error> {
         let region = self.region();
         let start = self.base.addr().get();
         let end = region.chunk_ptr(0).addr() + region.span();
@@ -2547,10 +2517,10 @@ mod tests {
             region.free_chunks(word * 64, 1);
         }
         // No time at all still does one word of work.
-        assert_eq!(region.pass(u64::MAX, 0, Some(0)), Some(true));
+        assert!(region.pass(u64::MAX, 0, Some(0)));
         assert_eq!(region.chunks.waiting(), (3, 0));
         assert!(region.clock.aging.load(Ordering::Relaxed));
-        assert_eq!(region.pass(u64::MAX, 0, Some(u64::MAX)), Some(false));
+        assert!(region.pass(u64::MAX, 0, Some(u64::MAX)));
         assert_eq!(region.chunks.waiting(), (0, 0));
         assert!(!region.clock.aging.load(Ordering::Relaxed));
     }
@@ -2758,7 +2728,7 @@ mod tests {
             (held.pinned, held.resident),
             (64 << CHUNK_SHIFT, 128 << CHUNK_SHIFT)
         );
-        assert_eq!(region.pass(u64::MAX, 0, None), Some(false));
+        assert!(region.pass(u64::MAX, 0, None));
         assert!(
             !region.clock.aging.load(Ordering::Relaxed),
             "chunks that stay keep the clock running"

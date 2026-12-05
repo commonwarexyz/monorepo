@@ -352,12 +352,12 @@ impl<'a> Owned<'a> {
 
     /// Hands out the lowest free block, and whether it still holds the zeros of fresh memory.
     pub(crate) fn take_one(self) -> Option<(*mut u8, bool)> {
-        let zero_from = usize::from(self.0.zero_from.get());
+        let zero_from = self.0.zero_from.get();
         let mut block = None;
         self.take(1, |taken| block = Some(taken));
-        let block = block?;
-        let index = (block.addr() - self.start().addr()) / self.class().block_size();
-        Some((block, index >= zero_from))
+        // Handing out a block at or past `zero_from` moves `zero_from` past that block, and no
+        // other block moves it.
+        Some((block?, self.0.zero_from.get() > zero_from))
     }
 
     /// Checks that the bitmap agrees with the counters and has no bit set below the cursor or
