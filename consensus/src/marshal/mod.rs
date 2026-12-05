@@ -259,8 +259,7 @@ pub use limits::max_payload_size;
 pub(crate) mod application;
 pub mod coding;
 pub mod core;
-#[commonware_macros::stability(ALPHA)]
-mod ledger;
+commonware_macros::stability_mod!(ALPHA, mod ledger);
 #[commonware_macros::stability(ALPHA)]
 pub use ledger::{Delivery, Finalized, Ledger, Linear};
 pub mod resolver;
