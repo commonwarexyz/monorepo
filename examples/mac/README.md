@@ -63,11 +63,15 @@ transfers in order to the QMDB, and prunes from its local pool its own block's o
 and every transaction settled as `Applied` or `Dropped`. A transfer rejected under another leader
 stays eligible so a faulty leader cannot burn it.
 
-A sender's transfers travel in order on each session, so a leader never holds a later nonce
-without the earlier one from the same target set. When the view moves between two sends, the
-target sets differ by one leader, and that leader can order the later nonce alone if every
-earlier target failed to include the first. The later transfer then settles as `Dropped` and must
-be sent again.
+Each account tracks its lowest unconsumed nonce (`base`) and a 64-bit run-ahead bitmap covering
+nonces `base + 1 ..= base + 64`. Any unconsumed nonce within `base..=base + 64` applies in any
+order: applying `base` advances `base` past all contiguous set bits, and applying `base + 1 + k`
+sets bit `k`. Replays (below `base` or with bit set), `u64::MAX`, and nonces beyond `base + 64`
+settle as `Dropped` without modifying account state. Because order between a sender's transfers
+does not matter within the 64-slot window, a leader that orders a later in-window nonce first
+applies it harmlessly and a stranded transfer costs one resend. Callers keep pipelined nonces at
+most 64 beyond the lowest unconfirmed nonce, matching the validator's default per-account pool cap
+of one full window (65 pending submissions).
 
 The running example confirms transactions by the executed record produced in the next block (way 2
 in the paper). Way 1 (`report::fast_path`) is implemented and unit tested in the library but is
@@ -75,9 +79,10 @@ not wired into the running node. After each block executes, every validator's `P
 `PublishedBlock` containing the settled transactions (applied or dropped, with rejected entries
 omitted) and writes it to an Exoware store. Clients and standalone readers run `BlockStream` to
 accept each height once `f + 1` distinct validators sign the identical record. Clients also confirm
-application when `f + 1` validators report an applied account nonce strictly above the transfer's
-nonce via `Request::Account`, so transfers still confirm when the store is unavailable. The submit
-helpers require the caller to issue at most one distinct transfer per account nonce.
+application when `f + 1` distinct validators report an account state where the transfer's nonce is
+consumed (below `base` or marked in the bitmap) via `Request::Account`, so transfers still confirm
+when the store is unavailable. The submit helpers require the caller to issue at most one distinct
+transfer per account nonce.
 
 The session server uses `AdmitAll` in this demo, admitting every ML-DSA-65 user key. A production
 deployment should supply an `AdmissionPolicy` restricting which user keys may open sessions.
@@ -153,9 +158,10 @@ process.
 - The user logs `user online` once it holds keys for an open epoch from at least `4f + 1`
   validators, logs `accepted block` for each block accepted by its live `BlockStream`,
   and logs `transfer applied` once an accepted block marks the transfer applied or `f + 1`
-  validators report an applied account nonce above the transfer's nonce. If it stops before
+  validators report an account state with the transfer's nonce consumed. If it stops before
   confirming application, it logs `transfer not confirmed` with what it observed (whether an
-  accepted block reported `Dropped` and the highest nonce `f + 1` validators reported), which is
+  accepted block reported `Dropped` and the `(f + 1)`-th highest base (lowest-unconsumed) nonce
+  validators reported), which is
   an observation rather than a negative outcome.
 - The `stream` subcommand prints one summary line per accepted height with its executed digest
   and transaction count, followed by each applied or dropped transaction in that block.

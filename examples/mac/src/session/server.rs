@@ -968,12 +968,23 @@ mod tests {
                     }
                 }
                 let mut states = HashMap::new();
-                states.insert(alice, AccountState { balance: 777, nonce: 4 });
+                states.insert(
+                    alice,
+                    AccountState {
+                        balance: 777,
+                        nonce: 4,
+                        bitmap: 0,
+                    },
+                );
                 server_mb.set_account_reader(Arc::new(MapReader(states)));
                 a_tx.send(Request::Account.encode()).await.unwrap();
                 assert!(matches!(
                     recv_resp(&mut a_rx).await,
-                    Some(Response::Account(Some(AccountState { balance: 777, nonce: 4 })))
+                    Some(Response::Account(Some(AccountState {
+                        balance: 777,
+                        nonce: 4,
+                        bitmap: 0,
+                    })))
                 ));
                 // Bob is absent from the map and reads as default zeros (cannot see Alice's state).
                 b_tx.send(Request::Account.encode()).await.unwrap();

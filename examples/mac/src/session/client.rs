@@ -4,8 +4,7 @@
 //! keys for each reported epoch and the next one, chooses the tagging epoch under the
 //! `(f + 1, 4f + 1)` threshold rule, constructs per-validator authenticators, submits to
 //! upcoming leaders (or a chosen proposer under proposer binding), and confirms execution
-//! through an optional [`BlockStream`] and the
-//! `Request::Account` nonce bound.
+//! through an optional [`BlockStream`] and `Request::Account` state queries.
 
 use crate::{
     SESSION_NAMESPACE,
@@ -140,7 +139,8 @@ pub enum ClientError {
         transaction: Transaction,
         /// Whether an accepted block reported this transaction as dropped without applied.
         observed_dropped: bool,
-        /// Highest account nonce reported by at least `f + 1` distinct validators, if known.
+        /// `(f + 1)`-th highest base (lowest-unconsumed) account nonce reported by distinct
+        /// validators, if known.
         observed_nonce: Option<u64>,
     },
     /// Client has been shut down.
@@ -177,10 +177,8 @@ pub struct Config {
     /// Number of upcoming leaders targeted per submission under [`Binding::None`].
     ///
     /// Defaults to [`DEFAULT_UNBOUND_FANOUT`] for unbound tags and `1` for proposer-bound tags.
-    /// When the view advances between two consecutive transfers from the same sender, their
-    /// target sets differ by one leader, so a later nonce can be ordered alone if every earlier
-    /// target failed to include the first. That later transfer is dropped at settlement and
-    /// must be sent again.
+    /// Accounts accept any unconsumed nonce in `base..=base + 64` in any order, so a leader in a
+    /// later target set that orders a later in-window nonce first applies it without dropping it.
     pub fanout: usize,
     /// Whether each validator session subscribes to pushed consensus view updates via
     /// `Request::Views`. Defaults to `true`.
@@ -328,9 +326,9 @@ impl ClientState {
         self.tracked_txs.insert(tx, TrackedOutcome::Pending);
     }
 
-    // Returns the (f + 1)-th highest account nonce reported across distinct validators.
-    // Because at most f validators are Byzantine and honest nonces only increase, this is a
-    // true lower bound on the account's applied nonce.
+    // Returns the (f + 1)-th highest lowest-unconsumed account nonce (base) reported across
+    // distinct validators. Because at most f validators are Byzantine and honest bases only
+    // advance over consumed nonces, this is a true lower bound on the account's contiguous base.
     fn established_nonce(&self, participants: usize) -> Option<u64> {
         let threshold = f_plus_one(participants);
         if self.account_states.len() < threshold {
@@ -339,6 +337,19 @@ impl ClientState {
         let mut nonces: Vec<u64> = self.account_states.values().map(|s| s.nonce).collect();
         nonces.sort_unstable_by(|a, b| b.cmp(a));
         Some(nonces[threshold - 1])
+    }
+
+    // Returns true once at least f + 1 distinct validators report an AccountState where nonce is
+    // consumed (below base or marked in the 64-slot bitmap). Because base only advances over
+    // consumed nonces and at most f validators are Byzantine, this holds only after a transfer
+    // with that nonce applied on chain.
+    fn is_nonce_consumed(&self, participants: usize, nonce: u64) -> bool {
+        let threshold = f_plus_one(participants);
+        self.account_states
+            .values()
+            .filter(|state| state.consumed(nonce))
+            .count()
+            >= threshold
     }
 
     // Returns the (f + 1)-th highest consensus view pushed across distinct validators.
@@ -793,9 +804,7 @@ impl<E: Clock> Client<E> {
             .find(|tx| st.tracked_txs.get(tx) == Some(&TrackedOutcome::Applied))
             .or_else(|| {
                 let latest = submitted.last().copied()?;
-                st.established_nonce(n)
-                    .filter(|&nonce| nonce > latest.nonce)
-                    .map(|_| latest)
+                st.is_nonce_consumed(n, latest.nonce).then_some(latest)
             });
         let dropped = applied.is_none()
             && submitted
@@ -897,7 +906,8 @@ impl<E: Clock> Client<E> {
             .is_some_and(|e| e.get() >= epoch.get().saturating_add(2))
     }
 
-    /// Returns the `(f + 1)`-th highest account nonce reported across distinct validators.
+    /// Returns the `(f + 1)`-th highest lowest-unconsumed account nonce (`base`) reported across
+    /// distinct validators.
     pub fn established_nonce(&self) -> Option<u64> {
         self.state.lock().established_nonce(self.validators.len())
     }
@@ -943,15 +953,24 @@ impl<E: Clock> Client<E> {
     }
 
     /// Queries all currently connected validators for the client's applied account state and
-    /// returns the established `(f + 1)`-th highest nonce, or `None` if fewer than `f + 1`
-    /// validators have reported account state.
+    /// returns the established `(f + 1)`-th highest lowest-unconsumed nonce (`base`), or `None`
+    /// if fewer than `f + 1` validators have reported account state.
     pub async fn query_account(&self) -> Option<u64> {
         self.fetch_fresh_accounts(None).await;
         self.established_nonce()
     }
 
-    /// Positive rule: applied iff an accepted block marked `tx` Applied or `f + 1` validators
-    /// reported an account nonce strictly above `tx.nonce`.
+    /// Returns true if at least `f + 1` distinct cached validator states report
+    /// `consumed(nonce)`.
+    #[cfg(test)]
+    pub(crate) fn is_nonce_consumed(&self, nonce: u64) -> bool {
+        self.state
+            .lock()
+            .is_nonce_consumed(self.validators.len(), nonce)
+    }
+
+    /// Positive rule: applied iff an accepted block marked `tx` Applied or `f + 1` distinct
+    /// validators reported an account state with `consumed(tx.nonce)`.
     #[cfg(test)]
     pub(crate) fn is_applied(&self, tx: &Transaction) -> bool {
         let n = self.validators.len();
@@ -959,8 +978,7 @@ impl<E: Clock> Client<E> {
         if st.tracked_txs.get(tx) == Some(&TrackedOutcome::Applied) {
             return true;
         }
-        st.established_nonce(n)
-            .is_some_and(|nonce| nonce > tx.nonce)
+        st.is_nonce_consumed(n, tx.nonce)
     }
 
     /// Returns whether an accepted block marked `tx` Dropped (without Applied).
@@ -1030,14 +1048,13 @@ impl<E: Clock> Client<E> {
     /// Submits a transfer to the next `fanout` upcoming leaders (derived from the streamed
     /// consensus view estimate, or `f + 1` evenly spaced validators before a view is known)
     /// and retries on `resubmit_timeout` until the positive rule fires (an accepted block marks
-    /// the transaction Applied or `f + 1` validators report an account nonce strictly above
-    /// `nonce`), stopping early after an accepted block reports Dropped and bounded account
-    /// polls do not confirm application, or when `deadline` passes.
+    /// the transaction Applied or `f + 1` distinct validators report an account state with
+    /// `consumed(nonce)`), stopping early after an accepted block reports Dropped and bounded
+    /// account polls do not confirm application, or when `deadline` passes.
     ///
-    /// Precondition: the user issues at most one distinct transfer per account nonce. Under
-    /// `fanout > 1`, if the view advances between two consecutive nonces, a leader in the later
-    /// target set can order the later nonce alone if earlier targets failed to include the
-    /// first. The later transfer then settles as Dropped and must be resent.
+    /// Precondition: the user issues at most one distinct transfer per account nonce and keeps
+    /// pipelined nonces at most 64 beyond the lowest unconfirmed nonce (nonces beyond
+    /// `base + 64` settle Dropped without changing account state).
     pub async fn submit_until_applied(
         &self,
         to: Account,
@@ -1055,7 +1072,8 @@ impl<E: Clock> Client<E> {
     /// confirms application, an accepted Dropped plus bounded account polls stop early, or
     /// `deadline` passes.
     ///
-    /// Precondition: the user issues at most one distinct transfer per account nonce.
+    /// Precondition: the user issues at most one distinct transfer per account nonce and keeps
+    /// pipelined nonces at most 64 beyond the lowest unconfirmed nonce.
     pub async fn submit_until_applied_from(
         &self,
         start_proposer: usize,
@@ -2478,6 +2496,7 @@ mod tests {
                                 Response::Account(Some(AccountState {
                                     balance: u64::MAX,
                                     nonce: u64::MAX,
+                                    bitmap: 0,
                                 }))
                                 .encode(),
                             )
@@ -2676,6 +2695,7 @@ mod tests {
                 let st = Arc::new(Mutex::new(AccountState {
                     balance: 100,
                     nonce: 0,
+                    bitmap: 0,
                 }));
                 node.server
                     .set_account_reader(Arc::new(MutableReader(Arc::clone(&st))));
@@ -2700,6 +2720,7 @@ mod tests {
             *states[0].lock() = AccountState {
                 balance: 0,
                 nonce: u64::MAX,
+                bitmap: 0,
             };
             assert_eq!(client.query_account().await, Some(0));
             assert_eq!(client.established_nonce(), Some(0));
@@ -2709,6 +2730,7 @@ mod tests {
             *states[0].lock() = AccountState {
                 balance: 100,
                 nonce: 0,
+                bitmap: 0,
             };
             let c_a = client.clone();
             let h_a = context.child("trace_a").spawn(move |_| async move {
@@ -2729,6 +2751,7 @@ mod tests {
                 *st.lock() = AccountState {
                     balance: 50,
                     nonce: 1,
+                    bitmap: 0,
                 };
             }
             // Only 1 validator signs Applied (< f + 1), then f + 1 sign Dropped on height 2.
@@ -2744,6 +2767,7 @@ mod tests {
             *states[0].lock() = AccountState {
                 balance: 50,
                 nonce: u64::MAX,
+                bitmap: 0,
             };
             let c_c_start = context.current();
             let c_c = client.clone();
@@ -2784,6 +2808,7 @@ mod tests {
                 *st.lock() = AccountState {
                     balance: 50,
                     nonce: 2,
+                    bitmap: 0,
                 };
             }
             assert_eq!(client.query_account().await, Some(2));
@@ -2804,6 +2829,7 @@ mod tests {
             *states[0].lock() = AccountState {
                 balance: 50,
                 nonce: 2,
+                bitmap: 0,
             };
             let c_dl = client.clone();
             let h_dl = context.child("deadline").spawn(move |_| async move {
@@ -2943,6 +2969,7 @@ mod tests {
                     AccountState {
                         balance: 100,
                         nonce: 0,
+                        bitmap: 0,
                     },
                     Duration::ZERO,
                 )));
@@ -3004,6 +3031,7 @@ mod tests {
                 AccountState {
                     balance: 90,
                     nonce: 1,
+                    bitmap: 0,
                 },
                 Duration::from_millis(150),
             );
@@ -3013,6 +3041,7 @@ mod tests {
                 AccountState {
                     balance: 90,
                     nonce: 1,
+                    bitmap: 0,
                 },
                 Duration::ZERO,
             );
@@ -3028,6 +3057,7 @@ mod tests {
                 AccountState {
                     balance: 80,
                     nonce: 2,
+                    bitmap: 0,
                 },
                 Duration::ZERO,
             );
@@ -3077,6 +3107,7 @@ mod tests {
                 AccountState {
                     balance: 100,
                     nonce: 0,
+                    bitmap: 0,
                 },
                 Duration::ZERO,
             )));
@@ -3108,6 +3139,7 @@ mod tests {
                     AccountState {
                         balance: 80,
                         nonce: 2,
+                        bitmap: 0,
                     },
                     Duration::ZERO,
                 );
@@ -3135,6 +3167,7 @@ mod tests {
                     AccountState {
                         balance: 90,
                         nonce: 1,
+                        bitmap: 0,
                     },
                     Duration::ZERO,
                 );
@@ -3193,6 +3226,7 @@ mod tests {
                                 AccountState {
                                     balance: 42,
                                     nonce: 7,
+                                    bitmap: 0,
                                 },
                                 Duration::ZERO,
                             ))),
@@ -3263,6 +3297,7 @@ mod tests {
                                 Response::Account(Some(AccountState {
                                     balance: 42,
                                     nonce: 7,
+                                    bitmap: 0,
                                 }))
                                 .encode(),
                             )
@@ -3306,7 +3341,8 @@ mod tests {
                     .copied(),
                 Some(AccountState {
                     balance: 42,
-                    nonce: 7
+                    nonce: 7,
+                    bitmap: 0
                 }),
             );
         });
@@ -3461,6 +3497,7 @@ mod tests {
                     AccountState {
                         balance: 100,
                         nonce: 0,
+                        bitmap: 0,
                     },
                     Duration::from_secs(2),
                 )));
@@ -3520,6 +3557,7 @@ mod tests {
                     AccountState {
                         balance: 80,
                         nonce: 2,
+                        bitmap: 0,
                     },
                     Duration::ZERO,
                 );
@@ -3566,6 +3604,7 @@ mod tests {
                     AccountState {
                         balance: 100,
                         nonce: 0,
+                        bitmap: 0,
                     },
                     Duration::ZERO,
                 );
@@ -3608,6 +3647,7 @@ mod tests {
                         AccountState {
                             balance: 80,
                             nonce: 2,
+                            bitmap: 0,
                         },
                         Duration::ZERO,
                     );
@@ -3639,6 +3679,7 @@ mod tests {
                     AccountState {
                         balance: 100,
                         nonce: 0,
+                        bitmap: 0,
                     },
                     Duration::from_secs(2),
                 );
@@ -4317,6 +4358,7 @@ mod tests {
                 server_mb.set_account_reader(Arc::new(FixedReader(AccountState {
                     balance: 100,
                     nonce: 1,
+                    bitmap: 0,
                 })));
                 let server_h = srv.start();
                 nodes.push(ValidatorNode {
@@ -5490,6 +5532,7 @@ mod tests {
                                 Response::Account(Some(AccountState {
                                     balance: 1000,
                                     nonce: 0,
+                                    bitmap: 0,
                                 }))
                                 .encode(),
                             )
@@ -5639,6 +5682,196 @@ mod tests {
                 client.is_dropped_observed(&tx),
                 "dropped observation must remain set after call"
             );
+        });
+    }
+
+    #[test]
+    fn client_confirms_out_of_order_nonce_via_account_bitmap_without_store() {
+        use crate::session::server::AccountReader;
+        use std::{future::Future, pin::Pin};
+
+        struct MutableReader(Arc<Mutex<AccountState>>);
+        impl AccountReader for MutableReader {
+            fn read_account(
+                &self,
+                _account: Account,
+            ) -> Pin<Box<dyn Future<Output = AccountState> + Send + '_>> {
+                let state = *self.0.lock();
+                Box::pin(async move { state })
+            }
+        }
+
+        let mut rng = test_rng();
+        let n = 6usize;
+        let tag_bits = 64u32;
+        let base_port = 17_900u16;
+        let (val_sks, validators) = sorted_committee(n, base_port, &mut rng);
+        let user_sk = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+        let user_acct = Account::from_public_key(&user_sk.public_key());
+
+        deterministic::Runner::seeded(149).start(move |context| async move {
+            let mut nodes = Vec::new();
+            let mut states = Vec::new();
+            for i in 0..n {
+                let (checker, checker_mb) = Checker::init(
+                    context.child("chk").with_attribute("i", i),
+                    checker_cfg(&format!("cbit_{i}"), Binding::None, tag_bits),
+                )
+                .await;
+                let checker_h = checker.start();
+                let pool = SharedPool::new(16, 64);
+                let cfg = ServerConfig::default_with(
+                    addr(base_port + i as u16),
+                    Participant::new(i as u32),
+                    n,
+                    tag_bits,
+                    val_sks[i].clone(),
+                );
+                let (srv, server_mb) = Server::init(
+                    context.child("srv").with_attribute("i", i),
+                    cfg,
+                    checker_mb.clone(),
+                    pool.clone(),
+                )
+                .await
+                .unwrap();
+                let st = Arc::new(Mutex::new(AccountState {
+                    balance: 100,
+                    nonce: 0,
+                    bitmap: 0,
+                }));
+                server_mb.set_account_reader(Arc::new(MutableReader(Arc::clone(&st))));
+                let server_h = srv.start();
+                nodes.push(ValidatorNode {
+                    checker: checker_mb,
+                    server: server_mb,
+                    pool,
+                    checker_h,
+                    server_h,
+                });
+                states.push(st);
+            }
+
+            // No store: confirmation relies on f + 1 Request::Account replies with consumed(n).
+            let mut cfg =
+                Config::default_with(user_sk.clone(), validators.clone(), Binding::None, tag_bits);
+            cfg.subscribe_views = false;
+            cfg.reconnect_initial = Duration::from_millis(20);
+            let (client, runner) = Runner::new(context.child("client"), cfg);
+            let _rh = runner.start();
+            while client.connected_count() < n || client.choose_epoch() != Some(Epoch::zero()) {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+
+            // Byzantine v0 lies only about nonce 2 (bit 1). Honest v1 and v2 (exact f + 1 = 2)
+            // mark nonce 3 consumed (bit 2 at base 0). Base stays 0 across all validators.
+            *states[0].lock() = AccountState {
+                balance: 90,
+                nonce: 0,
+                bitmap: 1u64 << 1,
+            };
+            for st in &states[1..=2] {
+                *st.lock() = AccountState {
+                    balance: 90,
+                    nonce: 0,
+                    bitmap: 1u64 << 2,
+                };
+            }
+
+            let to = Account::from_bytes([39u8; 32]);
+            let tx2 = Transaction {
+                account: user_acct,
+                epoch: Epoch::zero(),
+                nonce: 2,
+                to,
+                amount: 10,
+            };
+            let tx3 = Transaction {
+                account: user_acct,
+                epoch: Epoch::zero(),
+                nonce: 3,
+                to,
+                amount: 10,
+            };
+
+            // Base is still 0: nonce 2 has 1 (Byzantine) claim, nonce 3 has exact f + 1 = 2.
+            assert_eq!(client.query_account().await, Some(0));
+            assert!(!client.is_applied(&tx2));
+            assert!(client.is_applied(&tx3));
+
+            // submit_until_applied for nonce 3 confirms via bitmap even though base is 0.
+            let got = client
+                .submit_until_applied(to, 3, 10, Duration::ZERO, Duration::from_millis(500))
+                .await
+                .expect("f + 1 bitmap claims must confirm out-of-order nonce 3");
+            assert_eq!(got, tx3);
+            assert_eq!(client.established_nonce(), Some(0));
+
+            // Polling refresh loop: submit nonce 5 before any validator sets bit 4, then set
+            // bit 4 on exact f + 1 = 2 validators while submit_until_applied is polling.
+            let tx5 = Transaction {
+                account: user_acct,
+                epoch: Epoch::zero(),
+                nonce: 5,
+                to,
+                amount: 10,
+            };
+            assert!(!client.is_applied(&tx5));
+            let s1 = Arc::clone(&states[1]);
+            let s2 = Arc::clone(&states[2]);
+            context.child("set_bit4").spawn(move |ctx| async move {
+                ctx.sleep(Duration::from_millis(80)).await;
+                s1.lock().bitmap |= 1u64 << 4;
+                s2.lock().bitmap |= 1u64 << 4;
+            });
+            let got5 = client
+                .submit_until_applied(to, 5, 10, Duration::from_millis(40), Duration::from_secs(2))
+                .await
+                .expect("polling refresh loop must confirm nonce 5 via bitmap");
+            assert_eq!(got5, tx5);
+            assert_eq!(client.established_nonce(), Some(0));
+
+            // poll_after_dropped: with a store reporting tx6 Dropped, poll_after_dropped
+            // refreshes account states and confirms tx6 once f + 1 validators set bit 5.
+            let store = MemoryStore::new();
+            let mut scfg = Config::default_with(user_sk, validators, Binding::None, tag_bits);
+            scfg.subscribe_views = false;
+            scfg.reconnect_initial = Duration::from_millis(20);
+            let (stream_client, stream_runner) =
+                Runner::with_store(context.child("sclient"), scfg, Some(store.clone()));
+            let _srh = stream_runner.start();
+            while stream_client.connected_count() < n
+                || stream_client.choose_epoch() != Some(Epoch::zero())
+            {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+            let tx6 = Transaction {
+                account: user_acct,
+                epoch: Epoch::zero(),
+                nonce: 6,
+                to,
+                amount: 10,
+            };
+            let s1 = Arc::clone(&states[1]);
+            let s2 = Arc::clone(&states[2]);
+            let store_bg = store.clone();
+            let sks_bg = val_sks.clone();
+            context
+                .child("drop_then_bit5")
+                .spawn(move |ctx| async move {
+                    ctx.sleep(Duration::from_millis(30)).await;
+                    publish_record(&store_bg, &sks_bg, &[1, 2], 1, vec![(tx6, false)]).await;
+                    ctx.sleep(Duration::from_millis(40)).await;
+                    s1.lock().bitmap |= 1u64 << 5;
+                    s2.lock().bitmap |= 1u64 << 5;
+                });
+            let got6 = stream_client
+                .submit_until_applied(to, 6, 10, Duration::from_secs(5), Duration::from_secs(5))
+                .await
+                .expect("poll_after_dropped must confirm nonce 6 via bitmap");
+            assert_eq!(got6, tx6);
+            assert!(stream_client.is_dropped_observed(&tx6));
+            assert_eq!(stream_client.established_nonce(), Some(0));
         });
     }
 }

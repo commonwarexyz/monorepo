@@ -111,24 +111,56 @@ impl Span for Account {}
 
 impl Array for Account {}
 
-/// Fixed-size QMDB account state storing balance and next expected nonce.
+/// Fixed-size QMDB account state storing balance, lowest unconsumed nonce, and run-ahead bitmap.
+///
+/// ```text
+///   base   base + 1 ........ base + 64      beyond
+///    -      bit 0   ........  bit 63
+/// ```
+///
+/// Nonces below `nonce` (the base) and nonces in `nonce + 1 ..= nonce + 64` with their bitmap bit
+/// set have already applied and are dropped as replays. Nonces above `nonce + 64` and `u64::MAX`
+/// are dropped without modifying the account.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct AccountState {
     /// Spendable balance.
     pub balance: u64,
-    /// Next valid transaction nonce for this account.
+    /// Lowest unconsumed transaction nonce for this account.
     pub nonce: u64,
+    /// Run-ahead bitmap of consumed nonces in `nonce + 1 ..= nonce + NONCE_WINDOW`.
+    ///
+    /// Bit `k` (`0..64`) records whether nonce `nonce + 1 + k` has applied.
+    pub bitmap: u64,
+}
+
+impl AccountState {
+    /// Number of future nonces above `nonce` tracked in `bitmap`.
+    pub const NONCE_WINDOW: u64 = u64::BITS as u64;
+
+    /// Returns `true` if `nonce` has been applied (below base, or within the window with its bit
+    /// set).
+    pub const fn consumed(&self, nonce: u64) -> bool {
+        if nonce < self.nonce {
+            return true;
+        }
+        let delta = nonce - self.nonce;
+        if delta == 0 || delta > Self::NONCE_WINDOW {
+            return false;
+        }
+        (self.bitmap & (1u64 << (delta - 1))) != 0
+    }
 }
 
 impl Write for AccountState {
     fn write(&self, buf: &mut impl BufMut) {
         self.balance.write(buf);
         self.nonce.write(buf);
+        self.bitmap.write(buf);
     }
 }
 
 impl FixedSize for AccountState {
-    const SIZE: usize = u64::SIZE + u64::SIZE;
+    const SIZE: usize = u64::SIZE + u64::SIZE + u64::SIZE;
 }
 
 impl Read for AccountState {
@@ -138,6 +170,7 @@ impl Read for AccountState {
         Ok(Self {
             balance: u64::read(buf)?,
             nonce: u64::read(buf)?,
+            bitmap: u64::read(buf)?,
         })
     }
 }
@@ -155,10 +188,27 @@ impl TransferAccount for AccountState {
     }
 
     fn apply(&mut self, nonce: u64) -> bool {
-        let Some(next) = nonce.checked_add(1).filter(|_| nonce == self.nonce) else {
+        if nonce.checked_add(1).is_none() || nonce < self.nonce {
             return false;
-        };
-        self.nonce = next;
+        }
+        let delta = nonce - self.nonce;
+        if delta == 0 {
+            let advance = u64::from(self.bitmap.trailing_ones()) + 1;
+            let Some(next) = self.nonce.checked_add(advance) else {
+                return false;
+            };
+            self.nonce = next;
+            self.bitmap = self.bitmap.checked_shr(advance as u32).unwrap_or(0);
+            return true;
+        }
+        if delta > Self::NONCE_WINDOW {
+            return false;
+        }
+        let bit = 1u64 << (delta - 1);
+        if self.bitmap & bit != 0 {
+            return false;
+        }
+        self.bitmap |= bit;
         true
     }
 }
@@ -680,6 +730,7 @@ mod tests {
         let state = AccountState {
             balance: 99,
             nonce: 7,
+            bitmap: 0,
         };
         let enc = state.encode();
         assert_eq!(enc.len(), AccountState::SIZE);
@@ -776,6 +827,7 @@ mod tests {
                 (*k == alice).then_some(AccountState {
                     balance: 100,
                     nonce: 0,
+                    bitmap: 0,
                 })
             })
             .collect();
@@ -788,14 +840,16 @@ mod tests {
             alice,
             Slot::Put(AccountState {
                 balance: 40,
-                nonce: 2
+                nonce: 2,
+                bitmap: 0
             })
         )));
         assert!(settled.contains(&(
             bob,
             Slot::Put(AccountState {
                 balance: 60,
-                nonce: 0
+                nonce: 0,
+                bitmap: 0
             })
         )));
 
@@ -809,6 +863,7 @@ mod tests {
                 (*k == alice).then_some(AccountState {
                     balance: 100,
                     nonce: 0,
+                    bitmap: 0,
                 })
             })
             .collect();
@@ -818,14 +873,16 @@ mod tests {
             alice,
             Slot::Put(AccountState {
                 balance: 0,
-                nonce: 1
+                nonce: 1,
+                bitmap: 0
             })
         )));
         assert!(pairs.contains(&(
             bob,
             Slot::Put(AccountState {
                 balance: 100,
-                nonce: 0
+                nonce: 0,
+                bitmap: 0
             })
         )));
 
@@ -839,6 +896,7 @@ mod tests {
                 (*k == alice).then_some(AccountState {
                     balance: 100,
                     nonce: 0,
+                    bitmap: 0,
                 })
             })
             .collect();
@@ -857,6 +915,7 @@ mod tests {
                 (*k == alice).then_some(AccountState {
                     balance: 50,
                     nonce: 0,
+                    bitmap: 0,
                 })
             })
             .collect();
@@ -872,7 +931,8 @@ mod tests {
                 alice,
                 Slot::Put(AccountState {
                     balance: 50,
-                    nonce: 1
+                    nonce: 1,
+                    bitmap: 0
                 })
             )]
         );
@@ -888,11 +948,13 @@ mod tests {
                     Some(AccountState {
                         balance: 50,
                         nonce: 0,
+                        bitmap: 0,
                     })
                 } else {
                     Some(AccountState {
                         balance: u64::MAX,
                         nonce: 0,
+                        bitmap: 0,
                     })
                 }
             })
@@ -909,6 +971,7 @@ mod tests {
         let mut max_acct = AccountState {
             balance: 50,
             nonce: u64::MAX,
+            bitmap: 0,
         };
         assert!(!max_acct.apply(u64::MAX));
         assert_eq!(max_acct.nonce, u64::MAX);
@@ -921,11 +984,131 @@ mod tests {
                 (*k == alice).then_some(AccountState {
                     balance: 50,
                     nonce: u64::MAX,
+                    bitmap: 0,
                 })
             })
             .collect();
         sel.register(reads);
         assert_eq!(sel.apply(&max_nonce_tx), vec![false]);
+    }
+
+    #[test]
+    fn account_state_windowed_nonce_rules_and_size() {
+        assert_eq!(AccountState::SIZE, 24);
+        let mut acct = AccountState::default();
+        assert!(!acct.consumed(0));
+        assert!(!acct.consumed(1));
+
+        // Partial run advance: apply 1, 2, 4 at base 0, then apply base 0 -> base 3, bit 0 set.
+        assert!(acct.apply(1));
+        assert!(acct.apply(2));
+        assert!(acct.apply(4));
+        assert_eq!(acct.nonce, 0);
+        assert_eq!(acct.bitmap, (1u64 << 0) | (1u64 << 1) | (1u64 << 3));
+        assert!(!acct.consumed(0));
+        assert!(acct.consumed(1));
+        assert!(acct.consumed(2));
+        assert!(!acct.consumed(3));
+        assert!(acct.consumed(4));
+        assert!(!acct.consumed(65));
+
+        // Replay inside window must be rejected and leave state unchanged.
+        assert!(!acct.apply(1));
+        assert!(!acct.apply(4));
+        assert_eq!(acct.bitmap, (1u64 << 0) | (1u64 << 1) | (1u64 << 3));
+
+        // Beyond window (base + 65) must be dropped and leave state unchanged.
+        assert!(!acct.apply(65));
+        assert!(!acct.apply(u64::MAX - 1));
+        assert_eq!(acct.nonce, 0);
+        assert_eq!(acct.bitmap, (1u64 << 0) | (1u64 << 1) | (1u64 << 3));
+
+        // Codec round trip with non-zero bitmap.
+        let enc = acct.encode();
+        assert_eq!(enc.len(), 24);
+        assert_eq!(AccountState::decode(enc).unwrap(), acct);
+
+        // Applying base 0 advances over contiguous bits 1 and 2 to base 3, shifting bit 3 to bit 0.
+        assert!(acct.apply(0));
+        assert_eq!(acct.nonce, 3);
+        assert_eq!(acct.bitmap, 1u64 << 0);
+        assert!(acct.consumed(0));
+        assert!(acct.consumed(2));
+        assert!(!acct.consumed(3));
+        assert!(acct.consumed(4));
+        assert!(!acct.consumed(5));
+
+        // Below base must be rejected.
+        assert!(!acct.apply(0));
+        assert!(!acct.apply(2));
+        // Nonce 4 (now bit 0 at base 3) is still rejected as replay.
+        assert!(!acct.apply(4));
+
+        // Full window: fill all 64 bits (nonces 4..=67 at base 3), check consumed(base + 64)
+        // before base moves, then apply base 3 -> base 68, bitmap 0.
+        for n in 5..=67u64 {
+            assert!(acct.apply(n), "in-window nonce {n} must apply at base 3");
+        }
+        assert_eq!(acct.nonce, 3);
+        assert_eq!(acct.bitmap, u64::MAX);
+        assert!(acct.consumed(67));
+        assert!(!acct.consumed(68));
+        assert!(!acct.apply(68));
+        assert!(acct.apply(3));
+        assert_eq!(acct.nonce, 68);
+        assert_eq!(acct.bitmap, 0);
+        assert!(acct.consumed(67));
+        assert!(!acct.consumed(68));
+
+        // Advance of exactly 64: bits 0..=62 set (bit 63 clear), then base applies -> base + 64,
+        // bitmap 0 (exercises checked_shr(64)).
+        let mut adv64 = AccountState {
+            balance: 100,
+            nonce: 10,
+            bitmap: 0,
+        };
+        for n in 11..=73u64 {
+            assert!(adv64.apply(n));
+        }
+        assert_eq!(adv64.bitmap, u64::MAX >> 1);
+        assert!(!adv64.consumed(74));
+        assert!(adv64.apply(10));
+        assert_eq!(adv64.nonce, 74);
+        assert_eq!(adv64.bitmap, 0);
+        assert!(adv64.consumed(73));
+        assert!(!adv64.consumed(74));
+
+        // Shift that moves the top bit: base + 1 and base + 64 set, then base applies -> base + 2,
+        // bitmap 1 << 61.
+        let mut top_bit = AccountState {
+            balance: 100,
+            nonce: 20,
+            bitmap: 0,
+        };
+        assert!(top_bit.apply(21));
+        assert!(top_bit.apply(84));
+        assert_eq!(top_bit.bitmap, (1u64 << 0) | (1u64 << 63));
+        assert!(top_bit.consumed(84));
+        assert!(!top_bit.consumed(85));
+        assert!(top_bit.apply(20));
+        assert_eq!(top_bit.nonce, 22);
+        assert_eq!(top_bit.bitmap, 1u64 << 61);
+        assert!(top_bit.consumed(84));
+        assert!(!top_bit.apply(84));
+        assert!(top_bit.apply(85));
+
+        // u64::MAX must be rejected even when within 64 of base.
+        let mut near_max = AccountState {
+            balance: 10,
+            nonce: u64::MAX - 1,
+            bitmap: 0,
+        };
+        assert!(!near_max.apply(u64::MAX));
+        assert_eq!(near_max.nonce, u64::MAX - 1);
+        assert_eq!(near_max.bitmap, 0);
+        assert!(near_max.apply(u64::MAX - 1));
+        assert_eq!(near_max.nonce, u64::MAX);
+        assert!(!near_max.apply(u64::MAX));
     }
 
     #[test]

@@ -99,16 +99,19 @@
 //!    notarization without fetching it explicitly. If `R` never arrives, the view times out.
 //! 8. **One-block execution lag (way 2 only)** settles a block's transactions when the next block
 //!    finalizes with `R`. Way 1 (`report::fast_path`) is implemented and tested but not wired.
-//! 9. **Log membership vs settlement** maps status `yes` to log inclusion, while balance and nonce
-//!    settlement are enforced by `glue::transfers`, producing `Applied` or `Dropped`. Each
-//!    validator publishes signed executed block records to an Exoware store via
-//!    [`publish::Publisher`], and clients read verified records through [`publish::BlockStream`].
-//!    `Applied` is the only outcome the client concludes. A transfer is applied once an accepted
-//!    block (`f + 1` matching validator signatures) marks it applied, or `f + 1` validators report
-//!    an applied account nonce above the transfer's nonce via `Request::Account`. Otherwise the
-//!    helper returns `NotConfirmed` carrying what was observed (whether an accepted block reported
-//!    `Dropped` and the highest nonce `f + 1` validators reported), which is an observation rather
-//!    than a negative outcome.
+//! 9. **Log membership vs settlement** maps status `yes` to log inclusion, while balance and
+//!    windowed nonce settlement are enforced by `glue::transfers`, producing `Applied` or
+//!    `Dropped`. Each account tracks its lowest unconsumed nonce (`base`) plus a 64-bit run-ahead
+//!    bitmap covering `base + 1 ..= base + 64`: in-window unconsumed nonces apply in any order,
+//!    while replays, `u64::MAX`, and nonces beyond `base + 64` settle `Dropped` without changing
+//!    account state. Each validator publishes signed executed block records to an Exoware store
+//!    via [`publish::Publisher`], and clients read verified records through
+//!    [`publish::BlockStream`]. `Applied` is the only outcome the client concludes. A transfer is
+//!    applied once an accepted block (`f + 1` matching validator signatures) marks it applied, or
+//!    `f + 1` distinct validators report an account state with `consumed(nonce)` (below `base` or
+//!    bitmap bit set) via `Request::Account`. Otherwise the helper returns `NotConfirmed` carrying
+//!    what was observed (whether an accepted block reported `Dropped` and the `(f + 1)`-th highest
+//!    `base` nonce), which is an observation rather than a negative outcome.
 //! 10. **Two notions of epoch** keep consensus epochs (fixed at epoch 0 here) separate from key
 //!     epochs over executed heights.
 //! 11. **Upcoming-leader fanout and pushed view stream** let clients subscribe to consensus
@@ -119,10 +122,11 @@
 //!     unprocessed ancestors only the transactions whose notarization `R` reached `2f + 1` yes
 //!     votes. After execution, each validator prunes its own block's ordered transactions and
 //!     every transaction settled as `Applied` or `Dropped`. A transfer rejected under another
-//!     leader stays eligible so a faulty leader cannot burn it. If the view advances between
-//!     two consecutive nonces from the same sender, a leader in the later target set can order
-//!     the later nonce alone when earlier targets did not include the first. The later
-//!     transfer then settles as `Dropped` and must be resent.
+//!     leader stays eligible so a faulty leader cannot burn it. Within the 64-slot account nonce
+//!     window, order between a sender's transfers does not matter: a leader that orders a later
+//!     in-window nonce first applies it harmlessly, and a stranded transfer costs one resend.
+//!     Callers keep pipelined nonces at most 64 beyond the lowest unconfirmed nonce, matching the
+//!     validator's default per-account pool cap of one full window (65 pending submissions).
 //!
 //! # Executed block publishing
 //!

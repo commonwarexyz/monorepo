@@ -273,17 +273,18 @@ async fn wait_stream_tx(
     }
 }
 
-/// Asserts that `tx` confirmed through `BlockStream` rather than the `Request::Account` nonce rule.
+/// Asserts that `tx` confirmed through `BlockStream` rather than the `Request::Account` rule.
 ///
-/// The nonce rule confirms only when `established_nonce > tx.nonce`. Callers that pass
-/// `resubmit_timeout >= deadline` stay on the last-attempt path (deferring the single account
-/// refresh to `deadline - min(request_timeout, deadline / 2)`), and direct `submit` callers never
-/// poll `Request::Account`, so `established_nonce <= tx.nonce` (or `None`) holds by construction
-/// when `BlockStream` confirms `tx`.
+/// The account rule confirms once `f + 1` validators report an account state with
+/// `consumed(tx.nonce)`. Callers that pass `resubmit_timeout >= deadline` stay on the
+/// last-attempt path (deferring the single account refresh to
+/// `deadline - min(request_timeout, deadline / 2)`), and direct `submit` callers never poll
+/// `Request::Account`, so `!client.is_nonce_consumed(tx.nonce)` holds by construction when
+/// `BlockStream` confirms `tx`.
 fn assert_stream_confirmed(client: &Client<deterministic::Context>, tx: &Transaction) {
     assert!(
-        client.established_nonce().is_none_or(|n| n <= tx.nonce),
-        "expected BlockStream confirmation for nonce {}, but established_nonce was {:?}",
+        !client.is_nonce_consumed(tx.nonce),
+        "expected BlockStream confirmation for nonce {}, but cached account states already confirm it (established_nonce={:?})",
         tx.nonce,
         client.established_nonce(),
     );
@@ -582,7 +583,8 @@ fn e2e_honest_4f1_and_transfers() {
             );
             wait_client_stream_applied(&context, &alice_c, &tx_a1).await;
 
-            // Overdraw (nonce 2, amount 5000) and future nonce (99) stop early with NotConfirmed
+            // Overdraw (nonce 2, amount 5000) and beyond-window nonce (99 > 2 + 64) stop early
+            // with NotConfirmed
             // carrying the Dropped and nonce observations, and nonce reuse (0) is ordered and
             // reported Dropped on the stream.
             let tx_over = Transaction {
@@ -766,6 +768,7 @@ fn e2e_honest_4f1_and_transfers() {
                         AccountState {
                             balance: 750,
                             nonce: 3,
+                            bitmap: 0,
                         },
                     ),
                     (
@@ -773,6 +776,7 @@ fn e2e_honest_4f1_and_transfers() {
                         AccountState {
                             balance: 325,
                             nonce: 1,
+                            bitmap: 0,
                         },
                     ),
                     (
@@ -780,6 +784,7 @@ fn e2e_honest_4f1_and_transfers() {
                         AccountState {
                             balance: 25,
                             nonce: 1,
+                            bitmap: 0,
                         },
                     ),
                 ],
@@ -980,10 +985,12 @@ fn e2e_tightness_4f_partial_tags_and_lying_validators() {
                     AccountState {
                         balance: 475,
                         nonce: 1,
+                        bitmap: 0,
                     },
                     AccountState {
                         balance: 525,
                         nonce: 1,
+                        bitmap: 0,
                     },
                 )
             } else {
@@ -991,10 +998,12 @@ fn e2e_tightness_4f_partial_tags_and_lying_validators() {
                     AccountState {
                         balance: 460,
                         nonce: 1,
+                        bitmap: 0,
                     },
                     AccountState {
                         balance: 540,
                         nonce: 0,
+                        bitmap: 0,
                     },
                 )
             };
@@ -1123,6 +1132,7 @@ fn e2e_tightness_4f_partial_tags_and_lying_validators() {
                         AccountState {
                             balance: 450,
                             nonce: 1,
+                            bitmap: 0,
                         },
                     ),
                     (
@@ -1130,6 +1140,7 @@ fn e2e_tightness_4f_partial_tags_and_lying_validators() {
                         AccountState {
                             balance: 550,
                             nonce: 0,
+                            bitmap: 0,
                         },
                     ),
                 ],
@@ -1320,6 +1331,7 @@ fn e2e_restart_one_and_restart_all() {
                             AccountState {
                                 balance: 900,
                                 nonce: 1,
+                                bitmap: 0,
                             },
                         ),
                         (
@@ -1327,6 +1339,7 @@ fn e2e_restart_one_and_restart_all() {
                             AccountState {
                                 balance: 100,
                                 nonce: 0,
+                                bitmap: 0,
                             },
                         ),
                     ],
@@ -1472,6 +1485,7 @@ fn e2e_restart_one_and_restart_all() {
                         AccountState {
                             balance: 650,
                             nonce: 2,
+                            bitmap: 0,
                         },
                     ),
                     (
@@ -1479,6 +1493,7 @@ fn e2e_restart_one_and_restart_all() {
                         AccountState {
                             balance: 350,
                             nonce: 0,
+                            bitmap: 0,
                         },
                     ),
                 ],
@@ -1602,6 +1617,7 @@ fn e2e_n11_f2_honest_run() {
                         AccountState {
                             balance: 300,
                             nonce: 2,
+                            bitmap: 0,
                         },
                     ),
                     (
@@ -1609,6 +1625,7 @@ fn e2e_n11_f2_honest_run() {
                         AccountState {
                             balance: 200,
                             nonce: 0,
+                            bitmap: 0,
                         },
                     ),
                 ],
@@ -1875,8 +1892,16 @@ fn e2e_short_key_epochs_and_bounded_state() {
                 &refs,
                 h_end,
                 &[
-                    (alice, AccountState { balance: 900, nonce: 5 }),
-                    (bob, AccountState { balance: 100, nonce: 0 }),
+                    (alice, AccountState {
+                        balance: 900,
+                        nonce: 5,
+                        bitmap: 0,
+                    }),
+                    (bob, AccountState {
+                        balance: 100,
+                        nonce: 0,
+                        bitmap: 0,
+                    }),
                 ],
                 &allowed,
             )
@@ -1978,6 +2003,7 @@ fn e2e_lookup_network_six_validators_and_user() {
                         AccountState {
                             balance: 425,
                             nonce: 1,
+                            bitmap: 0,
                         },
                     ),
                     (
@@ -1985,6 +2011,7 @@ fn e2e_lookup_network_six_validators_and_user() {
                         AccountState {
                             balance: 75,
                             nonce: 0,
+                            bitmap: 0,
                         },
                     ),
                 ],
@@ -2146,6 +2173,7 @@ fn e2e_store_down_confirms_by_nonce_then_catches_up_store() {
                         AccountState {
                             balance: 800,
                             nonce: 2,
+                            bitmap: 0,
                         },
                     ),
                     (
@@ -2153,6 +2181,7 @@ fn e2e_store_down_confirms_by_nonce_then_catches_up_store() {
                         AccountState {
                             balance: 200,
                             nonce: 0,
+                            bitmap: 0,
                         },
                     ),
                 ],
@@ -2507,6 +2536,7 @@ fn e2e_unbound_fanout_faults_dedup_and_view_latency() {
                         AccountState {
                             balance: 900,
                             nonce: 11,
+                            bitmap: 0,
                         },
                     ),
                     (
@@ -2514,6 +2544,7 @@ fn e2e_unbound_fanout_faults_dedup_and_view_latency() {
                         AccountState {
                             balance: 1100,
                             nonce: 0,
+                            bitmap: 0,
                         },
                     ),
                 ],
@@ -2647,6 +2678,7 @@ fn e2e_duplicate_inclusion_produces_applied_and_dropped_and_client_confirms() {
                         AccountState {
                             balance: 850,
                             nonce: 2,
+                            bitmap: 0,
                         },
                     ),
                     (
@@ -2654,12 +2686,204 @@ fn e2e_duplicate_inclusion_produces_applied_and_dropped_and_client_confirms() {
                         AccountState {
                             balance: 150,
                             nonce: 0,
+                            bitmap: 0,
                         },
                     ),
                 ],
                 &allowed,
             )
             .await;
+        });
+    });
+}
+
+#[test]
+fn e2e_windowed_nonce_out_of_order_beyond_window_and_replay() {
+    run_with_stack(|| {
+        let mut rng = test_rng();
+        let keys = CommitteeKeys::generate(6, &mut rng);
+        let alice_sk = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+        let bob_sk = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+        let alice = Account::from_public_key(&alice_sk.public_key());
+        let bob = Account::from_public_key(&bob_sk.public_key());
+        let genesis = vec![(alice, 1000), (bob, 0)];
+
+        deterministic::Runner::timed(Duration::from_secs(180)).start(move |context| async move {
+            let store = MemoryStore::new();
+            let (_net, oracle) = setup_p2p(&context, &keys.participants, None, TAG_BITS).await;
+            let mut nodes = Vec::new();
+            for i in 0..6usize {
+                nodes.push(
+                    spawn_node(
+                        &context,
+                        &oracle,
+                        &keys,
+                        i,
+                        "e2e_win",
+                        "r1",
+                        28_600 + i as u16,
+                        Binding::None,
+                        TAG_BITS,
+                        NZU64!(100),
+                        &genesis,
+                        None,
+                        Some(store.clone()),
+                    )
+                    .await,
+                );
+            }
+            let vals = client_validators(&keys, &nodes, &HashMap::new());
+            let (alice_c, _ah) = spawn_client(
+                &context,
+                "alice_win",
+                alice_sk,
+                vals,
+                Binding::None,
+                TAG_BITS,
+                None,
+            );
+            while alice_c.connected_count() < 6 || alice_c.choose_epoch() != Some(Epoch::zero()) {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+
+            // 1. Order nonce 1 in an earlier block than nonce 0: both must settle Applied.
+            let tx1 = Transaction {
+                account: alice,
+                epoch: Epoch::zero(),
+                nonce: 1,
+                to: bob,
+                amount: 100,
+            };
+            let sub1 = alice_c.build_submission(tx1, Participant::new(0)).unwrap();
+            assert_eq!(
+                alice_c.submit(Participant::new(0), sub1).await.unwrap(),
+                Ok(())
+            );
+            let (h1, out1) =
+                wait_block_tx_outcome(&context, &nodes[0].chain, 1, tx1.digest()).await;
+            assert_eq!(
+                out1,
+                Outcome::Applied,
+                "in-window nonce 1 before nonce 0 must settle Applied"
+            );
+
+            let tx0 = Transaction {
+                account: alice,
+                epoch: Epoch::zero(),
+                nonce: 0,
+                to: bob,
+                amount: 50,
+            };
+            let sub0 = alice_c.build_submission(tx0, Participant::new(1)).unwrap();
+            assert_eq!(
+                alice_c.submit(Participant::new(1), sub0).await.unwrap(),
+                Ok(())
+            );
+            let (h0, out0) =
+                wait_block_tx_outcome(&context, &nodes[0].chain, h1 + 1, tx0.digest()).await;
+            assert_eq!(
+                out0,
+                Outcome::Applied,
+                "base nonce 0 after nonce 1 must settle Applied"
+            );
+            assert!(h0 > h1);
+
+            // 2. Nonce beyond window (base=2, 2 + 65 = 67) settles Dropped and leaves state
+            // unchanged.
+            let tx_far = Transaction {
+                account: alice,
+                epoch: Epoch::zero(),
+                nonce: 67,
+                to: bob,
+                amount: 25,
+            };
+            let sub_far = alice_c
+                .build_submission(tx_far, Participant::new(2))
+                .unwrap();
+            assert_eq!(
+                alice_c.submit(Participant::new(2), sub_far).await.unwrap(),
+                Ok(())
+            );
+            let (h_far, out_far) =
+                wait_block_tx_outcome(&context, &nodes[0].chain, h0 + 1, tx_far.digest()).await;
+            assert_eq!(
+                out_far,
+                Outcome::Dropped,
+                "beyond-window nonce 67 must settle Dropped"
+            );
+
+            // 3. In-window nonce 4 applies, then replaying nonce 4 while base is 2 settles
+            // Dropped.
+            let tx4 = Transaction {
+                account: alice,
+                epoch: Epoch::zero(),
+                nonce: 4,
+                to: bob,
+                amount: 30,
+            };
+            let sub4 = alice_c.build_submission(tx4, Participant::new(3)).unwrap();
+            assert_eq!(
+                alice_c
+                    .submit(Participant::new(3), sub4.clone())
+                    .await
+                    .unwrap(),
+                Ok(())
+            );
+            let (h4, out4) =
+                wait_block_tx_outcome(&context, &nodes[0].chain, h_far + 1, tx4.digest()).await;
+            assert_eq!(
+                out4,
+                Outcome::Applied,
+                "in-window nonce 4 must settle Applied"
+            );
+
+            let refs: Vec<&Validator<deterministic::Context>> = nodes.iter().collect();
+            wait_executed_height(&context, &refs, h4 + 1).await;
+            assert_eq!(nodes[4].pool.insert(sub4), InsertResult::Inserted);
+            let (h4_dup, out4_dup) =
+                wait_block_tx_outcome(&context, &nodes[0].chain, h4 + 1, tx4.digest()).await;
+            assert_eq!(
+                out4_dup,
+                Outcome::Dropped,
+                "replay of in-window nonce 4 must settle Dropped"
+            );
+            assert!(h4_dup > h4);
+
+            // Verify all honest validators converge to balance=820, base=2, bitmap=bit 1 (nonce 4),
+            // and a store-less Account query confirms nonce 4 while established_nonce stays 2.
+            let h_final = highest_common_height(&refs).await + 1;
+            wait_executed_height(&context, &refs, h_final).await;
+            let mut allowed: HashMap<Account, HashSet<Sha256Digest>> =
+                HashMap::from([(alice, HashSet::new()), (bob, HashSet::new())]);
+            for tx in [tx1, tx0, tx_far, tx4] {
+                allowed.entry(alice).or_default().insert(tx.digest());
+            }
+            assert_honest_convergence(
+                &refs,
+                h_final,
+                &[
+                    (
+                        alice,
+                        AccountState {
+                            balance: 820,
+                            nonce: 2,
+                            bitmap: 1u64 << 1,
+                        },
+                    ),
+                    (
+                        bob,
+                        AccountState {
+                            balance: 180,
+                            nonce: 0,
+                            bitmap: 0,
+                        },
+                    ),
+                ],
+                &allowed,
+            )
+            .await;
+            assert_eq!(alice_c.query_account().await, Some(2));
+            assert!(alice_c.is_applied(&tx4));
         });
     });
 }

@@ -152,7 +152,14 @@ pub async fn seed_genesis<E: StorageContext + Spawner>(
 
     let mut batch = db.new_batch();
     for (account, balance) in canonical {
-        batch = batch.write(account, Some(AccountState { balance, nonce: 0 }));
+        batch = batch.write(
+            account,
+            Some(AccountState {
+                balance,
+                nonce: 0,
+                bitmap: 0,
+            }),
+        );
     }
     let merkleized = batch
         .merkleize(&db)
@@ -571,14 +578,16 @@ mod tests {
                 read_account(&shared, &alice).await,
                 AccountState {
                     balance: 500,
-                    nonce: 0
+                    nonce: 0,
+                    bitmap: 0
                 }
             );
             assert_eq!(
                 read_account(&shared, &bob).await,
                 AccountState {
                     balance: 200,
-                    nonce: 0
+                    nonce: 0,
+                    bitmap: 0
                 }
             );
             assert_eq!(read_account(&shared, &zero).await, AccountState::default());
@@ -880,14 +889,16 @@ mod tests {
                 read_account(&shared, &alice).await,
                 AccountState {
                     balance: 70,
-                    nonce: 3
+                    nonce: 3,
+                    bitmap: 0
                 }
             );
             assert_eq!(
                 read_account(&shared, &bob).await,
                 AccountState {
                     balance: 40,
-                    nonce: 0
+                    nonce: 0,
+                    bitmap: 0
                 }
             );
             assert_eq!(read_account(&shared, &carol).await, AccountState::default());
@@ -1382,6 +1393,7 @@ mod tests {
                 let st = AccountState {
                     balance: 1_000 + i as u64,
                     nonce: 0,
+                    bitmap: 0,
                 };
                 b_one = b_one.write(acct, Some(st));
                 b_eight = b_eight.write(acct, Some(st));
@@ -1410,6 +1422,7 @@ mod tests {
                 let st = AccountState {
                     balance: 500 + i as u64,
                     nonce: 1,
+                    bitmap: 0,
                 };
                 u_one = u_one.write(acct, Some(st));
                 u_eight = u_eight.write(acct, Some(st));

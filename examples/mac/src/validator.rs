@@ -29,7 +29,9 @@ use crate::{
         session_suite,
     },
     tag::Binding,
-    types::{Account, Block, BlockCfg, Column, ConsensusScheme, Executed, ValidatorKey},
+    types::{
+        Account, AccountState, Block, BlockCfg, Column, ConsensusScheme, Executed, ValidatorKey,
+    },
 };
 use commonware_broadcast::buffered;
 use commonware_consensus::{
@@ -90,6 +92,11 @@ use thiserror::Error;
 /// `commonware_runtime::tokio::Config::with_thread_stack_size` or test helper threads) with at
 /// least this stack size.
 pub const RECOMMENDED_STACK_SIZE: usize = 8 * 1024 * 1024;
+
+/// Default per-account submission pool cap: one full account nonce window (`base..=base + 64`).
+///
+/// A validator never needs to hold more than one window of pending submissions for an account.
+pub const DEFAULT_POOL_MAX_PER_ACCOUNT: usize = (AccountState::NONCE_WINDOW + 1) as usize;
 
 /// Returns the Simplex leader elector configuration shared by validators and session clients.
 pub fn committee_elector_config() -> RoundRobin<Sha256> {
@@ -203,7 +210,7 @@ impl Config<ExowareStore> {
             max_transactions: Report::clamp_entries(max_transactions),
             key_epoch_length,
             genesis_balances,
-            pool_max_per_account: 32,
+            pool_max_per_account: DEFAULT_POOL_MAX_PER_ACCOUNT,
             pool_max_total: 256,
             max_pending_acks: NZUsize!(DEFAULT_MAX_PENDING_ACKS),
             leader_timeout: Duration::from_secs(2),

@@ -182,6 +182,9 @@ struct UserArgs {
     count: u64,
 
     /// Starting nonce for the sender account.
+    ///
+    /// Nonces are issued sequentially from `start_nonce`. Pipelined callers must keep at most
+    /// 64 nonces beyond the lowest unconfirmed nonce (nonces above `base + 64` settle Dropped).
     #[arg(long, default_value_t = 0)]
     start_nonce: u64,
 

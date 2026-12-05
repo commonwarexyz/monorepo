@@ -22,7 +22,8 @@ pub enum Request {
     },
     /// Submits a transaction and its per-validator MAC tags to this proposer.
     Submit(Submission),
-    /// Queries the nonce and balance of the session's authenticated account in applied state.
+    /// Queries the applied [`AccountState`] (balance, base nonce, and nonce bitmap) of the
+    /// session's authenticated account.
     Account,
     /// Subscribes this session to pushed consensus view updates starting with the current view.
     Views,
@@ -433,6 +434,7 @@ mod tests {
                 Response::Account(Some(AccountState {
                     balance: 123_456,
                     nonce: u64::MAX,
+                    bitmap: 0x0102_0304_0506_0708,
                 })),
             ),
             (
