@@ -17,10 +17,13 @@
 //! and a task has at most one. Only a runnable polls or schedules its task, so
 //! a cloned [`Task`] cannot manufacture queued work. A wake publishes a
 //! runnable only when the task has none, so duplicate wakes coalesce. A wake
-//! that arrives during a poll is recorded in the state, and the poll hands its
-//! runnable back only if it returns pending. That runnable is offered at the
-//! tail of the poller's run queue, behind its queued work. Completion is
-//! terminal, so a late wake of a finished task is a no-op.
+//! that arrives during a poll is recorded, and the poll hands its runnable
+//! back only if it returns pending and teardown has not cleared the task. A
+//! wake by reference that the poll itself makes on its own thread is recorded
+//! on that thread, without an exchange (see [`Polling`]), and any other in the
+//! state. That runnable is offered at the tail of the poller's run queue,
+//! behind its queued work. Completion is terminal, so a late wake of a finished
+//! task is a no-op.
 //!
 //! Lifecycle transitions, with reference counts omitted:
 //!
@@ -31,9 +34,14 @@
 //!   Queued, Notified  -> unchanged    coalesced, still a releasing exchange
 //!   Complete          -> unchanged    ignored
 //!
+//! A wake by reference from the polling thread, of the task it is polling,
+//! which leaves whichever of the two it finds:
+//!   Running, Notified -> unchanged    recorded on the thread, no exchange
+//!
 //! The poller, holding the runnable:
 //!   Queued            -> Running      `start_poll`
 //!   Running           -> Idle         `finish_pending`, no wake arrived
+//!   Running           -> Queued       `finish_pending`, only the poll woke it
 //!   Notified          -> Queued       `finish_pending`, the runnable is reused
 //!   Running, Notified -> Complete     `complete`, then the future drops
 //!
@@ -78,6 +86,7 @@ use super::{
 };
 use crossbeam_utils::CachePadded;
 use std::{
+    cell,
     future::Future,
     marker::PhantomData,
     mem::{self, ManuallyDrop},
@@ -95,6 +104,139 @@ cfg_if::cfg_if! {
         use loom::sync::atomic::{AtomicUsize, Ordering, fence};
     } else {
         use std::sync::atomic::{AtomicUsize, Ordering, fence};
+    }
+}
+
+// Loom's key gives each modeled thread its own record. The standard one would
+// show every modeled thread the same record, since loom runs them all on one
+// thread.
+cfg_if::cfg_if! {
+    if #[cfg(feature = "loom")] {
+        loom::thread_local! {
+            /// The task this thread is polling, and whether that poll has
+            /// woken its own task by reference.
+            static POLLING: Polling = Polling::new();
+        }
+    } else {
+        thread_local! {
+            /// The task this thread is polling, and whether that poll has
+            /// woken its own task by reference.
+            static POLLING: Polling = const { Polling::new() };
+        }
+    }
+}
+
+/// A thread's record of the task it is polling, through which that poll wakes
+/// its own task without an exchange on the task's state.
+///
+/// Only [`Runnable::poll`] sets the record, around the future's poll, and only
+/// the same thread reads it, so it needs no synchronization. A wake by
+/// reference that finds its own task here is a wake during that task's poll, on
+/// the thread that holds the poll's runnable. It only sets [`Self::woken`] and
+/// leaves the lifecycle as it finds it: `RUNNING`, or `NOTIFIED` if a wake from
+/// elsewhere came first. If the poll returns pending and teardown has not
+/// cleared the task, [`State::finish_pending`] requeues the runnable, as it does
+/// for a wake recorded in the state. A poll that completes drops the wake, and
+/// a cleared one ends in [`State::complete`], as with `NOTIFIED`. Every other
+/// transition treats `RUNNING` as it treats `NOTIFIED`.
+///
+/// The record covers the whole of the future's poll: user code, the
+/// destructors that run inside it, such as a wrapper dropping the future it
+/// finished, and an unwind out of it. It ends before the runtime completes the
+/// task and drops its future, so a wake from that last drop goes through the
+/// state and finds the task complete. [`Restore`] puts back the record that the
+/// poll replaced however the poll ends, so a poll nested in another leaves the
+/// outer one's record as it was.
+///
+/// The exchange such a wake skips still has its effect where a wake promises
+/// one. Whatever happened before the wake happened before the rest of the poll
+/// on the same thread, so the exchange that ends the poll publishes it to the
+/// next poll and to teardown. Two orderings that the exchange gave by accident
+/// are gone, and nothing may rely on them: a waker on another thread that
+/// exchanges during the same poll no longer acquires what the poll wrote before
+/// its own wake, and the poll no longer acquires, at its own wake, what such a
+/// waker wrote before its exchange.
+struct Polling {
+    /// Header of the task whose poll is running on this thread.
+    task: cell::Cell<*const Header>,
+    /// Whether that poll woke its own task by reference on this thread.
+    woken: cell::Cell<bool>,
+}
+
+impl Polling {
+    /// The record of a thread that polls no task.
+    const fn new() -> Self {
+        Self {
+            task: cell::Cell::new(ptr::null()),
+            woken: cell::Cell::new(false),
+        }
+    }
+
+    /// Record that this thread starts polling `task`. The result holds the
+    /// record this one replaces and puts it back when dropped, which ends this
+    /// poll's record. [`Restore::leave`] ends it for a poll that returned.
+    #[inline]
+    fn enter(task: NonNull<Header>) -> Restore {
+        POLLING.with(|polling| Restore {
+            task: polling.task.replace(task.as_ptr()),
+            woken: polling.woken.replace(false),
+        })
+    }
+
+    /// Record a wake of `task` if this thread is polling it. Returns whether
+    /// it did, in which case the poll requeues its runnable if it returns
+    /// pending and teardown has not cleared the task.
+    #[inline]
+    fn wake(task: NonNull<Header>) -> bool {
+        // An escaped waker can run from a native TLS destructor. No poll runs
+        // there, so a record that is gone is a record of no poll.
+        POLLING
+            .try_with(|polling| {
+                let polled = ptr::eq(polling.task.get(), task.as_ptr());
+                if polled {
+                    polling.woken.set(true);
+                }
+                polled
+            })
+            .unwrap_or(false)
+    }
+}
+
+/// The record that a poll's [`Polling::enter`] replaced, put back when this is
+/// dropped.
+///
+/// The drop runs when the poll returns, through [`Self::leave`], and when it
+/// unwinds. Native builds contain a poll's panic inside the poll, but loom
+/// builds let every panic through [`Panics::contain`], and an unwinding poll
+/// must not leave its record, or its flag, to the poll it was nested in or to
+/// the next one on its thread.
+struct Restore {
+    /// Header in the replaced record, null if the thread polled no task.
+    task: *const Header,
+    /// Flag in the replaced record.
+    woken: bool,
+}
+
+impl Restore {
+    /// End the record of a poll that returned, restoring the record it
+    /// replaced. Returns whether the poll woke its own task.
+    #[inline]
+    fn leave(self) -> bool {
+        // Dropping `self` afterwards restores the replaced record.
+        POLLING.with(|polling| polling.woken.get())
+    }
+}
+
+impl Drop for Restore {
+    #[inline]
+    fn drop(&mut self) {
+        // This also runs while a poll unwinds, where a second panic would
+        // abort, so a record that is gone, which has nothing to restore, is
+        // passed over.
+        let _ = POLLING.try_with(|polling| {
+            polling.task.set(self.task);
+            polling.woken.set(self.woken);
+        });
     }
 }
 
@@ -164,12 +306,17 @@ enum AfterWake {
 /// A runnable owns the right to poll while the lifecycle is `QUEUED`. Polling
 /// moves to `RUNNING`, a concurrent wake moves to `NOTIFIED` without a second
 /// runnable, and the poller requeues its runnable only after observing pending.
-/// `COMPLETE` is terminal.
+/// A wake by reference that the poll makes of its own task on its own thread
+/// is recorded there instead (see [`Polling`]) and leaves the lifecycle alone,
+/// so a pending poll that only woke itself requeues from `RUNNING`, through
+/// [`Self::finish_pending`]. `COMPLETE` is terminal.
 ///
 /// Transitions exchange with acquire-release ordering, so writes made before a
 /// wake are visible to the poll it causes, and a poll's writes are visible to
-/// the next poll and to teardown. A sleep's poll that skips its timers' lock
-/// relies on the former (see [`super::sleep`]).
+/// the next poll and to teardown. A wake recorded on the polling thread makes
+/// no exchange, and the exchange that ends its poll publishes for it. A sleep's
+/// poll that skips its timers' lock relies on the former, for the wake by
+/// value that ends a sleep (see [`super::sleep`]).
 struct State(
     /// Lifecycle, cancellation flag, and counted references packed into one word.
     AtomicUsize,
@@ -320,10 +467,13 @@ impl State {
         }
     }
 
-    /// End a poll that returned pending. Going idle releases the polled
+    /// End a poll that returned pending. `woken` is whether the poll woke its
+    /// own task on this thread (see [`Polling`]), which counts as a wake that
+    /// arrived during the poll, so an uncancelled task moves from `RUNNING` to
+    /// `QUEUED` as it does from `NOTIFIED`. Going idle releases the polled
     /// runnable's reference in the same exchange.
     #[inline]
-    fn finish_pending(&self) -> AfterPending {
+    fn finish_pending(&self, woken: bool) -> AfterPending {
         let mut state = self.0.load(Ordering::Acquire);
         loop {
             // Teardown cleared the task mid-poll and left the future to this
@@ -334,6 +484,9 @@ impl State {
             }
 
             let (next, result) = match state & LIFECYCLE {
+                // The poll woke its own task, which the state does not show.
+                // The polled runnable becomes the next one, as below.
+                RUNNING if woken => (Self::with_lifecycle(state, QUEUED), AfterPending::Requeue),
                 // No wake arrived. The next wake publishes a new runnable, so
                 // this one is released in the same exchange.
                 RUNNING => {
@@ -790,6 +943,13 @@ impl Task {
 
     /// Wake without giving up this reference.
     fn wake_by_ref(&self) {
+        // A poll that wakes its own task on its own thread records the wake
+        // there. If it returns pending and teardown has not cleared the task,
+        // its end requeues the runnable.
+        if Polling::wake(self.0) {
+            return;
+        }
+
         if self.state.notify_by_ref() {
             // SAFETY: the exchange counted a reference for the published
             // runnable, which the adopted task takes over, and `self.0`
@@ -924,6 +1084,13 @@ impl Runnable {
         // and a panic completes the task like a ready future does. The waker
         // borrows this runnable's reference, so passing it counts nothing.
         let task = &self.0;
+
+        // From here until the future's poll returns or unwinds, a wake by
+        // reference of this task on this thread is recorded here, also one
+        // from a destructor that runs inside that poll. The record ends before
+        // the task is completed and its future dropped below, so a wake from
+        // that drop goes through the state.
+        let polling = Polling::enter(task.0);
         let polled = Panics::contain(|| {
             let waker = task.waker();
             let mut cx = Context::from_waker(&waker);
@@ -934,11 +1101,12 @@ impl Runnable {
             // NOTIFIED below.
             unsafe { (task.vtable.poll)(task.0, &mut cx) }
         });
+        let woken = polling.leave();
 
         // A pending poll leaves the task idle or requeues this runnable, unless
         // teardown cleared the task meanwhile, which completes it below.
         if matches!(polled, Some(Poll::Pending)) {
-            match task.state.finish_pending() {
+            match task.state.finish_pending(woken) {
                 AfterPending::Done => {
                     // The exchange released this runnable's reference.
                     mem::forget(self);
@@ -1543,6 +1711,182 @@ pub mod tests {
         retire(&set, retired);
         assert!(scheduled(&pool).is_empty());
         assert_eq!(refs(&task), 1);
+    }
+
+    /// A poll that wakes its own task by reference records the wake on its
+    /// thread and leaves the state alone, and a wake of the same task from
+    /// another thread during that poll goes through the state. Either requeues
+    /// the polled runnable, once. A wake of another task during the poll
+    /// publishes that task's runnable as usual, and a poll of another task
+    /// nested in the poll records that task's own wake and gives the outer
+    /// poll its record back.
+    #[test]
+    fn test_self_wake_during_poll_is_recorded_on_the_polling_thread() {
+        for foreign in [false, true] {
+            let pool = pool();
+            let set = Tasks::new(1);
+            let mut ready = Ready::private();
+            let owner = set.id();
+
+            // A task that wakes itself once, for the poll to poll inside
+            // itself.
+            let drops = Arc::new(AtomicUsize::new(0));
+            let nested = insert(
+                &set,
+                &mut ready,
+                &pool,
+                SelfWaker {
+                    wakes: 1,
+                    polls: 2,
+                    _drops: DropCount(drops.clone()),
+                },
+            );
+            let inner = Arc::new(Mutex::new(ready.pop()));
+
+            // An idle task for the poll to wake.
+            let other = insert(&set, &mut ready, &pool, pending::<()>());
+            assert!(matches!(
+                ready.pop().unwrap().poll(set.id()),
+                AfterPoll::Done
+            ));
+
+            // The lifecycle the polled task shows after its own wake and at
+            // the end of its poll.
+            let own: Arc<Mutex<Option<Task>>> = Arc::new(Mutex::new(None));
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let task = insert(&set, &mut ready, &pool, {
+                let (own, seen, other) = (own.clone(), seen.clone(), other.clone());
+                let inner = inner.clone();
+                let mut polls = 0;
+                poll_fn(move |cx| {
+                    let lifecycle = || {
+                        let own = own.lock();
+                        own.as_ref().unwrap().state.0.load(Ordering::Acquire) & LIFECYCLE
+                    };
+                    polls += 1;
+                    if polls == 2 {
+                        return Poll::Ready(());
+                    }
+
+                    cx.waker().wake_by_ref();
+                    seen.lock().push(lifecycle());
+
+                    // The nested poll's own wake requeues its runnable and
+                    // leaves this poll's record, flag included, as it was.
+                    let runnable = inner.lock().take().unwrap();
+                    let AfterPoll::Requeue(runnable) = runnable.poll(owner) else {
+                        panic!("nested self-woken pending poll must requeue");
+                    };
+                    *inner.lock() = Some(runnable);
+                    if foreign {
+                        let waker = cx.waker();
+                        thread::scope(|scope| {
+                            scope.spawn(|| waker.wake_by_ref());
+                        });
+                    }
+                    other.waker().wake_by_ref();
+                    seen.lock().push(lifecycle());
+                    Poll::Pending
+                })
+            });
+            *own.lock() = Some(task.clone());
+
+            // The pending poll hands its runnable back, although a poll
+            // nested in it came after its own wake, and only the other task's
+            // wake published a runnable.
+            let AfterPoll::Requeue(runnable) = ready.pop().unwrap().poll(set.id()) else {
+                panic!("self-woken pending poll must requeue");
+            };
+            assert_eq!(task_of(&runnable).as_ptr(), task.as_ptr());
+            assert_eq!(
+                *seen.lock(),
+                [RUNNING, if foreign { NOTIFIED } else { RUNNING }]
+            );
+            let published = scheduled(&pool);
+            assert_eq!(published.len(), 1);
+            assert_eq!(task_of(&published[0]).as_ptr(), other.as_ptr());
+            for runnable in published {
+                runnable.discard();
+            }
+
+            // The requeued runnable polls the task to completion.
+            let AfterPoll::Retire(retired) = runnable.poll(set.id()) else {
+                panic!("final poll must complete");
+            };
+            retire(&set, retired);
+            own.lock().take();
+            assert_eq!(refs(&task), 1);
+            other.clear();
+            retire(&set, other);
+
+            // The nested task's requeued runnable completes it.
+            let runnable = inner.lock().take().unwrap();
+            let AfterPoll::Retire(retired) = runnable.poll(set.id()) else {
+                panic!("nested final poll must complete");
+            };
+            assert_eq!(drops.load(Ordering::Relaxed), 1);
+            retire(&set, retired);
+            assert_eq!(refs(&nested), 1);
+        }
+    }
+
+    /// A poll's record gives way to the record of a poll nested in it and
+    /// comes back with its own flag when the nested poll ends, whether that
+    /// poll returns or unwinds, as a poll can in a loom build. No record is
+    /// left once the outer poll ends.
+    #[test]
+    fn test_polling_record_is_restored_after_a_nested_poll_returns_or_unwinds() {
+        let pool = pool();
+        let set = Tasks::new(1);
+        let mut ready = Ready::private();
+
+        // Two idle tasks, whose headers the records name.
+        let mut idle = || {
+            let task = insert(&set, &mut ready, &pool, pending::<()>());
+            assert!(matches!(
+                ready.pop().unwrap().poll(set.id()),
+                AfterPoll::Done
+            ));
+            task
+        };
+        let (outer, inner) = (idle(), idle());
+
+        for unwind in [false, true] {
+            for outer_woken in [false, true] {
+                let record = Polling::enter(outer.0);
+                if outer_woken {
+                    assert!(Polling::wake(outer.0));
+                }
+
+                // The nested poll's record names its own task only, and the
+                // poll wakes that task before it returns or unwinds.
+                let nested = catch_unwind(AssertUnwindSafe(|| {
+                    let record = Polling::enter(inner.0);
+                    assert!(!Polling::wake(outer.0));
+                    assert!(Polling::wake(inner.0));
+                    assert!(!unwind, "nested poll unwinds");
+                    record.leave()
+                }));
+                assert_eq!(nested.ok(), (!unwind).then_some(true));
+
+                // The outer record is back, naming the outer task, with the
+                // flag it had, not the nested poll's.
+                POLLING.with(|polling| {
+                    assert!(std::ptr::eq(polling.task.get(), outer.0.as_ptr()));
+                });
+                assert!(!Polling::wake(inner.0));
+                assert_eq!(record.leave(), outer_woken);
+
+                // No record is left.
+                assert!(!Polling::wake(outer.0));
+                assert!(!Polling::wake(inner.0));
+            }
+        }
+
+        for task in [outer, inner] {
+            task.clear();
+            retire(&set, task);
+        }
     }
 
     /// A panicking poll completes its task, which leaves the set, and its
@@ -3118,40 +3462,207 @@ mod loom_tests {
     }
 
     /// Teardown on another thread, racing the poll path of a task that wakes
-    /// itself once, never touches the future during a poll and drops it once:
-    /// the drain's clear when no poll runs, the poller when the clear finds
-    /// its poll running, with or without a wake recorded. Only the set and the
-    /// poller's runnable hold references, and whichever goes last frees the
-    /// cell.
+    /// itself once, by reference, which its thread records, or by value, which
+    /// the state records, never touches the future during a poll and drops it
+    /// once: the drain's clear when no poll runs, the poller when the clear
+    /// finds its poll running, with or without a wake recorded. Only the set
+    /// and the poller's runnable keep references across polls, and the
+    /// by-value arm briefly holds a cloned waker's reference, which its wake
+    /// consumes. Whichever reference goes last frees the cell.
     #[test]
     fn test_teardown_racing_the_poll_path_drops_the_future_once() {
+        for by_value in [false, true] {
+            loom::model(move || {
+                let (pool, _parkers) = pool(1);
+                let set = Arc::new(Tasks::new(1));
+                let drops = Arc::new(AtomicUsize::new(0));
+                let guard = DropCount(drops.clone());
+                let mut woken = false;
+                let future = poll_fn(move |cx| {
+                    let _ = &guard;
+                    if !woken {
+                        woken = true;
+                        if by_value {
+                            let waker = cx.waker().clone();
+                            waker.wake();
+                        } else {
+                            cx.waker().wake_by_ref();
+                        }
+                    }
+                    Poll::<()>::Pending
+                });
+                let (task, runnable) = Task::new(future, &set, std::sync::Arc::downgrade(&pool));
+                assert!(set.insert(task).is_ok());
+
+                let tearing_down = thread::spawn({
+                    let set = set.clone();
+                    let pool = pool.clone();
+                    move || teardown(&set, &pool)
+                });
+                run(&set, runnable);
+                tearing_down.join().unwrap();
+
+                // Every reference is gone, so the cell freed its pool handle.
+                assert_eq!(drops.load(Ordering::Relaxed), 1);
+                assert_eq!(std::sync::Arc::weak_count(&pool), 0);
+            });
+        }
+    }
+
+    /// A poll that wakes its own task, which its thread records, racing a wake
+    /// from another thread, which the state records, loses neither and polls
+    /// the task with one runnable at a time. The first poll stays pending, so
+    /// its end always requeues its runnable. The task completes in a later
+    /// poll that its runnable runs, or in the poll of a runnable the foreign
+    /// wake pushes into the global queue. No reference leaks.
+    #[test]
+    fn test_self_wake_racing_a_foreign_wake_is_never_lost() {
+        for by_value in [false, true] {
+            loom::model(move || {
+                let (pool, _parkers) = pool(1);
+                let set = Tasks::new(1);
+                let signal = Arc::new(AtomicBool::new(false));
+                let drops = Arc::new(AtomicUsize::new(0));
+                let polls = Arc::new(AtomicUsize::new(0));
+
+                // The first poll wakes its own task and stays pending,
+                // whatever the signal says. Every later poll completes once
+                // the signal is set.
+                let future = poll_fn({
+                    let (signal, polls) = (signal.clone(), polls.clone());
+                    let guard = DropCount(drops.clone());
+                    move |cx| {
+                        let _ = &guard;
+                        if polls.fetch_add(1, Ordering::Relaxed) == 0 {
+                            cx.waker().wake_by_ref();
+                            return Poll::Pending;
+                        }
+                        if signal.load(Ordering::Acquire) {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    }
+                });
+                let (task, runnable) = Task::new(future, &set, std::sync::Arc::downgrade(&pool));
+                assert!(set.insert(task.clone()).is_ok());
+                let waker = Waker::clone(&task.waker());
+
+                // Another thread signals the future and wakes it while this
+                // one polls.
+                let waking = thread::spawn(move || {
+                    signal.store(true, Ordering::Release);
+                    if by_value {
+                        waker.wake();
+                    } else {
+                        waker.wake_by_ref();
+                    }
+                });
+                let mut completed = run(&set, runnable);
+                waking.join().unwrap();
+
+                // The first poll's own wake requeued its runnable, so the task
+                // was polled again whatever the other thread did.
+                assert!(polls.load(Ordering::Relaxed) >= 2, "self-wake lost");
+
+                // A wake that found the task idle pushed a runnable into the global
+                // queue.
+                while let Some(runnable) = pool.pop() {
+                    assert!(!completed, "a completed task received a runnable");
+                    completed = run(&set, runnable);
+                }
+                assert!(completed, "wake lost");
+                assert!(
+                    polls.load(Ordering::Relaxed) <= 3,
+                    "a wake was polled twice"
+                );
+                assert_eq!(drops.load(Ordering::Relaxed), 1);
+
+                // Only this reference remains, and it frees the cell.
+                assert_eq!(refs(&task.state), 1);
+                drop(task);
+                assert_eq!(std::sync::Arc::weak_count(&pool), 0);
+            });
+        }
+    }
+
+    /// The exchange that ends a pending poll publishes what the poll wrote to
+    /// the next poll, on another worker, also when the poll woke its own task
+    /// and that wake, recorded on its thread, made no exchange.
+    ///
+    /// The other worker learns that the first poll began, from before its
+    /// write, and nothing later from that thread. It claims the next poll
+    /// through the state alone and must then read the write, though the write
+    /// and the read are both relaxed. A schedule in which it comes before the
+    /// first poll has ended claims nothing.
+    #[test]
+    fn test_self_woken_poll_publishes_its_writes_to_the_next_poll() {
         loom::model(|| {
             let (pool, _parkers) = pool(1);
-            let set = Arc::new(Tasks::new(1));
+            let set = Tasks::new(1);
             let drops = Arc::new(AtomicUsize::new(0));
-            let guard = DropCount(drops.clone());
-            let mut woken = false;
-            let future = poll_fn(move |cx| {
-                let _ = &guard;
-                if !woken {
-                    woken = true;
+            let payload = Arc::new(AtomicUsize::new(0));
+            let began: Ran = Arc::new((Mutex::new(false), Condvar::new()));
+
+            // The poll raises `began`, then writes, wakes its own task, and
+            // stays pending.
+            let future = poll_fn({
+                let (payload, began) = (payload.clone(), began.clone());
+                let guard = DropCount(drops.clone());
+                move |cx| {
+                    let _ = &guard;
+                    *began.0.lock().unwrap() = true;
+                    began.1.notify_all();
+                    payload.store(1, Ordering::Relaxed);
                     cx.waker().wake_by_ref();
+                    Poll::<()>::Pending
                 }
-                Poll::<()>::Pending
             });
             let (task, runnable) = Task::new(future, &set, std::sync::Arc::downgrade(&pool));
-            assert!(set.insert(task).is_ok());
+            assert!(set.insert(task.clone()).is_ok());
 
-            let tearing_down = thread::spawn({
-                let set = set.clone();
-                let pool = pool.clone();
-                move || teardown(&set, &pool)
+            // The other worker claims the next poll if the first has ended,
+            // reads what it wrote, and ends its own poll idle, which releases
+            // the reference of the runnable it polled with.
+            let peer = thread::spawn({
+                let task = task.clone();
+                move || {
+                    wait_ran(&began);
+                    if !task.state.start_poll() {
+                        return false;
+                    }
+                    assert_eq!(
+                        payload.load(Ordering::Relaxed),
+                        1,
+                        "the poll's write was not published"
+                    );
+                    assert!(matches!(
+                        task.state.finish_pending(false),
+                        AfterPending::Done
+                    ));
+                    true
+                }
             });
-            run(&set, runnable);
-            tearing_down.join().unwrap();
 
-            // Every reference is gone, so the cell freed its pool handle.
+            // The poll's own wake requeues its runnable.
+            let AfterPoll::Requeue(runnable) = runnable.poll(set.id()) else {
+                panic!("self-woken pending poll must requeue");
+            };
+            if peer.join().unwrap() {
+                // The other worker polled with this runnable's right and
+                // released its reference.
+                std::mem::forget(runnable);
+            } else {
+                // The task stays queued until teardown clears it.
+                runnable.discard();
+            }
+
+            teardown(&set, &pool);
             assert_eq!(drops.load(Ordering::Relaxed), 1);
+
+            // Only this reference remains, and it frees the cell.
+            assert_eq!(refs(&task.state), 1);
+            drop(task);
             assert_eq!(std::sync::Arc::weak_count(&pool), 0);
         });
     }
@@ -3163,7 +3674,7 @@ mod loom_tests {
         loom::model(|| {
             let state = Arc::new(State::new());
             assert!(state.start_poll());
-            assert!(matches!(state.finish_pending(), AfterPending::Done));
+            assert!(matches!(state.finish_pending(false), AfterPending::Done));
 
             let wake = thread::spawn({
                 let state = Arc::clone(&state);

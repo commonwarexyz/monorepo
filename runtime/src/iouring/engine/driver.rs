@@ -849,6 +849,13 @@ impl State {
 
     /// Advance only notified permit waits, using a wake path that survives worker closure.
     fn poll_acquisitions(&mut self, deferred: &mut Deferred) {
+        // Every service pass comes here, and almost always nothing waits. An
+        // empty set has no wait to advance or wake target to register, and a
+        // wait pushed later is polled when it is pushed.
+        if self.acquiring.is_empty() {
+            return;
+        }
+
         while let Poll::Ready(Some((id, permit))) = Pin::new(&mut self.acquiring)
             .poll_next(&mut Context::from_waker(&self.acquisition_waker))
         {

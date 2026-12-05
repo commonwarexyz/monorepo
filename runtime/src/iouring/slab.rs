@@ -105,17 +105,16 @@ impl<T> Slab<T> {
     /// Remove a live value, advancing the slot's generation so `id` stops resolving.
     pub fn remove(&mut self, id: Id) -> Option<T> {
         let slot = self.slots.get_mut(id.index as usize)?;
-        if slot.generation != id.generation {
+        if slot.generation != id.generation || slot.value.is_none() {
             return None;
         }
-        let value = slot.value.take()?;
         self.len -= 1;
         if let Some(generation) = slot.generation.checked_add(1) {
             slot.generation = generation;
             slot.next_free = self.free;
             self.free = Some(id.index as usize);
         }
-        Some(value)
+        slot.value.take()
     }
 
     /// Number of slots, including vacant and retired ones.
