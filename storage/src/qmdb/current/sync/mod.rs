@@ -38,6 +38,7 @@ use crate::{
         },
         current::{db, grafting},
         metrics::Metrics as AnyMetrics,
+        operation::ReadKey,
         sync::{Database, DatabaseConfig as Config, Hooks, Request, source},
     },
     translator::Translator,
@@ -204,7 +205,7 @@ where
     H: Hasher,
     U: Update,
     S: Strategy,
-    Operation<F, U>: Codec,
+    Operation<F, U>: Codec + ReadKey<F>,
 {
     type Family = F;
     type Context = E;
@@ -253,7 +254,7 @@ where
     H: Hasher,
     U: Update,
     S: Strategy,
-    Operation<F, U>: Codec,
+    Operation<F, U>: Codec + ReadKey<F>,
 {
     async fn from_sync_result(
         context: E,

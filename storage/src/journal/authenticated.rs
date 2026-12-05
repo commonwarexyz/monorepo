@@ -53,7 +53,8 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use commonware_codec::{Encode, EncodeShared};
+use bytes::Bytes;
+use commonware_codec::{Encode, EncodeShared, Read};
 use commonware_cryptography::{Digest, Hasher};
 use commonware_macros::boxed;
 use commonware_parallel::Strategy;
@@ -1265,6 +1266,25 @@ where
         }
         self.journal.replay(range, buffer, read_options).await
     }
+
+    async fn replay_raw(
+        &self,
+        range: Range<u64>,
+        buffer: NonZeroUsize,
+        read_options: ReadOptions,
+    ) -> Result<impl Stream<Item = Result<Batch<Bytes>, JournalError>> + Send, JournalError> {
+        if range.start < self.bounds().start {
+            return Err(JournalError::ItemPruned(range.start));
+        }
+        self.journal.replay_raw(range, buffer, read_options).await
+    }
+
+    fn codec_config(&self) -> Option<&<C::Item as Read>::Cfg>
+    where
+        C::Item: Read,
+    {
+        self.journal.codec_config()
+    }
 }
 
 impl<F, E, C, H, S> merkle::storage::Storage<F> for Journal<F, E, C, H, S>
@@ -1551,6 +1571,25 @@ where
         }
         self.journal.replay(range, buffer, read_options).await
     }
+
+    async fn replay_raw(
+        &self,
+        range: Range<u64>,
+        buffer: NonZeroUsize,
+        read_options: ReadOptions,
+    ) -> Result<impl Stream<Item = Result<Batch<Bytes>, JournalError>> + Send, JournalError> {
+        if range.start < self.bounds().start {
+            return Err(JournalError::ItemPruned(range.start));
+        }
+        self.journal.replay_raw(range, buffer, read_options).await
+    }
+
+    fn codec_config(&self) -> Option<&<R::Item as Read>::Cfg>
+    where
+        R::Item: Read,
+    {
+        self.journal.codec_config()
+    }
 }
 
 #[commonware_macros::stability(ALPHA)]
@@ -1812,7 +1851,7 @@ mod tests {
     use crate::{
         journal::contiguous::{
             fixed::{Config as JConfig, Journal as ContiguousJournal},
-            tests::replay_items,
+            tests::{collect_raw, replay_items},
             variable::{Config as VConfig, Journal as VariableJournal},
         },
         merkle::{
@@ -4232,6 +4271,49 @@ mod tests {
     fn test_replay_from_middle_mmb() {
         let executor = deterministic::Runner::default();
         executor.start(test_replay_from_middle_inner::<mmb::Family>);
+    }
+
+    /// A raw replay through the journal and through a snapshot of it yields each operation's
+    /// encoding, and refuses a range that starts below the pruning boundary.
+    async fn test_replay_raw_inner<F: Family + PartialEq>(context: Context) {
+        let journal = create_journal_with_ops::<F>(context, "replay_raw", 50).await;
+        let expected: Vec<_> = (0..50u64)
+            .map(|i| (i, create_operation::<F>(i as u8).encode()))
+            .collect();
+        let raw = collect_raw(&journal, 0..50, NZUsize!(100)).await;
+        assert_eq!(raw.unwrap(), expected);
+        let raw = collect_raw(&journal, 25..50, NZUsize!(100)).await;
+        assert_eq!(raw.unwrap(), expected[25..]);
+        assert!(journal.codec_config().is_some());
+
+        let (journal, snapshot) = journal.snapshot().await.unwrap();
+        let raw = collect_raw(&snapshot, 0..50, NZUsize!(100)).await;
+        assert_eq!(raw.unwrap(), expected);
+        assert!(snapshot.codec_config().is_some());
+        drop(snapshot);
+
+        let (journal, _) = journal.prune(Location::new(20)).await.unwrap();
+        let start = journal.bounds().start;
+        assert!(start > 0);
+        let raw = collect_raw(&journal, 0..50, NZUsize!(100)).await;
+        assert!(matches!(raw, Err(JournalError::ItemPruned(0))));
+        let (_journal, snapshot) = journal.snapshot().await.unwrap();
+        let raw = collect_raw(&snapshot, 0..50, NZUsize!(100)).await;
+        assert!(matches!(raw, Err(JournalError::ItemPruned(0))));
+        let raw = collect_raw(&snapshot, start..50, NZUsize!(100)).await;
+        assert_eq!(raw.unwrap(), expected[start as usize..]);
+    }
+
+    #[test_traced("INFO")]
+    fn test_replay_raw_mmr() {
+        let executor = deterministic::Runner::default();
+        executor.start(test_replay_raw_inner::<mmr::Family>);
+    }
+
+    #[test_traced("INFO")]
+    fn test_replay_raw_mmb() {
+        let executor = deterministic::Runner::default();
+        executor.start(test_replay_raw_inner::<mmb::Family>);
     }
 
     /// Verify the speculative batch API: fork two batches, verify independent roots, apply one.

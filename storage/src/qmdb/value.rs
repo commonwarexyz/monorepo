@@ -38,9 +38,15 @@ impl<V: VariableValue> ValueEncoding for VariableEncoding<V> {
 }
 
 /// A fixed-size, clonable value.
+///
+/// Encoding a value decoded from some bytes must reproduce those bytes. A database hashes some
+/// operations as stored and others as encoded again, and the two must agree.
 pub trait FixedValue: CodecFixedShared + Clone + 'static {}
 impl<T: CodecFixedShared + Clone + 'static> FixedValue for T {}
 
 /// A variable-size, clonable value.
+///
+/// Encoding a value decoded from some bytes must reproduce those bytes. A database hashes some
+/// operations as stored and others as encoded again, and the two must agree.
 pub trait VariableValue: CodecShared + Clone + 'static {}
 impl<T: CodecShared + Clone + 'static> VariableValue for T {}
