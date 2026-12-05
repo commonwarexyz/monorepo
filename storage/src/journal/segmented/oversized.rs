@@ -66,7 +66,6 @@ use commonware_utils::sequence::U64 as SectionKey;
 use futures::{FutureExt as _, future::try_join};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
-    iter,
     num::NonZeroUsize,
 };
 use tracing::warn;
@@ -580,7 +579,7 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
         (self.values, offset, size) = self.values.append(section, value).await?;
         let position;
         (self, position) = self
-            .append_index(section, iter::once(entry.with_location(offset, size)))
+            .append_index(section, &[entry.with_location(offset, size)])
             .await?;
         Ok((self, position, offset, size))
     }
@@ -588,15 +587,20 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
     /// Append multiple entry/value pairs to one section.
     ///
     /// Values are written before their located index entries. Returns the last index position and
-    /// each value's `(offset, size)` in input order. All encoded value frames are held in one
-    /// temporary buffer, so callers should bound the total encoded input size. Returns
-    /// [Error::EmptyAppend] for no entries.
+    /// the appended entries in input order, each carrying its value's location. All encoded value
+    /// frames are held in one temporary buffer, so callers should bound the total encoded input
+    /// size. Returns [Error::EmptyAppend] for no entries.
+    ///
+    /// A batch is not atomic across a crash. Its index entries are appended one at a time, so
+    /// recovery may keep any prefix of the batch, including none of it, and discard the values
+    /// past that prefix. A caller that needs all or nothing must compare the recovered section
+    /// length with the length it expects.
     #[commonware_macros::stability(ALPHA)]
     pub async fn append_many<'a>(
         mut self,
         section: u64,
         entries: impl IntoIterator<Item = (I, &'a V)>,
-    ) -> Result<(Self, u64, Vec<(u64, u32)>), Error>
+    ) -> Result<(Self, u64, Vec<I>), Error>
     where
         V: 'a,
     {
@@ -607,24 +611,20 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
         (self.values, locations) = self.values.append_many(section, values).await?;
         let located: Vec<I> = entries
             .into_iter()
-            .zip(&locations)
-            .map(|(entry, &(offset, size))| entry.with_location(offset, size))
+            .zip(locations)
+            .map(|(entry, (offset, size))| entry.with_location(offset, size))
             .collect();
         let position;
-        (self, position) = self.append_index(section, located).await?;
-        Ok((self, position, locations))
+        (self, position) = self.append_index(section, &located).await?;
+        Ok((self, position, located))
     }
 
     /// Append index entries whose values are already written to `section`, returning the last
     /// entry's position.
-    async fn append_index(
-        mut self,
-        section: u64,
-        entries: impl IntoIterator<Item = I>,
-    ) -> Result<(Self, u64), Error> {
+    async fn append_index(mut self, section: u64, entries: &[I]) -> Result<(Self, u64), Error> {
         let mut position = 0;
         for entry in entries {
-            (self.index, position) = self.index.append(section, &entry).await?;
+            (self.index, position) = self.index.append(section, entry).await?;
         }
 
         // Track this section so a later sync can prove and publish its new length. A fresh
@@ -1499,8 +1499,6 @@ mod tests {
         });
     }
 
-    /// Tracked recovery truncates the index at the first entry whose value bytes were lost and
-    /// keeps the entries before it.
     #[test_traced]
     fn test_oversized_append_many_recovery() {
         for compression in [None, Some(3)] {
@@ -1516,21 +1514,17 @@ mod tests {
                 let oversized = open_tracked(context.child("first"), cfg.clone())
                     .await
                     .unwrap();
-                let (oversized, first, first_location) = oversized
+                let (oversized, first, first_located) = oversized
                     .append_many(5, [(TestEntry::new(0, 0, 0), &[0; 16])])
                     .await
                     .unwrap();
                 assert_eq!(first, 0);
-                assert_eq!(first_location.len(), 1);
-                assert_eq!(
-                    oversized
-                        .get_value(5, first_location[0].0, first_location[0].1)
-                        .await
-                        .unwrap(),
-                    [0; 16]
-                );
+                assert_eq!(first_located.len(), 1);
+                assert_eq!(first_located[0].id, 0);
+                let (offset, size) = first_located[0].value_location();
+                assert_eq!(oversized.get_value(5, offset, size).await.unwrap(), [0; 16]);
                 // A larger batch must place adjacent values behind matching index entries.
-                let (oversized, last, locations) = oversized
+                let (oversized, last, located) = oversized
                     .append_many(
                         5,
                         entries.iter().map(|(entry, value)| (entry.clone(), value)),
@@ -1538,7 +1532,11 @@ mod tests {
                     .await
                     .unwrap();
                 assert_eq!(last, 3);
-                assert_eq!(locations.len(), entries.len());
+                assert_eq!(located.len(), entries.len());
+                for (entry, (expected, _)) in located.iter().zip(&entries) {
+                    assert_eq!(entry.id, expected.id);
+                }
+                let locations: Vec<_> = located.iter().map(Record::value_location).collect();
                 for pair in locations.windows(2) {
                     assert_eq!(pair[0].0 + u64::from(pair[0].1), pair[1].0);
                 }
@@ -1587,7 +1585,7 @@ mod tests {
                     .await
                     .unwrap();
                     let values = (1..=ENTRIES).map(|id| [id as u8; 16]).collect::<Vec<_>>();
-                    let (oversized, _, locations) = oversized
+                    let (oversized, _, located) = oversized
                         .append_many(
                             1,
                             (1..=ENTRIES)
@@ -1596,6 +1594,7 @@ mod tests {
                         )
                         .await
                         .unwrap();
+                    let locations: Vec<_> = located.iter().map(Record::value_location).collect();
                     drop(oversized.sync(1).await.unwrap());
 
                     // Simulate a crash that kept every value but only a prefix of the index.
@@ -1653,11 +1652,11 @@ mod tests {
         batch: Vec<(TestEntry, TestValue)>,
     ) -> impl Future<Output = Oversized<E, TestEntry, TestValue>> + Send {
         async move {
-            let (journal, _, locations) = journal
+            let (journal, _, located) = journal
                 .append_many(0, batch.iter().map(|(entry, value)| (entry.clone(), value)))
                 .await
                 .unwrap();
-            assert_eq!(locations.len(), batch.len());
+            assert_eq!(located.len(), batch.len());
             journal
         }
     }
@@ -1692,7 +1691,7 @@ mod tests {
             .await
             .unwrap();
             assert!(matches!(
-                oversized.append_many(0, iter::empty()).await,
+                oversized.append_many(0, std::iter::empty()).await,
                 Err(Error::EmptyAppend)
             ));
         });
@@ -1726,6 +1725,8 @@ mod tests {
         });
     }
 
+    /// Tracked recovery truncates the index at the first entry whose value bytes were lost and
+    /// keeps the entries before it.
     #[test_traced]
     fn test_oversized_tracked_recovery_truncates_lost_value_tail() {
         let executor = deterministic::Runner::default();
