@@ -17,7 +17,7 @@
 
 use crate::{
     tag::{Binding, MAX_TAG_BITS, Tag, TagKey},
-    types::Account,
+    types::{Account, SeededBuildHasher},
 };
 use bytes::BufMut;
 use commonware_actor::mailbox::{self as actor_mailbox, Policy, Receiver, Sender};
@@ -27,6 +27,7 @@ use commonware_codec::{
 use commonware_consensus::types::{Epoch, EpochDelta};
 use commonware_cryptography::sha256::Digest as Sha256Digest;
 use commonware_macros::select_loop;
+use commonware_parallel::{Sequential, Strategy};
 use commonware_runtime::{
     ContextCell, Handle, ReadOptions, Spawner, buffer::paged::CacheRef, spawn_cell,
 };
@@ -39,12 +40,17 @@ use commonware_utils::{
     Participant,
     channel::{fallible::OneshotExt as _, oneshot},
     sequence::FixedBytes,
+    sync::RwLock,
 };
 use rand_core::CryptoRng;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fmt,
     num::NonZeroUsize,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tracing::debug;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -92,8 +98,56 @@ const fn open_window(tip: Epoch) -> (Epoch, Epoch) {
 }
 
 /// Secret 32-byte per-epoch seed used to derive user MAC keys.
-#[derive(Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 struct Seed([u8; 32]);
+
+/// Immutable snapshot of the open epoch window and its seeds for lock-free parallel reads.
+struct OpenSeeds {
+    tip: Epoch,
+    binding: Binding,
+    tag_bits: u32,
+    seeds: Vec<(Epoch, Seed)>,
+}
+
+impl OpenSeeds {
+    fn from_map(
+        tip: Epoch,
+        seeds: &BTreeMap<Epoch, Seed>,
+        binding: Binding,
+        tag_bits: u32,
+    ) -> Self {
+        Self {
+            tip,
+            binding,
+            tag_bits,
+            seeds: seeds.iter().map(|(&e, s)| (e, s.clone())).collect(),
+        }
+    }
+
+    fn derive_key(&self, epoch: Epoch, account: &Account) -> Option<TagKey> {
+        let (floor, ceiling) = open_window(self.tip);
+        if epoch < floor || epoch > ceiling {
+            return None;
+        }
+        self.seeds
+            .iter()
+            .find(|(e, _)| *e == epoch)
+            .map(|(_, seed)| seed.derive_key(account))
+    }
+
+    fn compare_tag(
+        &self,
+        epoch: Epoch,
+        account: &Account,
+        digest: &Sha256Digest,
+        proposer: Participant,
+        tag: &Tag,
+    ) -> Option<bool> {
+        let key = self.derive_key(epoch, account)?;
+        let expected = key.tag(self.binding, epoch, proposer, digest, self.tag_bits);
+        Some(*tag == expected)
+    }
+}
 
 impl Seed {
     /// Derives `K_{account, epoch} = BLAKE3_keyed(seed, account)`.
@@ -218,21 +272,6 @@ pub struct Config {
 enum Message {
     /// Read the current durable tip epoch.
     Tip { response: oneshot::Sender<Epoch> },
-    /// Derive the per-epoch MAC key for an account if the epoch is open.
-    Key {
-        epoch: Epoch,
-        account: Account,
-        response: oneshot::Sender<Option<TagKey>>,
-    },
-    /// Check a single user tag without recording any rejection.
-    OwnTag {
-        epoch: Epoch,
-        account: Account,
-        digest: Sha256Digest,
-        proposer: Participant,
-        tag: Tag,
-        response: oneshot::Sender<Option<bool>>,
-    },
     /// Verify all entries of a proposed block and durably persist new rejections.
     CheckBlock {
         proposer: Participant,
@@ -258,8 +297,6 @@ impl Policy for Message {
     fn handle(overflow: &mut Self::Overflow, message: Self) {
         match &message {
             Self::Tip { response } if response.is_closed() => return,
-            Self::Key { response, .. } if response.is_closed() => return,
-            Self::OwnTag { response, .. } if response.is_closed() => return,
             #[cfg(test)]
             Self::Stats { response } if response.is_closed() => return,
             _ => {}
@@ -277,6 +314,8 @@ pub struct Stopped;
 #[derive(Clone)]
 pub struct Mailbox {
     sender: Sender<Message>,
+    open_seeds: Arc<RwLock<Arc<OpenSeeds>>>,
+    closed: Arc<AtomicBool>,
 }
 
 impl Mailbox {
@@ -288,20 +327,20 @@ impl Mailbox {
     }
 
     /// Derives the MAC key for `(epoch, account)` if `epoch` is within `[floor, tip + 1]`.
+    #[allow(clippy::unused_async)]
     pub async fn key(&self, epoch: Epoch, account: Account) -> Result<Option<TagKey>, Stopped> {
-        let (response, receiver) = oneshot::channel();
-        let _ = self.sender.enqueue(Message::Key {
-            epoch,
-            account,
-            response,
-        });
-        receiver.await.map_err(|_| Stopped)
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Stopped);
+        }
+        let snap = Arc::clone(&self.open_seeds.read());
+        Ok(snap.derive_key(epoch, &account))
     }
 
     /// Checks one user tag without recording a rejection on mismatch.
     ///
     /// Returns `Ok(None)` when `epoch` is outside `[floor, tip + 1]`, `Ok(Some(true))` on
     /// match, and `Ok(Some(false))` on mismatch.
+    #[allow(clippy::unused_async)]
     pub async fn own_tag(
         &self,
         epoch: Epoch,
@@ -310,16 +349,11 @@ impl Mailbox {
         proposer: Participant,
         tag: Tag,
     ) -> Result<Option<bool>, Stopped> {
-        let (response, receiver) = oneshot::channel();
-        let _ = self.sender.enqueue(Message::OwnTag {
-            epoch,
-            account,
-            digest,
-            proposer,
-            tag,
-            response,
-        });
-        receiver.await.map_err(|_| Stopped)
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Stopped);
+        }
+        let snap = Arc::clone(&self.open_seeds.read());
+        Ok(snap.compare_tag(epoch, &account, &digest, proposer, &tag))
     }
 
     /// Evaluates every transaction tag in a proposed block and durably records new rejections.
@@ -360,26 +394,46 @@ impl Mailbox {
 }
 
 /// Actor owning the validator's per-epoch MAC seeds, epoch floor, and durable rejections.
-pub struct Checker<E: StorageContext + Spawner + CryptoRng> {
+pub struct Checker<E: StorageContext + Spawner + CryptoRng, Par: Strategy = Sequential> {
     context: ContextCell<E>,
     mailbox: Receiver<Message>,
     binding: Binding,
     tag_bits: u32,
     tip: Epoch,
     seeds: BTreeMap<Epoch, Seed>,
+    open_seeds: Arc<RwLock<Arc<OpenSeeds>>>,
+    closed: Arc<AtomicBool>,
     rejections: BTreeMap<Epoch, HashSet<(Participant, Sha256Digest)>>,
     metadata: Option<Metadata<E, FixedBytes<9>, MetaValue>>,
     journal: Option<Journal<E, RejectionRecord>>,
+    strategy: Par,
 }
 
-impl<E: StorageContext + Spawner + CryptoRng> Checker<E> {
+impl<E: StorageContext + Spawner + CryptoRng, Par: Strategy> Drop for Checker<E, Par> {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+    }
+}
+
+impl<E: StorageContext + Spawner + CryptoRng> Checker<E, Sequential> {
     /// Opens storage, creates missing open-window seeds, finishes any interrupted prune, and
     /// replays retained rejections before returning the actor and its mailbox.
     ///
     /// # Panics
     ///
     /// Panics if `config.tag_bits` is outside `1..=256` or on any storage error.
-    pub async fn init(mut context: E, config: Config) -> (Self, Mailbox) {
+    pub async fn init(context: E, config: Config) -> (Self, Mailbox) {
+        Self::init_with_strategy(context, config, Sequential).await
+    }
+}
+
+impl<E: StorageContext + Spawner + CryptoRng, Par: Strategy> Checker<E, Par> {
+    /// Like [`Checker::init`], using `strategy` to parallelize per-block MAC tag checks.
+    pub async fn init_with_strategy(
+        mut context: E,
+        config: Config,
+        strategy: Par,
+    ) -> (Self, Mailbox) {
         assert!(
             (1..=MAX_TAG_BITS).contains(&config.tag_bits),
             "tag length must be in 1..={MAX_TAG_BITS}"
@@ -477,6 +531,13 @@ impl<E: StorageContext + Spawner + CryptoRng> Checker<E> {
             .expect("failed to prune stale checker rejections");
 
         let (sender, mailbox) = actor_mailbox::new(context.child("mailbox"), config.mailbox_size);
+        let open_seeds = Arc::new(RwLock::new(Arc::new(OpenSeeds::from_map(
+            tip,
+            &seeds,
+            config.binding,
+            config.tag_bits,
+        ))));
+        let closed = Arc::new(AtomicBool::new(false));
         let actor = Self {
             context: ContextCell::new(context),
             mailbox,
@@ -484,11 +545,21 @@ impl<E: StorageContext + Spawner + CryptoRng> Checker<E> {
             tag_bits: config.tag_bits,
             tip,
             seeds,
+            open_seeds: Arc::clone(&open_seeds),
+            closed: Arc::clone(&closed),
             rejections,
             metadata: Some(metadata),
             journal: Some(journal),
+            strategy,
         };
-        (actor, Mailbox { sender })
+        (
+            actor,
+            Mailbox {
+                sender,
+                open_seeds,
+                closed,
+            },
+        )
     }
 
     /// Spawns the checker actor loop.
@@ -513,24 +584,6 @@ impl<E: StorageContext + Spawner + CryptoRng> Checker<E> {
             Message::Tip { response } => {
                 response.send_lossy(self.tip);
             }
-            Message::Key {
-                epoch,
-                account,
-                response,
-            } => {
-                response.send_lossy(self.derive_key(epoch, &account));
-            }
-            Message::OwnTag {
-                epoch,
-                account,
-                digest,
-                proposer,
-                tag,
-                response,
-            } => {
-                let ok = self.compare_tag(epoch, &account, &digest, proposer, &tag);
-                response.send_lossy(ok);
-            }
             Message::CheckBlock {
                 proposer,
                 entries,
@@ -552,40 +605,28 @@ impl<E: StorageContext + Spawner + CryptoRng> Checker<E> {
         }
     }
 
-    fn derive_key(&self, epoch: Epoch, account: &Account) -> Option<TagKey> {
-        let (floor, ceiling) = open_window(self.tip);
-        if epoch < floor || epoch > ceiling {
-            return None;
-        }
-        self.seeds.get(&epoch).map(|seed| seed.derive_key(account))
-    }
-
-    fn compare_tag(
-        &self,
-        epoch: Epoch,
-        account: &Account,
-        digest: &Sha256Digest,
-        proposer: Participant,
-        tag: &Tag,
-    ) -> Option<bool> {
-        let key = self.derive_key(epoch, account)?;
-        let expected = key.tag(self.binding, epoch, proposer, digest, self.tag_bits);
-        Some(*tag == expected)
-    }
-
     async fn handle_check_block(
         &mut self,
         proposer: Participant,
         entries: Vec<CheckEntry>,
     ) -> Vec<bool> {
         let (floor, ceiling) = open_window(self.tip);
-        let mut seen: HashMap<(Epoch, Sha256Digest), bool> = HashMap::with_capacity(entries.len());
+        let mut seen: HashMap<(Epoch, Sha256Digest), bool, SeededBuildHasher> =
+            HashMap::with_capacity_and_hasher(entries.len(), SeededBuildHasher::default());
         let mut verdicts = Vec::with_capacity(entries.len());
         let mut new_rejections: Vec<(Epoch, RejectionRecord)> = Vec::new();
         let mut dirty_sections: BTreeSet<u64> = BTreeSet::new();
 
-        // Evaluate entries in order: window, per-call dedup, prior rejection, tag check.
-        for (epoch, account, digest, tag) in entries {
+        // Evaluate MAC comparisons in parallel across open epochs, then apply exact sequential
+        // dedup, prior-rejection checks, and durable rejection recording in block order.
+        let snap = Arc::clone(&self.open_seeds.read());
+        let tag_matches: Vec<bool> =
+            self.strategy
+                .map_collect_vec(&entries, |(epoch, account, digest, tag)| {
+                    snap.compare_tag(*epoch, account, digest, proposer, tag) == Some(true)
+                });
+
+        for ((epoch, _account, digest, _tag), tag_ok) in entries.into_iter().zip(tag_matches) {
             if epoch < floor || epoch > ceiling {
                 verdicts.push(false);
                 continue;
@@ -603,7 +644,7 @@ impl<E: StorageContext + Spawner + CryptoRng> Checker<E> {
                 verdicts.push(false);
                 continue;
             }
-            if self.compare_tag(epoch, &account, &digest, proposer, &tag) == Some(true) {
+            if tag_ok {
                 seen.insert((epoch, digest), true);
                 verdicts.push(true);
             } else {
@@ -686,6 +727,12 @@ impl<E: StorageContext + Spawner + CryptoRng> Checker<E> {
             self.seeds.insert(epoch, seed);
         }
         self.rejections.retain(|&epoch, _| epoch >= new_floor);
+        *self.open_seeds.write() = Arc::new(OpenSeeds::from_map(
+            self.tip,
+            &self.seeds,
+            self.binding,
+            self.tag_bits,
+        ));
 
         let journal = self.journal.take().expect("checker journal is open");
         let (journal, _) = journal
@@ -1825,5 +1872,85 @@ mod tests {
             prune_parked >= 1,
             "expected at least one crash cut during startup prune"
         );
+    }
+
+    #[test]
+    fn rayon_strategy_matches_sequential_for_duplicates_and_rejections() {
+        use commonware_parallel::{Rayon, rayon::ThreadPoolBuilder};
+
+        let alice = Account::from_bytes([1u8; 32]);
+        let bob = Account::from_bytes([2u8; 32]);
+        let p0 = Participant::new(0);
+        let e0 = Epoch::zero();
+        let e_future = Epoch::new(5);
+        let d_good = sample_digest(b"rayon-good");
+        let d_bad = sample_digest(b"rayon-bad");
+        let d_dup_bad_first = sample_digest(b"rayon-dup-bad-first");
+        let d_dup_good_first = sample_digest(b"rayon-dup-good-first");
+
+        deterministic::Runner::seeded(42).start(move |context| async move {
+            let strategy = Rayon::new(ThreadPoolBuilder::new(NZUsize!(2)))
+                .expect("rayon pool must initialize");
+            let (checker, mailbox) = Checker::init_with_strategy(
+                context.child("checker_rayon"),
+                checker_config("rayon_check", Binding::Proposer, 64),
+                strategy,
+            )
+            .await;
+            let handle = checker.start();
+            let k_alice = mailbox.key(e0, alice).await.unwrap().unwrap();
+            let k_bob = mailbox.key(e0, bob).await.unwrap().unwrap();
+
+            let t_good = k_alice.tag(Binding::Proposer, e0, p0, &d_good, 64);
+            let t_bad = wrong_tag(k_bob.tag(Binding::Proposer, e0, p0, &d_bad, 64), 64);
+            let t_dup_bf_good = k_alice.tag(Binding::Proposer, e0, p0, &d_dup_bad_first, 64);
+            let t_dup_bf_bad = wrong_tag(t_dup_bf_good, 64);
+            let t_dup_gf_good = k_alice.tag(Binding::Proposer, e0, p0, &d_dup_good_first, 64);
+            let t_dup_gf_bad = wrong_tag(t_dup_gf_good, 64);
+
+            let verdicts = mailbox
+                .check_block(
+                    p0,
+                    vec![
+                        (e0, alice, d_good, t_good),
+                        (e0, bob, d_bad, t_bad),
+                        (e0, alice, d_dup_bad_first, t_dup_bf_bad),
+                        (e0, alice, d_dup_bad_first, t_dup_bf_good),
+                        (e0, alice, d_dup_good_first, t_dup_gf_good),
+                        (e0, alice, d_dup_good_first, t_dup_gf_bad),
+                        (e_future, alice, d_good, t_good),
+                    ],
+                )
+                .await
+                .unwrap();
+            assert_eq!(verdicts, vec![true, false, false, false, true, true, false]);
+
+            // Previously rejected digests stay rejected even when a valid tag arrives later.
+            let retry = mailbox
+                .check_block(
+                    p0,
+                    vec![
+                        (
+                            e0,
+                            bob,
+                            d_bad,
+                            k_bob.tag(Binding::Proposer, e0, p0, &d_bad, 64),
+                        ),
+                        (e0, alice, d_dup_bad_first, t_dup_bf_good),
+                    ],
+                )
+                .await
+                .unwrap();
+            assert_eq!(retry, vec![false, false]);
+
+            // After stopping the actor, lock-free reads report Stopped.
+            handle.abort();
+            let _ = handle.await;
+            assert!(matches!(mailbox.key(e0, alice).await, Err(Stopped)));
+            assert_eq!(
+                mailbox.own_tag(e0, alice, d_good, p0, t_good).await,
+                Err(Stopped)
+            );
+        });
     }
 }

@@ -13,8 +13,12 @@ use crate::{
     pool::SharedPool,
     report::Report,
     tag::{Tag, Tags},
-    types::{Block, BlockCommitment, Column, ConsensusScheme, Transaction, ValidatorKey},
+    types::{
+        Block, BlockCommitment, Column, ConsensusScheme, SeededBuildHasher, Transaction,
+        ValidatorKey,
+    },
 };
+use commonware_codec::Encode as _;
 use commonware_consensus::{
     Heightable as _,
     ancestry::Ancestry,
@@ -22,7 +26,8 @@ use commonware_consensus::{
     types::{Epoch, EpochDelta, Epocher as _, FixedEpocher, Height, View},
 };
 use commonware_cryptography::{Digested, Digestible as _, sha256::Digest as Sha256Digest};
-use commonware_parallel::Sequential;
+use commonware_parallel::{Sequential, Strategy};
+use commonware_runtime::IoBuf;
 use commonware_utils::{
     Participant,
     channel::{fallible::OneshotExt as _, oneshot},
@@ -160,9 +165,13 @@ impl Default for NotarizationCache {
         Self::new()
     }
 }
+/// Shared pre-encoded column frames keyed by recipient validator.
+pub type EncodedColumns = Arc<Vec<(ValidatorKey, IoBuf)>>;
+
 struct BuiltState {
     order: VecDeque<Sha256Digest>,
     entries: HashMap<Sha256Digest, Vec<(ValidatorKey, Column)>>,
+    encoded: HashMap<Sha256Digest, EncodedColumns>,
 }
 
 /// Bounded cache of per-validator columns for the latest [`BUILT_CACHE_CAPACITY`] built blocks.
@@ -178,6 +187,7 @@ impl BuiltColumns {
             inner: Arc::new(Mutex::new(BuiltState {
                 order: VecDeque::new(),
                 entries: HashMap::new(),
+                encoded: HashMap::new(),
             })),
         }
     }
@@ -191,15 +201,43 @@ impl BuiltColumns {
         while state.order.len() >= BUILT_CACHE_CAPACITY {
             if let Some(oldest) = state.order.pop_front() {
                 state.entries.remove(&oldest);
+                state.encoded.remove(&oldest);
             }
         }
         state.order.push_back(digest);
         state.entries.insert(digest, columns);
     }
 
+    /// Stores per-validator columns alongside pre-encoded frames for `digest`.
+    pub fn insert_with_encoded(
+        &self,
+        digest: Sha256Digest,
+        columns: Vec<(ValidatorKey, Column)>,
+        encoded: EncodedColumns,
+    ) {
+        let mut state = self.inner.lock();
+        if state.entries.contains_key(&digest) {
+            return;
+        }
+        while state.order.len() >= BUILT_CACHE_CAPACITY {
+            if let Some(oldest) = state.order.pop_front() {
+                state.entries.remove(&oldest);
+                state.encoded.remove(&oldest);
+            }
+        }
+        state.order.push_back(digest);
+        state.entries.insert(digest, columns);
+        state.encoded.insert(digest, encoded);
+    }
+
     /// Returns the per-validator columns built for `digest`, if still retained.
     pub fn get(&self, digest: &Sha256Digest) -> Option<Vec<(ValidatorKey, Column)>> {
         self.inner.lock().entries.get(digest).cloned()
+    }
+
+    /// Returns the pre-encoded per-validator columns for `digest`, if available.
+    pub fn get_encoded(&self, digest: &Sha256Digest) -> Option<EncodedColumns> {
+        self.inner.lock().encoded.get(digest).cloned()
     }
 }
 
@@ -318,7 +356,7 @@ pub struct Config<C: TagChecker> {
 
 /// Ordering-only consensus [`commonware_consensus::Application`] for marshal `Marshaled`.
 #[derive(Clone)]
-pub struct Application<C: TagChecker> {
+pub struct Application<C: TagChecker, S: Strategy = Sequential> {
     me: ValidatorKey,
     my_index: Participant,
     participants: Set<ValidatorKey>,
@@ -332,10 +370,11 @@ pub struct Application<C: TagChecker> {
     notarizations: NotarizationCache,
     built: BuiltColumns,
     leader_reports: LeaderReports,
+    strategy: S,
 }
 
-impl<C: TagChecker> Application<C> {
-    /// Constructs a new ordering application.
+impl<C: TagChecker> Application<C, Sequential> {
+    /// Constructs a new ordering application with [`Sequential`] execution.
     ///
     /// # Panics
     ///
@@ -360,6 +399,30 @@ impl<C: TagChecker> Application<C> {
             notarizations: config.notarizations,
             built: config.built,
             leader_reports: config.leader_reports,
+            strategy: Sequential,
+        }
+    }
+}
+
+impl<C: TagChecker, S: Strategy> Application<C, S> {
+    /// Replaces the parallel execution strategy used for block hashing, column transposes,
+    /// and notarization verification.
+    pub fn with_strategy<S2: Strategy>(self, strategy: S2) -> Application<C, S2> {
+        Application {
+            me: self.me,
+            my_index: self.my_index,
+            participants: self.participants,
+            scheme: self.scheme,
+            engine_epoch: self.engine_epoch,
+            key_epocher: self.key_epocher,
+            max_transactions: self.max_transactions,
+            tag_bits: self.tag_bits,
+            pool: self.pool,
+            checker: self.checker,
+            notarizations: self.notarizations,
+            built: self.built,
+            leader_reports: self.leader_reports,
+            strategy,
         }
     }
 }
@@ -371,7 +434,7 @@ impl<C: TagChecker> Application<C> {
 /// Used by both `Application::verify` (for column-independent certification) and
 /// [`crate::gate::MacVoteGate`] (before checking the validator's private column).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn verify_public_block<R: CryptoRng>(
+pub(crate) fn verify_public_block<R: CryptoRng, S: Strategy>(
     rng: &mut R,
     scheme: &ConsensusScheme,
     participants: &Set<ValidatorKey>,
@@ -380,6 +443,7 @@ pub(crate) fn verify_public_block<R: CryptoRng>(
     consensus_context: &SimplexContext<BlockCommitment, ValidatorKey>,
     block: &Digested<Block>,
     parent: &Digested<Block>,
+    strategy: &S,
 ) -> Option<Participant> {
     if block.inner().context != *consensus_context
         || block.height() != parent.height().next()
@@ -404,7 +468,7 @@ pub(crate) fn verify_public_block<R: CryptoRng>(
         {
             return None;
         }
-        if !r.verify(rng, scheme, &Sequential) {
+        if !r.verify(rng, scheme, strategy) {
             return None;
         }
     }
@@ -416,7 +480,7 @@ pub(crate) fn verify_public_block<R: CryptoRng>(
 ///
 /// Returns `false` if `tags` has the wrong length or bit width, or if `checker` has stopped.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn check_column_and_record_report<C: TagChecker>(
+pub(crate) async fn check_column_and_record_report<C: TagChecker, S: Strategy>(
     scheme: &ConsensusScheme,
     checker: &C,
     tag_bits: u32,
@@ -425,19 +489,18 @@ pub(crate) async fn check_column_and_record_report<C: TagChecker>(
     proposer: Participant,
     block: &Block,
     tags: &Tags,
+    strategy: &S,
 ) -> bool {
     if tags.len() != block.transactions.len() || tags.bits() != tag_bits {
         return false;
     }
-    let entries: Vec<CheckEntry> = block
-        .transactions
-        .iter()
-        .enumerate()
-        .map(|(i, tx)| {
-            let tag = tags.get(i).unwrap_or_else(Tag::zero);
-            (tx.epoch, tx.account, tx.digest(), tag)
-        })
-        .collect();
+    let txs = &block.transactions;
+    let indices: Vec<usize> = (0..txs.len()).collect();
+    let entries: Vec<CheckEntry> = strategy.map_collect_vec(&indices, |&i| {
+        let tx = &txs[i];
+        let tag = tags.get(i).unwrap_or_else(Tag::zero);
+        (tx.epoch, tx.account, tx.digest(), tag)
+    });
     let Ok(verdicts) = checker.check_block(proposer, entries).await else {
         return false;
     };
@@ -447,10 +510,11 @@ pub(crate) async fn check_column_and_record_report<C: TagChecker>(
     true
 }
 
-impl<E, C> commonware_consensus::Application<E> for Application<C>
+impl<E, C, S> commonware_consensus::Application<E> for Application<C, S>
 where
     E: CryptoRng + Send + 'static,
     C: TagChecker,
+    S: Strategy,
 {
     type SigningScheme = ConsensusScheme;
     type Context = SimplexContext<BlockCommitment, ValidatorKey>;
@@ -496,34 +560,38 @@ where
             // exclude only transactions whose notarization R reached 2f + 1 yes.
             let walk_floor = self.pool.processed_height();
             let stop_height = walk_floor.max(Height::new(1));
-            let mut exclude = HashSet::new();
+            let mut exclude: HashSet<Sha256Digest, SeededBuildHasher> =
+                HashSet::with_capacity_and_hasher(
+                    self.max_transactions.saturating_mul(2),
+                    SeededBuildHasher::default(),
+                );
             let n = u32::try_from(self.participants.len()).expect("participant count fits u32");
             let record_excluded =
                 |ancestor: &Digested<Block>,
                  child_r: Option<&Notarization<ConsensusScheme, BlockCommitment>>,
-                 exclude: &mut HashSet<Sha256Digest>| {
+                 exclude: &mut HashSet<Sha256Digest, SeededBuildHasher>| {
                     if ancestor.height() == Height::zero()
                         || ancestor.inner().transactions.is_empty()
                     {
                         return;
                     }
+                    let txs = &ancestor.inner().transactions;
                     if ancestor.inner().context.leader == self.me {
-                        for tx in &ancestor.inner().transactions {
-                            exclude.insert(tx.digest());
-                        }
+                        let digests = self.strategy.map_collect_vec(txs, |tx| tx.digest());
+                        exclude.extend(digests);
                         return;
                     }
                     if let Some(r) = child_r {
-                        let statuses = crate::report::status(
-                            r.certificate.reports(),
-                            n,
-                            ancestor.inner().transactions.len(),
-                        );
-                        for (tx, ok) in ancestor.inner().transactions.iter().zip(statuses) {
-                            if ok {
-                                exclude.insert(tx.digest());
-                            }
-                        }
+                        let statuses = crate::report::status(r.certificate.reports(), n, txs.len());
+                        let indices: Vec<usize> = statuses
+                            .into_iter()
+                            .enumerate()
+                            .filter_map(|(i, ok)| ok.then_some(i))
+                            .collect();
+                        let digests = self
+                            .strategy
+                            .map_collect_vec(&indices, |&i| txs[i].digest());
+                        exclude.extend(digests);
                     }
                 };
             record_excluded(&parent, notarization.as_ref(), &mut exclude);
@@ -540,66 +608,97 @@ where
                 record_excluded(&older, cursor.inner().notarization.as_ref(), &mut exclude);
                 cursor = older;
             }
-            self.pool.select(
+            self.pool.select_with_digests(
                 self.max_transactions,
                 min_key_epoch..=block_key_epoch,
                 &exclude,
             )
         };
-        let transactions: Vec<Transaction> = submissions.iter().map(|s| s.transaction).collect();
+        let own_idx = self.my_index.get() as usize;
+        let (transactions, entries): (Vec<Transaction>, Vec<CheckEntry>) = self
+            .strategy
+            .map_collect_vec(&submissions, |(tx_digest, sub)| {
+                let tag = sub.tags.get(own_idx).unwrap_or_else(Tag::zero);
+                (
+                    sub.transaction,
+                    (
+                        sub.transaction.epoch,
+                        sub.transaction.account,
+                        *tx_digest,
+                        tag,
+                    ),
+                )
+            })
+            .into_iter()
+            .unzip();
 
+        // Overlap block hashing, leader tag checks, and per-validator column transposes.
         let block = Block {
             context: consensus_context.clone(),
             height,
             notarization,
             transactions,
         };
-        let digested = Digested::compute(block, &Sequential).await;
+        let tag_bits = self.tag_bits;
+        let round = consensus_context.round;
+        let n_participants = self.participants.len();
+        let row_bytes = Tags::packed_len(tag_bits, n_participants);
+        let all_uniform = submissions
+            .iter()
+            .all(|(_, s)| s.tags.bits() == tag_bits && s.tags.len() == n_participants);
+        let indices: Vec<usize> = (0..n_participants).collect();
+        let transpose_fut = async {
+            if all_uniform && !submissions.is_empty() {
+                let mut flat = vec![0u8; submissions.len() * row_bytes];
+                for (r, (_, sub)) in submissions.iter().enumerate() {
+                    let src = sub.tags.as_bytes();
+                    let copy_len = src.len().min(row_bytes);
+                    flat[r * row_bytes..r * row_bytes + copy_len].copy_from_slice(&src[..copy_len]);
+                }
+                self.strategy.map_collect_vec(&indices, |&idx| {
+                    Tags::from_flat_column(tag_bits, idx, submissions.len(), row_bytes, &flat)
+                })
+            } else {
+                let sub_tags: Vec<&Tags> = submissions.iter().map(|(_, sub)| &sub.tags).collect();
+                self.strategy.map_collect_vec(&indices, |&idx| {
+                    Tags::from_column_iter(tag_bits, idx, sub_tags.len(), sub_tags.iter().copied())
+                })
+            }
+        };
+        let (digested, verdicts_res, col_tags) = futures::future::join3(
+            Digested::compute(block, &self.strategy),
+            self.checker.check_block(self.my_index, entries),
+            transpose_fut,
+        )
+        .await;
+        let verdicts = verdicts_res.ok()?;
         let digest = digested.digest();
 
-        // Build one column per validator and retain for the latest BUILT_CACHE_CAPACITY blocks.
-        let mut per_validator = Vec::with_capacity(self.participants.len());
-        for (idx, pk) in self.participants.iter().enumerate() {
-            let mut tags = Tags::new(self.tag_bits);
-            for sub in &submissions {
-                let tag = sub.tags.get(idx).unwrap_or_else(Tag::zero);
-                tags.push(&tag);
-            }
-            per_validator.push((
-                pk.clone(),
-                Column {
-                    round: consensus_context.round,
+        // Pre-encode per-validator columns in parallel for immediate relay.
+        let indexed_tags: Vec<(usize, Tags)> = col_tags.into_iter().enumerate().collect();
+        let built_with_enc: Vec<(ValidatorKey, Column, IoBuf)> =
+            self.strategy.map_collect_vec(&indexed_tags, |(idx, tags)| {
+                let col = Column {
+                    round,
                     block: digest,
-                    tags,
-                },
-            ));
+                    tags: tags.clone(),
+                };
+                let enc = IoBuf::from(col.encode());
+                (self.participants[*idx].clone(), col, enc)
+            });
+        let mut per_validator = Vec::with_capacity(n_participants);
+        let mut encoded_cols = Vec::with_capacity(n_participants);
+        for (peer, col, enc) in built_with_enc {
+            encoded_cols.push((peer.clone(), enc));
+            per_validator.push((peer, col));
         }
-        self.built.insert(digest, per_validator);
+        self.built
+            .insert_with_encoded(digest, per_validator, Arc::new(encoded_cols));
 
-        // Compute the leader's own report through the same Checker path before resolving.
-        let own_idx = self.my_index.get() as usize;
-        let entries: Vec<CheckEntry> = submissions
-            .iter()
-            .map(|sub| {
-                let tag = sub.tags.get(own_idx).unwrap_or_else(Tag::zero);
-                (
-                    sub.transaction.epoch,
-                    sub.transaction.account,
-                    sub.transaction.digest(),
-                    tag,
-                )
-            })
-            .collect();
-        let verdicts = self
-            .checker
-            .check_block(self.my_index, entries)
-            .await
-            .ok()?;
         let report = Report::new(&verdicts);
-        // Stage under (round, block_digest); MacVoteGate promotes it under BlockCommitment once
+        // Stage under (round, block_digest). MacVoteGate promotes it under BlockCommitment once
         // erasure coding finishes and before Simplex receives the proposal.
-        self.leader_reports
-            .insert(consensus_context.round, digest, report);
+        self.leader_reports.insert(round, digest, report);
         Some(digested)
     }
 
@@ -624,6 +723,7 @@ where
             &consensus_context,
             &block,
             &parent,
+            &self.strategy,
         )
         .is_some()
     }
@@ -888,6 +988,7 @@ mod tests {
                     proposer,
                     b1.inner(),
                     &tags1,
+                    &Sequential,
                 )
                 .await
             );
@@ -959,6 +1060,7 @@ mod tests {
                     proposer,
                     b2.inner(),
                     &tags2,
+                    &Sequential,
                 )
                 .await
             );
@@ -1012,6 +1114,7 @@ mod tests {
                     proposer,
                     b4.inner(),
                     &tags4,
+                    &Sequential,
                 )
                 .await
             );
@@ -1378,6 +1481,7 @@ mod tests {
                     Participant::new(2),
                     b2_ok.inner(),
                     &Tags::new(64),
+                    &Sequential,
                 )
                 .await
             );

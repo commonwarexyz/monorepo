@@ -6,7 +6,6 @@
 use crate::{
     application::TagChecker,
     checker::{CheckEntry, Stopped},
-    ledger::read_account,
     pool::InsertResult,
     publish::{
         BlockStream, SignedBlock, Store as _, StreamConfig, decode_key, encode_key,
@@ -448,7 +447,7 @@ async fn assert_honest_convergence(
     }
     for node in nodes {
         for &(account, expected) in expected_accounts {
-            let got = read_account(&node.databases, &account).await;
+            let got = node.databases.read_account(account).await;
             assert_eq!(
                 got, expected,
                 "account state mismatch across honest validators"

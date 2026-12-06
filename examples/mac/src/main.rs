@@ -366,7 +366,7 @@ fn run_validator(log_level: Level, worker_threads: usize, args: ValidatorArgs) {
 
     let p2p_listen = port_addr(args.p2p_base_port, args.index);
     let session_addr = port_addr(args.session_base_port, args.index);
-    let val_cfg = ValidatorConfig::default_with(
+    let mut val_cfg = ValidatorConfig::default_with(
         signer,
         participants,
         format!("mac-{}", args.index),
@@ -377,6 +377,7 @@ fn run_validator(log_level: Level, worker_threads: usize, args: ValidatorArgs) {
         args.key_epoch_length,
         genesis_balances,
     );
+    val_cfg.parallel_threads = std::num::NonZeroUsize::new(worker_threads);
 
     let rt_cfg = tokio::Config::new()
         .with_worker_threads(worker_threads)

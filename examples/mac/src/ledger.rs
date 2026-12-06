@@ -45,7 +45,7 @@ use commonware_glue::{
     },
     transfers::Selection,
 };
-use commonware_parallel::Sequential;
+use commonware_parallel::{Sequential, Strategy};
 use commonware_runtime::{Spawner, buffer::paged::CacheRef};
 use commonware_storage::{
     Context as StorageContext,
@@ -76,11 +76,11 @@ use tracing::info;
 pub type AccountTranslator = Hashed<EightCap>;
 
 /// Single fixed-value unordered QMDB mapping [`Account`] to [`AccountState`].
-pub type AccountDb<E> =
-    fixed::Db<mmr::Family, E, Account, AccountState, Sha256, AccountTranslator, Sequential>;
+pub type AccountDb<E, Par = Sequential> =
+    fixed::Db<mmr::Family, E, Account, AccountState, Sha256, AccountTranslator, Par>;
 
 /// Single-database [`DatabaseSet`] managed by `ordered::Stateful`.
-pub type Databases<E> = Shared<AccountDb<E>>;
+pub type Databases<E, Par = Sequential> = Shared<AccountDb<E, Par>>;
 
 /// Builds the QMDB configuration under `partition_prefix` with an index translator seeded by
 /// `translator_seed`.
@@ -91,11 +91,30 @@ pub fn account_db_config(
     write_buffer: NonZeroUsize,
     replay_buffer: NonZeroUsize,
 ) -> fixed::Config<AccountTranslator, Sequential> {
+    account_db_config_with_strategy(
+        partition_prefix,
+        translator_seed,
+        page_cache,
+        write_buffer,
+        replay_buffer,
+        Sequential,
+    )
+}
+
+/// Builds the QMDB configuration using parallel `strategy` for merkleization.
+pub fn account_db_config_with_strategy<Par: Strategy>(
+    partition_prefix: &str,
+    translator_seed: u64,
+    page_cache: CacheRef,
+    write_buffer: NonZeroUsize,
+    replay_buffer: NonZeroUsize,
+    strategy: Par,
+) -> fixed::Config<AccountTranslator, Par> {
     fixed::Config {
         merkle: MerkleConfig {
             partition: format!("{partition_prefix}-qmdb-mmr"),
             replay_buffer,
-            strategy: Sequential,
+            strategy,
             resident_height: Default::default(),
         },
         log: FixedLogConfig {
@@ -117,16 +136,16 @@ pub fn account_db_config(
 /// If the database is already past its initial empty state (for example on restart), seeding is
 /// skipped and the current database target is returned unchanged. The executor calls
 /// `Ledger::genesis` only when no applied cursor exists yet, so on restart this target is unused.
-pub async fn seed_genesis<E: StorageContext + Spawner>(
+pub async fn seed_genesis<E: StorageContext + Spawner, Par: Strategy>(
     context: E,
-    config: fixed::Config<AccountTranslator, Sequential>,
+    config: fixed::Config<AccountTranslator, Par>,
     balances: &[(Account, u64)],
 ) -> StateTarget {
-    let db = <AccountDb<E> as sync::Database>::init(context, config, None)
+    let db = <AccountDb<E, Par> as sync::Database>::init(context, config, None)
         .await
         .expect("account database must open for genesis seeding");
     let current = sync::Database::target(&db);
-    if current != <Databases<E> as DatabaseSet<E>>::initial_sync_targets() {
+    if current != <Databases<E, Par> as DatabaseSet<E>>::initial_sync_targets() {
         return current;
     }
 
@@ -175,25 +194,27 @@ pub async fn seed_genesis<E: StorageContext + Spawner>(
 }
 
 /// No-op state-sync resolver for configurations that always replay from genesis.
-pub struct NoopResolver<E: StorageContext + Spawner>(PhantomData<fn() -> E>);
+pub struct NoopResolver<E: StorageContext + Spawner, Par: Strategy = Sequential>(
+    PhantomData<fn() -> (E, Par)>,
+);
 
-impl<E: StorageContext + Spawner> Default for NoopResolver<E> {
+impl<E: StorageContext + Spawner, Par: Strategy> Default for NoopResolver<E, Par> {
     fn default() -> Self {
         Self(PhantomData)
     }
 }
 
-impl<E: StorageContext + Spawner> Clone for NoopResolver<E> {
+impl<E: StorageContext + Spawner, Par: Strategy> Clone for NoopResolver<E, Par> {
     fn clone(&self) -> Self {
         Self(PhantomData)
     }
 }
 
-impl<E: StorageContext + Spawner> Source for NoopResolver<E> {
-    type Family = <Databases<E> as Source>::Family;
-    type Digest = <Databases<E> as Source>::Digest;
-    type Op = <Databases<E> as Source>::Op;
-    type Error = <Databases<E> as Source>::Error;
+impl<E: StorageContext + Spawner, Par: Strategy> Source for NoopResolver<E, Par> {
+    type Family = <Databases<E, Par> as Source>::Family;
+    type Digest = <Databases<E, Par> as Source>::Digest;
+    type Op = <Databases<E, Par> as Source>::Op;
+    type Error = <Databases<E, Par> as Source>::Error;
 
     fn serve(
         &self,
@@ -203,12 +224,14 @@ impl<E: StorageContext + Spawner> Source for NoopResolver<E> {
     }
 }
 
-impl<E: StorageContext + Spawner> AttachableResolver<AccountDb<E>> for NoopResolver<E> {
-    async fn attach_database(&self, _database: Shared<AccountDb<E>>) {}
+impl<E: StorageContext + Spawner, Par: Strategy> AttachableResolver<AccountDb<E, Par>>
+    for NoopResolver<E, Par>
+{
+    async fn attach_database(&self, _database: Shared<AccountDb<E, Par>>) {}
 }
 
 /// Deterministic ordered-mode stateful application executing finalized MAC blocks.
-pub struct Ledger<E: StorageContext + Rng + Spawner> {
+pub struct Ledger<E: StorageContext + Rng + Spawner, Par: Strategy = Sequential> {
     participants: Set<ValidatorKey>,
     genesis_target: StateTarget,
     my_index: Participant,
@@ -217,10 +240,11 @@ pub struct Ledger<E: StorageContext + Rng + Spawner> {
     checker: CheckerMailbox,
     sessions: SessionMailbox,
     publisher_wake: Option<WakeSender>,
+    strategy: Par,
     _marker: PhantomData<fn() -> E>,
 }
 
-impl<E: StorageContext + Rng + Spawner> Clone for Ledger<E> {
+impl<E: StorageContext + Rng + Spawner, Par: Strategy> Clone for Ledger<E, Par> {
     fn clone(&self) -> Self {
         Self {
             participants: self.participants.clone(),
@@ -231,12 +255,13 @@ impl<E: StorageContext + Rng + Spawner> Clone for Ledger<E> {
             checker: self.checker.clone(),
             sessions: self.sessions.clone(),
             publisher_wake: self.publisher_wake.clone(),
+            strategy: self.strategy.clone(),
             _marker: PhantomData,
         }
     }
 }
 
-impl<E: StorageContext + Rng + Spawner> Ledger<E> {
+impl<E: StorageContext + Rng + Spawner> Ledger<E, Sequential> {
     /// Creates a new ledger application committing genesis to `genesis_target`.
     #[allow(clippy::too_many_arguments)]
     pub const fn new(
@@ -249,6 +274,34 @@ impl<E: StorageContext + Rng + Spawner> Ledger<E> {
         sessions: SessionMailbox,
         publisher_wake: Option<WakeSender>,
     ) -> Self {
+        Self::new_with_strategy(
+            participants,
+            genesis_target,
+            my_index,
+            key_epocher,
+            pool,
+            checker,
+            sessions,
+            publisher_wake,
+            Sequential,
+        )
+    }
+}
+
+impl<E: StorageContext + Rng + Spawner, Par: Strategy> Ledger<E, Par> {
+    /// Creates a new ledger application using `strategy` for parallel settlement and QMDB.
+    #[allow(clippy::too_many_arguments)]
+    pub const fn new_with_strategy(
+        participants: Set<ValidatorKey>,
+        genesis_target: StateTarget,
+        my_index: Participant,
+        key_epocher: FixedEpocher,
+        pool: SharedPool,
+        checker: CheckerMailbox,
+        sessions: SessionMailbox,
+        publisher_wake: Option<WakeSender>,
+        strategy: Par,
+    ) -> Self {
         Self {
             participants,
             genesis_target,
@@ -258,18 +311,20 @@ impl<E: StorageContext + Rng + Spawner> Ledger<E> {
             checker,
             sessions,
             publisher_wake,
+            strategy,
             _marker: PhantomData,
         }
     }
 }
 
-impl<E> OrderedApplication<E> for Ledger<E>
+impl<E, Par> OrderedApplication<E> for Ledger<E, Par>
 where
     E: StorageContext + Rng + Spawner,
+    Par: Strategy,
 {
     type Input = Block;
     type Block = Executed;
-    type Databases = Databases<E>;
+    type Databases = Databases<E, Par>;
     type Captured = ();
 
     fn sync_targets(block: &Self::Block) -> <Self::Databases as DatabaseSet<E>>::SyncTargets {
@@ -357,7 +412,7 @@ where
                     .expect("staging account reads must succeed");
                 selection.register(reads);
                 let accepted = selection.apply(&yes_txs);
-                let slots = selection.settle(&Sequential);
+                let slots = selection.settle(&self.strategy);
                 let merkleized = staged
                     .merkleize(slots, Vec::new())
                     .await
@@ -365,9 +420,12 @@ where
                 (accepted, merkleized)
             };
 
+            let digests = self
+                .strategy
+                .map_collect_vec(&parent_block.pending, |tx| tx.digest());
             let mut accepted_iter = accepted.into_iter();
             let mut settled = Vec::with_capacity(parent_block.pending.len());
-            for (&tx, ok) in parent_block.pending.iter().zip(statuses) {
+            for ((&tx, digest), ok) in parent_block.pending.iter().zip(digests).zip(statuses) {
                 let outcome = if !ok {
                     Outcome::Rejected
                 } else if accepted_iter.next().expect("one accepted flag per yes tx") {
@@ -375,7 +433,7 @@ where
                 } else {
                     Outcome::Dropped
                 };
-                settled.push((tx.account, tx.digest(), outcome));
+                settled.push((tx.account, digest, outcome));
             }
             (settled, merkleized)
         };
@@ -430,8 +488,11 @@ where
             .iter()
             .filter_map(|&(_, digest, outcome)| (outcome != Outcome::Rejected).then_some(digest))
             .collect();
-        if block.leader == Some(self.my_index) {
-            prune_digests.extend(block.pending.iter().map(|tx| tx.digest()));
+        if block.leader == Some(self.my_index) && !block.pending.is_empty() {
+            prune_digests.extend(
+                self.strategy
+                    .map_collect_vec(&block.pending, |tx| tx.digest()),
+            );
         }
         self.pool.on_executed(block.height, prune_digests);
 
@@ -452,8 +513,8 @@ where
 }
 
 /// Reads an account's applied state from `databases`, returning default zeros if absent.
-pub async fn read_account<E: StorageContext>(
-    databases: &Databases<E>,
+pub async fn read_account<E: StorageContext, Par: Strategy>(
+    databases: &Databases<E, Par>,
     account: &Account,
 ) -> AccountState {
     databases
@@ -465,7 +526,7 @@ pub async fn read_account<E: StorageContext>(
         .unwrap_or_default()
 }
 
-impl<E: StorageContext> AccountReader for Databases<E> {
+impl<E: StorageContext, Par: Strategy> AccountReader for Databases<E, Par> {
     fn read_account(
         &self,
         account: Account,

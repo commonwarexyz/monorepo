@@ -45,6 +45,7 @@ use commonware_consensus::{
 };
 use commonware_macros::select;
 use commonware_p2p::Recipients;
+use commonware_parallel::{Sequential, Strategy};
 use commonware_runtime::Spawner;
 use commonware_utils::{
     Participant,
@@ -113,7 +114,7 @@ pub struct VoteGateConfig<C: TagChecker> {
 
 /// Production [`VoteGate`] enforcing the vote-waits-for-report protocol invariant on top of
 /// marshal's erasure-coded [`commonware_consensus::marshal::coding::Marshaled`].
-pub struct MacVoteGate<E, C: TagChecker> {
+pub struct MacVoteGate<E, C: TagChecker, S: Strategy = Sequential> {
     context: Arc<E>,
     participants: Set<ValidatorKey>,
     scheme: ConsensusScheme,
@@ -124,9 +125,10 @@ pub struct MacVoteGate<E, C: TagChecker> {
     columns: Columns,
     checker: C,
     leader_reports: LeaderReports,
+    strategy: S,
 }
 
-impl<E, C: TagChecker> Clone for MacVoteGate<E, C> {
+impl<E, C: TagChecker, S: Strategy> Clone for MacVoteGate<E, C, S> {
     fn clone(&self) -> Self {
         Self {
             context: Arc::clone(&self.context),
@@ -139,16 +141,17 @@ impl<E, C: TagChecker> Clone for MacVoteGate<E, C> {
             columns: self.columns.clone(),
             checker: self.checker.clone(),
             leader_reports: self.leader_reports.clone(),
+            strategy: self.strategy.clone(),
         }
     }
 }
 
-impl<E, C> MacVoteGate<E, C>
+impl<E, C> MacVoteGate<E, C, Sequential>
 where
     E: Spawner + CryptoRng,
     C: TagChecker,
 {
-    /// Creates a new vote gate.
+    /// Creates a new vote gate with [`Sequential`] execution.
     pub fn new(context: E, config: VoteGateConfig<C>) -> Self {
         Self {
             context: Arc::new(context),
@@ -161,6 +164,31 @@ where
             columns: config.columns,
             checker: config.checker,
             leader_reports: config.leader_reports,
+            strategy: Sequential,
+        }
+    }
+}
+
+impl<E, C, S> MacVoteGate<E, C, S>
+where
+    E: Spawner + CryptoRng,
+    C: TagChecker,
+    S: Strategy,
+{
+    /// Replaces the parallel execution strategy used for notarization and column verification.
+    pub fn with_strategy<S2: Strategy>(self, strategy: S2) -> MacVoteGate<E, C, S2> {
+        MacVoteGate {
+            context: self.context,
+            participants: self.participants,
+            scheme: self.scheme,
+            engine_epoch: self.engine_epoch,
+            max_transactions: self.max_transactions,
+            tag_bits: self.tag_bits,
+            marshal: self.marshal,
+            columns: self.columns,
+            checker: self.checker,
+            leader_reports: self.leader_reports,
+            strategy,
         }
     }
 
@@ -187,10 +215,11 @@ async fn recv_opt<T>(
     }
 }
 
-impl<E, C> VoteGate for MacVoteGate<E, C>
+impl<E, C, S> VoteGate for MacVoteGate<E, C, S>
 where
     E: Spawner + CryptoRng,
     C: TagChecker,
+    S: Strategy,
 {
     fn gate_propose(
         &self,
@@ -274,6 +303,7 @@ where
         let max_transactions = self.max_transactions;
         let tag_bits = self.tag_bits;
         let checker = self.checker.clone();
+        let strategy = self.strategy.clone();
 
         self.context
             .child("verify_gate")
@@ -302,6 +332,7 @@ where
                             &consensus_context,
                             &b.inner_digested(),
                             &p.inner_digested(),
+                            &strategy,
                         ) {
                             Some(prop) => proposer = Some(prop),
                             None => {
@@ -321,6 +352,7 @@ where
                             prop,
                             b.inner(),
                             t,
+                            &strategy,
                         );
                         let recorded = select! {
                             _ = tx.closed() => return,
@@ -519,37 +551,43 @@ where
 
     fn broadcast(&mut self, payload: Self::Digest, plan: Self::Plan) -> Feedback {
         let block_digest = payload.block();
-        match &plan {
-            Plan::Propose { .. } => {
-                if let Some(columns) = self.built.get(&block_digest) {
-                    let others: Vec<_> = columns
-                        .into_iter()
-                        .filter(|(peer, _)| peer != &self.me)
-                        .collect();
-                    self.column_sender.send_columns(others);
+        let targets = match &plan {
+            Plan::Propose { .. } => Some(Recipients::All),
+            Plan::Forward { recipients, .. } => Some(recipients.clone()),
+            Plan::Prepare { .. } => None,
+        };
+        // Broadcast erasure-coded shards first so reconstruction starts immediately while
+        // per-validator tag columns go out behind them.
+        let feedback = self.inner.broadcast(payload, plan);
+        if let Some(recipients) = targets {
+            let wants = |peer: &ValidatorKey| {
+                if peer == &self.me {
+                    return false;
                 }
-            }
-            Plan::Forward { recipients, .. } => {
-                if let Some(columns) = self.built.get(&block_digest) {
-                    let filtered: Vec<_> = columns
-                        .into_iter()
-                        .filter(|(peer, _)| {
-                            if peer == &self.me {
-                                return false;
-                            }
-                            match recipients {
-                                Recipients::All => true,
-                                Recipients::One(target) => peer == target,
-                                Recipients::Some(list) => list.contains(peer),
-                            }
-                        })
-                        .collect();
-                    self.column_sender.send_columns(filtered);
+                match &recipients {
+                    Recipients::All => true,
+                    Recipients::One(target) => peer == target,
+                    Recipients::Some(list) => list.contains(peer),
                 }
+            };
+            let filter = matches!(recipients, Recipients::One(_) | Recipients::Some(_))
+                .then_some(&recipients);
+            let sent_encoded = self
+                .built
+                .get_encoded(&block_digest)
+                .is_some_and(|encoded| {
+                    self.column_sender
+                        .send_encoded_columns(&encoded, &self.me, filter)
+                });
+            if !sent_encoded && let Some(columns) = self.built.get(&block_digest) {
+                let filtered: Vec<_> = columns
+                    .into_iter()
+                    .filter(|(peer, _)| wants(peer))
+                    .collect();
+                self.column_sender.send_columns(filtered);
             }
-            Plan::Prepare { .. } => {}
         }
-        self.inner.broadcast(payload, plan)
+        feedback
     }
 }
 

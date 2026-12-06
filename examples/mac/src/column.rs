@@ -35,6 +35,17 @@ pub const RETAINED_ROUNDS_PER_SENDER: usize = 4;
 pub trait ColumnSender: Clone + Send + Sync + 'static {
     /// Sends each `(recipient, column)` pair.
     fn send_columns(&self, items: Vec<(ValidatorKey, Column)>);
+
+    /// Sends pre-encoded `(recipient, encoded_column)` frames when supported, returning `true`
+    /// if handled or `false` to fall back to [`Self::send_columns`].
+    fn send_encoded_columns(
+        &self,
+        _items: &[(ValidatorKey, commonware_runtime::IoBuf)],
+        _me: &ValidatorKey,
+        _filter: Option<&Recipients<ValidatorKey>>,
+    ) -> bool {
+        false
+    }
 }
 
 /// Column sender backed directly by a p2p channel [`P2pSender`].
@@ -73,6 +84,38 @@ impl<S: P2pSender<PublicKey = ValidatorKey>> ColumnSender for NetworkSender<S> {
                 debug!(?round, %recipient, "dropped column send (peer offline or rate limited)");
             }
         }
+    }
+
+    fn send_encoded_columns(
+        &self,
+        items: &[(ValidatorKey, commonware_runtime::IoBuf)],
+        me: &ValidatorKey,
+        filter: Option<&Recipients<ValidatorKey>>,
+    ) -> bool {
+        if items.is_empty() {
+            return true;
+        }
+        let mut sender = self.sender.lock();
+        for (recipient, encoded) in items {
+            if recipient == me {
+                continue;
+            }
+            if let Some(recipients) = filter {
+                let keep = match recipients {
+                    Recipients::All => true,
+                    Recipients::One(target) => recipient == target,
+                    Recipients::Some(list) => list.contains(recipient),
+                };
+                if !keep {
+                    continue;
+                }
+            }
+            let sent = sender.send(Recipients::One(recipient.clone()), encoded.clone(), false);
+            if sent.is_empty() {
+                debug!(%recipient, "dropped encoded column send (peer offline or rate limited)");
+            }
+        }
+        true
     }
 }
 struct ColumnStore {

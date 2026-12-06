@@ -21,14 +21,14 @@ use crate::{
     checker::{Checker, Config as CheckerConfig, Mailbox as CheckerMailbox},
     column::{NetworkSender, ReceiverActor as ColumnReceiver},
     gate::{Gated, MacVoteGate, VoteGateConfig},
-    ledger::{Databases, Ledger, NoopResolver, account_db_config, seed_genesis},
+    ledger::{Ledger, NoopResolver, account_db_config_with_strategy, seed_genesis},
     pool::SharedPool,
     publish::{ExowareStore, Publisher, Store, wake_channel},
     report::Report,
     scheme::{Reports, Scheme},
     session::{
         CupsUpgrader, DEFAULT_MAX_HANDSHAKE_AGE, DEFAULT_SYNCHRONY_BOUND, SessionSuite, build_cups,
-        server::{Config as SessionConfig, Mailbox as SessionMailbox, Server},
+        server::{AccountReader, Config as SessionConfig, Mailbox as SessionMailbox, Server},
         session_suite,
     },
     tag::Binding,
@@ -66,7 +66,7 @@ use commonware_p2p::{
     Address, Blocker, Provider, Receiver as P2pReceiver, Sender as P2pSender,
     authenticated::{self, lookup},
 };
-use commonware_parallel::Sequential;
+use commonware_parallel::{Rayon, Sequential, Strategy, rayon::ThreadPoolBuilder};
 use commonware_runtime::{Handle, Network, Quota, Resolver, Spawner, buffer::paged::CacheRef};
 use commonware_storage::{Context as StorageContext, archive::prunable, translator::TwoCap};
 use commonware_utils::{
@@ -184,6 +184,9 @@ pub struct Config<St: Store = ExowareStore> {
     pub replay_buffer: NonZeroUsize,
     /// Per-peer, per-channel p2p message rate quota (also bounds channel mailbox capacity).
     pub p2p_message_rate: Quota,
+    /// Optional Rayon thread count for parallel coding, hashing, column transposes, tag checks,
+    /// signature verification, and settlement (`None` uses [`Sequential`]).
+    pub parallel_threads: Option<NonZeroUsize>,
     /// Optional store for publishing signed executed block records.
     pub store: Option<St>,
 }
@@ -224,6 +227,7 @@ impl Config<ExowareStore> {
             write_buffer: NZUsize!(4096),
             replay_buffer: NZUsize!(4096),
             p2p_message_rate: P2P_MESSAGE_RATE,
+            parallel_threads: None,
             store: None,
         }
     }
@@ -254,6 +258,7 @@ impl<St: Store> Config<St> {
             write_buffer: self.write_buffer,
             replay_buffer: self.replay_buffer,
             p2p_message_rate: self.p2p_message_rate,
+            parallel_threads: self.parallel_threads,
             store,
         }
     }
@@ -265,8 +270,8 @@ pub struct Validator<E: StorageContext> {
     pub session_addr: SocketAddr,
     /// Executed chain mailbox for reading archived [`Executed`] blocks.
     pub chain: executor::Mailbox<Executed>,
-    /// Shared account QMDB handle for reading applied account balances and nonces.
-    pub databases: Databases<E>,
+    /// Shared account QMDB reader for applied account balances and nonces.
+    pub databases: Arc<dyn AccountReader>,
     /// Durable MAC tag checker mailbox.
     pub checker: CheckerMailbox,
     /// Local validator submission pool.
@@ -279,6 +284,7 @@ pub struct Validator<E: StorageContext> {
     session_handle: Handle<()>,
     handles: Vec<Handle<()>>,
     executor_handle: Handle<Result<(), Halt>>,
+    _marker: std::marker::PhantomData<fn() -> E>,
 }
 
 impl<E: StorageContext> Validator<E> {
@@ -554,7 +560,7 @@ where
 /// Starts a validator with a customizable [`TagChecker`] wrapper (used in tests for lying reports).
 #[commonware_macros::boxed]
 pub(crate) async fn start_with_checker<E, S, R, P, B, C, St>(
-    mut context: E,
+    context: E,
     config: Config<St>,
     peer_provider: P,
     blocker: B,
@@ -570,6 +576,54 @@ where
     C: TagChecker,
     St: Store,
 {
+    if let Some(threads) = config.parallel_threads {
+        let strategy =
+            Rayon::new(ThreadPoolBuilder::new(threads)).expect("rayon thread pool must initialize");
+        start_with_checker_and_strategy(
+            context,
+            config,
+            peer_provider,
+            blocker,
+            channels,
+            make_checker,
+            strategy,
+        )
+        .await
+    } else {
+        start_with_checker_and_strategy(
+            context,
+            config,
+            peer_provider,
+            blocker,
+            channels,
+            make_checker,
+            Sequential,
+        )
+        .await
+    }
+}
+
+#[commonware_macros::boxed]
+#[allow(clippy::too_many_arguments)]
+async fn start_with_checker_and_strategy<E, S, R, P, B, C, St, Par>(
+    mut context: E,
+    config: Config<St>,
+    peer_provider: P,
+    blocker: B,
+    channels: Channels<S, R>,
+    make_checker: impl FnOnce(CheckerMailbox) -> C + Send,
+    strategy: Par,
+) -> Result<Validator<E>, commonware_runtime::Error>
+where
+    E: StorageContext + Network + Spawner + CryptoRng,
+    S: P2pSender<PublicKey = ValidatorKey>,
+    R: P2pReceiver<PublicKey = ValidatorKey>,
+    P: Provider<PublicKey = ValidatorKey>,
+    B: Blocker<PublicKey = ValidatorKey>,
+    C: TagChecker,
+    St: Store,
+    Par: Strategy,
+{
     let me = config.signer.public_key();
     let pos = config
         .participants
@@ -580,12 +634,13 @@ where
     let max_transactions = Report::clamp_entries(config.max_transactions);
     let prefix = &config.partition_prefix;
     let key_epocher = FixedEpocher::new(config.key_epoch_length);
-    let db_config = account_db_config(
+    let db_config = account_db_config_with_strategy(
         prefix,
         context.next_u64(),
         config.page_cache.clone(),
         config.write_buffer,
         config.replay_buffer,
+        strategy.clone(),
     );
 
     // 1. Seed genesis accounts on an empty database before ordered::Stateful opens it.
@@ -597,7 +652,7 @@ where
     .await;
 
     // 2. Open and start the durable Checker so sessions and verify can query it.
-    let (checker_actor, checker_mb) = Checker::init(
+    let (checker_actor, checker_mb) = Checker::init_with_strategy(
         context.child("checker"),
         CheckerConfig {
             partition_prefix: format!("{prefix}-chk"),
@@ -608,6 +663,7 @@ where
             replay_buffer: config.replay_buffer,
             mailbox_size: NZUsize!(128),
         },
+        strategy.clone(),
     )
     .await;
     let checker_h = checker_actor.start();
@@ -647,7 +703,7 @@ where
     };
 
     // 4. Initialize ordered::Stateful and Executor (Start::Genesis, no checkpoints, no pruning).
-    let ledger = Ledger::new(
+    let ledger = Ledger::new_with_strategy(
         config.participants.clone(),
         genesis_target,
         my_index,
@@ -656,13 +712,14 @@ where
         checker_mb.clone(),
         session_mb.clone(),
         publisher_wake,
+        strategy.clone(),
     );
     let (stateful_actor, stateful_mb) = ordered::Stateful::init(
         context.child("stateful"),
         ordered::Config {
             application: ledger,
             db_config,
-            resolvers: NoopResolver::<E>::default(),
+            resolvers: NoopResolver::<E, Par>::default(),
             sync_config: SyncEngineConfig {
                 fetch_batch_size: NZU64!(16),
                 apply_batch_size: NZU64!(64),
@@ -670,12 +727,12 @@ where
             },
             mailbox_size: NZUsize!(128),
             prune_config: None,
-            strategy: Sequential,
+            strategy: strategy.clone(),
         },
     );
     type MarshalMb = MarshalMailbox<ConsensusScheme, MarshalVariant>;
     let (executor_actor, executor_inbox, chain) =
-        Executor::<_, _, MarshalMb, _, TwoCap, Exact, Sequential>::init(
+        Executor::<_, _, MarshalMb, _, TwoCap, Exact, Par>::init(
             context.child("executor"),
             executor::Config {
                 execute: PoolResumingExecute {
@@ -696,7 +753,7 @@ where
                     codec_config: max_transactions,
                 },
                 mailbox_size: NZUsize!(128),
-                strategy: Sequential,
+                strategy: strategy.clone(),
             },
         )
         .await;
@@ -751,7 +808,7 @@ where
             scheme_provider: scheme_provider.clone(),
             blocker: blocker.clone(),
             block_codec_config: block_cfg,
-            strategy: Sequential,
+            strategy: strategy.clone(),
             mailbox_size: NZUsize!(128),
             peer_buffer_size: NZUsize!(16),
             records: NZUsize!(16),
@@ -785,9 +842,9 @@ where
     .await
     .expect("finalized blocks archive must open");
     let consensus_epocher = FixedEpocher::new(NZU64!(u64::MAX));
-    let genesis_digested = Digested::compute(Block::genesis(coding_config), &Sequential).await;
+    let genesis_digested = Digested::compute(Block::genesis(coding_config), &strategy).await;
     let genesis_block =
-        Arc::new(CodedBlock::encode(genesis_digested, coding_config, &Sequential).await);
+        Arc::new(CodedBlock::encode(genesis_digested, coding_config, &strategy).await);
     let (marshal_actor, marshal, _) = MarshalActor::init(
         context.child("marshal"),
         finalizations,
@@ -807,7 +864,7 @@ where
             block_codec_config: block_cfg,
             max_repair: NZUsize!(10),
             max_pending_acks: config.max_pending_acks,
-            strategy: Sequential,
+            strategy: strategy.clone(),
         },
     )
     .await;
@@ -828,7 +885,8 @@ where
         notarizations: notarizations.clone(),
         built: built.clone(),
         leader_reports: leader_reports.clone(),
-    });
+    })
+    .with_strategy(strategy.clone());
     let marshaled = Marshaled::new(
         context.child("marshaled"),
         MarshaledConfig {
@@ -836,7 +894,7 @@ where
             marshal: marshal.clone(),
             shards: buffer.clone(),
             scheme_provider,
-            strategy: Sequential,
+            strategy: strategy.clone(),
             epocher: consensus_epocher,
         },
     );
@@ -853,7 +911,8 @@ where
             checker: tag_checker,
             leader_reports,
         },
-    );
+    )
+    .with_strategy(strategy.clone());
     let gated = Gated::new(marshaled, me, built, notarizations, col_sender, vote_gate)
         .with_sessions(session_mb.clone());
     let engine = Engine::new(
@@ -865,7 +924,7 @@ where
             automaton: gated.clone(),
             relay: gated.clone(),
             reporter: gated,
-            strategy: Sequential,
+            strategy,
             partition: format!("{prefix}-simplex"),
             mailbox_size: NZUsize!(128),
             epoch: Epoch::zero(),
@@ -909,7 +968,8 @@ where
         .subscribe_databases()
         .await
         .expect("stateful actor must open databases");
-    session_mb.set_account_reader(Arc::new(databases.clone()));
+    let databases: Arc<dyn AccountReader> = Arc::new(databases);
+    session_mb.set_account_reader(Arc::clone(&databases));
 
     let mut handles = vec![
         engine_h,
@@ -944,6 +1004,7 @@ where
         session_handle: session_h,
         handles,
         executor_handle,
+        _marker: std::marker::PhantomData,
     })
 }
 

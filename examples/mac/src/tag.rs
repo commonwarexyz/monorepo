@@ -213,19 +213,24 @@ impl TagKey {
             (1..=MAX_TAG_BITS).contains(&bits),
             "tag length must be in 1..={MAX_TAG_BITS}"
         );
-        let mut hasher = blake3::Hasher::new_keyed(&self.0);
-        match binding {
+        let mut msg = [0u8; 1 + 8 + 4 + 32];
+        let len = match binding {
             Binding::None => {
-                hasher.update(&[0x00]);
-                hasher.update(&epoch.get().to_be_bytes());
+                msg[0] = 0x00;
+                msg[1..9].copy_from_slice(&epoch.get().to_be_bytes());
+                msg[9..41].copy_from_slice(digest.as_ref());
+                41
             }
             Binding::Proposer => {
-                hasher.update(&[0x01]);
-                hasher.update(&epoch.get().to_be_bytes());
-                hasher.update(&proposer.get().to_be_bytes());
+                msg[0] = 0x01;
+                msg[1..9].copy_from_slice(&epoch.get().to_be_bytes());
+                msg[9..13].copy_from_slice(&proposer.get().to_be_bytes());
+                msg[13..45].copy_from_slice(digest.as_ref());
+                45
             }
-        }
-        hasher.update(digest.as_ref());
+        };
+        let mut hasher = blake3::Hasher::new_keyed(&self.0);
+        hasher.update(&msg[..len]);
         let output = *hasher.finalize().as_bytes();
         hasher.zeroize();
         Tag::truncate(output, bits)
@@ -288,6 +293,43 @@ impl Tags {
         self.len == 0
     }
 
+    /// Builds a packed tag sequence from an exact-size iterator without intermediate
+    /// reallocations.
+    pub fn from_tags(bits: u32, tags: impl ExactSizeIterator<Item = Tag>) -> Self {
+        assert!(
+            (1..=MAX_TAG_BITS).contains(&bits),
+            "tag length must be in 1..={MAX_TAG_BITS}"
+        );
+        let len = tags.len();
+        let mut data = vec![0u8; packed_bytes(bits, len)];
+        let bits_usize = bits as usize;
+        if bits <= 32 {
+            let mask = if bits == 32 {
+                u32::MAX
+            } else {
+                !((1u32 << (32 - bits)) - 1)
+            };
+            for (i, tag) in tags.enumerate() {
+                let raw = u32::from_be_bytes([tag.0[0], tag.0[1], tag.0[2], tag.0[3]]);
+                let val = u64::from(raw & mask) << 32;
+                let start = i * bits_usize;
+                let byte_pos = start / 8;
+                let bit_off = start % 8;
+                let shifted = (val >> bit_off).to_be_bytes();
+                let write_len = (bit_off + bits_usize).div_ceil(8);
+                let end = (byte_pos + write_len).min(data.len());
+                for (k, dst) in data[byte_pos..end].iter_mut().enumerate() {
+                    *dst |= shifted[k];
+                }
+            }
+        } else {
+            for (i, tag) in tags.enumerate() {
+                write_tag_into(&mut data, bits, i, &tag);
+            }
+        }
+        Self { bits, len, data }
+    }
+
     /// Appends `tag`, keeping its first `self.bits()` bits.
     pub fn push(&mut self, tag: &Tag) {
         let tag = Tag::truncate(tag.0, self.bits);
@@ -335,6 +377,154 @@ impl Tags {
         &self.data
     }
 
+    /// Returns the packed byte width for `len` tags of `bits` bits.
+    pub const fn packed_len(bits: u32, len: usize) -> usize {
+        packed_bytes(bits, len)
+    }
+
+    /// Builds a column of `count` tags by extracting `col_idx` from a contiguous `flat` matrix
+    /// of `count` rows, each `row_bytes` bytes wide.
+    ///
+    /// Uses word-sized reads and a `u64` bit accumulator when `bits <= 56`.
+    pub fn from_flat_column(
+        bits: u32,
+        col_idx: usize,
+        count: usize,
+        row_bytes: usize,
+        flat: &[u8],
+    ) -> Self {
+        assert!(
+            (1..=MAX_TAG_BITS).contains(&bits),
+            "tag length must be in 1..={MAX_TAG_BITS}"
+        );
+        let total_bytes = packed_bytes(bits, count);
+        let mut data = vec![0u8; total_bytes];
+        if count == 0 || row_bytes == 0 {
+            return Self {
+                bits,
+                len: count,
+                data,
+            };
+        }
+        let bits_usize = bits as usize;
+        let src_bit = col_idx * bits_usize;
+        let src_byte = src_bit / 8;
+        let src_shift = src_bit % 8;
+        if bits_usize <= 56 && src_byte < row_bytes {
+            let src_need = (src_shift + bits_usize).div_ceil(8);
+            let mask = (1u64 << bits_usize) - 1;
+            let shift_right_8 = 64 - src_shift - bits_usize;
+            let shift_right_n = src_need * 8 - src_shift - bits_usize;
+            let mut acc: u64 = 0;
+            let mut acc_bits: usize = 0;
+            let mut out_pos: usize = 0;
+            let fast_8 = src_byte + 8 <= row_bytes;
+            for r in 0..count {
+                let base = r * row_bytes + src_byte;
+                let val = if fast_8 {
+                    let word = u64::from_be_bytes(
+                        flat[base..base + 8].try_into().expect("8 bytes in row"),
+                    );
+                    (word >> shift_right_8) & mask
+                } else {
+                    let avail = (row_bytes - src_byte).min(src_need);
+                    let mut raw = 0u64;
+                    for b in 0..avail {
+                        raw = (raw << 8) | u64::from(flat[base + b]);
+                    }
+                    raw <<= (src_need - avail) * 8;
+                    (raw >> shift_right_n) & mask
+                };
+                acc = (acc << bits_usize) | val;
+                acc_bits += bits_usize;
+                while acc_bits >= 8 {
+                    acc_bits -= 8;
+                    data[out_pos] = (acc >> acc_bits) as u8;
+                    out_pos += 1;
+                }
+            }
+            if acc_bits > 0 {
+                data[out_pos] = (acc << (8 - acc_bits)) as u8;
+            }
+        } else {
+            let row_tags = row_bytes * 8 / bits_usize;
+            for r in 0..count {
+                let row_slice = &flat[r * row_bytes..(r + 1) * row_bytes];
+                if col_idx < row_tags {
+                    let tmp = Self {
+                        bits,
+                        len: row_tags,
+                        data: row_slice.to_vec(),
+                    };
+                    if let Some(tag) = tmp.get(col_idx) {
+                        write_tag_into(&mut data, bits, r, &tag);
+                    }
+                }
+            }
+        }
+        Self {
+            bits,
+            len: count,
+            data,
+        }
+    }
+
+    /// Builds one validator's column of `count` tags at `col_idx` from `rows` in one
+    /// pre-sized buffer without repeated reallocations.
+    pub fn from_column_iter<'a>(
+        bits: u32,
+        col_idx: usize,
+        count: usize,
+        rows: impl Iterator<Item = &'a Self>,
+    ) -> Self {
+        assert!(
+            (1..=MAX_TAG_BITS).contains(&bits),
+            "tag length must be in 1..={MAX_TAG_BITS}"
+        );
+        let mut data = vec![0u8; packed_bytes(bits, count)];
+        let bits_usize = bits as usize;
+        if bits <= 56 {
+            let mask = (1u64 << bits) - 1;
+            let src_bit = col_idx * bits_usize;
+            let src_byte = src_bit / 8;
+            let src_shift = src_bit % 8;
+            let src_need = (src_shift + bits_usize).div_ceil(8);
+            for (dst_idx, row) in rows.take(count).enumerate() {
+                if col_idx >= row.len || row.bits != bits {
+                    if let Some(tag) = row.get(col_idx) {
+                        write_tag_into(&mut data, bits, dst_idx, &tag);
+                    }
+                    continue;
+                }
+                let mut raw = 0u64;
+                let avail = row.data.len().saturating_sub(src_byte).min(src_need);
+                for b in 0..avail {
+                    raw = (raw << 8) | u64::from(row.data[src_byte + b]);
+                }
+                raw <<= (src_need - avail) * 8;
+                let val = (raw >> (src_need * 8 - src_shift - bits_usize)) & mask;
+                let dst_bit = dst_idx * bits_usize;
+                let dst_byte = dst_bit / 8;
+                let dst_shift = dst_bit % 8;
+                let dst_need = (dst_shift + bits_usize).div_ceil(8);
+                let shifted = val << (dst_need * 8 - dst_shift - bits_usize);
+                for b in 0..dst_need {
+                    data[dst_byte + b] |= ((shifted >> ((dst_need - 1 - b) * 8)) & 0xff) as u8;
+                }
+            }
+        } else {
+            for (dst_idx, row) in rows.take(count).enumerate() {
+                let tag = row.get(col_idx).unwrap_or_else(Tag::zero);
+                write_tag_into(&mut data, bits, dst_idx, &tag);
+            }
+        }
+        Self {
+            bits,
+            len: count,
+            data,
+        }
+    }
+
     /// Returns an upper bound on the encoded size of at most `max_len` tags of `bits` bits.
     pub fn max_encode_size(bits: u32, max_len: usize) -> usize {
         assert!(
@@ -348,6 +538,20 @@ impl Tags {
 
 const fn packed_bytes(bits: u32, len: usize) -> usize {
     (len * bits as usize).div_ceil(8)
+}
+
+fn write_tag_into(data: &mut [u8], bits: u32, index: usize, tag: &Tag) {
+    let tag = Tag::truncate(tag.0, bits);
+    let start = index * bits as usize;
+    let shift = start % 8;
+    let bytes = (bits as usize).div_ceil(8);
+    for (offset, byte) in tag.0[..bytes].iter().enumerate() {
+        let position = start / 8 + offset;
+        data[position] |= byte >> shift;
+        if shift != 0 && position + 1 < data.len() {
+            data[position + 1] |= byte << (8 - shift);
+        }
+    }
 }
 
 impl Write for Tags {
@@ -544,6 +748,54 @@ mod tests {
     fn tag_key_debug_omits_key_bytes() {
         let key = TagKey::new([0xab; 32]);
         assert_eq!(format!("{key:?}"), "TagKey([redacted])");
+    }
+
+    #[test]
+    fn tags_from_tags_and_columns_match_push_across_bit_lengths() {
+        let mut rng = test_rng();
+        for bits in [
+            1u32, 5, 7, 8, 9, 13, 21, 24, 31, 32, 33, 55, 56, 57, 64, 96, 128, 255, 256,
+        ] {
+            let rows_count = 11usize;
+            let cols_count = 9usize;
+            let mut rows = Vec::with_capacity(rows_count);
+            for _ in 0..rows_count {
+                let mut items = Vec::with_capacity(cols_count);
+                let mut pushed = Tags::with_capacity(bits, cols_count);
+                for _ in 0..cols_count {
+                    let mut raw = [0u8; TAG_BYTES];
+                    rng.fill(&mut raw);
+                    let tag = Tag(raw);
+                    pushed.push(&tag);
+                    items.push(tag);
+                }
+                let bulk = Tags::from_tags(bits, items.into_iter());
+                assert_eq!(bulk, pushed, "from_tags mismatch at bits={bits}");
+                rows.push(bulk);
+            }
+
+            let row_bytes = Tags::packed_len(bits, cols_count);
+            let mut flat = vec![0u8; rows_count * row_bytes];
+            for (r, row) in rows.iter().enumerate() {
+                flat[r * row_bytes..(r + 1) * row_bytes].copy_from_slice(row.as_bytes());
+            }
+            for col in 0..cols_count {
+                let mut expected = Tags::with_capacity(bits, rows_count);
+                for row in &rows {
+                    expected.push(&row.get(col).unwrap());
+                }
+                let from_flat = Tags::from_flat_column(bits, col, rows_count, row_bytes, &flat);
+                let from_iter = Tags::from_column_iter(bits, col, rows_count, rows.iter());
+                assert_eq!(
+                    from_flat, expected,
+                    "from_flat_column mismatch bits={bits} col={col}"
+                );
+                assert_eq!(
+                    from_iter, expected,
+                    "from_column_iter mismatch bits={bits} col={col}"
+                );
+            }
+        }
     }
 
     #[test]
