@@ -1,16 +1,18 @@
 //! Simple Authenticated Key Exchange (SAKE).
 //!
-//! SAKE establishes a shared secret [Transcript](crate::transcript::Transcript) from signed
-//! ephemeral X25519 keys. It uses BLAKE3 and identity signatures from any [Signer](crate::Signer).
+//! SAKE establishes a shared secret [Transcript](crate::transcript::Transcript) from a signed
+//! ephemeral key exchange. Any key encapsulation mechanism ([Kem](crate::Kem)) can perform the
+//! exchange, and [X25519] is the default. SAKE uses BLAKE3 and identity signatures from any
+//! [Signer](crate::Signer).
 //!
 //! _This construction is unrelated to [EAP-SAKE] or the [symmetric-key SAKE] protocol._
 //!
 //! # Protocol
 //!
 //! Each peer supplies a [Context] with an application namespace, its signer, the expected peer
-//! identity, a local timestamp, an accepted peer timestamp range, and a [Version]. Timestamps
-//! are in milliseconds. Let `D` and `L` be the public identities, `t_D` and `t_L` their
-//! timestamps, and `X` and `Y` their fresh ephemeral public keys.
+//! identity, a local timestamp, an accepted peer timestamp range, a KEM, and a [Version].
+//! Timestamps are in milliseconds. Let `D` and `L` be the public identities, `t_D` and `t_L`
+//! their timestamps, `X` the dialer's fresh encapsulation key, and `Y` the listener's ciphertext.
 //!
 //! ```text
 //! Dialer                                       Listener
@@ -21,10 +23,11 @@
 //!
 //! 1. [dial_start] generates `X` and signs the initial transcript to produce [Syn].
 //! 2. [listen_start] checks `t_D` against the accepted range and verifies `sig_D` before
-//!    generating `Y` and signing the extended transcript. It rejects a non-contributory X25519
-//!    exchange, commits the shared secret, and returns [SynAck] with its key confirmation.
-//! 3. [dial_end] checks `t_L`, verifies `sig_L`, and performs the same exchange. It rejects a
-//!    non-contributory result or incorrect listener confirmation, then returns [Ack] and the
+//!    encapsulating a fresh secret for `X` as `Y` and signing the extended transcript. It fails
+//!    if the KEM rejects `X`. Otherwise it commits the shared secret and returns [SynAck] with
+//!    its key confirmation.
+//! 3. [dial_end] checks `t_L`, verifies `sig_L`, and decapsulates `Y`. It fails if the KEM
+//!    rejects `Y` or the listener confirmation is incorrect. Otherwise it returns [Ack] and the
 //!    secret transcript. The dialer must send [Ack] before application data.
 //! 4. [listen_end] verifies the dialer's confirmation before returning the same secret
 //!    transcript. The listener may then accept application data.
@@ -40,7 +43,7 @@
 //! |-------|-----------|-----------|
 //! | Before `sig_D` | `t_D, L, X` | `t_D, L, D, X` |
 //! | Before `sig_L` | `t_D, L, X, D, t_L, Y` | `t_D, L, D, X, t_L, Y` |
-//! | Before confirmation | Append the X25519 shared secret | Append the X25519 shared secret |
+//! | Before confirmation | Append the KEM shared secret | Append the KEM shared secret |
 //!
 //! From the final transcript `T`, the confirmations are
 //! `T.fork(b"confirmation_l2d").summarize()` and `T.fork(b"confirmation_d2l").summarize()`.
@@ -70,11 +73,12 @@
 //!
 //! Fresh ephemeral secrets provide forward secrecy against later compromise of the identity
 //! signing keys, provided the ephemeral secrets and secret transcript state have been erased.
-//! Protecting application messages requires a record protocol using keys derived from the
-//! transcript.
+//! With a KEM that uses implicit rejection, an invalid `Y` yields an unrelated secret and the
+//! dialer rejects the listener's confirmation. Protecting application messages requires a record
+//! protocol using keys derived from the transcript.
 //!
 //! The construction does not hide identities or provide 0-RTT data or resumption. The transcript
-//! does not bind a cipher or record format. Peers must agree on them out of band.
+//! does not bind the KEM, a cipher, or a record format. Peers must agree on them out of band.
 //! Callers must enforce a handshake deadline separately from the accepted timestamp range.
 //!
 //! [EAP-SAKE]: https://www.rfc-editor.org/rfc/rfc4763
@@ -84,6 +88,7 @@ mod error;
 pub use error::Error;
 
 mod exchange;
+pub use exchange::{EphemeralPublicKey, SecretKey, X25519};
 
 mod protocol;
 pub use protocol::{
