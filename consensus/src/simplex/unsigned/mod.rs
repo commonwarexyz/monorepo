@@ -235,10 +235,12 @@
 //!   receipt without reporting `Activity::Finalization`. The reporter receives
 //!   `Activity::Finalization` only when the engine assembles a real certificate from `Q` signed
 //!   `Finalize` votes, starts from a verified certified [`Floor`], or replays a journaled
-//!   certificate at or above the configured floor. While a statement-derived floor holds no
-//!   certificate, valid `Finalize` votes for that floor candidate itself are still counted (nothing
-//!   else at or below the floor is tracked) so a node that missed a live vote completes and reports
-//!   the certificate from peer summaries whenever the chain pauses or an epoch ends. A validator
+//!   certificate at or above the configured floor. At the floor view itself, `Notarized` and
+//!   `Finalize` votes for the floor candidate are still counted for R4 (casting own `Notarized` on
+//!   `W`), and while a statement-derived floor holds no certificate, valid `Finalize` votes for that
+//!   floor candidate also count toward upgrading the floor to a certificate so a node that missed a
+//!   live vote completes and reports the certificate from peer summaries whenever the chain pauses
+//!   or an epoch ends. A validator
 //!   whose floor advances via statements emits no reporter event, so Marshal's tip and application
 //!   delivery wait until the node upgrades that floor, assembles `Q` valid `Finalize` votes in a
 //!   later view, or receives `hint_finalized`, and then backfill ancestors via `Key::Finalized`

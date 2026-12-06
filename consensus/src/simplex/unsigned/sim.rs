@@ -3356,3 +3356,8 @@ fn run_sim_n7_returning_node_statement_floor_closes_view<F: SimFinalizer>(seeds:
 fn sim_n7_returning_node_statement_floor_closes_view() {
     run_sim_n7_returning_node_statement_floor_closes_view::<Unsigned>(5);
 }
+
+#[test]
+fn sim_signed_n7_returning_node_statement_floor_closes_view() {
+    run_sim_n7_returning_node_statement_floor_closes_view::<SignedEd>(5);
+}
