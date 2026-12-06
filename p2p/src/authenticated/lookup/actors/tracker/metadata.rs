@@ -1,8 +1,8 @@
-use commonware_cryptography::PublicKey;
+use commonware_utils::Array;
 
 /// Metadata for a peer connection.
 #[derive(Clone, Debug)]
-pub enum Metadata<P: PublicKey> {
+pub enum Metadata<P: Array> {
     /// We are the Dialer.
     Dialer(P),
 
@@ -10,7 +10,7 @@ pub enum Metadata<P: PublicKey> {
     Listener(P),
 }
 
-impl<P: PublicKey> Metadata<P> {
+impl<P: Array> Metadata<P> {
     /// Get the public key of the peer associated with this metadata.
     pub const fn public_key(&self) -> &P {
         match self {

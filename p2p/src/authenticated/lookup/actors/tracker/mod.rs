@@ -1,7 +1,7 @@
 //! Tracker
 
 use crate::authenticated::lookup::actors::listener;
-use commonware_cryptography::PublicKey;
+use commonware_utils::Array;
 use std::{num::NonZeroUsize, time::Duration};
 
 pub mod actor;
@@ -12,6 +12,7 @@ mod metrics;
 mod record;
 mod reservation;
 
+pub use crate::authenticated::Suite;
 pub use actor::Actor;
 #[cfg(test)]
 pub(crate) use ingress::Message;
@@ -20,7 +21,7 @@ pub use metadata::Metadata;
 pub use reservation::Reservation;
 
 #[derive(Clone, Debug)]
-pub struct Config<C: PublicKey> {
+pub struct Config<C: Array> {
     pub public_key: C,
     pub mailbox_size: NonZeroUsize,
     pub max_peers_per_set: usize,

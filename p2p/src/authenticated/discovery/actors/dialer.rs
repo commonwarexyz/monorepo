@@ -1,7 +1,7 @@
 //! Actor responsible for dialing peers and establishing connections.
 
 use crate::authenticated::{
-    Mailbox,
+    Mailbox, Suite,
     discovery::{
         actors::{
             spawner,
@@ -77,6 +77,7 @@ where
 impl<E: Spawner + Clock + Network + Resolver + CryptoRng + Metrics, U: Upgrader> Actor<E, U>
 where
     U::PublicKey: PublicKey,
+    U::Suite: Suite + Default,
 {
     pub fn new(context: E, cfg: Config<U>) -> Self {
         let attempts = context.family("attempts", "The number of dial attempts made to each peer");
@@ -92,10 +93,11 @@ where
         }
     }
 
-    /// Dial a peer for which we have a reservation.
+    /// Dial a peer for which we have a reservation, under the suite registered for it.
     fn dial_peer(
         &mut self,
         reservation: Reservation<U::PublicKey>,
+        suite: U::Suite,
         supervisor: &mut SupervisorMailbox<E, U>,
     ) {
         // Extract metadata from the reservation
@@ -137,7 +139,9 @@ where
                     debug!(?peer, ?ingress, "dialed peer");
 
                     // Upgrade connection
-                    let connection = stream.dial(context, peer.clone(), raw_stream, sink).await;
+                    let connection = stream
+                        .dial(context, peer.clone(), suite, raw_stream, sink)
+                        .await;
                     let connection = match connection {
                         Ok(connection) => connection,
                         Err(err) => {
@@ -164,7 +168,7 @@ where
     /// Start the dialer actor.
     pub fn start(
         mut self,
-        tracker: tracker::Mailbox<U::PublicKey>,
+        tracker: tracker::Mailbox<U::PublicKey, U::Suite>,
         supervisor: SupervisorMailbox<E, U>,
     ) -> Handle<()> {
         spawn_cell!(self.context, self.run(tracker, supervisor))
@@ -172,7 +176,7 @@ where
 
     async fn run(
         mut self,
-        tracker: tracker::Mailbox<U::PublicKey>,
+        tracker: tracker::Mailbox<U::PublicKey, U::Suite>,
         mut supervisor: SupervisorMailbox<E, U>,
     ) {
         let mut dial_deadline = self.context.current();
@@ -205,8 +209,8 @@ where
 
                 // Pop through peers until we can reserve and dial one.
                 while let Some(peer) = self.queue.pop() {
-                    if let Some(reservation) = tracker.dial(peer).await {
-                        self.dial_peer(reservation, &mut supervisor);
+                    if let Some((reservation, suite)) = tracker.dial(peer).await {
+                        self.dial_peer(reservation, suite, &mut supervisor);
                         break;
                     }
                 }
@@ -299,7 +303,7 @@ mod tests {
                 );
 
             let start = context.current();
-            dialer.dial_peer(reservation, &mut supervisor);
+            dialer.dial_peer(reservation, (None, None), &mut supervisor);
 
             // The outer dial timeout must cancel the pending handshake and drop its reservation
             // before the much longer handshake timeout can fire.
@@ -353,7 +357,7 @@ mod tests {
 
             let dialer = Actor::new(context.child("dialer"), dialer_cfg);
 
-            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey>>(
+            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, _>>(
                 context.child("tracker_mailbox"),
                 NZUsize!(1024),
             );
@@ -403,7 +407,7 @@ mod tests {
                                 SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8000).into();
                             let metadata = Metadata::Dialer(public_key, ingress);
                             let res = tracker::Reservation::new(metadata, releaser.clone());
-                            let _ = reservation.send(Some(res));
+                            let _ = reservation.send(Some((res, (None, None))));
                         }
                         _ => {}
                     },
@@ -454,7 +458,7 @@ mod tests {
                 },
             );
 
-            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey>>(
+            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, _>>(
                 context.child("tracker_mailbox"),
                 NZUsize!(1024),
             );
@@ -530,7 +534,7 @@ mod tests {
                 },
             );
 
-            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey>>(
+            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, _>>(
                 context.child("tracker_mailbox"),
                 NZUsize!(1024),
             );
@@ -575,7 +579,7 @@ mod tests {
                                 SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8000).into();
                             let metadata = Metadata::Dialer(public_key, ingress);
                             let res = tracker::Reservation::new(metadata, releaser.clone());
-                            let _ = reservation.send(Some(res));
+                            let _ = reservation.send(Some((res, (None, None))));
                         }
                         _ => {}
                     },
@@ -625,7 +629,7 @@ mod tests {
                 },
             );
 
-            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey>>(
+            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, _>>(
                 context.child("tracker_mailbox"),
                 NZUsize!(1024),
             );
@@ -699,7 +703,7 @@ mod tests {
                 },
             );
 
-            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey>>(
+            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, _>>(
                 context.child("tracker_mailbox"),
                 NZUsize!(1024),
             );

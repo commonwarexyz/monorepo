@@ -19,6 +19,16 @@
 //! authenticates peers and supplies their message streams. [`Network`] also requires this
 //! module's [`Upgrader`], which signs discovery gossip under the same identity.
 //!
+//! An upgrader with more than one way to connect names a
+//! [`Suite`](commonware_stream::Upgrader::Suite) for each peer. [`Oracle::track_suites`]
+//! registers it with the peer set, so two peers agree on how to connect without negotiating. A
+//! peer set keeps the suite it registers for a peer until the set is evicted. A peer is dialed
+//! under the suite of the latest set that names it and accepted under the suite of any tracked
+//! set, so two peers that register a new suite at different times stay connected. A connection
+//! closes once no tracked set registers its suite. Peer sets registered through
+//! [`Manager::track`](crate::Manager::track) carry the default suite, and so does a bootstrapper
+//! that no tracked set names.
+//!
 //! ## Discovery
 //!
 //! Peer discovery operates under the assumption that all peers are aware of and synchronized on
@@ -268,6 +278,7 @@ mod network;
 mod types;
 
 pub use crate::authenticated::{
+    Suite,
     channels::{Error, Receiver, Sender},
     max_size,
 };
@@ -295,7 +306,10 @@ pub trait Upgrader: commonware_stream::Upgrader<PublicKey: PublicKey> {
     fn sign(&self, namespace: &[u8], message: &[u8]) -> <Self::PublicKey as Verifier>::Signature;
 }
 
-impl<H: Handshake, C: Cipher> Upgrader for Cups<H, C> {
+impl<H: Handshake, C: Cipher> Upgrader for Cups<H, C>
+where
+    H::Suite: Send,
+{
     fn sign(&self, namespace: &[u8], message: &[u8]) -> <H::PublicKey as Verifier>::Signature {
         self.handshake.sign(namespace, message)
     }

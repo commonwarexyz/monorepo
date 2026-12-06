@@ -8,12 +8,12 @@ use super::{
 };
 use crate::Channel;
 use commonware_actor::mailbox;
-use commonware_cryptography::PublicKey;
 use commonware_macros::select;
 use commonware_runtime::{
     Clock, Error as RuntimeError, Handle, IoBufs, RateLimiter, Spawner, Supervisor,
     telemetry::metrics::{CounterFamily, raw::Counter},
 };
+use commonware_utils::Array;
 use std::{collections::BTreeMap, future::Future, hash::Hash, vec::Drain};
 use thiserror::Error;
 use tracing::debug;
@@ -54,7 +54,7 @@ pub(crate) trait Control {
 }
 
 /// Outbound queues, data send counters and the pending batch for one connection.
-pub(crate) struct Outbox<P: PublicKey, T: Control> {
+pub(crate) struct Outbox<P: Array, T: Control> {
     peer: P,
 
     control: T,
@@ -66,7 +66,7 @@ pub(crate) struct Outbox<P: PublicKey, T: Control> {
     size: usize,
 }
 
-impl<P: PublicKey, T: Control> Outbox<P, T> {
+impl<P: Array, T: Control> Outbox<P, T> {
     /// Creates an outbox that batches at most `size` payloads, with a send counter for each of
     /// `channels`.
     pub(crate) fn new<L: Label<P>>(
@@ -167,13 +167,13 @@ impl<P: PublicKey, T: Control> Outbox<P, T> {
 }
 
 /// Inbound rate limiters, application senders and the invalid counter for one connection.
-pub(crate) struct Inbox<E: Clock, P: PublicKey> {
+pub(crate) struct Inbox<E: Clock, P: Array> {
     peer: P,
     channels: BTreeMap<Channel, (Throttle<E>, mailbox::UnreliableSender<channels::Inbound<P>>)>,
     invalid: Counter,
 }
 
-impl<E: Clock + Supervisor, P: PublicKey> Inbox<E, P> {
+impl<E: Clock + Supervisor, P: Array> Inbox<E, P> {
     /// Creates a rate limiter for each registered channel.
     pub(crate) fn new<L: Label<P>>(
         context: &E,

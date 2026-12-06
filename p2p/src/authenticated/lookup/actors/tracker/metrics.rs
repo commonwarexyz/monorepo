@@ -1,12 +1,12 @@
 use crate::authenticated::lookup::metrics;
-use commonware_cryptography::PublicKey;
 use commonware_runtime::{
     Metrics as RuntimeMetrics,
     telemetry::metrics::{CounterFamily, Gauge, GaugeFamily, MetricsExt as _},
 };
+use commonware_utils::Array;
 
 /// Metrics for the [super::Actor]
-pub struct Metrics<P: PublicKey> {
+pub struct Metrics<P: Array> {
     /// The total number of unique peers in all peer sets being tracked.
     /// Does not include self, despite having a record for it.
     pub tracked: Gauge,
@@ -27,7 +27,7 @@ pub struct Metrics<P: PublicKey> {
     pub updates: CounterFamily<metrics::Peer<P>>,
 }
 
-impl<P: PublicKey> Metrics<P> {
+impl<P: Array> Metrics<P> {
     /// Create and return a new set of metrics, registered with the given context.
     pub fn init<E: RuntimeMetrics>(context: &E) -> Self {
         Self {

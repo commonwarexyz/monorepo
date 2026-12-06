@@ -8,18 +8,18 @@ use crate::authenticated::{
     router,
 };
 use commonware_actor::mailbox;
-use commonware_cryptography::PublicKey;
 use commonware_macros::select_loop;
 use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics, Spawner, spawn_cell,
     telemetry::metrics::{CounterFamily, MetricsExt as _},
 };
 use commonware_stream::{Receiver, Sender};
+use commonware_utils::Array;
 use rand_core::CryptoRng;
 use std::num::NonZeroUsize;
 use tracing::debug;
 
-pub struct Actor<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, C: PublicKey> {
+pub struct Actor<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, C: Array> {
     context: ContextCell<E>,
 
     mailbox_size: NonZeroUsize,
@@ -34,9 +34,7 @@ pub struct Actor<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receive
     rate_limited: CounterFamily<metrics::Message<C>>,
 }
 
-impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, C: PublicKey>
-    Actor<E, S, R, C>
-{
+impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, C: Array> Actor<E, S, R, C> {
     pub fn new(context: E, cfg: Config) -> (Self, Mailbox<Message<S, R, C>>) {
         let sent_messages = context.family("messages_sent", "messages sent");
         let received_messages = context.family("messages_received", "messages received");
@@ -59,11 +57,19 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, C: Public
         )
     }
 
-    pub fn start(mut self, tracker: tracker::Mailbox<C>, router: router::Mailbox<C>) -> Handle<()> {
+    pub fn start<T: tracker::Suite>(
+        mut self,
+        tracker: tracker::Mailbox<C, T>,
+        router: router::Mailbox<C>,
+    ) -> Handle<()> {
         spawn_cell!(self.context, self.run(tracker, router))
     }
 
-    async fn run(mut self, tracker: tracker::Mailbox<C>, router: router::Mailbox<C>) {
+    async fn run<T: tracker::Suite>(
+        mut self,
+        tracker: tracker::Mailbox<C, T>,
+        router: router::Mailbox<C>,
+    ) {
         select_loop! {
             self.context,
             on_stopped => {
