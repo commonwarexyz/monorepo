@@ -145,8 +145,8 @@
 //!   gives the peer the next suite again.
 //!
 //! A suite also carries what the two ends of a connection must run alike. With `SakeCups`
-//! that is the SAKE version, the KEM, and the CUPS version. Each end uses the suites it
-//! registers for the other:
+//! that is the SAKE version and the CUPS version. The two ends must also run the same KEM, which
+//! `SakeCups` fixes in its type. Each end uses the suites it registers for the other:
 //!
 //! ```text
 //!   X dials Y      X runs the suite X registers for Y
@@ -154,7 +154,7 @@
 //! ```
 //!
 //! A peer set that every node registers alike must therefore give all peers that connect to
-//! each other the same versions and KEM. To move one peer at a time, each node registers its
+//! each other the same versions. To move one peer at a time, each node registers its
 //! own sets, with the new suite for the peers it runs that suite with. A mismatch fails the
 //! handshake, often with the error a wrong key gives. Two ends that differ only in CUPS version
 //! complete the handshake and then fail to open each other's records. The listener logs a failed
@@ -199,6 +199,7 @@
 //! - `allowed_handshake_rate_per_ip`: The rate limit for handshake attempts originating from a single IP address.
 //! - `allowed_handshake_rate_per_subnet`: The rate limit for handshake attempts originating from a single IP subnet.
 //! - `peer_connection_cooldown`: The per-peer rate limit for inbound and outbound connection reservations, expressed as a minimum cooldown between attempts.
+//!   A reservation under a suite preferred over the suite last reserved does not wait for it.
 //! - `rate` (per channel and peer): The same quota is enforced independently for inbound traffic
 //!   from each peer and outbound traffic to each recipient. Aggregate inbound traffic can scale
 //!   with the number of connected peers.

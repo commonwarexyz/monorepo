@@ -115,7 +115,8 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Suite, G: Clone
     ///
     /// Each bootstrapper comes with the suite that follows from its name, if one does. A
     /// bootstrapper is reached under that suite while no tracked peer set names it, and not at all
-    /// if there is none.
+    /// if there is none. A peer set that registers another suite for the bootstrapper drops that
+    /// suite for good, unless both give the bootstrapper the key its name is ([Record::refute]).
     pub fn init(
         context: E,
         bootstrappers: Vec<(C, Ingress, Option<S>)>,
@@ -338,13 +339,16 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Suite, G: Clone
                 .cloned(),
         );
 
-        // Track each primary in `self.peers`.
+        // Track each primary in `self.peers`. A suite that differs from the one that follows from
+        // a bootstrapper's name refutes it, unless both give the bootstrapper the key its name is.
+        let keys = self.myself.keys.clone();
         let mut kill_peers = Vec::new();
         for (primary, suite) in peers.primary.iter_pairs() {
             let record = self.peers.entry(primary.clone()).or_insert_with(|| {
                 self.metrics.tracked.inc();
                 Record::unknown()
             });
+            record.refute(suite, |suite| keys.keyed(primary, suite));
             record.register(index, suite.clone());
             if record.needs_teardown() {
                 kill_peers.push(primary.clone());
@@ -359,6 +363,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Suite, G: Clone
                 self.metrics.tracked.inc();
                 Record::unknown()
             });
+            record.refute(&suite, |suite| keys.keyed(secondary, suite));
             record.register(index, suite);
             if record.needs_teardown() {
                 kill_peers.push(secondary.clone());
@@ -812,6 +817,7 @@ mod tests {
         hostname,
         ordered::{Map, Set as OrderedSet},
     };
+    use rstest::rstest;
     use std::net::SocketAddr;
 
     const NAMESPACE: &[u8] = b"test";
@@ -3020,6 +3026,75 @@ mod tests {
             assert!(!directory.dialable().peers.contains(&boot));
             assert!(directory.dial(&boot).is_none());
             assert!(directory.acceptable(&boot).is_empty());
+        });
+    }
+
+    /// Checks that a bootstrapper named by a label is not reached under the suite that follows
+    /// from its name once a peer set registers its key, also after that set is evicted, whether
+    /// the set names it as a primary or as a secondary peer. A bootstrapper that the set names by
+    /// its key under another suite stays reachable under the suite that follows from its name.
+    /// Even suites name a peer by its key.
+    #[rstest]
+    #[case::primary(false)]
+    #[case::secondary(true)]
+    fn test_peer_set_refutes_the_suite_of_a_label(#[case] secondary: bool) {
+        deterministic::Runner::default().start(|context| async move {
+            let signer = PrivateKey::from_seed(0);
+            let local = signer.public_key();
+            let keyed = PrivateKey::from_seed(1).public_key();
+            let label = PrivateKey::from_seed(2).public_key();
+            let other = PrivateKey::from_seed(3).public_key();
+            let configured = Ingress::Socket(SocketAddr::from(([8, 8, 8, 8], 1000)));
+            let config = Config {
+                allow_private_ips: true,
+                allow_dns: true,
+                max_sets: NZUsize!(1),
+                dial_fail_limit: 1,
+                peer_connection_cooldown: Duration::from_millis(100),
+                block_duration: Duration::from_secs(100),
+            };
+            let myself = Myself {
+                keys: Arc::new(types::Parity(types::Keyed(signer.clone()))),
+                ..Myself::keyed(signer, NAMESPACE, test_socket(), 0)
+            };
+            let releaser = new_releaser(context.child("releaser"));
+            let bootstrappers = [&keyed, &label]
+                .map(|boot| (boot.clone(), configured.clone(), Some(2)))
+                .to_vec();
+            let mut directory = Directory::<_, PublicKey, u8, Signature>::init(
+                context.child("directory"),
+                bootstrappers,
+                myself,
+                config,
+                releaser,
+            );
+
+            // No set names them, so both are reached under the suite that follows from the name.
+            assert_eq!(directory.acceptable(&keyed), [2]);
+            assert_eq!(directory.acceptable(&label), [2]);
+
+            // A set names one by its key under another suite, and gives the other a key.
+            let named = Map::try_from([(keyed.clone(), 4), (label.clone(), 1)]).unwrap();
+            let me = Map::try_from([(local.clone(), 2)]).unwrap();
+            let set = if secondary {
+                AddressableTrackedPeers::new(me, named)
+            } else {
+                AddressableTrackedPeers::new(named, me)
+            };
+            directory.track(0, set).unwrap();
+            assert_eq!(directory.acceptable(&keyed), [4]);
+            assert_eq!(directory.acceptable(&label), [1]);
+
+            // Once the set is evicted, only the one named by its key is reached again.
+            directory
+                .track(1, suited_set(&[&local, &other], 2))
+                .unwrap();
+            context.sleep(Duration::from_secs(1)).await;
+            assert_eq!(directory.acceptable(&keyed), [2]);
+            assert!(directory.acceptable(&label).is_empty());
+            assert!(directory.dial(&label).is_none());
+            let dialable = directory.dialable().peers;
+            assert!(dialable.contains(&keyed) && !dialable.contains(&label));
         });
     }
 

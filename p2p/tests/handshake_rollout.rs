@@ -22,13 +22,15 @@
 //!
 //! The dialer uses the suite its latest peer set registers for the peer it dials. The listener
 //! reads the dialer's name from the first frame and accepts any suite a peer set it still tracks
-//! registers for that name. It finds the one the dialer used from the Syn:
+//! registers for that name. Under SAKE V2 the first frame also carries the scheme byte of the
+//! dialer's suite, and the listener keeps the suites that run what the frame claims. Among them
+//! it finds the one the dialer used from the Syn:
 //!
 //! ```text
 //!   dialer                                   listener
 //!     | suite = latest set[listener]            |
-//!     |-- name ------------------------------->| suites = tracked sets[name]
-//!     |-- Syn -------------------------------->| suite = first the Syn verifies under
+//!     |-- name, scheme byte under V2 --------->| suites = tracked sets[name] that run the claim
+//!     |-- Syn -------------------------------->| suite = first of them the Syn verifies under
 //!     |<------------------------------ SynAck --|
 //!     |-- Ack -------------------------------->|
 //! ```

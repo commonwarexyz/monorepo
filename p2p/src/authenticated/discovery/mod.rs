@@ -35,6 +35,13 @@
 //! handshake whose names select no suite, such as `sake::Multi`, reaches a bootstrapper only while
 //! a tracked set names it.
 //!
+//! The suite a handshake gives a name takes the name for a key. A set that registers another
+//! suite for a bootstrapper refutes it for good, unless both suites give the bootstrapper the key
+//! its name is. That bootstrapper is then reached only while a tracked set names it. Before a set
+//! names it, a label of the type of a key cannot be told from a key. On a network with such
+//! labels, track a set that names each bootstrapper before each start of the [Network]. A set
+//! tracked before the start applies before any connection.
+//!
 //! Two peers connected under an older suite move to the latest once both register it. They
 //! connect again under the latest suite while the old connection carries traffic, and the old
 //! connection closes only after the new one is up. A replacement that the listener refuses before
@@ -177,9 +184,10 @@
 //! It then waits for responses, learning about other peers through the `Payload::Peers` messages
 //! received. Bootstrapper information is persisted, and connections to them are maintained even if
 //! they aren't part of any tracked peer sets, as long as the handshake gives their names a suite
-//! ([`Upgrader::named`]). A bootstrapper whose name gives none is dialed and accepted only while a
-//! tracked set names it, under that set's suite, at its configured address until a record of it is
-//! held. Different peers can have different bootstrapper lists.
+//! ([`Upgrader::named`]) that no peer set has refuted. A bootstrapper without such a suite is
+//! dialed and accepted only while a tracked set names it, under that set's suite, at its
+//! configured address until a record of it is held. Different peers can have different
+//! bootstrapper lists.
 //!
 //! _Note: If a peer (listener) receives a connection request from another peer (dialer) that
 //! belongs to a tracked peer set, the listener will accept the connection, even if the
@@ -228,6 +236,7 @@
 //! - `allowed_handshake_rate_per_ip`: The rate limit for handshake attempts originating from a single IP address.
 //! - `allowed_handshake_rate_per_subnet`: The rate limit for handshake attempts originating from a single IP subnet.
 //! - `peer_connection_cooldown`: The per-peer rate limit for inbound and outbound connection reservations, expressed as a minimum cooldown between attempts.
+//!   A reservation under a suite preferred over the suite last reserved does not wait for it.
 //! - `rate` (per channel and peer): The same quota is enforced independently for inbound traffic
 //!   from each peer and outbound traffic to each recipient. Aggregate inbound traffic can scale
 //!   with the number of connected peers.
@@ -417,7 +426,8 @@ pub trait Handshake: commonware_stream::Handshake<Name: PublicKey> {
     /// Returns the suite that follows from the name of a peer, if one does.
     ///
     /// [Network] reaches a bootstrapper that no tracked peer set names under this suite, and
-    /// not at all while there is none.
+    /// not at all while there is none. It stops for good once a peer set registers another suite
+    /// for the bootstrapper, unless both suites give it the key its name is.
     fn named(&self, name: &Self::Name) -> Option<Self::Suite>;
 
     /// Returns whether the key `suite` gives the peer named `name` is `name` itself, as a key of
@@ -568,7 +578,8 @@ pub trait Upgrader: commonware_stream::Upgrader<Name: PublicKey> {
     /// Returns the suite that follows from the name of a peer, if one does.
     ///
     /// [Network] reaches a bootstrapper that no tracked peer set names under this suite, and
-    /// not at all while there is none.
+    /// not at all while there is none. It stops for good once a peer set registers another suite
+    /// for the bootstrapper, unless both suites give it the key its name is.
     fn named(&self, name: &Self::Name) -> Option<Self::Suite>;
 
     /// Returns whether the key `suite` gives the peer named `name` is `name` itself, as a key of

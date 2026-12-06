@@ -46,7 +46,8 @@ pub struct Record<C: PublicKey, S, G = <C as Verifier>::Signature> {
     /// Suite each tracked peer set registers for the peer, oldest set first.
     suites: Vec<(u64, S)>,
 
-    /// Suite of a bootstrapper while no tracked peer set names it, if its name gives one.
+    /// Suite of a bootstrapper while no tracked peer set names it, if its name gives one and no
+    /// peer set has refuted it ([Self::refute]).
     fallback: Option<S>,
 
     /// Address a bootstrapper is configured with, dialed while no record of it is held.
@@ -226,6 +227,22 @@ impl<C: PublicKey, S: Clone + PartialEq, G: Clone> Record<C, S, G> {
     /// Decrease the count of secondary peer sets this peer is part of.
     pub const fn decrement_secondary(&mut self) {
         self.secondary_sets = self.secondary_sets.checked_sub(1).unwrap();
+    }
+
+    /// Drops the bootstrapper suite for good unless `suite`, which a peer set registers for the
+    /// peer, is known to give the peer the same key: the two are equal, or `keyed` holds for
+    /// both, so that each gives the peer the key its name is.
+    ///
+    /// The bootstrapper suite follows from the name alone, so it can take a label for a key.
+    pub fn refute(&mut self, suite: &S, keyed: impl Fn(&S) -> bool) {
+        let same = |fallback: &S| fallback == suite || (keyed(fallback) && keyed(suite));
+        if self
+            .fallback
+            .as_ref()
+            .is_some_and(|fallback| !same(fallback))
+        {
+            self.fallback = None;
+        }
     }
 
     /// Record the suite that peer set `index` registers for the peer.
@@ -594,6 +611,7 @@ mod tests {
     use crate::authenticated::discovery::types;
     use commonware_cryptography::secp256r1::standard::{PrivateKey, PublicKey};
     use commonware_runtime::{Runner, deterministic};
+    use rstest::rstest;
     use std::net::SocketAddr;
 
     const NAMESPACE: &[u8] = b"test";
@@ -865,6 +883,36 @@ mod tests {
         assert!(record.update(2, newer));
         assert!(matches!(&record.address, Address::Discovered(_, 0)));
         assert!(!record.want(&2, 2));
+    }
+
+    /// Checks when a peer set drops the suite that follows from a bootstrapper's name. Even
+    /// suites name the peer by its key. The suite stays if the set registers it, or if both
+    /// suites name the peer by its key. Otherwise it is dropped, and the bootstrapper has no
+    /// suite once the set is evicted.
+    #[rstest]
+    #[case::same(2, 2, true)]
+    #[case::both_keyed(2, 4, true)]
+    #[case::label(2, 1, false)]
+    #[case::same_label(1, 1, true)]
+    #[case::other_label(1, 3, false)]
+    #[case::keyed_after_label(1, 2, false)]
+    fn test_peer_set_refutes_the_bootstrapper_suite(
+        #[case] named: u8,
+        #[case] registered: u8,
+        #[case] kept: bool,
+    ) {
+        let mut record = Record::<PublicKey, u8>::bootstrapper(test_socket(), Some(named));
+        assert_eq!(record.suites(), [named]);
+
+        // While the set is tracked, its suite alone is accepted.
+        record.refute(&registered, |suite| suite.is_multiple_of(2));
+        record.register(0, registered);
+        assert_eq!(record.suites(), [registered]);
+
+        // Once it is evicted, the bootstrapper suite is accepted again only if it was kept.
+        record.unregister(0);
+        assert_eq!(record.suite(), kept.then_some(&named));
+        assert_eq!(record.suites(), Vec::from_iter(kept.then_some(named)));
     }
 
     /// Checks that the count of failed dials restarts when registering or evicting a set changes

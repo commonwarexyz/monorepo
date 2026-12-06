@@ -33,9 +33,11 @@ pub(crate) type SignInternal = unsafe extern "C" fn(
 pub(crate) type Verify =
     unsafe extern "C" fn(*const u8, *const u8, usize, *const u8, usize, *const u8, usize) -> c_int;
 
-// aws-lc-sys builds aws-lc with every symbol prefixed by the aws-lc-sys version, so these names
-// resolve only against aws-lc-sys 0.47.0. The workspace pins that version exactly, and any other
-// version fails at link time until these names change with it.
+// aws-lc-sys builds the aws-lc it bundles with every symbol prefixed by the aws-lc-sys version, so
+// these names resolve only against aws-lc-sys 0.47.0 built that way. The workspace pins that
+// version exactly, and any other version fails at link time until these names change with it. So
+// does a build that drops the prefix (`AWS_LC_SYS_NO_PREFIX`) or that links an installed aws-lc,
+// which aws-lc-sys looks for unless `AWS_LC_SYS_USE_SYSTEM=0`.
 unsafe extern "C" {
     /// Derives a key pair for the KEM configured in `ctx` from `*seed_len` bytes at `seed` (FIPS
     /// 203 `d || z` for ML-KEM). When `*out_pkey` is null, stores a new key there on success and

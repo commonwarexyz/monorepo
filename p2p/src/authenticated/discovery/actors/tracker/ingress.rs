@@ -393,7 +393,8 @@ impl<C: PublicKey, S: Suite, G> Oracle<C, S, G> {
     ///
     /// A bootstrapper that no tracked peer set names is reached under the suite the handshake gives
     /// its name ([Upgrader::named](crate::authenticated::discovery::Upgrader::named)), and not at
-    /// all if it gives none.
+    /// all if it gives none. A peer set that registers another suite for a bootstrapper ends that
+    /// for good, unless both suites give the bootstrapper the key its name is.
     ///
     /// A peer's address records are verified under the key its suite gives it, as its
     /// connections are. A record learned for a peer is kept while a tracked set registers the

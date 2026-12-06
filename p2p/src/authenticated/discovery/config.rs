@@ -17,7 +17,8 @@ use std::{
     time::Duration,
 };
 
-/// Known peer and its accompanying ingress address that will be dialed on startup.
+/// Known peer and its accompanying ingress address. It is dialed once it has a suite: on startup
+/// if the handshake gives its name one, and otherwise once a tracked peer set names it.
 pub type Bootstrapper<P> = (P, Ingress);
 
 /// Configuration for the peer-to-peer instance.
@@ -45,7 +46,7 @@ where
     /// Dialable ingress address of the peer.
     pub dialable: Ingress,
 
-    /// Peers dialed on startup.
+    /// Peers dialed without being discovered first, each once it has a suite ([Bootstrapper]).
     pub bootstrappers: Vec<Bootstrapper<U::Name>>,
 
     /// Whether or not to allow DNS-based ingress addresses.
@@ -115,7 +116,8 @@ where
     /// peer reservation cannot be held indefinitely.
     pub dial_timeout: Duration,
 
-    /// Minimum time between connection reservations for a single peer.
+    /// Minimum time between connection reservations for a single peer. A reservation under a
+    /// suite preferred over the suite of the peer's last reservation does not wait for it.
     pub peer_connection_cooldown: Duration,
 
     /// Maximum number of concurrent handshake attempts allowed.
