@@ -2,7 +2,7 @@ use super::{Metadata, Reservation, Suite, metrics::Metrics, record::Record};
 use crate::{
     AddressableTrackedPeers, Ingress, PeerSetUpdate, TrackedPeers,
     authenticated::{
-        dialing::{DialStatus, Dialable, ReserveResult, earliest},
+        dialing::{ConnectResult, DialStatus, Dialable, ReserveResult, Status, Teardown, earliest},
         lookup::actors::tracker::ingress::Releaser,
     },
     types::Address,
@@ -78,6 +78,9 @@ pub struct Directory<E: Rng + Clock + RuntimeMetrics, C: Array, S> {
     /// The releaser for the tracker actor.
     releaser: Releaser<C>,
 
+    /// Number of reservations granted, which identifies the next one.
+    reservations: u64,
+
     /// The metrics for the records.
     metrics: Metrics<C>,
 }
@@ -104,42 +107,60 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: Array, S: Suite> Directory<E,
             peer_sets: BTreeMap::new(),
             blocked: PrioritySet::new(),
             releaser,
+            reservations: 0,
             metrics,
         }
     }
 
-    /// Releases a peer.
-    pub fn release(&mut self, metadata: Metadata<C>) {
+    /// Releases reservation `id` of a peer.
+    ///
+    /// Returns `true` if this released the peer's connection, and `false` if it released a
+    /// replacement. A replacement left behind becomes the peer's connection.
+    pub fn release(&mut self, metadata: Metadata<C>, id: u64) -> bool {
         let peer = metadata.public_key();
         let Some(record) = self.peers.get_mut(peer) else {
-            return;
+            return false;
         };
-        record.release();
-        self.metrics.connected.remove_by(peer);
         self.metrics.reserved.dec();
+        if !record.release(id) {
+            return false;
+        }
+        if record.status() != Status::Active {
+            self.metrics.connected.remove_by(peer);
+        }
         self.delete_if_needed(peer);
+        true
     }
 
-    /// Sets the status of a peer to `connected`.
+    /// Returns whether the connection of a peer and its replacement must be closed: the peer is
+    /// blocked or no longer tracked, or the connection is stale.
+    pub fn teardown(&self, peer: &C) -> Teardown {
+        if self.is_blocked(peer) {
+            return Teardown::ALL;
+        }
+        self.peers.get(peer).map_or(Teardown::ALL, Record::teardown)
+    }
+
+    /// Marks the reserved connection of a peer as connected.
     ///
-    /// Returns `false` if the reservation was invalidated by an address change or by the eviction
-    /// of its suite.
+    /// Returns [ConnectResult::Replacement] if the peer was already connected. The new
+    /// connection then replaces the old one once the old one is released. Returns
+    /// [ConnectResult::Rejected] if the reservation was invalidated.
     ///
     /// # Panics
     ///
-    /// Panics if the peer has no record or if the peer is not in the reserved state.
-    pub fn connect(&mut self, peer: &C) -> bool {
-        // Set the record as connected
+    /// Panics if the peer has no record or if the peer has no reserved connection.
+    pub fn connect(&mut self, peer: &C) -> ConnectResult {
         let record = self.peers.get_mut(peer).unwrap();
-        if !record.connect() {
-            return false;
+        let result = record.connect();
+        if result == ConnectResult::Session {
+            let _ = self
+                .metrics
+                .connected
+                .get_or_create_by(peer)
+                .try_set(self.context.current().epoch_millis());
         }
-        let _ = self
-            .metrics
-            .connected
-            .get_or_create_by(peer)
-            .try_set(self.context.current().epoch_millis());
-        true
+        result
     }
 
     /// Track new primary and secondary peer sets for the given index.
@@ -296,7 +317,8 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: Array, S: Suite> Directory<E,
     /// Attempt to reserve a peer for the dialer.
     ///
     /// Returns the reservation with the address to dial and the suite to dial it under, which is
-    /// the one the peer's latest peer set registers. Returns `None` if the peer is no longer
+    /// the one the peer's latest peer set registers. A peer connected under another suite is
+    /// dialed again to replace that connection. Returns `None` if the peer is no longer
     /// dialable or cannot be reserved. The dialer works from a [Self::dialable] snapshot that may
     /// predate changes to the peer's record.
     pub fn dial(&mut self, peer: &C) -> Option<(Reservation<C>, Ingress, S)> {
@@ -424,6 +446,9 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: Array, S: Suite> Directory<E,
     /// Returns the suites to accept this peer under, from its latest peer set to its oldest, or
     /// none if the peer is not acceptable (we cannot accept an incoming connection from them).
     ///
+    /// A connected peer is accepted again only under a suite preferred over the one its
+    /// connection runs under, to replace that connection.
+    ///
     /// Checks eligibility (peer set membership), blocked status, egress IP match (if not bypass_ip_check),
     /// and connection status.
     pub fn acceptable(&self, peer: &C, source_ip: IpAddr) -> Vec<S> {
@@ -433,7 +458,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: Array, S: Suite> Directory<E,
         self.peers
             .get(peer)
             .filter(|record| record.acceptable(source_ip, self.bypass_ip_check))
-            .map(Record::suites)
+            .map(Record::open)
             .unwrap_or_default()
     }
 
@@ -510,10 +535,12 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: Array, S: Suite> Directory<E,
 
         // Reserve
         let record = self.peers.get_mut(peer).unwrap();
-        match record.reserve(&mut self.context, self.peer_connection_cooldown, suite) {
+        let id = self.reservations;
+        match record.reserve(&mut self.context, self.peer_connection_cooldown, id, suite) {
             ReserveResult::Reserved => {
+                self.reservations += 1;
                 self.metrics.reserved.inc();
-                Some(Reservation::new(metadata, self.releaser.clone()))
+                Some(Reservation::new(metadata, id, self.releaser.clone()))
             }
             ReserveResult::RateLimited => {
                 self.metrics.limits.get_or_create_by(peer).inc();
@@ -726,7 +753,7 @@ mod tests {
             assert_eq!(kill_peers, Set::try_from([pk_1.clone()]).unwrap());
             let record = directory.peers.get(&pk_1).unwrap();
             assert!(!record.deletable());
-            directory.release(reservation.metadata().clone());
+            directory.release(reservation.metadata().clone(), reservation.id());
             assert!(!directory.peers.contains_key(&pk_1));
             assert_eq!(reservation.metadata().public_key(), &pk_1);
         });
@@ -1188,7 +1215,7 @@ mod tests {
                 Some(Ingress::Socket(new_addr))
             );
             assert_eq!(directory.all().primary, [pk_1.clone()].try_into().unwrap());
-            directory.release(reservation.metadata().clone());
+            directory.release(reservation.metadata().clone(), reservation.id());
             assert_eq!(directory.dialable().peers, vec![pk_1.clone()]);
             assert_eq!(directory.dial(&pk_1).unwrap().1, Ingress::Socket(new_addr));
             assert!(directory.listenable().contains(&new_addr.ip()));
@@ -1317,7 +1344,7 @@ mod tests {
                 Some(connected_at)
             );
 
-            directory.release(super::Metadata::Listener(pk_1.clone()));
+            directory.release(super::Metadata::Listener(pk_1.clone()), _reservation.id());
 
             let metrics = context.encode();
             assert_eq!(
@@ -2247,8 +2274,9 @@ mod tests {
             let reservation = directory.dial(&pk_1).expect("first dial should succeed");
 
             // Release the reservation.
+            let id = reservation.0.id();
             drop(reservation);
-            directory.release(super::Metadata::Dialer(pk_1.clone()));
+            directory.release(super::Metadata::Dialer(pk_1.clone()), id);
 
             // Immediate re-dial is rate-limited.
             assert!(
@@ -2301,8 +2329,9 @@ mod tests {
             // Reserve and release.
             let reservation = directory.dial(&pk_1).expect("first dial should succeed");
             let reserved_at = context.current();
+            let id = reservation.0.id();
             drop(reservation);
-            directory.release(super::Metadata::Dialer(pk_1.clone()));
+            directory.release(super::Metadata::Dialer(pk_1.clone()), id);
 
             // next_query_at reflects the jittered next_dial_at (between 1x and 2x interval).
             let interval = cooldown;

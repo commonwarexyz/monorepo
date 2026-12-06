@@ -65,7 +65,7 @@ use commonware_runtime::{
     Supervisor as _, deterministic, mocks,
 };
 use commonware_stream::{
-    Handshake, Receiver as _, SakeCups, Sender as _, Upgrader,
+    Handshake, Receiver as _, SakeCups, Sender as StreamSender, Upgrader,
     cups::{self, Cups},
     sake::{self, Sake},
     utils::{
@@ -336,11 +336,95 @@ type Used<U = Rollout> = Arc<
     >,
 >;
 
-/// Upgrader that records the suite of each connection `inner` completes.
+/// Connections of upgrader `U` that closed, as (local name, peer name, suite, number of
+/// handshakes completed before the close).
+type Closed<U = Rollout> = Arc<
+    Mutex<
+        Vec<(
+            <U as Upgrader>::PublicKey,
+            <U as Upgrader>::PublicKey,
+            <U as Upgrader>::Suite,
+            usize,
+        )>,
+    >,
+>;
+
+/// Sending half of a connection of upgrader `U` that records when it is dropped.
+struct Watched<U: Upgrader, T>
+where
+    U::PublicKey: Clone,
+    U::Suite: Clone,
+{
+    inner: T,
+    connection: (U::PublicKey, U::PublicKey, U::Suite),
+    used: Used<U>,
+    closed: Closed<U>,
+}
+
+impl<U: Upgrader, T> Drop for Watched<U, T>
+where
+    U::PublicKey: Clone,
+    U::Suite: Clone,
+{
+    fn drop(&mut self) {
+        let (local, peer, suite) = self.connection.clone();
+        let completed = self.used.lock().len();
+        self.closed.lock().push((local, peer, suite, completed));
+    }
+}
+
+impl<U: Upgrader, T: StreamSender> StreamSender for Watched<U, T>
+where
+    U::PublicKey: Clone + Send + Sync + 'static,
+    U::Suite: Clone + Send + Sync + 'static,
+{
+    type Error = T::Error;
+
+    fn send(
+        &mut self,
+        message: impl Into<IoBufs> + Send,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        self.inner.send(message)
+    }
+
+    fn send_many<I>(&mut self, messages: I) -> impl Future<Output = Result<(), Self::Error>> + Send
+    where
+        I: IntoIterator + Send,
+        I::Item: Into<IoBufs> + Send,
+        I::IntoIter: Send,
+    {
+        self.inner.send_many(messages)
+    }
+}
+
+/// Upgrader that records the suite of each connection `inner` completes, and when each
+/// connection closes.
 #[derive(Clone)]
 struct Recorded<U: Upgrader> {
     inner: U,
     used: Used<U>,
+    closed: Closed<U>,
+}
+
+impl<U: Upgrader> Recorded<U>
+where
+    U::PublicKey: Clone,
+    U::Suite: Clone,
+{
+    /// Records the completed handshake of a connection and watches its sending half.
+    fn watch<T>(
+        &self,
+        connection: (U::PublicKey, U::PublicKey, U::Suite),
+        inner: T,
+    ) -> Watched<U, T> {
+        self.used.lock().push(connection.clone());
+        Watched {
+            inner,
+            connection,
+            used: self.used.clone(),
+            closed: self.closed.clone(),
+        }
+    }
 }
 
 impl<U: Upgrader> Upgrader for Recorded<U>
@@ -353,7 +437,7 @@ where
     type PublicKey = U::PublicKey;
     type Suite = U::Suite;
     type Error = U::Error;
-    type Sender<I: Stream, O: Sink> = U::Sender<I, O>;
+    type Sender<I: Stream, O: Sink> = Watched<U, U::Sender<I, O>>;
     type Receiver<I: Stream, O: Sink> = U::Receiver<I, O>;
 
     fn public_key(&self) -> U::PublicKey {
@@ -376,8 +460,9 @@ where
         O: Sink,
     {
         let local = self.inner.public_key();
-        let connection = self
+        let (sender, receiver) = self
             .inner
+            .clone()
             .dial(
                 context,
                 namespace,
@@ -388,8 +473,7 @@ where
                 sink,
             )
             .await?;
-        self.used.lock().push((local, peer, suite));
-        Ok(connection)
+        Ok((self.watch((local, peer, suite), sender), receiver))
     }
 
     async fn listen<C, I, O, B, F>(
@@ -419,9 +503,10 @@ where
         let local = self.inner.public_key();
         let (peer, suite, sender, receiver) = self
             .inner
+            .clone()
             .listen(context, namespace, max_message_size, bouncer, stream, sink)
             .await?;
-        self.used.lock().push((local, peer.clone(), suite.clone()));
+        let sender = self.watch((local, peer.clone(), suite.clone()), sender);
         Ok((peer, suite, sender, receiver))
     }
 }
@@ -856,6 +941,7 @@ struct World {
     /// Deliveries as (stage, sender, recipient).
     delivered: Arc<Mutex<HashSet<(u8, Name, Name)>>>,
     used: Used,
+    closed: Closed,
     /// Number of peer sets each peer tracks, if not the default.
     tracked: Option<NonZeroUsize>,
 }
@@ -951,6 +1037,7 @@ fn start(context: &deterministic::Context, world: &World, peer: &mut Peer, set: 
                 key: Some(peer.key.clone()),
             },
             used: world.used.clone(),
+            closed: world.closed.clone(),
         };
         let (oracle, tasks) = launch(context, world, upgrader, peer.port);
         Node {
@@ -1189,9 +1276,31 @@ fn staged_rollout_keeps_peers_connected() {
     });
 }
 
+/// Checks that `count` connections closed, and that each closed only after both of its peers
+/// completed a handshake with the other under another suite.
+fn replaced<K: PartialEq, S: PartialEq>(
+    used: &Mutex<Vec<(K, K, S)>>,
+    closed: &Mutex<Vec<(K, K, S, usize)>>,
+    count: usize,
+) {
+    let used = used.lock();
+    let closed = closed.lock();
+    assert_eq!(closed.len(), count);
+    for (local, peer, suite, completed) in closed.iter() {
+        for (from, to) in [(local, peer), (peer, local)] {
+            let replacement = used
+                .iter()
+                .position(|(l, p, s)| l == from && p == to && s != suite)
+                .expect("connection closed without a replacement");
+            assert!(replacement < *completed);
+        }
+    }
+}
+
 /// Checks two running peers that register a new suite at different times. The peer that is ahead
-/// accepts the other under the old suite, the connection survives until both evict the peer set
-/// that registered the old suite, and the peers then reconnect under the new one.
+/// keeps the connection made under the old suite. Once both register the new suite they connect
+/// under it before either closes the old connection, and evicting the peer set that registered
+/// the old suite then changes nothing.
 #[test]
 fn peers_change_suite_without_losing_each_other() {
     deterministic::Runner::timed(Duration::from_secs(120)).start(|context| async move {
@@ -1217,13 +1326,15 @@ fn peers_change_suite_without_losing_each_other() {
         let current = [current(0, 1), current(1, 0)];
 
         // Both register the Ed25519 suite. Peer 0 alone goes on to register ML-DSA keys, so it
-        // dials under a suite peer 1 does not know. Peer 1 still reaches it under the old one.
+        // dials under a suite peer 1 does not know. Peer 1 refuses, and the connection made
+        // under the old suite stays.
         track(&mut peers, 0);
         for peer in peers.iter_mut() {
             peer.level = Level::PostQuantum;
         }
         register(&mut peers, 0, 1);
         settle(&context, &world, &peers, 0).await;
+        context.sleep(Duration::from_secs(5)).await;
         assert!(
             world
                 .used
@@ -1231,18 +1342,12 @@ fn peers_change_suite_without_losing_each_other() {
                 .iter()
                 .all(|entry| current.contains(entry))
         );
+        assert!(world.closed.lock().is_empty());
 
-        // Peer 1 catches up. Both still track the set that registered the old suite, so the
-        // connection made under it stays.
+        // Peer 1 catches up. The peers connect under ML-DSA, and each closes the old connection
+        // only afterwards.
         let since = world.used.lock().len();
         register(&mut peers, 1, 1);
-        settle(&context, &world, &peers, 1).await;
-        context.sleep(Duration::from_secs(5)).await;
-        assert_eq!(world.used.lock().len(), since);
-
-        // The next peer set evicts the first. The old connection closes and the peers reconnect
-        // under ML-DSA.
-        track(&mut peers, 2);
         let post_quantum = |from: usize, to: usize| {
             let entry = (
                 peers[from].name(),
@@ -1251,10 +1356,20 @@ fn peers_change_suite_without_losing_each_other() {
             );
             world.used.lock()[since..].contains(&entry)
         };
-        while !(post_quantum(0, 1) && post_quantum(1, 0)) {
+        while !(post_quantum(0, 1) && post_quantum(1, 0) && world.closed.lock().len() == 2) {
             context.sleep(Duration::from_millis(100)).await;
         }
+        replaced(&world.used, &world.closed, 2);
+        settle(&context, &world, &peers, 1).await;
+
+        // The next peer set evicts the one that registered the old suite. No connection opens
+        // or closes.
+        let handshakes = world.used.lock().len();
+        track(&mut peers, 2);
         settle(&context, &world, &peers, 2).await;
+        context.sleep(Duration::from_secs(5)).await;
+        assert_eq!(world.used.lock().len(), handshakes);
+        assert_eq!(world.closed.lock().len(), 2);
         check(&world, &peers, since, &[]);
     });
 }
@@ -1280,8 +1395,8 @@ async fn exchange(context: &deterministic::Context, world: &World, names: &[Name
 
 /// Checks that stock upgraders move part of a running network from V0 to V1. Peers 1 and 2
 /// register the new versions for each other while peer 0 keeps registering addresses alone.
-/// Every peer stays connected, and peers 1 and 2 reconnect at V1 once they evict the peer set
-/// that registered V0.
+/// Peers 1 and 2 connect at V1 before either closes the connection made at V0, no connection
+/// with peer 0 changes, and evicting the peer set that registered V0 then changes nothing.
 #[test]
 fn stock_peers_move_to_new_versions() {
     deterministic::Runner::timed(Duration::from_secs(120)).start(|context| async move {
@@ -1291,6 +1406,7 @@ fn stock_peers_move_to_new_versions() {
             ..Default::default()
         };
         let used = Used::<Stock>::default();
+        let closed = Closed::<Stock>::default();
         let keys = [0, 1, 2].map(|seed| ed25519::PrivateKey::from_seed(seed).public_key());
         let names = keys.clone().map(Name::from);
         let mut nodes = Vec::new();
@@ -1298,6 +1414,7 @@ fn stock_peers_move_to_new_versions() {
             let upgrader = Recorded {
                 inner: stock(ed25519::PrivateKey::from_seed(index as u64), &Suite::Legacy),
                 used: used.clone(),
+                closed: closed.clone(),
             };
             let context = context.child("peer").with_attribute("index", index);
             nodes.push(launch(context, &world, upgrader, port(0, index)));
@@ -1318,8 +1435,8 @@ fn stock_peers_move_to_new_versions() {
         }
         exchange(&context, &world, &names, 0).await;
 
-        // Peers 1 and 2 register V1 for each other. Every peer still tracks the first peer set,
-        // so no connection changes.
+        // Peers 1 and 2 register V1 for each other. They connect at V1, and each closes the
+        // connection made at V0 only afterwards.
         let since = used.lock().len();
         let v1 = (Some(sake::Version::V1), Some(cups::Version::V1));
         let upgraded: Vec<_> = (0..keys.len())
@@ -1338,21 +1455,24 @@ fn stock_peers_move_to_new_versions() {
             }
         };
         register(1);
-        exchange(&context, &world, &names, 1).await;
-        context.sleep(Duration::from_secs(5)).await;
-        assert_eq!(used.lock().len(), since);
-
-        // The next peer set evicts the first. Peers 1 and 2 reconnect at V1, and no connection
-        // with peer 0 changes.
-        register(2);
         let reconnected = |from: usize, to: usize| {
             let entry = (keys[from].clone(), keys[to].clone(), v1);
             used.lock()[since..].contains(&entry)
         };
-        while !(reconnected(1, 2) && reconnected(2, 1)) {
+        while !(reconnected(1, 2) && reconnected(2, 1) && closed.lock().len() == 2) {
             context.sleep(Duration::from_millis(100)).await;
         }
+        replaced(&used, &closed, 2);
+        exchange(&context, &world, &names, 1).await;
+
+        // The next peer set evicts the first. No connection opens or closes, so no connection
+        // with peer 0 ever changed.
+        let handshakes = used.lock().len();
+        register(2);
         exchange(&context, &world, &names, 2).await;
+        context.sleep(Duration::from_secs(5)).await;
+        assert_eq!(used.lock().len(), handshakes);
+        assert_eq!(closed.lock().len(), 2);
         assert!(
             used.lock()[since..].iter().all(|(local, peer, suite)| {
                 *suite == v1 && *local != keys[0] && *peer != keys[0]
