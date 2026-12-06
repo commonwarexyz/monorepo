@@ -379,8 +379,9 @@ impl<C: PublicKey, S: Suite, G> Oracle<C, S, G> {
     ///   set 5 evicted      a connection made under A is closed
     /// ```
     ///
-    /// A bootstrapper is reached under the suite that follows from its name while no tracked
-    /// peer set names it.
+    /// A bootstrapper that no tracked peer set names is reached under the suite the handshake gives
+    /// its name ([Upgrader::named](crate::authenticated::discovery::Upgrader::named)), and not at
+    /// all if it gives none.
     ///
     /// A peer's address records are verified under the key its suite gives it, as its
     /// connections are. A record learned for a peer is kept while a tracked set registers the

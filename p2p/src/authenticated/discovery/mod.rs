@@ -28,9 +28,12 @@
 //! set, so two peers that register a new suite at different times stay connected.
 //!
 //! Peer sets registered through [`Manager::track`](crate::Manager::track) carry the suite that
-//! follows from each peer's name ([`Named`]), and so does a bootstrapper that no tracked set
-//! names. With [`SakeCups`](commonware_stream::SakeCups) that suite says the peer holds the key
-//! it is named by.
+//! follows from each peer's name ([`Named`]). A bootstrapper that no tracked set names is reached
+//! under the suite the handshake gives its name ([`Upgrader::named`]). On a
+//! [`SakeCups`](commonware_stream::SakeCups) network whose peers are named by their keys (the name
+//! type is the key type), both give the suite that says the peer holds the key it is named by. A
+//! handshake whose names select no suite, such as `sake::Multi`, reaches a bootstrapper only while
+//! a tracked set names it.
 //!
 //! Two peers connected under an older suite move to the latest once both register it. They
 //! connect again under the latest suite while the old connection carries traffic, and the old
@@ -46,6 +49,20 @@
 //! name the key. The signature covers the address and the time but not the name, so two names
 //! must never be registered with the same key: a record one of them signed would also verify
 //! for the other.
+//!
+//! A node reads and verifies every record under the suite it registers itself for the name the
+//! record carries, whichever node relays it. So nodes that share a set index may register suites
+//! for a third peer that differ only in what leaves its key and the width of its signature
+//! unchanged, such as SAKE and CUPS versions, and a network changes those peer by peer inside one
+//! set. What two nodes register for each other must still let them connect, with the same versions
+//! and KEM at both ends, as the [lookup](crate::authenticated::lookup) documentation describes.
+//! Nodes that share a set index must agree on the key of each primary peer, so a network changes
+//! keys at a peer set that every node registers alike. Registering the set that names the next
+//! keys early, at a lower index than the set that keeps the current ones, lets a node that is one
+//! set behind accept the next keys. It also lets connected nodes learn each other's records under
+//! the next keys before the set that keeps the current ones is evicted. In lookup no record is
+//! relayed, so two nodes may register different keys for a third peer that holds both, and a
+//! network can change keys pair by pair.
 //!
 //! ## Discovery
 //!
@@ -76,8 +93,8 @@
 //! _Warning: If peers are not synchronized on the peer set composition at a given index,
 //! discovery messages can be misinterpreted. A peer might associate a bit vector index with the
 //! wrong peer or fail to parse the vector if its length doesn't match the expected set size.
-//! Peers that share a set index must also agree on the suite it registers for each primary peer,
-//! as each `Info` exchanged for the set is read and checked under it. The application layer is
+//! Peers that share a set index must also agree on the key the set gives each primary peer, as
+//! each `Info` exchanged for the set is read and checked under that key. The application layer is
 //! responsible for ensuring peer set synchronization._
 //!
 //! Due to their small size, these `BitVec` messages are exchanged periodically (configured by
@@ -145,8 +162,10 @@
 //! `BitVec` for the relevant peer set(s) (initially only knowing its own address, marked as '1').
 //! It then waits for responses, learning about other peers through the `Payload::Peers` messages
 //! received. Bootstrapper information is persisted, and connections to them are maintained even if
-//! they aren't part of any tracked peer sets. Different peers can have different bootstrapper
-//! lists.
+//! they aren't part of any tracked peer sets, as long as the handshake gives their names a suite
+//! ([`Upgrader::named`]). A bootstrapper whose name gives none is dialed and accepted only while a
+//! tracked set names it, under that set's suite, at its configured address until a record of it is
+//! held. Different peers can have different bootstrapper lists.
 //!
 //! _Note: If a peer (listener) receives a connection request from another peer (dialer) that
 //! belongs to a tracked peer set, the listener will accept the connection, even if the
@@ -380,6 +399,12 @@ pub trait Handshake: commonware_stream::Handshake<Name: PublicKey> {
         message: &[u8],
         signature: &Self::Signature,
     ) -> bool;
+
+    /// Returns the suite that follows from the name of a peer, if one does.
+    ///
+    /// [Network] reaches a bootstrapper that no tracked peer set names under this suite, and
+    /// not at all while there is none.
+    fn named(&self, name: &Self::Name) -> Option<Self::Suite>;
 }
 
 /// Signs with the one signer whatever the suite, and verifies under the key [sake::Suite::key]
@@ -416,6 +441,13 @@ impl<S: Signer, K: Kem, N: PublicKey> Handshake for Sake<S, K, N> {
             .key(&name.encode())
             .is_ok_and(|key| key.verify(namespace, message, signature))
     }
+
+    /// Returns the keyed suite that names no version if the name is the encoding of a key of
+    /// the signer's type.
+    fn named(&self, name: &N) -> Option<sake::Suite<S::PublicKey>> {
+        let keyed = sake::Suite::Keyed { version: None };
+        keyed.key(&name.encode()).is_ok().then_some(keyed)
+    }
 }
 
 /// Signs with the signer of the configuration a suite selects, and verifies under that
@@ -451,6 +483,11 @@ impl<N: PublicKey> Handshake for sake::Multi<N> {
         signature: &sake::multi::Signature,
     ) -> bool {
         Self::verify(self, name, suite, namespace, message, signature)
+    }
+
+    /// Returns `None`: a name alone selects no configuration.
+    fn named(&self, _: &N) -> Option<sake::multi::Suite> {
+        None
     }
 }
 
@@ -489,6 +526,12 @@ pub trait Upgrader: commonware_stream::Upgrader<Name: PublicKey> {
         message: &[u8],
         signature: &Self::Signature,
     ) -> bool;
+
+    /// Returns the suite that follows from the name of a peer, if one does.
+    ///
+    /// [Network] reaches a bootstrapper that no tracked peer set names under this suite, and
+    /// not at all while there is none.
+    fn named(&self, name: &Self::Name) -> Option<Self::Suite>;
 }
 
 /// Signs and verifies with the handshake, under the handshake's part of each suite.
@@ -525,6 +568,15 @@ where
     ) -> bool {
         self.handshake
             .verify(name, &suite.handshake, namespace, message, signature)
+    }
+
+    /// Returns the suite of the handshake that follows from the name, with no record version.
+    fn named(&self, name: &H::Name) -> Option<cups::Suite<H::Suite>> {
+        let handshake = self.handshake.named(name)?;
+        Some(cups::Suite {
+            handshake,
+            version: None,
+        })
     }
 }
 
@@ -2992,6 +3044,62 @@ mod tests {
         assert!(verify(&labeled));
     }
 
+    /// Checks the suite each handshake gives a peer from its name alone. [Sake] gives the keyed
+    /// suite that names no version to a name that is a key of its signer's type and nothing to
+    /// another name, [Cups] adds no record version, and [sake::Multi] gives nothing. For
+    /// [SakeCups] the suite is the one [Named] gives.
+    #[test]
+    fn test_suite_follows_from_the_name() {
+        let signer = ed25519::PrivateKey::from_seed(0);
+
+        // A stock upgrader gives every Ed25519 name the suite Named gives it.
+        let stock = Config::test(signer.clone(), local_address(0), Vec::new(), 0).handshake;
+        for seed in 0..4 {
+            let name = ed25519::PrivateKey::from_seed(seed).public_key();
+            assert_eq!(
+                Upgrader::named(&stock, &name),
+                Some(<SakeCupsSuite<_> as Named<_>>::named(&name))
+            );
+            assert_eq!(
+                Handshake::named(&stock.handshake, &name),
+                Some(sake::Suite::Keyed { version: None })
+            );
+        }
+
+        // A secp256r1 name is not the encoding of an Ed25519 key, so it gives no suite.
+        let name =
+            commonware_cryptography::secp256r1::standard::PrivateKey::from_seed(0).public_key();
+        let labeled = Cups::<_, ChaCha20Poly1305>::new(
+            Sake {
+                name: name.clone(),
+                signer: signer.clone(),
+                kem: sake::X25519,
+                synchrony_bound: Duration::from_secs(5),
+                max_handshake_age: Duration::from_secs(10),
+                version: sake::Version::V1,
+            },
+            cups::Version::V1,
+        );
+        assert_eq!(Handshake::named(&labeled.handshake, &name), None);
+        assert_eq!(Upgrader::named(&labeled, &name), None);
+
+        // A name alone selects no configuration of Multi.
+        let multi = Cups::<_, ChaCha20Poly1305>::new(
+            sake::Multi::new(
+                signer.public_key(),
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            )
+            .with(signer.clone(), sake::X25519, sake::Version::V1),
+            cups::Version::V1,
+        );
+        assert_eq!(Upgrader::named(&multi, &signer.public_key()), None);
+        assert_eq!(
+            Handshake::named(&multi.handshake, &signer.public_key()),
+            None
+        );
+    }
+
     /// Applies the timing of [Config::test] to `config`.
     fn tune<U: Upgrader>(config: &mut Config<U>) {
         config.peer_connection_cooldown = Duration::from_millis(250);
@@ -3017,7 +3125,7 @@ mod tests {
     where
         E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics,
         U: Upgrader,
-        U::Suite: Named<U::Name>,
+        U::Suite: Suite,
     {
         let (mut sender, receiver) = network.register(0, Quota::per_second(NZU32!(100)));
         network.start();
@@ -3100,17 +3208,6 @@ mod tests {
                 hear_from(receiver, &others(&names, i), 0).await;
             }
         });
-    }
-
-    /// A peer of the [sake::Multi] tests registered without a suite is named by its Ed25519 key
-    /// and runs X25519.
-    impl Named<ed25519::PublicKey> for cups::Suite<sake::multi::Suite> {
-        fn named(_: &ed25519::PublicKey) -> Self {
-            Self {
-                handshake: sake::multi::Suite::keyed::<ed25519::PublicKey, _>(&sake::X25519, None),
-                version: None,
-            }
-        }
     }
 
     type Secp256r1 = commonware_cryptography::secp256r1::standard::PrivateKey;

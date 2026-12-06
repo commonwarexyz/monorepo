@@ -36,9 +36,14 @@ impl<S: Clone + Debug + Eq + Send + Sync + 'static> Suite for S {}
 
 /// A [Suite] that follows from a peer's name, so a peer set may register the peer without one.
 ///
-/// `track` registers this suite for every peer, and `discovery` uses it for a bootstrapper that no
-/// tracked peer set names. A suite that needs more than the name, such as a key the name does not
-/// contain, does not implement this. Its peers are registered with `track_suites`.
+/// `track` registers this suite for every peer. A suite that needs more than the name, such as a
+/// key the name does not contain, does not implement this. Its peers are registered with
+/// `track_suites`.
+///
+/// `discovery` does not consult this trait for bootstrappers. It reaches a bootstrapper that no
+/// tracked peer set names under the suite its handshake gives the name
+/// ([discovery::Upgrader::named]). On a [SakeCups](commonware_stream::SakeCups) network whose peers
+/// are named by their keys (the name type is the key type), that is the suite this trait gives.
 ///
 /// `track` derives the suite from the name in every peer set. A peer whose suite does not follow
 /// from its name must never be registered with `track`, or the node expects the wrong suite from
