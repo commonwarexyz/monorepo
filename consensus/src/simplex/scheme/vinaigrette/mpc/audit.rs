@@ -1,9 +1,59 @@
 //! Always-on zero-leakage 128-bit RLC audits and zero-leakage King-DN dispute resolution.
 
 use super::{
-    AUDIT_CHAL_DOMAIN, ROUND_TIMEOUT, RoundFault, SALT_COMMIT_DOMAIN, hash32,
+    AUDIT_CHAL_DOMAIN, AUDIT_COMMIT_DOMAIN, ROUND_TIMEOUT, RoundFault, SALT_COMMIT_DOMAIN, hash32,
     transport::P2pTransport,
 };
+
+/// Computes the domain-separated commitment for an audit-seed share.
+pub fn audit_seed_commit(peer_id: usize, seed: &[u8; 16]) -> [u8; 32] {
+    hash32(AUDIT_COMMIT_DOMAIN, &[&(peer_id as u32).to_le_bytes(), seed])
+}
+
+/// Reveals previously committed 16-byte audit-seed shares AFTER all audited payloads and King
+/// openings have been received, verifying every opening against `commits` and XORing them into
+/// an unpredictable 16-byte RLC challenge seed.
+#[allow(clippy::too_many_arguments)]
+pub async fn p2p_reveal_committed_seed<E, Pk, S, R, B>(
+    clock: &E,
+    chan: &mut P2pTransport<Pk, S, R, B>,
+    round: u32,
+    tag: u8,
+    my_seed: &[u8; 16],
+    commits: &[[u8; 32]],
+    active_ids: &[usize],
+) -> Result<[u8; 16], RoundFault>
+where
+    E: Clock,
+    Pk: PublicKey,
+    S: Sender<PublicKey = Pk>,
+    R: Receiver<PublicKey = Pk>,
+    B: Blocker<PublicKey = Pk>,
+{
+    let recv = chan
+        .p2p_broadcast_timed(clock, round, tag, my_seed, active_ids, ROUND_TIMEOUT)
+        .await?;
+    let mut bad = Vec::new();
+    let mut combined = [0u8; 16];
+    for ((&id, msg), commit) in active_ids.iter().zip(&recv).zip(commits) {
+        if msg.len() != 16 {
+            bad.push(id);
+            continue;
+        }
+        let seed: [u8; 16] = msg.as_slice().try_into().expect("16 bytes");
+        if audit_seed_commit(id, &seed) != *commit {
+            bad.push(id);
+            continue;
+        }
+        for i in 0..16 {
+            combined[i] ^= seed[i];
+        }
+    }
+    if !bad.is_empty() {
+        return Err(RoundFault::Blamed(bad));
+    }
+    Ok(combined)
+}
 use commonware_cryptography::{
     PublicKey,
     vinaigrette::{
@@ -194,35 +244,30 @@ where
         } else {
             &[]
         };
+        let sid_bytes = chan.session_id().to_le_bytes();
+        let round_bytes = round.to_le_bytes();
+        let idx_bytes = (idx as u32).to_le_bytes();
+        let expected_king_len = king_checks[idx].2.len();
         let repaired = chan
-            .p2p_sparse_exchange_timed(
+            .p2p_repair_exchange_timed(
                 clock,
                 round + 1,
                 repair_tag,
                 &send_to,
                 expect_from,
                 ROUND_TIMEOUT,
+                |cand| {
+                    cand.len() == expected_king_len
+                        && hash32(
+                            AUDIT_CHAL_DOMAIN,
+                            &[b"kh", &sid_bytes, &round_bytes, &idx_bytes, cand],
+                        )[..16]
+                            == maj_hash
+                },
             )
             .await?;
         if minority_peers.contains(&my_id) {
-            let mut found = None;
-            for cand in repaired {
-                let h = hash32(
-                    AUDIT_CHAL_DOMAIN,
-                    &[
-                        b"kh",
-                        &chan.session_id().to_le_bytes(),
-                        &round.to_le_bytes(),
-                        &(idx as u32).to_le_bytes(),
-                        &cand,
-                    ],
-                );
-                if h[..16] == maj_hash && cand.len() == king_checks[idx].2.len() {
-                    found = Some(cand);
-                    break;
-                }
-            }
-            let Some(canonical) = found else {
+            let Some(canonical) = repaired else {
                 return Err(RoundFault::Retry);
             };
             *king_checks[idx].2 = canonical;
@@ -426,31 +471,134 @@ where
     R: Receiver<PublicKey = Pk>,
     B: Blocker<PublicKey = Pk>,
 {
+    run_king_zero_leakage_dispute_checked(
+        clock,
+        chan,
+        round,
+        tag,
+        degree,
+        active_ids,
+        code_2f,
+        king_id,
+        local_2f,
+        &[],
+    )
+    .await
+    .0
+}
+
+/// Zero-leakage King-DN dispute that first verifies agreement on any prior Kings' openings
+/// (`prev_king_checks`) so a Byzantine prior King equivocating to an honest victim can never
+/// frame that victim in a later step's dispute.
+///
+/// Returns `(fault, conflict_edges)` where each edge `(prev_king_id, minority_peer)` records
+/// a minority hash disagreement against a prior King for cross-attempt BGW conflict resolution.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_king_zero_leakage_dispute_checked<E, Pk, S, R, B>(
+    clock: &E,
+    chan: &mut P2pTransport<Pk, S, R, B>,
+    round: u32,
+    tag: u8,
+    degree: usize,
+    active_ids: &[usize],
+    code_2f: &RsCode,
+    king_id: usize,
+    local_2f: &[u8],
+    prev_king_checks: &[(usize, &[u8])],
+) -> (RoundFault, Vec<(usize, usize)>)
+where
+    E: Clock,
+    Pk: PublicKey,
+    S: Sender<PublicKey = Pk>,
+    R: Receiver<PublicKey = Pk>,
+    B: Blocker<PublicKey = Pk>,
+{
+    let hdr_bytes = prev_king_checks.len() * 16;
+    let mut payload = Vec::with_capacity(hdr_bytes + local_2f.len());
+    for (idx, (_, opened)) in prev_king_checks.iter().enumerate() {
+        let h = hash32(
+            AUDIT_CHAL_DOMAIN,
+            &[
+                b"disp_prev",
+                &chan.session_id().to_le_bytes(),
+                &round.to_le_bytes(),
+                &(idx as u32).to_le_bytes(),
+                opened,
+            ],
+        );
+        payload.extend_from_slice(&h[..16]);
+    }
+    payload.extend_from_slice(local_2f);
+
     let recv = match chan
-        .p2p_broadcast_timed(clock, round, tag, local_2f, active_ids, ROUND_TIMEOUT)
+        .p2p_broadcast_timed(clock, round, tag, &payload, active_ids, ROUND_TIMEOUT)
         .await
     {
         Ok(r) => r,
-        Err(fault) => return fault,
+        Err(fault) => return (fault, Vec::new()),
     };
     let mut bad_len = Vec::new();
     for (&id, msg) in active_ids.iter().zip(&recv) {
-        if msg.len() != local_2f.len() {
+        if msg.len() != payload.len() {
             bad_len.push(id);
         }
     }
     if !bad_len.is_empty() {
-        return RoundFault::Blamed(bad_len);
+        return (RoundFault::Blamed(bad_len), Vec::new());
     }
-    let refs: Vec<&[u8]> = recv.iter().map(Vec::as_slice).collect();
+
+    // Check agreement on every prior King's opening before attributing Step 2/3/4a shares.
+    let mut equiv_minority = BTreeSet::new();
+    let mut conflict_edges = Vec::new();
+    let majority_threshold = active_ids.len().saturating_sub(degree);
+    for (idx, &(prev_king_id, _)) in prev_king_checks.iter().enumerate() {
+        let off = idx * 16;
+        let mut counts: BTreeMap<[u8; 16], Vec<usize>> = BTreeMap::new();
+        for (&id, msg) in active_ids.iter().zip(&recv) {
+            let mut h = [0u8; 16];
+            h.copy_from_slice(&msg[off..off + 16]);
+            counts.entry(h).or_default().push(id);
+        }
+        if counts.len() == 1 {
+            continue;
+        }
+        let strong = counts.values().filter(|peers| peers.len() > degree).count();
+        if strong >= 2 {
+            return (RoundFault::Blamed(vec![prev_king_id]), Vec::new());
+        }
+        if let Some((_, maj_peers)) = counts
+            .iter()
+            .find(|(_, peers)| peers.len() >= majority_threshold)
+        {
+            for &id in active_ids {
+                if !maj_peers.contains(&id) {
+                    equiv_minority.insert(id);
+                    conflict_edges.push((prev_king_id, id));
+                }
+            }
+        } else {
+            return (RoundFault::Retry, conflict_edges);
+        }
+    }
+
+    let refs: Vec<&[u8]> = recv.iter().map(|m| &m[hdr_bytes..]).collect();
     if code_2f.check_and_interpolate(&refs).is_ok() {
-        return RoundFault::Blamed(vec![king_id]);
+        return (RoundFault::Blamed(vec![king_id]), conflict_edges);
     }
     if active_ids.len() > 4 * degree
         && let Ok(dec) = code_2f.decode_with_blame(&refs, degree)
         && !dec.cheaters.is_empty()
     {
-        return RoundFault::Blamed(dec.cheaters);
+        // Only blame peers that agreed on all prior King openings; any outlier in
+        // equiv_minority may be an honest victim of a Byzantine prior King.
+        let safe_cheaters: Vec<usize> = dec
+            .cheaters
+            .into_iter()
+            .filter(|id| !equiv_minority.contains(id))
+            .collect();
+        if !safe_cheaters.is_empty() {
+            return (RoundFault::Blamed(safe_cheaters), conflict_edges);
+        }
     }
-    RoundFault::Retry
+    (RoundFault::Retry, conflict_edges)
 }

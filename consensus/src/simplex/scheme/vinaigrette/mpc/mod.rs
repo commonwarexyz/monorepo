@@ -36,6 +36,8 @@ pub(crate) const MAX_P2P_CHUNKS: u16 = 256;
 pub(crate) const MAX_PARTIALS_PER_SENDER: usize = 32;
 /// Maximum completed unread messages buffered per remote sender.
 pub(crate) const MAX_COMPLETED_PER_SENDER: usize = 64;
+/// Maximum total buffered bytes (partials + completed) per remote sender (64 MiB).
+pub(crate) const MAX_BUFFERED_BYTES_PER_SENDER: usize = 64 * 1024 * 1024;
 /// Default timeout for a single synchronous MPC P2P round.
 pub const ROUND_TIMEOUT: Duration = Duration::from_secs(2);
 /// Default timeout waiting for a King broadcast.
@@ -57,6 +59,8 @@ pub const PRG_DBL_HI_DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_VINAIGRETTE_UOV_PRG
 pub const PRG_ZERO_DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_VINAIGRETTE_UOV_PRG_ZERO";
 /// Domain separator for PRG-seeded degree-`d_sign` zero-sharings.
 pub const PRG_SIG_ZERO_DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_VINAIGRETTE_UOV_PRG_SIG_ZERO";
+/// Domain separator for post-step active RLC audit seed commitments.
+pub const AUDIT_COMMIT_DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_VINAIGRETTE_UOV_AUDIT_COMMIT";
 /// Domain separator for active 128-bit RLC audit challenges.
 pub const AUDIT_CHAL_DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_VINAIGRETTE_UOV_AUDIT_CHAL";
 

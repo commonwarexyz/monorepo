@@ -8,8 +8,11 @@ use std::sync::{Arc, Weak};
 /// Control messages delivered to [`super::Actor`].
 #[derive(Clone, Debug)]
 pub enum Message {
-    /// Consensus observed progress up to `tip` and finalized pruning watermark `floor`.
+    /// Consensus observed progress up to `tip` and finalized pruning watermark `floor`
+    /// within `epoch`.
     Advance {
+        /// Consensus epoch to which `tip` and `floor` apply.
+        epoch: Epoch,
         /// Highest observed view tip.
         tip: View,
         /// Finalized pruning floor view.
@@ -47,9 +50,9 @@ impl Mailbox {
     }
 
     /// Notifies the actor of the latest observed consensus `tip` view and finalized pruning
-    /// `floor` view.
-    pub fn advance(&self, tip: View, floor: View) {
-        let _ = self.sender.send(Message::Advance { tip, floor });
+    /// `floor` view for `epoch`.
+    pub fn advance(&self, epoch: Epoch, tip: View, floor: View) {
+        let _ = self.sender.send(Message::Advance { epoch, tip, floor });
     }
 
     /// Queues explicit `slots` for asynchronous Direct King-DN generation and installation
@@ -67,7 +70,7 @@ impl Mailbox {
 }
 
 impl PresignerHandle for Mailbox {
-    fn advance(&self, tip: View, floor: View) {
-        Self::advance(self, tip, floor);
+    fn advance(&self, epoch: Epoch, tip: View, floor: View) {
+        Self::advance(self, epoch, tip, floor);
     }
 }

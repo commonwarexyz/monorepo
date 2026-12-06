@@ -116,14 +116,14 @@ fn presigner_multi_worker_pipelined_actor_and_key_store_end_to_end() {
         // Advance with asymmetric burst coalescing: peers 0,1 see Advance(1) then Advance(2),
         // while peers 2,3 see both queued immediately (must still produce identical chunk mapping!).
         for (i, mb) in mailboxes.iter().enumerate() {
-            mb.advance(View::new(1), View::zero());
+            mb.advance(epoch, View::new(1), View::zero());
             if i >= 2 {
-                mb.advance(View::new(2), View::zero());
+                mb.advance(epoch, View::new(2), View::zero());
             }
         }
         context.sleep(Duration::from_millis(20)).await;
         for mb in &mailboxes[..2] {
-            mb.advance(View::new(2), View::zero());
+            mb.advance(epoch, View::new(2), View::zero());
         }
         // Also request an on-demand Nullify slot for view 3!
         for mb in &mailboxes {

@@ -3,12 +3,10 @@
 
 #[cfg(any(test, feature = "mocks"))]
 use super::SimplexSlot;
-#[cfg(any(test, feature = "mocks"))]
-use crate::types::Epoch;
 use crate::{
-    Reporter, Viewable,
+    Epochable, Reporter, Viewable,
     simplex::types::Activity,
-    types::{View, ViewDelta},
+    types::{Epoch, View, ViewDelta},
 };
 use commonware_actor::Feedback;
 use commonware_cryptography::{Digest, certificate::Scheme as CertificateScheme};
@@ -38,19 +36,21 @@ use std::sync::Arc;
 /// Handle notified by [`PresigningReporter`] whenever consensus advances views or finalizes.
 pub trait PresignerHandle: Clone + Send + Sync + 'static {
     /// Notifies the background presigner of the latest observed `tip` view and finalized
-    /// pruning `floor` view.
-    fn advance(&self, tip: View, floor: View);
+    /// pruning `floor` view for `epoch`.
+    fn advance(&self, epoch: Epoch, tip: View, floor: View);
 }
 
 /// [`Reporter`] wrapper that forwards every Simplex [`Activity`] unchanged while driving a
 /// [`PresignerHandle`] (by default [`super::presigner::Mailbox`]) as views advance and finalize.
+///
+/// Tracks view watermarks strictly per epoch so late activities from a prior epoch can never
+/// prune or suppress lookahead refills for a newer epoch.
 #[derive(Clone)]
 pub struct PresigningReporter<R, M = super::presigner::Mailbox> {
     inner: R,
     presigner: M,
     prune_lag: ViewDelta,
-    highest_tip: Arc<Mutex<View>>,
-    highest_finalized: Arc<Mutex<View>>,
+    watermarks: Arc<Mutex<(Option<Epoch>, View, View)>>,
 }
 
 impl<R, M: PresignerHandle> PresigningReporter<R, M> {
@@ -61,8 +61,7 @@ impl<R, M: PresignerHandle> PresigningReporter<R, M> {
             inner,
             presigner,
             prune_lag,
-            highest_tip: Arc::new(Mutex::new(View::zero())),
-            highest_finalized: Arc::new(Mutex::new(View::zero())),
+            watermarks: Arc::new(Mutex::new((None, View::zero(), View::zero()))),
         }
     }
 
@@ -82,54 +81,38 @@ where
     type Activity = Activity<S, D>;
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {
-        let mut notify = false;
-        let mut tip_val = View::zero();
-        let mut floor_val = View::zero();
-        match &activity {
-            Activity::Notarization(n) => {
-                let next = n.view().next();
-                let mut guard = self.highest_tip.lock();
-                if next > *guard {
-                    *guard = next;
-                    notify = true;
-                }
-                tip_val = *guard;
-                floor_val = self.highest_finalized.lock().saturating_sub(self.prune_lag);
-            }
-            Activity::Nullification(n) => {
-                let next = n.view().next();
-                let mut guard = self.highest_tip.lock();
-                if next > *guard {
-                    *guard = next;
-                    notify = true;
-                }
-                tip_val = *guard;
-                floor_val = self.highest_finalized.lock().saturating_sub(self.prune_lag);
-            }
-            Activity::Finalization(f) => {
-                let v = f.view();
-                let next = v.next();
-                {
-                    let mut tguard = self.highest_tip.lock();
-                    if next > *tguard {
-                        *tguard = next;
+        let update = match &activity {
+            Activity::Notarization(n) => Some((n.epoch(), n.view(), false)),
+            Activity::Nullification(n) => Some((n.epoch(), n.view(), false)),
+            Activity::Finalization(f) => Some((f.epoch(), f.view(), true)),
+            _ => None,
+        };
+        if let Some((epoch, view, is_final)) = update {
+            let mut notify = false;
+            let (tip_val, floor_val) = {
+                let mut guard = self.watermarks.lock();
+                if guard.0.is_some_and(|cur| epoch < cur) {
+                    // Ignore late activities from an earlier epoch.
+                    (View::zero(), View::zero())
+                } else {
+                    if guard.0 != Some(epoch) {
+                        *guard = (Some(epoch), View::zero(), View::zero());
+                    }
+                    let next = view.next();
+                    if next > guard.1 {
+                        guard.1 = next;
                         notify = true;
                     }
-                    tip_val = *tguard;
-                }
-                {
-                    let mut fguard = self.highest_finalized.lock();
-                    if v > *fguard {
-                        *fguard = v;
+                    if is_final && view > guard.2 {
+                        guard.2 = view;
                         notify = true;
                     }
-                    floor_val = fguard.saturating_sub(self.prune_lag);
+                    (guard.1, guard.2.saturating_sub(self.prune_lag))
                 }
+            };
+            if notify {
+                self.presigner.advance(epoch, tip_val, floor_val);
             }
-            _ => {}
-        }
-        if notify {
-            self.presigner.advance(tip_val, floor_val);
         }
         self.inner.report(activity)
     }
@@ -199,7 +182,11 @@ where
 #[cfg(any(test, feature = "mocks"))]
 #[derive(Clone, Copy, Debug)]
 enum PresignerMessage {
-    Advance { tip: View, floor: View },
+    Advance {
+        epoch: Epoch,
+        tip: View,
+        floor: View,
+    },
 }
 
 /// Handle for notifying a running local mock [`Presigner`] of Simplex view progress.
@@ -211,16 +198,19 @@ pub struct PresignerMailbox {
 
 #[cfg(any(test, feature = "mocks"))]
 impl PresignerMailbox {
-    /// Notifies the presigner of the latest observed consensus view and finalized floor.
-    pub fn advance(&self, tip: View, floor: View) {
-        let _ = self.sender.send(PresignerMessage::Advance { tip, floor });
+    /// Notifies the presigner of the latest observed consensus view and finalized floor
+    /// for `epoch`.
+    pub fn advance(&self, epoch: Epoch, tip: View, floor: View) {
+        let _ = self
+            .sender
+            .send(PresignerMessage::Advance { epoch, tip, floor });
     }
 }
 
 #[cfg(any(test, feature = "mocks"))]
 impl PresignerHandle for PresignerMailbox {
-    fn advance(&self, tip: View, floor: View) {
-        Self::advance(self, tip, floor);
+    fn advance(&self, epoch: Epoch, tip: View, floor: View) {
+        Self::advance(self, epoch, tip, floor);
     }
 }
 
@@ -365,17 +355,29 @@ where
             self.context,
             on_stopped => {},
             msg = self.mailbox.recv() => {
-                let Some(PresignerMessage::Advance { mut tip, mut floor }) = msg else {
+                let Some(PresignerMessage::Advance { epoch, tip, floor }) = msg else {
                     break;
                 };
-                while let Ok(PresignerMessage::Advance { tip: t2, floor: f2 }) = self.mailbox.try_recv() {
-                    tip = tip.max(t2);
-                    floor = floor.max(f2);
+                let mut best: Option<(View, View)> = (epoch == self.epoch).then_some((tip, floor));
+                while let Ok(PresignerMessage::Advance {
+                    epoch: e2,
+                    tip: t2,
+                    floor: f2,
+                }) = self.mailbox.try_recv()
+                {
+                    if e2 == self.epoch {
+                        best = Some(match best {
+                            Some((t0, f0)) => (t0.max(t2), f0.max(f2)),
+                            None => (t2, f2),
+                        });
+                    }
                 }
-                self.prune_below(floor);
-                let start = floor.max(View::new(1));
-                let end = tip.saturating_add(self.lookahead);
-                self.fill_async(start, end).await;
+                if let Some((tip, floor)) = best {
+                    self.prune_below(floor);
+                    let start = floor.max(View::new(1));
+                    let end = tip.saturating_add(self.lookahead);
+                    self.fill_async(start, end).await;
+                }
             },
         }
     }
