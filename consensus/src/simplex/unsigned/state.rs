@@ -2438,8 +2438,19 @@ where
         outputs: &mut Vec<Output<P, D>>,
     ) {
         let view = vote.view();
-        // Drop incoming peer votes at View::MAX or at or below highest_finalized (including view 0).
-        if view <= self.highest_finalized.view() || view.get() == u64::MAX {
+        if view.get() == u64::MAX {
+            return;
+        }
+        // Drop incoming peer votes strictly below highest_finalized (and view 0). At the floor
+        // view itself, count Notarized and Finalize votes for the floor candidate so R4 casts own
+        // Notarized(c) on W.
+        if view <= self.highest_finalized.view() {
+            if !view.is_zero()
+                && view == self.highest_finalized.view()
+                && matches!(vote, Vote::Notarized(_) | Vote::Finalize(_))
+            {
+                self.process_floor_vote(sender, vote, outputs);
+            }
             return;
         }
 
@@ -2474,6 +2485,87 @@ where
         }
 
         self.after_view_updated(view, outputs);
+    }
+
+    /// Counts a peer's `Notarized` or `Finalize` vote for the current floor candidate.
+    ///
+    /// Preserves per-sender bounds and fires R4 once `|N(c)| >= W` when own `Notarized(c)` has
+    /// not yet been cast.
+    fn process_floor_vote(
+        &mut self,
+        sender: Participant,
+        vote: Vote<D>,
+        outputs: &mut Vec<Output<P, D>>,
+    ) {
+        let view = vote.view();
+        let (c, is_finalize) = match vote {
+            Vote::Notarized(c) => (c, false),
+            Vote::Finalize(c) => (c, true),
+            _ => return,
+        };
+        if c != self.highest_finalized {
+            return;
+        }
+        let id = c.id();
+        let need_r4 = self.me.is_some()
+            && !self
+                .views
+                .get(&view)
+                .is_some_and(|vs| vs.own.notarized.contains_key(&id));
+        if !need_r4 {
+            return;
+        }
+
+        if is_finalize {
+            let vs = self.views.entry(view).or_default();
+            let sv = vs.senders.entry(sender).or_default();
+            if let Some(prev) = sv.finalize {
+                if prev == id {
+                    return;
+                }
+                outputs.push(Output::Block {
+                    sender,
+                    reason: BlockReason::ConflictingFinalize,
+                });
+                return;
+            }
+            if sv.nullify {
+                outputs.push(Output::Block {
+                    sender,
+                    reason: BlockReason::NullifyFinalize,
+                });
+                return;
+            }
+            sv.finalize = Some(id);
+            let cs = vs.candidates.entry(id).or_insert_with(|| {
+                let mut cs = CandidateState::new(c.clone());
+                cs.is_finalized = true;
+                cs
+            });
+            cs.finalize.insert(sender);
+        } else {
+            let vs = self.views.entry(view).or_default();
+            let sv = vs.senders.entry(sender).or_default();
+            if sv.notarized.contains(&id) || sv.notarized.len() >= MAX_NOTARIZED_PER_SENDER {
+                return;
+            }
+            sv.notarized.insert(id);
+            let cs = vs.candidates.entry(id).or_insert_with(|| {
+                let mut cs = CandidateState::new(c.clone());
+                cs.is_finalized = true;
+                cs
+            });
+            cs.notarized_votes.insert(sender);
+        }
+
+        if self
+            .views
+            .get(&view)
+            .and_then(|vs| vs.candidates.get(&id))
+            .is_some_and(|cs| cs.n_count() >= self.weak_quorum)
+        {
+            self.cast_own_vote(Vote::Notarized(c), outputs);
+        }
     }
 
     /// Admits `view > self.cv` into `sender`'s bounded future-view budget `K`.
@@ -3771,6 +3863,150 @@ mod tests {
         let _ = restarted.end_replay();
         assert_eq!(restarted.highest_finalized(), &c5);
         assert_eq!(restarted.current_view(), View::new(6));
+    }
+
+    #[test]
+    fn test_floor_view_r4_notarized_and_restart() {
+        let epoch = Epoch::new(1);
+        let (mut states, genesis) = make_started_cluster(7, epoch); // Q = 5, W = 3
+        let round5 = Round::new(epoch, View::new(5));
+        let p = Candidate::new(round5, View::zero(), genesis.id(), digest(55));
+        let mut journal = Vec::new();
+
+        // Adopt floor p in view 5 from W = 3 Finalized statements with no own vote in view 5.
+        for peer in [1u32, 2, 3] {
+            let out = states[0].statement(Participant::new(peer), Statement::Finalized(p.clone()));
+            for o in out {
+                if let Output::Record(r) = o {
+                    journal.push(r);
+                }
+            }
+        }
+        assert_eq!(states[0].highest_finalized(), &p);
+        assert_eq!(states[0].current_view(), View::new(6));
+        assert!(states[0].own_votes(View::new(5)).is_empty());
+
+        // Fewer than W = 3 distinct N(p) senders emit nothing (same sender's Notarized + Finalize
+        // counts once).
+        assert!(
+            states[0]
+                .vote(Participant::new(1), Vote::Notarized(p.clone()))
+                .is_empty()
+        );
+        assert!(
+            states[0]
+                .vote(Participant::new(1), Vote::Finalize(p.clone()))
+                .is_empty()
+        );
+        assert!(
+            states[0]
+                .vote(Participant::new(2), Vote::Finalize(p.clone()))
+                .is_empty()
+        );
+        assert!(states[0].own_votes(View::new(5)).is_empty());
+
+        // W-th distinct sender (peer 3) triggers R4: journal before broadcast, exactly once.
+        let out_w = states[0].vote(Participant::new(3), Vote::Notarized(p.clone()));
+        let expected_vote = Vote::Notarized(p.clone());
+        assert!(
+            record_precedes_broadcast(&out_w, &expected_vote),
+            "floor R4 must journal Record::Vote(Notarized(p)) before Broadcast: {out_w:?}"
+        );
+        let bcast_count = out_w
+            .iter()
+            .filter(|o| matches!(o, Output::Broadcast(v) if *v == expected_vote))
+            .count();
+        assert_eq!(bcast_count, 1);
+        assert!(
+            !out_w.iter().any(|o| matches!(
+                o,
+                Output::Report(_) | Output::Pruned(_) | Output::Entered { .. } | Output::Certify { .. }
+            )),
+            "floor R4 must not emit extra floor side effects: {out_w:?}"
+        );
+        for o in out_w {
+            if let Output::Record(r) = o {
+                journal.push(r);
+            }
+        }
+        assert_eq!(states[0].own_votes(View::new(5)), vec![expected_vote.clone()]);
+        states[0].assert_statement_finality_bounds();
+
+        // Summaries restate own Notarized(p) for the floor view.
+        let summary_now = states[0].build_summary();
+        assert!(
+            summary_now
+                .iter()
+                .flat_map(|b| b.statements())
+                .any(|s| matches!(s, Statement::Notarized(c) if *c == p)),
+            "build_summary must restate own Notarized(p) at floor"
+        );
+        // First tick skips recent live vote and advances tick_seq. Next tick restates it.
+        let _ = states[0].summary_tick();
+        let tick2 = states[0].summary_tick();
+        assert!(
+            tick2.iter().any(|o| matches!(
+                o,
+                Output::BroadcastBatch(b)
+                    if b.statements()
+                        .iter()
+                        .any(|s| matches!(s, Statement::Notarized(c) if *c == p))
+            )),
+            "periodic summary_tick must restate own Notarized(p) at floor"
+        );
+
+        // Further peer votes for p at view 5 do not cast a second Notarized(p).
+        assert!(
+            states[0]
+                .vote(Participant::new(4), Vote::Notarized(p.clone()))
+                .is_empty()
+        );
+        assert!(
+            states[0]
+                .vote(Participant::new(5), Vote::Finalize(p.clone()))
+                .is_empty()
+        );
+
+        // Restart replays the journaled own Notarized(p), restates it, and does not send a second one.
+        let mut restarted = State::new(
+            epoch,
+            states[0].scheme.clone(),
+            states[0].elector.clone(),
+            genesis,
+        );
+        for rec in journal {
+            restarted.replay(rec).unwrap();
+        }
+        let _ = restarted.end_replay();
+        assert_eq!(restarted.highest_finalized(), &p);
+        assert_eq!(restarted.current_view(), View::new(6));
+        assert_eq!(restarted.own_votes(View::new(5)), vec![expected_vote]);
+        let restart_tick = restarted.summary_tick();
+        assert!(
+            restart_tick.iter().any(|o| matches!(
+                o,
+                Output::BroadcastBatch(b)
+                    if b.statements()
+                        .iter()
+                        .any(|s| matches!(s, Statement::Notarized(c) if *c == p))
+            )),
+            "restarted node must restate replayed own Notarized(p) at floor"
+        );
+        for peer in [1u32, 2, 3, 4] {
+            assert!(
+                restarted
+                    .vote(Participant::new(peer), Vote::Notarized(p.clone()))
+                    .is_empty(),
+                "restarted node must not emit a second Notarized(p)"
+            );
+            assert!(
+                restarted
+                    .vote(Participant::new(peer), Vote::Finalize(p.clone()))
+                    .is_empty(),
+                "restarted node must not emit a second Notarized(p) on Finalize"
+            );
+        }
+        restarted.assert_statement_finality_bounds();
     }
 
     #[test]

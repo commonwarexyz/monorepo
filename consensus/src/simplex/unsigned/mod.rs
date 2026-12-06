@@ -126,7 +126,9 @@
 //!   set lock and send `Finalize(c)`.
 //! - **R8 DECIDE [any view]**: Upon `finalized(c)` (by `Q` votes or `W` statements) above
 //!   `highest_finalized.view()`, journal `Finalized(c)`, report it, update `highest_finalized`,
-//!   and prune views strictly below `c.view()`. On first start above the journal's finalized view,
+//!   and prune views strictly below `c.view()`. At the floor view itself, `Notarized` and
+//!   `Finalize` votes for the floor candidate are still counted for R4 (casting own `Notarized` on
+//!   `W`). On first start above the journal's finalized view,
 //!   the configured floor is journaled as `Record::Floor` before any other effect so a lower
 //!   floor cannot roll it back, and it is never reported as `Activity::Finalization`. Replay
 //!   re-reports journaled `Notarization`, `Nullification`, and `Finalized` records strictly above

@@ -2479,3 +2479,150 @@ fn sim_certify_false_and_never_answers_lossy() {
         }
     }
 }
+
+/// Exercises a returning node that adopts statement finality before receiving floor votes
+/// (n = 7, f = 2, Q = 5, W = 3):
+/// - Honest A, C, D, E vote p in view u while honest L is offline.
+/// - Z1 sends Notarize(p) to A, C, D, E so all four reach Q1(p), certify p, and lock (Finalize(p)),
+///   holding N(p) = 4 < Q = 5.
+/// - Z1 sends Finalize(p) to A only, so only A finalizes p and enters u + 1.
+/// - L returns and receives W = 3 Finalized(p) statements from Z1, Z2, and A before any
+///   Notarized(p)/Finalize(p) from C, D, E, adopting statement floor p with no own vote in u.
+/// - Z1 and Z2 go silent. L must count N(p) at its floor view u and cast Notarized(p) on W,
+///   unblocking locked C, D, E to leave view u and finalize views above u.
+#[test]
+fn sim_n7_returning_node_statement_floor_closes_view() {
+    let mut tested = 0u64;
+    let mut seed = 0u64;
+    while tested < 5 {
+        let mut sim = Sim::new(
+            230_000 + seed,
+            7,
+            2,
+            CertifyPolicy::AlwaysTrue,
+            ByzantinePolicy::Silent,
+        );
+        seed += 1;
+
+        let u = View::new(1);
+        let leader_idx = sim.nodes[0].state.leader(u).get() as usize;
+        if leader_idx >= 5 {
+            // Require an honest leader for view u (A).
+            continue;
+        }
+        tested += 1;
+
+        let a_idx = leader_idx;
+        let l_idx = (a_idx + 1) % 5;
+        let cde: Vec<usize> = (0..5).filter(|&i| i != a_idx && i != l_idx).collect();
+        let acde: Vec<usize> = (0..5).filter(|&i| i != l_idx).collect();
+        let z1 = Participant::new(5);
+        let z2 = Participant::new(6);
+
+        // L is offline during view u.
+        sim.nodes[l_idx].online = false;
+
+        // A proposes p in view u.
+        let ctx = sim.nodes[a_idx]
+            .pending_propose
+            .take()
+            .expect("honest leader A must have pending_propose in view 1");
+        let payload = sim.next_digest();
+        let p = Candidate::new(ctx.round, View::zero(), sim.genesis.id(), payload);
+        let out = sim.nodes[a_idx].state.proposed(u, Some(payload));
+        sim.process_outputs(a_idx, out);
+
+        // Z1 sends Notarize(p) to A, C, D, E so all four reach Q1(p) = 5 once A, C, D, E vote.
+        for &idx in &acde {
+            sim.enqueue(z1, idx, WireMsg::Single(Statement::Notarize(p.clone())));
+        }
+
+        // Deliver votes and answer verify/certify among A, C, D, E until quiescent in view u.
+        sim.drain_steps(500);
+        for &idx in &acde {
+            assert_eq!(sim.nodes[idx].state.current_view(), u);
+            assert_eq!(sim.nodes[idx].state.highest_finalized().view(), View::zero());
+            assert!(
+                sim.nodes[idx]
+                    .state
+                    .own_votes(u)
+                    .iter()
+                    .any(|v| matches!(v, Vote::Finalize(c) if *c == p)),
+                "seed={}: node {idx} must be locked on p in view {u}",
+                sim.seed
+            );
+        }
+
+        // Z1 sends Finalize(p) to A only so only A reaches Q = 5 and finalizes p.
+        let out_a = sim.nodes[a_idx]
+            .state
+            .vote(z1, Vote::Finalize(p.clone()));
+        sim.process_outputs(a_idx, out_a);
+        sim.check_invariants();
+
+        // Drain any remaining in-flight messages among A, C, D, E without answering view-2 proposals.
+        sim.drain_messages_only(500);
+        assert_eq!(sim.nodes[a_idx].state.highest_finalized(), &p);
+        assert_eq!(sim.nodes[a_idx].state.current_view(), View::new(2));
+        for &idx in &cde {
+            assert_eq!(sim.nodes[idx].state.current_view(), u);
+            assert_eq!(sim.nodes[idx].state.highest_finalized().view(), View::zero());
+        }
+
+        // L returns and receives Finalized(p) from Z1, Z2, and A's summary BEFORE any votes from C, D, E.
+        sim.pool.clear();
+        sim.nodes[l_idx].online = true;
+        let out_z1 = sim.nodes[l_idx]
+            .state
+            .statement(z1, Statement::Finalized(p.clone()));
+        sim.process_outputs(l_idx, out_z1);
+        let out_z2 = sim.nodes[l_idx]
+            .state
+            .statement(z2, Statement::Finalized(p.clone()));
+        sim.process_outputs(l_idx, out_z2);
+
+        // Deliver A's summary batch (starts with Statement::Finalized(p)) directly to L.
+        let a_summary = sim.nodes[a_idx].state.build_summary();
+        assert!(!a_summary.is_empty());
+        for batch in a_summary {
+            let out_l = sim.nodes[l_idx].state.batch(Participant::from_usize(a_idx), batch);
+            sim.process_outputs(l_idx, out_l);
+        }
+        sim.check_invariants();
+
+        assert_eq!(sim.nodes[l_idx].state.highest_finalized(), &p);
+        assert_eq!(sim.nodes[l_idx].state.current_view(), View::new(2));
+        assert!(
+            sim.nodes[l_idx].state.own_votes(u).is_empty(),
+            "seed={}: L must have no own votes in view u right after adopting statement floor",
+            sim.seed
+        );
+
+        // Z1 and Z2 stay silent forever. Honest summaries and normal execution must unblock C, D, E
+        // to leave view u and allow all 5 honest nodes to finalize views strictly above u.
+        sim.run_fair_suffix(2);
+
+        for &idx in &cde {
+            assert!(
+                sim.nodes[idx].state.current_view() > u,
+                "seed={}: locked node {idx} failed to leave view {u}",
+                sim.seed
+            );
+        }
+        for (idx, node) in sim.nodes.iter().enumerate().take(5) {
+            assert!(
+                node.state.highest_finalized().view() > u,
+                "seed={}: honest node {idx} failed to finalize above view {u}",
+                sim.seed
+            );
+        }
+        assert!(
+            sim.nodes[l_idx]
+                .journal
+                .iter()
+                .any(|r| matches!(r, Record::Vote(Vote::Notarized(c)) if *c == p)),
+            "seed={}: L must have journaled own Notarized(p) at floor view {u}",
+            sim.seed
+        );
+    }
+}
