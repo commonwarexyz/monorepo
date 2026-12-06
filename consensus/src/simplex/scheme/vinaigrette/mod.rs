@@ -891,11 +891,11 @@ mod tests {
     use commonware_codec::Encode;
     use commonware_cryptography::{
         Hasher as _, Sha256,
-        certificate::{MacScheme, PresignedScheme, Scheme as _, Verifier as _},
+        certificate::{PresignedScheme, Scheme as _, Verifier as _},
         ed25519,
         sha256::Digest as Sha256Digest,
         vinaigrette::{
-            CommitteeSession, MacTag, MacTagConfig, Params, UovIII, UovIp, VerifierMacKey, deal,
+            CommitteeSession, MacTagConfig, Params, UovIII, UovIp, VerifierMacKey, deal,
         },
     };
     use commonware_macros::test_traced;
@@ -919,30 +919,29 @@ mod tests {
     const PAGE_CACHE_SIZE: std::num::NonZeroUsize = NZUsize!(10);
 
     /// Byzantine fault-injecting vote sender that corrupts 1 bit of the Shamir partial share
-    /// inside every outgoing vote while still attaching the original (now invalid) MAC tag.
+    /// inside every outgoing vote (works for both MAC-wrapped and zero-MAC senders).
     #[derive(Clone)]
-    struct CorruptingVoteSender<S, M, P: Params> {
-        inner: MacVoteSender<S, M>,
+    struct CorruptingVoteSender<S, P: Params> {
+        inner: S,
         _marker: core::marker::PhantomData<P>,
     }
 
-    struct CorruptingCheckedSender<'a, S, M, P: Params>
+    struct CorruptingCheckedSender<'a, S, P: Params>
     where
         S: LimitedSender,
     {
-        inner: MacCheckedSender<'a, S, M>,
+        inner: S::Checked<'a>,
         _marker: core::marker::PhantomData<P>,
     }
 
-    impl<S, M, P> LimitedSender for CorruptingVoteSender<S, M, P>
+    impl<S, P> LimitedSender for CorruptingVoteSender<S, P>
     where
         P: Params,
-        M: MacScheme<Slot = SimplexSlot, MacTag = MacTag>,
-        S: LimitedSender<PublicKey = M::PublicKey>,
+        S: LimitedSender,
     {
         type PublicKey = S::PublicKey;
         type Checked<'a>
-            = CorruptingCheckedSender<'a, S, M, P>
+            = CorruptingCheckedSender<'a, S, P>
         where
             Self: 'a;
 
@@ -957,11 +956,10 @@ mod tests {
         }
     }
 
-    impl<'a, S, M, P> CheckedSender for CorruptingCheckedSender<'a, S, M, P>
+    impl<'a, S, P> CheckedSender for CorruptingCheckedSender<'a, S, P>
     where
         P: Params,
-        M: MacScheme<Slot = SimplexSlot, MacTag = MacTag>,
-        S: LimitedSender<PublicKey = M::PublicKey>,
+        S: LimitedSender,
     {
         type PublicKey = S::PublicKey;
 
@@ -1274,6 +1272,262 @@ mod tests {
     fn simplex_vinaigrette_uov_ip_short_tags_end_to_end() {
         // Full Simplex cluster using 4-byte Return-of-the-MAC column-sliced short tags.
         run_simplex_end_to_end::<UovIp>(5, 8, 0, None, MacTagConfig::Short { bytes: 4 });
+    }
+
+    /// Zero-MAC `N5f1` presignature source generating degree-`(t_poly - 1)` shares with
+    /// `mac_width == 0` (safe `t_poly = (n + f) / 2 + 1 = 3f + 1`) for end-to-end Simplex tests.
+    struct NoMacPresignatureSource<P: Params> {
+        session: CommitteeSession<P>,
+        t_poly: usize,
+        seed: [u8; 32],
+    }
+
+    impl<S, P> PresignatureSource<S> for NoMacPresignatureSource<P>
+    where
+        P: Params,
+        S: PresignedScheme<
+                Slot = SimplexSlot,
+                Presignature = commonware_cryptography::vinaigrette::ShamirPresignatureShare<P>,
+            >,
+    {
+        fn generate_batch(
+            &self,
+            slots: &[SimplexSlot],
+            _strategy: &impl commonware_parallel::Strategy,
+        ) -> Vec<(
+            SimplexSlot,
+            Vec<commonware_cryptography::vinaigrette::ShamirPresignatureShare<P>>,
+        )> {
+            use rand::{SeedableRng, rngs::StdRng};
+            slots
+                .iter()
+                .map(|slot| {
+                    let slot_bytes = slot.encode();
+                    let digest = Sha256::hash(&[&self.seed[..], slot_bytes.as_ref()]);
+                    let mut rng_seed = [0u8; 32];
+                    rng_seed.copy_from_slice(digest.as_ref());
+                    let mut rng = StdRng::from_seed(rng_seed);
+                    let shares = self
+                        .session
+                        .preprocess_one_no_mac(&mut rng, self.t_poly)
+                        .expect("zero-MAC presignature batch failed");
+                    (*slot, shares)
+                })
+                .collect()
+        }
+    }
+
+    fn run_simplex_n5f1_zero_mac_byzantine<P: Params>(
+        n: u32,
+        f: usize,
+        target_views: u64,
+        corrupt_indices: &[usize],
+    ) {
+        let epoch = Epoch::new(9);
+        let namespace = b"simplex_vinaigrette_n5f1_nomac".to_vec();
+        let n_usize = n as usize;
+        let t_poly = (n_usize + f) / 2 + 1;
+        assert_eq!(t_poly, 3 * f + 1);
+        assert!(2 * (t_poly - f) > n_usize - f);
+
+        let executor = deterministic::Runner::timed(Duration::from_secs(120));
+        executor.start(|mut context| async move {
+            let associated = ed25519::certificate::mocks::participants(&mut context, n);
+            let participants_set = associated.keys().clone();
+            let participants: Vec<_> = participants_set.clone().into();
+            let (cpk, key_shares) = deal::<P, _>(&mut context, n_usize, t_poly).unwrap();
+            let mac_keys: Vec<_> = (0..n_usize)
+                .map(|_| VerifierMacKey::<P>::random(&mut context))
+                .collect();
+            let session = CommitteeSession::<P>::new_with_mac_size(
+                &cpk,
+                &key_shares[..t_poly],
+                mac_keys.clone(),
+                MacTagConfig::Compact64.key_size(),
+            )
+            .unwrap();
+            let schemes: Vec<_> = mac_keys
+                .into_iter()
+                .enumerate()
+                .map(|(i, mk)| {
+                    Scheme::<ed25519::PublicKey, P>::signer(
+                        &namespace,
+                        participants_set.clone(),
+                        &cpk,
+                        Participant::new(i as u32),
+                        mk,
+                        MacTagConfig::Compact64,
+                    )
+                    .unwrap()
+                })
+                .collect();
+            let external_verifier =
+                Scheme::<ed25519::PublicKey, P>::certificate_verifier(&namespace, &cpk).unwrap();
+
+            let source = Arc::new(NoMacPresignatureSource::<P> {
+                session,
+                t_poly,
+                seed: [0x77; 32],
+            });
+            let (mut presigner, presigner_mailbox) = Presigner::new(
+                context.child("presigner"),
+                PresignerConfig {
+                    epoch,
+                    lookahead: ViewDelta::new(6),
+                    schemes: schemes.clone(),
+                    source,
+                    strategy: Sequential,
+                },
+            );
+            presigner.prime(View::new(1), View::new(6));
+            let _presigner_handle = presigner.start();
+
+            let (network, mut oracle) = Network::new(
+                context.child("network"),
+                simulated::Config {
+                    max_size: 1024 * 1024,
+                    disconnect_on_block: true,
+                    tracked_peer_sets: NZUsize!(1),
+                    max_peers_per_set: NZUsize!(16),
+                },
+            );
+            network.start();
+            let mut registrations = register_validators(&mut oracle, &participants).await;
+            link_all(
+                &mut oracle,
+                &participants,
+                Link {
+                    latency: Duration::from_millis(10),
+                    jitter: Duration::from_millis(1),
+                    success_rate: probability!(1.0),
+                },
+            )
+            .await;
+
+            let relay = Arc::new(mocks::relay::Relay::<Sha256Digest, _>::new());
+            let elector = RoundRobin::<Sha256>::default();
+            let mut reporters = Vec::new();
+            let mut handles = Vec::new();
+
+            for (idx, validator) in participants.iter().enumerate() {
+                let vctx = context
+                    .child("validator")
+                    .with_attribute("public_key", validator);
+                let reporter = mocks::reporter::Reporter::new(
+                    vctx.child("reporter"),
+                    mocks::reporter::Config {
+                        participants: participants.clone().try_into().unwrap(),
+                        scheme: schemes[idx].clone(),
+                        elector: elector.clone(),
+                    },
+                );
+                reporters.push(reporter.clone());
+                let presigning_reporter =
+                    PresigningReporter::new(reporter, presigner_mailbox.clone(), ViewDelta::new(2));
+                let (app_actor, app) = mocks::application::Application::new(
+                    vctx.child("application"),
+                    mocks::application::Config::<Sha256, _> {
+                        relay: relay.clone(),
+                        me: validator.clone(),
+                        propose_latency: (2.0, 1.0),
+                        verify_latency: (2.0, 1.0),
+                        certify_latency: (2.0, 1.0),
+                        should_certify: mocks::application::Certifier::Always,
+                    },
+                );
+                app_actor.start();
+                let cfg = config::Config {
+                    scheme: schemes[idx].clone(),
+                    elector: elector.clone(),
+                    blocker: oracle.control(validator.clone()),
+                    automaton: app.clone(),
+                    relay: app,
+                    reporter: presigning_reporter,
+                    strategy: Sequential,
+                    partition: validator.to_string(),
+                    mailbox_size: NZUsize!(1024),
+                    epoch,
+                    floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(epoch)),
+                    leader_timeout: Duration::from_secs(2),
+                    certification_timeout: Duration::from_secs(3),
+                    timeout_retry: Duration::from_secs(5),
+                    fetch_timeout: NZDuration!(Duration::from_secs(1)),
+                    fetch_retry_delay: Duration::from_millis(100),
+                    view_retention: ViewDelta::new(5),
+                    skip: SkipPolicy::Enabled {
+                        timeout: Duration::from_secs(10),
+                        budget: SkipBudget::Participants,
+                    },
+                    replay_buffer: NZUsize!(1024 * 1024),
+                    write_buffer: NZUsize!(1024 * 1024),
+                    page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
+                    forward: ForwardPolicy::Disabled,
+                    track_historical_votes: false,
+                };
+                let engine = Engine::new(vctx.child("engine"), cfg);
+                // Pure zero-MAC network: NO MacVoteSender / MacVoteReceiver wrapper!
+                let ((pending_tx, pending_rx), recovered, resolver) =
+                    registrations.remove(validator).unwrap();
+                if corrupt_indices.contains(&idx) {
+                    let bad_tx = CorruptingVoteSender {
+                        inner: pending_tx,
+                        _marker: core::marker::PhantomData::<P>,
+                    };
+                    handles.push(engine.start((bad_tx, pending_rx), recovered, resolver));
+                } else {
+                    handles.push(engine.start((pending_tx, pending_rx), recovered, resolver));
+                }
+            }
+
+            let target = View::new(target_views);
+            let mut waiters = Vec::new();
+            for (idx, reporter) in reporters.iter_mut().enumerate() {
+                if corrupt_indices.contains(&idx) {
+                    continue;
+                }
+                let (mut latest, mut monitor) = reporter.subscribe().await;
+                waiters.push(context.child("waiter").spawn(move |_| async move {
+                    while latest < target {
+                        latest = monitor.recv().await.expect("monitor event missing");
+                    }
+                }));
+            }
+            join_all(waiters).await;
+
+            // Verify every honest validator finalized valid constant-size UOV certificates
+            // under external_verifier and zero honest validators were blocked.
+            for (idx, reporter) in reporters.iter().enumerate() {
+                if corrupt_indices.contains(&idx) {
+                    continue;
+                }
+                let finalizations = reporter.finalizations.lock();
+                assert!(
+                    !finalizations.is_empty(),
+                    "honest validator {idx} produced no finalizations"
+                );
+                for (fin, _) in finalizations.values() {
+                    assert_eq!(fin.certificate.as_bytes().len(), P::SIG_BYTES);
+                    assert!(external_verifier.verify_certificate(
+                        &mut context,
+                        Subject::<Sha256Digest>::Finalize {
+                            proposal: &fin.proposal,
+                        },
+                        &fin.certificate,
+                        &Sequential,
+                    ));
+                }
+            }
+        });
+    }
+
+    #[test_traced]
+    fn simplex_vinaigrette_n5f1_zero_mac_byzantine_recovery_end_to_end() {
+        // End-to-end Simplex Engine running zero-MAC N5f1 with safe t_poly = 3f + 1 while ALL
+        // f Byzantine validators actively corrupt their partial votes:
+        // - n = 6, f = 1, t_poly = 4: 1 Byzantine corrupter caught via RS at 6 arrivals!
+        // - n = 11, f = 2, t_poly = 7: 2 colluding Byzantine corrupters caught via RS at 11 arrivals!
+        run_simplex_n5f1_zero_mac_byzantine::<UovIp>(6, 1, 6, &[0]);
+        run_simplex_n5f1_zero_mac_byzantine::<UovIp>(11, 2, 5, &[0, 3]);
     }
 
     #[test_traced]

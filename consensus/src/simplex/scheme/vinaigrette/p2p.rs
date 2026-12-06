@@ -78,6 +78,7 @@ const PRG_RAND_DOMAIN: &[u8] = b"_COMMONWARE_VINAIGRETTE_UOV_PRG_RAND";
 const PRG_DBL_LO_DOMAIN: &[u8] = b"_COMMONWARE_VINAIGRETTE_UOV_PRG_DBL_LO";
 const PRG_DBL_HI_DOMAIN: &[u8] = b"_COMMONWARE_VINAIGRETTE_UOV_PRG_DBL_HI";
 const PRG_ZERO_DOMAIN: &[u8] = b"_COMMONWARE_VINAIGRETTE_UOV_PRG_ZERO";
+const PRG_SIG_ZERO_DOMAIN: &[u8] = b"_COMMONWARE_VINAIGRETTE_UOV_PRG_SIG_ZERO";
 const AUDIT_CHAL_DOMAIN: &[u8] = b"_COMMONWARE_VINAIGRETTE_UOV_AUDIT_CHAL";
 const RESHARE_CHAL_DOMAIN: &[u8] = b"_COMMONWARE_VINAIGRETTE_UOV_RESHARE_CHAL";
 
@@ -144,9 +145,11 @@ pub enum P2pError {
 ///   signing threshold `t = 2f + 1`. Pair with [`MacMode::PerVerifier`] for instant `<1 us`
 ///   local MAC blame.
 /// - [`FaultModel::N5f1`]: `n >= 5f + 1` (20% fault tolerance), `f = (n - 1) / 5`, signing
-///   polynomial threshold `t_poly = 2f + 1` with Simplex `n5f1::Scheme` quorum `4f + 1`.
-///   Pair with [`MacMode::OptimisticNoMac`] for flat `O(1)` bandwidth AND exact `<= f`
-///   Reed-Solomon Berlekamp-Welch online blame with zero per-verifier MACs.
+///   polynomial threshold `t_poly = (n + f) / 2 + 1` (`3f + 1` for `n = 5f + 1`) enforcing
+///   quorum-intersection safety `2 * (t_poly - f) > n - f`. Pair with [`MacMode::OptimisticNoMac`]
+///   for flat `O(1)` bandwidth AND exact `<= f` Reed-Solomon Berlekamp-Welch online blame with
+///   zero per-verifier MACs (at `(n - f) + b` arrivals for `b <= f` cheaters, guaranteed since
+///   `offline + b <= f`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FaultModel {
     /// Classical 33% BFT (`n >= 3f + 1`, `f = (n - 1) / 3`).
@@ -800,6 +803,15 @@ where
 }
 
 /// Validates committee parameters for the chosen [`FaultModel`].
+///
+/// Always selects the minimum signing polynomial threshold `t = (n + f) / 2 + 1` required for
+/// quorum-intersection safety (`2 * (t - f) > n - f`), preventing `f` Byzantine validators from
+/// combining with two disjoint partitions of the `n - f` honest validators to forge conflicting
+/// UOV certificates:
+/// - `N3f1` (`n = 3f + 1`): `t = 2f + 1`; for `n = 3f + 2` (e.g. `n = 5, 50`), `t = 2f + 2`.
+/// - `N5f1` (`n = 5f + 1`): `t = 3f + 1` (degree `3f`), leaving `(n - f + b) - t >= f + b >= 2b`
+///   Reed-Solomon parity evaluations for exact zero-MAC Berlekamp-Welch blame of all `b <= f`
+///   cheaters.
 const fn validate_committee(n: usize, fault_model: FaultModel) -> Result<(usize, usize), P2pError> {
     let (min_n, denom) = match fault_model {
         FaultModel::N3f1 => (4usize, 3usize),
@@ -813,7 +825,7 @@ const fn validate_committee(n: usize, fault_model: FaultModel) -> Result<(usize,
         });
     }
     let f = (n - 1) / denom;
-    let t = 2 * f + 1;
+    let t = (n + f) / 2 + 1;
     if f == 0 || n < denom * f + 1 {
         return Err(P2pError::InvalidCommittee {
             n,
@@ -1903,13 +1915,16 @@ where
                 MacMode::OptimisticNoMac => s1_slot_len + s2_slot_len,
                 MacMode::PerVerifier(_) => s1_slot_len + s2_slot_len + m_sig_len,
             };
-            let zero_slot_len = match mac_mode {
-                MacMode::OptimisticNoMac => P::O * P::O + m_sig_len,
-                MacMode::PerVerifier(_) => P::O * P::O,
+            let t_zero_len = P::O * P::O;
+            let sig_zero_len = match mac_mode {
+                MacMode::OptimisticNoMac => m_sig_len,
+                MacMode::PerVerifier(_) => 0,
             };
 
             let m = active_ids.len();
             let deg_hi = 2 * degree;
+            let d_sign = t_sign - 1;
+            debug_assert!(d_sign >= deg_hi && d_sign < m);
             let per_batch = (m - deg_hi).max(1);
             let num_batches = try_b.div_ceil(per_batch);
             let my_pos = active_ids
@@ -1928,16 +1943,23 @@ where
                 &[&(my_idx as u32).to_le_bytes(), &my_salt_seed],
             );
 
+            let r1_len_for = |pos: usize| -> usize {
+                if pos < degree {
+                    32
+                } else if pos < deg_hi {
+                    32 + 16 + num_batches * (mask_slot_len + dbl_slot_len)
+                } else if pos < d_sign {
+                    32 + 16 + num_batches * (mask_slot_len + 2 * dbl_slot_len + t_zero_len)
+                } else {
+                    32 + 16
+                        + num_batches
+                            * (mask_slot_len + 2 * dbl_slot_len + t_zero_len + sig_zero_len)
+                }
+            };
+
             let mut send_r1: Vec<Vec<u8>> = (0..m)
                 .map(|p_pos| {
-                    let cap = if p_pos < degree {
-                        32
-                    } else if p_pos < deg_hi {
-                        32 + 16 + num_batches * (mask_slot_len + dbl_slot_len)
-                    } else {
-                        32 + 16 + num_batches * (mask_slot_len + 2 * dbl_slot_len + zero_slot_len)
-                    };
-                    let mut buf = Vec::with_capacity(cap);
+                    let mut buf = Vec::with_capacity(r1_len_for(p_pos));
                     buf.extend_from_slice(&my_salt_commit);
                     buf
                 })
@@ -1962,10 +1984,12 @@ where
                 }
             }
 
-            // PRG random masks, double-sharings, and zero-sharings packed per batch.
+            // PRG random masks, double-sharings, degree-2f Step 3 zeros, and degree-d_sign
+            // Step 4 OptimisticNoMac output zero-sharings packed per batch.
             let rand_salt_base = salt_ns ^ 1;
             let dbl_salt_base = salt_ns ^ 2;
             let zero_salt_base = salt_ns ^ 3;
+            let sig_zero_salt_base = salt_ns ^ 5;
             for b in 0..num_batches {
                 let mut sec_r = [0u8; 16];
                 let mut sec_d = [0u8; 16];
@@ -1995,16 +2019,36 @@ where
                     PRG_ZERO_DOMAIN,
                     &active_seeds,
                     zero_salt_base + b as u64,
-                    zero_slot_len,
+                    t_zero_len,
                     deg_hi,
                     &active_ids,
                 );
+                let wire_zsig = if sig_zero_len > 0 {
+                    Some(
+                        prg_shamir_deal_zero_gf256(
+                            PRG_SIG_ZERO_DOMAIN,
+                            &active_seeds,
+                            sig_zero_salt_base + b as u64,
+                            sig_zero_len,
+                            d_sign,
+                            &active_ids,
+                        )
+                        .1,
+                    )
+                } else {
+                    None
+                };
                 for p_pos in degree..m {
                     send_r1[p_pos].extend_from_slice(&wire_r[p_pos]);
                     send_r1[p_pos].extend_from_slice(&wire_dlo[p_pos]);
                     if p_pos >= deg_hi {
                         send_r1[p_pos].extend_from_slice(&wire_dhi[p_pos]);
                         send_r1[p_pos].extend_from_slice(&wire_z[p_pos]);
+                    }
+                    if p_pos >= d_sign
+                        && let Some(ref wz) = wire_zsig
+                    {
+                        send_r1[p_pos].extend_from_slice(&wz[p_pos]);
                     }
                 }
             }
@@ -2021,13 +2065,7 @@ where
                 .await?;
             round_cursor += 1;
 
-            let expected_my_len = if my_pos < degree {
-                32
-            } else if my_pos < deg_hi {
-                32 + 16 + num_batches * (mask_slot_len + dbl_slot_len)
-            } else {
-                32 + 16 + num_batches * (mask_slot_len + 2 * dbl_slot_len + zero_slot_len)
-            };
+            let expected_my_len = r1_len_for(my_pos);
             let mut bad_r1 = Vec::new();
             for (&d_id, msg) in active_ids.iter().zip(&recv_r1) {
                 if msg.len() != expected_my_len {
@@ -2060,19 +2098,22 @@ where
             let audit_refs: Vec<&[u8]> = audit_dealers.iter().map(Vec::as_slice).collect();
             let audit_blind_16 = vandermonde_extract_gf256(&audit_refs, 1).pop().unwrap();
 
-            // Extract masks, double-sharings, and zero-sharings via Vandermonde.
+            // Extract masks, double-sharings, degree-2f zeros, and degree-d_sign zeros via Vandermonde.
             let mut masks = Vec::with_capacity(try_b);
             let mut dbl_lo = Vec::with_capacity(try_b);
             let mut dbl_hi = Vec::with_capacity(try_b);
             let mut zeros_2f = Vec::with_capacity(try_b);
+            let mut zeros_sig = Vec::with_capacity(if sig_zero_len > 0 { try_b } else { 0 });
             let per_b_stride_mid = mask_slot_len + dbl_slot_len;
-            let per_b_stride_hi = mask_slot_len + 2 * dbl_slot_len + zero_slot_len;
+            let per_b_stride_hi = mask_slot_len + 2 * dbl_slot_len + t_zero_len;
+            let per_b_stride_sig = per_b_stride_hi + sig_zero_len;
             for b in 0..num_batches {
                 let need = (try_b - masks.len()).min(per_batch);
                 let mut r_dealers = Vec::with_capacity(m);
                 let mut dlo_dealers = Vec::with_capacity(m);
                 let mut dhi_dealers = Vec::with_capacity(m);
                 let mut z_dealers = Vec::with_capacity(m);
+                let mut zsig_dealers = Vec::with_capacity(if sig_zero_len > 0 { m } else { 0 });
                 for (d_pos, &d_id) in active_ids.iter().enumerate() {
                     if my_pos < degree {
                         r_dealers.push(prg_expand(
@@ -2097,7 +2138,7 @@ where
                             PRG_ZERO_DOMAIN,
                             &key_share.pair_seeds[d_id],
                             zero_salt_base + b as u64,
-                            zero_slot_len,
+                            t_zero_len,
                         ));
                     } else if my_pos < deg_hi {
                         let base = 48 + b * per_b_stride_mid;
@@ -2115,17 +2156,35 @@ where
                             PRG_ZERO_DOMAIN,
                             &key_share.pair_seeds[d_id],
                             zero_salt_base + b as u64,
-                            zero_slot_len,
+                            t_zero_len,
                         ));
                     } else {
-                        let base = 48 + b * per_b_stride_hi;
+                        let stride = if my_pos < d_sign {
+                            per_b_stride_hi
+                        } else {
+                            per_b_stride_sig
+                        };
+                        let base = 48 + b * stride;
                         let o1 = base + mask_slot_len;
                         let o2 = o1 + dbl_slot_len;
                         let o3 = o2 + dbl_slot_len;
                         r_dealers.push(recv_r1[d_pos][base..o1].to_vec());
                         dlo_dealers.push(recv_r1[d_pos][o1..o2].to_vec());
                         dhi_dealers.push(recv_r1[d_pos][o2..o3].to_vec());
-                        z_dealers.push(recv_r1[d_pos][o3..o3 + zero_slot_len].to_vec());
+                        z_dealers.push(recv_r1[d_pos][o3..o3 + t_zero_len].to_vec());
+                    }
+                    if sig_zero_len > 0 {
+                        if my_pos < d_sign {
+                            zsig_dealers.push(prg_expand(
+                                PRG_SIG_ZERO_DOMAIN,
+                                &key_share.pair_seeds[d_id],
+                                sig_zero_salt_base + b as u64,
+                                sig_zero_len,
+                            ));
+                        } else {
+                            let base = 48 + b * per_b_stride_sig + per_b_stride_hi;
+                            zsig_dealers.push(recv_r1[d_pos][base..base + sig_zero_len].to_vec());
+                        }
                     }
                 }
                 let r_refs: Vec<&[u8]> = r_dealers.iter().map(Vec::as_slice).collect();
@@ -2136,6 +2195,10 @@ where
                 dbl_lo.extend(vandermonde_extract_gf256(&dlo_refs, need));
                 dbl_hi.extend(vandermonde_extract_gf256(&dhi_refs, need));
                 zeros_2f.extend(vandermonde_extract_gf256(&z_refs, need));
+                if sig_zero_len > 0 {
+                    let zsig_refs: Vec<&[u8]> = zsig_dealers.iter().map(Vec::as_slice).collect();
+                    zeros_sig.extend(vandermonde_extract_gf256(&zsig_refs, need));
+                }
             }
 
             // =====================================================================
@@ -2454,16 +2517,14 @@ where
             // =====================================================================
             match mac_mode {
                 MacMode::OptimisticNoMac => {
-                    // 100% LOCAL! Add PRG zero-sharing [0]_{2f} to m_sig_local_cm -> uniform
-                    // degree-2f (t = 2f + 1) Shamir presignature share with ZERO extra rounds!
+                    // 100% LOCAL! Add PRG zero-sharing [0]_{d_sign} to m_sig_local_cm -> uniform
+                    // degree-(t_sign - 1) Shamir presignature share (t_sign = (n + f) / 2 + 1:
+                    // 2f + 1 for N3f1, 3f + 1 for N5f1) with ZERO extra rounds!
                     let mut out = Vec::with_capacity(valid_slots.len());
                     for ((&(b, _), mut m_cm), salt) in
                         valid_slots.iter().zip(m_sig_local_cm).zip(slot_salts)
                     {
-                        xor_bytes_in_place(
-                            &mut m_cm,
-                            &zeros_2f[b][t_slot_len..t_slot_len + m_sig_len],
-                        );
+                        xor_bytes_in_place(&mut m_cm, &zeros_sig[b]);
                         out.push(ShamirPresignatureShare::from_distributed(
                             my_idx,
                             n,
@@ -3595,11 +3656,11 @@ mod tests {
 
     #[test_traced]
     fn p2p_uov_ip_optimistic_no_mac_n50_direct_king_dn() {
-        // Real 50-validator (n = 50, f = 16, t = 33) Direct King-DN + PRG-seeded Vandermonde!
+        // Real 50-validator (n = 50, f = 16, t = 34 = N3f1 quorum) Direct King-DN + PRG Vandermonde!
         let executor = deterministic::Runner::timed(Duration::from_secs(180));
         executor.start(|mut context| async move {
             let n = 50usize;
-            let t = 33usize;
+            let t = 34usize;
             let associated = ed25519::certificate::mocks::participants(&mut context, n as u32);
             let participants = associated.keys().clone();
             let peers: Vec<_> = participants.clone().into();
@@ -3697,8 +3758,8 @@ mod tests {
                         partial_sign_shamir_raw(&pre_out[i].0[s_idx], msg, MacTagConfig::Compact64)
                     })
                     .collect();
-                // Pick arbitrary non-contiguous 33-of-50 quorum (last 33 validators).
-                let quorum: Vec<(usize, &[u8], &[u8])> = (17..50)
+                // Pick arbitrary 34-of-50 quorum (last 34 validators = N3f1 quorum).
+                let quorum: Vec<(usize, &[u8], &[u8])> = (16..50)
                     .map(|i| {
                         (
                             i,
@@ -4052,12 +4113,21 @@ mod tests {
                 &partials[0].1[4],
                 MacTagConfig::Compact64,
             ));
-            // Combine arbitrary 3-of-5 (t = 2*1 + 1 = 3) quorum!
-            let q: Vec<(usize, &[u8], &[u8])> = [0, 2, 4]
+            // Sub-threshold 3-of-5 must NOT produce a valid cert (for n = 5, f = 1, safe
+            // quorum-intersection threshold is t = (5 + 1) / 2 + 1 = 4 = N3f1::quorum(5)).
+            let sub_q: Vec<(usize, &[u8], &[u8])> = [0, 2, 4]
                 .iter()
                 .map(|&i| (i, partials[i].0.as_slice(), pre1[i][0].salt.as_slice()))
                 .collect();
-            let sig = combine_shamir_partials::<UovIp>(5, 3, &q).unwrap();
+            let bad_sig = combine_shamir_partials::<UovIp>(5, 3, &sub_q).unwrap();
+            assert!(!epk0.verify_raw(msg, &bad_sig));
+
+            // Combine arbitrary 4-of-5 (t = 4 = N3f1 quorum) shares -> valid under epoch 0 cpk!
+            let q: Vec<(usize, &[u8], &[u8])> = [0, 1, 2, 4]
+                .iter()
+                .map(|&i| (i, partials[i].0.as_slice(), pre1[i][0].salt.as_slice()))
+                .collect();
+            let sig = combine_shamir_partials::<UovIp>(5, 4, &q).unwrap();
             assert!(epk0.verify_raw(msg, &sig));
         });
     }
@@ -4376,16 +4446,53 @@ mod tests {
         });
     }
 
+    #[test]
+    fn p2p_validate_committee_quorum_intersection_all_sizes() {
+        for n in 4usize..=255 {
+            let (f, t) = validate_committee(n, FaultModel::N3f1).unwrap();
+            assert_eq!(f, (n - 1) / 3);
+            assert!(
+                2 * (t - f) > n - f,
+                "N3f1 quorum intersection violated at n={n}, f={f}, t={t}"
+            );
+            assert!(t <= n - f, "N3f1 liveness violated at n={n}");
+            assert!(t > 2 * f, "N3f1 d_sign < 2f at n={n}");
+        }
+        for n in 6usize..=255 {
+            let (f, t) = validate_committee(n, FaultModel::N5f1).unwrap();
+            assert_eq!(f, (n - 1) / 5);
+            assert!(
+                2 * (t - f) > n - f,
+                "N5f1 quorum intersection violated at n={n}, f={f}, t={t}"
+            );
+            assert!(t <= n - f, "N5f1 liveness violated at n={n}");
+            assert!(t > 2 * f, "N5f1 d_sign < 2f at n={n}");
+            // For every fault split (b active cheaters, o <= f - b offline), all (n - f) honest
+            // plus b cheaters arrive -> parity = (n - f + b) - t >= 2b for exact RS decoding!
+            for b in 0..=f {
+                assert!(
+                    (n - f + b) - t >= 2 * b,
+                    "N5f1 zero-MAC RS parity insufficient at n={n}, f={f}, t={t}, b={b}"
+                );
+            }
+        }
+    }
+
     #[test_traced]
     fn p2p_n5f1_optimistic_no_mac_rs_blame_end_to_end() {
-        // Full N5f1 (n = 11, f = 2, t_poly = 5, quorum = 9) P2P DKG + Direct King-DN
-        // OptimisticNoMac (ZERO MACs!) + 2 simultaneous Byzantine online voters pinpointed
-        // by optimistic_assemble via Reed-Solomon Berlekamp-Welch!
+        // Full N5f1 (n = 11, f = 2, t_poly = 7 = 3f + 1, honest = 9 = 4f + 1) P2P DKG +
+        // Direct King-DN OptimisticNoMac (ZERO MACs!) verifying:
+        // 1. Sub-threshold (t_poly - 1 = 6) shares cannot forge a UOV certificate,
+        // 2. Intermediate arrival (9 shares = 7 honest + 2 colluding cheaters) defers with
+        //    ZERO false blames,
+        // 3. Full (4f + 1 + b = 11) arrival uniquely recovers the valid UOV cert and
+        //    pinpoints both Byzantine voters via Reed-Solomon Berlekamp-Welch!
         let executor = deterministic::Runner::timed(Duration::from_secs(180));
         executor.start(|mut context| async move {
             let n = 11usize;
             let f = 2usize;
             let quorum = 4 * f + 1;
+            let t_poly = 3 * f + 1;
             let associated = ed25519::certificate::mocks::participants(&mut context, n as u32);
             let participants = associated.keys().clone();
             let peers: Vec<_> = participants.clone().into();
@@ -4407,30 +4514,32 @@ mod tests {
                 let (tx, rx) = chans[i].remove(0);
                 let blocker = oracle.control(peers[i].clone());
                 let pset = participants.clone();
-                dkg_handles.push(context.child("dkg_n5f1").with_attribute("peer", i).spawn(move |ctx| async move {
-                    run_p2p_dkg::<_, _, UovIp, _, _, _>(
-                        ctx,
-                        1200,
-                        pset,
-                        i,
-                        FaultModel::N5f1,
-                        MacKeySize::Bits64,
-                        tx,
-                        rx,
-                        blocker,
-                    )
-                    .await
-                    .unwrap()
-                    .0
-                }));
+                dkg_handles.push(context.child("dkg_n5f1").with_attribute("peer", i).spawn(
+                    move |ctx| async move {
+                        run_p2p_dkg::<_, _, UovIp, _, _, _>(
+                            ctx,
+                            1200,
+                            pset,
+                            i,
+                            FaultModel::N5f1,
+                            MacKeySize::Bits64,
+                            tx,
+                            rx,
+                            blocker,
+                        )
+                        .await
+                        .unwrap()
+                        .0
+                    },
+                ));
             }
             let keys: Vec<_> = join_all(dkg_handles)
                 .await
                 .into_iter()
                 .map(|r| r.unwrap())
                 .collect();
-            assert_eq!(keys[0].degree, 2);
-            assert_eq!(keys[0].signing_threshold, 5);
+            assert_eq!(keys[0].degree, f);
+            assert_eq!(keys[0].signing_threshold, t_poly);
             let cpk = keys[0].cpk.clone();
 
             let mut pre_handles = Vec::new();
@@ -4439,22 +4548,24 @@ mod tests {
                 let blocker = oracle.control(peers[i].clone());
                 let pset = participants.clone();
                 let ks = keys[i].clone();
-                pre_handles.push(context.child("pre_n5f1").with_attribute("peer", i).spawn(move |ctx| async move {
-                    p2p_preprocess_batch::<_, _, UovIp, _, _, _>(
-                        ctx,
-                        1201,
-                        pset,
-                        &ks,
-                        2,
-                        MacMode::OptimisticNoMac,
-                        tx,
-                        rx,
-                        blocker,
-                    )
-                    .await
-                    .unwrap()
-                    .0
-                }));
+                pre_handles.push(context.child("pre_n5f1").with_attribute("peer", i).spawn(
+                    move |ctx| async move {
+                        p2p_preprocess_batch::<_, _, UovIp, _, _, _>(
+                            ctx,
+                            1201,
+                            pset,
+                            &ks,
+                            2,
+                            MacMode::OptimisticNoMac,
+                            tx,
+                            rx,
+                            blocker,
+                        )
+                        .await
+                        .unwrap()
+                        .0
+                    },
+                ));
             }
             let pre: Vec<_> = join_all(pre_handles)
                 .await
@@ -4485,13 +4596,25 @@ mod tests {
             let slot = SimplexSlot::new(round, VoteKind::Nullify);
             for i in 0..n {
                 assert_eq!(pre[i][0].mac_width, 0);
+                assert_eq!(pre[i][0].t, t_poly);
                 assert!(schemes[i].install_presignature(slot, pre[i][0].clone()));
             }
             let subject = crate::simplex::types::Subject::<Sha256Digest>::Nullify { round };
-            let mut atts: Vec<_> = (0..quorum)
+            let mut atts: Vec<_> = (0..n)
                 .map(|i| schemes[i].sign(subject).unwrap())
                 .collect();
-            // Corrupt ALL f = 2 simultaneous Byzantine voters (indices 2 and 7)!
+
+            // 1. Sub-threshold safety: (t_poly - 1 = 6) genuine shares cannot assemble a cert.
+            assert!(
+                schemes[0]
+                    .assemble(
+                        NonEmpty::try_new(atts[..t_poly - 1].iter().cloned()).unwrap(),
+                        &Sequential,
+                    )
+                    .is_err()
+            );
+
+            // 2. Corrupt ALL f = 2 simultaneous Byzantine voters (indices 2 and 7) in byte 0.
             for &bad in &[2usize, 7usize] {
                 let orig = atts[bad].signature.get().unwrap();
                 let mut bad_s = orig.s_share().to_vec();
@@ -4504,11 +4627,27 @@ mod tests {
                     .unwrap()
                     .into();
             }
+
+            // 3. Intermediate 9-vote arrival (7 honest + 2 colluding cheaters): parity = 9 - 7 = 2
+            //    cannot decode 2 errors yet, so optimistic_assemble MUST defer with ZERO false blames!
+            let inter = schemes[0]
+                .optimistic_assemble(
+                    &mut context,
+                    subject,
+                    atts[..quorum].to_vec(),
+                    core::iter::empty(),
+                    &Sequential,
+                )
+                .expect_err("insufficient parity must defer");
+            assert!(inter.invalid.is_empty(), "must never falsely blame honest voters");
+            assert!(inter.verified.is_empty());
+
+            // 4. Once all (4f + 1 + b = 11) votes arrive, parity = 11 - 7 = 4 = 2b decodes both!
             let err = schemes[0]
                 .optimistic_assemble(&mut context, subject, atts, core::iter::empty(), &Sequential)
                 .expect_err("2 corrupted voters must trigger N5f1 RS blame");
             assert_eq!(err.invalid, vec![Participant::new(2), Participant::new(7)]);
-            assert_eq!(err.verified.len(), quorum - 2);
+            assert_eq!(err.verified.len(), quorum);
             let cert = schemes[0]
                 .assemble(NonEmpty::try_new(err.verified.into_iter()).unwrap(), &Sequential)
                 .unwrap();

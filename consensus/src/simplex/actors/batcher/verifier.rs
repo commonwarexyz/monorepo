@@ -68,6 +68,9 @@ enum State<C, S: CertificateScheme> {
         pending: Vec<(C, Attestation<S>)>,
         /// Votes with verified signatures, held for certificate construction.
         verified: Vec<(C, Attestation<S>)>,
+        /// Whether the previous construction attempt left undecided pending votes awaiting
+        /// additional arrivals (e.g., zero-MAC Reed-Solomon decoding needing more parity shares).
+        awaiting_more: bool,
     },
     /// A certificate exists. Further votes are dropped.
     Complete,
@@ -81,6 +84,7 @@ impl<C, S: CertificateScheme> Certification<C, S> {
             state: State::Incomplete {
                 pending: Vec::new(),
                 verified: Vec::new(),
+                awaiting_more: false,
             },
         }
     }
@@ -89,9 +93,15 @@ impl<C, S: CertificateScheme> Certification<C, S> {
     /// certificate construction). The caller owns signer uniqueness. Votes that
     /// arrive after completion are dropped.
     fn add(&mut self, context: C, attestation: Attestation<S>, is_verified: bool) {
-        let State::Incomplete { pending, verified } = &mut self.state else {
+        let State::Incomplete {
+            pending,
+            verified,
+            awaiting_more,
+        } = &mut self.state
+        else {
             return;
         };
+        *awaiting_more = false;
 
         // Verified votes may accumulate to quorum. A batchable pending buffer
         // only needs the remaining unverified slots, while a non-batchable
@@ -118,9 +128,14 @@ impl<C, S: CertificateScheme> Certification<C, S> {
     /// votes exist and (for batchable schemes) the buffers together could reach one.
     fn should_construct(&self) -> bool {
         match &self.state {
-            State::Incomplete { pending, verified } => {
+            State::Incomplete {
+                pending,
+                verified,
+                awaiting_more,
+            } => {
                 verified.len() >= self.quorum
-                    || (!pending.is_empty()
+                    || (!*awaiting_more
+                        && !pending.is_empty()
                         && (!S::is_batchable() || verified.len() + pending.len() >= self.quorum))
             }
             State::Complete => false,
@@ -151,9 +166,15 @@ impl<C, S: CertificateScheme> Certification<C, S> {
         if !self.should_construct() {
             return None;
         }
-        let State::Incomplete { pending, verified } = &mut self.state else {
+        let State::Incomplete {
+            pending,
+            verified,
+            awaiting_more,
+        } = &mut self.state
+        else {
             unreachable!("complete certification cannot require construction");
         };
+        *awaiting_more = false;
 
         // A verified quorum can construct the certificate without processing pending votes.
         if verified.len() >= self.quorum {
@@ -167,7 +188,7 @@ impl<C, S: CertificateScheme> Certification<C, S> {
         let (pending, mut verified) = (mem::take(pending), mem::take(verified));
         let scheme = Arc::clone(scheme);
         let mut rng = StdRng::from_rng(rng);
-        let (votes, result) = offload(len, span(), strategy, move |strategy| {
+        let (votes, undecided, result) = offload(len, span(), strategy, move |strategy| {
             let context = verified
                 .first()
                 .or_else(|| pending.first())
@@ -178,16 +199,17 @@ impl<C, S: CertificateScheme> Certification<C, S> {
             // A candidate quorum can authenticate the certificate without establishing
             // individual vote validity. Failure returns verification results for pending votes.
             // Below quorum, non-batchable schemes verify pending votes directly.
-            let (result, fallback) = if len >= quorum {
+            let (result, undecided, fallback) = if len >= quorum {
                 match scheme.optimistic_assemble::<_, D, _, _>(
                     &mut rng,
                     subject(&context),
-                    pending.into_iter().map(|(_, attestation)| attestation),
+                    pending.iter().map(|(_, attestation)| attestation.clone()),
                     verified.iter().map(|(_, attestation)| attestation),
                     &strategy,
                 ) {
                     Ok(certificate) => {
                         return (
+                            Vec::new(),
                             Vec::new(),
                             Batch {
                                 processed,
@@ -197,7 +219,25 @@ impl<C, S: CertificateScheme> Certification<C, S> {
                             },
                         );
                     }
-                    Err(result) => (result, true),
+                    Err(result) => {
+                        // Schemes that cannot verify individual shares without extra parity
+                        // (e.g. zero-MAC N5f1 Reed-Solomon) may leave well-formed pending
+                        // votes unclassified until more arrivals supply enough parity.
+                        let undecided = if result.verified.len() + result.invalid.len()
+                            < pending.len()
+                        {
+                            pending
+                                .into_iter()
+                                .filter(|(_, att)| {
+                                    !result.invalid.contains(&att.signer)
+                                        && !result.verified.iter().any(|v| v.signer == att.signer)
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        (result, undecided, true)
+                    }
                 }
             } else {
                 (
@@ -207,6 +247,7 @@ impl<C, S: CertificateScheme> Certification<C, S> {
                         pending.into_iter().map(|(_, attestation)| attestation),
                         &strategy,
                     ),
+                    Vec::new(),
                     false,
                 )
             };
@@ -228,10 +269,12 @@ impl<C, S: CertificateScheme> Certification<C, S> {
                 );
                 None
             };
+            let resolved = processed.saturating_sub(undecided.len());
             (
                 verified,
+                undecided,
                 Batch {
-                    processed,
+                    processed: resolved,
                     invalid: result.invalid,
                     certificate,
                     fallback,
@@ -240,15 +283,27 @@ impl<C, S: CertificateScheme> Certification<C, S> {
         })
         .await;
 
-        // Only verified votes survive an incomplete attempt. A certificate completes
-        // this kind and releases its buffers.
+        // Verified and any undecided pending votes survive an incomplete attempt. A certificate
+        // completes this kind and releases its buffers.
         if result.certificate.is_some() {
             self.complete();
         } else {
-            let State::Incomplete { verified, .. } = &mut self.state else {
+            let State::Incomplete {
+                pending,
+                verified,
+                awaiting_more,
+            } = &mut self.state
+            else {
                 unreachable!("certification completed mid-construction");
             };
             *verified = votes;
+            if !undecided.is_empty() {
+                // Prepend deferred votes ahead of any new arrivals buffered mid-flight.
+                let new_arrivals = mem::take(pending);
+                *awaiting_more = new_arrivals.is_empty();
+                *pending = undecided;
+                pending.extend(new_arrivals);
+            }
         }
         Some(result)
     }
@@ -265,9 +320,15 @@ impl<C, S: CertificateScheme> Certification<C, S> {
 
     /// Retains only the votes matching `f`.
     fn retain(&mut self, f: impl Fn(&C) -> bool) {
-        if let State::Incomplete { pending, verified } = &mut self.state {
+        if let State::Incomplete {
+            pending,
+            verified,
+            awaiting_more,
+        } = &mut self.state
+        {
             pending.retain(|(context, _)| f(context));
             verified.retain(|(context, _)| f(context));
+            *awaiting_more = false;
         }
     }
 }
@@ -688,9 +749,9 @@ mod tests {
         /// Returns the capacities of the pending and verified vote buffers.
         fn capacities(&self) -> (usize, usize) {
             match &self.state {
-                State::Incomplete { pending, verified } => {
-                    (pending.capacity(), verified.capacity())
-                }
+                State::Incomplete {
+                    pending, verified, ..
+                } => (pending.capacity(), verified.capacity()),
                 State::Complete => (0, 0),
             }
         }
