@@ -123,8 +123,11 @@ struct Node<F: Finalizer> {
     nullified: BTreeSet<View>,
     echo: BTreeMap<View, BTreeSet<Id>>,
     notarized: BTreeMap<View, BTreeSet<Id>>,
+    fast_facts: BTreeMap<View, BTreeSet<Id>>,
+    certified_true: BTreeSet<(View, D)>,
     notarized_facts: BTreeMap<View, BTreeSet<Id>>,
     finalized: BTreeMap<View, Candidate<D>>,
+    applied_cv: View,
     restarts: usize,
 }
 
@@ -184,8 +187,11 @@ impl<F: FuzzFinalizer> Harness<F> {
                 nullified: BTreeSet::new(),
                 echo: BTreeMap::new(),
                 notarized: BTreeMap::new(),
+                fast_facts: BTreeMap::new(),
+                certified_true: BTreeSet::new(),
                 notarized_facts: BTreeMap::new(),
                 finalized: BTreeMap::new(),
+                applied_cv: View::zero(),
                 restarts: 0,
             });
         }
@@ -303,15 +309,15 @@ impl<F: FuzzFinalizer> Harness<F> {
                         if candidate.view() == w && candidate.id() == c.parent_id
                 )
             });
-            let not = j.iter().find_map(|r| match r {
-                Record::Notarized { candidate, .. }
+            let strong = j.iter().find_map(|r| match r {
+                Record::Notarized { candidate, .. } | Record::Fast { candidate, .. }
                     if candidate.view() == w && candidate.id() == c.parent_id =>
                 {
                     Some(candidate.clone())
                 }
                 _ => None,
             });
-            let cert = not.as_ref().is_some_and(|p| {
+            let cert = strong.as_ref().is_some_and(|p| {
                 j.iter().any(|r| {
                     matches!(
                         r,
@@ -322,9 +328,48 @@ impl<F: FuzzFinalizer> Harness<F> {
             });
             if !fin && !cert {
                 self.fail(format!(
-                    "node {i} notarized v{v} without parent evidence at v{w} (notarized={} certified={cert})",
-                    not.is_some()
+                    "node {i} notarized v{v} without parent evidence at v{w} (strong={} certified={cert})",
+                    strong.is_some()
                 ));
+            }
+            // For a leader's own proposal (R1), a fast-only parent must not be excluded by a
+            // total exit of view w (nullified(w) or another notarized and certified candidate).
+            if !fin && Participant::from_usize(i) == self.nodes[i].state.leader(v) {
+                let parent_notarized = j.iter().any(|r| {
+                    matches!(
+                        r,
+                        Record::Notarized { candidate, .. }
+                            if candidate.view() == w && candidate.id() == c.parent_id
+                    )
+                });
+                if !parent_notarized {
+                    let w_nullified = j
+                        .iter()
+                        .any(|r| matches!(r, Record::Nullified { round, .. } if round.view() == w));
+                    let other_not_cert = j.iter().any(|r| {
+                        if let Record::Notarized { candidate, .. } = r
+                            && candidate.view() == w
+                            && candidate.id() != c.parent_id
+                        {
+                            j.iter().any(|cr| {
+                                matches!(
+                                    cr,
+                                    Record::Certified { round, payload, success }
+                                        if round.view() == w
+                                            && *payload == candidate.payload
+                                            && *success
+                                )
+                            })
+                        } else {
+                            false
+                        }
+                    });
+                    if w_nullified || other_not_cert {
+                        self.fail(format!(
+                            "node {i} leader proposed v{v} on excluded fast-only parent at v{w} (nullified={w_nullified} other_not_cert={other_not_cert})"
+                        ));
+                    }
+                }
             }
         }
         for y in (w.get() + 1)..v.get() {
@@ -600,6 +645,7 @@ impl<F: FuzzFinalizer> Harness<F> {
         nd.propose = None;
         nd.verify = None;
         nd.certify.clear();
+        nd.applied_cv = View::zero();
         nd.restarts += 1;
         let before_cv = nd.state.current_view();
         let out = fresh.end_replay();
@@ -652,6 +698,42 @@ impl<F: FuzzFinalizer> Harness<F> {
                             let v = Vote::Echo(candidate.clone());
                             self.on_own_vote(i, &v);
                             recorded.push(v);
+                        }
+                        Record::Fast { candidate, .. } => {
+                            self.learn(candidate);
+                            let fv = candidate.view();
+                            let fid = candidate.id();
+                            let nd = &self.nodes[i];
+                            if fv != nd.applied_cv {
+                                self.fail(format!(
+                                    "node {i} wrote Record::Fast for v{fv} while applied_cv is v{}",
+                                    nd.applied_cv
+                                ));
+                            }
+                            if nd.fast_facts.get(&fv).is_some_and(|s| !s.is_empty()) {
+                                self.fail(format!("node {i} wrote second Record::Fast for v{fv}"));
+                            }
+                            let has_own_not =
+                                nd.notarized.get(&fv).is_some_and(|s| s.contains(&fid));
+                            let has_own_g12 = nd.notarize.get(&fv) == Some(&fid)
+                                || nd.echo.get(&fv).is_some_and(|s| s.contains(&fid));
+                            if !has_own_not || !has_own_g12 {
+                                self.fail(format!(
+                                    "node {i} wrote Record::Fast for v{fv} before own Notarized ({has_own_not}) and Notarize/Echo ({has_own_g12})"
+                                ));
+                            }
+                            self.nodes[i].fast_facts.entry(fv).or_default().insert(fid);
+                        }
+                        Record::Certified {
+                            round,
+                            payload,
+                            success,
+                        } => {
+                            if *success {
+                                self.nodes[i]
+                                    .certified_true
+                                    .insert((round.view(), *payload));
+                            }
                         }
                         Record::Notarized { candidate, .. } => {
                             self.learn(candidate);
@@ -733,6 +815,7 @@ impl<F: FuzzFinalizer> Harness<F> {
                 } => self.nodes[i].verify = Some((context.round.view(), candidate_id)),
                 Output::Certify { round, payload } => self.nodes[i].certify.push((round, payload)),
                 Output::Entered { view, .. } => {
+                    self.nodes[i].applied_cv = view;
                     self.nodes[i].propose = None;
                     self.nodes[i].verify = None;
                     self.log.push(format!("node {i} entered v{view}"));
@@ -786,17 +869,22 @@ impl<F: FuzzFinalizer> Harness<F> {
         let mut pv = cand.parent_view;
         let mut pid = cand.parent_id;
         while pv > fin_view {
+            let Some(parent) = self.known.get(&pid) else {
+                return false;
+            };
             let known_fin = node.finalized.get(&pv).is_some_and(|fc| fc.id() == pid);
             let known_not = node
                 .notarized_facts
                 .get(&pv)
                 .is_some_and(|ids| ids.contains(&pid));
-            if !known_fin && !known_not {
+            let known_fast_cert = node
+                .fast_facts
+                .get(&pv)
+                .is_some_and(|ids| ids.contains(&pid))
+                && node.certified_true.contains(&(pv, parent.payload));
+            if !known_fin && !known_not && !known_fast_cert {
                 return false;
             }
-            let Some(parent) = self.known.get(&pid) else {
-                return false;
-            };
             if parent.parent_view >= parent.view() {
                 return false;
             }

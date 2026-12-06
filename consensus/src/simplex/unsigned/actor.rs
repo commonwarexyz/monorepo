@@ -733,7 +733,7 @@ where
                     Err(err) => {
                         // Leave certification unset without retrying or journaling: t_a stays
                         // armed to nullify cv if unlocked, and restart re-requests certification
-                        // for any unfinalized notarized candidate lacking Record::Certified.
+                        // for any unfinalized fast or notarized candidate lacking Record::Certified.
                         warn!(?err, ?round, "certify response dropped");
                         continue;
                     }

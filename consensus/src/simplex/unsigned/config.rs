@@ -43,8 +43,9 @@ use std::{num::NonZeroUsize, time::Duration};
 ///   bytes. For `F = Signed<I>`, `Batch::max_encode_size` includes `I::Signature::SIZE` on each
 ///   `Finalize` statement.
 /// - **Summary byte bounds**: every summary tick sends the bounded fixed priority prefix whole
-///   (`Finalized(c*)`, newest `NullifiedBitmap`, and own votes of `w*`, stuck `cv`, and `cv - 1`,
-///   at most 33 statements and at most 3 signed `Finalize` votes), followed by a rotating slice
+///   (`Finalized(c*)`, newest `NullifiedBitmap`, and own votes of `w*`, stuck `cv`, and `cv - 1`
+///   including `Notarize` and `Echo` while `cv - 1` is open on a fast exit, at most 37 statements
+///   and at most 3 signed `Finalize` votes), followed by a rotating slice
 ///   of the remaining own statements. When `Finalize` carries non-zero signature bytes
 ///   (`F = Signed<I>`), the rotating slice is bounded in encoded bytes by
 ///   [`summary_rest_byte_budget`](super::summary_rest_byte_budget) (default
@@ -92,9 +93,10 @@ use std::{num::NonZeroUsize, time::Duration};
 ///   [`certification_timeout`](Self::certification_timeout).
 ///
 /// Choose `t_s > 0` first (fast enough for prompt recovery without exceeding the p2p quota).
-/// Set `t_l >= 3 * Delta + C + P + V + t_s` and `t_a >= 4 * Delta + 3 * C + P + V + t_s` so an
-/// honest leader's view completes certification, signature verification, and finalization before
-/// `Nullify` fires. Configuration validation enforces `0 < t_s < t_l < t_a`.
+/// Set `t_l >= 5 * Delta + 2 * C + P + V + t_s` and `t_a >= 6 * Delta + 4 * C + P + V + t_s` so
+/// an honest leader's view absorbs fast-view entrance gaps and completes certification, signature
+/// verification, and finalization before `Nullify` fires. Configuration validation enforces
+/// `0 < t_s < t_l < t_a`.
 pub struct Config<P, L, B, D, A, R, Rep, F = Unsigned>
 where
     P: PublicKey,
@@ -158,14 +160,14 @@ where
     /// Leader timeout (`t_l`): time to wait in a view before a missing leader proposal triggers
     /// `Nullify` and an immediate summary.
     ///
-    /// Must satisfy `t_l >= 3 * Delta + C + P + V + t_s` and
+    /// Must satisfy `t_l >= 5 * Delta + 2 * C + P + V + t_s` and
     /// `summary_interval < leader_timeout < certification_timeout`.
     pub leader_timeout: Duration,
 
     /// Advance timeout (`t_a`): time to wait in a view before an unlocked participant sends
     /// `Nullify` and an immediate summary. Never cancelled by a proposal or `Finalize`.
     ///
-    /// Must satisfy `t_a >= 4 * Delta + 3 * C + P + V + t_s` and
+    /// Must satisfy `t_a >= 6 * Delta + 4 * C + P + V + t_s` and
     /// `certification_timeout > leader_timeout`.
     pub certification_timeout: Duration,
 
