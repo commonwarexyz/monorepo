@@ -460,7 +460,7 @@ pub trait Finalizer: sealed::Sealed + Clone + Debug + Send + Sync + 'static {
     type Certificate: Clone + Debug + Eq + Hash + Send + Sync + Codec + 'static;
 
     /// Non-genesis starting floor anchor accepted by this variant.
-    type FloorAnchor<P: PublicKey, D: Digest>: Clone + Debug + PartialEq + Eq;
+    type FloorAnchor<P: PublicKey, D: Digest>: Clone + Debug + Eq;
 
     /// Transferability declared by [`Scheme`].
     const TRANSFER: Transfer;
