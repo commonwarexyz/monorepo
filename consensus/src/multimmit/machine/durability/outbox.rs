@@ -41,7 +41,8 @@ pub(crate) enum DischargeKind {
         /// Published exit view.
         view: View,
     },
-    /// The acknowledged retention floor ends an own-message publication.
+    /// The acknowledged retention floor, or a nullification exit from the view, ends an
+    /// own-message publication.
     ViewRetired {
         /// Published message view.
         view: View,

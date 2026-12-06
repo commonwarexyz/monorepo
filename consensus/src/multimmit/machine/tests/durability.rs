@@ -5,7 +5,7 @@ use super::fixtures::{
     durable_effect, durable_job, leader, leader_artifact, lqc, no_vote, nullify, observe,
     proposal_request, proposal_request_with_parent, queued_effect_id, sign_job, snapshot_reason,
     start_profile, symbolic_da_certificate, symbolic_nullification, transition_reason,
-    unacknowledged_proposal, view_one_vqc, view_vote, vqc,
+    unacknowledged_proposal, view_messages, view_one_vqc, view_vote, vqc,
 };
 use crate::{
     Epochable as _, Viewable as _,
@@ -2075,14 +2075,17 @@ fn sign_timeout(
     drive_journaled(machine, signed.into_capabilities(), journal)
 }
 
-/// Exits `view` through a peer nullification.
-fn exit_view(
+/// Exits `view` through a V-QC from the other validators, which leaves the view's own messages
+/// outstanding until the retention floor passes them. A nullification exit would retire them.
+fn exit_view_by_vqc(
     machine: &mut TestMachine,
     view: View,
     journal: &mut Vec<DomainEvent<Bls<MinPk>, Digest>>,
 ) -> Vec<Capability<Bls<MinPk>, Digest>> {
-    let nullification = symbolic_nullification(machine, view, 0);
-    let verification = observe(machine, Artifact::Nullification(nullification));
+    let proposed = leader(machine, view.get());
+    let messages = view_messages(machine, &proposed, &[0, 2, 3, 4, 5], &[]);
+    let certificate = vqc(machine, proposed, &messages);
+    let verification = observe(machine, Artifact::Vqc(certificate));
     let verified = machine.verify(&verification, true, Until::CursorAdvance);
     let effects = drive_journaled(machine, verified.into_capabilities(), journal);
     assert_eq!(machine.inspect().view(), View::new(view.get() + 1));
@@ -2133,7 +2136,7 @@ fn validator_journal_written_under_a_larger_retention_replays_after_lowering_it(
             }
             timeouts.push((view, job));
         }
-        effects.extend(exit_view(&mut machine, view, &mut journal));
+        effects.extend(exit_view_by_vqc(&mut machine, view, &mut journal));
         if view == View::new(2) {
             let cut = machine
                 .checkpoint_cut()
@@ -2218,7 +2221,7 @@ fn validator_publishing_every_timeout_restores_under_a_smaller_retention() {
         effects = drive_journaled(&mut machine, fired.into_capabilities(), &mut journal);
         let job = timeout_job(&effects, view).expect("a timed out view reserves its timeout pair");
         effects.extend(sign_timeout(&mut machine, &job, view, signer, &mut journal));
-        effects.extend(exit_view(&mut machine, view, &mut journal));
+        effects.extend(exit_view_by_vqc(&mut machine, view, &mut journal));
         if view == View::new(1) {
             let cut = machine
                 .checkpoint_cut()
@@ -2264,7 +2267,7 @@ fn validator_publishing_every_timeout_restores_under_a_smaller_retention() {
     );
 
     // The next exit compacts the window to the lowered retention.
-    exit_view(&mut restored, view, &mut live);
+    exit_view_by_vqc(&mut restored, view, &mut live);
     assert_eq!(
         restored.retired_view(),
         lowered.retention_floor(View::new(14))
