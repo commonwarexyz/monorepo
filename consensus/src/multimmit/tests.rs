@@ -2261,3 +2261,72 @@ fn engine_profile_latency_stays_within_gates() {
         assert!(report.da_vote_p99 <= DA_VOTE_P99_LIMIT, "{report:?}");
     }
 }
+
+/// A minority that alone leads stalls while the majority nullifies every view. The majority's own
+/// messages for nullified views retire with each exit instead of with the retention window, and
+/// after healing the minority catches up through the nullified views and finality resumes.
+#[test_traced]
+fn nullified_views_retire_own_messages_and_heal() {
+    /// Views the majority nullifies while partitioned, within the retention window.
+    const GAP: u64 = 30;
+    /// Most outstanding publications a majority node may hold after the gap. Without retirement
+    /// on nullification, each nullified view leaves its messages queued and the outbox exceeds
+    /// the gap.
+    const MAX_OUTBOX: usize = 10;
+
+    let executor = DeterministicRunner::timed(Duration::from_secs(900));
+    executor.start(|context| async move {
+        let mut cluster = Cluster::<Suite>::new(
+            &context,
+            ClusterOptions {
+                view_retention: ViewDelta::new(64),
+                // Only the minority leads, so the majority sees no proposal while partitioned.
+                leaders: Some(
+                    crate::multimmit::config::LeaderSchedule::from_order(
+                        [4u32, 5, 4, 5, 4, 5].map(Participant::new).to_vec(),
+                        6,
+                    )
+                    .unwrap(),
+                ),
+                ..ClusterOptions::new(83, 6)
+            },
+        )
+        .await;
+        cluster.start_all().await;
+        cluster.produce_every(10);
+        cluster.wait_finalized_all(1, Duration::from_secs(60)).await;
+
+        // The majority forms nullifications (2f + 1 = 3) while the minority cannot exit its view.
+        let majority = [0usize, 1, 2, 3];
+        let minority = [4usize, 5];
+        cluster.partition(&majority, &minority).await;
+        let start = cluster.inspect(0).await.unwrap().view();
+        cluster
+            .wait_view(
+                &majority,
+                View::new(start.get() + GAP),
+                Duration::from_secs(600),
+            )
+            .await;
+        let mut finalized = 0;
+        for node in cluster.all_nodes() {
+            let inspection = cluster.inspect(node).await.unwrap();
+            if majority.contains(&node) {
+                assert!(
+                    inspection.outbox_len() <= MAX_OUTBOX,
+                    "node {node} holds {} publications after {GAP} nullified views",
+                    inspection.outbox_len()
+                );
+            }
+            for progress in inspection.chain_progress() {
+                finalized = finalized.max(progress.finalized().get());
+            }
+        }
+
+        cluster.heal().await;
+        cluster
+            .wait_finalized_all(finalized + 1, Duration::from_secs(300))
+            .await;
+        cluster.observe_finality(&cluster.all_nodes()).await;
+    });
+}

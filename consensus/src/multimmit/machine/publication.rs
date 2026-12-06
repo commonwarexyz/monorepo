@@ -46,6 +46,13 @@ enum Successor {
     Exit(View),
     /// A retention floor raised to this view.
     Floor(View),
+    /// A durable exit from `exited` that raises the retention floor to `floor`. `nullified`
+    /// says whether the exit proof is a nullification.
+    Advance {
+        floor: View,
+        exited: View,
+        nullified: bool,
+    },
 }
 
 impl<H: Hasher, S: Scheme> Machine<H, S> {
@@ -259,7 +266,26 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     /// The durable floor rather than the profile's is used, so replay reaches the same decision
     /// after the view retention changes across a restart.
     fn own_message_discharge(&self, view: View) -> Option<DischargeKind> {
-        (self.durable.state.retired_view <= view).then_some(DischargeKind::ViewRetired { view })
+        (self.durable.state.retired_view <= view && !self.view_nullified(view, Successor::Current))
+            .then_some(DischargeKind::ViewRetired { view })
+    }
+
+    /// Returns whether `view` was exited through a nullification, durably or by `successor`.
+    ///
+    /// Under the fault bound a nullification and an L-QC never form in one view, so the view's
+    /// leader can never be finalized, and the nullification supersedes every share that could
+    /// have formed either certificate. This node forwards the nullification and its resolver
+    /// serves it, so publishing its own messages for the view helps no peer.
+    fn view_nullified(&self, view: View, successor: Successor) -> bool {
+        matches!(successor, Successor::Advance { exited, nullified: true, .. } if exited == view)
+            || matches!(
+                self.durable
+                    .state
+                    .exits
+                    .get(&view)
+                    .map(|proof| proof.as_ref()),
+                Some(Artifact::Nullification(_))
+            )
     }
 
     /// Returns the discharges of `publication`'s outstanding items, in item order, or `None`
@@ -307,10 +333,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             }
             DischargeKind::ViewRetired { view } => {
                 let floor = match successor {
-                    Successor::Floor(floor) => floor,
+                    Successor::Floor(floor) | Successor::Advance { floor, .. } => floor,
                     _ => self.durable.state.retired_view,
                 };
-                floor > view
+                floor > view || self.view_nullified(view, successor)
             }
         }
     }
@@ -344,6 +370,21 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
 
     pub(super) fn obligations_retired_by_floor(&self, floor: View) -> Vec<EffectId> {
         self.obligations_satisfied(Successor::Floor(floor))
+    }
+
+    /// Returns the publications retired by exiting `exited` through `proof` and raising the
+    /// retention floor to `floor`.
+    pub(super) fn obligations_retired_by_advance(
+        &self,
+        floor: View,
+        exited: View,
+        proof: &Artifact<S, H::Digest>,
+    ) -> Vec<EffectId> {
+        self.obligations_satisfied(Successor::Advance {
+            floor,
+            exited,
+            nullified: matches!(proof, Artifact::Nullification(_)),
+        })
     }
 
     /// Queues `publication` with its outstanding discharges when they fit their family bounds.
