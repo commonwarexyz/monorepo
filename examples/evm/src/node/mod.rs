@@ -748,7 +748,7 @@ where
                 value_write_buffer: io_buf,
                 block_codec_config: (),
                 max_repair: NZUsize!(32),
-                max_pending_acks: NZUsize!(6),
+                max_pending_acks: NZUsize!(16),
                 strategy: params.strategy.clone(),
             },
         )
@@ -899,17 +899,21 @@ where
             application: marshaled_app,
             strategy: params.strategy,
             simplex: orchestrator::SimplexConfig {
-                elector: stable_leader_elector::<Sha256>(
-                    params.term_length,
-                    DEFAULT_STALL_TIMEOUT,
-                    if params.term_length.get() >= 16 {
-                        ViewDelta::new(8)
-                    } else if params.term_length.get() >= 8 {
-                        ViewDelta::new(4)
-                    } else {
-                        DEFAULT_OPTIMISTIC_VIEWS
-                    },
-                ),
+                elector: if params.term_length == TermLength::ONE {
+                    commonware_consensus::simplex::elector::RoundRobin::<Sha256>::default()
+                } else {
+                    stable_leader_elector::<Sha256>(
+                        params.term_length,
+                        DEFAULT_STALL_TIMEOUT,
+                        if params.term_length.get() >= 16 {
+                            ViewDelta::new(8)
+                        } else if params.term_length.get() >= 8 {
+                            ViewDelta::new(4)
+                        } else {
+                            DEFAULT_OPTIMISTIC_VIEWS
+                        },
+                    )
+                },
                 mailbox_size: NZUsize!(128),
                 replay_buffer: io_buf,
                 write_buffer: io_buf,
@@ -1434,8 +1438,7 @@ fn run_p2p_node(
         .ok_or_else(|| anyhow::anyhow!("blocks_per_epoch must be non-zero"))?;
     let term_length = TermLength::new(
         std::num::NonZeroU32::new(cfg.leader_term_views)
-            .filter(|v| v.get() >= 2)
-            .ok_or_else(|| anyhow::anyhow!("leader_term_views must be at least 2"))?,
+            .ok_or_else(|| anyhow::anyhow!("leader_term_views must be at least 1"))?,
     );
     let rayon_threads = NonZeroUsize::new(cfg.rayon_threads.max(1)).expect("non-zero");
     std::fs::create_dir_all(&cfg.storage_dir)?;

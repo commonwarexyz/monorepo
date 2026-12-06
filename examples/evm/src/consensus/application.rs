@@ -30,7 +30,7 @@ use alloy_primitives::{Address, B256, Bytes};
 use commonware_codec::EncodeSize as _;
 use commonware_coding::Scheme as CodingScheme;
 use commonware_consensus::{
-    Heightable as _,
+    Handoff, Heightable as _,
     marshal::ancestry::Ancestry,
     simplex::types::Context,
     types::{Epoch, Height, TermLength, coding::Commitment},
@@ -570,6 +570,18 @@ where
 
     async fn genesis(&mut self) -> Self::Block {
         self.genesis_block.clone()
+    }
+
+    async fn prepare(
+        &mut self,
+        context: (E, Self::Context),
+        ancestry: impl Ancestry<Self::Block>,
+        batches: <Self::Databases as DatabaseSet<E>>::Unmerkleized,
+        input: Input<Self::Input, Self::Provider>,
+    ) -> Handoff<Proposed<Self, E>> {
+        Box::pin(self.propose(context, ancestry, batches, input))
+            .await
+            .map_or(Handoff::Wait, Handoff::Stage)
     }
 
     async fn propose(

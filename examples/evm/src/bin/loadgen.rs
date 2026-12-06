@@ -51,6 +51,10 @@ struct Args {
     /// Active stable leader mempool base URL (e.g. http://3.145.157.45:8080).
     #[arg(long, default_value = "http://127.0.0.1:8080")]
     leader_url: String,
+    /// Optional comma-separated validator mempool base URLs for rotating-leader mode
+    /// (workers shard disjoint senders across these URLs).
+    #[arg(long, value_delimiter = ',')]
+    leader_urls: Vec<String>,
     /// Standalone JSON-RPC URL (e.g. http://127.0.0.1:8545).
     #[arg(long, default_value = "http://127.0.0.1:8545")]
     rpc_url: String,
@@ -603,6 +607,7 @@ async fn submit_batch_until_accepted(
     payload: bytes::Bytes,
     stop_at: Option<Instant>,
 ) -> Result<(usize, usize, Option<String>), String> {
+    let mut backoff_ms: u64 = 25;
     loop {
         if let Some(deadline) = stop_at
             && Instant::now() >= deadline
@@ -618,7 +623,9 @@ async fn submit_batch_until_accepted(
             .map_err(|e| format!("http error: {e}"))?;
         let status = resp.status();
         if status.as_u16() == 429 {
-            tokio::time::sleep(Duration::from_millis(8)).await;
+            let jitter = (payload.len() as u64 + backoff_ms) % 17;
+            tokio::time::sleep(Duration::from_millis(backoff_ms + jitter)).await;
+            backoff_ms = (backoff_ms * 2).min(200);
             continue;
         }
         if !status.is_success() {
@@ -675,7 +682,7 @@ async fn run_presigned_phase(
     dir: &Path,
     duration_secs: u64,
     client: reqwest::Client,
-    txs_url: String,
+    txs_urls: Vec<String>,
 ) -> anyhow::Result<Value> {
     let worker_queues = load_presigned_phase(dir, phase_name)?;
     let t0_unix = unix_now();
@@ -687,9 +694,9 @@ async fn run_presigned_phase(
     let sample_tx_hash = Arc::new(commonware_utils::sync::Mutex::new(String::new()));
 
     let mut handles = Vec::with_capacity(worker_queues.len());
-    for queue in worker_queues {
+    for (w_idx, queue) in worker_queues.into_iter().enumerate() {
         let client = client.clone();
-        let txs_url = txs_url.clone();
+        let txs_url = txs_urls[w_idx % txs_urls.len()].clone();
         let accepted = Arc::clone(&accepted);
         let failed = Arc::clone(&failed);
         let batches_ok = Arc::clone(&batches_ok);
@@ -726,6 +733,12 @@ async fn run_presigned_phase(
 
     for h in handles {
         let _ = h.await;
+    }
+    if txs_urls.len() > 1 {
+        let now = Instant::now();
+        if now < stop_at {
+            tokio::time::sleep(stop_at - now).await;
+        }
     }
     let elapsed = t0.elapsed().as_secs_f64();
     let t1_unix = unix_now();
@@ -773,7 +786,15 @@ async fn async_main() -> anyhow::Result<()> {
         .tcp_nodelay(true)
         .timeout(Duration::from_secs(20))
         .build()?;
-    let txs_url = format!("{}/txs", args.leader_url.trim_end_matches('/'));
+    let txs_urls: Vec<String> = if args.leader_urls.is_empty() {
+        vec![format!("{}/txs", args.leader_url.trim_end_matches('/'))]
+    } else {
+        args.leader_urls
+            .iter()
+            .map(|u| format!("{}/txs", u.trim_end_matches('/')))
+            .collect()
+    };
+    let txs_url = txs_urls[0].clone();
 
     let mut admin_nonce = parse_hex_u64(
         &rpc_call(
@@ -840,7 +861,7 @@ async fn async_main() -> anyhow::Result<()> {
         );
         (addr, String::new())
     } else {
-        let num_distributors = 64usize;
+        let num_distributors = 128usize;
         let dist_seeds: Vec<u64> = (0..num_distributors)
             .map(|i| args.sender_seed_offset + 900_000 + i as u64)
             .collect();
@@ -876,7 +897,7 @@ async fn async_main() -> anyhow::Result<()> {
         admin_nonce += 1;
 
         let eth_unit = U256::from(10u64).pow(U256::from(18u64));
-        let dist_fund = U256::from(10_000u64) * eth_unit;
+        let dist_fund = U256::from(4_000u64) * eth_unit;
         for (_, daddr) in &distributors {
             let tx = UnsignedTx {
                 chain_id: args.chain_id,
@@ -898,11 +919,29 @@ async fn async_main() -> anyhow::Result<()> {
             .map_err(|e| anyhow::anyhow!("stage1 setup batch: {e}"))?;
         let kind = if args.clob { "CLOB" } else { "JIT" };
         eprintln!(
-            "[setup] deployed {kind} contract {contract_addr:#x} + funded {num_distributors} distributors (accepted={acc}, rejected={rej}); waiting 1s..."
+            "[setup] deployed {kind} contract {contract_addr:#x} + funded {num_distributors} distributors (accepted={acc}, rejected={rej}, endpoints={}); waiting for finality...",
+            txs_urls.len()
         );
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        let s1_deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            if let Ok(v) = rpc_call(
+                &client,
+                &args.rpc_url,
+                "eth_getTransactionCount",
+                json!([format!("{admin_addr:#x}"), "latest"]),
+            )
+            .await
+                && parse_hex_u64(&v) >= admin_nonce
+            {
+                break;
+            }
+            if Instant::now() >= s1_deadline {
+                anyhow::bail!("timed out waiting for stage1 setup finality");
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
 
-        // Stage 2: 64 distributors sign & submit funding txs for all senders concurrently.
+        // Stage 2: distributors sign & submit funding txs for all senders concurrently.
         let fund_t0 = Instant::now();
         let sender_fund = U256::from(2u64) * eth_unit;
         let per_dist = fund_addresses.len().div_ceil(num_distributors);
@@ -915,7 +954,7 @@ async fn async_main() -> anyhow::Result<()> {
             }
             let targets: Vec<Address> = fund_addresses[start..end].to_vec();
             let client = client.clone();
-            let txs_url = txs_url.clone();
+            let txs_url = txs_urls[d_idx % txs_urls.len()].clone();
             let chain_id = args.chain_id;
             fund_handles.push(tokio::spawn(async move {
                 let mut nonce = 0u64;
@@ -951,10 +990,43 @@ async fn async_main() -> anyhow::Result<()> {
             funded += h.await??;
         }
         eprintln!(
-            "[setup] tree-funded {funded} senders via {num_distributors} distributors in {:.2}s; waiting 3s for finality...",
+            "[setup] tree-funded {funded} senders via {num_distributors} distributors in {:.2}s; waiting for finality...",
             fund_t0.elapsed().as_secs_f64()
         );
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        let check_indices: Vec<usize> = if fund_addresses.is_empty() {
+            Vec::new()
+        } else {
+            let n = fund_addresses.len();
+            vec![0, n / 4, n / 2, (3 * n) / 4, n - 1]
+        };
+        let s2_deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            let mut all_funded = true;
+            for &idx in &check_indices {
+                let addr = fund_addresses[idx];
+                let ok = rpc_call(
+                    &client,
+                    &args.rpc_url,
+                    "eth_getBalance",
+                    json!([format!("{addr:#x}"), "latest"]),
+                )
+                .await
+                .map(|v| v.as_str().unwrap_or("0x0") != "0x0")
+                .unwrap_or(false);
+                if !ok {
+                    all_funded = false;
+                    break;
+                }
+            }
+            if all_funded {
+                break;
+            }
+            if Instant::now() >= s2_deadline {
+                anyhow::bail!("timed out waiting for stage2 sender funding finality");
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
         (contract_addr, deploy_hash)
     };
 
@@ -974,15 +1046,20 @@ async fn async_main() -> anyhow::Result<()> {
                 dir,
                 args.phase_secs,
                 client.clone(),
-                txs_url.clone(),
+                txs_urls.clone(),
             )
             .await?;
             report.insert("phase1_clob_parallel_markets".into(), c1.clone());
             tokio::time::sleep(Duration::from_secs(5)).await;
 
-            let c2 =
-                run_presigned_phase("clob_hot_markets", dir, 20, client.clone(), txs_url.clone())
-                    .await?;
+            let c2 = run_presigned_phase(
+                "clob_hot_markets",
+                dir,
+                20,
+                client.clone(),
+                txs_urls.clone(),
+            )
+            .await?;
             report.insert("phase2_clob_hot_markets".into(), c2.clone());
             tokio::time::sleep(Duration::from_secs(5)).await;
             c1["sample_tx_hash"].as_str().unwrap_or("").to_string()
@@ -992,7 +1069,7 @@ async fn async_main() -> anyhow::Result<()> {
                 dir,
                 args.phase_secs,
                 client.clone(),
-                txs_url.clone(),
+                txs_urls.clone(),
             )
             .await?;
             report.insert("phase1_disjoint_transfers".into(), p1.clone());
@@ -1003,7 +1080,7 @@ async fn async_main() -> anyhow::Result<()> {
                 dir,
                 args.phase_secs,
                 client.clone(),
-                txs_url.clone(),
+                txs_urls.clone(),
             )
             .await?;
             report.insert("phase2_jit_disjoint_contract".into(), p2.clone());
@@ -1014,7 +1091,7 @@ async fn async_main() -> anyhow::Result<()> {
                 dir,
                 20,
                 client.clone(),
-                txs_url.clone(),
+                txs_urls.clone(),
             )
             .await?;
             report.insert("phase3_jit_contended_contract".into(), p3.clone());

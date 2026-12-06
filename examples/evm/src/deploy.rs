@@ -696,7 +696,7 @@ pub fn generate_remote_bundle(
         storage_class: remote.storage_class.clone(),
         storage_iops: None,
         storage_throughput: None,
-        bandwidth_weighting: BandwidthWeighting::Default,
+        bandwidth_weighting: BandwidthWeighting::Vpc1,
         binary: remote.binary_path.clone(),
         config: format!("./{cfg_filename}"),
         profiling: remote.profiling,
