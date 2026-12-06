@@ -175,10 +175,10 @@
 //!   locked ahead counts it from then on. A pin too small for a share at each place makes
 //!   nothing usable early, and a share that the system refuses is made usable in steps, like
 //!   the rest. With [`Config::prefault_pin`] the shares are also backed with pages then, with
-//!   the metadata that describes them, on macOS too, scoped to the NUMA nodes in the process's
-//!   CPU affinity on Linux. Populated shares are counted in [`Stats::resident`] from creation
-//!   and can be reclaimed if the region grows above its pin elsewhere. [`Stats::pinned`] and
-//!   [`Stats::resident`] tell the pin and the count.
+//!   the metadata that describes them, on macOS too, scoped on Linux to the NUMA nodes in the
+//!   CPU affinity of the thread that creates the region. Populated shares are counted in
+//!   [`Stats::resident`] from creation and can be reclaimed if the region grows above its pin
+//!   elsewhere. [`Stats::pinned`] and [`Stats::resident`] tell the pin and the count.
 //! - A region backed up front with `Commit::Populate` or `Commit::Lock` keeps every page and
 //!   gives nothing back. So does any region once the kernel refuses to take pages back, as it does
 //!   for memory the program has locked, for example with `mlockall`.

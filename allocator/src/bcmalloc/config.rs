@@ -12,7 +12,8 @@ pub enum Commit {
     /// backed before the region is returned and stays backed: idle memory is never given back,
     /// so an allocation never waits for a page fault. The bin slots of a heap, about 281 KiB,
     /// are backed when a thread first claims the heap, so that heaps nobody uses cost nothing.
-    /// The whole capacity is in the process's memory from the start.
+    /// The whole capacity is in the process's memory from the start, and creating the region
+    /// fails if the system does not back it.
     Populate,
     /// As `Populate`, and the pages are also pinned in RAM so they are never swapped out, along
     /// with the allocator's metadata. This needs a high enough `RLIMIT_MEMLOCK`, and creating the
@@ -141,9 +142,9 @@ impl Config {
     /// so that neither a first allocation from them nor its bookkeeping waits for a page fault.
     ///
     /// Applies under [`Commit::Lazy`] when a pin is set. On multi-node Linux systems, shares are
-    /// split only across NUMA nodes permitted by the process's CPU affinity. Where the region is
-    /// usable from the start, as on macOS, the same shares are backed. A share that the system
-    /// refuses to commit or populate is skipped.
+    /// split only across NUMA nodes permitted by the CPU affinity of the thread that creates the
+    /// region. Where the region is usable from the start, as on macOS, the same shares are backed.
+    /// A share that the system refuses to commit or populate is skipped.
     ///
     /// Populated shares count toward [`Stats::resident`](crate::bcmalloc::Stats::resident) and
     /// the pin floor from creation, so unused shares stay warm while the region is at or below
