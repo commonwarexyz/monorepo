@@ -913,7 +913,8 @@ pub enum Record<D: Digest> {
     Notarized {
         /// Candidate that reached notarized quorum.
         candidate: Candidate<D>,
-        /// Bitmap of distinct senders counted for this quorum.
+        /// Bitmap of distinct `N(c)` senders counted for this quorum (including `Finalized`
+        /// statement supporters).
         signers: Certificate,
     },
     /// Local receipt that a view reached a nullified quorum (`|Nullified(v)| >= Q`).
@@ -923,11 +924,12 @@ pub enum Record<D: Digest> {
         /// Bitmap of distinct senders counted for this quorum.
         signers: Certificate,
     },
-    /// Local receipt that a candidate reached finality (`|Finalize(c)| >= Q` or `|F(c)| >= W`).
+    /// Local receipt that a candidate reached finality (`|FV(c)| >= Q` or `|F(c)| >= W`).
     Finalized {
         /// Candidate that reached finality.
         candidate: Candidate<D>,
-        /// Bitmap of distinct senders counted (quorum of Finalize or weak quorum of Finalized).
+        /// Bitmap of distinct `FV(c)` senders (`Finalize` voters and `Finalized` staters)
+        /// that decided the candidate.
         signers: Certificate,
     },
     /// Application certification verdict for `(round, payload)`.

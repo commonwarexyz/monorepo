@@ -43,8 +43,8 @@
 //! Bot(v,1)             (removed)          Replaced by direct Nullify on timeout
 //! Bot(v,2)             Nullify(v)         Grade 2 bottom vote (own timeout only)
 //! Bot(v,3)             Nullified(v)       Grade 3 bottom (|Nullified| >= Q => nullified)
-//! Final(v,x)           Finalize(c)        Lock and finality vote (Q => finalized)
-//! (none)               Finalized(c)       Statement "I know c is final" (W => finalized)
+//! Final(v,x)           Finalize(c)        Lock and finality vote (|FV| >= Q => finalized)
+//! (none)               Finalized(c)       Statement "I know c is final" (in N and FV, W => finalized)
 //! ```
 //!
 //! # Local Predicates and Bounds
@@ -67,12 +67,13 @@
 //! ```text
 //! Q1(c)        := |Notarize(c)| >= Q
 //! Q2(c)        := |Notarize(c) U Echo(c)| >= Q
-//! N(c)         := Notarized(c) U Finalize(c)
+//! F(c)         := senders stating Finalized(d) where d = c or c is reachable from d via
+//!                 parent_id links across held candidate tuples above the floor
+//! N(c)         := Notarized(c) U Finalize(c) U F(c)
+//! FV(c)        := Finalize(c) U F(c)
 //! notarized(c) := |N(c)| >= Q
 //! nullified(v) := |Nullified(v)| >= Q
-//! F(c)         := senders stating Finalized(d) where d = c or c is reachable from d via
-//!                 parent_id links across held candidate tuples
-//! finalized(c) := |Finalize(c)| >= Q  OR  (|F(c)| >= W and c's tuple is held)
+//! finalized(c) := |FV(c)| >= Q  OR  (|F(c)| >= W and c's tuple is held)
 //! certified(c) := application answered certify(round, payload) = true
 //! exit(v)      := nullified(v) OR exists c: (notarized(c) AND certified(c)) OR finalized(c)
 //! ```
@@ -124,7 +125,7 @@
 //!   `certified(c)`, if own `Notarize` is unset or `c`, unlocked, neither `Nullify` nor
 //!   `Nullified` was sent, and own `Echo` and `Notarized` contain no candidate other than `c`,
 //!   set lock and send `Finalize(c)`.
-//! - **R8 DECIDE [any view]**: Upon `finalized(c)` (by `Q` votes or `W` statements) above
+//! - **R8 DECIDE [any view]**: Upon `finalized(c)` (by `|FV(c)| >= Q` or `|F(c)| >= W`) above
 //!   `highest_finalized.view()`, journal `Finalized(c)`, report it, update `highest_finalized`,
 //!   and prune views strictly below `c.view()`. At the floor view itself, `Notarized` and
 //!   `Finalize` votes for the floor candidate are still counted for R4 (casting own `Notarized` on
@@ -176,9 +177,10 @@
 //! - **`Echo` counts only `Notarize` in `cv`**: Bounds honest nodes to at most 3 `Echo` and 8
 //!   `Notarized` candidates per view independent of `n`, preserved across restarts by journaling
 //!   triggering `Notarize` senders with each own `Echo`.
-//! - **Transitive `Finalized(c)` statements**: `W = f + 1` statements reaching `c` through held
-//!   `parent_id` chains include at least one honest node whose highest finalized candidate is `c`
-//!   or a descendant, letting lagging or withheld nodes adopt finality safely.
+//! - **Transitive `Finalized(c)` statements count as votes**: Every sender in `F(c)` for a held
+//!   candidate above the floor counts in both `N(c)` and `FV(c)` without occupying per-sender
+//!   `Finalize` vote slots or raising faults. Either `|F(c)| >= W` or `|FV(c)| >= Q` decides `c`,
+//!   letting lagging or withheld nodes reach `notarized(c)` and adopt common finality safely.
 //!
 //! # Differences from Signed Simplex
 //!
@@ -203,15 +205,17 @@
 //!
 //! # Epoch Boundaries
 //!
-//! A lagging node learns that an epoch's last block is final only from the periodic summaries of
-//! at least `W = f + 1` peers whose engines for that epoch still run and who themselves hold that
-//! block as final. An orchestrator must keep a finished epoch's engine running (and re-proposing
-//! the boundary payload without pruning it) for as long as peers may still need to cross that
-//! boundary, so at least `W` honest nodes reach finality at or above it and keep advertising it in
-//! periodic summaries.
+//! A lagging node learns that an epoch's last block is final from the periodic summaries of at
+//! least `W = f + 1` peers whose engines for that epoch still run and hold that block as final,
+//! or from fewer than `W` such statements combined with `Finalize` votes totaling at least `Q`.
+//! An orchestrator must keep a finished epoch's engine running (and re-proposing the boundary
+//! payload without pruning it) for as long as peers may still need to cross that boundary, so at
+//! least `W` honest nodes reach finality at or above it and keep advertising it in periodic
+//! summaries.
 //!
 //! What is not covered: fewer than `W` honest finalizers cannot convince lagging peers through
-//! `Finalized` statements alone if the remaining peers can no longer finalize a re-proposal. A
+//! `Finalized` statements alone when fewer than `Q` distinct `Finalize` votes and `Finalized`
+//! statements are available and the remaining peers cannot finalize a re-proposal. A
 //! node further behind than the oldest still-running epoch needs a trusted floor installed out of
 //! band. Followers outside the participant set and learning finality by height from peers are not
 //! supported.
