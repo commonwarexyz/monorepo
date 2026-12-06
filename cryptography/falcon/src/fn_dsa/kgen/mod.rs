@@ -50,7 +50,7 @@ mod poly;
 mod vect;
 mod zint31;
 
-use crate::falcon::fn_dsa::{
+use crate::fn_dsa::{
     PRNG, codec, hashed_vrfykey_from_vrfykey, mq, shake, sign_key_size, vrfy_key_size,
 };
 use zeroize::{Zeroize, ZeroizeOnDrop};

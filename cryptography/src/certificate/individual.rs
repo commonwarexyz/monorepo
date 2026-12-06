@@ -623,13 +623,22 @@ macro_rules! impl_certificate_individual {
 
 /// Generates the tests every individual certificate scheme shares, in the invoking test module.
 ///
-/// `$impl_certificate` names the scheme's exported macro and `$private_key` the signing key type
-/// the tests use. The optional `$variant` is the extra type parameter of the scheme's
-/// `Certificate` and `Scheme`. The invoking module must be a child of the scheme's module.
-#[cfg(test)]
+/// `$impl_certificate` names the scheme's macro, which the invoking crate exports, and
+/// `$private_key` the signing key type the tests use. The optional `$variant` is the extra type
+/// parameter of the scheme's `Certificate` and `Scheme`. The invoking module must be a child of
+/// the scheme's module.
+///
+/// A scheme in another crate reaches the tests through this crate's `mocks` feature.
+#[cfg(any(test, feature = "mocks"))]
+#[doc(hidden)]
+#[macro_export]
+#[allow(
+    clippy::crate_in_macro_def,
+    reason = "The invoking crate exports the scheme's macro."
+)]
 macro_rules! certificate_tests {
     ($impl_certificate:ident, $private_key:ty $(, $variant:ty)?) => {
-        use crate::{
+        use $crate::{
             Signer as _,
             certificate::{
                 AssemblyError, Attestation, Membership, Scheme as _, Signers, Subject,
@@ -659,7 +668,7 @@ macro_rules! certificate_tests {
         const MESSAGE: &[u8] = b"test message";
 
         type PrivateKey = $private_key;
-        type PublicKey = <PrivateKey as crate::Signer>::PublicKey;
+        type PublicKey = <PrivateKey as $crate::Signer>::PublicKey;
         type Certificate = super::Certificate$(<$variant>)?;
         type TestScheme = Scheme<PublicKey $(, $variant)?>;
 
@@ -1626,5 +1635,6 @@ macro_rules! certificate_tests {
     };
 }
 
-#[cfg(test)]
-pub(crate) use certificate_tests;
+#[cfg(any(test, feature = "mocks"))]
+#[doc(hidden)]
+pub use certificate_tests;

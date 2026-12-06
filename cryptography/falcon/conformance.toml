@@ -1,0 +1,39 @@
+["commonware_cryptography_falcon::certificate::tests::conformance::CodecConformance<Certificate<Falcon1024>>"]
+n_cases = 1024
+hash = "16a61d4c9f288dc3d660ea44ac10ed0d905640ba9fa201e442a74d65137e9b1f"
+
+["commonware_cryptography_falcon::certificate::tests::conformance::CodecConformance<Certificate<Falcon512>>"]
+n_cases = 1024
+hash = "3a82d25f9af842b3a31681f05b43bb6abeb4c24c3df070a121f0a6ef59cd232e"
+
+["commonware_cryptography_falcon::scheme::tests::conformance::CodecConformance<PrivateKey<Falcon1024>>"]
+n_cases = 1024
+hash = "e7b94402b6621a7345af31d64a348f1686ded896cd4eb999376d162a748f2d6f"
+
+["commonware_cryptography_falcon::scheme::tests::conformance::CodecConformance<PrivateKey<Falcon512>>"]
+n_cases = 1024
+hash = "e7b94402b6621a7345af31d64a348f1686ded896cd4eb999376d162a748f2d6f"
+
+["commonware_cryptography_falcon::scheme::tests::conformance::CodecConformance<PublicKey<Falcon1024>>"]
+n_cases = 1024
+hash = "0c9e8bf5818ac13bd4e1d119b56c4ef85d1a298b95296ae24fcd0933b9b66461"
+
+["commonware_cryptography_falcon::scheme::tests::conformance::CodecConformance<PublicKey<Falcon512>>"]
+n_cases = 1024
+hash = "68d37533c4c9b969e7ec599dc601a62ecc7a9f664411f85136fdca453ed2a057"
+
+["commonware_cryptography_falcon::scheme::tests::conformance::CodecConformance<Signature<Falcon1024>>"]
+n_cases = 1024
+hash = "15a13b3c0e463593afb0289fc65ea95d243ca6a59e06c8e1ed797e752c1bc417"
+
+["commonware_cryptography_falcon::scheme::tests::conformance::CodecConformance<Signature<Falcon512>>"]
+n_cases = 1024
+hash = "3468f21f2dfc5a1731432dfb3330770c9523cef593f6dea5b1f3b2528cea5fd7"
+
+["commonware_cryptography_falcon::scheme::tests::conformance::Sign<Falcon1024>"]
+n_cases = 4096
+hash = "f39add16cdea50fbeeabfd0cc6416fa35cbc2bd0e725acbc50d69b6fa5c2b5f3"
+
+["commonware_cryptography_falcon::scheme::tests::conformance::Sign<Falcon512>"]
+n_cases = 4096
+hash = "ef446f0fe91c6cedd4db43a16337acc0db4178c30b64bc04011fbdd26101c7f2"

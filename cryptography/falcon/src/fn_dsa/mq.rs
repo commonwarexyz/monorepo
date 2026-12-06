@@ -70,7 +70,7 @@ pub const SQBETA: [u32; 11] = [
     101498, 208714, 428865, 892039, 1852696, 3842630, 7959734, 16468416, 34034726, 70265242,
 ];
 
-use crate::falcon::fn_dsa::codec::B_INF;
+use crate::fn_dsa::codec::B_INF;
 
 const Q: u32 = 12289;
 
@@ -524,7 +524,7 @@ mod tests {
         let (t5, _) = tx.split_at_mut(n);
 
         // Generate random polynomials in t1 and t2.
-        let mut sh = crate::falcon::fn_dsa::shake::SHAKE256::new();
+        let mut sh = crate::fn_dsa::shake::SHAKE256::new();
         for i in 0..n {
             sh.reset();
             sh.inject(&seed.to_le_bytes());
