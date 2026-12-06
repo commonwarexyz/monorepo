@@ -57,6 +57,11 @@ impl<E: CryptoRng + Spawner + Metrics, H: Hasher, S: Sender, R: Receiver> Applic
         while let Some(message) = self.mailbox.recv().await {
             match message {
                 Message::Propose { round, response } => {
+                    // Consensus dropped the receiver, so nothing uses this proposal.
+                    if response.is_closed() {
+                        continue;
+                    }
+
                     // Either propose a random message (prefix=0) or include a consensus certificate (prefix=1)
                     let block = match self.context.random_bool(0.5) {
                         true => {
@@ -136,6 +141,11 @@ impl<E: CryptoRng + Spawner + Metrics, H: Hasher, S: Sender, R: Receiver> Applic
                     let _ = response.send(digest);
                 }
                 Message::Verify { payload, response } => {
+                    // Consensus dropped the receiver, so nothing uses this verdict.
+                    if response.is_closed() {
+                        continue;
+                    }
+
                     // Fetch payload from indexer
                     let msg = Inbound::GetBlock(inbound::GetBlock {
                         network: self.this_network,

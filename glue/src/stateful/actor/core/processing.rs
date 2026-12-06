@@ -517,7 +517,7 @@ mod tests {
     use commonware_actor::mailbox as actor_mailbox;
     use commonware_consensus::{
         Application as _, Automaton as _, Block as _, CertifiableAutomaton as _,
-        CertifiableBlock as _, Handoff, Heightable as _, Reporter as _, Reporters,
+        CertifiableBlock as _, Handoff, Heightable as _, History, Reporter as _, Reporters,
         marshal::{
             Update,
             ancestry::{self, Ancestry, BoxedAncestry},
@@ -1583,8 +1583,8 @@ mod tests {
 
     /// Sends the verification of `block` and a handoff build on it, the verification first if
     /// `verify_first`. The second request is sent once `started` reports that the first has
-    /// reached the application, and both are returned once the second has fetched its blocks from
-    /// marshal and joined the first's execution.
+    /// reached the application, and both are returned once the second has joined the first's
+    /// execution.
     async fn send_handoff_requests(
         context: &deterministic::Context,
         mailbox: &Mailbox<deterministic::Context, ReplayGatedApp>,
@@ -1625,8 +1625,7 @@ mod tests {
             assert!(poll!(&mut verify).is_pending());
         }
 
-        // The second request joins the first's execution once marshal has answered its ancestry
-        // request.
+        // The second request joins the first's execution within the actor turns this wait covers.
         await_marshal_replies(mailbox, marshal).await;
         (verify, prepare)
     }
@@ -2813,7 +2812,8 @@ mod tests {
             );
             let genesis = TestBlock::new(0, 0);
             let winner = TestBlock::child(&genesis, 1);
-            let proposal = deferred.prepare(winner.context()).await;
+            let proposal =
+                deferred.prepare(winner.context(), History::anchored([genesis.digest()]));
             proposal_started.await.expect("proposal should start");
 
             // The finalization queues behind the held build. A later verification starts
@@ -3006,9 +3006,10 @@ mod tests {
 
             // The handoff build on the uncertified parent processes the parent and is then held,
             // and a finalization report queues behind it ahead of the parent's verification.
-            let mut handoff = deferred
-                .prepare(TestBlock::child(&parent, 3).context())
-                .await;
+            let mut handoff = deferred.prepare(
+                TestBlock::child(&parent, 3).context(),
+                History::anchored([genesis.digest(), outgoing.digest(), parent.digest()]),
+            );
             parent_started
                 .await
                 .expect("handoff build must process its parent");
@@ -3020,11 +3021,11 @@ mod tests {
             let _ = mailbox.report(Update::Block(digested(outgoing.clone()), acknowledgement));
 
             // The parent verifies and certifies from its processed state while the build is held.
-            let optimistic = deferred.verify(parent.context(), parent.digest()).await;
+            let parent_history = History::anchored([genesis.digest(), outgoing.digest()]);
+            let optimistic =
+                deferred.verify(parent.context(), parent.digest(), parent_history.clone());
             assert_eq!(optimistic.await, Ok(true));
-            let certify = deferred
-                .certify(parent.context().round, parent.digest())
-                .await;
+            let certify = deferred.certify(parent.context().round, parent.digest(), parent_history);
             assert_eq!(certify.await, Ok(true));
             assert!(poll!(&mut handoff).is_pending());
             assert!(poll!(&mut waiter).is_pending());
