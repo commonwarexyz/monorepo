@@ -21,6 +21,7 @@ pub mod aes;
 #[cfg(feature = "std")]
 pub mod certificate;
 pub mod distributed;
+pub mod dkg;
 pub mod field;
 pub mod params;
 pub mod simd_ops;
