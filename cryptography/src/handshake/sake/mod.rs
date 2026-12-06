@@ -45,8 +45,9 @@
 //! |---------|-----------------------|-----------------------|
 //! | V0 | `t_D, L, X` | `t_D, L, X, D, t_L, Y` |
 //! | V1 | `t_D, L, D, X` | `t_D, L, D, X, t_L, Y` |
-//! | V2 | `N_D, N_L, t_D, L, D, X` | `N_D, N_L, t_D, L, D, X, t_L, Y` |
+//! | V2 | `s, N_D, N_L, t_D, L, D, X` | `s, N_D, N_L, t_D, L, D, X, t_L, Y` |
 //!
+//! `s` is the scheme byte of [Version::V2].
 //! `N_D` and `N_L` are the names the dialer and the listener go by ([Names]). Names are
 //! committed dialer first and identities listener first. Every version then appends the KEM
 //! shared secret before the confirmations.
@@ -70,8 +71,8 @@
 //! - [Version::V1] uses `_COMMONWARE_CRYPTOGRAPHY_SAKE` and
 //!   [transcript::Version::V1](crate::transcript::Version::V1). Both identities precede every
 //!   signature, binding each signer to its declared identity.
-//! - [Version::V2] uses the namespace and framing of V1, commits mode `2`, and commits both
-//!   names right after it. V0 and V1 authenticate keys alone. That binds a connection to a name
+//! - [Version::V2] uses the namespace and framing of V1, commits mode `2`, then its scheme byte
+//!   and both names. V0 and V1 authenticate keys alone. That binds a connection to a name
 //!   only if each peer is named by the key it uses. If a name is a label that the caller maps to
 //!   a key, and two names map to one key, a third party can relay a V0 or V1 handshake so that an
 //!   honest peer files the connection under the wrong name. Under V2 the dialer signs its view

@@ -16,4 +16,4 @@ hash = "46ada4282fe948c6eab39e36f9b7c757473bb2486141e66748301535cc0cacd4"
 
 ["commonware_stream::sake::conformance::SakeV2CupsV1"]
 n_cases = 256
-hash = "c874564d23fd84d9f2366157946ff92b00a17e270c31c8083a2d042f5435444e"
+hash = "d0d96dc0a0f8a19dbc026eacecaef1a34155aa72003f519456966607534d6251"

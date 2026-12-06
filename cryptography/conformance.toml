@@ -216,7 +216,7 @@ hash = "5050ef7d884501c20b8a3d871a5f929b57ae0e35db922debb178b476d38255c4"
 
 ["commonware_cryptography::handshake::sake::conformance::SakeV2"]
 n_cases = 4096
-hash = "4f292b99bc6ce85bbf9b9b849551e6b3fb46601d005d349197207be8ee8f0f91"
+hash = "d498c0bf4d98578026ec4274692652ea3145ee245e03939549ef8c093fda9997"
 
 ["commonware_cryptography::handshake::sake::exchange::conformance::CodecConformance<EphemeralPublicKey>"]
 n_cases = 65536
