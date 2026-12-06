@@ -81,20 +81,20 @@ where
 /// align with the newest end of the journal batch's ancestor chunks, and detached clones can hold
 /// older chunks beyond those. A batch from [`Db::to_batch`] has no chunk, but its tip is its
 /// recorded boundary, so no location in range selects it.
-fn read_chain_op<F: Family, D: Digest, V: ValueEncoding, S: Strategy>(
-    batch: &MerkleizedBatch<F, D, V, S>,
+fn read_chain_op<'a, F: Family, D: Digest, V: ValueEncoding, S: Strategy>(
+    batch: &'a MerkleizedBatch<F, D, V, S>,
     loc: u64,
-) -> Option<Operation<F, V>>
+) -> Option<&'a Operation<F, V>>
 where
     Operation<F, V>: EncodeShared,
 {
     // A chunk holds one batch's operations and ends at that batch's tip, so it covers the
     // locations in `[end - items.len(), end)`.
-    let read = |end: u64, items: &[Operation<F, V>]| {
+    let read = |end: u64, items: &'a [Operation<F, V>]| -> Option<&'a Operation<F, V>> {
         let start = end - items.len() as u64;
         (start..end)
             .contains(&loc)
-            .then(|| items[(loc - start) as usize].clone())
+            .then(|| &items[(loc - start) as usize])
     };
 
     // This batch's own chunk ends at its tip.
@@ -245,7 +245,7 @@ where
         // Check this batch's pending appends.
         if loc_val >= self.base.size {
             let idx = (loc_val - *self.base.size) as usize;
-            return Ok(self.appends[idx].clone().into_value());
+            return Ok(self.appends[idx].as_value().cloned());
         }
         check_floor(loc, self.floor(&*db))?;
 
@@ -253,7 +253,7 @@ where
             && loc_val >= parent.bounds.db.size
             && let Some(op) = read_chain_op(parent, loc_val)
         {
-            return Ok(op.into_value());
+            return Ok(op.as_value().cloned());
         }
 
         // Fall through to base DB.
@@ -296,7 +296,7 @@ where
             // Check this batch's pending appends.
             if loc_val >= self.base.size {
                 let idx = (loc_val - *self.base.size) as usize;
-                results.push(self.appends[idx].clone().into_value());
+                results.push(self.appends[idx].as_value().cloned());
                 continue;
             }
 
@@ -305,7 +305,7 @@ where
                 && loc_val >= parent.bounds.db.size
                 && let Some(op) = read_chain_op(parent, loc_val)
             {
-                results.push(op.into_value());
+                results.push(op.as_value().cloned());
                 continue;
             }
 
@@ -403,7 +403,7 @@ where
 {
     /// Iterate over ancestor batches (parent first, then grandparent, etc.).
     pub(super) fn ancestors(&self) -> impl Iterator<Item = Arc<Self>> + use<F, D, V, S> {
-        chain::ancestors(self.parent.clone(), |batch| batch.parent.as_ref())
+        chain::ancestors(self.parent.as_ref(), |batch| batch.parent.as_ref())
     }
 
     /// The [`Commitment`] this batch commits to.
@@ -517,7 +517,7 @@ where
         if loc_val >= self.bounds.db.size
             && let Some(op) = read_chain_op(self, loc_val)
         {
-            return Ok(op.into_value());
+            return Ok(op.as_value().cloned());
         }
 
         // Fall through to base DB.
@@ -562,7 +562,7 @@ where
             if loc_val >= self.bounds.db.size
                 && let Some(op) = read_chain_op(self, loc_val)
             {
-                results.push(op.into_value());
+                results.push(op.as_value().cloned());
                 continue;
             }
 
