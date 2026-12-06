@@ -2288,16 +2288,16 @@ impl HeapData {
         unsafe { self.empty_caches(region) };
         for index in 0..CLASSES {
             let class = Class::from_index(index);
-            for list in [List::Active, List::Full] {
-                let mut next = self.head(class, list).get();
-                // SAFETY: slabs on our lists are ours, and `next` is read before the slab can move.
-                while let Some(slab) = unsafe { next.as_ref() } {
-                    // SAFETY: as above.
-                    let slab = unsafe { slab.owned() };
-                    next = slab.next();
-                    if slab.used() == 0 {
-                        self.release(region, slab);
-                    }
+            // Only the first active slab of a class can be empty. A slab that empties is
+            // released unless it is the only active one, a slab that comes back from the full
+            // list joins the back, and a fresh slab is added only when no active slab is left.
+            // A slab on the full list has no free block.
+            // SAFETY: slabs on our active list are ours.
+            if let Some(slab) = unsafe { self.lists(class).active.get().as_ref() } {
+                // SAFETY: as above.
+                let slab = unsafe { slab.owned() };
+                if slab.used() == 0 {
+                    self.release(region, slab);
                 }
             }
         }
@@ -2370,7 +2370,8 @@ impl HeapData {
     /// A slab that becomes active again usually has a single free block. Refills keep using the
     /// slab at the front until it runs dry, and by the time the returning slab gets its turn it has
     /// collected many more blocks. At the front it would be drained and parked again after nearly
-    /// every free.
+    /// every free. It would also stand ahead of an empty slab that was kept, which
+    /// [`flush`](Self::flush) only looks for at the front.
     fn move_to(&self, slab: Owned<'_>, list: List) {
         self.unlink(slab);
         match list {
@@ -2439,8 +2440,8 @@ impl HeapData {
     /// finds outside a slab goes into `seen`, which must not hold it already.
     ///
     /// It walks all lists, bins, outboxes and the inbox, so it is for tests. Each slab's counter
-    /// must match its free list, each slab must be on the list its occupancy calls for, every
-    /// block in a bin must be of the bin's class and may belong to another heap only if the class
+    /// must match its free list, each slab must be on the list its occupancy calls for, an empty
+    /// slab must be the first active one of its class, every block in a bin must be of the bin's class and may belong to another heap only if the class
     /// allows that, and every block in an outbox or in the inbox must belong to the heap it is for.
     ///
     /// # Safety
@@ -2514,6 +2515,10 @@ impl HeapData {
                         owned.is_exhausted(),
                         list == List::Full,
                         "a slab with free blocks must be active and an exhausted one full"
+                    );
+                    assert!(
+                        owned.used() != 0 || (list == List::Active && prev.is_null()),
+                        "an empty slab is kept behind another active slab"
                     );
                     owned.check();
                     prev = current;
@@ -2941,6 +2946,36 @@ mod tests {
             "empty slabs should be released"
         );
         heap.validate();
+        heap.flush();
+        assert_eq!(used(&region), 0);
+    }
+
+    #[test]
+    fn a_slab_that_comes_back_from_the_full_list_stays_behind_an_empty_one() {
+        let test = TestRegion::new(64, 1);
+        let region = test.region();
+        // Blocks of 8 KiB are 8 to a slab of one chunk.
+        let layout = layout(8192, 8);
+        let heap = region.heap().unwrap();
+        let mut blocks = alloc_many(&heap, layout, 8);
+        let extra = heap.alloc(layout).unwrap();
+        // SAFETY: the block is live with this layout and is freed once.
+        unsafe { heap.dealloc(extra, layout) };
+        // Giving the heap up empties its bin, which leaves the first slab full and the second
+        // one empty and kept.
+        drop(heap);
+        let heap = region.heap().unwrap();
+        assert_eq!(used(&region), 2 * CHUNK_SIZE);
+        // A block of the full slab goes back, and the slab joins the active list.
+        // SAFETY: as above.
+        unsafe { heap.dealloc(blocks.pop().unwrap(), layout) };
+        drop(heap);
+        let heap = region.heap().unwrap();
+        heap.validate();
+        heap.flush();
+        assert_eq!(used(&region), CHUNK_SIZE, "a flush left an empty slab");
+        heap.validate();
+        free_all(&heap, layout, blocks);
         heap.flush();
         assert_eq!(used(&region), 0);
     }
