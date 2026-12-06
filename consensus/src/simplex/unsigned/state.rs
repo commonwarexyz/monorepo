@@ -9087,7 +9087,7 @@ mod tests {
         }
 
         #[test]
-        fn test_signed_future_view_finalize_never_evicts_and_bounds_verifications() {
+        fn test_signed_future_view_finalize_never_evicts_slots() {
             let mut rng = test_rng();
             let fx = signed_ed25519_fixture(&mut rng, NS, 4);
             let epoch = Epoch::new(1);
@@ -9124,7 +9124,8 @@ mod tests {
                 assert!(!out.iter().any(|o| matches!(o, Output::Block { .. })));
             }
 
-            // At most K = FUTURE_VIEW_BUDGET verifications occur and early slots are not evicted.
+            // With Finalize votes alone, at most K = FUTURE_VIEW_BUDGET slots are filled and
+            // verified while early slots are never evicted.
             assert_eq!(verifies.load(Ordering::SeqCst), FUTURE_VIEW_BUDGET);
             let slots = &node.future_views[&Participant::new(1)];
             assert_eq!(slots.len(), FUTURE_VIEW_BUDGET);
@@ -9132,8 +9133,8 @@ mod tests {
             assert!(slots.contains(&View::new((FUTURE_VIEW_BUDGET + 1) as u64)));
             assert!(!slots.contains(&View::new(50)));
 
-            // Advancing cv from 1 to 2 frees view 2's future-view slot, allowing exactly 1 new
-            // future-view Finalize verification (and dropping further views unverified).
+            // Advancing cv from 1 to 2 frees view 2's future-view slot, admitting 1 new
+            // Finalize-only view into the free slot and dropping further views unverified.
             for p in [1usize, 2, 3] {
                 let _ = node.vote(
                     Participant::from_usize(p),

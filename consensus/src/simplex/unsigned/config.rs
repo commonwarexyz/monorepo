@@ -57,9 +57,11 @@ use std::{num::NonZeroUsize, time::Duration};
 ///   `Finalize` votes, a verified certified floor, or upgrading a statement-derived floor when `Q`
 ///   valid `Finalize` votes for that floor candidate arrive). Statement finality alone advances
 ///   consensus without reporting, so application finality lags while the node keeps missing one
-///   live vote on an advancing chain. Peer `Finalize` votes above `cv` never evict future-view
-///   slots and are dropped unverified unless the sender already holds that view or has a free
-///   slot, bounding future-view work to at most `K` verifications per sender per view advanced.
+///   live vote on an advancing chain. At most `K` future views are held per peer: a signed
+///   `Finalize` vote above `cv` is verified only when it is admitted into one of that peer's slots
+///   without evicting (the view is already held or a slot is free) and is dropped unverified
+///   otherwise. Each verification is paid for by a message from that peer, so the p2p rate limit
+///   bounds the work.
 ///   Voting participants (`Membership::Signer`) must hold signing material, enforced by
 ///   [`Config::assert`].
 /// - **Rate limit**: live votes and summaries share each peer's single p2p rate-limiter bucket.

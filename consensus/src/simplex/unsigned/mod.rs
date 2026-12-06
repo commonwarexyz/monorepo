@@ -54,9 +54,10 @@
 //! its `K = max(16, n)` highest future views, and evicting a peer from a future view removes it from
 //! every vote set of that view while leaving own votes cast. Under [`Signed`], a peer `Finalize`
 //! vote above `cv` is admitted only if the sender already holds that view among its future-view
-//! slots or has a free slot. It never evicts and is dropped unverified otherwise, bounding a peer
-//! to at most `K` future-view signature verifications per view this node advances while unsigned
-//! kinds still roll the window. Below `cv`, only `N(c)`, `Nullified`, `Finalize`, and `Finalized`
+//! slots or has a free slot. It never evicts and is dropped unverified otherwise, while unsigned
+//! kinds still roll the `K`-slot window (recycling a slot allows a later `Finalize` for the new
+//! slot's view to be verified, and each verification is paid for by a message from that peer under
+//! the p2p rate limit). Below `cv`, only `N(c)`, `Nullified`, `Finalize`, and `Finalized`
 //! are counted. `Notarize`, `Echo`, and `Nullify` below `cv` are dropped. Each peer's 4 highest
 //! `Finalized` statements (by view) are retained.
 //!
@@ -258,10 +259,12 @@
 //!   ancestors it has not yet seen finalized. A node returning from an outage while up to `f`
 //!   peers withhold `Finalize` from it can only certify a new view by casting its own `Finalize`
 //!   vote, which requires verifying and certifying above its pre-outage finalized tip.
-//! - **Future-view verification bound**: Peer `Finalize` votes above `cv` are admitted only when
-//!   the sender already holds that view in its `K = 16` future-view slots or has a free slot.
-//!   They never evict and are dropped unverified otherwise, bounding work to at most `K`
-//!   future-view signature verifications per sender per view advanced.
+//! - **Future-view slot admission**: At most `K = 16` future views are held per peer. A signed
+//!   `Finalize` vote above `cv` is verified only when it is admitted into one of that peer's slots
+//!   without evicting (the view is already held or a slot is free) and is dropped unverified
+//!   otherwise. Admitted unsigned statements can recycle a slot, after which another signed
+//!   `Finalize` from that peer for the new slot's view is verified. Each verification is paid for
+//!   by a message from that peer, so the p2p rate limit bounds the work.
 //! - **Instance and namespace rules**: The inner scheme signs under
 //!   `namespace || FINALIZE_NAMESPACE_SUFFIX` (`b"_UNSIGNED_FINALIZE_ID"`), distinct from every
 //!   signed Simplex subject suffix. Each deployment must choose a unique base namespace so keys
