@@ -54,6 +54,10 @@ impl<K: Key, V: ValueEncoding> UpdateTrait for Update<K, V> {
 
     fn cached(&self) {}
 
+    fn into_value_and_cached(self) -> (V::Value, ()) {
+        (self.1, ())
+    }
+
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
