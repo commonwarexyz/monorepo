@@ -86,6 +86,7 @@ jobs:
     strategy:
       matrix:
         include:
+          - fuzz_dir: allocator/fuzz
           - fuzz_dir: broadcast/fuzz
           - fuzz_dir: clearing/fuzz
           - fuzz_dir: codec/fuzz
@@ -236,6 +237,7 @@ jobs:
     - name: Run miri tests
       run: |
         just miri -p commonware-runtime -p commonware-utils -p commonware-p2p --partition slice:${{matrix.partition}}/12
+        just -f allocator/justfile bcmalloc-miri --partition slice:${{matrix.partition}}/12
         just miri-lenient -p commonware-parallel --partition slice:${{matrix.partition}}/12
 
   Unsafe-Tests-Gate:
