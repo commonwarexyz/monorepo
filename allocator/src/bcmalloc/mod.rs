@@ -108,7 +108,8 @@
 //!
 //! | Option       | Default  | What it does                                                                     |
 //! | ------------ | -------- | -------------------------------------------------------------------------------- |
-//! | `capacity`   | `Auto`   | `Fixed` sets the region's size, a hard limit. `Auto { pinned }` keeps that much. |
+//! | `capacity`   | `Auto`   | `Fixed` sets the region's size, a hard limit.                                    |
+//! | `pin`        | 0        | Bytes to keep under `Commit::Lazy` instead of purging back to the OS.            |
 //! | `max_heaps`  | 4096     | How many threads get a heap of their own.                                        |
 //! | `commit`     | `Lazy`   | `Populate` backs every page now and `Lock` also pins them in RAM.                |
 //! | `purge`      | `Inline` | `Manual` leaves giving memory back to the program's calls of `maintain`.         |
@@ -162,7 +163,8 @@
 //!   [`Bcmalloc::maintain`] from it every 10 ms or so, and with [`Purge::Manual`] no allocation
 //!   gives memory back itself. An allocation that finds nothing else free can still wait for the
 //!   4 MiB of chunks that such a call is giving back.
-//! - A pin, the `pinned` bytes of [`Capacity::Auto`], is a count and not a place. The region
+//! - A pin, configured with [`Config::pin`], is a count and not a place. It applies under
+//!   [`Commit::Lazy`] for both [`Capacity::Auto`] and [`Capacity::Fixed`]. The region
 //!   gives nothing back while its chunks that are in use, or were freed and not given back since,
 //!   are no more than the pin and 4 MiB, wherever they lie. Memory that was free while the region
 //!   held no more goes back after the next free of chunks, [`Bcmalloc::maintain`] or

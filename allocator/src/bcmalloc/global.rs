@@ -1073,10 +1073,7 @@ mod tests {
     #[test]
     fn the_default_allocator_picks_its_own_capacity() {
         let allocator: &'static Bcmalloc = Box::leak(Box::new(Bcmalloc::new()));
-        assert_eq!(
-            allocator.config().capacity_mode(),
-            Capacity::Auto { pinned: 0 }
-        );
+        assert_eq!(allocator.config().capacity_mode(), Capacity::Auto);
         let block = NonNull::new(allocator.malloc(100)).expect("memory from the default region");
         let stats = allocator.stats().unwrap();
         // Far more than any program uses, so that the capacity is never what it runs out of.

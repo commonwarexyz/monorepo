@@ -21,7 +21,7 @@ pub enum Commit {
 }
 
 /// How much address space a region manages, which is the most memory it can ever hand out.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Capacity {
     /// The allocator reserves so much that the capacity is not what a program runs out of: on
     /// Linux 16 TiB, or less where the address space or a limit on it is smaller, and on macOS
@@ -31,33 +31,13 @@ pub enum Capacity {
     /// which back all of the capacity with memory.
     ///
     /// [`Stats::capacity`]: crate::bcmalloc::Stats::capacity
-    Auto {
-        /// How many bytes the region keeps once it holds them, rounded down to a multiple of
-        /// 64 KiB and at most the capacity. Zero pins nothing, which is the default.
-        ///
-        /// Idle memory goes back to the operating system only while the region holds more than
-        /// this, counting the 64 KiB chunks that are in use or were freed and not given back
-        /// since, wherever they lie. Up to 4 MiB above the pin stay as well. Where the region
-        /// is made usable in steps, as on Linux, the pin is made usable when the region is
-        /// created, in equal shares of whole 4 MiB at the places where memory is first taken,
-        /// four of them on a machine with one NUMA node, so that a program that starts does not
-        /// wait for those steps. A pin too small for a share at each place makes nothing usable
-        /// early. If the system refuses a share, that memory is made usable as it is needed,
-        /// like the rest. The allocator does not touch it, so its pages come on first use,
-        /// unless the program has locked its future memory, which backs them at once.
-        pinned: usize,
-    },
+    #[default]
+    Auto,
     /// Exactly this many bytes, rounded down to a multiple of 64 KiB. Allocations fail once it
     /// is used up, and creating the region fails if the system cannot reserve it. This is the
     /// choice of a program that wants a hard ceiling on its memory, and the only one that can
     /// be backed up front.
     Fixed(usize),
-}
-
-impl Default for Capacity {
-    fn default() -> Self {
-        Self::Auto { pinned: 0 }
-    }
 }
 
 /// Who gives idle memory back to the operating system.
@@ -94,6 +74,7 @@ pub enum Purge {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
     capacity: Capacity,
+    pinned: usize,
     max_heaps: usize,
     huge_pages: bool,
     numa: bool,
@@ -111,7 +92,8 @@ impl Config {
     /// pages on Linux.
     pub const fn new() -> Self {
         Self {
-            capacity: Capacity::Auto { pinned: 0 },
+            capacity: Capacity::Auto,
+            pinned: 0,
             max_heaps: 4096,
             huge_pages: cfg!(target_os = "linux"),
             numa: true,
@@ -126,6 +108,29 @@ impl Config {
     #[must_use]
     pub const fn capacity(mut self, capacity: Capacity) -> Self {
         self.capacity = capacity;
+        self
+    }
+
+    /// Sets how many bytes the region keeps once it holds them, rounded down to a multiple of
+    /// 64 KiB and at most the capacity. Zero pins nothing, which is the default.
+    ///
+    /// Applies under [`Commit::Lazy`] for both [`Capacity::Auto`] and [`Capacity::Fixed`].
+    /// Regions backed up front with [`Commit::Populate`] or [`Commit::Lock`] already keep their
+    /// entire capacity and ignore this setting.
+    ///
+    /// Idle memory goes back to the operating system only while the region holds more than this,
+    /// counting the 64 KiB chunks that are in use or were freed and not given back since,
+    /// wherever they lie. Up to 4 MiB above the pin stay as well. Where the region is made usable
+    /// in steps, as on Linux, the pin is made usable when the region is created, in equal shares
+    /// of whole 4 MiB at the places where memory is first taken, four of them on a machine with
+    /// one NUMA node, so that a program that starts does not wait for those steps. A pin too
+    /// small for a share at each place makes nothing usable early. If the system refuses a share,
+    /// that memory is made usable as it is needed, like the rest. The allocator does not touch
+    /// it, so its pages come on first use, unless the program has locked its future memory, which
+    /// backs them at once.
+    #[must_use]
+    pub const fn pin(mut self, bytes: usize) -> Self {
+        self.pinned = bytes;
         self
     }
 
@@ -190,11 +195,11 @@ impl Config {
         self.max_heaps
     }
 
-    /// How many bytes the region keeps once it holds them. Only [`Capacity::Auto`] pins any.
+    /// How many bytes the region keeps once it holds them. Applies only under [`Commit::Lazy`].
     pub(crate) const fn pinned(&self) -> usize {
-        match self.capacity {
-            Capacity::Auto { pinned } => pinned,
-            Capacity::Fixed(_) => 0,
+        match self.commit {
+            Commit::Lazy => self.pinned,
+            Commit::Populate | Commit::Lock => 0,
         }
     }
 

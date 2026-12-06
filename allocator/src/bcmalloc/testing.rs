@@ -434,10 +434,10 @@ impl TestRegion {
         }
     }
 
-    /// This region with `chunks` chunks pinned, as [`Capacity::Auto`] pins bytes. The region it
+    /// This region with `chunks` chunks pinned, as [`Config::pin`] pins bytes. The region it
     /// hands out has committed what a mapping commits for the pin, if the record allows.
     ///
-    /// [`Capacity::Auto`]: crate::bcmalloc::Capacity::Auto
+    /// [`Config::pin`]: crate::bcmalloc::Config::pin
     #[must_use]
     pub fn with_pinned(self, chunks: usize) -> Self {
         Self {

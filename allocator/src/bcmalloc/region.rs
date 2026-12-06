@@ -1803,10 +1803,10 @@ impl Mapping {
                 return Self::reserve_sized(config, spares, bytes).map_err(|(error, _)| error);
             }
             // A capacity nobody chose cannot be what a program asks to have backed in full.
-            Capacity::Auto { .. } if config.commit_mode() != Commit::Lazy => {
+            Capacity::Auto if config.commit_mode() != Commit::Lazy => {
                 return Err(Error::InvalidConfig);
             }
-            Capacity::Auto { .. } => auto_capacity(config.heap_count().saturating_add(spares)),
+            Capacity::Auto => auto_capacity(config.heap_count().saturating_add(spares)),
         };
         loop {
             match Self::reserve_sized(config, spares, capacity) {
@@ -2914,46 +2914,60 @@ mod tests {
     }
 
     #[test]
-    fn only_a_capacity_that_the_allocator_picks_has_a_pin_and_it_is_no_more_than_the_region() {
-        assert_eq!(Capacity::default(), Capacity::Auto { pinned: 0 });
+    fn a_pin_applies_to_lazy_regions_of_either_capacity_and_is_no_more_than_the_region() {
+        assert_eq!(Capacity::default(), Capacity::Auto);
         assert_eq!(Config::new().capacity_mode(), Capacity::default());
         assert_eq!(Config::new().pinned(), 0);
-        let pinned = Config::new().capacity(Capacity::Auto { pinned: MIB });
-        assert_eq!(pinned.pinned(), MIB);
-        assert_eq!(config(MIB).pinned(), 0, "a fixed capacity has no pin");
+        let auto = Config::new().pin(MIB);
+        assert_eq!(auto.pinned(), MIB);
+        let fixed = config(4 * MIB).pin(MIB);
+        assert_eq!(fixed.pinned(), MIB);
+        assert_eq!(
+            fixed.commit(Commit::Populate).pinned(),
+            0,
+            "an eagerly backed region ignores pin"
+        );
+        assert_eq!(
+            fixed.commit(Commit::Lock).pinned(),
+            0,
+            "a locked region ignores pin"
+        );
         let test = crate::bcmalloc::testing::TestRegion::new(64, 1).with_pinned(65);
         assert_eq!(test.region().stats().pinned, 64 << CHUNK_SHIFT);
     }
 
     #[test]
     fn a_mapping_commits_the_pin_of_its_configuration_and_keeps_it() {
-        // A little more than four bitmap words.
-        let capacity = Capacity::Auto {
-            pinned: 16 * MIB + 1,
-        };
-        // One node, so that every end of the region gets a whole word of the pin.
-        let config = Config::new().capacity(capacity).max_heaps(4).numa(false);
-        let mapping = Mapping::new(&config).unwrap();
-        let region = mapping.region();
-        let stats = region.stats();
-        assert_eq!(stats.pinned, 16 * MIB, "the pin is whole chunks");
-        if Config::new().commits_in_steps() {
-            let ends = 2 * region.nodes * region.zones;
-            assert_eq!(stats.committed, 4 / ends * ends * SLAB_ALIGN);
-        } else {
-            assert_eq!(stats.committed, stats.capacity);
+        for capacity in [Capacity::Auto, Capacity::Fixed(32 * MIB)] {
+            // A little more than four bitmap words, and one node so that every end of the region
+            // gets a whole word of the pin.
+            let config = Config::new()
+                .capacity(capacity)
+                .pin(16 * MIB + 1)
+                .max_heaps(4)
+                .numa(false);
+            let mapping = Mapping::new(&config).unwrap();
+            let region = mapping.region();
+            let stats = region.stats();
+            assert_eq!(stats.pinned, 16 * MIB, "the pin is whole chunks");
+            if Config::new().commits_in_steps() {
+                let ends = 2 * region.nodes * region.zones;
+                assert_eq!(stats.committed, 4 / ends * ends * SLAB_ALIGN);
+            } else {
+                assert_eq!(stats.committed, stats.capacity);
+            }
+            let heap = region.heap().unwrap();
+            let layout = Layout::from_size_align(3 * MIB, 16).unwrap();
+            let block = heap.alloc(layout).unwrap();
+            // SAFETY: the block is live with this layout and is freed once.
+            unsafe { heap.dealloc(block, layout) };
+            drop(heap);
+            region.trim();
+            assert!(
+                region.stats().resident >= 3 * MIB,
+                "the region gave back memory below its pin"
+            );
         }
-        let heap = region.heap().unwrap();
-        let layout = Layout::from_size_align(3 * MIB, 16).unwrap();
-        let block = heap.alloc(layout).unwrap();
-        // SAFETY: the block is live with this layout and is freed once.
-        unsafe { heap.dealloc(block, layout) };
-        drop(heap);
-        region.trim();
-        assert!(
-            region.stats().resident >= 3 * MIB,
-            "the region gave back memory below its pin"
-        );
     }
 
     #[test]
