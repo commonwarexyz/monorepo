@@ -7,8 +7,12 @@ use commonware_cryptography::{
 };
 use commonware_mac::{
     publish::{BlockStream, ExowareStore, StreamConfig},
-    session::client::{
-        ClientError, Config as ClientConfig, Runner as ClientRunner, Validator as ClientValidator,
+    session::{
+        client::{
+            ClientError, Config as ClientConfig, Runner as ClientRunner,
+            Validator as ClientValidator,
+        },
+        wire::MAX_SUBMIT_BATCH,
     },
     tag::{Binding, LOG2_TRANSACTIONS, SECURITY_BITS, tag_bits},
     types::{Account, ValidatorKey},
@@ -208,7 +212,11 @@ struct UserArgs {
     #[arg(long, default_value_t = 30000)]
     deadline_ms: u64,
 
-    /// Delay in milliseconds between consecutive transfers.
+    /// Number of transfers packed per session batch frame (1..=16).
+    #[arg(long, default_value_t = 1)]
+    batch_size: usize,
+
+    /// Delay in milliseconds between consecutive transfers or batches.
     #[arg(long, default_value_t = 200)]
     interval_ms: u64,
 
@@ -488,48 +496,85 @@ fn run_user(log_level: Level, worker_threads: usize, args: UserArgs) {
             "user online"
         );
 
+        assert!(
+            (1..=MAX_SUBMIT_BATCH).contains(&args.batch_size),
+            "--batch-size must be in 1..={MAX_SUBMIT_BATCH}"
+        );
         let resubmit_timeout = Duration::from_millis(args.resubmit_timeout_ms);
         let deadline = Duration::from_millis(args.deadline_ms);
         let interval = Duration::from_millis(args.interval_ms);
         let mut sent = 0u64;
         let mut nonce = args.start_nonce;
         while args.count == 0 || sent < args.count {
-            let result = match args.proposer {
-                Some(start_proposer) => {
-                    client
-                        .submit_until_applied_from(
-                            start_proposer,
-                            recipient,
-                            nonce,
-                            args.amount,
-                            resubmit_timeout,
-                            deadline,
-                        )
-                        .await
-                }
-                None => {
-                    client
-                        .submit_until_applied(
-                            recipient,
-                            nonce,
-                            args.amount,
-                            resubmit_timeout,
-                            deadline,
-                        )
-                        .await
+            let this_batch = if args.count == 0 {
+                args.batch_size
+            } else {
+                args.batch_size
+                    .min(usize::try_from(args.count - sent).unwrap_or(usize::MAX))
+            };
+            let result = if this_batch == 1 {
+                let single = match args.proposer {
+                    Some(start_proposer) => {
+                        client
+                            .submit_until_applied_from(
+                                start_proposer,
+                                recipient,
+                                nonce,
+                                args.amount,
+                                resubmit_timeout,
+                                deadline,
+                            )
+                            .await
+                    }
+                    None => {
+                        client
+                            .submit_until_applied(
+                                recipient,
+                                nonce,
+                                args.amount,
+                                resubmit_timeout,
+                                deadline,
+                            )
+                            .await
+                    }
+                };
+                single.map(|tx| vec![tx])
+            } else {
+                let transfers: Vec<(Account, u64, u64)> = (0..this_batch)
+                    .map(|offset| (recipient, nonce.saturating_add(offset as u64), args.amount))
+                    .collect();
+                match args.proposer {
+                    Some(start_proposer) => {
+                        client
+                            .submit_batch_until_applied_from(
+                                start_proposer,
+                                &transfers,
+                                resubmit_timeout,
+                                deadline,
+                            )
+                            .await
+                    }
+                    None => {
+                        client
+                            .submit_batch_until_applied(&transfers, resubmit_timeout, deadline)
+                            .await
+                    }
                 }
             };
-            match result
-            {
-                Ok(tx) => {
-                    info!(
-                        nonce = tx.nonce,
-                        epoch = %tx.epoch,
-                        amount = tx.amount,
-                        to = %tx.to,
-                        "transfer applied"
-                    );
-                    nonce = nonce.saturating_add(1);
+            match result {
+                Ok(txs) => {
+                    for tx in &txs {
+                        info!(
+                            nonce = tx.nonce,
+                            epoch = %tx.epoch,
+                            amount = tx.amount,
+                            to = %tx.to,
+                            "transfer applied"
+                        );
+                    }
+                    let applied = txs.len() as u64;
+                    nonce = nonce.saturating_add(applied);
+                    sent = sent.saturating_add(applied);
                 }
                 Err(ClientError::NotConfirmed {
                     transaction,
@@ -551,7 +596,6 @@ fn run_user(log_level: Level, worker_threads: usize, args: UserArgs) {
                     break;
                 }
             }
-            sent = sent.saturating_add(1);
             if args.count == 0 || sent < args.count {
                 context.sleep(interval).await;
             }

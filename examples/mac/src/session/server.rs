@@ -629,16 +629,29 @@ async fn handle_connection<E: Spawner + Clock + Network + CryptoRng, P: Admissio
         let Some(Ok(bufs)) = frame else {
             break;
         };
-        if request_limiter.check().is_err() {
-            debug!(%account, "session request rate exceeded");
-            break;
-        }
-        idle_deadline = context.current() + shared.idle_timeout;
         let raw = bufs.coalesce();
         if raw.len() > shared.max_request_size as usize {
             debug!(%account, len = raw.len(), "session request exceeded max_request_size");
             break;
         }
+        // Peek request quota cost and charge the rate limiter before decoding any
+        // submissions so an over-quota SubmitBatch never triggers decoding work.
+        let Some(quota_cost) = Request::peek_quota_cost(raw.as_ref()) else {
+            debug!(%account, "malformed session request");
+            break;
+        };
+        let mut rate_exceeded = false;
+        for _ in 0..quota_cost {
+            if request_limiter.check().is_err() {
+                rate_exceeded = true;
+                break;
+            }
+        }
+        if rate_exceeded {
+            debug!(%account, quota_cost, "session request rate exceeded");
+            break;
+        }
+        idle_deadline = context.current() + shared.idle_timeout;
         let Ok(req) = Request::decode_cfg(
             Copying(raw.as_ref()),
             &(shared.participants, shared.tag_bits),
@@ -661,6 +674,10 @@ async fn handle_connection<E: Spawner + Clock + Network + CryptoRng, P: Admissio
                         || (Response::Unavailable { epoch }, true),
                         |result| (Response::Submitted { digest, result }, false),
                     )
+            }
+            Request::SubmitBatch(submissions) => {
+                debug_assert_eq!(submissions.len(), quota_cost);
+                handle_submit_batch(account, submissions, &shared, &checker, &pool).await
             }
             Request::Account => {
                 let reader = sessions.lock().account_reader.clone();
@@ -733,6 +750,74 @@ async fn handle_submit<P: AdmissionPolicy>(
         InsertResult::Inserted | InsertResult::Duplicate => Ok(()),
         InsertResult::Full => Err(Rejection::PoolFull),
     })
+}
+
+async fn handle_submit_batch<P: AdmissionPolicy>(
+    session_account: Account,
+    submissions: Vec<crate::types::Submission>,
+    shared: &SharedConfig<P>,
+    checker: &CheckerMailbox,
+    pool: &SharedPool,
+) -> (Response, bool) {
+    let mut results: Vec<(Sha256Digest, Option<Result<(), Rejection>>)> =
+        Vec::with_capacity(submissions.len());
+    let mut ready_indices: Vec<usize> = Vec::with_capacity(submissions.len());
+    let mut ready_items: Vec<(Sha256Digest, crate::types::Submission)> =
+        Vec::with_capacity(submissions.len());
+
+    for submission in submissions {
+        let digest = submission.transaction.digest();
+        if submission.transaction.account != session_account {
+            results.push((digest, Some(Err(Rejection::AccountMismatch))));
+            continue;
+        }
+        if submission.tags.len() != shared.participants || submission.tags.bits() != shared.tag_bits
+        {
+            results.push((digest, Some(Err(Rejection::BadTagCount))));
+            continue;
+        }
+        let Some(own_tag) = submission.tags.get(shared.validator_index.get() as usize) else {
+            results.push((digest, Some(Err(Rejection::BadTagCount))));
+            continue;
+        };
+        let epoch = submission.transaction.epoch;
+        match checker
+            .own_tag(
+                epoch,
+                session_account,
+                digest,
+                shared.validator_index,
+                own_tag,
+            )
+            .await
+        {
+            Err(_) => return (Response::Unavailable { epoch }, true),
+            Ok(None) => results.push((digest, Some(Err(Rejection::EpochNotOpen)))),
+            Ok(Some(false)) => results.push((digest, Some(Err(Rejection::BadOwnTag)))),
+            Ok(Some(true)) => {
+                ready_indices.push(results.len());
+                results.push((digest, None));
+                ready_items.push((digest, submission));
+            }
+        }
+    }
+
+    if !ready_items.is_empty() {
+        let inserted = pool.insert_batch_with_digests(ready_items);
+        for (slot_idx, res) in ready_indices.into_iter().zip(inserted) {
+            let outcome = match res {
+                InsertResult::Inserted | InsertResult::Duplicate => Ok(()),
+                InsertResult::Full => Err(Rejection::PoolFull),
+            };
+            results[slot_idx].1 = Some(outcome);
+        }
+    }
+
+    let final_results = results
+        .into_iter()
+        .map(|(digest, res)| (digest, res.expect("every batch entry must resolve")))
+        .collect();
+    (Response::SubmittedBatch(final_results), false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1592,6 +1677,115 @@ mod tests {
                 vec![1, 2],
                 "view updates must never consume or drop epoch notice queue slots"
             );
+        });
+    }
+
+    #[test]
+    fn submit_batch_mixed_outcomes_and_pre_decode_rate_limit() {
+        let mut rng = test_rng();
+        let val_sk = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+        let val_pk = val_sk.public_key();
+        let user_sk = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+        let user_acct = Account::from_public_key(&user_sk.public_key());
+        let other_acct = Account::from_bytes([0xee; 32]);
+        let to = Account::from_bytes([0x99; 32]);
+        let p0 = Participant::new(0);
+
+        deterministic::Runner::seeded(404).start(move |context| async move {
+            let (checker, checker_mb) =
+                Checker::init(context.child("chk"), checker_cfg("batch_srv", 64)).await;
+            let _chk_h = checker.start();
+            let pool = SharedPool::new(1, 4);
+            let mut cfg = Config::default_with(addr(10_301), p0, 6, 64, val_sk);
+            cfg.request_rate = Quota::per_second(NZU32!(6));
+            let max_msg = cfg.max_request_size.max(Response::MAX_ENCODE_SIZE as u32);
+            let (srv, _mb) =
+                Server::init(context.child("srv"), cfg, checker_mb.clone(), pool.clone())
+                    .await
+                    .unwrap();
+            let _srv_h = srv.start();
+
+            let (mut tx, mut rx) = raw_dial(
+                &context,
+                user_sk.clone(),
+                val_pk.clone(),
+                addr(10_301),
+                max_msg,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                recv_resp(&mut rx).await,
+                Some(Response::Epoch { .. })
+            ));
+            let key = checker_mb
+                .key(Epoch::zero(), user_acct)
+                .await
+                .unwrap()
+                .unwrap();
+
+            let make_good = |nonce: u64| {
+                let txn = Transaction {
+                    account: user_acct,
+                    epoch: Epoch::zero(),
+                    nonce,
+                    to,
+                    amount: 5,
+                };
+                let tag = key.tag(Binding::Proposer, Epoch::zero(), p0, &txn.digest(), 64);
+                let mut tags = Tags::new(64);
+                for _ in 0..6 {
+                    tags.push(&tag);
+                }
+                Submission {
+                    transaction: txn,
+                    tags,
+                }
+            };
+            let s_ok = make_good(0);
+            let s_pool_full = make_good(1);
+            let mut s_bad_acct = make_good(2);
+            s_bad_acct.transaction.account = other_acct;
+            let mut s_bad_tag = make_good(3);
+            s_bad_tag.tags = Tags::from_tags(64, std::iter::repeat_n(Tag::zero(), 6));
+            let mut s_closed_epoch = make_good(4);
+            s_closed_epoch.transaction.epoch = Epoch::new(9);
+            let mut s_bad_count = make_good(5);
+            s_bad_count.tags = Tags::new(64);
+
+            let batch = vec![
+                s_ok.clone(),
+                s_pool_full.clone(),
+                s_bad_acct.clone(),
+                s_bad_tag.clone(),
+                s_closed_epoch.clone(),
+                s_bad_count.clone(),
+            ];
+            let expected_digests: Vec<Sha256Digest> =
+                batch.iter().map(|s| s.transaction.digest()).collect();
+            tx.send(Request::SubmitBatch(batch).encode()).await.unwrap();
+            match recv_resp(&mut rx).await {
+                Some(Response::SubmittedBatch(res)) => {
+                    assert_eq!(
+                        res,
+                        vec![
+                            (expected_digests[0], Ok(())),
+                            (expected_digests[1], Err(Rejection::PoolFull)),
+                            (expected_digests[2], Err(Rejection::AccountMismatch)),
+                            (expected_digests[3], Err(Rejection::BadOwnTag)),
+                            (expected_digests[4], Err(Rejection::EpochNotOpen)),
+                            (expected_digests[5], Err(Rejection::BadTagCount)),
+                        ]
+                    );
+                }
+                other => panic!("expected SubmittedBatch, got {other:?}"),
+            }
+            assert_eq!(pool.len(), 1);
+
+            // Next batch of 4 exceeds the already-drained 6/sec quota and closes the session
+            // before decoding even if payload bytes after the length prefix are truncated.
+            tx.send(vec![4u8, 4u8]).await.unwrap();
+            assert!(recv_resp(&mut rx).await.is_none());
         });
     }
 }

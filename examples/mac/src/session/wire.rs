@@ -6,11 +6,15 @@ use crate::{
 };
 use bytes::BufMut;
 use commonware_codec::{
-    Buf, EncodeSize, Error, FixedSize, MaxEncodeSize, RangeCfg, Read, ReadExt as _, Write,
+    Buf, Copying, EncodeSize, Error, FixedSize, MaxEncodeSize, RangeCfg, Read, ReadExt as _, Write,
+    varint::MAX_U32_VARINT_SIZE,
 };
 use commonware_consensus::types::{Epoch, View};
 use commonware_cryptography::sha256::Digest as Sha256Digest;
 use zeroize::Zeroizing;
+
+/// Maximum number of submissions carried in one [`Request::SubmitBatch`] frame.
+pub const MAX_SUBMIT_BATCH: usize = 16;
 
 /// User-to-validator session request.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,13 +31,33 @@ pub enum Request {
     Account,
     /// Subscribes this session to pushed consensus view updates starting with the current view.
     Views,
+    /// Submits a non-empty batch of up to [`MAX_SUBMIT_BATCH`] submissions in one frame.
+    SubmitBatch(Vec<Submission>),
 }
 
 impl Request {
     /// Upper bound on the encoded size of a request for `participants` validators and
     /// `tag_bits`-bit tags.
     pub fn max_encode_size(participants: usize, tag_bits: u32) -> usize {
-        u8::SIZE + Submission::max_encode_size(participants, tag_bits).max(Epoch::MAX_ENCODE_SIZE)
+        let max_batch = MAX_U32_VARINT_SIZE
+            + MAX_SUBMIT_BATCH * Submission::max_encode_size(participants, tag_bits);
+        u8::SIZE + max_batch.max(Epoch::MAX_ENCODE_SIZE)
+    }
+
+    /// Reads the rate-limit quota cost of a raw request frame without decoding any payload.
+    ///
+    /// Single requests cost `1`. A [`Request::SubmitBatch`] costs its declared length in
+    /// `1..=MAX_SUBMIT_BATCH`. Returns `None` for an empty buffer, unknown discriminant, or
+    /// out-of-range batch length so callers can reject malformed frames before decoding.
+    pub fn peek_quota_cost(raw: &[u8]) -> Option<usize> {
+        match *raw.first()? {
+            0..=3 => Some(1),
+            4 => {
+                let mut rest = Copying(&raw[1..]);
+                usize::read_cfg(&mut rest, &RangeCfg::from(1..=MAX_SUBMIT_BATCH)).ok()
+            }
+            _ => None,
+        }
     }
 }
 
@@ -54,6 +78,10 @@ impl Write for Request {
             Self::Views => {
                 3u8.write(buf);
             }
+            Self::SubmitBatch(submissions) => {
+                4u8.write(buf);
+                submissions.write(buf);
+            }
         }
     }
 }
@@ -65,6 +93,7 @@ impl EncodeSize for Request {
                 Self::Online { epoch } => epoch.encode_size(),
                 Self::Submit(submission) => submission.encode_size(),
                 Self::Account | Self::Views => 0,
+                Self::SubmitBatch(submissions) => submissions.encode_size(),
             }
     }
 }
@@ -76,16 +105,18 @@ impl Read for Request {
     type Cfg = (usize, u32);
 
     fn read_cfg(buf: &mut impl Buf, &(participants, tag_bits): &Self::Cfg) -> Result<Self, Error> {
+        let sub_cfg = (RangeCfg::from(..=participants), tag_bits);
         match u8::read(buf)? {
             0 => Ok(Self::Online {
                 epoch: Epoch::read(buf)?,
             }),
-            1 => Ok(Self::Submit(Submission::read_cfg(
-                buf,
-                &(RangeCfg::from(..=participants), tag_bits),
-            )?)),
+            1 => Ok(Self::Submit(Submission::read_cfg(buf, &sub_cfg)?)),
             2 => Ok(Self::Account),
             3 => Ok(Self::Views),
+            4 => Ok(Self::SubmitBatch(Vec::<Submission>::read_cfg(
+                buf,
+                &(RangeCfg::from(1..=MAX_SUBMIT_BATCH), sub_cfg),
+            )?)),
             tag => Err(Error::InvalidEnum(tag)),
         }
     }
@@ -174,10 +205,14 @@ pub enum Response {
         /// Latest observed consensus view.
         view: View,
     },
+    /// Replies to [`Request::SubmitBatch`] with per-submission admission results in order.
+    SubmittedBatch(Vec<(Sha256Digest, Result<(), Rejection>)>),
 }
 
 impl MaxEncodeSize for Response {
-    const MAX_ENCODE_SIZE: usize = u8::SIZE + Epoch::MAX_ENCODE_SIZE + 32;
+    const MAX_ENCODE_SIZE: usize = u8::SIZE
+        + MAX_U32_VARINT_SIZE
+        + MAX_SUBMIT_BATCH * (Sha256Digest::SIZE + u8::SIZE + Rejection::SIZE);
 }
 
 impl Write for Response {
@@ -215,6 +250,20 @@ impl Write for Response {
                 5u8.write(buf);
                 view.write(buf);
             }
+            Self::SubmittedBatch(items) => {
+                6u8.write(buf);
+                items.len().write(buf);
+                for (digest, result) in items {
+                    digest.write(buf);
+                    match result {
+                        Ok(()) => 0u8.write(buf),
+                        Err(rejection) => {
+                            1u8.write(buf);
+                            rejection.write(buf);
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -236,6 +285,18 @@ impl EncodeSize for Response {
                 }
                 Self::Account(state) => state.encode_size(),
                 Self::View { view } => view.encode_size(),
+                Self::SubmittedBatch(items) => {
+                    let mut size = items.len().encode_size();
+                    for (digest, result) in items {
+                        size += digest.encode_size()
+                            + u8::SIZE
+                            + match result {
+                                Ok(()) => 0,
+                                Err(rejection) => rejection.encode_size(),
+                            };
+                    }
+                    size
+                }
             }
     }
 }
@@ -272,6 +333,20 @@ impl Read for Response {
             5 => Ok(Self::View {
                 view: View::read(buf)?,
             }),
+            6 => {
+                let len = usize::read_cfg(buf, &RangeCfg::from(1..=MAX_SUBMIT_BATCH))?;
+                let mut items = Vec::with_capacity(len);
+                for _ in 0..len {
+                    let digest = Sha256Digest::read(buf)?;
+                    let result = match u8::read(buf)? {
+                        0 => Ok(()),
+                        1 => Err(Rejection::read(buf)?),
+                        tag => return Err(Error::InvalidEnum(tag)),
+                    };
+                    items.push((digest, result));
+                }
+                Ok(Self::SubmittedBatch(items))
+            }
             tag => Err(Error::InvalidEnum(tag)),
         }
     }
@@ -339,7 +414,7 @@ mod tests {
         assert!(views_enc.len() <= max_size);
         assert_eq!(Request::decode_cfg(views_enc, &cfg).unwrap(), views_req);
         assert!(Request::decode_cfg(Copying(&[3u8, 0u8]), &cfg).is_err());
-        assert!(Request::decode_cfg(Copying(&[4u8]), &cfg).is_err());
+        assert!(Request::decode_cfg(Copying(&[5u8]), &cfg).is_err());
 
         // Submit with exact count and fewer tags (for BadTagCount) decode cleanly.
         for count in [0usize, 5, 6] {
@@ -463,16 +538,80 @@ mod tests {
             Err(Error::InvalidEnum(5))
         ));
         assert!(matches!(
-            Response::decode(Copying(&[6u8])),
-            Err(Error::InvalidEnum(6))
+            Response::decode(Copying(&[7u8])),
+            Err(Error::InvalidEnum(7))
         ));
         assert!(matches!(
-            Response::decode(Copying(&[6u8, 0u8])),
-            Err(Error::InvalidEnum(6))
+            Response::decode(Copying(&[7u8, 0u8])),
+            Err(Error::InvalidEnum(7))
         ));
         let mut bad_sub = vec![3u8];
         bad_sub.extend_from_slice(&[0u8; 32]);
         bad_sub.push(2u8);
         assert!(Response::decode(Copying(&bad_sub)).is_err());
+    }
+
+    #[test]
+    fn submit_batch_codec_bounds_and_peek_quota_cost() {
+        let cfg = (6usize, 64u32);
+        let max_req = Request::max_encode_size(cfg.0, cfg.1);
+        let batch: Vec<Submission> = (0..4).map(|_| sample_submission(6, 64)).collect();
+        let req = Request::SubmitBatch(batch);
+        let enc = req.encode();
+        assert_eq!(enc.len(), req.encode_size());
+        assert!(enc.len() <= max_req);
+        assert_eq!(Request::peek_quota_cost(enc.as_ref()), Some(4));
+        assert_eq!(Request::decode_cfg(enc.clone(), &cfg).unwrap(), req);
+        assert!(Request::decode_cfg(Copying(&enc[..enc.len() - 1]), &cfg).is_err());
+
+        // Quota peek covers single frames, valid batches, and rejects invalid headers.
+        assert_eq!(Request::peek_quota_cost(&[]), None);
+        assert_eq!(Request::peek_quota_cost(&[0u8]), Some(1));
+        assert_eq!(Request::peek_quota_cost(&[1u8]), Some(1));
+        assert_eq!(Request::peek_quota_cost(&[2u8]), Some(1));
+        assert_eq!(Request::peek_quota_cost(&[3u8]), Some(1));
+        assert_eq!(Request::peek_quota_cost(&[4u8]), None);
+        assert_eq!(Request::peek_quota_cost(&[4u8, 0u8]), None);
+        assert_eq!(
+            Request::peek_quota_cost(&[4u8, (MAX_SUBMIT_BATCH + 1) as u8]),
+            None
+        );
+        assert_eq!(
+            Request::peek_quota_cost(&[4u8, MAX_SUBMIT_BATCH as u8]),
+            Some(MAX_SUBMIT_BATCH)
+        );
+        assert_eq!(Request::peek_quota_cost(&[5u8]), None);
+
+        // Empty and oversized batches must fail to decode.
+        let empty = Request::SubmitBatch(Vec::new()).encode();
+        assert!(Request::decode_cfg(empty, &cfg).is_err());
+        let oversized = Request::SubmitBatch(
+            (0..=MAX_SUBMIT_BATCH)
+                .map(|_| sample_submission(6, 64))
+                .collect(),
+        )
+        .encode();
+        assert!(Request::decode_cfg(oversized, &cfg).is_err());
+
+        let resp = Response::SubmittedBatch(vec![
+            (Sha256Digest::from([1u8; 32]), Ok(())),
+            (Sha256Digest::from([2u8; 32]), Err(Rejection::PoolFull)),
+        ]);
+        let renc = resp.encode();
+        assert_eq!(renc.len(), resp.encode_size());
+        assert!(renc.len() <= Response::MAX_ENCODE_SIZE);
+        match Response::decode(renc).unwrap() {
+            Response::SubmittedBatch(items) => {
+                assert_eq!(items.len(), 2);
+                assert_eq!(items[0], (Sha256Digest::from([1u8; 32]), Ok(())));
+                assert_eq!(
+                    items[1],
+                    (Sha256Digest::from([2u8; 32]), Err(Rejection::PoolFull))
+                );
+            }
+            other => panic!("expected SubmittedBatch, got {other:?}"),
+        }
+        let empty_resp = Response::SubmittedBatch(Vec::new()).encode();
+        assert!(Response::decode(empty_resp).is_err());
     }
 }
