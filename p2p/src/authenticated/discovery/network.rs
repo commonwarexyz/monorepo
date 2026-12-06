@@ -8,7 +8,7 @@ use super::{
 use crate::{
     Channel,
     authenticated::{
-        MAX_PAYLOAD_OVERHEAD, Named,
+        MAX_PAYLOAD_OVERHEAD, Suite,
         channels::{self, Channels},
         discovery::types::{InfoVerifier, Myself},
         max_size, router,
@@ -50,7 +50,7 @@ pub struct Network<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metric
 
 impl<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics, U: Upgrader> Network<E, U>
 where
-    U::Suite: Named<U::Name>,
+    U::Suite: Suite,
 {
     /// Create a new instance of an `authenticated` network.
     ///
@@ -124,11 +124,19 @@ where
             cfg.synchrony_bound,
             ip_namespace,
         );
+
+        // A bootstrapper that no tracked peer set names is reached under the suite that follows
+        // from its name. One whose name gives none waits for a peer set that names it.
+        let bootstrappers = cfg
+            .bootstrappers
+            .iter()
+            .map(|(peer, ingress)| (peer.clone(), ingress.clone(), cfg.handshake.named(peer)))
+            .collect();
         let (tracker, tracker_mailbox, oracle) = tracker::Actor::new(
             context.child("tracker"),
             tracker::Config {
                 myself,
-                bootstrappers: cfg.bootstrappers.clone(),
+                bootstrappers,
                 allow_private_ips: cfg.allow_private_ips,
                 allow_dns: cfg.allow_dns,
                 mailbox_size: cfg.mailbox_size,
@@ -404,6 +412,37 @@ mod tests {
             assert_eq!(greeting.ingress, address.into());
             assert_eq!(greeting.timestamp, timestamp);
             assert_eq!(greeting.signature, signer.sign(namespace, &message));
+        });
+    }
+
+    /// Checks that a stock network reaches a bootstrapper that no tracked peer set names under the
+    /// suite the handshake gives its name: the keyed suite.
+    #[test]
+    fn test_bootstrapper_suite_follows_from_its_name() {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            let boot = PrivateKey::from_seed(1).public_key();
+            let address = SocketAddr::from(([127, 0, 0, 1], 7000));
+            let cfg = Config::test(
+                PrivateKey::from_seed(0),
+                address,
+                vec![(
+                    boot.clone(),
+                    SocketAddr::from(([127, 0, 0, 1], 7001)).into(),
+                )],
+                64 * 1024,
+            );
+            let (network, _oracle) = Network::new(context.child("network"), cfg);
+            network.tracker.start();
+            assert_eq!(
+                network.tracker_mailbox.acceptable(boot.clone()).await,
+                [SakeCupsSuite::keyed()]
+            );
+            let (_reservation, suite) = network
+                .tracker_mailbox
+                .dial(boot)
+                .await
+                .expect("bootstrapper must reserve");
+            assert_eq!(suite, SakeCupsSuite::keyed());
         });
     }
 

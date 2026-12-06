@@ -2,7 +2,7 @@ use super::{Metadata, Reservation, bit_set::BitSet, metrics::Metrics, record::Re
 use crate::{
     AddressableTrackedPeers, Ingress, PeerSetUpdate, TrackedPeers,
     authenticated::{
-        Named,
+        Suite,
         dialing::{
             ConnectResult, DialStatus, Dialable, ReserveResult, Slot, Status, Teardown, earliest,
         },
@@ -109,24 +109,24 @@ pub struct Directory<E: Rng + Clock + RuntimeMetrics, C: PublicKey, S, G> {
     metrics: Metrics<C>,
 }
 
-impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Named<C>, G: Clone + 'static>
+impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Suite, G: Clone + 'static>
     Directory<E, C, S, G>
 {
     /// Create a new set of records using the given bootstrappers and local node information.
     ///
-    /// A bootstrapper is reached under the suite that follows from its name while no tracked
-    /// peer set names it.
+    /// Each bootstrapper comes with the suite that follows from its name, if one does. A
+    /// bootstrapper is reached under that suite while no tracked peer set names it, and not at all
+    /// if there is none.
     pub fn init(
         context: E,
-        bootstrappers: Vec<(C, Ingress)>,
+        bootstrappers: Vec<(C, Ingress, Option<S>)>,
         myself: Myself<C, S, G>,
         cfg: Config,
         releaser: Releaser<C>,
     ) -> Self {
         // Create the list of peers and add the bootstrappers.
         let mut peers = HashMap::new();
-        for (peer, ingress) in bootstrappers {
-            let suite = S::named(&peer);
+        for (peer, ingress, suite) in bootstrappers {
             peers.insert(peer, Record::bootstrapper(ingress, suite));
         }
 
@@ -1995,7 +1995,7 @@ mod tests {
             let releaser = new_releaser(context.child("releaser"));
             let mut directory = Directory::<_, _, (), _>::init(
                 context.child("directory"),
-                vec![(bootstrapper_pk.clone(), bootstrapper_ingress)],
+                vec![(bootstrapper_pk.clone(), bootstrapper_ingress, Some(()))],
                 my_info,
                 config,
                 releaser,
@@ -2798,6 +2798,79 @@ mod tests {
             directory.track(4, suited_set(&[&local, &peer], 1)).unwrap();
             let ingress = directory.peers.get(&peer).unwrap().ingress().cloned();
             assert_eq!(ingress, Some(Ingress::Socket(new)));
+        });
+    }
+
+    /// Checks a bootstrapper whose name gives no suite. It is neither listed, dialed nor accepted
+    /// until a tracked set names it. It is then dialed under that set's suite at its configured
+    /// address, and its greeting record is stored and dialed next. Once that set is evicted it is
+    /// unreachable again at its configured address.
+    #[test]
+    fn test_bootstrapper_without_a_suite_waits_for_a_peer_set() {
+        deterministic::Runner::default().start(|context| async move {
+            let signer = PrivateKey::from_seed(0);
+            let local = signer.public_key();
+            let boot_signer = PrivateKey::from_seed(1);
+            let boot = boot_signer.public_key();
+            let other = PrivateKey::from_seed(2).public_key();
+            let configured = SocketAddr::from(([8, 8, 8, 8], 1000));
+            let config = Config {
+                allow_private_ips: true,
+                allow_dns: true,
+                max_sets: NZUsize!(1),
+                dial_fail_limit: 1,
+                peer_connection_cooldown: Duration::from_millis(100),
+                block_duration: Duration::from_secs(100),
+            };
+            let myself = Myself::keyed(signer, NAMESPACE, test_socket(), 0);
+            let releaser = new_releaser(context.child("releaser"));
+            let mut directory = Directory::<_, PublicKey, u8, Signature>::init(
+                context.child("directory"),
+                vec![(boot.clone(), configured.into(), None)],
+                myself,
+                config,
+                releaser,
+            );
+
+            // No tracked set names it, so it is unreachable.
+            assert!(directory.eligible(&boot));
+            assert!(directory.dialable().peers.is_empty());
+            assert!(directory.dial(&boot).is_none());
+            assert!(directory.acceptable(&boot).is_empty());
+            assert!(directory.listen(&boot, 7).is_none());
+
+            // A set names it under suite 7. It is dialed under 7 at its configured address.
+            directory.track(0, suited_set(&[&local, &boot], 7)).unwrap();
+            assert_eq!(directory.dialable().peers, vec![boot.clone()]);
+            assert_eq!(directory.acceptable(&boot), [7]);
+            let (reservation, suite) = directory.dial(&boot).expect("bootstrapper must reserve");
+            assert_eq!(suite, 7);
+            let Metadata::Dialer(_, ingress) = reservation.metadata().clone() else {
+                panic!("dial must reserve as the dialer");
+            };
+            assert_eq!(ingress, Ingress::Socket(configured));
+
+            // Its greeting is stored under 7 and dialed next.
+            assert_eq!(directory.connect(&boot, true), ConnectResult::Session);
+            let greeting = create_info(&boot_signer, test_socket(), 10);
+            directory.update_peers(vec![(greeting.clone(), 7)]);
+            let record = directory.peers.get(&boot).unwrap();
+            assert_eq!(record.ingress(), Some(&greeting.ingress));
+            assert!(record.sharable(&7).is_some());
+            directory.release(reservation.metadata().clone(), reservation.id());
+
+            // A set that does not name it evicts the one that did. It is unreachable again, at its
+            // configured address.
+            directory
+                .track(1, suited_set(&[&local, &other], 7))
+                .unwrap();
+            let record = directory.peers.get(&boot).unwrap();
+            assert_eq!(record.ingress(), Some(&Ingress::Socket(configured)));
+            context.sleep(Duration::from_secs(1)).await;
+            assert!(directory.eligible(&boot));
+            assert!(!directory.dialable().peers.contains(&boot));
+            assert!(directory.dial(&boot).is_none());
+            assert!(directory.acceptable(&boot).is_empty());
         });
     }
 

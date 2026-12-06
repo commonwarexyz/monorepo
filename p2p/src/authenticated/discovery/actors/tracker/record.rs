@@ -46,9 +46,11 @@ pub struct Record<C: PublicKey, S, G = <C as Verifier>::Signature> {
     /// Suite each tracked peer set registers for the peer, oldest set first.
     suites: Vec<(u64, S)>,
 
-    /// Suite of a bootstrapper while no tracked peer set names it, and the address it is
-    /// configured with, dialed while no record of it is held.
-    fallback: Option<(S, Ingress)>,
+    /// Suite of a bootstrapper while no tracked peer set names it, if its name gives one.
+    fallback: Option<S>,
+
+    /// Address a bootstrapper is configured with, dialed while no record of it is held.
+    configured: Option<Ingress>,
 
     /// The connection with the peer and the connection reserved to replace it.
     sessions: Sessions<S>,
@@ -76,6 +78,7 @@ impl<C: PublicKey, S: Clone + PartialEq, G: Clone> Record<C, S, G> {
             address: Address::Unknown,
             suites: Vec::new(),
             fallback: None,
+            configured: None,
             sessions: Sessions::new(),
             primary_sets: 0,
             secondary_sets: 0,
@@ -91,6 +94,7 @@ impl<C: PublicKey, S: Clone + PartialEq, G: Clone> Record<C, S, G> {
             address: Address::Myself(Vec::new()),
             suites: Vec::new(),
             fallback: None,
+            configured: None,
             sessions: Sessions::new(),
             primary_sets: 0,
             secondary_sets: 0,
@@ -101,13 +105,14 @@ impl<C: PublicKey, S: Clone + PartialEq, G: Clone> Record<C, S, G> {
     }
 
     /// Create a new record with a bootstrapper address. The bootstrapper is reached under `suite`
-    /// while no tracked peer set names it.
-    pub fn bootstrapper(ingress: impl Into<Ingress>, suite: S) -> Self {
+    /// while no tracked peer set names it, and not at all while there is no `suite`.
+    pub fn bootstrapper(ingress: impl Into<Ingress>, suite: Option<S>) -> Self {
         let ingress = ingress.into();
         Self {
             address: Address::Bootstrapper(ingress.clone()),
             suites: Vec::new(),
-            fallback: Some((suite, ingress)),
+            fallback: suite,
+            configured: Some(ingress),
             sessions: Sessions::new(),
             primary_sets: 0,
             secondary_sets: 0,
@@ -252,11 +257,9 @@ impl<C: PublicKey, S: Clone + PartialEq, G: Clone> Record<C, S, G> {
                 records.retain(|(suite, _)| accepted.contains(suite));
                 if records.is_empty() {
                     self.address = self
-                        .fallback
-                        .as_ref()
-                        .map_or(Address::Unknown, |(_, ingress)| {
-                            Address::Bootstrapper(ingress.clone())
-                        });
+                        .configured
+                        .clone()
+                        .map_or(Address::Unknown, Address::Bootstrapper);
                 }
             }
             Address::Unknown | Address::Bootstrapper(_) => {}
@@ -266,10 +269,7 @@ impl<C: PublicKey, S: Clone + PartialEq, G: Clone> Record<C, S, G> {
     /// Returns whether the peer is accepted under `suite`, as [Self::suites] lists.
     fn accepts(&self, suite: &S) -> bool {
         if self.suites.is_empty() {
-            return self
-                .fallback
-                .as_ref()
-                .is_some_and(|(fallback, _)| fallback == suite);
+            return self.fallback.as_ref() == Some(suite);
         }
         self.suites
             .iter()
@@ -282,7 +282,7 @@ impl<C: PublicKey, S: Clone + PartialEq, G: Clone> Record<C, S, G> {
         self.suites
             .last()
             .map(|(_, suite)| suite)
-            .or(self.fallback.as_ref().map(|(suite, _)| suite))
+            .or(self.fallback.as_ref())
     }
 
     /// Return the suites to accept the peer under: each one a tracked peer set registers, from
@@ -295,7 +295,7 @@ impl<C: PublicKey, S: Clone + PartialEq, G: Clone> Record<C, S, G> {
             }
         }
         if suites.is_empty() {
-            suites.extend(self.fallback.as_ref().map(|(suite, _)| suite.clone()));
+            suites.extend(self.fallback.clone());
         }
         suites
     }
@@ -459,7 +459,10 @@ impl<C: PublicKey, S: Clone + PartialEq, G: Clone> Record<C, S, G> {
         allow_private_ips: bool,
         allow_dns: bool,
     ) -> DialStatus {
-        if !self.sessions.available(self.suite()) || !self.is_outbound_target() {
+        // A bootstrapper whose name gives no suite has none to dial under until a tracked peer
+        // set names it.
+        let suite = self.suite();
+        if suite.is_none() || !self.sessions.available(suite) || !self.is_outbound_target() {
             return DialStatus::Unavailable;
         }
         let ingress = match (&self.address, self.discovered()) {
@@ -484,9 +487,11 @@ impl<C: PublicKey, S: Clone + PartialEq, G: Clone> Record<C, S, G> {
     ///
     /// A peer is acceptable if:
     /// - The peer is eligible (in a peer set, not ourselves)
+    /// - It has a suite to be accepted under
     /// - We are not already connected or reserved, or our connection is replaceable
     pub fn acceptable(&self) -> bool {
-        self.eligible() && self.sessions.available(self.suite())
+        let suite = self.suite();
+        suite.is_some() && self.eligible() && self.sessions.available(suite)
     }
 
     /// Return the address to dial the peer at, if known.
@@ -681,7 +686,7 @@ mod tests {
     fn test_bootstrapper_initial_state() {
         let socket = test_socket();
         let ingress = Ingress::Socket(socket);
-        let record = Record::<PublicKey, ()>::bootstrapper(socket, ());
+        let record = Record::<PublicKey, ()>::bootstrapper(socket, Some(()));
         assert!(matches!(&record.address, Address::Bootstrapper(i) if *i == ingress));
         assert_eq!(record.status(), Status::Inert);
         assert_eq!(record.primary_sets, 0);
@@ -714,7 +719,7 @@ mod tests {
     #[test]
     fn test_bootstrapper_to_discovered() {
         let socket = test_socket();
-        let mut record = Record::<PublicKey, ()>::bootstrapper(socket, ());
+        let mut record = Record::<PublicKey, ()>::bootstrapper(socket, Some(()));
         let peer_info = create_peer_info::<PrivateKey>(2, socket, 1000);
 
         assert!(record.persistent, "Should start as persistent");
@@ -777,7 +782,7 @@ mod tests {
     #[test]
     fn test_records_follow_their_suites() {
         let configured = Ingress::Socket(test_socket());
-        let mut record = Record::<PublicKey, u8>::bootstrapper(test_socket(), 0);
+        let mut record = Record::<PublicKey, u8>::bootstrapper(test_socket(), Some(0));
         record.register(0, 1);
         record.register(1, 2);
 
@@ -800,6 +805,40 @@ mod tests {
             matches!(&record.address, Address::Bootstrapper(ingress) if *ingress == configured)
         );
         assert_eq!(record.ingress(), Some(&configured));
+    }
+
+    /// Checks that a bootstrapper whose name gives no suite is neither dialed nor accepted until a
+    /// tracked set names it, is then dialed at its configured address under that set's suite, and
+    /// is unreachable again once that set is evicted.
+    #[test]
+    fn test_bootstrapper_without_a_suite_waits_for_a_peer_set() {
+        let configured = Ingress::Socket(test_socket());
+        let now = SystemTime::UNIX_EPOCH;
+        let mut record = Record::<PublicKey, u8>::bootstrapper(test_socket(), None);
+        assert!(record.suite().is_none());
+        assert!(record.suites().is_empty());
+        assert!(record.admitted(now).is_empty());
+        assert!(!record.acceptable());
+        assert_eq!(record.dialable(now, true, true), DialStatus::Unavailable);
+
+        // A tracked set names it.
+        record.register(0, 7);
+        assert_eq!(record.suite(), Some(&7));
+        assert_eq!(record.admitted(now), [7]);
+        assert!(record.acceptable());
+        assert_eq!(record.dialable(now, true, true), DialStatus::Now);
+        assert_eq!(record.ingress(), Some(&configured));
+
+        // Its record is dialed while the set is tracked, and dropped with the set.
+        let info = create_peer_info::<PrivateKey>(1, test_socket2(), 100);
+        assert!(record.update(7, info.clone()));
+        assert_eq!(record.ingress(), Some(&info.ingress));
+        record.unregister(0);
+        assert!(record.admitted(now).is_empty());
+        assert!(!record.acceptable());
+        assert_eq!(record.dialable(now, true, true), DialStatus::Unavailable);
+        assert_eq!(record.ingress(), Some(&configured));
+        assert!(record.persistent);
     }
 
     /// Checks that failed dials keep counting while records arrive that the peer is not dialed at,
@@ -925,7 +964,7 @@ mod tests {
         assert!(record_disc.deletable());
 
         // Test Bootstrapper (persistent)
-        let mut record_boot = Record::<PublicKey, ()>::bootstrapper(test_socket(), ());
+        let mut record_boot = Record::<PublicKey, ()>::bootstrapper(test_socket(), Some(()));
         assert!(!record_boot.deletable()); // Persistent
         record_boot.increment_primary(); // primary_sets = 1
         assert!(!record_boot.deletable());
@@ -956,7 +995,7 @@ mod tests {
         assert!(!record_myself.is_blockable());
 
         // Bootstrapper is blockable
-        let record_boot = Record::<PublicKey, ()>::bootstrapper(test_socket(), ());
+        let record_boot = Record::<PublicKey, ()>::bootstrapper(test_socket(), Some(()));
         assert!(record_boot.is_blockable());
 
         // Unknown is blockable
@@ -1081,7 +1120,7 @@ mod tests {
             ));
 
             // Bootstrapper (no Info yet): Not sharable
-            let record_boot = Record::<PublicKey, ()>::bootstrapper(socket, ());
+            let record_boot = Record::<PublicKey, ()>::bootstrapper(socket, Some(()));
             assert!(record_boot.sharable(&()).is_none());
 
             // Discovered but not Active: Not sharable
@@ -1174,7 +1213,7 @@ mod tests {
 
             // Unknown and Bootstrapper always want info
             assert!(tracked().want(&(), min_fails));
-            assert!(Record::<PublicKey, ()>::bootstrapper(socket, ()).want(&(), min_fails));
+            assert!(Record::<PublicKey, ()>::bootstrapper(socket, Some(())).want(&(), min_fails));
 
             // Myself never wants info
             assert!(!Record::<PublicKey, ()>::myself().want(&(), min_fails));
@@ -1236,8 +1275,8 @@ mod tests {
 
             // Persistent records are never deletable regardless of sets count
             assert!(!Record::<PublicKey, ()>::myself().deletable());
-            assert!(!Record::<PublicKey, ()>::bootstrapper(test_socket(), ()).deletable());
-            let mut record_pers = Record::<PublicKey, ()>::bootstrapper(test_socket(), ());
+            assert!(!Record::<PublicKey, ()>::bootstrapper(test_socket(), Some(())).deletable());
+            let mut record_pers = Record::<PublicKey, ()>::bootstrapper(test_socket(), Some(()));
             assert!(record_pers.update((), peer_info));
             assert!(!record_pers.deletable());
 
@@ -1272,8 +1311,8 @@ mod tests {
         assert!(!Record::<PublicKey, ()>::myself().eligible());
 
         // Persistent records (Bootstrapper) are allowed even with sets=0
-        assert!(Record::<PublicKey, ()>::bootstrapper(test_socket(), ()).eligible());
-        let mut record_pers = Record::<PublicKey, ()>::bootstrapper(test_socket(), ());
+        assert!(Record::<PublicKey, ()>::bootstrapper(test_socket(), Some(())).eligible());
+        let mut record_pers = Record::<PublicKey, ()>::bootstrapper(test_socket(), Some(()));
         assert!(record_pers.update((), peer_info.clone()));
         assert!(record_pers.eligible());
 
@@ -1299,7 +1338,7 @@ mod tests {
     #[test]
     fn test_preferred_suite_skips_the_cooldown() {
         deterministic::Runner::default().start(|mut context| async move {
-            let mut record = Record::<PublicKey, u8>::bootstrapper(test_socket(), 0);
+            let mut record = Record::<PublicKey, u8>::bootstrapper(test_socket(), Some(0));
             for (index, suite) in [(0, 1), (1, 2), (2, 3)] {
                 record.register(index, suite);
             }
@@ -1358,7 +1397,7 @@ mod tests {
     #[test]
     fn test_admitted_within_the_cooldown() {
         deterministic::Runner::default().start(|mut context| async move {
-            let mut record = Record::<PublicKey, u8>::bootstrapper(test_socket(), 0);
+            let mut record = Record::<PublicKey, u8>::bootstrapper(test_socket(), Some(0));
             for (index, suite) in [(0, 1), (1, 2), (2, 3)] {
                 record.register(index, suite);
             }

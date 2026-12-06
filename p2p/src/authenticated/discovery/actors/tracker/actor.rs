@@ -6,7 +6,7 @@ use super::{
 use crate::{
     PeerSetUpdate,
     authenticated::{
-        Named,
+        Suite,
         dialing::{ConnectResult, Slot},
         discovery::actors::{peer, tracker::ingress::Releaser},
     },
@@ -59,7 +59,7 @@ impl<E, C, S, G> Actor<E, C, S, G>
 where
     E: Spawner + Rng + Clock + RuntimeMetrics,
     C: PublicKey,
-    S: Named<C>,
+    S: Suite,
     G: Clone + Send + Sync + 'static,
 {
     /// Create a new tracker [Actor] from the given `context` and `cfg`.
@@ -361,7 +361,6 @@ mod tests {
         Ingress, Manager, Provider, TrackedPeers,
         authenticated::discovery::{
             actors::{peer, tracker},
-            config::Bootstrapper,
             types,
         },
     };
@@ -391,7 +390,7 @@ mod tests {
     fn default_test_config<C: Signer, S: 'static>(
         context: &impl Clock,
         signer: C,
-        bootstrappers: Vec<Bootstrapper<C::PublicKey>>,
+        bootstrappers: Vec<(C::PublicKey, Ingress, Option<S>)>,
     ) -> Config<C::PublicKey, S, C::Signature> {
         Config {
             myself: Myself::keyed(
@@ -581,7 +580,7 @@ mod tests {
             let cfg_with_boot = default_test_config(
                 &context,
                 PrivateKey::from_seed(0),
-                vec![(boot_pk.clone(), boot_addr.into())],
+                vec![(boot_pk.clone(), boot_addr.into(), Some(()))],
             );
             let TestHarness {
                 mailbox: new_mailbox,
@@ -1210,7 +1209,7 @@ mod tests {
             let cfg_initial = default_test_config(
                 &context,
                 PrivateKey::from_seed(0),
-                vec![(boot_pk.clone(), boot_addr.into())],
+                vec![(boot_pk.clone(), boot_addr.into(), Some(()))],
             );
             let TestHarness { mailbox, .. } = setup_actor(context.child("actor"), cfg_initial);
 
@@ -1325,7 +1324,7 @@ mod tests {
             let cfg_initial = default_test_config(
                 &context,
                 PrivateKey::from_seed(0),
-                vec![(boot_pk.clone(), boot_addr.into())],
+                vec![(boot_pk.clone(), boot_addr.into(), Some(()))],
             );
 
             let TestHarness { mailbox, .. } = setup_actor(context.child("actor"), cfg_initial);
@@ -1655,8 +1654,8 @@ mod tests {
         });
     }
 
-    /// Checks that a bootstrapper is reached under the suite that follows from its name until a
-    /// tracked peer set names it, and under that set's suite afterwards.
+    /// Checks that a bootstrapper is reached under the suite it is configured with until a tracked
+    /// peer set names it, and under that set's suite afterwards.
     #[test]
     fn test_bootstrapper_uses_named_suite_until_a_peer_set_names_it() {
         let executor = deterministic::Runner::default();
@@ -1664,8 +1663,11 @@ mod tests {
             let (signer, local) = new_signer_and_pk(0);
             let boot_pk = new_signer_and_pk(99).1;
             let boot_addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 9000);
-            let cfg =
-                default_test_config(&context, signer, vec![(boot_pk.clone(), boot_addr.into())]);
+            let cfg = default_test_config(
+                &context,
+                signer,
+                vec![(boot_pk.clone(), boot_addr.into(), Some(0))],
+            );
             let (mailbox, mut oracle) = setup_suites(context.child("actor"), cfg);
 
             // No peer set names the bootstrapper.
