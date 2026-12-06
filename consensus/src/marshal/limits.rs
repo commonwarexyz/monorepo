@@ -53,7 +53,7 @@ mod tests {
             standard::Standard,
         },
         simplex::{
-            scheme::{Scheme, bls12381_multisig, bls12381_threshold, ed25519, secp256r1},
+            scheme::{Scheme, bls12381_multisig, bls12381_threshold, ed25519, ml_dsa, secp256r1},
             types::{Finalization, Notarization, Proposal, Subject},
         },
         types::{Epoch, Height, Round, View, coding::Commitment},
@@ -65,6 +65,7 @@ mod tests {
         bls12381::primitives::variant::{MinPk, MinSig},
         certificate::{Scoped, Verifier as _, mocks::Fixture},
         ed25519::PublicKey,
+        ml_dsa::MlDsa65,
         sha256::Digest as Sha256,
     };
     use commonware_math::algebra::Random as _;
@@ -190,8 +191,8 @@ mod tests {
 
     #[test]
     fn variable_certificate_overhead() {
-        // These certificates carry a signer bitmap sized by the committee, and ed25519 and
-        // secp256r1 add one signature per signer.
+        // These certificates carry a signer bitmap sized by the committee, and ed25519,
+        // secp256r1 and ML-DSA-65 add one signature per signer.
         let mut rng = test_rng();
         for participants in [4, 128] {
             check_encoding::<StandardVariant, _>(
@@ -200,6 +201,10 @@ mod tests {
             );
         }
         check_encoding::<StandardVariant, _>(secp256r1::fixture(&mut rng, NAMESPACE, 4), 0);
+        check_encoding::<StandardVariant, _>(
+            ml_dsa::fixture::<MlDsa65, _>(&mut rng, NAMESPACE, 4),
+            0,
+        );
         check_encoding::<StandardVariant, _>(
             bls12381_multisig::fixture::<MinSig, _>(&mut rng, NAMESPACE, 4),
             0,

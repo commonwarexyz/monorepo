@@ -5,7 +5,7 @@
 //! Signing schemes differ in whether per-validator activities can be used as evidence of either
 //! liveness or of committing a fault:
 //!
-//! - **Attributable Schemes** ([`ed25519`], [`bls12381_multisig`], [`secp256r1`]): Individual signatures can be
+//! - **Attributable Schemes** ([`ed25519`], [`bls12381_multisig`], [`secp256r1`], `ml_dsa`): Individual signatures can be
 //!   presented to some third party as evidence of either liveness or of committing a fault. Certificates contain signer
 //!   indices alongside individual signatures, enabling secure per-validator activity tracking and conflict detection.
 //!
@@ -58,6 +58,8 @@ pub mod bls12381_multisig;
 pub mod bls12381_threshold;
 pub mod ed25519;
 commonware_macros::stability_mod!(ALPHA, pub mod secp256r1);
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+commonware_macros::stability_mod!(ALPHA, pub mod ml_dsa);
 commonware_macros::stability_mod!(ALPHA, pub mod either);
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -134,7 +136,7 @@ impl<D: Digest, S> CertificateVerifier<D> for S where
 /// A scheme whose subject is [`Subject`] for every digest.
 ///
 /// [`Scheme`] binds the subject of a scheme for one digest at a time. A scheme that wraps
-/// others, such as [`either::Scheme`], is generic over the digest in each call and converts its
+/// others, such as `either::Scheme`, is generic over the digest in each call and converts its
 /// subject through this trait. A scheme implements it by returning the subject unchanged.
 pub trait Native: CertificateScheme {
     /// Returns `subject` as the subject of this scheme.

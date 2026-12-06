@@ -43,6 +43,8 @@
 //! assert!(signer.public_key().verify(namespace, msg, &signature));
 //! ```
 
+pub mod certificate;
+
 use crate::{
     Secret,
     aws_lc::{
