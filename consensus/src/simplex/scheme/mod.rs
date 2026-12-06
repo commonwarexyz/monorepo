@@ -424,7 +424,9 @@ mod tests {
         let mut rng = test_rng();
         let fx = unsigned::scheme::fixture(&mut rng, 4);
         assert_eq!(
-            <unsigned::Scheme<commonware_cryptography::ed25519::PublicKey> as Scheme<Sha256Digest>>::TRANSFER,
+            <unsigned::Scheme<commonware_cryptography::ed25519::PublicKey> as Scheme<
+                Sha256Digest,
+            >>::TRANSFER,
             Transfer::Nothing
         );
         assert_transfer_matches_verify_certificate(&fx.schemes, &fx.verifier);

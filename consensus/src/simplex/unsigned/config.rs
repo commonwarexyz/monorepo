@@ -63,10 +63,7 @@ impl<D: Digest> Floor<D> {
                 epoch,
                 "floor candidate epoch must match engine epoch"
             );
-            assert!(
-                !candidate.view().is_zero(),
-                "use Floor::Genesis for view 0"
-            );
+            assert!(!candidate.view().is_zero(), "use Floor::Genesis for view 0");
             assert!(
                 candidate.view().get() < u64::MAX,
                 "floor view cannot be u64::MAX"
@@ -250,9 +247,7 @@ mod tests {
         },
         types::{Round, ViewDelta},
     };
-    use commonware_cryptography::{
-        Sha256, ed25519::PublicKey, sha256::Digest as Sha256Digest,
-    };
+    use commonware_cryptography::{Sha256, ed25519::PublicKey, sha256::Digest as Sha256Digest};
     use commonware_utils::{NZU32, test_rng};
 
     #[test]
@@ -320,7 +315,8 @@ mod tests {
             Duration::from_secs(10),
             ViewDelta::zero(),
         );
-        let built: RoundRobinElector<Scheme<PublicKey>> = elector.build(fx.schemes[0].participants());
+        let built: RoundRobinElector<Scheme<PublicKey>> =
+            elector.build(fx.schemes[0].participants());
         assert_eq!(
             built.terms().length(),
             TermLength::ONE,

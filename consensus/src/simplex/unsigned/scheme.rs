@@ -349,7 +349,9 @@ impl<D: Digest, P: PublicKey> SimplexScheme<D> for Scheme<P> {
 pub fn fixture<R>(
     rng: &mut R,
     n: u32,
-) -> commonware_cryptography::certificate::mocks::Fixture<Scheme<commonware_cryptography::ed25519::PublicKey>>
+) -> commonware_cryptography::certificate::mocks::Fixture<
+    Scheme<commonware_cryptography::ed25519::PublicKey>,
+>
 where
     R: CryptoRng,
 {
@@ -540,7 +542,10 @@ mod tests {
             .unwrap();
 
         // Single and batch certificate verification always return false.
-        assert!(!fx.verifier.verify_certificate(&mut rng, subject, &cert, &Sequential));
+        assert!(
+            !fx.verifier
+                .verify_certificate(&mut rng, subject, &cert, &Sequential)
+        );
         assert!(!fx.verifier.verify_certificates(
             &mut rng,
             non_empty![(subject, &cert)],
@@ -557,13 +562,13 @@ mod tests {
         assert!(!scoped.verify_certificate(&mut rng, subject, &cert, &Sequential));
 
         // Attestation verification always rejects all attestations.
-        assert!(!fx.verifier.verify_attestation(&mut rng, subject, &atts[0], &Sequential));
-        let res = fx.verifier.verify_attestations(
-            &mut rng,
-            subject,
-            atts.clone(),
-            &Sequential,
+        assert!(
+            !fx.verifier
+                .verify_attestation(&mut rng, subject, &atts[0], &Sequential)
         );
+        let res = fx
+            .verifier
+            .verify_attestations(&mut rng, subject, atts.clone(), &Sequential);
         assert!(res.verified.is_empty());
         assert_eq!(
             res.invalid,

@@ -346,7 +346,10 @@ where
                 let cv = self.state.current_view();
                 self.record_timeout(cv, TimeoutMetricReason::Leader);
                 let outputs = self.state.timeout(cv, TimeoutReason::Leader);
-                if outputs.iter().any(|o| matches!(o, Output::BroadcastBatch(_))) {
+                if outputs
+                    .iter()
+                    .any(|o| matches!(o, Output::BroadcastBatch(_)))
+                {
                     self.summary_deadline = self.context.current() + self.summary_interval;
                 }
                 outputs
@@ -356,7 +359,10 @@ where
                 let cv = self.state.current_view();
                 self.record_timeout(cv, TimeoutMetricReason::Advance);
                 let outputs = self.state.timeout(cv, TimeoutReason::Advance);
-                if outputs.iter().any(|o| matches!(o, Output::BroadcastBatch(_))) {
+                if outputs
+                    .iter()
+                    .any(|o| matches!(o, Output::BroadcastBatch(_)))
+                {
                     self.summary_deadline = self.context.current() + self.summary_interval;
                 }
                 outputs
@@ -371,11 +377,9 @@ where
     /// Appends one durable record to its view section without syncing yet.
     async fn append_record(mut self, record: &Record<D>) -> Self {
         let section = record.view().get();
-        rebind(&mut self.journal, |journal| {
-            journal.append(section, record)
-        })
-        .await
-        .expect("unable to append record to journal");
+        rebind(&mut self.journal, |journal| journal.append(section, record))
+            .await
+            .expect("unable to append record to journal");
         self.dirty_sections.insert(section);
         self
     }
@@ -440,7 +444,9 @@ where
         for (idx, output) in outputs.iter().enumerate() {
             match output {
                 Output::Relay { round, payload } if !saw_record => {
-                    let _ = self.relay.broadcast(*payload, Plan::Propose { round: *round });
+                    let _ = self
+                        .relay
+                        .broadcast(*payload, Plan::Propose { round: *round });
                     leading_relayed = idx + 1;
                 }
                 Output::Record(record) => {
