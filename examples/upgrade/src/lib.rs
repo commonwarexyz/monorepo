@@ -1,15 +1,33 @@
 //! Upgrade a running network to post-quantum cryptography at an epoch boundary.
 //!
-//! Validators are named by an Ed25519 public key that never changes. At a configured epoch
-//! `A` every part of the network that a quantum computer threatens changes at once, and the
-//! chain keeps finalizing:
+//! Validators are named by an Ed25519 public key that never changes. The network moves from
+//! classical to post-quantum cryptography at a configured epoch `A`, and the chain keeps
+//! finalizing:
 //!
 //! ```text
-//!   epochs          0 .. A-1                          A ..
-//!   handshake       SAKE V0, X25519, Ed25519 key      SAKE V2, ML-KEM-768, ML-DSA-65 key
-//!   records         CUPS V0                           CUPS V1
-//!   certificates    BLS12-381 multisig                ML-DSA-65
+//!                   classical                     post-quantum
+//!   handshake       SAKE V0, X25519, Ed25519 key  SAKE V2, ML-KEM-768, ML-DSA-65 key
+//!   records         CUPS V0                       CUPS V1
+//!   certificates    BLS12-381 multisig            ML-DSA-65
 //! ```
+//!
+//! A node that moves from `A-1` to `A` while running keeps accepting classical handshakes until
+//! it evicts the classical peer set of epoch `A-1`. With four tracked peer sets, it does so when
+//! it enters `A+3`:
+//!
+//! ```text
+//!   epoch             0 .. A-1     A     A+1     A+2     A+3 ..
+//!   certificates      classical    post-quantum ---------------->
+//!   a node dials      classical    post-quantum ---------------->
+//!   a node accepts    both --------------------------->  post-quantum
+//! ```
+//!
+//! A node that starts or restarts in epoch `A` or later tracks only post-quantum peer sets, so it
+//! accepts only post-quantum handshakes. A node that syncs from genesis verifies the epochs before
+//! `A` under the classical scheme, so that sync is only as strong as the classical scheme. A node
+//! that must not depend on it starts marshal from a finalization of epoch `A` or later
+//! ([`Start::Floor`](commonware_consensus::marshal::Start::Floor)). Every node here starts from
+//! genesis.
 //!
 //! # One Validator
 //!

@@ -451,18 +451,32 @@ pub trait TestHarness: 'static + Sized {
     ) -> impl Future<Output = bool> + Send;
 
     /// Create a finalization certificate.
-    fn make_finalization(
+    fn make_finalization<N: Scheme<Self::Commitment>>(
         proposal: Proposal<Self::Commitment>,
-        schemes: &[S],
+        schemes: &[N],
         quorum: u32,
-    ) -> Finalization<S, Self::Commitment>;
+    ) -> Finalization<N, Self::Commitment> {
+        let finalizes: Vec<_> = schemes
+            .iter()
+            .take(quorum as usize)
+            .map(|scheme| Finalize::sign(scheme, proposal.clone()).unwrap())
+            .collect();
+        Finalization::from_finalizes(&schemes[0], non_empty![@&finalizes], &Sequential).unwrap()
+    }
 
     /// Create a notarization certificate.
-    fn make_notarization(
+    fn make_notarization<N: Scheme<Self::Commitment>>(
         proposal: Proposal<Self::Commitment>,
-        schemes: &[S],
+        schemes: &[N],
         quorum: u32,
-    ) -> Notarization<S, Self::Commitment>;
+    ) -> Notarization<N, Self::Commitment> {
+        let notarizes: Vec<_> = schemes
+            .iter()
+            .take(quorum as usize)
+            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .collect();
+        Notarization::from_notarizes(&schemes[0], non_empty![@&notarizes], &Sequential).unwrap()
+    }
 
     /// Report a finalization to the mailbox.
     fn report_finalization(
@@ -2150,24 +2164,6 @@ impl TestHarness for StandardHarness {
         handle.mailbox.certified(round, block.clone()).await
     }
 
-    fn make_finalization(proposal: Proposal<D>, schemes: &[S], quorum: u32) -> Finalization<S, D> {
-        let finalizes: Vec<_> = schemes
-            .iter()
-            .take(quorum as usize)
-            .map(|scheme| Finalize::sign(scheme, proposal.clone()).unwrap())
-            .collect();
-        Finalization::from_finalizes(&schemes[0], non_empty![@&finalizes], &Sequential).unwrap()
-    }
-
-    fn make_notarization(proposal: Proposal<D>, schemes: &[S], quorum: u32) -> Notarization<S, D> {
-        let notarizes: Vec<_> = schemes
-            .iter()
-            .take(quorum as usize)
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
-            .collect();
-        Notarization::from_notarizes(&schemes[0], non_empty![@&notarizes], &Sequential).unwrap()
-    }
-
     async fn report_finalization(
         mailbox: &mut Mailbox<S, Self::Variant>,
         finalization: Finalization<S, D>,
@@ -2427,22 +2423,6 @@ impl TestHarness for InlineHarness {
         .await
     }
 
-    fn make_finalization(
-        proposal: Proposal<Self::Commitment>,
-        schemes: &[S],
-        quorum: u32,
-    ) -> Finalization<S, Self::Commitment> {
-        StandardHarness::make_finalization(proposal, schemes, quorum)
-    }
-
-    fn make_notarization(
-        proposal: Proposal<Self::Commitment>,
-        schemes: &[S],
-        quorum: u32,
-    ) -> Notarization<S, Self::Commitment> {
-        StandardHarness::make_notarization(proposal, schemes, quorum)
-    }
-
     async fn report_finalization(
         mailbox: &mut Mailbox<S, Self::Variant>,
         finalization: Finalization<S, Self::Commitment>,
@@ -2617,22 +2597,6 @@ impl TestHarness for DeferredHarness {
             block,
         )
         .await
-    }
-
-    fn make_finalization(
-        proposal: Proposal<Self::Commitment>,
-        schemes: &[S],
-        quorum: u32,
-    ) -> Finalization<S, Self::Commitment> {
-        InlineHarness::make_finalization(proposal, schemes, quorum)
-    }
-
-    fn make_notarization(
-        proposal: Proposal<Self::Commitment>,
-        schemes: &[S],
-        quorum: u32,
-    ) -> Notarization<S, Self::Commitment> {
-        InlineHarness::make_notarization(proposal, schemes, quorum)
     }
 
     async fn report_finalization(
@@ -2972,32 +2936,6 @@ impl TestHarness for CodingHarness {
         block: &CodedBlock<CodingB, ReedSolomon<Sha256>, Sha256>,
     ) -> bool {
         handle.mailbox.certified(round, block.clone()).await
-    }
-
-    fn make_finalization(
-        proposal: Proposal<TestCommitment>,
-        schemes: &[S],
-        quorum: u32,
-    ) -> Finalization<S, TestCommitment> {
-        let finalizes: Vec<_> = schemes
-            .iter()
-            .take(quorum as usize)
-            .map(|scheme| Finalize::sign(scheme, proposal.clone()).unwrap())
-            .collect();
-        Finalization::from_finalizes(&schemes[0], non_empty![@&finalizes], &Sequential).unwrap()
-    }
-
-    fn make_notarization(
-        proposal: Proposal<TestCommitment>,
-        schemes: &[S],
-        quorum: u32,
-    ) -> Notarization<S, TestCommitment> {
-        let notarizes: Vec<_> = schemes
-            .iter()
-            .take(quorum as usize)
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
-            .collect();
-        Notarization::from_notarizes(&schemes[0], non_empty![@&notarizes], &Sequential).unwrap()
     }
 
     async fn report_finalization(
@@ -7989,6 +7927,12 @@ pub type S2 = ed25519_scheme::Scheme;
 /// Holds the certificates of [S] and [S2].
 pub type Both = either::Scheme<S, S2>;
 
+/// Longest a scheme change case waits for marshal to deliver the blocks below an announced tip.
+///
+/// Repair fetches the missing blocks in round trips over [LINK], and a case repairs fewer than
+/// fifty blocks, so the bound is far above what a healthy run needs.
+const DELIVERY_BOUND: Duration = Duration::from_secs(10);
+
 /// The chain a scheme change case builds.
 struct Chain<H: TestHarness> {
     parent: D,
@@ -8056,22 +8000,8 @@ impl<H: TestHarness> Chain<H> {
             parent: View::new(height - 1),
             payload: H::commitment(&block),
         };
-        let notarizes: Vec<_> = signers
-            .iter()
-            .take(QUORUM as usize)
-            .map(|signer| Notarize::sign(signer, proposal.clone()).unwrap())
-            .collect();
-        let notarization =
-            Notarization::from_notarizes(&signers[0], non_empty![@&notarizes], &Sequential)
-                .unwrap();
-        let finalizes: Vec<_> = signers
-            .iter()
-            .take(QUORUM as usize)
-            .map(|signer| Finalize::sign(signer, proposal.clone()).unwrap())
-            .collect();
-        let finalization =
-            Finalization::from_finalizes(&signers[0], non_empty![@&finalizes], &Sequential)
-                .unwrap();
+        let notarization = H::make_notarization(proposal.clone(), signers, QUORUM);
+        let finalization = H::make_finalization(proposal, signers, QUORUM);
         self.finalizations.push(finalization.encode());
 
         // Report both certificates.
@@ -8087,6 +8017,58 @@ impl<H: TestHarness> Chain<H> {
         self.parent = H::digest(&block);
         self.parent_commitment = H::commitment(&block);
         self.blocks.push(block);
+    }
+
+    /// Waits until marshal announces the finalized tip `through` to `application`, then at most
+    /// [DELIVERY_BOUND] for the block at that height. Checks that `application` holds a block at
+    /// every height from at most `resumed` through `through`, and that the last block it recorded
+    /// at each height is this chain's. A restarted marshal may deliver the blocks just below
+    /// `resumed` again.
+    async fn assert_delivered(
+        &self,
+        context: &deterministic::Context,
+        application: &Application<H::ApplicationBlock>,
+        resumed: u64,
+        through: u64,
+    ) {
+        // Wait for the tip, then for its block.
+        while application.tip().map(|(height, _)| height) != Some(Height::new(through)) {
+            context.sleep(Duration::from_millis(10)).await;
+        }
+        let deadline = context.current() + DELIVERY_BOUND;
+        while !application.blocks().contains_key(&Height::new(through))
+            && context.current() < deadline
+        {
+            context.sleep(Duration::from_millis(10)).await;
+        }
+
+        // The delivered heights form one run that reaches back to `resumed`.
+        let delivered = application.blocks();
+        let heights: Vec<u64> = delivered.keys().map(|height| height.get()).collect();
+        let lowest = heights.first().copied().unwrap_or(resumed);
+        assert!(
+            lowest <= resumed,
+            "delivery must resume at or below height {resumed}, not at {lowest}"
+        );
+        assert_eq!(
+            heights,
+            (lowest..=through).collect::<Vec<_>>(),
+            "marshal must deliver every height from {lowest} through {through}"
+        );
+
+        // The last block recorded at each height is the one this chain holds there.
+        let genesis = H::digest(&H::genesis_block(NUM_VALIDATORS as u16));
+        for (height, block) in delivered {
+            let expected = match height.get() {
+                0 => genesis,
+                height => H::digest(self.block(height)),
+            };
+            assert_eq!(
+                block.digest(),
+                expected,
+                "the last block delivered at height {height} must be the chain's"
+            );
+        }
     }
 
     /// Waits until `mailbox` holds the finalization of each of `heights`, then checks that it
@@ -8119,19 +8101,10 @@ impl<H: TestHarness> Chain<H> {
     }
 }
 
-/// Waits until `application` has processed the block at `height`.
-async fn wait_for_tip<B: crate::Block>(
-    context: &deterministic::Context,
-    application: &Application<B>,
-    height: u64,
-) {
-    while application.tip().map(|(height, _)| height) != Some(Height::new(height)) {
-        context.sleep(Duration::from_millis(10)).await;
-    }
-}
-
 /// Test that one marshal finalizes, restarts, and serves a chain whose epochs use different
-/// certificate schemes, on stores a marshal of one scheme wrote.
+/// certificate schemes, on stores a marshal of one scheme wrote. Before each restart and at the
+/// end, the validator's application has received every block from where its run resumed. At the
+/// end, a peer that syncs from the validator has received every block from height 1.
 ///
 /// ```text
 ///   heights    1..=10      11..=19     20..=39     40..=45
@@ -8190,7 +8163,9 @@ pub fn scheme_change<H: TestHarness>() {
                 .extend(&mut handle, &left, |certificate| certificate)
                 .await;
         }
-        wait_for_tip(&context, &setup.application, 10).await;
+        chain
+            .assert_delivered(&context, &setup.application, 1, 10)
+            .await;
         setup.crash().await;
 
         // Reopen the same stores on a marshal that holds both schemes.
@@ -8226,7 +8201,9 @@ pub fn scheme_change<H: TestHarness>() {
                 .extend(&mut handle, &right, either::Certificate::Right)
                 .await;
         }
-        wait_for_tip(&context, &setup.application, 30).await;
+        chain
+            .assert_delivered(&context, &setup.application, 11, 30)
+            .await;
         setup.crash().await;
 
         // Restart with the schedule an application restores from its own state.
@@ -8288,7 +8265,9 @@ pub fn scheme_change<H: TestHarness>() {
                 .extend(&mut handle, &left, either::Certificate::Left)
                 .await;
         }
-        wait_for_tip(&context, &setup.application, 45).await;
+        chain
+            .assert_delivered(&context, &setup.application, 31, 45)
+            .await;
         chain
             .assert_finalized(&context, &handle.mailbox, 1..=19, either::Side::Left)
             .await;
@@ -8312,6 +8291,8 @@ pub fn scheme_change<H: TestHarness>() {
         chain
             .assert_finalized(&context, &peer.mailbox, [25], either::Side::Right)
             .await;
-        wait_for_tip(&context, &peer.application, 45).await;
+        chain
+            .assert_delivered(&context, &peer.application, 1, 45)
+            .await;
     })
 }

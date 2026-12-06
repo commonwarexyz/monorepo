@@ -33,9 +33,10 @@
 //!
 //! Two peers connected under an older suite move to the latest once both register it. They
 //! connect again under the latest suite while the old connection carries traffic, and the old
-//! connection closes only after the new one is up. A replacement that the listener refuses
-//! leaves the old connection open. A connection still under a suite its peer is no longer
-//! accepted under is closed.
+//! connection closes only after the new one is up. A replacement that the listener refuses before
+//! the handshake completes leaves the old connection open. A connection still under a suite its
+//! peer is no longer accepted under is closed. Suites overlap and change as the
+//! [lookup](crate::authenticated::lookup) documentation describes.
 //!
 //! ## Discovery
 //!

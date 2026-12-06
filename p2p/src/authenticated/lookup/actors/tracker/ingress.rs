@@ -23,7 +23,7 @@ use std::{collections::VecDeque, fmt, net::IpAddr, sync::Arc};
 
 /// Messages that can be sent to the tracker actor.
 #[derive(Debug)]
-pub enum Message<C: Array, S = ()> {
+pub enum Message<C: Array, S> {
     /// Register a peer set at a given index.
     Register {
         index: u64,
@@ -56,9 +56,6 @@ pub enum Message<C: Array, S = ()> {
     Connect {
         /// The public key of the peer.
         public_key: C,
-
-        /// Whether we dialed the peer.
-        dialer: bool,
 
         /// The mailbox of the peer actor.
         peer: peer::Mailbox,
@@ -136,7 +133,7 @@ impl<C: Array, S> Policy for Message<C, S> {
 
 /// Mailbox for sending messages to the tracker actor.
 #[derive(Clone, Debug)]
-pub struct Mailbox<C: Array, S = ()>(mailbox::Sender<Message<C, S>>);
+pub struct Mailbox<C: Array, S>(mailbox::Sender<Message<C, S>>);
 
 impl<C: Array, S: Suite> Mailbox<C, S> {
     pub(crate) const fn new(sender: mailbox::Sender<Message<C, S>>) -> Self {
@@ -144,12 +141,8 @@ impl<C: Array, S: Suite> Mailbox<C, S> {
     }
 
     /// Send a `Connect` message to the tracker.
-    pub(crate) fn connect(&self, public_key: C, peer: peer::Mailbox, dialer: bool) -> Feedback {
-        self.0.enqueue(Message::Connect {
-            public_key,
-            dialer,
-            peer,
-        })
+    pub(crate) fn connect(&self, public_key: C, peer: peer::Mailbox) -> Feedback {
+        self.0.enqueue(Message::Connect { public_key, peer })
     }
 
     /// Request dialable peers from the tracker.
@@ -297,13 +290,8 @@ impl<C: Array, S: Suite> Oracle<C, S> {
     ///   set 5 evicted      a connection made under A is closed
     /// ```
     ///
-    /// Two peers that register a new suite at different times stay connected. The one that is
-    /// behind still dials under a suite the other accepts.
-    ///
-    /// A suite stays accepted for a peer until the last tracked peer set that registers it is
-    /// evicted. After a peer changes its key, the holder of the old key can therefore connect as
-    /// that peer whenever the peer is not connected, until that eviction. To retire a key sooner,
-    /// track newer peer sets until the sets that register it are evicted.
+    /// The [module documentation](crate::authenticated::lookup) describes how long a suite stays
+    /// accepted and how to change suites.
     ///
     /// # Panics
     ///
@@ -391,7 +379,7 @@ mod tests {
     fn test_peer_set_limit_includes_local_identity() {
         let local = PrivateKey::from_seed(0).public_key();
         let (sender, _receiver) =
-            mailbox::new::<Message<PublicKey>>(crate::utils::mocks::Metrics, NZUsize!(1));
+            mailbox::new::<Message<PublicKey, ()>>(crate::utils::mocks::Metrics, NZUsize!(1));
         let mut oracle = Oracle::new(sender, local, 2);
         let peer_1 = PrivateKey::from_seed(1).public_key();
         let peer_2 = PrivateKey::from_seed(2).public_key();

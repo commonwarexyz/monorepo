@@ -186,6 +186,13 @@ where
     fn certificate_codec_config_unbounded() -> <Self::Certificate as Read>::Cfg {
         S::certificate_codec_config_unbounded()
     }
+
+    fn certificate_codec_config_scoped<T: 'static>(
+        cfg: &<Self::Certificate as Read>::Cfg,
+        scope: &T,
+    ) -> <Self::Certificate as Read>::Cfg {
+        S::certificate_codec_config_scoped(cfg, scope)
+    }
 }
 
 impl<S> CertificateScheme for Scheme<S>
@@ -317,5 +324,66 @@ where
 
     fn is_attributable() -> bool {
         S::is_attributable()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        simplex::{
+            scheme::{bls12381_multisig, ed25519, either},
+            types::{Finalization, Finalize, Proposal},
+        },
+        types::{Epoch, View},
+    };
+    use commonware_codec::Decode as _;
+    use commonware_cryptography::{
+        bls12381::primitives::variant::MinPk,
+        certificate::{ConstantProvider, Provider as _},
+        sha256::Digest as Sha256Digest,
+    };
+
+    /// Ed25519 in some epochs and BLS multisig in others.
+    type Both = either::Scheme<
+        ed25519::Scheme,
+        bls12381_multisig::Scheme<commonware_cryptography::ed25519::PublicKey, MinPk>,
+    >;
+
+    /// Checks that a wrapped scheme derives the configuration of a certificate from its scope as
+    /// the scheme it wraps does, so a stored finalization of an [either::Scheme] decodes by its
+    /// epoch.
+    #[test]
+    fn test_wrapped_scheme_decodes_by_scope() {
+        let mut rng = test_rng();
+        let left = ed25519::fixture(&mut rng, b"wrapped", 4);
+        let right = bls12381_multisig::fixture::<MinPk, _>(&mut rng, b"wrapped", 4);
+        let schedule = either::Schedule::new();
+        schedule.set(Epoch::new(1), either::Side::Right);
+        let cfg = either::Provider::new(
+            schedule,
+            ConstantProvider::<_, Epoch>::new(left.verifier),
+            ConstantProvider::<_, Epoch>::new(right.verifier),
+        )
+        .certificate_codec_config_unbounded();
+
+        // Finalize a proposal of epoch 1 with the second scheme and decode it wrapped.
+        let proposal = Proposal::new(
+            Round::new(Epoch::new(1), View::new(1)),
+            View::new(0),
+            Sha256::hash(&[b"payload"]),
+        );
+        let finalizes: Vec<_> = right
+            .schemes
+            .iter()
+            .map(|scheme| Finalize::sign(scheme, proposal.clone()).unwrap())
+            .collect();
+        let finalization =
+            Finalization::from_finalizes(&right.schemes[0], non_empty![@&finalizes], &Sequential)
+                .unwrap();
+        let encoded = finalization.encode();
+        let decoded =
+            Finalization::<Scheme<Both>, Sha256Digest>::decode_cfg(encoded.clone(), &cfg).unwrap();
+        assert_eq!(decoded.encode(), encoded);
     }
 }

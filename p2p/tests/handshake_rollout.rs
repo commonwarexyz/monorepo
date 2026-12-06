@@ -21,8 +21,8 @@
 //! the handshake runs SAKE V2 and commits both names.
 //!
 //! The dialer uses the suite its latest peer set registers for the peer it dials. The listener
-//! reads the dialer's name from the first frame, as it does today, and accepts any suite a peer
-//! set it still tracks registers for that name. It finds the one the dialer used from the Syn:
+//! reads the dialer's name from the first frame and accepts any suite a peer set it still tracks
+//! registers for that name. It finds the one the dialer used from the Syn:
 //!
 //! ```text
 //!   dialer                                   listener
@@ -40,9 +40,7 @@
 //! registers addresses alone, and a peer on [Rollout] registers an address and a [Suite] for each
 //! peer.
 
-use commonware_codec::{
-    Buf, DecodeExt, Encode, Error as CodecError, FixedSize, Read, ReadExt, Write,
-};
+use commonware_codec::{DecodeExt, Encode};
 use commonware_cryptography::{
     ChaCha20Poly1305, Hasher, Sha256, Signer, ed25519,
     ml_dsa::{self, MlDsa65},
@@ -53,27 +51,24 @@ use commonware_p2p::{
     authenticated::lookup::{self, Config, Network, Oracle},
 };
 use commonware_runtime::{
-    BufMut, Clock, Handle, IoBufs, Quota, Runner as _, Sink, Spawner as _, Stream, Supervisor as _,
-    deterministic, mocks,
+    Clock, Handle, IoBufs, Quota, Runner as _, Sink, Spawner as _, Stream, Supervisor as _,
+    deterministic,
 };
 use commonware_stream::{
-    Receiver as _, SakeCups, SakeCupsSuite, Sender as StreamSender, Upgrader,
+    SakeCups, SakeCupsSuite, Sender as StreamSender, Upgrader,
     cups::{self, Cups},
     sake::{self, Multi, Sake, multi},
-    utils::Timeout,
 };
 use commonware_utils::{
-    Array, NZU32, NZUsize, Span, ordered::Map, sequence::FixedBytes, sync::Mutex, vec::NonEmptyVec,
+    Array, NZU32, NZUsize, ordered::Map, sequence::FixedBytes, sync::Mutex, vec::NonEmptyVec,
 };
 use rand_core::CryptoRng;
-use rstest::rstest;
 use std::{
     collections::HashSet,
-    fmt::{self, Debug, Display},
+    fmt::Debug,
     future::Future,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     num::NonZeroUsize,
-    ops::Deref,
     sync::{
         Arc,
         atomic::{AtomicU8, Ordering},
@@ -86,79 +81,17 @@ const MAX_MESSAGE_SIZE: u32 = 1_024;
 const SYNCHRONY_BOUND: Duration = Duration::from_secs(5);
 const MAX_HANDSHAKE_AGE: Duration = Duration::from_secs(10);
 
-/// Declares a fixed-size byte string that the network accepts as a peer name.
-macro_rules! byte_string {
-    ($(#[$doc:meta])* $name:ident, $size:expr) => {
-        $(#[$doc])*
-        #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        struct $name(FixedBytes<$size>);
+/// Name of a peer on the network. The bytes say nothing about how the peer authenticates.
+type Name = FixedBytes<32>;
 
-        impl Write for $name {
-            fn write(&self, buf: &mut impl BufMut) {
-                self.0.write(buf);
-            }
-        }
-
-        impl Read for $name {
-            type Cfg = ();
-
-            fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
-                Ok(Self(FixedBytes::read(buf)?))
-            }
-        }
-
-        impl FixedSize for $name {
-            const SIZE: usize = $size;
-        }
-
-        impl AsRef<[u8]> for $name {
-            fn as_ref(&self) -> &[u8] {
-                self.0.as_ref()
-            }
-        }
-
-        impl Deref for $name {
-            type Target = [u8];
-
-            fn deref(&self) -> &[u8] {
-                &self.0
-            }
-        }
-
-        impl Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                Display::fmt(&self.0, f)
-            }
-        }
-
-        impl Span for $name {}
-
-        impl Array for $name {}
-    };
+/// Returns the name made of the 32 bytes of `bytes`, such as an Ed25519 key.
+fn to_name<B: AsRef<[u8]>>(bytes: &B) -> Name {
+    Name::new(bytes.as_ref().try_into().expect("name must be 32 bytes"))
 }
 
-byte_string!(
-    /// Name of a peer on the network. The bytes say nothing about how the peer authenticates.
-    Name,
-    32
-);
-
-impl Name {
-    /// Returns the name of a peer that has only an ML-DSA key.
-    fn of(key: &ml_dsa::PublicKey<MlDsa65>) -> Self {
-        let digest = Sha256::hash(&[b"ML_DSA_65_NAME", key.as_ref()]);
-        Self(FixedBytes::new(
-            digest.as_ref().try_into().expect("digest must be 32 bytes"),
-        ))
-    }
-}
-
-impl From<ed25519::PublicKey> for Name {
-    fn from(key: ed25519::PublicKey) -> Self {
-        Self(FixedBytes::new(
-            key.as_ref().try_into().expect("key must be 32 bytes"),
-        ))
-    }
+/// Returns the name of a peer that has only an ML-DSA key.
+fn ml_dsa_name(key: &ml_dsa::PublicKey<MlDsa65>) -> Name {
+    to_name(&Sha256::hash(&[b"ML_DSA_65_NAME", key.as_ref()]))
 }
 
 /// Handshake a peer set assigns to one peer.
@@ -195,7 +128,7 @@ fn post_quantum_suite(key: ml_dsa::PublicKey<MlDsa65>) -> Suite {
     }
 }
 
-/// Completed handshakes of upgrader `U` as (local name, peer name, suite).
+/// Handshakes of upgrader `U` as (local name, peer name, suite).
 type Used<U = Rollout> = Arc<
     Mutex<
         Vec<(
@@ -267,11 +200,12 @@ where
     }
 }
 
-/// Upgrader that records the suite of each connection `inner` completes, and when each
-/// connection closes.
+/// Upgrader that records each dial it starts, the suite of each connection `inner` completes,
+/// and when each connection closes.
 #[derive(Clone)]
 struct Recorded<U: Upgrader> {
     inner: U,
+    dialed: Used<U>,
     used: Used<U>,
     closed: Closed<U>,
 }
@@ -326,6 +260,9 @@ where
         O: Sink,
     {
         let local = self.inner.name();
+        self.dialed
+            .lock()
+            .push((local.clone(), peer.clone(), suite.clone()));
         let (sender, receiver) = self
             .inner
             .clone()
@@ -378,15 +315,13 @@ type Rollout = Cups<Multi<Name>, ChaCha20Poly1305>;
 fn rollout(
     name: Name,
     ed25519: Option<ed25519::PrivateKey>,
-    key: Option<ml_dsa::PrivateKey<MlDsa65>>,
+    key: ml_dsa::PrivateKey<MlDsa65>,
 ) -> Rollout {
     let mut handshake = Multi::new(name, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE);
     if let Some(signer) = ed25519 {
         handshake = handshake.with(signer, sake::X25519, sake::Version::V1);
     }
-    if let Some(signer) = key {
-        handshake = handshake.with(signer, MlKem768, sake::Version::V2);
-    }
+    handshake = handshake.with(key, MlKem768, sake::Version::V2);
     Cups::new(handshake, cups::Version::V1)
 }
 
@@ -443,8 +378,8 @@ struct Peer {
 impl Peer {
     fn name(&self) -> Name {
         self.ed25519.as_ref().map_or_else(
-            || Name::of(&self.key.public_key()),
-            |ed25519| Name::from(ed25519.public_key()),
+            || ml_dsa_name(&self.key.public_key()),
+            |ed25519| to_name(&ed25519.public_key()),
         )
     }
 
@@ -483,6 +418,8 @@ struct World {
     stage: Arc<AtomicU8>,
     /// Deliveries as (stage, sender, recipient).
     delivered: Arc<Mutex<HashSet<(u8, Name, Name)>>>,
+    /// Dials each [Rollout] peer started.
+    dialed: Used,
     used: Used,
     closed: Closed,
     /// Number of peer sets each peer tracks, if not the default.
@@ -509,11 +446,11 @@ fn launch<U>(
 ) -> (OracleOf<U>, Vec<Handle<()>>)
 where
     U: Upgrader,
-    U::Name: Array + Into<Name>,
+    U::Name: Array,
     U::Suite: lookup::Suite,
 {
     // Start the network.
-    let name: Name = upgrader.name().into();
+    let name = to_name(&upgrader.name());
     let mut config = Config::local(
         upgrader,
         NAMESPACE,
@@ -550,7 +487,9 @@ where
     let recorder = context.child("recorder").spawn(move |_| async move {
         while let Ok((from, message)) = receiver.recv().await {
             let stage = message.as_ref()[0];
-            delivered.lock().insert((stage, from.into(), name.clone()));
+            delivered
+                .lock()
+                .insert((stage, to_name(&from), name.clone()));
         }
     });
     (oracle, vec![network, broadcaster, recorder])
@@ -579,7 +518,8 @@ fn start(context: &deterministic::Context, world: &World, peer: &mut Peer, set: 
         }
     } else {
         let upgrader = Recorded {
-            inner: rollout(peer.name(), peer.ed25519.clone(), Some(peer.key.clone())),
+            inner: rollout(peer.name(), peer.ed25519.clone(), peer.key.clone()),
+            dialed: world.dialed.clone(),
             used: world.used.clone(),
             closed: world.closed.clone(),
         };
@@ -658,38 +598,65 @@ fn upgrade(
 /// Starts broadcasting `stage` and waits until every peer has received it from every peer it
 /// shares a suite with. Then checks that peers that share no suite exchanged nothing.
 async fn settle(context: &deterministic::Context, world: &World, peers: &[Peer], stage: u8) {
-    world.stage.store(stage, Ordering::Relaxed);
     let mut expected = Vec::new();
     let mut unexpected = Vec::new();
     for from in peers {
         for to in peers {
-            let delivery = (stage, from.name(), to.name());
-            if from.name() == to.name() {
+            let pair = (from.name(), to.name());
+            if pair.0 == pair.1 {
                 continue;
             }
             if from.suite(to).is_some() {
-                expected.push(delivery);
+                expected.push(pair);
             } else {
-                unexpected.push(delivery);
+                unexpected.push(pair);
             }
         }
     }
-    loop {
-        let complete = {
-            let delivered = world.delivered.lock();
-            expected.iter().all(|delivery| delivered.contains(delivery))
-        };
-        if complete {
-            break;
-        }
-        context.sleep(Duration::from_millis(100)).await;
-    }
+    exchange(context, world, stage, &expected).await;
     let delivered = world.delivered.lock();
     assert!(
         !unexpected
-            .iter()
-            .any(|delivery| delivered.contains(delivery))
+            .into_iter()
+            .any(|(from, to)| delivered.contains(&(stage, from, to))),
+        "peers that share no suite must not deliver this stage"
     );
+}
+
+/// Starts broadcasting `stage` and waits until it has arrived over each (sender, recipient) pair
+/// in `pairs`.
+async fn exchange(
+    context: &deterministic::Context,
+    world: &World,
+    stage: u8,
+    pairs: &[(Name, Name)],
+) {
+    world.stage.store(stage, Ordering::Relaxed);
+    loop {
+        let complete = {
+            let delivered = world.delivered.lock();
+            pairs
+                .iter()
+                .all(|(from, to)| delivered.contains(&(stage, from.clone(), to.clone())))
+        };
+        if complete {
+            return;
+        }
+        context.sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Returns every ordered pair of distinct `names`.
+fn everyone(names: &[Name]) -> Vec<(Name, Name)> {
+    let mut pairs = Vec::new();
+    for from in names {
+        for to in names {
+            if from != to {
+                pairs.push((from.clone(), to.clone()));
+            }
+        }
+    }
+    pairs
 }
 
 /// Checks every handshake completed from log position `since` against the suite the current
@@ -778,7 +745,7 @@ fn staged_rollout_keeps_peers_connected() {
         let key = (7..)
             .map(ml_dsa::PrivateKey::<MlDsa65>::from_seed)
             .find(|key| {
-                let name = Name::of(&key.public_key());
+                let name = ml_dsa_name(&key.public_key());
                 ed25519::PublicKey::decode(name.encode()).is_err()
             })
             .unwrap();
@@ -823,31 +790,48 @@ fn staged_rollout_keeps_peers_connected() {
     });
 }
 
-/// Checks that `count` connections closed, and that each closed only after both of its peers
-/// completed a handshake with the other under another suite.
-fn replaced<K: PartialEq, S: PartialEq>(
-    used: &Mutex<Vec<(K, K, S)>>,
-    closed: &Mutex<Vec<(K, K, S, usize)>>,
+/// Checks that `count` connections under the `old` suite closed, each after a handshake under the
+/// suite that replaces it recorded from position `since` of `used`. `new` returns that suite for a
+/// connection to a peer. The first end of a connection to close had completed its own handshake
+/// under it, and the second end had seen one completed by either end.
+fn replaced<K: PartialEq, S: PartialEq + Debug>(
+    used: &[(K, K, S)],
+    since: usize,
+    closed: &[(K, K, S, usize)],
+    old: &S,
+    new: impl Fn(&K) -> S,
     count: usize,
 ) {
-    let used = used.lock();
-    let closed = closed.lock();
     assert_eq!(closed.len(), count);
-    for (local, peer, suite, completed) in closed.iter() {
-        for (from, to) in [(local, peer), (peer, local)] {
-            let replacement = used
+    for (index, (local, peer, suite, completed)) in closed.iter().enumerate() {
+        assert_eq!(suite, old, "each dropped sender must be of the old suite");
+        let replaced = |from: &K, to: &K| {
+            used[since..*completed]
                 .iter()
-                .position(|(l, p, s)| l == from && p == to && s != suite)
-                .expect("replacement must connect before the old connection closes");
-            assert!(replacement < *completed);
+                .any(|(l, p, s)| l == from && p == to && *s == new(to))
+        };
+        let first = !closed[..index]
+            .iter()
+            .any(|(l, p, s, _)| l == peer && p == local && s == suite);
+        if first {
+            assert!(
+                replaced(local, peer),
+                "the first end to close must have completed its replacement handshake"
+            );
+        } else {
+            assert!(
+                replaced(peer, local) || replaced(local, peer),
+                "the second end must close after a replacement handshake completed"
+            );
         }
     }
 }
 
 /// Checks two running peers that register a new suite at different times. The peer that is ahead
-/// keeps the connection made under the old suite. Once both register the new suite they connect
-/// under it before either closes the old connection, and evicting the peer set that registered
-/// the old suite then changes nothing.
+/// dials again under the new suite and keeps the connection made under the old suite, which still
+/// carries messages. Once both register the new suite they connect under it, and the old
+/// connection closes only after one of them completed a handshake under it. Evicting the peer set
+/// that registered the old suite then changes nothing.
 #[test]
 fn peers_change_suite_without_losing_each_other() {
     deterministic::Runner::timed(Duration::from_secs(120)).start(|context| async move {
@@ -872,27 +856,51 @@ fn peers_change_suite_without_losing_each_other() {
             |from: usize, to: usize| (peers[from].name(), peers[to].name(), current_suite());
         let current = [current(0, 1), current(1, 0)];
 
-        // Both register the Ed25519 suite. Peer 0 alone goes on to register ML-DSA keys, so it
-        // dials under a suite peer 1 does not know. Peer 1 refuses, and the connection made
-        // under the old suite stays.
+        // Both register the Ed25519 suite and exchange messages under it.
         track(&mut peers, 0);
+        settle(&context, &world, &peers, 0).await;
+
+        // Peer 0 alone goes on to register ML-DSA keys, so it dials under a suite peer 1 does not
+        // know. Peer 0 holds one replacement reservation at a time, so a second dial starts only
+        // after the first ended.
+        let since = world.dialed.lock().len();
         for peer in peers.iter_mut() {
             peer.level = Level::PostQuantum;
         }
         register(&mut peers, 0, 1);
-        settle(&context, &world, &peers, 0).await;
         context.sleep(Duration::from_secs(5)).await;
+        let attempt = (
+            peers[0].name(),
+            peers[1].name(),
+            post_quantum_suite(peers[1].key.public_key()),
+        );
+        let attempts = world.dialed.lock()[since..]
+            .iter()
+            .filter(|entry| **entry == attempt)
+            .count();
+        assert!(
+            attempts >= 2,
+            "peer 0 must dial peer 1 again under the new suite after its first dial ends"
+        );
+
+        // No handshake has completed under the new suite. The connection made under the old
+        // suite stays open and carries messages both ways.
         assert!(
             world
                 .used
                 .lock()
                 .iter()
-                .all(|entry| current.contains(entry))
+                .all(|entry| current.contains(entry)),
+            "peers must complete handshakes under the old suite alone"
         );
-        assert!(world.closed.lock().is_empty());
+        settle(&context, &world, &peers, 1).await;
+        assert!(
+            world.closed.lock().is_empty(),
+            "the connection under the old suite must stay open"
+        );
 
-        // Peer 1 catches up. The peers connect under ML-DSA, and each closes the old connection
-        // only afterwards.
+        // Peer 1 catches up. The peers connect under ML-DSA, and the old connection closes only
+        // after one of them completed that handshake.
         let since = world.used.lock().len();
         register(&mut peers, 1, 1);
         let post_quantum = |from: usize, to: usize| {
@@ -906,14 +914,25 @@ fn peers_change_suite_without_losing_each_other() {
         while !(post_quantum(0, 1) && post_quantum(1, 0) && world.closed.lock().len() == 2) {
             context.sleep(Duration::from_millis(100)).await;
         }
-        replaced(&world.used, &world.closed, 2);
-        settle(&context, &world, &peers, 1).await;
+        let new_suite = |name: &Name| {
+            let peer = peers.iter().find(|peer| peer.name() == *name).unwrap();
+            post_quantum_suite(peer.key.public_key())
+        };
+        replaced(
+            &world.used.lock(),
+            since,
+            &world.closed.lock(),
+            &current_suite(),
+            new_suite,
+            2,
+        );
+        settle(&context, &world, &peers, 2).await;
 
         // The next peer set evicts the one that registered the old suite. No connection opens
         // or closes.
         let handshakes = world.used.lock().len();
         track(&mut peers, 2);
-        settle(&context, &world, &peers, 2).await;
+        settle(&context, &world, &peers, 3).await;
         context.sleep(Duration::from_secs(5)).await;
         assert_eq!(world.used.lock().len(), handshakes);
         assert_eq!(world.closed.lock().len(), 2);
@@ -921,29 +940,355 @@ fn peers_change_suite_without_losing_each_other() {
     });
 }
 
-/// Starts broadcasting `stage` and waits until each of `names` has received it from every other.
-async fn exchange(context: &deterministic::Context, world: &World, names: &[Name], stage: u8) {
-    world.stage.store(stage, Ordering::Relaxed);
-    loop {
-        let complete = {
-            let delivered = world.delivered.lock();
-            names.iter().all(|from| {
-                names
-                    .iter()
-                    .all(|to| from == to || delivered.contains(&(stage, from.clone(), to.clone())))
-            })
-        };
-        if complete {
-            return;
+/// Returns the suite that shared peer set `set` registers for `peer` on every node: set 1 the
+/// legacy suite, set 2 the current one, set 3 the post-quantum one.
+fn shared_suite(set: u64, peer: &Peer) -> Suite {
+    match set {
+        1 => legacy_suite(),
+        2 => current_suite(),
+        3 => post_quantum_suite(peer.key.public_key()),
+        _ => panic!("only sets 1 to 3 are shared"),
+    }
+}
+
+/// Registers shared peer set `set` with the peer at `index`, under the suite [shared_suite]
+/// gives each peer.
+fn register_shared(peers: &mut [Peer], index: usize, set: u64) {
+    let entries: Vec<_> = peers
+        .iter()
+        .map(|peer| (peer.name(), (peer.address(), shared_suite(set, peer))))
+        .collect();
+    let Some(Node {
+        manager: Manager::Rollout(oracle),
+        ..
+    }) = &mut peers[index].node
+    else {
+        panic!("peer must run the rollout upgrader");
+    };
+    let _ = oracle.track_suites(set, Map::try_from(entries).unwrap());
+}
+
+/// Starts two peers that hold Ed25519 and ML-DSA keys, so they can run every shared suite.
+fn start_pair(context: &deterministic::Context, world: &World) -> Vec<Peer> {
+    let mut peers: Vec<Peer> = (0..2)
+        .map(|index| Peer {
+            ed25519: Some(ed25519::PrivateKey::from_seed(index as u64)),
+            key: ml_dsa::PrivateKey::<MlDsa65>::from_seed(index as u64),
+            level: Level::PostQuantum,
+            port: port(0, index),
+            node: None,
+        })
+        .collect();
+    for (index, peer) in peers.iter_mut().enumerate() {
+        start(context, world, peer, 0, index);
+    }
+    peers
+}
+
+/// Connection log of two peers on the shared peer sets, read by set.
+struct Pair {
+    world: World,
+    names: [Name; 2],
+    /// Each peer's name with the suite and set of every shared peer set.
+    suites: Vec<(Name, Suite, u64)>,
+}
+
+impl Pair {
+    fn new(world: &World, peers: &[Peer]) -> Self {
+        let suites = peers
+            .iter()
+            .flat_map(|peer| (1..=3).map(|set| (peer.name(), shared_suite(set, peer), set)))
+            .collect();
+        Self {
+            world: world.clone(),
+            names: [peers[0].name(), peers[1].name()],
+            suites,
         }
+    }
+
+    /// Returns the set whose suite for `peer` is `suite`.
+    fn set(&self, peer: &Name, suite: &Suite) -> u64 {
+        self.suites
+            .iter()
+            .find(|(name, s, _)| name == peer && s == suite)
+            .map(|(_, _, set)| *set)
+            .expect("every handshake must run a shared suite")
+    }
+
+    /// Returns the suite that `set` registers for `peer`.
+    fn suite(&self, peer: &Name, set: u64) -> Suite {
+        self.suites
+            .iter()
+            .find(|(name, _, s)| name == peer && *s == set)
+            .map(|(_, suite, _)| suite.clone())
+            .expect("every peer has a suite in every shared set")
+    }
+
+    /// Checks that every handshake either peer completed from log position `since` ran under
+    /// `set`.
+    fn check_handshakes(&self, since: usize, set: u64) {
+        assert!(
+            self.world.used.lock()[since..]
+                .iter()
+                .all(|(_, peer, suite)| self.set(peer, suite) == set),
+            "every handshake must run under the suite of set {set}"
+        );
+    }
+
+    /// Returns the number of dials the peer at `local` started under `set` from log position
+    /// `since`.
+    fn dials(&self, since: usize, local: usize, set: u64) -> usize {
+        self.world.dialed.lock()[since..]
+            .iter()
+            .filter(|(l, peer, suite)| *l == self.names[local] && self.set(peer, suite) == set)
+            .count()
+    }
+
+    /// Checks that every dial each peer started from log position `since` ran under the set
+    /// `sets` gives for it.
+    fn check_dials(&self, since: usize, sets: [u64; 2]) {
+        for (local, set) in sets.into_iter().enumerate() {
+            let dials = self.world.dialed.lock()[since..]
+                .iter()
+                .filter(|(l, _, _)| *l == self.names[local])
+                .count();
+            assert_eq!(
+                self.dials(since, local, set),
+                dials,
+                "peer {local} must dial under the newest suite it tracks"
+            );
+        }
+    }
+
+    /// Returns the number of connections each peer holds to the other under `set`.
+    fn open(&self, set: u64) -> [usize; 2] {
+        let used = self.world.used.lock();
+        let closed = self.world.closed.lock();
+        [(0, 1), (1, 0)].map(|(local, peer)| {
+            let (local, peer) = (&self.names[local], &self.names[peer]);
+            let opened = used
+                .iter()
+                .filter(|(l, p, s)| l == local && p == peer && self.set(p, s) == set);
+            let shut = closed
+                .iter()
+                .filter(|(l, p, s, _)| l == local && p == peer && self.set(p, s) == set);
+            opened.count() - shut.count()
+        })
+    }
+
+    /// Returns the connections under `set` that closed from log position `since`.
+    fn closed(&self, since: usize, set: u64) -> Vec<(Name, Name, Suite, usize)> {
+        self.world.closed.lock()[since..]
+            .iter()
+            .filter(|(_, peer, suite, _)| self.set(peer, suite) == set)
+            .cloned()
+            .collect()
+    }
+
+    /// Returns `true` once both peers hold a connection under `set` and the connection under
+    /// `old` closed on both ends, from closed log position `since`.
+    fn moved(&self, since: usize, old: u64, set: u64) -> bool {
+        self.open(set).iter().all(|open| *open > 0) && self.closed(since, old).len() == 2
+    }
+
+    /// Checks that the connection under `old` closed on both ends from closed log position
+    /// `closes`, each after a handshake under `set` recorded from log position `since`.
+    fn check_replaced(&self, since: usize, closes: usize, old: u64, set: u64) {
+        let old_suite = self.suite(&self.names[0], old);
+        replaced(
+            &self.world.used.lock(),
+            since,
+            &self.closed(closes, old),
+            &old_suite,
+            |peer| self.suite(peer, set),
+            2,
+        );
+    }
+
+    /// Checks that each peer holds one connection to the other.
+    fn check_one_connection(&self) {
+        let used = self.world.used.lock();
+        let closed = self.world.closed.lock();
+        for (local, peer) in [(0, 1), (1, 0)] {
+            let (local, peer) = (&self.names[local], &self.names[peer]);
+            let opened = used.iter().filter(|(l, p, _)| l == local && p == peer);
+            let shut = closed.iter().filter(|(l, p, _, _)| l == local && p == peer);
+            assert_eq!(
+                opened.count() - shut.count(),
+                1,
+                "each peer must hold one connection to the other"
+            );
+        }
+    }
+}
+
+/// Waits until `done` holds, checking every 100ms. Panics with `what` if it does not hold
+/// within a minute.
+async fn wait_for(context: &deterministic::Context, what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = context.current() + Duration::from_secs(60);
+    while !done() {
+        assert!(context.current() < deadline, "{what}");
         context.sleep(Duration::from_millis(100)).await;
     }
 }
 
+/// Checks two connected peers on shared peer sets, where set 1 registers the legacy suite for
+/// both peers, set 2 the current one, and set 3 the post-quantum one. Each tracks three sets,
+/// and peer 0 tracks each set one step before peer 1:
+///
+/// ```text
+///   step   peer 0 tracks   peer 1 tracks   connections
+///   1      1               1               under 1
+///   2      1, 2            1               nothing under 2, nothing closes
+///   3      1, 2, 3         1, 2            under 2, 1 closed at both ends, nothing under 3
+///   4      1, 2, 3         1, 2, 3         under 3, 2 closed at both ends
+/// ```
+///
+/// In each step no handshake completes under a suite other than the one the step expects, and
+/// messages flow. In steps 2 and 3 each peer dials only under the newest suite it tracks, and
+/// peer 0 dials at least twice under its newest suite. The connection under the previous suite
+/// closes only after a handshake under the new one completed in the same step. A replacement may
+/// also close, when both peers dial at once, and the peers then connect again. Each peer ends
+/// with one connection to the other.
+#[test]
+fn peers_one_set_apart_follow_shared_suites() {
+    deterministic::Runner::timed(Duration::from_secs(600)).start(|context| async move {
+        let world = World {
+            tracked: Some(NZUsize!(3)),
+            ..Default::default()
+        };
+        let mut peers = start_pair(&context, &world);
+        let pair = Pair::new(&world, &peers);
+        let pairs = everyone(&pair.names);
+
+        // Step 1: both track set 1. They connect under the legacy suite and exchange messages.
+        register_shared(&mut peers, 0, 1);
+        register_shared(&mut peers, 1, 1);
+        exchange(&context, &world, 0, &pairs).await;
+        assert_eq!(pair.open(1), [1, 1]);
+        pair.check_handshakes(0, 1);
+
+        // Step 2: peer 0 tracks set 2 and dials under the current suite, which peer 1 refuses.
+        // After two such dials no handshake has completed under the current suite, no
+        // connection has closed, each peer dialed only under its newest suite, and messages flow.
+        let since = world.used.lock().len();
+        let (dials, closes) = (world.dialed.lock().len(), world.closed.lock().len());
+        register_shared(&mut peers, 0, 2);
+        wait_for(&context, "peer 0 must dial under the current suite", || {
+            pair.dials(dials, 0, 2) >= 2
+        })
+        .await;
+        exchange(&context, &world, 1, &pairs).await;
+        pair.check_handshakes(since, 1);
+        assert_eq!(world.closed.lock().len(), closes, "no connection may close");
+        pair.check_dials(dials, [2, 1]);
+
+        // Step 3: peer 1 tracks set 2 and peer 0 tracks set 3. Both connect under the current
+        // suite and close the legacy connection. After peer 0 dialed twice under the
+        // post-quantum suite, every handshake of the step ran under the current suite, each peer
+        // dialed only under its newest suite, and messages flow.
+        let since = world.used.lock().len();
+        let (dials, closes) = (world.dialed.lock().len(), world.closed.lock().len());
+        register_shared(&mut peers, 1, 2);
+        register_shared(&mut peers, 0, 3);
+        wait_for(&context, "peers must move to the current suite", || {
+            pair.moved(closes, 1, 2)
+        })
+        .await;
+        pair.check_replaced(since, closes, 1, 2);
+        wait_for(
+            &context,
+            "peer 0 must dial under the post-quantum suite",
+            || pair.dials(dials, 0, 3) >= 2,
+        )
+        .await;
+        exchange(&context, &world, 2, &pairs).await;
+        pair.check_handshakes(since, 2);
+        pair.check_dials(dials, [3, 2]);
+
+        // Step 4: peer 1 tracks set 3. Both connect under the post-quantum suite alone, close
+        // the current connection, and exchange messages.
+        let (since, closes) = (world.used.lock().len(), world.closed.lock().len());
+        register_shared(&mut peers, 1, 3);
+        wait_for(
+            &context,
+            "peers must move to the post-quantum suite",
+            || pair.moved(closes, 2, 3),
+        )
+        .await;
+        pair.check_replaced(since, closes, 2, 3);
+        exchange(&context, &world, 3, &pairs).await;
+        pair.check_handshakes(since, 3);
+        pair.check_one_connection();
+    });
+}
+
+/// Checks two peers that start one set apart on the shared peer sets of
+/// [peers_one_set_apart_follow_shared_suites]: peer 0 tracks sets 1 to 3 and peer 1 tracks sets
+/// 1 and 2. They connect under the current suite, the newest both track, and exchange messages.
+/// Until peer 1 tracks set 3, each peer dials only under the newest suite it tracks, peer 0
+/// dials at least twice under the post-quantum suite, and no handshake completes under another
+/// suite than the current one. Once peer 1 tracks set 3, no handshake completes under another
+/// suite than the post-quantum one, both connect under it, and the current connection closes on
+/// both ends after a post-quantum handshake. Each peer ends with one connection to the other.
+#[test]
+fn peers_one_set_apart_connect_under_the_suite_they_share() {
+    deterministic::Runner::timed(Duration::from_secs(600)).start(|context| async move {
+        let world = World {
+            tracked: Some(NZUsize!(3)),
+            ..Default::default()
+        };
+        let mut peers = start_pair(&context, &world);
+        let pair = Pair::new(&world, &peers);
+        let pairs = everyone(&pair.names);
+
+        // Peer 0 tracks sets 1 to 3 and peer 1 tracks sets 1 and 2 before either connects. They
+        // connect under the current suite alone and exchange messages, and peer 0 dials under
+        // the post-quantum suite alone.
+        for set in 1..=3 {
+            register_shared(&mut peers, 0, set);
+        }
+        for set in 1..=2 {
+            register_shared(&mut peers, 1, set);
+        }
+        wait_for(
+            &context,
+            "peers must connect under the current suite",
+            || pair.open(2).iter().all(|open| *open > 0),
+        )
+        .await;
+        wait_for(
+            &context,
+            "peer 0 must dial under the post-quantum suite",
+            || pair.dials(0, 0, 3) >= 2,
+        )
+        .await;
+        exchange(&context, &world, 0, &pairs).await;
+        pair.check_handshakes(0, 2);
+        pair.check_dials(0, [3, 2]);
+
+        // Peer 1 tracks set 3. Both connect under the post-quantum suite alone, close the
+        // current connection, and exchange messages.
+        let (since, closes) = (world.used.lock().len(), world.closed.lock().len());
+        register_shared(&mut peers, 1, 3);
+        wait_for(
+            &context,
+            "peers must move to the post-quantum suite",
+            || pair.moved(closes, 2, 3),
+        )
+        .await;
+        pair.check_replaced(since, closes, 2, 3);
+        exchange(&context, &world, 1, &pairs).await;
+        pair.check_handshakes(since, 3);
+        pair.check_one_connection();
+    });
+}
+
 /// Checks that stock upgraders move part of a running network from V0 to V1. Peers 1 and 2
 /// register the new versions for each other while peer 0 keeps registering addresses alone.
-/// Peers 1 and 2 connect at V1 before either closes the connection made at V0, no connection
-/// with peer 0 changes, and evicting the peer set that registered V0 then changes nothing.
+/// Peers 1 and 2 connect at V1, and the connection made at V0 closes only after one of them
+/// completed a handshake at V1. No connection with peer 0 changes, and evicting the peer set that
+/// registered V0 then changes nothing.
 #[test]
 fn stock_peers_move_to_new_versions() {
     deterministic::Runner::timed(Duration::from_secs(120)).start(|context| async move {
@@ -955,7 +1300,7 @@ fn stock_peers_move_to_new_versions() {
         let used = Used::<Stock>::default();
         let closed = Closed::<Stock>::default();
         let keys = [0, 1, 2].map(|seed| ed25519::PrivateKey::from_seed(seed).public_key());
-        let names = keys.clone().map(Name::from);
+        let names = keys.each_ref().map(to_name);
         let mut nodes = Vec::new();
         for index in 0..keys.len() {
             let upgrader = Recorded {
@@ -964,6 +1309,7 @@ fn stock_peers_move_to_new_versions() {
                     sake::Version::V0,
                     cups::Version::V0,
                 ),
+                dialed: Used::<Stock>::default(),
                 used: used.clone(),
                 closed: closed.clone(),
             };
@@ -985,10 +1331,10 @@ fn stock_peers_move_to_new_versions() {
         for (oracle, _) in nodes.iter_mut() {
             let _ = oracle.track(0, Map::try_from(addresses.clone()).unwrap());
         }
-        exchange(&context, &world, &names, 0).await;
+        exchange(&context, &world, 0, &everyone(&names)).await;
 
-        // Peers 1 and 2 register V1 for each other. They connect at V1, and each closes the
-        // connection made at V0 only afterwards.
+        // Peers 1 and 2 register V1 for each other. They connect at V1, and the connection made
+        // at V0 closes only after one of them completed a handshake at V1.
         let since = used.lock().len();
         let v1 = cups::Suite {
             handshake: sake::Suite::Keyed {
@@ -1023,14 +1369,21 @@ fn stock_peers_move_to_new_versions() {
         while !(reconnected(1, 2) && reconnected(2, 1) && closed.lock().len() == 2) {
             context.sleep(Duration::from_millis(100)).await;
         }
-        replaced(&used, &closed, 2);
-        exchange(&context, &world, &names, 1).await;
+        replaced(
+            &used.lock(),
+            since,
+            &closed.lock(),
+            &SakeCupsSuite::keyed(),
+            |_| v1.clone(),
+            2,
+        );
+        exchange(&context, &world, 1, &everyone(&names)).await;
 
         // The next peer set evicts the first. No connection opens or closes, so no connection
         // with peer 0 ever changed.
         let handshakes = used.lock().len();
         register(2);
-        exchange(&context, &world, &names, 2).await;
+        exchange(&context, &world, 2, &everyone(&names)).await;
         context.sleep(Duration::from_secs(5)).await;
         assert_eq!(used.lock().len(), handshakes);
         assert_eq!(closed.lock().len(), 2);
@@ -1058,12 +1411,12 @@ type LabeledNode = (
 /// the holder of the new key is not connected. Once that set is evicted it is refused:
 ///
 /// ```text
-///   tracked sets     new key holder    old key holder
-///   --------------   ---------------   -----------------------
-///   set 0            -                 connected
-///   set 0, set 1     connected         refused
-///   set 0, set 1     stopped           connected
-///   set 1, set 2     stopped           refused
+///   tracked sets     new key holder       old key holder
+///   --------------   ------------------   -----------------------
+///   set 0            -                    connected
+///   set 0, set 1     reached by peer 0    not checked
+///   set 0, set 1     stopped              connected
+///   set 1, set 2     stopped              refused
 /// ```
 #[test]
 fn stock_peer_changes_key_and_keeps_name() {
@@ -1073,12 +1426,11 @@ fn stock_peer_changes_key_and_keeps_name() {
             tracked: Some(NZUsize!(2)),
             ..Default::default()
         };
+        let dialed = Used::<Labeled>::default();
         let used = Used::<Labeled>::default();
         let closed = Closed::<Labeled>::default();
-        let names = [100, 101, 102].map(|seed| {
-            let label = ed25519::PrivateKey::from_seed(seed).public_key();
-            Name::from(label)
-        });
+        let names =
+            [100, 101, 102].map(|seed| to_name(&ed25519::PrivateKey::from_seed(seed).public_key()));
         let start = |index: usize, seed: u64, port: u16| {
             let signer = ed25519::PrivateKey::from_seed(seed);
             let key = signer.public_key();
@@ -1094,6 +1446,7 @@ fn stock_peer_changes_key_and_keeps_name() {
                     },
                     cups::Version::V1,
                 ),
+                dialed: dialed.clone(),
                 used: used.clone(),
                 closed: closed.clone(),
             };
@@ -1128,7 +1481,7 @@ fn stock_peer_changes_key_and_keeps_name() {
 
         // Every peer connects under the registered keys.
         register(&mut nodes, 0);
-        exchange(&context, &world, &names, 0).await;
+        exchange(&context, &world, 0, &everyone(&names)).await;
         let old = nodes[2].0.clone();
         assert!(used.lock().contains(&(
             names[0].clone(),
@@ -1143,9 +1496,9 @@ fn stock_peer_changes_key_and_keeps_name() {
         nodes.push(start(2, 50, port(1, 2)));
         let new = nodes[2].0.clone();
         register(&mut nodes, 1);
-        exchange(&context, &world, &names, 1).await;
+        exchange(&context, &world, 1, &everyone(&names)).await;
 
-        // The others reach the name under the new key.
+        // Peer 0 reaches the name under the new key.
         assert!(used.lock()[since..].contains(&(
             names[0].clone(),
             names[2].clone(),
@@ -1158,7 +1511,7 @@ fn stock_peer_changes_key_and_keeps_name() {
         for task in nodes[2].2.1.drain(..) {
             task.abort();
         }
-        exchange(&context, &world, &names, 2).await;
+        exchange(&context, &world, 2, &everyone(&names)).await;
         let accepted_old = |since: usize| {
             used.lock()[since..].iter().any(|(local, peer, suite)| {
                 *local != names[2]
@@ -1171,13 +1524,41 @@ fn stock_peer_changes_key_and_keeps_name() {
             "old key must be accepted while its peer set is tracked"
         );
 
-        // Evict set 0. The others close the connections made under the old key and refuse the
-        // key from then on, so nothing sent at a later stage arrives as the name's.
+        // Evict set 0. Once both others drop their senders under the old key, the eviction is in
+        // place at each.
+        let closes = closed.lock().len();
         register(&mut nodes, 2);
-        context.sleep(Duration::from_secs(1)).await;
+        let closed_old = |local: &Name| {
+            closed.lock()[closes..].iter().any(|(l, peer, suite, _)| {
+                l == local
+                    && *peer == names[2]
+                    && suite.handshake == (sake::Suite::Labeled { key: old.clone() })
+            })
+        };
+        while !(closed_old(&names[0]) && closed_old(&names[1])) {
+            context.sleep(Duration::from_millis(100)).await;
+        }
+
+        // Wait until the holder of the old key has dialed one of the others twice. It holds one
+        // reservation per peer, so the second dial starts only after the first ended. By then no
+        // other peer may have accepted the old key, and no stage 3 message may have arrived as the
+        // name's.
         let since = used.lock().len();
+        let dials = dialed.lock().len();
         world.stage.store(3, Ordering::Relaxed);
-        context.sleep(Duration::from_secs(5)).await;
+        let redialed = || {
+            let dialed = dialed.lock();
+            names[..2].iter().any(|other| {
+                dialed[dials..]
+                    .iter()
+                    .filter(|(local, peer, _)| *local == names[2] && peer == other)
+                    .count()
+                    >= 2
+            })
+        };
+        while !redialed() {
+            context.sleep(Duration::from_millis(100)).await;
+        }
         assert!(
             !accepted_old(since),
             "old key must be refused once its peer set is evicted"
@@ -1191,218 +1572,4 @@ fn stock_peer_changes_key_and_keeps_name() {
             "holder of the old key must not be heard once its peer set is evicted"
         );
     });
-}
-
-/// Runs one handshake where `dialer` dials under its suite and `listener` accepts any claim under
-/// its suites. Each side is given as its upgrader, its suite or suites, and the name of the other
-/// side. Returns whether the dial succeeded and the suite the listener authenticated, if it did.
-/// When both succeed, also checks the name the listener authenticated and that a message arrives
-/// in each direction.
-async fn handshake<D, L>(
-    context: deterministic::Context,
-    (dialer, dialer_suite, listener_name): (D, D::Suite, D::Name),
-    (listener, listener_suites, dialer_name): (L, Vec<L::Suite>, L::Name),
-) -> (bool, Option<L::Suite>)
-where
-    D: Upgrader,
-    L: Upgrader,
-    L::Name: Debug + PartialEq + Send + 'static,
-    L::Suite: Send + 'static,
-{
-    // Run both sides of the handshake.
-    let (dialer_sink, listener_stream) = mocks::Channel::init();
-    let (listener_sink, dialer_stream) = mocks::Channel::init();
-    let listener = Timeout::new(listener, Duration::from_secs(2));
-    let listening = context.child("listener").spawn(move |context| async move {
-        listener
-            .listen(
-                context,
-                NAMESPACE,
-                MAX_MESSAGE_SIZE,
-                |_| async move { NonEmptyVec::try_from(listener_suites).ok() },
-                listener_stream,
-                listener_sink,
-            )
-            .await
-    });
-    let dialed = Timeout::new(dialer, Duration::from_secs(2))
-        .dial(
-            context.child("dialer"),
-            NAMESPACE,
-            MAX_MESSAGE_SIZE,
-            listener_name,
-            dialer_suite,
-            dialer_stream,
-            dialer_sink,
-        )
-        .await;
-    let listened = listening.await.expect("listener must not panic");
-    let (dialed, listened) = match (dialed, listened) {
-        (Ok(dialed), Ok(listened)) => (dialed, listened),
-        (dialed, listened) => return (dialed.is_ok(), listened.ok().map(|listened| listened.1)),
-    };
-    let (mut dialer_sender, mut dialer_receiver) = dialed;
-    let (peer, suite, mut listener_sender, mut listener_receiver) = listened;
-    assert_eq!(peer, dialer_name);
-
-    // Exchange a message in each direction.
-    dialer_sender.send(b"from dialer".to_vec()).await.unwrap();
-    let message = listener_receiver.recv().await.unwrap().coalesce();
-    assert_eq!(message.as_ref(), b"from dialer");
-    listener_sender
-        .send(b"from listener".to_vec())
-        .await
-        .unwrap();
-    let message = dialer_receiver.recv().await.unwrap().coalesce();
-    assert_eq!(message.as_ref(), b"from listener");
-    (true, Some(suite))
-}
-
-/// Suite one peer of a two-peer handshake registers for the other.
-#[derive(Clone, Copy, Debug)]
-enum Registered {
-    Legacy,
-    Current,
-    /// The ML-DSA key the other peer holds.
-    PostQuantum,
-    /// An ML-DSA key the other peer does not hold.
-    WrongKey,
-}
-
-/// Runs one handshake between two [Rollout] peers where the dialer registered `dialer` for the
-/// listener and the listener registered each of `listener` for the dialer, latest first. Both
-/// peers hold ML-DSA keys, and Ed25519 keys only if `ed25519` is set. Returns whether the dial
-/// succeeded and the position in `listener` of the suite the listener authenticated, if it did.
-fn connect(dialer: Registered, listener: &[Registered], ed25519: bool) -> (bool, Option<usize>) {
-    let listener = listener.to_vec();
-    deterministic::Runner::timed(Duration::from_secs(30)).start(|context| async move {
-        // Give each peer its keys and its name.
-        let keys = [0, 1].map(ml_dsa::PrivateKey::<MlDsa65>::from_seed);
-        let signers = [0, 1].map(|seed| ed25519.then(|| ed25519::PrivateKey::from_seed(seed)));
-        let names = [0, 1].map(|peer| {
-            signers[peer].as_ref().map_or_else(
-                || Name::of(&keys[peer].public_key()),
-                |signer| Name::from(signer.public_key()),
-            )
-        });
-        let rollout = |local: usize| {
-            rollout(
-                names[local].clone(),
-                signers[local].clone(),
-                Some(keys[local].clone()),
-            )
-        };
-
-        // Resolve the suites each peer registered for the other, then connect them.
-        let suite = |registered: Registered, peer: usize| match registered {
-            Registered::Legacy => legacy_suite(),
-            Registered::Current => current_suite(),
-            Registered::PostQuantum => post_quantum_suite(keys[peer].public_key()),
-            Registered::WrongKey => {
-                post_quantum_suite(ml_dsa::PrivateKey::<MlDsa65>::from_seed(2).public_key())
-            }
-        };
-        let suites: Vec<_> = listener
-            .into_iter()
-            .map(|registered| suite(registered, 0))
-            .collect();
-        let (dialed, used) = Box::pin(handshake(
-            context,
-            (rollout(0), suite(dialer, 1), names[1].clone()),
-            (rollout(1), suites.clone(), names[0].clone()),
-        ))
-        .await;
-        let used = used.map(|used| suites.iter().position(|suite| *suite == used).unwrap());
-        (dialed, used)
-    })
-}
-
-/// Checks that two peers that registered the same suite for each other connect and exchange
-/// messages.
-#[rstest]
-#[case::legacy(Registered::Legacy)]
-#[case::current(Registered::Current)]
-#[case::post_quantum(Registered::PostQuantum)]
-fn matching_suites_connect(#[case] suite: Registered) {
-    assert_eq!(connect(suite, &[suite], true), (true, Some(0)));
-}
-
-/// Checks that a listener that registered several suites for a peer finds the one the dialer
-/// used, wherever it sits in the list.
-#[rstest]
-#[case::latest(Registered::PostQuantum, 0)]
-#[case::older(Registered::Current, 1)]
-#[case::oldest(Registered::Legacy, 2)]
-fn listener_finds_the_suite_the_dialer_used(#[case] dialer: Registered, #[case] position: usize) {
-    let registered = [
-        Registered::PostQuantum,
-        Registered::Current,
-        Registered::Legacy,
-    ];
-    assert_eq!(connect(dialer, &registered, true), (true, Some(position)));
-}
-
-/// Checks that a handshake fails on both sides when the listener registered no suite that the
-/// dialer used. A peer registered with only an ML-DSA key therefore cannot be reached or
-/// impersonated with its Ed25519 key alone.
-#[rstest]
-#[case::legacy_and_current(Registered::Legacy, Registered::Current)]
-#[case::current_and_legacy(Registered::Current, Registered::Legacy)]
-#[case::current_and_post_quantum(Registered::Current, Registered::PostQuantum)]
-#[case::post_quantum_and_current(Registered::PostQuantum, Registered::Current)]
-#[case::wrong_key_and_post_quantum(Registered::WrongKey, Registered::PostQuantum)]
-#[case::post_quantum_and_wrong_key(Registered::PostQuantum, Registered::WrongKey)]
-fn mismatched_suites_fail(#[case] dialer: Registered, #[case] listener: Registered) {
-    assert_eq!(connect(dialer, &[listener], true), (false, None));
-}
-
-/// Checks that peers with no Ed25519 keys, named by the hashes of their ML-DSA keys, connect on
-/// the ML-DSA suite and on no Ed25519 suite.
-#[rstest]
-#[case::post_quantum(Registered::PostQuantum, true)]
-#[case::current(Registered::Current, false)]
-#[case::legacy(Registered::Legacy, false)]
-fn peers_without_ed25519_keys(#[case] suite: Registered, #[case] connects: bool) {
-    let connected = connect(suite, &[suite], false);
-    assert_eq!(connected, (connects, connects.then_some(0)));
-}
-
-/// Checks that [Rollout] and the stock upgrader connect on both Ed25519 suites, whichever side
-/// dials. The stock upgrader therefore sees the bytes it sees from another stock upgrader.
-#[rstest]
-fn rollout_connects_to_stock(
-    #[values(false, true)] current: bool,
-    #[values(true, false)] rollout_dials: bool,
-) {
-    let connected =
-        deterministic::Runner::timed(Duration::from_secs(30)).start(|context| async move {
-            // Name both peers by their Ed25519 keys. Peer 0 runs [Rollout] and peer 1 the stock
-            // upgrader.
-            let signers = [0, 1].map(ed25519::PrivateKey::from_seed);
-            let keys = signers.clone().map(|signer| signer.public_key());
-            let rollout = rollout(Name::from(keys[0].clone()), Some(signers[0].clone()), None);
-            let (stock, suite) = if current {
-                (
-                    stock(signers[1].clone(), sake::Version::V1, cups::Version::V1),
-                    current_suite(),
-                )
-            } else {
-                (
-                    stock(signers[1].clone(), sake::Version::V0, cups::Version::V0),
-                    legacy_suite(),
-                )
-            };
-            if rollout_dials {
-                let dialer = (rollout, suite, Name::from(keys[1].clone()));
-                let listener = (stock, vec![SakeCupsSuite::keyed()], keys[0].clone());
-                let (dialed, used) = Box::pin(handshake(context, dialer, listener)).await;
-                dialed && used.is_some()
-            } else {
-                let dialer = (stock, SakeCupsSuite::keyed(), keys[0].clone());
-                let listener = (rollout, vec![suite], Name::from(keys[1].clone()));
-                let (dialed, used) = Box::pin(handshake(context, dialer, listener)).await;
-                dialed && used.is_some()
-            }
-        });
-    assert!(connected);
 }

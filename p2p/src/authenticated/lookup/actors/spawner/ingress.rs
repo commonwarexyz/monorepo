@@ -150,13 +150,12 @@ mod tests {
             let peer_1 = PrivateKey::from_seed(1).public_key();
             let peer_2 = PrivateKey::from_seed(2).public_key();
 
-            let (mut spawner, mut receiver) =
-                Mailbox::<Message<Sender, Receiver, PublicKey>>::new(
-                    context.child("spawner_mailbox"),
-                    NZUsize!(1),
-                );
+            let (mut spawner, mut receiver) = Mailbox::<Message<Sender, Receiver, PublicKey>>::new(
+                context.child("spawner_mailbox"),
+                NZUsize!(1),
+            );
             let (tracker_sender, mut tracker_receiver) =
-                mailbox::new::<tracker::Message<PublicKey>>(
+                mailbox::new::<tracker::Message<PublicKey, ()>>(
                     context.child("tracker_mailbox"),
                     NZUsize!(10),
                 );

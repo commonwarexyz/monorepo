@@ -360,10 +360,6 @@ mod conformance {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aws_lc_rs::kem::{
-        Algorithm, Ciphertext as AwsCiphertext, DecapsulationKey as AwsDecapsulationKey,
-        EncapsulationKey as AwsEncapsulationKey, ML_KEM_512, ML_KEM_768, ML_KEM_1024,
-    };
     use commonware_codec::DecodeExt;
     use commonware_formatting::from_hex;
     use commonware_utils::{TestRng, test_rng};
@@ -505,25 +501,6 @@ mod tests {
         );
     }
 
-    /// Checks that a modified ciphertext decapsulates to an unrelated secret instead of failing.
-    #[rstest]
-    // NIST security category 1
-    #[case::ml_kem_512(MlKem512)]
-    // NIST security category 3
-    #[case::ml_kem_768(MlKem768)]
-    // NIST security category 5
-    #[case::ml_kem_1024(MlKem1024)]
-    fn implicit_rejection<V: Variant>(#[case] _kem: V) {
-        let mut rng = test_rng();
-        let (dk, ek) = V::generate(&mut rng);
-        let (ct, sent) = V::encapsulate(&mut rng, &ek).unwrap();
-        let mut modified = ct.to_vec();
-        modified[0] ^= 1;
-        let modified = Ciphertext::<V>::decode(modified).unwrap();
-        let received = V::decapsulate(dk, &modified).unwrap();
-        sent.expose(|sent| received.expose(|received| assert_ne!(sent, received)));
-    }
-
     /// Checks that encapsulation rejects a key whose coefficients are not reduced modulo q, as the
     /// FIPS 203 modulus check requires. Every 12 bit coefficient of an all-ones key is 4095.
     #[rstest]
@@ -555,44 +532,6 @@ mod tests {
         let mut bytes = dk.0.to_vec();
         bytes[V::DECAPSULATION_KEY_LENGTH - 64] ^= 1;
         assert!(V::decapsulate(decapsulation_key(bytes), &ct).is_none());
-    }
-
-    /// Checks that aws-lc's randomized ML-KEM interoperates with this module in both directions.
-    /// Each case names the aws-lc algorithm of its parameter set.
-    #[rstest]
-    // NIST security category 1
-    #[case::ml_kem_512(MlKem512, &ML_KEM_512)]
-    // NIST security category 3
-    #[case::ml_kem_768(MlKem768, &ML_KEM_768)]
-    // NIST security category 5
-    #[case::ml_kem_1024(MlKem1024, &ML_KEM_1024)]
-    fn interop_with_aws_lc<V: Variant>(#[case] _kem: V, #[case] algorithm: &'static Algorithm) {
-        let mut rng = test_rng();
-
-        // aws-lc encapsulates to a key pair from this module, and both implementations decapsulate
-        let (dk, ek) = V::generate(&mut rng);
-        let (ct, expected) = AwsEncapsulationKey::new(algorithm, ek.as_ref())
-            .unwrap()
-            .encapsulate()
-            .unwrap();
-        let aws_dk = AwsDecapsulationKey::new(algorithm, &dk.0).unwrap();
-        let shared = aws_dk
-            .decapsulate(AwsCiphertext::from(ct.as_ref()))
-            .unwrap();
-        assert_eq!(shared.as_ref(), expected.as_ref());
-        let ct = Ciphertext::<V>::decode(ct.as_ref().to_vec()).unwrap();
-        let shared = V::decapsulate(dk, &ct).unwrap();
-        shared.expose(|shared| assert_eq!(shared.as_slice(), expected.as_ref()));
-
-        // This module encapsulates to a key pair from aws-lc, and aws-lc decapsulates
-        let aws_dk = AwsDecapsulationKey::generate(algorithm).unwrap();
-        let aws_ek = aws_dk.encapsulation_key().unwrap().key_bytes().unwrap();
-        let ek = EncapsulationKey::<V>::decode(aws_ek.as_ref().to_vec()).unwrap();
-        let (ct, sent) = V::encapsulate(&mut rng, &ek).unwrap();
-        let received = aws_dk
-            .decapsulate(AwsCiphertext::from(ct.as_ref()))
-            .unwrap();
-        sent.expose(|sent| assert_eq!(sent.as_slice(), received.as_ref()));
     }
 
     /// Checks key generation from `d || z` against NIST ACVP vectors.

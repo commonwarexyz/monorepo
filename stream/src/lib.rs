@@ -78,9 +78,9 @@ commonware_macros::stability_scope!(BETA {
         ///
         /// A caller learns a peer's suite out of band, for example with the peer's address. The
         /// dialer supplies the suite of the peer it dials. The listener's bouncer returns every
-        /// suite it accepts from the peer that claims to dial, and the listener recognizes which
-        /// one the dialer used. Nothing is negotiated on the connection. An upgrader with one way
-        /// to connect uses `()`.
+        /// suite it accepts from the peer that claims to dial, most preferred first, and the
+        /// listener uses the first one that authenticates the peer. Nothing is negotiated on the
+        /// connection. An upgrader with one way to connect uses `()`.
         type Suite;
 
         /// Error returned when authentication or stream setup fails.
@@ -123,9 +123,8 @@ commonware_macros::stability_scope!(BETA {
         ///
         /// The bouncer may receive an unverified identity claim before authentication completes.
         /// It returns the suites accepted from that peer, most preferred first, or `None` to reject
-        /// the claim. Authentication continues under the one the dialer used. Only a successful
-        /// listen authenticates the peer, and only as the returned suite defines. A name that is a
-        /// label is proven no further than the suite registered for it.
+        /// the claim. On success, the listener returns the first suite that authenticated the
+        /// peer. For a label, that suite determines which key authenticates the claimed name.
         ///
         /// # Panics
         ///
@@ -261,10 +260,8 @@ commonware_macros::stability_scope!(BETA {
         /// the claim. It attaches a value of its choice to each suite, and the handshake returns
         /// the value of the suite it authenticated under.
         ///
-        /// Authentication continues under the suite the dialer used. If the handshake cannot tell
-        /// two accepted suites apart, it returns the more preferred one. Only a successful
-        /// handshake authenticates the peer, and only as the returned suite defines. A name that
-        /// is a label is proven no further than the suite registered for it.
+        /// On success, the listener returns the first suite that authenticated the peer. For a
+        /// label, that suite determines which key authenticates the claimed name.
         #[allow(clippy::type_complexity)]
         fn listen<E, I, O, B, F, T>(
             self,

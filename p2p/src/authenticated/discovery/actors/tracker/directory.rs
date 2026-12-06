@@ -3,7 +3,9 @@ use crate::{
     AddressableTrackedPeers, Ingress, PeerSetUpdate, TrackedPeers,
     authenticated::{
         Named,
-        dialing::{ConnectResult, DialStatus, Dialable, ReserveResult, Status, Teardown, earliest},
+        dialing::{
+            ConnectResult, DialStatus, Dialable, ReserveResult, Slot, Status, Teardown, earliest,
+        },
         discovery::{
             actors::tracker::ingress::Releaser,
             types::{self, Info},
@@ -151,12 +153,16 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Named<C>> Direc
         if !record.release(id) {
             return false;
         }
-        if record.status() != Status::Active {
+        let replaced = record.status() == Status::Active;
+        if !replaced {
             self.metrics.connected.remove_by(peer);
         }
 
-        // If the reservation was taken by the dialer, record the failure.
-        if let Metadata::Dialer(_, ingress) = &metadata {
+        // If the reservation was taken by the dialer, record the failure. A connection that a
+        // connected replacement took over from did not fail.
+        if let Metadata::Dialer(_, ingress) = &metadata
+            && !replaced
+        {
             record.dial_failure(ingress);
         }
 
@@ -167,6 +173,12 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Named<C>> Direc
         }
         self.delete_if_needed(peer);
         true
+    }
+
+    /// Returns which of the peer's connections reservation `id` holds, or `None` if the peer
+    /// does not hold it.
+    pub fn slot(&self, peer: &C, id: u64) -> Option<Slot> {
+        self.peers.get(peer)?.slot(id)
     }
 
     /// Returns whether the peer's session and replacement must be closed because the peer is
@@ -386,8 +398,9 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Named<C>> Direc
     /// Returns `Some` on success, `None` otherwise.
     pub fn listen(&mut self, peer: &C, suite: S) -> Option<Reservation<C>> {
         // Re-check the suite when reserving. The handshake's earlier acceptability check may be
-        // stale if the suite was evicted.
-        if !self.acceptable(peer).contains(&suite) {
+        // stale if the suite was evicted. The reservation enforces the cooldown and counts a
+        // reservation it turns down for it.
+        if !self.peers.get(peer)?.open().contains(&suite) {
             return None;
         }
         self.reserve(Metadata::Listener(peer.clone()), suite)
@@ -544,15 +557,17 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Named<C>> Direc
     /// none if the peer is not acceptable (we cannot accept an incoming connection from them).
     ///
     /// A connected peer is accepted again only under a suite preferred over the one its
-    /// connection runs under, to replace that connection.
+    /// connection runs under, to replace that connection, and not under a suite that must wait
+    /// for the cooldown ([Record::cooling]).
     pub fn acceptable(&self, peer: &C) -> Vec<S> {
         if self.is_blocked(peer) {
             return Vec::new();
         }
+        let now = self.context.current();
         self.peers
             .get(peer)
             .filter(|record| record.acceptable())
-            .map(Record::open)
+            .map(|record| record.admitted(now))
             .unwrap_or_default()
     }
 
@@ -671,7 +686,10 @@ mod tests {
     use commonware_cryptography::{Signer, secp256r1::standard::PrivateKey};
     use commonware_runtime::{Clock, Runner, Supervisor as _, deterministic};
     use commonware_utils::{
-        NZUsize, SystemTimeExt, TryCollect, bitmap::BitMap, hostname, ordered::Set as OrderedSet,
+        NZUsize, SystemTimeExt, TryCollect,
+        bitmap::BitMap,
+        hostname,
+        ordered::{Map, Set as OrderedSet},
     };
     use std::net::SocketAddr;
 
@@ -705,7 +723,7 @@ mod tests {
     fn new_releaser<C: commonware_cryptography::PublicKey>(
         metrics: impl commonware_runtime::Metrics,
     ) -> Releaser<C> {
-        let (tx, _rx) = mailbox::new::<ingress::Message<C>>(metrics, NZUsize!(1024));
+        let (tx, _rx) = mailbox::new::<ingress::Message<C, ()>>(metrics, NZUsize!(1024));
         Releaser::new(tx)
     }
 
@@ -2071,6 +2089,59 @@ mod tests {
             directory
                 .dial(&peer_pk)
                 .expect("should succeed after interval");
+        });
+    }
+
+    /// Checks that the peer has one failed dial after its dialed session is released next to a
+    /// connected, dialed replacement and the replacement is released after it.
+    #[test]
+    fn test_replaced_connection_is_not_a_dial_failure() {
+        let runtime = deterministic::Runner::default();
+        let signer = PrivateKey::from_seed(0);
+        let my_info = create_info(&signer, test_socket(), 100);
+        let peer_signer = PrivateKey::from_seed(1);
+        let peer = peer_signer.public_key();
+        let cooldown = Duration::from_millis(100);
+        let config = Config {
+            allow_private_ips: true,
+            allow_dns: true,
+            max_sets: NZUsize!(2),
+            dial_fail_limit: 2,
+            peer_connection_cooldown: cooldown,
+            block_duration: Duration::from_secs(100),
+        };
+
+        runtime.start(|context| async move {
+            let releaser = new_releaser(context.child("releaser"));
+            let mut directory = Directory::<_, _, u8>::init(
+                context.child("directory"),
+                vec![],
+                my_info,
+                config,
+                releaser,
+            );
+            let suited = |suite: u8| Map::try_from([(peer.clone(), suite)]).unwrap().into();
+
+            // Dial the peer under suite 1 and connect.
+            directory.track(0, suited(1)).unwrap();
+            directory.update_peers(vec![create_info(&peer_signer, test_socket(), 200)]);
+            let (old, _) = directory.dial(&peer).expect("peer must reserve");
+            assert_eq!(directory.connect(&peer, true), ConnectResult::Session);
+
+            // Dial a replacement under suite 2 and connect it. The old connection then closes.
+            directory.track(1, suited(2)).unwrap();
+            context.sleep(cooldown * 2).await;
+            let (new, _) = directory
+                .dial(&peer)
+                .expect("peer must reserve a replacement");
+            assert_eq!(directory.connect(&peer, true), ConnectResult::Replacement);
+            assert!(directory.release(old.metadata().clone(), old.id()));
+
+            // Losing the replacement is the peer's first failed dial.
+            assert!(directory.release(new.metadata().clone(), new.id()));
+            let record = directory.peers.get(&peer).unwrap();
+            assert!(record.want(1));
+            assert!(!record.want(2));
         });
     }
 

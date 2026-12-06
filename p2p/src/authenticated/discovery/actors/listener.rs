@@ -105,12 +105,19 @@ where
             >,
         >,
     ) {
-        // Perform handshake under one of the suites registered for the claimed peer
+        // Perform handshake under one of the suites accepted for the claimed peer. Keep the
+        // claim and those suites for the log of a failed handshake.
+        let mut claimed = None;
         let attempt = stream.listen(
             context,
             |peer| {
-                let acceptable = tracker.acceptable(peer);
-                async move { NonEmptyVec::try_from(acceptable.await).ok() }
+                let acceptable = tracker.acceptable(peer.clone());
+                let claimed = &mut claimed;
+                async move {
+                    let suites = acceptable.await;
+                    *claimed = Some((peer, suites.clone()));
+                    NonEmptyVec::try_from(suites).ok()
+                }
             },
             raw_stream,
             sink,
@@ -118,7 +125,14 @@ where
         let (peer, suite, send, recv) = match attempt.await {
             Ok(x) => x,
             Err(err) => {
-                debug!(?err, "failed to complete handshake");
+                let (peer, suites) = claimed.unzip();
+                debug!(
+                    ?err,
+                    ?address,
+                    ?peer,
+                    ?suites,
+                    "failed to complete handshake"
+                );
                 return;
             }
         };

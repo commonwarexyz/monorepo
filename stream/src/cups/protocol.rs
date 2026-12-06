@@ -182,7 +182,8 @@ impl<H, C: Cipher> Cups<H, C> {
     /// Version 0 prefixes count the tag, so the payload and tag must fit in a `u32`.
     pub const MAX_SIZE: u32 = max_size::<C>();
 
-    /// Returns the size of the header that precedes a record carrying `len` payload bytes.
+    /// Returns the size of the header that precedes a record carrying `len` payload bytes at the
+    /// configured version.
     ///
     /// # Panics
     ///
@@ -198,7 +199,8 @@ impl<H, C: Cipher> Cups<H, C> {
         }
     }
 
-    /// Returns the encoded size of a record carrying `len` payload bytes.
+    /// Returns the encoded size of a record carrying `len` payload bytes at the configured
+    /// version.
     ///
     /// # Panics
     ///

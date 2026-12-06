@@ -13,11 +13,11 @@
 //! Falcon is not yet a NIST standard. Keys and signatures are the ones fn-dsa 0.4.0 defines and
 //! may not interoperate with the final FN-DSA (FIPS 206).
 //!
-//! A private key encodes as a 32 byte seed and is expanded by fn-dsa's key generation when
-//! decoded. A public key encodes as a header byte and the coefficients of `h` packed in 14 bits
-//! each, and is checked when decoded. A signature encodes as a header byte, a 40 byte salt, and
-//! the compressed `s2` padded with zeros to a fixed size. It is checked when verified, and the
-//! verifier accepts one encoding of a signature only.
+//! A private key encodes as a 32 byte seed and is expanded by fn-dsa's key generation when decoded.
+//! A public key encodes as a header byte and the number-theoretic transform of `h`, packed in 14
+//! bits per value, and is checked when decoded. A signature encodes as a header byte, a 40 byte
+//! salt, and the compressed `s2` padded with zeros to a fixed size. It is checked when verified,
+//! and the verifier accepts one encoding of a signature only.
 //!
 //! Signatures are over [commonware_utils::union_unique] of the namespace and message, with
 //! fn-dsa's empty domain context and no pre-hashing.
@@ -312,9 +312,9 @@ impl<V: Variant> arbitrary::Arbitrary<'_> for PrivateKey<V> {
 
 /// Falcon public key of the parameter set `V`.
 ///
-/// The encoding is a header byte that names the degree and the coefficients of `h` packed in
-/// 14 bits each. Decoding rejects another header and any coefficient that is not below the
-/// modulus 12289, so a public key has one encoding.
+/// The encoding is a header byte that names the degree and the number-theoretic transform of
+/// `h`, packed in 14 bits per value. Decoding rejects another header and any value that is not
+/// below the modulus 12289, so a public key has one encoding.
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct PublicKey<V: Variant> {
     raw: V::PublicKey,

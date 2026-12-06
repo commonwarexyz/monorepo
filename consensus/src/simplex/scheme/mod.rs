@@ -133,16 +133,6 @@ impl<D: Digest, S> CertificateVerifier<D> for S where
 {
 }
 
-/// A scheme whose subject is [`Subject`] for every digest.
-///
-/// [`Scheme`] binds the subject of a scheme for one digest at a time. A scheme that wraps
-/// others, such as `either::Scheme`, is generic over the digest in each call and converts its
-/// subject through this trait. A scheme implements it by returning the subject unchanged.
-pub trait Native: CertificateScheme {
-    /// Returns `subject` as the subject of this scheme.
-    fn subject<'a, D: Digest>(subject: Subject<'a, D>) -> Self::Subject<'a, D>;
-}
-
 /// Marker trait for signing schemes compatible with `simplex`.
 ///
 /// This trait binds a [`CertificateScheme`] to the [`Subject`] subject type and

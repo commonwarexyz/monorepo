@@ -150,14 +150,21 @@ where
             >,
         >,
     ) {
-        // Perform handshake under one of the suites registered for the claimed peer
+        // Perform handshake under one of the suites accepted for the claimed peer. Keep the
+        // claim and those suites for the log of a failed handshake.
         let source_ip = address.ip();
+        let mut claimed = None;
         let connection = stream
             .listen(
                 context,
                 |peer| {
-                    let acceptable = tracker.acceptable(peer, source_ip);
-                    async move { NonEmptyVec::try_from(acceptable.await).ok() }
+                    let acceptable = tracker.acceptable(peer.clone(), source_ip);
+                    let claimed = &mut claimed;
+                    async move {
+                        let suites = acceptable.await;
+                        *claimed = Some((peer, suites.clone()));
+                        NonEmptyVec::try_from(suites).ok()
+                    }
                 },
                 raw_stream,
                 sink,
@@ -166,7 +173,14 @@ where
         let (peer, suite, send, recv) = match connection {
             Ok(connection) => connection,
             Err(err) => {
-                debug!(?err, ?address, "failed to upgrade connection");
+                let (peer, suites) = claimed.unzip();
+                debug!(
+                    ?err,
+                    ?address,
+                    ?peer,
+                    ?suites,
+                    "failed to upgrade connection"
+                );
                 return;
             }
         };
