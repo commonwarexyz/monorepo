@@ -469,7 +469,7 @@ struct ObservedGated<G, S = ()> {
 impl<G, S> Automaton for ObservedGated<G, S>
 where
     G: Automaton<Digest = BlockCommitment, Context = SimplexContext<BlockCommitment, ValidatorKey>>,
-    S: LimitedSender<PublicKey = ValidatorKey> + Send + 'static,
+    S: LimitedSender<PublicKey = ValidatorKey>,
 {
     type Digest = BlockCommitment;
     type Context = SimplexContext<BlockCommitment, ValidatorKey>;
@@ -536,7 +536,7 @@ where
             Digest = BlockCommitment,
             Context = SimplexContext<BlockCommitment, ValidatorKey>,
         >,
-    S: LimitedSender<PublicKey = ValidatorKey> + Send + 'static,
+    S: LimitedSender<PublicKey = ValidatorKey>,
 {
     fn prepare(
         &mut self,
@@ -557,7 +557,7 @@ where
 impl<G, S> Relay for ObservedGated<G, S>
 where
     G: Relay<Digest = BlockCommitment, PublicKey = ValidatorKey, Plan = Plan<ValidatorKey>>,
-    S: LimitedSender<PublicKey = ValidatorKey> + Send + 'static,
+    S: LimitedSender<PublicKey = ValidatorKey>,
 {
     type Digest = BlockCommitment;
     type PublicKey = ValidatorKey;
@@ -587,7 +587,7 @@ where
 impl<G, S> Reporter for ObservedGated<G, S>
 where
     G: Reporter<Activity = Activity<ConsensusScheme, BlockCommitment>>,
-    S: LimitedSender<PublicKey = ValidatorKey> + Send + 'static,
+    S: LimitedSender<PublicKey = ValidatorKey>,
 {
     type Activity = Activity<ConsensusScheme, BlockCommitment>;
 
