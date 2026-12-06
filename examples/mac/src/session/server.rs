@@ -532,11 +532,11 @@ async fn handle_connection<E: Spawner + Clock + Network + CryptoRng, P: Admissio
     stream: StreamOf<E>,
 ) {
     // Authenticate peer under SAKE V1 + CUPS V1 with the configured deadline and policy.
+    // Box the handshake future so steady-state session tasks do not retain ML-DSA/ML-KEM
+    // handshake state in their generator frames.
     let policy = shared.policy.clone();
-    let upgraded = shared
-        .upgrader
-        .clone()
-        .listen(
+    let upgraded = Box::pin(
+        shared.upgrader.clone().listen(
             context.child("handshake"),
             SESSION_NAMESPACE,
             shared
@@ -551,8 +551,9 @@ async fn handle_connection<E: Spawner + Clock + Network + CryptoRng, P: Admissio
             },
             stream,
             sink,
-        )
-        .await;
+        ),
+    )
+    .await;
     let Ok((peer_key, _suite, mut sender, mut receiver)) = upgraded else {
         debug!("session handshake failed or timed out");
         return;
@@ -602,19 +603,30 @@ async fn handle_connection<E: Spawner + Clock + Network + CryptoRng, P: Admissio
         .await;
     });
 
-    // Reader loop owns receiver exclusively. recv() is only dropped when closing the session.
+    // Reader loop owns receiver exclusively. Keep recv() pinned across lazy idle timer
+    // re-arms so it is only dropped when closing the session.
     let mut idle_deadline = context.current() + shared.idle_timeout;
+    let mut idle_sleep = Box::pin(context.sleep_until(idle_deadline));
     loop {
-        let frame = select! {
-            _ = context.stopped() => break,
-            _ = &mut close_rx => break,
-            _ = context.sleep_until(idle_deadline) => {
-                debug!(%account, "session idle timeout");
-                break;
-            },
-            frame = receiver.recv() => frame,
+        let frame = {
+            let mut recv_fut = std::pin::pin!(receiver.recv());
+            loop {
+                select! {
+                    _ = context.stopped() => break None,
+                    _ = &mut close_rx => break None,
+                    _ = &mut idle_sleep => {
+                        if context.current() < idle_deadline {
+                            idle_sleep = Box::pin(context.sleep_until(idle_deadline));
+                            continue;
+                        }
+                        debug!(%account, "session idle timeout");
+                        break None;
+                    },
+                    frame = &mut recv_fut => break Some(frame),
+                }
+            }
         };
-        let Ok(bufs) = frame else {
+        let Some(Ok(bufs)) = frame else {
             break;
         };
         if request_limiter.check().is_err() {
@@ -717,7 +729,7 @@ async fn handle_submit<P: AdmissionPolicy>(
         Ok(Some(false)) => return Some(Err(Rejection::BadOwnTag)),
         Ok(Some(true)) => {}
     }
-    Some(match pool.insert(submission) {
+    Some(match pool.insert_with_digest(digest, submission) {
         InsertResult::Inserted | InsertResult::Duplicate => Ok(()),
         InsertResult::Full => Err(Rejection::PoolFull),
     })
@@ -769,9 +781,19 @@ async fn send_response<C: Clock, S: commonware_stream::Sender>(
     let mut buf = IoBufMut::with_capacity(response.encode_size());
     response.write(&mut buf);
     let shared = buf.freeze();
-    let ok = select! {
-        res = sender.send(shared.clone()) => res.is_ok(),
-        _ = clock.sleep(write_timeout) => false,
+    let mut send_fut = std::pin::pin!(sender.send(shared.clone()));
+    let ok = if let Some(res) = std::future::poll_fn(|cx| match send_fut.as_mut().poll(cx) {
+        std::task::Poll::Ready(res) => std::task::Poll::Ready(Some(res)),
+        std::task::Poll::Pending => std::task::Poll::Ready(None),
+    })
+    .await
+    {
+        res.is_ok()
+    } else {
+        select! {
+            res = &mut send_fut => res.is_ok(),
+            _ = clock.sleep(write_timeout) => false,
+        }
     };
     if let Ok(mut owned) = shared.try_into_mut() {
         owned.as_mut().zeroize();
