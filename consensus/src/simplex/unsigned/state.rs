@@ -222,10 +222,14 @@ impl<D: Digest, F: Finalizer> CandidateState<D, F> {
         set
     }
 
-    /// `|FV(c)|`: `|Finalize(c) UNION F(c)|` when `count_statements` is true (pure variant),
-    /// and `|Finalize(c)|` when false (signed-finalize variant).
-    fn fv_count(&self, count_statements: bool) -> usize {
-        if count_statements {
+    /// Returns whether `Finalized` statements count in `FV(c)` for this finalizer.
+    const fn statements_count_in_fv() -> bool {
+        !F::TRANSFER.finalizations()
+    }
+
+    /// `|FV(c)|`: `|Finalize(c) UNION F(c)|` in pure mode, `|Finalize(c)|` in signed-finalize mode.
+    fn fv_count(&self) -> usize {
+        if Self::statements_count_in_fv() {
             self.finalize.len()
                 + self
                     .statement_supporters
@@ -237,11 +241,11 @@ impl<D: Digest, F: Finalizer> CandidateState<D, F> {
         }
     }
 
-    /// Distinct senders in `FV(c)`: `Finalize(c) UNION F(c)` when `count_statements` is true
-    /// (pure variant), and `Finalize(c)` when false (signed-finalize variant).
-    fn fv_senders(&self, count_statements: bool) -> BTreeSet<Participant> {
+    /// Distinct senders in `FV(c)`: `Finalize(c) UNION F(c)` in pure mode, `Finalize(c)` in
+    /// signed-finalize mode.
+    fn fv_senders(&self) -> BTreeSet<Participant> {
         let mut set: BTreeSet<Participant> = self.finalize.keys().copied().collect();
-        if count_statements {
+        if Self::statements_count_in_fv() {
             set.extend(self.statement_supporters.iter().copied());
         }
         set
@@ -456,7 +460,6 @@ impl<D: Digest, F: Finalizer> ViewState<D, F> {
 fn union2_len(a: &BTreeSet<Participant>, b: &BTreeSet<Participant>) -> usize {
     a.len() + b.iter().filter(|p| !a.contains(p)).count()
 }
-
 
 /// Position in the rotating tail of bounded periodic summaries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2576,7 +2579,6 @@ where
     ) {
         let floor_view = self.highest_finalized.view();
         let can_vote = self.me.is_some();
-        let count_statements_in_fv = !F::TRANSFER.finalizations();
         let mut cur_v = start_v;
         let mut cur_id = start_id;
         while cur_v > floor_view {
@@ -2600,8 +2602,8 @@ where
                     inserted = true;
                 }
                 if cs.statement_supporters.len() >= self.weak_quorum
-                    || (count_statements_in_fv
-                        && cs.fv_count(count_statements_in_fv) >= self.quorum)
+                    || (CandidateState::<D, F>::statements_count_in_fv()
+                        && cs.fv_count() >= self.quorum)
                 {
                     is_final = true;
                 }
@@ -2700,36 +2702,40 @@ where
         if view <= self.highest_finalized.view() {
             return false;
         }
-        let count_statements_in_fv = !F::TRANSFER.finalizations();
-        let mut cand: Option<Candidate<D>> = None;
-        let mut stmt_supporters = BTreeSet::new();
-        let mut fv_senders = BTreeSet::new();
-        if let Some(cs) = self.views.get(&view).and_then(|vs| vs.candidates.get(&id)) {
-            cand = Some(cs.candidate.clone());
-            stmt_supporters.extend(cs.statement_supporters.iter().copied());
-            if count_statements_in_fv {
-                fv_senders.extend(cs.fv_senders(true));
+        let (cand, stmt_supporters, fv_senders) = match (
+            self.views.get(&view).and_then(|vs| vs.candidates.get(&id)),
+            self.finalized_stmt_index.get(&(view, id)),
+        ) {
+            (Some(cs), entry) => {
+                if let Some(entry) = entry {
+                    debug_assert_eq!(cs.statement_supporters, entry.supporters);
+                }
+                (
+                    cs.candidate.clone(),
+                    cs.statement_supporters.clone(),
+                    cs.fv_senders(),
+                )
             }
-        }
-        if let Some(entry) = self.finalized_stmt_index.get(&(view, id)) {
-            if cand.is_none() {
-                cand = Some(entry.candidate.clone());
-            }
-            stmt_supporters.extend(entry.supporters.iter().copied());
-            if count_statements_in_fv {
-                fv_senders.extend(entry.supporters.iter().copied());
-            }
-        }
-        let Some(cand) = cand else {
-            return false;
+            (None, Some(entry)) => (
+                entry.candidate.clone(),
+                entry.supporters.clone(),
+                if CandidateState::<D, F>::statements_count_in_fv() {
+                    entry.supporters.clone()
+                } else {
+                    BTreeSet::new()
+                },
+            ),
+            (None, None) => return false,
         };
-        if count_statements_in_fv {
-            if stmt_supporters.len() >= self.weak_quorum || fv_senders.len() >= self.quorum {
-                self.adopt_statement_finality(cand, fv_senders, outputs);
-                return true;
-            }
-        } else if stmt_supporters.len() >= self.weak_quorum {
-            self.adopt_statement_finality(cand, stmt_supporters, outputs);
+        let count_statements_in_fv = CandidateState::<D, F>::statements_count_in_fv();
+        let adopt_by_fv = count_statements_in_fv && fv_senders.len() >= self.quorum;
+        if stmt_supporters.len() >= self.weak_quorum || adopt_by_fv {
+            let receipt = if count_statements_in_fv {
+                fv_senders
+            } else {
+                stmt_supporters
+            };
+            self.adopt_statement_finality(cand, receipt, outputs);
             return true;
         }
         false
@@ -3632,11 +3638,10 @@ where
             }
 
             // R8 DECIDE (FV quorum): |FV(c)| >= Q (signed Finalize votes only under Signed).
-            let count_statements_in_fv = !F::TRANSFER.finalizations();
             let newly_finalized: Option<(Id, Candidate<D>, Certificate<F::Certificate>)> = {
                 let vs = self.views.get(&view).expect("view exists");
                 vs.candidates.iter().find_map(|(&id, cs)| {
-                    if !cs.is_finalized && cs.fv_count(count_statements_in_fv) >= self.quorum {
+                    if !cs.is_finalized && cs.fv_count() >= self.quorum {
                         let cert = if F::TRANSFER.finalizations() {
                             let inner = self
                                 .scheme
@@ -3646,7 +3651,7 @@ where
                             Certificate::finalization(cs.candidate.parent_id, inner)
                         } else {
                             self.scheme
-                                .receipt(cs.fv_senders(true))
+                                .receipt(cs.fv_senders())
                                 .expect("quorum of distinct in-range senders")
                         };
                         Some((id, cs.candidate.clone(), cert))
@@ -7572,7 +7577,14 @@ mod tests {
             .iter()
             .find_map(|o| match o {
                 Output::Record(Record::Finalized { candidate, signers }) if *candidate == c1 => {
-                    Some(signers.receipt_signers().unwrap().iter().map(|p| p.get()).collect())
+                    Some(
+                        signers
+                            .receipt_signers()
+                            .unwrap()
+                            .iter()
+                            .map(|p| p.get())
+                            .collect(),
+                    )
                 }
                 _ => None,
             })
@@ -7608,7 +7620,14 @@ mod tests {
             .iter()
             .find_map(|o| match o {
                 Output::Record(Record::Finalized { candidate, signers }) if *candidate == c1 => {
-                    Some(signers.receipt_signers().unwrap().iter().map(|p| p.get()).collect())
+                    Some(
+                        signers
+                            .receipt_signers()
+                            .unwrap()
+                            .iter()
+                            .map(|p| p.get())
+                            .collect(),
+                    )
                 }
                 _ => None,
             })
@@ -7780,7 +7799,10 @@ mod tests {
         let c1_alt = Candidate::new(round1, View::zero(), genesis.id(), digest(232));
         let c2 = Candidate::new(round2, View::new(1), c1.id(), digest(233));
 
-        let _ = s_fin[0].vote(Participant::new(3), Vote::Finalize(c1_alt.clone(), Signature));
+        let _ = s_fin[0].vote(
+            Participant::new(3),
+            Vote::Finalize(c1_alt.clone(), Signature),
+        );
         let _ = s_fin[0].vote(Participant::new(1), Vote::Finalize(c1.clone(), Signature));
         let _ = s_fin[0].vote(Participant::new(2), Vote::Finalize(c1.clone(), Signature));
         let out_a = s_fin[0].statement(Participant::new(3), Statement::Finalized(c2.clone()));
@@ -7805,7 +7827,8 @@ mod tests {
             "statement from sender with conflicting Finalize must count in N(c1)"
         );
         // Sending an actual Finalize(c1) vote from peer 3 still triggers ConflictingFinalize.
-        let out_conflict = s_fin_n[0].vote(Participant::new(3), Vote::Finalize(c1.clone(), Signature));
+        let out_conflict =
+            s_fin_n[0].vote(Participant::new(3), Vote::Finalize(c1.clone(), Signature));
         assert!(out_conflict.iter().any(|o| matches!(
             o,
             Output::Block { sender, reason: BlockReason::ConflictingFinalize }
@@ -10372,6 +10395,194 @@ mod tests {
                         .iter()
                         .any(|o| matches!(o, Output::Broadcast(Vote::Finalize(c, _)) if *c == c2))
                 );
+            }
+        }
+
+        #[test]
+        fn test_signed_statement_completes_n_for_own_notarized_and_valid_finalize() {
+            let epoch = Epoch::new(1);
+            let (mut states, _schemes, verifier, genesis) = make_signed_cluster(7, epoch); // Q = 5, W = 3
+            let round1 = Round::new(epoch, View::new(1));
+            let round2 = Round::new(epoch, View::new(2));
+            let c1 = Candidate::new(round1, View::zero(), genesis.id(), digest(91));
+            let c2 = Candidate::new(round2, View::new(1), c1.id(), digest(92));
+
+            // Two Notarized(c1) votes (N = 2 < W) plus c2's tuple linking to c1.
+            assert!(
+                states[0]
+                    .vote(Participant::new(1), Vote::Notarized(c1.clone()))
+                    .is_empty()
+            );
+            assert!(
+                states[0]
+                    .vote(Participant::new(2), Vote::Notarized(c1.clone()))
+                    .is_empty()
+            );
+            assert!(
+                states[0]
+                    .vote(Participant::new(3), Vote::Notarized(c2.clone()))
+                    .is_empty()
+            );
+
+            // Peer 3's Finalized(c2) links down to c1: N(c1) = {1, 2, 3} = W -> own Notarized(c1).
+            let out_w = states[0].statement(Participant::new(3), Statement::Finalized(c2.clone()));
+            assert!(
+                out_w
+                    .iter()
+                    .any(|o| matches!(o, Output::Broadcast(Vote::Notarized(c)) if *c == c1)),
+                "statement completing N(c1) = W must trigger own Notarized(c1)"
+            );
+            assert!(!states[0].is_notarized(View::new(1), &c1.id()));
+
+            // Peer 4's Finalized(c2) completes N(c1) = {0, 1, 2, 3, 4} = Q with |F(c1)| = 2 < W.
+            // Must latch Record::Notarized(c1) listing both staters and request Certify, without
+            // moving the floor.
+            let out_q = states[0].statement(Participant::new(4), Statement::Finalized(c2));
+            let receipt = out_q
+                .iter()
+                .find_map(|o| match o {
+                    Output::Record(Record::Notarized { candidate, signers })
+                        if *candidate == c1 =>
+                    {
+                        Some(signers.clone())
+                    }
+                    _ => None,
+                })
+                .expect("statement completing N(c1) = Q must journal Record::Notarized(c1)");
+            assert!(receipt.signers().iter().any(|p| p == Participant::new(3)));
+            assert!(receipt.signers().iter().any(|p| p == Participant::new(4)));
+            assert!(
+                out_q
+                    .iter()
+                    .any(|o| matches!(o, Output::Certify { round, payload } if *round == round1 && *payload == c1.payload)),
+                "statement-notarized c1 must request Certify"
+            );
+            assert_eq!(states[0].highest_finalized(), &genesis);
+
+            // Certify(c1, true) casts a validly signed own Finalize(c1, sig) and advances to v2.
+            let out_cert = states[0].certified(round1, c1.payload, true);
+            let sig0 = out_cert
+                .iter()
+                .find_map(|o| match o {
+                    Output::Broadcast(Vote::Finalize(c, sig)) if *c == c1 => Some(sig.clone()),
+                    _ => None,
+                })
+                .expect("certifying statement-notarized c1 must cast signed own Finalize(c1)");
+            assert!(
+                verifier
+                    .finalizer()
+                    .verify(Participant::new(0), &c1.id(), &sig0),
+                "own Finalize(c1) signature must verify under the epoch verifier"
+            );
+            assert_eq!(states[0].current_view(), View::new(2));
+        }
+
+        #[test]
+        fn test_signed_mixed_signatures_and_statements_do_not_move_floor_and_late_sigs_assemble() {
+            let epoch = Epoch::new(1);
+            let round1 = Round::new(epoch, View::new(1));
+
+            for sigs_first in [true, false] {
+                let (mut states, schemes, verifier, genesis) = make_signed_cluster(7, epoch); // Q = 5, W = 3, f = 2
+                let c1 = Candidate::new(round1, View::zero(), genesis.id(), digest(93));
+
+                // Deliver Q - f = 3 valid Finalize signatures (peers 1, 2, 3) and f = 2 Finalized
+                // statements (peers 4, 5) in both orders. Under Signed, statements do not count in
+                // FV(c), so the floor must stay at genesis and no Finalization may be recorded.
+                if sigs_first {
+                    for peer in [1usize, 2, 3] {
+                        let sig = sign_finalize(&schemes[peer], &c1);
+                        let out = states[0].vote(
+                            Participant::from_usize(peer),
+                            Vote::Finalize(c1.clone(), sig),
+                        );
+                        assert!(
+                            !out.iter().any(|o| matches!(
+                                o,
+                                Output::Record(Record::Finalized { .. })
+                                    | Output::Report(Activity::Finalization(_))
+                            )),
+                            "sigs_first={sigs_first}: Q - f signatures must not finalize c1"
+                        );
+                    }
+                    for peer in [4u32, 5] {
+                        let out = states[0]
+                            .statement(Participant::new(peer), Statement::Finalized(c1.clone()));
+                        assert!(
+                            !out.iter().any(|o| matches!(
+                                o,
+                                Output::Record(Record::Finalized { .. })
+                                    | Output::Report(Activity::Finalization(_))
+                            )),
+                            "sigs_first={sigs_first}: f statements added to Q - f signatures must not move floor under Signed"
+                        );
+                    }
+                } else {
+                    for peer in [4u32, 5] {
+                        let out = states[0]
+                            .statement(Participant::new(peer), Statement::Finalized(c1.clone()));
+                        assert!(
+                            !out.iter().any(|o| matches!(
+                                o,
+                                Output::Record(Record::Finalized { .. })
+                                    | Output::Report(Activity::Finalization(_))
+                            )),
+                            "sigs_first={sigs_first}: f statements (< W) must not finalize c1"
+                        );
+                    }
+                    for peer in [1usize, 2, 3] {
+                        let sig = sign_finalize(&schemes[peer], &c1);
+                        let out = states[0].vote(
+                            Participant::from_usize(peer),
+                            Vote::Finalize(c1.clone(), sig),
+                        );
+                        assert!(
+                            !out.iter().any(|o| matches!(
+                                o,
+                                Output::Record(Record::Finalized { .. })
+                                    | Output::Report(Activity::Finalization(_))
+                            )),
+                            "sigs_first={sigs_first}: Q - f signatures added to f statements must not move floor under Signed"
+                        );
+                    }
+                }
+
+                assert_eq!(states[0].highest_finalized(), &genesis);
+                assert!(!states[0].is_finalized(View::new(1), &c1.id()));
+
+                // When the remaining f = 2 real signatures arrive late, the Q = 5 certificate is
+                // assembled, journaled, verified, and reported.
+                let sig4 = sign_finalize(&schemes[4], &c1);
+                let out4 = states[0].vote(Participant::new(4), Vote::Finalize(c1.clone(), sig4));
+                assert!(
+                    !out4.iter().any(|o| matches!(
+                        o,
+                        Output::Record(Record::Finalized { .. })
+                            | Output::Report(Activity::Finalization(_))
+                    )),
+                    "4 signatures (< Q = 5) must still wait for the fifth signature"
+                );
+
+                let sig5 = sign_finalize(&schemes[5], &c1);
+                let out5 = states[0].vote(Participant::new(5), Vote::Finalize(c1.clone(), sig5));
+                assert!(
+                    out5.iter().any(|o| matches!(
+                        o,
+                        Output::Record(Record::Finalized { candidate, signers })
+                            if *candidate == c1 && signers.is_finalization()
+                    )),
+                    "fifth signature must journal Record::Finalized carrying a certificate"
+                );
+                let fin = out5
+                    .iter()
+                    .find_map(|o| match o {
+                        Output::Report(Activity::Finalization(f)) => Some(f.clone()),
+                        _ => None,
+                    })
+                    .expect("fifth signature must report Activity::Finalization");
+                let mut rng = test_rng();
+                assert!(fin.verify(&mut rng, &verifier, &Sequential));
+                assert_eq!(states[0].highest_finalized(), &c1);
             }
         }
     }

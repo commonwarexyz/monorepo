@@ -45,7 +45,7 @@
 //! Bot(v,2)             Nullify(v)         Grade 2 bottom vote (own timeout only)
 //! Bot(v,3)             Nullified(v)       Grade 3 bottom (|Nullified| >= Q => nullified)
 //! Final(v,x)           Finalize(c)        Lock and finality vote (|FV| >= Q => finalized)
-//! (none)               Finalized(c)       Statement "I know c is final" (in N and FV, W => finalized)
+//! (none)               Finalized(c)       Statement "I know c is final" (in N, pure FV, W => finalized)
 //! ```
 //!
 //! # Local Predicates and Bounds
@@ -77,7 +77,8 @@
 //! F(c)         := senders stating Finalized(d) where d = c or c is reachable from d via
 //!                 parent_id links across held candidate tuples above the floor
 //! N(c)         := Notarized(c) U Finalize(c) U F(c)
-//! FV(c)        := Finalize(c) U F(c)
+//! FV(c)        := Finalize(c) U F(c)   (Unsigned)
+//!              := Finalize(c)          (Signed)
 //! notarized(c) := |N(c)| >= Q
 //! nullified(v) := |Nullified(v)| >= Q
 //! finalized(c) := |FV(c)| >= Q  OR  (|F(c)| >= W and c's tuple is held)
@@ -198,9 +199,11 @@
 //!   `Notarized` candidates per view independent of `n`, preserved across restarts by journaling
 //!   triggering `Notarize` senders with each own `Echo`.
 //! - **Transitive `Finalized(c)` statements count as votes**: Every sender in `F(c)` for a held
-//!   candidate above the floor counts in both `N(c)` and `FV(c)` without occupying per-sender
-//!   `Finalize` vote slots or raising faults. Either `|F(c)| >= W` or `|FV(c)| >= Q` decides `c`,
-//!   letting lagging or withheld nodes reach `notarized(c)` and adopt common finality safely.
+//!   candidate above the floor counts in `N(c)` in both variants, and in `FV(c)` under
+//!   [`Unsigned`], without occupying per-sender `Finalize` vote slots or raising faults. Under
+//!   [`Signed`], `FV(c)` counts only verified `Finalize(c)` votes so some honest node always holds
+//!   a certificate at or above every block any honest node treats as final. Either `|F(c)| >= W`
+//!   or `|FV(c)| >= Q` decides `c`.
 //!
 //! # Signed-Finalize Variant
 //!
@@ -234,27 +237,33 @@
 //!   every candidate any honest participant treats as final. Notarization and nullification
 //!   activities still carry local signer receipts ([`Certificate::Receipt`]) and are never
 //!   transferable.
-//! - **Application delivery, floor upgrade, and limits**: Consensus still adopts `W = f + 1`
-//!   `Finalized` statements to advance its local floor and keep lagging participants synchronized.
-//!   In the signed-finalize variant, statement-derived finality updates the floor and journals a
-//!   receipt without reporting `Activity::Finalization`. The reporter receives
-//!   `Activity::Finalization` only when the engine assembles a real certificate from `Q` signed
-//!   `Finalize` votes, starts from a verified certified [`Floor`], or replays a journaled
-//!   certificate at or above the configured floor. At the floor view itself, `Notarized` and
-//!   `Finalize` votes for the floor candidate are still counted for R4 (casting own `Notarized` on
-//!   `W`), and while a statement-derived floor holds no certificate, valid `Finalize` votes for that
-//!   floor candidate also count toward upgrading the floor to a certificate so a node that missed a
-//!   live vote completes and reports the certificate from peer summaries whenever the chain pauses
-//!   or an epoch ends. A validator
-//!   whose floor advances via statements emits no reporter event, so Marshal's tip and application
-//!   delivery wait until the node upgrades that floor, assembles `Q` valid `Finalize` votes in a
-//!   later view, or receives `hint_finalized`, and then backfill ancestors via `Key::Finalized`
-//!   and parent walkback. If loss or withholding keeps denying the node a `Q`-vote quorum while
-//!   the chain advances, consensus stays current while application finality lags. Followers
-//!   outside the participant set are not supported because consensus never broadcasts certificates.
-//!   As in the pure variant, finalization has no per-view totality: a single node or collector can
-//!   assemble a valid certificate for a view that other nodes only skip past via a descendant, and
-//!   `Activity::Finalization` fires only for newly decided tips.
+//! - **Application delivery, floor upgrade, and limits**: Under [`Signed`], `Finalized` statements
+//!   count toward `N(c)` (notarization support) only and never complete `FV(c)` or assemble a
+//!   certificate. A floor advances only by `Q` verified `Finalize` votes or by `W = f + 1`
+//!   `Finalized` statements, so at every moment some honest participant holds a transferable
+//!   certificate at or above every block any honest participant treats as final. Statement-derived
+//!   finality updates the floor and journals a receipt without reporting `Activity::Finalization`.
+//!   The reporter receives `Activity::Finalization` only when the engine assembles a certificate
+//!   from `Q` signed `Finalize` votes, starts from a verified certified [`Floor`], or replays a
+//!   journaled certificate at or above the configured floor. At the floor view itself, `Notarized`
+//!   and `Finalize` votes for the floor candidate are still counted for R4 (casting own `Notarized`
+//!   on `W`), R7 still casts own signed `Finalize` once certified, and while a statement-derived
+//!   floor holds no certificate, valid `Finalize` votes (including own `Finalize`) for that floor
+//!   candidate also count toward upgrading the floor to a certificate so a node that missed a live
+//!   vote completes and reports the certificate from peer summaries whenever the chain pauses or
+//!   an epoch ends. Because statements do not count in `FV(c)` under [`Signed`], faulty
+//!   participants that selectively direct their `Finalize` votes to fewer than `W` honest peers
+//!   can keep other honest nodes from assembling new certificates or reaching `W` statements even
+//!   while views keep advancing. For those nodes the consensus floor does not move, and the
+//!   tracked window and journal keep growing, until they collect `Q` signed `Finalize` votes or
+//!   reach `W` statements. A validator whose floor advances via statements
+//!   emits no reporter event, so Marshal's tip and application delivery wait until the node
+//!   upgrades that floor, assembles `Q` valid `Finalize` votes in a later view, or receives
+//!   `hint_finalized`, and then backfill ancestors via `Key::Finalized` and parent walkback.
+//!   Followers outside the participant set are not supported because consensus never broadcasts
+//!   certificates. As in the pure variant, finalization has no per-view totality: a single node or
+//!   collector can assemble a valid certificate for a view that other nodes only skip past via a
+//!   descendant, and `Activity::Finalization` fires only for newly decided tips.
 //! - **Application requirement**: The application must be able to verify and certify a block whose
 //!   ancestors it has not yet seen finalized. A node returning from an outage while up to `f`
 //!   peers withhold `Finalize` from it can only certify a new view by casting its own `Finalize`

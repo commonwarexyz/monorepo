@@ -1047,12 +1047,13 @@ pub enum Record<D: Digest, S = Signature, C = Never> {
     /// Durable finality record (`|FV(c)| >= Q`, `|F(c)| >= W`, or certified floor).
     ///
     /// Carries [`Certificate::Finalization`] when finalized by `Q` signed votes (or a certified
-    /// floor) in the signed-finalize variant, and [`Certificate::Receipt`] (listing the `FV(c)`
-    /// senders that decided the candidate) otherwise.
+    /// floor) in the signed-finalize variant, and [`Certificate::Receipt`] otherwise (listing the
+    /// `FV(c)` senders in the pure variant or the `F(c)` statement supporters in the
+    /// signed-finalize variant).
     Finalized {
         /// Candidate that reached finality.
         candidate: Candidate<D>,
-        /// Local signer receipt (`FV(c)` senders) or assembled finalization certificate.
+        /// Local signer receipt or assembled finalization certificate.
         signers: Certificate<C>,
     },
     /// Application certification verdict for `(round, payload)`.
