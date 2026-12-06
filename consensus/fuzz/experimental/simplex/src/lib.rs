@@ -11,6 +11,7 @@ pub mod flood;
 pub mod ghost;
 pub mod happens_before;
 pub mod invariants;
+pub mod knobs;
 pub(crate) mod mallory;
 #[cfg(any(feature = "mocks", test))]
 pub mod proposal_switch;
@@ -545,12 +546,34 @@ fn check_state_bounds<P, EC>(
 }
 
 fn run_standard_once<P: simplex::Simplex>(
+    input: FuzzInput,
+    state_coverage: bool,
+    collect_audit: bool,
+    happens_before: bool,
+    warn_dispatch: Option<Dispatch>,
+    hook: Option<continuation::Hook<P>>,
+) -> Option<RunAudit> {
+    run_standard_once_with::<P>(
+        input,
+        state_coverage,
+        collect_audit,
+        happens_before,
+        warn_dispatch,
+        hook,
+        None,
+    )
+}
+
+/// [`run_standard_once`] with every honest engine built from `engines` when it is
+/// given (see [`knobs::old_target_run`]); `None` is [`run_standard_once`].
+fn run_standard_once_with<P: simplex::Simplex>(
     mut input: FuzzInput,
     state_coverage: bool,
     collect_audit: bool,
     happens_before: bool,
     warn_dispatch: Option<Dispatch>,
     hook: Option<continuation::Hook<P>>,
+    engines: Option<knobs::OldTargetEngines<P>>,
 ) -> Option<RunAudit> {
     let cfg = bounded_fuzz_runtime_config(&input.raw_bytes, input.required_containers, 0);
     let executor = deterministic::Runner::new(cfg);
@@ -696,6 +719,21 @@ fn run_standard_once<P: simplex::Simplex>(
                 .with_attribute("public_key", &validator);
             let tap = runner.as_ref().and_then(|runner| runner.tap(i));
             let spawn = || {
+                if let Some(engines) = &engines {
+                    return engines.spawn(
+                        ctx,
+                        &oracle,
+                        &participants,
+                        schemes[i].clone(),
+                        validator.clone(),
+                        relay.clone(),
+                        &input,
+                        term_length,
+                        pending,
+                        recovered,
+                        resolver,
+                    );
+                }
                 continuation::spawn_validator::<
                     P,
                     _,
@@ -841,7 +879,10 @@ fn run_standard_once<P: simplex::Simplex>(
             invariants::check_no_invalid_reports_if_no_faults(config.faults, &reporter_only);
             invariants::check_recorded_vote_invariants(
                 config.faults as usize,
-                P::elector(term_length, input.optimistic_views),
+                engines.as_ref().map_or_else(
+                    || P::elector(term_length, input.optimistic_views),
+                    |engines| engines.elector(term_length, input.optimistic_views),
+                ),
                 Epoch::new(EPOCH),
                 term_length,
                 input.optimistic_views,
