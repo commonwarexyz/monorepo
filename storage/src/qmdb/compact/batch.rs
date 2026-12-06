@@ -31,8 +31,8 @@ where
     let ops = ops.into();
     let ancestors = batch.retain_ancestors();
     let mem = merkle.view();
-    let strategy = merkle.strategy().clone();
-    strategy
+    merkle
+        .strategy()
         .spawn(ops.len(), move |_| {
             let hasher = qmdb::hasher::<H>();
             let merkleized = batch.add_many(&hasher, &ops).merkleize(&mem, &hasher);

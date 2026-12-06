@@ -41,6 +41,9 @@ pub trait Update: sealed::Sealed + Clone + Send + Sync + 'static {
     /// Build the [`Cached`](Self::Cached) payload of this update.
     fn cached(&self) -> Self::Cached;
 
+    /// Consumes the update and returns its owned value and [`Cached`](Self::Cached) payload.
+    fn into_value_and_cached(self) -> (Self::Value, Self::Cached);
+
     /// Format the update for display.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result;
 }
