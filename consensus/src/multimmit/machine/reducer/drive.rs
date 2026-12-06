@@ -518,7 +518,11 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                     let floor = self
                         .retention_floor_at(View::new(next))
                         .max(self.durable.state.retired_view);
-                    let retired = self.obligations_retired_by_floor(floor);
+                    let retired = self.obligations_retired_by_advance(
+                        floor,
+                        self.durable.state.view,
+                        exit.proof.as_ref(),
+                    );
                     capabilities.extend(self.reserve_change(Change::ViewAdvanced {
                         proof,
                         floor,

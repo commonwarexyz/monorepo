@@ -961,6 +961,10 @@ fn engine_restart_preserves_every_active_publication_family(#[case] physical_pag
             context.sleep(Duration::from_millis(25)).await;
         }
 
+        // The nullification retires view 1's own messages. Let view 2's timeout create the
+        // local NoVote/Nullify batch, whose publication stays active until view 2 retires.
+        context.sleep(Duration::from_millis(600)).await;
+
         let checkpoint_partition = partitions(&format!("{prefix}_0")).checkpoints;
         let deadline = context.current() + Duration::from_secs(10);
         loop {
