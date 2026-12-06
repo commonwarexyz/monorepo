@@ -141,13 +141,13 @@ pub struct Stats {
     pub committed: usize,
     /// How many heaps are claimed right now.
     pub heaps_in_use: usize,
-    /// How much of it the region keeps once it holds it: the pin of [`Capacity::Auto`], rounded
+    /// How much of it the region keeps once it holds it: the pin of [`Config::pin`], rounded
     /// down to whole chunks and at most the capacity, or zero if nothing is pinned.
     pub pinned: usize,
-    /// How much of it is in chunks that may hold pages: those in use, and those that were freed
-    /// and not given back since. The pin is measured against this. It is an upper bound on the
-    /// pages of chunks that were handed out, and does not count pages that come before a chunk
-    /// is used, as in a transparent huge page, in locked memory or in a region backed up front.
+    /// How much of it is in chunks that may hold pages: those in use, those that were freed and
+    /// not given back since, and shares backed at creation with [`Config::prefault_pin`]. The pin
+    /// is measured against this. It does not count pages that come before a chunk is used via a
+    /// transparent huge page, locked memory or an eagerly backed region.
     pub resident: usize,
 }
 
@@ -607,15 +607,54 @@ impl<'a> Region<'a> {
     }
 
     /// Commits the memory that the region pins, before anything is allocated from it, so that
-    /// the first claims do not wait for it in steps. Each end of each part gets the same share,
-    /// rounded down to whole bitmap words, because the workload decides which of them it uses:
-    /// a part belongs to a NUMA node and a zone, single chunks come from its low end and runs
-    /// from its high end. A share that the operating system refuses is committed as it is
-    /// needed.
-    pub(crate) fn commit_pinned(&self) {
+    /// the first claims do not wait for it in steps. Each end of each part on an allowed NUMA
+    /// node gets the same share, rounded down to whole bitmap words and clamped to half the part,
+    /// because the workload decides which of them it uses: a part belongs to a NUMA node and a
+    /// zone, single chunks come from its low end and runs from its high end. A share that the
+    /// operating system refuses is committed as it is needed. The bitmap words of each share that
+    /// is committed are handed to `committed`.
+    pub(crate) fn commit_pinned(&self, committed: impl FnMut(Range<usize>)) {
+        self.commit_pinned_for(|node| self.nodes == 1 || sys::node_allowed(node), committed);
+    }
+
+    /// Like [`commit_pinned`](Self::commit_pinned), choosing which NUMA nodes receive shares
+    /// with `allowed`. Falls back to all nodes if `allowed` accepts none.
+    pub(crate) fn commit_pinned_for(
+        &self,
+        mut allowed: impl FnMut(usize) -> bool,
+        committed: impl FnMut(Range<usize>),
+    ) {
         let words = self.floor.saturating_sub(WORD) / WORD;
-        self.chunks
-            .commit_ends(words / (2 * self.nodes * self.zones));
+        if words == 0 {
+            return;
+        }
+        let mut mask = [0_u64; sys::MAX_NODES / 64];
+        let mut active_nodes = 0;
+        for node in 0..self.nodes {
+            if allowed(node) {
+                mask[node / 64] |= 1 << (node % 64);
+                active_nodes += 1;
+            }
+        }
+        let all = active_nodes == 0;
+        let nodes = if all { self.nodes } else { active_nodes };
+        let share = words / (2 * nodes * self.zones);
+        self.chunks.commit_ends(
+            share,
+            |part| {
+                let node = part / self.zones;
+                all || (mask[node / 64] >> (node % 64)) & 1 != 0
+            },
+            committed,
+        );
+    }
+
+    /// Records that the chunks of `words` were backed with pages at creation, before the region
+    /// is published, so they count against the pin and can be reclaimed if the region grows above
+    /// the pin elsewhere.
+    fn note_prefaulted(&self, words: Range<usize>) {
+        let count = self.chunks.mark_dirty(words);
+        self.occupancy.resident.fetch_add(count, Ordering::Relaxed);
     }
 
     /// Claims a free heap, or returns `None` if every one is in use, or if the operating system
@@ -724,7 +763,7 @@ impl<'a> Region<'a> {
                 return false;
             }
             if self.prefault {
-                sys::populate(NonNull::new_unchecked(slots), len);
+                let _ = sys::populate(NonNull::new_unchecked(slots), len);
             }
         }
         true
@@ -904,10 +943,10 @@ impl<'a> Region<'a> {
     /// what it holds above the pin.
     ///
     /// Heaps that are in use are skipped, and a thread trims its own slabs with [`Heap::flush`].
-    /// Only chunks that were used since their pages last went back hold pages, so only those are
-    /// given back, and in the zone of transparent huge pages only whole huge pages. A purge pass
-    /// that runs longer than the trim waits for it can leave the chunks that the trim freed for
-    /// the next pass.
+    /// Only chunks that were used since their pages last went back are given back, and in the zone
+    /// of transparent huge pages only whole huge pages. Pages of a prefaulted pin that no
+    /// allocation used go back only with such a huge page. A purge pass that runs longer than the
+    /// trim waits for it can leave the chunks that the trim freed for the next pass.
     pub fn trim(&self) {
         let heaps = self.used_heaps();
         // Flushing one heap can send blocks to another that was flushed before it, so a few more
@@ -1796,7 +1835,8 @@ impl Mapping {
 
     /// Reserves a region as described by `config`, with `spares` more heap slots that
     /// [`Region::heap`] never hands out, for threads without a heap of their own to borrow. This
-    /// touches only the header. The region is ready once [`back`](Self::back) has returned.
+    /// touches only the header, and the pin if the configuration prefaults it. The region is
+    /// ready once [`back`](Self::back) has returned.
     pub(crate) fn reserve(config: &Config, spares: usize) -> Result<Self, Error> {
         let mut capacity = match config.capacity_mode() {
             Capacity::Fixed(bytes) => {
@@ -1874,30 +1914,31 @@ impl Mapping {
                 return Err((Error::OutOfMemory, 0));
             }
         }
+        // One table for each array that has an entry, or 64 of them, for every bitmap word, in the
+        // order in which a step commits them: the metadata, and the chunks last.
+        let each = Chunks::words_for(chunks) * mem::size_of::<AtomicU64>();
+        let table = |offset: usize, stride: usize, len: usize| Table {
+            base: at(offset),
+            stride,
+            len,
+        };
+        let word = mem::size_of::<AtomicU64>();
+        let tables = [
+            table(geometry.words, word, each),
+            table(geometry.words + each, word, each),
+            table(geometry.words + 2 * each, word, each),
+            table(geometry.words + 3 * each, word, each),
+            table(geometry.map, WORD * word, chunks * word),
+            table(
+                geometry.slabs,
+                WORD * mem::size_of::<Slab>(),
+                chunks * mem::size_of::<Slab>(),
+            ),
+            table(geometry.data, WORD * CHUNK_SIZE, chunks * CHUNK_SIZE),
+        ];
         let backing = if steps {
-            // One table for each array that has an entry, or 64 of them, for every bitmap word,
-            // in the order in which a step commits them: the metadata, and the chunks last.
-            let each = Chunks::words_for(chunks) * mem::size_of::<AtomicU64>();
-            let table = |offset: usize, stride: usize, len: usize| Table {
-                base: at(offset),
-                stride,
-                len,
-            };
-            let word = mem::size_of::<AtomicU64>();
             Backing::Stepped {
-                tables: [
-                    table(geometry.words, word, each),
-                    table(geometry.words + each, word, each),
-                    table(geometry.words + 2 * each, word, each),
-                    table(geometry.words + 3 * each, word, each),
-                    table(geometry.map, WORD * word, chunks * word),
-                    table(
-                        geometry.slabs,
-                        WORD * mem::size_of::<Slab>(),
-                        chunks * mem::size_of::<Slab>(),
-                    ),
-                    table(geometry.data, WORD * CHUNK_SIZE, chunks * CHUNK_SIZE),
-                ],
+                tables,
                 page,
                 eager: AtomicBool::new(false),
                 counted: sys::counts_commit(),
@@ -1938,9 +1979,27 @@ impl Mapping {
         }
 
         mapping.advise(config, &geometry, page);
-        // After the advice, so that pages a commit brings with it, as it does for a program that
-        // locked its memory, come from the node and in the size that their part asks for.
-        mapping.region().commit_pinned();
+        // After the advice, so that pages a commit or a prefault brings with it come in the size
+        // that it asks for, and the chunks from the node of their part. A commit brings them for
+        // a program that locked its memory.
+        let prefault = config.prefaults_pin();
+        mapping.region().commit_pinned(|words| {
+            if prefault {
+                let mut populated = true;
+                for table in &tables {
+                    let (from, len) = table.pages(&words, page);
+                    // SAFETY: the pages lie in the reservation and are accessible, because the
+                    // words are committed, and no other thread has the region yet.
+                    if !unsafe { sys::populate(NonNull::new_unchecked(from), len) } {
+                        populated = false;
+                        break;
+                    }
+                }
+                if populated {
+                    mapping.region().note_prefaulted(words);
+                }
+            }
+        });
         Ok(mapping)
     }
 
@@ -2050,8 +2109,8 @@ impl Mapping {
                 // SAFETY: both ranges are inside the reservation and accessible, and no other
                 // thread has the region yet.
                 unsafe {
-                    sys::populate(self.base, bins - start);
-                    sys::populate(
+                    let _ = sys::populate(self.base, bins - start);
+                    let _ = sys::populate(
                         NonNull::new_unchecked(self.base.as_ptr().add(after_bins - start)),
                         end - after_bins,
                     );
@@ -2918,18 +2977,25 @@ mod tests {
         assert_eq!(Capacity::default(), Capacity::Auto);
         assert_eq!(Config::new().capacity_mode(), Capacity::default());
         assert_eq!(Config::new().pinned(), 0);
-        let auto = Config::new().pin(MIB);
-        assert_eq!(auto.pinned(), MIB);
-        let fixed = config(4 * MIB).pin(MIB);
-        assert_eq!(fixed.pinned(), MIB);
+        assert!(!Config::new().prefaults_pin());
+        let auto = Config::new().pin(MIB).prefault_pin(true);
+        assert_eq!((auto.pinned(), auto.prefaults_pin()), (MIB, true));
+        let fixed = config(4 * MIB).pin(MIB).prefault_pin(true);
+        assert_eq!((fixed.pinned(), fixed.prefaults_pin()), (MIB, true));
         assert_eq!(
-            fixed.commit(Commit::Populate).pinned(),
-            0,
+            (
+                fixed.commit(Commit::Populate).pinned(),
+                fixed.commit(Commit::Populate).prefaults_pin()
+            ),
+            (0, false),
             "an eagerly backed region ignores pin"
         );
         assert_eq!(
-            fixed.commit(Commit::Lock).pinned(),
-            0,
+            (
+                fixed.commit(Commit::Lock).pinned(),
+                fixed.commit(Commit::Lock).prefaults_pin()
+            ),
+            (0, false),
             "a locked region ignores pin"
         );
         let test = crate::bcmalloc::testing::TestRegion::new(64, 1).with_pinned(65);
@@ -2968,6 +3034,148 @@ mod tests {
                 "the region gave back memory below its pin"
             );
         }
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", not(miri)))]
+    fn a_mapping_backs_the_shares_of_its_pin_before_their_first_use_only_if_it_prefaults() {
+        let page = sys::page_size();
+        for (stepped, prefault) in [(true, false), (true, true), (false, false), (false, true)] {
+            // A little more than four bitmap words, and one node, so that every end of the
+            // region gets a whole word of the pin.
+            let config = Config::new()
+                .pin(16 * MIB + 1)
+                .prefault_pin(prefault)
+                .max_heaps(4)
+                .numa(false)
+                .stepped(stepped);
+            let mapping = Mapping::new(&config).unwrap();
+            let region = mapping.region();
+            let share = 4 / (2 * region.nodes * region.zones);
+            assert!(share > 0);
+            for part in 0..region.nodes * region.zones {
+                let home = region.home(part);
+                for word in [home.start, home.end - share] {
+                    let first = word * WORD;
+                    let chunks = (share * WORD).min(region.chunks.len() - first);
+                    // The pages of a table at `table` that hold its bytes `from..to`.
+                    let pages = |table: usize, from: usize, to: usize| {
+                        let start = (table + from) / page * page;
+                        (region.base.with_addr(start), table + to - start)
+                    };
+                    let (slab, entry) = (mem::size_of::<Slab>(), mem::size_of::<AtomicU64>());
+                    let bitmap = region.chunks.storage().addr();
+                    let array = Chunks::words_for(region.chunks.len()) * entry;
+                    let mut ranges = std::vec![
+                        (region.chunk_ptr(first), chunks << CHUNK_SHIFT),
+                        pages(region.slabs.addr(), first * slab, (first + chunks) * slab),
+                        pages(region.map.addr(), first * entry, (first + chunks) * entry),
+                    ];
+                    ranges.extend(
+                        (0..4).map(|a| {
+                            pages(bitmap + a * array, word * entry, (word + share) * entry)
+                        }),
+                    );
+                    // Without a prefault only the chunks are sure to have no pages: where the
+                    // system hands out huge pages unasked, the huge page of the header can
+                    // cover the first entries of the metadata.
+                    let checked = if prefault { ranges.len() } else { 1 };
+                    for (table, &(at, len)) in ranges[..checked].iter().enumerate() {
+                        assert_eq!(
+                            resident(at, len),
+                            prefault,
+                            "stepped {stepped}: table {table} of word {word}"
+                        );
+                    }
+                }
+            }
+            let expected_resident = if prefault {
+                share * 2 * region.nodes * region.zones * SLAB_ALIGN
+            } else {
+                0
+            };
+            assert_eq!(
+                region.stats().resident,
+                expected_resident,
+                "prefaulted shares count toward resident memory"
+            );
+            region.check_resident();
+            let heap = region.heap().unwrap();
+            let layout = Layout::from_size_align(3 * MIB, 16).unwrap();
+            let block = heap.alloc_zeroed(layout).unwrap();
+            // SAFETY: the block holds 3 MiB, and is live with this layout until it is freed once.
+            unsafe {
+                let bytes = slice::from_raw_parts_mut(block.as_ptr(), 3 * MIB);
+                assert!(bytes.iter().all(|&byte| byte == 0), "a zeroed block is not");
+                bytes.fill(0xAA);
+                heap.dealloc(block, layout);
+            }
+        }
+    }
+
+    #[test]
+    fn unused_prefaulted_shares_are_reclaimed_when_the_region_grows_above_its_pin() {
+        let config = Config::new()
+            .capacity(Capacity::Fixed(64 * MIB))
+            .pin(16 * MIB)
+            .prefault_pin(true)
+            .max_heaps(4)
+            .numa(false);
+        let mapping = Mapping::new(&config).unwrap();
+        let region = mapping.region();
+        assert_eq!(region.stats().resident, 16 * MIB);
+        region.check_resident();
+
+        // Below the floor, trim keeps the prefaulted shares intact.
+        region.trim();
+        assert_eq!(region.stats().resident, 16 * MIB);
+
+        // Allocate a single 24 MiB block, pushing resident memory past the 16 MiB + 4 MiB floor
+        // while leaving the other prefaulted ends untouched.
+        let heap = region.heap().unwrap();
+        let layout = Layout::from_size_align(24 * MIB, 16).unwrap();
+        let block = heap.alloc(layout).unwrap();
+        assert!(region.stats().resident > 24 * MIB);
+
+        // Trimming reclaims the unused prefaulted shares instead of letting them compound with
+        // the floor.
+        region.trim();
+        assert_eq!(region.stats().resident, 24 * MIB);
+        region.check_resident();
+
+        // Freeing the block and trimming drops back to the pin.
+        // SAFETY: the block is live with this layout and freed once.
+        unsafe { heap.dealloc(block, layout) };
+        drop(heap);
+        region.trim();
+        let resident = region.stats().resident;
+        assert!(
+            (16 * MIB..=20 * MIB).contains(&resident),
+            "resident {resident} should settle at the 16 MiB pin (+ up to 4 MiB)"
+        );
+        region.check_resident();
+    }
+
+    #[test]
+    fn commit_pinned_for_scopes_shares_to_allowed_numa_nodes_without_overlap() {
+        // Two nodes, two zones per node -> 4 parts of 4 words each (16 words total).
+        // With 12 words pinned and only node 0 allowed, shares clamp to half of each 4-word part
+        // (2 words per end) so the two ends never overlap and node 1 receives nothing.
+        let test = crate::bcmalloc::testing::TestRegion::with_nodes(16 * 64, 1, 2)
+            .with_huge_zone()
+            .with_pinned(12 * 64);
+        let region = test.region();
+        let mut ranges = std::vec::Vec::new();
+        region.commit_pinned_for(|node| node == 0, |words| ranges.push(words));
+        assert_eq!(ranges, [0..2, 2..4, 4..6, 6..8]);
+
+        // If no node is reported as allowed, fall back to all nodes.
+        let mut fallback = std::vec::Vec::new();
+        region.commit_pinned_for(|_| false, |words| fallback.push(words));
+        assert_eq!(
+            fallback,
+            [0..1, 3..4, 4..5, 7..8, 8..9, 11..12, 12..13, 15..16]
+        );
     }
 
     #[test]

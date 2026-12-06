@@ -239,18 +239,31 @@ fn read_file(path: &core::ffi::CStr, buffer: &mut [u8]) -> usize {
 }
 
 /// Backs every page of the range with physical memory now instead of on first touch, and leaves
-/// its contents as they are.
+/// its contents as they are. Returns whether the range was populated.
+///
+/// On Linux, falls back to touching every page only when the kernel rejects
+/// `MADV_POPULATE_WRITE` with `EINVAL` (kernels before 5.14). Any other error (such as `ENOMEM`
+/// or `EACCES`) stops without touching pages and leaves `errno` unchanged.
 ///
 /// # Safety
 ///
 /// The range must lie within a live reservation, be accessible, and have no other thread using
 /// it, because the fallback path reads and rewrites the first byte of every page.
 #[cfg(not(miri))]
-pub(crate) unsafe fn populate(ptr: NonNull<u8>, len: usize) {
+pub(crate) unsafe fn populate(ptr: NonNull<u8>, len: usize) -> bool {
     #[cfg(target_os = "linux")]
-    // SAFETY: forwarded from the caller. The kernel rejects the advice before Linux 5.14.
-    if unsafe { libc::madvise(ptr.as_ptr().cast(), len, libc::MADV_POPULATE_WRITE) } == 0 {
-        return;
+    {
+        let saved = errno();
+        // SAFETY: forwarded from the caller. The kernel rejects the advice with EINVAL before
+        // Linux 5.14; other failures mean the kernel could not back the pages.
+        if unsafe { libc::madvise(ptr.as_ptr().cast(), len, libc::MADV_POPULATE_WRITE) } == 0 {
+            return true;
+        }
+        let err = errno();
+        set_errno(saved);
+        if err != libc::EINVAL {
+            return false;
+        }
     }
     for offset in (0..len).step_by(page_size()) {
         // SAFETY: the offset is inside the reservation, which is writable and ours alone.
@@ -259,6 +272,7 @@ pub(crate) unsafe fn populate(ptr: NonNull<u8>, len: usize) {
             byte.write_volatile(byte.read_volatile());
         }
     }
+    true
 }
 
 /// Backs every page of the range with physical memory now. Miri has no paging, so this does
@@ -268,7 +282,9 @@ pub(crate) unsafe fn populate(ptr: NonNull<u8>, len: usize) {
 ///
 /// Same contract as the non-Miri version.
 #[cfg(miri)]
-pub(crate) unsafe fn populate(_ptr: NonNull<u8>, _len: usize) {}
+pub(crate) unsafe fn populate(_ptr: NonNull<u8>, _len: usize) -> bool {
+    true
+}
 
 /// Pins the range in RAM so it is never swapped out. Returns whether the kernel agreed, which
 /// depends on `RLIMIT_MEMLOCK`.
@@ -637,8 +653,128 @@ fn parse_node_list(list: &[u8]) -> usize {
 
 /// The most NUMA nodes the allocator splits a region between. Machines with more are treated as
 /// one node.
+pub(crate) const MAX_NODES: usize = 1024;
+
+/// Formats `/sys/devices/system/node/node<node>/cpulist\0` into `buf` without allocating.
 #[cfg(any(test, all(target_os = "linux", not(miri))))]
-const MAX_NODES: usize = 1024;
+fn node_cpulist_path(node: usize, buf: &mut [u8; 64]) -> Option<&core::ffi::CStr> {
+    const PREFIX: &[u8] = b"/sys/devices/system/node/node";
+    const SUFFIX: &[u8] = b"/cpulist\0";
+    let mut digits = [0_u8; 20];
+    let mut n = node;
+    let mut start = digits.len();
+    loop {
+        start -= 1;
+        digits[start] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    let num = &digits[start..];
+    let total = PREFIX.len() + num.len() + SUFFIX.len();
+    if total > buf.len() {
+        return None;
+    }
+    buf[..PREFIX.len()].copy_from_slice(PREFIX);
+    buf[PREFIX.len()..PREFIX.len() + num.len()].copy_from_slice(num);
+    buf[PREFIX.len() + num.len()..total].copy_from_slice(SUFFIX);
+    core::ffi::CStr::from_bytes_with_nul(&buf[..total]).ok()
+}
+
+/// Whether a Linux CPU list such as `0-3,8-11\n` contains any CPU accepted by `has_cpu`.
+/// Returns `false` for an empty list (a memory-only node with no CPUs) and `true` conservatively
+/// on malformed input or CPUs beyond `max_cpu`.
+#[cfg(any(test, all(target_os = "linux", not(miri))))]
+fn cpu_list_intersects(
+    list: &[u8],
+    max_cpu: usize,
+    mut has_cpu: impl FnMut(usize) -> bool,
+) -> bool {
+    let parse_num = |s: &[u8]| -> Option<usize> {
+        if s.is_empty() || !s.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        s.iter().try_fold(0_usize, |acc, &d| {
+            acc.checked_mul(10)?.checked_add(usize::from(d - b'0'))
+        })
+    };
+    let list = list.strip_suffix(b"\n").unwrap_or(list);
+    if list.is_empty() {
+        return false;
+    }
+    for part in list.split(|&b| b == b',') {
+        let (lo, hi) = if let Some(dash) = part.iter().position(|&b| b == b'-') {
+            let (Some(a), Some(b)) = (parse_num(&part[..dash]), parse_num(&part[dash + 1..]))
+            else {
+                return true;
+            };
+            if a > b {
+                return true;
+            }
+            (a, b)
+        } else {
+            let Some(a) = parse_num(part) else {
+                return true;
+            };
+            (a, a)
+        };
+        if hi >= max_cpu {
+            return true;
+        }
+        for cpu in lo..=hi {
+            if has_cpu(cpu) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether the calling thread's CPU affinity includes any CPU of NUMA `node`. Returns `true`
+/// when the system cannot say, so callers fall back to treating every node as usable.
+#[cfg_attr(
+    not(all(target_os = "linux", not(miri))),
+    allow(
+        clippy::missing_const_for_fn,
+        reason = "only Linux asks the system here"
+    )
+)]
+pub(crate) fn node_allowed(node: usize) -> bool {
+    #[cfg(all(target_os = "linux", not(miri)))]
+    {
+        if node >= MAX_NODES {
+            return false;
+        }
+        // SAFETY: an all-zero cpu_set_t is valid and overwritten by sched_getaffinity.
+        let mut set: libc::cpu_set_t = unsafe { core::mem::zeroed() };
+        // SAFETY: `set` has size `size_of::<libc::cpu_set_t>()` and pid 0 names this thread.
+        if unsafe {
+            libc::sched_getaffinity(0, core::mem::size_of::<libc::cpu_set_t>(), &raw mut set)
+        } != 0
+        {
+            return true;
+        }
+        let mut path = [0_u8; 64];
+        let Some(cpath) = node_cpulist_path(node, &mut path) else {
+            return true;
+        };
+        let mut buffer = [0_u8; 1024];
+        let read = read_file(cpath, &mut buffer);
+        if read == 0 || read == buffer.len() {
+            return true;
+        }
+        // SAFETY: `set` was initialized by `sched_getaffinity` and `cpu < CPU_SETSIZE`.
+        cpu_list_intersects(&buffer[..read], libc::CPU_SETSIZE as usize, |cpu| unsafe {
+            libc::CPU_ISSET(cpu, &set)
+        })
+    }
+    #[cfg(not(all(target_os = "linux", not(miri))))]
+    {
+        let _ = node;
+        true
+    }
+}
 
 /// The NUMA node of the CPU the calling thread runs on, or 0 where the system does not say.
 #[cfg_attr(
@@ -714,6 +850,53 @@ pub(crate) unsafe fn prefer_node(ptr: NonNull<u8>, len: usize, node: usize) {
 #[commonware_macros::test_group("miri")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_lists_and_paths_are_parsed_conservatively() {
+        let mut buf = [0_u8; 64];
+        assert_eq!(
+            node_cpulist_path(0, &mut buf).unwrap().to_bytes(),
+            b"/sys/devices/system/node/node0/cpulist"
+        );
+        assert_eq!(
+            node_cpulist_path(12, &mut buf).unwrap().to_bytes(),
+            b"/sys/devices/system/node/node12/cpulist"
+        );
+        assert!(!cpu_list_intersects(b"\n", 1024, |_| true));
+        assert!(!cpu_list_intersects(b"", 1024, |_| true));
+        assert!(cpu_list_intersects(b"0-3,8-11\n", 1024, |c| c == 9));
+        assert!(!cpu_list_intersects(b"0-3,8-11\n", 1024, |c| c == 5));
+        assert!(cpu_list_intersects(b"7\n", 1024, |c| c == 7));
+        // Malformed or out-of-range lists fall back conservatively to true.
+        assert!(cpu_list_intersects(b"bad\n", 1024, |_| false));
+        assert!(cpu_list_intersects(b"4-2\n", 1024, |_| false));
+        assert!(cpu_list_intersects(b"0-1024\n", 1024, |_| false));
+        assert!(node_allowed(current_node()));
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", not(miri)))]
+    fn populate_returns_false_on_enomem_without_touching_pages_and_preserves_errno() {
+        let page = page_size();
+        let mapping = reserve(2 * page, true).expect("reservation");
+        // Unmap the second page so MADV_POPULATE_WRITE fails with ENOMEM across the 2-page span.
+        // SAFETY: the second page is a valid page-aligned subrange of our reservation.
+        let unmapped = unsafe { libc::munmap(mapping.as_ptr().add(page).cast(), page) };
+        assert_eq!(unmapped, 0);
+        set_errno(libc::EDOM);
+        // SAFETY: MADV_POPULATE_WRITE returns ENOMEM (not EINVAL) for an unmapped hole, so
+        // populate returns false without touching the unmapped page.
+        let ok = unsafe { populate(mapping, 2 * page) };
+        assert!(!ok, "populate must report failure on ENOMEM");
+        assert_eq!(errno(), libc::EDOM, "populate must preserve errno");
+        // The first page is still mapped and writable, so populating it succeeds.
+        // SAFETY: the first page is a live writable mapping of length `page`.
+        unsafe {
+            assert!(populate(mapping, page));
+            release(mapping, page);
+        }
+        assert_eq!(errno(), libc::EDOM);
+    }
 
     #[test]
     fn node_lists_are_parsed_conservatively() {
