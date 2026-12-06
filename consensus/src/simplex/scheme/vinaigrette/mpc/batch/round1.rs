@@ -29,8 +29,6 @@ use std::collections::BTreeSet;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BatchLayout {
     pub mask_slot_len: usize,
-    pub s1_slot_len: usize,
-    pub s2_slot_len: usize,
     pub m_sig_len: usize,
     pub dbl_slot_len: usize,
     pub t_zero_len: usize,
@@ -54,15 +52,16 @@ impl BatchLayout {
         try_b: usize,
         my_pos: usize,
     ) -> Self {
-        let mask_slot_len = P::V + P::M * P::M + P::O * P::O;
-        let s1_slot_len = P::M + P::M * P::O + P::V * P::O;
-        let s2_slot_len = P::M * (P::O + 1);
-        let m_sig_len = (P::M + 1) * P::N;
+        let sizes = commonware_cryptography::vinaigrette::presign::PresignSizes::for_params::<P>();
+        let mask_slot_len = sizes.mask_slot_len;
+        let s1_slot_len = sizes.s1_slot_len;
+        let s2_slot_len = sizes.s2_slot_len;
+        let m_sig_len = sizes.m_sig_len;
         let dbl_slot_len = match mac_mode {
             MacMode::OptimisticNoMac => s1_slot_len + s2_slot_len,
             MacMode::PerVerifier(_) => s1_slot_len + s2_slot_len + m_sig_len,
         };
-        let t_zero_len = P::O * P::O;
+        let t_zero_len = sizes.t_zero_len;
         let sig_zero_len = match mac_mode {
             MacMode::OptimisticNoMac => m_sig_len,
             MacMode::PerVerifier(_) => 0,
@@ -73,8 +72,6 @@ impl BatchLayout {
         let num_batches = try_b.div_ceil(per_batch);
         Self {
             mask_slot_len,
-            s1_slot_len,
-            s2_slot_len,
             m_sig_len,
             dbl_slot_len,
             t_zero_len,
