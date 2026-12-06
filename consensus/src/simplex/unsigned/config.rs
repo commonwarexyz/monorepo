@@ -89,7 +89,7 @@ impl<D: Digest> Floor<D> {
 /// - **Rate limit**: live votes and summaries share each peer's single p2p rate-limiter bucket.
 ///   Setting `priority = true` on live votes orders queued frames ahead of summaries on the wire
 ///   but does not bypass the rate limiter. A periodic tick emits at most `B` =
-///   [`MAX_SUMMARY_BATCHES_PER_TICK`](super::MAX_SUMMARY_BATCHES_PER_TICK) (4) summary batches
+///   [`MAX_SUMMARY_BATCHES_PER_TICK`] (4) summary batches
 ///   per [`summary_interval`](Self::summary_interval). In addition, `leader_timeout` and
 ///   `certification_timeout` each emit up to `B` summary batches while pushing the next periodic
 ///   deadline forward by one `summary_interval`. Because a periodic tick can fire right before
