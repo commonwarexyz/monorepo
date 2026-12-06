@@ -62,7 +62,7 @@ pub struct Metric {
 pub struct Stat {
     /// The median value.
     pub median: f64,
-    /// The bounds of a 95% interval of the median.
+    /// The bounds of a 95% interval of the median, or the range of the runs for imported results.
     pub lo: f64,
     /// See [`lo`](Self::lo).
     pub hi: f64,

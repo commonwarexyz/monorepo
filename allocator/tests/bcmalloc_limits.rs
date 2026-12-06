@@ -5,7 +5,16 @@
     feature = "bcmalloc",
     target_os = "linux",
     not(feature = "loom"),
-    not(miri)
+    not(miri),
+    commonware_stability_WIP,
+    not(any(
+        commonware_stability_ALPHA,
+        commonware_stability_BETA,
+        commonware_stability_GAMMA,
+        commonware_stability_DELTA,
+        commonware_stability_EPSILON,
+        commonware_stability_RESERVED
+    ))
 ))]
 #![allow(
     clippy::disallowed_types,
@@ -21,18 +30,19 @@ const MIB: usize = 1 << 20;
 /// Held by the test that has a limit set.
 static LIMITED: Mutex<()> = Mutex::new(());
 
-/// Sets the soft limit on `resource` and returns the limit it had.
-fn limit(resource: libc::__rlimit_resource_t, bytes: libc::rlim_t) -> libc::rlim_t {
+/// Sets the soft limit on `resource` and returns the limit it had. glibc gives resources a type of
+/// their own and musl gives them `c_int`, so they come in as `c_int` and go out as either.
+fn limit(resource: libc::c_int, bytes: libc::rlim_t) -> libc::rlim_t {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
     };
     // SAFETY: the pointers are valid for the calls.
     unsafe {
-        assert_eq!(libc::getrlimit(resource, &raw mut limit), 0);
+        assert_eq!(libc::getrlimit(resource as _, &raw mut limit), 0);
         let before = limit.rlim_cur;
         limit.rlim_cur = bytes.min(limit.rlim_max);
-        assert_eq!(libc::setrlimit(resource, &raw const limit), 0);
+        assert_eq!(libc::setrlimit(resource as _, &raw const limit), 0);
         before
     }
 }
@@ -40,16 +50,16 @@ fn limit(resource: libc::__rlimit_resource_t, bytes: libc::rlim_t) -> libc::rlim
 /// Sets the soft limit on the size of the process's data, which counts every private writable
 /// mapping, and returns the limit it had.
 fn limit_data(bytes: libc::rlim_t) -> libc::rlim_t {
-    limit(libc::RLIMIT_DATA, bytes)
+    limit(libc::RLIMIT_DATA as libc::c_int, bytes)
 }
 
 #[test]
 fn a_limit_on_address_space_sizes_the_region_that_the_allocator_picks() {
     let _turn = LIMITED.lock().unwrap();
     // The limit counts what the process has mapped already, which is far less than this.
-    let before = limit(libc::RLIMIT_AS, 32 << 30);
+    let before = limit(libc::RLIMIT_AS as libc::c_int, 32 << 30);
     let mapping = Mapping::new(&Config::new().max_heaps(4));
-    limit(libc::RLIMIT_AS, before);
+    limit(libc::RLIMIT_AS as libc::c_int, before);
     let mapping = mapping.expect("a region that fits the limit");
     let capacity = mapping.region().stats().capacity;
     // Half of what the limit left, so that the program's own mappings still fit.
@@ -77,9 +87,9 @@ fn address_space_now() -> libc::rlim_t {
 fn a_limit_on_address_space_bounds_the_whole_reservation_with_the_default_heaps() {
     let _turn = LIMITED.lock().unwrap();
     let left: libc::rlim_t = 4 << 30;
-    let before = limit(libc::RLIMIT_AS, address_space_now() + left);
+    let before = limit(libc::RLIMIT_AS as libc::c_int, address_space_now() + left);
     let mapping = Mapping::new(&Config::new());
-    limit(libc::RLIMIT_AS, before);
+    limit(libc::RLIMIT_AS as libc::c_int, before);
     let mapping = mapping.expect("a region that fits the limit");
     let capacity = mapping.region().stats().capacity as libc::rlim_t;
     // Every one of the 4096 heap slots of the default reserves 281 KiB for its bins, 1.1 GiB in

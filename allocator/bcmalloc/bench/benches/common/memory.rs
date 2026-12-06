@@ -17,7 +17,7 @@ fn settle() {
     settle_for(SETTLE);
 }
 
-/// [§settle§] with a wait of `delay` on each side.
+/// [`settle`] with a wait of `delay` on each side.
 fn settle_for(delay: Duration) {
     thread::sleep(delay);
     // A running program touches many size classes, which is what makes a lazy allocator look at
@@ -39,7 +39,7 @@ pub(crate) fn burst_retention(scale: Scale) -> Outcome {
     Outcome::Footprint(resident_mib() - before)
 }
 
-/// Allocates 128 MiB of small blocks, frees a random half and reports the memory held. A good
+/// Allocates 128 MB of small blocks, frees a random half and reports the memory held. A good
 /// allocator can hand back the slabs that emptied and reuse the holes in the others.
 pub(crate) fn half_freed(scale: Scale) -> Outcome {
     let count = scale.ops(2_000_000);

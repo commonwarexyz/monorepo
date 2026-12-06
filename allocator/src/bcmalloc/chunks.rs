@@ -342,6 +342,18 @@ impl<'a> Chunks<'a> {
         committed * WORD - if last { short } else { 0 }
     }
 
+    /// Commits `words` bitmap words at the low end of every part and as many at its high end,
+    /// which are where single chunks and runs are first taken. `words` is at most half of the
+    /// shortest part. Words that the operating system refuses stay as they are, for the claim
+    /// that needs them to commit.
+    pub(crate) fn commit_ends(&self, words: usize) {
+        for part in 0..self.shape.parts {
+            let Range { start, end } = self.frontier.bounds(part);
+            self.frontier.ensure(start..start + words, End::Low);
+            self.frontier.ensure(end - words..end, End::High);
+        }
+    }
+
     /// The number of chunks currently free. This walks the whole bitmap, which only tests afford.
     #[cfg(any(test, feature = "fuzz"))]
     pub(crate) fn free_chunks(&self) -> usize {
@@ -350,6 +362,19 @@ impl<'a> Chunks<'a> {
             .map(|w| self.used(w).load(Ordering::Relaxed).count_ones() as usize)
             .sum();
         self.shape.len - allocated
+    }
+
+    /// The number of chunks that are in use or were freed since their pages were last given
+    /// back. This walks the whole bitmap, which only tests afford.
+    #[cfg(any(test, feature = "fuzz"))]
+    pub(crate) fn resident(&self) -> usize {
+        (0..Self::words_for(self.shape.len))
+            .filter(|&w| self.frontier.extent_at(w).covers(w))
+            .map(|w| {
+                let used = self.used(w).load(Ordering::Relaxed);
+                (used | self.word(DIRTY, w).load(Ordering::Relaxed)).count_ones() as usize
+            })
+            .sum()
     }
 
     /// As [`alloc_near`](Self::alloc_near), with the whole bitmap as the home.
@@ -366,7 +391,9 @@ impl<'a> Chunks<'a> {
     /// memory of its own NUMA node.
     ///
     /// Returns `None` if no run is free anywhere, or if a run is free only in memory that is not
-    /// committed and the operating system refused the smallest step that would commit it.
+    /// committed and the operating system refused the smallest step that would commit it. A run
+    /// of up to 64 chunks counts only within one bitmap word, and a longer one only from the start
+    /// of a word. After a refused step, a longer one is looked for in committed memory alone.
     pub(crate) fn alloc_near(
         &self,
         n: usize,
@@ -909,6 +936,23 @@ impl<'a> Chunks<'a> {
             chunk += take;
         }
         true
+    }
+
+    /// How many of the `n` chunks from `first`, which the caller holds, were freed since their
+    /// pages were last given back. The others were never used or have been given back, and hold
+    /// no pages until the caller uses them.
+    pub(crate) fn dirty(&self, first: usize, n: usize) -> usize {
+        let end = first + n;
+        let mut chunk = first;
+        let mut dirty = 0;
+        while chunk < end {
+            let (word, offset) = (chunk / WORD, chunk % WORD);
+            let take = (WORD - offset).min(end - chunk);
+            let marked = self.word(DIRTY, word).load(Ordering::Relaxed);
+            dirty += (marked & run_mask(take, offset)).count_ones() as usize;
+            chunk += take;
+        }
+        dirty
     }
 
     /// Hands the purged runs among the `n` chunks from `first`, which the caller has just claimed,

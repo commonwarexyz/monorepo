@@ -1696,7 +1696,6 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
- "proc-macro2",
  "quote",
  "rayon",
  "regex",

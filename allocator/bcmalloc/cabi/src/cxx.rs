@@ -36,10 +36,15 @@ use core::{
 };
 
 /// The forms of `new` that hand a failed allocation over to the C++ runtime, as indices into
-/// [`RUNTIME_NAMES`].
+/// [`RUNTIME_NAMES`]. The throwing forms are only defined on architectures with assembly entry
+/// points.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const NEW: usize = 0;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const NEW_ARRAY: usize = 1;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const NEW_ALIGNED: usize = 2;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const NEW_ARRAY_ALIGNED: usize = 3;
 const NEW_NOTHROW: usize = 4;
 const NEW_ARRAY_NOTHROW: usize = 5;
@@ -247,6 +252,9 @@ macro_rules! throwing_new_aligned {
     };
 }
 
+/// Stands for the `std::nothrow_t` handed to the runtime, an empty tag.
+static NOTHROW: u8 = 0;
+
 /// Hands a `nothrow` form of `new` that could not allocate over to the runtime's, which runs the
 /// new-handler as the standard asks, and returns its result, or null if there is no runtime.
 #[cold]
@@ -257,12 +265,12 @@ fn runtime_nothrow_new(form: usize, size: usize) -> *mut c_void {
         return ptr::null_mut();
     }
     // SAFETY: the symbol is the runtime's form at `form`, which takes a size and a nothrow_t, an
-    // empty tag that is never read. A nothrow form catches every exception, so none unwinds into
-    // this frame.
+    // empty tag that is never read. `NOTHROW` is a valid object to bind it to. A nothrow form
+    // catches every exception, so none unwinds into this frame.
     unsafe {
         let new: unsafe extern "C" fn(usize, *const c_void) -> *mut c_void =
             mem::transmute(runtime);
-        new(size, ptr::null())
+        new(size, ptr::from_ref(&NOTHROW).cast())
     }
 }
 
@@ -278,7 +286,7 @@ fn runtime_nothrow_new_aligned(form: usize, size: usize, align: usize) -> *mut c
     unsafe {
         let new: unsafe extern "C" fn(usize, usize, *const c_void) -> *mut c_void =
             mem::transmute(runtime);
-        new(size, align, ptr::null())
+        new(size, align, ptr::from_ref(&NOTHROW).cast())
     }
 }
 
@@ -505,9 +513,11 @@ mod test {
     use crate::{MIN_ALIGN, malloc_usable_size};
     use core::ptr;
 
+    // The throwing forms exist only where they have assembly entry points.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn every_new_pairs_with_every_delete() {
-        let nothrow = ptr::null::<c_void>();
+        let nothrow = ptr::from_ref(&NOTHROW).cast::<c_void>();
         // SAFETY: each block comes from the matching new and is deleted once.
         unsafe {
             let plain = _Znwm(24);
@@ -541,7 +551,8 @@ mod test {
 
     #[test]
     fn nothrow_new_returns_null_when_it_cannot_allocate() {
-        assert!(_ZnwmRKSt9nothrow_t(usize::MAX, ptr::null()).is_null());
-        assert!(_ZnamSt11align_val_tRKSt9nothrow_t(usize::MAX / 2, 64, ptr::null()).is_null());
+        let tag = ptr::from_ref(&NOTHROW).cast();
+        assert!(_ZnwmRKSt9nothrow_t(usize::MAX, tag).is_null());
+        assert!(_ZnamSt11align_val_tRKSt9nothrow_t(usize::MAX / 2, 64, tag).is_null());
     }
 }

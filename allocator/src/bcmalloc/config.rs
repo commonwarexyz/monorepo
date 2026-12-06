@@ -11,11 +11,12 @@ pub enum Commit {
     /// backed before the region is returned and stays backed: idle memory is never given back,
     /// so an allocation never waits for a page fault. The bin slots of a heap, about 281 KiB,
     /// are backed when a thread first claims the heap, so that heaps nobody uses cost nothing.
-    /// The whole capacity counts as resident from the start.
+    /// The whole capacity is in the process's memory from the start.
     Populate,
     /// As `Populate`, and the pages are also pinned in RAM so they are never swapped out, along
     /// with the allocator's metadata. This needs a high enough `RLIMIT_MEMLOCK`, and creating the
-    /// region fails without it.
+    /// region fails without it. A fork does not copy memory locks, so in the child the pages stay
+    /// but are not pinned.
     Lock,
 }
 
@@ -45,13 +46,16 @@ pub enum Purge {
     /// Threads that allocate run the purge clock from their slower operations, a bounded amount
     /// of work at a time. Nothing else is needed, and a program that stops allocating keeps what
     /// it freed until it calls [`Bcmalloc::maintain`](crate::bcmalloc::Bcmalloc::maintain) or
-    /// [`Bcmalloc::trim`](crate::bcmalloc::Bcmalloc::trim).
+    /// [`Bcmalloc::trim`](crate::bcmalloc::Bcmalloc::trim). What the heap of a thread that lives
+    /// keeps for reuse stays until that thread calls
+    /// [`Bcmalloc::flush_thread`](crate::bcmalloc::Bcmalloc::flush_thread) or exits.
     #[default]
     Inline,
     /// Threads that allocate never give memory back. The program calls
     /// [`Bcmalloc::maintain`](crate::bcmalloc::Bcmalloc::maintain) from a thread or a task of its
     /// own instead, as TCMalloc and jemalloc run their release from a background thread, so that
-    /// no allocation ever waits for the kernel to unmap pages.
+    /// no allocation gives pages back itself. An allocation that finds nothing else free can still
+    /// wait for the 4 MiB of chunks that a call of `maintain` is giving back.
     Manual,
 }
 
@@ -70,6 +74,7 @@ pub enum Purge {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
     capacity: Capacity,
+    pinned: usize,
     max_heaps: usize,
     huge_pages: bool,
     numa: bool,
@@ -77,20 +82,24 @@ pub struct Config {
     purge: Purge,
     /// Whether the region commits its memory in steps, if a test says so. See
     /// [`Config::commits_in_steps`].
+    #[cfg(any(test, feature = "fuzz"))]
     stepped: Option<bool>,
 }
 
 impl Config {
-    /// The defaults are a capacity that the allocator picks, 4096 heaps, lazy commit, idle
-    /// memory given back by the threads that allocate, and transparent huge pages on Linux.
+    /// The defaults are a capacity that the allocator picks with nothing pinned, 4096 heaps,
+    /// lazy commit, idle memory given back by the threads that allocate, and transparent huge
+    /// pages on Linux.
     pub const fn new() -> Self {
         Self {
             capacity: Capacity::Auto,
+            pinned: 0,
             max_heaps: 4096,
             huge_pages: cfg!(target_os = "linux"),
             numa: true,
             commit: Commit::Lazy,
             purge: Purge::Inline,
+            #[cfg(any(test, feature = "fuzz"))]
             stepped: None,
         }
     }
@@ -102,12 +111,37 @@ impl Config {
         self
     }
 
+    /// Sets how many bytes the region keeps once it holds them, rounded down to a multiple of
+    /// 64 KiB and at most the capacity. Zero pins nothing, which is the default.
+    ///
+    /// Applies under [`Commit::Lazy`] for both [`Capacity::Auto`] and [`Capacity::Fixed`].
+    /// Regions backed up front with [`Commit::Populate`] or [`Commit::Lock`] already keep their
+    /// entire capacity and ignore this setting.
+    ///
+    /// Idle memory goes back to the operating system only while the region holds more than this,
+    /// counting the 64 KiB chunks that are in use or were freed and not given back since,
+    /// wherever they lie. Up to 4 MiB above the pin stay as well. Where the region is made usable
+    /// in steps, as on Linux, the pin is made usable when the region is created, in equal shares
+    /// of whole 4 MiB at the places where memory is first taken, four of them on a machine with
+    /// one NUMA node, so that a program that starts does not wait for those steps. A pin too
+    /// small for a share at each place makes nothing usable early. If the system refuses a share,
+    /// that memory is made usable as it is needed, like the rest. The allocator does not touch
+    /// it, so its pages come on first use, unless the program has locked its future memory, which
+    /// backs them at once.
+    #[must_use]
+    pub const fn pin(mut self, bytes: usize) -> Self {
+        self.pinned = bytes;
+        self
+    }
+
     /// Sets how many threads get a heap of their own.
     ///
     /// Each running thread holds one heap. Through [`Bcmalloc`](crate::bcmalloc::Bcmalloc), threads past
     /// this many share a few spare heaps, one call at a time, which is slower, and a
-    /// [`Region`](crate::bcmalloc::Region) used directly hands out no more heaps than this. Set it to the
-    /// most threads the program runs at once, with some room to spare.
+    /// [`Region`](crate::bcmalloc::Region) used directly hands out no more heaps than this.
+    /// Below this many, [`Region::heap`](crate::bcmalloc::Region::heap) can still return `None`
+    /// while another thread holds a free heap for a moment, and a later call may succeed. Set it
+    /// to the most threads the program runs at once, with some room to spare.
     #[must_use]
     pub const fn max_heaps(mut self, heaps: usize) -> Self {
         self.max_heaps = heaps;
@@ -161,6 +195,14 @@ impl Config {
         self.max_heaps
     }
 
+    /// How many bytes the region keeps once it holds them. Applies only under [`Commit::Lazy`].
+    pub(crate) const fn pinned(&self) -> usize {
+        match self.commit {
+            Commit::Lazy => self.pinned,
+            Commit::Populate | Commit::Lock => 0,
+        }
+    }
+
     pub(crate) const fn wants_huge_pages(&self) -> bool {
         self.huge_pages
     }
@@ -181,10 +223,13 @@ impl Config {
     /// it is needed, which is what Linux does. A region that is backed up front has nothing left
     /// to commit, and Miri has no memory protection.
     pub(crate) const fn commits_in_steps(&self) -> bool {
+        #[cfg(any(test, feature = "fuzz"))]
         let wanted = match self.stepped {
             Some(stepped) => stepped,
             None => cfg!(target_os = "linux"),
         };
+        #[cfg(not(any(test, feature = "fuzz")))]
+        let wanted = cfg!(target_os = "linux");
         wanted && matches!(self.commit, Commit::Lazy) && !cfg!(miri)
     }
 

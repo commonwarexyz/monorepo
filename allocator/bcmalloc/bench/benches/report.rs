@@ -18,6 +18,7 @@
 //! | --compare OLD NEW  | Compare two saved sample files. Runs no benchmarks. Shows bcmalloc.   |
 //! | --load PATH        | Print the report of a saved sample file instead of running.           |
 //! | --self-test        | Check the statistics helpers and exit.                                |
+//! | --no-record        | Do not record a complete run in benchmarks.json.                      |
 //!
 //! Each run is a fresh process, so no workload sees the heap that an earlier one left behind. The
 //! allocators take turns within every run, in a rotating order, so that drift in the machine hits
@@ -233,8 +234,10 @@ fn main() {
     choose_primary(&mut workloads, &results);
 
     let tsv = to_tsv(&results);
-    let _ = fs::create_dir_all(workspace().join("target"));
-    let _ = fs::write(workspace().join("target/bench.tsv"), &tsv);
+    if loaded.is_none() {
+        let _ = fs::create_dir_all(workspace().join("target"));
+        let _ = fs::write(workspace().join("target/bench.tsv"), &tsv);
+    }
     if let Some(path) = value_of("--save")
         && let Err(error) = fs::write(workspace().join(&path), &tsv)
     {
@@ -245,8 +248,12 @@ fn main() {
     print!("{}", markdown::report(&run));
 
     // A run of every workload under every allocator is the record of this machine. A partial or
-    // quick run is not.
-    let complete = filter.is_none() && only.is_none() && !driver.quick && !has("--no-record");
+    // quick run is not, and nor is a replay of a saved file.
+    let complete = loaded.is_none()
+        && filter.is_none()
+        && only.is_none()
+        && !driver.quick
+        && !has("--no-record");
     if complete {
         let manifest = value_of("--manifest");
         let suite = if manifest.is_some_and(|m| m.contains("bench-apps")) {

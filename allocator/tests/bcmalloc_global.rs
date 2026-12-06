@@ -1,7 +1,20 @@
 //! Runs real programs on top of `Bcmalloc`. This needs its own test binary because a program has
 //! one global allocator, and everything the test harness allocates goes through it too.
 
-#![cfg(all(feature = "bcmalloc", not(feature = "loom"), not(miri)))]
+#![cfg(all(
+    feature = "bcmalloc",
+    not(feature = "loom"),
+    not(miri),
+    commonware_stability_WIP,
+    not(any(
+        commonware_stability_ALPHA,
+        commonware_stability_BETA,
+        commonware_stability_GAMMA,
+        commonware_stability_DELTA,
+        commonware_stability_EPSILON,
+        commonware_stability_RESERVED
+    ))
+))]
 
 use commonware_allocator::bcmalloc::{Bcmalloc, Capacity, Commit, Config};
 use std::{

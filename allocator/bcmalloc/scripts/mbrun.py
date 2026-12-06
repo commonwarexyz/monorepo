@@ -212,7 +212,8 @@ def wrap_perf(cmd, env, perf_out, args):
     return outer + inner, {k: v for k, v in os.environ.items() if k != "LD_PRELOAD"}
 
 
-SCRATCH = tempfile.mkdtemp(prefix="mbrun-")
+# The private directory of a live run, set by main and removed with its files when the run ends.
+SCRATCH = None
 
 
 def scratch(prefix):
@@ -247,9 +248,7 @@ def wait_rusage(proc):
 
 
 def sample_of(wall, usage, perf_out, rss_out):
-    perf = read_perf(perf_out)
-    if os.path.exists(perf_out):
-        os.unlink(perf_out)
+    perf = read_perf(perf_out) if perf_out else {}
     return Sample(0.0, wall, usage.ru_utime, usage.ru_stime, read_rss(rss_out), usage.ru_minflt,
                   usage.ru_majflt, perf)
 
@@ -259,7 +258,7 @@ def run_server_test(test, root, lib, pad, args, out):
     without it. The client's throughput is the result and the server's usage is recorded."""
     redis = root / "extern" / "redis-6.2.7" / "src"
     cli = [str(redis / "redis-cli")]
-    perf_out = scratch("mbrun-perf-")
+    perf_out = scratch("mbrun-perf-") if args.perf else None
     rss_out = scratch("mbrun-rss-")
     server_cmd = timed([str(redis / "redis-server")], rss_out)
     cmd, env = wrap_perf(server_cmd, child_env(lib, pad), perf_out, args)
@@ -292,7 +291,7 @@ def run_once(test, root, lib, pad, args, out):
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if test.server:
         return run_server_test(test, root, lib, pad, args, out)
-    perf_out = scratch("mbrun-perf-")
+    perf_out = scratch("mbrun-perf-") if args.perf else None
     rss_out = scratch("mbrun-rss-")
     cmd, env = wrap_perf(timed(test.cmd, rss_out), child_env(lib, pad), perf_out, args)
     stdin = open(test.stdin, "rb") if test.stdin else subprocess.DEVNULL
@@ -518,7 +517,8 @@ def main():
     out_path = args.out or tempfile.mktemp(prefix="mbrun-", suffix=".tsv")
     new = not os.path.exists(out_path)
     rows = []
-    with open(out_path, "a") as out:
+    global SCRATCH
+    with tempfile.TemporaryDirectory(prefix="mbrun-") as SCRATCH, open(out_path, "a") as out:
         if new:
             out.write("\t".join(TSV_HEADER) + "\n")
         for run in range(args.runs):
@@ -539,7 +539,6 @@ def main():
                     rows.append(dict(zip(TSV_HEADER, row)))
                     print(f"run {run}: {name:15} {alloc:8} {sample.metric:9.4f} s "
                           f"{sample.maxrss / 1024:8.1f} MiB", file=sys.stderr, flush=True)
-    os.rmdir(SCRATCH)
     print(f"samples in {out_path}", file=sys.stderr)
     print(summarize(rows, args.baseline, columns))
     if args.perf:
