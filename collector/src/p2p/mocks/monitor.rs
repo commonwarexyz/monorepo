@@ -31,10 +31,10 @@ impl Monitor {
 }
 
 impl crate::Monitor for Monitor {
-    type PublicKey = PublicKey;
+    type Name = PublicKey;
     type Response = Response;
 
-    fn collected(&mut self, handler: Self::PublicKey, response: Self::Response, count: usize) {
+    fn collected(&mut self, handler: Self::Name, response: Self::Response, count: usize) {
         let _ = self.sender.send(Collected {
             handler,
             response,
