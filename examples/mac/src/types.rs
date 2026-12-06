@@ -4,7 +4,8 @@ use crate::{report::Report, scheme::Scheme, tag::Tags};
 use bytes::BufMut;
 use commonware_codec::{
     Buf, Copying, DecodeExt as _, Encode, EncodeSize, Error, FixedSize, MaxEncodeSize, RangeCfg,
-    Read, ReadExt as _, Write, varint::MAX_U32_VARINT_SIZE,
+    Read, ReadExt as _, Write,
+    varint::{MAX_U32_VARINT_SIZE, MAX_U64_VARINT_SIZE, UInt},
 };
 use commonware_coding::{Config as CodingConfig, ReedSolomon};
 use commonware_consensus::{
@@ -28,7 +29,7 @@ use commonware_utils::{
     sequence::{Array, Span},
 };
 use std::{
-    collections::hash_map::RandomState,
+    collections::{HashMap, HashSet, hash_map::RandomState},
     fmt,
     hash::{BuildHasher, Hasher as StdHasher},
     ops::Deref,
@@ -455,21 +456,84 @@ impl Block {
     }
 }
 
+/// Worst-case encoded bytes per transaction inside a compact [`Block`] (unique sender table
+/// entry plus varint sender index, epoch, nonce, 32-byte recipient, and varint amount).
+const MAX_COMPACT_BLOCK_TX_SIZE: usize = Account::SIZE
+    + MAX_U32_VARINT_SIZE
+    + MAX_U64_VARINT_SIZE
+    + MAX_U64_VARINT_SIZE
+    + Account::SIZE
+    + MAX_U64_VARINT_SIZE;
+
+/// Minimum encoded bytes per transaction entry (four 1-byte varints plus 32-byte recipient).
+const MIN_COMPACT_BLOCK_ENTRY_SIZE: usize = 4 + Account::SIZE;
+
+/// Builds the canonical first-appearance unique-sender table and per-transaction sender indices.
+fn build_sender_table(transactions: &[Transaction]) -> (Vec<Account>, Vec<u32>) {
+    let cap = transactions.len().min(16_384);
+    let mut index_by_sender = HashMap::<Account, u32, SeededBuildHasher>::with_capacity_and_hasher(
+        cap,
+        SeededBuildHasher::default(),
+    );
+    let mut senders = Vec::with_capacity(cap);
+    let mut indices = Vec::with_capacity(transactions.len());
+    for tx in transactions {
+        let idx = match index_by_sender.entry(tx.account) {
+            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let next = u32::try_from(senders.len()).expect("sender table fits u32");
+                senders.push(tx.account);
+                e.insert(next);
+                next
+            }
+        };
+        indices.push(idx);
+    }
+    (senders, indices)
+}
+
 impl Write for Block {
     fn write(&self, buf: &mut impl BufMut) {
         self.context.write(buf);
         self.height.write(buf);
         self.notarization.write(buf);
-        self.transactions.write(buf);
+        let tx_count = u32::try_from(self.transactions.len()).expect("tx count fits u32");
+        let (senders, indices) = build_sender_table(&self.transactions);
+        let sender_count = u32::try_from(senders.len()).expect("sender count fits u32");
+        UInt(tx_count).write(buf);
+        UInt(sender_count).write(buf);
+        for sender in &senders {
+            sender.write(buf);
+        }
+        for (tx, idx) in self.transactions.iter().zip(indices) {
+            UInt(idx).write(buf);
+            UInt(tx.epoch.get()).write(buf);
+            UInt(tx.nonce).write(buf);
+            tx.to.write(buf);
+            UInt(tx.amount).write(buf);
+        }
     }
 }
 
 impl EncodeSize for Block {
     fn encode_size(&self) -> usize {
+        let tx_count = u32::try_from(self.transactions.len()).expect("tx count fits u32");
+        let (senders, indices) = build_sender_table(&self.transactions);
+        let sender_count = u32::try_from(senders.len()).expect("sender count fits u32");
+        let mut tx_bytes = UInt(tx_count).encode_size()
+            + UInt(sender_count).encode_size()
+            + senders.len() * Account::SIZE;
+        for (tx, idx) in self.transactions.iter().zip(indices) {
+            tx_bytes += UInt(idx).encode_size()
+                + UInt(tx.epoch.get()).encode_size()
+                + UInt(tx.nonce).encode_size()
+                + Account::SIZE
+                + UInt(tx.amount).encode_size();
+        }
         self.context.encode_size()
             + self.height.encode_size()
             + self.notarization.encode_size()
-            + self.transactions.encode_size()
+            + tx_bytes
     }
 }
 
@@ -484,7 +548,55 @@ impl Read for Block {
             &cfg.participants,
         )?;
         let max_txs = Report::clamp_entries(cfg.max_transactions);
-        let transactions = Vec::<Transaction>::read_cfg(buf, &(RangeCfg::from(..=max_txs), ()))?;
+        let tx_count = UInt::<u32>::read(buf)?.0 as usize;
+        if tx_count > max_txs {
+            return Err(Error::InvalidLength(tx_count));
+        }
+        let sender_count = UInt::<u32>::read(buf)?.0 as usize;
+        if sender_count > tx_count || (tx_count > 0 && sender_count == 0) {
+            return Err(Error::Invalid("Block", "invalid sender table length"));
+        }
+        let min_bytes = sender_count
+            .saturating_mul(Account::SIZE)
+            .saturating_add(tx_count.saturating_mul(MIN_COMPACT_BLOCK_ENTRY_SIZE));
+        if buf.remaining() < min_bytes {
+            return Err(Error::EndOfBuffer);
+        }
+        let mut senders = Vec::with_capacity(sender_count);
+        let mut seen =
+            HashSet::with_capacity_and_hasher(sender_count, SeededBuildHasher::default());
+        for _ in 0..sender_count {
+            let acct = Account::read(buf)?;
+            if !seen.insert(acct) {
+                return Err(Error::Invalid("Block", "duplicate sender in table"));
+            }
+            senders.push(acct);
+        }
+        let mut transactions = Vec::with_capacity(tx_count);
+        let mut next_new = 0usize;
+        for _ in 0..tx_count {
+            let sender_idx = UInt::<u32>::read(buf)?.0 as usize;
+            if sender_idx > next_new || sender_idx >= sender_count {
+                return Err(Error::Invalid("Block", "non-canonical sender index"));
+            }
+            if sender_idx == next_new {
+                next_new += 1;
+            }
+            let epoch = Epoch::new(UInt::<u64>::read(buf)?.0);
+            let nonce = UInt::<u64>::read(buf)?.0;
+            let to = Account::read(buf)?;
+            let amount = UInt::<u64>::read(buf)?.0;
+            transactions.push(Transaction {
+                account: senders[sender_idx],
+                epoch,
+                nonce,
+                to,
+                amount,
+            });
+        }
+        if next_new != sender_count {
+            return Err(Error::Invalid("Block", "unreferenced sender in table"));
+        }
         Ok(Self {
             context,
             height,
@@ -504,7 +616,41 @@ impl Digestible for Block {
     type Digest = Sha256Digest;
 
     fn digest(&self) -> Sha256Digest {
-        Sha256::hash(&[&self.encode()])
+        let mut hasher = Sha256::default();
+        let tx_count = u32::try_from(self.transactions.len()).expect("tx count fits u32");
+        let (senders, indices) = build_sender_table(&self.transactions);
+        let sender_count = u32::try_from(senders.len()).expect("sender count fits u32");
+        let header_size = self.context.encode_size()
+            + self.height.encode_size()
+            + self.notarization.encode_size()
+            + UInt(tx_count).encode_size()
+            + UInt(sender_count).encode_size();
+        let mut buf = Vec::with_capacity(header_size.max(64 * MAX_COMPACT_BLOCK_TX_SIZE));
+        self.context.write(&mut buf);
+        self.height.write(&mut buf);
+        self.notarization.write(&mut buf);
+        UInt(tx_count).write(&mut buf);
+        UInt(sender_count).write(&mut buf);
+        hasher.update(&buf);
+        for chunk in senders.chunks(64) {
+            buf.clear();
+            for sender in chunk {
+                sender.write(&mut buf);
+            }
+            hasher.update(&buf);
+        }
+        for (tx_chunk, idx_chunk) in self.transactions.chunks(64).zip(indices.chunks(64)) {
+            buf.clear();
+            for (tx, &idx) in tx_chunk.iter().zip(idx_chunk) {
+                UInt(idx).write(&mut buf);
+                UInt(tx.epoch.get()).write(&mut buf);
+                UInt(tx.nonce).write(&mut buf);
+                tx.to.write(&mut buf);
+                UInt(tx.amount).write(&mut buf);
+            }
+            hasher.update(&buf);
+        }
+        hasher.finalize().1
     }
 }
 
@@ -537,7 +683,8 @@ impl BoundedBlock for Block {
             + bool::SIZE
             + Notarization::<ConsensusScheme, BlockCommitment>::max_encode_size(participants)
             + MAX_U32_VARINT_SIZE
-            + max_txs * Transaction::SIZE
+            + MAX_U32_VARINT_SIZE
+            + max_txs * MAX_COMPACT_BLOCK_TX_SIZE
     }
 }
 
@@ -1307,6 +1454,7 @@ mod tests {
             let decoded = Block::decode_cfg(encoded.clone(), &cfg).unwrap();
             assert_eq!(decoded, block);
             assert_eq!(decoded.encode(), encoded);
+            assert_eq!(block.digest(), Sha256::hash(&[&encoded]));
             assert_eq!(decoded.parent(), block.context.parent.1.block());
             assert_eq!(decoded.context(), block.context);
             assert_eq!(decoded.height(), block.height);
@@ -1340,7 +1488,8 @@ mod tests {
             + bool::SIZE
             + Notarization::<ConsensusScheme, BlockCommitment>::max_encode_size(6)
             + MAX_U32_VARINT_SIZE
-            + 16 * Transaction::SIZE;
+            + MAX_U32_VARINT_SIZE
+            + 16 * MAX_COMPACT_BLOCK_TX_SIZE;
         assert_eq!(Block::max_encode_size(&exact_cfg), expected_bound);
 
         // Genesis block is deterministic across independent constructions.
@@ -1407,6 +1556,70 @@ mod tests {
         let mut b = block;
         b.transactions.pop();
         assert_ne!(base, b.digest());
+
+        // Compact encoding rejects invalid sender table lengths, duplicate senders, non-canonical
+        // first-appearance indices, and unreferenced senders.
+        let mut header = Vec::new();
+        genesis.context.write(&mut header);
+        genesis.height.write(&mut header);
+        genesis.notarization.write(&mut header);
+        let a1 = Account::from_bytes([1u8; 32]);
+        let a2 = Account::from_bytes([2u8; 32]);
+        let to = Account::from_bytes([9u8; 32]);
+        // Non-empty tx list with empty sender table.
+        let mut zero_senders = header.clone();
+        UInt(1u32).write(&mut zero_senders);
+        UInt(0u32).write(&mut zero_senders);
+        assert!(Block::decode_cfg(Copying(&zero_senders), &cfg).is_err());
+        // More senders than transactions.
+        let mut excess_senders = header.clone();
+        UInt(1u32).write(&mut excess_senders);
+        UInt(2u32).write(&mut excess_senders);
+        a1.write(&mut excess_senders);
+        a2.write(&mut excess_senders);
+        assert!(Block::decode_cfg(Copying(&excess_senders), &cfg).is_err());
+        // Duplicate sender in table (tx_count=2, sender_count=2, senders=[a1, a1]).
+        let mut dup_sender = header.clone();
+        UInt(2u32).write(&mut dup_sender);
+        UInt(2u32).write(&mut dup_sender);
+        a1.write(&mut dup_sender);
+        a1.write(&mut dup_sender);
+        for idx in [0u32, 1u32] {
+            UInt(idx).write(&mut dup_sender);
+            UInt(0u64).write(&mut dup_sender);
+            UInt(0u64).write(&mut dup_sender);
+            to.write(&mut dup_sender);
+            UInt(1u64).write(&mut dup_sender);
+        }
+        assert!(Block::decode_cfg(Copying(&dup_sender), &cfg).is_err());
+        // Non-canonical first-appearance index (references sender 1 before sender 0).
+        let mut bad_order = header.clone();
+        UInt(2u32).write(&mut bad_order);
+        UInt(2u32).write(&mut bad_order);
+        a1.write(&mut bad_order);
+        a2.write(&mut bad_order);
+        for idx in [1u32, 0u32] {
+            UInt(idx).write(&mut bad_order);
+            UInt(0u64).write(&mut bad_order);
+            UInt(0u64).write(&mut bad_order);
+            to.write(&mut bad_order);
+            UInt(1u64).write(&mut bad_order);
+        }
+        assert!(Block::decode_cfg(Copying(&bad_order), &cfg).is_err());
+        // Unreferenced sender in table (both txs reference sender 0, sender 1 unused).
+        let mut unused_sender = header;
+        UInt(2u32).write(&mut unused_sender);
+        UInt(2u32).write(&mut unused_sender);
+        a1.write(&mut unused_sender);
+        a2.write(&mut unused_sender);
+        for _ in 0..2 {
+            UInt(0u32).write(&mut unused_sender);
+            UInt(0u64).write(&mut unused_sender);
+            UInt(0u64).write(&mut unused_sender);
+            to.write(&mut unused_sender);
+            UInt(1u64).write(&mut unused_sender);
+        }
+        assert!(Block::decode_cfg(Copying(&unused_sender), &cfg).is_err());
     }
 
     #[test]

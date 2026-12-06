@@ -27,7 +27,15 @@ enum Form {
 
 impl Report {
     /// Maximum number of transactions in one block that a report can cover.
-    pub const MAX_ENTRIES: usize = 8192;
+    ///
+    /// This single cap bounds report, block, column, and p2p message sizes:
+    /// - Worst-case [`Report`]: `3 + 65_536 / 8 = 8,195` bytes.
+    /// - Worst-case compact [`crate::types::Block`] payload: `65_536 * 99 = 6.49 MiB`
+    ///   (plus ~0.58 MiB parent notarization at `n = 50`, giving ~7.1 MiB max p2p message).
+    /// - Typical compact block with 4,000 active senders: ~2.6 MiB (~40 B/tx).
+    /// - In-memory footprint per in-flight block: ~5.8 MiB transaction vector plus encoded
+    ///   block and erasure-coded shards retained in marshal's shard engine.
+    pub const MAX_ENTRIES: usize = 65_536;
 
     /// Clamps a configured per-block transaction limit to [`Self::MAX_ENTRIES`].
     pub const fn clamp_entries(max_transactions: usize) -> usize {
@@ -148,8 +156,8 @@ impl EncodeSize for Report {
 }
 
 impl MaxEncodeSize for Report {
-    // Largest bitmap encoding: 3-byte varint header for (MAX_ENTRIES << 1) | 1 = 16385,
-    // plus MAX_ENTRIES / 8 = 1024 bitmap bytes.
+    // Largest bitmap encoding: 3-byte varint header for (MAX_ENTRIES << 1) | 1 = 131_073,
+    // plus MAX_ENTRIES / 8 = 8,192 bitmap bytes (8,195 bytes total).
     const MAX_ENCODE_SIZE: usize = 3 + Self::MAX_ENTRIES.div_ceil(8);
 }
 
@@ -353,26 +361,29 @@ mod tests {
         oversized.resize(oversized.len() + count, 0u8);
         assert!(Report::decode(Copying(&oversized)).is_err());
 
-        // Rejected-positions encoding whose count and final position are in range
-        // (last position 4327 < 8192), but multi-byte gaps push total size to 1028 > MAX_ENCODE_SIZE.
+        // Rejected-positions encoding whose count and final position are in range,
+        // but multi-byte gaps push total size to MAX_ENCODE_SIZE + 1.
+        let n_gaps = Report::MAX_ENCODE_SIZE - 200;
         let mut wide_over = Vec::new();
-        UInt(1000u64 << 1).write(&mut wide_over);
-        for _ in 0..974 {
+        UInt((n_gaps as u64) << 1).write(&mut wide_over);
+        let two_byte_over = Report::MAX_ENCODE_SIZE + 1 - wide_over.len() - n_gaps;
+        let one_byte_over = n_gaps - two_byte_over;
+        for _ in 0..one_byte_over {
             UInt(0u32).write(&mut wide_over);
         }
-        for _ in 0..26 {
+        for _ in 0..two_byte_over {
             UInt(128u32).write(&mut wide_over);
         }
         assert_eq!(wide_over.len(), Report::MAX_ENCODE_SIZE + 1);
         assert!(Report::decode(Copying(&wide_over)).is_err());
 
-        // One fewer 2-byte gap lands at exactly MAX_ENCODE_SIZE (1027 bytes) and round trips.
+        // One fewer 2-byte gap lands at exactly MAX_ENCODE_SIZE and round trips.
         let mut wide_exact = Vec::new();
-        UInt(1000u64 << 1).write(&mut wide_exact);
-        for _ in 0..975 {
+        UInt((n_gaps as u64) << 1).write(&mut wide_exact);
+        for _ in 0..(one_byte_over + 1) {
             UInt(0u32).write(&mut wide_exact);
         }
-        for _ in 0..25 {
+        for _ in 0..(two_byte_over - 1) {
             UInt(128u32).write(&mut wide_exact);
         }
         assert_eq!(wide_exact.len(), Report::MAX_ENCODE_SIZE);

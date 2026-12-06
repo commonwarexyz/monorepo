@@ -1120,10 +1120,10 @@ mod tests {
             let store = MemoryStore::new();
             let source = TestSource::default();
 
-            // Each block holds Report::MAX_ENTRIES (8,192) settled txs (~732 KiB signed), so
+            // Each block holds 8,192 settled txs (~732 KiB signed), so
             // 6 heights (~4.4 MiB) must split at MAX_BATCH_BYTES (4 MiB) before MAX_BATCH_HEIGHTS.
             let tx_template = make_tx(0, 9);
-            let pending_full = vec![tx_template; Report::MAX_ENTRIES];
+            let pending_full = vec![tx_template; 8_192];
             let settled_full: Vec<_> = pending_full
                 .iter()
                 .map(|tx| (tx.account, tx.digest(), Outcome::Applied))
