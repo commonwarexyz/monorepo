@@ -228,7 +228,7 @@ fn test_wip_follows_wip_cfg() {
 /// `commonware-macros` reject a build with no stability cfg.
 #[test]
 fn test_repository_build_is_marked() {
-    assert!(cfg!(commonware_stability_required));
+    const { assert!(cfg!(commonware_stability_required)) };
 }
 
 #[test]

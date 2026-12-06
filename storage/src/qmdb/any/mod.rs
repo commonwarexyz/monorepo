@@ -7495,6 +7495,9 @@ pub(crate) mod test {
         });
     }
 
+    /// Builds a variant's config for a partition.
+    type ConfigFor<T, J> = fn(&str) -> Config<T, J, Sequential>;
+
     /// A snapshot serves what the database served at capture, including batches applied and not
     /// committed, while the database rewrites every captured key and prunes past the requested
     /// operations.
@@ -7509,7 +7512,7 @@ pub(crate) mod test {
     #[case::ordered_variable_mmb(PhantomData::<MmbOrderedVariable>, variable_db_config)]
     fn test_any_snapshot<F, C, I, U>(
         #[case] _db: PhantomData<Db<F, Context, C, I, Sha256, U, Sequential>>,
-        #[case] config: fn(&str) -> Config<I::Translator, C::Config, Sequential>,
+        #[case] config: ConfigFor<I::Translator, C::Config>,
     ) where
         F: Family,
         C: authenticated::Backing<Context, Item = Operation<F, U>> + Snapshottable + 'static,

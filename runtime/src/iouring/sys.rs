@@ -1538,6 +1538,7 @@ pub mod tests {
         }
     }
 
+    #[cfg(not(feature = "loom"))]
     impl CqueueEntry {
         /// Whether the kernel will post another CQE for the same SQE
         /// (`IORING_CQE_F_MORE`).

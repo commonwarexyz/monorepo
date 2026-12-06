@@ -4853,6 +4853,9 @@ pub mod tests {
         });
     }
 
+    /// Builds a variant's config for a partition.
+    type ConfigFor<T, J> = fn(&str) -> Config<T, J, Sequential>;
+
     /// A snapshot serves what the operations log served at capture, including a batch applied
     /// and not committed, while the database updates the captured keys, flipping their activity
     /// bits and raising the floor past a bitmap chunk, and prunes past them.
@@ -4868,7 +4871,7 @@ pub mod tests {
     #[test_traced]
     fn test_snapshot_serves_like_live_log<F, C, I, U>(
         #[case] _db: PhantomData<db::Db<F, Context, C, I, Sha256, U, 32, Sequential>>,
-        #[case] config: fn(&str) -> Config<I::Translator, C::Config, Sequential>,
+        #[case] config: ConfigFor<I::Translator, C::Config>,
     ) where
         F: merkle::Graftable,
         C: authenticated::Backing<Context, Item = Operation<F, U>> + Snapshottable + 'static,
