@@ -154,7 +154,8 @@ pub(crate) struct Chunks<'a> {
     ///
     /// 1. One bit per chunk, set while the chunk is allocated.
     /// 2. Set for chunks that have been freed since they were last purged, so their pages may
-    ///    still be resident. Chunks that were never used are not set, because they hold no pages.
+    ///    still be resident, and for chunks that a prefaulted pin backed. Other chunks that were
+    ///    never used are not set, because they hold no pages.
     /// 3. Set for chunks whose pages have been given back to the operating system.
     /// 4. For each word, the latest time that one of its chunks was freed, in milliseconds.
     bitmap: *const AtomicU64,

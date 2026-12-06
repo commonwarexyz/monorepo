@@ -97,7 +97,8 @@ pub enum Error {
     /// The operating system refused to reserve the address space.
     OutOfAddressSpace,
     /// The operating system refused to make the memory that every region needs from the start
-    /// usable, for example because of a limit on committed memory.
+    /// usable, for example because of a limit on committed memory, or to back a region that
+    /// [`Commit::Populate`] backs up front.
     OutOfMemory,
     /// [`Commit::Lock`] was requested and the kernel would not pin the memory.
     LockFailed,
@@ -752,8 +753,8 @@ impl<'a> Region<'a> {
             if steps && spare && !commit() {
                 return false;
             }
-            if self.prefault {
-                let _ = sys::populate(NonNull::new_unchecked(slots), len);
+            if self.prefault && !sys::populate(NonNull::new_unchecked(slots), len) {
+                return false;
             }
         }
         true
@@ -937,10 +938,10 @@ impl<'a> Region<'a> {
     /// what it holds above the pin.
     ///
     /// Heaps that are in use are skipped, and a thread trims its own slabs with [`Heap::flush`].
-    /// Only chunks that were used since their pages last went back are given back, and in the zone
-    /// of transparent huge pages only whole huge pages. Pages of a prefaulted pin that no
-    /// allocation used go back only with such a huge page. A purge pass that runs longer than the
-    /// trim waits for it can leave the chunks that the trim freed for the next pass.
+    /// Only chunks that may hold pages are given back, which are those that were used since their
+    /// pages last went back and those that a prefaulted pin backed, and in the zone of transparent
+    /// huge pages only whole huge pages. A purge pass that runs longer than the trim waits for it
+    /// can leave the chunks that the trim freed for the next pass.
     pub fn trim(&self) {
         let heaps = self.used_heaps();
         // Flushing one heap can send blocks to another that was flushed before it, so a few more
@@ -2094,12 +2095,15 @@ impl Mapping {
                 let after_bins = region.slabs.addr();
                 // SAFETY: both ranges are inside the reservation and accessible, and no other
                 // thread has the region yet.
-                unsafe {
-                    let _ = sys::populate(self.base, bins - start);
-                    let _ = sys::populate(
-                        NonNull::new_unchecked(self.base.as_ptr().add(after_bins - start)),
-                        end - after_bins,
-                    );
+                let backed = unsafe {
+                    sys::populate(self.base, bins - start)
+                        && sys::populate(
+                            NonNull::new_unchecked(self.base.as_ptr().add(after_bins - start)),
+                            end - after_bins,
+                        )
+                };
+                if !backed {
+                    return Err(Error::OutOfMemory);
                 }
             }
             Commit::Lock => {
@@ -3162,6 +3166,82 @@ mod tests {
             fallback,
             [0..1, 3..4, 4..5, 7..8, 8..9, 11..12, 12..13, 15..16]
         );
+    }
+
+    /// Makes the kernel refuse to back pages that the calling thread asks it to populate, as it
+    /// does when it has no memory for them, for the rest of the thread's life. Returns false where
+    /// a thread may not filter its own system calls.
+    #[cfg(all(target_os = "linux", target_endian = "little", not(miri)))]
+    fn refuse_population() -> bool {
+        let load = |at| libc::sock_filter {
+            code: (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16,
+            jt: 0,
+            jf: 0,
+            k: at,
+        };
+        let skip_unless = |k, jf| libc::sock_filter {
+            code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
+            jt: 0,
+            jf,
+            k,
+        };
+        let answer = |k| libc::sock_filter {
+            code: (libc::BPF_RET | libc::BPF_K) as u16,
+            jt: 0,
+            jf: 0,
+            k,
+        };
+        // A filter sees the number of the system call in its first word and the low half of the
+        // third argument at byte 32. Only madvise(_, _, MADV_POPULATE_WRITE) is answered ENOMEM.
+        let mut filter = [
+            load(0),
+            skip_unless(libc::SYS_madvise as u32, 3),
+            load(32),
+            skip_unless(libc::MADV_POPULATE_WRITE as u32, 1),
+            answer(libc::SECCOMP_RET_ERRNO | libc::ENOMEM as u32),
+            answer(libc::SECCOMP_RET_ALLOW),
+        ];
+        let program = libc::sock_fprog {
+            len: filter.len() as u16,
+            filter: filter.as_mut_ptr(),
+        };
+        // SAFETY: the program is valid for both calls, and the kernel copies it.
+        unsafe {
+            libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
+                && libc::prctl(
+                    libc::PR_SET_SECCOMP,
+                    libc::SECCOMP_MODE_FILTER,
+                    &raw const program,
+                ) == 0
+        }
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_endian = "little", not(miri)))]
+    fn a_region_that_the_system_does_not_back_up_front_is_refused() {
+        // The refusal stays with its thread, so a thread of its own keeps it from other tests.
+        std::thread::spawn(|| {
+            let config = Config::new()
+                .capacity(Capacity::Fixed(64 * MIB))
+                .commit(Commit::Populate)
+                .max_heaps(4);
+            // Created while the system still backs pages, which leaves the bin slots to back.
+            let mapping = Mapping::new(&config).unwrap();
+            if !refuse_population() {
+                return;
+            }
+
+            // The bin slots of a heap are backed when the heap is first claimed.
+            assert!(
+                mapping.region().heap().is_none(),
+                "a heap was handed out with bin slots that are not backed"
+            );
+
+            // The chunks and what describes them are backed when the region is created.
+            assert_eq!(Mapping::new(&config).err(), Some(Error::OutOfMemory));
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
