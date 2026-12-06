@@ -570,6 +570,54 @@ impl<S: Scheme, D: Digest> Round<S, D> {
         }
     }
 
+    /// Defers any expired timeout deadlines to `retry_at` without committing to a nullify
+    /// decision. Used when a two-phase presignature scheme cannot sign `Nullify` yet (e.g.,
+    /// while an on-demand `Nullify` presignature is being generated in `HappyPathOnly` mode),
+    /// preventing a hot busy-spin loop in the voter's `select_loop!`.
+    pub fn defer_nullify_retry(&mut self, now: SystemTime, retry_at: SystemTime) {
+        match &mut self.decision {
+            Decision::Finalize => {}
+            Decision::Nullify { retry } => {
+                *retry = Some(retry_at);
+            }
+            Decision::Pending {
+                leader,
+                certification,
+                latch,
+            } => {
+                if let Some((deadline, _)) = latch
+                    && *deadline <= now
+                {
+                    *deadline = retry_at;
+                }
+                if let Some(deadline) = leader
+                    && *deadline <= now
+                {
+                    *deadline = retry_at;
+                }
+                if let Some(deadline) = certification
+                    && *deadline <= now
+                {
+                    *deadline = retry_at;
+                }
+            }
+        }
+        if let Some(deadline) = &mut self.stall_deadline
+            && *deadline <= now
+        {
+            *deadline = retry_at;
+        }
+    }
+
+    /// Defers an expired stall deadline on a stall anchor round to `retry_at`.
+    pub fn defer_stall_deadline(&mut self, now: SystemTime, retry_at: SystemTime) {
+        if let Some(deadline) = &mut self.stall_deadline
+            && *deadline <= now
+        {
+            *deadline = retry_at;
+        }
+    }
+
     /// Returns a nullify vote if we should timeout/retry.
     ///
     /// Returns `Some(true)` if this is a retry (we've already broadcast nullify before),
