@@ -247,7 +247,7 @@ pub mod tests {
         Blob as _, Clock as _, IoBufMut, IoBufs, ReadOptions, Runner as _, Storage as _,
         WriteOptions,
         iouring::{
-            Config, RingConfig, Runner,
+            Config, Runner,
             request::{RecvRequest, SendRequest},
             sleep::Sleep,
         },
@@ -413,9 +413,14 @@ pub mod tests {
         }
     }
 
-    /// Limit the driver to one in-flight request.
+    /// Use a one-entry SQ, so each flush passes one SQE, and keep one storage
+    /// operation in flight.
     fn runner() -> Runner {
-        Runner::new(Config::default().with_ring_config(RingConfig { size: 1 }))
+        Runner::new(
+            Config::default()
+                .with_ring_size(1)
+                .with_storage_queue_depth(1),
+        )
     }
 
     /// Connected sockets whose local endpoint can be shared by requests.
@@ -482,7 +487,7 @@ pub mod tests {
     }
 
     #[test]
-    fn test_start_sync_returns_while_ring_is_full() {
+    fn test_start_sync_returns_while_a_receive_is_in_flight() {
         let callbacks = Arc::new(Reentrant::default());
 
         runner().start(|context| async move {
@@ -495,7 +500,7 @@ pub mod tests {
             assert!(poll!(&mut blocker).is_pending());
             reschedule().await;
 
-            // The only in-flight slot is occupied, but sync accepts ownership now.
+            // A receive is in flight, and sync accepts ownership at once.
             let mut sync = pin!(blob.start_sync());
             let waker = callbacks.waker();
             let Poll::Ready(handle) = sync.poll_unpin(&mut Context::from_waker(&waker)) else {
@@ -713,16 +718,15 @@ pub mod tests {
             let (fd, _peer) = socket();
 
             runner().start(|_| async {
-                let mut blocker = queued.then(|| recv(fd.clone(), None));
-                if let Some(blocker) = &mut blocker {
-                    assert!(poll!(blocker).is_pending());
-                }
-
                 let mut operation = recv(fd.clone(), None);
                 let waker = callbacks.waker();
                 let mut cx = Context::from_waker(&waker);
                 assert!(poll!(&mut operation).is_pending());
-                reschedule().await;
+
+                // A service pass stages the request. Without one it stays queued.
+                if !queued {
+                    reschedule().await;
+                }
 
                 let registration = operation.key();
                 callbacks
@@ -741,7 +745,6 @@ pub mod tests {
                 // A clone panic must retain the identity needed to cancel
                 // both queued and in-flight requests.
                 drop(operation);
-                drop(blocker);
                 assert!(matches!(
                     send(fd.clone()).await,
                     Ok(RequestOutput::Send(Ok(())))
@@ -819,9 +822,8 @@ pub mod tests {
             );
             drop(blocker);
 
-            // Let a later request drive the worker. The queued future receives
-            // no polls, and its unconsumed result must not occupy the sole
-            // in-flight slot needed by this later request.
+            // Let a later request drive the worker. The pending future
+            // receives no polls, and its result waits for the next one.
             assert!(matches!(send(fd).await, Ok(RequestOutput::Send(Ok(())))));
             assert_eq!(callbacks.clones.load(Ordering::Relaxed), 1);
             assert_eq!(callbacks.wakes.load(Ordering::Relaxed), 1);
@@ -834,7 +836,7 @@ pub mod tests {
     }
 
     #[test]
-    fn test_queued_deadline_and_timer_progress_with_full_ring() {
+    fn test_deadline_and_timer_progress_beside_a_blocked_receive() {
         runner().start(|context| async move {
             let (fd, _peer) = socket();
             let mut first = recv(fd.clone(), None);
@@ -846,8 +848,8 @@ pub mod tests {
                 Ok(RequestOutput::Recv(Err((_, Error::Timeout))))
             ));
 
-            // The untimed receive still occupies the only in-flight slot.
-            // Sleeper expiry must also progress independently of that slot.
+            // Sleeper expiry also progresses while the untimed receive stays
+            // in flight.
             context.sleep(Duration::from_millis(1)).await;
             drop(first);
         });
