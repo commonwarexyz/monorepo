@@ -53,6 +53,14 @@ pub mod ed25519;
     commonware_stability_RESERVED
 )))] // ALPHA
 pub mod secp256r1;
+#[cfg(not(any(
+    commonware_stability_BETA,
+    commonware_stability_GAMMA,
+    commonware_stability_DELTA,
+    commonware_stability_EPSILON,
+    commonware_stability_RESERVED
+)))] // ALPHA
+pub mod vinaigrette;
 
 commonware_macros::stability_scope!(ALPHA {
     #[cfg(feature = "std")]
