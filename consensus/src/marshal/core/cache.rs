@@ -131,6 +131,9 @@ where
     /// Codec configuration for block type
     block_codec_config: <V::ApplicationBlock as Read>::Cfg,
 
+    /// Codec configuration for the certificates of every epoch
+    certificate_codec_config: <S::Certificate as Read>::Cfg,
+
     /// Metadata store for recording which epochs may have data. The value is a tuple of the floor
     /// and ceiling, the minimum and maximum epochs (inclusive) that may have data. A write keyed by
     /// a round in an epoch above the ceiling raises it without creating the epochs in between. A
@@ -154,6 +157,7 @@ where
         context: R,
         cfg: Config,
         block_codec_config: <V::ApplicationBlock as Read>::Cfg,
+        certificate_codec_config: <S::Certificate as Read>::Cfg,
     ) -> Self {
         // Initialize metadata
         let metadata = Metadata::init(
@@ -173,6 +177,7 @@ where
             context,
             cfg,
             block_codec_config,
+            certificate_codec_config,
             metadata,
             caches: BTreeMap::new(),
         }
@@ -302,14 +307,14 @@ where
                 &self.cfg,
                 epoch,
                 NOTARIZATIONS,
-                S::certificate_codec_config_unbounded(),
+                self.certificate_codec_config.clone(),
             ),
             Self::init_archive(
                 &context,
                 &self.cfg,
                 epoch,
                 FINALIZATIONS,
-                S::certificate_codec_config_unbounded(),
+                self.certificate_codec_config.clone(),
             ),
         );
         let existing = self.caches.insert(

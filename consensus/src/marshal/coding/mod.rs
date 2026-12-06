@@ -1553,6 +1553,7 @@ mod tests {
                     key_page_cache: config.page_cache.clone(),
                 },
                 (),
+                (),
             )
             .await;
             drop(
@@ -1970,6 +1971,11 @@ mod tests {
     #[test_traced("INFO")]
     fn test_coding_broadcast_caches_block() {
         harness::broadcast_caches_block::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_scheme_change() {
+        harness::scheme_change::<CodingHarness>();
     }
 
     /// Test that certifying a lower-view block after a higher-view block succeeds.
