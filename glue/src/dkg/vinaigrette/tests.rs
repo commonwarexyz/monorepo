@@ -787,7 +787,8 @@ fn orchestrator_multi_epoch_constant_cpk_transition_end_to_end() {
                 scheme: scheme1.clone(),
                 key_store: None,
             });
-            // Send stale Epoch 0 transition — must be ignored cleanly.
+            // Send stale Epoch 0 transition and late high-view Epoch 0 Advance — both must
+            // be ignored cleanly without pruning or halting Epoch 1 View 1!
             orch_mailboxes[i].enter_epoch(EpochSpec {
                 epoch: Epoch::new(0),
                 participants: participants.clone(),
@@ -795,6 +796,7 @@ fn orchestrator_multi_epoch_constant_cpk_transition_end_to_end() {
                 scheme: e0_schemes[i].clone(),
                 key_store: None,
             });
+            orch_mailboxes[i].advance(Epoch::new(0), View::new(10_000), View::new(9_998));
             orch_mailboxes[i].request_nullify(Epoch::new(1), View::new(2));
             e1_schemes.push(scheme1);
         }

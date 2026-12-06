@@ -13,11 +13,14 @@ pub enum Message<Pk: PublicKey, P: Params, Sch> {
     /// Transitions the orchestrator to a new epoch (strictly greater than any prior entered
     /// epoch), starting its multiplexed presigner actor and retiring the previous epoch's actor.
     EnterEpoch(Box<EpochSpec<Pk, P, Sch>>),
-    /// Forwards consensus view progress `(tip, floor)` to the currently active epoch presigner.
+    /// Forwards consensus view progress `(tip, floor)` for `epoch` to the active epoch
+    /// presigner (ignored if `epoch` does not match the active epoch).
     Advance {
-        /// Highest observed view tip in the active epoch.
+        /// Consensus epoch to which `tip` and `floor` belong.
+        epoch: Epoch,
+        /// Highest observed view tip in `epoch`.
         tip: View,
-        /// Finalized pruning floor view in the active epoch.
+        /// Finalized pruning floor view in `epoch`.
         floor: View,
     },
     /// Requests on-demand `Nullify` presigning for `(epoch, view)` when running with
@@ -56,9 +59,9 @@ impl<Pk: PublicKey, P: Params, Sch> Mailbox<Pk, P, Sch> {
         let _ = self.sender.send(Message::EnterEpoch(Box::new(spec)));
     }
 
-    /// Forwards view progress `(tip, floor)` to the currently active epoch presigner.
-    pub fn advance(&self, tip: View, floor: View) {
-        let _ = self.sender.send(Message::Advance { tip, floor });
+    /// Forwards view progress `(tip, floor)` for `epoch` to the active epoch presigner.
+    pub fn advance(&self, epoch: Epoch, tip: View, floor: View) {
+        let _ = self.sender.send(Message::Advance { epoch, tip, floor });
     }
 
     /// Schedules an on-demand `Nullify` slot for `(epoch, view)`.
@@ -73,7 +76,7 @@ where
     P: Params,
     Sch: Send + Sync + 'static,
 {
-    fn advance(&self, tip: View, floor: View) {
-        Self::advance(self, tip, floor);
+    fn advance(&self, epoch: Epoch, tip: View, floor: View) {
+        Self::advance(self, epoch, tip, floor);
     }
 }
