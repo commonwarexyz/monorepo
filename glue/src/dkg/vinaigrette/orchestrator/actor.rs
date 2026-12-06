@@ -176,7 +176,7 @@ where
                             self.blocker.clone(),
                         );
                         // Prime initial lookahead window starting at View 1 immediately.
-                        presigner_mb.advance(View::new(1), View::zero());
+                        presigner_mb.advance(spec.epoch, View::new(1), View::zero());
                         let handle = presigner.start();
                         self.metrics.active_epoch.set(epoch_u64 as i64);
                         self.metrics.epoch_transitions_total.inc();
@@ -186,9 +186,11 @@ where
                             handle,
                         });
                     }
-                    Message::Advance { tip, floor } => {
-                        if let Some(curr) = &active {
-                            curr.mailbox.advance(tip, floor);
+                    Message::Advance { epoch, tip, floor } => {
+                        if let Some(curr) = &active
+                            && curr.epoch == epoch
+                        {
+                            curr.mailbox.advance(epoch, tip, floor);
                         }
                     }
                     Message::RequestNullify { epoch, view } => {

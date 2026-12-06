@@ -224,8 +224,8 @@ where
     let pair_seeds =
         setup_new_committee_pair_seeds(context, &mut chan, my_new_idx, new_indices).await?;
 
-    // Round 3: Zero-knowledge blinded old-dealer consistency check via ResharePlayer.
-    let code_new_f = RsCode::new(&new_local_ids, new_deg)?;
+    // Round 3: Zero-knowledge blinded old-dealer consistency check via ResharePlayer
+    // (fixed-size bitmask encoding prevents asymmetric valid_old_pos from causing mutual bans).
     let honest_old_pos = verify_online_old_dealers::<E, Pk, P, S, R, B>(
         context,
         &mut chan,
@@ -236,7 +236,6 @@ where
         old_indices,
         new_indices,
         &new_local_ids,
-        &code_new_f,
         &recv_old,
         &valid_old_pos,
     )
@@ -244,8 +243,14 @@ where
 
     let honest_pairs: Vec<(usize, &[u8])> = honest_old_pos
         .iter()
-        .map(|&p| (p, recv_old[p].as_ref().unwrap().as_slice()))
+        .filter_map(|&p| recv_old[p].as_ref().map(|m| (p, m.as_slice())))
         .collect();
+    if honest_pairs.len() <= old_deg {
+        return Err(P2pError::InsufficientHonest {
+            remaining: honest_pairs.len(),
+            required: old_deg + 1,
+        });
+    }
     let o_share = ResharePlayer::<P>::interpolate_o_share(&honest_pairs, old_deg)?;
 
     // Exclude any overlapping Byzantine old dealer that was just blocked in Round 3 so
@@ -268,7 +273,37 @@ where
     let code_active_f = RsCode::new(&active_new_local, new_deg)?;
     let code_active_2f = RsCode::new(&active_new_local, 2 * new_deg)?;
 
-    // Round 4: Masked degree-(2*new_deg) P3 opening & audit with rotating Kings against constant cpk.
+    // Round 4: Fresh per-epoch verifier MAC keys for the new committee (exchanged before the
+    // Round 5 active audit so both O and all verifier_alpha_shares are jointly degree-f audited).
+    let verifier_mac_key = VerifierMacKey::<P>::random(context);
+    let mut my_alpha_pows = verifier_alpha_pows_bytes::<P>(&verifier_mac_key, mac_key_size);
+    let alpha_len = my_alpha_pows.len();
+    let mut dealt_alpha = shamir_deal_gf256(context, &my_alpha_pows, new_deg, &active_new_local);
+    wipe_bytes(&mut my_alpha_pows);
+    let recv_alpha = chan
+        .p2p_exchange_timed(context, 8, 22, &dealt_alpha, &active_new_g, ROUND_TIMEOUT)
+        .await
+        .map_err(|_| P2pError::ReshareKeyMismatch)?;
+    for v in &mut dealt_alpha {
+        wipe_bytes(v);
+    }
+    let mut verifier_alpha_shares = vec![vec![0u8; alpha_len]; n_new];
+    for (&local_p, msg) in active_new_local.iter().zip(recv_alpha) {
+        if msg.len() != alpha_len {
+            chan.block_peer(new_indices[local_p]);
+            return Err(P2pError::ReshareKeyMismatch);
+        }
+        verifier_alpha_shares[local_p] = msg;
+    }
+
+    let mut deg_f_all = Vec::with_capacity(o_share.len() + active_new_local.len() * alpha_len);
+    deg_f_all.extend_from_slice(&o_share);
+    for &local_p in &active_new_local {
+        deg_f_all.extend_from_slice(&verifier_alpha_shares[local_p]);
+    }
+
+    // Round 5: Masked degree-(2*new_deg) P3 opening & post-opening unpredictable-seed active
+    // audit covering O, all verifier_alpha_shares, z_p3(0)==0, and P3 against constant cpk.
     let (l_share, p3_pub) = open_and_verify_masked_p3::<E, Pk, P, S, R, B>(
         context,
         &mut chan,
@@ -284,26 +319,10 @@ where
         cpk,
         &epk,
         &o_share,
+        &deg_f_all,
     )
     .await?;
-
-    // Round 5: Fresh per-epoch verifier MAC keys for the new committee.
-    let verifier_mac_key = VerifierMacKey::<P>::random(context);
-    let my_alpha_pows = verifier_alpha_pows_bytes::<P>(&verifier_mac_key, mac_key_size);
-    let alpha_len = my_alpha_pows.len();
-    let dealt_alpha = shamir_deal_gf256(context, &my_alpha_pows, new_deg, &active_new_local);
-    let recv_alpha = chan
-        .p2p_exchange_timed(context, 400, 22, &dealt_alpha, &active_new_g, ROUND_TIMEOUT)
-        .await
-        .map_err(|_| P2pError::ReshareKeyMismatch)?;
-    let mut verifier_alpha_shares = vec![vec![0u8; alpha_len]; n_new];
-    for (&local_p, msg) in active_new_local.iter().zip(recv_alpha) {
-        if msg.len() != alpha_len {
-            chan.block_peer(new_indices[local_p]);
-            return Err(P2pError::ReshareKeyMismatch);
-        }
-        verifier_alpha_shares[local_p] = msg;
-    }
+    wipe_bytes(&mut deg_f_all);
 
     let key_share = ResharePlayer::<P>::verify_and_finalize(
         n_new,
@@ -417,7 +436,6 @@ async fn verify_online_old_dealers<E, Pk, P, S, R, B>(
     old_indices: &[usize],
     new_indices: &[usize],
     new_local_ids: &[usize],
-    code_new_f: &RsCode,
     recv_old: &[Option<Vec<u8>>],
     valid_old_pos: &[usize],
 ) -> Result<Vec<usize>, P2pError>
@@ -461,11 +479,12 @@ where
         xor_bytes_in_place(&mut mask_poly_share, m);
     }
 
+    let n_old = old_indices.len();
     let old_pairs: Vec<(usize, &[u8])> = valid_old_pos
         .iter()
         .map(|&p| (p, recv_old[p].as_ref().unwrap().as_slice()))
         .collect();
-    let my_blinded = ResharePlayer::<P>::compute_blinded_dealer_rlcs(
+    let local_blinded = ResharePlayer::<P>::compute_blinded_dealer_rlcs(
         &chal,
         &old_pairs,
         old_deg,
@@ -473,11 +492,21 @@ where
     )?;
     wipe_bytes(&mut mask_poly_share);
 
+    // Encode a fixed-size bitmask + n_old * 16 B array so differing local receipt sets across
+    // new members never cause length mismatches or mutual honest-peer bans.
+    let mask_bytes = n_old.div_ceil(8);
+    let expected_blinded_len = mask_bytes + n_old * 16;
+    let mut my_blinded = vec![0u8; expected_blinded_len];
+    for (idx, &d_pos) in valid_old_pos.iter().enumerate() {
+        my_blinded[d_pos / 8] |= 1u8 << (d_pos % 8);
+        let dst_off = mask_bytes + d_pos * 16;
+        my_blinded[dst_off..dst_off + 16].copy_from_slice(&local_blinded[idx * 16..(idx + 1) * 16]);
+    }
+
     let all_blinded = chan
         .p2p_broadcast_timed(context, 6, 15, &my_blinded, new_indices, ROUND_TIMEOUT)
         .await
         .map_err(|_| P2pError::ReshareKeyMismatch)?;
-    let expected_blinded_len = valid_old_pos.len() * 16;
     for (&g_id, m) in new_indices.iter().zip(&all_blinded) {
         if m.len() != expected_blinded_len {
             chan.block_peer(g_id);
@@ -485,22 +514,62 @@ where
         }
     }
 
-    // Decode each old dealer's blinded RLC; inconsistent old dealers are blamed and excluded.
-    let mut consistent_old_pos = Vec::with_capacity(valid_old_pos.len());
-    let mut opened_y = Vec::with_capacity(valid_old_pos.len());
-    for (idx, &d_pos) in valid_old_pos.iter().enumerate() {
-        let off = idx * 16;
-        let refs: Vec<&[u8]> = all_blinded.iter().map(|m| &m[off..off + 16]).collect();
-        match code_new_f.decode_with_blame(&refs, code_new_f.max_correctable_errors()) {
+    // Decode each old dealer's blinded RLC over the new peers that received it.
+    // Prefer completely unanimous clean old dealers so a Byzantine old dealer that flips a
+    // share for a single honest victim (producing a non-empty dec.cheaters) is excluded
+    // rather than letting the victim interpolate a poisoned o_share.
+    let min_reporters = new_local_ids.len().saturating_sub(new_deg);
+    let mut clean_old_pos = Vec::with_capacity(n_old);
+    let mut clean_y = Vec::with_capacity(n_old);
+    let mut disputed_old_pos = Vec::new();
+    let mut disputed_y = Vec::new();
+
+    for d_pos in 0..n_old {
+        let mut rep_local = Vec::with_capacity(new_local_ids.len());
+        let mut refs: Vec<&[u8]> = Vec::with_capacity(new_local_ids.len());
+        let off = mask_bytes + d_pos * 16;
+        for (p_idx, &local_id) in new_local_ids.iter().enumerate() {
+            let msg = &all_blinded[p_idx];
+            if (msg[d_pos / 8] & (1u8 << (d_pos % 8))) != 0 {
+                rep_local.push(local_id);
+                refs.push(&msg[off..off + 16]);
+            }
+        }
+        if rep_local.len() < min_reporters {
+            continue;
+        }
+        let Ok(sub_code) = RsCode::new(&rep_local, new_deg) else {
+            continue;
+        };
+        if rep_local.len() == new_local_ids.len()
+            && let Ok(secret) = sub_code.check_and_interpolate(&refs)
+        {
+            clean_old_pos.push(d_pos);
+            clean_y.push(secret);
+            continue;
+        }
+        match sub_code.decode_with_blame(&refs, sub_code.max_correctable_errors()) {
+            Ok(dec) if dec.cheaters.is_empty() && rep_local.len() == new_local_ids.len() => {
+                clean_old_pos.push(d_pos);
+                clean_y.push(dec.secret);
+            }
             Ok(dec) => {
-                consistent_old_pos.push(d_pos);
-                opened_y.push(dec.secret);
+                disputed_old_pos.push(d_pos);
+                disputed_y.push(dec.secret);
             }
             Err(_) => {
                 chan.block_peer(old_indices[d_pos]);
             }
         }
     }
+
+    let (consistent_old_pos, opened_y) = if clean_old_pos.len() > old_deg {
+        (clean_old_pos, clean_y)
+    } else {
+        clean_old_pos.extend(disputed_old_pos);
+        clean_y.extend(disputed_y);
+        (clean_old_pos, clean_y)
+    };
     if consistent_old_pos.len() <= old_deg {
         return Err(P2pError::InsufficientHonest {
             remaining: consistent_old_pos.len(),
@@ -537,6 +606,7 @@ async fn open_and_verify_masked_p3<E, Pk, P, S, R, B>(
     cpk: &[u8],
     epk: &ExpandedPublicKey<P>,
     o_share: &[u8],
+    deg_f_all: &[u8],
 ) -> Result<(Vec<u8>, Vec<u8>), P2pError>
 where
     E: Clock + CryptoRng,
@@ -568,7 +638,7 @@ where
             continue;
         };
         let mut z_p3 = z_p3_all.pop().unwrap();
-        let z_p3_blind_16 = z_p3.split_off(P::P3_BYTES);
+        let mut z_p3_blind_16 = z_p3.split_off(P::P3_BYTES);
 
         let Ok(mut audit_blinds) = p2p_prg_random_batch_mapped(
             context,
@@ -586,30 +656,19 @@ where
         )
         .await
         else {
+            wipe_bytes(&mut z_p3);
+            wipe_bytes(&mut z_p3_blind_16);
             continue;
         };
-        let audit_blind_16 = audit_blinds.pop().unwrap();
+        let mut audit_blind_16 = audit_blinds.pop().unwrap();
 
-        let Ok(p3_audit_seed) = p2p_commit_reveal_seed16(
-            context,
-            chan,
-            rbase + 2,
-            18,
-            AUDIT_CHAL_DOMAIN,
-            my_global_idx,
-            new_indices,
-        )
-        .await
-        else {
-            continue;
-        };
-
-        let (l_share, p3_share) = ResharePlayer::<P>::derive_masked_p3_share(epk, o_share, &z_p3)?;
+        let (l_share, mut p3_share) =
+            ResharePlayer::<P>::derive_masked_p3_share(epk, o_share, &z_p3)?;
         let p3_king_g = new_indices[p3_attempt % n_new];
         let Ok(mut p3_pub) = chan
             .p2p_king_open(
                 context,
-                rbase + 4,
+                rbase + 2,
                 20,
                 p3_king_g,
                 &p3_share,
@@ -619,11 +678,34 @@ where
             )
             .await
         else {
+            wipe_bytes(&mut z_p3);
+            wipe_bytes(&mut z_p3_blind_16);
+            wipe_bytes(&mut audit_blind_16);
+            wipe_bytes(&mut p3_share);
+            continue;
+        };
+
+        // Commit-reveal audit seed AFTER p3_pub is received so p3_king_g cannot predict chal_k.
+        let Ok(p3_audit_seed) = p2p_commit_reveal_seed16(
+            context,
+            chan,
+            rbase + 4,
+            18,
+            AUDIT_CHAL_DOMAIN,
+            my_global_idx,
+            new_indices,
+        )
+        .await
+        else {
+            wipe_bytes(&mut z_p3);
+            wipe_bytes(&mut z_p3_blind_16);
+            wipe_bytes(&mut audit_blind_16);
+            wipe_bytes(&mut p3_share);
             continue;
         };
 
         let mut king_checks = [(p3_king_g, p3_share.as_slice(), &mut p3_pub)];
-        if p2p_active_audit(
+        let audit_ok = p2p_active_audit(
             context,
             chan,
             rbase + 6,
@@ -633,7 +715,7 @@ where
             new_indices,
             code_new_f,
             code_new_2f,
-            o_share,
+            deg_f_all,
             &audit_blind_16,
             Some((&z_p3, &z_p3_blind_16)),
             None,
@@ -642,8 +724,12 @@ where
             false,
         )
         .await
-        .is_err()
-        {
+        .is_ok();
+        wipe_bytes(&mut z_p3);
+        wipe_bytes(&mut z_p3_blind_16);
+        wipe_bytes(&mut audit_blind_16);
+        wipe_bytes(&mut p3_share);
+        if !audit_ok {
             continue;
         }
         if p3_pub.as_slice() == &cpk[16..P::CPK_BYTES] {

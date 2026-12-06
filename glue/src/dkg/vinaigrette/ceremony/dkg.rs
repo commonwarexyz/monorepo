@@ -269,9 +269,10 @@ where
 
     // 4. Local verifier MAC key generation and degree-f sharing of alpha power vectors.
     let verifier_mac_key = VerifierMacKey::<P>::random(context);
-    let my_alpha_pows = verifier_alpha_pows_bytes::<P>(&verifier_mac_key, mac_key_size);
+    let mut my_alpha_pows = verifier_alpha_pows_bytes::<P>(&verifier_mac_key, mac_key_size);
     let alpha_len = my_alpha_pows.len();
-    let dealt_alpha = shamir_deal_gf256(context, &my_alpha_pows, degree, active_ids);
+    let mut dealt_alpha = shamir_deal_gf256(context, &my_alpha_pows, degree, active_ids);
+    wipe_bytes(&mut my_alpha_pows);
     let recv_alpha = chan
         .p2p_exchange_timed(
             context,
@@ -282,6 +283,9 @@ where
             ROUND_TIMEOUT,
         )
         .await?;
+    for v in &mut dealt_alpha {
+        wipe_bytes(v);
+    }
     let mut verifier_alpha_shares = vec![vec![0u8; alpha_len]; n];
     for (&d_id, msg) in active_ids.iter().zip(recv_alpha) {
         if msg.len() != alpha_len {
@@ -307,22 +311,13 @@ where
     )
     .await?;
     let mut z_p3 = z_p3_all.pop().unwrap();
-    let z_p3_blind_16 = z_p3.split_off(P::P3_BYTES);
-    let (l_share, p3_share) = DkgParticipant::<P>::derive_masked_shares(&seed_pk, &o_share, &z_p3)
-        .map_err(P2pError::Crypto)?;
+    let mut z_p3_blind_16 = z_p3.split_off(P::P3_BYTES);
+    let (l_share, mut p3_share) =
+        DkgParticipant::<P>::derive_masked_shares(&seed_pk, &o_share, &z_p3)
+            .map_err(P2pError::Crypto)?;
 
-    // 6. Unpredictable post-dealing audit seed + Direct King-DN opening of P3.
-    let audit_seed = p2p_commit_reveal_seed16(
-        context,
-        chan,
-        rbase + 6,
-        7,
-        AUDIT_CHAL_DOMAIN,
-        my_idx,
-        active_ids,
-    )
-    .await?;
-
+    // 6. Direct King-DN opening of P3 BEFORE revealing audit_seed so the King cannot predict
+    // the 128-bit RLC challenge vector when choosing p3_pub.
     let king_id = active_ids[(attempt + (session_id as usize)) % active_ids.len()];
     #[cfg(test)]
     let corrupt_king = fault.corrupt_king_broadcast && my_idx == king_id;
@@ -332,7 +327,7 @@ where
     let mut p3_pub = match chan
         .p2p_king_open(
             context,
-            rbase + 8,
+            rbase + 6,
             9,
             king_id,
             &p3_share,
@@ -344,10 +339,10 @@ where
     {
         Ok(v) => v,
         Err(RoundFault::KingDispute { king_id }) => {
-            return Err(run_king_zero_leakage_dispute(
+            let res = run_king_zero_leakage_dispute(
                 context,
                 chan,
-                rbase + 10,
+                rbase + 8,
                 10,
                 degree,
                 active_ids,
@@ -355,12 +350,32 @@ where
                 king_id,
                 &p3_share,
             )
-            .await);
+            .await;
+            wipe_bytes(&mut z_p3);
+            wipe_bytes(&mut z_p3_blind_16);
+            wipe_bytes(&mut p3_share);
+            return Err(res);
         }
-        Err(e) => return Err(e),
+        Err(e) => {
+            wipe_bytes(&mut z_p3);
+            wipe_bytes(&mut z_p3_blind_16);
+            wipe_bytes(&mut p3_share);
+            return Err(e);
+        }
     };
 
-    // 7. Zero-leakage blinded 128-bit RLC active audit checking O, alpha_v, z_p3(0)==0, and P3.
+    // 7. Commit-reveal fresh audit_seed AFTER p3_pub is received, then run active RLC audit.
+    let audit_seed = p2p_commit_reveal_seed16(
+        context,
+        chan,
+        rbase + 10,
+        7,
+        AUDIT_CHAL_DOMAIN,
+        my_idx,
+        active_ids,
+    )
+    .await?;
+
     let mut deg_f_all = Vec::with_capacity(o_share.len() + active_ids.len() * alpha_len);
     deg_f_all.extend_from_slice(&o_share);
     for &id in active_ids {
@@ -391,6 +406,9 @@ where
     )
     .await;
     wipe_bytes(&mut deg_f_all);
+    wipe_bytes(&mut z_p3);
+    wipe_bytes(&mut z_p3_blind_16);
+    wipe_bytes(&mut p3_share);
     audit_res?;
 
     DkgParticipant::<P>::finalize(
