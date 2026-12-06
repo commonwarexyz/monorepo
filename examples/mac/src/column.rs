@@ -195,6 +195,19 @@ impl Columns {
     ) -> oneshot::Receiver<Tags> {
         self.store.lock().subscribe(sender, round, digest)
     }
+
+    #[cfg(test)]
+    pub(crate) fn deliver(
+        &self,
+        sender: ValidatorKey,
+        round: Round,
+        block: Sha256Digest,
+        tags: Tags,
+    ) {
+        self.store
+            .lock()
+            .insert(sender, Column { round, block, tags });
+    }
 }
 
 impl Default for Columns {
@@ -437,6 +450,114 @@ mod tests {
             context.sleep(Duration::from_millis(30)).await;
             let blocked = oracle.blocked().await.unwrap();
             assert!(blocked.contains(&(fix.participants[0].clone(), fix.participants[1].clone())));
+        });
+    }
+
+    #[test]
+    fn network_sender_send_encoded_columns_filters_recipients() {
+        use commonware_runtime::IoBuf;
+        use std::time::Duration;
+
+        let mut rng = test_rng();
+        let fix = fixture(&mut rng, b"_COMMONWARE_MAC_COL_FILTER", 6);
+        let me = fix.participants[0].clone();
+
+        deterministic::Runner::seeded(42).start(move |context| async move {
+            let (net, oracle) = Network::new_with_peers(
+                context.child("net"),
+                NetConfig {
+                    max_size: 4096,
+                    disconnect_on_block: true,
+                    tracked_peer_sets: NZUsize!(1),
+                    max_peers_per_set: NZUsize!(6),
+                },
+                fix.participants.clone(),
+            )
+            .await;
+            let _nh = net.start();
+            let link = Link {
+                latency: Duration::from_millis(5),
+                jitter: Duration::from_millis(0),
+                success_rate: probability!(1.0),
+            };
+            for peer in &fix.participants[1..] {
+                oracle
+                    .add_link(me.clone(), peer.clone(), link.clone())
+                    .await
+                    .unwrap();
+            }
+
+            let quota = Quota::per_second(NZU32!(64));
+            let (tx0, _rx0) = oracle.control(me.clone()).register(0, quota).await.unwrap();
+            let net_sender = NetworkSender::new(tx0);
+            let mut rxs = Vec::new();
+            for peer in &fix.participants[1..] {
+                let (_tx, rx) = oracle.control(peer.clone()).register(0, quota).await.unwrap();
+                rxs.push(rx);
+            }
+            let received: Arc<Mutex<Vec<(usize, Vec<u8>)>>> = Arc::new(Mutex::new(Vec::new()));
+            for (idx, mut rx) in rxs.into_iter().enumerate() {
+                let rec = Arc::clone(&received);
+                context
+                    .child("rx")
+                    .with_attribute("i", idx + 1)
+                    .spawn(move |_| async move {
+                        while let Ok((_from, msg)) = rx.recv().await {
+                            rec.lock().push((idx + 1, msg.as_ref().to_vec()));
+                        }
+                    });
+            }
+
+            let items: Vec<(ValidatorKey, IoBuf)> = fix
+                .participants
+                .iter()
+                .enumerate()
+                .map(|(i, pk)| (pk.clone(), IoBuf::from(vec![i as u8; 4])))
+                .collect();
+
+            // filter = None sends to all 5 non-self peers with their respective payloads.
+            net_sender.send_encoded_columns(&items, &me, None);
+            context.sleep(Duration::from_millis(20)).await;
+            {
+                let mut got = received.lock();
+                got.sort_by_key(|(i, _)| *i);
+                assert_eq!(
+                    *got,
+                    (1..6).map(|i| (i, vec![i as u8; 4])).collect::<Vec<_>>()
+                );
+                got.clear();
+            }
+
+            // filter = Some(Recipients::Some([me, p2, p4])) sends only to p2 and p4.
+            let some = Recipients::Some(vec![
+                me.clone(),
+                fix.participants[2].clone(),
+                fix.participants[4].clone(),
+            ]);
+            net_sender.send_encoded_columns(&items, &me, Some(&some));
+            context.sleep(Duration::from_millis(20)).await;
+            {
+                let mut got = received.lock();
+                got.sort_by_key(|(i, _)| *i);
+                assert_eq!(*got, vec![(2, vec![2u8; 4]), (4, vec![4u8; 4])]);
+                got.clear();
+            }
+
+            // filter = Some(Recipients::One(p3)) sends only to p3.
+            let one = Recipients::One(fix.participants[3].clone());
+            net_sender.send_encoded_columns(&items, &me, Some(&one));
+            context.sleep(Duration::from_millis(20)).await;
+            {
+                let mut got = received.lock();
+                assert_eq!(*got, vec![(3, vec![3u8; 4])]);
+                got.clear();
+            }
+
+            // filter = Some(Recipients::One(me)) sends nothing.
+            let self_only = Recipients::One(me.clone());
+            net_sender.send_encoded_columns(&items, &me, Some(&self_only));
+            context.sleep(Duration::from_millis(20)).await;
+            assert!(received.lock().is_empty());
         });
     }
 }

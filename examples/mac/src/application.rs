@@ -853,7 +853,7 @@ mod tests {
     }
 
     #[test]
-    fn verify_duplicate_copies_one_comparison_and_stopped_checker_stays_pending() {
+    fn verify_duplicate_copies_one_comparison_and_stopped_checker_returns_false() {
         let mut rng = test_rng();
         let fix = fixture(&mut rng, b"_COMMONWARE_MAC_APP_DUP", 6);
         let participants: Set<ValidatorKey> = fix.participants.clone().try_into().unwrap();

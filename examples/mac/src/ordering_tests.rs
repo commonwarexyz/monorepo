@@ -217,8 +217,9 @@ impl Reporter for TestLedger {
 #[derive(Default)]
 struct NodeEvents {
     inner_verified: Vec<(Round, BlockCommitment, SystemTime)>,
-    notarizes: Vec<(Round, BlockCommitment, SystemTime, bool)>,
+    notarizes: Vec<(Round, BlockCommitment, SystemTime, Report)>,
     finalizes: Vec<(Round, BlockCommitment)>,
+    nullifications: Vec<Round>,
 }
 
 #[derive(Clone, Default)]
@@ -230,7 +231,9 @@ enum ShardFault {
         delay: Duration,
     },
     OnlySendTo(ValidatorKey),
-    CorruptOutbound,
+    /// Disperses shards with valid Merkle proofs for an undecodable blob whose commitment does
+    /// not decode to a valid block.
+    InvalidBlob,
 }
 
 #[derive(Clone)]
@@ -298,7 +301,7 @@ where
                 };
                 (keep, false)
             }
-            ShardFault::CorruptOutbound => (Some(recipients), true),
+            ShardFault::InvalidBlob => (Some(recipients), false),
             _ => (Some(recipients), false),
         };
         match filtered {
@@ -437,18 +440,35 @@ where
     }
 }
 
+type WireShard = commonware_consensus::marshal::coding::types::Shard<
+    Block,
+    commonware_coding::ReedSolomon<Sha256>,
+    Sha256,
+>;
+
 #[derive(Clone)]
-struct ObservedGated<G> {
-    inner: G,
-    my_index: Participant,
+struct InvalidBlobInjector<S> {
+    participants: Set<ValidatorKey>,
+    my_key: ValidatorKey,
+    coding_config: commonware_coding::Config,
     reports: Reports,
-    clock: Arc<deterministic::Context>,
-    events: Arc<Mutex<NodeEvents>>,
+    shard_tx: Arc<Mutex<S>>,
+    pending: Arc<Mutex<HashMap<BlockCommitment, Vec<WireShard>>>>,
 }
 
-impl<G> Automaton for ObservedGated<G>
+#[derive(Clone)]
+struct ObservedGated<G, S = ()> {
+    inner: G,
+    my_index: Participant,
+    clock: Arc<deterministic::Context>,
+    events: Arc<Mutex<NodeEvents>>,
+    invalid_blob: Option<InvalidBlobInjector<S>>,
+}
+
+impl<G, S> Automaton for ObservedGated<G, S>
 where
     G: Automaton<Digest = BlockCommitment, Context = SimplexContext<BlockCommitment, ValidatorKey>>,
+    S: LimitedSender<PublicKey = ValidatorKey> + Send + 'static,
 {
     type Digest = BlockCommitment;
     type Context = SimplexContext<BlockCommitment, ValidatorKey>;
@@ -457,7 +477,45 @@ where
         &mut self,
         context: Self::Context,
     ) -> impl Future<Output = oneshot::Receiver<Self::Digest>> + Send {
-        self.inner.propose(context)
+        let invalid = self.invalid_blob.clone();
+        let inner_fut = self.inner.propose(context.clone());
+        async move {
+            if let Some(inj) = invalid {
+                use commonware_coding::Scheme as _;
+                use commonware_cryptography::Hasher as _;
+                // Encode an invalid blob that cannot decode as a Block while carrying valid
+                // Reed-Solomon Merkle proofs for commitment.root().
+                let mut garbage = vec![0xffu8; 64];
+                garbage[0..8].copy_from_slice(&context.round.view().get().to_be_bytes());
+                let (root, raw_shards) = commonware_coding::ReedSolomon::<Sha256>::encode(
+                    &inj.coding_config,
+                    &garbage[..],
+                    &Sequential,
+                )
+                .expect("RS encode of garbage blob succeeds");
+                let fake_block_digest = Sha256::hash(&[&garbage]);
+                let commitment = BlockCommitment::from((
+                    fake_block_digest,
+                    root,
+                    commonware_consensus::marshal::coding::types::hash_context::<Sha256, _>(
+                        &context,
+                    ),
+                    inj.coding_config,
+                ));
+                let wire_shards: Vec<WireShard> = raw_shards
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, s)| WireShard::new(commitment, idx as u16, s))
+                    .collect();
+                inj.pending.lock().insert(commitment, wire_shards);
+                inj.reports
+                    .insert(context.round, commitment.as_ref(), Report::empty());
+                let (tx, rx) = oneshot::channel();
+                tx.send_lossy(commitment);
+                return rx;
+            }
+            inner_fut.await
+        }
     }
 
     #[allow(clippy::async_yields_async)]
@@ -470,12 +528,13 @@ where
     }
 }
 
-impl<G> CertifiableAutomaton for ObservedGated<G>
+impl<G, S> CertifiableAutomaton for ObservedGated<G, S>
 where
     G: CertifiableAutomaton<
             Digest = BlockCommitment,
             Context = SimplexContext<BlockCommitment, ValidatorKey>,
         >,
+    S: LimitedSender<PublicKey = ValidatorKey> + Send + 'static,
 {
     fn prepare(
         &mut self,
@@ -493,22 +552,40 @@ where
     }
 }
 
-impl<G> Relay for ObservedGated<G>
+impl<G, S> Relay for ObservedGated<G, S>
 where
     G: Relay<Digest = BlockCommitment, PublicKey = ValidatorKey, Plan = Plan<ValidatorKey>>,
+    S: LimitedSender<PublicKey = ValidatorKey> + Send + 'static,
 {
     type Digest = BlockCommitment;
     type PublicKey = ValidatorKey;
     type Plan = Plan<ValidatorKey>;
 
     fn broadcast(&mut self, payload: Self::Digest, plan: Self::Plan) -> Feedback {
+        if let Some(ref inj) = self.invalid_blob
+            && matches!(plan, Plan::Propose { .. })
+            && let Some(shards) = inj.pending.lock().remove(&payload)
+        {
+            use commonware_codec::Encode as _;
+            let mut tx = inj.shard_tx.lock();
+            for (peer, shard) in inj.participants.iter().zip(shards) {
+                if peer == &inj.my_key {
+                    continue;
+                }
+                if let Ok(checked) = tx.check(Recipients::One(peer.clone())) {
+                    let _ = checked.send(shard.encode(), true);
+                }
+            }
+            return Feedback::Ok;
+        }
         self.inner.broadcast(payload, plan)
     }
 }
 
-impl<G> Reporter for ObservedGated<G>
+impl<G, S> Reporter for ObservedGated<G, S>
 where
     G: Reporter<Activity = Activity<ConsensusScheme, BlockCommitment>>,
+    S: LimitedSender<PublicKey = ValidatorKey> + Send + 'static,
 {
     type Activity = Activity<ConsensusScheme, BlockCommitment>;
 
@@ -517,12 +594,16 @@ where
             Activity::Notarize(vote) if vote.signer() == self.my_index => {
                 let round = vote.proposal.round;
                 let payload = vote.proposal.payload;
-                let had_report = self.reports.get(round, payload.as_ref()).is_some();
                 self.events.lock().notarizes.push((
                     round,
                     payload,
                     self.clock.current(),
-                    had_report,
+                    vote.attestation
+                        .signature
+                        .get()
+                        .expect("vote decodes cleanly")
+                        .report
+                        .clone(),
                 ));
             }
             Activity::Finalize(vote) if vote.signer() == self.my_index => {
@@ -530,6 +611,9 @@ where
                     .lock()
                     .finalizes
                     .push((vote.proposal.round, vote.proposal.payload));
+            }
+            Activity::Nullification(null) => {
+                self.events.lock().nullifications.push(null.round);
             }
             _ => {}
         }
@@ -729,6 +813,14 @@ async fn start_validator_with_fault(
             peer_provider: oracle.manager(),
         },
     );
+    let invalid_blob = matches!(shard_fault, ShardFault::InvalidBlob).then(|| InvalidBlobInjector {
+        participants: participants.clone(),
+        my_key: me.clone(),
+        coding_config,
+        reports: scheme.reports().clone(),
+        shard_tx: Arc::new(Mutex::new(shard_tx.clone())),
+        pending: Arc::new(Mutex::new(HashMap::new())),
+    });
     let faulty_tx = FaultyShardSender {
         inner: shard_tx,
         fault: shard_fault.clone(),
@@ -863,9 +955,9 @@ async fn start_validator_with_fault(
             vote_gate,
         ),
         my_index,
-        reports,
         clock: Arc::new(vctx.child("obs_gate")),
         events: Arc::clone(&events),
+        invalid_blob,
     };
     let engine = Engine::new(
         vctx.child("simplex"),
@@ -1779,37 +1871,43 @@ fn no_notarize_vote_signed_before_report_recorded() {
                 );
             }
 
-            let tx = Transaction {
+            let tx_good = Transaction {
                 account: alice,
                 epoch: Epoch::zero(),
                 nonce: 0,
                 to: bob,
                 amount: 25,
             };
-            let sub = make_submission(&nodes, tx, Participant::new(0), &[true; N as usize]).await;
-            assert_eq!(nodes[0].pool.insert(sub), InsertResult::Inserted);
+            let tx_forged_v1 = Transaction {
+                account: alice,
+                epoch: Epoch::zero(),
+                nonce: 1,
+                to: bob,
+                amount: 10,
+            };
+            let sub_good =
+                make_submission(&nodes, tx_good, Participant::new(0), &[true; N as usize]).await;
+            let sub_forged = make_submission(
+                &nodes,
+                tx_forged_v1,
+                Participant::new(0),
+                &[true, false, true, true, true, true],
+            )
+            .await;
+            assert_eq!(nodes[0].pool.insert(sub_good), InsertResult::Inserted);
+            assert_eq!(nodes[0].pool.insert(sub_forged), InsertResult::Inserted);
 
             let refs: Vec<&NodeHandle> = nodes.iter().collect();
             wait_height(&context, &refs, 8).await;
             let chain = assert_same_chain(&refs, 8).await;
 
-            // Every Notarize vote cast by every validator must find its report already recorded.
-            for (idx, node) in nodes.iter().enumerate() {
-                let ev = node.events.lock();
-                assert!(!ev.notarizes.is_empty(), "validator {idx} must cast notarize votes");
-                for &(round, _, _, had_report) in &ev.notarizes {
-                    assert!(
-                        had_report,
-                        "validator {idx} signed Notarize in {round:?} before report was recorded"
-                    );
-                }
-            }
-
-            // For v0-led blocks, v1's assigned shard verified immediately while reconstruction
-            // waited for delayed gossip shards. Confirm v1 delayed its Notarize vote past the
-            // shard delay rather than voting as soon as Marshaled::verify answered true.
+            // Scheme::sign refuses to sign without a recorded report, so the real check that
+            // MacVoteGate held v1's Notarize vote past assigned-shard verification until block
+            // reconstruction and column checking finished is the >= 350ms timing gap below plus
+            // v1's non-empty signed report flagging tx_forged_v1 as false.
             let v1_ev = nodes[1].events.lock();
             let mut checked_v0_views = 0usize;
+            let mut saw_v1_forged_report = false;
             for blk in chain.values() {
                 if blk.inner().context.leader != fix.participants[0] {
                     continue;
@@ -1820,12 +1918,8 @@ fn no_notarize_vote_signed_before_report_recorded() {
                     .iter()
                     .find(|(r, _, _)| *r == round)
                     .map(|(_, _, t)| *t);
-                let vote_t = v1_ev
-                    .notarizes
-                    .iter()
-                    .find(|(r, _, _, _)| *r == round)
-                    .map(|(_, _, t, _)| *t);
-                if let (Some(t_inner), Some(t_vote)) = (inner_t, vote_t) {
+                let vote_entry = v1_ev.notarizes.iter().find(|(r, _, _, _)| *r == round);
+                if let (Some(t_inner), Some((_, _, t_vote, signed_report))) = (inner_t, vote_entry) {
                     let gap = t_vote
                         .duration_since(t_inner)
                         .expect("Notarize vote cannot precede inner shard verify");
@@ -1834,11 +1928,31 @@ fn no_notarize_vote_signed_before_report_recorded() {
                         "v1 voted only {gap:?} after assigned shard verify in {round:?}; expected >= 350ms wait for block reconstruction and report"
                     );
                     checked_v0_views += 1;
+                    if let Some(pos) = blk
+                        .inner()
+                        .transactions
+                        .iter()
+                        .position(|t| *t == tx_forged_v1)
+                    {
+                        let verdicts = signed_report
+                            .verdicts(blk.inner().transactions.len())
+                            .expect("signed report must fit block tx count");
+                        assert!(
+                            !verdicts[pos],
+                            "v1's signed Notarize report must mark forged tx as false"
+                        );
+                        assert_ne!(*signed_report, Report::empty());
+                        saw_v1_forged_report = true;
+                    }
                 }
             }
             assert!(
                 checked_v0_views >= 1,
                 "expected at least one v0-led view observed on v1"
+            );
+            assert!(
+                saw_v1_forged_report,
+                "expected v1 to sign a non-empty report flagging tx_forged_v1 in a v0-led block"
             );
         });
     });
@@ -1849,6 +1963,8 @@ fn validator_without_column_certifies_and_chain_proceeds() {
     run_with_stack(|| {
         let mut rng = test_rng();
         let fix = fixture(&mut rng, CONSENSUS_NAMESPACE, N);
+        let alice = Account::from_bytes([11u8; 32]);
+        let bob = Account::from_bytes([12u8; 32]);
 
         deterministic::Runner::timed(Duration::from_secs(120)).start(move |context| async move {
             let (_nh, oracle) = setup_network(&context, &fix.participants, None).await;
@@ -1876,9 +1992,50 @@ fn validator_without_column_certifies_and_chain_proceeds() {
                 );
             }
 
+            // Submit a real transfer to v0 so a non-empty block has its column withheld from v5
+            // and must still settle from the other 5 validators' reports.
+            let tx = Transaction {
+                account: alice,
+                epoch: Epoch::zero(),
+                nonce: 0,
+                to: bob,
+                amount: 42,
+            };
+            let sub = make_submission(&nodes, tx, Participant::new(0), &[true; N as usize]).await;
+            assert_eq!(nodes[0].pool.insert(sub), InsertResult::Inserted);
+
             let refs: Vec<&NodeHandle> = nodes.iter().collect();
-            wait_height(&context, &refs, 7).await;
-            let chain = assert_same_chain(&refs, 7).await;
+            wait_height(&context, &refs, 10).await;
+            let chain = assert_same_chain(&refs, 10).await;
+
+            // Find the block carrying tx (proposed by v0, column withheld from v5) and verify its
+            // child's embedded notarization settles tx as accepted from the other validators'
+            // reports.
+            let (tx_height, tx_blk) = chain
+                .iter()
+                .find(|(_, b)| b.inner().transactions.contains(&tx))
+                .expect("tx must be included in a finalized block");
+            assert_eq!(tx_blk.inner().context.leader, fix.participants[0]);
+            let tx_pos = tx_blk
+                .inner()
+                .transactions
+                .iter()
+                .position(|t| *t == tx)
+                .unwrap();
+            let child = chain
+                .get(&tx_height.next())
+                .expect("child block settling tx must be finalized");
+            let r = child
+                .inner()
+                .notarization
+                .as_ref()
+                .expect("child block must carry parent notarization");
+            let statuses =
+                report::status(r.certificate.reports(), N, tx_blk.inner().transactions.len());
+            assert!(
+                statuses[tx_pos],
+                "tx in block with column withheld from v5 must settle accepted from others' reports"
+            );
 
             let v5_ev = nodes[5].events.lock();
             let mut v5_certified_without_col = 0usize;
@@ -1906,7 +2063,7 @@ fn validator_without_column_certifies_and_chain_proceeds() {
 #[test]
 fn faulty_leader_partial_and_inconsistent_shards_nullified_and_chain_continues() {
     run_with_stack(|| {
-        for (label, corrupt) in [("partial", false), ("corrupt", true)] {
+        for (label, invalid_blob) in [("partial", false), ("invalid_blob", true)] {
             let mut rng = test_rng();
             let fix = fixture(&mut rng, CONSENSUS_NAMESPACE, N);
 
@@ -1916,8 +2073,11 @@ fn faulty_leader_partial_and_inconsistent_shards_nullified_and_chain_continues()
                     let mut nodes = Vec::new();
                     for i in 0..N as usize {
                         let fault = if i == 2 {
-                            if corrupt {
-                                ShardFault::CorruptOutbound
+                            if invalid_blob {
+                                // Disperses shards with valid Merkle proofs for an undecodable
+                                // blob: every honest validator's own shard verifies, reconstruction
+                                // fails decoding, and no honest validator notarizes.
+                                ShardFault::InvalidBlob
                             } else {
                                 // Send only 1 shard (< k = 2) to v1: v1's assigned shard verifies,
                                 // but no honest peer can reconstruct the block.
@@ -1962,25 +2122,47 @@ fn faulty_leader_partial_and_inconsistent_shards_nullified_and_chain_continues()
                         "case {label}: faulty leader v2 must have 0 finalized blocks"
                     );
 
-                    // No honest validator (including v1 in the partial case) casts a Notarize
-                    // vote in any view where RoundRobin elects v2 (view % 6 == 2).
+                    // No honest validator casts a Notarize vote in any view where RoundRobin
+                    // elects v2 (view % 6 == 2).
+                    let mut saw_v2_nullified = false;
+                    let mut honest_verified_v2_shard = 0usize;
                     for (idx, node) in nodes.iter().enumerate() {
                         if idx == 2 {
                             continue;
                         }
                         let ev = node.events.lock();
-                        for &(round, _, _, _) in &ev.notarizes {
+                        for (round, _, _, _) in &ev.notarizes {
                             assert_ne!(
                                 round.view().get() % u64::from(N),
                                 2,
                                 "case {label}: honest validator {idx} must not Notarize faulty v2 view {round:?}"
                             );
                         }
+                        if ev
+                            .nullifications
+                            .iter()
+                            .any(|r| r.view().get() % u64::from(N) == 2)
+                        {
+                            saw_v2_nullified = true;
+                        }
+                        if ev
+                            .inner_verified
+                            .iter()
+                            .any(|(r, _, _)| r.view().get() % u64::from(N) == 2)
+                        {
+                            honest_verified_v2_shard += 1;
+                        }
                     }
-
-                    // In the partial case, confirm v1 actually received and verified its assigned
-                    // shard from v2 so the test exercises the vote-waits-for-reconstruction gate.
-                    if !corrupt {
+                    assert!(
+                        saw_v2_nullified,
+                        "case {label}: faulty leader v2's view must nullify"
+                    );
+                    if invalid_blob {
+                        assert!(
+                            honest_verified_v2_shard >= 4,
+                            "invalid_blob case must exercise honest validators verifying valid Merkle-proofed shards from v2 (got {honest_verified_v2_shard})"
+                        );
+                    } else {
                         let v1_ev = nodes[1].events.lock();
                         assert!(
                             v1_ev

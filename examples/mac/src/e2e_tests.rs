@@ -174,7 +174,7 @@ async fn spawn_node(
         marshal_broadcast: control.register(4, quota).await.unwrap(),
         columns: control.register(5, quota).await.unwrap(),
     };
-    let cfg = ValidatorConfig::default_with(
+    let mut cfg = ValidatorConfig::default_with(
         keys.signers[idx].clone(),
         keys.participants.clone(),
         format!("{prefix}-v{idx}"),
@@ -185,6 +185,9 @@ async fn spawn_node(
         key_epoch_length,
         genesis_balances.to_vec(),
     );
+    if prefix == "e2e1" && idx == 0 {
+        cfg.parallel_threads = Some(NZUsize!(2));
+    }
     let cfg = cfg.with_store(store);
     let vctx = context
         .child("validator")
@@ -473,6 +476,13 @@ fn e2e_honest_4f1_and_transfers() {
         let genesis = vec![(alice, 1000), (bob, 100)];
 
         deterministic::Runner::timed(Duration::from_secs(120)).start(move |context| async move {
+            // Keep deterministic runtime ticking while validator 0's Rayon pool runs async tasks.
+            let _rayon_tick = context.child("rayon_tick").spawn(|c| async move {
+                loop {
+                    std::thread::yield_now();
+                    c.sleep(Duration::from_millis(1)).await;
+                }
+            });
             let store = MemoryStore::new();
             let (_net, oracle) = setup_p2p(&context, &keys.participants, None, TAG_BITS).await;
             let mut nodes = Vec::new();
@@ -812,6 +822,13 @@ fn e2e_tightness_4f_partial_tags_and_lying_validators() {
         let bob_sk1 = bob_sk;
         let genesis1 = genesis.clone();
         deterministic::Runner::timed(Duration::from_secs(120)).start(move |context| async move {
+            // Keep deterministic runtime ticking while validator 0's Rayon pool runs async tasks.
+            let _rayon_tick = context.child("rayon_tick").spawn(|c| async move {
+                loop {
+                    std::thread::yield_now();
+                    c.sleep(Duration::from_millis(1)).await;
+                }
+            });
             let store = MemoryStore::new();
             let (_net, oracle) =
                 setup_p2p(&context, &keys_no.participants, Some(2), TAG_BITS).await;
@@ -1011,6 +1028,13 @@ fn e2e_tightness_4f_partial_tags_and_lying_validators() {
 
         // v5 lies all-yes. The forged tx is still Rejected and the honest one still Applied.
         deterministic::Runner::timed(Duration::from_secs(120)).start(move |context| async move {
+            // Keep deterministic runtime ticking while validator 0's Rayon pool runs async tasks.
+            let _rayon_tick = context.child("rayon_tick").spawn(|c| async move {
+                loop {
+                    std::thread::yield_now();
+                    c.sleep(Duration::from_millis(1)).await;
+                }
+            });
             let store = MemoryStore::new();
             let (_net, oracle) = setup_p2p(&context, &keys_yes.participants, None, TAG_BITS).await;
             let mut nodes = Vec::new();
@@ -1926,6 +1950,13 @@ fn e2e_lookup_network_six_validators_and_user() {
         let genesis = vec![(alice, 500)];
 
         deterministic::Runner::timed(Duration::from_secs(120)).start(move |context| async move {
+            // Keep deterministic runtime ticking while validator 0's Rayon pool runs async tasks.
+            let _rayon_tick = context.child("rayon_tick").spawn(|c| async move {
+                loop {
+                    std::thread::yield_now();
+                    c.sleep(Duration::from_millis(1)).await;
+                }
+            });
             let store = MemoryStore::new();
             let peers = Map::try_from(
                 keys.participants
@@ -2052,6 +2083,13 @@ fn e2e_store_down_confirms_by_nonce_then_catches_up_store() {
         let genesis = vec![(alice, 1000), (bob, 0)];
 
         deterministic::Runner::timed(Duration::from_secs(120)).start(move |context| async move {
+            // Keep deterministic runtime ticking while validator 0's Rayon pool runs async tasks.
+            let _rayon_tick = context.child("rayon_tick").spawn(|c| async move {
+                loop {
+                    std::thread::yield_now();
+                    c.sleep(Duration::from_millis(1)).await;
+                }
+            });
             let store = MemoryStore::new();
 
             let (_net, oracle) = setup_p2p(&context, &keys.participants, None, TAG_BITS).await;

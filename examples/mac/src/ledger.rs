@@ -1540,4 +1540,311 @@ mod tests {
             }
         });
     }
+
+    #[test]
+    fn execute_rayon_strategy_matches_sequential_over_multiple_blocks() {
+        use crate::report::Report;
+        use commonware_parallel::{Rayon, rayon::ThreadPoolBuilder};
+        use commonware_runtime::Clock as _;
+
+        let mut rng = test_rng();
+        let fix = fixture(&mut rng, b"_COMMONWARE_MAC_LEDGER_RAYON", 6);
+        let participants: Set<ValidatorKey> = fix.participants.clone().try_into().unwrap();
+        let accounts: Vec<Account> = (0u8..8).map(|i| Account::from_bytes([i + 1; 32])).collect();
+        let genesis: Vec<(Account, u64)> = vec![
+            (accounts[0], 500),
+            (accounts[1], 300),
+            (accounts[2], 100),
+            (accounts[3], 50),
+        ];
+
+        // Three consecutive pending blocks with conflicting spends, self-transfers, insufficient
+        // balances, zero-amount transfers, and valid fan-out transfers.
+        let blocks_txs: Vec<(Vec<Transaction>, Vec<bool>)> = vec![
+            (
+                vec![
+                    // Valid transfer a0 -> a1 (120, nonce 0).
+                    Transaction { account: accounts[0], epoch: Epoch::zero(), nonce: 0, to: accounts[1], amount: 120 },
+                    // Conflicting same-nonce spend a0 -> a2 (50, nonce 0) -> Dropped.
+                    Transaction { account: accounts[0], epoch: Epoch::zero(), nonce: 0, to: accounts[2], amount: 50 },
+                    // Self-transfer a1 -> a1 (40, nonce 0) -> Applied.
+                    Transaction { account: accounts[1], epoch: Epoch::zero(), nonce: 0, to: accounts[1], amount: 40 },
+                    // Insufficient balance a3 -> a4 (500, nonce 0) -> Dropped.
+                    Transaction { account: accounts[3], epoch: Epoch::zero(), nonce: 0, to: accounts[4], amount: 500 },
+                    // Forged tag (status false) a2 -> a5 (10, nonce 0) -> Rejected.
+                    Transaction { account: accounts[2], epoch: Epoch::zero(), nonce: 0, to: accounts[5], amount: 10 },
+                    // Valid transfer a2 -> a5 (25, nonce 0) -> Applied.
+                    Transaction { account: accounts[2], epoch: Epoch::zero(), nonce: 0, to: accounts[5], amount: 25 },
+                ],
+                vec![true, true, true, true, false, true],
+            ),
+            (
+                vec![
+                    // Spend newly credited a5 -> a6 (20, nonce 0) -> Applied.
+                    Transaction { account: accounts[5], epoch: Epoch::zero(), nonce: 0, to: accounts[6], amount: 20 },
+                    // Zero-amount self-transfer a3 -> a3 (0, nonce 0) -> Applied.
+                    Transaction { account: accounts[3], epoch: Epoch::zero(), nonce: 0, to: accounts[3], amount: 0 },
+                    // Valid sequential nonces a0 -> a4 (100, nonce 1) and (200, nonce 2) -> Applied.
+                    Transaction { account: accounts[0], epoch: Epoch::zero(), nonce: 1, to: accounts[4], amount: 100 },
+                    Transaction { account: accounts[0], epoch: Epoch::zero(), nonce: 2, to: accounts[4], amount: 200 },
+                    // Overdraw on remaining balance a0 (80 left) -> Dropped.
+                    Transaction { account: accounts[0], epoch: Epoch::zero(), nonce: 3, to: accounts[7], amount: 90 },
+                ],
+                vec![true, true, true, true, true],
+            ),
+            (
+                vec![
+                    // Self-transfer exceeding balance a3 -> a3 (51, nonce 1) -> Dropped.
+                    Transaction { account: accounts[3], epoch: Epoch::zero(), nonce: 1, to: accounts[3], amount: 51 },
+                    // Valid transfer a4 -> a7 (150, nonce 0) -> Applied.
+                    Transaction { account: accounts[4], epoch: Epoch::zero(), nonce: 0, to: accounts[7], amount: 150 },
+                    // Duplicate nonce in same block a1 -> a2 (10, nonce 1) twice -> first Applied, second Dropped.
+                    Transaction { account: accounts[1], epoch: Epoch::zero(), nonce: 1, to: accounts[2], amount: 10 },
+                    Transaction { account: accounts[1], epoch: Epoch::zero(), nonce: 1, to: accounts[6], amount: 10 },
+                ],
+                vec![true, true, true, true],
+            ),
+        ];
+
+        deterministic::Runner::seeded(31).start(move |context| async move {
+            // Keep deterministic runtime ticking while Rayon OS threads complete async merkleize.
+            let _rayon_tick = context.child("rayon_tick").spawn(|c| async move {
+                loop {
+                    std::thread::yield_now();
+                    c.sleep(std::time::Duration::from_millis(1)).await;
+                }
+            });
+            let rayon = Rayon::new(ThreadPoolBuilder::new(NZUsize!(2))).unwrap();
+            let cache_seq = CacheRef::new(NZU16!(1024), NZUsize!(16));
+            let cache_par = CacheRef::new(NZU16!(1024), NZUsize!(16));
+            let cfg_seq = account_db_config_with_strategy(
+                "par_cmp_seq",
+                77,
+                cache_seq,
+                NZUsize!(4096),
+                NZUsize!(4096),
+                NZU64!(64),
+                Sequential,
+            );
+            let cfg_par = account_db_config_with_strategy(
+                "par_cmp_par",
+                77,
+                cache_par,
+                NZUsize!(4096),
+                NZUsize!(4096),
+                NZU64!(64),
+                rayon.clone(),
+            );
+            let target_seq = seed_genesis(context.child("seed_seq"), cfg_seq.clone(), &genesis).await;
+            let target_par = seed_genesis(context.child("seed_par"), cfg_par.clone(), &genesis).await;
+            assert_eq!(target_seq, target_par);
+
+            let db_seq = <AccountDb<deterministic::Context, Sequential> as commonware_glue::stateful::db::ManagedDb<_>>::init(
+                context.child("db_seq"),
+                cfg_seq,
+                Some(target_seq.clone()),
+            )
+            .await
+            .unwrap();
+            let db_par = <AccountDb<deterministic::Context, Rayon> as commonware_glue::stateful::db::ManagedDb<_>>::init(
+                context.child("db_par"),
+                cfg_par,
+                Some(target_par.clone()),
+            )
+            .await
+            .unwrap();
+            let shared_seq = Shared::new("seq_db", db_seq);
+            let shared_par = Shared::new("par_db", db_par);
+
+            let make_ledger_pair = || async {
+                let (chk_s, chk_mb_s) = Checker::init(
+                    context.child("chk_s"),
+                    CheckerConfig {
+                        partition_prefix: "par_cmp_chk_s".into(),
+                        binding: Binding::Proposer,
+                        tag_bits: 64,
+                        page_cache: CacheRef::new(NZU16!(1024), NZUsize!(16)),
+                        write_buffer: NZUsize!(4096),
+                        replay_buffer: NZUsize!(4096),
+                        mailbox_size: NZUsize!(64),
+                    },
+                )
+                .await;
+                let h_s = chk_s.start();
+                let (chk_p, chk_mb_p) = Checker::init(
+                    context.child("chk_p"),
+                    CheckerConfig {
+                        partition_prefix: "par_cmp_chk_p".into(),
+                        binding: Binding::Proposer,
+                        tag_bits: 64,
+                        page_cache: CacheRef::new(NZU16!(1024), NZUsize!(16)),
+                        write_buffer: NZUsize!(4096),
+                        replay_buffer: NZUsize!(4096),
+                        mailbox_size: NZUsize!(64),
+                    },
+                )
+                .await;
+                let h_p = chk_p.start();
+                let mut sk_rng = test_rng();
+                let sk = MlDsaPrivateKey::<MlDsa65>::random(&mut sk_rng);
+                let pool_s = SharedPool::new(16, 64);
+                let pool_p = SharedPool::new(16, 64);
+                let (srv_s, smb_s) = Server::init(
+                    context.child("srv_s"),
+                    ServerConfig::default_with(
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 19_450),
+                        Participant::new(0),
+                        6,
+                        64,
+                        sk.clone(),
+                    ),
+                    chk_mb_s.clone(),
+                    pool_s.clone(),
+                )
+                .await
+                .unwrap();
+                let sh_s = srv_s.start();
+                let (srv_p, smb_p) = Server::init(
+                    context.child("srv_p"),
+                    ServerConfig::default_with(
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 19_451),
+                        Participant::new(0),
+                        6,
+                        64,
+                        sk,
+                    ),
+                    chk_mb_p.clone(),
+                    pool_p.clone(),
+                )
+                .await
+                .unwrap();
+                let sh_p = srv_p.start();
+                let l_seq = Ledger::new_with_strategy(
+                    participants.clone(),
+                    target_seq.clone(),
+                    Participant::new(0),
+                    FixedEpocher::new(NZU64!(100)),
+                    pool_s,
+                    chk_mb_s,
+                    smb_s,
+                    None,
+                    Sequential,
+                );
+                let l_par = Ledger::new_with_strategy(
+                    participants.clone(),
+                    target_par.clone(),
+                    Participant::new(0),
+                    FixedEpocher::new(NZU64!(100)),
+                    pool_p,
+                    chk_mb_p,
+                    smb_p,
+                    None,
+                    rayon.clone(),
+                );
+                (l_seq, l_par, (h_s, h_p, sh_s, sh_p))
+            };
+            let (mut l_seq, mut l_par, _handles) = make_ledger_pair().await;
+
+            let mut parent_seq = Digested::compute(
+                Executed {
+                    height: Height::zero(),
+                    parent: Sha256Digest::EMPTY,
+                    input: None,
+                    leader: None,
+                    state: target_seq.clone(),
+                    settled: Vec::new(),
+                    pending: Vec::new(),
+                },
+                &Sequential,
+            )
+            .await;
+            let mut parent_par = parent_seq.clone();
+            let mut prev_input = Sha256Digest::EMPTY;
+            let mut prev_verdicts: Option<Vec<bool>> = None;
+
+            // Execute 4 heights: heights 1..=3 order blocks_txs[0..3] (each settling the prior),
+            // and height 4 settles blocks_txs[2].
+            for step in 0..=blocks_txs.len() {
+                let h = (step + 1) as u64;
+                let txs = if step < blocks_txs.len() {
+                    blocks_txs[step].0.clone()
+                } else {
+                    Vec::new()
+                };
+                let notarization = prev_verdicts.take().map(|verdicts| {
+                    let report = Report::new(&verdicts);
+                    build_notarization(&fix, h - 1, test_commitment(prev_input), &report)
+                });
+                let input = Digested::compute(
+                    Block {
+                        context: SimplexContext {
+                            round: Round::new(Epoch::zero(), View::new(h)),
+                            leader: fix.participants[step % 6].clone(),
+                            parent: (View::new(h - 1), test_commitment(prev_input)),
+                        },
+                        height: Height::new(h),
+                        notarization,
+                        transactions: txs,
+                    },
+                    &Sequential,
+                )
+                .await;
+                let exec_ctx = ExecutorContext {
+                    height: Height::new(h),
+                    input: input.digest(),
+                };
+                let b_seq = shared_seq.new_batches().await;
+                let b_par = shared_par.new_batches().await;
+                let Execution::Changed {
+                    block: exec_seq,
+                    merkleized: m_seq,
+                } = l_seq
+                    .execute(
+                        (context.child("ex_s").with_attribute("h", h), exec_ctx),
+                        from_iter([parent_seq.clone()]),
+                        input.clone(),
+                        b_seq,
+                    )
+                    .await
+                else {
+                    panic!("expected Changed for sequential at height {h}");
+                };
+                let Execution::Changed {
+                    block: exec_par,
+                    merkleized: m_par,
+                } = l_par
+                    .execute(
+                        (context.child("ex_p").with_attribute("h", h), exec_ctx),
+                        from_iter([parent_par.clone()]),
+                        input.clone(),
+                        b_par,
+                    )
+                    .await
+                else {
+                    panic!("expected Changed for rayon at height {h}");
+                };
+                shared_seq.apply(m_seq).await;
+                shared_par.apply(m_par).await;
+
+                assert_eq!(exec_seq.digest(), exec_par.digest(), "height {h} digest mismatch");
+                assert_eq!(exec_seq.state, exec_par.state, "height {h} state root mismatch");
+                assert_eq!(exec_seq.settled, exec_par.settled, "height {h} settled mismatch");
+                assert_eq!(exec_seq.pending, exec_par.pending, "height {h} pending mismatch");
+
+                parent_seq = Digested::compute(exec_seq, &Sequential).await;
+                parent_par = Digested::compute(exec_par, &Sequential).await;
+                prev_input = input.digest();
+                if step < blocks_txs.len() {
+                    prev_verdicts = Some(blocks_txs[step].1.clone());
+                }
+            }
+
+            for &acct in &accounts {
+                assert_eq!(
+                    read_account(&shared_seq, &acct).await,
+                    read_account(&shared_par, &acct).await
+                );
+            }
+        });
+    }
 }
