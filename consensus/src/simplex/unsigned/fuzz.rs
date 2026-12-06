@@ -7,38 +7,109 @@
 //! global chain agreement, and fair-suffix liveness.
 
 use super::{
-    scheme::{Scheme, fixture},
+    scheme::{
+        Certificate, Finalizer, Scheme, Signature, Signed, Unsigned, ed25519 as u_ed25519,
+        fixture, signed_ed25519_fixture,
+    },
     state::{Output, State, TimeoutReason},
     types::{
-        Batch, Candidate, Id, MAX_SUMMARY_BATCHES_PER_TICK, NullifiedBitmap, Record, Statement,
-        Vote,
+        Batch, Candidate, Floor, Id, MAX_SUMMARY_BATCHES_PER_TICK, NullifiedBitmap, Record,
+        Statement, Vote,
     },
 };
 use crate::{
     Viewable,
-    simplex::elector::{Config as ElectorConfig, RoundRobin, RoundRobinElector},
+    simplex::{
+        elector::{Config as ElectorConfig, RoundRobin, RoundRobinElector},
+        types::{Activity, Finalization},
+    },
     types::{Epoch, Participant, Round, View},
 };
+use commonware_codec::{DecodeExt as _, Encode as _};
 use commonware_cryptography::{
-    Sha256, certificate::Scheme as _, ed25519::PublicKey, sha256::Digest as D,
+    Sha256,
+    certificate::Scheme as _,
+    ed25519::{PublicKey, Signature as EdSig},
+    sha256::Digest as D,
 };
+use commonware_parallel::Sequential;
 use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use std::collections::{BTreeMap, BTreeSet};
 
-type FuzzState = State<PublicKey, D, RoundRobinElector<Scheme<PublicKey>>>;
-type Out = Output<PublicKey, D>;
+const FUZZ_NS: &[u8] = b"unsigned_simplex_fuzz_signed_finalize";
 
-#[derive(Clone, Debug)]
-enum Msg {
-    One(Statement<D>),
-    Many(Batch<D>),
+type SignedEd = Signed<u_ed25519::Scheme>;
+type FuzzState<F> = State<PublicKey, D, RoundRobinElector<Scheme<PublicKey, F>>, F>;
+type Out<F> = Output<PublicKey, D, F>;
+type HeldCert<F> = (Candidate<D>, Finalization<Scheme<PublicKey, F>, D>);
+
+trait FuzzFinalizer: Finalizer {
+    fn make_fixture(
+        rng: &mut ChaCha8Rng,
+        n: u32,
+    ) -> (Vec<Scheme<PublicKey, Self>>, Scheme<PublicKey, Self>);
+
+    fn byz_finalize_sig(
+        scheme: &Scheme<PublicKey, Self>,
+        cand: &Candidate<D>,
+        valid: bool,
+    ) -> Self::Signature;
 }
 
-struct Node {
-    scheme: Scheme<PublicKey>,
-    state: FuzzState,
-    journal: Vec<Record<D>>,
+impl FuzzFinalizer for Unsigned {
+    fn make_fixture(
+        rng: &mut ChaCha8Rng,
+        n: u32,
+    ) -> (Vec<Scheme<PublicKey, Self>>, Scheme<PublicKey, Self>) {
+        let fx = fixture(rng, n);
+        (fx.schemes, fx.verifier)
+    }
+
+    fn byz_finalize_sig(
+        _scheme: &Scheme<PublicKey, Self>,
+        _cand: &Candidate<D>,
+        _valid: bool,
+    ) -> Self::Signature {
+        Signature
+    }
+}
+
+impl FuzzFinalizer for SignedEd {
+    fn make_fixture(
+        rng: &mut ChaCha8Rng,
+        n: u32,
+    ) -> (Vec<Scheme<PublicKey, Self>>, Scheme<PublicKey, Self>) {
+        let fx = signed_ed25519_fixture(rng, FUZZ_NS, n);
+        (fx.schemes, fx.verifier)
+    }
+
+    fn byz_finalize_sig(
+        scheme: &Scheme<PublicKey, Self>,
+        cand: &Candidate<D>,
+        valid: bool,
+    ) -> Self::Signature {
+        let sig = scheme.finalizer().sign(&cand.id()).expect("byzantine signer signs");
+        if valid {
+            sig
+        } else {
+            let mut bytes = sig.encode().to_vec();
+            bytes[0] ^= 0xFF;
+            EdSig::decode(bytes::Bytes::from(bytes)).expect("corrupted ed25519 sig decodes")
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Msg<F: Finalizer> {
+    One(Statement<D, F::Signature>),
+    Many(Batch<D, F::Signature>),
+}
+
+struct Node<F: Finalizer> {
+    scheme: Scheme<PublicKey, F>,
+    state: FuzzState<F>,
+    journal: Vec<Record<D, F::Signature, F::Certificate>>,
     propose: Option<View>,
     verify: Option<(View, Id)>,
     certify: Vec<(Round, D)>,
@@ -54,37 +125,48 @@ struct Node {
     restarts: usize,
 }
 
-struct Harness {
+struct Harness<F: FuzzFinalizer> {
     seed: u64,
     rng: ChaCha8Rng,
     n: usize,
     h: usize,
     q: usize,
     genesis: Candidate<D>,
-    nodes: Vec<Node>,
-    pool: Vec<(Participant, usize, Msg)>,
+    all_schemes: Vec<Scheme<PublicKey, F>>,
+    verifier: Scheme<PublicKey, F>,
+    nodes: Vec<Node<F>>,
+    pool: Vec<(Participant, usize, Msg<F>)>,
     known: BTreeMap<Id, Candidate<D>>,
     by_view: BTreeMap<View, Vec<Candidate<D>>>,
     all_final: BTreeMap<View, Candidate<D>>,
+    /// Honest finalize signatures observed per candidate (lets Byzantine collectors assemble).
+    honest_finalize_sigs: BTreeMap<Id, BTreeMap<Participant, F::Signature>>,
+    /// Every verified finalization certificate assembled by any honest or Byzantine node.
+    held_certs: Vec<HeldCert<F>>,
     stats: BTreeMap<&'static str, u64>,
     byz_on: bool,
     chaos: bool,
     log: Vec<String>,
 }
 
-fn make_state(scheme: &Scheme<PublicKey>, floor: &Candidate<D>) -> FuzzState {
+fn make_state<F: Finalizer>(scheme: &Scheme<PublicKey, F>, genesis: &Candidate<D>) -> FuzzState<F> {
     let elector = RoundRobin::<Sha256>::default().build(scheme.participants());
-    State::new(Epoch::new(0), scheme.clone(), elector, floor.clone())
+    State::with_floor(
+        Epoch::new(0),
+        scheme.clone(),
+        elector,
+        Floor::Genesis(genesis.payload),
+    )
 }
 
-impl Harness {
+impl<F: FuzzFinalizer> Harness<F> {
     fn new(seed: u64, n: usize, byz: usize) -> Self {
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
-        let fx = fixture(&mut rng, n as u32);
+        let (all_schemes, verifier) = F::make_fixture(&mut rng, n as u32);
         let genesis = Candidate::genesis(Epoch::new(0), D::from([0u8; 32]));
         let h = n - byz;
         let mut nodes = Vec::with_capacity(h);
-        for scheme in fx.schemes.iter().take(h) {
+        for scheme in all_schemes.iter().take(h) {
             let state = make_state(scheme, &genesis);
             nodes.push(Node {
                 scheme: scheme.clone(),
@@ -114,11 +196,15 @@ impl Harness {
             h,
             q,
             genesis,
+            all_schemes,
+            verifier,
             nodes,
             pool: Vec::new(),
             known,
             by_view: BTreeMap::new(),
             all_final: BTreeMap::new(),
+            honest_finalize_sigs: BTreeMap::new(),
+            held_certs: Vec::new(),
             stats: BTreeMap::new(),
             byz_on: true,
             chaos: true,
@@ -250,7 +336,67 @@ impl Harness {
         }
     }
 
-    fn on_own_vote(&mut self, i: usize, vote: &Vote<D>) {
+    fn are_comparable(&self, a: &Candidate<D>, b: &Candidate<D>) -> bool {
+        if a.view() == b.view() {
+            return a == b;
+        }
+        let (lo, hi) = if a.view() < b.view() { (a, b) } else { (b, a) };
+        let mut cur = hi.clone();
+        while cur.view() > lo.view() {
+            if cur.parent_view == lo.view() {
+                return cur.parent_id == lo.id();
+            }
+            if cur.parent_view < lo.view() {
+                return false;
+            }
+            let Some(p) = self.known.get(&cur.parent_id) else {
+                return false;
+            };
+            cur = p.clone();
+        }
+        false
+    }
+
+    /// Checks that every held certificate is comparable with every honest finalized candidate.
+    fn check_cert_comparability(&self) {
+        for (cert_cand, _) in &self.held_certs {
+            for honest_cand in self.all_final.values() {
+                if !self.are_comparable(cert_cand, honest_cand) {
+                    self.fail(format!(
+                        "CERT SAFETY: certificate v{} ({}) conflicts with honest final v{} ({})",
+                        cert_cand.view(),
+                        cert_cand.id(),
+                        honest_cand.view(),
+                        honest_cand.id()
+                    ));
+                }
+            }
+        }
+    }
+
+    fn record_verified_cert(
+        &mut self,
+        cand: Candidate<D>,
+        cert: Certificate<F::Certificate>,
+    ) {
+        let fin = Finalization {
+            proposal: cand.proposal(),
+            certificate: cert,
+        };
+        if !fin.verify(&mut self.rng, &self.verifier, &Sequential) {
+            self.fail(format!(
+                "assembled certificate for v{} failed verification",
+                cand.view()
+            ));
+        }
+        if !self.held_certs.iter().any(|(c, _)| c.id() == cand.id()) {
+            self.held_certs.push((cand, fin));
+            self.stat("verified_certs");
+        }
+        self.check_cert_comparability();
+    }
+
+    fn on_own_vote(&mut self, i: usize, vote: &Vote<D, F::Signature>) {
         let v = vote.view();
         match vote {
             Vote::Notarize(c) => {
@@ -312,7 +458,7 @@ impl Harness {
                     self.fail(format!("node {i} duplicate Nullified record in v{v}"));
                 }
             }
-            Vote::Finalize(c) => {
+            Vote::Finalize(c, sig) => {
                 let id = c.id();
                 let nd = &self.nodes[i];
                 if nd.finalize.contains_key(&v) {
@@ -338,18 +484,40 @@ impl Harness {
                 }
                 self.nodes[i].finalize.insert(v, id);
                 self.stat("own_finalize");
+                // Track honest Finalize signatures so Byzantine collectors can also assemble.
+                if F::TRANSFER.finalizations() {
+                    let entry = self.honest_finalize_sigs.entry(id).or_default();
+                    entry.insert(Participant::from_usize(i), sig.clone());
+                    let byz_count = self.n - self.h;
+                    if entry.len() + byz_count >= self.q {
+                        let mut votes: Vec<(Participant, F::Signature)> = entry
+                            .iter()
+                            .map(|(&p, s)| (p, s.clone()))
+                            .collect();
+                        for (bz, scheme) in self.all_schemes.iter().enumerate().take(self.n).skip(self.h) {
+                            votes.push((
+                                Participant::from_usize(bz),
+                                F::byz_finalize_sig(scheme, c, true),
+                            ));
+                        }
+                        if let Some(inner) = self.verifier.finalizer().assemble(votes.into_iter()) {
+                            let cert = Certificate::finalization(c.parent_id, inner);
+                            self.record_verified_cert(c.clone(), cert);
+                        }
+                    }
+                }
             }
         }
     }
 
-    fn on_finalized(&mut self, i: usize, c: &Candidate<D>, signers: usize) {
+    fn on_finalized(&mut self, i: usize, c: &Candidate<D>, by_votes: bool) {
         let v = c.view();
         if let Some(prev) = self.nodes[i].finalized.insert(v, c.clone())
             && prev != *c
         {
             self.fail(format!("node {i} finalized two candidates in v{v}"));
         }
-        if signers >= self.q {
+        if by_votes {
             self.stat("final_by_votes");
         } else {
             self.stat("final_by_statements");
@@ -395,6 +563,7 @@ impl Harness {
                 }
             }
         }
+        self.check_cert_comparability();
     }
 
     fn restart(&mut self, i: usize) {
@@ -434,7 +603,7 @@ impl Harness {
         self.apply_inner(i, out, None);
     }
 
-    fn apply(&mut self, i: usize, outs: Vec<Out>) {
+    fn apply(&mut self, i: usize, outs: Vec<Out<F>>) {
         let cut = if self.chaos && !outs.is_empty() && self.rng.random_bool(0.02) {
             Some(self.rng.random_range(0..outs.len()))
         } else {
@@ -443,9 +612,9 @@ impl Harness {
         self.apply_inner(i, outs, cut);
     }
 
-    fn apply_inner(&mut self, i: usize, outs: Vec<Out>, cut: Option<usize>) {
+    fn apply_inner(&mut self, i: usize, outs: Vec<Out<F>>, cut: Option<usize>) {
         let me = Participant::from_usize(i);
-        let mut recorded: Vec<Vote<D>> = Vec::new();
+        let mut recorded: Vec<Vote<D, F::Signature>> = Vec::new();
         for (k, o) in outs.into_iter().enumerate() {
             if cut == Some(k) {
                 self.stat("crash_cuts");
@@ -479,14 +648,19 @@ impl Harness {
                         }
                         Record::Finalized { candidate, signers } => {
                             self.learn(candidate);
-                            let cnt = signers.signers().count();
-                            self.log.push(format!(
-                                "node {i} FINAL v{} signers={cnt}",
-                                candidate.view()
-                            ));
+                            let by_votes = signers.is_finalization()
+                                || signers.receipt_signers().is_some_and(|s| s.count() >= self.q);
                             let c = candidate.clone();
+                            let cert_opt = signers.is_finalization().then(|| signers.clone());
+                            self.log.push(format!(
+                                "node {i} FINAL v{} by_votes={by_votes}",
+                                c.view()
+                            ));
                             self.nodes[i].journal.push(rec);
-                            self.on_finalized(i, &c, cnt);
+                            if let Some(cert) = cert_opt {
+                                self.record_verified_cert(c.clone(), cert);
+                            }
+                            self.on_finalized(i, &c, by_votes);
                             continue;
                         }
                         _ => {}
@@ -509,7 +683,7 @@ impl Harness {
                         if let Statement::Notarize(c)
                         | Statement::Echo(c)
                         | Statement::Notarized(c)
-                        | Statement::Finalize(c)
+                        | Statement::Finalize(c, _)
                         | Statement::Finalized(c) = s
                         {
                             let c = c.clone();
@@ -519,6 +693,19 @@ impl Harness {
                     for to in 0..self.h {
                         if to != i {
                             self.pool.push((me, to, Msg::Many(b.clone())));
+                        }
+                    }
+                }
+                Output::Report(Activity::Finalization(fin)) => {
+                    if F::TRANSFER.finalizations() {
+                        if !fin.certificate.is_finalization() {
+                            self.fail(format!("node {i} reported Receipt in signed variant"));
+                        }
+                        if !fin.verify(&mut self.rng, &self.verifier, &Sequential) {
+                            self.fail(format!(
+                                "node {i} reported unverifiable finalization for v{}",
+                                fin.view()
+                            ));
                         }
                     }
                 }
@@ -755,7 +942,11 @@ impl Harness {
                             0 => Statement::Notarize(c.clone()),
                             1 => Statement::Echo(c.clone()),
                             2 | 4 => Statement::Notarized(c.clone()),
-                            _ => Statement::Finalize(c.clone()),
+                            _ => {
+                                let valid = !F::TRANSFER.finalizations() || self.rng.random_bool(0.5);
+                                let sig = F::byz_finalize_sig(&self.all_schemes[bz], &c, valid);
+                                Statement::Finalize(c.clone(), sig)
+                            }
                         };
                         self.pool.push((from, to, Msg::One(s)));
                     }
@@ -946,7 +1137,7 @@ impl Harness {
     }
 }
 
-fn run_fuzz(
+fn run_fuzz<F: FuzzFinalizer>(
     n: usize,
     byz: usize,
     seeds: std::ops::Range<u64>,
@@ -954,13 +1145,14 @@ fn run_fuzz(
 ) -> BTreeMap<&'static str, u64> {
     let mut total: BTreeMap<&'static str, u64> = BTreeMap::new();
     for seed in seeds {
-        let mut h = Harness::new(seed, n, byz);
+        let mut h = Harness::<F>::new(seed, n, byz);
         h.adversarial(steps);
         h.check_map_bounds();
         assert!(
             h.fair(2),
             "liveness failure in fuzz seed={seed} n={n} byz={byz}"
         );
+        h.check_cert_comparability();
         for (k, v) in &h.stats {
             *total.entry(k).or_default() += v;
         }
@@ -970,7 +1162,7 @@ fn run_fuzz(
 
 #[test]
 fn fuzz_n4_coordinated_byz_restarts_and_crash_cuts() {
-    let stats = run_fuzz(4, 1, 0..1000, 500);
+    let stats = run_fuzz::<Unsigned>(4, 1, 0..1000, 500);
     assert!(*stats.get("d12_finalize_without_own_notarize").unwrap_or(&0) > 0);
     assert!(*stats.get("crash_cuts").unwrap_or(&0) > 0);
     assert!(*stats.get("restarts").unwrap_or(&0) > 0);
@@ -982,15 +1174,15 @@ fn fuzz_n4_coordinated_byz_restarts_and_crash_cuts() {
 
 #[test]
 fn fuzz_n5_n6_coordinated_byz_restarts_and_crash_cuts() {
-    let s5 = run_fuzz(5, 1, 0..250, 700);
-    let s6 = run_fuzz(6, 1, 0..250, 700);
+    let s5 = run_fuzz::<Unsigned>(5, 1, 0..250, 700);
+    let s6 = run_fuzz::<Unsigned>(6, 1, 0..250, 700);
     assert!(*s5.get("crash_cuts").unwrap_or(&0) > 0);
     assert!(*s6.get("crash_cuts").unwrap_or(&0) > 0);
 }
 
 #[test]
 fn fuzz_n7_coordinated_byz_restarts_and_crash_cuts() {
-    let stats = run_fuzz(7, 2, 0..350, 800);
+    let stats = run_fuzz::<Unsigned>(7, 2, 0..350, 800);
     assert!(*stats.get("d12_finalize_without_own_notarize").unwrap_or(&0) > 0);
     assert!(*stats.get("crash_cuts").unwrap_or(&0) > 0);
     assert!(*stats.get("byz_forks").unwrap_or(&0) > 0);
@@ -998,7 +1190,34 @@ fn fuzz_n7_coordinated_byz_restarts_and_crash_cuts() {
 
 #[test]
 fn fuzz_n4_long_runs() {
-    let stats = run_fuzz(4, 1, 5000..5200, 2500);
+    let stats = run_fuzz::<Unsigned>(4, 1, 5000..5200, 2500);
     assert!(*stats.get("final_by_statements").unwrap_or(&0) > 0);
     assert!(*stats.get("final_by_votes").unwrap_or(&0) > 0);
+}
+
+#[test]
+fn fuzz_signed_n4_n5_n6_n7_coordinated_byz_restarts_and_certs() {
+    let s4 = run_fuzz::<SignedEd>(4, 1, 0..60, 450);
+    assert!(*s4.get("verified_certs").unwrap_or(&0) > 0);
+    assert!(*s4.get("crash_cuts").unwrap_or(&0) > 0);
+    assert!(*s4.get("restarts").unwrap_or(&0) > 0);
+    assert!(*s4.get("byz_forks").unwrap_or(&0) > 0);
+    assert!(*s4.get("blocks_of_byzantine").unwrap_or(&0) > 0);
+
+    let s5 = run_fuzz::<SignedEd>(5, 1, 0..25, 450);
+    assert!(*s5.get("verified_certs").unwrap_or(&0) > 0);
+
+    let s6 = run_fuzz::<SignedEd>(6, 1, 0..25, 450);
+    assert!(*s6.get("verified_certs").unwrap_or(&0) > 0);
+
+    let s7 = run_fuzz::<SignedEd>(7, 2, 0..25, 500);
+    assert!(*s7.get("verified_certs").unwrap_or(&0) > 0);
+}
+
+#[test]
+fn fuzz_signed_n4_long_runs() {
+    let stats = run_fuzz::<SignedEd>(4, 1, 5000..5030, 1600);
+    assert!(*stats.get("final_by_votes").unwrap_or(&0) > 0);
+    assert!(*stats.get("final_by_statements").unwrap_or(&0) > 0);
+    assert!(*stats.get("verified_certs").unwrap_or(&0) > 0);
 }
