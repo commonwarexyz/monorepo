@@ -807,7 +807,6 @@ where
     let ancestors = grafted_batch.retain_ancestors();
     let grafted_tree = Arc::clone(grafted_tree);
     strategy
-        .clone()
         .spawn(graft_inputs.len(), move |strategy| {
             let new_leaves = grafting::grafted_leaf_digests::<H, _, N>(&strategy, graft_inputs);
             for (chunk_idx, digest) in new_leaves {

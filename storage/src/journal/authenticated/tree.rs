@@ -1219,19 +1219,25 @@ mod tests {
             self.reads[(position - self.origin) as usize].fetch_add(1, Ordering::Relaxed);
             Ok(self.item(position))
         }
-        async fn read_many(&self, positions: &[u64]) -> Result<Vec<u64>, JournalError> {
+        async fn read_many(
+            &self,
+            positions: &[impl core::borrow::Borrow<u64> + Sync],
+        ) -> Result<Vec<u64>, JournalError> {
             // Yield like real I/O, so concurrent requests overlap.
             reschedule().await;
             let mut result = Vec::new();
-            for &position in positions {
-                result.push(self.read(position).await?);
+            for position in positions {
+                result.push(self.read(*position.borrow()).await?);
             }
             Ok(result)
         }
         fn try_read_sync(&self, _: u64) -> Option<u64> {
             None
         }
-        fn try_read_many_sync(&self, positions: &[u64]) -> Vec<Option<u64>> {
+        fn try_read_many_sync(
+            &self,
+            positions: &[impl core::borrow::Borrow<u64> + Sync],
+        ) -> Vec<Option<u64>> {
             vec![None; positions.len()]
         }
         async fn replay(
