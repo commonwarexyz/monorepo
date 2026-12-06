@@ -235,10 +235,71 @@ impl<'a> Owned<'a> {
     ///
     /// `block` must be a block of this slab that is in use and that nobody will use again.
     pub(crate) unsafe fn push(self, block: *mut Block) {
-        let mut returns = Returns::new(self);
-        // SAFETY: forwarded.
-        unsafe { returns.add(block) };
-        returns.finish();
+        let slab = self.0;
+        let index = self
+            .class()
+            .index_of(block.addr() - slab.start.get().addr());
+        let word = index / 64;
+        let mask = 1_u64 << (index % 64);
+        let bits = &slab.bits[word];
+        debug_assert_eq!(bits.get() & mask, 0, "a block came back twice");
+        bits.set(bits.get() | mask);
+        slab.free_len.set(slab.free_len.get() + 1);
+        slab.cursor.set(slab.cursor.get().min(word as u16));
+    }
+
+    /// Takes back `first` and any following blocks in `rest` that belong to this slab, and
+    /// returns how many blocks from `rest` were taken.
+    ///
+    /// # Safety
+    ///
+    /// `first` and the leading blocks of this slab in `rest` must be distinct in-use blocks of
+    /// `class` that nobody will use again.
+    #[inline(always)]
+    pub(crate) unsafe fn push_run(
+        self,
+        class: Class,
+        span: usize,
+        first: *mut Block,
+        rest: &[*mut Block],
+    ) -> usize {
+        let slab = self.0;
+        let start = slab.start.get().addr();
+        let recip = class.reciprocal();
+        let first_idx = (((first.addr() - start) as u64 * recip) >> 32) as usize;
+        let mut word = first_idx / 64;
+        let mut mask = 1_u64 << (first_idx % 64);
+        let mut lowest = usize::from(slab.cursor.get()).min(word);
+        let mut extra = 0_usize;
+        while extra < rest.len() {
+            // SAFETY: extra < rest.len().
+            let block = unsafe { *rest.get_unchecked(extra) };
+            let offset = block.addr().wrapping_sub(start);
+            if offset >= span {
+                break;
+            }
+            let index = ((offset as u64 * recip) >> 32) as usize;
+            let w = index / 64;
+            if w != word {
+                // SAFETY: word is in bounds for a block inside the slab.
+                let bits = unsafe { slab.bits.get_unchecked(word) };
+                debug_assert_eq!(bits.get() & mask, 0, "a block came back twice");
+                bits.set(bits.get() | mask);
+                lowest = lowest.min(w);
+                word = w;
+                mask = 0;
+            }
+            debug_assert_eq!(mask & 1 << (index % 64), 0, "a block came back twice");
+            mask |= 1_u64 << (index % 64);
+            extra += 1;
+        }
+        // SAFETY: word is in bounds for a block inside the slab.
+        let bits = unsafe { slab.bits.get_unchecked(word) };
+        debug_assert_eq!(bits.get() & mask, 0, "a block came back twice");
+        bits.set(bits.get() | mask);
+        slab.free_len.set(slab.free_len.get() + (extra + 1) as u32);
+        slab.cursor.set(lowest as u16);
+        extra
     }
 
     /// Hands up to `max` free blocks to `out`, lowest address first, and returns how many it handed
@@ -336,81 +397,6 @@ impl<'a> Owned<'a> {
     }
 }
 
-/// Blocks being given back to one slab, with the bitmap word and the counter kept in registers
-/// until [`finish`](Self::finish), so that a run of returns does not wait on its own stores.
-pub(crate) struct Returns<'a> {
-    slab: Owned<'a>,
-    start: usize,
-    class: Class,
-    word: usize,
-    mask: u64,
-    count: u32,
-    lowest: usize,
-}
-
-impl<'a> Returns<'a> {
-    /// Starts giving blocks back to `slab`.
-    #[inline(always)]
-    pub(crate) fn new(slab: Owned<'a>) -> Self {
-        let lowest = usize::from(slab.0.cursor.get());
-        Self {
-            slab,
-            start: slab.start().addr(),
-            class: slab.class(),
-            word: 0,
-            mask: 0,
-            count: 0,
-            lowest,
-        }
-    }
-
-    /// The slab the blocks go to.
-    pub(crate) const fn slab(&self) -> Owned<'a> {
-        self.slab
-    }
-
-    /// Gives a block back.
-    ///
-    /// # Safety
-    ///
-    /// `block` must be a block of the slab that is in use and that nobody will use again, and no
-    /// block may be given back twice.
-    #[inline(always)]
-    pub(crate) unsafe fn add(&mut self, block: *mut Block) {
-        let index = self.class.index_of(block.addr() - self.start);
-        let word = index / 64;
-        if word != self.word {
-            self.store();
-            self.word = word;
-        }
-        debug_assert_eq!(self.mask & 1 << (index % 64), 0, "a block came back twice");
-        self.mask |= 1 << (index % 64);
-        self.count += 1;
-    }
-
-    /// Writes the pending bits of the current word.
-    #[inline(always)]
-    fn store(&mut self) {
-        if self.mask != 0 {
-            let bits = &self.slab.0.bits[self.word];
-            debug_assert_eq!(bits.get() & self.mask, 0, "a block came back twice");
-            bits.set(bits.get() | self.mask);
-            self.lowest = self.lowest.min(self.word);
-            self.mask = 0;
-        }
-    }
-
-    /// Writes everything back to the descriptor and returns the slab.
-    #[inline(always)]
-    pub(crate) fn finish(mut self) -> Owned<'a> {
-        self.store();
-        let slab = self.slab.0;
-        slab.free_len.set(slab.free_len.get() + self.count);
-        slab.cursor.set(self.lowest as u16);
-        self.slab
-    }
-}
-
 #[cfg(all(test, not(feature = "loom")))]
 #[commonware_macros::test_group("miri")]
 mod tests {
@@ -479,6 +465,50 @@ mod tests {
             assert_eq!(fixture.owned().used(), capacity as u32);
             assert!(fixture.take(1).is_empty());
             assert_eq!(fixture.owned().check(), 0);
+        }
+    }
+
+    #[test]
+    fn a_run_goes_back_as_its_blocks_would_one_at_a_time() {
+        for size in [16, 48, 256, 1024, 3000, 60_000] {
+            let class = Class::for_size(size);
+            let span = class.slab_chunks() << crate::bcmalloc::chunks::CHUNK_SHIFT;
+            let (run, single) = (Fixture::new(size), Fixture::new(size));
+            let (ours, theirs) = (run.take(usize::MAX), single.take(usize::MAX));
+            // Every third block from the last one down, so that the run crosses the words of
+            // the bitmap backwards.
+            let picks: Vec<usize> = (0..ours.len()).rev().step_by(3).collect();
+            for outsider in [ours[0].wrapping_add(span), ours[0].wrapping_sub(size)] {
+                // A block of another slab ends the run, whatever comes after it.
+                let mut rest: Vec<*mut Block> =
+                    picks[1..].iter().map(|&i| ours[i].cast()).collect();
+                rest.extend([outsider.cast(), ours[picks[0]].cast()]);
+                // SAFETY: the blocks are in use and given back once.
+                let extra = unsafe {
+                    run.owned()
+                        .push_run(class, span, ours[picks[0]].cast(), &rest)
+                };
+                assert_eq!(extra, picks.len() - 1, "{size}");
+                for &i in &picks {
+                    // SAFETY: as above.
+                    unsafe { single.owned().push(theirs[i].cast()) };
+                }
+                assert_eq!(run.owned().check(), picks.len());
+                assert_eq!(run.slab.cursor.get(), single.slab.cursor.get(), "{size}");
+                // Both slabs hand the same blocks out again.
+                let (back, expected) = (run.take(usize::MAX), single.take(usize::MAX));
+                let offsets = |blocks: &[*mut u8], start: *mut u8| -> Vec<usize> {
+                    blocks
+                        .iter()
+                        .map(|block| block.addr() - start.addr())
+                        .collect()
+                };
+                assert_eq!(
+                    offsets(&back, ours[0]),
+                    offsets(&expected, theirs[0]),
+                    "{size}"
+                );
+            }
         }
     }
 
