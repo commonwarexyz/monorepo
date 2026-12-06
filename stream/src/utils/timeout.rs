@@ -63,14 +63,14 @@ impl<U> Timeout<U> {
 impl<U: Upgrader> Upgrader for Timeout<U> {
     const MAX_SIZE: u32 = U::MAX_SIZE;
 
-    type PublicKey = U::PublicKey;
+    type Name = U::Name;
     type Suite = U::Suite;
     type Error = TimeoutError<U::Error>;
     type Sender<I: Stream, O: Sink> = U::Sender<I, O>;
     type Receiver<I: Stream, O: Sink> = U::Receiver<I, O>;
 
-    fn public_key(&self) -> Self::PublicKey {
-        self.upgrader.public_key()
+    fn name(&self) -> Self::Name {
+        self.upgrader.name()
     }
 
     fn dial<C, I, O>(
@@ -78,7 +78,7 @@ impl<U: Upgrader> Upgrader for Timeout<U> {
         context: C,
         namespace: &[u8],
         max_message_size: u32,
-        peer: Self::PublicKey,
+        peer: Self::Name,
         suite: Self::Suite,
         stream: I,
         sink: O,
@@ -118,7 +118,7 @@ impl<U: Upgrader> Upgrader for Timeout<U> {
     ) -> impl Future<
         Output = Result<
             (
-                Self::PublicKey,
+                Self::Name,
                 Self::Suite,
                 Self::Sender<I, O>,
                 Self::Receiver<I, O>,
@@ -130,7 +130,7 @@ impl<U: Upgrader> Upgrader for Timeout<U> {
         C: Clock + CryptoRng,
         I: Stream,
         O: Sink,
-        B: FnOnce(Self::PublicKey) -> F + Send,
+        B: FnOnce(Self::Name) -> F + Send,
         F: Future<Output = Option<NonEmptyVec<Self::Suite>>> + Send,
     {
         let timeout = context.sleep(self.timeout);

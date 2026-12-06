@@ -243,14 +243,14 @@ where
 {
     const MAX_SIZE: u32 = max_size::<C>();
 
-    type PublicKey = H::PublicKey;
+    type Name = H::Name;
     type Suite = Suite<H::Suite>;
     type Error = H::Error;
     type Sender<I: Stream, O: Sink> = Sender<C, O>;
     type Receiver<I: Stream, O: Sink> = Receiver<C, I>;
 
-    fn public_key(&self) -> Self::PublicKey {
-        self.handshake.public_key()
+    fn name(&self) -> Self::Name {
+        self.handshake.name()
     }
 
     async fn dial<E, I, O>(
@@ -258,7 +258,7 @@ where
         context: E,
         namespace: &[u8],
         max_message_size: u32,
-        peer: Self::PublicKey,
+        peer: Self::Name,
         suite: Self::Suite,
         mut stream: I,
         mut sink: O,
@@ -305,7 +305,7 @@ where
         mut sink: O,
     ) -> Result<
         (
-            Self::PublicKey,
+            Self::Name,
             Self::Suite,
             Self::Sender<I, O>,
             Self::Receiver<I, O>,
@@ -316,7 +316,7 @@ where
         E: Clock + CryptoRng,
         I: Stream,
         O: Sink,
-        B: FnOnce(Self::PublicKey) -> F + Send,
+        B: FnOnce(Self::Name) -> F + Send,
         F: Future<Output = Option<NonEmptyVec<Self::Suite>>> + Send,
     {
         assert!(
@@ -626,11 +626,11 @@ mod test {
     }
 
     impl Handshake for TestHandshake {
-        type PublicKey = ();
+        type Name = ();
         type Suite = ();
         type Error = std::io::Error;
 
-        fn public_key(&self) -> Self::PublicKey {}
+        fn name(&self) -> Self::Name {}
 
         async fn dial<E, I, O>(
             self,
@@ -657,12 +657,12 @@ mod test {
             bouncer: B,
             _stream: &mut I,
             _sink: &mut O,
-        ) -> Result<(Self::PublicKey, Self::Suite, T, Transcript), Self::Error>
+        ) -> Result<(Self::Name, Self::Suite, T, Transcript), Self::Error>
         where
             E: Clock + CryptoRng,
             I: Stream,
             O: Sink,
-            B: FnOnce(Self::PublicKey) -> F + Send,
+            B: FnOnce(Self::Name) -> F + Send,
             F: Future<Output = Option<NonEmptyVec<(Self::Suite, T)>>> + Send,
             T: Send,
         {

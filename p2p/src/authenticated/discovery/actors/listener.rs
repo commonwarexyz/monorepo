@@ -1,7 +1,7 @@
 //! Listener
 
 use crate::authenticated::{
-    Mailbox, Named,
+    Mailbox, Suite,
     discovery::actors::{spawner, tracker},
     stream::Config as StreamConfig,
 };
@@ -51,8 +51,8 @@ pub struct Actor<E: Spawner + Clock + Network + CryptoRng + Metrics, U: Upgrader
 
 impl<E: Spawner + Clock + Network + CryptoRng + Metrics, U: Upgrader> Actor<E, U>
 where
-    U::PublicKey: PublicKey,
-    U::Suite: Named<U::PublicKey>,
+    U::Name: PublicKey,
+    U::Suite: Suite,
 {
     pub fn new(context: E, cfg: Config<U>) -> Self {
         // Create metrics
@@ -96,12 +96,12 @@ where
         stream: Arc<StreamConfig<U>>,
         sink: SinkOf<E>,
         raw_stream: StreamOf<E>,
-        tracker: tracker::Mailbox<U::PublicKey, U::Suite>,
+        tracker: tracker::Mailbox<U::Name, U::Suite>,
         mut supervisor: Mailbox<
             spawner::Message<
                 U::Sender<StreamOf<E>, SinkOf<E>>,
                 U::Receiver<StreamOf<E>, SinkOf<E>>,
-                U::PublicKey,
+                U::Name,
             >,
         >,
     ) {
@@ -139,12 +139,12 @@ where
     #[allow(clippy::type_complexity)]
     pub fn start(
         mut self,
-        tracker: tracker::Mailbox<U::PublicKey, U::Suite>,
+        tracker: tracker::Mailbox<U::Name, U::Suite>,
         supervisor: Mailbox<
             spawner::Message<
                 U::Sender<StreamOf<E>, SinkOf<E>>,
                 U::Receiver<StreamOf<E>, SinkOf<E>>,
-                U::PublicKey,
+                U::Name,
             >,
         >,
     ) -> Handle<()> {
@@ -154,12 +154,12 @@ where
     #[allow(clippy::type_complexity)]
     async fn run(
         self,
-        tracker: tracker::Mailbox<U::PublicKey, U::Suite>,
+        tracker: tracker::Mailbox<U::Name, U::Suite>,
         supervisor: Mailbox<
             spawner::Message<
                 U::Sender<StreamOf<E>, SinkOf<E>>,
                 U::Receiver<StreamOf<E>, SinkOf<E>>,
-                U::PublicKey,
+                U::Name,
             >,
         >,
     ) {
