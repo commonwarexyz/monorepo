@@ -1,51 +1,58 @@
-//! End-to-end ordering tests on Simplex + marshal `Inline` + simulated p2p.
+//! End-to-end ordering tests on Simplex + erasure-coded marshal + simulated p2p.
 
 use crate::{
     CONSENSUS_NAMESPACE,
-    application::{Application, BuiltColumns, Config as AppConfig, NotarizationCache, TagChecker},
+    application::{
+        Application, BuiltColumns, Config as AppConfig, LeaderReports, NotarizationCache,
+        TagChecker,
+    },
     checker::{CheckEntry, Checker, Config as CheckerConfig, Mailbox as CheckerMailbox, Stopped},
     column::{ColumnSender, Columns, NetworkSender, ReceiverActor as ColumnReceiver},
-    gate::Gated,
+    gate::{Gated, MacVoteGate, VoteGateConfig},
     pool::{InsertResult, SharedPool},
     report::{self, Report},
     scheme::{Fixture, Reports, fixture},
     tag::{Binding, Tag, Tags},
     types::{
-        Account, Block, BlockCfg, Column, ConsensusScheme, Submission, Transaction, ValidatorKey,
+        Account, Block, BlockCfg, BlockCommitment, CodedBlock, Column, ConsensusScheme,
+        MarshalVariant, StoredCodedBlock, Submission, Transaction, ValidatorKey,
     },
 };
-use commonware_actor::Feedback;
-use commonware_broadcast::buffered;
+use commonware_actor::{Feedback, Unreliable};
 use commonware_consensus::{
-    Heightable as _, Reporter,
+    Automaton, CertifiableAutomaton, Handoff, Heightable as _, Relay, Reporter,
     marshal::{
         self, Update,
+        coding::{Marshaled, MarshaledConfig, shards, types::coding_config_for_participants},
         core::{Actor as MarshalActor, Mailbox as MarshalMailbox},
         resolver::p2p as marshal_resolver,
-        standard::{Inline, Standard},
     },
     simplex::{
-        self, Engine, SkipBudget,
+        self, Engine, Plan, SkipBudget,
         config::{self, ForwardPolicy, SkipPolicy},
         elector::RoundRobin,
+        types::{Activity, Context as SimplexContext},
     },
-    types::{Epoch, FixedEpocher, Height, Round, ViewDelta},
+    types::{Attributable as _, Epoch, FixedEpocher, Height, Round, ViewDelta},
 };
 use commonware_cryptography::{
-    Digested, Digestible as _, Sha256, certificate::ConstantProvider,
+    Committable as _, Digested, Digestible as _, Sha256, certificate::ConstantProvider,
     sha256::Digest as Sha256Digest,
 };
 use commonware_p2p::{
+    CheckedSender, LimitedSender, Message as P2pMessage, Receiver as P2pReceiver, Recipients,
     Sender as P2pSender,
     simulated::{Config as NetConfig, Link, Network, Oracle},
 };
 use commonware_parallel::Sequential;
 use commonware_runtime::{
-    Clock as _, Handle, Quota, Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
+    Clock as _, Handle, IoBufs, Quota, Runner as _, Spawner as _, Supervisor as _,
+    buffer::paged::CacheRef, deterministic,
 };
 use commonware_storage::{archive::prunable, translator::TwoCap};
 use commonware_utils::{
     Acknowledgement as _, NZDuration, NZU16, NZU32, NZU64, NZUsize, Participant,
+    channel::{fallible::OneshotExt as _, mpsc, oneshot},
     ordered::{BiMap, Set},
     probability,
     sync::Mutex,
@@ -54,9 +61,9 @@ use commonware_utils::{
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     future::Future,
-    num::NonZeroU64,
+    num::{NonZeroU64, NonZeroUsize},
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 const N: u32 = 6;
@@ -186,13 +193,337 @@ impl Reporter for TestLedger {
         Feedback::Ok
     }
 }
+#[derive(Default)]
+struct NodeEvents {
+    inner_verified: Vec<(Round, BlockCommitment, SystemTime)>,
+    notarizes: Vec<(Round, BlockCommitment, SystemTime, bool)>,
+    finalizes: Vec<(Round, BlockCommitment)>,
+}
+
+#[derive(Clone, Default)]
+enum ShardFault {
+    #[default]
+    None,
+    DelayInboundExcept {
+        allow: ValidatorKey,
+        delay: Duration,
+    },
+    OnlySendTo(ValidatorKey),
+    CorruptOutbound,
+}
+
+#[derive(Clone)]
+struct FaultyShardSender<S> {
+    inner: S,
+    fault: ShardFault,
+}
+
+struct FaultyCheckedSender<'a, C> {
+    inner: Option<C>,
+    corrupt: bool,
+    _marker: std::marker::PhantomData<&'a ()>,
+}
+
+impl<'a, C> CheckedSender for FaultyCheckedSender<'a, C>
+where
+    C: CheckedSender<PublicKey = ValidatorKey>,
+{
+    type PublicKey = ValidatorKey;
+
+    fn recipients(&self) -> Vec<Self::PublicKey> {
+        self.inner
+            .as_ref()
+            .map_or_else(Vec::new, |c| c.recipients())
+    }
+
+    fn send(self, message: impl Into<IoBufs> + Send, priority: bool) -> Unreliable<Feedback> {
+        let Some(inner) = self.inner else {
+            return Unreliable::Outcome(Feedback::Ok);
+        };
+        if !self.corrupt {
+            return inner.send(message, priority);
+        }
+        let mut bytes = message.into().coalesce().as_ref().to_vec();
+        if let Some(last) = bytes.last_mut() {
+            *last ^= 0xff;
+        }
+        inner.send(bytes, priority)
+    }
+}
+
+impl<S> LimitedSender for FaultyShardSender<S>
+where
+    S: LimitedSender<PublicKey = ValidatorKey>,
+{
+    type PublicKey = ValidatorKey;
+    type Checked<'a>
+        = FaultyCheckedSender<'a, S::Checked<'a>>
+    where
+        Self: 'a;
+
+    fn check(
+        &mut self,
+        recipients: Recipients<Self::PublicKey>,
+    ) -> Result<Self::Checked<'_>, SystemTime> {
+        let (filtered, corrupt) = match &self.fault {
+            ShardFault::OnlySendTo(target) => {
+                let keep = match recipients {
+                    Recipients::All => Some(Recipients::One(target.clone())),
+                    Recipients::One(p) if &p == target => Some(Recipients::One(p)),
+                    Recipients::Some(list) if list.contains(target) => {
+                        Some(Recipients::One(target.clone()))
+                    }
+                    _ => None,
+                };
+                (keep, false)
+            }
+            ShardFault::CorruptOutbound => (Some(recipients), true),
+            _ => (Some(recipients), false),
+        };
+        match filtered {
+            Some(r) => Ok(FaultyCheckedSender {
+                inner: Some(self.inner.check(r)?),
+                corrupt,
+                _marker: std::marker::PhantomData,
+            }),
+            None => Ok(FaultyCheckedSender {
+                inner: None,
+                corrupt: false,
+                _marker: std::marker::PhantomData,
+            }),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct DelayingShardReceiver {
+    rx: mpsc::UnboundedReceiver<P2pMessage<ValidatorKey>>,
+    capacity: NonZeroUsize,
+}
+
+impl P2pReceiver for DelayingShardReceiver {
+    type Error = commonware_p2p::simulated::Error;
+    type PublicKey = ValidatorKey;
+
+    async fn recv(&mut self) -> Result<P2pMessage<Self::PublicKey>, Self::Error> {
+        self.rx
+            .recv()
+            .await
+            .ok_or(commonware_p2p::simulated::Error::NetworkClosed)
+    }
+
+    fn capacity(&self) -> NonZeroUsize {
+        self.capacity
+    }
+}
+
+#[derive(Clone)]
+struct ObservedInner<I> {
+    inner: I,
+    context: Arc<deterministic::Context>,
+    events: Arc<Mutex<NodeEvents>>,
+}
+
+impl<I> Automaton for ObservedInner<I>
+where
+    I: Automaton<Digest = BlockCommitment, Context = SimplexContext<BlockCommitment, ValidatorKey>>,
+{
+    type Digest = BlockCommitment;
+    type Context = SimplexContext<BlockCommitment, ValidatorKey>;
+
+    fn propose(
+        &mut self,
+        context: Self::Context,
+    ) -> impl Future<Output = oneshot::Receiver<Self::Digest>> + Send {
+        self.inner.propose(context)
+    }
+
+    #[allow(clippy::async_yields_async)]
+    fn verify(
+        &mut self,
+        context: Self::Context,
+        payload: Self::Digest,
+    ) -> impl Future<Output = oneshot::Receiver<bool>> + Send {
+        let round = context.round;
+        let events = Arc::clone(&self.events);
+        let clock = self.context.clone();
+        let inner_fut = self.inner.verify(context, payload);
+        async move {
+            let inner_rx = inner_fut.await;
+            let (tx, rx) = oneshot::channel();
+            clock
+                .child("obs_inner_verify")
+                .spawn(move |clk| async move {
+                    if let Ok(ok) = inner_rx.await {
+                        if ok {
+                            events
+                                .lock()
+                                .inner_verified
+                                .push((round, payload, clk.current()));
+                        }
+                        tx.send_lossy(ok);
+                    }
+                });
+            rx
+        }
+    }
+}
+
+impl<I> CertifiableAutomaton for ObservedInner<I>
+where
+    I: CertifiableAutomaton<
+            Digest = BlockCommitment,
+            Context = SimplexContext<BlockCommitment, ValidatorKey>,
+        >,
+{
+    fn prepare(
+        &mut self,
+        context: Self::Context,
+    ) -> impl Future<Output = oneshot::Receiver<Handoff<Self::Digest>>> + Send {
+        self.inner.prepare(context)
+    }
+
+    fn certify(
+        &mut self,
+        round: Round,
+        payload: Self::Digest,
+    ) -> impl Future<Output = oneshot::Receiver<bool>> + Send {
+        self.inner.certify(round, payload)
+    }
+}
+
+impl<I> Relay for ObservedInner<I>
+where
+    I: Relay<Digest = BlockCommitment, PublicKey = ValidatorKey, Plan = Plan<ValidatorKey>>,
+{
+    type Digest = BlockCommitment;
+    type PublicKey = ValidatorKey;
+    type Plan = Plan<ValidatorKey>;
+
+    fn broadcast(&mut self, payload: Self::Digest, plan: Self::Plan) -> Feedback {
+        self.inner.broadcast(payload, plan)
+    }
+}
+
+impl<I> Reporter for ObservedInner<I>
+where
+    I: Reporter<Activity = Activity<ConsensusScheme, BlockCommitment>>,
+{
+    type Activity = Activity<ConsensusScheme, BlockCommitment>;
+
+    fn report(&mut self, activity: Self::Activity) -> Feedback {
+        self.inner.report(activity)
+    }
+}
+
+#[derive(Clone)]
+struct ObservedGated<G> {
+    inner: G,
+    my_index: Participant,
+    reports: Reports,
+    clock: Arc<deterministic::Context>,
+    events: Arc<Mutex<NodeEvents>>,
+}
+
+impl<G> Automaton for ObservedGated<G>
+where
+    G: Automaton<Digest = BlockCommitment, Context = SimplexContext<BlockCommitment, ValidatorKey>>,
+{
+    type Digest = BlockCommitment;
+    type Context = SimplexContext<BlockCommitment, ValidatorKey>;
+
+    fn propose(
+        &mut self,
+        context: Self::Context,
+    ) -> impl Future<Output = oneshot::Receiver<Self::Digest>> + Send {
+        self.inner.propose(context)
+    }
+
+    #[allow(clippy::async_yields_async)]
+    fn verify(
+        &mut self,
+        context: Self::Context,
+        payload: Self::Digest,
+    ) -> impl Future<Output = oneshot::Receiver<bool>> + Send {
+        self.inner.verify(context, payload)
+    }
+}
+
+impl<G> CertifiableAutomaton for ObservedGated<G>
+where
+    G: CertifiableAutomaton<
+            Digest = BlockCommitment,
+            Context = SimplexContext<BlockCommitment, ValidatorKey>,
+        >,
+{
+    fn prepare(
+        &mut self,
+        context: Self::Context,
+    ) -> impl Future<Output = oneshot::Receiver<Handoff<Self::Digest>>> + Send {
+        self.inner.prepare(context)
+    }
+
+    fn certify(
+        &mut self,
+        round: Round,
+        payload: Self::Digest,
+    ) -> impl Future<Output = oneshot::Receiver<bool>> + Send {
+        self.inner.certify(round, payload)
+    }
+}
+
+impl<G> Relay for ObservedGated<G>
+where
+    G: Relay<Digest = BlockCommitment, PublicKey = ValidatorKey, Plan = Plan<ValidatorKey>>,
+{
+    type Digest = BlockCommitment;
+    type PublicKey = ValidatorKey;
+    type Plan = Plan<ValidatorKey>;
+
+    fn broadcast(&mut self, payload: Self::Digest, plan: Self::Plan) -> Feedback {
+        self.inner.broadcast(payload, plan)
+    }
+}
+
+impl<G> Reporter for ObservedGated<G>
+where
+    G: Reporter<Activity = Activity<ConsensusScheme, BlockCommitment>>,
+{
+    type Activity = Activity<ConsensusScheme, BlockCommitment>;
+
+    fn report(&mut self, activity: Self::Activity) -> Feedback {
+        match &activity {
+            Activity::Notarize(vote) if vote.signer() == self.my_index => {
+                let round = vote.proposal.round;
+                let payload = vote.proposal.payload;
+                let had_report = self.reports.get(round, payload.as_ref()).is_some();
+                self.events.lock().notarizes.push((
+                    round,
+                    payload,
+                    self.clock.current(),
+                    had_report,
+                ));
+            }
+            Activity::Finalize(vote) if vote.signer() == self.my_index => {
+                self.events
+                    .lock()
+                    .finalizes
+                    .push((vote.proposal.round, vote.proposal.payload));
+            }
+            _ => {}
+        }
+        self.inner.report(activity)
+    }
+}
+
 struct NodeHandle {
     checker: CheckerMailbox,
-    marshal: MarshalMailbox<ConsensusScheme, Standard<Block>>,
+    marshal: MarshalMailbox<ConsensusScheme, MarshalVariant>,
     pool: SharedPool,
     ledger: TestLedger,
     columns: Columns,
     forwarded: Arc<Mutex<Vec<(ValidatorKey, Round, Sha256Digest)>>>,
+    events: Arc<Mutex<NodeEvents>>,
     handles: Vec<Handle<()>>,
 }
 
@@ -239,12 +570,45 @@ async fn start_validator(
     initial_withhold: HashSet<ValidatorKey>,
     drop_first_for: HashSet<ValidatorKey>,
 ) -> NodeHandle {
+    start_validator_with_fault(
+        context,
+        oracle,
+        fix,
+        idx,
+        prefix,
+        tag,
+        key_epoch_len,
+        fixed_report,
+        initial_withhold,
+        drop_first_for,
+        ShardFault::None,
+    )
+    .await
+}
+
+#[commonware_macros::boxed]
+#[allow(clippy::too_many_arguments)]
+async fn start_validator_with_fault(
+    context: &deterministic::Context,
+    oracle: &Oracle<ValidatorKey, deterministic::Context>,
+    fix: &Fixture,
+    idx: usize,
+    prefix: &str,
+    tag: &str,
+    key_epoch_len: NonZeroU64,
+    fixed_report: Option<bool>,
+    initial_withhold: HashSet<ValidatorKey>,
+    drop_first_for: HashSet<ValidatorKey>,
+    shard_fault: ShardFault,
+) -> NodeHandle {
     let me = fix.participants[idx].clone();
+    let my_index = Participant::new(idx as u32);
     let participants: Set<ValidatorKey> = fix.participants.clone().try_into().unwrap();
     let block_cfg = BlockCfg {
         participants: N as usize,
         max_transactions: MAX_TXS,
     };
+    let coding_config = coding_config_for_participants(N as u16);
     let page_cache = CacheRef::new(NZU16!(1024), NZUsize!(16));
     let vctx = context
         .child("validator")
@@ -277,7 +641,7 @@ async fn start_validator(
     let recovered = control.register(1, quota).await.unwrap();
     let resolver_net = control.register(2, quota).await.unwrap();
     let backfill = control.register(3, quota).await.unwrap();
-    let broadcast_net = control.register(4, quota).await.unwrap();
+    let (shard_tx, mut shard_rx) = control.register(4, quota).await.unwrap();
     let (col_tx, col_rx) = control.register(5, quota).await.unwrap();
 
     let (col_actor, columns) = ColumnReceiver::new(
@@ -312,20 +676,6 @@ async fn start_validator(
         },
         backfill,
     );
-    let (broadcast_engine, buffer) = buffered::Engine::new(
-        vctx.child("broadcast"),
-        buffered::Config {
-            public_key: me.clone(),
-            mailbox_size: NZUsize!(128),
-            deque_size: 16,
-            priority: false,
-            codec_config: block_cfg,
-            peer_provider: oracle.manager(),
-            blocker: control.clone(),
-            strategy: Sequential,
-        },
-    );
-    let broadcast_h = broadcast_engine.start(broadcast_net);
 
     // Fresh Reports per start so restarted validators never inherit pre-restart in-memory reports.
     let participant_map: BiMap<ValidatorKey, ValidatorKey> = fix
@@ -335,34 +685,84 @@ async fn start_validator(
         .collect::<Vec<_>>()
         .try_into()
         .unwrap();
+    let reports = Reports::default();
     let scheme = ConsensusScheme::signer(
         CONSENSUS_NAMESPACE,
         participant_map,
         fix.private_keys[idx].clone(),
-        Reports::default(),
+        reports.clone(),
     )
     .unwrap();
     let provider = ConstantProvider::new(scheme.clone());
+
+    let (shards_engine, buffer) = shards::Engine::new(
+        vctx.child("shards"),
+        shards::Config {
+            scheme_provider: provider.clone(),
+            blocker: control.clone(),
+            block_codec_config: block_cfg,
+            strategy: Sequential,
+            mailbox_size: NZUsize!(128),
+            peer_buffer_size: NZUsize!(16),
+            records: NZUsize!(16),
+            peer_provider: oracle.manager(),
+        },
+    );
+    let faulty_tx = FaultyShardSender {
+        inner: shard_tx,
+        fault: shard_fault.clone(),
+    };
+    let mut extra_handles = Vec::new();
+    let broadcast_h = match shard_fault {
+        ShardFault::DelayInboundExcept { allow, delay } => {
+            let cap = shard_rx.capacity();
+            let (fwd_tx, fwd_rx) = mpsc::unbounded_channel();
+            let fwd_h = vctx.child("delay_shards").spawn(move |dctx| async move {
+                while let Ok(msg) = shard_rx.recv().await {
+                    if msg.0 == allow {
+                        let _ = fwd_tx.send(msg);
+                    } else {
+                        let tx = fwd_tx.clone();
+                        dctx.child("delay_one").spawn(move |clk| async move {
+                            clk.sleep(delay).await;
+                            let _ = tx.send(msg);
+                        });
+                    }
+                }
+            });
+            extra_handles.push(fwd_h);
+            shards_engine.start((
+                faulty_tx,
+                DelayingShardReceiver {
+                    rx: fwd_rx,
+                    capacity: cap,
+                },
+            ))
+        }
+        _ => shards_engine.start((faulty_tx, shard_rx)),
+    };
+
     let finalizations = prunable::Archive::init(
         vctx.child("finalizations"),
         archive_cfg(&partition_prefix, "fin", page_cache.clone(), N as usize),
     )
     .await
     .unwrap();
-    let finalized_blocks = prunable::Archive::init(
+    let finalized_blocks = prunable::Archive::<_, _, _, StoredCodedBlock>::init(
         vctx.child("blocks"),
         archive_cfg(&partition_prefix, "blk", page_cache.clone(), block_cfg),
     )
     .await
     .unwrap();
     let consensus_epocher = FixedEpocher::new(NZU64!(u64::MAX));
-    let genesis = Digested::compute(Block::genesis(), &Sequential).await;
+    let genesis_digested = Digested::compute(Block::genesis(coding_config), &Sequential).await;
+    let genesis = Arc::new(CodedBlock::encode(genesis_digested, coding_config, &Sequential).await);
     let (marshal_actor, marshal, _) = MarshalActor::init(
         vctx.child("marshal"),
         finalizations,
         finalized_blocks,
         marshal::Config {
-            provider,
+            provider: provider.clone(),
             epocher: consensus_epocher.clone(),
             start: marshal::Start::Genesis(genesis.clone()),
             partition_prefix: format!("{partition_prefix}-marshal"),
@@ -382,31 +782,70 @@ async fn start_validator(
     .await;
     let pool = SharedPool::new(32, 128);
     let ledger = TestLedger::new(me.clone(), pool.clone());
-    let marshal_h = marshal_actor.start(ledger.clone(), buffer, resolver);
+    let marshal_h = marshal_actor.start(ledger.clone(), buffer.clone(), resolver);
 
     let notarizations = NotarizationCache::new();
     let built = BuiltColumns::new();
+    let leader_reports = LeaderReports::new();
+    let events = Arc::new(Mutex::new(NodeEvents::default()));
     let app = Application::new(AppConfig {
         me: me.clone(),
-        participants,
+        participants: participants.clone(),
         scheme: scheme.clone(),
         engine_epoch: ENGINE_EPOCH,
         key_epocher: FixedEpocher::new(key_epoch_len),
         max_transactions: MAX_TXS,
         tag_bits: TAG_BITS,
         pool: pool.clone(),
-        checker: tag_checker,
-        columns: columns.clone(),
+        checker: tag_checker.clone(),
         notarizations: notarizations.clone(),
         built: built.clone(),
+        leader_reports: leader_reports.clone(),
     });
-    let inline = Inline::new(
-        vctx.child("inline"),
-        app,
-        marshal.clone(),
-        consensus_epocher,
+    let marshaled = Marshaled::new(
+        vctx.child("marshaled"),
+        MarshaledConfig {
+            application: app,
+            marshal: marshal.clone(),
+            shards: buffer,
+            scheme_provider: provider,
+            strategy: Sequential,
+            epocher: consensus_epocher,
+        },
     );
-    let gated = Gated::new(inline, me, built, notarizations, col_sender);
+    let observed_inner = ObservedInner {
+        inner: marshaled,
+        context: Arc::new(vctx.child("obs_inner")),
+        events: Arc::clone(&events),
+    };
+    let vote_gate = MacVoteGate::new(
+        vctx.child("vote_gate"),
+        VoteGateConfig {
+            participants,
+            scheme: scheme.clone(),
+            engine_epoch: ENGINE_EPOCH,
+            max_transactions: MAX_TXS,
+            tag_bits: TAG_BITS,
+            marshal: marshal.clone(),
+            columns: columns.clone(),
+            checker: tag_checker,
+            leader_reports,
+        },
+    );
+    let gated = ObservedGated {
+        inner: Gated::new(
+            observed_inner,
+            me,
+            built,
+            notarizations,
+            col_sender,
+            vote_gate,
+        ),
+        my_index,
+        reports,
+        clock: Arc::new(vctx.child("obs_gate")),
+        events: Arc::clone(&events),
+    };
     let engine = Engine::new(
         vctx.child("simplex"),
         config::Config {
@@ -420,7 +859,7 @@ async fn start_validator(
             partition: format!("{partition_prefix}-simplex"),
             mailbox_size: NZUsize!(128),
             epoch: ENGINE_EPOCH,
-            floor: config::Floor::Genesis(genesis.digest()),
+            floor: config::Floor::Genesis(genesis.commitment()),
             leader_timeout: Duration::from_secs(2),
             certification_timeout: Duration::from_secs(3),
             timeout_retry: Duration::from_secs(10),
@@ -439,6 +878,8 @@ async fn start_validator(
         },
     );
     let engine_h = engine.start(pending, recovered, resolver_net);
+    let mut handles = vec![engine_h, marshal_h, broadcast_h, col_h, checker_h];
+    handles.extend(extra_handles);
     NodeHandle {
         checker: checker_mb,
         marshal,
@@ -446,7 +887,8 @@ async fn start_validator(
         ledger,
         columns,
         forwarded,
-        handles: vec![engine_h, marshal_h, broadcast_h, col_h, checker_h],
+        events,
+        handles,
     }
 }
 async fn setup_network(
@@ -459,8 +901,8 @@ async fn setup_network(
         max_transactions: MAX_TXS,
     };
     let max_size = commonware_p2p::max_message_size([
-        simplex::max_payload_size::<ConsensusScheme, Sha256Digest>(N),
-        marshal::max_payload_size::<Standard<Block>, ConsensusScheme>(N, &block_cfg),
+        simplex::max_payload_size::<ConsensusScheme, BlockCommitment>(N),
+        marshal::max_payload_size::<MarshalVariant, ConsensusScheme>(N, &block_cfg),
         Column::max_encode_size(TAG_BITS, MAX_TXS),
     ]);
     let (network, oracle) = Network::new_with_peers(
@@ -532,7 +974,7 @@ async fn assert_same_chain(nodes: &[&NodeHandle], up_to: u64) -> BTreeMap<Height
                 "block contents diverged at height {h}"
             );
         }
-        base.insert(hh, expected);
+        base.insert(hh, expected.inner_digested());
     }
     base
 }
@@ -638,7 +1080,7 @@ fn honest_run_forged_resubmission_and_partial_tags() {
                 let next = chain.get(&Height::new(h + 1)).unwrap().inner();
                 let r = next.notarization.as_ref().unwrap();
                 assert_eq!(
-                    r.proposal.payload,
+                    r.proposal.payload.block(),
                     chain.get(&Height::new(h)).unwrap().digest()
                 );
                 for v in &r.certificate.votes {
@@ -1271,5 +1713,264 @@ fn restart_one_validator_and_restart_all_validators() {
                 );
             }
         });
+    });
+}
+
+#[test]
+fn no_notarize_vote_signed_before_report_recorded() {
+    run_with_stack(|| {
+        let mut rng = test_rng();
+        let fix = fixture(&mut rng, CONSENSUS_NAMESPACE, N);
+        let alice = Account::from_bytes([7u8; 32]);
+        let bob = Account::from_bytes([8u8; 32]);
+
+        deterministic::Runner::timed(Duration::from_secs(120)).start(move |context| async move {
+            let (_nh, oracle) = setup_network(&context, &fix.participants, None).await;
+            let delay = Duration::from_millis(400);
+            let mut nodes = Vec::new();
+            for i in 0..N as usize {
+                // Delay gossip shards to v1 and v5 (2 of 6 > f = 1) while letting leader v0's
+                // assigned shard arrive immediately so Marshaled::verify resolves early and the
+                // 5-of-6 quorum must wait for v1 to reconstruct v0's block and record its report.
+                let fault = if i == 1 || i == 5 {
+                    ShardFault::DelayInboundExcept {
+                        allow: fix.participants[0].clone(),
+                        delay,
+                    }
+                } else {
+                    ShardFault::None
+                };
+                nodes.push(
+                    start_validator_with_fault(
+                        &context,
+                        &oracle,
+                        &fix,
+                        i,
+                        "vote_wait",
+                        "init",
+                        NZU64!(100),
+                        None,
+                        HashSet::new(),
+                        HashSet::new(),
+                        fault,
+                    )
+                    .await,
+                );
+            }
+
+            let tx = Transaction {
+                account: alice,
+                epoch: Epoch::zero(),
+                nonce: 0,
+                to: bob,
+                amount: 25,
+            };
+            let sub = make_submission(&nodes, tx, Participant::new(0), &[true; N as usize]).await;
+            assert_eq!(nodes[0].pool.insert(sub), InsertResult::Inserted);
+
+            let refs: Vec<&NodeHandle> = nodes.iter().collect();
+            wait_height(&context, &refs, 8).await;
+            let chain = assert_same_chain(&refs, 8).await;
+
+            // Every Notarize vote cast by every validator must find its report already recorded.
+            for (idx, node) in nodes.iter().enumerate() {
+                let ev = node.events.lock();
+                assert!(!ev.notarizes.is_empty(), "validator {idx} must cast notarize votes");
+                for &(round, _, _, had_report) in &ev.notarizes {
+                    assert!(
+                        had_report,
+                        "validator {idx} signed Notarize in {round:?} before report was recorded"
+                    );
+                }
+            }
+
+            // For v0-led blocks, v1's assigned shard verified immediately while reconstruction
+            // waited for delayed gossip shards. Confirm v1 delayed its Notarize vote past the
+            // shard delay rather than voting as soon as Marshaled::verify answered true.
+            let v1_ev = nodes[1].events.lock();
+            let mut checked_v0_views = 0usize;
+            for blk in chain.values() {
+                if blk.inner().context.leader != fix.participants[0] {
+                    continue;
+                }
+                let round = blk.inner().context.round;
+                let inner_t = v1_ev
+                    .inner_verified
+                    .iter()
+                    .find(|(r, _, _)| *r == round)
+                    .map(|(_, _, t)| *t);
+                let vote_t = v1_ev
+                    .notarizes
+                    .iter()
+                    .find(|(r, _, _, _)| *r == round)
+                    .map(|(_, _, t, _)| *t);
+                if let (Some(t_inner), Some(t_vote)) = (inner_t, vote_t) {
+                    let gap = t_vote
+                        .duration_since(t_inner)
+                        .expect("Notarize vote cannot precede inner shard verify");
+                    assert!(
+                        gap >= Duration::from_millis(350),
+                        "v1 voted only {gap:?} after assigned shard verify in {round:?}; expected >= 350ms wait for block reconstruction and report"
+                    );
+                    checked_v0_views += 1;
+                }
+            }
+            assert!(
+                checked_v0_views >= 1,
+                "expected at least one v0-led view observed on v1"
+            );
+        });
+    });
+}
+
+#[test]
+fn validator_without_column_certifies_and_chain_proceeds() {
+    run_with_stack(|| {
+        let mut rng = test_rng();
+        let fix = fixture(&mut rng, CONSENSUS_NAMESPACE, N);
+
+        deterministic::Runner::timed(Duration::from_secs(120)).start(move |context| async move {
+            let (_nh, oracle) = setup_network(&context, &fix.participants, None).await;
+            let mut nodes = Vec::new();
+            // Every other validator withholds columns from v5 on every view.
+            for i in 0..N as usize {
+                let mut withhold = HashSet::new();
+                if i != 5 {
+                    withhold.insert(fix.participants[5].clone());
+                }
+                nodes.push(
+                    start_validator(
+                        &context,
+                        &oracle,
+                        &fix,
+                        i,
+                        "no_col_cert",
+                        "init",
+                        NZU64!(100),
+                        None,
+                        withhold,
+                        HashSet::new(),
+                    )
+                    .await,
+                );
+            }
+
+            let refs: Vec<&NodeHandle> = nodes.iter().collect();
+            wait_height(&context, &refs, 7).await;
+            let chain = assert_same_chain(&refs, 7).await;
+
+            let v5_ev = nodes[5].events.lock();
+            let mut v5_certified_without_col = 0usize;
+            for blk in chain.values() {
+                let round = blk.inner().context.round;
+                if blk.inner().context.leader == fix.participants[5] {
+                    continue;
+                }
+                assert!(
+                    !v5_ev.notarizes.iter().any(|(r, _, _, _)| *r == round),
+                    "v5 must not Notarize in {round:?} without its column"
+                );
+                if v5_ev.finalizes.iter().any(|(r, _)| *r == round) {
+                    v5_certified_without_col += 1;
+                }
+            }
+            assert!(
+                v5_certified_without_col >= 4,
+                "v5 must certify and cast Finalize without its column (got {v5_certified_without_col})"
+            );
+        });
+    });
+}
+
+#[test]
+fn faulty_leader_partial_and_inconsistent_shards_nullified_and_chain_continues() {
+    run_with_stack(|| {
+        for (label, corrupt) in [("partial", false), ("corrupt", true)] {
+            let mut rng = test_rng();
+            let fix = fixture(&mut rng, CONSENSUS_NAMESPACE, N);
+
+            deterministic::Runner::timed(Duration::from_secs(120)).start(
+                move |context| async move {
+                    let (_nh, oracle) = setup_network(&context, &fix.participants, None).await;
+                    let mut nodes = Vec::new();
+                    for i in 0..N as usize {
+                        let fault = if i == 2 {
+                            if corrupt {
+                                ShardFault::CorruptOutbound
+                            } else {
+                                // Send only 1 shard (< k = 2) to v1: v1's assigned shard verifies,
+                                // but no honest peer can reconstruct the block.
+                                ShardFault::OnlySendTo(fix.participants[1].clone())
+                            }
+                        } else {
+                            ShardFault::None
+                        };
+                        nodes.push(
+                            start_validator_with_fault(
+                                &context,
+                                &oracle,
+                                &fix,
+                                i,
+                                label,
+                                "init",
+                                NZU64!(100),
+                                None,
+                                HashSet::new(),
+                                HashSet::new(),
+                                fault,
+                            )
+                            .await,
+                        );
+                    }
+
+                    let honest: Vec<&NodeHandle> = nodes
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, n)| (i != 2).then_some(n))
+                        .collect();
+                    wait_height(&context, &honest, 7).await;
+                    let chain = assert_same_chain(&honest, 7).await;
+
+                    // Faulty leader v2's views never finalize.
+                    let v2_blocks = chain
+                        .values()
+                        .filter(|b| b.inner().context.leader == fix.participants[2])
+                        .count();
+                    assert_eq!(
+                        v2_blocks, 0,
+                        "case {label}: faulty leader v2 must have 0 finalized blocks"
+                    );
+
+                    // No honest validator (including v1 in the partial case) casts a Notarize
+                    // vote in any view where RoundRobin elects v2 (view % 6 == 2).
+                    for (idx, node) in nodes.iter().enumerate() {
+                        if idx == 2 {
+                            continue;
+                        }
+                        let ev = node.events.lock();
+                        for &(round, _, _, _) in &ev.notarizes {
+                            assert_ne!(
+                                round.view().get() % u64::from(N),
+                                2,
+                                "case {label}: honest validator {idx} must not Notarize faulty v2 view {round:?}"
+                            );
+                        }
+                    }
+
+                    // In the partial case, confirm v1 actually received and verified its assigned
+                    // shard from v2 so the test exercises the vote-waits-for-reconstruction gate.
+                    if !corrupt {
+                        let v1_ev = nodes[1].events.lock();
+                        assert!(
+                            v1_ev
+                                .inner_verified
+                                .iter()
+                                .any(|(r, _, _)| r.view().get() % u64::from(N) == 2),
+                            "partial case must exercise v1 verifying its assigned shard from v2"
+                        );
+                    }
+                },
+            );
+        }
     });
 }

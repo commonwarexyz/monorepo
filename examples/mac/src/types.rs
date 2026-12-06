@@ -6,10 +6,12 @@ use commonware_codec::{
     Buf, Copying, DecodeExt as _, Encode, EncodeSize, Error, FixedSize, MaxEncodeSize, RangeCfg,
     Read, ReadExt as _, Write, varint::MAX_U32_VARINT_SIZE,
 };
+use commonware_coding::{Config as CodingConfig, ReedSolomon};
 use commonware_consensus::{
-    Block as ConsensusBlock, BoundedBlock, Heightable,
+    Block as ConsensusBlock, BoundedBlock, CertifiableBlock, Heightable,
+    marshal::coding::{Coding, types as coding_types},
     simplex::types::{Context as SimplexContext, Notarization},
-    types::{Epoch, Height, Round, View},
+    types::{Epoch, Height, Round, View, coding::Commitment},
 };
 use commonware_cryptography::{
     Digest as _, Digestible, Hasher as _, Sha256,
@@ -32,6 +34,22 @@ pub type ValidatorKey = MlDsaPublicKey<MlDsa65>;
 
 /// Report-carrying Simplex certificate scheme keyed by ML-DSA-65 identities.
 pub type ConsensusScheme = Scheme<ValidatorKey>;
+
+/// Erasure coding scheme used by marshal to disperse and reconstruct blocks.
+pub type CodingScheme = ReedSolomon<Sha256>;
+
+/// Consensus payload commitment binding a [`Block`]'s digest, coding root, context digest,
+/// and coding configuration.
+pub type BlockCommitment = Commitment<Block, CodingScheme, Sha256>;
+
+/// Erasure-coded marshal variant for [`Block`].
+pub type MarshalVariant = Coding<Block, CodingScheme, Sha256, ValidatorKey>;
+
+/// Erasure-coded block managed by marshal and the shard engine.
+pub type CodedBlock = coding_types::CodedBlock<Block, CodingScheme, Sha256>;
+
+/// Persisted archive representation of a finalized [`CodedBlock`].
+pub type StoredCodedBlock = coding_types::StoredCodedBlock<Block, CodingScheme, Sha256>;
 
 /// State target committed to by an executed block for the single QMDB store.
 pub type StateTarget = Target<mmr::Family, Sha256Digest>;
@@ -333,30 +351,35 @@ pub struct BlockCfg {
 /// and genesis), and the ordered transaction list `Tr`. Its digest commits to every field.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Block {
-    /// Simplex consensus context (round, leader, parent view and digest).
-    pub context: SimplexContext<Sha256Digest, ValidatorKey>,
+    /// Simplex consensus context (round, leader, parent view and commitment).
+    pub context: SimplexContext<BlockCommitment, ValidatorKey>,
     /// Chain height (0 for genesis).
     pub height: Height,
     /// Parent notarization carrying validator reports (`None` for genesis and height 1).
-    pub notarization: Option<Notarization<ConsensusScheme, Sha256Digest>>,
+    pub notarization: Option<Notarization<ConsensusScheme, BlockCommitment>>,
     /// Transactions ordered in this block (duplicates are legal).
     pub transactions: Vec<Transaction>,
 }
 
 impl Block {
-    /// Constructs the deterministic genesis block at height zero with no notarization and no
-    /// transactions.
+    /// Constructs the deterministic genesis block at height zero for `coding_config`.
     ///
-    /// Uses the all-zero ML-DSA-65 public key encoding as the genesis leader so every validator
-    /// derives the same genesis digest without coordination.
-    pub fn genesis() -> Self {
+    /// Uses the all-zero ML-DSA-65 public key encoding as the genesis leader and zero digests
+    /// in the parent commitment so every validator derives the same genesis block.
+    pub fn genesis(coding_config: CodingConfig) -> Self {
         let leader = ValidatorKey::decode(Copying(&[0u8; ValidatorKey::SIZE]))
             .expect("all-zero bytes decode as ML-DSA-65 public key");
+        let parent_commitment = BlockCommitment::from((
+            Sha256Digest::EMPTY,
+            Sha256Digest::EMPTY,
+            Sha256Digest::EMPTY,
+            coding_config,
+        ));
         Self {
             context: SimplexContext {
                 round: Round::new(Epoch::zero(), View::zero()),
                 leader,
-                parent: (View::zero(), Sha256Digest::EMPTY),
+                parent: (View::zero(), parent_commitment),
             },
             height: Height::zero(),
             notarization: None,
@@ -389,7 +412,7 @@ impl Read for Block {
     fn read_cfg(buf: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, Error> {
         let context = SimplexContext::read(buf)?;
         let height = Height::read(buf)?;
-        let notarization = Option::<Notarization<ConsensusScheme, Sha256Digest>>::read_cfg(
+        let notarization = Option::<Notarization<ConsensusScheme, BlockCommitment>>::read_cfg(
             buf,
             &cfg.participants,
         )?;
@@ -420,7 +443,15 @@ impl Digestible for Block {
 
 impl ConsensusBlock for Block {
     fn parent(&self) -> Sha256Digest {
-        self.context.parent.1
+        self.context.parent.1.block()
+    }
+}
+
+impl CertifiableBlock for Block {
+    type Context = SimplexContext<BlockCommitment, ValidatorKey>;
+
+    fn context(&self) -> Self::Context {
+        self.context.clone()
     }
 }
 
@@ -434,10 +465,10 @@ impl BoundedBlock for Block {
         let participants =
             u32::try_from(cfg.participants).expect("participant count exceeds u32::MAX");
         let max_txs = Report::clamp_entries(cfg.max_transactions);
-        SimplexContext::<Sha256Digest, ValidatorKey>::MAX_ENCODE_SIZE
+        SimplexContext::<BlockCommitment, ValidatorKey>::MAX_ENCODE_SIZE
             + Height::MAX_ENCODE_SIZE
             + bool::SIZE
-            + Notarization::<ConsensusScheme, Sha256Digest>::max_encode_size(participants)
+            + Notarization::<ConsensusScheme, BlockCommitment>::max_encode_size(participants)
             + MAX_U32_VARINT_SIZE
             + max_txs * Transaction::SIZE
     }
@@ -681,12 +712,17 @@ mod tests {
         }
     }
 
+    fn test_commitment(block: Sha256Digest, n: u32) -> BlockCommitment {
+        let cfg = coding_types::coding_config_for_participants(n as u16);
+        BlockCommitment::from((block, Sha256Digest::EMPTY, Sha256Digest::EMPTY, cfg))
+    }
+
     fn build_notarization(
         rng: &mut impl rand_core::CryptoRng,
         n: u32,
         report: &Report,
-        proposal: Proposal<Sha256Digest>,
-    ) -> (ValidatorKey, Notarization<ConsensusScheme, Sha256Digest>) {
+        proposal: Proposal<BlockCommitment>,
+    ) -> (ValidatorKey, Notarization<ConsensusScheme, BlockCommitment>) {
         let fix = fixture(rng, b"_COMMONWARE_MAC_TEST", n);
         let subject = Subject::Notarize {
             proposal: &proposal,
@@ -1177,7 +1213,7 @@ mod tests {
             let proposal = Proposal {
                 round: Round::new(Epoch::new(u64::MAX), View::new(u64::MAX)),
                 parent: View::new(u64::MAX - 1),
-                payload: Sha256Digest::from([0xaa; 32]),
+                payload: test_commitment(Sha256Digest::from([0xaa; 32]), n),
             };
             let (leader, notarization) = build_notarization(&mut rng, n, &max_report, proposal);
             let txs: Vec<Transaction> = (0..max_txs).map(|i| sample_tx(i as u8)).collect();
@@ -1185,7 +1221,10 @@ mod tests {
                 context: SimplexContext {
                     round: Round::new(Epoch::new(u64::MAX), View::new(u64::MAX)),
                     leader,
-                    parent: (View::new(u64::MAX - 1), Sha256Digest::from([0xbb; 32])),
+                    parent: (
+                        View::new(u64::MAX - 1),
+                        test_commitment(Sha256Digest::from([0xbb; 32]), n),
+                    ),
                 },
                 height: Height::new(u64::MAX),
                 notarization: Some(notarization),
@@ -1201,7 +1240,8 @@ mod tests {
             let decoded = Block::decode_cfg(encoded.clone(), &cfg).unwrap();
             assert_eq!(decoded, block);
             assert_eq!(decoded.encode(), encoded);
-            assert_eq!(decoded.parent(), block.context.parent.1);
+            assert_eq!(decoded.parent(), block.context.parent.1.block());
+            assert_eq!(decoded.context(), block.context);
             assert_eq!(decoded.height(), block.height);
 
             // One over max_transactions fails.
@@ -1228,17 +1268,18 @@ mod tests {
             participants: 6,
             max_transactions: 16,
         };
-        let expected_bound = SimplexContext::<Sha256Digest, ValidatorKey>::MAX_ENCODE_SIZE
+        let expected_bound = SimplexContext::<BlockCommitment, ValidatorKey>::MAX_ENCODE_SIZE
             + Height::MAX_ENCODE_SIZE
             + bool::SIZE
-            + Notarization::<ConsensusScheme, Sha256Digest>::max_encode_size(6)
+            + Notarization::<ConsensusScheme, BlockCommitment>::max_encode_size(6)
             + MAX_U32_VARINT_SIZE
             + 16 * Transaction::SIZE;
         assert_eq!(Block::max_encode_size(&exact_cfg), expected_bound);
 
         // Genesis block is deterministic across independent constructions.
-        let genesis = Block::genesis();
-        let genesis_again = Block::genesis();
+        let genesis_cfg = coding_types::coding_config_for_participants(6);
+        let genesis = Block::genesis(genesis_cfg);
+        let genesis_again = Block::genesis(genesis_cfg);
         assert_eq!(genesis, genesis_again);
         assert_eq!(genesis.digest(), genesis_again.digest());
         assert_eq!(genesis.height(), Height::zero());
@@ -1254,7 +1295,7 @@ mod tests {
         // Height-2 block with parent notarization, duplicate transactions, and digest checks.
         let fix = fixture(&mut rng, b"_COMMONWARE_MAC_TEST", 6);
         let dup = sample_tx(9);
-        let parent_digest = Sha256::hash(&[b"height-1-block"]);
+        let parent_commitment = test_commitment(Sha256::hash(&[b"height-1-block"]), 6);
         let (_, r) = build_notarization(
             &mut rng,
             6,
@@ -1262,14 +1303,14 @@ mod tests {
             Proposal {
                 round: Round::new(Epoch::zero(), View::new(1)),
                 parent: View::zero(),
-                payload: parent_digest,
+                payload: parent_commitment,
             },
         );
         let block = Block {
             context: SimplexContext {
                 round: Round::new(Epoch::zero(), View::new(2)),
                 leader: fix.participants[0].clone(),
-                parent: (View::new(1), parent_digest),
+                parent: (View::new(1), parent_commitment),
             },
             height: Height::new(2),
             notarization: Some(r),
@@ -1285,7 +1326,10 @@ mod tests {
         b.context.leader = fix.participants[1].clone();
         assert_ne!(base, b.digest());
         let mut b = block.clone();
-        b.context.parent = (View::new(1), Sha256Digest::from([1u8; 32]));
+        b.context.parent = (
+            View::new(1),
+            test_commitment(Sha256Digest::from([1u8; 32]), 6),
+        );
         assert_ne!(base, b.digest());
         let mut b = block.clone();
         b.height = Height::new(3);

@@ -319,7 +319,8 @@ where
                 .input
                 .expect("parent with pending transactions must name an input digest");
             assert_eq!(
-                r.proposal.payload, parent_input,
+                r.proposal.payload.block(),
+                parent_input,
                 "notarization R payload must match parent executed block input digest"
             );
             assert_eq!(
@@ -482,10 +483,11 @@ mod tests {
         scheme::fixture,
         session::server::{Config as ServerConfig, Server},
         tag::Binding,
-        types::{Block, ConsensusScheme},
+        types::{Block, BlockCommitment, ConsensusScheme},
     };
     use commonware_consensus::{
         ancestry::from_iter,
+        marshal::coding::types::coding_config_for_participants,
         simplex::types::Context as SimplexContext,
         types::{Epoch, Height, Round, View},
     };
@@ -656,7 +658,7 @@ mod tests {
                     context: SimplexContext {
                         round: Round::new(Epoch::zero(), View::new(2)),
                         leader: fix.participants[1].clone(),
-                        parent: (View::new(1), Sha256Digest::from([1u8; 32])),
+                        parent: (View::new(1), test_commitment(Sha256Digest::from([1u8; 32]))),
                     },
                     height: Height::new(2),
                     notarization: None,
@@ -681,12 +683,17 @@ mod tests {
         });
     }
 
+    fn test_commitment(block: Sha256Digest) -> BlockCommitment {
+        let cfg = coding_config_for_participants(6);
+        BlockCommitment::from((block, Sha256Digest::EMPTY, Sha256Digest::EMPTY, cfg))
+    }
+
     fn build_notarization(
         fix: &crate::scheme::Fixture,
         view: u64,
-        payload: Sha256Digest,
+        payload: BlockCommitment,
         report: &crate::report::Report,
-    ) -> commonware_consensus::simplex::types::Notarization<ConsensusScheme, Sha256Digest> {
+    ) -> commonware_consensus::simplex::types::Notarization<ConsensusScheme, BlockCommitment> {
         use commonware_consensus::simplex::types::{Notarization, Proposal, Subject};
         use commonware_cryptography::certificate::Scheme as _;
         use commonware_utils::non_empty;
@@ -804,7 +811,8 @@ mod tests {
             ];
             let report = Report::new(&[false, true, true, true, true, true]);
             let parent_input = Sha256Digest::from([7u8; 32]);
-            let r = build_notarization(&fix, 1, parent_input, &report);
+            let parent_commitment = test_commitment(parent_input);
+            let r = build_notarization(&fix, 1, parent_commitment, &report);
 
             let parent = Digested::compute(
                 Executed {
@@ -824,7 +832,7 @@ mod tests {
                     context: SimplexContext {
                         round: Round::new(Epoch::zero(), View::new(2)),
                         leader: fix.participants[1].clone(),
-                        parent: (View::new(1), parent_input),
+                        parent: (View::new(1), parent_commitment),
                     },
                     height: Height::new(2),
                     notarization: Some(r),
@@ -941,7 +949,12 @@ mod tests {
                 to: bob,
                 amount: 1,
             };
-            let r = build_notarization(&fix, 1, Sha256Digest::from([99u8; 32]), &Report::empty());
+            let r = build_notarization(
+                &fix,
+                1,
+                test_commitment(Sha256Digest::from([99u8; 32])),
+                &Report::empty(),
+            );
             let parent = Digested::compute(
                 Executed {
                     height: Height::new(1),
@@ -960,7 +973,7 @@ mod tests {
                     context: SimplexContext {
                         round: Round::new(Epoch::zero(), View::new(2)),
                         leader: fix.participants[1].clone(),
-                        parent: (View::new(1), Sha256Digest::from([1u8; 32])),
+                        parent: (View::new(1), test_commitment(Sha256Digest::from([1u8; 32]))),
                     },
                     height: Height::new(2),
                     notarization: Some(r),
@@ -1024,7 +1037,7 @@ mod tests {
                 amount: 1,
             };
             let pin = Sha256Digest::from([1u8; 32]);
-            let r = build_notarization(&fix, 7, pin, &Report::empty());
+            let r = build_notarization(&fix, 7, test_commitment(pin), &Report::empty());
             let parent = Digested::compute(
                 Executed {
                     height: Height::new(1),
@@ -1043,7 +1056,7 @@ mod tests {
                     context: SimplexContext {
                         round: Round::new(Epoch::zero(), View::new(8)),
                         leader: fix.participants[1].clone(),
-                        parent: (View::new(1), pin),
+                        parent: (View::new(1), test_commitment(pin)),
                     },
                     height: Height::new(2),
                     notarization: Some(r),

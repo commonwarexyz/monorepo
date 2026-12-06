@@ -1,67 +1,399 @@
-//! Simplex-facing wrapper (`Gated`) around marshal's [`commonware_consensus::marshal::standard::Inline`].
+//! Simplex-facing wrapper (`Gated`) around marshal's erasure-coded
+//! [`commonware_consensus::marshal::coding::Marshaled`].
 //!
 //! ```text
 //!               Simplex engine
 //!                     |
 //!    propose/verify   |  Relay::broadcast         Reporter::report
-//!    certify          |  (Plan::Propose/Forward)  (verified certificates)
+//!    prepare/certify  |  (Plan::Propose/Forward)  (verified certificates)
 //!                     v
 //!                   Gated  ---> column_sender (per-validator columns)
+//!                     |    ---> MacVoteGate (block + R + column + Checker -> Reports)
 //!                     |    ---> NotarizationCache (insert / prune below finalized)
 //!                     |    ---> SessionMailbox (rising verified views)
 //!                     v
-//!              marshal Inline
+//!            marshal coding Marshaled
 //! ```
 //!
-//! Every [`Automaton`] and [`CertifiableAutomaton`] call forwards straight to `Inline` and
-//! returns immediately without waiting. View observations run on `propose`, `verify`, `certify`,
-//! and verified certificates in `report`, never on speculative `prepare` calls.
+//! `Marshaled::verify` resolves once this validator's assigned shard passes Merkle verification,
+//! before the full block is reconstructed. [`MacVoteGate`] holds Simplex's `verify` response
+//! until the full block reconstructs locally, public block invariants pass, the leader's
+//! column arrives, [`TagChecker::check_block`] finishes durably, and the resulting report is
+//! recorded in [`crate::scheme::Reports`]. `certify` forwards directly to `Marshaled`, which
+//! runs column-independent [`crate::application::Application`] verification so withheld columns
+//! never block certification.
 
 use crate::{
-    application::{BuiltColumns, NotarizationCache},
-    column::ColumnSender,
+    application::{
+        BuiltColumns, LeaderReports, NotarizationCache, TagChecker, check_column_and_record_report,
+        verify_public_block,
+    },
+    column::{ColumnSender, Columns},
     session::server::Mailbox as SessionMailbox,
-    types::{ConsensusScheme, ValidatorKey},
+    tag::Tags,
+    types::{BlockCommitment, CodedBlock, ConsensusScheme, MarshalVariant, ValidatorKey},
 };
 use commonware_actor::Feedback;
 use commonware_consensus::{
     Automaton, CertifiableAutomaton, Handoff, Relay, Reporter, Viewable as _,
+    marshal::core::{CommitmentFallback, Mailbox as MarshalMailbox},
     simplex::{
         Plan,
         types::{Activity, Context as SimplexContext},
     },
-    types::{Round, View},
+    types::{Epoch, Round, View},
 };
-use commonware_cryptography::sha256::Digest as Sha256Digest;
+use commonware_macros::select;
 use commonware_p2p::Recipients;
-use commonware_utils::channel::oneshot;
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
+use commonware_runtime::Spawner;
+use commonware_utils::{
+    Participant,
+    channel::{fallible::OneshotExt as _, oneshot},
+    ordered::Set,
+};
+use rand_core::CryptoRng;
+use std::{
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 type ViewHook = Arc<dyn Fn(View) + Send + Sync>;
 
-/// Wrapper sitting between Simplex and marshal `Inline`.
+/// Hook enforcing MAC report recording before Simplex signs a `Notarize` vote.
+pub trait VoteGate: Clone + Send + Sync + 'static {
+    /// Promotes the leader's staged report once `inner` resolves with the coding commitment.
+    fn gate_propose(
+        &self,
+        round: Round,
+        inner: oneshot::Receiver<BlockCommitment>,
+    ) -> oneshot::Receiver<BlockCommitment>;
+
+    /// Promotes the leader's staged report if `inner` yields a candidate commitment.
+    fn gate_prepare(
+        &self,
+        round: Round,
+        inner: oneshot::Receiver<Handoff<BlockCommitment>>,
+    ) -> oneshot::Receiver<Handoff<BlockCommitment>>;
+
+    /// Gates follower verification until shard validity, full block reconstruction, public
+    /// checks, column check, and report recording all complete.
+    fn gate_verify(
+        &self,
+        context: SimplexContext<BlockCommitment, ValidatorKey>,
+        commitment: BlockCommitment,
+        inner: oneshot::Receiver<bool>,
+    ) -> oneshot::Receiver<bool>;
+}
+
+/// Configuration for [`MacVoteGate`].
 #[derive(Clone)]
-pub struct Gated<I, S: ColumnSender> {
+pub struct VoteGateConfig<C: TagChecker> {
+    /// Ordered committee public keys.
+    pub participants: Set<ValidatorKey>,
+    /// Report-carrying Simplex signing scheme.
+    pub scheme: ConsensusScheme,
+    /// Consensus engine epoch used to validate embedded parent notarizations `R`.
+    pub engine_epoch: Epoch,
+    /// Maximum transactions allowed in one block.
+    pub max_transactions: usize,
+    /// Configured MAC tag length in bits (`1..=256`).
+    pub tag_bits: u32,
+    /// Marshal mailbox for subscribing to reconstructed candidate blocks and parents.
+    pub marshal: MarshalMailbox<ConsensusScheme, MarshalVariant>,
+    /// Incoming per-validator column subscription table.
+    pub columns: Columns,
+    /// Durable MAC tag checker.
+    pub checker: C,
+    /// Staged leader reports populated by [`crate::application::Application`].
+    pub leader_reports: LeaderReports,
+}
+
+/// Production [`VoteGate`] enforcing the vote-waits-for-report protocol invariant on top of
+/// marshal's erasure-coded [`commonware_consensus::marshal::coding::Marshaled`].
+pub struct MacVoteGate<E, C: TagChecker> {
+    context: Arc<E>,
+    participants: Set<ValidatorKey>,
+    scheme: ConsensusScheme,
+    engine_epoch: Epoch,
+    max_transactions: usize,
+    tag_bits: u32,
+    marshal: MarshalMailbox<ConsensusScheme, MarshalVariant>,
+    columns: Columns,
+    checker: C,
+    leader_reports: LeaderReports,
+}
+
+impl<E, C: TagChecker> Clone for MacVoteGate<E, C> {
+    fn clone(&self) -> Self {
+        Self {
+            context: Arc::clone(&self.context),
+            participants: self.participants.clone(),
+            scheme: self.scheme.clone(),
+            engine_epoch: self.engine_epoch,
+            max_transactions: self.max_transactions,
+            tag_bits: self.tag_bits,
+            marshal: self.marshal.clone(),
+            columns: self.columns.clone(),
+            checker: self.checker.clone(),
+            leader_reports: self.leader_reports.clone(),
+        }
+    }
+}
+
+impl<E, C> MacVoteGate<E, C>
+where
+    E: Spawner + CryptoRng,
+    C: TagChecker,
+{
+    /// Creates a new vote gate.
+    pub fn new(context: E, config: VoteGateConfig<C>) -> Self {
+        Self {
+            context: Arc::new(context),
+            participants: config.participants,
+            scheme: config.scheme,
+            engine_epoch: config.engine_epoch,
+            max_transactions: config.max_transactions,
+            tag_bits: config.tag_bits,
+            marshal: config.marshal,
+            columns: config.columns,
+            checker: config.checker,
+            leader_reports: config.leader_reports,
+        }
+    }
+
+    fn promote_leader_report(&self, round: Round, commitment: BlockCommitment) {
+        if let Some(report) = self.leader_reports.get(round, &commitment.block()) {
+            let _ = self
+                .scheme
+                .reports()
+                .insert(round, commitment.as_ref(), report);
+        }
+    }
+}
+
+async fn recv_opt<T>(
+    rx: &mut Option<oneshot::Receiver<T>>,
+) -> Result<T, oneshot::error::RecvError> {
+    match rx {
+        Some(r) => {
+            let res = r.await;
+            *rx = None;
+            res
+        }
+        None => std::future::pending().await,
+    }
+}
+
+impl<E, C> VoteGate for MacVoteGate<E, C>
+where
+    E: Spawner + CryptoRng,
+    C: TagChecker,
+{
+    fn gate_propose(
+        &self,
+        round: Round,
+        inner: oneshot::Receiver<BlockCommitment>,
+    ) -> oneshot::Receiver<BlockCommitment> {
+        let (mut tx, rx) = oneshot::channel();
+        let this = self.clone();
+        self.context
+            .child("propose_gate")
+            .spawn(move |_| async move {
+                select! {
+                    _ = tx.closed() => {},
+                    res = inner => {
+                        if let Ok(commitment) = res {
+                            this.promote_leader_report(round, commitment);
+                            tx.send_lossy(commitment);
+                        }
+                    }
+                }
+            });
+        rx
+    }
+
+    fn gate_prepare(
+        &self,
+        round: Round,
+        inner: oneshot::Receiver<Handoff<BlockCommitment>>,
+    ) -> oneshot::Receiver<Handoff<BlockCommitment>> {
+        let (mut tx, rx) = oneshot::channel();
+        let this = self.clone();
+        self.context
+            .child("prepare_gate")
+            .spawn(move |_| async move {
+                select! {
+                    _ = tx.closed() => {},
+                    res = inner => {
+                        if let Ok(handoff) = res {
+                            if let Handoff::Vote(commitment) | Handoff::Stage(commitment) = handoff {
+                                this.promote_leader_report(round, commitment);
+                            }
+                            tx.send_lossy(handoff);
+                        }
+                    }
+                }
+            });
+        rx
+    }
+
+    fn gate_verify(
+        &self,
+        consensus_context: SimplexContext<BlockCommitment, ValidatorKey>,
+        commitment: BlockCommitment,
+        inner: oneshot::Receiver<bool>,
+    ) -> oneshot::Receiver<bool> {
+        // Subscribe synchronously before spawning so incoming blocks and columns cannot race
+        // with task startup.
+        let block_rx = self
+            .marshal
+            .subscribe_by_commitment(commitment, CommitmentFallback::Wait);
+        let parent_fallback = if consensus_context.parent.0 == View::zero() {
+            CommitmentFallback::Wait
+        } else {
+            CommitmentFallback::FetchByRound {
+                round: Round::new(consensus_context.round.epoch(), consensus_context.parent.0),
+            }
+        };
+        let parent_rx = self
+            .marshal
+            .subscribe_by_commitment(consensus_context.parent.1, parent_fallback);
+        let col_rx = self.columns.subscribe(
+            consensus_context.leader.clone(),
+            consensus_context.round,
+            commitment.block(),
+        );
+
+        let (mut tx, rx) = oneshot::channel();
+        let participants = self.participants.clone();
+        let scheme = self.scheme.clone();
+        let engine_epoch = self.engine_epoch;
+        let max_transactions = self.max_transactions;
+        let tag_bits = self.tag_bits;
+        let checker = self.checker.clone();
+
+        self.context
+            .child("verify_gate")
+            .spawn(move |mut rng| async move {
+                let mut inner_rx = Some(inner);
+                let mut block_rx = Some(block_rx);
+                let mut parent_rx = Some(parent_rx);
+                let mut col_rx = Some(col_rx);
+
+                let mut inner_ok = false;
+                let mut block: Option<Arc<CodedBlock>> = None;
+                let mut parent: Option<Arc<CodedBlock>> = None;
+                let mut tags: Option<Tags> = None;
+                let mut proposer: Option<Participant> = None;
+
+                loop {
+                    if proposer.is_none()
+                        && let (Some(b), Some(p)) = (&block, &parent)
+                    {
+                        match verify_public_block(
+                            &mut rng,
+                            &scheme,
+                            &participants,
+                            engine_epoch,
+                            max_transactions,
+                            &consensus_context,
+                            &b.inner_digested(),
+                            &p.inner_digested(),
+                        ) {
+                            Some(prop) => proposer = Some(prop),
+                            None => {
+                                tx.send_lossy(false);
+                                return;
+                            }
+                        }
+                    }
+
+                    if inner_ok && let (Some(prop), Some(b), Some(t)) = (proposer, &block, &tags) {
+                        let check_fut = check_column_and_record_report(
+                            &scheme,
+                            &checker,
+                            tag_bits,
+                            consensus_context.round,
+                            commitment,
+                            prop,
+                            b.inner(),
+                            t,
+                        );
+                        let recorded = select! {
+                            _ = tx.closed() => return,
+                            ok = check_fut => ok,
+                        };
+                        if recorded {
+                            tx.send_lossy(true);
+                        } else {
+                            tx.closed().await;
+                        }
+                        return;
+                    }
+
+                    select! {
+                        _ = tx.closed() => return,
+                        res = recv_opt(&mut inner_rx) => match res {
+                            Ok(true) => inner_ok = true,
+                            Ok(false) => {
+                                tx.send_lossy(false);
+                                return;
+                            }
+                            Err(_) => return,
+                        },
+                        res = recv_opt(&mut block_rx) => match res {
+                            Ok(b) => block = Some(b),
+                            Err(_) => {
+                                tx.closed().await;
+                                return;
+                            }
+                        },
+                        res = recv_opt(&mut parent_rx) => match res {
+                            Ok(p) => parent = Some(p),
+                            Err(_) => {
+                                tx.closed().await;
+                                return;
+                            }
+                        },
+                        res = recv_opt(&mut col_rx) => match res {
+                            Ok(t) => tags = Some(t),
+                            Err(_) => {
+                                tx.closed().await;
+                                return;
+                            }
+                        },
+                    }
+                }
+            });
+        rx
+    }
+}
+
+/// Wrapper sitting between Simplex and marshal `Marshaled`.
+#[derive(Clone)]
+pub struct Gated<I, S: ColumnSender, G: VoteGate> {
     inner: I,
     me: ValidatorKey,
     built: BuiltColumns,
     notarizations: NotarizationCache,
     column_sender: S,
+    vote_gate: G,
     highest_view: Arc<AtomicU64>,
     on_view: Option<ViewHook>,
 }
 
-impl<I, S: ColumnSender> Gated<I, S> {
-    /// Wraps `inner` with column relay and notarization cache hooks.
+impl<I, S: ColumnSender, G: VoteGate> Gated<I, S, G> {
+    /// Wraps `inner` with vote gating, column relay, and notarization cache hooks.
     pub fn new(
         inner: I,
         me: ValidatorKey,
         built: BuiltColumns,
         notarizations: NotarizationCache,
         column_sender: S,
+        vote_gate: G,
     ) -> Self {
         Self {
             inner,
@@ -69,6 +401,7 @@ impl<I, S: ColumnSender> Gated<I, S> {
             built,
             notarizations,
             column_sender,
+            vote_gate,
             highest_view: Arc::new(AtomicU64::new(0)),
             on_view: None,
         }
@@ -98,72 +431,97 @@ impl<I, S: ColumnSender> Gated<I, S> {
     }
 }
 
-impl<I, S> Automaton for Gated<I, S>
+impl<I, S, G> Automaton for Gated<I, S, G>
 where
-    I: Automaton<Digest = Sha256Digest, Context = SimplexContext<Sha256Digest, ValidatorKey>>,
+    I: Automaton<Digest = BlockCommitment, Context = SimplexContext<BlockCommitment, ValidatorKey>>,
     S: ColumnSender,
+    G: VoteGate,
 {
-    type Digest = Sha256Digest;
-    type Context = SimplexContext<Sha256Digest, ValidatorKey>;
+    type Digest = BlockCommitment;
+    type Context = SimplexContext<BlockCommitment, ValidatorKey>;
 
+    #[allow(clippy::async_yields_async)]
     fn propose(
         &mut self,
         context: Self::Context,
-    ) -> impl std::future::Future<Output = oneshot::Receiver<Self::Digest>> + Send {
+    ) -> impl Future<Output = oneshot::Receiver<Self::Digest>> + Send {
         self.observe_view(context.round.view());
-        self.inner.propose(context)
+        let round = context.round;
+        let vote_gate = self.vote_gate.clone();
+        let inner = self.inner.propose(context);
+        async move {
+            let rx = inner.await;
+            vote_gate.gate_propose(round, rx)
+        }
     }
 
+    #[allow(clippy::async_yields_async)]
     fn verify(
         &mut self,
         context: Self::Context,
         payload: Self::Digest,
-    ) -> impl std::future::Future<Output = oneshot::Receiver<bool>> + Send {
+    ) -> impl Future<Output = oneshot::Receiver<bool>> + Send {
         self.observe_view(context.round.view());
-        self.inner.verify(context, payload)
+        let vote_gate = self.vote_gate.clone();
+        let ctx = context.clone();
+        let inner = self.inner.verify(context, payload);
+        async move {
+            let rx = inner.await;
+            vote_gate.gate_verify(ctx, payload, rx)
+        }
     }
 }
 
-impl<I, S> CertifiableAutomaton for Gated<I, S>
+impl<I, S, G> CertifiableAutomaton for Gated<I, S, G>
 where
     I: CertifiableAutomaton<
-            Digest = Sha256Digest,
-            Context = SimplexContext<Sha256Digest, ValidatorKey>,
+            Digest = BlockCommitment,
+            Context = SimplexContext<BlockCommitment, ValidatorKey>,
         >,
     S: ColumnSender,
+    G: VoteGate,
 {
+    #[allow(clippy::async_yields_async)]
     fn prepare(
         &mut self,
         context: Self::Context,
-    ) -> impl std::future::Future<Output = oneshot::Receiver<Handoff<Self::Digest>>> + Send {
+    ) -> impl Future<Output = oneshot::Receiver<Handoff<Self::Digest>>> + Send {
         // Speculative handoff prepares for view v + 1 before view v has a quorum, so do not
         // advance the pushed view here.
-        self.inner.prepare(context)
+        let round = context.round;
+        let vote_gate = self.vote_gate.clone();
+        let inner = self.inner.prepare(context);
+        async move {
+            let rx = inner.await;
+            vote_gate.gate_prepare(round, rx)
+        }
     }
 
     fn certify(
         &mut self,
         round: Round,
         payload: Self::Digest,
-    ) -> impl std::future::Future<Output = oneshot::Receiver<bool>> + Send {
+    ) -> impl Future<Output = oneshot::Receiver<bool>> + Send {
         self.observe_view(round.view());
         self.inner.certify(round, payload)
     }
 }
 
-impl<I, S> Relay for Gated<I, S>
+impl<I, S, G> Relay for Gated<I, S, G>
 where
-    I: Relay<Digest = Sha256Digest, PublicKey = ValidatorKey, Plan = Plan<ValidatorKey>>,
+    I: Relay<Digest = BlockCommitment, PublicKey = ValidatorKey, Plan = Plan<ValidatorKey>>,
     S: ColumnSender,
+    G: VoteGate,
 {
-    type Digest = Sha256Digest;
+    type Digest = BlockCommitment;
     type PublicKey = ValidatorKey;
     type Plan = Plan<ValidatorKey>;
 
     fn broadcast(&mut self, payload: Self::Digest, plan: Self::Plan) -> Feedback {
+        let block_digest = payload.block();
         match &plan {
             Plan::Propose { .. } => {
-                if let Some(columns) = self.built.get(&payload) {
+                if let Some(columns) = self.built.get(&block_digest) {
                     let others: Vec<_> = columns
                         .into_iter()
                         .filter(|(peer, _)| peer != &self.me)
@@ -172,7 +530,7 @@ where
                 }
             }
             Plan::Forward { recipients, .. } => {
-                if let Some(columns) = self.built.get(&payload) {
+                if let Some(columns) = self.built.get(&block_digest) {
                     let filtered: Vec<_> = columns
                         .into_iter()
                         .filter(|(peer, _)| {
@@ -195,12 +553,13 @@ where
     }
 }
 
-impl<I, S> Reporter for Gated<I, S>
+impl<I, S, G> Reporter for Gated<I, S, G>
 where
-    I: Reporter<Activity = Activity<ConsensusScheme, Sha256Digest>>,
+    I: Reporter<Activity = Activity<ConsensusScheme, BlockCommitment>>,
     S: ColumnSender,
+    G: VoteGate,
 {
-    type Activity = Activity<ConsensusScheme, Sha256Digest>;
+    type Activity = Activity<ConsensusScheme, BlockCommitment>;
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {
         if activity.verified() {
@@ -225,17 +584,55 @@ mod tests {
     use super::*;
     use crate::{report::Report, scheme::fixture, tag::Tags, types::Column};
     use commonware_consensus::{
+        marshal::coding::types::coding_config_for_participants,
         simplex::types::{Finalization, Notarization, Proposal, Subject},
         types::{Epoch, View},
     };
-    use commonware_cryptography::certificate::Scheme as _;
+    use commonware_cryptography::{
+        Digest as _, certificate::Scheme as _, sha256::Digest as Sha256Digest,
+    };
     use commonware_parallel::Sequential;
     use commonware_utils::{non_empty, sync::Mutex, test_rng};
     use std::sync::Arc;
 
+    fn test_commitment(block: Sha256Digest) -> BlockCommitment {
+        let cfg = coding_config_for_participants(6);
+        BlockCommitment::from((block, Sha256Digest::EMPTY, Sha256Digest::EMPTY, cfg))
+    }
+
+    #[derive(Clone, Default)]
+    struct PassThroughGate;
+
+    impl VoteGate for PassThroughGate {
+        fn gate_propose(
+            &self,
+            _round: Round,
+            inner: oneshot::Receiver<BlockCommitment>,
+        ) -> oneshot::Receiver<BlockCommitment> {
+            inner
+        }
+
+        fn gate_prepare(
+            &self,
+            _round: Round,
+            inner: oneshot::Receiver<Handoff<BlockCommitment>>,
+        ) -> oneshot::Receiver<Handoff<BlockCommitment>> {
+            inner
+        }
+
+        fn gate_verify(
+            &self,
+            _context: SimplexContext<BlockCommitment, ValidatorKey>,
+            _commitment: BlockCommitment,
+            inner: oneshot::Receiver<bool>,
+        ) -> oneshot::Receiver<bool> {
+            inner
+        }
+    }
+
     #[derive(Clone, Default)]
     struct MockInner {
-        broadcasts: Arc<Mutex<Vec<Sha256Digest>>>,
+        broadcasts: Arc<Mutex<Vec<BlockCommitment>>>,
         reports: Arc<Mutex<usize>>,
         proposes: Arc<Mutex<usize>>,
         verifies: Arc<Mutex<usize>>,
@@ -244,13 +641,13 @@ mod tests {
     }
 
     impl Automaton for MockInner {
-        type Digest = Sha256Digest;
-        type Context = SimplexContext<Sha256Digest, ValidatorKey>;
+        type Digest = BlockCommitment;
+        type Context = SimplexContext<BlockCommitment, ValidatorKey>;
 
         async fn propose(&mut self, _context: Self::Context) -> oneshot::Receiver<Self::Digest> {
             *self.proposes.lock() += 1;
             let (tx, rx) = oneshot::channel();
-            let _ = tx.send(Sha256Digest::from([42u8; 32]));
+            let _ = tx.send(test_commitment(Sha256Digest::from([42u8; 32])));
             rx
         }
 
@@ -291,7 +688,7 @@ mod tests {
     }
 
     impl Relay for MockInner {
-        type Digest = Sha256Digest;
+        type Digest = BlockCommitment;
         type PublicKey = ValidatorKey;
         type Plan = Plan<ValidatorKey>;
 
@@ -302,7 +699,7 @@ mod tests {
     }
 
     impl Reporter for MockInner {
-        type Activity = Activity<ConsensusScheme, Sha256Digest>;
+        type Activity = Activity<ConsensusScheme, BlockCommitment>;
 
         fn report(&mut self, _activity: Self::Activity) -> Feedback {
             *self.reports.lock() += 1;
@@ -326,12 +723,12 @@ mod tests {
     fn make_notarization(
         fix: &crate::scheme::Fixture,
         view: u64,
-        digest: Sha256Digest,
-    ) -> Notarization<ConsensusScheme, Sha256Digest> {
+        commitment: BlockCommitment,
+    ) -> Notarization<ConsensusScheme, BlockCommitment> {
         let proposal = Proposal {
             round: Round::new(Epoch::zero(), View::new(view)),
             parent: View::new(view.saturating_sub(1)),
-            payload: digest,
+            payload: commitment,
         };
         let subject = Subject::Notarize {
             proposal: &proposal,
@@ -355,12 +752,12 @@ mod tests {
     fn make_finalization(
         fix: &crate::scheme::Fixture,
         view: u64,
-        digest: Sha256Digest,
-    ) -> Finalization<ConsensusScheme, Sha256Digest> {
+        commitment: BlockCommitment,
+    ) -> Finalization<ConsensusScheme, BlockCommitment> {
         let proposal = Proposal {
             round: Round::new(Epoch::zero(), View::new(view)),
             parent: View::new(view.saturating_sub(1)),
-            payload: digest,
+            payload: commitment,
         };
         let subject = Subject::Finalize {
             proposal: &proposal,
@@ -385,6 +782,7 @@ mod tests {
         let fix = fixture(&mut rng, b"_COMMONWARE_MAC_GATE_TEST", 6);
         let me = fix.participants[0].clone();
         let digest = Sha256Digest::from([7u8; 32]);
+        let commitment = test_commitment(digest);
         let round = Round::new(Epoch::zero(), View::new(2));
 
         let built = BuiltColumns::new();
@@ -413,17 +811,18 @@ mod tests {
             built,
             cache.clone(),
             sender.clone(),
+            PassThroughGate,
         );
 
         // Plan::Propose sends to every other participant, never to self.
         assert_eq!(
-            gated.broadcast(digest, Plan::Propose { round }),
+            gated.broadcast(commitment, Plan::Propose { round }),
             Feedback::Ok
         );
         // Plan::Forward sends only to requested non-self recipients.
         assert_eq!(
             gated.broadcast(
-                digest,
+                commitment,
                 Plan::Forward {
                     round,
                     recipients: Recipients::Some(vec![
@@ -437,7 +836,7 @@ mod tests {
         );
         assert_eq!(
             gated.broadcast(
-                digest,
+                commitment,
                 Plan::Forward {
                     round,
                     recipients: Recipients::One(fix.participants[3].clone()),
@@ -447,7 +846,7 @@ mod tests {
         );
         // Plan::Prepare sends no columns but still forwards to inner.
         assert_eq!(
-            gated.broadcast(digest, Plan::Prepare { round }),
+            gated.broadcast(commitment, Plan::Prepare { round }),
             Feedback::Ok
         );
 
@@ -463,11 +862,11 @@ mod tests {
         assert_eq!(inner.broadcasts.lock().len(), 4);
 
         // Reporter caches Notarization and Certification, then prunes strictly below Finalization view.
-        let d1 = Sha256Digest::from([1u8; 32]);
-        let d2 = Sha256Digest::from([2u8; 32]);
-        let n1 = make_notarization(&fix, 1, d1);
-        let n2 = make_notarization(&fix, 2, d2);
-        let f2 = make_finalization(&fix, 2, d2);
+        let c1 = test_commitment(Sha256Digest::from([1u8; 32]));
+        let c2 = test_commitment(Sha256Digest::from([2u8; 32]));
+        let n1 = make_notarization(&fix, 1, c1);
+        let n2 = make_notarization(&fix, 2, c2);
+        let f2 = make_finalization(&fix, 2, c2);
 
         assert_eq!(gated.report(Activity::Notarization(n1)), Feedback::Ok);
         assert_eq!(
@@ -478,26 +877,26 @@ mod tests {
         assert_eq!(*inner.reports.lock(), 3);
 
         // View 2 survives pruning, view 1 is evicted.
-        assert_eq!(cache.get_or_wait(View::new(2), d2).try_recv().unwrap(), n2);
-        assert!(cache.get_or_wait(View::new(1), d1).try_recv().is_err());
+        assert_eq!(cache.get_or_wait(View::new(2), c2).try_recv().unwrap(), n2);
+        assert!(cache.get_or_wait(View::new(1), c1).try_recv().is_err());
 
-        // Automaton and CertifiableAutomaton methods forward directly to inner (certify must not use default).
+        // Automaton and CertifiableAutomaton methods forward to inner (certify must not use default).
         let ctx = SimplexContext {
             round,
             leader: me,
-            parent: (View::new(1), d1),
+            parent: (View::new(1), c1),
         };
         futures::executor::block_on(async {
             assert_eq!(
                 gated.propose(ctx.clone()).await.await.unwrap(),
-                Sha256Digest::from([42u8; 32])
+                test_commitment(Sha256Digest::from([42u8; 32]))
             );
-            assert!(!gated.verify(ctx.clone(), digest).await.await.unwrap());
+            assert!(!gated.verify(ctx.clone(), commitment).await.await.unwrap());
             assert!(matches!(
                 gated.prepare(ctx).await.await.unwrap(),
                 Handoff::Wait
             ));
-            assert!(!gated.certify(round, digest).await.await.unwrap());
+            assert!(!gated.certify(round, commitment).await.await.unwrap());
         });
         assert_eq!(*inner.proposes.lock(), 1);
         assert_eq!(*inner.verifies.lock(), 1);
@@ -516,14 +915,21 @@ mod tests {
         let sender = RecordingSender::default();
         let cache = NotarizationCache::new();
         let pushed = Arc::new(Mutex::new(Vec::new()));
-        let mut gated = Gated::new(inner, me.clone(), BuiltColumns::new(), cache, sender)
-            .with_view_recorder(Arc::clone(&pushed));
+        let mut gated = Gated::new(
+            inner,
+            me.clone(),
+            BuiltColumns::new(),
+            cache,
+            sender,
+            PassThroughGate,
+        )
+        .with_view_recorder(Arc::clone(&pushed));
 
-        let d = Sha256Digest::from([9u8; 32]);
+        let c = test_commitment(Sha256Digest::from([9u8; 32]));
         let make_proposal = |v: u64| Proposal {
             round: Round::new(Epoch::zero(), View::new(v)),
             parent: View::new(v.saturating_sub(1)),
-            payload: d,
+            payload: c,
         };
 
         // Unverified vote activities for higher views must not move the view or push anything.
@@ -532,7 +938,7 @@ mod tests {
             .reports()
             .insert(prop10.round, prop10.payload.as_ref(), Report::empty());
         let vote_notarize = Notarize::sign(&fix.schemes[1], prop10).unwrap();
-        let vote_nullify = Nullify::sign::<Sha256Digest>(
+        let vote_nullify = Nullify::sign::<BlockCommitment>(
             &fix.schemes[1],
             Round::new(Epoch::zero(), View::new(11)),
         )
@@ -554,19 +960,19 @@ mod tests {
         );
 
         // Verified certificates advance the view and push.
-        let n2 = make_notarization(&fix, 2, d);
-        let c3 = make_notarization(&fix, 3, d);
+        let n2 = make_notarization(&fix, 2, c);
+        let c3 = make_notarization(&fix, 3, c);
         let null4 = {
             let r4 = Round::new(Epoch::zero(), View::new(4));
             let votes: Vec<_> = fix
                 .schemes
                 .iter()
-                .map(|s| Nullify::sign::<Sha256Digest>(s, r4).unwrap())
+                .map(|s| Nullify::sign::<BlockCommitment>(s, r4).unwrap())
                 .collect();
             Nullification::from_owned_nullifies(&fix.verifier, non_empty![@votes], &Sequential)
                 .unwrap()
         };
-        let f5 = make_finalization(&fix, 5, d);
+        let f5 = make_finalization(&fix, 5, c);
         assert_eq!(gated.report(Activity::Notarization(n2)), Feedback::Ok);
         assert_eq!(gated.report(Activity::Certification(c3)), Feedback::Ok);
         assert_eq!(gated.report(Activity::Nullification(null4)), Feedback::Ok);
@@ -574,11 +980,11 @@ mod tests {
 
         // Equal or lower views never push.
         assert_eq!(
-            gated.report(Activity::Notarization(make_notarization(&fix, 3, d))),
+            gated.report(Activity::Notarization(make_notarization(&fix, 3, c))),
             Feedback::Ok
         );
         assert_eq!(
-            gated.report(Activity::Finalization(make_finalization(&fix, 5, d))),
+            gated.report(Activity::Finalization(make_finalization(&fix, 5, c))),
             Feedback::Ok
         );
 
@@ -587,21 +993,21 @@ mod tests {
         let make_ctx = |v: u64| SimplexContext {
             round: Round::new(Epoch::zero(), View::new(v)),
             leader: me.clone(),
-            parent: (View::new(v.saturating_sub(1)), d),
+            parent: (View::new(v.saturating_sub(1)), c),
         };
         futures::executor::block_on(async {
             let _ = gated.propose(make_ctx(5)).await.await;
             let _ = gated.propose(make_ctx(6)).await.await;
-            let _ = gated.verify(make_ctx(4), d).await.await;
-            let _ = gated.verify(make_ctx(7), d).await.await;
+            let _ = gated.verify(make_ctx(4), c).await.await;
+            let _ = gated.verify(make_ctx(7), c).await.await;
             let _ = gated.prepare(make_ctx(7)).await.await;
             let _ = gated.prepare(make_ctx(8)).await.await;
             let _ = gated
-                .certify(Round::new(Epoch::zero(), View::new(6)), d)
+                .certify(Round::new(Epoch::zero(), View::new(6)), c)
                 .await
                 .await;
             let _ = gated
-                .certify(Round::new(Epoch::zero(), View::new(9)), d)
+                .certify(Round::new(Epoch::zero(), View::new(9)), c)
                 .await
                 .await;
         });

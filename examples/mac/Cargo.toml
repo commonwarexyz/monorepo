@@ -18,8 +18,8 @@ blake3 = { workspace = true, features = ["zeroize"] }
 bytes.workspace = true
 clap = { workspace = true, features = ["derive"] }
 commonware-actor.workspace = true
-commonware-broadcast.workspace = true
 commonware-codec.workspace = true
+commonware-coding.workspace = true
 commonware-consensus.workspace = true
 commonware-cryptography = { workspace = true, features = ["std"] }
 commonware-glue.workspace = true

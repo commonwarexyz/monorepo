@@ -9,15 +9,18 @@
 //! 5. Initialize marshal `Actor` and create [`Gated`] (creating [`NotarizationCache`] before
 //!    Simplex replays its journal).
 //! 6. Start session server, column receiver, broadcast, marshal, Simplex, executor,
-//!    and ordered stateful actor, await the opened [`Databases`] handle, then start the
+//!    and ordered stateful actor, await the opened [`crate::ledger::Databases`] handle, then start the
 //!    optional executed block [`Publisher`].
 
 use crate::{
     CONSENSUS_NAMESPACE, P2P_NAMESPACE,
-    application::{Application, BuiltColumns, Config as AppConfig, NotarizationCache, TagChecker},
+    application::{
+        Application, BuiltColumns, Config as AppConfig, LeaderReports, NotarizationCache,
+        TagChecker,
+    },
     checker::{Checker, Config as CheckerConfig, Mailbox as CheckerMailbox},
     column::{NetworkSender, ReceiverActor as ColumnReceiver},
-    gate::Gated,
+    gate::{Gated, MacVoteGate, VoteGateConfig},
     ledger::{Databases, Ledger, NoopResolver, account_db_config, seed_genesis},
     pool::SharedPool,
     publish::{ExowareStore, Publisher, Store, wake_channel},
@@ -30,18 +33,18 @@ use crate::{
     },
     tag::Binding,
     types::{
-        Account, AccountState, Block, BlockCfg, Column, ConsensusScheme, Executed, ValidatorKey,
+        Account, AccountState, Block, BlockCfg, BlockCommitment, CodedBlock, Column,
+        ConsensusScheme, Executed, MarshalVariant, StoredCodedBlock, ValidatorKey,
     },
 };
-use commonware_broadcast::buffered;
 use commonware_consensus::{
     Heightable as _,
     ancestry::Ancestry,
     marshal::{
         self,
+        coding::{Marshaled, MarshaledConfig, shards, types::coding_config_for_participants},
         core::{Actor as MarshalActor, Mailbox as MarshalMailbox},
         resolver::p2p as marshal_resolver,
-        standard::{Inline, Standard},
     },
     simplex::{
         self, Engine, SkipBudget,
@@ -51,10 +54,9 @@ use commonware_consensus::{
     types::{Epoch, FixedEpocher, ViewDelta},
 };
 use commonware_cryptography::{
-    Digested, Digestible, Sha256, Signer as _,
+    Committable as _, Digested, Digestible, Sha256, Signer as _,
     certificate::ConstantProvider,
     ml_dsa::{MlDsa65, PrivateKey as MlDsaPrivateKey},
-    sha256::Digest as Sha256Digest,
 };
 use commonware_glue::{
     executor::{self, Execute, Executor, Halt, StoreConfig, Update},
@@ -110,8 +112,8 @@ pub fn max_p2p_message_size(participants: u32, max_transactions: usize, tag_bits
         max_transactions: Report::clamp_entries(max_transactions),
     };
     commonware_p2p::max_message_size([
-        simplex::max_payload_size::<ConsensusScheme, Sha256Digest>(participants),
-        marshal::max_payload_size::<Standard<Block>, ConsensusScheme>(participants, &block_cfg),
+        simplex::max_payload_size::<ConsensusScheme, BlockCommitment>(participants),
+        marshal::max_payload_size::<MarshalVariant, ConsensusScheme>(participants, &block_cfg),
         Column::max_encode_size(tag_bits, max_transactions),
     ])
 }
@@ -273,7 +275,7 @@ pub struct Validator<E: StorageContext> {
     pub sessions: SessionMailbox,
     /// Marshal mailbox for reading archived consensus blocks in tests.
     #[cfg(test)]
-    pub(crate) marshal: MarshalMailbox<ConsensusScheme, Standard<Block>>,
+    pub(crate) marshal: MarshalMailbox<ConsensusScheme, MarshalVariant>,
     session_handle: Handle<()>,
     handles: Vec<Handle<()>>,
     executor_handle: Handle<Result<(), Halt>>,
@@ -671,7 +673,7 @@ where
             strategy: Sequential,
         },
     );
-    type MarshalMb = MarshalMailbox<ConsensusScheme, Standard<Block>>;
+    type MarshalMb = MarshalMailbox<ConsensusScheme, MarshalVariant>;
     let (executor_actor, executor_inbox, chain) =
         Executor::<_, _, MarshalMb, _, TwoCap, Exact, Sequential>::init(
             context.child("executor"),
@@ -699,11 +701,13 @@ where
         )
         .await;
 
-    // 5. Initialize marshal, column receiver, consensus Application, Inline, and Gated.
+    // 5. Initialize shards engine, marshal, column receiver, Application, Marshaled, and Gated.
     let block_cfg = BlockCfg {
         participants: n,
         max_transactions,
     };
+    let coding_config =
+        coding_config_for_participants(u16::try_from(n).expect("committee size must fit in u16"));
     let reports = Reports::default();
     let participant_map: BiMap<ValidatorKey, ValidatorKey> = config
         .participants
@@ -714,6 +718,7 @@ where
         .expect("unique committee keys");
     let scheme = Scheme::signer(CONSENSUS_NAMESPACE, participant_map, config.signer, reports)
         .expect("validator is a committee participant");
+    let scheme_provider = ConstantProvider::new(scheme.clone());
 
     let (col_tx, col_rx) = channels.columns;
     let (col_actor, columns) = ColumnReceiver::new(
@@ -740,17 +745,17 @@ where
         },
         channels.marshal_resolver,
     );
-    let (broadcast_engine, buffer) = buffered::Engine::new(
-        context.child("broadcast"),
-        buffered::Config {
-            public_key: me.clone(),
-            mailbox_size: NZUsize!(128),
-            deque_size: 16,
-            priority: false,
-            codec_config: block_cfg,
-            peer_provider,
+    let (broadcast_engine, buffer) = shards::Engine::new(
+        context.child("shards"),
+        shards::Config {
+            scheme_provider: scheme_provider.clone(),
             blocker: blocker.clone(),
+            block_codec_config: block_cfg,
             strategy: Sequential,
+            mailbox_size: NZUsize!(128),
+            peer_buffer_size: NZUsize!(16),
+            records: NZUsize!(16),
+            peer_provider,
         },
     );
     let finalizations = prunable::Archive::init(
@@ -766,7 +771,7 @@ where
     )
     .await
     .expect("finalizations archive must open");
-    let finalized_blocks = prunable::Archive::init(
+    let finalized_blocks = prunable::Archive::<_, _, _, StoredCodedBlock>::init(
         context.child("blocks"),
         archive_cfg(
             prefix,
@@ -780,13 +785,15 @@ where
     .await
     .expect("finalized blocks archive must open");
     let consensus_epocher = FixedEpocher::new(NZU64!(u64::MAX));
-    let genesis_block = Digested::compute(Block::genesis(), &Sequential).await;
+    let genesis_digested = Digested::compute(Block::genesis(coding_config), &Sequential).await;
+    let genesis_block =
+        Arc::new(CodedBlock::encode(genesis_digested, coding_config, &Sequential).await);
     let (marshal_actor, marshal, _) = MarshalActor::init(
         context.child("marshal"),
         finalizations,
         finalized_blocks,
         marshal::Config {
-            provider: ConstantProvider::new(scheme.clone()),
+            provider: scheme_provider.clone(),
             epocher: consensus_epocher.clone(),
             start: marshal::Start::Genesis(genesis_block.clone()),
             partition_prefix: format!("{prefix}-marshal"),
@@ -807,28 +814,48 @@ where
 
     let notarizations = NotarizationCache::new();
     let built = BuiltColumns::new();
+    let leader_reports = LeaderReports::new();
     let app = Application::new(AppConfig {
         me: me.clone(),
-        participants: config.participants,
+        participants: config.participants.clone(),
         scheme: scheme.clone(),
         engine_epoch: Epoch::zero(),
         key_epocher,
         max_transactions,
         tag_bits: config.tag_bits,
         pool: pool.clone(),
-        checker: tag_checker,
-        columns,
+        checker: tag_checker.clone(),
         notarizations: notarizations.clone(),
         built: built.clone(),
+        leader_reports: leader_reports.clone(),
     });
-    let inline = Inline::new(
-        context.child("inline"),
-        app,
-        marshal.clone(),
-        consensus_epocher,
+    let marshaled = Marshaled::new(
+        context.child("marshaled"),
+        MarshaledConfig {
+            application: app,
+            marshal: marshal.clone(),
+            shards: buffer.clone(),
+            scheme_provider,
+            strategy: Sequential,
+            epocher: consensus_epocher,
+        },
     );
-    let gated =
-        Gated::new(inline, me, built, notarizations, col_sender).with_sessions(session_mb.clone());
+    let vote_gate = MacVoteGate::new(
+        context.child("vote_gate"),
+        VoteGateConfig {
+            participants: config.participants,
+            scheme: scheme.clone(),
+            engine_epoch: Epoch::zero(),
+            max_transactions,
+            tag_bits: config.tag_bits,
+            marshal: marshal.clone(),
+            columns,
+            checker: tag_checker,
+            leader_reports,
+        },
+    );
+    let gated = Gated::new(marshaled, me, built, notarizations, col_sender, vote_gate)
+        .with_sessions(session_mb.clone());
     let engine = Engine::new(
         context.child("simplex"),
         simplex_config::Config {
@@ -842,7 +869,7 @@ where
             partition: format!("{prefix}-simplex"),
             mailbox_size: NZUsize!(128),
             epoch: Epoch::zero(),
-            floor: simplex_config::Floor::Genesis(genesis_block.digest()),
+            floor: simplex_config::Floor::Genesis(genesis_block.commitment()),
             leader_timeout: config.leader_timeout,
             certification_timeout: config.certification_timeout,
             timeout_retry: config.timeout_retry,

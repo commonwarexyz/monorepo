@@ -172,11 +172,6 @@ impl Columns {
     ) -> oneshot::Receiver<Tags> {
         self.store.lock().subscribe(sender, round, digest)
     }
-
-    #[cfg(test)]
-    pub(crate) fn insert_for_test(&self, sender: ValidatorKey, column: Column) {
-        self.store.lock().insert(sender, column);
-    }
 }
 
 impl Default for Columns {
