@@ -418,12 +418,8 @@ mod tests {
             let tracker_task = context.child("tracker").spawn(|_| async move {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
-                        tracker::Message::Acceptable {
-                            public_key,
-                            responder,
-                            ..
-                        } => {
-                            let _ = responder.send(vec![SakeCupsSuite::self_named(public_key)]);
+                        tracker::Message::Acceptable { responder, .. } => {
+                            let _ = responder.send(vec![SakeCupsSuite::keyed()]);
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);
@@ -593,12 +589,8 @@ mod tests {
             let tracker_task = context.child("tracker").spawn(|_| async move {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
-                        tracker::Message::Acceptable {
-                            public_key,
-                            responder,
-                            ..
-                        } => {
-                            let _ = responder.send(vec![SakeCupsSuite::self_named(public_key)]);
+                        tracker::Message::Acceptable { responder, .. } => {
+                            let _ = responder.send(vec![SakeCupsSuite::keyed()]);
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);
@@ -689,12 +681,8 @@ mod tests {
             let tracker_task = context.child("tracker").spawn(|_| async move {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
-                        tracker::Message::Acceptable {
-                            public_key,
-                            responder,
-                            ..
-                        } => {
-                            let _ = responder.send(vec![SakeCupsSuite::self_named(public_key)]);
+                        tracker::Message::Acceptable { responder, .. } => {
+                            let _ = responder.send(vec![SakeCupsSuite::keyed()]);
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);
@@ -790,12 +778,8 @@ mod tests {
             let tracker_task = context.child("tracker").spawn(|_| async move {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
-                        tracker::Message::Acceptable {
-                            public_key,
-                            responder,
-                            ..
-                        } => {
-                            let _ = responder.send(vec![SakeCupsSuite::self_named(public_key)]);
+                        tracker::Message::Acceptable { responder, .. } => {
+                            let _ = responder.send(vec![SakeCupsSuite::keyed()]);
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);

@@ -156,7 +156,7 @@ mod tests {
                         context,
                         NAMESPACE,
                         LIMIT,
-                        |peer| async move { Some(non_empty_vec![SakeCupsSuite::self_named(peer)]) },
+                        |_| async move { Some(non_empty_vec![SakeCupsSuite::keyed()]) },
                         listener_stream,
                         listener_sink,
                     )
@@ -165,7 +165,7 @@ mod tests {
                     .dial(
                         context.child("dialer"),
                         listener_key.clone(),
-                        SakeCupsSuite::self_named(listener_key),
+                        SakeCupsSuite::keyed(),
                         dialer_stream,
                         dialer_sink,
                     )
