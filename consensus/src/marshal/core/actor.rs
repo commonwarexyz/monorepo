@@ -1154,7 +1154,10 @@ where
                 // Non-transferable certificates cannot be verified by peers, so
                 // answer as unavailable without faulting the requester.
                 if !transfer_notarizations::<V::Commitment, P::Scheme>() {
-                    debug!(?round, "refusing to serve notarized certificate for non-transferable scheme");
+                    debug!(
+                        ?round,
+                        "refusing to serve notarized certificate for non-transferable scheme"
+                    );
                     return;
                 }
                 let Some(notarization) = self.cache.get_notarization(round).await else {

@@ -266,7 +266,7 @@ mod tests;
 pub use scheme::{Certificate, Scheme, Signature};
 pub use state::{BlockReason, Output, ReplayError, State, TimeoutReason};
 pub use types::{
-    Batch, CANDIDATE_ID_DOMAIN, Candidate, FINALIZED_STATEMENTS_PER_SENDER, FUTURE_VIEW_BUDGET,
-    Id, MAX_BATCH_SIZE, MAX_ECHO_PER_SENDER, MAX_NOTARIZED_PER_SENDER, MAX_NULLIFIED_BITMAP_VIEWS,
+    Batch, CANDIDATE_ID_DOMAIN, Candidate, FINALIZED_STATEMENTS_PER_SENDER, FUTURE_VIEW_BUDGET, Id,
+    MAX_BATCH_SIZE, MAX_ECHO_PER_SENDER, MAX_NOTARIZED_PER_SENDER, MAX_NULLIFIED_BITMAP_VIEWS,
     MAX_SUMMARY_BATCHES_PER_TICK, NullifiedBitmap, Record, Statement, Vote, max_payload_size,
 };

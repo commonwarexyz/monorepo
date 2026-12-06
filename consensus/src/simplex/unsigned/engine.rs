@@ -103,21 +103,12 @@ where
     /// [`max_payload_size`](super::max_payload_size) and the quota guidance on [`Config`].
     pub fn start(
         mut self,
-        network: (
-            impl Sender<PublicKey = P>,
-            impl Receiver<PublicKey = P>,
-        ),
+        network: (impl Sender<PublicKey = P>, impl Receiver<PublicKey = P>),
     ) -> Handle<()> {
         spawn_cell!(self.context, self.run(network))
     }
 
-    async fn run(
-        self,
-        network: (
-            impl Sender<PublicKey = P>,
-            impl Receiver<PublicKey = P>,
-        ),
-    ) {
+    async fn run(self, network: (impl Sender<PublicKey = P>, impl Receiver<PublicKey = P>)) {
         let (sender, receiver) = network;
         let mut actor_task = self.actor.start(sender, receiver);
         let mut shutdown = self.context.stopped();

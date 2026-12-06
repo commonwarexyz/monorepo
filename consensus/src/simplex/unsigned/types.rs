@@ -12,10 +12,7 @@ use commonware_codec::{
     Buf, EncodeSize, Error, FixedSize, MaxEncodeSize, RangeCfg, Read, ReadExt, Write,
     util::max_items_size,
 };
-use commonware_cryptography::{
-    Digest, Hasher as _, Sha256,
-    sha256::Digest as Sha256Digest,
-};
+use commonware_cryptography::{Digest, Hasher as _, Sha256, sha256::Digest as Sha256Digest};
 use commonware_utils::bitmap::BitMap;
 use core::fmt::{self, Display, Formatter};
 
@@ -486,9 +483,11 @@ impl NullifiedBitmap {
     /// Iterates over every nullified view represented in this bitmap in ascending order.
     pub fn views(&self) -> impl Iterator<Item = View> + '_ {
         let base = self.base.get();
-        self.bits
-            .ones_iter()
-            .filter_map(move |offset| base.checked_add(offset).filter(|&v| v < u64::MAX).map(View::new))
+        self.bits.ones_iter().filter_map(move |offset| {
+            base.checked_add(offset)
+                .filter(|&v| v < u64::MAX)
+                .map(View::new)
+        })
     }
 
     /// Returns the highest view slot covered by this bitmap.
@@ -496,7 +495,11 @@ impl NullifiedBitmap {
     /// Guaranteed exact and non-panicking because [`Self::new`], [`Self::from_views`], and
     /// [`Read`] enforce a non-empty bitmap with `base + len - 1 < u64::MAX`.
     pub const fn end_view(&self) -> View {
-        View::new(self.base.get().saturating_add(self.bits.len().saturating_sub(1)))
+        View::new(
+            self.base
+                .get()
+                .saturating_add(self.bits.len().saturating_sub(1)),
+        )
     }
 
     /// Sets `view` in this bitmap when `view` is within `MAX_NULLIFIED_BITMAP_VIEWS` of
@@ -831,10 +834,8 @@ impl<D: Digest> Read for Batch<D> {
     type Cfg = usize;
 
     fn read_cfg(reader: &mut impl Buf, max_statements: &usize) -> Result<Self, Error> {
-        let statements = Vec::<Statement<D>>::read_cfg(
-            reader,
-            &(RangeCfg::from(1..=*max_statements), ()),
-        )?;
+        let statements =
+            Vec::<Statement<D>>::read_cfg(reader, &(RangeCfg::from(1..=*max_statements), ()))?;
         // Reject duplicate or overlapping NullifiedBitmap ranges in the same epoch and cap
         // total set bitmap views per batch to MAX_NULLIFIED_BITMAP_VIEWS.
         let mut seen_ranges: Vec<(Epoch, View, View)> = Vec::new();
@@ -878,9 +879,9 @@ where
             let stmt = Statement::arbitrary(u)?;
             if let Statement::NullifiedBitmap(ref bm) = stmt {
                 let end = bm.end_view();
-                let overlaps = seen_ranges.iter().any(|&(pe, pb, pend)| {
-                    pe == bm.epoch && bm.base <= pend && pb <= end
-                });
+                let overlaps = seen_ranges
+                    .iter()
+                    .any(|&(pe, pb, pend)| pe == bm.epoch && bm.base <= pend && pb <= end);
                 let next_total = total_bitmap_views.saturating_add(bm.bits.count_ones());
                 if overlaps || next_total > MAX_NULLIFIED_BITMAP_VIEWS as u64 {
                     statements.push(Statement::Nullified(arbitrary_valid_round(u)?));
@@ -1268,7 +1269,9 @@ mod tests {
         }
         assert!(Vote::<Sha256Digest>::decode(Bytes::from_static(&[6u8])).is_err());
 
-        let bm = NullifiedBitmap::from_views(Epoch::new(2), &[View::new(3), View::new(7)]).pop().unwrap();
+        let bm = NullifiedBitmap::from_views(Epoch::new(2), &[View::new(3), View::new(7)])
+            .pop()
+            .unwrap();
         let stmts = [
             Statement::Notarize(cand.clone()),
             Statement::Echo(cand.clone()),
@@ -1372,11 +1375,30 @@ mod tests {
         );
         assert!(Candidate::<Sha256Digest>::decode(c_parent_max.encode()).is_err());
 
-        assert!(Vote::<Sha256Digest>::decode(Vote::<Sha256Digest>::Nullify(max_round).encode()).is_err());
-        assert!(Vote::<Sha256Digest>::decode(Vote::<Sha256Digest>::Nullified(max_round).encode()).is_err());
-        assert!(Statement::<Sha256Digest>::decode(Statement::<Sha256Digest>::Nullify(max_round).encode()).is_err());
-        assert!(Statement::<Sha256Digest>::decode(Statement::<Sha256Digest>::Nullified(max_round).encode()).is_err());
-        assert!(Statement::<Sha256Digest>::decode(Statement::<Sha256Digest>::Finalized(c_max).encode()).is_err());
+        assert!(
+            Vote::<Sha256Digest>::decode(Vote::<Sha256Digest>::Nullify(max_round).encode())
+                .is_err()
+        );
+        assert!(
+            Vote::<Sha256Digest>::decode(Vote::<Sha256Digest>::Nullified(max_round).encode())
+                .is_err()
+        );
+        assert!(
+            Statement::<Sha256Digest>::decode(
+                Statement::<Sha256Digest>::Nullify(max_round).encode()
+            )
+            .is_err()
+        );
+        assert!(
+            Statement::<Sha256Digest>::decode(
+                Statement::<Sha256Digest>::Nullified(max_round).encode()
+            )
+            .is_err()
+        );
+        assert!(
+            Statement::<Sha256Digest>::decode(Statement::<Sha256Digest>::Finalized(c_max).encode())
+                .is_err()
+        );
 
         let bm_max = NullifiedBitmap {
             epoch,
@@ -1430,7 +1452,10 @@ mod tests {
 
         let bytes = batch.encode();
         assert!(bytes.len() <= Batch::<Sha256Digest>::max_encode_size(3));
-        assert_eq!(Batch::<Sha256Digest>::decode_cfg(bytes.clone(), &3).unwrap(), batch);
+        assert_eq!(
+            Batch::<Sha256Digest>::decode_cfg(bytes.clone(), &3).unwrap(),
+            batch
+        );
         assert!(Batch::<Sha256Digest>::decode_cfg(bytes.clone(), &4).is_ok());
         assert!(Batch::<Sha256Digest>::decode_cfg(bytes, &2).is_err());
 
@@ -1444,22 +1469,27 @@ mod tests {
             base: View::new(u64::MAX - MAX_NULLIFIED_BITMAP_VIEWS as u64),
             bits: BitMap::ones(MAX_NULLIFIED_BITMAP_VIEWS as u64),
         };
-        let full_batch =
-            Batch::new(vec![Statement::<Sha256Digest>::NullifiedBitmap(wide_bm); MAX_BATCH_SIZE])
-                .unwrap();
+        let full_batch = Batch::new(vec![
+            Statement::<Sha256Digest>::NullifiedBitmap(wide_bm);
+            MAX_BATCH_SIZE
+        ])
+        .unwrap();
         assert!(full_batch.encode().len() <= max_payload_size::<Sha256Digest>());
     }
 
     #[test]
     fn test_batch_rejects_duplicate_overlapping_and_excess_nullified_bitmaps() {
         let epoch = Epoch::new(1);
-        let bm1 = NullifiedBitmap::from_views(epoch, &[View::new(10), View::new(15), View::new(20)])
+        let bm1 =
+            NullifiedBitmap::from_views(epoch, &[View::new(10), View::new(15), View::new(20)])
+                .pop()
+                .unwrap();
+        let bm_overlap = NullifiedBitmap::from_views(epoch, &[View::new(18), View::new(25)])
             .pop()
             .unwrap();
-        let bm_overlap =
-            NullifiedBitmap::from_views(epoch, &[View::new(18), View::new(25)]).pop().unwrap();
-        let bm_disjoint =
-            NullifiedBitmap::from_views(epoch, &[View::new(21), View::new(30)]).pop().unwrap();
+        let bm_disjoint = NullifiedBitmap::from_views(epoch, &[View::new(21), View::new(30)])
+            .pop()
+            .unwrap();
 
         // Duplicate bitmap range must be rejected at decode.
         let dup = Batch::new(vec![
@@ -1550,7 +1580,10 @@ mod tests {
         for rec in records {
             let bytes = rec.encode();
             assert!(bytes.len() <= max_size);
-            assert_eq!(Record::<Sha256Digest>::decode_cfg(bytes.clone(), &5).unwrap(), rec);
+            assert_eq!(
+                Record::<Sha256Digest>::decode_cfg(bytes.clone(), &5).unwrap(),
+                rec
+            );
             if matches!(
                 rec,
                 Record::Notarized { .. }

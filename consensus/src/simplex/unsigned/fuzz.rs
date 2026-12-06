@@ -239,9 +239,9 @@ impl Harness {
             }
         }
         for y in (w.get() + 1)..v.get() {
-            let ok = j.iter().any(|r| {
-                matches!(r, Record::Nullified { round, .. } if round.view().get() == y)
-            });
+            let ok = j
+                .iter()
+                .any(|r| matches!(r, Record::Nullified { round, .. } if round.view().get() == y));
             if !ok {
                 self.fail(format!(
                     "node {i} notarized v{v} parent v{w} without nullified(v{y})"
@@ -262,7 +262,9 @@ impl Harness {
                     self.fail(format!("node {i} Notarize after Nullify in v{v}"));
                 }
                 if self.nodes[i].finalize.get(&v).is_some_and(|f| *f != id) {
-                    self.fail(format!("LOCK: node {i} Notarize(c') after Finalize(c) in v{v}"));
+                    self.fail(format!(
+                        "LOCK: node {i} Notarize(c') after Finalize(c) in v{v}"
+                    ));
                 }
                 self.check_notarize_evidence(i, c);
                 self.nodes[i].notarize.insert(v, id);
@@ -280,7 +282,9 @@ impl Harness {
                     self.fail(format!("node {i} duplicate Echo record in v{v}"));
                 }
                 if len > 3 {
-                    self.fail(format!("Echo bound: node {i} sent {len} Echo votes in v{v}"));
+                    self.fail(format!(
+                        "Echo bound: node {i} sent {len} Echo votes in v{v}"
+                    ));
                 }
                 self.stat("own_echo");
             }
@@ -292,7 +296,9 @@ impl Harness {
                     self.fail(format!("node {i} duplicate Notarized record in v{v}"));
                 }
                 if len > 8 {
-                    self.fail(format!("Notarized bound: node {i} sent {len} Notarized votes in v{v}"));
+                    self.fail(format!(
+                        "Notarized bound: node {i} sent {len} Notarized votes in v{v}"
+                    ));
                 }
                 if len > 1 {
                     self.stat("own_notarized_2nd_candidate");
@@ -325,12 +331,18 @@ impl Harness {
                     self.fail(format!("node {i} Finalize after own Nullified in v{v}"));
                 }
                 if nd.notarize.get(&v).is_some_and(|x| *x != id) {
-                    self.fail(format!("LOCK: node {i} Finalize(c) after Notarize(c') in v{v}"));
+                    self.fail(format!(
+                        "LOCK: node {i} Finalize(c) after Notarize(c') in v{v}"
+                    ));
                 }
                 if nd.echo.get(&v).is_some_and(|s| s.iter().any(|x| *x != id)) {
                     self.fail(format!("LOCK: node {i} Finalize(c) after Echo(c') in v{v}"));
                 }
-                if nd.notarized.get(&v).is_some_and(|s| s.iter().any(|x| *x != id)) {
+                if nd
+                    .notarized
+                    .get(&v)
+                    .is_some_and(|s| s.iter().any(|x| *x != id))
+                {
                     self.fail(format!("node {i} Finalize(c) after Notarized(c') in v{v}"));
                 }
                 if !nd.notarize.contains_key(&v) {
@@ -789,10 +801,7 @@ impl Harness {
                 } else {
                     let payload = self.fresh();
                     let d = Candidate::new(
-                        Round::new(
-                            e,
-                            View::new(c.view().get() + self.rng.random_range(1..4)),
-                        ),
+                        Round::new(e, View::new(c.view().get() + self.rng.random_range(1..4))),
                         c.view(),
                         c.id(),
                         payload,

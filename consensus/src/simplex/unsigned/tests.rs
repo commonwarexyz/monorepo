@@ -154,7 +154,8 @@ impl<P: PublicKeyTrait, D: Digest> ReporterTrait for UnsignedReporter<P, D> {
                 assert_eq!(not.certificate.signers().len(), n);
                 assert!(not.certificate.signers().count() >= quorum);
                 if let Some(log) = &self.log {
-                    log.lock().push(format!("report:notarization:{}", not.view()));
+                    log.lock()
+                        .push(format!("report:notarization:{}", not.view()));
                 }
                 self.notarizations
                     .lock()
@@ -170,9 +171,14 @@ impl<P: PublicKeyTrait, D: Digest> ReporterTrait for UnsignedReporter<P, D> {
                 assert_eq!(c.certificate.signers().len(), n);
                 assert!(c.certificate.signers().count() >= quorum);
                 if let Some(log) = &self.log {
-                    log.lock().push(format!("report:certification:{}", c.view()));
+                    log.lock()
+                        .push(format!("report:certification:{}", c.view()));
                 }
-                self.certifications.lock().entry(c.view()).or_default().push(c);
+                self.certifications
+                    .lock()
+                    .entry(c.view())
+                    .or_default()
+                    .push(c);
             }
             Activity::Nullification(null) => {
                 let encoded = null.encode();
@@ -182,7 +188,8 @@ impl<P: PublicKeyTrait, D: Digest> ReporterTrait for UnsignedReporter<P, D> {
                 assert_eq!(null.certificate.signers().len(), n);
                 assert!(null.certificate.signers().count() >= quorum);
                 if let Some(log) = &self.log {
-                    log.lock().push(format!("report:nullification:{}", null.view()));
+                    log.lock()
+                        .push(format!("report:nullification:{}", null.view()));
                 }
                 self.nullifications.lock().insert(null.view(), null);
             }
@@ -217,9 +224,7 @@ impl<P: PublicKeyTrait, D: Digest> ReporterTrait for UnsignedReporter<P, D> {
                 }
                 let cur = *latest;
                 drop(latest);
-                self.subscribers
-                    .lock()
-                    .retain(|sub| sub.send_lossy(cur));
+                self.subscribers.lock().retain(|sub| sub.send_lossy(cur));
             }
             _ => {}
         }
@@ -683,13 +688,7 @@ fn test_partition_then_heal() {
             let split = 6;
             (i < split && j >= split) || (i >= split && j < split)
         };
-        link_validators(
-            &mut oracle,
-            &fx.participants,
-            &link,
-            Some(same_half),
-        )
-        .await;
+        link_validators(&mut oracle, &fx.participants, &link, Some(same_half)).await;
 
         let relay = Arc::new(mocks::relay::Relay::<Sha256Digest, PublicKey>::new());
         let mut reporters = Vec::new();
@@ -721,13 +720,7 @@ fn test_partition_then_heal() {
         }
 
         // Heal the partition and wait for all 10 validators to finalize.
-        link_validators(
-            &mut oracle,
-            &fx.participants,
-            &link,
-            Some(cross_half),
-        )
-        .await;
+        link_validators(&mut oracle, &fx.participants, &link, Some(cross_half)).await;
         wait_for_finalization(&context, &mut reporters, target).await;
         assert_cluster_safety(&reporters, &mut oracle, &HashSet::new(), false).await;
     });
@@ -788,7 +781,8 @@ fn test_unclean_shutdown() {
                 }));
             }
 
-            let wait = context.random_range(Duration::from_millis(300)..Duration::from_millis(3000));
+            let wait =
+                context.random_range(Duration::from_millis(300)..Duration::from_millis(3000));
             let done = select! {
                 _ = context.sleep(wait) => {
                     all_generations.lock().push(reporters.clone());
@@ -883,7 +877,9 @@ impl EquivocatingLeader {
                 if cand.epoch() != self.epoch {
                     continue;
                 }
-                seen_candidates.entry(cand.view()).or_insert_with(|| cand.clone());
+                seen_candidates
+                    .entry(cand.view())
+                    .or_insert_with(|| cand.clone());
 
                 let next_view = cand.view().next();
                 let next_round = Round::new(self.epoch, next_view);
@@ -895,18 +891,28 @@ impl EquivocatingLeader {
                 let raw_b = (next_round, cand.payload, self.context.random::<u64>()).encode();
                 let dig_a = Sha256::hash(&[&raw_a]);
                 let dig_b = Sha256::hash(&[&raw_b]);
-                self.relay.broadcast(&me_pk, Recipients::All, (dig_a, raw_a));
-                self.relay.broadcast(&me_pk, Recipients::All, (dig_b, raw_b));
+                self.relay
+                    .broadcast(&me_pk, Recipients::All, (dig_a, raw_a));
+                self.relay
+                    .broadcast(&me_pk, Recipients::All, (dig_b, raw_b));
 
                 let cand_a = Candidate::new(next_round, cand.view(), cand.id(), dig_a);
                 let cand_b = Candidate::new(next_round, cand.view(), cand.id(), dig_b);
-                let batch_a = Batch::new(vec![Statement::Notarize(cand_a)]).unwrap().encode();
-                let batch_b = Batch::new(vec![Statement::Notarize(cand_b)]).unwrap().encode();
+                let batch_a = Batch::new(vec![Statement::Notarize(cand_a)])
+                    .unwrap()
+                    .encode();
+                let batch_b = Batch::new(vec![Statement::Notarize(cand_b)])
+                    .unwrap()
+                    .encode();
 
                 // Split peers across two conflicting proposals.
                 let mid = others.len() / 2;
                 sender.send(Recipients::Some(others[..mid].to_vec()), batch_a, true);
-                sender.send(Recipients::Some(others[mid..].to_vec()), batch_b.clone(), true);
+                sender.send(
+                    Recipients::Some(others[mid..].to_vec()),
+                    batch_b.clone(),
+                    true,
+                );
                 split_attacks += 1;
 
                 // After exercising split-proposal equivocation, also send a direct double-Notarize
@@ -937,7 +943,10 @@ fn test_byzantine_equivocating_leader() {
         link_validators(&mut oracle, &fx.participants, &link, None).await;
 
         let relay = Arc::new(mocks::relay::Relay::<Sha256Digest, PublicKey>::new());
-        let genesis = Candidate::genesis(TEST_EPOCH, mocks::application::genesis::<Sha256>(TEST_EPOCH));
+        let genesis = Candidate::genesis(
+            TEST_EPOCH,
+            mocks::application::genesis::<Sha256>(TEST_EPOCH),
+        );
         let byz_pk = fx.participants[0].clone();
         let byz_ch = channels.remove(&byz_pk).unwrap();
         let byz = EquivocatingLeader {
@@ -1071,11 +1080,7 @@ impl CheckedSender for WithholdingChecked<'_> {
             .collect()
     }
 
-    fn send(
-        self,
-        message: impl Into<IoBufs> + Send,
-        priority: bool,
-    ) -> Unreliable<Feedback> {
+    fn send(self, message: impl Into<IoBufs> + Send, priority: bool) -> Unreliable<Feedback> {
         let bytes = message.into().coalesce();
         let Ok(batch) = Batch::<Sha256Digest>::decode_cfg(bytes.clone(), &MAX_BATCH_SIZE) else {
             let _ = self.inner.send(Recipients::All, bytes, priority);
@@ -1093,7 +1098,9 @@ impl CheckedSender for WithholdingChecked<'_> {
             .filter(|pk| *pk != self.me && *pk != self.victim)
             .cloned()
             .collect();
-        let _ = self.inner.send(Recipients::Some(non_victim), bytes, priority);
+        let _ = self
+            .inner
+            .send(Recipients::Some(non_victim), bytes, priority);
         if let Some(victim_batch) = Batch::new(filtered) {
             let _ = self.inner.send(
                 Recipients::One(self.victim.clone()),
@@ -1369,16 +1376,13 @@ impl CheckedSender for FakeChecked {
         Vec::new()
     }
 
-    fn send(
-        self,
-        message: impl Into<IoBufs> + Send,
-        priority: bool,
-    ) -> Unreliable<Feedback> {
+    fn send(self, message: impl Into<IoBufs> + Send, priority: bool) -> Unreliable<Feedback> {
         let bytes = message.into().coalesce();
         let batch = Batch::<Sha256Digest>::decode_cfg(bytes, &MAX_BATCH_SIZE)
             .expect("actor emitted valid batch");
         if let Some(log) = &self.log {
-            log.lock().push(format!("send:prio={priority}:len={}", batch.len()));
+            log.lock()
+                .push(format!("send:prio={priority}:len={}", batch.len()));
         }
         self.sent.lock().push((batch.into_statements(), priority));
         Unreliable::new(Feedback::Ok)
@@ -1457,7 +1461,8 @@ impl Automaton for ScriptedApp {
     async fn propose(&mut self, context: Self::Context) -> oneshot::Receiver<Self::Digest> {
         self.propose_calls.fetch_add(1, Ordering::SeqCst);
         if let Some(log) = &self.log {
-            log.lock().push(format!("app:propose:{}", context.round.view()));
+            log.lock()
+                .push(format!("app:propose:{}", context.round.view()));
         }
         let (tx, rx) = oneshot::channel();
         if !matches!(self.mode, AppMode::DropPropose) {
@@ -1474,7 +1479,8 @@ impl Automaton for ScriptedApp {
     ) -> oneshot::Receiver<bool> {
         self.verify_calls.fetch_add(1, Ordering::SeqCst);
         if let Some(log) = &self.log {
-            log.lock().push(format!("app:verify:{}", context.round.view()));
+            log.lock()
+                .push(format!("app:verify:{}", context.round.view()));
         }
         let (tx, rx) = oneshot::channel();
         if !matches!(self.mode, AppMode::DropVerify) {
@@ -1581,7 +1587,10 @@ fn test_sender_blocking_and_wrong_epoch() {
         assert_eq!(blocker.blocked().len(), 1);
 
         // 3. Malformed bytes from participant 1 block participant 1.
-        let _ = in_tx.send((fx.participants[1].clone(), commonware_runtime::IoBuf::from(vec![0xFFu8])));
+        let _ = in_tx.send((
+            fx.participants[1].clone(),
+            commonware_runtime::IoBuf::from(vec![0xFFu8]),
+        ));
         context.sleep(Duration::from_millis(10)).await;
         assert_eq!(blocker.blocked().len(), 2);
         assert_eq!(blocker.blocked()[1], fx.participants[1]);
@@ -1605,12 +1614,9 @@ fn test_sender_blocking_and_wrong_epoch() {
         assert_eq!(blocker.blocked()[2], fx.participants[2]);
 
         // 5. Nullify + Finalize from participant 3 blocks participant 3.
-        let nf_batch = Batch::new(vec![
-            Statement::Nullify(c1.round),
-            Statement::Finalize(c1),
-        ])
-        .unwrap()
-        .encode();
+        let nf_batch = Batch::new(vec![Statement::Nullify(c1.round), Statement::Finalize(c1)])
+            .unwrap()
+            .encode();
         let _ = in_tx.send((fx.participants[3].clone(), nf_batch.into()));
         context.sleep(Duration::from_millis(10)).await;
         assert_eq!(blocker.blocked().len(), 4);
@@ -1628,7 +1634,8 @@ fn test_timers_ta_never_cancelled_and_sends_before_app_await() {
     runner.start(|mut context| async move {
         let fx = fixture(&mut context, 4);
         let genesis = Candidate::genesis(TEST_EPOCH, Sha256Digest::from([0u8; 32]));
-        let elector: RoundRobinElector<Scheme<PublicKey>> = RoundRobin::<Sha256>::default().build(fx.schemes[0].participants());
+        let elector: RoundRobinElector<Scheme<PublicKey>> =
+            RoundRobin::<Sha256>::default().build(fx.schemes[0].participants());
         // Pick a participant that is NOT the leader of view 1.
         let leader1 = elector.elect(Round::new(TEST_EPOCH, View::new(1)), ());
         let me_idx = (0..4usize)
@@ -1676,7 +1683,9 @@ fn test_timers_ta_never_cancelled_and_sends_before_app_await() {
             genesis.id(),
             Sha256Digest::from([7u8; 32]),
         );
-        let b = Batch::new(vec![Statement::Notarize(c1.clone())]).unwrap().encode();
+        let b = Batch::new(vec![Statement::Notarize(c1.clone())])
+            .unwrap()
+            .encode();
         let _ = in_tx.send((fx.participants[leader_idx].clone(), b.clone().into()));
         for (idx, pk) in fx.participants.iter().enumerate() {
             if idx != me_idx && idx != leader_idx {
@@ -1689,7 +1698,10 @@ fn test_timers_ta_never_cancelled_and_sends_before_app_await() {
         let sent_before_ta = fake_tx.sent_statements();
         assert!(
             sent_before_ta.iter().any(|(stmts, prio)| {
-                *prio && stmts.iter().any(|s| matches!(s, Statement::Finalize(c) if c == &c1))
+                *prio
+                    && stmts
+                        .iter()
+                        .any(|s| matches!(s, Statement::Finalize(c) if c == &c1))
             }),
             "expected priority Finalize vote after Q1 + certify"
         );
@@ -1711,12 +1723,17 @@ fn test_timers_ta_never_cancelled_and_sends_before_app_await() {
         // non-priority summary with Finalize(c1) and NO Nullify(1) because locked.
         context.sleep(Duration::from_secs(1)).await;
         let sent_after_ta = fake_tx.sent_statements();
-        assert!(sent_after_ta.len() > count_before_ta, "t_a must fire and send summary");
+        assert!(
+            sent_after_ta.len() > count_before_ta,
+            "t_a must fire and send summary"
+        );
         assert!(
             sent_after_ta[count_before_ta..]
                 .iter()
                 .any(|(stmts, prio)| !*prio
-                    && stmts.iter().any(|s| matches!(s, Statement::Finalize(c) if c == &c1))),
+                    && stmts
+                        .iter()
+                        .any(|s| matches!(s, Statement::Finalize(c) if c == &c1))),
             "t_a summary must include own Finalize(c1)"
         );
         assert!(
@@ -1744,8 +1761,11 @@ fn test_dropped_app_responses_and_certify_never_retried() {
     runner.start(|mut context| async move {
         let fx = fixture(&mut context, 4);
         let genesis = Candidate::genesis(TEST_EPOCH, Sha256Digest::from([0u8; 32]));
-        let elector: RoundRobinElector<Scheme<PublicKey>> = RoundRobin::<Sha256>::default().build(fx.schemes[0].participants());
-        let leader1 = elector.elect(Round::new(TEST_EPOCH, View::new(1)), ()).get() as usize;
+        let elector: RoundRobinElector<Scheme<PublicKey>> =
+            RoundRobin::<Sha256>::default().build(fx.schemes[0].participants());
+        let leader1 = elector
+            .elect(Round::new(TEST_EPOCH, View::new(1)), ())
+            .get() as usize;
         let follower1 = (0..4usize).find(|&i| i != leader1).unwrap();
 
         // 1. Dropped propose triggers Nullify(1).
@@ -1776,7 +1796,9 @@ fn test_dropped_app_responses_and_certify_never_retried() {
             let handle = engine.start((fake_tx.clone(), FakeReceiver { rx: in_rx }));
             context.sleep(Duration::from_millis(20)).await;
             assert!(fake_tx.sent_statements().iter().any(|(stmts, _)| {
-                stmts.iter().any(|s| matches!(s, Statement::Nullify(r) if r.view() == View::new(1)))
+                stmts
+                    .iter()
+                    .any(|s| matches!(s, Statement::Nullify(r) if r.view() == View::new(1)))
             }));
             handle.abort();
         }
@@ -1816,11 +1838,16 @@ fn test_dropped_app_responses_and_certify_never_retried() {
             );
             let _ = in_tx.send((
                 fx.participants[leader1].clone(),
-                Batch::new(vec![Statement::Notarize(c1)]).unwrap().encode().into(),
+                Batch::new(vec![Statement::Notarize(c1)])
+                    .unwrap()
+                    .encode()
+                    .into(),
             ));
             context.sleep(Duration::from_millis(20)).await;
             assert!(fake_tx.sent_statements().iter().any(|(stmts, _)| {
-                stmts.iter().any(|s| matches!(s, Statement::Nullify(r) if r.view() == View::new(1)))
+                stmts
+                    .iter()
+                    .any(|s| matches!(s, Statement::Nullify(r) if r.view() == View::new(1)))
             }));
             handle.abort();
         }
@@ -1859,7 +1886,9 @@ fn test_dropped_app_responses_and_certify_never_retried() {
                 genesis.id(),
                 Sha256Digest::from([4u8; 32]),
             );
-            let notarize_b = Batch::new(vec![Statement::Notarize(c1.clone())]).unwrap().encode();
+            let notarize_b = Batch::new(vec![Statement::Notarize(c1.clone())])
+                .unwrap()
+                .encode();
             let notarized_b = Batch::new(vec![Statement::Notarized(c1)]).unwrap().encode();
             for (idx, pk) in fx.participants.iter().enumerate() {
                 if idx != follower1 {
@@ -1868,11 +1897,16 @@ fn test_dropped_app_responses_and_certify_never_retried() {
                 }
             }
             context.sleep(Duration::from_millis(50)).await;
-            assert_eq!(certify_calls.load(Ordering::SeqCst), 1, "certify called once and never retried");
+            assert_eq!(
+                certify_calls.load(Ordering::SeqCst),
+                1,
+                "certify called once and never retried"
+            );
             assert!(
-                !fake_tx.sent_statements().iter().any(|(stmts, _)| {
-                    stmts.iter().any(|s| matches!(s, Statement::Nullify(_)))
-                }),
+                !fake_tx
+                    .sent_statements()
+                    .iter()
+                    .any(|(stmts, _)| { stmts.iter().any(|s| matches!(s, Statement::Nullify(_))) }),
                 "dropped certify must not trigger Nullify"
             );
             handle.abort();
@@ -1906,48 +1940,54 @@ fn test_journal_replay_re_reports_and_pruning() {
     let c1_a = c1;
     let c2_a = c2.clone();
     let part1 = partition.clone();
-    let (_, checkpoint) = deterministic::Runner::timed(Duration::from_secs(30)).start_and_recover(|context| async move {
-        let (in_tx, in_rx) = commonware_utils::channel::mpsc::unbounded_channel();
-        let fake_tx = FakeSender::new(None);
-        let app = ScriptedApp::new(AppMode::AcceptAll, None);
-        let reporter = UnsignedReporter::new(fx1.schemes[0].clone());
-        let engine = Engine::new(
-            context.child("engine"),
-            Config {
-                scheme: fx1.schemes[0].clone(),
-                elector: RoundRobin::<Sha256>::default(),
-                blocker: RecordingBlocker::new(),
-                automaton: app.clone(),
-                relay: app,
-                reporter: reporter.clone(),
-                partition: part1.clone(),
-                epoch: TEST_EPOCH,
-                floor: Floor::Genesis(genesis.payload),
-                replay_buffer: NZUsize!(64 * 1024),
-                write_buffer: NZUsize!(64 * 1024),
-                page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
-                leader_timeout: Duration::from_secs(10),
-                certification_timeout: Duration::from_secs(20),
-                summary_interval: Duration::from_secs(1),
-            },
-        );
-        let _handle = engine.start((fake_tx, FakeReceiver { rx: in_rx }));
-        context.sleep(Duration::from_millis(10)).await;
+    let (_, checkpoint) = deterministic::Runner::timed(Duration::from_secs(30)).start_and_recover(
+        |context| async move {
+            let (in_tx, in_rx) = commonware_utils::channel::mpsc::unbounded_channel();
+            let fake_tx = FakeSender::new(None);
+            let app = ScriptedApp::new(AppMode::AcceptAll, None);
+            let reporter = UnsignedReporter::new(fx1.schemes[0].clone());
+            let engine = Engine::new(
+                context.child("engine"),
+                Config {
+                    scheme: fx1.schemes[0].clone(),
+                    elector: RoundRobin::<Sha256>::default(),
+                    blocker: RecordingBlocker::new(),
+                    automaton: app.clone(),
+                    relay: app,
+                    reporter: reporter.clone(),
+                    partition: part1.clone(),
+                    epoch: TEST_EPOCH,
+                    floor: Floor::Genesis(genesis.payload),
+                    replay_buffer: NZUsize!(64 * 1024),
+                    write_buffer: NZUsize!(64 * 1024),
+                    page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
+                    leader_timeout: Duration::from_secs(10),
+                    certification_timeout: Duration::from_secs(20),
+                    summary_interval: Duration::from_secs(1),
+                },
+            );
+            let _handle = engine.start((fake_tx, FakeReceiver { rx: in_rx }));
+            context.sleep(Duration::from_millis(10)).await;
 
-        // Feed Q = 3 Finalize votes for view 1 and view 2.
-        let fin1 = Batch::new(vec![Statement::Finalize(c1_a)]).unwrap().encode();
-        let fin2 = Batch::new(vec![Statement::Finalize(c2_a)]).unwrap().encode();
-        for pk in fx1.participants.iter().skip(1) {
-            let _ = in_tx.send((pk.clone(), fin1.clone().into()));
-        }
-        context.sleep(Duration::from_millis(20)).await;
-        for pk in fx1.participants.iter().skip(1) {
-            let _ = in_tx.send((pk.clone(), fin2.clone().into()));
-        }
-        context.sleep(Duration::from_millis(30)).await;
-        assert_eq!(reporter.finalization_count(View::new(1)), 1);
-        assert_eq!(reporter.finalization_count(View::new(2)), 1);
-    });
+            // Feed Q = 3 Finalize votes for view 1 and view 2.
+            let fin1 = Batch::new(vec![Statement::Finalize(c1_a)])
+                .unwrap()
+                .encode();
+            let fin2 = Batch::new(vec![Statement::Finalize(c2_a)])
+                .unwrap()
+                .encode();
+            for pk in fx1.participants.iter().skip(1) {
+                let _ = in_tx.send((pk.clone(), fin1.clone().into()));
+            }
+            context.sleep(Duration::from_millis(20)).await;
+            for pk in fx1.participants.iter().skip(1) {
+                let _ = in_tx.send((pk.clone(), fin2.clone().into()));
+            }
+            context.sleep(Duration::from_millis(30)).await;
+            assert_eq!(reporter.finalization_count(View::new(1)), 1);
+            assert_eq!(reporter.finalization_count(View::new(2)), 1);
+        },
+    );
 
     // Phase 2: restart over the checkpointed storage.
     // Confirm section 1 was pruned on disk, section 2 holds Finalized(c2), and restart re-reports c2.
@@ -2017,9 +2057,10 @@ fn test_journal_replay_re_reports_and_pruning() {
         );
         // Restart is not a timeout: no Nullify sent before t_l.
         assert!(
-            !fake_tx.sent_statements().iter().any(|(stmts, _)| {
-                stmts.iter().any(|s| matches!(s, Statement::Nullify(_)))
-            }),
+            !fake_tx
+                .sent_statements()
+                .iter()
+                .any(|(stmts, _)| { stmts.iter().any(|s| matches!(s, Statement::Nullify(_))) }),
             "restart must arm fresh timers and not nullify immediately"
         );
     });
@@ -2108,8 +2149,8 @@ fn test_actor_configured_floor_lower_restart_reports_nothing() {
     let fx1 = fx.clone();
     let c5_a = c5.clone();
     let part1 = partition.clone();
-    let (_, checkpoint) =
-        deterministic::Runner::timed(Duration::from_secs(30)).start_and_recover(|context| async move {
+    let (_, checkpoint) = deterministic::Runner::timed(Duration::from_secs(30)).start_and_recover(
+        |context| async move {
             let (_in_tx, in_rx) = commonware_utils::channel::mpsc::unbounded_channel();
             let fake_tx = FakeSender::new(None);
             let app = ScriptedApp::new(AppMode::AcceptAll, None);
@@ -2137,7 +2178,8 @@ fn test_actor_configured_floor_lower_restart_reports_nothing() {
             let _handle = engine.start((fake_tx, FakeReceiver { rx: in_rx }));
             context.sleep(Duration::from_millis(50)).await;
             assert_eq!(reporter.finalization_count(View::new(5)), 0);
-        });
+        },
+    );
 
     // Phase 2: restart over the same journal with a lower configured floor (Genesis).
     deterministic::Runner::from(checkpoint).start(|context| async move {
@@ -2175,7 +2217,9 @@ fn test_actor_configured_floor_lower_restart_reports_nothing() {
         );
         assert!(
             fake_tx.sent_statements().iter().any(|(stmts, _)| {
-                stmts.iter().any(|s| matches!(s, Statement::Finalized(c) if c == &c5))
+                stmts
+                    .iter()
+                    .any(|s| matches!(s, Statement::Finalized(c) if c == &c5))
             }),
             "restarted node must preserve configured floor c5 and advertise Finalized(c5)"
         );
@@ -2370,7 +2414,9 @@ fn test_actor_dropped_live_vote_recovered_by_summary() {
         let genesis = Candidate::genesis(TEST_EPOCH, Sha256Digest::from([0u8; 32]));
         let elector: RoundRobinElector<Scheme<PublicKey>> =
             RoundRobin::<Sha256>::default().build(fx.schemes[0].participants());
-        let leader1 = elector.elect(Round::new(TEST_EPOCH, View::new(1)), ()).get() as usize;
+        let leader1 = elector
+            .elect(Round::new(TEST_EPOCH, View::new(1)), ())
+            .get() as usize;
 
         let (in_tx, in_rx) = commonware_utils::channel::mpsc::unbounded_channel();
         let summaries = Arc::new(Mutex::new(Vec::new()));
@@ -2404,7 +2450,10 @@ fn test_actor_dropped_live_vote_recovered_by_summary() {
 
         // Leader proposes in view 1. Its live Notarize is dropped by DroppingLiveSender.
         context.sleep(Duration::from_millis(50)).await;
-        assert!(dropped_live.load(Ordering::SeqCst) >= 1, "live Notarize should have been dropped");
+        assert!(
+            dropped_live.load(Ordering::SeqCst) >= 1,
+            "live Notarize should have been dropped"
+        );
 
         // Advance past t_l = 1s: leader timer marks cv stuck and emits summary with Notarize(c1).
         context.sleep(Duration::from_millis(1100)).await;
@@ -2494,14 +2543,16 @@ fn test_actor_crash_between_sync_and_send() {
     let genesis = Candidate::genesis(TEST_EPOCH, Sha256Digest::from([0u8; 32]));
     let elector: RoundRobinElector<Scheme<PublicKey>> =
         RoundRobin::<Sha256>::default().build(fx.schemes[0].participants());
-    let leader1 = elector.elect(Round::new(TEST_EPOCH, View::new(1)), ()).get() as usize;
+    let leader1 = elector
+        .elect(Round::new(TEST_EPOCH, View::new(1)), ())
+        .get() as usize;
     let expected_payload = Sha256::hash(&[&1u64.to_be_bytes()]);
 
     // Phase 1: leader proposes, syncs Record::Vote(Notarize(c1)), and crashes before send.
     let fx1 = fx.clone();
     let part1 = partition.clone();
-    let (_, checkpoint) =
-        deterministic::Runner::timed(Duration::from_secs(30)).start_and_recover(|context| async move {
+    let (_, checkpoint) = deterministic::Runner::timed(Duration::from_secs(30)).start_and_recover(
+        |context| async move {
             let (_in_tx, in_rx) = commonware_utils::channel::mpsc::unbounded_channel();
             let (crash_tx, crash_rx) = oneshot::channel();
             let crash_sender = CrashOnFirstSendSender {
@@ -2530,9 +2581,12 @@ fn test_actor_crash_between_sync_and_send() {
                 },
             );
             let handle = engine.start((crash_sender, FakeReceiver { rx: in_rx }));
-            crash_rx.await.expect("actor must attempt first send after sync");
+            crash_rx
+                .await
+                .expect("actor must attempt first send after sync");
             handle.abort();
-        });
+        },
+    );
 
     // Phase 2: restart over checkpoint with DropPropose so Notarize(c1) MUST come from journal.
     deterministic::Runner::from(checkpoint).start(|context| async move {
@@ -2582,7 +2636,9 @@ fn test_actor_end_replay_arms_tl_and_ta_timers() {
     let genesis = Candidate::genesis(TEST_EPOCH, Sha256Digest::from([0u8; 32]));
     let elector: RoundRobinElector<Scheme<PublicKey>> =
         RoundRobin::<Sha256>::default().build(fx.schemes[0].participants());
-    let leader2 = elector.elect(Round::new(TEST_EPOCH, View::new(2)), ()).get() as usize;
+    let leader2 = elector
+        .elect(Round::new(TEST_EPOCH, View::new(2)), ())
+        .get() as usize;
     let follower2 = (0..4usize).find(|&i| i != leader2).unwrap();
     let cert = Certificate::new(4, [0, 1, 2].map(Participant::new)).unwrap();
     let c1 = Candidate::new(
@@ -2615,7 +2671,13 @@ fn test_actor_end_replay_arms_tl_and_ta_timers() {
             .unwrap();
             let j = replay.finish().unwrap();
             let (j, _, _) = j
-                .append(1, &Record::Finalized { candidate: c1_a, signers: cert_a })
+                .append(
+                    1,
+                    &Record::Finalized {
+                        candidate: c1_a,
+                        signers: cert_a,
+                    },
+                )
                 .await
                 .unwrap();
             let _ = j.sync([1u64]).await.unwrap();
@@ -2646,15 +2708,18 @@ fn test_actor_end_replay_arms_tl_and_ta_timers() {
         let _handle = engine.start((fake_tx.clone(), FakeReceiver { rx: in_rx }));
         context.sleep(Duration::from_millis(500)).await;
         assert!(
-            !fake_tx.sent_statements().iter().any(|(stmts, _)| {
-                stmts.iter().any(|s| matches!(s, Statement::Nullify(_)))
-            }),
+            !fake_tx
+                .sent_statements()
+                .iter()
+                .any(|(stmts, _)| { stmts.iter().any(|s| matches!(s, Statement::Nullify(_))) }),
             "Nullify must not fire before t_l"
         );
         context.sleep(Duration::from_millis(700)).await;
         assert!(
             fake_tx.sent_statements().iter().any(|(stmts, _)| {
-                stmts.iter().any(|s| matches!(s, Statement::Nullify(r) if r.view() == View::new(2)))
+                stmts
+                    .iter()
+                    .any(|s| matches!(s, Statement::Nullify(r) if r.view() == View::new(2)))
             }),
             "t_l armed by end_replay must fire and broadcast Nullify(2)"
         );
@@ -2680,7 +2745,13 @@ fn test_actor_end_replay_arms_tl_and_ta_timers() {
             .unwrap();
             let j = replay.finish().unwrap();
             let (j, _, _) = j
-                .append(1, &Record::Finalized { candidate: c1.clone(), signers: cert })
+                .append(
+                    1,
+                    &Record::Finalized {
+                        candidate: c1.clone(),
+                        signers: cert,
+                    },
+                )
                 .await
                 .unwrap();
             let _ = j.sync([1u64]).await.unwrap();
@@ -2718,21 +2789,27 @@ fn test_actor_end_replay_arms_tl_and_ta_timers() {
         );
         let _ = in_tx.send((
             fx.participants[leader2].clone(),
-            Batch::new(vec![Statement::Notarize(c2)]).unwrap().encode().into(),
+            Batch::new(vec![Statement::Notarize(c2)])
+                .unwrap()
+                .encode()
+                .into(),
         ));
         // Past t_l (1s) but before t_a (3s): leader proposal held so t_l must NOT nullify.
         context.sleep(Duration::from_millis(1500)).await;
         assert!(
-            !fake_tx.sent_statements().iter().any(|(stmts, _)| {
-                stmts.iter().any(|s| matches!(s, Statement::Nullify(_)))
-            }),
+            !fake_tx
+                .sent_statements()
+                .iter()
+                .any(|(stmts, _)| { stmts.iter().any(|s| matches!(s, Statement::Nullify(_))) }),
             "t_l must not nullify when leader proposal is held"
         );
         // Past t_a (3s): unlocked node must nullify.
         context.sleep(Duration::from_millis(1700)).await;
         assert!(
             fake_tx.sent_statements().iter().any(|(stmts, _)| {
-                stmts.iter().any(|s| matches!(s, Statement::Nullify(r) if r.view() == View::new(2)))
+                stmts
+                    .iter()
+                    .any(|s| matches!(s, Statement::Nullify(r) if r.view() == View::new(2)))
             }),
             "t_a armed by end_replay must fire and broadcast Nullify(2)"
         );
@@ -2807,7 +2884,9 @@ fn test_actor_blocking_app_propose_verify_certify() {
         let genesis = Candidate::genesis(TEST_EPOCH, Sha256Digest::from([0u8; 32]));
         let elector: RoundRobinElector<Scheme<PublicKey>> =
             RoundRobin::<Sha256>::default().build(fx.schemes[0].participants());
-        let leader1 = elector.elect(Round::new(TEST_EPOCH, View::new(1)), ()).get() as usize;
+        let leader1 = elector
+            .elect(Round::new(TEST_EPOCH, View::new(1)), ())
+            .get() as usize;
         let follower1 = (0..4usize).find(|&i| i != leader1).unwrap();
 
         // 1. Blocking propose on leader of view 1.
@@ -2842,11 +2921,16 @@ fn test_actor_blocking_app_propose_verify_certify() {
             );
             let handle = engine.start((fake_tx.clone(), FakeReceiver { rx: in_rx }));
             context.sleep(Duration::from_millis(50)).await;
-            assert!(fake_tx.sent_statements().is_empty(), "no vote while propose is blocked");
+            assert!(
+                fake_tx.sent_statements().is_empty(),
+                "no vote while propose is blocked"
+            );
             p_tx.send_lossy(());
             context.sleep(Duration::from_millis(50)).await;
             assert!(fake_tx.sent_statements().iter().any(|(stmts, _)| {
-                stmts.iter().any(|s| matches!(s, Statement::Notarize(c) if c.view() == View::new(1)))
+                stmts
+                    .iter()
+                    .any(|s| matches!(s, Statement::Notarize(c) if c.view() == View::new(1)))
             }));
             handle.abort();
         }
@@ -2890,27 +2974,42 @@ fn test_actor_blocking_app_propose_verify_certify() {
                 genesis.id(),
                 Sha256Digest::from([42u8; 32]),
             );
-            let nb = Batch::new(vec![Statement::Notarize(c1.clone())]).unwrap().encode();
+            let nb = Batch::new(vec![Statement::Notarize(c1.clone())])
+                .unwrap()
+                .encode();
             let _ = in_tx.send((fx.participants[leader1].clone(), nb.clone().into()));
             context.sleep(Duration::from_millis(50)).await;
-            assert!(fake_tx.sent_statements().is_empty(), "no Notarize while verify is blocked");
+            assert!(
+                fake_tx.sent_statements().is_empty(),
+                "no Notarize while verify is blocked"
+            );
             // Feed a second peer Notarize so Q1 forms right when verify unblocks.
-            let peer_extra = (0..4usize).find(|&i| i != leader1 && i != follower1).unwrap();
+            let peer_extra = (0..4usize)
+                .find(|&i| i != leader1 && i != follower1)
+                .unwrap();
             let _ = in_tx.send((fx.participants[peer_extra].clone(), nb.into()));
             v_tx.send_lossy(());
             context.sleep(Duration::from_millis(50)).await;
             // Live Notarize(c1) must have gone out before certify blocked, and no Finalize yet.
             assert!(fake_tx.sent_statements().iter().any(|(stmts, prio)| {
-                *prio && stmts.iter().any(|s| matches!(s, Statement::Notarize(c) if c == &c1))
+                *prio
+                    && stmts
+                        .iter()
+                        .any(|s| matches!(s, Statement::Notarize(c) if c == &c1))
             }));
-            assert!(!fake_tx.sent_statements().iter().any(|(stmts, _)| {
-                stmts.iter().any(|s| matches!(s, Statement::Finalize(_)))
-            }));
+            assert!(
+                !fake_tx.sent_statements().iter().any(|(stmts, _)| {
+                    stmts.iter().any(|s| matches!(s, Statement::Finalize(_)))
+                })
+            );
             // Release certify gate -> Finalize(c1) is broadcast.
             c_tx.send_lossy(());
             context.sleep(Duration::from_millis(50)).await;
             assert!(fake_tx.sent_statements().iter().any(|(stmts, prio)| {
-                *prio && stmts.iter().any(|s| matches!(s, Statement::Finalize(c) if c == &c1))
+                *prio
+                    && stmts
+                        .iter()
+                        .any(|s| matches!(s, Statement::Finalize(c) if c == &c1))
             }));
             handle.abort();
         }
@@ -2956,7 +3055,10 @@ fn test_actor_r3_lock_prevents_echo_for_other_candidate() {
             .await
             .unwrap();
             let j = replay.finish().unwrap();
-            let (j, _, _) = j.append(1, &Record::Vote(Vote::Finalize(c1))).await.unwrap();
+            let (j, _, _) = j
+                .append(1, &Record::Vote(Vote::Finalize(c1)))
+                .await
+                .unwrap();
             let _ = j.sync([1u64]).await.unwrap();
         }
 
@@ -2987,14 +3089,18 @@ fn test_actor_r3_lock_prevents_echo_for_other_candidate() {
         context.sleep(Duration::from_millis(20)).await;
 
         // Feed W = 2 non-conflicting Notarize(c2) votes in cv = 1: locked node must NOT Echo(c2).
-        let b2 = Batch::new(vec![Statement::Notarize(c2.clone())]).unwrap().encode();
+        let b2 = Batch::new(vec![Statement::Notarize(c2.clone())])
+            .unwrap()
+            .encode();
         let _ = in_tx.send((fx.participants[1].clone(), b2.clone().into()));
         let _ = in_tx.send((fx.participants[2].clone(), b2.into()));
         context.sleep(Duration::from_millis(50)).await;
 
         assert!(
             !fake_tx.sent_statements().iter().any(|(stmts, _)| {
-                stmts.iter().any(|s| matches!(s, Statement::Echo(c) if c == &c2))
+                stmts
+                    .iter()
+                    .any(|s| matches!(s, Statement::Echo(c) if c == &c2))
             }),
             "node locked on Finalize(c1) must never send Echo(c2)"
         );
@@ -3181,7 +3287,10 @@ impl<'a, C: CheckedSender<PublicKey = PublicKey>> CheckedSender for NoFinalizeCh
 
 impl<S: P2pSender<PublicKey = PublicKey>> LimitedSender for NoFinalizeSender<S> {
     type PublicKey = PublicKey;
-    type Checked<'a> = NoFinalizeChecked<'a, S::Checked<'a>> where Self: 'a;
+    type Checked<'a>
+        = NoFinalizeChecked<'a, S::Checked<'a>>
+    where
+        Self: 'a;
 
     fn check(
         &mut self,
@@ -3224,7 +3333,10 @@ fn test_e2e_slow_leader_link_and_no_finalize_byzantine() {
                 } else {
                     &fast
                 };
-                oracle.add_link(v1.clone(), v2.clone(), link.clone()).await.unwrap();
+                oracle
+                    .add_link(v1.clone(), v2.clone(), link.clone())
+                    .await
+                    .unwrap();
             }
         }
         let relay = Arc::new(mocks::relay::Relay::<Sha256Digest, PublicKey>::new());
@@ -3350,7 +3462,9 @@ fn test_e2e_returning_node_transitive_finality() {
         // transitive parent_id support from peer 2's Finalized(c5) through c4.
         let (mut tx1, _rx1) = channels.remove(&fx.participants[1]).unwrap();
         let (mut tx2, _rx2) = channels.remove(&fx.participants[2]).unwrap();
-        let b1 = Batch::new(vec![Statement::Finalized(c3.clone())]).unwrap().encode();
+        let b1 = Batch::new(vec![Statement::Finalized(c3.clone())])
+            .unwrap()
+            .encode();
         let b2 = Batch::new(vec![Statement::Notarized(c4), Statement::Finalized(c5)])
             .unwrap()
             .encode();
@@ -3441,7 +3555,9 @@ fn test_e2e_dual_notarized_view() {
 
         let elector: RoundRobinElector<Scheme<PublicKey>> =
             RoundRobin::<Sha256>::default().build(fx.schemes[0].participants());
-        let z0_idx = elector.elect(Round::new(TEST_EPOCH, View::new(1)), ()).get() as usize;
+        let z0_idx = elector
+            .elect(Round::new(TEST_EPOCH, View::new(1)), ())
+            .get() as usize;
         let z1_idx = (z0_idx + 1) % (n as usize);
         let honest_indices: Vec<usize> = (0..n as usize)
             .filter(|&i| i != z0_idx && i != z1_idx)
@@ -3515,8 +3631,12 @@ fn test_e2e_dual_notarized_view() {
             .iter()
             .map(|&i| fx.participants[i].clone())
             .collect();
-        let batch_a = Batch::new(vec![Statement::Notarize(cand_a)]).unwrap().encode();
-        let batch_b = Batch::new(vec![Statement::Notarize(cand_b)]).unwrap().encode();
+        let batch_a = Batch::new(vec![Statement::Notarize(cand_a)])
+            .unwrap()
+            .encode();
+        let batch_b = Batch::new(vec![Statement::Notarize(cand_b)])
+            .unwrap()
+            .encode();
         context.sleep(Duration::from_millis(10)).await;
         z0_tx.send(Recipients::Some(group_a.clone()), batch_a, true);
         z0_tx.send(Recipients::Some(group_b), batch_b.clone(), true);
@@ -3533,7 +3653,10 @@ fn test_e2e_dual_notarized_view() {
             saw_two_notarized_in_v1,
             "expected view 1 to produce two distinct notarized payloads"
         );
-        let allowed = HashSet::from([fx.participants[z0_idx].clone(), fx.participants[z1_idx].clone()]);
+        let allowed = HashSet::from([
+            fx.participants[z0_idx].clone(),
+            fx.participants[z1_idx].clone(),
+        ]);
         assert_cluster_safety(&reporters, &mut oracle, &allowed, false).await;
     });
 }

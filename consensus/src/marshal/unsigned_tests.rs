@@ -39,9 +39,7 @@ use crate::{
             scheme::{Certificate as UnsignedCertificate, fixture as unsigned_fixture},
         },
     },
-    types::{
-        Epoch, FixedEpocher, Height, Participant, Round, View, ViewDelta, coding::Commitment,
-    },
+    types::{Epoch, FixedEpocher, Height, Participant, Round, View, ViewDelta, coding::Commitment},
 };
 use bytes::Bytes;
 use commonware_broadcast::{Broadcaster as _, buffered};
@@ -49,7 +47,7 @@ use commonware_codec::{DecodeExt as _, Encode as _, Read as _};
 use commonware_coding::ReedSolomon;
 use commonware_cryptography::{
     Committable as _, Digested, Digestible as _, Hasher as _, Sha256,
-    certificate::{ConstantProvider, Provider, Scoped, Scheme as _, Verifier as _, mocks::Fixture},
+    certificate::{ConstantProvider, Provider, Scheme as _, Scoped, Verifier as _, mocks::Fixture},
     sha256::Digest as Sha256Digest,
 };
 use commonware_macros::{select, test_traced};
@@ -321,11 +319,23 @@ fn test_unsigned_local_reports_small_and_repeated_finalizations() {
             context.sleep(Duration::from_millis(5)).await;
         }
         for (h, block) in chain.iter().take(4).enumerate() {
-            assert_eq!(app.blocks()[&Height::new(h as u64)].digest(), block.digest());
+            assert_eq!(
+                app.blocks()[&Height::new(h as u64)].digest(),
+                block.digest()
+            );
         }
-        assert_eq!(mailbox.get_finalization(Height::new(1)).await, Some(f1.clone()));
-        assert_eq!(mailbox.get_finalization(Height::new(2)).await, Some(f2.clone()));
-        assert_eq!(mailbox.get_finalization(Height::new(3)).await, Some(f3.clone()));
+        assert_eq!(
+            mailbox.get_finalization(Height::new(1)).await,
+            Some(f1.clone())
+        );
+        assert_eq!(
+            mailbox.get_finalization(Height::new(2)).await,
+            Some(f2.clone())
+        );
+        assert_eq!(
+            mailbox.get_finalization(Height::new(3)).await,
+            Some(f3.clone())
+        );
         assert!(resolver.fetches().is_empty());
 
         // Stop actor cleanly to release storage before restarting.
@@ -598,13 +608,22 @@ fn test_unsigned_gap_repair_hash_chain_only() {
 
         // Report finalization at height 5 while blocks 1..=5 are missing.
         let r5 = Round::new(Epoch::zero(), View::new(5));
-        let f5 = make_unsigned_finalization(r5, View::new(4), chain[5].digest(), NUM_VALIDATORS, &[0, 1]);
+        let f5 = make_unsigned_finalization(
+            r5,
+            View::new(4),
+            chain[5].digest(),
+            NUM_VALIDATORS,
+            &[0, 1],
+        );
         mailbox.report(Activity::Finalization(f5));
 
         while resolver.fetches().is_empty() {
             context.sleep(Duration::from_millis(5)).await;
         }
-        assert_eq!(resolver.fetches()[0].key, handler::Key::Block(chain[5].digest()));
+        assert_eq!(
+            resolver.fetches()[0].key,
+            handler::Key::Block(chain[5].digest())
+        );
 
         // Deliver block 5, then walk back 4 -> 3 -> 2 -> 1 one Key::Block at a time.
         let outcome = deliver_block(
@@ -647,9 +666,17 @@ fn test_unsigned_gap_repair_hash_chain_only() {
             context.sleep(Duration::from_millis(5)).await;
         }
         for (h, block) in chain.iter().enumerate() {
-            assert_eq!(app.blocks()[&Height::new(h as u64)].digest(), block.digest());
+            assert_eq!(
+                app.blocks()[&Height::new(h as u64)].digest(),
+                block.digest()
+            );
         }
-        assert!(resolver.fetches().iter().all(|f| matches!(f.key, handler::Key::Block(_))));
+        assert!(
+            resolver
+                .fetches()
+                .iter()
+                .all(|f| matches!(f.key, handler::Key::Block(_)))
+        );
         assert!(resolver.targeted_is_empty());
 
         handle.abort();
@@ -681,20 +708,34 @@ fn test_unsigned_never_serves_certs() {
         let r1 = Round::new(Epoch::zero(), View::new(1));
         let r2 = Round::new(Epoch::zero(), View::new(2));
         assert!(mailbox.verified(r1, chain[1].clone()).await);
-        let f1 = make_unsigned_finalization(r1, View::zero(), chain[1].digest(), NUM_VALIDATORS, &[0, 1, 2]);
+        let f1 = make_unsigned_finalization(
+            r1,
+            View::zero(),
+            chain[1].digest(),
+            NUM_VALIDATORS,
+            &[0, 1, 2],
+        );
         mailbox.report(Activity::Finalization(f1.clone()));
         while !app.blocks().contains_key(&Height::new(1)) {
             context.sleep(Duration::from_millis(5)).await;
         }
         assert!(mailbox.verified(r2, chain[2].clone()).await);
-        let n2 = make_unsigned_notarization(r2, View::new(1), chain[2].digest(), NUM_VALIDATORS, &[0, 1, 2]);
+        let n2 = make_unsigned_notarization(
+            r2,
+            View::new(1),
+            chain[2].digest(),
+            NUM_VALIDATORS,
+            &[0, 1, 2],
+        );
         mailbox.report(Activity::Notarization(n2.clone()));
         assert!(mailbox.certified(r2, chain[2].clone()).await);
 
         // Produce(Key::Finalized) drops the response (unavailable).
         let (tx, rx) = oneshot::channel();
         resolver.enqueue(handler::Message::Produce {
-            key: handler::Key::Finalized { height: Height::new(1) },
+            key: handler::Key::Finalized {
+                height: Height::new(1),
+            },
             response: tx,
         });
         assert!(rx.await.is_err(), "Key::Finalized must not be served");
@@ -730,7 +771,8 @@ fn test_unsigned_trusted_floor_start_and_set_floor() {
 
         // Even with EmptyUnsignedProvider (no epoch scheme), Start::Floor installs without panic.
         let r5 = Round::new(Epoch::zero(), View::new(5));
-        let floor5 = make_unsigned_finalization(r5, View::new(4), chain[5].digest(), NUM_VALIDATORS, &[0]);
+        let floor5 =
+            make_unsigned_finalization(r5, View::new(4), chain[5].digest(), NUM_VALIDATORS, &[0]);
 
         let app = MockDeliveryApp::<B>::default();
         let (mailbox, resolver, handle) = start_recording_actor(
@@ -745,7 +787,10 @@ fn test_unsigned_trusted_floor_start_and_set_floor() {
         while resolver.fetches().is_empty() {
             context.sleep(Duration::from_millis(5)).await;
         }
-        assert_eq!(resolver.fetches()[0].key, handler::Key::Block(chain[5].digest()));
+        assert_eq!(
+            resolver.fetches()[0].key,
+            handler::Key::Block(chain[5].digest())
+        );
         assert_eq!(
             resolver.fetches()[0].subscriber,
             handler::Annotation::Finalized(handler::Finalized::ByRound { round: r5 })
@@ -765,11 +810,15 @@ fn test_unsigned_trusted_floor_start_and_set_floor() {
         }
         assert_eq!(app.blocks().len(), 1);
         assert_eq!(app.blocks()[&Height::new(5)].digest(), chain[5].digest());
-        assert_eq!(mailbox.get_processed().await, Some(Processed::Block(Height::new(5))));
+        assert_eq!(
+            mailbox.get_processed().await,
+            Some(Processed::Block(Height::new(5)))
+        );
 
         // Runtime set_floor with a 1-signer finalization at height 10 also installs without verify.
         let r10 = Round::new(Epoch::zero(), View::new(10));
-        let floor10 = make_unsigned_finalization(r10, View::new(9), chain[10].digest(), NUM_VALIDATORS, &[2]);
+        let floor10 =
+            make_unsigned_finalization(r10, View::new(9), chain[10].digest(), NUM_VALIDATORS, &[2]);
         mailbox.set_floor(floor10);
 
         while !resolver
@@ -792,7 +841,12 @@ fn test_unsigned_trusted_floor_start_and_set_floor() {
             context.sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(app.blocks()[&Height::new(10)].digest(), chain[10].digest());
-        assert!(resolver.fetches().iter().all(|f| matches!(f.key, handler::Key::Block(_))));
+        assert!(
+            resolver
+                .fetches()
+                .iter()
+                .all(|f| matches!(f.key, handler::Key::Block(_)))
+        );
 
         handle.abort();
         let _ = handle.await;
@@ -843,8 +897,18 @@ fn test_unsigned_inline_preserves_sibling_gate() {
             leader: fx.participants[1].clone(),
             parent: (View::new(1), parent.digest()),
         };
-        let block_a = ready(B::new::<Sha256>(ctx.clone(), parent.digest(), Height::new(2), 200));
-        let block_b = ready(B::new::<Sha256>(ctx.clone(), parent.digest(), Height::new(2), 201));
+        let block_a = ready(B::new::<Sha256>(
+            ctx.clone(),
+            parent.digest(),
+            Height::new(2),
+            200,
+        ));
+        let block_b = ready(B::new::<Sha256>(
+            ctx.clone(),
+            parent.digest(),
+            Height::new(2),
+            201,
+        ));
         assert_ne!(block_a.digest(), block_b.digest());
 
         let app = MockDeliveryApp::<B>::default();
@@ -858,7 +922,11 @@ fn test_unsigned_inline_preserves_sibling_gate() {
         .await;
 
         // Seed parent locally.
-        assert!(mailbox.verified(Round::new(Epoch::zero(), View::new(1)), parent.clone()).await);
+        assert!(
+            mailbox
+                .verified(Round::new(Epoch::zero(), View::new(1)), parent.clone())
+                .await
+        );
 
         let mut inline = Inline::new(
             context.child("inline"),
@@ -874,8 +942,20 @@ fn test_unsigned_inline_preserves_sibling_gate() {
         context.sleep(Duration::from_millis(50)).await;
 
         // Report both notarizations for the same round.
-        let not_a = make_unsigned_notarization(round, View::new(1), block_a.digest(), NUM_VALIDATORS, &[0, 1, 2]);
-        let not_b = make_unsigned_notarization(round, View::new(1), block_b.digest(), NUM_VALIDATORS, &[1, 2, 3]);
+        let not_a = make_unsigned_notarization(
+            round,
+            View::new(1),
+            block_a.digest(),
+            NUM_VALIDATORS,
+            &[0, 1, 2],
+        );
+        let not_b = make_unsigned_notarization(
+            round,
+            View::new(1),
+            block_b.digest(),
+            NUM_VALIDATORS,
+            &[1, 2, 3],
+        );
         mailbox.report(Activity::Notarization(not_a));
         mailbox.report(Activity::Notarization(not_b));
 
@@ -970,8 +1050,18 @@ fn test_unsigned_deferred_preserves_sibling_gate() {
             leader: fx.participants[1].clone(),
             parent: (View::new(1), parent.digest()),
         };
-        let block_a = ready(B::new::<Sha256>(ctx.clone(), parent.digest(), Height::new(2), 200));
-        let block_b = ready(B::new::<Sha256>(ctx.clone(), parent.digest(), Height::new(2), 201));
+        let block_a = ready(B::new::<Sha256>(
+            ctx.clone(),
+            parent.digest(),
+            Height::new(2),
+            200,
+        ));
+        let block_b = ready(B::new::<Sha256>(
+            ctx.clone(),
+            parent.digest(),
+            Height::new(2),
+            201,
+        ));
         assert_ne!(block_a.digest(), block_b.digest());
 
         let app2 = MockDeliveryApp::<B>::default();
@@ -983,7 +1073,11 @@ fn test_unsigned_deferred_preserves_sibling_gate() {
             app2,
         )
         .await;
-        assert!(mailbox2.verified(Round::new(Epoch::zero(), View::new(1)), parent.clone()).await);
+        assert!(
+            mailbox2
+                .verified(Round::new(Epoch::zero(), View::new(1)), parent.clone())
+                .await
+        );
         assert!(mailbox2.verified(round, block_a.clone()).await);
 
         let (gated_app, started_rx, release_tx) = GatedVerifyingApp::<B, UScheme>::new();
@@ -1011,7 +1105,11 @@ fn test_unsigned_deferred_preserves_sibling_gate() {
         // Release A's verification and certify A: its gate must NOT have been dropped by B!
         let _ = release_tx.send(());
         let cert_a = deferred.certify(round, block_a.digest()).await;
-        assert!(cert_a.await.expect("certify A resolves from preserved gate"));
+        assert!(
+            cert_a
+                .await
+                .expect("certify A resolves from preserved gate")
+        );
 
         handle2.abort();
         let _ = handle2.await;
@@ -1063,10 +1161,7 @@ fn test_signed_path_still_issues_and_serves_finalized_and_notarized() {
             chain[2].digest(),
             CommitmentFallback::FetchByRound { round: r2 },
         );
-        mailbox.hint_notarized(
-            Round::new(Epoch::zero(), View::new(3)),
-            chain[3].digest(),
-        );
+        mailbox.hint_notarized(Round::new(Epoch::zero(), View::new(3)), chain[3].digest());
 
         // 2. hint_finalized still issues targeted Key::Finalized { height }.
         mailbox.hint_finalized(Height::new(7), NonEmptyVec::new(participants[1].clone()));
@@ -1080,31 +1175,32 @@ fn test_signed_path_still_issues_and_serves_finalized_and_notarized() {
         );
         mailbox.report(Activity::Finalization(f4.clone()));
 
-        while !resolver
-            .fetches()
-            .iter()
-            .any(|f| f.key == handler::Key::Finalized { height: Height::new(1) })
-        {
+        while !resolver.fetches().iter().any(|f| {
+            f.key
+                == handler::Key::Finalized {
+                    height: Height::new(1),
+                }
+        }) {
             context.sleep(Duration::from_millis(5)).await;
         }
         let fetches = resolver.fetches();
-        assert!(fetches.iter().any(|f| f.key == handler::Key::Notarized { round: r2 }));
         assert!(
             fetches
                 .iter()
-                .any(|f| f.key == handler::Key::Notarized { round: Round::new(Epoch::zero(), View::new(3)) })
+                .any(|f| f.key == handler::Key::Notarized { round: r2 })
         );
-        assert!(
-            fetches
-                .iter()
-                .any(|f| f.key == handler::Key::Finalized { height: Height::new(1) })
-        );
-        assert!(
-            resolver
-                .targeted()
-                .iter()
-                .any(|(f, _)| f.key == handler::Key::Finalized { height: Height::new(7) })
-        );
+        assert!(fetches.iter().any(|f| f.key
+            == handler::Key::Notarized {
+                round: Round::new(Epoch::zero(), View::new(3))
+            }));
+        assert!(fetches.iter().any(|f| f.key
+            == handler::Key::Finalized {
+                height: Height::new(1)
+            }));
+        assert!(resolver.targeted().iter().any(|(f, _)| f.key
+            == handler::Key::Finalized {
+                height: Height::new(7)
+            }));
 
         // 4. Signed Marshal still serves Key::Finalized and Key::Notarized via Produce.
         assert!(mailbox.verified(r1, chain[1].clone()).await);
@@ -1118,7 +1214,9 @@ fn test_signed_path_still_issues_and_serves_finalized_and_notarized() {
 
         let (tx, rx) = oneshot::channel();
         resolver.enqueue(handler::Message::Produce {
-            key: handler::Key::Finalized { height: Height::new(4) },
+            key: handler::Key::Finalized {
+                height: Height::new(4),
+            },
             response: tx,
         });
         let mut fin_bytes = rx.await.expect("signed marshal must serve Key::Finalized");
@@ -1141,7 +1239,7 @@ fn test_signed_path_still_issues_and_serves_finalized_and_notarized() {
             &mut not_bytes,
             &schemes[0].certificate_codec_config(),
         )
-            .expect("decode served notarization");
+        .expect("decode served notarization");
         let decoded_nb = B::decode(&mut not_bytes).expect("decode served notarized block");
         assert_eq!(decoded_n, n1);
         assert_eq!(decoded_nb.digest(), chain[1].digest());
@@ -1240,11 +1338,7 @@ impl crate::Relay for ObservingInline {
     type PublicKey = K;
     type Plan = Plan<K>;
 
-    fn broadcast(
-        &mut self,
-        payload: Self::Digest,
-        plan: Self::Plan,
-    ) -> commonware_actor::Feedback {
+    fn broadcast(&mut self, payload: Self::Digest, plan: Self::Plan) -> commonware_actor::Feedback {
         self.inner.broadcast(payload, plan)
     }
 }
@@ -1317,16 +1411,15 @@ async fn spawn_e2e_validator_with_epoch_length(
     certification_timeout: Duration,
     summary_interval: Duration,
 ) -> E2eNode {
-    let vctx = context
-        .child("validator")
-        .with_attribute("public_key", &me);
+    let vctx = context.child("validator").with_attribute("public_key", &me);
     let control = oracle.control(me.clone());
     let consensus_ch = control.register(0, TEST_QUOTA).await.unwrap();
     let backfill_ch = control.register(1, TEST_QUOTA).await.unwrap();
     let broadcast_ch = control.register(2, TEST_QUOTA).await.unwrap();
 
     let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
-    let (finalizations, blocks) = init_archives::<UScheme>(&vctx, partition_prefix, &page_cache).await;
+    let (finalizations, blocks) =
+        init_archives::<UScheme>(&vctx, partition_prefix, &page_cache).await;
 
     let epocher = FixedEpocher::new(epoch_length);
     let marshal_cfg = Config {
@@ -1369,8 +1462,7 @@ async fn spawn_e2e_validator_with_epoch_length(
         blocker: control.clone(),
         strategy: Sequential,
     };
-    let (broadcast_engine, buffer) =
-        buffered::Engine::new(vctx.child("broadcast"), broadcast_cfg);
+    let (broadcast_engine, buffer) = buffered::Engine::new(vctx.child("broadcast"), broadcast_cfg);
     let broadcast_handle = broadcast_engine.start(broadcast_ch);
 
     let delivery = MockDeliveryApp::<B>::default();
@@ -1458,10 +1550,12 @@ fn test_e2e_unsigned_engine_with_marshal_inline_offline_catchup() {
         }
 
         // Phase 1: all N validators finalize and deliver M = 10 ordered blocks.
-        while nodes
-            .iter()
-            .any(|node| !node.delivery.blocks().contains_key(&Height::new(initial_target)))
-        {
+        while nodes.iter().any(|node| {
+            !node
+                .delivery
+                .blocks()
+                .contains_key(&Height::new(initial_target))
+        }) {
             context.sleep(Duration::from_millis(20)).await;
         }
         for h in 0..=initial_target {
@@ -1474,8 +1568,14 @@ fn test_e2e_unsigned_engine_with_marshal_inline_offline_catchup() {
         // Phase 2: disconnect validator 0 from all peers while validators 1..3 advance to height 25.
         let offline = fx.participants[0].clone();
         for peer in &fx.participants[1..] {
-            oracle.remove_link(offline.clone(), peer.clone()).await.unwrap();
-            oracle.remove_link(peer.clone(), offline.clone()).await.unwrap();
+            oracle
+                .remove_link(offline.clone(), peer.clone())
+                .await
+                .unwrap();
+            oracle
+                .remove_link(peer.clone(), offline.clone())
+                .await
+                .unwrap();
         }
         let offline_before = nodes[0]
             .delivery
@@ -1485,10 +1585,12 @@ fn test_e2e_unsigned_engine_with_marshal_inline_offline_catchup() {
             .copied()
             .unwrap();
 
-        while nodes[1..]
-            .iter()
-            .any(|node| !node.delivery.blocks().contains_key(&Height::new(catchup_target)))
-        {
+        while nodes[1..].iter().any(|node| {
+            !node
+                .delivery
+                .blocks()
+                .contains_key(&Height::new(catchup_target))
+        }) {
             context.sleep(Duration::from_millis(20)).await;
         }
         let offline_during = nodes[0]
@@ -1640,8 +1742,18 @@ fn test_e2e_unsigned_engine_with_marshal_inline_two_notarizations_in_one_view() 
             leader: byz0_pk.clone(),
             parent: (View::zero(), genesis.digest()),
         };
-        let block_a = ready(B::new::<Sha256>(ctx1.clone(), genesis.digest(), Height::new(1), 111));
-        let block_b = ready(B::new::<Sha256>(ctx1, genesis.digest(), Height::new(1), 222));
+        let block_a = ready(B::new::<Sha256>(
+            ctx1.clone(),
+            genesis.digest(),
+            Height::new(1),
+            111,
+        ));
+        let block_b = ready(B::new::<Sha256>(
+            ctx1,
+            genesis.digest(),
+            Height::new(1),
+            222,
+        ));
         assert_ne!(block_a.digest(), block_b.digest());
 
         let genesis_cand = Candidate::genesis(epoch, genesis.digest());
@@ -1676,10 +1788,12 @@ fn test_e2e_unsigned_engine_with_marshal_inline_two_notarizations_in_one_view() 
         let _ = byz1_cons_tx.send(Recipients::Some(group_a), batch_b, true);
 
         // Wait for all 5 honest validators to finalize and deliver blocks 0..=target_height.
-        while honest_nodes
-            .iter()
-            .any(|node| !node.delivery.blocks().contains_key(&Height::new(target_height)))
-        {
+        while honest_nodes.iter().any(|node| {
+            !node
+                .delivery
+                .blocks()
+                .contains_key(&Height::new(target_height))
+        }) {
             context.sleep(Duration::from_millis(20)).await;
         }
 
@@ -1736,7 +1850,12 @@ fn test_unsigned_two_notarized_blocks_durable_in_one_round() {
             leader: fx.participants[1].clone(),
             parent: (View::new(1), parent.digest()),
         };
-        let block_a = ready(B::new::<Sha256>(ctx2.clone(), parent.digest(), Height::new(2), 200));
+        let block_a = ready(B::new::<Sha256>(
+            ctx2.clone(),
+            parent.digest(),
+            Height::new(2),
+            200,
+        ));
         let block_b = ready(B::new::<Sha256>(ctx2, parent.digest(), Height::new(2), 201));
         assert_ne!(block_a.digest(), block_b.digest());
         let child_of_b = ready(B::new::<Sha256>(
@@ -2047,7 +2166,11 @@ fn test_unsigned_coding_marshaled_preserves_sibling_gate() {
         // would re-enter GatedVerifyingApp::verify and panic on the missing release receiver.
         let _ = release_tx.send(());
         let cert_a = marshaled.certify(round, a_commitment).await;
-        assert!(cert_a.await.expect("coding certify A resolves from preserved gate"));
+        assert!(
+            cert_a
+                .await
+                .expect("coding certify A resolves from preserved gate")
+        );
 
         actor_handle.abort();
         let _ = actor_handle.await;
@@ -2081,13 +2204,22 @@ fn test_unsigned_restart_between_finalization_and_block_write() {
         .await;
 
         let r1 = Round::new(Epoch::zero(), View::new(1));
-        let f1 = make_unsigned_finalization(r1, View::zero(), chain[1].digest(), NUM_VALIDATORS, &[0, 1]);
+        let f1 = make_unsigned_finalization(
+            r1,
+            View::zero(),
+            chain[1].digest(),
+            NUM_VALIDATORS,
+            &[0, 1],
+        );
         mailbox1.report(Activity::Finalization(f1.clone()));
 
         while resolver1.fetches().is_empty() {
             context.sleep(Duration::from_millis(5)).await;
         }
-        assert_eq!(resolver1.fetches()[0].key, handler::Key::Block(chain[1].digest()));
+        assert_eq!(
+            resolver1.fetches()[0].key,
+            handler::Key::Block(chain[1].digest())
+        );
         assert!(!app1.blocks().contains_key(&Height::new(1)));
 
         handle1.abort();
@@ -2112,7 +2244,10 @@ fn test_unsigned_restart_between_finalization_and_block_write() {
         while resolver2.fetches().is_empty() {
             context.sleep(Duration::from_millis(5)).await;
         }
-        assert_eq!(resolver2.fetches()[0].key, handler::Key::Block(chain[1].digest()));
+        assert_eq!(
+            resolver2.fetches()[0].key,
+            handler::Key::Block(chain[1].digest())
+        );
         assert_eq!(
             resolver2.fetches()[0].subscriber,
             handler::Annotation::Finalized(handler::Finalized::ByRound { round: r1 })
@@ -2208,55 +2343,57 @@ fn test_unsigned_byzantine_block_peer_blocked_and_retry_succeeds() {
         assert_ne!(wrong_block.digest(), chain[1].digest());
 
         // Start victim and honest Marshal actors over real p2p resolvers.
-        let start_p2p_marshal = |subctx: deterministic::Context,
-                                 pk: K,
-                                 scheme: UScheme,
-                                 prefix: String,
-                                 oracle: &mut Oracle<K, deterministic::Context>| {
-            let genesis = chain[0].clone();
-            let control = oracle.control(pk.clone());
-            let manager = oracle.manager();
-            async move {
-                let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
-                let (finalizations, blocks) = init_archives::<UScheme>(&subctx, &prefix, &page_cache).await;
-                let config = Config {
-                    provider: ConstantProvider::new(scheme),
-                    epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
-                    start: Start::Genesis(genesis),
-                    mailbox_size: NZUsize!(100),
-                    view_retention: ViewDelta::new(10),
-                    max_repair: NZUsize!(10),
-                    max_pending_acks: NZUsize!(10),
-                    block_codec_config: (),
-                    partition_prefix: prefix,
-                    prunable_items_per_section: NZU64!(10),
-                    replay_buffer: NZUsize!(1024),
-                    key_write_buffer: NZUsize!(1024),
-                    value_write_buffer: NZUsize!(1024),
-                    page_cache,
-                    strategy: Sequential,
-                };
-                let backfill = control.register(1, TEST_QUOTA).await.unwrap();
-                let resolver = marshal_resolver::init(
-                    subctx.child("resolver"),
-                    marshal_resolver::Config {
-                        public_key: pk,
-                        peer_provider: manager,
-                        blocker: control,
-                        mailbox_size: config.mailbox_size,
-                        fetch_timeout: NZDuration!(Duration::from_secs(2)),
-                        fetch_retry_delay: Duration::from_millis(100),
-                        priority_requests: false,
-                        priority_responses: false,
-                    },
-                    backfill,
-                );
-                let (actor, mailbox, _) =
-                    Actor::init(subctx.child("actor"), finalizations, blocks, config).await;
-                let handle = actor.start_unbuffered(MockDeliveryApp::<B>::default(), resolver);
-                (mailbox, handle)
-            }
-        };
+        let start_p2p_marshal =
+            |subctx: deterministic::Context,
+             pk: K,
+             scheme: UScheme,
+             prefix: String,
+             oracle: &mut Oracle<K, deterministic::Context>| {
+                let genesis = chain[0].clone();
+                let control = oracle.control(pk.clone());
+                let manager = oracle.manager();
+                async move {
+                    let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
+                    let (finalizations, blocks) =
+                        init_archives::<UScheme>(&subctx, &prefix, &page_cache).await;
+                    let config = Config {
+                        provider: ConstantProvider::new(scheme),
+                        epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
+                        start: Start::Genesis(genesis),
+                        mailbox_size: NZUsize!(100),
+                        view_retention: ViewDelta::new(10),
+                        max_repair: NZUsize!(10),
+                        max_pending_acks: NZUsize!(10),
+                        block_codec_config: (),
+                        partition_prefix: prefix,
+                        prunable_items_per_section: NZU64!(10),
+                        replay_buffer: NZUsize!(1024),
+                        key_write_buffer: NZUsize!(1024),
+                        value_write_buffer: NZUsize!(1024),
+                        page_cache,
+                        strategy: Sequential,
+                    };
+                    let backfill = control.register(1, TEST_QUOTA).await.unwrap();
+                    let resolver = marshal_resolver::init(
+                        subctx.child("resolver"),
+                        marshal_resolver::Config {
+                            public_key: pk,
+                            peer_provider: manager,
+                            blocker: control,
+                            mailbox_size: config.mailbox_size,
+                            fetch_timeout: NZDuration!(Duration::from_secs(2)),
+                            fetch_retry_delay: Duration::from_millis(100),
+                            priority_requests: false,
+                            priority_responses: false,
+                        },
+                        backfill,
+                    );
+                    let (actor, mailbox, _) =
+                        Actor::init(subctx.child("actor"), finalizations, blocks, config).await;
+                    let handle = actor.start_unbuffered(MockDeliveryApp::<B>::default(), resolver);
+                    (mailbox, handle)
+                }
+            };
 
         let (victim_mailbox, victim_handle): (Mailbox<UScheme, UStandard>, _) = start_p2p_marshal(
             context.child("victim"),
@@ -2553,33 +2690,46 @@ fn test_e2e_unsigned_epoch_boundary_catchup_from_summaries() {
         }
 
         // Phase 1: all validators finalize through cutoff_height.
-        while nodes
-            .iter()
-            .any(|node| !node.delivery.blocks().contains_key(&Height::new(cutoff_height)))
-        {
+        while nodes.iter().any(|node| {
+            !node
+                .delivery
+                .blocks()
+                .contains_key(&Height::new(cutoff_height))
+        }) {
             context.sleep(Duration::from_millis(20)).await;
         }
 
         // Phase 2: cut off validator 0 before the epoch's last block is finalized.
         let lagging = fx.participants[0].clone();
         for peer in &fx.participants[1..] {
-            oracle.remove_link(lagging.clone(), peer.clone()).await.unwrap();
-            oracle.remove_link(peer.clone(), lagging.clone()).await.unwrap();
+            oracle
+                .remove_link(lagging.clone(), peer.clone())
+                .await
+                .unwrap();
+            oracle
+                .remove_link(peer.clone(), lagging.clone())
+                .await
+                .unwrap();
         }
 
         // Wait until validators 1..3 finalize last_height, then keep their engines and Marshal
         // wrappers running across several summary intervals (Marshal re-proposes height 10
         // rather than building height 11).
-        while nodes[1..]
-            .iter()
-            .any(|node| !node.delivery.blocks().contains_key(&Height::new(last_height)))
-        {
+        while nodes[1..].iter().any(|node| {
+            !node
+                .delivery
+                .blocks()
+                .contains_key(&Height::new(last_height))
+        }) {
             context.sleep(Duration::from_millis(20)).await;
         }
         context.sleep(Duration::from_secs(6)).await;
 
         assert!(
-            !nodes[0].delivery.blocks().contains_key(&Height::new(last_height)),
+            !nodes[0]
+                .delivery
+                .blocks()
+                .contains_key(&Height::new(last_height)),
             "lagging validator must not have the epoch's last block before reconnecting"
         );
         for node in &nodes[1..] {

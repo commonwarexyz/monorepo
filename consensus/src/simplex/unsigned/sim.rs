@@ -149,7 +149,10 @@ impl Sim {
         byzantine_policy: ByzantinePolicy,
     ) -> Self {
         let f = N3f1::max_faults(n) as usize;
-        assert!(num_byzantine <= f, "byzantine count exceeds N3f1 fault bound");
+        assert!(
+            num_byzantine <= f,
+            "byzantine count exceeds N3f1 fault bound"
+        );
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let epoch = Epoch::new(0);
         let fx = fixture(&mut rng, n as u32);
@@ -283,11 +286,13 @@ impl Sim {
                             recorded_votes.push(v.clone());
                         }
                         Record::Echo { candidate, .. } => {
-                            self.known_candidates.insert(candidate.id(), candidate.clone());
+                            self.known_candidates
+                                .insert(candidate.id(), candidate.clone());
                             recorded_votes.push(Vote::Echo(candidate.clone()));
                         }
                         Record::Notarized { candidate, .. } => {
-                            self.known_candidates.insert(candidate.id(), candidate.clone());
+                            self.known_candidates
+                                .insert(candidate.id(), candidate.clone());
                             recorded_notarized.insert(candidate.view());
                             self.nodes[idx]
                                 .notarized
@@ -300,7 +305,8 @@ impl Sim {
                             self.nodes[idx].nullified.insert(round.view());
                         }
                         Record::Finalized { candidate, .. } => {
-                            self.known_candidates.insert(candidate.id(), candidate.clone());
+                            self.known_candidates
+                                .insert(candidate.id(), candidate.clone());
                             recorded_finalized.insert(candidate.view());
                             if let Some(prev) = self.nodes[idx]
                                 .finalized
@@ -316,7 +322,8 @@ impl Sim {
                         }
                         Record::Certified { .. } => {}
                         Record::Floor(candidate) => {
-                            self.known_candidates.insert(candidate.id(), candidate.clone());
+                            self.known_candidates
+                                .insert(candidate.id(), candidate.clone());
                             recorded_finalized.insert(candidate.view());
                         }
                     }
@@ -378,7 +385,10 @@ impl Sim {
                 Output::Entered { view, leader } => {
                     self.nodes[idx].pending_propose = None;
                     self.nodes[idx].pending_verify = None;
-                    self.log(format!("node {} entered v{} (leader {})", idx, view, leader));
+                    self.log(format!(
+                        "node {} entered v{} (leader {})",
+                        idx, view, leader
+                    ));
                 }
                 Output::Report(act) => match act {
                     Activity::Notarization(n) => {
@@ -430,7 +440,9 @@ impl Sim {
                     if !recorded_finalized.contains(&v) && !in_journal {
                         self.fail("Pruned emitted without preceding Record::Finalized");
                     }
-                    self.nodes[idx].pending_certify.retain(|(cv, _), _| *cv >= v);
+                    self.nodes[idx]
+                        .pending_certify
+                        .retain(|(cv, _), _| *cv >= v);
                 }
             }
         }
@@ -449,7 +461,10 @@ impl Sim {
         let mut pid = cand.parent_id;
         while pv > fin_view {
             let reported_fin = node.finalized.get(&pv).is_some_and(|fc| fc.id() == pid);
-            let reported_not = node.notarized.get(&pv).is_some_and(|ids| ids.contains(&pid));
+            let reported_not = node
+                .notarized
+                .get(&pv)
+                .is_some_and(|ids| ids.contains(&pid));
             if !reported_fin && !reported_not {
                 return false;
             }
@@ -577,7 +592,9 @@ impl Sim {
                     if cand.id() != fin_id {
                         self.fail(&format!(
                             "VIEW SAFETY VIOLATION in v{}: live notarized {} != finalized {}",
-                            v, cand.id(), fin_id
+                            v,
+                            cand.id(),
+                            fin_id
                         ));
                     }
                 }
@@ -1007,7 +1024,8 @@ impl Sim {
                 .iter()
                 .all(|&i| self.nodes[i].state.current_view() == max_cv);
 
-            if seen_fin_views.len() >= min_new_finalizations && max_cv > start_max_cv && all_same_cv {
+            if seen_fin_views.len() >= min_new_finalizations && max_cv > start_max_cv && all_same_cv
+            {
                 self.check_e1();
                 return;
             }
@@ -1034,7 +1052,13 @@ impl Sim {
 #[test]
 fn sim_a_views_desynced() {
     for seed in 0..500u64 {
-        let mut sim = Sim::new(10_000 + seed, 4, 1, CertifyPolicy::AlwaysTrue, ByzantinePolicy::Silent);
+        let mut sim = Sim::new(
+            10_000 + seed,
+            4,
+            1,
+            CertifyPolicy::AlwaysTrue,
+            ByzantinePolicy::Silent,
+        );
         let r1 = Round::new(sim.epoch, View::new(1));
         let r2 = Round::new(sim.epoch, View::new(2));
         let byz = Participant::new(3);
@@ -1045,19 +1069,31 @@ fn sim_a_views_desynced() {
         sim.fire_timeout(2, TimeoutReason::Advance);
         sim.pool.clear();
 
-        let out = sim.nodes[0].state.vote(Participant::new(1), Vote::Nullify(r1));
+        let out = sim.nodes[0]
+            .state
+            .vote(Participant::new(1), Vote::Nullify(r1));
         sim.process_outputs(0, out);
-        let out = sim.nodes[0].state.vote(Participant::new(2), Vote::Nullify(r1));
+        let out = sim.nodes[0]
+            .state
+            .vote(Participant::new(2), Vote::Nullify(r1));
         sim.process_outputs(0, out);
-        let out = sim.nodes[1].state.vote(Participant::new(0), Vote::Nullify(r1));
+        let out = sim.nodes[1]
+            .state
+            .vote(Participant::new(0), Vote::Nullify(r1));
         sim.process_outputs(1, out);
-        let out = sim.nodes[1].state.vote(Participant::new(2), Vote::Nullify(r1));
+        let out = sim.nodes[1]
+            .state
+            .vote(Participant::new(2), Vote::Nullify(r1));
         sim.process_outputs(1, out);
-        let out = sim.nodes[0].state.vote(Participant::new(1), Vote::Nullified(r1));
+        let out = sim.nodes[0]
+            .state
+            .vote(Participant::new(1), Vote::Nullified(r1));
         sim.process_outputs(0, out);
         let out = sim.nodes[0].state.vote(byz, Vote::Nullified(r1));
         sim.process_outputs(0, out);
-        let out = sim.nodes[1].state.vote(Participant::new(0), Vote::Nullified(r1));
+        let out = sim.nodes[1]
+            .state
+            .vote(Participant::new(0), Vote::Nullified(r1));
         sim.process_outputs(1, out);
         let out = sim.nodes[1].state.vote(byz, Vote::Nullified(r1));
         sim.process_outputs(1, out);
@@ -1067,11 +1103,15 @@ fn sim_a_views_desynced() {
         sim.pool.clear();
         for &(target, peers) in &[(0usize, [1u32, 3]), (1usize, [0u32, 3])] {
             for p in peers {
-                let out = sim.nodes[target].state.vote(Participant::new(p), Vote::Nullify(r2));
+                let out = sim.nodes[target]
+                    .state
+                    .vote(Participant::new(p), Vote::Nullify(r2));
                 sim.process_outputs(target, out);
             }
         }
-        let out = sim.nodes[0].state.vote(Participant::new(1), Vote::Nullified(r2));
+        let out = sim.nodes[0]
+            .state
+            .vote(Participant::new(1), Vote::Nullified(r2));
         sim.process_outputs(0, out);
         let out = sim.nodes[0].state.vote(byz, Vote::Nullified(r2));
         sim.process_outputs(0, out);
@@ -1092,7 +1132,13 @@ fn sim_a_views_desynced() {
 #[test]
 fn sim_b_returning_node_at_tip_without_finality() {
     for seed in 0..500u64 {
-        let mut sim = Sim::new(20_000 + seed, 4, 0, CertifyPolicy::AlwaysTrue, ByzantinePolicy::Silent);
+        let mut sim = Sim::new(
+            20_000 + seed,
+            4,
+            0,
+            CertifyPolicy::AlwaysTrue,
+            ByzantinePolicy::Silent,
+        );
         sim.nodes[3].online = false;
 
         // Phase 1: A (0), B (1), C (2) finalize up to view F >= 5.
@@ -1111,7 +1157,9 @@ fn sim_b_returning_node_at_tip_without_finality() {
                         .map(|i| sim.nodes[i].state.highest_finalized().view().get())
                         .min()
                         .unwrap();
-                    if min_fin_now >= 5 || (!sim.deliver_random_message() && !sim.answer_one_app_call()) {
+                    if min_fin_now >= 5
+                        || (!sim.deliver_random_message() && !sim.answer_one_app_call())
+                    {
                         break;
                     }
                 }
@@ -1365,7 +1413,9 @@ fn sim_d_cluster_restart_mid_view() {
                 let (_, pre_v, ref pre_votes) = pre_notarized[i];
                 if pre_votes.iter().any(|v| matches!(v, Vote::Notarize(_))) {
                     assert!(
-                        !out.iter().any(|o| matches!(o, Output::Propose(ctx) if ctx.round.view() == pre_v)),
+                        !out.iter().any(
+                            |o| matches!(o, Output::Propose(ctx) if ctx.round.view() == pre_v)
+                        ),
                         "seed={}: restarted node {} emitted second Propose for v{}",
                         seed,
                         i,
@@ -1381,7 +1431,13 @@ fn sim_d_cluster_restart_mid_view() {
 
     // Explicit deterministic mid-view restart: Finalize / Notarize / Nullify simultaneously.
     for seed in 0..100u64 {
-        let mut sim = Sim::new(45_000 + seed, 4, 1, CertifyPolicy::AlwaysTrue, ByzantinePolicy::Silent);
+        let mut sim = Sim::new(
+            45_000 + seed,
+            4,
+            1,
+            CertifyPolicy::AlwaysTrue,
+            ByzantinePolicy::Silent,
+        );
         let r1 = Round::new(sim.epoch, View::new(1));
         let leader1 = sim.nodes[0].state.leader(View::new(1));
         let l_idx = leader1.get() as usize;
@@ -1405,22 +1461,47 @@ fn sim_d_cluster_restart_mid_view() {
                 }
             }
         }
-        let out = sim.nodes[0].state.vote(Participant::new(1), Vote::Notarize(c1.clone()));
+        let out = sim.nodes[0]
+            .state
+            .vote(Participant::new(1), Vote::Notarize(c1.clone()));
         sim.process_outputs(0, out);
-        let out = sim.nodes[0].state.vote(Participant::new(3), Vote::Notarize(c1));
+        let out = sim.nodes[0]
+            .state
+            .vote(Participant::new(3), Vote::Notarize(c1));
         sim.process_outputs(0, out);
         let out = sim.nodes[0].state.certified(r1, payload, true);
         sim.process_outputs(0, out);
         sim.fire_timeout(2, TimeoutReason::Advance);
         sim.pool.clear();
 
-        assert!(sim.nodes[0].state.own_votes(View::new(1)).iter().any(|v| matches!(v, Vote::Finalize(_))));
-        assert!(sim.nodes[1].state.own_votes(View::new(1)).iter().any(|v| matches!(v, Vote::Notarize(_))));
-        assert!(sim.nodes[2].state.own_votes(View::new(1)).iter().any(|v| matches!(v, Vote::Nullify(_))));
+        assert!(
+            sim.nodes[0]
+                .state
+                .own_votes(View::new(1))
+                .iter()
+                .any(|v| matches!(v, Vote::Finalize(_)))
+        );
+        assert!(
+            sim.nodes[1]
+                .state
+                .own_votes(View::new(1))
+                .iter()
+                .any(|v| matches!(v, Vote::Notarize(_)))
+        );
+        assert!(
+            sim.nodes[2]
+                .state
+                .own_votes(View::new(1))
+                .iter()
+                .any(|v| matches!(v, Vote::Nullify(_)))
+        );
 
         for i in 0..3 {
             let out = sim.nodes[i].restart_from_journal(sim.epoch, sim.genesis.clone());
-            assert!(!out.iter().any(|o| matches!(o, Output::Propose(ctx) if ctx.round.view() == View::new(1))));
+            assert!(
+                !out.iter()
+                    .any(|o| matches!(o, Output::Propose(ctx) if ctx.round.view() == View::new(1)))
+            );
             sim.process_outputs_inner(i, out, true);
         }
         sim.check_invariants();
@@ -1434,7 +1515,13 @@ fn sim_d_cluster_restart_mid_view() {
 #[test]
 fn sim_e_split_exits() {
     for seed in 0..500u64 {
-        let mut sim = Sim::new(50_000 + seed, 4, 1, CertifyPolicy::AlwaysTrue, ByzantinePolicy::Silent);
+        let mut sim = Sim::new(
+            50_000 + seed,
+            4,
+            1,
+            CertifyPolicy::AlwaysTrue,
+            ByzantinePolicy::Silent,
+        );
         let r1 = Round::new(sim.epoch, View::new(1));
         let byz = Participant::new(3);
         let leader1 = sim.nodes[0].state.leader(View::new(1));
@@ -1468,13 +1555,17 @@ fn sim_e_split_exits() {
 
         for &(target, peers) in &[(0usize, [1u32, 2]), (1usize, [0u32, 2])] {
             for p in peers {
-                let out = sim.nodes[target].state.vote(Participant::new(p), Vote::Notarize(c1.clone()));
+                let out = sim.nodes[target]
+                    .state
+                    .vote(Participant::new(p), Vote::Notarize(c1.clone()));
                 sim.process_outputs(target, out);
             }
         }
         sim.pool.clear();
 
-        let out = sim.nodes[0].state.vote(Participant::new(1), Vote::Notarized(c1.clone()));
+        let out = sim.nodes[0]
+            .state
+            .vote(Participant::new(1), Vote::Notarized(c1.clone()));
         sim.process_outputs(0, out);
         let out = sim.nodes[0].state.vote(byz, Vote::Notarized(c1.clone()));
         sim.process_outputs(0, out);
@@ -1488,13 +1579,17 @@ fn sim_e_split_exits() {
         sim.pool.clear();
         for &(target, peers) in &[(1usize, [2u32, 3]), (2usize, [1u32, 3])] {
             for p in peers {
-                let out = sim.nodes[target].state.vote(Participant::new(p), Vote::Nullify(r1));
+                let out = sim.nodes[target]
+                    .state
+                    .vote(Participant::new(p), Vote::Nullify(r1));
                 sim.process_outputs(target, out);
             }
         }
         for &(target, peers) in &[(1usize, [2u32, 3]), (2usize, [1u32, 3])] {
             for p in peers {
-                let out = sim.nodes[target].state.vote(Participant::new(p), Vote::Nullified(r1));
+                let out = sim.nodes[target]
+                    .state
+                    .vote(Participant::new(p), Vote::Nullified(r1));
                 sim.process_outputs(target, out);
             }
         }
@@ -1565,7 +1660,11 @@ fn sim_f_byzantine_leader_equivocates_and_echoes_all() {
                 let payload = sim.next_digest();
                 let c = Candidate::new(round, parent.view(), parent.id(), payload);
                 sim.known_candidates.insert(c.id(), c.clone());
-                sim.enqueue(byz_leader, i, WireMsg::Single(Statement::Notarize(c.clone())));
+                sim.enqueue(
+                    byz_leader,
+                    i,
+                    WireMsg::Single(Statement::Notarize(c.clone())),
+                );
                 equiv_cands.push(c);
             }
             for c in &equiv_cands {
@@ -1579,9 +1678,16 @@ fn sim_f_byzantine_leader_equivocates_and_echoes_all() {
             for node in &sim.nodes {
                 let votes = node.state.own_votes(byz_view);
                 let echoes = votes.iter().filter(|v| matches!(v, Vote::Echo(_))).count();
-                let notarized = votes.iter().filter(|v| matches!(v, Vote::Notarized(_))).count();
+                let notarized = votes
+                    .iter()
+                    .filter(|v| matches!(v, Vote::Notarized(_)))
+                    .count();
                 assert!(echoes <= 3, "honest node exceeded Echo cap: {}", echoes);
-                assert!(notarized <= 8, "honest node exceeded Notarized cap: {}", notarized);
+                assert!(
+                    notarized <= 8,
+                    "honest node exceeded Notarized cap: {}",
+                    notarized
+                );
             }
 
             sim.run_fair_suffix(2);
@@ -1633,7 +1739,16 @@ fn sim_g_byzantine_proposal_nonexistent_ancestry() {
                     .state
                     .vote(byz_leader, Vote::Notarize(bogus_cand.clone()));
                 assert!(
-                    !out.iter().any(|o| matches!(o, Output::Verify { .. } | Output::Broadcast(Vote::Notarize(_) | Vote::Echo(_) | Vote::Notarized(_) | Vote::Finalize(_)))),
+                    !out.iter().any(|o| matches!(
+                        o,
+                        Output::Verify { .. }
+                            | Output::Broadcast(
+                                Vote::Notarize(_)
+                                    | Vote::Echo(_)
+                                    | Vote::Notarized(_)
+                                    | Vote::Finalize(_)
+                            )
+                    )),
                     "seed={}: honest node {} reacted to nonexistent ancestry",
                     seed,
                     i
@@ -1666,7 +1781,11 @@ fn sim_h_restart_echo_attack() {
             while (sim.nodes[0].state.leader(byz_view).get() as usize) < sim.honest_count {
                 byz_view = byz_view.next();
             }
-            while sim.nodes.iter().any(|node| node.state.current_view() < byz_view) {
+            while sim
+                .nodes
+                .iter()
+                .any(|node| node.state.current_view() < byz_view)
+            {
                 sim.drain_quiescent();
                 sim.fire_all_summary_ticks();
                 sim.drain_quiescent();
@@ -1728,8 +1847,17 @@ fn sim_h_restart_echo_attack() {
             for node in &sim.nodes {
                 let votes = node.state.own_votes(byz_view);
                 let echoes = votes.iter().filter(|v| matches!(v, Vote::Echo(_))).count();
-                let notarized = votes.iter().filter(|v| matches!(v, Vote::Notarized(_))).count();
-                assert!(echoes <= 3, "seed={}: node {} sent {} Echoes > 3", seed, node.id, echoes);
+                let notarized = votes
+                    .iter()
+                    .filter(|v| matches!(v, Vote::Notarized(_)))
+                    .count();
+                assert!(
+                    echoes <= 3,
+                    "seed={}: node {} sent {} Echoes > 3",
+                    seed,
+                    node.id,
+                    echoes
+                );
                 assert!(
                     notarized <= 8,
                     "seed={}: node {} sent {} Notarized > 8",
@@ -1751,7 +1879,13 @@ fn sim_h_restart_echo_attack() {
 #[test]
 fn sim_i_finality_knowers_apart_on_chain() {
     for seed in 0..500u64 {
-        let mut sim = Sim::new(110_000 + seed, 7, 2, CertifyPolicy::AlwaysTrue, ByzantinePolicy::Silent);
+        let mut sim = Sim::new(
+            110_000 + seed,
+            7,
+            2,
+            CertifyPolicy::AlwaysTrue,
+            ByzantinePolicy::Silent,
+        );
         let mut chain = Vec::new();
         let mut prev = sim.genesis.clone();
         for v in 1..=5u64 {
@@ -1793,19 +1927,25 @@ fn sim_i_finality_knowers_apart_on_chain() {
                     candidate: chain[0].clone(),
                     signers: q_cert.clone(),
                 });
-                sim.nodes[i].finalized.insert(chain[0].view(), chain[0].clone());
+                sim.nodes[i]
+                    .finalized
+                    .insert(chain[0].view(), chain[0].clone());
             } else if i == 1 {
                 sim.nodes[i].journal.push(Record::Finalized {
                     candidate: chain[2].clone(),
                     signers: q_cert.clone(),
                 });
-                sim.nodes[i].finalized.insert(chain[2].view(), chain[2].clone());
+                sim.nodes[i]
+                    .finalized
+                    .insert(chain[2].view(), chain[2].clone());
             } else if i == 2 {
                 sim.nodes[i].journal.push(Record::Finalized {
                     candidate: chain[4].clone(),
                     signers: q_cert.clone(),
                 });
-                sim.nodes[i].finalized.insert(chain[4].view(), chain[4].clone());
+                sim.nodes[i]
+                    .finalized
+                    .insert(chain[4].view(), chain[4].clone());
             }
             let out = sim.nodes[i].restart_from_journal(sim.epoch, sim.genesis.clone());
             sim.process_outputs_inner(i, out, true);
@@ -1853,7 +1993,13 @@ fn sim_i_finality_knowers_apart_on_chain() {
 fn sim_j_boot_and_restart_silent_leader() {
     for seed in 0..500u64 {
         // Part 1: boot under silent leader of view 1.
-        let mut sim = Sim::new(120_000 + seed, 4, 0, CertifyPolicy::AlwaysTrue, ByzantinePolicy::Silent);
+        let mut sim = Sim::new(
+            120_000 + seed,
+            4,
+            0,
+            CertifyPolicy::AlwaysTrue,
+            ByzantinePolicy::Silent,
+        );
         let leader1 = sim.nodes[0].state.leader(View::new(1)).get() as usize;
         sim.nodes[leader1].online = false;
         sim.pool.clear();
@@ -1879,7 +2025,13 @@ fn sim_j_boot_and_restart_silent_leader() {
         sim.run_fair_suffix(2);
 
         // Part 2: restart mid-view under silent leader before timeout.
-        let mut sim2 = Sim::new(125_000 + seed, 4, 0, CertifyPolicy::AlwaysTrue, ByzantinePolicy::Silent);
+        let mut sim2 = Sim::new(
+            125_000 + seed,
+            4,
+            0,
+            CertifyPolicy::AlwaysTrue,
+            ByzantinePolicy::Silent,
+        );
         let silent = sim2.nodes[0].state.leader(View::new(1)).get() as usize;
         sim2.nodes[silent].online = false;
         sim2.pool.clear();
@@ -1892,8 +2044,13 @@ fn sim_j_boot_and_restart_silent_leader() {
         assert!(!sim2.nodes[active[0]].state.is_nullified(View::new(1)));
 
         // Third honest node restarts into view 1 before its own timeout -> Entered arms fresh timer.
-        let restart_out = sim2.nodes[active[2]].restart_from_journal(sim2.epoch, sim2.genesis.clone());
-        assert!(restart_out.iter().any(|o| matches!(o, Output::Entered { view, .. } if *view == View::new(1))));
+        let restart_out =
+            sim2.nodes[active[2]].restart_from_journal(sim2.epoch, sim2.genesis.clone());
+        assert!(
+            restart_out
+                .iter()
+                .any(|o| matches!(o, Output::Entered { view, .. } if *view == View::new(1)))
+        );
         sim2.process_outputs_inner(active[2], restart_out, true);
 
         // Restarted node's fresh timer fires -> view 1 reaches Q Nullify, nullifies, and advances!
@@ -1945,7 +2102,8 @@ fn sim_k_half_batch_receiver_long_window() {
             for c in &cands {
                 s.replay(Record::Vote(Vote::Notarized(c.clone()))).unwrap();
             }
-            s.replay(Record::Vote(Vote::Nullify(tip_cand.round))).unwrap();
+            s.replay(Record::Vote(Vote::Nullify(tip_cand.round)))
+                .unwrap();
             s.replay(Record::Notarized {
                 candidate: tip_cand.clone(),
                 signers: cert.clone(),
@@ -2008,7 +2166,10 @@ fn sim_k_half_batch_receiver_long_window() {
                     let _ = receiver.batch(Participant::from_usize(s_idx), b);
                 }
             }
-            if cands.iter().all(|c| receiver.is_notarized(c.view(), &c.id())) {
+            if cands
+                .iter()
+                .all(|c| receiver.is_notarized(c.view(), &c.id()))
+            {
                 converged = true;
                 break;
             }
@@ -2016,8 +2177,7 @@ fn sim_k_half_batch_receiver_long_window() {
         assert!(
             converged,
             "seed={} (window={}): half-batch receiver failed to see all votes within 80 ticks",
-            seed,
-            window_len
+            seed, window_len
         );
     }
 }
@@ -2027,7 +2187,13 @@ fn sim_k_half_batch_receiver_long_window() {
 #[test]
 fn sim_l_restart_older_configured_floor() {
     for seed in 0..500u64 {
-        let mut sim = Sim::new(140_000 + seed, 4, 1, CertifyPolicy::AlwaysTrue, ByzantinePolicy::Silent);
+        let mut sim = Sim::new(
+            140_000 + seed,
+            4,
+            1,
+            CertifyPolicy::AlwaysTrue,
+            ByzantinePolicy::Silent,
+        );
 
         // Finalize up to at least view 5 across all 3 honest nodes.
         for _ in 0..2000 {
@@ -2045,7 +2211,9 @@ fn sim_l_restart_older_configured_floor() {
                         .map(|i| sim.nodes[i].state.highest_finalized().view().get())
                         .min()
                         .unwrap();
-                    if min_fin_now >= 5 || (!sim.deliver_random_message() && !sim.answer_one_app_call()) {
+                    if min_fin_now >= 5
+                        || (!sim.deliver_random_message() && !sim.answer_one_app_call())
+                    {
                         break;
                     }
                 }
@@ -2106,10 +2274,30 @@ fn sim_l_restart_older_configured_floor() {
             let v = View::new(pv);
             let r = Round::new(sim.epoch, v);
             let fake = Candidate::new(r, View::zero(), sim.genesis.id(), sim.next_digest());
-            assert!(sim.nodes[target].state.vote(Participant::new(3), Vote::Notarize(fake.clone())).is_empty());
-            assert!(sim.nodes[target].state.vote(Participant::new(3), Vote::Notarized(fake)).is_empty());
-            assert!(sim.nodes[target].state.vote(Participant::new(3), Vote::Nullified(r)).is_empty());
-            assert!(sim.nodes[target].state.timeout(v, TimeoutReason::Advance).is_empty());
+            assert!(
+                sim.nodes[target]
+                    .state
+                    .vote(Participant::new(3), Vote::Notarize(fake.clone()))
+                    .is_empty()
+            );
+            assert!(
+                sim.nodes[target]
+                    .state
+                    .vote(Participant::new(3), Vote::Notarized(fake))
+                    .is_empty()
+            );
+            assert!(
+                sim.nodes[target]
+                    .state
+                    .vote(Participant::new(3), Vote::Nullified(r))
+                    .is_empty()
+            );
+            assert!(
+                sim.nodes[target]
+                    .state
+                    .timeout(v, TimeoutReason::Advance)
+                    .is_empty()
+            );
             assert!(sim.nodes[target].state.own_votes(v).is_empty());
         }
 
@@ -2133,13 +2321,37 @@ fn sim_m_slow_leader_link_byzantine_withholds_finalize() {
 
     #[derive(Clone, Debug)]
     enum Ev {
-        Deliver { from: Participant, to: usize, msg: WireMsg },
-        ByzDeliver { from: Participant, stmt: Statement<Sha256Digest> },
-        Propose { node: usize, view: View },
-        Verify { node: usize, view: View, cand_id: Id },
-        Certify { node: usize, round: Round, payload: Sha256Digest },
-        Timeout { node: usize, view: View, reason: TimeoutReason },
-        Summary { node: usize },
+        Deliver {
+            from: Participant,
+            to: usize,
+            msg: WireMsg,
+        },
+        ByzDeliver {
+            from: Participant,
+            stmt: Statement<Sha256Digest>,
+        },
+        Propose {
+            node: usize,
+            view: View,
+        },
+        Verify {
+            node: usize,
+            view: View,
+            cand_id: Id,
+        },
+        Certify {
+            node: usize,
+            round: Round,
+            payload: Sha256Digest,
+        },
+        Timeout {
+            node: usize,
+            view: View,
+            reason: TimeoutReason,
+        },
+        Summary {
+            node: usize,
+        },
     }
 
     for seed in 0..500u64 {
@@ -2159,7 +2371,11 @@ fn sim_m_slow_leader_link_byzantine_withholds_finalize() {
 
         // Pick which honest non-leader is slow for each honest-led view.
         let slow_voter_for = |v: View, leader: usize| -> usize {
-            let offset = if (seed + v.get()).is_multiple_of(2) { 1 } else { 2 };
+            let offset = if (seed + v.get()).is_multiple_of(2) {
+                1
+            } else {
+                2
+            };
             (leader + offset) % 3
         };
 
@@ -2171,7 +2387,8 @@ fn sim_m_slow_leader_link_byzantine_withholds_finalize() {
         };
 
         let mut next_nonce: u64 = 1;
-        let mut finalized_by_node: [BTreeMap<View, Candidate<Sha256Digest>>; 3] = Default::default();
+        let mut finalized_by_node: [BTreeMap<View, Candidate<Sha256Digest>>; 3] =
+            Default::default();
         let mut known_cands: BTreeMap<Id, Candidate<Sha256Digest>> = BTreeMap::new();
         known_cands.insert(genesis.id(), genesis);
         let mut byz_notarize_seen: BTreeMap<Id, BTreeSet<Participant>> = BTreeMap::new();
@@ -2249,9 +2466,19 @@ fn sim_m_slow_leader_link_byzantine_withholds_finalize() {
                         }
                     }
                     Output::Propose(ctx) => {
-                        push(now + APP_DELAY, Ev::Propose { node: idx, view: ctx.round.view() });
+                        push(
+                            now + APP_DELAY,
+                            Ev::Propose {
+                                node: idx,
+                                view: ctx.round.view(),
+                            },
+                        );
                     }
-                    Output::Verify { context, candidate_id, .. } => {
+                    Output::Verify {
+                        context,
+                        candidate_id,
+                        ..
+                    } => {
                         push(
                             now + APP_DELAY,
                             Ev::Verify {
@@ -2262,11 +2489,32 @@ fn sim_m_slow_leader_link_byzantine_withholds_finalize() {
                         );
                     }
                     Output::Certify { round, payload } => {
-                        push(now + APP_DELAY, Ev::Certify { node: idx, round, payload });
+                        push(
+                            now + APP_DELAY,
+                            Ev::Certify {
+                                node: idx,
+                                round,
+                                payload,
+                            },
+                        );
                     }
                     Output::Entered { view, .. } => {
-                        push(now + T_L, Ev::Timeout { node: idx, view, reason: TimeoutReason::Leader });
-                        push(now + T_A, Ev::Timeout { node: idx, view, reason: TimeoutReason::Advance });
+                        push(
+                            now + T_L,
+                            Ev::Timeout {
+                                node: idx,
+                                view,
+                                reason: TimeoutReason::Leader,
+                            },
+                        );
+                        push(
+                            now + T_A,
+                            Ev::Timeout {
+                                node: idx,
+                                view,
+                                reason: TimeoutReason::Advance,
+                            },
+                        );
                     }
                     Output::Record(Record::Finalized { candidate, .. }) => {
                         known_ref.insert(candidate.id(), candidate.clone());
@@ -2290,7 +2538,16 @@ fn sim_m_slow_leader_link_byzantine_withholds_finalize() {
         // Boot all 3 honest nodes at t = 0 and start periodic summary ticks.
         for i in 0..3 {
             let out = states[i].end_replay();
-            dispatch_outputs(i, 0, out, &states, &mut finalized_by_node, &mut known_cands, &mut queue, &mut seq);
+            dispatch_outputs(
+                i,
+                0,
+                out,
+                &states,
+                &mut finalized_by_node,
+                &mut known_cands,
+                &mut queue,
+                &mut seq,
+            );
             schedule(&mut queue, &mut seq, T_S, Ev::Summary { node: i });
         }
 
@@ -2313,7 +2570,16 @@ fn sim_m_slow_leader_link_byzantine_withholds_finalize() {
                         WireMsg::Single(s) => states[to].statement(from, s),
                         WireMsg::Batch(b) => states[to].batch(from, b),
                     };
-                    dispatch_outputs(to, now, out, &states, &mut finalized_by_node, &mut known_cands, &mut queue, &mut seq);
+                    dispatch_outputs(
+                        to,
+                        now,
+                        out,
+                        &states,
+                        &mut finalized_by_node,
+                        &mut known_cands,
+                        &mut queue,
+                        &mut seq,
+                    );
                 }
                 Ev::ByzDeliver { from, stmt } => {
                     // Byzantine votes Notarize (upon leader's Notarize) and Notarized (upon Q1),
@@ -2324,7 +2590,10 @@ fn sim_m_slow_leader_link_byzantine_withholds_finalize() {
                         let id = c.id();
                         let set = byz_notarize_seen.entry(id).or_default();
                         set.insert(from);
-                        if from == leader_v && (leader_v.get() as usize) < 3 && byz_sent_notarize.insert(v) {
+                        if from == leader_v
+                            && (leader_v.get() as usize) < 3
+                            && byz_sent_notarize.insert(v)
+                        {
                             set.insert(byz);
                             for to in 0..3 {
                                 schedule(
@@ -2361,25 +2630,78 @@ fn sim_m_slow_leader_link_byzantine_withholds_finalize() {
                     buf[8..16].copy_from_slice(&seed.to_be_bytes());
                     next_nonce += 1;
                     let out = states[node].proposed(view, Some(Sha256Digest::from(buf)));
-                    dispatch_outputs(node, now, out, &states, &mut finalized_by_node, &mut known_cands, &mut queue, &mut seq);
+                    dispatch_outputs(
+                        node,
+                        now,
+                        out,
+                        &states,
+                        &mut finalized_by_node,
+                        &mut known_cands,
+                        &mut queue,
+                        &mut seq,
+                    );
                 }
-                Ev::Verify { node, view, cand_id } => {
+                Ev::Verify {
+                    node,
+                    view,
+                    cand_id,
+                } => {
                     let out = states[node].verified(view, cand_id, true);
-                    dispatch_outputs(node, now, out, &states, &mut finalized_by_node, &mut known_cands, &mut queue, &mut seq);
+                    dispatch_outputs(
+                        node,
+                        now,
+                        out,
+                        &states,
+                        &mut finalized_by_node,
+                        &mut known_cands,
+                        &mut queue,
+                        &mut seq,
+                    );
                 }
-                Ev::Certify { node, round, payload } => {
+                Ev::Certify {
+                    node,
+                    round,
+                    payload,
+                } => {
                     let out = states[node].certified(round, payload, true);
-                    dispatch_outputs(node, now, out, &states, &mut finalized_by_node, &mut known_cands, &mut queue, &mut seq);
+                    dispatch_outputs(
+                        node,
+                        now,
+                        out,
+                        &states,
+                        &mut finalized_by_node,
+                        &mut known_cands,
+                        &mut queue,
+                        &mut seq,
+                    );
                 }
                 Ev::Timeout { node, view, reason } => {
                     if states[node].current_view() == view {
                         let out = states[node].timeout(view, reason);
-                        dispatch_outputs(node, now, out, &states, &mut finalized_by_node, &mut known_cands, &mut queue, &mut seq);
+                        dispatch_outputs(
+                            node,
+                            now,
+                            out,
+                            &states,
+                            &mut finalized_by_node,
+                            &mut known_cands,
+                            &mut queue,
+                            &mut seq,
+                        );
                     }
                 }
                 Ev::Summary { node } => {
                     let out = states[node].summary_tick();
-                    dispatch_outputs(node, now, out, &states, &mut finalized_by_node, &mut known_cands, &mut queue, &mut seq);
+                    dispatch_outputs(
+                        node,
+                        now,
+                        out,
+                        &states,
+                        &mut finalized_by_node,
+                        &mut known_cands,
+                        &mut queue,
+                        &mut seq,
+                    );
                     schedule(&mut queue, &mut seq, now + T_S, Ev::Summary { node });
                 }
             }
@@ -2422,7 +2744,10 @@ fn sim_m_slow_leader_link_byzantine_withholds_finalize() {
                     seed,
                     v,
                     direct_count,
-                    finalized_by_node.iter().map(|m| m.keys().collect::<Vec<_>>()).collect::<Vec<_>>()
+                    finalized_by_node
+                        .iter()
+                        .map(|m| m.keys().collect::<Vec<_>>())
+                        .collect::<Vec<_>>()
                 );
                 for (i, chain) in finalized_chain.iter().enumerate() {
                     assert!(
@@ -2541,7 +2866,10 @@ fn sim_n7_returning_node_statement_floor_closes_view() {
         sim.drain_steps(500);
         for &idx in &acde {
             assert_eq!(sim.nodes[idx].state.current_view(), u);
-            assert_eq!(sim.nodes[idx].state.highest_finalized().view(), View::zero());
+            assert_eq!(
+                sim.nodes[idx].state.highest_finalized().view(),
+                View::zero()
+            );
             assert!(
                 sim.nodes[idx]
                     .state
@@ -2554,9 +2882,7 @@ fn sim_n7_returning_node_statement_floor_closes_view() {
         }
 
         // Z1 sends Finalize(p) to A only so only A reaches Q = 5 and finalizes p.
-        let out_a = sim.nodes[a_idx]
-            .state
-            .vote(z1, Vote::Finalize(p.clone()));
+        let out_a = sim.nodes[a_idx].state.vote(z1, Vote::Finalize(p.clone()));
         sim.process_outputs(a_idx, out_a);
         sim.check_invariants();
 
@@ -2566,7 +2892,10 @@ fn sim_n7_returning_node_statement_floor_closes_view() {
         assert_eq!(sim.nodes[a_idx].state.current_view(), View::new(2));
         for &idx in &cde {
             assert_eq!(sim.nodes[idx].state.current_view(), u);
-            assert_eq!(sim.nodes[idx].state.highest_finalized().view(), View::zero());
+            assert_eq!(
+                sim.nodes[idx].state.highest_finalized().view(),
+                View::zero()
+            );
         }
 
         // L returns and receives Finalized(p) from Z1, Z2, and A's summary BEFORE any votes from C, D, E.
@@ -2585,7 +2914,9 @@ fn sim_n7_returning_node_statement_floor_closes_view() {
         let a_summary = sim.nodes[a_idx].state.build_summary();
         assert!(!a_summary.is_empty());
         for batch in a_summary {
-            let out_l = sim.nodes[l_idx].state.batch(Participant::from_usize(a_idx), batch);
+            let out_l = sim.nodes[l_idx]
+                .state
+                .batch(Participant::from_usize(a_idx), batch);
             sim.process_outputs(l_idx, out_l);
         }
         sim.check_invariants();
@@ -2675,7 +3006,12 @@ fn sim_n4_slow_certify_floor_finalize_liveness() {
                 .expect("honest leader must have pending_propose");
             assert_eq!(ctx.round.view(), v);
             let payload = sim.next_digest();
-            let c_v = Candidate::new(round, ctx.parent.0, sim.nodes[l_idx].state.highest_finalized().id(), payload);
+            let c_v = Candidate::new(
+                round,
+                ctx.parent.0,
+                sim.nodes[l_idx].state.highest_finalized().id(),
+                payload,
+            );
             // Actually capture the exact candidate broadcast by proposed().
             let prop_out = sim.nodes[l_idx].state.proposed(v, Some(payload));
             let c_v = prop_out
