@@ -13,10 +13,7 @@ use crate::{
     pool::SharedPool,
     report::Report,
     tag::{Tag, Tags},
-    types::{
-        Block, BlockCommitment, Column, ConsensusScheme, Transaction,
-        ValidatorKey,
-    },
+    types::{Block, BlockCommitment, Column, ConsensusScheme, Transaction, ValidatorKey},
 };
 use commonware_codec::Encode as _;
 use commonware_consensus::{

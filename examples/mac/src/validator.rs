@@ -136,9 +136,10 @@ pub struct Channels<S, R> {
 
 /// Configuration for a single validator node.
 ///
-/// Chain-defining parameters (`participants`, `genesis_balances`, `max_transactions`, `binding`,
-/// `tag_bits`, and `key_epoch_length`) are fixed at genesis and must not be changed across
-/// restarts on existing storage.
+/// Chain-defining and storage-layout parameters (`participants`, `genesis_balances`,
+/// `max_transactions`, `binding`, `tag_bits`, `key_epoch_length`, `qmdb_items_per_blob`, and
+/// `archive_items_per_section`) are fixed at genesis and must not be changed across restarts on
+/// existing storage.
 #[derive(Clone)]
 pub struct Config<St: Store = ExowareStore> {
     /// Validator ML-DSA-65 private key (signs consensus votes, p2p and session handshakes, and
@@ -954,9 +955,9 @@ where
             fetch_retry_delay: config.fetch_retry_delay,
             view_retention: ViewDelta::new(5),
             // Enable inactive-leader skipping (timeout must exceed certification_timeout and
-            // timeout_retry) and SilentVoters forwarding so already-notarized proposals and, when
-            // this validator proposed the block, their columns are forwarded to silent peers when
-            // advancing views.
+            // timeout_retry) and SilentVoters forwarding. On Plan::Forward the coded marshal sends
+            // nothing while Gated resends columns for blocks this validator proposed. Validators
+            // missing shards reconstruct from relayed shards or fetch blocks during certification.
             skip: SkipPolicy::Enabled {
                 timeout: config.certification_timeout.max(config.timeout_retry)
                     + Duration::from_secs(1),
@@ -1101,5 +1102,46 @@ mod tests {
                 "p2p inbound channel reservation for n={n} ({inbound_bytes} bytes, {total_inbound_slots} slots) exceeds 256 MiB cap"
             );
         });
+    }
+
+    #[test]
+    fn p2p_and_block_size_bounds_at_n50_cap() {
+        use commonware_codec::{FixedSize as _, MaxEncodeSize as _};
+        use commonware_consensus::{
+            BoundedBlock as _, marshal::coding::types::coding_config_for_participants,
+            simplex::types::Notarization,
+        };
+
+        let n = 50usize;
+        let cap = Report::MAX_ENTRIES;
+        let tb = tag::tag_bits(n as u32, 128, 32, Binding::None).unwrap();
+        let report_max = Report::MAX_ENCODE_SIZE;
+        let notarization_max =
+            Notarization::<ConsensusScheme, BlockCommitment>::max_encode_size(n as u32);
+        let block_cfg = BlockCfg {
+            participants: n,
+            max_transactions: cap,
+        };
+        let block_max = Block::max_encode_size(&block_cfg);
+        let max_msg = max_p2p_message_size(n as u32, cap, tb) as usize;
+        let tx_payload_max = cap * (crate::types::Account::SIZE + 67);
+        let tx_vec_bytes = cap * size_of::<crate::types::Transaction>();
+        let col_max = Column::max_encode_size(tb, cap);
+        let built_8_blocks = 8 * n * col_max;
+        let coding = coding_config_for_participants(n as u16);
+        let k = coding.minimum_shards.get() as usize;
+        let shard_data_max = block_max.div_ceil(k);
+        let per_peer_ring_16 = 16 * shard_data_max;
+        assert_eq!(k, 17);
+        assert_eq!(report_max, 8_195);
+        assert_eq!(notarization_max, 575_350);
+        assert_eq!(tx_payload_max, 6_488_064);
+        assert_eq!(block_max, 7_065_517);
+        assert_eq!(max_msg, 7_640_885);
+        assert_eq!(tx_vec_bytes, 5_767_168);
+        assert_eq!(col_max, 188_473);
+        assert_eq!(built_8_blocks, 75_389_200);
+        assert_eq!(shard_data_max, 415_619);
+        assert_eq!(per_peer_ring_16, 6_649_904);
     }
 }

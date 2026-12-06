@@ -56,7 +56,7 @@ Leader propose:
                            --> stage Report in LeaderReports
                            --> Marshaled RS-encodes block -> Commitment
                            --> MacVoteGate promotes Report under (round, Commitment)
-                           --> Gated::broadcast sends shards first, then columns
+                           --> Gated::broadcast requests shard broadcast and sends columns
 
 Follower verify (before signing Notarize):
   shards arrive --> Marshaled::verify checks assigned shard Merkle proof
@@ -199,16 +199,20 @@ process.
 
 - Committee size is at least 6 validators (`N5f1`, `f = (n - 1) / 5`).
 - Block size is capped at 64 transactions per block in the demo binary, while the library ceiling
-  is `Report::MAX_ENTRIES` (65,536, giving an 8,195-byte worst-case `Report` and a ~7.1 MiB
-  worst-case compact `Block` at `n = 50`). Session batch frames carry 1..=16 submissions
-  (`MAX_SUBMIT_BATCH`), with the server charging the full batch quota before decoding any
-  submission. Every remote decode (p2p, blocks, shards, columns, reports, session frames, and
-  published records) is bounded by configuration. One Exoware stream frame is bounded only by
-  the Exoware SDK.
-- Validator memory and disk retention windows bound age rather than per-epoch count (4 column
-  rounds per sender, 256 report rounds, notarizations at or above the last finalized view, and
-  durable rejections for at most 3 key epochs `[T - 1, T + 1]`). Active traffic is bounded by
-  pool caps and session connection and rate limits. The in-memory QMDB account index uses seeded
+  is `Report::MAX_ENTRIES` (65,536). At `n = 50` and the cap, worst-case sizes are 8,195 B per
+  `Report`, 6.19 MiB of transfers, 0.55 MiB per notarization, 6.74 MiB per compact `Block`, 7.29
+  MiB per p2p backfill message (block plus two notarizations), and 5.50 MiB for the in-memory
+  transaction vector. Session batch frames carry 1..=16 submissions (`MAX_SUBMIT_BATCH`), with
+  the server charging the full batch quota before decoding any submission. Every remote decode
+  (p2p, blocks, shards, columns, reports, session frames, and published records) is bounded by
+  configuration. One Exoware stream frame is bounded only by the Exoware SDK.
+- Validator memory and disk retention windows bound age rather than per-epoch count: 4 column
+  rounds per sender, 256 report rounds, notarizations at or above the last finalized view, durable
+  rejections for at most 3 key epochs `[T - 1, T + 1]`, 16 commitment records and 16 buffered
+  shards per peer (~0.40 MiB max shard data at `n = 50, k = 17`, ~6.34 MiB per peer) in
+  `shards::Engine`, and 8 blocks of pre-encoded columns in `BuiltColumns` (~71.9 MiB at 23-bit
+  tags, ~78.1 MiB at 25-bit tags). Active traffic is bounded by pool caps and session connection
+  and rate limits. The in-memory QMDB account index uses seeded
   `Hashed<EightCap>` (64-bit bucket keys, keeping lookups constant-time beyond hundreds of
   thousands of accounts). Executed blocks, marshal archives, and QMDB history are not pruned in
   this example.

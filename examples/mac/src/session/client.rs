@@ -892,10 +892,6 @@ impl<E: Clock> Client<E> {
         self.snapshot_submitted_wait(submitted).1
     }
 
-    /// Builds a [`Submission`] for `transaction` targeted at `proposer`.
-    ///
-    /// Returns `None` unless the client holds keys for `transaction.epoch` from at least
-    /// `4f + 1` validators. Validators without a key receive a zero tag.
     fn build_tags_with_digest(
         &self,
         epoch_keys: &[Option<TagKey>],
@@ -915,6 +911,10 @@ impl<E: Clock> Client<E> {
         )
     }
 
+    /// Builds a [`Submission`] for `transaction` targeted at `proposer`.
+    ///
+    /// Returns `None` unless the client holds keys for `transaction.epoch` from at least
+    /// `4f + 1` validators. Validators without a key receive a zero tag.
     pub fn build_submission(
         &self,
         transaction: Transaction,
@@ -6247,17 +6247,13 @@ mod tests {
                     )
                     .await
                     .unwrap();
-                assert_eq!(
-                    batch_res,
-                    vec![Ok(()), Err(Rejection::BadTagCount), Ok(())]
-                );
+                assert_eq!(batch_res, vec![Ok(()), Err(Rejection::BadTagCount), Ok(())]);
                 // Verify the valid transfers landed in the targeted validator's pool and the
                 // refused one did not.
                 let empty = HashSet::new();
-                let selected =
-                    _nodes[target]
-                        .2
-                        .select(16, Epoch::zero()..=Epoch::zero(), &empty);
+                let selected = _nodes[target]
+                    .2
+                    .select(16, Epoch::zero()..=Epoch::zero(), &empty);
                 let txs: Vec<Transaction> = selected.into_iter().map(|s| s.transaction).collect();
                 assert_eq!(txs, vec![tx0, tx2]);
             }
@@ -6269,7 +6265,7 @@ mod tests {
                     .is_empty()
             );
 
-            // submit_batch confirms nothing on its own; confirmation happens through account state
+            // submit_batch confirms nothing on its own. Confirmation happens through account state
             // (f + 1 = 2 agreeing validators) or the block stream.
             assert_eq!(client.query_account().await, Some(0));
             assert!(!client.is_applied(&tx0));

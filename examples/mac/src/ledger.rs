@@ -1564,43 +1564,133 @@ mod tests {
             (
                 vec![
                     // Valid transfer a0 -> a1 (120, nonce 0).
-                    Transaction { account: accounts[0], epoch: Epoch::zero(), nonce: 0, to: accounts[1], amount: 120 },
+                    Transaction {
+                        account: accounts[0],
+                        epoch: Epoch::zero(),
+                        nonce: 0,
+                        to: accounts[1],
+                        amount: 120,
+                    },
                     // Conflicting same-nonce spend a0 -> a2 (50, nonce 0) -> Dropped.
-                    Transaction { account: accounts[0], epoch: Epoch::zero(), nonce: 0, to: accounts[2], amount: 50 },
+                    Transaction {
+                        account: accounts[0],
+                        epoch: Epoch::zero(),
+                        nonce: 0,
+                        to: accounts[2],
+                        amount: 50,
+                    },
                     // Self-transfer a1 -> a1 (40, nonce 0) -> Applied.
-                    Transaction { account: accounts[1], epoch: Epoch::zero(), nonce: 0, to: accounts[1], amount: 40 },
+                    Transaction {
+                        account: accounts[1],
+                        epoch: Epoch::zero(),
+                        nonce: 0,
+                        to: accounts[1],
+                        amount: 40,
+                    },
                     // Insufficient balance a3 -> a4 (500, nonce 0) -> Dropped.
-                    Transaction { account: accounts[3], epoch: Epoch::zero(), nonce: 0, to: accounts[4], amount: 500 },
+                    Transaction {
+                        account: accounts[3],
+                        epoch: Epoch::zero(),
+                        nonce: 0,
+                        to: accounts[4],
+                        amount: 500,
+                    },
                     // Forged tag (status false) a2 -> a5 (10, nonce 0) -> Rejected.
-                    Transaction { account: accounts[2], epoch: Epoch::zero(), nonce: 0, to: accounts[5], amount: 10 },
+                    Transaction {
+                        account: accounts[2],
+                        epoch: Epoch::zero(),
+                        nonce: 0,
+                        to: accounts[5],
+                        amount: 10,
+                    },
                     // Valid transfer a2 -> a5 (25, nonce 0) -> Applied.
-                    Transaction { account: accounts[2], epoch: Epoch::zero(), nonce: 0, to: accounts[5], amount: 25 },
+                    Transaction {
+                        account: accounts[2],
+                        epoch: Epoch::zero(),
+                        nonce: 0,
+                        to: accounts[5],
+                        amount: 25,
+                    },
                 ],
                 vec![true, true, true, true, false, true],
             ),
             (
                 vec![
                     // Spend newly credited a5 -> a6 (20, nonce 0) -> Applied.
-                    Transaction { account: accounts[5], epoch: Epoch::zero(), nonce: 0, to: accounts[6], amount: 20 },
+                    Transaction {
+                        account: accounts[5],
+                        epoch: Epoch::zero(),
+                        nonce: 0,
+                        to: accounts[6],
+                        amount: 20,
+                    },
                     // Zero-amount self-transfer a3 -> a3 (0, nonce 0) -> Applied.
-                    Transaction { account: accounts[3], epoch: Epoch::zero(), nonce: 0, to: accounts[3], amount: 0 },
+                    Transaction {
+                        account: accounts[3],
+                        epoch: Epoch::zero(),
+                        nonce: 0,
+                        to: accounts[3],
+                        amount: 0,
+                    },
                     // Valid sequential nonces a0 -> a4 (100, nonce 1) and (200, nonce 2) -> Applied.
-                    Transaction { account: accounts[0], epoch: Epoch::zero(), nonce: 1, to: accounts[4], amount: 100 },
-                    Transaction { account: accounts[0], epoch: Epoch::zero(), nonce: 2, to: accounts[4], amount: 200 },
+                    Transaction {
+                        account: accounts[0],
+                        epoch: Epoch::zero(),
+                        nonce: 1,
+                        to: accounts[4],
+                        amount: 100,
+                    },
+                    Transaction {
+                        account: accounts[0],
+                        epoch: Epoch::zero(),
+                        nonce: 2,
+                        to: accounts[4],
+                        amount: 200,
+                    },
                     // Overdraw on remaining balance a0 (80 left) -> Dropped.
-                    Transaction { account: accounts[0], epoch: Epoch::zero(), nonce: 3, to: accounts[7], amount: 90 },
+                    Transaction {
+                        account: accounts[0],
+                        epoch: Epoch::zero(),
+                        nonce: 3,
+                        to: accounts[7],
+                        amount: 90,
+                    },
                 ],
                 vec![true, true, true, true, true],
             ),
             (
                 vec![
                     // Self-transfer exceeding balance a3 -> a3 (51, nonce 1) -> Dropped.
-                    Transaction { account: accounts[3], epoch: Epoch::zero(), nonce: 1, to: accounts[3], amount: 51 },
+                    Transaction {
+                        account: accounts[3],
+                        epoch: Epoch::zero(),
+                        nonce: 1,
+                        to: accounts[3],
+                        amount: 51,
+                    },
                     // Valid transfer a4 -> a7 (150, nonce 0) -> Applied.
-                    Transaction { account: accounts[4], epoch: Epoch::zero(), nonce: 0, to: accounts[7], amount: 150 },
+                    Transaction {
+                        account: accounts[4],
+                        epoch: Epoch::zero(),
+                        nonce: 0,
+                        to: accounts[7],
+                        amount: 150,
+                    },
                     // Duplicate nonce in same block a1 -> a2 (10, nonce 1) twice -> first Applied, second Dropped.
-                    Transaction { account: accounts[1], epoch: Epoch::zero(), nonce: 1, to: accounts[2], amount: 10 },
-                    Transaction { account: accounts[1], epoch: Epoch::zero(), nonce: 1, to: accounts[6], amount: 10 },
+                    Transaction {
+                        account: accounts[1],
+                        epoch: Epoch::zero(),
+                        nonce: 1,
+                        to: accounts[2],
+                        amount: 10,
+                    },
+                    Transaction {
+                        account: accounts[1],
+                        epoch: Epoch::zero(),
+                        nonce: 1,
+                        to: accounts[6],
+                        amount: 10,
+                    },
                 ],
                 vec![true, true, true, true],
             ),

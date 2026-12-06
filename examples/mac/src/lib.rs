@@ -57,7 +57,7 @@
 //!                            -> stage Report in LeaderReports
 //!                            -> Marshaled RS-encodes block -> Commitment
 //!                            -> MacVoteGate promotes Report under (round, Commitment)
-//!                            -> Gated::broadcast sends shards first, then columns
+//!                            -> Gated::broadcast requests shard broadcast and sends columns
 //!
 //! Follower verify (before signing Notarize):
 //!   assigned shard passes Merkle check (Marshaled::verify)
@@ -93,15 +93,17 @@
 //! # Limits
 //!
 //! Every remote decode is bounded by configuration. [`report::Report::MAX_ENTRIES`] (65,536) is
-//! the single per-block transaction ceiling, bounding reports (8,195 bytes), compact blocks
-//! (first-appearance unique-sender table plus varints), columns, and p2p payloads
-//! ([`validator::max_p2p_message_size`]). Session batches carry 1..=16 submissions
+//! the single per-block transaction ceiling. At `n = 50` and the cap, worst-case sizes are 8,195 B
+//! per report, 0.55 MiB per notarization, 6.19 MiB of transfers, 6.74 MiB per compact block, 7.29
+//! MiB per p2p backfill message ([`validator::max_p2p_message_size`]), and 5.50 MiB for the
+//! in-memory transaction vector. Session batches carry 1..=16 submissions
 //! ([`session::wire::MAX_SUBMIT_BATCH`]) and charge the full batch quota before decoding any
-//! submission. Retention windows bound the age of per-validator
-//! ephemeral and rejection state (4 column rounds per sender, 256 report rounds, notarizations at
-//! or above the last finalized view, and durable rejections for at most 3 key epochs
-//! `[T - 1, T + 1]`), while pool caps and session connection/rate limits bound active traffic.
-//! Age bounds do not cap the number of rejections recorded within an active key epoch. Executed
+//! submission. Retention windows bound ephemeral and coded-path memory: 4 column rounds per
+//! sender, 256 report rounds, notarizations at or above the last finalized view, durable
+//! rejections for at most 3 key epochs `[T - 1, T + 1]`, 16 commitment records and 16 buffered
+//! shards per peer in `shards::Engine`, and 8 blocks of pre-encoded columns in
+//! [`application::BuiltColumns`]. Pool caps and session connection and rate limits bound active
+//! traffic. Age bounds do not cap rejections recorded within an active key epoch. Executed
 //! blocks, marshal archives, and QMDB history are not pruned in this example.
 //!
 //! # Differences from the paper
@@ -111,9 +113,10 @@
 //!    forwarding (`ForwardPolicy::SilentVoters`). It runs with round-robin leaders, one view per
 //!    term, `prepare` left at `Handoff::Wait`, and `Floor::Genesis`.
 //! 2. **No column fetch** means a validator missing a column abstains and lets the view time out.
-//!    When advancing views, `Plan::Forward` forwards already-notarized proposals and, when it
-//!    proposed the block, their columns to peers whose votes were not observed locally so lagging
-//!    peers can catch up.
+//!    When advancing views, `Plan::Forward` resends this validator's columns for blocks it
+//!    proposed to peers whose votes were not observed locally. The coded marshal sends nothing on
+//!    a forward, and a validator that missed shards reconstructs from relayed shards or fetches
+//!    the block during certification.
 //! 3. **Rejections only** means `Checker` persists only rejections durably while valid tags are
 //!    recomputed.
 //! 4. **Derived keys over ML-KEM sessions** derive per-epoch keys from a per-epoch seed at each

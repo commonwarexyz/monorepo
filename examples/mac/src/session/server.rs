@@ -391,7 +391,8 @@ struct SharedConfig<P: AdmissionPolicy> {
     notice_queue_size: NonZeroUsize,
 }
 
-/// Actor listening for authenticated user sessions and serving `Online`, `Submit`, `Account`, and `Views`.
+/// Actor listening for authenticated user sessions and serving `Online`, `Submit`,
+/// `SubmitBatch`, `Account`, and `Views`.
 pub struct Server<E: Spawner + Clock + Network + CryptoRng, P: AdmissionPolicy = AdmitAll> {
     context: ContextCell<E>,
     listener: E::Listener,
@@ -880,10 +881,8 @@ fn charge_and_decode_request<C: Clock>(
             return FrameCheck::RateExceeded(quota_cost);
         }
     }
-    match Request::decode_cfg(Copying(raw), &(participants, tag_bits)) {
-        Ok(req) => FrameCheck::Ok(req, quota_cost),
-        Err(_) => FrameCheck::Malformed,
-    }
+    Request::decode_cfg(Copying(raw), &(participants, tag_bits))
+        .map_or(FrameCheck::Malformed, |req| FrameCheck::Ok(req, quota_cost))
 }
 
 async fn send_response_inner<C: Clock, S: commonware_stream::Sender>(
@@ -914,12 +913,10 @@ async fn send_response_inner<C: Clock, S: commonware_stream::Sender>(
             }
         }
     };
-    let zeroized = if let Ok(mut owned) = shared.try_into_mut() {
+    let zeroized = shared.try_into_mut().is_ok_and(|mut owned| {
         owned.as_mut().zeroize();
         true
-    } else {
-        false
-    };
+    });
     (ok, zeroized)
 }
 #[cfg(test)]
@@ -1839,7 +1836,8 @@ mod tests {
         deterministic::Runner::seeded(405).start(move |context| async move {
             // Direct check: 2-item batch prefix with truncated body against 1 remaining token must
             // fail with RateExceeded before Request::decode_cfg runs (not Malformed).
-            let limiter = RateLimiter::direct_with_clock(Quota::per_second(NZU32!(2)), context.child("lim"));
+            let limiter =
+                RateLimiter::direct_with_clock(Quota::per_second(NZU32!(2)), context.child("lim"));
             assert!(matches!(
                 charge_and_decode_request(Request::Account.encode().as_ref(), &limiter, 6, 64),
                 FrameCheck::Ok(Request::Account, 1)
@@ -1890,7 +1888,7 @@ mod tests {
                 Some(Response::Account(None))
             ));
 
-            // Now only 1 token remains; a valid 2-item batch must be refused and leave pool empty.
+            // Only 1 token remains. A valid 2-item batch must be refused and leave pool empty.
             let make_good = |nonce: u64| {
                 let txn = Transaction {
                     account: user_acct,

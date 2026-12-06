@@ -3001,7 +3001,8 @@ fn e2e_submit_batch_consecutive_nonces_all_apply() {
 
             let mut max_h = 1u64;
             for tx in &txs {
-                let (h, out) = wait_block_tx_outcome(&context, &nodes[0].chain, 1, tx.digest()).await;
+                let (h, out) =
+                    wait_block_tx_outcome(&context, &nodes[0].chain, 1, tx.digest()).await;
                 assert_eq!(
                     out,
                     Outcome::Applied,

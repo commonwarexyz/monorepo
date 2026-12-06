@@ -105,7 +105,7 @@ impl BlockSubscriber for MarshalMailbox<ConsensusScheme, MarshalVariant> {
         commitment: BlockCommitment,
         fallback: CommitmentFallback,
     ) -> oneshot::Receiver<Arc<CodedBlock>> {
-        MarshalMailbox::subscribe_by_commitment(self, commitment, fallback)
+        Self::subscribe_by_commitment(self, commitment, fallback)
     }
 }
 
@@ -571,8 +571,8 @@ where
             Plan::Forward { recipients, .. } => Some(recipients.clone()),
             Plan::Prepare { .. } => None,
         };
-        // Broadcast erasure-coded shards first so reconstruction starts immediately while
-        // per-validator tag columns go out behind them.
+        // Request erasure-coded shard broadcast and send per-validator columns (no wire order
+        // between them is guaranteed).
         let feedback = self.inner.broadcast(payload, plan);
         if let Some(recipients) = targets
             && let Some(encoded) = self.built.get_encoded(&block_digest)
@@ -1086,7 +1086,9 @@ mod tests {
 
     #[derive(Clone, Default)]
     struct MockMarshal {
-        waiters: Arc<Mutex<std::collections::HashMap<BlockCommitment, oneshot::Sender<Arc<CodedBlock>>>>>,
+        waiters: Arc<
+            Mutex<std::collections::HashMap<BlockCommitment, oneshot::Sender<Arc<CodedBlock>>>>,
+        >,
     }
 
     impl MockMarshal {
@@ -1169,7 +1171,8 @@ mod tests {
         let bob = Account::from_bytes([2u8; 32]);
 
         deterministic::Runner::seeded(301).start(move |context| async move {
-            let genesis = encode_test_block(Block::genesis(coding_config_for_participants(6))).await;
+            let genesis =
+                encode_test_block(Block::genesis(coding_config_for_participants(6))).await;
             let tx0 = Transaction {
                 account: alice,
                 epoch: Epoch::zero(),
@@ -1228,14 +1231,22 @@ mod tests {
 
             marshal.resolve(c1, Arc::clone(&b1));
             context.sleep(Duration::from_millis(5)).await;
-            assert!(verify_rx.try_recv().is_err(), "must wait for parent, column, inner");
+            assert!(
+                verify_rx.try_recv().is_err(),
+                "must wait for parent, column, inner"
+            );
 
             marshal.resolve(genesis.commitment(), Arc::clone(&genesis));
             context.sleep(Duration::from_millis(5)).await;
             assert!(verify_rx.try_recv().is_err(), "must wait for column, inner");
 
             let col_tags = Tags::from_tags(64, std::iter::repeat_n(Tag::zero(), 2));
-            columns.deliver(fix.participants[0].clone(), r1, c1.block(), col_tags.clone());
+            columns.deliver(
+                fix.participants[0].clone(),
+                r1,
+                c1.block(),
+                col_tags.clone(),
+            );
             context.sleep(Duration::from_millis(5)).await;
             assert!(
                 verify_rx.try_recv().is_err(),
@@ -1243,7 +1254,7 @@ mod tests {
             );
 
             inner_tx.send_lossy(true);
-            assert_eq!(verify_rx.await.unwrap(), true);
+            assert!(verify_rx.await.unwrap());
             assert_eq!(
                 fix.schemes[1].reports().get(r1, c1.as_ref()),
                 Some(Report::new(&[true, false]))
@@ -1276,14 +1287,19 @@ mod tests {
             inner_tx3.send_lossy(true);
             marshal3.resolve(c1, Arc::clone(&b1));
             marshal3.resolve(genesis.commitment(), Arc::clone(&genesis));
-            columns3.deliver(fix.participants[0].clone(), r1, c1.block(), col_tags.clone());
+            columns3.deliver(
+                fix.participants[0].clone(),
+                r1,
+                c1.block(),
+                col_tags.clone(),
+            );
             context.sleep(Duration::from_millis(5)).await;
             assert!(
                 verify_rx3.try_recv().is_err(),
                 "must NOT resolve before checker finishes"
             );
             chk_tx.send_lossy(());
-            assert_eq!(verify_rx3.await.unwrap(), true);
+            assert!(verify_rx3.await.unwrap());
             assert_eq!(
                 fix.schemes[3].reports().get(r1, c1.as_ref()),
                 Some(Report::new(&[false, true]))
@@ -1331,7 +1347,7 @@ mod tests {
             assert!(verify_rx2.try_recv().is_err(), "must wait for parent");
 
             marshal2.resolve(genesis.commitment(), Arc::clone(&genesis));
-            assert_eq!(verify_rx2.await.unwrap(), true);
+            assert!(verify_rx2.await.unwrap());
             assert_eq!(
                 fix.schemes[2].reports().get(r1, c1.as_ref()),
                 Some(Report::new(&[true, true]))
@@ -1356,7 +1372,8 @@ mod tests {
         let bob = Account::from_bytes([2u8; 32]);
 
         deterministic::Runner::seeded(302).start(move |context| async move {
-            let genesis = encode_test_block(Block::genesis(coding_config_for_participants(6))).await;
+            let genesis =
+                encode_test_block(Block::genesis(coding_config_for_participants(6))).await;
             let make_gate = |name: &'static str, max_tx: usize| {
                 let marshal = MockMarshal::default();
                 let columns = Columns::new();
@@ -1400,7 +1417,7 @@ mod tests {
             let (itx, irx) = oneshot::channel();
             let vrx = gate.gate_verify(ctx1.clone(), good_b1.commitment(), irx);
             itx.send_lossy(false);
-            assert_eq!(vrx.await.unwrap(), false);
+            assert!(!vrx.await.unwrap());
 
             // 2. Wrong height (parent.height + 2) -> gate returns false.
             let bad_height = encode_test_block(Block {
@@ -1414,10 +1431,15 @@ mod tests {
             let (itx, irx) = oneshot::channel();
             let vrx = gate.gate_verify(ctx1.clone(), bad_height.commitment(), irx);
             itx.send_lossy(true);
-            columns.deliver(fix.participants[0].clone(), r1, bad_height.commitment().block(), Tags::new(64));
+            columns.deliver(
+                fix.participants[0].clone(),
+                r1,
+                bad_height.commitment().block(),
+                Tags::new(64),
+            );
             marshal.resolve(bad_height.commitment(), Arc::clone(&bad_height));
             marshal.resolve(genesis.commitment(), Arc::clone(&genesis));
-            assert_eq!(vrx.await.unwrap(), false);
+            assert!(!vrx.await.unwrap());
 
             // 3. Missing embedded notarization R on non-genesis parent view -> gate returns false.
             let r2 = Round::new(Epoch::zero(), View::new(2));
@@ -1437,10 +1459,15 @@ mod tests {
             let (itx, irx) = oneshot::channel();
             let vrx = gate.gate_verify(ctx2, missing_r.commitment(), irx);
             itx.send_lossy(true);
-            columns.deliver(fix.participants[1].clone(), r2, missing_r.commitment().block(), Tags::new(64));
+            columns.deliver(
+                fix.participants[1].clone(),
+                r2,
+                missing_r.commitment().block(),
+                Tags::new(64),
+            );
             marshal.resolve(missing_r.commitment(), Arc::clone(&missing_r));
             marshal.resolve(good_b1.commitment(), Arc::clone(&good_b1));
-            assert_eq!(vrx.await.unwrap(), false);
+            assert!(!vrx.await.unwrap());
 
             // 4. Over-limit block (2 txs with max_transactions = 1) -> gate returns false.
             let txs = vec![
@@ -1478,7 +1505,7 @@ mod tests {
             );
             marshal.resolve(over_limit.commitment(), Arc::clone(&over_limit));
             marshal.resolve(genesis.commitment(), Arc::clone(&genesis));
-            assert_eq!(vrx.await.unwrap(), false);
+            assert!(!vrx.await.unwrap());
         });
     }
 
@@ -1500,7 +1527,8 @@ mod tests {
         let bob = Account::from_bytes([2u8; 32]);
 
         deterministic::Runner::seeded(303).start(move |context| async move {
-            let genesis = encode_test_block(Block::genesis(coding_config_for_participants(6))).await;
+            let genesis =
+                encode_test_block(Block::genesis(coding_config_for_participants(6))).await;
             let r1 = Round::new(Epoch::zero(), View::new(1));
             let ctx1 = SimplexContext {
                 round: r1,
@@ -1644,7 +1672,9 @@ mod tests {
                 payload: commitment,
             };
             let vote = fix.schemes[0]
-                .sign(Subject::Notarize { proposal: &proposal })
+                .sign(Subject::Notarize {
+                    proposal: &proposal,
+                })
                 .expect("leader must sign once gate_propose promotes staged report");
             let report = &vote
                 .signature

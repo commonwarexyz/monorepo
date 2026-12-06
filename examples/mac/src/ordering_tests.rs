@@ -355,6 +355,7 @@ where
     type Digest = BlockCommitment;
     type Context = SimplexContext<BlockCommitment, ValidatorKey>;
 
+    #[allow(clippy::async_yields_async)]
     fn propose(
         &mut self,
         context: Self::Context,
@@ -473,6 +474,7 @@ where
     type Digest = BlockCommitment;
     type Context = SimplexContext<BlockCommitment, ValidatorKey>;
 
+    #[allow(clippy::async_yields_async)]
     fn propose(
         &mut self,
         context: Self::Context,
@@ -813,14 +815,15 @@ async fn start_validator_with_fault(
             peer_provider: oracle.manager(),
         },
     );
-    let invalid_blob = matches!(shard_fault, ShardFault::InvalidBlob).then(|| InvalidBlobInjector {
-        participants: participants.clone(),
-        my_key: me.clone(),
-        coding_config,
-        reports: scheme.reports().clone(),
-        shard_tx: Arc::new(Mutex::new(shard_tx.clone())),
-        pending: Arc::new(Mutex::new(HashMap::new())),
-    });
+    let invalid_blob =
+        matches!(shard_fault, ShardFault::InvalidBlob).then(|| InvalidBlobInjector {
+            participants: participants.clone(),
+            my_key: me.clone(),
+            coding_config,
+            reports: scheme.reports().clone(),
+            shard_tx: Arc::new(Mutex::new(shard_tx.clone())),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+        });
     let faulty_tx = FaultyShardSender {
         inner: shard_tx,
         fault: shard_fault.clone(),

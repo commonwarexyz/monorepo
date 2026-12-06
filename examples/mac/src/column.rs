@@ -4,7 +4,7 @@
 //! proposal. The receiver accepts columns only from committee participants (dropping messages
 //! from non-participants before decoding), keeps the first column per `(sender, round)`,
 //! retains at most the 4 highest rounds per sender, blocks participants that send malformed
-//! encodings, and serves exact-digest subscriptions to [`crate::application`].
+//! encodings, and serves exact-digest subscriptions to [`crate::gate`].
 
 use crate::{
     report::Report,
@@ -293,11 +293,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_codec::Encode;
     use crate::{
         scheme::fixture,
         tag::{Binding, TagKey},
     };
+    use commonware_codec::Encode;
     use commonware_consensus::types::{Epoch, View};
     use commonware_cryptography::{
         Signer as _,
@@ -492,10 +492,15 @@ mod tests {
             let net_sender = NetworkSender::new(tx0);
             let mut rxs = Vec::new();
             for peer in &fix.participants[1..] {
-                let (_tx, rx) = oracle.control(peer.clone()).register(0, quota).await.unwrap();
+                let (_tx, rx) = oracle
+                    .control(peer.clone())
+                    .register(0, quota)
+                    .await
+                    .unwrap();
                 rxs.push(rx);
             }
-            let received: Arc<Mutex<Vec<(usize, Vec<u8>)>>> = Arc::new(Mutex::new(Vec::new()));
+            type ReceivedFrames = Arc<Mutex<Vec<(usize, Vec<u8>)>>>;
+            let received: ReceivedFrames = Arc::new(Mutex::new(Vec::new()));
             for (idx, mut rx) in rxs.into_iter().enumerate() {
                 let rec = Arc::clone(&received);
                 context

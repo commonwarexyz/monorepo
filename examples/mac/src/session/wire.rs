@@ -122,7 +122,7 @@ impl Read for Request {
     }
 }
 
-/// Reason a validator rejected a [`Request::Submit`].
+/// Reason a validator rejected a [`Request::Submit`] or an entry in [`Request::SubmitBatch`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Rejection {
     /// Transaction sender does not match the session's authenticated account.

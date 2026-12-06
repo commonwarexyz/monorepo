@@ -1635,6 +1635,4 @@ mod tests {
         e.pending.pop();
         assert_ne!(base, e.digest());
     }
-
-
 }

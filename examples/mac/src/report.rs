@@ -28,13 +28,18 @@ enum Form {
 impl Report {
     /// Maximum number of transactions in one block that a report can cover.
     ///
-    /// This single cap bounds report, block, column, and p2p message sizes:
+    /// This single cap bounds report, block, column, and p2p message sizes (binary MiB = 2^20 B):
     /// - Worst-case [`Report`]: `3 + 65_536 / 8 = 8,195` bytes.
-    /// - Worst-case compact [`crate::types::Block`] payload: `65_536 * 99 = 6.49 MiB`
-    ///   (plus ~0.58 MiB parent notarization at `n = 50`, giving ~7.1 MiB max p2p message).
-    /// - Typical compact block with 4,000 active senders: ~2.6 MiB (~40 B/tx).
-    /// - In-memory footprint per in-flight block: ~5.8 MiB transaction vector plus encoded
-    ///   block and erasure-coded shards retained in marshal's shard engine.
+    /// - At `n = 50` and the cap: worst-case transaction payload is `6.19 MiB` (6,488,064 B),
+    ///   each notarization is `0.55 MiB` (575,350 B), the largest compact [`crate::types::Block`]
+    ///   is `6.74 MiB` (7,065,517 B), and the largest p2p message is a marshal backfill response
+    ///   carrying a block plus two notarizations at `7.29 MiB` (7,640,885 B).
+    /// - Typical compact block with 4,000 active senders: ~2.5 MiB (~40 B/tx).
+    /// - In-memory footprint per in-flight block: `5.50 MiB` (5,767,168 B) for the transaction
+    ///   vector. The coded path also retains up to 16 commitment records and 16 buffered shards
+    ///   per peer (~0.40 MiB max shard data at `k = 17`, ~6.34 MiB per peer) in `shards::Engine`
+    ///   plus 8 proposed blocks of pre-encoded columns in [`crate::application::BuiltColumns`]
+    ///   (~71.9 MiB at 23-bit tags, ~78.1 MiB at 25-bit tags).
     pub const MAX_ENTRIES: usize = 65_536;
 
     /// Clamps a configured per-block transaction limit to [`Self::MAX_ENTRIES`].
