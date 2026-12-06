@@ -197,11 +197,6 @@ impl Waiters {
         }
     }
 
-    /// Return whether the ID refers to an unfinished request.
-    pub fn is_pending(&self, id: WaiterId) -> bool {
-        self.get(id).is_some()
-    }
-
     /// Install an acquired permit before checking for a local terminal result.
     pub fn acquire_durability(
         &mut self,
@@ -522,11 +517,22 @@ impl Waiters {
         outcome
     }
 
+    /// Return whether the ID refers to an unfinished request.
+    pub fn is_pending(&self, id: WaiterId) -> bool {
+        self.get(id).is_some()
+    }
+
     /// Return whether a waiter currently has an operation SQE in flight.
     ///
     /// Returns `false` for stale IDs and retained results.
     pub fn is_in_flight(&self, id: WaiterId) -> bool {
         self.get(id).is_some_and(|waiter| waiter.in_flight)
+    }
+
+    /// Return whether the ID refers to an unfinished storage request.
+    pub fn is_storage(&self, id: WaiterId) -> bool {
+        self.get(id)
+            .is_some_and(|waiter| waiter.request.is_storage())
     }
 }
 
