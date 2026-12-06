@@ -2626,3 +2626,129 @@ fn sim_n7_returning_node_statement_floor_closes_view() {
         );
     }
 }
+
+/// Exercises slow certification on one honest node at n = 4 (honest A, B, C and faulty Z):
+/// In every view, B and C certify quickly and send Finalize while Z sends Finalize to A only.
+/// A reaches Q = 3 Finalize = {B, C, Z} and moves its floor before its own certify answers.
+/// When A's certify answers true, A must still cast and broadcast its own Finalize(c) at its
+/// floor view so B and C finalize instead of advancing views forever with zero finalizations.
+#[test]
+fn sim_n4_slow_certify_floor_finalize_liveness() {
+    for seed in 0..5u64 {
+        let mut sim = Sim::new(
+            240_000 + seed,
+            4,
+            1,
+            CertifyPolicy::AlwaysTrue,
+            ByzantinePolicy::Silent,
+        );
+        let a_idx = 0usize;
+        let bc = [1usize, 2usize];
+        let z = Participant::new(3);
+        let mut honest_views_run = 0usize;
+        let mut view_num = 1u64;
+
+        while honest_views_run < 6 {
+            let v = View::new(view_num);
+            let round = Round::new(sim.epoch, v);
+            let leader = sim.nodes[0].state.leader(v);
+            let l_idx = leader.get() as usize;
+
+            if l_idx >= 3 {
+                // Faulty leader view: all honest nodes nullify and advance cleanly.
+                for idx in 0..3 {
+                    sim.fire_timeout(idx, TimeoutReason::Leader);
+                }
+                sim.drain_messages_only(500);
+                for node in sim.nodes.iter().take(3) {
+                    assert_eq!(node.state.current_view(), View::new(view_num + 1));
+                }
+                view_num += 1;
+                continue;
+            }
+            honest_views_run += 1;
+
+            // Honest leader proposes c_v.
+            let ctx = sim.nodes[l_idx]
+                .pending_propose
+                .take()
+                .expect("honest leader must have pending_propose");
+            assert_eq!(ctx.round.view(), v);
+            let payload = sim.next_digest();
+            let c_v = Candidate::new(round, ctx.parent.0, sim.nodes[l_idx].state.highest_finalized().id(), payload);
+            // Actually capture the exact candidate broadcast by proposed().
+            let prop_out = sim.nodes[l_idx].state.proposed(v, Some(payload));
+            let c_v = prop_out
+                .iter()
+                .find_map(|o| match o {
+                    Output::Broadcast(Vote::Notarize(c)) => Some(c.clone()),
+                    _ => None,
+                })
+                .unwrap_or(c_v);
+            sim.process_outputs(l_idx, prop_out);
+
+            // Deliver proposals and verify at followers, holding A's certify while answering B and C.
+            for _ in 0..200 {
+                sim.drain_messages_only(200);
+                let mut did = false;
+                for idx in 0..3 {
+                    if let Some((vv, cid, _)) = sim.nodes[idx].pending_verify
+                        && vv == v
+                        && sim.has_ancestry_for_app(idx, &cid)
+                    {
+                        sim.nodes[idx].pending_verify = None;
+                        let out = sim.nodes[idx].state.verified(vv, cid, true);
+                        sim.process_outputs(idx, out);
+                        did = true;
+                    }
+                }
+                for &idx in &bc {
+                    if let Some(r) = sim.nodes[idx].pending_certify.remove(&(v, payload)) {
+                        let out = sim.nodes[idx].state.certified(r, payload, true);
+                        sim.process_outputs(idx, out);
+                        did = true;
+                    }
+                }
+                if !did && sim.pool.is_empty() {
+                    break;
+                }
+            }
+
+            // Z sends Finalize(c_v) to A only, before A's certify answers.
+            assert!(
+                sim.nodes[a_idx].pending_certify.contains_key(&(v, payload)),
+                "seed={seed} v={v}: A must have certify pending"
+            );
+            let out_z = sim.nodes[a_idx].state.vote(z, Vote::Finalize(c_v.clone()));
+            sim.process_outputs(a_idx, out_z);
+            sim.drain_messages_only(500);
+
+            assert_eq!(sim.nodes[a_idx].state.highest_finalized(), &c_v);
+            for node in sim.nodes.iter().take(3) {
+                assert_eq!(node.state.current_view(), View::new(view_num + 1));
+            }
+
+            // Now A's slower certify answers true.
+            if let Some(r) = sim.nodes[a_idx].pending_certify.remove(&(v, payload)) {
+                let out_cert = sim.nodes[a_idx].state.certified(r, payload, true);
+                sim.process_outputs(a_idx, out_cert);
+            }
+            sim.drain_messages_only(500);
+            sim.fire_all_summary_ticks();
+            sim.drain_messages_only(500);
+            sim.check_invariants();
+
+            view_num += 1;
+        }
+
+        // B and C must have finalized alongside A (not stuck at genesis while views advanced).
+        for &idx in &bc {
+            assert!(
+                sim.nodes[idx].state.highest_finalized().view().get() >= 6,
+                "seed={seed}: honest node {idx} stuck at floor v{} while A reached v{}",
+                sim.nodes[idx].state.highest_finalized().view().get(),
+                sim.nodes[a_idx].state.highest_finalized().view().get()
+            );
+        }
+    }
+}

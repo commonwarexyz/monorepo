@@ -509,7 +509,10 @@ where
                 }
                 Output::Pruned(view) => {
                     prune_to = Some(prune_to.map_or(view, |prev| prev.max(view)));
-                    certify_aborters.retain(|(v, _), _| *v > view);
+                    let floor = self.state.highest_finalized();
+                    certify_aborters.retain(|(v, p), _| {
+                        *v > floor.view() || (*v == floor.view() && *p == floor.payload)
+                    });
                 }
                 Output::Propose(context) => {
                     deferred_app.push(DeferredApp::Propose(context));
@@ -558,7 +561,8 @@ where
                 }
                 DeferredApp::Certify { round, payload } => {
                     let view = round.view();
-                    if view <= self.state.highest_finalized().view() {
+                    let floor = self.state.highest_finalized();
+                    if view < floor.view() || (view == floor.view() && payload != floor.payload) {
                         continue;
                     }
                     let rx = self.automaton.certify(round, payload).await;

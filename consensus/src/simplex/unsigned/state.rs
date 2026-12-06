@@ -1186,6 +1186,7 @@ where
         }
 
         let _ = self.advance_views_and_settle(&mut outputs);
+        self.try_cast_floor_finalize(&mut outputs);
         self.evaluate_current_view(&mut outputs);
         // Remove any journal sections strictly below the restored floor left behind by a crash
         // between journal sync and prune.
@@ -1988,7 +1989,29 @@ where
             return outputs;
         }
         let view = round.view();
-        if view <= self.highest_finalized.view() || view.get() == u64::MAX {
+        let floor_view = self.highest_finalized.view();
+        if view < floor_view || view.get() == u64::MAX {
+            return outputs;
+        }
+        if view == floor_view {
+            if view.is_zero() || payload != self.highest_finalized.payload {
+                return outputs;
+            }
+            let vs = self.views.entry(view).or_default();
+            if matches!(vs.certify.get(&payload), Some(CertifyStatus::Certified(_))) {
+                return outputs;
+            }
+            vs.certify.insert(payload, CertifyStatus::Certified(success));
+            outputs.push(Output::Record(Record::Certified {
+                round,
+                payload,
+                success,
+            }));
+            if success {
+                self.try_cast_floor_finalize(&mut outputs);
+            } else {
+                self.refresh_own_value_view(view);
+            }
             return outputs;
         }
 
@@ -2424,6 +2447,7 @@ where
         self.highest_finalized = candidate;
         self.prune_below(view);
         outputs.push(Output::Pruned(view));
+        self.try_cast_floor_finalize(outputs);
 
         let _ = self.advance_views_and_settle(outputs);
         // Always re-evaluate current view: a new floor is parent evidence for R1 and R2 even
@@ -2566,6 +2590,42 @@ where
         {
             self.cast_own_vote(Vote::Notarized(c), outputs);
         }
+    }
+
+    /// Casts own `Finalize` for the current floor candidate when certified and R7 guards hold.
+    ///
+    /// Keeps R7 alive at the floor view when peer finality arrives before the local `certify`
+    /// answer, or when certification already succeeded before the floor moved to that candidate.
+    fn try_cast_floor_finalize(&mut self, outputs: &mut Vec<Output<P, D>>) {
+        if self.me.is_none() {
+            return;
+        }
+        let view = self.highest_finalized.view();
+        if view.is_zero() {
+            return;
+        }
+        let id = self.highest_finalized.id();
+        let can_finalize = self.views.get(&view).is_some_and(|vs| {
+            vs.certified(&self.highest_finalized.payload)
+                && vs.own.finalize.is_none()
+                && vs.own.nullify.is_none()
+                && vs.own.nullified.is_none()
+                && vs.own.notarize.as_ref().is_none_or(|(nid, _, _)| *nid == id)
+                && vs.own.echo.keys().all(|eid| *eid == id)
+                && vs.own.notarized.keys().all(|nid| *nid == id)
+        });
+        if !can_finalize {
+            return;
+        }
+        let need_notarized = !self
+            .views
+            .get(&view)
+            .is_some_and(|vs| vs.own.notarized.contains_key(&id));
+        let floor = self.highest_finalized.clone();
+        if need_notarized {
+            self.cast_own_vote(Vote::Notarized(floor.clone()), outputs);
+        }
+        self.cast_own_vote(Vote::Finalize(floor), outputs);
     }
 
     /// Admits `view > self.cv` into `sender`'s bounded future-view budget `K`.
@@ -3139,6 +3199,7 @@ where
                     self.highest_finalized = candidate;
                     self.prune_below(view);
                     outputs.push(Output::Pruned(view));
+                    self.try_cast_floor_finalize(outputs);
                 }
                 break;
             }
@@ -4007,6 +4068,398 @@ mod tests {
             );
         }
         restarted.assert_statement_finality_bounds();
+    }
+
+    #[test]
+    fn test_floor_view_r7_finalize_and_guards_and_restart() {
+        let epoch = Epoch::new(1);
+        let (mut states, genesis) = make_started_cluster(4, epoch); // Q = 3, W = 2
+        let round1 = Round::new(epoch, View::new(1));
+        let c1 = Candidate::new(round1, View::zero(), genesis.id(), digest(71));
+        let c_other = Candidate::new(round1, View::zero(), genesis.id(), digest(72));
+
+        // 1. Node 0 receives Q = 3 peer Finalize(c1) votes BEFORE its own certify answers.
+        // Its floor moves to c1 (cv = 2) with no own Finalize(c1).
+        let mut journal = Vec::new();
+        for peer in [1u32, 2, 3] {
+            for o in states[0].vote(Participant::new(peer), Vote::Finalize(c1.clone())) {
+                if let Output::Record(r) = o {
+                    journal.push(r);
+                }
+            }
+        }
+        assert_eq!(states[0].highest_finalized(), &c1);
+        assert_eq!(states[0].current_view(), View::new(2));
+        assert!(
+            !states[0]
+                .own_votes(View::new(1))
+                .iter()
+                .any(|v| matches!(v, Vote::Finalize(_)))
+        );
+
+        // Wrong payload at the floor view or a view strictly below the floor emits nothing.
+        assert!(states[0].certified(round1, c_other.payload, true).is_empty());
+
+        // When certified(c1, true) arrives, R7 at the floor view journals and broadcasts own
+        // Finalize(c1) exactly once, and summaries restate it.
+        let out_cert = states[0].certified(round1, c1.payload, true);
+        let expected_fin = Vote::Finalize(c1.clone());
+        assert!(
+            record_precedes_broadcast(&out_cert, &expected_fin),
+            "floor R7 must journal Record::Vote(Finalize(c1)) before Broadcast: {out_cert:?}"
+        );
+        let fin_bcasts = out_cert
+            .iter()
+            .filter(|o| matches!(o, Output::Broadcast(v) if *v == expected_fin))
+            .count();
+        assert_eq!(fin_bcasts, 1);
+        for o in out_cert {
+            if let Output::Record(r) = o {
+                journal.push(r);
+            }
+        }
+        assert!(states[0].own_votes(View::new(1)).contains(&expected_fin));
+
+        // Repeated certified(c1, true) does not emit a second Finalize(c1).
+        assert!(states[0].certified(round1, c1.payload, true).is_empty());
+
+        // Summaries restate own Finalize(c1) at the floor view.
+        assert!(
+            states[0]
+                .build_summary()
+                .iter()
+                .flat_map(|b| b.statements())
+                .any(|s| matches!(s, Statement::Finalize(c) if *c == c1)),
+            "build_summary must restate own Finalize(c1) at the floor view"
+        );
+        let _ = states[0].summary_tick();
+        let tick2 = states[0].summary_tick();
+        assert!(
+            tick2.iter().any(|o| matches!(
+                o,
+                Output::BroadcastBatch(b)
+                    if b.statements()
+                        .iter()
+                        .any(|s| matches!(s, Statement::Finalize(c) if *c == c1))
+            )),
+            "periodic summary_tick must restate own Finalize(c1) at the floor view"
+        );
+
+        // Restart replays own Finalize(c1), restates it, and never sends a second one.
+        let mut restarted = State::new(
+            epoch,
+            states[0].scheme.clone(),
+            states[0].elector.clone(),
+            genesis.clone(),
+        );
+        for rec in journal {
+            restarted.replay(rec).unwrap();
+        }
+        let end_out = restarted.end_replay();
+        assert!(
+            !has_broadcast(&end_out, &expected_fin),
+            "replay must not broadcast a second Finalize(c1)"
+        );
+        assert!(restarted.own_votes(View::new(1)).contains(&expected_fin));
+        assert!(restarted.certified(round1, c1.payload, true).is_empty());
+
+        // 2a. Statement-route floor adoption when already certified: node 0 already certified c1,
+        // then adopts floor c1 from W Finalized statements. Adopting the floor must immediately
+        // journal and broadcast own Finalize(c1).
+        let (mut states_stmt, _) = make_started_cluster(4, epoch);
+        let _ = states_stmt[0].certified(round1, c1.payload, true);
+        assert!(!states_stmt[0].own_votes(View::new(1)).contains(&expected_fin));
+        let _ = states_stmt[0].statement(Participant::new(1), Statement::Finalized(c1.clone()));
+        let stmt_adopt_out =
+            states_stmt[0].statement(Participant::new(2), Statement::Finalized(c1.clone()));
+        assert_eq!(states_stmt[0].highest_finalized(), &c1);
+        assert!(
+            record_precedes_broadcast(&stmt_adopt_out, &expected_fin),
+            "adopting already-certified statement floor must cast own Finalize(c1): {stmt_adopt_out:?}"
+        );
+
+        // 2b. Restart with restored Record::Finalized(c1) and Record::Certified(c1, true)
+        // (crash cut before Record::Vote(Finalize)): end_replay casts own Finalize(c1) once
+        // without emitting a spurious Certify request.
+        let mut crash_cut = State::new(
+            epoch,
+            states[0].scheme.clone(),
+            states[0].elector.clone(),
+            genesis,
+        );
+        let fin_cert = Certificate::new(4, [1u32, 2, 3].into_iter().map(Participant::new)).unwrap();
+        crash_cut
+            .replay(Record::Finalized {
+                candidate: c1.clone(),
+                signers: fin_cert,
+            })
+            .unwrap();
+        crash_cut
+            .replay(Record::Certified {
+                round: round1,
+                payload: c1.payload,
+                success: true,
+            })
+            .unwrap();
+        let cut_out = crash_cut.end_replay();
+        assert!(
+            record_precedes_broadcast(&cut_out, &expected_fin),
+            "end_replay with certified floor must cast own Finalize(c1): {cut_out:?}"
+        );
+        assert!(
+            !cut_out.iter().any(|o| matches!(o, Output::Certify { .. })),
+            "end_replay must not re-request Certify for certified floor: {cut_out:?}"
+        );
+
+        // 3. R7 guards at the floor view: any violated guard blocks own Finalize(c1).
+        // (a) Own Nullify(1) cast before floor adoption.
+        let (mut s_nullify, _) = make_started_cluster(4, epoch);
+        let _ = s_nullify[0].timeout(View::new(1), TimeoutReason::Advance);
+        for peer in [1u32, 2, 3] {
+            let _ = s_nullify[0].vote(Participant::new(peer), Vote::Finalize(c1.clone()));
+        }
+        assert!(!has_broadcast(&s_nullify[0].certified(round1, c1.payload, true), &expected_fin));
+
+        // (b) Own Nullified(1) cast before floor adoption.
+        let (mut s_nullified, _) = make_started_cluster(4, epoch);
+        let _ = s_nullified[0].vote(Participant::new(1), Vote::Nullified(round1));
+        let _ = s_nullified[0].vote(Participant::new(2), Vote::Nullified(round1));
+        for peer in [1u32, 2, 3] {
+            let _ = s_nullified[0].vote(Participant::new(peer), Vote::Finalize(c1.clone()));
+        }
+        assert!(!has_broadcast(&s_nullified[0].certified(round1, c1.payload, true), &expected_fin));
+
+        // (c) Own Notarize(c_other) for c_other != c1.
+        let (mut s_notarize, _) = make_started_cluster(4, epoch);
+        let l1 = s_notarize[0].leader(View::new(1));
+        let f_idx = ((l1.get() as usize) + 1) % 4;
+        let _ = s_notarize[f_idx].vote(l1, Vote::Notarize(c_other.clone()));
+        let _ = s_notarize[f_idx].verified(View::new(1), c_other.id(), true);
+        for peer in (0..4u32).filter(|p| *p as usize != f_idx) {
+            let _ = s_notarize[f_idx].vote(Participant::new(peer), Vote::Finalize(c1.clone()));
+        }
+        assert!(!has_broadcast(&s_notarize[f_idx].certified(round1, c1.payload, true), &expected_fin));
+
+        // (d) Own Echo(c_other) for c_other != c1.
+        let (mut s_echo, _) = make_started_cluster(4, epoch);
+        let _ = s_echo[0].vote(Participant::new(1), Vote::Notarize(c_other.clone()));
+        let _ = s_echo[0].vote(Participant::new(2), Vote::Notarize(c_other.clone()));
+        assert!(s_echo[0].own_votes(View::new(1)).contains(&Vote::Echo(c_other.clone())));
+        for peer in [1u32, 2, 3] {
+            let _ = s_echo[0].vote(Participant::new(peer), Vote::Finalize(c1.clone()));
+        }
+        assert!(!has_broadcast(&s_echo[0].certified(round1, c1.payload, true), &expected_fin));
+
+        // (e) Own Notarized(c_other) for c_other != c1.
+        let (mut s_notarized, _) = make_started_cluster(4, epoch);
+        let _ = s_notarized[0].vote(Participant::new(1), Vote::Notarized(c_other.clone()));
+        let _ = s_notarized[0].vote(Participant::new(2), Vote::Notarized(c_other.clone()));
+        assert!(s_notarized[0].own_votes(View::new(1)).contains(&Vote::Notarized(c_other)));
+        for peer in [1u32, 2, 3] {
+            let _ = s_notarized[0].vote(Participant::new(peer), Vote::Finalize(c1.clone()));
+        }
+        assert!(!has_broadcast(&s_notarized[0].certified(round1, c1.payload, true), &expected_fin));
+    }
+
+    #[test]
+    fn test_floor_view_r7_casts_notarized_before_finalize_and_restart() {
+        let epoch = Epoch::new(1);
+        let (mut states, genesis) = make_started_cluster(4, epoch); // Q = 3, W = 2
+        let round1 = Round::new(epoch, View::new(1));
+        let round2 = Round::new(epoch, View::new(2));
+        let c1 = Candidate::new(round1, View::zero(), genesis.id(), digest(74));
+        let c2 = Candidate::new(round2, View::new(1), c1.id(), digest(75));
+        let expected_not2 = Vote::Notarized(c2.clone());
+        let expected_fin2 = Vote::Finalize(c2.clone());
+
+        // Case A (certify answered BEFORE statement-floor adoption):
+        // Node 0 stays in cv = 1, buffers Q = 3 peer Notarize(c2) for future view 2 (triggering
+        // Output::Certify(2, c2) with no own Notarized(c2)), receives certified(2, c2, true),
+        // then adopts floor c2 from W = 2 Finalized(c2) statements.
+        let mut journal = Vec::new();
+        let mut cert_requested = false;
+        for peer in [1u32, 2, 3] {
+            for o in states[0].vote(Participant::new(peer), Vote::Notarize(c2.clone())) {
+                if matches!(o, Output::Certify { round, payload } if round == round2 && payload == c2.payload) {
+                    cert_requested = true;
+                }
+                if let Output::Record(r) = o {
+                    journal.push(r);
+                }
+            }
+        }
+        assert!(cert_requested);
+        assert_eq!(states[0].current_view(), View::new(1));
+        assert!(states[0].own_votes(View::new(2)).is_empty());
+
+        for o in states[0].certified(round2, c2.payload, true) {
+            if let Output::Record(r) = o {
+                journal.push(r);
+            }
+        }
+        assert_eq!(states[0].current_view(), View::new(1));
+        assert!(states[0].own_votes(View::new(2)).is_empty());
+
+        for o in states[0].statement(Participant::new(1), Statement::Finalized(c2.clone())) {
+            if let Output::Record(r) = o {
+                journal.push(r);
+            }
+        }
+        let adopt_out =
+            states[0].statement(Participant::new(2), Statement::Finalized(c2.clone()));
+        assert_eq!(states[0].highest_finalized(), &c2);
+
+        let rec_not = adopt_out
+            .iter()
+            .position(|o| matches!(o, Output::Record(Record::Vote(v)) if *v == expected_not2))
+            .unwrap_or_else(|| {
+                panic!("floor R7 must journal own Notarized(c2) before Finalize(c2): {adopt_out:?}")
+            });
+        let bcast_not = adopt_out
+            .iter()
+            .position(|o| matches!(o, Output::Broadcast(v) if *v == expected_not2))
+            .expect("floor R7 must broadcast own Notarized(c2)");
+        let rec_fin = adopt_out
+            .iter()
+            .position(|o| matches!(o, Output::Record(Record::Vote(v)) if *v == expected_fin2))
+            .expect("floor R7 must journal own Finalize(c2)");
+        let bcast_fin = adopt_out
+            .iter()
+            .position(|o| matches!(o, Output::Broadcast(v) if *v == expected_fin2))
+            .expect("floor R7 must broadcast own Finalize(c2)");
+        assert!(rec_not < bcast_not);
+        assert!(rec_fin < bcast_fin);
+        assert!(rec_not < rec_fin, "Notarized(c2) record must precede Finalize(c2) record");
+        assert!(
+            bcast_not < bcast_fin,
+            "Notarized(c2) broadcast must precede Finalize(c2) broadcast"
+        );
+        for o in adopt_out {
+            if let Output::Record(r) = o {
+                journal.push(r);
+            }
+        }
+
+        // Full replay sends neither vote again.
+        let mut restarted = State::new(
+            epoch,
+            states[0].scheme.clone(),
+            states[0].elector.clone(),
+            genesis.clone(),
+        );
+        for rec in &journal {
+            restarted.replay(rec.clone()).unwrap();
+        }
+        let end_out = restarted.end_replay();
+        assert!(!has_broadcast(&end_out, &expected_not2));
+        assert!(!has_broadcast(&end_out, &expected_fin2));
+        assert!(restarted.own_votes(View::new(2)).contains(&expected_not2));
+        assert!(restarted.own_votes(View::new(2)).contains(&expected_fin2));
+
+        // Crash cut keeping Finalized + Certified + Vote(Notarized) (lost Vote(Finalize)):
+        // end_replay casts only Finalize(c2), not a second Notarized(c2).
+        let cut_after_not = journal
+            .iter()
+            .position(|r| matches!(r, Record::Vote(v) if *v == expected_fin2))
+            .unwrap();
+        let mut cut1 = State::new(
+            epoch,
+            states[0].scheme.clone(),
+            states[0].elector.clone(),
+            genesis.clone(),
+        );
+        for rec in &journal[..cut_after_not] {
+            cut1.replay(rec.clone()).unwrap();
+        }
+        let cut1_out = cut1.end_replay();
+        assert!(!has_broadcast(&cut1_out, &expected_not2));
+        assert!(record_precedes_broadcast(&cut1_out, &expected_fin2));
+
+        // Crash cut keeping Finalized + Certified (lost both votes): end_replay casts
+        // Notarized(c2) before Finalize(c2).
+        let cut_before_not = journal
+            .iter()
+            .position(|r| matches!(r, Record::Vote(v) if *v == expected_not2))
+            .unwrap();
+        let mut cut2 = State::new(
+            epoch,
+            states[0].scheme.clone(),
+            states[0].elector.clone(),
+            genesis.clone(),
+        );
+        for rec in &journal[..cut_before_not] {
+            cut2.replay(rec.clone()).unwrap();
+        }
+        let cut2_out = cut2.end_replay();
+        let c2_rec_not = cut2_out
+            .iter()
+            .position(|o| matches!(o, Output::Record(Record::Vote(v)) if *v == expected_not2))
+            .expect("replay floor R7 must journal Notarized(c2) before Finalize(c2)");
+        let c2_rec_fin = cut2_out
+            .iter()
+            .position(|o| matches!(o, Output::Record(Record::Vote(v)) if *v == expected_fin2))
+            .expect("replay floor R7 must journal Finalize(c2)");
+        assert!(c2_rec_not < c2_rec_fin);
+
+        // Case B (certify answered AFTER statement-floor adoption):
+        let (mut states_b, _) = make_started_cluster(4, epoch);
+        let mut journal_b = Vec::new();
+        for peer in [1u32, 2, 3] {
+            for o in states_b[0].vote(Participant::new(peer), Vote::Notarize(c2.clone())) {
+                if let Output::Record(r) = o {
+                    journal_b.push(r);
+                }
+            }
+        }
+        for peer in [1u32, 2] {
+            for o in states_b[0].statement(Participant::new(peer), Statement::Finalized(c2.clone())) {
+                if let Output::Record(r) = o {
+                    journal_b.push(r);
+                }
+            }
+        }
+        assert_eq!(states_b[0].highest_finalized(), &c2);
+        assert!(states_b[0].own_votes(View::new(2)).is_empty());
+
+        let cert_out = states_b[0].certified(round2, c2.payload, true);
+        let b_rec_not = cert_out
+            .iter()
+            .position(|o| matches!(o, Output::Record(Record::Vote(v)) if *v == expected_not2))
+            .expect("late floor certify must journal own Notarized(c2) before Finalize(c2)");
+        let b_bcast_not = cert_out
+            .iter()
+            .position(|o| matches!(o, Output::Broadcast(v) if *v == expected_not2))
+            .expect("late floor certify must broadcast own Notarized(c2)");
+        let b_rec_fin = cert_out
+            .iter()
+            .position(|o| matches!(o, Output::Record(Record::Vote(v)) if *v == expected_fin2))
+            .expect("late floor certify must journal own Finalize(c2)");
+        let b_bcast_fin = cert_out
+            .iter()
+            .position(|o| matches!(o, Output::Broadcast(v) if *v == expected_fin2))
+            .expect("late floor certify must broadcast own Finalize(c2)");
+        assert!(b_rec_not < b_bcast_not);
+        assert!(b_rec_fin < b_bcast_fin);
+        assert!(b_rec_not < b_rec_fin);
+        assert!(b_bcast_not < b_bcast_fin);
+        for o in cert_out {
+            if let Output::Record(r) = o {
+                journal_b.push(r);
+            }
+        }
+
+        let mut restarted_b = State::new(
+            epoch,
+            states_b[0].scheme.clone(),
+            states_b[0].elector.clone(),
+            genesis,
+        );
+        for rec in journal_b {
+            restarted_b.replay(rec).unwrap();
+        }
+        let end_b = restarted_b.end_replay();
+        assert!(!has_broadcast(&end_b, &expected_not2));
+        assert!(!has_broadcast(&end_b, &expected_fin2));
     }
 
     #[test]
