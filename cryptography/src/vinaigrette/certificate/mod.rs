@@ -262,7 +262,8 @@ impl<P: Params> arbitrary::Arbitrary<'_> for Certificate<P> {
 
 /// Verifier-only per-slot metadata retained after a signer consumes its secret share.
 struct VerifierSlotMaterial {
-    /// Polynomial signing threshold `t_poly` (e.g., `2f + 1` for both `N3f1` and `N5f1`).
+    /// Polynomial signing threshold `t_poly = (n + f) / 2 + 1` (`2f + 1` for `N3f1`,
+    /// `3f + 1` for `N5f1`) enforcing quorum-intersection safety `2 * (t_poly - f) > n - f`.
     poly_threshold: usize,
     salt: Vec<u8>,
     pad_seeds: Vec<[u8; 16]>,
@@ -1552,9 +1553,10 @@ where
         Certificate::<P>::from_bytes(sig_bytes).ok_or(AssemblyError::RecoveryFailed)
     }
 
-    /// Optimistic certificate assembly with fast-path UOV verification, `N5f1` Reed-Solomon
-    /// Berlekamp-Welch blame (zero MACs required when `all.len() >= poly_t + 2`), and
-    /// `N3f1` per-verifier Carter-Wegman MAC blame fallback.
+    /// Optimistic certificate assembly with fast-path UOV verification, `N5f1` zero-MAC
+    /// Reed-Solomon Berlekamp-Welch blame (with quorum-intersection-safe `poly_t = (n + f) / 2 + 1`
+    /// and zero false blames when additional votes are still needed), and `N3f1` per-verifier
+    /// Carter-Wegman MAC blame fallback.
     pub fn optimistic_assemble<'a, S, I, J>(
         &self,
         subject: impl SlottedSubject<Namespace = N, Slot = Slot>,
@@ -1595,11 +1597,23 @@ where
             return Ok(cert);
         }
 
-        // 2. N5f1 / redundant-quorum Reed-Solomon Berlekamp-Welch fallback: when we hold at least
-        //    `poly_t + 2` distinct shares (e.g., an `N5f1` quorum of `4f + 1` shares over a
-        //    degree-`2f` polynomial, yielding `2f` parity symbols), Berlekamp-Welch simultaneously
-        //    recovers the valid UOV signature and pinpoints up to all `f` Byzantine voters with
-        //    ZERO per-verifier MACs!
+        // Inspect slot metadata once: expected salt enables instant wrong-salt rejection,
+        // and `has_verifier_macs` distinguishes PerVerifier MAC slots from OptimisticNoMac slots.
+        let (expected_salt, has_verifier_macs) = self
+            .state()
+            .and_then(|s| {
+                s.lock()
+                    .verifier_slots
+                    .get(&slot)
+                    .map(|v| (Some(v.salt.clone()), !v.pad_seeds.is_empty()))
+            })
+            .unwrap_or((None, true));
+
+        // 2. N5f1 / redundant-quorum Reed-Solomon Berlekamp-Welch fallback: with safe
+        //    `poly_t = (n + f) / 2 + 1` (`3f + 1` for `n = 5f + 1`), once `>= poly_t + 2b`
+        //    valid-format shares have arrived (guaranteed at `(n - f) + b` since `offline + b <= f`),
+        //    Berlekamp-Welch simultaneously recovers the valid UOV signature (verified against
+        //    `cpk`) and pinpoints all `b` Byzantine voters with ZERO per-verifier MACs.
         let n = self.participants().len();
         let mut combined: Vec<(Participant, PartialSignature<P>)> =
             Vec::with_capacity(verified_vec.len() + pending_vec.len());
@@ -1610,13 +1624,15 @@ where
             if idx >= n || !seen.insert(att.signer) {
                 continue;
             }
-            if let Some(p) = att.signature.get() {
+            if let Some(p) = att.signature.get()
+                && expected_salt.as_deref().is_none_or(|s| p.salt() == s)
+            {
                 combined.push((att.signer, p.clone()));
             } else {
                 malformed_signers.insert(att.signer);
             }
         }
-        if combined.len() >= poly_t + 2 {
+        if combined.len() >= poly_t {
             let refs: Vec<(usize, &[u8], &[u8])> = combined
                 .iter()
                 .map(|(p, sig)| (usize::from(*p), sig.s_share(), sig.salt()))
@@ -1644,6 +1660,17 @@ where
                     invalid.into_iter().collect(),
                 ));
             }
+        }
+
+        // In zero-MAC (OptimisticNoMac) mode, never fall through to MAC verification (which has
+        // no MAC keys and would falsely reject honest shares). Return only provably malformed /
+        // wrong-salt signers and leave well-formed shares undecided until more arrivals supply
+        // enough RS parity (`>= poly_t + 2b`).
+        if !has_verifier_macs {
+            return Err(Verification::new(
+                Vec::new(),
+                malformed_signers.into_iter().collect(),
+            ));
         }
 
         // 3. N3f1 per-verifier Carter-Wegman MAC fallback (<1 us per vote).
@@ -2600,17 +2627,167 @@ mod tests {
     }
 
     #[test]
-    fn n5f1_optimistic_no_mac_rs_blame_recovers_with_f_byzantine_voters() {
+    fn n5f1_quorum_intersection_safety_rejects_f_byzantine_split() {
         let mut rng = test_rng();
-        for (n, f) in [(11u32, 2usize), (51u32, 10usize)] {
+        for (n, f) in [
+            (6u32, 1usize),
+            (10u32, 1usize),
+            (11u32, 2usize),
+            (16u32, 3usize),
+            (51u32, 10usize),
+        ] {
+            let n_usize = n as usize;
+            let honest = n_usize - f;
+            let t_poly = (n_usize + f) / 2 + 1;
+            // Core quorum-intersection invariant: f Byzantine nodes cannot reach t_poly on
+            // two disjoint partitions of the (n - f) honest validators.
+            assert!(
+                2 * (t_poly - f) > honest,
+                "safety violated for n={n}, f={f}, t_poly={t_poly}"
+            );
+
             let associated = ed25519::certificate::mocks::participants(&mut rng, n);
             let participants = associated.keys().clone();
-            let quorum = participants.quorum::<N5f1>() as usize;
-            assert_eq!(quorum, 4 * f + 1);
-            let t_poly = 2 * f + 1;
+            let (cpk, key_shares) = deal::<UovIp, _>(&mut rng, n_usize, t_poly).unwrap();
+            let mac_keys: Vec<_> = (0..n_usize)
+                .map(|_| VerifierMacKey::<UovIp>::random(&mut rng))
+                .collect();
+            let session = CommitteeSession::<UovIp>::new_with_mac_size(
+                &cpk,
+                &key_shares[..t_poly],
+                mac_keys.clone(),
+                MacTagConfig::Full.key_size(),
+            )
+            .unwrap();
+            let schemes: Vec<_> = mac_keys
+                .into_iter()
+                .enumerate()
+                .map(|(i, mk)| {
+                    n5f1::Scheme::<ed25519::PublicKey, UovIp>::signer(
+                        b"n5f1-safety-ns",
+                        participants.clone(),
+                        &cpk,
+                        Participant::new(i as u32),
+                        mk,
+                        MacTagConfig::Full,
+                    )
+                    .unwrap()
+                })
+                .collect();
+            let verifier = n5f1::Scheme::<ed25519::PublicKey, UovIp>::certificate_verifier(
+                b"n5f1-safety-ns",
+                &cpk,
+            )
+            .unwrap();
 
-            let (cpk, key_shares) = deal::<UovIp, _>(&mut rng, n as usize, t_poly).unwrap();
-            let mac_keys: Vec<_> = (0..n as usize)
+            let shares = session.preprocess_one_no_mac(&mut rng, t_poly).unwrap();
+            for (s, sh) in schemes.iter().zip(shares) {
+                assert!(s.install_presignature(7, sh));
+            }
+
+            // Partition the (n - f) honest validators as evenly as possible into side A (block A)
+            // and side B (block B); all f Byzantine validators equivocate and sign BOTH sides.
+            let side_a_honest = honest / 2;
+            let sub_a = TestSubject::<Sha256Digest> {
+                slot: 7,
+                msg: b"block-A",
+                _marker: PhantomData,
+            };
+            let sub_b = TestSubject::<Sha256Digest> {
+                slot: 7,
+                msg: b"block-B",
+                _marker: PhantomData,
+            };
+
+            let atts_a: Vec<_> = schemes[..side_a_honest]
+                .iter()
+                .map(|s| s.sign::<Sha256Digest>(sub_a.clone()).unwrap())
+                .collect();
+            let atts_b: Vec<_> = schemes[side_a_honest..honest]
+                .iter()
+                .map(|s| s.sign::<Sha256Digest>(sub_b.clone()).unwrap())
+                .collect();
+            // Byzantine indices [honest..n] sign both conflicting subjects (using raw share directly).
+            // Even granting the adversary both partial shares, at least one side has < t_poly shares.
+            let side_a_total = atts_a.len() + f;
+            let side_b_total = atts_b.len() + f;
+            assert!(
+                side_a_total < t_poly || side_b_total < t_poly,
+                "adversary must not reach t_poly={t_poly} on both sides (a={side_a_total}, b={side_b_total})"
+            );
+
+            // Verify that (t_poly - 1) genuine shares cannot assemble a valid certificate.
+            let sub_all = TestSubject::<Sha256Digest> {
+                slot: 8,
+                msg: b"subthreshold",
+                _marker: PhantomData,
+            };
+            let shares2 = session.preprocess_one_no_mac(&mut rng, t_poly).unwrap();
+            for (s, sh) in schemes.iter().zip(shares2) {
+                assert!(s.install_presignature(8, sh));
+            }
+            let sub_atts: Vec<_> = schemes[..t_poly - 1]
+                .iter()
+                .map(|s| s.sign::<Sha256Digest>(sub_all.clone()).unwrap())
+                .collect();
+            assert!(
+                schemes[0]
+                    .assemble(
+                        NonEmpty::try_new(sub_atts.clone().into_iter()).unwrap(),
+                        &Sequential
+                    )
+                    .is_err()
+            );
+            let err = schemes[0]
+                .optimistic_assemble::<_, Sha256Digest, _, _>(
+                    &mut rng,
+                    sub_all.clone(),
+                    sub_atts,
+                    core::iter::empty(),
+                    &Sequential,
+                )
+                .expect_err("sub-threshold shares must not assemble");
+            assert!(
+                err.invalid.is_empty(),
+                "zero-MAC must never falsely blame honest shares"
+            );
+
+            // Sanity: t_poly genuine shares DO assemble and verify cleanly.
+            let exact_atts: Vec<_> = schemes[..t_poly]
+                .iter()
+                .map(|s| s.sign::<Sha256Digest>(sub_all.clone()).unwrap())
+                .collect();
+            let cert = schemes[0]
+                .assemble(
+                    NonEmpty::try_new(exact_atts.into_iter()).unwrap(),
+                    &Sequential,
+                )
+                .unwrap();
+            assert!(verifier.verify_certificate(&mut rng, sub_all, &cert, &Sequential));
+        }
+    }
+
+    #[test]
+    fn n5f1_optimistic_no_mac_rs_blame_recovers_all_fault_splits_without_false_blames() {
+        let mut rng = test_rng();
+        for (n, f) in [
+            (6u32, 1usize),
+            (11u32, 2usize),
+            (16u32, 3usize),
+            (51u32, 10usize),
+        ] {
+            let n_usize = n as usize;
+            let honest = n_usize - f;
+            let quorum = participants_quorum_n5f1(n);
+            assert_eq!(quorum, honest);
+            // Safe quorum-intersection threshold t_poly = (n + f) / 2 + 1 = 3f + 1.
+            let t_poly = (n_usize + f) / 2 + 1;
+            assert_eq!(t_poly, 3 * f + 1);
+
+            let associated = ed25519::certificate::mocks::participants(&mut rng, n);
+            let participants = associated.keys().clone();
+            let (cpk, key_shares) = deal::<UovIp, _>(&mut rng, n_usize, t_poly).unwrap();
+            let mac_keys: Vec<_> = (0..n_usize)
                 .map(|_| VerifierMacKey::<UovIp>::random(&mut rng))
                 .collect();
             let session = CommitteeSession::<UovIp>::new_with_mac_size(
@@ -2641,78 +2818,142 @@ mod tests {
             )
             .unwrap();
 
-            // Preprocess with ZERO MACs (mac_width == 0, t_poly = 2f + 1).
-            let shares = session.preprocess_one_no_mac(&mut rng, t_poly).unwrap();
-            for (s, sh) in schemes.iter().zip(shares) {
-                assert_eq!(sh.mac_width, 0);
-                assert_eq!(sh.t, t_poly);
-                assert!(s.install_presignature(42, sh));
-            }
+            // Test every fault split (b active cheaters, o = f - b offline) for b in {0, 1, f/2, f}.
+            let mut b_cases = vec![0usize, 1, f / 2, f];
+            b_cases.sort_unstable();
+            b_cases.dedup();
+            for (case_idx, b) in b_cases.into_iter().enumerate() {
+                let slot = 100 + case_idx as u64;
+                let shares = session.preprocess_one_no_mac(&mut rng, t_poly).unwrap();
+                for (s, sh) in schemes.iter().zip(shares) {
+                    assert_eq!(sh.mac_width, 0);
+                    assert_eq!(sh.t, t_poly);
+                    assert!(s.install_presignature(slot, sh));
+                }
+                assert!(schemes[0].tag_row(&slot).is_none());
 
-            let subject = TestSubject::<Sha256Digest> {
-                slot: 42,
-                msg: b"n5f1-no-mac-block",
-                _marker: PhantomData,
-            };
-            let mut atts: Vec<_> = schemes[..quorum]
-                .iter()
-                .map(|s| s.sign::<Sha256Digest>(subject.clone()).unwrap())
-                .collect();
-            // Zero MACs means tag_row is empty.
-            assert!(schemes[0].tag_row(&42).is_none());
+                let subject = TestSubject::<Sha256Digest> {
+                    slot,
+                    msg: b"n5f1-no-mac-block",
+                    _marker: PhantomData,
+                };
+                // All (n - f) honest voters + b active Byzantine voters arrive; o = f - b are offline.
+                let arrived = honest + b;
+                let mut atts: Vec<_> = schemes[..arrived]
+                    .iter()
+                    .map(|s| s.sign::<Sha256Digest>(subject.clone()).unwrap())
+                    .collect();
 
-            // Honest quorum succeeds on the first optimistic attempt.
-            let Ok(cert_honest) = schemes[0].optimistic_assemble::<_, Sha256Digest, _, _>(
-                &mut rng,
-                subject.clone(),
-                atts.clone(),
-                core::iter::empty(),
-                &Sequential,
-            ) else {
-                panic!("honest N5f1 quorum must assemble cleanly");
-            };
-            assert!(verifier.verify_certificate(
-                &mut rng,
-                subject.clone(),
-                &cert_honest,
-                &Sequential
-            ));
+                if b == 0 {
+                    let Ok(cert_honest) = schemes[0].optimistic_assemble::<_, Sha256Digest, _, _>(
+                        &mut rng,
+                        subject.clone(),
+                        atts,
+                        core::iter::empty(),
+                        &Sequential,
+                    ) else {
+                        panic!("honest N5f1 quorum must assemble cleanly");
+                    };
+                    assert!(verifier.verify_certificate(
+                        &mut rng,
+                        subject,
+                        &cert_honest,
+                        &Sequential
+                    ));
+                    continue;
+                }
 
-            // Corrupt ALL f simultaneous Byzantine voters inside the 4f+1 quorum.
-            let mut expected_cheaters = Vec::with_capacity(f);
-            for k in 0..f {
-                let idx = 1 + k * 3;
-                expected_cheaters.push(Participant::new(idx as u32));
-                let orig = atts[idx].signature.get().unwrap();
-                let mut bad_s = orig.s_share().to_vec();
-                let pos = k % bad_s.len();
-                bad_s[pos] ^= 0x80;
-                atts[idx].signature = PartialSignature::<UovIp>::from_parts(&bad_s, orig.salt())
-                    .unwrap()
-                    .into();
-            }
+                // Corrupt b voters at early indices in the SAME coordinate (byte 0) to
+                // exercise worst-case colluding b-error Reed-Solomon decoding.
+                let mut expected_cheaters = Vec::with_capacity(b);
+                for k in 0..b {
+                    let idx = 1 + k * 2;
+                    expected_cheaters.push(Participant::new(idx as u32));
+                    let orig = atts[idx].signature.get().unwrap();
+                    let mut bad_s = orig.s_share().to_vec();
+                    bad_s[0] ^= 0x80 ^ ((k as u8) + 1);
+                    atts[idx].signature =
+                        PartialSignature::<UovIp>::from_parts(&bad_s, orig.salt())
+                            .unwrap()
+                            .into();
+                }
 
-            let err = schemes[0]
-                .optimistic_assemble::<_, Sha256Digest, _, _>(
+                // If we only have an intermediate subset (arrived < t_poly + 2b, e.g. quorum = 4f+1
+                // when b = f), optimistic_assemble must NOT falsely blame any honest voter!
+                if quorum < t_poly + 2 * b {
+                    let inter = schemes[0]
+                        .optimistic_assemble::<_, Sha256Digest, _, _>(
+                            &mut rng,
+                            subject.clone(),
+                            atts[..quorum].to_vec(),
+                            core::iter::empty(),
+                            &Sequential,
+                        )
+                        .expect_err("insufficient parity must defer rather than forge");
+                    assert!(
+                        inter.invalid.is_empty(),
+                        "intermediate zero-MAC attempt must never falsely blame honest voters (n={n}, f={f}, b={b})"
+                    );
+                    assert!(inter.verified.is_empty());
+
+                    // Even at intermediate count, a wrong-salt share IS immediately caught without
+                    // blaming any honest peer.
+                    let mut with_bad_salt = atts[..quorum].to_vec();
+                    let bad_salt_idx = expected_cheaters[0];
+                    let orig = with_bad_salt[usize::from(bad_salt_idx)]
+                        .signature
+                        .get()
+                        .unwrap();
+                    let mut wrong_salt = orig.salt().to_vec();
+                    wrong_salt[0] ^= 0xFF;
+                    with_bad_salt[usize::from(bad_salt_idx)].signature =
+                        PartialSignature::<UovIp>::from_parts(orig.s_share(), &wrong_salt)
+                            .unwrap()
+                            .into();
+                    let salt_err = schemes[0]
+                        .optimistic_assemble::<_, Sha256Digest, _, _>(
+                            &mut rng,
+                            subject.clone(),
+                            with_bad_salt,
+                            core::iter::empty(),
+                            &Sequential,
+                        )
+                        .expect_err("wrong-salt share must be rejected");
+                    assert_eq!(salt_err.invalid, vec![bad_salt_idx]);
+                }
+
+                // Once all (honest + b) votes arrive, parity = (honest + b) - t_poly = f + b >= 2b,
+                // so Berlekamp-Welch uniquely recovers the UOV cert and pinpoints all b cheaters.
+                let err = schemes[0]
+                    .optimistic_assemble::<_, Sha256Digest, _, _>(
+                        &mut rng,
+                        subject.clone(),
+                        atts,
+                        core::iter::empty(),
+                        &Sequential,
+                    )
+                    .expect_err("b corrupted shares must trigger RS blame");
+                assert_eq!(err.invalid, expected_cheaters);
+                assert_eq!(err.verified.len(), honest);
+
+                let cert_recovered = schemes[0]
+                    .assemble(
+                        NonEmpty::try_new(err.verified.into_iter()).unwrap(),
+                        &Sequential,
+                    )
+                    .unwrap();
+                assert!(verifier.verify_certificate(
                     &mut rng,
-                    subject.clone(),
-                    atts,
-                    core::iter::empty(),
-                    &Sequential,
-                )
-                .expect_err("f corrupted shares must trigger RS blame");
-            assert_eq!(err.invalid, expected_cheaters);
-            assert_eq!(err.verified.len(), quorum - f);
-
-            // Remaining 3f+1 honest shares immediately assemble the exact valid UOV certificate.
-            let cert_recovered = schemes[0]
-                .assemble(
-                    NonEmpty::try_new(err.verified.into_iter()).unwrap(),
-                    &Sequential,
-                )
-                .unwrap();
-            assert!(verifier.verify_certificate(&mut rng, subject, &cert_recovered, &Sequential,));
+                    subject,
+                    &cert_recovered,
+                    &Sequential
+                ));
+            }
         }
+    }
+
+    fn participants_quorum_n5f1(n: u32) -> usize {
+        <N5f1 as commonware_utils::Faults>::quorum(n) as usize
     }
 }
 

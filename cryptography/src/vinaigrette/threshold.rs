@@ -545,9 +545,11 @@ pub fn combine_shamir_partials<P: Params>(
 /// `(partials.len() - t) / 2` Byzantine signer indices whose shares deviated from the degree-`(t-1)`
 /// polynomial.
 ///
-/// For `N5f1` committees (`n >= 5f + 1`) with signing polynomial threshold `t = 2f + 1` and
-/// quorum `4f + 1`, this provides `2f` parity symbols and uniquely recovers + blames up to all
-/// `f` simultaneous Byzantine voters with zero per-verifier MACs.
+/// For `N5f1` committees (`n >= 5f + 1`) with quorum-intersection-safe signing polynomial
+/// threshold `t = (n + f) / 2 + 1` (`3f + 1` for `n = 5f + 1`), collecting `(n - f) + b`
+/// shares when `b <= f` Byzantine voters submit corrupted shares (guaranteed since
+/// `offline + b <= f`) yields `>= f + b >= 2b` parity symbols, allowing Berlekamp-Welch to
+/// uniquely recover the valid UOV signature and pinpoint all `b` cheaters with zero MACs.
 pub fn combine_shamir_partials_with_blame<P: Params>(
     n: usize,
     t: usize,
