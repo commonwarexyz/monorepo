@@ -488,6 +488,7 @@ where
             reader.read_to_end(&mut raw)?;
         }
 
+        const MAX_WAL_PAYLOAD_LEN: usize = 4096;
         let mut state = PersistedSlotState::<P, Slot>::default();
         let mut cursor = 0usize;
         let mut records = 0usize;
@@ -495,13 +496,29 @@ where
             let kind = raw[cursor];
             let payload_len =
                 u32::from_le_bytes(raw[cursor + 1..cursor + 5].try_into().unwrap()) as usize;
+            if payload_len > MAX_WAL_PAYLOAD_LEN {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "corrupt WAL record payload length",
+                ));
+            }
             let end = match cursor
                 .checked_add(5)
                 .and_then(|v| v.checked_add(payload_len))
                 .and_then(|v| v.checked_add(32))
             {
                 Some(e) if e <= raw.len() => e,
-                _ => break,
+                _ => {
+                    // Only a torn trailing frame at EOF may be truncated; if more than one
+                    // maximum frame remains, fail closed instead of silently discarding records.
+                    if raw.len() - cursor > 5 + MAX_WAL_PAYLOAD_LEN + 32 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "truncated or corrupt WAL frame before end of file",
+                        ));
+                    }
+                    break;
+                }
             };
             let payload = &raw[cursor + 5..cursor + 5 + payload_len];
             let expected_sum = &raw[cursor + 5 + payload_len..end];
@@ -1026,15 +1043,6 @@ where
             Role::Signer { namespace, .. }
             | Role::Verifier { namespace, .. }
             | Role::CertificateVerifier { namespace, .. } => namespace,
-        }
-    }
-
-    const fn quorum(&self) -> u32 {
-        match &self.role {
-            Role::Signer { quorum, .. } | Role::Verifier { quorum, .. } => *quorum,
-            Role::CertificateVerifier { .. } => {
-                panic!("can only be called for signer and verifier")
-            }
         }
     }
 
@@ -1600,7 +1608,6 @@ where
         I: Iterator<Item = Attestation<S>>,
     {
         let n = self.participants().len();
-        let q = self.quorum() as usize;
 
         let mut decoded = Vec::new();
         for att in attestations {
@@ -1618,7 +1625,8 @@ where
 
         let unique_count =
             Signers::try_from((self.participants(), decoded.iter().map(|(idx, _)| *idx)))?.count();
-        // Determine polynomial threshold from any matching slot salt, falling back to quorum.
+        // Determine polynomial threshold from any matching slot salt, falling back to the
+        // scheme's quorum-intersection polynomial threshold.
         let poly_t = self
             .state()
             .and_then(|s| {
@@ -1629,7 +1637,7 @@ where
                     .find(|v| v.salt.as_slice() == first_salt)
                     .map(|v| v.poly_threshold)
             })
-            .unwrap_or(q);
+            .unwrap_or_else(|| self.default_poly_threshold());
 
         if unique_count < poly_t {
             return Err(AssemblyError::InsufficientAttestations(

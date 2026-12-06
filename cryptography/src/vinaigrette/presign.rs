@@ -75,13 +75,16 @@ impl<P: Params> PresignCore<P> {
         for b in 0..try_b {
             let v_b = &masks[b][..P::V];
             let s_b = &masks[b][P::V + P::M * P::M..];
-            let y_2f = uov_vinegar_quad_eval(key_share.epk.p1_bytes(), P::V, P::M, v_b);
-            let a_2f = uov_vinegar_times_l(v_b, &key_share.l_share, P::V, P::O, P::M);
-            let sp_2f = gf256_matmul(&key_share.o_share, P::V, P::O, s_b, P::O);
+            let mut y_2f = uov_vinegar_quad_eval(key_share.epk.p1_bytes(), P::V, P::M, v_b);
+            let mut a_2f = uov_vinegar_times_l(v_b, &key_share.l_share, P::V, P::O, P::M);
+            let mut sp_2f = gf256_matmul(&key_share.o_share, P::V, P::O, s_b, P::O);
             let start = out.len();
             out.extend_from_slice(&y_2f);
             out.extend_from_slice(&a_2f);
             out.extend_from_slice(&sp_2f);
+            y_2f.zeroize();
+            a_2f.zeroize();
+            sp_2f.zeroize();
             xor_bytes_in_place(
                 &mut out[start..start + sizes.s1_slot_len],
                 &dbl_hi[b][..sizes.s1_slot_len],
@@ -131,6 +134,7 @@ impl<P: Params> PresignCore<P> {
                 &dbl_hi[b][sizes.s1_slot_len..sizes.s1_slot_len + sizes.s2_slot_len],
             );
             out.extend_from_slice(&rah_2f);
+            rah_2f.zeroize();
         }
         out
     }
@@ -193,6 +197,7 @@ impl<P: Params> PresignCore<P> {
             ra_f.zeroize();
             xor_bytes_in_place(&mut t_2f, &zeros_2f[b][..sizes.t_zero_len]);
             s3_local_2f.extend_from_slice(&t_2f);
+            t_2f.zeroize();
             h_shares.push(h_f);
         }
         (s3_local_2f, h_shares)
@@ -226,11 +231,13 @@ impl<P: Params> PresignCore<P> {
             let off1 = b * sizes.s1_slot_len;
             let sp_f = &s1_deg_f[off1 + P::M + P::M * P::O..off1 + sizes.s1_slot_len];
 
-            let top_u = gf256_matmul(sp_f, P::V, P::O, &t_inv, P::O);
-            let bot_u = gf256_matmul(s_b, P::O, P::O, &t_inv, P::O);
+            let mut top_u = gf256_matmul(sp_f, P::V, P::O, &t_inv, P::O);
+            let mut bot_u = gf256_matmul(s_b, P::O, P::O, &t_inv, P::O);
             let mut u_f = Vec::with_capacity(P::N * P::O);
             u_f.extend_from_slice(&top_u);
             u_f.extend_from_slice(&bot_u);
+            top_u.zeroize();
+            bot_u.zeroize();
 
             let mut rh_f = vec![0u8; P::O * (P::M + 1)];
             for row in 0..P::O {

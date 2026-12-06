@@ -874,6 +874,7 @@ mod key_store {
             let mut tmp_name = self.path.as_os_str().to_os_string();
             tmp_name.push(".tmp");
             let tmp_path = PathBuf::from(tmp_name);
+            let _ = fs::remove_file(&tmp_path);
             let mut opts = OpenOptions::new();
             opts.create(true).write(true).truncate(true);
             #[cfg(unix)]
@@ -882,6 +883,11 @@ mod key_store {
                 opts.mode(0o600);
             }
             let mut file = opts.open(&tmp_path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
             file.write_all(&body)?;
             file.write_all(sum.as_bytes())?;
             file.flush()?;

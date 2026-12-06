@@ -10,6 +10,65 @@ use alloc::{vec, vec::Vec};
 use commonware_simd::{Operation, Simd, dispatch};
 #[cfg(feature = "std")]
 use std::{vec, vec::Vec};
+use zeroize::Zeroize;
+
+/// Branch-free multiplication by `x` in `GF(256)` modulo `x^8 + x^4 + x^3 + x + 1`.
+#[inline(always)]
+const fn xtime(x: u8) -> u8 {
+    let hi = (x >> 7).wrapping_neg();
+    (x << 1) ^ (0x1b & hi)
+}
+
+/// Synthesizes 16-byte low/high nibble multiplication tables for `a` in registers without
+/// secret-indexed memory accesses.
+#[inline(always)]
+const fn nibble_tables(a: u8) -> ([u8; 16], [u8; 16]) {
+    let a1 = a;
+    let a2 = xtime(a1);
+    let a4 = xtime(a2);
+    let a8 = xtime(a4);
+    let a16 = xtime(a8);
+    let a32 = xtime(a16);
+    let a64 = xtime(a32);
+    let a128 = xtime(a64);
+    let lo = [
+        0,
+        a1,
+        a2,
+        a1 ^ a2,
+        a4,
+        a4 ^ a1,
+        a4 ^ a2,
+        a4 ^ a1 ^ a2,
+        a8,
+        a8 ^ a1,
+        a8 ^ a2,
+        a8 ^ a1 ^ a2,
+        a8 ^ a4,
+        a8 ^ a4 ^ a1,
+        a8 ^ a4 ^ a2,
+        a8 ^ a4 ^ a1 ^ a2,
+    ];
+    let hi = [
+        0,
+        a16,
+        a32,
+        a16 ^ a32,
+        a64,
+        a64 ^ a16,
+        a64 ^ a32,
+        a64 ^ a16 ^ a32,
+        a128,
+        a128 ^ a16,
+        a128 ^ a32,
+        a128 ^ a16 ^ a32,
+        a128 ^ a64,
+        a128 ^ a64 ^ a16,
+        a128 ^ a64 ^ a32,
+        a128 ^ a64 ^ a16 ^ a32,
+    ];
+    (lo, hi)
+}
 
 /// Slack bytes appended to UOV key buffers so full-width SIMD loads never read out of bounds
 /// (max `Simd::U8_LANES` is 64).
@@ -188,60 +247,6 @@ impl<S: Simd> Operation<S> for Gf256MatmulOp<'_> {
     type Output = ();
     #[inline(always)]
     fn portable(self, simd: S) {
-        #[inline(always)]
-        const fn xtime(x: u8) -> u8 {
-            let hi = (x >> 7).wrapping_neg();
-            (x << 1) ^ (0x1b & hi)
-        }
-        #[inline(always)]
-        const fn nibble_tables(a: u8) -> ([u8; 16], [u8; 16]) {
-            let a1 = a;
-            let a2 = xtime(a1);
-            let a4 = xtime(a2);
-            let a8 = xtime(a4);
-            let a16 = xtime(a8);
-            let a32 = xtime(a16);
-            let a64 = xtime(a32);
-            let a128 = xtime(a64);
-            let lo = [
-                0,
-                a1,
-                a2,
-                a1 ^ a2,
-                a4,
-                a4 ^ a1,
-                a4 ^ a2,
-                a4 ^ a1 ^ a2,
-                a8,
-                a8 ^ a1,
-                a8 ^ a2,
-                a8 ^ a1 ^ a2,
-                a8 ^ a4,
-                a8 ^ a4 ^ a1,
-                a8 ^ a4 ^ a2,
-                a8 ^ a4 ^ a1 ^ a2,
-            ];
-            let hi = [
-                0,
-                a16,
-                a32,
-                a16 ^ a32,
-                a64,
-                a64 ^ a16,
-                a64 ^ a32,
-                a64 ^ a16 ^ a32,
-                a128,
-                a128 ^ a16,
-                a128 ^ a32,
-                a128 ^ a16 ^ a32,
-                a128 ^ a64,
-                a128 ^ a64 ^ a16,
-                a128 ^ a64 ^ a32,
-                a128 ^ a64 ^ a16 ^ a32,
-            ];
-            (lo, hi)
-        }
-
         let lanes = S::U8_LANES;
         let mask_0f = simd.u8_splat(0x0f);
         let zero = simd.u8_splat(0);
@@ -457,8 +462,74 @@ pub fn gf256_linear_comb_slices(coeffs: &[u8], rows: &[&[u8]], row_len: usize) -
     out
 }
 
-/// Solves the `n x n` linear system `A * x = rhs` over `GF(256)` via vectorized Gauss-Jordan
-/// elimination. Returns `Some(x)` if `A` is invertible, or `None` if singular.
+struct Gf256VecScaleCtOp<'a> {
+    dst: &'a mut [u8],
+    scalar: u8,
+}
+
+impl<S: Simd> Operation<S> for Gf256VecScaleCtOp<'_> {
+    type Output = ();
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        let n = self.dst.len();
+        let lanes = S::U8_LANES;
+        let mask_0f = simd.u8_splat(0x0f);
+        let zero = simd.u8_splat(0);
+        let (lo_arr, hi_arr) = nibble_tables(self.scalar);
+        let lo_tab = simd.u8_table_load(&lo_arr);
+        let hi_tab = simd.u8_table_load(&hi_arr);
+        let mut off = 0;
+        while off + lanes <= n {
+            let v = simd.u8_load(&self.dst[off..]);
+            let r = gf256_madd_vec(simd, zero, v, mask_0f, lo_tab, hi_tab);
+            simd.u8_store(r, &mut self.dst[off..]);
+            off += lanes;
+        }
+        if off < n {
+            let v = simd.u8_load_partial(&self.dst[off..]);
+            let r = gf256_madd_vec(simd, zero, v, mask_0f, lo_tab, hi_tab);
+            simd.u8_store_partial(r, &mut self.dst[off..]);
+        }
+    }
+}
+
+struct Gf256VecMulAddCtOp<'a> {
+    acc: &'a mut [u8],
+    src: &'a [u8],
+    scalar: u8,
+}
+
+impl<S: Simd> Operation<S> for Gf256VecMulAddCtOp<'_> {
+    type Output = ();
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        let n = self.acc.len();
+        let lanes = S::U8_LANES;
+        let mask_0f = simd.u8_splat(0x0f);
+        let (lo_arr, hi_arr) = nibble_tables(self.scalar);
+        let lo_tab = simd.u8_table_load(&lo_arr);
+        let hi_tab = simd.u8_table_load(&hi_arr);
+        let mut off = 0;
+        while off + lanes <= n {
+            let a = simd.u8_load(&self.acc[off..]);
+            let v = simd.u8_load(&self.src[off..]);
+            let r = gf256_madd_vec(simd, a, v, mask_0f, lo_tab, hi_tab);
+            simd.u8_store(r, &mut self.acc[off..]);
+            off += lanes;
+        }
+        if off < n {
+            let a = simd.u8_load_partial(&self.acc[off..]);
+            let v = simd.u8_load_partial(&self.src[off..]);
+            let r = gf256_madd_vec(simd, a, v, mask_0f, lo_tab, hi_tab);
+            simd.u8_store_partial(r, &mut self.acc[off..]);
+        }
+    }
+}
+
+/// Solves the `n x n` linear system `A * x = rhs` over `GF(256)` via constant-time vectorized
+/// Gauss-Jordan elimination (branch-free pivot combination and register-synthesized nibble
+/// tables, no secret-indexed cache lookups). Returns `Some(x)` if `A` is invertible, or
+/// `None` if singular.
 pub fn gf256_solve_square(a: &[u8], rhs: &[u8], n: usize) -> Option<Vec<u8>> {
     debug_assert_eq!(a.len(), n * n);
     debug_assert_eq!(rhs.len(), n);
@@ -468,41 +539,51 @@ pub fn gf256_solve_square(a: &[u8], rhs: &[u8], n: usize) -> Option<Vec<u8>> {
         aug[i * stride..i * stride + n].copy_from_slice(&a[i * n..(i + 1) * n]);
         aug[i * stride + n] = rhs[i];
     }
+    let mut singular_acc = 0u8;
+    let mut piv_row = vec![0u8; stride];
     for col in 0..n {
-        let mut pivot = None;
-        for row in col..n {
-            if aug[row * stride + col] != 0 {
-                pivot = Some(row);
-                break;
-            }
-        }
-        let piv = pivot?;
-        if piv != col {
+        // Branch-free pivot selection via elementary row additions: whenever aug[col][col] == 0,
+        // XOR row into col until a non-zero pivot appears.
+        for row in (col + 1)..n {
+            let cur = aug[col * stride + col];
+            let nz = (cur | cur.wrapping_neg()) >> 7;
+            let is_zero_mask = (nz ^ 1).wrapping_neg();
             for k in col..stride {
-                aug.swap(col * stride + k, piv * stride + k);
+                aug[col * stride + k] ^= aug[row * stride + k] & is_zero_mask;
             }
         }
-        let inv = gf256_inv_ct(aug[col * stride + col]);
-        gf256_vec_scale_in_place(&mut aug[col * stride + col..(col + 1) * stride], inv);
-        let piv_row = aug[col * stride + col..(col + 1) * stride].to_vec();
+        let piv_val = aug[col * stride + col];
+        let piv_nz = (piv_val | piv_val.wrapping_neg()) >> 7;
+        singular_acc |= piv_nz ^ 1;
+        let inv = gf256_inv_ct(piv_val);
+        dispatch(Gf256VecScaleCtOp {
+            dst: &mut aug[col * stride + col..(col + 1) * stride],
+            scalar: inv,
+        });
+        let rem = stride - col;
+        piv_row[..rem].copy_from_slice(&aug[col * stride + col..(col + 1) * stride]);
         for row in 0..n {
             if row == col {
                 continue;
             }
             let factor = aug[row * stride + col];
-            if factor != 0 {
-                gf256_vec_mul_add(
-                    &mut aug[row * stride + col..(row + 1) * stride],
-                    &piv_row,
-                    factor,
-                );
-            }
+            dispatch(Gf256VecMulAddCtOp {
+                acc: &mut aug[row * stride + col..(row + 1) * stride],
+                src: &piv_row[..rem],
+                scalar: factor,
+            });
         }
+    }
+    piv_row.zeroize();
+    if singular_acc != 0 {
+        aug.zeroize();
+        return None;
     }
     let mut x = vec![0u8; n];
     for i in 0..n {
         x[i] = aug[i * stride + n];
     }
+    aug.zeroize();
     Some(x)
 }
 
@@ -774,38 +855,26 @@ pub fn uov_vinegar_quad_eval(p1: &[u8], v_len: usize, m: usize, v: &[u8]) -> Vec
                 let mut idx = 0usize;
                 for i in 0..self.v_len {
                     let vi = self.v[i];
-                    if vi == 0 {
-                        idx += self.v_len - i;
-                        continue;
-                    }
                     let mut row_acc = zero;
                     for j in i..self.v_len {
                         let vj = self.v[j];
-                        if vj != 0 {
-                            let p_vec = if full {
-                                simd.u8_load(&self.p1[idx * self.m + m_off..])
-                            } else {
-                                simd.u8_load_partial(
-                                    &self.p1[idx * self.m + m_off..idx * self.m + m_off + tail],
-                                )
-                            };
-                            if vj == 1 {
-                                row_acc = simd.u8_xor(row_acc, p_vec);
-                            } else {
-                                let lo = simd.u8_table_load(&GF256_LO_TABLE[vj as usize]);
-                                let hi = simd.u8_table_load(&GF256_HI_TABLE[vj as usize]);
-                                row_acc = gf256_madd_vec(simd, row_acc, p_vec, mask_0f, lo, hi);
-                            }
-                        }
+                        let p_vec = if full {
+                            simd.u8_load(&self.p1[idx * self.m + m_off..])
+                        } else {
+                            simd.u8_load_partial(
+                                &self.p1[idx * self.m + m_off..idx * self.m + m_off + tail],
+                            )
+                        };
+                        let (lo_arr, hi_arr) = nibble_tables(vj);
+                        let lo = simd.u8_table_load(&lo_arr);
+                        let hi = simd.u8_table_load(&hi_arr);
+                        row_acc = gf256_madd_vec(simd, row_acc, p_vec, mask_0f, lo, hi);
                         idx += 1;
                     }
-                    if vi == 1 {
-                        total = simd.u8_xor(total, row_acc);
-                    } else {
-                        let lo = simd.u8_table_load(&GF256_LO_TABLE[vi as usize]);
-                        let hi = simd.u8_table_load(&GF256_HI_TABLE[vi as usize]);
-                        total = gf256_madd_vec(simd, total, row_acc, mask_0f, lo, hi);
-                    }
+                    let (lo_arr, hi_arr) = nibble_tables(vi);
+                    let lo = simd.u8_table_load(&lo_arr);
+                    let hi = simd.u8_table_load(&hi_arr);
+                    total = gf256_madd_vec(simd, total, row_acc, mask_0f, lo, hi);
                 }
                 if full {
                     simd.u8_store(total, &mut self.out[m_off..]);
