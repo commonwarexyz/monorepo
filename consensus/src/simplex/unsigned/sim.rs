@@ -3738,6 +3738,11 @@ fn sim_n7_returning_node_statement_floor_closes_view() {
     run_sim_n7_returning_node_statement_floor_closes_view::<Unsigned>(5);
 }
 
+#[test]
+fn sim_signed_n7_returning_node_statement_floor_closes_view() {
+    run_sim_n7_returning_node_statement_floor_closes_view::<SignedEd>(5);
+}
+
 /// Exercises slow certification on one honest node at n = 4 (honest A, B, C and faulty Z):
 /// In every view, B and C certify quickly and send Finalize while Z sends Finalize to A only.
 /// A reaches Q = 3 Finalize = {B, C, Z} and moves its floor before its own certify answers.

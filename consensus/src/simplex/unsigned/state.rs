@@ -10043,5 +10043,137 @@ mod tests {
             assert!(!states[0].is_finalized(View::new(2), &c_a.id()));
             assert!(!states[0].is_finalized(View::new(2), &c_b.id()));
         }
+
+        #[test]
+        fn test_signed_floor_view_r4_with_certificate_upgrade_and_restart() {
+            let epoch = Epoch::new(1);
+            let (mut states, schemes, verifier, genesis) = make_signed_cluster(7, epoch); // Q = 5, W = 3
+            let p = Candidate::new(
+                Round::new(epoch, View::new(5)),
+                View::zero(),
+                genesis.id(),
+                digest(56),
+            );
+            let mut journal = Vec::new();
+
+            // Adopt statement floor p from W = 3 Finalized statements with no own vote in view 5.
+            for peer in [1u32, 2, 3] {
+                let out =
+                    states[0].statement(Participant::new(peer), Statement::Finalized(p.clone()));
+                for o in out {
+                    if let Output::Record(r) = o {
+                        journal.push(r);
+                    }
+                }
+            }
+            assert_eq!(states[0].highest_finalized(), &p);
+            assert!(states[0].own_votes(View::new(5)).is_empty());
+
+            // 2 distinct senders (< W = 3) emit nothing.
+            assert!(
+                states[0]
+                    .vote(Participant::new(1), Vote::Notarized(p.clone()))
+                    .is_empty()
+            );
+            let sig2 = sign_finalize(&schemes[2], &p);
+            assert!(
+                states[0]
+                    .vote(Participant::new(2), Vote::Finalize(p.clone(), sig2))
+                    .is_empty()
+            );
+
+            // Invalid Finalize signature from peer 3 blocks without counting toward W.
+            let sig3 = sign_finalize(&schemes[3], &p);
+            let bad_out = states[0].vote(
+                Participant::new(3),
+                Vote::Finalize(p.clone(), corrupt_sig(&sig3)),
+            );
+            assert!(bad_out.iter().any(|o| matches!(
+                o,
+                Output::Block {
+                    sender,
+                    reason: BlockReason::InvalidSignature,
+                } if *sender == Participant::new(3)
+            )));
+            assert!(!bad_out.iter().any(|o| matches!(o, Output::Broadcast(_))));
+
+            // Valid Finalize from peer 3 reaches W = 3 -> journals and broadcasts Notarized(p).
+            let out_w = states[0].vote(Participant::new(3), Vote::Finalize(p.clone(), sig3));
+            let expected_vote = Vote::Notarized(p.clone());
+            let rec_pos = out_w
+                .iter()
+                .position(|o| matches!(o, Output::Record(Record::Vote(v)) if *v == expected_vote))
+                .expect("signed floor R4 must journal Record::Vote(Notarized(p))");
+            let bcast_pos = out_w
+                .iter()
+                .position(|o| matches!(o, Output::Broadcast(v) if *v == expected_vote))
+                .expect("signed floor R4 must broadcast Notarized(p)");
+            assert!(rec_pos < bcast_pos);
+            assert!(!out_w.iter().any(|o| matches!(o, Output::Report(_))));
+            for o in out_w {
+                if let Output::Record(r) = o {
+                    journal.push(r);
+                }
+            }
+
+            // Floor certificate upgrade still completes at Q = 5 valid Finalize votes without a second Notarized(p).
+            let mut reported_fin = None;
+            for peer in [1usize, 4, 5] {
+                let sig = sign_finalize(&schemes[peer], &p);
+                let out = states[0].vote(
+                    Participant::from_usize(peer),
+                    Vote::Finalize(p.clone(), sig),
+                );
+                assert!(
+                    !out.iter().any(|o| matches!(o, Output::Broadcast(_))),
+                    "must not broadcast a second Notarized(p)"
+                );
+                for o in out {
+                    match o {
+                        Output::Record(r) => journal.push(r),
+                        Output::Report(Activity::Finalization(f)) => reported_fin = Some(f),
+                        _ => {}
+                    }
+                }
+            }
+            let fin = reported_fin.expect("floor certificate upgrade must complete at Q = 5");
+            let mut rng = test_rng();
+            assert!(fin.verify(&mut rng, &verifier, &Sequential));
+
+            // Restart preserves both own Notarized(p) and the upgraded floor certificate.
+            let elector = RoundRobin::<Sha256>::default().build(schemes[0].participants());
+            let mut restarted = State::with_floor(
+                epoch,
+                schemes[0].clone(),
+                elector,
+                Floor::Genesis(genesis.payload),
+            );
+            for rec in journal {
+                restarted.replay(rec).unwrap();
+            }
+            let end_out = restarted.end_replay();
+            assert!(
+                end_out
+                    .iter()
+                    .any(|o| matches!(o, Output::Report(Activity::Finalization(f)) if *f == fin))
+            );
+            assert_eq!(restarted.own_votes(View::new(5)), vec![expected_vote]);
+            for peer in [1usize, 2, 3, 4] {
+                let sig = sign_finalize(&schemes[peer], &p);
+                assert!(
+                    restarted
+                        .vote(Participant::from_usize(peer), Vote::Notarized(p.clone()))
+                        .is_empty()
+                );
+                assert!(
+                    restarted
+                        .vote(
+                            Participant::from_usize(peer),
+                            Vote::Finalize(p.clone(), sig)
+                        )
+                        .is_empty()
+                );
+            }
+        }
     }
 }
