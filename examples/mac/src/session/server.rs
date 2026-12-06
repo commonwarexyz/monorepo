@@ -634,31 +634,23 @@ async fn handle_connection<E: Spawner + Clock + Network + CryptoRng, P: Admissio
             debug!(%account, len = raw.len(), "session request exceeded max_request_size");
             break;
         }
-        // Peek request quota cost and charge the rate limiter before decoding any
-        // submissions so an over-quota SubmitBatch never triggers decoding work.
-        let Some(quota_cost) = Request::peek_quota_cost(raw.as_ref()) else {
-            debug!(%account, "malformed session request");
-            break;
-        };
-        let mut rate_exceeded = false;
-        for _ in 0..quota_cost {
-            if request_limiter.check().is_err() {
-                rate_exceeded = true;
+        let (req, quota_cost) = match charge_and_decode_request(
+            raw.as_ref(),
+            &request_limiter,
+            shared.participants,
+            shared.tag_bits,
+        ) {
+            FrameCheck::Ok(req, quota_cost) => (req, quota_cost),
+            FrameCheck::Malformed => {
+                debug!(%account, "malformed session request");
                 break;
             }
-        }
-        if rate_exceeded {
-            debug!(%account, quota_cost, "session request rate exceeded");
-            break;
-        }
-        idle_deadline = context.current() + shared.idle_timeout;
-        let Ok(req) = Request::decode_cfg(
-            Copying(raw.as_ref()),
-            &(shared.participants, shared.tag_bits),
-        ) else {
-            debug!(%account, "malformed session request");
-            break;
+            FrameCheck::RateExceeded(quota_cost) => {
+                debug!(%account, quota_cost, "session request rate exceeded");
+                break;
+            }
         };
+        idle_deadline = context.current() + shared.idle_timeout;
         let (resp, close_after) = match req {
             Request::Online { epoch } => match checker.key(epoch, account).await {
                 Ok(Some(key)) => (Response::Online { epoch, key }, false),
@@ -861,29 +853,74 @@ async fn send_response<C: Clock, S: commonware_stream::Sender>(
     response: &Response,
     write_timeout: Duration,
 ) -> bool {
+    send_response_inner(clock, sender, response, write_timeout)
+        .await
+        .0
+}
+
+enum FrameCheck {
+    Ok(Request, usize),
+    Malformed,
+    RateExceeded(usize),
+}
+
+/// Peeks quota cost, charges `limiter` once per request or batched submission before decoding,
+/// and decodes `raw` only when the full cost fits the remaining quota.
+fn charge_and_decode_request<C: Clock>(
+    raw: &[u8],
+    limiter: &RateLimiter<C>,
+    participants: usize,
+    tag_bits: u32,
+) -> FrameCheck {
+    let Some(quota_cost) = Request::peek_quota_cost(raw) else {
+        return FrameCheck::Malformed;
+    };
+    for _ in 0..quota_cost {
+        if limiter.check().is_err() {
+            return FrameCheck::RateExceeded(quota_cost);
+        }
+    }
+    match Request::decode_cfg(Copying(raw), &(participants, tag_bits)) {
+        Ok(req) => FrameCheck::Ok(req, quota_cost),
+        Err(_) => FrameCheck::Malformed,
+    }
+}
+
+async fn send_response_inner<C: Clock, S: commonware_stream::Sender>(
+    clock: &C,
+    sender: &mut S,
+    response: &Response,
+    write_timeout: Duration,
+) -> (bool, bool) {
     // Encode into an owned IoBuf and zeroize it after send so Response::Online key bytes do not
-    // linger in heap memory.
+    // linger in heap memory. Scope the pinned send future so its clone of `shared` drops before
+    // `try_into_mut`, including when `write_timeout` fires.
     let mut buf = IoBufMut::with_capacity(response.encode_size());
     response.write(&mut buf);
     let shared = buf.freeze();
-    let mut send_fut = std::pin::pin!(sender.send(shared.clone()));
-    let ok = if let Some(res) = std::future::poll_fn(|cx| match send_fut.as_mut().poll(cx) {
-        std::task::Poll::Ready(res) => std::task::Poll::Ready(Some(res)),
-        std::task::Poll::Pending => std::task::Poll::Ready(None),
-    })
-    .await
-    {
-        res.is_ok()
-    } else {
-        select! {
-            res = &mut send_fut => res.is_ok(),
-            _ = clock.sleep(write_timeout) => false,
+    let ok = {
+        let mut send_fut = std::pin::pin!(sender.send(shared.clone()));
+        if let Some(res) = std::future::poll_fn(|cx| match send_fut.as_mut().poll(cx) {
+            std::task::Poll::Ready(res) => std::task::Poll::Ready(Some(res)),
+            std::task::Poll::Pending => std::task::Poll::Ready(None),
+        })
+        .await
+        {
+            res.is_ok()
+        } else {
+            select! {
+                res = &mut send_fut => res.is_ok(),
+                _ = clock.sleep(write_timeout) => false,
+            }
         }
     };
-    if let Ok(mut owned) = shared.try_into_mut() {
+    let zeroized = if let Ok(mut owned) = shared.try_into_mut() {
         owned.as_mut().zeroize();
-    }
-    ok
+        true
+    } else {
+        false
+    };
+    (ok, zeroized)
 }
 #[cfg(test)]
 #[allow(clippy::large_futures)]
@@ -1782,10 +1819,131 @@ mod tests {
             }
             assert_eq!(pool.len(), 1);
 
-            // Next batch of 4 exceeds the already-drained 6/sec quota and closes the session
-            // before decoding even if payload bytes after the length prefix are truncated.
-            tx.send(vec![4u8, 4u8]).await.unwrap();
+            // All 6 tokens were charged by the 6-item batch, so a subsequent valid request must
+            // be refused for quota (closes the session without a reply).
+            tx.send(Request::Account.encode()).await.unwrap();
             assert!(recv_resp(&mut rx).await.is_none());
+        });
+    }
+
+    #[test]
+    fn submit_batch_over_remaining_quota_refused_before_decode() {
+        let mut rng = test_rng();
+        let val_sk = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+        let val_pk = val_sk.public_key();
+        let user_sk = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+        let user_acct = Account::from_public_key(&user_sk.public_key());
+        let to = Account::from_bytes([0x99; 32]);
+        let p0 = Participant::new(0);
+
+        deterministic::Runner::seeded(405).start(move |context| async move {
+            // Direct check: 2-item batch prefix with truncated body against 1 remaining token must
+            // fail with RateExceeded before Request::decode_cfg runs (not Malformed).
+            let limiter = RateLimiter::direct_with_clock(Quota::per_second(NZU32!(2)), context.child("lim"));
+            assert!(matches!(
+                charge_and_decode_request(Request::Account.encode().as_ref(), &limiter, 6, 64),
+                FrameCheck::Ok(Request::Account, 1)
+            ));
+            assert!(matches!(
+                charge_and_decode_request(&[4u8, 2u8], &limiter, 6, 64),
+                FrameCheck::RateExceeded(2)
+            ));
+
+            // End-to-end server check: after consuming 1 of 2 tokens with a valid Account query,
+            // a valid 2-item batch is refused for quota and leaves the pool empty.
+            let (checker, checker_mb) =
+                Checker::init(context.child("chk"), checker_cfg("batch_quota2", 64)).await;
+            let _chk_h = checker.start();
+            let pool = SharedPool::new(4, 16);
+            let mut cfg = Config::default_with(addr(10_302), p0, 6, 64, val_sk);
+            cfg.request_rate = Quota::per_second(NZU32!(2));
+            let max_msg = cfg.max_request_size.max(Response::MAX_ENCODE_SIZE as u32);
+            let (srv, _mb) =
+                Server::init(context.child("srv"), cfg, checker_mb.clone(), pool.clone())
+                    .await
+                    .unwrap();
+            let _srv_h = srv.start();
+
+            let (mut tx, mut rx) = raw_dial(
+                &context,
+                user_sk.clone(),
+                val_pk.clone(),
+                addr(10_302),
+                max_msg,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                recv_resp(&mut rx).await,
+                Some(Response::Epoch { .. })
+            ));
+            let key = checker_mb
+                .key(Epoch::zero(), user_acct)
+                .await
+                .unwrap()
+                .unwrap();
+
+            // Consume 1 of 2 tokens with a valid Account request.
+            tx.send(Request::Account.encode()).await.unwrap();
+            assert!(matches!(
+                recv_resp(&mut rx).await,
+                Some(Response::Account(None))
+            ));
+
+            // Now only 1 token remains; a valid 2-item batch must be refused and leave pool empty.
+            let make_good = |nonce: u64| {
+                let txn = Transaction {
+                    account: user_acct,
+                    epoch: Epoch::zero(),
+                    nonce,
+                    to,
+                    amount: 5,
+                };
+                let tag = key.tag(Binding::Proposer, Epoch::zero(), p0, &txn.digest(), 64);
+                let mut tags = Tags::new(64);
+                for _ in 0..6 {
+                    tags.push(&tag);
+                }
+                Submission {
+                    transaction: txn,
+                    tags,
+                }
+            };
+            let batch = vec![make_good(0), make_good(1)];
+            tx.send(Request::SubmitBatch(batch).encode()).await.unwrap();
+            assert!(recv_resp(&mut rx).await.is_none());
+            assert!(pool.is_empty());
+        });
+    }
+
+    #[test]
+    fn send_response_zeroizes_buffer_on_write_timeout() {
+        struct PendingSender;
+        impl commonware_stream::Sender for PendingSender {
+            type Error = std::io::Error;
+            async fn send(
+                &mut self,
+                msg: impl Into<commonware_runtime::IoBufs> + Send,
+            ) -> Result<(), Self::Error> {
+                let _held = msg.into();
+                std::future::pending::<()>().await;
+                Ok(())
+            }
+        }
+
+        deterministic::Runner::seeded(505).start(|context| async move {
+            let mut sender = PendingSender;
+            let resp = Response::Online {
+                epoch: Epoch::zero(),
+                key: crate::tag::TagKey::new([0x42; 32]),
+            };
+            let (ok, zeroized) =
+                send_response_inner(&context, &mut sender, &resp, Duration::from_millis(10)).await;
+            assert!(!ok, "stalled send must time out");
+            assert!(
+                zeroized,
+                "Response::Online buffer must be zeroized even when send times out"
+            );
         });
     }
 }

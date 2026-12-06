@@ -17,7 +17,7 @@
 
 use crate::{
     tag::{Binding, MAX_TAG_BITS, Tag, TagKey},
-    types::{Account, SeededBuildHasher},
+    types::Account,
 };
 use bytes::BufMut;
 use commonware_actor::mailbox::{self as actor_mailbox, Policy, Receiver, Sender};
@@ -611,8 +611,8 @@ impl<E: StorageContext + Spawner + CryptoRng, Par: Strategy> Checker<E, Par> {
         entries: Vec<CheckEntry>,
     ) -> Vec<bool> {
         let (floor, ceiling) = open_window(self.tip);
-        let mut seen: HashMap<(Epoch, Sha256Digest), bool, SeededBuildHasher> =
-            HashMap::with_capacity_and_hasher(entries.len(), SeededBuildHasher::default());
+        let mut seen: HashMap<(Epoch, Sha256Digest), bool, ahash::RandomState> =
+            HashMap::with_capacity_and_hasher(entries.len(), ahash::RandomState::new());
         let mut verdicts = Vec::with_capacity(entries.len());
         let mut new_rejections: Vec<(Epoch, RejectionRecord)> = Vec::new();
         let mut dirty_sections: BTreeSet<u64> = BTreeSet::new();

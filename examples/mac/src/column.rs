@@ -11,7 +11,7 @@ use crate::{
     tag::Tags,
     types::{Column, ValidatorKey},
 };
-use commonware_codec::{Decode, Encode};
+use commonware_codec::Decode;
 use commonware_consensus::types::Round;
 use commonware_cryptography::sha256::Digest as Sha256Digest;
 use commonware_macros::select_loop;
@@ -31,21 +31,17 @@ use tracing::debug;
 /// Maximum number of rounds retained per sender.
 pub const RETAINED_ROUNDS_PER_SENDER: usize = 4;
 
-/// Sends per-validator tag columns to target peers without blocking the consensus relay.
+/// Sends pre-encoded per-validator tag columns to target peers without blocking the consensus
+/// relay.
 pub trait ColumnSender: Clone + Send + Sync + 'static {
-    /// Sends each `(recipient, column)` pair.
-    fn send_columns(&self, items: Vec<(ValidatorKey, Column)>);
-
-    /// Sends pre-encoded `(recipient, encoded_column)` frames when supported, returning `true`
-    /// if handled or `false` to fall back to [`Self::send_columns`].
+    /// Sends pre-encoded `(recipient, encoded_column)` frames to every non-self recipient matched
+    /// by `filter` (all non-self recipients when `filter` is `None`).
     fn send_encoded_columns(
         &self,
-        _items: &[(ValidatorKey, commonware_runtime::IoBuf)],
-        _me: &ValidatorKey,
-        _filter: Option<&Recipients<ValidatorKey>>,
-    ) -> bool {
-        false
-    }
+        items: &[(ValidatorKey, commonware_runtime::IoBuf)],
+        me: &ValidatorKey,
+        filter: Option<&Recipients<ValidatorKey>>,
+    );
 }
 
 /// Column sender backed directly by a p2p channel [`P2pSender`].
@@ -71,29 +67,14 @@ impl<S: P2pSender<PublicKey = ValidatorKey>> NetworkSender<S> {
 }
 
 impl<S: P2pSender<PublicKey = ValidatorKey>> ColumnSender for NetworkSender<S> {
-    fn send_columns(&self, items: Vec<(ValidatorKey, Column)>) {
-        if items.is_empty() {
-            return;
-        }
-        let mut sender = self.sender.lock();
-        for (recipient, column) in items {
-            let round = column.round;
-            let encoded = column.encode();
-            let sent = sender.send(Recipients::One(recipient.clone()), encoded, false);
-            if sent.is_empty() {
-                debug!(?round, %recipient, "dropped column send (peer offline or rate limited)");
-            }
-        }
-    }
-
     fn send_encoded_columns(
         &self,
         items: &[(ValidatorKey, commonware_runtime::IoBuf)],
         me: &ValidatorKey,
         filter: Option<&Recipients<ValidatorKey>>,
-    ) -> bool {
+    ) {
         if items.is_empty() {
-            return true;
+            return;
         }
         let mut sender = self.sender.lock();
         for (recipient, encoded) in items {
@@ -115,7 +96,6 @@ impl<S: P2pSender<PublicKey = ValidatorKey>> ColumnSender for NetworkSender<S> {
                 debug!(%recipient, "dropped encoded column send (peer offline or rate limited)");
             }
         }
-        true
     }
 }
 struct ColumnStore {
@@ -300,6 +280,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commonware_codec::Encode;
     use crate::{
         scheme::fixture,
         tag::{Binding, TagKey},

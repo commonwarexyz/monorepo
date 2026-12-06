@@ -5,7 +5,8 @@
 //! deduplicated by transaction digest, and selected in round-robin order across accounts without
 //! removing them from the pool.
 
-use crate::types::{Account, SeededBuildHasher, Submission};
+use crate::types::{Account, Submission};
+use ahash::RandomState;
 use commonware_consensus::types::{Epoch, Height};
 use commonware_cryptography::{Digestible as _, sha256::Digest as Sha256Digest};
 use commonware_utils::sync::Mutex;
@@ -34,8 +35,8 @@ type AccountQueue = VecDeque<(Sha256Digest, Arc<Submission>)>;
 pub struct Pool {
     max_per_account: usize,
     max_total: usize,
-    entries: HashMap<Sha256Digest, Arc<Submission>, SeededBuildHasher>,
-    by_account: HashMap<Account, AccountQueue, SeededBuildHasher>,
+    entries: HashMap<Sha256Digest, Arc<Submission>, RandomState>,
+    by_account: HashMap<Account, AccountQueue, RandomState>,
     account_order: VecDeque<Account>,
     processed_height: Height,
 }
@@ -47,8 +48,8 @@ impl Pool {
         Self {
             max_per_account,
             max_total,
-            entries: HashMap::with_hasher(SeededBuildHasher::default()),
-            by_account: HashMap::with_hasher(SeededBuildHasher::default()),
+            entries: HashMap::with_hasher(RandomState::new()),
+            by_account: HashMap::with_hasher(RandomState::new()),
             account_order: VecDeque::new(),
             processed_height: Height::zero(),
         }
@@ -63,11 +64,16 @@ impl Pool {
     }
 
     /// Inserts `submission` using its caller-computed transaction `digest`.
-    pub fn insert_with_digest(
+    pub(crate) fn insert_with_digest(
         &mut self,
         digest: Sha256Digest,
         submission: Submission,
     ) -> InsertResult {
+        debug_assert_eq!(
+            digest,
+            submission.transaction.digest(),
+            "caller-supplied digest must match transaction"
+        );
         if self.entries.contains_key(&digest) {
             return InsertResult::Duplicate;
         }
@@ -184,7 +190,7 @@ impl Pool {
         if height > self.processed_height {
             self.processed_height = height;
         }
-        let mut served_set = HashSet::with_hasher(SeededBuildHasher::default());
+        let mut served_set = HashSet::with_hasher(RandomState::new());
         let mut served_order = Vec::new();
         for digest in executed_digests {
             if let Some(sub) = self.entries.remove(&digest) {
@@ -201,10 +207,8 @@ impl Pool {
                 .filter(|account| self.by_account.contains_key(account))
                 .collect();
             if !still_queued.is_empty() {
-                let mut rotate_set = HashSet::with_capacity_and_hasher(
-                    still_queued.len(),
-                    SeededBuildHasher::default(),
-                );
+                let mut rotate_set =
+                    HashSet::with_capacity_and_hasher(still_queued.len(), RandomState::new());
                 rotate_set.extend(still_queued.iter().copied());
                 self.account_order.retain(|a| !rotate_set.contains(a));
                 for account in still_queued {
@@ -218,7 +222,7 @@ impl Pool {
     /// removed.
     pub fn prune_below(&mut self, floor: Epoch) -> usize {
         let mut removed = 0usize;
-        let mut touched_accounts = HashSet::with_hasher(SeededBuildHasher::default());
+        let mut touched_accounts = HashSet::with_hasher(RandomState::new());
         self.entries.retain(|_, sub| {
             if sub.transaction.epoch < floor {
                 removed += 1;
@@ -265,7 +269,7 @@ impl Pool {
         self.entries.contains_key(digest)
     }
 
-    fn compact_accounts(&mut self, touched_accounts: &HashSet<Account, SeededBuildHasher>) {
+    fn compact_accounts(&mut self, touched_accounts: &HashSet<Account, RandomState>) {
         if touched_accounts.is_empty() {
             return;
         }
@@ -302,12 +306,16 @@ impl SharedPool {
     }
 
     /// Inserts `submission` with a precomputed transaction `digest` under the pool's caps.
-    pub fn insert_with_digest(&self, digest: Sha256Digest, submission: Submission) -> InsertResult {
+    pub(crate) fn insert_with_digest(
+        &self,
+        digest: Sha256Digest,
+        submission: Submission,
+    ) -> InsertResult {
         self.0.lock().insert_with_digest(digest, submission)
     }
 
     /// Inserts a batch of `(digest, submission)` pairs under one pool lock acquisition.
-    pub fn insert_batch_with_digests(
+    pub(crate) fn insert_batch_with_digests(
         &self,
         items: impl IntoIterator<Item = (Sha256Digest, Submission)>,
     ) -> Vec<InsertResult> {

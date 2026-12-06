@@ -559,33 +559,13 @@ where
         // Broadcast erasure-coded shards first so reconstruction starts immediately while
         // per-validator tag columns go out behind them.
         let feedback = self.inner.broadcast(payload, plan);
-        if let Some(recipients) = targets {
-            let wants = |peer: &ValidatorKey| {
-                if peer == &self.me {
-                    return false;
-                }
-                match &recipients {
-                    Recipients::All => true,
-                    Recipients::One(target) => peer == target,
-                    Recipients::Some(list) => list.contains(peer),
-                }
-            };
+        if let Some(recipients) = targets
+            && let Some(encoded) = self.built.get_encoded(&block_digest)
+        {
             let filter = matches!(recipients, Recipients::One(_) | Recipients::Some(_))
                 .then_some(&recipients);
-            let sent_encoded = self
-                .built
-                .get_encoded(&block_digest)
-                .is_some_and(|encoded| {
-                    self.column_sender
-                        .send_encoded_columns(&encoded, &self.me, filter)
-                });
-            if !sent_encoded && let Some(columns) = self.built.get(&block_digest) {
-                let filtered: Vec<_> = columns
-                    .into_iter()
-                    .filter(|(peer, _)| wants(peer))
-                    .collect();
-                self.column_sender.send_columns(filtered);
-            }
+            self.column_sender
+                .send_encoded_columns(&encoded, &self.me, filter);
         }
         feedback
     }
@@ -751,10 +731,27 @@ mod tests {
     }
 
     impl ColumnSender for RecordingSender {
-        fn send_columns(&self, items: Vec<(ValidatorKey, Column)>) {
-            self.sent
-                .lock()
-                .push(items.into_iter().map(|(k, _)| k).collect());
+        fn send_encoded_columns(
+            &self,
+            items: &[(ValidatorKey, commonware_runtime::IoBuf)],
+            me: &ValidatorKey,
+            filter: Option<&Recipients<ValidatorKey>>,
+        ) {
+            let recipients = items
+                .iter()
+                .filter(|(peer, _)| {
+                    if peer == me {
+                        return false;
+                    }
+                    match filter {
+                        None | Some(Recipients::All) => true,
+                        Some(Recipients::One(target)) => peer == target,
+                        Some(Recipients::Some(list)) => list.contains(peer),
+                    }
+                })
+                .map(|(peer, _)| peer.clone())
+                .collect();
+            self.sent.lock().push(recipients);
         }
     }
 

@@ -2609,6 +2609,7 @@ dependencies = [
 name = "commonware-mac"
 version = "2026.11.0"
 dependencies = [
+ "ahash",
  "blake3",
  "bytes",
  "clap",

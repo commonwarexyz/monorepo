@@ -114,25 +114,46 @@ struct FilterColumnSender<S: P2pSender<PublicKey = ValidatorKey>> {
 }
 
 impl<S: P2pSender<PublicKey = ValidatorKey>> ColumnSender for FilterColumnSender<S> {
-    fn send_columns(&self, items: Vec<(ValidatorKey, Column)>) {
+    fn send_encoded_columns(
+        &self,
+        items: &[(ValidatorKey, commonware_runtime::IoBuf)],
+        me: &ValidatorKey,
+        filter: Option<&Recipients<ValidatorKey>>,
+    ) {
+        use commonware_codec::{Copying, ReadExt as _};
+
         let mut allowed = Vec::new();
-        for (peer, col) in items {
-            if self.withhold.contains(&peer) {
+        for (peer, buf) in items {
+            if peer == me {
                 continue;
             }
-            if self.drop_first_for.contains(&peer) {
-                let key = (peer.clone(), col.round);
+            if let Some(recipients) = filter {
+                let keep = match recipients {
+                    Recipients::All => true,
+                    Recipients::One(target) => peer == target,
+                    Recipients::Some(list) => list.contains(peer),
+                };
+                if !keep {
+                    continue;
+                }
+            }
+            if self.withhold.contains(peer) {
+                continue;
+            }
+            if self.drop_first_for.contains(peer) {
+                let mut cur = Copying(buf.as_ref());
+                let round = Round::read(&mut cur).expect("encoded column starts with round");
+                let block = Sha256Digest::read(&mut cur).expect("encoded column carries block");
+                let key = (peer.clone(), round);
                 let mut dropped = self.dropped_once.lock();
                 if dropped.insert(key) {
                     continue;
                 }
-                self.forwarded
-                    .lock()
-                    .push((peer.clone(), col.round, col.block));
+                self.forwarded.lock().push((peer.clone(), round, block));
             }
-            allowed.push((peer, col));
+            allowed.push((peer.clone(), buf.clone()));
         }
-        self.inner.send_columns(allowed);
+        self.inner.send_encoded_columns(&allowed, me, None);
     }
 }
 

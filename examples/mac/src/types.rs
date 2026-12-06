@@ -1,6 +1,7 @@
 //! Core protocol types: accounts, transfers, submissions, blocks, columns, and executed log entries.
 
 use crate::{report::Report, scheme::Scheme, tag::Tags};
+use ahash::RandomState;
 use bytes::BufMut;
 use commonware_codec::{
     Buf, Copying, DecodeExt as _, Encode, EncodeSize, Error, FixedSize, MaxEncodeSize, RangeCfg,
@@ -29,73 +30,10 @@ use commonware_utils::{
     sequence::{Array, Span},
 };
 use std::{
-    collections::{HashMap, HashSet, hash_map::RandomState},
+    collections::{HashMap, HashSet},
     fmt,
-    hash::{BuildHasher, Hasher as StdHasher},
     ops::Deref,
-    sync::OnceLock,
 };
-
-/// Process-seeded fast hasher for fixed-width 32-byte keys and digests.
-///
-/// Seeds once per process from `RandomState` and folds every input byte in 8-byte chunks so
-/// adversarial keys sharing any prefix cannot trigger `O(n^2)` hash-table collisions.
-#[derive(Clone, Copy, Debug)]
-pub struct SeededBuildHasher(u64);
-
-impl Default for SeededBuildHasher {
-    fn default() -> Self {
-        static SEED: OnceLock<u64> = OnceLock::new();
-        let seed = *SEED.get_or_init(|| {
-            let mut h = RandomState::new().build_hasher();
-            h.write_u64(0x9e37_79b9_7f4a_7c15);
-            h.finish()
-        });
-        Self(seed)
-    }
-}
-
-/// Hasher instance produced by [`SeededBuildHasher`].
-pub struct SeededHasher(u64);
-
-impl StdHasher for SeededHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let mut acc = self.0;
-        let (chunks, rem) = bytes.as_chunks::<8>();
-        for &chunk in chunks {
-            let w = u64::from_ne_bytes(chunk);
-            acc = (acc ^ w)
-                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                .rotate_left(27);
-        }
-        if !rem.is_empty() {
-            let mut tail = 0u64;
-            for (i, &b) in rem.iter().enumerate() {
-                tail |= u64::from(b) << (i * 8);
-            }
-            acc = (acc ^ tail ^ ((rem.len() as u64) << 56)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        }
-        self.0 = acc;
-    }
-}
-
-impl BuildHasher for SeededBuildHasher {
-    type Hasher = SeededHasher;
-
-    #[inline]
-    fn build_hasher(&self) -> Self::Hasher {
-        SeededHasher(self.0)
-    }
-}
 
 /// Validator and user identity public key (ML-DSA-65).
 pub type ValidatorKey = MlDsaPublicKey<MlDsa65>;
@@ -471,10 +409,8 @@ const MIN_COMPACT_BLOCK_ENTRY_SIZE: usize = 4 + Account::SIZE;
 /// Builds the canonical first-appearance unique-sender table and per-transaction sender indices.
 fn build_sender_table(transactions: &[Transaction]) -> (Vec<Account>, Vec<u32>) {
     let cap = transactions.len().min(16_384);
-    let mut index_by_sender = HashMap::<Account, u32, SeededBuildHasher>::with_capacity_and_hasher(
-        cap,
-        SeededBuildHasher::default(),
-    );
+    let mut index_by_sender =
+        HashMap::<Account, u32, RandomState>::with_capacity_and_hasher(cap, RandomState::new());
     let mut senders = Vec::with_capacity(cap);
     let mut indices = Vec::with_capacity(transactions.len());
     for tx in transactions {
@@ -563,8 +499,7 @@ impl Read for Block {
             return Err(Error::EndOfBuffer);
         }
         let mut senders = Vec::with_capacity(sender_count);
-        let mut seen =
-            HashSet::with_capacity_and_hasher(sender_count, SeededBuildHasher::default());
+        let mut seen = HashSet::with_capacity_and_hasher(sender_count, RandomState::new());
         for _ in 0..sender_count {
             let acct = Account::read(buf)?;
             if !seen.insert(acct) {
@@ -1701,29 +1636,5 @@ mod tests {
         assert_ne!(base, e.digest());
     }
 
-    #[test]
-    fn seeded_hasher_avoids_prefix_collisions() {
-        use std::{collections::HashSet, hash::BuildHasher as _};
 
-        let bh = SeededBuildHasher::default();
-        let mut acct_hashes = HashSet::with_capacity(10_000);
-        let mut digest_hashes = HashSet::with_capacity(10_000);
-        for i in 0u64..10_000 {
-            let mut raw = [0xAAu8; 32];
-            raw[16..24].copy_from_slice(&i.to_le_bytes());
-            let d = Sha256Digest::from(raw);
-            acct_hashes.insert(bh.hash_one(Account(d)));
-            digest_hashes.insert(bh.hash_one(d));
-        }
-        assert!(
-            acct_hashes.len() >= 9_990,
-            "expected near-unique account hashes across shared 16-byte prefix, got {}",
-            acct_hashes.len()
-        );
-        assert!(
-            digest_hashes.len() >= 9_990,
-            "expected near-unique digest hashes across shared 16-byte prefix, got {}",
-            digest_hashes.len()
-        );
-    }
 }

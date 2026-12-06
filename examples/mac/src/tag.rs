@@ -309,7 +309,7 @@ impl Tags {
             } else {
                 !((1u32 << (32 - bits)) - 1)
             };
-            for (i, tag) in tags.enumerate() {
+            for (i, tag) in tags.take(len).enumerate() {
                 let raw = u32::from_be_bytes([tag.0[0], tag.0[1], tag.0[2], tag.0[3]]);
                 let val = u64::from(raw & mask) << 32;
                 let start = i * bits_usize;
@@ -323,7 +323,7 @@ impl Tags {
                 }
             }
         } else {
-            for (i, tag) in tags.enumerate() {
+            for (i, tag) in tags.take(len).enumerate() {
                 write_tag_into(&mut data, bits, i, &tag);
             }
         }
@@ -861,5 +861,43 @@ mod tests {
         // Invalid bit widths fail to decode.
         assert!(Tags::decode_cfg(encoded.clone(), &(0, RangeCfg::from(..=10))).is_err());
         assert!(Tags::decode_cfg(encoded, &(MAX_TAG_BITS + 1, RangeCfg::from(..=10))).is_err());
+    }
+
+    #[test]
+    fn from_tags_caps_at_declared_exact_size_len() {
+        // An adversarial safe ExactSizeIterator that yields more elements than its declared len
+        // must not index past the allocated buffer.
+        struct LyingIter {
+            reported: usize,
+            remaining: usize,
+        }
+        impl Iterator for LyingIter {
+            type Item = Tag;
+            fn next(&mut self) -> Option<Tag> {
+                if self.remaining == 0 {
+                    return None;
+                }
+                self.remaining -= 1;
+                Some(Tag([0xa5; 32]))
+            }
+            fn size_hint(&self) -> (usize, Option<usize>) {
+                (self.reported, Some(self.reported))
+            }
+        }
+        impl ExactSizeIterator for LyingIter {}
+
+        for bits in [25u32, 64u32] {
+            let tags = Tags::from_tags(
+                bits,
+                LyingIter {
+                    reported: 2,
+                    remaining: 5,
+                },
+            );
+            assert_eq!(tags.len(), 2);
+            assert_eq!(tags.get(0), Some(Tag::truncate([0xa5; 32], bits)));
+            assert_eq!(tags.get(1), Some(Tag::truncate([0xa5; 32], bits)));
+            assert_eq!(tags.get(2), None);
+        }
     }
 }

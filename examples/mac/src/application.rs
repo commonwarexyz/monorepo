@@ -14,7 +14,7 @@ use crate::{
     report::Report,
     tag::{Tag, Tags},
     types::{
-        Block, BlockCommitment, Column, ConsensusScheme, SeededBuildHasher, Transaction,
+        Block, BlockCommitment, Column, ConsensusScheme, Transaction,
         ValidatorKey,
     },
 };
@@ -170,11 +170,11 @@ pub type EncodedColumns = Arc<Vec<(ValidatorKey, IoBuf)>>;
 
 struct BuiltState {
     order: VecDeque<Sha256Digest>,
-    entries: HashMap<Sha256Digest, Vec<(ValidatorKey, Column)>>,
     encoded: HashMap<Sha256Digest, EncodedColumns>,
 }
 
-/// Bounded cache of per-validator columns for the latest [`BUILT_CACHE_CAPACITY`] built blocks.
+/// Bounded cache of pre-encoded per-validator column frames for the latest
+/// [`BUILT_CACHE_CAPACITY`] built blocks.
 #[derive(Clone)]
 pub struct BuiltColumns {
     inner: Arc<Mutex<BuiltState>>,
@@ -186,56 +186,38 @@ impl BuiltColumns {
         Self {
             inner: Arc::new(Mutex::new(BuiltState {
                 order: VecDeque::new(),
-                entries: HashMap::new(),
                 encoded: HashMap::new(),
             })),
         }
     }
 
-    /// Stores per-validator columns for `digest`, evicting the oldest block past capacity.
+    /// Encodes and stores per-validator columns for `digest`, evicting the oldest block past
+    /// capacity.
     pub fn insert(&self, digest: Sha256Digest, columns: Vec<(ValidatorKey, Column)>) {
-        let mut state = self.inner.lock();
-        if state.entries.contains_key(&digest) {
-            return;
-        }
-        while state.order.len() >= BUILT_CACHE_CAPACITY {
-            if let Some(oldest) = state.order.pop_front() {
-                state.entries.remove(&oldest);
-                state.encoded.remove(&oldest);
-            }
-        }
-        state.order.push_back(digest);
-        state.entries.insert(digest, columns);
+        let encoded: Vec<(ValidatorKey, IoBuf)> = columns
+            .into_iter()
+            .map(|(peer, col)| (peer, IoBuf::from(col.encode())))
+            .collect();
+        self.insert_encoded(digest, Arc::new(encoded));
     }
 
-    /// Stores per-validator columns alongside pre-encoded frames for `digest`.
-    pub fn insert_with_encoded(
-        &self,
-        digest: Sha256Digest,
-        columns: Vec<(ValidatorKey, Column)>,
-        encoded: EncodedColumns,
-    ) {
+    /// Stores pre-encoded per-validator column frames for `digest`, evicting the oldest block past
+    /// capacity.
+    pub fn insert_encoded(&self, digest: Sha256Digest, encoded: EncodedColumns) {
         let mut state = self.inner.lock();
-        if state.entries.contains_key(&digest) {
+        if state.encoded.contains_key(&digest) {
             return;
         }
         while state.order.len() >= BUILT_CACHE_CAPACITY {
             if let Some(oldest) = state.order.pop_front() {
-                state.entries.remove(&oldest);
                 state.encoded.remove(&oldest);
             }
         }
         state.order.push_back(digest);
-        state.entries.insert(digest, columns);
         state.encoded.insert(digest, encoded);
     }
 
-    /// Returns the per-validator columns built for `digest`, if still retained.
-    pub fn get(&self, digest: &Sha256Digest) -> Option<Vec<(ValidatorKey, Column)>> {
-        self.inner.lock().entries.get(digest).cloned()
-    }
-
-    /// Returns the pre-encoded per-validator columns for `digest`, if available.
+    /// Returns the pre-encoded per-validator columns for `digest`, if still retained.
     pub fn get_encoded(&self, digest: &Sha256Digest) -> Option<EncodedColumns> {
         self.inner.lock().encoded.get(digest).cloned()
     }
@@ -560,16 +542,16 @@ where
             // exclude only transactions whose notarization R reached 2f + 1 yes.
             let walk_floor = self.pool.processed_height();
             let stop_height = walk_floor.max(Height::new(1));
-            let mut exclude: HashSet<Sha256Digest, SeededBuildHasher> =
+            let mut exclude: HashSet<Sha256Digest, ahash::RandomState> =
                 HashSet::with_capacity_and_hasher(
                     self.max_transactions.saturating_mul(2),
-                    SeededBuildHasher::default(),
+                    ahash::RandomState::new(),
                 );
             let n = u32::try_from(self.participants.len()).expect("participant count fits u32");
             let record_excluded =
                 |ancestor: &Digested<Block>,
                  child_r: Option<&Notarization<ConsensusScheme, BlockCommitment>>,
-                 exclude: &mut HashSet<Sha256Digest, SeededBuildHasher>| {
+                 exclude: &mut HashSet<Sha256Digest, ahash::RandomState>| {
                     if ancestor.height() == Height::zero()
                         || ancestor.inner().transactions.is_empty()
                     {
@@ -676,24 +658,16 @@ where
 
         // Pre-encode per-validator columns in parallel for immediate relay.
         let indexed_tags: Vec<(usize, Tags)> = col_tags.into_iter().enumerate().collect();
-        let built_with_enc: Vec<(ValidatorKey, Column, IoBuf)> =
+        let encoded_cols: Vec<(ValidatorKey, IoBuf)> =
             self.strategy.map_collect_vec(&indexed_tags, |(idx, tags)| {
                 let col = Column {
                     round,
                     block: digest,
                     tags: tags.clone(),
                 };
-                let enc = IoBuf::from(col.encode());
-                (self.participants[*idx].clone(), col, enc)
+                (self.participants[*idx].clone(), IoBuf::from(col.encode()))
             });
-        let mut per_validator = Vec::with_capacity(n_participants);
-        let mut encoded_cols = Vec::with_capacity(n_participants);
-        for (peer, col, enc) in built_with_enc {
-            encoded_cols.push((peer.clone(), enc));
-            per_validator.push((peer, col));
-        }
-        self.built
-            .insert_with_encoded(digest, per_validator, Arc::new(encoded_cols));
+        self.built.insert_encoded(digest, Arc::new(encoded_cols));
 
         let report = Report::new(&verdicts);
         // Stage under (round, block_digest). MacVoteGate promotes it under BlockCommitment once
@@ -821,7 +795,7 @@ mod tests {
                 .unwrap();
             assert_eq!(b1.height(), Height::new(1));
             assert!(b1.inner().notarization.is_none());
-            assert!(built.get(&b1.digest()).is_some());
+            assert!(built.get_encoded(&b1.digest()).is_some());
             assert!(leader_reports.get(r1, &b1.digest()).is_some());
 
             // View 1 parent: propose stays pending until notarizations receives R for view 1.
