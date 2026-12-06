@@ -514,10 +514,20 @@ mod tests {
             .alloc_zeroed(Layout::from_size_align(20 * CHUNK_SIZE, 8).unwrap())
             .unwrap();
         assert_eq!(region.metrics().events.zeroed_fresh, 2);
-        // SAFETY: both blocks are live and freed once.
+        // A plain request served from fresh chunks is not a zeroed one.
+        let plain = heap
+            .alloc(Layout::from_size_align(20 * CHUNK_SIZE, 8).unwrap())
+            .unwrap();
+        assert_eq!(
+            region.metrics().events.zeroed_fresh,
+            2,
+            "a plain block was counted as a zeroed request"
+        );
+        // SAFETY: the three blocks are live and freed once.
         unsafe {
             heap.dealloc(fresh, Layout::from_size_align(4096, 8).unwrap());
             heap.dealloc(huge, Layout::from_size_align(20 * CHUNK_SIZE, 8).unwrap());
+            heap.dealloc(plain, Layout::from_size_align(20 * CHUNK_SIZE, 8).unwrap());
         }
         // The huge block comes back from the heap's cache, which is not fresh.
         let again = heap.alloc_zeroed(Layout::from_size_align(20 * CHUNK_SIZE, 8).unwrap());

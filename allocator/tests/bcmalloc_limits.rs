@@ -21,9 +21,9 @@
     reason = "commonware-allocator does not depend on commonware-utils, whose locks the lint prefers"
 )]
 
-use commonware_allocator::bcmalloc::{Capacity, Config, Mapping};
-use core::alloc::Layout;
-use std::sync::Mutex;
+use commonware_allocator::bcmalloc::{Bcmalloc, Capacity, Config, Heap, Mapping};
+use core::{alloc::Layout, ptr::NonNull, time::Duration};
+use std::{collections::BTreeMap, sync::Mutex, thread};
 
 const MIB: usize = 1 << 20;
 
@@ -170,6 +170,258 @@ fn a_limit_on_data_leaves_room_for_one_heap_when_a_step_of_them_does_not_fit() {
         // SAFETY: the block is live with this layout and freed once.
         unsafe { heap.dealloc(block, layout) };
     }
+}
+
+#[test]
+fn a_free_whose_heap_the_system_refuses_to_commit_leaves_errno_as_it_was() {
+    let _turn = LIMITED.lock().unwrap();
+    let allocator = Bcmalloc::with_config(
+        Config::new()
+            .capacity(Capacity::Fixed(1 << 30))
+            .max_heaps(4),
+    );
+    let block = allocator.malloc(100);
+    assert!(!block.is_null());
+    let address = block.expose_provenance();
+    // A thread with no heap of its own tries to commit one for the free, which the limit
+    // refuses, and then frees through the region.
+    let errno = thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let before = limit_data(data_now());
+                // SAFETY: the location is the calling thread's errno, and the address is that of
+                // a live block of this allocator, which is freed once.
+                let errno = unsafe {
+                    *libc::__errno_location() = libc::EDOM;
+                    allocator.free_unsized(NonNull::new_unchecked(
+                        core::ptr::with_exposed_provenance_mut(address),
+                    ));
+                    *libc::__errno_location()
+                };
+                limit_data(before);
+                errno
+            })
+            .join()
+            .unwrap()
+    });
+    assert_eq!(errno, libc::EDOM);
+}
+
+/// Sets the calling thread's errno to EDOM, runs `free`, and returns the errno it leaves.
+fn errno_after(free: impl FnOnce()) -> libc::c_int {
+    // SAFETY: the location is the calling thread's errno.
+    unsafe { *libc::__errno_location() = libc::EDOM };
+    free();
+    // SAFETY: as above.
+    unsafe { *libc::__errno_location() }
+}
+
+/// A region with one part, so that the slabs of one chunk of every heap come from the same end of
+/// committed memory.
+fn one_part() -> Mapping {
+    let config = Config::new()
+        .capacity(Capacity::Fixed(1 << 30))
+        .max_heaps(4)
+        .huge_pages(false)
+        .numa(false);
+    Mapping::new(&config).unwrap()
+}
+
+/// Allocates from `heap` until the region has no chunk left that is usable without a commit,
+/// which the caller's limit on data refuses. The blocks are never freed.
+fn use_up(heap: &Heap<'_>) {
+    let layout = Layout::from_size_align(8192, 8).unwrap();
+    let mut blocks = 0;
+    while heap.alloc(layout).is_some() {
+        blocks += 1;
+        // Half of the region's capacity.
+        assert!(blocks < 1 << 16, "the limit did not bind");
+    }
+}
+
+#[test]
+fn a_free_that_sends_a_block_home_without_memory_for_a_message_leaves_errno_as_it_was() {
+    let _turn = LIMITED.lock().unwrap();
+    let mapping = one_part();
+    let region = mapping.region();
+    let owner = region.heap().unwrap();
+    let sender = region.heap().unwrap();
+    let layout = Layout::from_size_align(1024, 8).unwrap();
+    let block = owner.alloc(layout).unwrap();
+
+    // The sender needs a message to send the block home, and a slab for it, which the limit
+    // refuses.
+    let before = limit_data(data_now());
+    use_up(&owner);
+    // SAFETY: the block is live with this layout and freed once.
+    let errno = errno_after(|| unsafe { sender.dealloc(block, layout) });
+    limit_data(before);
+    assert_eq!(errno, libc::EDOM);
+}
+
+#[test]
+fn a_free_that_overflows_a_bin_without_memory_for_a_message_leaves_errno_as_it_was() {
+    let _turn = LIMITED.lock().unwrap();
+    let mapping = one_part();
+    let region = mapping.region();
+    let owner = region.heap().unwrap();
+    let sender = region.heap().unwrap();
+    // Blocks of this size go into the bin of whichever heap frees them.
+    let layout = Layout::from_size_align(256, 8).unwrap();
+    let blocks: Vec<_> = (0..1024).map(|_| owner.alloc(layout).unwrap()).collect();
+
+    // The sender's bin overflows, and sending its oldest half home needs a message, whose slab
+    // the limit refuses.
+    let before = limit_data(data_now());
+    use_up(&owner);
+    let errno = errno_after(|| {
+        for block in blocks {
+            // SAFETY: the block is live with this layout and freed once.
+            unsafe { sender.dealloc(block, layout) };
+        }
+    });
+    limit_data(before);
+    assert_eq!(errno, libc::EDOM);
+}
+
+#[test]
+fn a_free_that_sends_a_big_block_to_a_heap_nobody_holds_leaves_errno_as_it_was() {
+    let _turn = LIMITED.lock().unwrap();
+    let mapping = one_part();
+    let region = mapping.region();
+    let owner = region.heap().unwrap();
+    let sender = region.heap().unwrap();
+
+    // Blocks of this size are too big to wait in an outbox, and a slab of them is eight chunks
+    // aligned to its size. The owner also holds blocks of a slab it has not filled, so a full
+    // slab is not its only active one and goes back to the region once it empties.
+    let layout = Layout::from_size_align(64 << 10, 8).unwrap();
+    let mut slabs: BTreeMap<usize, Vec<NonNull<u8>>> = BTreeMap::new();
+    for _ in 0..20 {
+        let block = owner.alloc(layout).unwrap();
+        slabs
+            .entry(block.as_ptr().addr() >> 19)
+            .or_default()
+            .push(block);
+    }
+    let mut slab = slabs
+        .into_values()
+        .find(|blocks| blocks.len() == 8)
+        .expect("a slab whose every block the test holds");
+
+    // A huge block with a locked page, whose chunks the system refuses to discard.
+    let huge = Layout::from_size_align(16 * MIB, 16).unwrap();
+    let locked = owner.alloc(huge).unwrap();
+    // SAFETY: the page lies in a live block.
+    if unsafe { libc::mlock(locked.as_ptr().cast(), 1) } != 0 {
+        // A limit on locked memory of zero leaves nothing to lock.
+        return;
+    }
+
+    // The owner frees every block of the slab but one, and the huge block, and lets go of its
+    // heap. The huge block's chunks age.
+    let last = slab.pop().unwrap();
+    for block in slab {
+        // SAFETY: the block is live with this layout and freed once.
+        unsafe { owner.dealloc(block, layout) };
+    }
+    // SAFETY: as above.
+    unsafe { owner.dealloc(locked, huge) };
+    drop(owner);
+    thread::sleep(Duration::from_millis(50));
+
+    // The last block goes home on its own, and sending it to a heap that nobody holds reads the
+    // heap's mail at once. The slab empties and goes back, which runs the purge.
+    // SAFETY: as above.
+    let errno = errno_after(|| unsafe { sender.dealloc(last, layout) });
+    assert_eq!(errno, libc::EDOM);
+}
+
+#[test]
+fn a_free_that_posts_a_full_message_to_a_heap_nobody_holds_leaves_errno_as_it_was() {
+    let _turn = LIMITED.lock().unwrap();
+    let mapping = one_part();
+    let region = mapping.region();
+    let owner = region.heap().unwrap();
+    let sender = region.heap().unwrap();
+
+    // Blocks of this size go home, and a slab of them is one chunk, so the blocks of one chunk
+    // fill one of the owner's slabs. The owner also holds blocks of a slab it has not filled, so
+    // the full slab is not its only active one and goes back to the region once it empties.
+    let layout = Layout::from_size_align(1024, 8).unwrap();
+    let mut chunks: BTreeMap<usize, Vec<NonNull<u8>>> = BTreeMap::new();
+    for _ in 0..300 {
+        let block = owner.alloc(layout).unwrap();
+        chunks
+            .entry(block.as_ptr().addr() >> 16)
+            .or_default()
+            .push(block);
+    }
+    let mut slab = chunks
+        .into_values()
+        .find(|blocks| blocks.len() == 64)
+        .expect("a slab whose every block the test holds");
+
+    // A huge block with a locked page, whose chunks the system refuses to discard.
+    let huge = Layout::from_size_align(16 * MIB, 16).unwrap();
+    let locked = owner.alloc(huge).unwrap();
+    // SAFETY: the page lies in a live block.
+    if unsafe { libc::mlock(locked.as_ptr().cast(), 1) } != 0 {
+        // A limit on locked memory of zero leaves nothing to lock.
+        return;
+    }
+
+    // The owner frees two blocks of the slab itself, and the sender opens a message for the
+    // owner with a third. A message holds 62 blocks, so the rest of the slab fills it.
+    for block in slab.drain(..2) {
+        // SAFETY: the block is live with this layout and freed once.
+        unsafe { owner.dealloc(block, layout) };
+    }
+    let first = slab.pop().unwrap();
+    // SAFETY: as above.
+    unsafe { sender.dealloc(first, layout) };
+
+    // The owner frees the huge block and lets go of its heap, and the huge block's chunks age.
+    // SAFETY: as above.
+    unsafe { owner.dealloc(locked, huge) };
+    drop(owner);
+    thread::sleep(Duration::from_millis(50));
+
+    // The last block fills the message, and posting it to a heap that nobody holds reads the
+    // heap's mail at once. The slab empties and goes back, which runs the purge.
+    let errno = errno_after(|| {
+        for block in slab {
+            // SAFETY: the block is live with this layout and freed once.
+            unsafe { sender.dealloc(block, layout) };
+        }
+    });
+    assert_eq!(errno, libc::EDOM);
+}
+
+#[test]
+fn a_free_of_a_huge_block_whose_purge_the_system_refuses_leaves_errno_as_it_was() {
+    let _turn = LIMITED.lock().unwrap();
+    let mapping = one_part();
+    let heap = mapping.region().heap().unwrap();
+    // Too big for the heap to keep, so each free goes back to the region.
+    let layout = Layout::from_size_align(16 * MIB, 16).unwrap();
+    let first = heap.alloc(layout).unwrap();
+    let second = heap.alloc(layout).unwrap();
+
+    // The system refuses to discard a range with a locked page in it.
+    // SAFETY: the page lies in a live block.
+    if unsafe { libc::mlock(first.as_ptr().cast(), 1) } != 0 {
+        // A limit on locked memory of zero leaves nothing to lock.
+        return;
+    }
+    // SAFETY: the block is live with this layout and freed once.
+    unsafe { heap.dealloc(first, layout) };
+
+    // Once the first block's chunks have aged, the next free purges them.
+    thread::sleep(Duration::from_millis(50));
+    // SAFETY: as above.
+    let errno = errno_after(|| unsafe { heap.dealloc(second, layout) });
+    assert_eq!(errno, libc::EDOM);
 }
 
 #[test]

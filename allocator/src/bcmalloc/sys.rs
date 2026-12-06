@@ -125,7 +125,6 @@ fn errno() -> libc::c_int {
 }
 
 /// Sets the calling thread's `errno` to `value`.
-#[cfg(not(miri))]
 fn set_errno(value: libc::c_int) {
     // SAFETY: the location is the calling thread's errno, valid for as long as the thread lives.
     #[cfg(target_os = "linux")]
@@ -137,6 +136,33 @@ fn set_errno(value: libc::c_int) {
     unsafe {
         *libc::__error() = value;
     }
+}
+
+/// Puts the calling thread's `errno` back as it was when made, once dropped.
+///
+/// A free through a heap or through the global allocator must leave the caller's errno as it was,
+/// so every path of such a free that can reach the operating system holds one, made directly or by
+/// [`keeping_errno`]. The wrappers of system calls in this module do not save errno themselves.
+pub(crate) struct KeepErrno(libc::c_int);
+
+impl KeepErrno {
+    pub(crate) fn new() -> Self {
+        Self(errno())
+    }
+}
+
+impl Drop for KeepErrno {
+    fn drop(&mut self) {
+        set_errno(self.0);
+    }
+}
+
+/// Runs `op` while holding a [`KeepErrno`]. It is out of line, so a caller that runs `op` on only
+/// some of its paths keeps no register for errno on the others.
+#[inline(never)]
+pub(crate) fn keeping_errno<T>(op: impl FnOnce() -> T) -> T {
+    let _errno = KeepErrno::new();
+    op()
 }
 
 /// Returns a reservation to the OS.
@@ -349,21 +375,17 @@ pub(crate) unsafe fn discard(ptr: NonNull<u8>, len: usize) -> Discard {
         // plain free advice waits for memory pressure. It must be undone by [`reuse`].
         #[cfg(target_os = "macos")]
         const ADVICE: libc::c_int = libc::MADV_FREE_REUSABLE;
-        // A discard can run inside `free`, which must leave the caller's errno as it was.
-        let saved = errno();
         // SAFETY: forwarded from the caller.
         if unsafe { libc::madvise(ptr.as_ptr().cast(), len, ADVICE) } == 0 {
             return Discard::Done;
         }
         // The kernel answers EINVAL for pages that are locked in memory, and nothing else can
         // make whole pages of a live reservation invalid.
-        let refused = if errno() == libc::EINVAL {
+        if errno() == libc::EINVAL {
             Discard::Locked
         } else {
             Discard::Busy
-        };
-        set_errno(saved);
-        refused
+        }
     }
     // Miri has no pages to give back, and does not take discarded memory for zeros.
     #[cfg(miri)]
@@ -468,12 +490,19 @@ pub(crate) fn monotonic_ns() -> u64 {
 }
 
 /// How many bits the addresses that the system hands to this process have, judged from the
-/// address of a variable on the calling thread's stack. Linux places stacks and mappings at the
-/// top of the address space, which has 47 bits on x86-64 and from 39 to 48 on aarch64.
+/// higher of two addresses: a variable on the calling thread's stack, and the random bytes that
+/// the kernel put on the first stack of the process. Linux places that stack at the top of the
+/// address space, which has 47 bits on x86-64 and from 39 to 48 on aarch64. A thread can run on
+/// a stack that the program placed lower.
 #[cfg(target_os = "linux")]
 pub(crate) fn address_bits() -> u32 {
     let probe = 0_u8;
-    usize::BITS - (&raw const probe).addr().leading_zeros()
+    let high = (&raw const probe).addr();
+    // SAFETY: getauxval has no preconditions and answers zero for an entry that is not there.
+    // Only the address of the bytes is used.
+    #[cfg(not(miri))]
+    let high = high.max(unsafe { libc::getauxval(libc::AT_RANDOM) } as usize);
+    usize::BITS - high.leading_zeros()
 }
 
 /// How much more address space a limit on it leaves this process, or None if there is no limit.
@@ -899,6 +928,17 @@ mod tests {
     }
 
     #[test]
+    fn errno_is_put_back_when_the_guard_is_dropped() {
+        set_errno(libc::EDOM);
+        {
+            let _errno = KeepErrno::new();
+            set_errno(libc::EINVAL);
+            assert_eq!(errno(), libc::EINVAL);
+        }
+        assert_eq!(errno(), libc::EDOM);
+    }
+
+    #[test]
     fn node_lists_are_parsed_conservatively() {
         assert_eq!(parse_node_list(b"0\n"), 1);
         assert_eq!(parse_node_list(b"0-3\n"), 4);
@@ -946,6 +986,54 @@ mod tests {
     #[cfg(all(target_os = "linux", not(miri)))]
     fn addresses_are_as_wide_as_the_systems_user_space() {
         assert!((39..=57).contains(&address_bits()), "{}", address_bits());
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", not(miri)))]
+    fn a_thread_on_a_low_stack_sees_as_many_address_bits_as_any_other() {
+        extern "C" fn bits(_: *mut libc::c_void) -> *mut libc::c_void {
+            core::ptr::without_provenance_mut(address_bits() as usize)
+        }
+        const LOW: usize = 0x4000_0000;
+        // SAFETY: a fixed mapping that may not replace another one touches no memory in use.
+        let stack = unsafe {
+            libc::mmap(
+                core::ptr::without_provenance_mut(LOW),
+                LEN,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED_NOREPLACE,
+                -1,
+                0,
+            )
+        };
+        // The system may have something there already, or not know the flag and map elsewhere.
+        if stack.addr() != LOW {
+            if stack != libc::MAP_FAILED {
+                // SAFETY: the mapping was made above and nothing uses it.
+                unsafe { libc::munmap(stack, LEN) };
+            }
+            return;
+        }
+        let mut attr = core::mem::MaybeUninit::<libc::pthread_attr_t>::uninit();
+        let mut result = core::ptr::null_mut();
+        // SAFETY: the attributes are initialized before use, the stack is a live writable
+        // mapping of `LEN` bytes that outlives the thread, and the thread is joined.
+        unsafe {
+            assert_eq!(libc::pthread_attr_init(attr.as_mut_ptr()), 0);
+            assert_eq!(
+                libc::pthread_attr_setstack(attr.as_mut_ptr(), stack, LEN),
+                0
+            );
+            let mut thread = core::mem::zeroed();
+            assert_eq!(
+                libc::pthread_create(&raw mut thread, attr.as_ptr(), bits, core::ptr::null_mut()),
+                0
+            );
+            assert_eq!(libc::pthread_join(thread, &raw mut result), 0);
+            libc::pthread_attr_destroy(attr.as_mut_ptr());
+            libc::munmap(stack, LEN);
+        }
+        assert_eq!(result.addr() as u32, address_bits());
     }
 
     const LEN: usize = 1 << 20;
@@ -1052,26 +1140,6 @@ mod tests {
                     refused == Discard::Locked || cfg!(target_os = "macos"),
                     "{refused:?}"
                 );
-            }
-            release(ptr, LEN);
-        }
-    }
-
-    #[test]
-    #[cfg(not(miri))]
-    fn a_refused_discard_leaves_errno_as_it_was() {
-        let ptr = reservation();
-        // SAFETY: the range is a live reservation with no other users.
-        unsafe {
-            // Pinning memory needs a high enough RLIMIT_MEMLOCK, which CI cannot promise.
-            if lock(ptr, LEN) {
-                set_errno(libc::EDOM);
-                let refused = discard(ptr, LEN);
-                assert!(
-                    refused == Discard::Locked || cfg!(target_os = "macos"),
-                    "{refused:?}"
-                );
-                assert_eq!(errno(), libc::EDOM);
             }
             release(ptr, LEN);
         }

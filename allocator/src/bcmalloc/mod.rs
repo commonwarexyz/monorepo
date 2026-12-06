@@ -187,8 +187,13 @@
 //!   its parent does. What stays behind are the heaps of the parent's other threads, which the
 //!   child has no thread for: they and the blocks in their caches stay taken, a fixed amount
 //!   that the child cannot use. If threads of the parent held every spare heap at the fork, a
-//!   thread of the child that has no heap of its own waits for one without end. A fork does not
-//!   copy memory locks, so the pages of a [`Commit::Lock`] region are not pinned in the child.
+//!   thread of the child that has no heap of its own waits for one without end. The turn to
+//!   make memory usable, the lock on the list of regions and the mark of a thread that is
+//!   creating a region name their holder by its process id. A child whose process id is that of
+//!   a holder it inherited waits for it without end. That can be the first process of a new
+//!   process id namespace, whose id is 1, when the id of its parent is 1 too, or a later
+//!   descendant that gets the id of an ancestor again. A fork does not copy memory locks, so the
+//!   pages of a [`Commit::Lock`] region are not pinned in the child.
 //!   A [`Region`] that a program maps itself is not watched: a
 //!   child forked while one of its threads was in a purge pass gives no memory back from then
 //!   on, and a request for chunks that fails there may wait without end. A child that calls
