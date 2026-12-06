@@ -54,8 +54,10 @@ pub mod ed25519;
 )))] // ALPHA
 pub mod falcon;
 #[cfg(all(
-    feature = "std",
-    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(
+        feature = "std",
+        not(any(target_arch = "x86_64", target_arch = "aarch64"))
+    ),
     not(any(
         commonware_stability_BETA,
         commonware_stability_GAMMA,
