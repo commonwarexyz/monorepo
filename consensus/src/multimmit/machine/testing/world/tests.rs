@@ -215,10 +215,13 @@ mod successor_matrix {
         runner.settle(completed, Until::Quiesce)
     }
 
+    /// Answers recovery's request for the current view's exit with a V-QC from view one's honest
+    /// votes. A V-QC exit leaves the view's own messages to the retention floor, which a
+    /// nullification exit would retire.
     fn acknowledge_recovery_exit(
+        fixture: &Fixture,
         runner: &mut Driver<Sha256, Bls<MinPk>>,
         recovery: &Step<Bls<MinPk>, Digest>,
-        epoch: Epoch,
     ) {
         let resolution = recovery
             .capabilities()
@@ -228,12 +231,26 @@ mod successor_matrix {
                 _ => None,
             })
             .expect("recovery must request the exact current-view exit");
-        let view = resolution.view();
+        assert_eq!(resolution.view(), View::new(1));
+        let Artifact::LeaderBlock(leader) = &fixture.artifacts[VIEW_ONE_LEADER] else {
+            unreachable!("the fixture's view-one leader block")
+        };
+        let votes = (0..HONEST)
+            .map(
+                |signer| match &fixture.artifacts[VIEW_ONE_HONEST_VOTES + signer] {
+                    Artifact::Vote(vote) => {
+                        crate::multimmit::types::ViewMessage::Vote(vote.clone())
+                    }
+                    _ => unreachable!("the fixture's view-one honest votes"),
+                },
+            )
+            .collect::<Vec<_>>();
+        let certificate = symbolic_vqc(leader.block().clone(), &votes, runner.profile().codec());
         let resolving = runner
             .submit(Input::ResolutionCompleted(ResolutionCompletion::new(
                 resolution.issued(),
                 resolution.view(),
-                ViewProof::Nullification(Box::new(unsigned_nullification(Round::new(epoch, view)))),
+                ViewProof::Vqc(Box::new(certificate)),
             )))
             .unwrap();
         let verification = resolving
@@ -347,7 +364,7 @@ mod successor_matrix {
         assert_ne!(reissued.generation, initial.generation);
 
         if family == SuccessorFamily::ViewRetention {
-            acknowledge_recovery_exit(&mut runner, &recovery, epoch);
+            acknowledge_recovery_exit(fixture, &mut runner, &recovery);
         }
         (runner, reissued)
     }
