@@ -465,19 +465,19 @@
 //! ```text
 //! Notarize (tag 0) or Finalize (tag 2) vote:
 //!
-//! +---------+----------------------+---------------------+-----------------------+
-//! | tag (1) | epoch (varint, 1-10) | view (varint, 1-10) | parent (varint, 1-10) |
-//! +---------+---------+------------+---------+-----------+-----------------------+
-//! | payload (D::SIZE) | signer (varint, 1-5) | signature (S::Signature::SIZE)    |
-//! +-------------------+----------------------+-----------------------------------+
+//! +---------+----------------------+---------------------+-------------------------------------+
+//! | tag (1) | epoch (varint, 1-10) | view (varint, 1-10) | parent (varint, 1-10)               |
+//! +---------+---------+------------+---------+-----------+-------------------------------------+
+//! | payload (D::SIZE) | signer (varint, 1-5) | signature (up to S::Signature::MAX_ENCODE_SIZE) |
+//! +-------------------+----------------------+-------------------------------------------------+
 //!
 //! Nullify (tag 1) vote:
 //!
-//! +---------+----------------------+----------------------+
-//! | tag (1) | epoch (varint, 1-10) | view (varint, 1-10)  |
-//! +---------+------------+---------+----------------------+
-//! | signer (varint, 1-5) | signature (S::Signature::SIZE) |
-//! +----------------------+--------------------------------+
+//! +---------+----------------------+---------------------------------------+
+//! | tag (1) | epoch (varint, 1-10) | view (varint, 1-10)                   |
+//! +---------+------------+---------+---------------------------------------+
+//! | signer (varint, 1-5) | signature (up to S::Signature::MAX_ENCODE_SIZE) |
+//! +----------------------+-------------------------------------------------+
 //!
 //! Notarization (tag 0) or Finalization (tag 2) certificate:
 //!
@@ -993,7 +993,7 @@ mod tests {
         buffer::paged::CacheRef, deterministic, telemetry::metrics::count_running_tasks,
     };
     use commonware_utils::{
-        Faults, N3f1, NZDuration, NZU16, NZU32, NZUsize, TestRng, Widen,
+        Faults, N5f1, NZDuration, NZU16, NZU32, NZUsize, TestRng, Widen,
         channel::{fallible::OneshotExt as _, oneshot},
         non_empty,
         ordered::Set,
@@ -1357,7 +1357,7 @@ mod tests {
     {
         // Create context
         let n = 5;
-        let quorum = quorum(n) as usize;
+        let quorum = S::Faults::quorum(n) as usize;
         let required_containers = View::new(100);
         let view_retention = ViewDelta::new(10);
         let skip_timeout = Duration::from_secs(12);
@@ -1643,7 +1643,7 @@ mod tests {
         // First let a quorum finalize beyond genesis so the joiner has a real
         // floor certificate and existing tip to catch.
         let n = 5;
-        let active_count = quorum(n) as usize;
+        let active_count = S::Faults::quorum(n) as usize;
         let initial_tip_target = View::new(15);
         let view_retention = ViewDelta::new(10);
         let skip_timeout = Duration::from_secs(5);
@@ -3302,7 +3302,7 @@ mod tests {
     {
         // Create context
         let n = 5;
-        let quorum = quorum(n) as usize;
+        let quorum = S::Faults::quorum(n) as usize;
         let required_containers = View::new(100);
         let view_retention = ViewDelta::new(10);
         let skip_timeout = Duration::from_secs(11);
@@ -5154,7 +5154,7 @@ mod tests {
             );
             context.sleep(Duration::from_millis(1)).await;
 
-            let quorum = quorum(n) as usize;
+            let quorum = S::Faults::quorum(n) as usize;
             let notarization = |view: View, parent: View, payload: &[u8]| {
                 let proposal =
                     Proposal::new(Round::new(epoch, view), parent, Sha256::hash(&[payload]));
@@ -8745,7 +8745,7 @@ mod tests {
         let twin_handoffs = Arc::new(AtomicUsize::new(0));
         let early_vote_series = Arc::new(Mutex::new(0u64));
         let n = campaign.n;
-        let faults = N3f1::max_faults(n) as usize;
+        let faults = S::Faults::max_faults(n) as usize;
         let cases = twins::cases(
             rng,
             twins::Framework {
@@ -9540,5 +9540,189 @@ mod tests {
         assert!(rotating.admits(View::new(6), View::new(8)));
         assert!(rotating.admits(View::new(25), View::new(28)));
         assert!(!rotating.admits(View::new(25), View::new(29)));
+    }
+
+    mod ed25519_n5f1 {
+        use crate::simplex::{scheme::Namespace, types::Subject};
+        use commonware_cryptography::impl_certificate_ed25519;
+        use commonware_utils::N5f1;
+
+        impl_certificate_ed25519!(Subject<'a, D>, Namespace, N5f1);
+    }
+
+    /// Runs a simplex network under an `N5f1` scheme with `online` of `n` validators active.
+    ///
+    /// When `online >= N5f1::quorum(n)`, waits for finalizations and verifies every certificate
+    /// has at least `n - f` signers. Otherwise verifies no certificate forms.
+    fn run_n5f1_network(n: u32, online: usize) {
+        let quorum = N5f1::quorum(n) as usize;
+        let can_progress = online >= quorum;
+        let required_containers = View::new(20);
+        let view_retention = ViewDelta::new(10);
+        let namespace = b"consensus_n5f1".to_vec();
+        let executor = deterministic::Runner::timed(Duration::from_secs(120));
+        executor.start(|mut context| async move {
+            let Fixture {
+                participants,
+                schemes,
+                ..
+            } = ed25519_n5f1::fixture(&mut context, &namespace, n);
+            let mut oracle = start_test_network_with_peers::<ed25519_n5f1::Scheme, _>(
+                context.child("network"),
+                participants.clone(),
+                true,
+            )
+            .await;
+            let mut registrations = register_validators(&mut oracle, &participants).await;
+
+            // Link only the online validators.
+            let link = Link {
+                latency: Duration::from_millis(10),
+                jitter: Duration::from_millis(1),
+                success_rate: probability!(1.0),
+            };
+            for (i, v1) in participants.iter().take(online).enumerate() {
+                for (j, v2) in participants.iter().take(online).enumerate() {
+                    if i != j {
+                        oracle
+                            .add_link(v1.clone(), v2.clone(), link.clone())
+                            .await
+                            .unwrap();
+                    }
+                }
+            }
+
+            // Start engines for the online validators.
+            let relay = Arc::new(mocks::relay::Relay::<Sha256Digest, _>::new());
+            let elector = RoundRobin::<Sha256>::default();
+            let mut reporters = Vec::new();
+            let mut engine_handlers = Vec::new();
+            for (idx, validator) in participants.iter().take(online).enumerate() {
+                let context = context
+                    .child("validator")
+                    .with_attribute("public_key", validator);
+                let reporter_config = mocks::reporter::Config {
+                    participants: participants.clone().try_into().unwrap(),
+                    scheme: schemes[idx].clone(),
+                    elector: elector.clone(),
+                };
+                let reporter =
+                    mocks::reporter::Reporter::new(context.child("reporter"), reporter_config);
+                reporters.push(reporter.clone());
+                let application_cfg = mocks::application::Config::<Sha256, _> {
+                    relay: relay.clone(),
+                    me: validator.clone(),
+                    propose_latency: (10.0, 5.0),
+                    verify_latency: (10.0, 5.0),
+                    certify_latency: (10.0, 5.0),
+                    should_certify: mocks::application::Certifier::Always,
+                };
+                let (actor, application) = mocks::application::Application::new(
+                    context.child("application"),
+                    application_cfg,
+                );
+                actor.start();
+                let blocker = oracle.control(validator.clone());
+                let cfg = config::Config {
+                    scheme: schemes[idx].clone(),
+                    elector: elector.clone(),
+                    blocker,
+                    automaton: application.clone(),
+                    relay: application,
+                    reporter,
+                    strategy: Sequential,
+                    partition: validator.to_string(),
+                    mailbox_size: NZUsize!(1024),
+                    epoch: Epoch::new(333),
+                    floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
+                        Epoch::new(333),
+                    )),
+                    leader_timeout: Duration::from_secs(2),
+                    certification_timeout: Duration::from_secs(3),
+                    timeout_retry: Duration::from_secs(10),
+                    fetch_timeout: NZDuration!(Duration::from_secs(1)),
+                    fetch_retry_delay: Duration::from_millis(100),
+                    view_retention,
+                    skip: SkipPolicy::Enabled {
+                        timeout: Duration::from_secs(12),
+                        budget: SkipBudget::Participants,
+                    },
+                    replay_buffer: NZUsize!(1024 * 1024),
+                    write_buffer: NZUsize!(1024 * 1024),
+                    page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
+                    forward: ForwardPolicy::Disabled,
+                    track_historical_votes: false,
+                };
+                let engine = Engine::new(context.child("engine"), cfg);
+                let (pending, recovered, resolver) = registrations
+                    .remove(validator)
+                    .expect("validator should be registered");
+                engine_handlers.push(engine.start(pending, recovered, resolver));
+            }
+
+            if can_progress {
+                // Wait for finalizations and check every certificate meets the N5f1 quorum.
+                let mut finalizers = Vec::new();
+                for reporter in reporters.iter_mut() {
+                    let (mut latest, mut monitor) = reporter.subscribe().await;
+                    finalizers.push(context.child("finalizer").spawn(move |_| async move {
+                        while latest < required_containers {
+                            latest = monitor.recv().await.expect("event missing");
+                        }
+                    }));
+                }
+                join_all(finalizers).await;
+
+                for reporter in &reporters {
+                    reporter.assert_no_faults();
+                    reporter.assert_no_invalid();
+
+                    let notarizations = reporter.notarizations.lock();
+                    assert!(!notarizations.is_empty());
+                    for notarization in notarizations.values() {
+                        assert!(notarization.certificate.signers.count() >= quorum);
+                    }
+
+                    let finalizations = reporter.finalizations.lock();
+                    assert!(!finalizations.is_empty());
+                    for (finalization, _) in finalizations.values() {
+                        assert!(finalization.certificate.signers.count() >= quorum);
+                    }
+
+                    assert!(reporter.nullifications.lock().is_empty());
+                }
+            } else {
+                // Run across multiple leader and retry timeouts to verify no certificate forms.
+                context.sleep(Duration::from_secs(30)).await;
+                let mut saw_votes = false;
+                for reporter in &reporters {
+                    reporter.assert_no_faults();
+                    reporter.assert_no_invalid();
+                    assert!(reporter.notarizations.lock().is_empty());
+                    assert!(reporter.nullifications.lock().is_empty());
+                    assert!(reporter.finalizations.lock().is_empty());
+                    if !reporter.notarizes.lock().is_empty()
+                        || !reporter.nullifies.lock().is_empty()
+                    {
+                        saw_votes = true;
+                    }
+                }
+                assert!(saw_votes, "online validators should cast votes");
+            }
+
+            let blocked = oracle.blocked().await.unwrap();
+            assert!(blocked.is_empty());
+        });
+    }
+
+    #[test_traced]
+    fn test_n5f1_quorum_and_liveness() {
+        // n = 6, f = 1, quorum = 5: progress with all 6 online, stall with 2 offline (4 < 5).
+        run_n5f1_network(6, 6);
+        run_n5f1_network(6, 4);
+
+        // n = 7, f = 1, quorum = 6: distinguishes N5f1 (quorum 6) from N3f1 (quorum 5).
+        run_n5f1_network(7, 7);
+        run_n5f1_network(7, 5);
     }
 }

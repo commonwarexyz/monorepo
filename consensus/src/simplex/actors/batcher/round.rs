@@ -18,7 +18,7 @@ use crate::{
 use commonware_cryptography::Digest;
 use commonware_p2p::Blocker;
 use commonware_parallel::Strategy;
-use commonware_utils::{N3f1, ordered::Quorum};
+use commonware_utils::ordered::Quorum;
 use rand_core::CryptoRng;
 use std::sync::Arc;
 use tracing::Span;
@@ -90,7 +90,7 @@ impl<
         reporter: R,
         votes: VoteTracker<S, D>,
     ) -> Self {
-        let quorum = scheme.participants().quorum::<N3f1>();
+        let quorum = scheme.participants().quorum::<S::Faults>();
         Self {
             blocker,
             reporter,
