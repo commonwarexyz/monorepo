@@ -601,12 +601,14 @@ impl Bcmalloc {
             }
             mapping.back(&self.config).map(|()| mapping)
         });
-        tls::set_creating_region(false);
         let region = self.publish(created);
-        // The thread that was creating lets go. A refused configuration stays refused.
+        // The thread that was creating lets go before clearing the mark, so a signal handler
+        // that allocates or forks in between never waits on its own turn or publishes over us.
+        // A refused configuration stays refused.
         let _ = self
             .creating
             .compare_exchange(me, NOBODY, Ordering::Release, Ordering::Relaxed);
+        tls::set_creating_region(false);
         region
     }
 
