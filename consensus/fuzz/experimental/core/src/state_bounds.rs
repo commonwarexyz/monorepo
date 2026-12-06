@@ -248,9 +248,18 @@ pub fn check_uniqueness<D>(votes: &[PeerVote<D>]) -> Result<(), String> {
 /// The most rounds a voter tracks: every view from [`VIEW_RETENTION`] below
 /// `second_finalization` (view 1 at the lowest) up to `admission`.
 pub fn retained_bound(admission: View, second_finalization: View) -> u64 {
+    retained_bound_with(admission, second_finalization, VIEW_RETENTION)
+}
+
+/// [`retained_bound`] for a voter configured with `view_retention`.
+pub fn retained_bound_with(
+    admission: View,
+    second_finalization: View,
+    view_retention: ViewDelta,
+) -> u64 {
     let floor = second_finalization
         .get()
-        .saturating_sub(VIEW_RETENTION.get())
+        .saturating_sub(view_retention.get())
         .max(1);
     admission.get().saturating_sub(floor).saturating_add(1)
 }
@@ -264,9 +273,30 @@ pub fn check_retention(
     lookahead: ViewDelta,
     second_finalization: View,
 ) -> Result<u64, String> {
-    let bound = retained_bound(
+    check_retention_with(
+        tracked,
+        current,
+        term_length,
+        lookahead,
+        second_finalization,
+        VIEW_RETENTION,
+    )
+}
+
+/// [`check_retention`] for a voter configured with `view_retention`: the bound is
+/// [`retained_bound_with`].
+pub fn check_retention_with(
+    tracked: u64,
+    current: View,
+    term_length: TermLength,
+    lookahead: ViewDelta,
+    second_finalization: View,
+    view_retention: ViewDelta,
+) -> Result<u64, String> {
+    let bound = retained_bound_with(
         admission_bound(current, term_length, lookahead),
         second_finalization,
+        view_retention,
     );
     if tracked > bound {
         return Err(format!(
@@ -314,6 +344,35 @@ pub fn check<S: certificate::Scheme, D: Digest>(
     lookahead: ViewDelta,
     fault_model: bool,
 ) -> Measurement<D> {
+    check_with_retention(
+        metrics,
+        node,
+        events,
+        me,
+        term_length,
+        lookahead,
+        fault_model,
+        VIEW_RETENTION,
+    )
+}
+
+/// [`check`] for an engine configured with `view_retention`: `C6-I3` uses
+/// [`check_retention_with`].
+///
+/// # Panics
+///
+/// Panics with the violated invariant's id first.
+#[allow(clippy::too_many_arguments)]
+pub fn check_with_retention<S: certificate::Scheme, D: Digest>(
+    metrics: &str,
+    node: &Node,
+    events: &[RecordedEvent<S, D>],
+    me: Participant,
+    term_length: TermLength,
+    lookahead: ViewDelta,
+    fault_model: bool,
+    view_retention: ViewDelta,
+) -> Measurement<D> {
     let current = View::new(gauge(metrics, CURRENT_VIEW, node));
     let tracked = gauge(metrics, TRACKED_VIEWS, node);
     reach::record(MEASURED);
@@ -331,12 +390,13 @@ pub fn check<S: certificate::Scheme, D: Digest>(
     }
     let retained = fault_model.then(|| {
         reach::record(RETENTION_CHECKED);
-        check_retention(
+        check_retention_with(
             tracked,
             current,
             term_length,
             lookahead,
             second_finalization,
+            view_retention,
         )
         .unwrap_or_else(|violation| panic!("{violation} ({node})"))
     });

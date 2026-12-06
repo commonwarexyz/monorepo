@@ -53,7 +53,9 @@ use commonware_storage::journal::{
     Error as JournalError,
     segmented::variable::{Config as JConfig, Journal},
 };
-use commonware_utils::{FuzzRng, NZDuration, NZU16, NZU32, NZUsize, channel::mpsc, probability};
+use commonware_utils::{
+    FuzzRng, NZDuration, NZU16, NZU32, NZUsize, NonZeroDuration, channel::mpsc, probability,
+};
 #[cfg(any(feature = "mocks", test))]
 pub use simplex::{
     SimplexCertificateMock, SimplexCertificateMockByzantineFirstLeader,
@@ -1115,6 +1117,47 @@ where
     )
 }
 
+/// The engine settings of [`start_validator_engine_with_settings`] that are not
+/// its arguments. [`EngineSettings::default`] holds the values every harness
+/// shares, the values [`start_validator_engine`] builds an engine with.
+#[derive(Clone, Copy, Debug)]
+pub struct EngineSettings {
+    /// The engine's `timeout_retry`.
+    pub timeout_retry: Duration,
+    /// The engine's `fetch_timeout`.
+    pub fetch_timeout: NonZeroDuration,
+    /// The engine's `fetch_retry_delay`.
+    pub fetch_retry_delay: Duration,
+    /// The engine's `view_retention`.
+    pub view_retention: ViewDelta,
+    /// The engine's `skip` policy.
+    pub skip: SkipPolicy,
+    /// The engine's `replay_buffer`.
+    pub replay_buffer: NonZeroUsize,
+    /// The engine's `write_buffer`.
+    pub write_buffer: NonZeroUsize,
+    /// The engine's `track_historical_votes`.
+    pub track_historical_votes: bool,
+}
+
+impl Default for EngineSettings {
+    fn default() -> Self {
+        Self {
+            timeout_retry: Duration::from_secs(10),
+            fetch_timeout: NZDuration!(Duration::from_secs(1)),
+            fetch_retry_delay: Duration::from_millis(100),
+            view_retention: Delta::new(10),
+            skip: SkipPolicy::Enabled {
+                timeout: Duration::from_secs(11),
+                budget: SkipBudget::Participants,
+            },
+            replay_buffer: NZUsize!(1024 * 1024),
+            write_buffer: NZUsize!(1024 * 1024),
+            track_historical_votes: false,
+        }
+    }
+}
+
 /// Starts a production engine over `automaton`, `relay`, `reporter` and `blocker`
 /// with the settings every harness shares. `track_historical_votes` is the engine's
 /// setting of that name: with it, a round keeps every recorded vote until it is
@@ -1172,6 +1215,84 @@ where
     ResolverSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
     ResolverReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
 {
+    start_validator_engine_with_settings::<P, EC, _, _, _, _, _, _, _, _, _, _>(
+        context,
+        blocker,
+        scheme,
+        elector,
+        automaton,
+        relay,
+        reporter,
+        partition,
+        leader_timeout,
+        certification_timeout,
+        mailbox_size,
+        forwarding,
+        pending,
+        recovered,
+        resolver,
+        EngineSettings {
+            track_historical_votes,
+            ..EngineSettings::default()
+        },
+    )
+}
+
+/// [`start_validator_engine`] with every engine setting that it does not take as
+/// an argument from `settings`.
+#[allow(clippy::too_many_arguments)]
+pub fn start_validator_engine_with_settings<
+    P,
+    EC,
+    Automaton,
+    Relay,
+    R,
+    B,
+    PendingSender,
+    PendingReceiver,
+    RecoveredSender,
+    RecoveredReceiver,
+    ResolverSender,
+    ResolverReceiver,
+>(
+    context: &deterministic::Context,
+    blocker: B,
+    scheme: P::Scheme,
+    elector: EC,
+    automaton: Automaton,
+    relay: Relay,
+    reporter: R,
+    partition: String,
+    leader_timeout: Duration,
+    certification_timeout: Duration,
+    mailbox_size: NonZeroUsize,
+    forwarding: ForwardPolicy,
+    pending: (PendingSender, PendingReceiver),
+    recovered: (RecoveredSender, RecoveredReceiver),
+    resolver: (ResolverSender, ResolverReceiver),
+    settings: EngineSettings,
+) -> Handle<()>
+where
+    P: simplex::Simplex,
+    EC: ElectorConfig<P::Scheme>,
+    Automaton: CertifiableAutomaton<
+            Context = SimplexContext<Sha256Digest, PublicKeyOf<P>>,
+            Digest = Sha256Digest,
+        >,
+    Relay: ConsensusRelay<
+            Digest = Sha256Digest,
+            PublicKey = PublicKeyOf<P>,
+            Plan = Plan<PublicKeyOf<P>>,
+        >,
+    R: Reporter<Activity = Activity<P::Scheme, Sha256Digest>>,
+    B: commonware_p2p::Blocker<PublicKey = PublicKeyOf<P>>,
+    PendingSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
+    PendingReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+    RecoveredSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
+    RecoveredReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+    ResolverSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
+    ResolverReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+{
     let (vote_sender, vote_receiver) = pending;
     let (certificate_sender, certificate_receiver) = recovered;
     let (resolver_sender, resolver_receiver) = resolver;
@@ -1189,20 +1310,17 @@ where
         floor: Floor::Genesis(application::genesis::<Sha256>(Epoch::new(EPOCH))),
         leader_timeout,
         certification_timeout,
-        timeout_retry: Duration::from_secs(10),
-        fetch_timeout: NZDuration!(Duration::from_secs(1)),
-        fetch_retry_delay: Duration::from_millis(100),
-        view_retention: Delta::new(10),
-        skip: SkipPolicy::Enabled {
-            timeout: Duration::from_secs(11),
-            budget: SkipBudget::Participants,
-        },
-        replay_buffer: NZUsize!(1024 * 1024),
-        write_buffer: NZUsize!(1024 * 1024),
+        timeout_retry: settings.timeout_retry,
+        fetch_timeout: settings.fetch_timeout,
+        fetch_retry_delay: settings.fetch_retry_delay,
+        view_retention: settings.view_retention,
+        skip: settings.skip,
+        replay_buffer: settings.replay_buffer,
+        write_buffer: settings.write_buffer,
         page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
         strategy: Sequential,
         forward: forwarding,
-        track_historical_votes,
+        track_historical_votes: settings.track_historical_votes,
     };
     let engine = Engine::new(
         YieldingSyncContext::new(context.child("engine"), yielding_sync::turns()),
@@ -1741,6 +1859,74 @@ where
     ResolverSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
     ResolverReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
 {
+    spawn_filtered_validator_with_settings_in::<P, EC, R, _, _, _, _, _, _>(
+        partition,
+        context,
+        oracle,
+        participants,
+        scheme,
+        validator,
+        elector,
+        relay,
+        leader_timeout,
+        certification_timeout,
+        mailbox_size,
+        forwarding,
+        pending,
+        recovered,
+        resolver,
+        certify,
+        handoff,
+        wiring,
+        EngineSettings::default(),
+    )
+}
+
+/// [`spawn_filtered_validator_with_reporter_in`] with the engine settings of
+/// [`start_validator_engine_with_settings`] taken from `settings`.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_filtered_validator_with_settings_in<
+    P,
+    EC,
+    R,
+    PendingSender,
+    PendingReceiver,
+    RecoveredSender,
+    RecoveredReceiver,
+    ResolverSender,
+    ResolverReceiver,
+>(
+    partition: String,
+    context: deterministic::Context,
+    oracle: &Oracle<PublicKeyOf<P>, deterministic::Context>,
+    participants: &[PublicKeyOf<P>],
+    scheme: P::Scheme,
+    validator: PublicKeyOf<P>,
+    elector: EC,
+    relay: Arc<block_relay::Relay<PublicKeyOf<P>>>,
+    leader_timeout: Duration,
+    certification_timeout: Duration,
+    mailbox_size: NonZeroUsize,
+    forwarding: ForwardPolicy,
+    pending: (PendingSender, PendingReceiver),
+    recovered: (RecoveredSender, RecoveredReceiver),
+    resolver: (ResolverSender, ResolverReceiver),
+    certify: CertifyChoice,
+    handoff: Handoff<()>,
+    wiring: ReporterWiring,
+    settings: EngineSettings,
+) -> R
+where
+    P: simplex::Simplex,
+    EC: ElectorConfig<P::Scheme>,
+    R: HarnessReporter<P, EC, block_relay::Mailbox<PublicKeyOf<P>>>,
+    PendingSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
+    PendingReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+    RecoveredSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
+    RecoveredReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+    ResolverSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
+    ResolverReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+{
     let reporter_cfg = reporter::Config {
         participants: participants.try_into().expect("public keys are unique"),
         scheme: scheme.clone(),
@@ -1766,7 +1952,7 @@ where
     let _app_handle = actor.start();
     let automaton = reporter.automaton(&context, application.clone());
 
-    let _engine_handle = start_validator_engine::<P, EC, _, _, _, _, _, _, _, _, _, _>(
+    let _engine_handle = start_validator_engine_with_settings::<P, EC, _, _, _, _, _, _, _, _, _, _>(
         &context,
         oracle.control(validator),
         scheme,
@@ -1782,7 +1968,7 @@ where
         pending,
         recovered,
         resolver,
-        false,
+        settings,
     );
 
     reporter
