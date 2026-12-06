@@ -163,7 +163,7 @@ All validators must pass the same chain parameters: `--validators`, `--p2p-base-
 `--genesis-balance`. The `validator`, `user`, and `stream` subcommands all accept `--exoware-url`
 and `--exoware-api-key`, and must agree on `--validators`. The `user` subcommand must also match
 `--session-base-port` and `--tag-binding`, and accepts `--index`, `--to`, `--amount`, `--count`,
-`--batch-size` (1..=16, default 1), `--start-nonce`, `--fanout`, `--proposer`,
+`--start-nonce`, `--fanout`, `--proposer`,
 `--resubmit-timeout-ms`, `--deadline-ms`, and `--interval-ms`. Running `user` a second time
 on the same network requires `--start-nonce` set to the next unused nonce (for example
 `--start-nonce 3` after a first run with `--count 3`). Validators and `user` also run if the

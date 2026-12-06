@@ -520,17 +520,6 @@ impl<E: Spawner + Clock + Network + CryptoRng> Runner<E, ExowareStore> {
     pub fn new(context: E, config: Config) -> (Client<E>, Self) {
         Self::with_store(context, config, None)
     }
-
-    /// Creates a user [`Client`] and its background [`Runner`] sharing a pre-validated validator
-    /// list across multiple clients without cloning committee public keys per client.
-    pub fn with_shared_validators(
-        context: E,
-        mut config: Config,
-        validators: Arc<Vec<Validator>>,
-    ) -> (Client<E>, Self) {
-        config.validators.clear();
-        Self::build(context, config, validators, None)
-    }
 }
 
 impl<E: Spawner + Clock + Network + CryptoRng, S: Store> Runner<E, S> {
@@ -1047,8 +1036,11 @@ impl<E: Clock> Client<E> {
         Ok(receivers)
     }
 
-    /// Submits `1..=MAX_SUBMIT_BATCH` submissions over `proposer`'s active session in one
-    /// frame and awaits all per-submission replies under `request_timeout`.
+    /// One-shot batch submission of `1..=MAX_SUBMIT_BATCH` submissions to `proposer` in one frame.
+    ///
+    /// Returns `proposer`'s per-submission admission results in request order under
+    /// `request_timeout` and confirms nothing on chain. Callers confirm execution separately
+    /// through the block stream or [`Self::query_account`].
     ///
     /// # Panics
     ///
@@ -1069,301 +1061,6 @@ impl<E: Clock> Client<E> {
             results.push(res);
         }
         Ok(results)
-    }
-
-    /// Submits `(to, nonce, amount)` transfers in batches of up to [`MAX_SUBMIT_BATCH`] per
-    /// frame and waits until every transfer is confirmed applied.
-    pub async fn submit_batch_until_applied(
-        &self,
-        transfers: &[(Account, u64, u64)],
-        resubmit_timeout: Duration,
-        deadline: Duration,
-    ) -> Result<Vec<Transaction>, ClientError> {
-        self.submit_batch_until_applied_inner(None, transfers, resubmit_timeout, deadline)
-            .await
-    }
-
-    /// Like [`Self::submit_batch_until_applied`], starting with `start_proposer` and rotating by
-    /// one validator per resubmit.
-    pub async fn submit_batch_until_applied_from(
-        &self,
-        start_proposer: usize,
-        transfers: &[(Account, u64, u64)],
-        resubmit_timeout: Duration,
-        deadline: Duration,
-    ) -> Result<Vec<Transaction>, ClientError> {
-        self.submit_batch_until_applied_inner(
-            Some(start_proposer),
-            transfers,
-            resubmit_timeout,
-            deadline,
-        )
-        .await
-    }
-
-    async fn submit_batch_until_applied_inner(
-        &self,
-        pinned_start: Option<usize>,
-        transfers: &[(Account, u64, u64)],
-        resubmit_timeout: Duration,
-        deadline: Duration,
-    ) -> Result<Vec<Transaction>, ClientError> {
-        if transfers.is_empty() {
-            return Ok(Vec::new());
-        }
-        let overall_deadline = add_deadline_saturating(self.clock.current(), deadline);
-        let mut all_applied = Vec::with_capacity(transfers.len());
-        for chunk in transfers.chunks(MAX_SUBMIT_BATCH) {
-            if chunk.len() == 1 {
-                let (to, nonce, amount) = chunk[0];
-                let remaining = overall_deadline
-                    .duration_since(self.clock.current())
-                    .unwrap_or(Duration::ZERO);
-                let tx = self
-                    .submit_until_applied_inner(
-                        pinned_start,
-                        to,
-                        nonce,
-                        amount,
-                        resubmit_timeout,
-                        remaining,
-                    )
-                    .await?;
-                all_applied.push(tx);
-                continue;
-            }
-            let chunk_applied = self
-                .submit_chunk_until_applied(pinned_start, chunk, resubmit_timeout, overall_deadline)
-                .await?;
-            all_applied.extend(chunk_applied);
-        }
-        Ok(all_applied)
-    }
-
-    async fn submit_chunk_until_applied(
-        &self,
-        pinned_start: Option<usize>,
-        chunk: &[(Account, u64, u64)],
-        resubmit_timeout: Duration,
-        overall_deadline: SystemTime,
-    ) -> Result<Vec<Transaction>, ClientError> {
-        let n = self.validators.len();
-        let mut confirmed: Vec<Option<Transaction>> = vec![None; chunk.len()];
-        let mut submitted: Vec<Vec<Transaction>> = vec![Vec::new(); chunk.len()];
-        let mut current: Vec<Option<Transaction>> = vec![None; chunk.len()];
-        let mut cursor = pinned_start.unwrap_or(0);
-        let mut view_shift = 0usize;
-        let mut last_target_view: Option<View> = None;
-
-        let not_confirmed = |submitted: &[Vec<Transaction>], confirmed: &[Option<Transaction>]| {
-            let idx = confirmed.iter().position(Option::is_none).unwrap_or(0);
-            let (to, nonce, amount) = chunk[idx];
-            let transaction = submitted[idx].last().copied().unwrap_or(Transaction {
-                account: self.account,
-                epoch: Epoch::zero(),
-                nonce,
-                to,
-                amount,
-            });
-            let observed_dropped = submitted[idx]
-                .last()
-                .is_some_and(|tx| self.is_dropped_observed(tx));
-            ClientError::NotConfirmed {
-                transaction,
-                observed_dropped,
-                observed_nonce: self.established_nonce(),
-            }
-        };
-
-        let refresh_confirmed = |confirmed: &mut [Option<Transaction>],
-                                 submitted: &[Vec<Transaction>]|
-         -> (bool, bool, u64) {
-            let mut stopped = false;
-            let mut seen_version = 0u64;
-            let mut all_done = true;
-            for i in 0..chunk.len() {
-                if confirmed[i].is_some() {
-                    continue;
-                }
-                let (st, applied, _dropped, ver) = self.snapshot_submitted_wait(&submitted[i]);
-                stopped |= st;
-                seen_version = ver;
-                if let Some(tx) = applied {
-                    confirmed[i] = Some(tx);
-                } else {
-                    all_done = false;
-                }
-            }
-            (stopped, all_done, seen_version)
-        };
-
-        loop {
-            let (stopped, all_done, _) = refresh_confirmed(&mut confirmed, &submitted);
-            if stopped {
-                return Err(ClientError::Stopped);
-            }
-            if all_done {
-                return Ok(confirmed.into_iter().map(Option::unwrap).collect());
-            }
-            if self.clock.current() >= overall_deadline {
-                self.fetch_fresh_accounts(Some(overall_deadline)).await;
-                let (stopped, all_done, _) = refresh_confirmed(&mut confirmed, &submitted);
-                if stopped {
-                    return Err(ClientError::Stopped);
-                }
-                if all_done {
-                    return Ok(confirmed.into_iter().map(Option::unwrap).collect());
-                }
-                return Err(not_confirmed(&submitted, &confirmed));
-            }
-
-            // Pick one active epoch for any unconfirmed transfer needing tagging.
-            let needs_epoch = confirmed
-                .iter()
-                .enumerate()
-                .any(|(i, c)| c.is_none() && current[i].is_none());
-            if needs_epoch {
-                let epoch = loop {
-                    let (chosen, seen_version) = {
-                        let st = self.state.lock();
-                        (st.choose_epoch(n), st.state_version)
-                    };
-                    if let Some(e) = chosen {
-                        break e;
-                    }
-                    if self.clock.current() >= overall_deadline {
-                        return Err(not_confirmed(&submitted, &confirmed));
-                    }
-                    select! {
-                        _ = self.clock.sleep_until(overall_deadline) => {
-                            let (_, all_done, _) = refresh_confirmed(&mut confirmed, &submitted);
-                            if all_done {
-                                return Ok(confirmed.into_iter().map(Option::unwrap).collect());
-                            }
-                            return Err(not_confirmed(&submitted, &confirmed));
-                        },
-                        _ = self.wait_for_state_change_since(seen_version) => {},
-                    }
-                };
-                for i in 0..chunk.len() {
-                    if confirmed[i].is_some() || current[i].is_some() {
-                        continue;
-                    }
-                    let (to, nonce, amount) = chunk[i];
-                    let tx = Transaction {
-                        account: self.account,
-                        epoch,
-                        nonce,
-                        to,
-                        amount,
-                    };
-                    if !submitted[i].contains(&tx) {
-                        self.state.lock().reset_stale_dropped(&tx);
-                        submitted[i].push(tx);
-                    }
-                    current[i] = Some(tx);
-                }
-            }
-
-            let targets: Vec<Participant> = if pinned_start.is_some() {
-                vec![self.validators[cursor % n].index]
-            } else {
-                let live_view = self.established_view().filter(|&v| v > View::zero());
-                live_view.map_or_else(
-                    || {
-                        if self.binding == Binding::Proposer {
-                            vec![self.validators[cursor % n].index]
-                        } else {
-                            self.select_targets(None, self.fanout)
-                                .into_iter()
-                                .map(|p| {
-                                    let shifted = (p.get() as usize + cursor) % n;
-                                    self.validators[shifted].index
-                                })
-                                .collect()
-                        }
-                    },
-                    |v| {
-                        if last_target_view.is_some_and(|prev| v > prev) {
-                            view_shift = 0;
-                        }
-                        last_target_view = Some(v);
-                        let base = View::new(v.get().saturating_add(view_shift as u64));
-                        self.select_targets(Some(base), self.fanout)
-                    },
-                )
-            };
-            let proposer = targets[0];
-            let mut subs = Vec::new();
-            let mut missing_keys = false;
-            for i in 0..chunk.len() {
-                if confirmed[i].is_some() {
-                    continue;
-                }
-                let tx = current[i].expect("unconfirmed slot has current tx");
-                let Some(sub) = self.build_submission(tx, proposer) else {
-                    current[i] = None;
-                    missing_keys = true;
-                    continue;
-                };
-                subs.push(sub);
-            }
-            if missing_keys || subs.is_empty() {
-                continue;
-            }
-
-            let attempt_start = self.clock.current();
-            let attempt_deadline = if resubmit_timeout.is_zero() {
-                overall_deadline
-            } else {
-                add_deadline_saturating(attempt_start, resubmit_timeout).min(overall_deadline)
-            };
-            for &target in &targets {
-                let _ = self.enqueue_submit_batch(target, subs.clone());
-            }
-
-            loop {
-                let (stopped, all_done, seen_version) =
-                    refresh_confirmed(&mut confirmed, &submitted);
-                if stopped {
-                    return Err(ClientError::Stopped);
-                }
-                if all_done {
-                    return Ok(confirmed.into_iter().map(Option::unwrap).collect());
-                }
-                select! {
-                    _ = self.clock.sleep_until(attempt_deadline) => {
-                        self.fetch_fresh_accounts(Some(overall_deadline)).await;
-                        let (stopped, all_done, _) = refresh_confirmed(&mut confirmed, &submitted);
-                        if stopped {
-                            return Err(ClientError::Stopped);
-                        }
-                        if all_done {
-                            return Ok(confirmed.into_iter().map(Option::unwrap).collect());
-                        }
-                        if self.clock.current() >= overall_deadline {
-                            return Err(not_confirmed(&submitted, &confirmed));
-                        }
-                        let step = if self.binding == Binding::Proposer || pinned_start.is_some() {
-                            1
-                        } else {
-                            self.fanout.clamp(1, n)
-                        };
-                        cursor = cursor.wrapping_add(1);
-                        view_shift = view_shift.wrapping_add(step);
-                        for slot in &mut current {
-                            if let Some(tx) = *slot
-                                && self.is_epoch_expired(tx.epoch)
-                            {
-                                *slot = None;
-                            }
-                        }
-                        break;
-                    },
-                    _ = self.wait_for_state_change_since(seen_version) => {},
-                }
-            }
-        }
     }
 
     /// Returns `true` once the client's chosen epoch is at least two epochs past `epoch`.
@@ -6439,7 +6136,7 @@ mod tests {
     }
 
     #[test]
-    fn client_submit_batch_roundtrip_and_until_applied() {
+    fn client_submit_batch_roundtrip_and_account_confirm() {
         let mut rng = test_rng();
         let n = 6usize;
         let tag_bits = 64u32;
@@ -6514,7 +6211,7 @@ mod tests {
                 context.sleep(Duration::from_millis(10)).await;
             }
 
-            // Direct submit_batch with mixed valid and invalid submissions.
+            // Send a mixed batch (valid, malformed tag count, valid) to validators 0 and 1.
             let tx0 = Transaction {
                 account: user_acct,
                 epoch: Epoch::zero(),
@@ -6522,46 +6219,68 @@ mod tests {
                 to,
                 amount: 10,
             };
-            let tx1 = Transaction {
+            let tx1_bad = Transaction {
                 account: user_acct,
                 epoch: Epoch::zero(),
                 nonce: 1,
                 to,
                 amount: 20,
             };
+            let tx2 = Transaction {
+                account: user_acct,
+                epoch: Epoch::zero(),
+                nonce: 1,
+                to,
+                amount: 25,
+            };
             let sub0 = client.build_submission(tx0, Participant::new(0)).unwrap();
-            let mut sub1_bad = client.build_submission(tx1, Participant::new(0)).unwrap();
-            sub1_bad.tags = Tags::new(tag_bits);
-            let batch_res = client
-                .submit_batch(Participant::new(0), vec![sub0, sub1_bad])
-                .await
+            let mut sub1_bad = client
+                .build_submission(tx1_bad, Participant::new(0))
                 .unwrap();
-            assert_eq!(batch_res, vec![Ok(()), Err(Rejection::BadTagCount)]);
+            sub1_bad.tags = Tags::new(tag_bits);
+            let sub2 = client.build_submission(tx2, Participant::new(0)).unwrap();
+            for target in [0usize, 1usize] {
+                let batch_res = client
+                    .submit_batch(
+                        Participant::new(target as u32),
+                        vec![sub0.clone(), sub1_bad.clone(), sub2.clone()],
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    batch_res,
+                    vec![Ok(()), Err(Rejection::BadTagCount), Ok(())]
+                );
+                // Verify the valid transfers landed in the targeted validator's pool and the
+                // refused one did not.
+                let empty = HashSet::new();
+                let selected =
+                    _nodes[target]
+                        .2
+                        .select(16, Epoch::zero()..=Epoch::zero(), &empty);
+                let txs: Vec<Transaction> = selected.into_iter().map(|s| s.transaction).collect();
+                assert_eq!(txs, vec![tx0, tx2]);
+            }
+            // Untargeted validator's pool remains empty.
+            assert!(
+                _nodes[2]
+                    .2
+                    .select(16, Epoch::zero()..=Epoch::zero(), &HashSet::new())
+                    .is_empty()
+            );
 
-            // submit_batch_until_applied confirms a multi-transfer batch once f + 1 validators
-            // report all nonces consumed.
-            let s1 = Arc::clone(&states[1]);
-            let s2 = Arc::clone(&states[2]);
-            context
-                .child("advance_nonces")
-                .spawn(move |ctx| async move {
-                    ctx.sleep(Duration::from_millis(40)).await;
-                    s1.lock().nonce = 5;
-                    s2.lock().nonce = 5;
-                });
-            let transfers = vec![(to, 2, 10), (to, 3, 15), (to, 4, 25)];
-            let applied = client
-                .submit_batch_until_applied(
-                    &transfers,
-                    Duration::from_millis(30),
-                    Duration::from_secs(2),
-                )
-                .await
-                .expect("batch of 3 transfers must confirm via f + 1 account nonces");
-            assert_eq!(applied.len(), 3);
-            assert_eq!(applied[0].nonce, 2);
-            assert_eq!(applied[1].nonce, 3);
-            assert_eq!(applied[2].nonce, 4);
+            // submit_batch confirms nothing on its own; confirmation happens through account state
+            // (f + 1 = 2 agreeing validators) or the block stream.
+            assert_eq!(client.query_account().await, Some(0));
+            assert!(!client.is_applied(&tx0));
+            assert!(!client.is_applied(&tx2));
+            states[1].lock().nonce = 2;
+            assert_eq!(client.query_account().await, Some(0));
+            assert!(!client.is_applied(&tx0));
+            states[2].lock().nonce = 2;
+            assert_eq!(client.query_account().await, Some(2));
+            assert!(client.is_applied(&tx0));
+            assert!(client.is_applied(&tx2));
         });
     }
 }
