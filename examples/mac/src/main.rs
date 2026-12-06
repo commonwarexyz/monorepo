@@ -20,10 +20,11 @@ use commonware_mac::{
 };
 use commonware_runtime::{
     Clock as _, Runner as _, Supervisor as _,
+    buffer::paged::CacheRef,
     tokio::{self, telemetry::Logs},
 };
 use commonware_utils::{
-    Participant,
+    NZU16, NZUsize, Participant,
     ordered::{Map, Set},
 };
 use std::{
@@ -386,6 +387,10 @@ fn run_validator(log_level: Level, worker_threads: usize, args: ValidatorArgs) {
         genesis_balances,
     );
     val_cfg.parallel_threads = std::num::NonZeroUsize::new(worker_threads);
+    // Size real-node I/O buffers and page cache above test defaults to reduce disk syscalls.
+    val_cfg.page_cache = CacheRef::new(NZU16!(4096), NZUsize!(256));
+    val_cfg.write_buffer = NZUsize!(64 * 1024);
+    val_cfg.replay_buffer = NZUsize!(64 * 1024);
 
     let rt_cfg = tokio::Config::new()
         .with_worker_threads(worker_threads)

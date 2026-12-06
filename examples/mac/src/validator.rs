@@ -182,6 +182,16 @@ pub struct Config<St: Store = ExowareStore> {
     pub write_buffer: NonZeroUsize,
     /// Replay buffer size for journals and QMDB.
     pub replay_buffer: NonZeroUsize,
+    /// Account operations stored per QMDB log blob file.
+    ///
+    /// Larger blobs reduce file descriptor count and open overhead at scale in exchange for
+    /// coarser log-file granularity.
+    pub qmdb_items_per_blob: NonZeroU64,
+    /// Entries stored per section in marshal, finalization, block, and executor archives.
+    ///
+    /// Larger sections reduce archive file count at high view rates in exchange for coarser
+    /// pruning granularity.
+    pub archive_items_per_section: NonZeroU64,
     /// Per-peer, per-channel p2p message rate quota (also bounds channel mailbox capacity).
     pub p2p_message_rate: Quota,
     /// Optional Rayon thread count for parallel coding, hashing, column transposes, tag checks,
@@ -226,6 +236,8 @@ impl Config<ExowareStore> {
             page_cache: CacheRef::new(NZU16!(1024), NZUsize!(32)),
             write_buffer: NZUsize!(4096),
             replay_buffer: NZUsize!(4096),
+            qmdb_items_per_blob: NZU64!(4096),
+            archive_items_per_section: NZU64!(256),
             p2p_message_rate: P2P_MESSAGE_RATE,
             parallel_threads: None,
             store: None,
@@ -257,6 +269,8 @@ impl<St: Store> Config<St> {
             page_cache: self.page_cache,
             write_buffer: self.write_buffer,
             replay_buffer: self.replay_buffer,
+            qmdb_items_per_blob: self.qmdb_items_per_blob,
+            archive_items_per_section: self.archive_items_per_section,
             p2p_message_rate: self.p2p_message_rate,
             parallel_threads: self.parallel_threads,
             store,
@@ -519,6 +533,7 @@ fn archive_cfg<C>(
     prefix: &str,
     name: &str,
     page_cache: CacheRef,
+    items_per_section: NonZeroU64,
     write_buffer: NonZeroUsize,
     replay_buffer: NonZeroUsize,
     codec_config: C,
@@ -531,7 +546,7 @@ fn archive_cfg<C>(
         value_partition: format!("{prefix}-{name}-val"),
         compression: None,
         codec_config,
-        items_per_section: NZU64!(16),
+        items_per_section,
         key_write_buffer: write_buffer,
         value_write_buffer: write_buffer,
         replay_buffer,
@@ -640,6 +655,7 @@ where
         config.page_cache.clone(),
         config.write_buffer,
         config.replay_buffer,
+        config.qmdb_items_per_blob,
         strategy.clone(),
     );
 
@@ -747,7 +763,7 @@ where
                     partition_prefix: format!("{prefix}-exec"),
                     translator: TwoCap,
                     page_cache: config.page_cache.clone(),
-                    items_per_section: NZU64!(16),
+                    items_per_section: config.archive_items_per_section,
                     write_buffer: config.write_buffer,
                     replay_buffer: config.replay_buffer,
                     codec_config: max_transactions,
@@ -821,6 +837,7 @@ where
             prefix,
             "fin",
             config.page_cache.clone(),
+            config.archive_items_per_section,
             config.write_buffer,
             config.replay_buffer,
             n,
@@ -834,6 +851,7 @@ where
             prefix,
             "blk",
             config.page_cache.clone(),
+            config.archive_items_per_section,
             config.write_buffer,
             config.replay_buffer,
             block_cfg,
@@ -856,7 +874,7 @@ where
             partition_prefix: format!("{prefix}-marshal"),
             mailbox_size: NZUsize!(128),
             view_retention: ViewDelta::new(10),
-            prunable_items_per_section: NZU64!(16),
+            prunable_items_per_section: config.archive_items_per_section,
             page_cache: config.page_cache.clone(),
             replay_buffer: config.replay_buffer,
             key_write_buffer: config.write_buffer,

@@ -15,21 +15,22 @@ over a QMDB.
 
 ```text
  users --TCP, SAKE(ML-KEM-768, ML-DSA-65)+CUPS--> session server --> pool        checker
-   ^                                                   ^  epoch notices      (seeds, floor,
+   ^     (Submit / SubmitBatch up to 16)               ^  epoch notices      (seeds, floor,
    |  BlockStream (f + 1 signed records)               |                       rejections)
    |  Exoware Store <--- Publisher <---+               |                         ^   ^
  validators --p2p lookup, SAKE+CUPS----+---------------+-------------------------+   |
-        | votes, certs, resolver       | blocks        | columns                 |   |
+        | votes, certs, resolver       | RS shards     | columns                 |   |
  +------v------------------------------v---------------v-------+                 |   |
  | simplex engine (Scheme = reports + ML-DSA-65, N5f1)         |                 |   |
  +------+---------------------------------------------+--------+                 |   |
         | automaton, relay, reporter                  | activity                 |   |
- +------v---------+                                   |                          |   |
- | Gated          |<--- notarizations (R cache) ------+                          |   |
- +------+---------+     columns out on broadcast                                 |   |
- +------v--------------------------+                                             |   |
- | marshal standard Inline         |  propose (R + submissions from the pool)    |   |
- |   application.rs                |  verify (context, R, column, tags) ---------+   |
+ +------v--------------------+                        |                          |   |
+ | Gated + MacVoteGate       |<--- notarizations (R) -+                          |   |
+ |   shards + columns out    |  gate_verify: block + R + column + Checker -------+   |
+ +------+--------------------+                                                       |
+ +------v--------------------------+                                                 |
+ | marshal coding Marshaled        |  propose: R + pool + parallel tags/columns      |
+ |   shards::Engine (Reed-Solomon) |  verify (certify): public block + R only        |
  +------+--------------------------+                                                 |
         | finalized blocks, in order (the log)                                       |
  +------v--------------------------+                                                 |
@@ -39,6 +40,34 @@ over a QMDB.
  | stateful ordered mode           |  ledger.rs (glue::transfers against QMDB)       |
  |   finalized hook ---------------+--> pool prune, checker raise, epoch, wake ------+
  +---------------------------------+
+```
+
+### Erasure-coded dissemination and vote gating
+
+Blocks disseminate through `commonware-consensus`'s erasure-coded marshal (`Marshaled` and
+`shards::Engine`) using Reed-Solomon coding (`coding_config_for_participants`). Each block uses
+canonical compact encoding with a first-appearance unique-sender table and varint transaction
+fields. Consensus votes carry the coding `Commitment` (block digest, shard Merkle root, context
+digest, and coding config) plus the validator's MAC `Report`.
+
+```text
+Leader propose:
+  pool.select_with_digests --> join3(Block digest, Checker, column transpose)
+                           --> stage Report in LeaderReports
+                           --> Marshaled RS-encodes block -> Commitment
+                           --> MacVoteGate promotes Report under (round, Commitment)
+                           --> Gated::broadcast sends shards first, then columns
+
+Follower verify (before signing Notarize):
+  shards arrive --> Marshaled::verify checks assigned shard Merkle proof
+                --> shards::Engine reconstructs full Block (k shards)
+  parent + block reconstructed --> verify_public_block (context, height, R)
+  leader column arrives        --> check_column_and_record_report (Checker -> Reports)
+  all pass                     --> MacVoteGate answers true -> Simplex signs Notarize
+
+Certify (after notarization):
+  Marshaled::certify runs Application::verify (public block + R only, no column wait)
+  so a withheld private column never blocks certification.
 ```
 
 A user opens one long-lived ML-KEM-768 / ML-DSA-65 session to each validator to obtain per-epoch
@@ -134,8 +163,8 @@ All validators must pass the same chain parameters: `--validators`, `--p2p-base-
 `--genesis-balance`. The `validator`, `user`, and `stream` subcommands all accept `--exoware-url`
 and `--exoware-api-key`, and must agree on `--validators`. The `user` subcommand must also match
 `--session-base-port` and `--tag-binding`, and accepts `--index`, `--to`, `--amount`, `--count`,
-`--start-nonce`, `--fanout`, `--proposer`, `--resubmit-timeout-ms`, `--deadline-ms`, and
-`--interval-ms`. Running `user` a second time
+`--batch-size` (1..=16, default 1), `--start-nonce`, `--fanout`, `--proposer`,
+`--resubmit-timeout-ms`, `--deadline-ms`, and `--interval-ms`. Running `user` a second time
 on the same network requires `--start-nonce` set to the next unused nonce (for example
 `--start-nonce 3` after a first run with `--count 3`). Validators and `user` also run if the
 simulator is offline, confirming transfers through `Request::Account` nonces and publishing the
@@ -170,9 +199,12 @@ process.
 
 - Committee size is at least 6 validators (`N5f1`, `f = (n - 1) / 5`).
 - Block size is capped at 64 transactions per block in the demo binary, while the library ceiling
-  is `Report::MAX_ENTRIES` (8,192). Every remote decode (p2p, blocks, columns, reports, session
-  frames, and published records) is bounded by configuration. One Exoware stream frame is bounded
-  only by the Exoware SDK.
+  is `Report::MAX_ENTRIES` (65,536, giving an 8,195-byte worst-case `Report` and a ~7.1 MiB
+  worst-case compact `Block` at `n = 50`). Session batch frames carry 1..=16 submissions
+  (`MAX_SUBMIT_BATCH`), with the server charging the full batch quota before decoding any
+  submission. Every remote decode (p2p, blocks, shards, columns, reports, session frames, and
+  published records) is bounded by configuration. One Exoware stream frame is bounded only by
+  the Exoware SDK.
 - Validator memory and disk retention windows bound age rather than per-epoch count (4 column
   rounds per sender, 256 report rounds, notarizations at or above the last finalized view, and
   durable rejections for at most 3 key epochs `[T - 1, T + 1]`). Active traffic is bounded by

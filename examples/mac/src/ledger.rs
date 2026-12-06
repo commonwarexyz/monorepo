@@ -64,7 +64,7 @@ use std::{
     collections::BTreeMap,
     future::{self, Future},
     marker::PhantomData,
-    num::NonZeroUsize,
+    num::{NonZeroU64, NonZeroUsize},
     pin::Pin,
 };
 use tracing::info;
@@ -97,17 +97,19 @@ pub fn account_db_config(
         page_cache,
         write_buffer,
         replay_buffer,
+        NZU64!(64),
         Sequential,
     )
 }
 
-/// Builds the QMDB configuration using parallel `strategy` for merkleization.
+/// Builds the QMDB configuration with caller-chosen `items_per_blob` and parallel `strategy`.
 pub fn account_db_config_with_strategy<Par: Strategy>(
     partition_prefix: &str,
     translator_seed: u64,
     page_cache: CacheRef,
     write_buffer: NonZeroUsize,
     replay_buffer: NonZeroUsize,
+    items_per_blob: NonZeroU64,
     strategy: Par,
 ) -> fixed::Config<AccountTranslator, Par> {
     fixed::Config {
@@ -119,7 +121,7 @@ pub fn account_db_config_with_strategy<Par: Strategy>(
         },
         log: FixedLogConfig {
             partition: format!("{partition_prefix}-qmdb-log"),
-            items_per_blob: NZU64!(64),
+            items_per_blob,
             page_cache,
             write_buffer,
             replay_buffer,
