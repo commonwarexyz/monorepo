@@ -12,7 +12,7 @@ use commonware_formatting::hex;
 use commonware_runtime::{Clock, Sink, Stream};
 use commonware_utils::{Array, DurationExt, SystemTimeExt, vec::NonEmptyVec};
 use rand_core::CryptoRng;
-use std::{future::Future, time::Duration};
+use std::{future::Future, ops::Range, time::Duration};
 use thiserror::Error;
 
 /// Errors that can occur during a SAKE handshake.
@@ -26,6 +26,8 @@ pub enum Error {
     PeerRejected(Vec<u8>),
     #[error(transparent)]
     Frame(#[from] FrameError),
+    #[error("no configuration runs the suite")]
+    Unsupported,
 }
 
 impl From<CodecError> for Error {
@@ -135,11 +137,8 @@ impl<S: Signer, K: Kem, N> Sake<S, K, N> {
         key: P,
         version: Version,
     ) -> Context<S, P, K> {
-        // Accept peer timestamps from `max_handshake_age` before now up to, but excluding,
-        // `synchrony_bound` after now.
-        let current_time = clock.current().epoch().as_millis_u64();
-        let ok_timestamps = current_time.saturating_sub(self.max_handshake_age.as_millis_u64())
-            ..current_time.saturating_add(self.synchrony_bound.as_millis_u64());
+        let (current_time, ok_timestamps) =
+            window(clock, self.synchrony_bound, self.max_handshake_age);
         Context::new(
             namespace,
             current_time,
@@ -165,8 +164,21 @@ impl<S: Signer, K: Kem, N> Sake<S, K, N> {
     }
 }
 
+/// Returns the local time in milliseconds and the half-open range of peer timestamps accepted
+/// around it, `[now - max_handshake_age, now + synchrony_bound)` saturated at the u64 bounds.
+pub(super) fn window(
+    clock: &impl Clock,
+    synchrony_bound: Duration,
+    max_handshake_age: Duration,
+) -> (u64, Range<u64>) {
+    let current_time = clock.current().epoch().as_millis_u64();
+    let ok_timestamps = current_time.saturating_sub(max_handshake_age.as_millis_u64())
+        ..current_time.saturating_add(synchrony_bound.as_millis_u64());
+    (current_time, ok_timestamps)
+}
+
 /// Sends a handshake message bounded by its fixed encoded size.
-fn send_handshake_frame<M, T>(
+pub(super) fn send_handshake_frame<M, T>(
     sink: &mut T,
     message: M,
 ) -> impl Future<Output = Result<(), FrameError>> + Send
@@ -179,7 +191,7 @@ where
 }
 
 /// Receives and decodes a handshake message bounded by its fixed encoded size.
-async fn recv_handshake_frame<M, T>(stream: &mut T) -> Result<M, Error>
+pub(super) async fn recv_handshake_frame<M, T>(stream: &mut T) -> Result<M, Error>
 where
     M: DecodeExt<()> + FixedSize,
     T: Stream,
