@@ -6,7 +6,7 @@ use commonware_codec::{DecodeExt, Encode, FixedSize};
 use commonware_cryptography::{
     Kem, PublicKey, Signer,
     handshake::sake::{
-        Ack, Context, ListenState, Syn, SynAck, Version, dial_end, dial_start, listen_end,
+        Ack, Context, ListenState, Names, Syn, SynAck, Version, dial_end, dial_start, listen_end,
         listen_start,
     },
     transcript::Transcript,
@@ -111,12 +111,13 @@ impl fmt::Debug for Suite {
 }
 
 /// Inputs of one handshake: the application namespace, the local time in milliseconds, the peer
-/// timestamps accepted around it, and the SAKE version.
+/// timestamps accepted around it, the SAKE version, and the names of both peers.
 struct Session<'a> {
     namespace: &'a [u8],
     current_time: u64,
     ok_timestamps: Range<u64>,
     version: Version,
+    names: Names<'a>,
 }
 
 /// Completes a dial from the encoded `SynAck`, returning the `Ack` to send and the transcript.
@@ -186,6 +187,7 @@ impl<S: Signer, K: Kem> Pair<S, K> {
             self.signer.clone(),
             key.clone(),
             session.version,
+            session.names,
         )
     }
 }
@@ -351,8 +353,9 @@ impl<N: Array> crate::Handshake for Multi<N> {
         I: Stream,
         O: Sink,
     {
-        // The peer is authenticated under the key of its suite. Its name plays no part.
-        drop(peer);
+        // The peer is authenticated under the key of its suite. SAKE V2 also commits the name it
+        // is dialed under and the local name, each as its encoding.
+        let (dialer, listener) = (self.name.encode(), peer.encode());
 
         // Select the configuration before writing to the connection.
         let mode = self.mode(&suite.id).ok_or(Error::Unsupported)?.clone();
@@ -366,6 +369,7 @@ impl<N: Array> crate::Handshake for Multi<N> {
             current_time,
             ok_timestamps,
             version: suite.version.unwrap_or_else(|| mode.version()),
+            names: Names::dialing(&dialer, &listener),
         };
         let (syn, end) = mode.dial(&mut context, session, suite.key.as_ref());
         send_frame(sink, syn, frame_size(mode.syn_size())).await?;
@@ -425,6 +429,7 @@ impl<N: Array> crate::Handshake for Multi<N> {
         // Start under the first suite the Syn verifies under. Skip a suite whose configuration
         // sends a Syn of another size, or that resolves to a key, configuration, and version
         // already tried. Return the suite as the bouncer gave it, with its version unresolved.
+        let (dialer, listener) = (peer.encode(), self.name.encode());
         let mut tried: Vec<Suite> = Vec::new();
         let mut started = None;
         let mut rejected = None;
@@ -443,6 +448,7 @@ impl<N: Array> crate::Handshake for Multi<N> {
                 current_time,
                 ok_timestamps: ok_timestamps.clone(),
                 version,
+                names: Names::listening(&listener, &dialer),
             };
             let attempt = mode.listen(&mut context, session, suite.key.as_ref(), syn.clone());
             tried.push(suite.clone());
@@ -482,7 +488,10 @@ mod tests {
         Handshake,
         sake::{Sake, X25519},
     };
-    use commonware_cryptography::{ed25519, ml_kem::MlKem768, secp256r1::standard as secp256r1};
+    use commonware_cryptography::{
+        ed25519, handshake::sake::Error as HandshakeError, ml_kem::MlKem768,
+        secp256r1::standard as secp256r1,
+    };
     use commonware_runtime::{Runner as _, Spawner as _, Supervisor as _, deterministic, mocks};
     use commonware_utils::sequence::U64;
     use rstest::rstest;
@@ -556,9 +565,52 @@ mod tests {
         L: Handshake<Name = Name, Error = Error>,
         L::Suite: Send + 'static,
     {
+        relayed(dialer, peer, dialed, listener, accepted, None)
+    }
+
+    /// Runs [handshake] through a relay. If `claim` is set, the relay replaces the name the
+    /// dialer sends in its first frame with it and forwards every other frame unchanged:
+    ///
+    /// ```text
+    ///   dialer --- name, Syn, Ack ---> relay --- claim, Syn, Ack ---> listener
+    ///   dialer <------------------------ SynAck ------------------------ listener
+    /// ```
+    fn relayed<D, L>(
+        dialer: D,
+        peer: u64,
+        dialed: D::Suite,
+        listener: L,
+        accepted: Vec<L::Suite>,
+        claim: Option<u64>,
+    ) -> Outcome<L::Suite>
+    where
+        D: Handshake<Name = Name, Error = Error>,
+        D::Suite: Send + 'static,
+        L: Handshake<Name = Name, Error = Error>,
+        L::Suite: Send + 'static,
+    {
         deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
-            let (mut dialer_sink, mut listener_stream) = mocks::Channel::init();
+            let (mut dialer_sink, mut relay_stream) = mocks::Channel::init();
+            let (mut relay_sink, mut listener_stream) = mocks::Channel::init();
             let (mut listener_sink, mut dialer_stream) = mocks::Channel::init();
+
+            // Forward the three frames the dialer sends, replacing the first if asked to. The
+            // relay stops when either side fails and closes its end.
+            let relay = context.child("relay").spawn(move |_| async move {
+                const MAX_FRAME: u32 = 1 << 16;
+                for index in 0..3 {
+                    let Ok(frame) = recv_frame(&mut relay_stream, MAX_FRAME).await else {
+                        return;
+                    };
+                    let frame = match claim {
+                        Some(claim) if index == 0 => Name::new(claim).encode().into(),
+                        _ => frame,
+                    };
+                    if send_frame(&mut relay_sink, frame, MAX_FRAME).await.is_err() {
+                        return;
+                    }
+                }
+            });
             let accepted = NonEmptyVec::try_from(accepted)
                 .ok()
                 .map(|suites| suites.map_into(|suite| (suite, ())));
@@ -586,7 +638,9 @@ mod tests {
                     )
                     .await
             });
-            (dialing.await.unwrap(), listening.await.unwrap())
+            let outcome = (dialing.await.unwrap(), listening.await.unwrap());
+            relay.abort();
+            outcome
         })
     }
 
@@ -605,7 +659,9 @@ mod tests {
     #[rstest]
     fn test_each_configuration_connects(
         #[values(Kind::Ed25519, Kind::Secp256r1)] kind: Kind,
-        #[values(None, Some(Version::V0), Some(Version::V1))] version: Option<Version>,
+        #[values(None, Some(Version::V0), Some(Version::V1), Some(Version::V2))] version: Option<
+            Version,
+        >,
     ) {
         let kinds = [Kind::Ed25519, Kind::Secp256r1];
         let accepted = suite(0, kind, version);
@@ -682,6 +738,100 @@ mod tests {
             vec![accepted.clone()],
         );
         assert_connected(outcome, 1, &accepted);
+    }
+
+    /// A way to relay a handshake between two names that are registered with one key.
+    #[derive(Clone, Copy, Debug)]
+    enum Relay {
+        /// The dialer dials a name that was registered with the listener's key. Its frames reach
+        /// the listener unchanged.
+        Dialed,
+        /// The dialer dials the listener by its own name. The relay replaces the name the dialer
+        /// claims with one that was registered with the dialer's key.
+        Claimed,
+    }
+
+    /// Runs a relayed handshake between peer 0 and peer 1 at `version`, where name 9 shares a key
+    /// with one of them. Both peers run [Multi] if `stacked` and [Sake] otherwise.
+    fn relay(stacked: bool, relay: Relay, version: Version) -> Outcome<()> {
+        let (dialed, claim) = match relay {
+            Relay::Dialed => (9, None),
+            Relay::Claimed => (1, Some(9)),
+        };
+        if stacked {
+            let kinds = [Kind::Ed25519];
+            let (dialing, listening) = relayed(
+                multi(0, &kinds),
+                dialed,
+                suite(1, Kind::Ed25519, Some(version)),
+                multi(1, &kinds),
+                vec![suite(0, Kind::Ed25519, Some(version))],
+                claim,
+            );
+            return (
+                dialing,
+                listening.map(|(name, _, transcript)| (name, (), transcript)),
+            );
+        }
+        let keyed = |peer| crate::sake::Suite {
+            key: ed25519::PrivateKey::from_seed(peer).public_key(),
+            version: Some(version),
+        };
+        let (dialing, listening) =
+            relayed(stock(0), dialed, keyed(1), stock(1), vec![keyed(0)], claim);
+        (
+            dialing,
+            listening.map(|(name, _, transcript)| (name, (), transcript)),
+        )
+    }
+
+    /// Checks that V1 completes a relayed handshake, so a peer files the connection under a name
+    /// the other peer never used, and that V2 rejects it at the listener's first check. The first
+    /// relay fails only if the listener's name is committed and the second only if the dialer's
+    /// is.
+    #[rstest]
+    fn test_v2_rejects_a_relay_between_names(
+        #[values(false, true)] stacked: bool,
+        #[values(Relay::Dialed, Relay::Claimed)] kind: Relay,
+    ) {
+        // Under V1 both peers complete. The dialer believes it reached the name it dialed, and
+        // the listener files it under the name the relay claimed.
+        let (dialed, listened) = relay(stacked, kind, Version::V1);
+        let (name, (), transcript) = listened.unwrap();
+        let claimed = match kind {
+            Relay::Dialed => 0,
+            Relay::Claimed => 9,
+        };
+        assert_eq!(name, Name::new(claimed));
+        assert_eq!(dialed.unwrap().summarize(), transcript.summarize());
+
+        // Under V2 the two peers commit different names and the listener rejects the Syn.
+        let (dialed, listened) = relay(stacked, kind, Version::V2);
+        assert!(dialed.is_err());
+        assert!(matches!(
+            listened,
+            Err(Error::HandshakeError(HandshakeError::InvalidSignature))
+        ));
+    }
+
+    /// Checks that a listener that accepts one key at V1 and at V2 runs the version the dialer
+    /// ran, whichever it prefers.
+    #[rstest]
+    fn test_listener_tells_v2_from_v1(
+        #[values(Version::V1, Version::V2)] dialed: Version,
+        #[values([Version::V1, Version::V2], [Version::V2, Version::V1])] accepted: [Version; 2],
+    ) {
+        let kinds = [Kind::Ed25519];
+        let outcome = handshake(
+            multi(0, &kinds),
+            1,
+            suite(1, Kind::Ed25519, Some(dialed)),
+            multi(1, &kinds),
+            accepted
+                .map(|version| suite(0, Kind::Ed25519, Some(version)))
+                .to_vec(),
+        );
+        assert_connected(outcome, 0, &suite(0, Kind::Ed25519, Some(dialed)));
     }
 
     /// Checks that a suite with no local configuration fails with [Error::Unsupported] on the side

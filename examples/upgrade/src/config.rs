@@ -93,7 +93,7 @@ pub const MAX_HANDSHAKE_AGE: Duration = Duration::from_secs(10);
 ///
 /// ```text
 ///                   Classical                     PostQuantum
-///   handshake       SAKE V0, X25519, Ed25519      SAKE V1, ML-KEM-768, ML-DSA-65
+///   handshake       SAKE V0, X25519, Ed25519      SAKE V2, ML-KEM-768, ML-DSA-65
 ///   records         CUPS V0                       CUPS V1
 ///   certificates    BLS12-381 multisig            ML-DSA-65
 /// ```

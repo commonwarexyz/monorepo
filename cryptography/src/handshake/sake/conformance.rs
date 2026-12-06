@@ -4,7 +4,8 @@ use crate::{
     Signer,
     ed25519::PrivateKey,
     handshake::sake::{
-        Ack, Context, Syn, SynAck, Version, X25519, dial_end, dial_start, listen_end, listen_start,
+        Ack, Context, Names, Syn, SynAck, Version, X25519, dial_end, dial_start, listen_end,
+        listen_start,
     },
 };
 use commonware_codec::{Encode, conformance::CodecConformance};
@@ -30,6 +31,17 @@ fn exchange(seed: u64, version: Version) -> Vec<u8> {
     let dialer_key = PrivateKey::random(&mut rng);
     let listener_key = PrivateKey::random(&mut rng);
 
+    // Only V2 commits names, so earlier versions draw none. The two names differ in length. That
+    // pins their order and their framing.
+    let mut dialer_name = Vec::new();
+    let mut listener_name = Vec::new();
+    if version == Version::V2 {
+        dialer_name.resize(rng.random_range(0..=48), 0);
+        rng.fill(&mut dialer_name[..]);
+        listener_name.resize(dialer_name.len() + rng.random_range(1..=48), 0);
+        rng.fill(&mut listener_name[..]);
+    }
+
     let (dialer_state, dialer_greeting) = dial_start(
         &mut rng,
         Context::<_, _, X25519>::new(
@@ -39,6 +51,7 @@ fn exchange(seed: u64, version: Version) -> Vec<u8> {
             dialer_key.clone(),
             listener_key.public_key(),
             version,
+            Names::dialing(&dialer_name, &listener_name),
         ),
     );
     log.extend(dialer_greeting.encode());
@@ -52,6 +65,7 @@ fn exchange(seed: u64, version: Version) -> Vec<u8> {
             listener_key,
             dialer_key.public_key(),
             version,
+            Names::listening(&listener_name, &dialer_name),
         ),
         dialer_greeting,
     )
@@ -85,9 +99,18 @@ impl Conformance for SakeV1 {
     }
 }
 
+struct SakeV2;
+
+impl Conformance for SakeV2 {
+    async fn commit(seed: u64) -> Vec<u8> {
+        exchange(seed, Version::V2)
+    }
+}
+
 conformance_tests! {
     SakeV0 => 4096,
     SakeV1 => 4096,
+    SakeV2 => 4096,
     CodecConformance<Syn<crate::ed25519::Signature>>,
     CodecConformance<SynAck<crate::ed25519::Signature>>,
     CodecConformance<Ack>,

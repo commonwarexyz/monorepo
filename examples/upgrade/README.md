@@ -7,7 +7,7 @@ the network that a quantum computer threatens changes at once, and the chain kee
 
 ```text
   epochs          0 .. A-1                          A ..
-  handshake       SAKE V0, X25519, Ed25519 key      SAKE V1, ML-KEM-768, ML-DSA-65 key
+  handshake       SAKE V0, X25519, Ed25519 key      SAKE V2, ML-KEM-768, ML-DSA-65 key
   records         CUPS V0                           CUPS V1
   certificates    BLS12-381 multisig                ML-DSA-65
 ```

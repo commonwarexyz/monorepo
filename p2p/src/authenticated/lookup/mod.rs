@@ -36,11 +36,16 @@
 //! ```
 //!
 //! The peer sets are the only source of the key for a name, so every peer must register the
-//! same one. Peers that register different keys for a name fail to connect. No two names may
-//! share a key in the tracked peer sets, since a connection to the holder of the key could be
-//! filed under either name. Nothing checks this. With `SakeCups`,
+//! same one. A listener accepts a dialer only under a key that one of its tracked peer sets
+//! registers for the name the dialer claims. With `SakeCups`,
 //! [`AddressableManager::track`](crate::AddressableManager::track) registers each peer as the
 //! holder of the key it is named by.
+//!
+//! Register SAKE V2 in the suite of every peer unless both that peer and the local peer are
+//! named by their keys. V0 and V1 leave names out of the handshake, so two names that share a key
+//! in the tracked peer sets let a third party file a connection to the key's holder under the
+//! wrong name ([`sake::Suite`](commonware_stream::sake::Suite)). A peer that is not connected
+//! can still connect under V0 or V1 while any tracked peer set registers that suite.
 //!
 //! ## Discovery
 //!

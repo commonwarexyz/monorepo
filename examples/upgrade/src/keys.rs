@@ -89,7 +89,7 @@ impl Keys {
             MAX_HANDSHAKE_AGE,
         )
         .with(self.identity.clone(), sake::X25519, sake::Version::V0)
-        .with(self.ml_dsa.clone(), KEM, sake::Version::V1);
+        .with(self.ml_dsa.clone(), KEM, sake::Version::V2);
         Cups::new(handshake, cups::Version::V1)
     }
 }
@@ -120,7 +120,7 @@ impl Identity {
                 version: Some(cups::Version::V0),
             },
             Era::PostQuantum => cups::Suite {
-                handshake: multi::Suite::new(self.ml_dsa.clone(), &KEM, Some(sake::Version::V1)),
+                handshake: multi::Suite::new(self.ml_dsa.clone(), &KEM, Some(sake::Version::V2)),
                 version: Some(cups::Version::V1),
             },
         }
