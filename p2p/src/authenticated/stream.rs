@@ -100,7 +100,7 @@ mod tests {
     use super::*;
     use commonware_cryptography::{ChaCha20Poly1305, ed25519::PrivateKey};
     use commonware_runtime::{Runner as _, Spawner as _, Supervisor as _, deterministic, mocks};
-    use commonware_stream::{cups, cups::Cups, sake, sake::Sake};
+    use commonware_stream::{SakeCupsSuite, cups, cups::Cups, sake, sake::Sake};
     use commonware_utils::non_empty_vec;
     use std::time::Duration;
 
@@ -110,6 +110,7 @@ mod tests {
     fn upgrader(seed: u64) -> SakeCups<PrivateKey, ChaCha20Poly1305> {
         Cups::<_, ChaCha20Poly1305>::new(
             Sake {
+                name: PrivateKey::from_seed(seed).public_key(),
                 signer: PrivateKey::from_seed(seed),
                 kem: sake::X25519,
                 synchrony_bound: Duration::from_secs(5),
@@ -155,7 +156,7 @@ mod tests {
                         context,
                         NAMESPACE,
                         LIMIT,
-                        |_| async { Some(non_empty_vec![(None, None)]) },
+                        |peer| async move { Some(non_empty_vec![SakeCupsSuite::self_named(peer)]) },
                         listener_stream,
                         listener_sink,
                     )
@@ -163,8 +164,8 @@ mod tests {
                 let (mut sender, _) = config
                     .dial(
                         context.child("dialer"),
-                        listener_key,
-                        (None, None),
+                        listener_key.clone(),
+                        SakeCupsSuite::self_named(listener_key),
                         dialer_stream,
                         dialer_sink,
                     )

@@ -170,7 +170,7 @@ where
                 return;
             }
         };
-        debug!(?peer, ?address, "completed handshake");
+        debug!(?peer, ?address, ?suite, "completed handshake");
 
         // Attempt to claim the connection. The tracker refuses a suite that no tracked peer set
         // registers for the peer.
@@ -338,6 +338,7 @@ mod tests {
         Error as RuntimeError, Runner as _, Stream, Supervisor as _, deterministic,
     };
     use commonware_stream::{
+        SakeCupsSuite,
         cups::{self, Cups},
         sake::{self, Sake},
         utils::Timeout,
@@ -377,6 +378,7 @@ mod tests {
             let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30_101);
             let handshake = Cups::<_, ChaCha20Poly1305>::new(
                 Sake {
+                    name: PrivateKey::from_seed(1).public_key(),
                     signer: PrivateKey::from_seed(1),
                     kem: sake::X25519,
                     synchrony_bound: Duration::from_secs(1),
@@ -416,8 +418,12 @@ mod tests {
             let tracker_task = context.child("tracker").spawn(|_| async move {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
-                        tracker::Message::Acceptable { responder, .. } => {
-                            let _ = responder.send(vec![(None, None)]);
+                        tracker::Message::Acceptable {
+                            public_key,
+                            responder,
+                            ..
+                        } => {
+                            let _ = responder.send(vec![SakeCupsSuite::self_named(public_key)]);
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);
@@ -551,6 +557,7 @@ mod tests {
             let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30_101);
             let handshake = Cups::<_, ChaCha20Poly1305>::new(
                 Sake {
+                    name: PrivateKey::from_seed(1).public_key(),
                     signer: PrivateKey::from_seed(1),
                     kem: sake::X25519,
                     synchrony_bound: Duration::from_secs(1),
@@ -586,8 +593,12 @@ mod tests {
             let tracker_task = context.child("tracker").spawn(|_| async move {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
-                        tracker::Message::Acceptable { responder, .. } => {
-                            let _ = responder.send(vec![(None, None)]);
+                        tracker::Message::Acceptable {
+                            public_key,
+                            responder,
+                            ..
+                        } => {
+                            let _ = responder.send(vec![SakeCupsSuite::self_named(public_key)]);
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);
@@ -642,6 +653,7 @@ mod tests {
             let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30_101);
             let handshake = Cups::<_, ChaCha20Poly1305>::new(
                 Sake {
+                    name: PrivateKey::from_seed(1).public_key(),
                     signer: PrivateKey::from_seed(1),
                     kem: sake::X25519,
                     synchrony_bound: Duration::from_secs(1),
@@ -677,8 +689,12 @@ mod tests {
             let tracker_task = context.child("tracker").spawn(|_| async move {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
-                        tracker::Message::Acceptable { responder, .. } => {
-                            let _ = responder.send(vec![(None, None)]);
+                        tracker::Message::Acceptable {
+                            public_key,
+                            responder,
+                            ..
+                        } => {
+                            let _ = responder.send(vec![SakeCupsSuite::self_named(public_key)]);
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);
@@ -733,6 +749,7 @@ mod tests {
             let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30_101);
             let handshake = Cups::<_, ChaCha20Poly1305>::new(
                 Sake {
+                    name: PrivateKey::from_seed(1).public_key(),
                     signer: PrivateKey::from_seed(1),
                     kem: sake::X25519,
                     synchrony_bound: Duration::from_secs(1),
@@ -773,8 +790,12 @@ mod tests {
             let tracker_task = context.child("tracker").spawn(|_| async move {
                 while let Some(message) = tracker_rx.recv().await {
                     match message {
-                        tracker::Message::Acceptable { responder, .. } => {
-                            let _ = responder.send(vec![(None, None)]);
+                        tracker::Message::Acceptable {
+                            public_key,
+                            responder,
+                            ..
+                        } => {
+                            let _ = responder.send(vec![SakeCupsSuite::self_named(public_key)]);
                         }
                         tracker::Message::Listen { reservation, .. } => {
                             let _ = reservation.send(None);

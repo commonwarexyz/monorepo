@@ -78,7 +78,7 @@ pub struct Directory<E: Rng + Clock + RuntimeMetrics, C: Array, S> {
     /// The releaser for the tracker actor.
     releaser: Releaser<C>,
 
-    /// Number of reservations granted, which identifies the next one.
+    /// Number of reservations granted. Used as the next reservation ID.
     reservations: u64,
 
     /// The metrics for the records.
@@ -132,8 +132,8 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: Array, S: Suite> Directory<E,
         true
     }
 
-    /// Returns whether the connection of a peer and its replacement must be closed: the peer is
-    /// blocked or no longer tracked, or the connection is stale.
+    /// Returns whether the peer's session and replacement must be closed because the peer is
+    /// blocked or not tracked, or because the connection is stale.
     pub fn teardown(&self, peer: &C) -> Teardown {
         if self.is_blocked(peer) {
             return Teardown::ALL;
@@ -165,9 +165,9 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: Array, S: Suite> Directory<E,
 
     /// Track new primary and secondary peer sets for the given index.
     ///
-    /// Returns peers whose connection state should be torn down because they were removed from all
+    /// Returns peers whose connection state must be torn down because they were removed from all
     /// tracked peer sets, had their address changed, or are connected under a suite that no tracked
-    /// peer set registers anymore.
+    /// peer set registers.
     ///
     /// Returns `None` if the index is invalid.
     pub fn track(
@@ -316,11 +316,11 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: Array, S: Suite> Directory<E,
 
     /// Attempt to reserve a peer for the dialer.
     ///
-    /// Returns the reservation with the address to dial and the suite to dial it under, which is
-    /// the one the peer's latest peer set registers. A peer connected under another suite is
-    /// dialed again to replace that connection. Returns `None` if the peer is no longer
-    /// dialable or cannot be reserved. The dialer works from a [Self::dialable] snapshot that may
-    /// predate changes to the peer's record.
+    /// Returns the reservation with the address to dial and the suite to dial it under. The suite
+    /// is the one the peer's latest peer set registers. A peer connected under another suite is
+    /// dialed again to replace that connection. Returns `None` if the peer is not dialable or
+    /// cannot be reserved. The dialer works from a [Self::dialable] snapshot that may predate
+    /// changes to the peer's record.
     pub fn dial(&mut self, peer: &C) -> Option<(Reservation<C>, Ingress, S)> {
         let record = self.peers.get(peer)?;
 
@@ -339,9 +339,8 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: Array, S: Suite> Directory<E,
     ///
     /// Returns `Some` on success, `None` otherwise.
     pub fn listen(&mut self, peer: &C, source_ip: IpAddr, suite: S) -> Option<Reservation<C>> {
-        // Re-check the source IP and suite when reserving: the handshake's earlier
-        // acceptability check may be stale if the peer's address changed or its suite was
-        // evicted.
+        // Re-check the source IP and suite when reserving. The handshake's earlier acceptability
+        // check may be stale if the peer's address changed or its suite was evicted.
         if !self.acceptable(peer, source_ip).contains(&suite) {
             return None;
         }
@@ -609,7 +608,7 @@ mod tests {
     fn primary(
         map: Map<ed25519::PublicKey, Address>,
     ) -> AddressableTrackedPeers<ed25519::PublicKey, (Address, ())> {
-        AddressableTrackedPeers::from(map).map(|address| (address, ()))
+        AddressableTrackedPeers::from(map).map(|_, address| (address, ()))
     }
 
     /// Returns peer sets that register every address under the unit suite.
@@ -617,7 +616,7 @@ mod tests {
         primary: Map<ed25519::PublicKey, Address>,
         secondary: Map<ed25519::PublicKey, Address>,
     ) -> AddressableTrackedPeers<ed25519::PublicKey, (Address, ())> {
-        AddressableTrackedPeers::new(primary, secondary).map(|address| (address, ()))
+        AddressableTrackedPeers::new(primary, secondary).map(|_, address| (address, ()))
     }
 
     fn metric_value(metrics: &str, name: &str, peer: &str) -> Option<i64> {

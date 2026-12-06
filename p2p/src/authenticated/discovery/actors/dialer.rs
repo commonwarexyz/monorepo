@@ -1,7 +1,7 @@
 //! Actor responsible for dialing peers and establishing connections.
 
 use crate::authenticated::{
-    Mailbox, Suite,
+    Mailbox, Named,
     discovery::{
         actors::{
             spawner,
@@ -77,7 +77,7 @@ where
 impl<E: Spawner + Clock + Network + Resolver + CryptoRng + Metrics, U: Upgrader> Actor<E, U>
 where
     U::PublicKey: PublicKey,
-    U::Suite: Suite + Default,
+    U::Suite: Named<U::PublicKey>,
 {
     pub fn new(context: E, cfg: Config<U>) -> Self {
         let attempts = context.family("attempts", "The number of dial attempts made to each peer");
@@ -237,6 +237,7 @@ mod tests {
     use commonware_macros::select;
     use commonware_runtime::{Clock, Runner, Supervisor as _, deterministic};
     use commonware_stream::{
+        SakeCupsSuite,
         cups::{self, Cups},
         sake::{self, Sake},
         utils::Timeout,
@@ -269,6 +270,7 @@ mod tests {
                         Timeout::new(
                             Cups::<_, ChaCha20Poly1305>::new(
                                 Sake {
+                                    name: signer.public_key(),
                                     signer,
                                     kem: sake::X25519,
                                     synchrony_bound: Duration::from_secs(5),
@@ -304,7 +306,11 @@ mod tests {
                 );
 
             let start = context.current();
-            dialer.dial_peer(reservation, (None, None), &mut supervisor);
+            dialer.dial_peer(
+                reservation,
+                SakeCupsSuite::self_named(peer.clone()),
+                &mut supervisor,
+            );
 
             // The outer dial timeout must cancel the pending handshake and drop its reservation
             // before the much longer handshake timeout can fire.
@@ -337,6 +343,7 @@ mod tests {
                     Timeout::new(
                         Cups::<_, ChaCha20Poly1305>::new(
                             Sake {
+                                name: signer.public_key(),
                                 signer,
                                 kem: sake::X25519,
                                 synchrony_bound: Duration::from_secs(5),
@@ -406,9 +413,10 @@ mod tests {
                             dial_count += 1;
                             let ingress: Ingress =
                                 SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8000).into();
+                            let suite = SakeCupsSuite::self_named(public_key.clone());
                             let metadata = Metadata::Dialer(public_key, ingress);
                             let res = tracker::Reservation::new(metadata, 0, releaser.clone());
-                            let _ = reservation.send(Some((res, (None, None))));
+                            let _ = reservation.send(Some((res, suite)));
                         }
                         _ => {}
                     },
@@ -439,6 +447,7 @@ mod tests {
                         Timeout::new(
                             Cups::<_, ChaCha20Poly1305>::new(
                                 Sake {
+                                    name: signer.public_key(),
                                     signer,
                                     kem: sake::X25519,
                                     synchrony_bound: Duration::from_secs(5),
@@ -515,6 +524,7 @@ mod tests {
                         Timeout::new(
                             Cups::<_, ChaCha20Poly1305>::new(
                                 Sake {
+                                    name: signer.public_key(),
                                     signer,
                                     kem: sake::X25519,
                                     synchrony_bound: Duration::from_secs(5),
@@ -578,9 +588,10 @@ mod tests {
                             dial_count += 1;
                             let ingress: Ingress =
                                 SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8000).into();
+                            let suite = SakeCupsSuite::self_named(public_key.clone());
                             let metadata = Metadata::Dialer(public_key, ingress);
                             let res = tracker::Reservation::new(metadata, 0, releaser.clone());
-                            let _ = reservation.send(Some((res, (None, None))));
+                            let _ = reservation.send(Some((res, suite)));
                         }
                         _ => {}
                     },
@@ -610,6 +621,7 @@ mod tests {
                         Timeout::new(
                             Cups::<_, ChaCha20Poly1305>::new(
                                 Sake {
+                                    name: signer.public_key(),
                                     signer,
                                     kem: sake::X25519,
                                     synchrony_bound: Duration::from_secs(5),
@@ -684,6 +696,7 @@ mod tests {
                         Timeout::new(
                             Cups::<_, ChaCha20Poly1305>::new(
                                 Sake {
+                                    name: signer.public_key(),
                                     signer,
                                     kem: sake::X25519,
                                     synchrony_bound: Duration::from_secs(5),

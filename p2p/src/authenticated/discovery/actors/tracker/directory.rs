@@ -2,7 +2,7 @@ use super::{Metadata, Reservation, bit_set::BitSet, metrics::Metrics, record::Re
 use crate::{
     AddressableTrackedPeers, Ingress, PeerSetUpdate, TrackedPeers,
     authenticated::{
-        Suite,
+        Named,
         dialing::{ConnectResult, DialStatus, Dialable, ReserveResult, Status, Teardown, earliest},
         discovery::{
             actors::tracker::ingress::Releaser,
@@ -87,19 +87,18 @@ pub struct Directory<E: Rng + Clock + RuntimeMetrics, C: PublicKey, S> {
     /// The releaser for the tracker actor.
     releaser: Releaser<C>,
 
-    /// Number of reservations granted, which identifies the next one.
+    /// Number of reservations granted. Used as the next reservation ID.
     reservations: u64,
 
     /// The metrics for the records.
     metrics: Metrics<C>,
 }
 
-impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Suite + Default>
-    Directory<E, C, S>
-{
+impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Named<C>> Directory<E, C, S> {
     /// Create a new set of records using the given bootstrappers and local node information.
     ///
-    /// A bootstrapper is reached under the default suite while no tracked peer set names it.
+    /// A bootstrapper is reached under the suite that follows from its name while no tracked
+    /// peer set names it.
     pub fn init(
         context: E,
         bootstrappers: Vec<(C, Ingress)>,
@@ -110,7 +109,8 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Suite + Default
         // Create the list of peers and add the bootstrappers.
         let mut peers = HashMap::new();
         for (peer, ingress) in bootstrappers {
-            peers.insert(peer, Record::bootstrapper(ingress, S::default()));
+            let suite = S::named(&peer);
+            peers.insert(peer, Record::bootstrapper(ingress, suite));
         }
 
         // Add myself to the list of peers.
@@ -169,8 +169,8 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Suite + Default
         true
     }
 
-    /// Returns whether the connection of a peer and its replacement must be closed: the peer is
-    /// blocked or no longer tracked, or the connection is stale.
+    /// Returns whether the peer's session and replacement must be closed because the peer is
+    /// blocked or not tracked, or because the connection is stale.
     pub fn teardown(&self, peer: &C) -> Teardown {
         if self.is_blocked(peer) {
             return Teardown::ALL;
@@ -385,7 +385,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Suite + Default
     ///
     /// Returns `Some` on success, `None` otherwise.
     pub fn listen(&mut self, peer: &C, suite: S) -> Option<Reservation<C>> {
-        // Re-check the suite when reserving: the handshake's earlier acceptability check may be
+        // Re-check the suite when reserving. The handshake's earlier acceptability check may be
         // stale if the suite was evicted.
         if !self.acceptable(peer).contains(&suite) {
             return None;
@@ -740,7 +740,7 @@ mod tests {
             directory
                 .track(0, TrackedPeers::from(set_0).into())
                 .unwrap();
-            let reservation = directory.listen(&peer_1, ()).expect("peer should reserve");
+            let reservation = directory.listen(&peer_1, ()).expect("peer must reserve");
             directory.connect(&peer_1, false);
 
             let set_1: OrderedSet<_> = [peer_2.clone()].into_iter().try_collect().unwrap();
@@ -1199,7 +1199,7 @@ mod tests {
                 .track(0, TrackedPeers::from(peer_set).into())
                 .unwrap();
 
-            let _reservation = directory.listen(&pk_1, ()).expect("peer should reserve");
+            let _reservation = directory.listen(&pk_1, ()).expect("peer must reserve");
             let connected_at: i64 = context.current().epoch_millis().try_into().unwrap();
             directory.connect(&pk_1, false);
 

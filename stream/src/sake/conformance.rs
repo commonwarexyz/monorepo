@@ -1,7 +1,7 @@
 //! SAKE and CUPS wire conformance tests.
 
 use crate::{
-    Upgrader as _,
+    SakeCupsSuite, Upgrader as _,
     cups::{self, Cups},
     sake::{self, Sake},
 };
@@ -80,6 +80,7 @@ fn exchange(seed: u64, sake: sake::Version, cups: cups::Version) -> Vec<u8> {
         // Complete the handshake.
         let listener_handshake = Cups::<_, ChaCha20Poly1305>::new(
             Sake {
+                name: listener.public_key(),
                 signer: listener.clone(),
                 kem: X25519,
                 synchrony_bound: Duration::from_secs(5),
@@ -94,7 +95,7 @@ fn exchange(seed: u64, sake: sake::Version, cups: cups::Version) -> Vec<u8> {
                     context,
                     NAMESPACE,
                     MAX_MESSAGE_SIZE,
-                    |_| async { Some(non_empty_vec![(None, None)]) },
+                    |peer| async move { Some(non_empty_vec![SakeCupsSuite::self_named(peer)]) },
                     listener_stream,
                     listener_sink,
                 )
@@ -102,6 +103,7 @@ fn exchange(seed: u64, sake: sake::Version, cups: cups::Version) -> Vec<u8> {
         });
         let (mut dialer_tx, mut dialer_rx) = Cups::<_, ChaCha20Poly1305>::new(
             Sake {
+                name: dialer.public_key(),
                 signer: dialer,
                 kem: X25519,
                 synchrony_bound: Duration::from_secs(5),
@@ -115,7 +117,7 @@ fn exchange(seed: u64, sake: sake::Version, cups: cups::Version) -> Vec<u8> {
             NAMESPACE,
             MAX_MESSAGE_SIZE,
             listener.public_key(),
-            (None, None),
+            SakeCupsSuite::self_named(listener.public_key()),
             dialer_stream,
             dialer_sink,
         )

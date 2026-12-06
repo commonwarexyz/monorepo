@@ -6,20 +6,21 @@
 //!
 //! # Protocol
 //!
-//! The dialer knows the expected listener identity. It first sends its own public key in a
-//! cleartext prelude. The listener passes this unauthenticated claim to its bouncer and proceeds
-//! only if accepted, using that identity as the expected peer in SAKE.
+//! The dialer knows the key the listener must hold from the listener's [Suite]. It first sends
+//! its own name in a cleartext prelude. The listener passes this unauthenticated claim to its
+//! bouncer and proceeds only if accepted, trying the key of each suite the bouncer returns as the
+//! expected peer in SAKE.
 //!
 //! The peers then exchange SAKE's `Syn`, `SynAck`, and `Ack`. The listener verifies the signed
 //! `Syn` before sending `SynAck`. The dialer returns its transcript after sending `Ack`. The
-//! listener returns the admitted identity and its transcript only after verifying `Ack`.
+//! listener returns the admitted name and its transcript only after verifying `Ack`.
 //!
-//! Verifying `Syn` proves the claim under [Version::V1], which commits both identities before
-//! every signature. [Version::V0] signs `Syn` before committing the dialer identity, so it proves
-//! the claim only if the signature scheme never lets a signature verify under a public key other
-//! than the signer's. With a scheme that admits such key substitution, like ECDSA, a dialer can
-//! complete a V0 handshake under a public key other than its own, provided the bouncer admits
-//! that key.
+//! [Version::V1] commits both keys before every signature, so verifying `Syn` proves that the
+//! dialer holds a key registered for the name it claims. [Version::V0] signs `Syn` before
+//! committing the dialer's key, so it proves this only if the signature scheme never lets a
+//! signature verify under a public key other than the signer's. With a scheme that admits such
+//! key substitution, like ECDSA, a dialer can complete a V0 handshake under a public key other
+//! than its own, provided the bouncer returns a suite with that key.
 //!
 //! Every prelude or handshake message has a canonical u32 varint length prefix followed by its
 //! encoded bytes. Each frame is bounded by that type's fixed encoded size and decoded exactly.
@@ -40,7 +41,7 @@
 
 mod protocol;
 pub use commonware_cryptography::handshake::sake::{Version, X25519};
-pub use protocol::{Error, Sake};
+pub use protocol::{Error, Sake, Suite};
 
 #[cfg(all(test, feature = "arbitrary"))]
 mod conformance;

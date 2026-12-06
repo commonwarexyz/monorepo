@@ -25,8 +25,10 @@
 //! peer set keeps the suite it registers for a peer until the set is evicted. A peer is dialed
 //! under the suite of the latest set that names it and accepted under the suite of any tracked
 //! set, so two peers that register a new suite at different times stay connected. Peer sets
-//! registered through [`Manager::track`](crate::Manager::track) carry the default suite, and so
-//! does a bootstrapper that no tracked set names.
+//! registered through [`Manager::track`](crate::Manager::track) carry the suite that follows from
+//! each peer's name ([`Named`]), and so does a bootstrapper that no tracked set names. With
+//! [`SakeCups`](commonware_stream::SakeCups) that suite says the peer holds the key it is named
+//! by.
 //!
 //! Two peers connected under an older suite move to the latest once both register it. They
 //! connect again under the latest suite while the old connection carries traffic, and the old
@@ -228,6 +230,7 @@
 //! let p2p_cfg = discovery::Config::local(
 //!     Cups::<_, ChaCha20Poly1305>::new(
 //!         Sake {
+//!             name: signer.public_key(),
 //!             signer: signer.clone(),
 //!             kem: sake::X25519,
 //!             synchrony_bound: Duration::from_secs(5),
@@ -283,7 +286,7 @@ mod network;
 mod types;
 
 pub use crate::authenticated::{
-    Suite,
+    Named, Suite,
     channels::{Error, Receiver, Sender},
     max_size,
 };
@@ -298,6 +301,8 @@ pub trait Handshake: commonware_stream::Handshake<PublicKey: PublicKey> {
     fn sign(&self, namespace: &[u8], message: &[u8]) -> <Self::PublicKey as Verifier>::Signature;
 }
 
+/// Gossip is verified under a peer's name, so the name must be the signer's public key.
+/// [Network::new] panics otherwise.
 impl<S: Signer, K: Kem> Handshake for Sake<S, K> {
     fn sign(&self, namespace: &[u8], message: &[u8]) -> S::Signature {
         self.signer.sign(namespace, message)
