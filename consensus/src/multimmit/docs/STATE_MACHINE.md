@@ -768,8 +768,10 @@ derives every remaining ceiling before startup.
   capacity owner. Every producer-header or DA-vote signing row owns one durable signing effect, so
   the signing mirror also shares `max_outbox_effects`. Neither path introduces a second, tighter
   capacity edge.
-- Own-message publications stay outstanding until their view retires, so their family bound counts
-  the larger of `W + 1` and the views the durable state still holds. After a restart under a smaller
+- Own-message publications stay outstanding until their view retires or is exited through a
+  nullification, so their family bound counts the larger of `W + 1` and the views the durable
+  state still holds. Under the fault bound a view with a nullification never forms an L-QC, and
+  the nullification, forwarded and served by the resolver, supersedes every share for the view. After a restart under a smaller
   view retention, the writer's larger window fits until the next exit compacts it.
 - Data-availability publications (a block, a DA vote and a certificate per pipeline slot) are
   bounded per chain, three per slot of its pipeline window. A chain whose certificates are late

@@ -598,7 +598,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             Retirement
         );
         ensure!(
-            retired == self.obligations_retired_by_floor(floor),
+            retired == self.obligations_retired_by_advance(floor, view, proof.as_ref()),
             Retirement
         );
 
