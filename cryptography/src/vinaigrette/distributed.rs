@@ -728,9 +728,9 @@ pub fn eval_pad_on_target(pad_cols: &[u8], target: &[u8], width: usize) -> Vec<u
 pub struct DistributedKeyShare<P: Params> {
     /// Committee size n.
     pub n: usize,
-    /// Honest-supermajority MPC polynomial degree f = (n - 1) / 3.
+    /// MPC Shamir polynomial degree `f = M::max_faults(n)`.
     pub degree: usize,
-    /// Online signing threshold t = 2f + 1 (signing polynomial degree 2f).
+    /// Online signing polynomial threshold `t = (n + f) / 2 + 1` (degree `t - 1`).
     pub signing_threshold: usize,
     /// Zero-based participant index 0..n.
     pub index: usize,
