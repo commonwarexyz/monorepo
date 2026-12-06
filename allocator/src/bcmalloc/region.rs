@@ -141,14 +141,13 @@ pub struct Stats {
     pub committed: usize,
     /// How many heaps are claimed right now.
     pub heaps_in_use: usize,
-    /// How much of it the region keeps once it holds it: the pin of [`Capacity::Auto`], rounded
+    /// How much of it the region keeps once it holds it: the pin of [`Config::pin`], rounded
     /// down to whole chunks and at most the capacity, or zero if nothing is pinned.
     pub pinned: usize,
-    /// How much of it is in chunks that may hold pages: those in use, and those that were freed
-    /// and not given back since. The pin is measured against this. It is an upper bound on the
-    /// pages of chunks that were handed out, and does not count pages that come before a chunk
-    /// is used, as in a transparent huge page, in locked memory, in a prefaulted pin or in a
-    /// region backed up front.
+    /// How much of it is in chunks that may hold pages: those in use, those that were freed and
+    /// not given back since, and shares backed at creation with [`Config::prefault_pin`]. The pin
+    /// is measured against this. It does not count pages that come before a chunk is used via a
+    /// transparent huge page, locked memory or an eagerly backed region.
     pub resident: usize,
 }
 
@@ -608,15 +607,54 @@ impl<'a> Region<'a> {
     }
 
     /// Commits the memory that the region pins, before anything is allocated from it, so that
-    /// the first claims do not wait for it in steps. Each end of each part gets the same share,
-    /// rounded down to whole bitmap words, because the workload decides which of them it uses:
-    /// a part belongs to a NUMA node and a zone, single chunks come from its low end and runs
-    /// from its high end. A share that the operating system refuses is committed as it is
-    /// needed. The bitmap words of each share that is committed are handed to `committed`.
+    /// the first claims do not wait for it in steps. Each end of each part on an allowed NUMA
+    /// node gets the same share, rounded down to whole bitmap words and clamped to half the part,
+    /// because the workload decides which of them it uses: a part belongs to a NUMA node and a
+    /// zone, single chunks come from its low end and runs from its high end. A share that the
+    /// operating system refuses is committed as it is needed. The bitmap words of each share that
+    /// is committed are handed to `committed`.
     pub(crate) fn commit_pinned(&self, committed: impl FnMut(Range<usize>)) {
+        self.commit_pinned_for(|node| self.nodes == 1 || sys::node_allowed(node), committed);
+    }
+
+    /// Like [`commit_pinned`](Self::commit_pinned), choosing which NUMA nodes receive shares
+    /// with `allowed`. Falls back to all nodes if `allowed` accepts none.
+    pub(crate) fn commit_pinned_for(
+        &self,
+        mut allowed: impl FnMut(usize) -> bool,
+        committed: impl FnMut(Range<usize>),
+    ) {
         let words = self.floor.saturating_sub(WORD) / WORD;
-        self.chunks
-            .commit_ends(words / (2 * self.nodes * self.zones), committed);
+        if words == 0 {
+            return;
+        }
+        let mut mask = [0_u64; sys::MAX_NODES / 64];
+        let mut active_nodes = 0;
+        for node in 0..self.nodes {
+            if allowed(node) {
+                mask[node / 64] |= 1 << (node % 64);
+                active_nodes += 1;
+            }
+        }
+        let all = active_nodes == 0;
+        let nodes = if all { self.nodes } else { active_nodes };
+        let share = words / (2 * nodes * self.zones);
+        self.chunks.commit_ends(
+            share,
+            |part| {
+                let node = part / self.zones;
+                all || (mask[node / 64] >> (node % 64)) & 1 != 0
+            },
+            committed,
+        );
+    }
+
+    /// Records that the chunks of `words` were backed with pages at creation, before the region
+    /// is published, so they count against the pin and can be reclaimed if the region grows above
+    /// the pin elsewhere.
+    fn note_prefaulted(&self, words: Range<usize>) {
+        let count = self.chunks.mark_dirty(words);
+        self.occupancy.resident.fetch_add(count, Ordering::Relaxed);
     }
 
     /// Claims a free heap, or returns `None` if every one is in use, or if the operating system
@@ -725,7 +763,7 @@ impl<'a> Region<'a> {
                 return false;
             }
             if self.prefault {
-                sys::populate(NonNull::new_unchecked(slots), len);
+                let _ = sys::populate(NonNull::new_unchecked(slots), len);
             }
         }
         true
@@ -1947,11 +1985,18 @@ impl Mapping {
         let prefault = config.prefaults_pin();
         mapping.region().commit_pinned(|words| {
             if prefault {
+                let mut populated = true;
                 for table in &tables {
                     let (from, len) = table.pages(&words, page);
                     // SAFETY: the pages lie in the reservation and are accessible, because the
                     // words are committed, and no other thread has the region yet.
-                    unsafe { sys::populate(NonNull::new_unchecked(from), len) };
+                    if !unsafe { sys::populate(NonNull::new_unchecked(from), len) } {
+                        populated = false;
+                        break;
+                    }
+                }
+                if populated {
+                    mapping.region().note_prefaulted(words);
                 }
             }
         });
@@ -2064,8 +2109,8 @@ impl Mapping {
                 // SAFETY: both ranges are inside the reservation and accessible, and no other
                 // thread has the region yet.
                 unsafe {
-                    sys::populate(self.base, bins - start);
-                    sys::populate(
+                    let _ = sys::populate(self.base, bins - start);
+                    let _ = sys::populate(
                         NonNull::new_unchecked(self.base.as_ptr().add(after_bins - start)),
                         end - after_bins,
                     );
@@ -3044,11 +3089,17 @@ mod tests {
                     }
                 }
             }
+            let expected_resident = if prefault {
+                share * 2 * region.nodes * region.zones * SLAB_ALIGN
+            } else {
+                0
+            };
             assert_eq!(
                 region.stats().resident,
-                0,
-                "chunks that were never used are not counted"
+                expected_resident,
+                "prefaulted shares count toward resident memory"
             );
+            region.check_resident();
             let heap = region.heap().unwrap();
             let layout = Layout::from_size_align(3 * MIB, 16).unwrap();
             let block = heap.alloc_zeroed(layout).unwrap();
@@ -3060,6 +3111,71 @@ mod tests {
                 heap.dealloc(block, layout);
             }
         }
+    }
+
+    #[test]
+    fn unused_prefaulted_shares_are_reclaimed_when_the_region_grows_above_its_pin() {
+        let config = Config::new()
+            .capacity(Capacity::Fixed(64 * MIB))
+            .pin(16 * MIB)
+            .prefault_pin(true)
+            .max_heaps(4)
+            .numa(false);
+        let mapping = Mapping::new(&config).unwrap();
+        let region = mapping.region();
+        assert_eq!(region.stats().resident, 16 * MIB);
+        region.check_resident();
+
+        // Below the floor, trim keeps the prefaulted shares intact.
+        region.trim();
+        assert_eq!(region.stats().resident, 16 * MIB);
+
+        // Allocate a single 24 MiB block, pushing resident memory past the 16 MiB + 4 MiB floor
+        // while leaving the other prefaulted ends untouched.
+        let heap = region.heap().unwrap();
+        let layout = Layout::from_size_align(24 * MIB, 16).unwrap();
+        let block = heap.alloc(layout).unwrap();
+        assert!(region.stats().resident > 24 * MIB);
+
+        // Trimming reclaims the unused prefaulted shares instead of letting them compound with
+        // the floor.
+        region.trim();
+        assert_eq!(region.stats().resident, 24 * MIB);
+        region.check_resident();
+
+        // Freeing the block and trimming drops back to the pin.
+        // SAFETY: the block is live with this layout and freed once.
+        unsafe { heap.dealloc(block, layout) };
+        drop(heap);
+        region.trim();
+        let resident = region.stats().resident;
+        assert!(
+            (16 * MIB..=20 * MIB).contains(&resident),
+            "resident {resident} should settle at the 16 MiB pin (+ up to 4 MiB)"
+        );
+        region.check_resident();
+    }
+
+    #[test]
+    fn commit_pinned_for_scopes_shares_to_allowed_numa_nodes_without_overlap() {
+        // Two nodes, two zones per node -> 4 parts of 4 words each (16 words total).
+        // With 12 words pinned and only node 0 allowed, shares clamp to half of each 4-word part
+        // (2 words per end) so the two ends never overlap and node 1 receives nothing.
+        let test = crate::bcmalloc::testing::TestRegion::with_nodes(16 * 64, 1, 2)
+            .with_huge_zone()
+            .with_pinned(12 * 64);
+        let region = test.region();
+        let mut ranges = std::vec::Vec::new();
+        region.commit_pinned_for(|node| node == 0, |words| ranges.push(words));
+        assert_eq!(ranges, [0..2, 2..4, 4..6, 6..8]);
+
+        // If no node is reported as allowed, fall back to all nodes.
+        let mut fallback = std::vec::Vec::new();
+        region.commit_pinned_for(|_| false, |words| fallback.push(words));
+        assert_eq!(
+            fallback,
+            [0..1, 3..4, 4..5, 7..8, 8..9, 11..12, 12..13, 15..16]
+        );
     }
 
     #[test]

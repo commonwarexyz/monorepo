@@ -174,11 +174,10 @@
 //!   taken, and strict overcommit, a limit on the process's data or memory that the program
 //!   locked ahead counts it from then on. A pin too small for a share at each place makes
 //!   nothing usable early, and a share that the system refuses is made usable in steps, like
-//!   the rest. With `prefault` the shares are also backed with pages then, with the metadata
-//!   that describes them, on macOS too. They are in the program's memory from the start, and if
-//!   that much is not free, the allocation that creates the region stalls or the system stops
-//!   the process. Pages there that the program never uses are not counted and stay, unless
-//!   they share a huge page with a chunk that goes back. [`Stats::pinned`] and
+//!   the rest. With [`Config::prefault_pin`] the shares are also backed with pages then, with
+//!   the metadata that describes them, on macOS too, scoped to the NUMA nodes in the process's
+//!   CPU affinity on Linux. Populated shares are counted in [`Stats::resident`] from creation
+//!   and can be reclaimed if the region grows above its pin elsewhere. [`Stats::pinned`] and
 //!   [`Stats::resident`] tell the pin and the count.
 //! - A region backed up front with `Commit::Populate` or `Commit::Lock` keeps every page and
 //!   gives nothing back. So does any region once the kernel refuses to take pages back, as it does

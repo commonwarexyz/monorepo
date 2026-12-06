@@ -348,25 +348,53 @@ impl<'a> Chunks<'a> {
         committed * WORD - if last { short } else { 0 }
     }
 
-    /// Commits `words` bitmap words at the low end of every part and as many at its high end,
-    /// which are where single chunks and runs are first taken. `words` is at most half of the
-    /// shortest part. Words that the operating system refuses stay as they are, for the claim
-    /// that needs them to commit. Each end whose words are committed is handed to `committed`.
-    pub(crate) fn commit_ends(&self, words: usize, mut committed: impl FnMut(Range<usize>)) {
+    /// Commits up to `words` bitmap words at the low end and at the high end of every part for
+    /// which `include` returns true, clamped to half of each part so the two ends never overlap.
+    /// Words that the operating system refuses stay as they are, for the claim that needs them to
+    /// commit. Each end whose words are committed is handed to `committed`.
+    pub(crate) fn commit_ends(
+        &self,
+        words: usize,
+        mut include: impl FnMut(usize) -> bool,
+        mut committed: impl FnMut(Range<usize>),
+    ) {
         if words == 0 {
             return;
         }
         for part in 0..self.shape.parts {
+            if !include(part) {
+                continue;
+            }
             let Range { start, end } = self.frontier.bounds(part);
+            let take = words.min((end - start) / 2);
+            if take == 0 {
+                continue;
+            }
             for (share, prefer) in [
-                (start..start + words, End::Low),
-                (end - words..end, End::High),
+                (start..start + take, End::Low),
+                (end - take..end, End::High),
             ] {
                 if self.frontier.ensure(share.clone(), prefer) {
                     committed(share);
                 }
             }
         }
+    }
+
+    /// Marks every valid chunk in `words` as dirty and announces the words in the summary, before
+    /// the region is published, returning how many chunks were marked.
+    pub(crate) fn mark_dirty(&self, words: Range<usize>) -> usize {
+        if words.is_empty() {
+            return 0;
+        }
+        let mut marked = 0;
+        for w in words.clone() {
+            let valid = self.valid_mask(w);
+            self.word(DIRTY, w).fetch_or(valid, Ordering::Relaxed);
+            marked += valid.count_ones() as usize;
+        }
+        self.announce(words);
+        marked
     }
 
     /// The number of chunks currently free. This walks the whole bitmap, which only tests afford.
@@ -1587,12 +1615,24 @@ mod tests {
         let mut committed = Vec::new();
         bitmap
             .chunks()
-            .commit_ends(1, |words| committed.push(words));
+            .commit_ends(1, |_| true, |words| committed.push(words));
         assert_eq!(committed, [0..1, 3..4, 4..5]);
         assert_eq!(bitmap.recorder().committed(), 3);
-        bitmap
+        bitmap.chunks().commit_ends(
+            0,
+            |_| true,
+            |words| panic!("{words:?} handed on for an empty share"),
+        );
+        // Excluding part 0 leaves only part 1, and shares clamp to half the part.
+        let filtered = Bitmap::with_shape(Shape {
+            parts: 2,
+            ..Shape::plain(8 * WORD)
+        });
+        let mut only_second = Vec::new();
+        filtered
             .chunks()
-            .commit_ends(0, |words| panic!("{words:?} handed on for an empty share"));
+            .commit_ends(5, |part| part == 1, |words| only_second.push(words));
+        assert_eq!(only_second, [4..6, 6..8]);
     }
 
     #[test]

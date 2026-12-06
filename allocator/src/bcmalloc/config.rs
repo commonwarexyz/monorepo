@@ -140,9 +140,15 @@ impl Config {
     /// with the entries of the bitmap, the chunk map and the slab descriptors that describe them,
     /// so that neither a first allocation from them nor its bookkeeping waits for a page fault.
     ///
-    /// Applies under [`Commit::Lazy`] when a pin is set. Where the region is usable from the
-    /// start, as on macOS, the same shares are backed. A share that the system refuses to make
-    /// usable is not. False by default, and it does nothing without a pin.
+    /// Applies under [`Commit::Lazy`] when a pin is set. On multi-node Linux systems, shares are
+    /// split only across NUMA nodes permitted by the process's CPU affinity. Where the region is
+    /// usable from the start, as on macOS, the same shares are backed. A share that the system
+    /// refuses to commit or populate is skipped.
+    ///
+    /// Populated shares count toward [`Stats::resident`](crate::bcmalloc::Stats::resident) and
+    /// the pin floor from creation, so unused shares stay warm while the region is at or below
+    /// its pin and can be reclaimed by purging or trimming if the region grows above the pin
+    /// elsewhere. False by default, and it does nothing without a pin.
     #[must_use]
     pub const fn prefault_pin(mut self, enabled: bool) -> Self {
         self.prefault_pin = enabled;
