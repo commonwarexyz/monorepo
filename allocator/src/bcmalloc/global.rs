@@ -193,7 +193,7 @@ pub struct Bcmalloc {
     creating: AtomicUsize,
     /// How many times a thread marked as creating a region got a reservation to back.
     #[cfg(test)]
-    backings: AtomicUsize,
+    creations: AtomicUsize,
     /// How many times a region was asked for.
     #[cfg(test)]
     reserves: AtomicUsize,
@@ -292,7 +292,7 @@ impl Bcmalloc {
             region: AtomicPtr::new(ptr::null_mut()),
             creating: AtomicUsize::new(NOBODY),
             #[cfg(test)]
-            backings: AtomicUsize::new(0),
+            creations: AtomicUsize::new(0),
             #[cfg(test)]
             reserves: AtomicUsize::new(0),
             key: AtomicUsize::new(tls::NO_KEY),
@@ -486,6 +486,8 @@ impl Bcmalloc {
     /// Frees the block that `ptr` points to without its layout, as C's `free` does, and ignores
     /// a pointer outside the region.
     ///
+    /// It leaves the calling thread's `errno` as it was, as C's `free` does.
+    ///
     /// # Safety
     ///
     /// A pointer inside the region must be the start of a live block from this allocator, and the
@@ -578,7 +580,7 @@ impl Bcmalloc {
                         break;
                     }
                 }
-                _ if tls::backing() => return None,
+                _ if tls::creating_region() => return None,
                 holder if holder == me => yield_now(),
                 // The holder is a thread of the process this one was forked from.
                 holder => {
@@ -591,20 +593,22 @@ impl Bcmalloc {
                 }
             }
         }
-        tls::set_backing(true);
+        tls::set_creating_region(true);
         let created = self.reserve().and_then(|mapping| {
             #[cfg(test)]
-            if tls::backing() {
-                self.backings.fetch_add(1, Ordering::Relaxed);
+            if tls::creating_region() {
+                self.creations.fetch_add(1, Ordering::Relaxed);
             }
             mapping.back(&self.config).map(|()| mapping)
         });
-        tls::set_backing(false);
         let region = self.publish(created);
-        // The thread that was creating lets go. A refused configuration stays refused.
+        // The thread that was creating lets go before clearing the mark, so a signal handler
+        // that allocates or forks in between never waits on its own turn or publishes over us.
+        // A refused configuration stays refused.
         let _ = self
             .creating
             .compare_exchange(me, NOBODY, Ordering::Release, Ordering::Relaxed);
+        tls::set_creating_region(false);
         region
     }
 
@@ -612,36 +616,25 @@ impl Bcmalloc {
     /// one, and remembers a refused configuration. A reservation that the operating system
     /// refused publishes nothing and is not remembered, so the next allocation asks again.
     ///
-    /// No other thread of the process publishes while the turn is held, so the compare-exchange
-    /// cannot fail. If it did, the mapping is dropped and the region that is there is returned.
+    /// No other thread of the process publishes while the turn is held, so no region is there yet.
     fn publish(&self, created: Result<Mapping, Error>) -> Option<&'static Region<'static>> {
         match created {
             Ok(mapping) => {
+                debug_assert!(
+                    self.existing().is_none(),
+                    "a region was published while this thread held the turn to create one"
+                );
                 let candidate = ptr::from_ref(mapping.region())
                     .cast::<Region<'static>>()
                     .cast_mut();
-                // SAFETY: nobody knows the region yet, the mapping lives until the end of this
-                // arm and is leaked if the region is published, and the forks are a static.
-                let published = unsafe {
+                // SAFETY: nobody knows the region yet, the mapping is leaked once the region is
+                // published, and the forks are a static.
+                unsafe {
                     FORKS.publish(candidate, || {
-                        self.region
-                            .compare_exchange(
-                                ptr::null_mut(),
-                                candidate,
-                                Ordering::AcqRel,
-                                Ordering::Relaxed,
-                            )
-                            .is_ok()
-                    })
-                };
-                if published {
-                    Some(mapping.leak())
-                } else {
-                    // A region is there already. Our mapping has no users, so dropping it unmaps
-                    // it.
-                    drop(mapping);
-                    self.existing()
+                        self.region.store(candidate, Ordering::Release);
+                    });
                 }
+                Some(mapping.leak())
             }
             Err(Error::InvalidConfig) => {
                 self.creating.store(REFUSED, Ordering::Release);
@@ -982,7 +975,7 @@ mod tests {
             .commit(Commit::Populate);
         let allocator = start_together(config, 8);
         assert_eq!(
-            allocator.backings.load(Ordering::Relaxed),
+            allocator.creations.load(Ordering::Relaxed),
             1,
             "every thread that raced for the region backed one of its own"
         );
@@ -999,7 +992,7 @@ mod tests {
         assert_eq!(
             (
                 allocator.reserves.load(Ordering::Relaxed),
-                allocator.backings.load(Ordering::Relaxed)
+                allocator.creations.load(Ordering::Relaxed)
             ),
             (1, 1),
             "threads that raced for the region prefaulted pins of their own"
@@ -1082,21 +1075,21 @@ mod tests {
     }
 
     #[test]
-    fn an_allocation_made_while_its_own_thread_backs_the_region_gets_no_memory() {
+    fn an_allocation_made_while_its_own_thread_creates_the_region_gets_no_memory() {
         let config = Config::new()
             .capacity(Capacity::Fixed(1 << 26))
             .max_heaps(4)
             .commit(Commit::Populate);
         let allocator: &'static Bcmalloc = Box::leak(Box::new(Bcmalloc::with_config(config)));
-        // What a call into the system sees when it allocates while this thread backs the region.
+        // What a call into the system sees when it allocates while this thread creates the region.
         // SAFETY: getpid has no preconditions.
         let me = unsafe { libc::getpid() } as usize + 2;
         allocator.creating.store(me, Ordering::Release);
         let (sender, receiver) = std::sync::mpsc::channel();
         let inner = std::thread::spawn(move || {
-            tls::set_backing(true);
+            tls::set_creating_region(true);
             let refused = allocator.create().is_none();
-            tls::set_backing(false);
+            tls::set_creating_region(false);
             sender.send(refused).unwrap();
         });
         let refused = receiver
@@ -1105,11 +1098,11 @@ mod tests {
         inner.join().unwrap();
         assert!(refused);
         // Once the thread is done, the region is created as usual, by a thread that is marked
-        // as backing while it backs and not after.
+        // as creating while it creates and not after.
         allocator.creating.store(NOBODY, Ordering::Release);
         let block = NonNull::new(allocator.malloc(16)).unwrap();
-        assert_eq!(allocator.backings.load(Ordering::Relaxed), 1);
-        assert!(!tls::backing());
+        assert_eq!(allocator.creations.load(Ordering::Relaxed), 1);
+        assert!(!tls::creating_region());
         // SAFETY: the block is live and freed once.
         unsafe { allocator.free_unsized(block) };
     }
