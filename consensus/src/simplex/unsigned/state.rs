@@ -196,15 +196,32 @@ impl<D: Digest> CandidateState<D> {
         union2_len(&self.notarize, &self.echo) >= quorum
     }
 
-    /// `|N(c)| = |Notarized(c) UNION Finalize(c)|`.
+    /// `|N(c)| = |Notarized(c) UNION Finalize(c) UNION F(c)|`.
     fn n_count(&self) -> usize {
-        union2_len(&self.notarized_votes, &self.finalize)
+        union3_len(
+            &self.notarized_votes,
+            &self.finalize,
+            &self.statement_supporters,
+        )
     }
 
-    /// Distinct senders in `N(c) = Notarized(c) UNION Finalize(c)`.
+    /// Distinct senders in `N(c) = Notarized(c) UNION Finalize(c) UNION F(c)`.
     fn n_senders(&self) -> BTreeSet<Participant> {
         let mut set = self.notarized_votes.clone();
         set.extend(self.finalize.iter().copied());
+        set.extend(self.statement_supporters.iter().copied());
+        set
+    }
+
+    /// `|FV(c)| = |Finalize(c) UNION F(c)|`.
+    fn fv_count(&self) -> usize {
+        union2_len(&self.finalize, &self.statement_supporters)
+    }
+
+    /// Distinct senders in `FV(c) = Finalize(c) UNION F(c)`.
+    fn fv_senders(&self) -> BTreeSet<Participant> {
+        let mut set = self.finalize.clone();
+        set.extend(self.statement_supporters.iter().copied());
         set
     }
 
@@ -416,6 +433,17 @@ impl<D: Digest> ViewState<D> {
 
 fn union2_len(a: &BTreeSet<Participant>, b: &BTreeSet<Participant>) -> usize {
     a.len() + b.iter().filter(|p| !a.contains(p)).count()
+}
+
+fn union3_len(
+    a: &BTreeSet<Participant>,
+    b: &BTreeSet<Participant>,
+    c: &BTreeSet<Participant>,
+) -> usize {
+    union2_len(a, b)
+        + c.iter()
+            .filter(|p| !a.contains(p) && !b.contains(p))
+            .count()
 }
 
 /// Position in the rotating tail of bounded periodic summaries.
@@ -2262,10 +2290,11 @@ where
         }
 
         let mut best = None;
+        let mut dirty_views = BTreeSet::new();
         for s in to_propagate {
-            self.propagate_statement_support(s, cand.view(), id, &mut best);
+            self.propagate_statement_support(s, cand.view(), id, &mut best, &mut dirty_views);
         }
-        self.adopt_best_statement_finality(best, outputs);
+        self.settle_statement_propagation(best, dirty_views, outputs);
     }
 
     fn is_tuple_held(&self, key: (View, Id)) -> bool {
@@ -2343,14 +2372,20 @@ where
 
     /// Propagates `sender`'s finality support down held parent links starting at
     /// `(start_v, start_id)`, stopping when `sender` is already recorded on every held copy.
+    ///
+    /// Tracks the highest walked candidate meeting finality (`|F| >= W` or `|FV| >= Q`) in
+    /// `best` and queues any walked view in `dirty_views` where adding `sender` to `N` made
+    /// `|N| >= W` while own `Notarized` is owed or made `|N| >= Q` while `notarized` is unset.
     fn propagate_statement_support(
         &mut self,
         sender: Participant,
         start_v: View,
         start_id: Id,
         best: &mut Option<(View, Id)>,
+        dirty_views: &mut BTreeSet<View>,
     ) {
         let floor_view = self.highest_finalized.view();
+        let can_vote = self.me.is_some();
         let mut cur_v = start_v;
         let mut cur_id = start_id;
         while cur_v > floor_view {
@@ -2361,24 +2396,39 @@ where
             let key = (cur_v, cur_id);
             let mut parent: Option<(View, Id)> = None;
             let mut inserted = false;
-            let mut max_count = 0usize;
+            let mut is_final = false;
 
-            if let Some(cs) = self
-                .views
-                .get_mut(&cur_v)
-                .and_then(|vs| vs.candidates.get_mut(&cur_id))
+            if let Some(vs) = self.views.get_mut(&cur_v)
+                && let Some(cs) = vs.candidates.get_mut(&cur_id)
             {
+                let was_in_n = cs.notarized_votes.contains(&sender)
+                    || cs.finalize.contains(&sender)
+                    || cs.statement_supporters.contains(&sender);
+                let owe_notarized = can_vote && !vs.own.notarized.contains_key(&cur_id);
                 if cs.statement_supporters.insert(sender) {
                     inserted = true;
                 }
-                max_count = max_count.max(cs.statement_supporters.len());
+                if cs.statement_supporters.len() >= self.weak_quorum || cs.fv_count() >= self.quorum
+                {
+                    is_final = true;
+                }
+                if !was_in_n {
+                    let n_after = cs.n_count();
+                    if (owe_notarized && n_after >= self.weak_quorum)
+                        || (!cs.is_notarized && n_after >= self.quorum)
+                    {
+                        dirty_views.insert(cur_v);
+                    }
+                }
                 parent = Some((cs.candidate.parent_view, cs.candidate.parent_id));
             }
             if let Some(entry) = self.finalized_stmt_index.get_mut(&key) {
                 if entry.supporters.insert(sender) {
                     inserted = true;
                 }
-                max_count = max_count.max(entry.supporters.len());
+                if entry.supporters.len() >= self.weak_quorum {
+                    is_final = true;
+                }
                 parent = Some((entry.candidate.parent_view, entry.candidate.parent_id));
             }
 
@@ -2388,7 +2438,7 @@ where
             if !inserted {
                 break;
             }
-            if max_count >= self.weak_quorum && best.is_none_or(|(bv, _)| cur_v > bv) {
+            if is_final && best.is_none_or(|(bv, _)| cur_v > bv) {
                 *best = Some(key);
             }
             if parent_v <= floor_view || parent_v >= cur_v {
@@ -2409,43 +2459,81 @@ where
             return;
         }
         let mut best = None;
+        let mut dirty_views = BTreeSet::new();
         for s in senders {
-            self.propagate_statement_support(s, view, id, &mut best);
+            self.propagate_statement_support(s, view, id, &mut best, &mut dirty_views);
         }
-        self.adopt_best_statement_finality(best, outputs);
+        self.settle_statement_propagation(best, dirty_views, outputs);
+    }
+
+    /// Settles statement propagation in order:
+    ///
+    /// ```text
+    /// 1. Adopt highest finalized candidate above floor (prunes below)
+    /// 2. Run view fixpoints for remaining dirty views above the new floor, highest first
+    /// 3. If step 1 or 2 acted, advance views and re-evaluate R1/R2 in cv
+    /// ```
+    fn settle_statement_propagation(
+        &mut self,
+        best: Option<(View, Id)>,
+        dirty_views: BTreeSet<View>,
+        outputs: &mut Vec<Output<P, D>>,
+    ) {
+        let adopted = self.adopt_best_statement_finality(best, outputs);
+        let mut ran_fixpoint = false;
+        for v in dirty_views.into_iter().rev() {
+            if v <= self.highest_finalized.view() {
+                break;
+            }
+            self.evaluate_view_fixpoint(v, outputs);
+            ran_fixpoint = true;
+        }
+        if adopted || ran_fixpoint {
+            let _ = self.advance_views_and_settle(outputs);
+            // Re-evaluate current view: a new floor or newly latched parent enables R1 and R2
+            // even when cv did not advance.
+            self.evaluate_current_view(outputs);
+        }
     }
 
     fn adopt_best_statement_finality(
         &mut self,
         best: Option<(View, Id)>,
         outputs: &mut Vec<Output<P, D>>,
-    ) {
+    ) -> bool {
         let Some((view, id)) = best else {
-            return;
+            return false;
         };
         if view <= self.highest_finalized.view() {
-            return;
+            return false;
         }
         let mut cand: Option<Candidate<D>> = None;
-        let mut supporters = BTreeSet::new();
+        let mut stmt_supporters = BTreeSet::new();
+        let mut fv_senders = BTreeSet::new();
         if let Some(cs) = self.views.get(&view).and_then(|vs| vs.candidates.get(&id)) {
             cand = Some(cs.candidate.clone());
-            supporters.extend(cs.statement_supporters.iter().copied());
+            stmt_supporters.extend(cs.statement_supporters.iter().copied());
+            fv_senders.extend(cs.fv_senders());
         }
         if let Some(entry) = self.finalized_stmt_index.get(&(view, id)) {
             if cand.is_none() {
                 cand = Some(entry.candidate.clone());
             }
-            supporters.extend(entry.supporters.iter().copied());
+            stmt_supporters.extend(entry.supporters.iter().copied());
+            fv_senders.extend(entry.supporters.iter().copied());
         }
         if let Some(cand) = cand
-            && supporters.len() >= self.weak_quorum
+            && (stmt_supporters.len() >= self.weak_quorum || fv_senders.len() >= self.quorum)
         {
-            self.adopt_statement_finality(cand, supporters, outputs);
+            self.adopt_statement_finality(cand, fv_senders, outputs);
+            return true;
         }
+        false
     }
 
-    /// R8 via W `Finalized` statements: writes Record::Finalized, reports, prunes, advances cv.
+    /// R8 via `|F(c)| >= W` or `|FV(c)| >= Q` during statement propagation: writes
+    /// `Record::Finalized` with the `FV` sender bitmap directly (without latching
+    /// `Record::Notarized`), reports, prunes, and checks floor R7.
     fn adopt_statement_finality(
         &mut self,
         candidate: Candidate<D>,
@@ -2457,7 +2545,7 @@ where
             return;
         }
         let signers = Certificate::new(self.n as u32, supporters)
-            .expect("weak quorum of distinct in-range supporters");
+            .expect("non-empty set of distinct in-range supporters");
         let id = candidate.id();
         if let Some(vs) = self.views.get_mut(&view) {
             let cs = vs
@@ -2479,11 +2567,6 @@ where
         self.prune_below(view);
         outputs.push(Output::Pruned(view));
         self.try_cast_floor_finalize(outputs);
-
-        let _ = self.advance_views_and_settle(outputs);
-        // Always re-evaluate current view: a new floor is parent evidence for R1 and R2 even
-        // when cv did not advance.
-        self.evaluate_current_view(outputs);
     }
 
     fn process_vote(
@@ -3204,14 +3287,14 @@ where
                 progress = true;
             }
 
-            // R8 DECIDE (vote route): |Finalize(c)| >= Q.
+            // R8 DECIDE (FV quorum): |FV(c)| >= Q.
             let newly_finalized: Option<(Id, Candidate<D>, Certificate)> = {
                 let vs = self.views.get(&view).expect("view exists");
                 vs.candidates.iter().find_map(|(&id, cs)| {
-                    if !cs.is_finalized && cs.finalize.len() >= self.quorum {
+                    if !cs.is_finalized && cs.fv_count() >= self.quorum {
                         let signers = self
                             .scheme
-                            .certificate(cs.finalize.iter().copied())
+                            .certificate(cs.fv_senders())
                             .expect("quorum of distinct in-range senders");
                         Some((id, cs.candidate.clone(), signers))
                     } else {
@@ -5207,13 +5290,17 @@ mod tests {
         );
         assert!(
             states[0]
-                .statement(Participant::new(2), Statement::Finalized(c3))
+                .statement(Participant::new(2), Statement::Finalized(c3.clone()))
                 .is_empty()
         );
+        // Peer 3's Finalized(c5) links c5 -> c4 -> c3, lifting |N(c3)| to |{1, 2, 3}| = W = 3
+        // and firing R4 Notarized(c3), while c1 remains unfinalized because c2 is still missing.
+        let out_c5 = states[0].statement(Participant::new(3), Statement::Finalized(c5));
+        assert!(has_broadcast(&out_c5, &Vote::Notarized(c3)));
         assert!(
-            states[0]
-                .statement(Participant::new(3), Statement::Finalized(c5))
-                .is_empty()
+            !out_c5
+                .iter()
+                .any(|o| matches!(o, Output::Record(Record::Finalized { .. })))
         );
         assert_eq!(states[0].highest_finalized().view(), View::zero());
 
@@ -7004,5 +7091,538 @@ mod tests {
                 "batch-0-only receiver must still observe every rotating rest item"
             );
         }
+    }
+
+    #[test]
+    fn test_statement_fv_quorum_with_one_statement_and_q_minus_1_votes() {
+        let epoch = Epoch::new(0);
+        // n = 4: Q = 3, W = 2. One Finalized statement (< W) plus Q - 1 = 2 Finalize votes (< Q)
+        // must form |FV(c1)| = 3 = Q and decide c1 in either arrival order.
+        let round1 = Round::new(epoch, View::new(1));
+        let round2 = Round::new(epoch, View::new(2));
+
+        // Order A: Q - 1 = 2 Finalize(c1) votes arrive first, then 1 Finalized(c2) statement.
+        let (mut states_a, genesis) = make_started_cluster(4, epoch);
+        let c1 = Candidate::new(round1, View::zero(), genesis.id(), digest(201));
+        let c2 = Candidate::new(round2, View::new(1), c1.id(), digest(202));
+        let _ = states_a[0].vote(Participant::new(1), Vote::Finalize(c1.clone()));
+        let _ = states_a[0].vote(Participant::new(2), Vote::Finalize(c1.clone()));
+        assert_eq!(states_a[0].highest_finalized(), &genesis);
+
+        let out_a = states_a[0].statement(Participant::new(3), Statement::Finalized(c2.clone()));
+        assert_eq!(
+            states_a[0].highest_finalized(),
+            &c1,
+            "1 Finalized(c2) statement plus 2 Finalize(c1) votes must decide c1 via FV quorum"
+        );
+        let signers_a: Vec<u32> = out_a
+            .iter()
+            .find_map(|o| match o {
+                Output::Record(Record::Finalized { candidate, signers }) if *candidate == c1 => {
+                    Some(signers.signers().iter().map(|p| p.get()).collect())
+                }
+                _ => None,
+            })
+            .expect("deciding c1 via FV quorum must emit Record::Finalized");
+        assert_eq!(signers_a, vec![1, 2, 3]);
+        assert!(out_a.iter().any(|o| matches!(
+            o,
+            Output::Report(Activity::Finalization(f)) if f.proposal == c1.proposal()
+        )));
+        assert!(
+            out_a
+                .iter()
+                .any(|o| matches!(o, Output::Pruned(v) if *v == View::new(1)))
+        );
+        assert_eq!(states_a[0].current_view(), View::new(2));
+        states_a[0].assert_statement_finality_bounds();
+
+        // Order B: 1 Finalized(c2) statement arrives first, then Q - 1 = 2 Finalize(c1) votes.
+        let (mut states_b, _) = make_started_cluster(4, epoch);
+        let _ = states_b[0].vote(Participant::new(1), Vote::Notarize(c1.clone()));
+        let _ = states_b[0].statement(Participant::new(3), Statement::Finalized(c2));
+        assert_eq!(states_b[0].highest_finalized(), &genesis);
+
+        let _ = states_b[0].vote(Participant::new(1), Vote::Finalize(c1.clone()));
+        assert_eq!(states_b[0].highest_finalized(), &genesis);
+        let out_b = states_b[0].vote(Participant::new(2), Vote::Finalize(c1.clone()));
+        assert_eq!(
+            states_b[0].highest_finalized(),
+            &c1,
+            "2nd Finalize(c1) vote plus held Finalized(c2) statement must decide c1 via FV quorum"
+        );
+        let signers_b: Vec<u32> = out_b
+            .iter()
+            .find_map(|o| match o {
+                Output::Record(Record::Finalized { candidate, signers }) if *candidate == c1 => {
+                    Some(signers.signers().iter().map(|p| p.get()).collect())
+                }
+                _ => None,
+            })
+            .expect("deciding c1 via vote+statement FV quorum must emit Record::Finalized");
+        assert_eq!(signers_b, vec![1, 2, 3]);
+        states_b[0].assert_statement_finality_bounds();
+    }
+
+    #[test]
+    fn test_statement_late_tuple_links_by_vote_and_by_statement() {
+        let epoch = Epoch::new(0);
+        let round1 = Round::new(epoch, View::new(1));
+        let round2 = Round::new(epoch, View::new(2));
+        let round3 = Round::new(epoch, View::new(3));
+
+        // Subcase A1: bridging tuple c2 arrives by a peer vote, completing |FV(c1)| = Q.
+        let (mut s_a1, genesis) = make_started_cluster(4, epoch); // Q = 3, W = 2
+        let c1 = Candidate::new(round1, View::zero(), genesis.id(), digest(211));
+        let c2 = Candidate::new(round2, View::new(1), c1.id(), digest(212));
+        let c3 = Candidate::new(round3, View::new(2), c2.id(), digest(213));
+        let _ = s_a1[0].vote(Participant::new(1), Vote::Finalize(c1.clone()));
+        let _ = s_a1[0].vote(Participant::new(2), Vote::Finalize(c1.clone()));
+        let _ = s_a1[0].statement(Participant::new(3), Statement::Finalized(c3.clone()));
+        assert_eq!(s_a1[0].highest_finalized(), &genesis);
+
+        let out_a1 = s_a1[0].vote(Participant::new(1), Vote::Notarized(c2.clone()));
+        assert_eq!(
+            s_a1[0].highest_finalized(),
+            &c1,
+            "bridging vote tuple c2 must link peer 3 statement down to c1 and decide c1"
+        );
+        assert!(out_a1.iter().any(|o| matches!(
+            o,
+            Output::Record(Record::Finalized { candidate, signers })
+                if *candidate == c1 && signers.signers().iter().map(|p| p.get()).collect::<Vec<_>>() == vec![1, 2, 3]
+        )));
+        s_a1[0].assert_statement_finality_bounds();
+
+        // Subcase A2: bridging tuple c2 arrives by a peer vote, completing |N(c1)| = Q (no Finalize).
+        let (mut s_a2, _) = make_started_cluster(4, epoch);
+        let _ = s_a2[0].vote(Participant::new(1), Vote::Notarized(c1.clone()));
+        let _ = s_a2[0].statement(Participant::new(3), Statement::Finalized(c3));
+        assert!(!s_a2[0].is_notarized(View::new(1), &c1.id()));
+
+        let out_a2 = s_a2[0].vote(Participant::new(1), Vote::Notarized(c2));
+        assert!(
+            s_a2[0].is_notarized(View::new(1), &c1.id()),
+            "bridging vote tuple c2 must link peer 3 statement into N(c1), triggering R4 and notarized(c1)"
+        );
+        assert!(has_broadcast(&out_a2, &Vote::Notarized(c1.clone())));
+        assert!(out_a2.iter().any(|o| matches!(
+            o,
+            Output::Record(Record::Notarized { candidate, signers })
+                if *candidate == c1 && signers.signers().iter().any(|p| p == Participant::new(3))
+        )));
+        s_a2[0].assert_statement_finality_bounds();
+
+        // Subcase B1: bridging tuple c2 arrives as a statement's own tuple, completing |FV(c1)| = Q.
+        let (mut s_b1, g7) = make_started_cluster(7, epoch); // Q = 5, W = 3
+        let d1 = Candidate::new(round1, View::zero(), g7.id(), digest(214));
+        let d2 = Candidate::new(round2, View::new(1), d1.id(), digest(215));
+        let d3 = Candidate::new(round3, View::new(2), d2.id(), digest(216));
+        for p in [1u32, 2, 3] {
+            let _ = s_b1[0].vote(Participant::new(p), Vote::Finalize(d1.clone()));
+        }
+        // Peer 4 states Finalized(d3) while d2 is missing.
+        let _ = s_b1[0].statement(Participant::new(4), Statement::Finalized(d3.clone()));
+        assert_eq!(s_b1[0].highest_finalized(), &g7);
+
+        // Peer 5 states Finalized(d2): d2 itself is the missing link. |F(d1)| = 2 < W = 3,
+        // while |FV(d1)| = |{1, 2, 3, 4, 5}| = 5 = Q.
+        let out_b1 = s_b1[0].statement(Participant::new(5), Statement::Finalized(d2.clone()));
+        assert_eq!(
+            s_b1[0].highest_finalized(),
+            &d1,
+            "statement carrying bridging tuple d2 must propagate peers 4 and 5 to decide d1 via FV quorum"
+        );
+        assert!(out_b1.iter().any(|o| matches!(
+            o,
+            Output::Record(Record::Finalized { candidate, signers })
+                if *candidate == d1 && signers.signers().iter().map(|p| p.get()).collect::<Vec<_>>() == vec![1, 2, 3, 4, 5]
+        )));
+        s_b1[0].assert_statement_finality_bounds();
+
+        // Subcase B2: bridging statement tuple d2 completes |N(d1)| = Q with 1 stater (peer 4).
+        let (mut s_b2, _) = make_started_cluster(7, epoch);
+        for p in [1u32, 2, 3] {
+            let _ = s_b2[0].vote(Participant::new(p), Vote::Notarized(d1.clone()));
+        }
+        // Node 0 already cast own Notarized(d1) on W = 3, so |N(d1)| = 4 < Q = 5.
+        assert!(!s_b2[0].is_notarized(View::new(1), &d1.id()));
+        let _ = s_b2[0].statement(Participant::new(4), Statement::Finalized(d3));
+        assert!(!s_b2[0].is_notarized(View::new(1), &d1.id()));
+
+        let out_b2 = s_b2[0].statement(Participant::new(4), Statement::Finalized(d2));
+        assert!(
+            s_b2[0].is_notarized(View::new(1), &d1.id()),
+            "statement carrying bridging tuple d2 must lift N(d1) to Q = 5 and latch Record::Notarized"
+        );
+        assert!(out_b2.iter().any(|o| matches!(
+            o,
+            Output::Record(Record::Notarized { candidate, signers })
+                if *candidate == d1 && signers.signers().iter().any(|p| p == Participant::new(4))
+        )));
+        s_b2[0].assert_statement_finality_bounds();
+    }
+
+    #[test]
+    fn test_statement_completes_n_for_own_notarized_and_finalize() {
+        let epoch = Epoch::new(0);
+        let (mut states, genesis) = make_started_cluster(4, epoch); // Q = 3, W = 2
+        let round1 = Round::new(epoch, View::new(1));
+        let round2 = Round::new(epoch, View::new(2));
+        let c1 = Candidate::new(round1, View::zero(), genesis.id(), digest(221));
+        let c2 = Candidate::new(round2, View::new(1), c1.id(), digest(222));
+
+        // Peer 1 sends Notarized(c1) (|N(c1)| = 1 < W = 2).
+        let _ = states[0].vote(Participant::new(1), Vote::Notarized(c1.clone()));
+        assert!(states[0].own_votes(View::new(1)).is_empty());
+        assert!(!states[0].is_notarized(View::new(1), &c1.id()));
+
+        // Peer 2 sends Finalized(c2) (1 < W, links c2 -> c1). N(c1) reaches W = 2, firing R4
+        // (own Notarized(c1)), which brings N(c1) to Q = 3 and requests Certify(1, c1).
+        let out_stmt = states[0].statement(Participant::new(2), Statement::Finalized(c2));
+        assert!(
+            has_broadcast(&out_stmt, &Vote::Notarized(c1.clone())),
+            "statement lifting N(c1) to W must trigger own Notarized(c1)"
+        );
+        assert!(
+            states[0].is_notarized(View::new(1), &c1.id()),
+            "own Notarized(c1) plus peer 1 and stater 2 must latch notarized(c1)"
+        );
+        let not_signers: Vec<u32> = out_stmt
+            .iter()
+            .find_map(|o| match o {
+                Output::Record(Record::Notarized { candidate, signers }) if *candidate == c1 => {
+                    Some(signers.signers().iter().map(|p| p.get()).collect())
+                }
+                _ => None,
+            })
+            .expect("notarized(c1) must journal Record::Notarized listing stater 2");
+        assert_eq!(not_signers, vec![0, 1, 2]);
+        assert!(out_stmt.iter().any(|o| matches!(
+            o,
+            Output::Certify { round, payload } if *round == round1 && *payload == c1.payload
+        )));
+
+        // Certifying c1 lets R7 cast own Finalize(c1) and advance cv to 2.
+        let out_cert = states[0].certified(round1, c1.payload, true);
+        assert!(
+            record_precedes_broadcast(&out_cert, &Vote::Finalize(c1)),
+            "certifying statement-notarized c1 must trigger R7 Finalize(c1)"
+        );
+        assert_eq!(states[0].current_view(), View::new(2));
+        states[0].assert_statement_finality_bounds();
+    }
+
+    #[test]
+    fn test_statement_counts_with_conflicting_finalize_or_nullify_no_fault() {
+        let epoch = Epoch::new(0);
+        let round1 = Round::new(epoch, View::new(1));
+        let round2 = Round::new(epoch, View::new(2));
+
+        // Subcase A: peer 3 holds a conflicting Finalize(c1_alt) in view 1, then states
+        // Finalized(c2) descending from c1. No fault, sv.finalize stays c1_alt, and peer 3 counts
+        // in both N(c1) and FV(c1).
+        let (mut s_fin, genesis) = make_started_cluster(4, epoch); // Q = 3, W = 2
+        let c1 = Candidate::new(round1, View::zero(), genesis.id(), digest(231));
+        let c1_alt = Candidate::new(round1, View::zero(), genesis.id(), digest(232));
+        let c2 = Candidate::new(round2, View::new(1), c1.id(), digest(233));
+
+        let _ = s_fin[0].vote(Participant::new(3), Vote::Finalize(c1_alt.clone()));
+        let _ = s_fin[0].vote(Participant::new(1), Vote::Finalize(c1.clone()));
+        let _ = s_fin[0].vote(Participant::new(2), Vote::Finalize(c1.clone()));
+        let out_a = s_fin[0].statement(Participant::new(3), Statement::Finalized(c2.clone()));
+        assert!(
+            !out_a.iter().any(|o| matches!(o, Output::Block { .. })),
+            "Finalized statement with conflicting Finalize must never be a fault"
+        );
+        assert_eq!(
+            s_fin[0].highest_finalized(),
+            &c1,
+            "statement from sender with conflicting Finalize must count in FV(c1)"
+        );
+
+        // N-only variant with conflicting Finalize: also verify sv.finalize stays c1_alt.
+        let (mut s_fin_n, _) = make_started_cluster(4, epoch);
+        let _ = s_fin_n[0].vote(Participant::new(3), Vote::Finalize(c1_alt));
+        let _ = s_fin_n[0].vote(Participant::new(1), Vote::Notarized(c1.clone()));
+        let out_an = s_fin_n[0].statement(Participant::new(3), Statement::Finalized(c2.clone()));
+        assert!(!out_an.iter().any(|o| matches!(o, Output::Block { .. })));
+        assert!(
+            s_fin_n[0].is_notarized(View::new(1), &c1.id()),
+            "statement from sender with conflicting Finalize must count in N(c1)"
+        );
+        // Sending an actual Finalize(c1) vote from peer 3 still triggers ConflictingFinalize.
+        let out_conflict = s_fin_n[0].vote(Participant::new(3), Vote::Finalize(c1.clone()));
+        assert!(out_conflict.iter().any(|o| matches!(
+            o,
+            Output::Block { sender, reason: BlockReason::ConflictingFinalize }
+                if *sender == Participant::new(3)
+        )));
+
+        // Subcase B: peer 3 holds Nullify(1) in view 1, then states Finalized(c2). No fault, and
+        // peer 3 counts in both N(c1) and FV(c1).
+        let (mut s_null, _) = make_started_cluster(4, epoch);
+        let _ = s_null[0].vote(Participant::new(3), Vote::Nullify(round1));
+        let _ = s_null[0].vote(Participant::new(1), Vote::Finalize(c1.clone()));
+        let _ = s_null[0].vote(Participant::new(2), Vote::Finalize(c1.clone()));
+        let out_b = s_null[0].statement(Participant::new(3), Statement::Finalized(c2.clone()));
+        assert!(
+            !out_b.iter().any(|o| matches!(o, Output::Block { .. })),
+            "Finalized statement from sender holding Nullify(1) must never be a fault"
+        );
+        assert_eq!(
+            s_null[0].highest_finalized(),
+            &c1,
+            "statement from sender holding Nullify(1) must count in FV(c1)"
+        );
+
+        let (mut s_null_n, _) = make_started_cluster(4, epoch);
+        let _ = s_null_n[0].vote(Participant::new(3), Vote::Nullify(round1));
+        let _ = s_null_n[0].vote(Participant::new(1), Vote::Notarized(c1.clone()));
+        let out_bn = s_null_n[0].statement(Participant::new(3), Statement::Finalized(c2));
+        assert!(!out_bn.iter().any(|o| matches!(o, Output::Block { .. })));
+        assert!(
+            s_null_n[0].is_notarized(View::new(1), &c1.id()),
+            "statement from sender holding Nullify(1) must count in N(c1)"
+        );
+    }
+
+    #[test]
+    fn test_statement_finality_first_casts_no_votes_below_new_floor() {
+        let epoch = Epoch::new(0);
+        // n = 7: Q = 5, W = 3. Peers 1 and 2 sent Notarized for c1 and c2 (|N| = 2 = W - 1) and
+        // Finalized(c3) (|F(c3)| = 2 = W - 1, already in N(c1) and N(c2)).
+        let (mut states, genesis) = make_started_cluster(7, epoch);
+        let c1 = Candidate::new(
+            Round::new(epoch, View::new(1)),
+            View::zero(),
+            genesis.id(),
+            digest(241),
+        );
+        let c2 = Candidate::new(
+            Round::new(epoch, View::new(2)),
+            View::new(1),
+            c1.id(),
+            digest(242),
+        );
+        let c3 = Candidate::new(
+            Round::new(epoch, View::new(3)),
+            View::new(2),
+            c2.id(),
+            digest(243),
+        );
+
+        for p in [1u32, 2] {
+            let _ = states[0].vote(Participant::new(p), Vote::Notarized(c1.clone()));
+            let _ = states[0].vote(Participant::new(p), Vote::Notarized(c2.clone()));
+            let _ = states[0].statement(Participant::new(p), Statement::Finalized(c3.clone()));
+        }
+        assert!(states[0].own_votes(View::new(1)).is_empty());
+        assert!(states[0].own_votes(View::new(2)).is_empty());
+        assert_eq!(states[0].highest_finalized(), &genesis);
+
+        // Peer 3's Finalized(c3) makes |F(c3)| = 3 = W (new floor = c3) and would lift N(c1) and
+        // N(c2) to W = 3. Finality must be adopted first so no votes are cast below c3.
+        let out = states[0].statement(Participant::new(3), Statement::Finalized(c3.clone()));
+        assert_eq!(states[0].highest_finalized(), &c3);
+        assert!(
+            !out.iter().any(|o| matches!(
+                o,
+                Output::Broadcast(v) | Output::Record(Record::Vote(v)) if v.view() < View::new(3)
+            )),
+            "must cast no own vote strictly below the newly adopted floor c3: {out:?}"
+        );
+        assert!(states[0].own_votes(View::new(1)).is_empty());
+        assert!(states[0].own_votes(View::new(2)).is_empty());
+        states[0].assert_statement_finality_bounds();
+    }
+
+    #[test]
+    fn test_statement_restart_drops_volatile_support_and_recovers() {
+        let epoch = Epoch::new(0);
+        let (mut states, genesis) = make_started_cluster(4, epoch); // Q = 3, W = 2
+        let round1 = Round::new(epoch, View::new(1));
+        let round2 = Round::new(epoch, View::new(2));
+        let round3 = Round::new(epoch, View::new(3));
+        let c1 = Candidate::new(round1, View::zero(), genesis.id(), digest(251));
+        let c2 = Candidate::new(round2, View::new(1), c1.id(), digest(252));
+        let c3 = Candidate::new(round3, View::new(2), c2.id(), digest(253));
+
+        // Latch Record::Notarized(c1) and hold volatile c2 (peer vote only) + 1 statement (< W).
+        let mut journal = Vec::new();
+        for p in [1u32, 2, 3] {
+            for o in states[0].vote(Participant::new(p), Vote::Notarized(c1.clone())) {
+                if let Output::Record(r) = o {
+                    journal.push(r);
+                }
+            }
+        }
+        for o in states[0].vote(Participant::new(1), Vote::Notarize(c2.clone())) {
+            if let Output::Record(r) = o {
+                journal.push(r);
+            }
+        }
+        for o in states[0].statement(Participant::new(2), Statement::Finalized(c2.clone())) {
+            if let Output::Record(r) = o {
+                journal.push(r);
+            }
+        }
+        assert!(states[0].is_notarized(View::new(1), &c1.id()));
+        assert_eq!(states[0].highest_finalized(), &genesis);
+
+        // Restart: latched Notarized(c1) survives, while volatile statement support and volatile
+        // c2 tuple are gone. Restating equal W = 2 Finalized(c2) floors decides c2.
+        let mut restarted = State::new(
+            epoch,
+            states[0].scheme.clone(),
+            states[0].elector.clone(),
+            genesis.clone(),
+        );
+        for rec in &journal {
+            restarted.replay(rec.clone()).unwrap();
+        }
+        let _ = restarted.end_replay();
+        assert!(restarted.is_notarized(View::new(1), &c1.id()));
+        assert!(!restarted.is_tuple_held((View::new(2), c2.id())));
+        restarted.assert_statement_finality_bounds();
+
+        let _ = restarted.statement(Participant::new(1), Statement::Finalized(c2.clone()));
+        assert_eq!(restarted.highest_finalized(), &genesis);
+        let _ = restarted.statement(Participant::new(2), Statement::Finalized(c2.clone()));
+        assert_eq!(restarted.highest_finalized(), &c2);
+        restarted.assert_statement_finality_bounds();
+
+        // Also test restart with linkable W = 2 floors (Finalized(c2) and Finalized(c3) linked
+        // via c3's own parent_id pointing to c2).
+        let mut restarted2 = State::new(
+            epoch,
+            states[0].scheme.clone(),
+            states[0].elector.clone(),
+            genesis,
+        );
+        for rec in journal {
+            restarted2.replay(rec).unwrap();
+        }
+        let _ = restarted2.end_replay();
+        let _ = restarted2.statement(Participant::new(1), Statement::Finalized(c2.clone()));
+        let _ = restarted2.statement(Participant::new(2), Statement::Finalized(c3));
+        assert_eq!(restarted2.highest_finalized(), &c2);
+        restarted2.assert_statement_finality_bounds();
+    }
+
+    #[test]
+    fn test_statement_notarized_latch_in_cv_advances_view_without_adoption() {
+        let epoch = Epoch::new(0);
+        let round1 = Round::new(epoch, View::new(1));
+        let round2 = Round::new(epoch, View::new(2));
+
+        // Part A: n = 7 (Q = 5, W = 3). Node 0 holds Q1(c1), certified(c1), own Notarized(c1) and
+        // Finalize(c1), and Notarized(c1) from peers 1 and 2 (N = 3, FV = 1, still in cv = 1).
+        // Two Finalized(c2) statements from peers 3 and 4 keep F = 2 < W and FV = 3 < Q (no floor
+        // adoption) while completing N(c1) = 5 = Q. The second statement must latch
+        // Record::Notarized(c1) and advance cv to 2 in the same call.
+        let (mut states, genesis) = make_started_cluster(7, epoch);
+        let c1 = Candidate::new(round1, View::zero(), genesis.id(), digest(161));
+        let c2 = Candidate::new(round2, View::new(1), c1.id(), digest(162));
+
+        for p in [1u32, 2, 3, 4, 5] {
+            let _ = states[0].vote(Participant::new(p), Vote::Notarize(c1.clone()));
+        }
+        let _ = states[0].certified(round1, c1.payload, true);
+        let _ = states[0].vote(Participant::new(1), Vote::Notarized(c1.clone()));
+        let _ = states[0].vote(Participant::new(2), Vote::Notarized(c1.clone()));
+        assert_eq!(states[0].current_view(), View::new(1));
+        assert_eq!(states[0].highest_finalized(), &genesis);
+        assert!(!states[0].is_notarized(View::new(1), &c1.id()));
+        assert!(
+            states[0]
+                .own_votes(View::new(1))
+                .contains(&Vote::Finalize(c1.clone()))
+        );
+
+        let out3 = states[0].statement(Participant::new(3), Statement::Finalized(c2.clone()));
+        assert_eq!(states[0].current_view(), View::new(1));
+        assert!(!out3.iter().any(|o| matches!(o, Output::Entered { .. })));
+
+        let out4 = states[0].statement(Participant::new(4), Statement::Finalized(c2));
+        assert_eq!(
+            states[0].highest_finalized(),
+            &genesis,
+            "F = 2 < W and FV = 3 < Q must not adopt a new floor"
+        );
+        assert!(
+            out4.iter().any(|o| matches!(
+                o,
+                Output::Record(Record::Notarized { candidate, signers })
+                    if *candidate == c1
+                        && signers.signers().iter().map(|p| p.get()).collect::<Vec<_>>()
+                            == vec![0, 1, 2, 3, 4]
+            )),
+            "second statement must latch Record::Notarized(c1) with staters 3 and 4: {out4:?}"
+        );
+        assert!(
+            out4.iter()
+                .any(|o| matches!(o, Output::Entered { view, .. } if *view == View::new(2))),
+            "completing N(c1) = Q for an already certified candidate in cv must emit Entered(2) in the same call: {out4:?}"
+        );
+        assert_eq!(states[0].current_view(), View::new(2));
+        states[0].assert_statement_finality_bounds();
+
+        // Part B: statement latches notarized(c1) for an already certified parent strictly below
+        // cv without advancing cv or adopting a floor. evaluate_current_view must re-run R2 in
+        // cv = 2 and emit Output::Verify for the held leader proposal on c1 in the same call.
+        let (mut s2, g2) = make_started_cluster(7, epoch);
+        let p1 = Candidate::new(round1, View::zero(), g2.id(), digest(163));
+        let p1_alt = Candidate::new(round1, View::zero(), g2.id(), digest(164));
+        // Advance node 0 to cv = 2 via p1_alt (notarized and certified), while p1 is also
+        // certified with N(p1) = {0, 1, 2, 3} = 4 < Q = 5 (no Finalize, no adoption).
+        for p in [1u32, 2, 3, 4, 5] {
+            let _ = s2[0].vote(Participant::new(p), Vote::Notarized(p1_alt.clone()));
+        }
+        let _ = s2[0].certified(round1, p1_alt.payload, true);
+        assert_eq!(s2[0].current_view(), View::new(2));
+        for p in [1u32, 2, 3] {
+            let _ = s2[0].vote(Participant::new(p), Vote::Notarized(p1.clone()));
+        }
+        let _ = s2[0].certified(round1, p1.payload, true);
+        assert!(!s2[0].is_notarized(View::new(1), &p1.id()));
+
+        // Pick a follower node in view 2 if node 0 is leader of view 2.
+        let l2 = s2[0].leader(View::new(2));
+        let follower = if l2 == Participant::new(0) {
+            1usize
+        } else {
+            0usize
+        };
+        if follower == 1 {
+            for p in [0u32, 2, 3, 4, 5] {
+                let _ = s2[1].vote(Participant::new(p), Vote::Notarized(p1_alt.clone()));
+            }
+            let _ = s2[1].certified(round1, p1_alt.payload, true);
+            for p in [0u32, 2, 3] {
+                let _ = s2[1].vote(Participant::new(p), Vote::Notarized(p1.clone()));
+            }
+            let _ = s2[1].certified(round1, p1.payload, true);
+        }
+        assert_eq!(s2[follower].current_view(), View::new(2));
+        assert!(!s2[follower].is_notarized(View::new(1), &p1.id()));
+
+        // Leader of view 2 proposes child p2 on p1, and R2 waits because p1 is not yet notarized.
+        let p2 = Candidate::new(round2, View::new(1), p1.id(), digest(165));
+        let out_prop = s2[follower].vote(l2, Vote::Notarize(p2.clone()));
+        assert!(!out_prop.iter().any(|o| matches!(o, Output::Verify { .. })));
+
+        // Peer 4 states Finalized(p1): F = 1 < W, FV = 1 < Q (no adoption), N(p1) = 5 = Q.
+        // Latching notarized(p1) must re-evaluate R2 in cv = 2 and emit Output::Verify(p2).
+        let out_stmt = s2[follower].statement(Participant::new(4), Statement::Finalized(p1));
+        assert_eq!(s2[follower].highest_finalized(), &g2);
+        assert_eq!(s2[follower].current_view(), View::new(2));
+        assert!(
+            out_stmt.iter().any(
+                |o| matches!(o, Output::Verify { candidate_id, .. } if *candidate_id == p2.id())
+            ),
+            "statement latching an already certified parent must re-run R2 and emit Verify(p2): {out_stmt:?}"
+        );
+        s2[follower].assert_statement_finality_bounds();
     }
 }

@@ -199,7 +199,7 @@ impl<P: PublicKeyTrait, D: Digest> ReporterTrait for UnsignedReporter<P, D> {
                     .expect("finalization codec round-trip");
                 assert_eq!(decoded, fin);
                 assert_eq!(fin.certificate.signers().len(), n);
-                // Finalization comes from Q Finalize votes or W Finalized statements.
+                // Finalization comes from |FV(c)| >= Q (Finalize votes and Finalized statements) or |F(c)| >= W.
                 assert!(
                     fin.certificate.signers().count() >= weak,
                     "finalization must carry at least W={weak} distinct in-range signers, got {}",
