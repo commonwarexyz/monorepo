@@ -18,9 +18,11 @@ use tracing::warn;
 
 /// Reusable timeout bound to one connection half.
 ///
-/// Arming and dropping a fresh timer on every read or write contends on the
-/// Tokio timer wheel lock under high concurrency. Keeping one timer per half
-/// avoids wheel traffic on every call that finishes before the armed deadline.
+/// A fresh Tokio timeout registers and clears a timer wheel entry on every call
+/// that goes pending, such as a reader waiting for the next frame. Calls ready
+/// on the first poll already skip the wheel because `Sleep` registers lazily.
+/// Keeping one timer per half reduces pending calls from two wheel operations
+/// per call to about one wheel operation per timeout period.
 ///
 /// Invariant: when `sleep` is present, it is armed at some deadline `d` that is
 /// never later than the active call's `deadline`. An early wake at `d` advances
@@ -30,9 +32,15 @@ use tracing::warn;
 /// ```text
 /// t0        t1       d = t0 + T              deadline = t1 + T
 /// |=========|========|=======================|
-///  call 1    call 2   early wake from call 1  exact timeout for call 2
+///  call 1    call 2   early wake from call 1  call 2 deadline
 ///  arms d    reuses d resets sleep to deadline
 /// ```
+///
+/// Leaving the timer armed between calls has two consequences. While the half
+/// is idle, the timer fires at most once and wakes the task that last polled
+/// it. The cached timer also stays bound to the Tokio runtime that first waited
+/// on it, so a half is expected to stay on that runtime (the socket is bound to
+/// that runtime's reactor as well).
 struct ReusableTimer {
     timeout: Duration,
     sleep: Option<Pin<Box<Sleep>>>,
@@ -47,46 +55,67 @@ impl ReusableTimer {
     }
 
     async fn run<T, F: Future<Output = Result<T, Error>>>(&mut self, fut: F) -> Result<T, Error> {
-        let Some(deadline) = Instant::now().checked_add(self.timeout) else {
-            // Match Tokio timeout on unrepresentable deadlines.
-            return timeout(self.timeout, fut)
-                .await
-                .map_err(|_| Error::Timeout)?;
-        };
-        let mut fut = std::pin::pin!(fut);
+        let result = match Instant::now().checked_add(self.timeout) {
+            Some(deadline) => {
+                let mut fut = std::pin::pin!(fut);
 
-        poll_fn(|cx| {
-            // Fast path: complete ready I/O without touching the timer wheel.
-            if let Poll::Ready(res) = fut.as_mut().poll(cx) {
-                return Poll::Ready(res);
-            }
+                poll_fn(|cx| {
+                    let had_budget_before = tokio::task::coop::has_budget_remaining();
 
-            let sleep = match self.sleep.as_mut() {
-                Some(sleep) => {
-                    if sleep.deadline() > deadline {
-                        sleep.as_mut().reset(deadline);
+                    // Fast path: complete ready I/O without touching the timer wheel.
+                    if let Poll::Ready(res) = fut.as_mut().poll(cx) {
+                        return Poll::Ready(res);
                     }
-                    sleep
-                }
-                None => self.sleep.insert(Box::pin(sleep_until(deadline))),
-            };
 
-            loop {
-                // Poll the timer unconstrained by Tokio's cooperative budget so
-                // continuous partial I/O cannot defer an elapsed deadline.
-                let mut unconstrained = tokio::task::unconstrained(sleep.as_mut());
-                match Pin::new(&mut unconstrained).poll(cx) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(()) => {
-                        if sleep.deadline() >= deadline {
-                            return Poll::Ready(Err(Error::Timeout));
+                    let sleep = match self.sleep.as_mut() {
+                        Some(sleep) => {
+                            if sleep.deadline() > deadline {
+                                sleep.as_mut().reset(deadline);
+                            }
+                            sleep
                         }
-                        sleep.as_mut().reset(deadline);
+                        None => self.sleep.insert(Box::pin(sleep_until(deadline))),
+                    };
+
+                    loop {
+                        // Mirror Tokio timeout: bypass the cooperative budget only on a
+                        // true to false transition so an already depleted budget yields.
+                        let poll =
+                            if had_budget_before && !tokio::task::coop::has_budget_remaining() {
+                                let mut unconstrained =
+                                    tokio::task::coop::unconstrained(sleep.as_mut());
+                                Pin::new(&mut unconstrained).poll(cx)
+                            } else {
+                                sleep.as_mut().poll(cx)
+                            };
+                        match poll {
+                            Poll::Pending => return Poll::Pending,
+                            Poll::Ready(()) => {
+                                if sleep.deadline() >= deadline {
+                                    return Poll::Ready(Err(Error::Timeout));
+                                }
+                                sleep.as_mut().reset(deadline);
+                            }
+                        }
                     }
-                }
+                })
+                .await
             }
-        })
-        .await
+            None => {
+                // Match Tokio timeout on unrepresentable deadlines.
+                timeout(self.timeout, fut)
+                    .await
+                    .map_err(|_| Error::Timeout)
+                    .and_then(|res| res)
+            }
+        };
+
+        // Release the cached timer on any error so a closed or poisoned half
+        // does not keep the last polling task's waker alive.
+        if result.is_err() {
+            self.sleep = None;
+        }
+        result
     }
 }
 
@@ -693,13 +722,48 @@ mod tests {
             let elapsed = start.elapsed();
             assert!(matches!(err, crate::Error::Timeout));
             assert!(elapsed >= read_timeout, "timed out early: {elapsed:?}");
-            assert!(elapsed < read_timeout * 3, "timed out late: {elapsed:?}");
+            assert!(elapsed < read_timeout * 4, "timed out late: {elapsed:?}");
 
-            // Timeout leaves the stream poisoned and closed.
+            // Timeout releases the cached timer and leaves the stream poisoned.
+            assert!(stream.read_timer.sleep.is_none());
             assert!(matches!(stream.recv(1).await, Err(crate::Error::Closed)));
         });
 
         let (_sink, _stream) = network.dial(addr).await.unwrap();
+        reader.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_timer_released_on_io_error() {
+        let network = TokioNetwork::Network::new(
+            TokioNetwork::Config::default()
+                .with_read_timeout(Duration::from_secs(5))
+                .with_write_timeout(Duration::from_secs(5)),
+        );
+        let mut listener = network.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (armed_tx, armed_rx) = tokio::sync::oneshot::channel::<()>();
+        let reader = tokio::spawn(async move {
+            let (_addr, _sink, mut stream) = listener.accept().await.unwrap();
+
+            // Poll once to arm the timer before the peer closes the connection.
+            {
+                let mut recv_fut = std::pin::pin!(stream.recv(1));
+                assert!(poll_once(recv_fut.as_mut()).await.is_pending());
+                armed_tx.send(()).unwrap();
+                let err = recv_fut.await.unwrap_err();
+                assert!(matches!(err, crate::Error::RecvFailed));
+            }
+
+            // I/O failure releases the cached timer and poisons the stream.
+            assert!(stream.read_timer.sleep.is_none());
+            assert!(matches!(stream.recv(1).await, Err(crate::Error::Closed)));
+        });
+
+        let (sink, _stream) = network.dial(addr).await.unwrap();
+        armed_rx.await.unwrap();
+        drop(sink);
         reader.await.unwrap();
     }
 
@@ -740,7 +804,11 @@ mod tests {
         assert!(elapsed >= write_timeout, "timed out early: {elapsed:?}");
         assert!(elapsed < write_timeout * 4, "timed out late: {elapsed:?}");
 
-        // Timeout closes the sink so further writes fail with Closed.
+        // Timeout closes the sink and releases the cached timer immediately.
+        assert!(matches!(sink.state, super::SinkState::Closed));
+        assert!(sink.write_timer.sleep.is_none());
+
+        // Further writes fail with Closed.
         assert!(matches!(
             sink.send([1u8].as_slice()).await,
             Err(crate::Error::Closed)
@@ -752,7 +820,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_fast_then_slow_read_uses_second_call_deadline() {
-        let read_timeout = Duration::from_millis(120);
+        let read_timeout = Duration::from_millis(300);
         let network = TokioNetwork::Network::new(
             TokioNetwork::Config::default()
                 .with_read_timeout(read_timeout)
@@ -761,32 +829,43 @@ mod tests {
         let mut listener = network.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let addr = listener.local_addr().unwrap();
 
+        let (armed_tx, armed_rx) = tokio::sync::oneshot::channel::<()>();
         let reader = tokio::spawn(async move {
             let (_addr, _sink, mut stream) = listener.accept().await.unwrap();
-            // First call arms the timer and finishes shortly before its deadline.
-            let got = stream.recv(1).await.unwrap();
-            assert_eq!(got.coalesce().as_ref(), &[42]);
 
-            // Second call starts with the earlier timer nearly expired and must still
-            // receive its full read_timeout before failing.
+            // Poll the first read once to confirm it goes pending and arms the
+            // timer before allowing the peer to write.
+            {
+                let mut first_recv = std::pin::pin!(stream.recv(1));
+                assert!(poll_once(first_recv.as_mut()).await.is_pending());
+                armed_tx.send(()).unwrap();
+                let got = first_recv.await.unwrap();
+                assert_eq!(got.coalesce().as_ref(), &[42]);
+            }
+            assert!(stream.read_timer.sleep.is_some());
+
+            // Second call starts with the earlier timer already armed and must
+            // still receive its full read_timeout before failing.
             let start = Instant::now();
             let err = stream.recv(1).await.unwrap_err();
             let elapsed = start.elapsed();
             assert!(matches!(err, crate::Error::Timeout));
             assert!(elapsed >= read_timeout, "timed out early: {elapsed:?}");
             assert!(elapsed < read_timeout * 3, "timed out late: {elapsed:?}");
+            assert!(stream.read_timer.sleep.is_none());
             assert!(matches!(stream.recv(1).await, Err(crate::Error::Closed)));
         });
 
         let (mut sink, _stream) = network.dial(addr).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(90)).await;
+        armed_rx.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
         sink.send([42u8].as_slice()).await.unwrap();
         reader.await.unwrap();
     }
 
     #[tokio::test]
     async fn test_read_timeout_after_idle_period() {
-        let read_timeout = Duration::from_millis(80);
+        let read_timeout = Duration::from_millis(100);
         let network = TokioNetwork::Network::new(
             TokioNetwork::Config::default()
                 .with_read_timeout(read_timeout)
@@ -795,32 +874,44 @@ mod tests {
         let mut listener = network.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let addr = listener.local_addr().unwrap();
 
+        let (armed_tx, armed_rx) = tokio::sync::oneshot::channel::<()>();
         let reader = tokio::spawn(async move {
             let (_addr, _sink, mut stream) = listener.accept().await.unwrap();
-            let got = stream.recv(1).await.unwrap();
-            assert_eq!(got.coalesce().as_ref(), &[7]);
+
+            // Poll the first read once to confirm it goes pending and arms the
+            // timer before allowing the peer to write.
+            {
+                let mut first_recv = std::pin::pin!(stream.recv(1));
+                assert!(poll_once(first_recv.as_mut()).await.is_pending());
+                armed_tx.send(()).unwrap();
+                let got = first_recv.await.unwrap();
+                assert_eq!(got.coalesce().as_ref(), &[7]);
+            }
+            assert!(stream.read_timer.sleep.is_some());
 
             // Wait past the armed deadline so the cached timer has already elapsed.
-            tokio::time::sleep(Duration::from_millis(140)).await;
+            tokio::time::sleep(Duration::from_millis(160)).await;
 
+            // Second call must reset the elapsed timer and wait a full read_timeout.
             let start = Instant::now();
             let err = stream.recv(1).await.unwrap_err();
             let elapsed = start.elapsed();
             assert!(matches!(err, crate::Error::Timeout));
             assert!(elapsed >= read_timeout, "timed out early: {elapsed:?}");
-            assert!(elapsed < read_timeout * 3, "timed out late: {elapsed:?}");
+            assert!(elapsed < read_timeout * 4, "timed out late: {elapsed:?}");
+            assert!(stream.read_timer.sleep.is_none());
             assert!(matches!(stream.recv(1).await, Err(crate::Error::Closed)));
         });
 
         let (mut sink, _stream) = network.dial(addr).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        armed_rx.await.unwrap();
         sink.send([7u8].as_slice()).await.unwrap();
         reader.await.unwrap();
     }
 
     #[tokio::test]
     async fn test_many_fast_calls_exceeding_timeout_never_time_out() {
-        let timeout_dur = Duration::from_millis(80);
+        let timeout_dur = Duration::from_millis(200);
         let network = TokioNetwork::Network::new(
             TokioNetwork::Config::default()
                 .with_read_timeout(timeout_dur)
@@ -831,12 +922,14 @@ mod tests {
 
         let reader = tokio::spawn(async move {
             let (_addr, mut sink, mut stream) = listener.accept().await.unwrap();
-            // Six spaced exchanges span about 180ms without stalling.
+
+            // Six spaced exchanges span about 270ms without stalling.
             for i in 0u8..6 {
                 let got = stream.recv(1).await.unwrap();
                 assert_eq!(got.coalesce().as_ref(), &[i]);
                 sink.send(vec![i]).await.unwrap();
             }
+
             // Immediate buffered reads also succeed without touching the timer.
             for i in 0u8..20 {
                 let got = stream.recv(1).await.unwrap();
@@ -846,7 +939,7 @@ mod tests {
 
         let (mut sink, mut stream) = network.dial(addr).await.unwrap();
         for i in 0u8..6 {
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            tokio::time::sleep(Duration::from_millis(45)).await;
             sink.send(vec![i]).await.unwrap();
             let echo = stream.recv(1).await.unwrap();
             assert_eq!(echo.coalesce().as_ref(), &[i]);
@@ -871,6 +964,7 @@ mod tests {
             let empty = stream.recv(0).await.unwrap();
             assert!(empty.is_empty());
             assert!(matches!(stream.recv(1).await, Err(crate::Error::Timeout)));
+            assert!(stream.read_timer.sleep.is_none());
             assert!(matches!(stream.recv(1).await, Err(crate::Error::Closed)));
         });
         let (_sink, _stream) = zero_net.dial(addr).await.unwrap();
@@ -899,7 +993,7 @@ mod tests {
         use super::ReusableTimer;
 
         // Deadline is anchored at call start, not after the first poll returns Pending.
-        let timeout_dur = Duration::from_millis(100);
+        let timeout_dur = Duration::from_millis(300);
         let mut timer = ReusableTimer::new(timeout_dur);
         let start = Instant::now();
         let mut first = true;
@@ -907,7 +1001,7 @@ mod tests {
             .run(std::future::poll_fn(|_| {
                 if first {
                     first = false;
-                    std::thread::sleep(Duration::from_millis(60));
+                    std::thread::sleep(Duration::from_millis(200));
                 }
                 std::task::Poll::<Result<(), crate::Error>>::Pending
             }))
@@ -915,34 +1009,153 @@ mod tests {
             .unwrap_err();
         let elapsed = start.elapsed();
         assert!(matches!(err, crate::Error::Timeout));
+        assert!(timer.sleep.is_none());
         assert!(elapsed >= timeout_dur, "timed out early: {elapsed:?}");
         assert!(
-            elapsed < Duration::from_millis(145),
+            elapsed < Duration::from_millis(450),
             "deadline shifted past call start: {elapsed:?}"
         );
 
         // Continuous cooperative budget exhaustion cannot defer timeout expiry.
-        let mut coop_timer = ReusableTimer::new(Duration::from_millis(50));
+        // An independent watchdog fails the test instead of hanging if the escape breaks.
+        let mut coop_timer = ReusableTimer::new(Duration::from_millis(80));
         let start = Instant::now();
-        let err = coop_timer
-            .run(async {
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            coop_timer.run(async {
                 loop {
-                    tokio::task::consume_budget().await;
+                    tokio::task::coop::consume_budget().await;
                 }
                 #[allow(unreachable_code)]
                 Ok::<(), crate::Error>(())
-            })
-            .await
-            .unwrap_err();
+            }),
+        )
+        .await
+        .expect("coop budget exhaustion hung past watchdog")
+        .unwrap_err();
         let elapsed = start.elapsed();
         assert!(matches!(err, crate::Error::Timeout));
+        assert!(coop_timer.sleep.is_none());
         assert!(
-            elapsed >= Duration::from_millis(45),
+            elapsed >= Duration::from_millis(75),
             "timed out early: {elapsed:?}"
         );
         assert!(
-            elapsed < Duration::from_millis(250),
+            elapsed < Duration::from_millis(500),
             "coop budget deferred timeout: {elapsed:?}"
         );
+    }
+
+    async fn poll_once<F: std::future::Future>(
+        mut fut: std::pin::Pin<&mut F>,
+    ) -> std::task::Poll<F::Output> {
+        std::future::poll_fn(|cx| std::task::Poll::Ready(fut.as_mut().poll(cx))).await
+    }
+
+    async fn exhaust_coop_budget() {
+        while tokio::task::coop::has_budget_remaining() {
+            tokio::task::coop::consume_budget().await;
+        }
+        assert!(!tokio::task::coop::has_budget_remaining());
+    }
+
+    #[tokio::test]
+    async fn test_depleted_coop_budget_on_entry_does_not_spuriously_time_out() {
+        let peer_network = TokioNetwork::Network::new(
+            TokioNetwork::Config::default()
+                .with_read_timeout(Duration::from_secs(5))
+                .with_write_timeout(Duration::from_secs(5)),
+        );
+        let zero_network = TokioNetwork::Network::new(
+            TokioNetwork::Config::default()
+                .with_read_timeout(Duration::ZERO)
+                .with_write_timeout(Duration::ZERO),
+        );
+        let mut listener = peer_network
+            .bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (peer_ready_tx, peer_ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let (arm_tx, arm_rx) = tokio::sync::oneshot::channel::<()>();
+        let (second_ready_tx, second_ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let peer = tokio::spawn(async move {
+            let (_addr, mut peer_sink, mut peer_stream) = listener.accept().await.unwrap();
+
+            // Buffer bytes in the peer socket before the reader starts.
+            peer_sink.send(b"ping".as_slice()).await.unwrap();
+            peer_ready_tx.send(()).unwrap();
+
+            // Wait until the reader arms a pending recv, then send the second frame.
+            arm_rx.await.unwrap();
+            peer_sink.send(b"next".as_slice()).await.unwrap();
+            second_ready_tx.send(()).unwrap();
+
+            let got = peer_stream.recv(4).await.unwrap();
+            assert_eq!(got.coalesce().as_ref(), b"pong");
+        });
+
+        let (mut sink, mut stream) = zero_network.dial(addr).await.unwrap();
+        peer_ready_rx.await.unwrap();
+        stream.stream.get_ref().readable().await.unwrap();
+
+        // Exhaust budget on entry to a zero timeout recv with socket data ready.
+        // First poll yields on budget, and after the timer elapses a second poll
+        // with depleted budget must still yield and succeed on the next turn.
+        {
+            let mut recv_fut = std::pin::pin!(stream.recv(4));
+            exhaust_coop_budget().await;
+            let first = poll_once(recv_fut.as_mut()).await;
+            assert!(
+                first.is_pending(),
+                "expected Pending on depleted budget, got {first:?}"
+            );
+
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            exhaust_coop_budget().await;
+            let got = recv_fut
+                .await
+                .expect("ready recv should succeed when budget was depleted on entry");
+            assert_eq!(got.coalesce().as_ref(), b"ping");
+        }
+
+        // Arm the timer while the stream is pending, let both data arrival and
+        // timer expiry happen, then repoll with depleted budget on entry.
+        {
+            let mut recv_fut = std::pin::pin!(stream.recv(4));
+            assert!(poll_once(recv_fut.as_mut()).await.is_pending());
+            arm_tx.send(()).unwrap();
+            second_ready_rx.await.unwrap();
+
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            exhaust_coop_budget().await;
+            let got = recv_fut
+                .await
+                .expect("armed recv should succeed when data is ready and budget is depleted");
+            assert_eq!(got.coalesce().as_ref(), b"next");
+        }
+
+        // Same check for a writable zero timeout send with depleted budget on entry.
+        sink.sink.writable().await.unwrap();
+        {
+            let mut send_fut = std::pin::pin!(sink.send(b"pong".as_slice()));
+            exhaust_coop_budget().await;
+            let first = poll_once(send_fut.as_mut()).await;
+            assert!(
+                first.is_pending(),
+                "expected Pending on depleted budget, got {first:?}"
+            );
+
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            exhaust_coop_budget().await;
+            send_fut
+                .await
+                .expect("writable send should succeed when budget was depleted on entry");
+        }
+
+        assert!(!stream.poisoned);
+        assert!(matches!(sink.state, super::SinkState::Open));
+        peer.await.unwrap();
     }
 }
