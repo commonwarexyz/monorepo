@@ -10,7 +10,7 @@ use commonware_consensus::{
     simplex::scheme::Scheme as SimplexScheme, types::Epocher,
 };
 use commonware_cryptography::{
-    BatchVerifier, Signer, bls12381::primitives::variant::Variant as BlsVariant,
+    BatchVerifier, Signer, bls12381::primitives::variant::Variant as BlsVariant, certificate,
 };
 use commonware_macros::select_loop;
 use commonware_p2p::Blocker;
@@ -33,7 +33,7 @@ where
     SS: SecretStore,
     T: Strategy,
     C::PublicKey: BatchVerifier,
-    S: SimplexScheme<MV::Commitment, PublicKey = C::PublicKey>,
+    S: SimplexScheme<MV::Commitment> + certificate::Verifier<PublicKey = C::PublicKey>,
     MV: MarshalVariant<ApplicationBlock = B>,
     R: Registrar<Variant = V, PublicKey = C::PublicKey>,
     A: Acknowledgement,

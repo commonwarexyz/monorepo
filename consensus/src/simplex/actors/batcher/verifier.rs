@@ -646,6 +646,7 @@ mod tests {
     };
     use commonware_cryptography::{
         bls12381::primitives::variant::{MinPk, MinSig},
+        certificate,
         certificate::mocks::Fixture,
         ed25519::PublicKey,
         sha256::Digest as Sha256,
@@ -809,7 +810,7 @@ mod tests {
 
     fn add_notarize<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256, PublicKey = PublicKey>,
+        S: Scheme<Sha256> + certificate::Verifier<PublicKey = PublicKey>,
         F: FnMut(&mut TestRng, &[u8], u32) -> Fixture<S>,
     {
         let mut rng = test_rng();
@@ -880,7 +881,7 @@ mod tests {
 
     fn set_leader<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256, PublicKey = PublicKey>,
+        S: Scheme<Sha256> + certificate::Verifier<PublicKey = PublicKey>,
         F: FnMut(&mut TestRng, &[u8], u32) -> Fixture<S>,
     {
         let mut rng = test_rng();
@@ -979,7 +980,7 @@ mod tests {
 
     async fn ready_and_construct_notarization<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256, PublicKey = PublicKey>,
+        S: Scheme<Sha256> + certificate::Verifier<PublicKey = PublicKey>,
         F: FnMut(&mut TestRng, &[u8], u32) -> Fixture<S>,
     {
         let mut rng = test_rng();
@@ -1079,7 +1080,7 @@ mod tests {
 
     fn add_nullify<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256, PublicKey = PublicKey>,
+        S: Scheme<Sha256> + certificate::Verifier<PublicKey = PublicKey>,
         F: FnMut(&mut TestRng, &[u8], u32) -> Fixture<S>,
     {
         let mut rng = test_rng();
@@ -1117,7 +1118,7 @@ mod tests {
 
     async fn ready_and_construct_nullification<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256, PublicKey = PublicKey>,
+        S: Scheme<Sha256> + certificate::Verifier<PublicKey = PublicKey>,
         F: FnMut(&mut TestRng, &[u8], u32) -> Fixture<S>,
     {
         let mut rng = test_rng();
@@ -1173,7 +1174,7 @@ mod tests {
 
     fn add_finalize<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256, PublicKey = PublicKey>,
+        S: Scheme<Sha256> + certificate::Verifier<PublicKey = PublicKey>,
         F: FnMut(&mut TestRng, &[u8], u32) -> Fixture<S>,
     {
         let mut rng = test_rng();
@@ -1231,7 +1232,7 @@ mod tests {
 
     async fn ready_and_construct_finalization<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256, PublicKey = PublicKey>,
+        S: Scheme<Sha256> + certificate::Verifier<PublicKey = PublicKey>,
         F: FnMut(&mut TestRng, &[u8], u32) -> Fixture<S>,
     {
         let mut rng = test_rng();
@@ -1292,7 +1293,7 @@ mod tests {
 
     fn leader_proposal_filters_messages<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256, PublicKey = PublicKey>,
+        S: Scheme<Sha256> + certificate::Verifier<PublicKey = PublicKey>,
         F: FnMut(&mut TestRng, &[u8], u32) -> Fixture<S>,
     {
         let mut rng = test_rng();
@@ -1409,7 +1410,7 @@ mod tests {
 
     async fn notarizes_wait_for_quorum<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256, PublicKey = PublicKey>,
+        S: Scheme<Sha256> + certificate::Verifier<PublicKey = PublicKey>,
         F: FnMut(&mut TestRng, &[u8], u32) -> Fixture<S>,
     {
         let mut rng = test_rng();
@@ -1467,7 +1468,7 @@ mod tests {
 
     async fn ready_notarizes_without_leader<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256, PublicKey = PublicKey>,
+        S: Scheme<Sha256> + certificate::Verifier<PublicKey = PublicKey>,
         F: FnMut(&mut TestRng, &[u8], u32) -> Fixture<S>,
     {
         let mut rng = test_rng();
@@ -1525,7 +1526,7 @@ mod tests {
 
     async fn ready_finalizes_without_leader<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256, PublicKey = PublicKey>,
+        S: Scheme<Sha256> + certificate::Verifier<PublicKey = PublicKey>,
         F: FnMut(&mut TestRng, &[u8], u32) -> Fixture<S>,
     {
         let mut rng = test_rng();
@@ -1598,7 +1599,7 @@ mod tests {
 
     async fn certificate_proposal_allows_finalize_verification<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256, PublicKey = PublicKey>,
+        S: Scheme<Sha256> + certificate::Verifier<PublicKey = PublicKey>,
         F: FnMut(&mut TestRng, &[u8], u32) -> Fixture<S>,
     {
         let mut rng = test_rng();
@@ -1733,7 +1734,7 @@ mod tests {
 
     fn verify_notarizes_empty<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256, PublicKey = PublicKey>,
+        S: Scheme<Sha256> + certificate::Verifier<PublicKey = PublicKey>,
         F: FnMut(&mut TestRng, &[u8], u32) -> Fixture<S>,
     {
         let mut rng = test_rng();
@@ -1765,7 +1766,7 @@ mod tests {
 
     async fn verify_nullifies_empty<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256, PublicKey = PublicKey>,
+        S: Scheme<Sha256> + certificate::Verifier<PublicKey = PublicKey>,
         F: FnMut(&mut TestRng, &[u8], u32) -> Fixture<S>,
     {
         let mut rng = test_rng();
@@ -1801,7 +1802,7 @@ mod tests {
 
     async fn verify_finalizes_empty<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256, PublicKey = PublicKey>,
+        S: Scheme<Sha256> + certificate::Verifier<PublicKey = PublicKey>,
         F: FnMut(&mut TestRng, &[u8], u32) -> Fixture<S>,
     {
         let mut rng = test_rng();
@@ -1838,7 +1839,7 @@ mod tests {
 
     async fn ready_notarizes_exact_quorum<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256, PublicKey = PublicKey>,
+        S: Scheme<Sha256> + certificate::Verifier<PublicKey = PublicKey>,
         F: FnMut(&mut TestRng, &[u8], u32) -> Fixture<S>,
     {
         let mut rng = test_rng();
@@ -1902,7 +1903,7 @@ mod tests {
 
     fn ready_nullifies_exact_quorum<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256, PublicKey = PublicKey>,
+        S: Scheme<Sha256> + certificate::Verifier<PublicKey = PublicKey>,
         F: FnMut(&mut TestRng, &[u8], u32) -> Fixture<S>,
     {
         let mut rng = test_rng();
@@ -1948,7 +1949,7 @@ mod tests {
 
     fn ready_finalizes_exact_quorum<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256, PublicKey = PublicKey>,
+        S: Scheme<Sha256> + certificate::Verifier<PublicKey = PublicKey>,
         F: FnMut(&mut TestRng, &[u8], u32) -> Fixture<S>,
     {
         let mut rng = test_rng();
@@ -1999,7 +2000,7 @@ mod tests {
 
     fn ready_notarizes_quorum_already_met_by_verified<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256, PublicKey = PublicKey>,
+        S: Scheme<Sha256> + certificate::Verifier<PublicKey = PublicKey>,
         F: FnMut(&mut TestRng, &[u8], u32) -> Fixture<S>,
     {
         let mut rng = test_rng();
@@ -2055,7 +2056,7 @@ mod tests {
 
     fn ready_nullifies_quorum_already_met_by_verified<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256, PublicKey = PublicKey>,
+        S: Scheme<Sha256> + certificate::Verifier<PublicKey = PublicKey>,
         F: FnMut(&mut TestRng, &[u8], u32) -> Fixture<S>,
     {
         let mut rng = test_rng();
@@ -2103,7 +2104,7 @@ mod tests {
 
     fn ready_finalizes_quorum_already_met_by_verified<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256, PublicKey = PublicKey>,
+        S: Scheme<Sha256> + certificate::Verifier<PublicKey = PublicKey>,
         F: FnMut(&mut TestRng, &[u8], u32) -> Fixture<S>,
     {
         let mut rng = test_rng();
@@ -2213,7 +2214,7 @@ mod tests {
     /// notarize kind is certified, even though the vote itself is dropped.
     fn late_leader_vote_after_certification<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256, PublicKey = PublicKey>,
+        S: Scheme<Sha256> + certificate::Verifier<PublicKey = PublicKey>,
         F: FnMut(&mut TestRng, &[u8], u32) -> Fixture<S>,
     {
         let mut rng = test_rng();

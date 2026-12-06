@@ -35,7 +35,7 @@ use tracing::debug;
 pub(super) struct Discovery<E, S, D, V, T, P, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    S: Scheme<V::Commitment, PublicKey = P>,
+    S: Scheme<V::Commitment> + Verifier<PublicKey = P>,
     D: Provider<Scope = Epoch, Scheme = S>,
     V: Variant,
     T: Strategy,
@@ -55,7 +55,7 @@ where
 impl<E, S, D, V, T, P, B> Discovery<E, S, D, V, T, P, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    S: Scheme<V::Commitment, PublicKey = P>,
+    S: Scheme<V::Commitment> + Verifier<PublicKey = P>,
     D: Provider<Scope = Epoch, Scheme = S>,
     V: Variant,
     T: Strategy,

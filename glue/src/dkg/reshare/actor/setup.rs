@@ -25,6 +25,7 @@ use commonware_cryptography::{
         dkg::feldman_desmedt::{Info, Output},
         primitives::{group::Share, variant::Variant as BlsVariant},
     },
+    certificate,
     transcript::Summary,
 };
 use commonware_p2p::Blocker;
@@ -220,7 +221,7 @@ where
     SS: SecretStore,
     T: Strategy,
     C::PublicKey: BatchVerifier,
-    S: SimplexScheme<MV::Commitment, PublicKey = C::PublicKey>,
+    S: SimplexScheme<MV::Commitment> + certificate::Verifier<PublicKey = C::PublicKey>,
     MV: MarshalVariant<ApplicationBlock = B>,
     R: Registrar<Variant = V, PublicKey = C::PublicKey>,
     A: Acknowledgement,

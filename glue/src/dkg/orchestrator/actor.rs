@@ -76,7 +76,7 @@ enum EnterEpochError<E> {
 
 struct ResolvedStart<S, D, V, P, Dir>
 where
-    S: scheme::Scheme<D, PublicKey = P>,
+    S: scheme::Scheme<D> + Verifier<PublicKey = P>,
     D: Digest,
     V: BlsVariant,
     P: PublicKey,

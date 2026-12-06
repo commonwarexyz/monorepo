@@ -24,6 +24,7 @@ use commonware_cryptography::{
         },
         primitives::variant::Variant as BlsVariant,
     },
+    certificate,
 };
 use commonware_macros::select_loop;
 use commonware_p2p::{Blocker, Message as NetworkMessage, Receiver, Recipients, Sender};
@@ -46,7 +47,7 @@ where
     SS: SecretStore,
     T: Strategy,
     C::PublicKey: BatchVerifier,
-    S: SimplexScheme<MV::Commitment, PublicKey = C::PublicKey>,
+    S: SimplexScheme<MV::Commitment> + certificate::Verifier<PublicKey = C::PublicKey>,
     MV: MarshalVariant<ApplicationBlock = B>,
     R: Registrar<Variant = V, PublicKey = C::PublicKey>,
     A: Acknowledgement,
