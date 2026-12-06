@@ -69,7 +69,7 @@ use zeroize::Zeroize;
 /// for a Vinaigrette presignature slot.
 ///
 /// Layout: `s_share_gf256[0..P::N] || salt[0..P::SALT_BYTES]`.
-/// Size is constant for a given UOV parameter set (`348 B` for UOV-2, `666 B` for UOV-1),
+/// Size is constant for a given UOV parameter set (`128 B` for UOV-Ip, `200 B` for UOV-III),
 /// independent of committee size `n`.
 #[derive(Clone)]
 pub struct PartialSignature<P: Params> {
@@ -173,7 +173,7 @@ impl<P: Params> arbitrary::Arbitrary<'_> for PartialSignature<P> {
 
 /// Recovered constant-size Vinaigrette threshold certificate (a standard UOV signature).
 ///
-/// Size is `P::SIG_BYTES` (`186 B` for UOV-2, `454 B` for UOV-1), independent of
+/// Size is `P::SIG_BYTES` (`128 B` for UOV-Ip, `200 B` for UOV-III), independent of
 /// committee size `n`, and verifiable using standard single-party UOV verification.
 #[derive(Clone)]
 pub struct Certificate<P: Params> {
@@ -409,7 +409,7 @@ impl<P: Params, Slot: Ord + Send + Sync + 'static> SlotStore<P, Slot> for Memory
     }
 }
 
-const SLOT_WAL_DOMAIN: &[u8] = b"_COMMONWARE_VINAIGRETTE_SLOT_WAL_V1";
+const SLOT_WAL_DOMAIN: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_VINAIGRETTE_SLOT_WAL_V1";
 const WAL_RECORD_SIGNED: u8 = 1;
 const WAL_RECORD_MIN_SLOT: u8 = 2;
 const WAL_COMPACT_THRESHOLD: usize = 128;
@@ -506,37 +506,50 @@ where
             let payload = &raw[cursor + 5..cursor + 5 + payload_len];
             let expected_sum = &raw[cursor + 5 + payload_len..end];
             if wal_record_checksum(kind, payload).as_slice() != expected_sum {
+                // Fail closed on mid-file corruption rather than silently truncating later
+                // burned-slot records (only a torn final frame at EOF may be truncated).
+                if end < raw.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "corrupt WAL record before end of file",
+                    ));
+                }
                 break;
             }
             let mut buf = Copying(payload);
-            match kind {
-                WAL_RECORD_SIGNED => {
-                    let Ok(slot) = Slot::read(&mut buf) else {
-                        break;
-                    };
-                    let Ok(rec) = SignedSlotRecord::<P>::read(&mut buf) else {
-                        break;
-                    };
-                    if buf.remaining() != 0 {
-                        break;
-                    }
-                    if state.min_slot.as_ref().is_none_or(|min| &slot >= min) {
-                        state.signed.entry(slot).or_insert(rec);
-                    }
+            let parsed = match kind {
+                WAL_RECORD_SIGNED => Slot::read(&mut buf)
+                    .ok()
+                    .and_then(|slot| {
+                        SignedSlotRecord::<P>::read(&mut buf)
+                            .ok()
+                            .map(|r| (slot, r))
+                    })
+                    .filter(|_| buf.remaining() == 0)
+                    .map(|(slot, rec)| {
+                        if state.min_slot.as_ref().is_none_or(|min| &slot >= min) {
+                            state.signed.entry(slot).or_insert(rec);
+                        }
+                    }),
+                WAL_RECORD_MIN_SLOT => Slot::read(&mut buf)
+                    .ok()
+                    .filter(|_| buf.remaining() == 0)
+                    .map(|min_slot| {
+                        if state.min_slot.as_ref().is_none_or(|cur| &min_slot > cur) {
+                            state.min_slot = Some(min_slot.clone());
+                            state.signed.retain(|s, _| s >= &min_slot);
+                        }
+                    }),
+                _ => None,
+            };
+            if parsed.is_none() {
+                if end < raw.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "malformed WAL record before end of file",
+                    ));
                 }
-                WAL_RECORD_MIN_SLOT => {
-                    let Ok(min_slot) = Slot::read(&mut buf) else {
-                        break;
-                    };
-                    if buf.remaining() != 0 {
-                        break;
-                    }
-                    if state.min_slot.as_ref().is_none_or(|cur| &min_slot > cur) {
-                        state.min_slot = Some(min_slot.clone());
-                        state.signed.retain(|s, _| s >= &min_slot);
-                    }
-                }
-                _ => break,
+                break;
             }
             cursor = end;
             records += 1;
@@ -595,6 +608,13 @@ where
         drop(tmp);
 
         fs::rename(&tmp_path, &self.path)?;
+        #[cfg(unix)]
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+            && let Ok(dir) = File::open(parent)
+        {
+            let _ = dir.sync_all();
+        }
         handle.file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -701,6 +721,8 @@ struct SlotState<P: Params, Slot: Ord> {
     checked: BTreeMap<(Slot, Participant), CheckedSlotRecord>,
     /// Minimum slot accepted; slots strictly less than this watermark have been pruned.
     min_slot: Option<Slot>,
+    /// Optional hook invoked when signing or `can_sign` sees an unpopulated slot.
+    on_missing_slot: Option<Arc<dyn Fn(Slot) + Send + Sync>>,
 }
 
 impl<P: Params, Slot: Ord> Default for SlotState<P, Slot> {
@@ -712,6 +734,7 @@ impl<P: Params, Slot: Ord> Default for SlotState<P, Slot> {
             received_tags: BTreeMap::new(),
             checked: BTreeMap::new(),
             min_slot: None,
+            on_missing_slot: None,
         }
     }
 }
@@ -724,8 +747,9 @@ fn digest_bytes(domain: &[u8], data: &[u8]) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
-const SLOT_SUBJECT_DIGEST_DOMAIN: &[u8] = b"_COMMONWARE_VINAIGRETTE_SLOT_SUBJECT";
-const SLOT_PARTIAL_DIGEST_DOMAIN: &[u8] = b"_COMMONWARE_VINAIGRETTE_SLOT_PARTIAL";
+const SLOT_SUBJECT_DIGEST_DOMAIN: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_VINAIGRETTE_SLOT_SUBJECT";
+const SLOT_PARTIAL_DIGEST_DOMAIN: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_VINAIGRETTE_SLOT_PARTIAL";
+const MAX_FUTURE_TAGS_PER_SIGNER: usize = 256;
 
 /// Generic Vinaigrette threshold signature certificate scheme.
 ///
@@ -747,6 +771,7 @@ enum Role<
     Signer {
         participants: Set<Pk>,
         quorum: u32,
+        default_poly_threshold: usize,
         index: Participant,
         epk: Arc<ExpandedPublicKey<P>>,
         mac_key: Arc<VerifierMacKey<P>>,
@@ -758,6 +783,7 @@ enum Role<
     Verifier {
         participants: Set<Pk>,
         quorum: u32,
+        default_poly_threshold: usize,
         epk: Arc<ExpandedPublicKey<P>>,
         mac_key: Option<Arc<VerifierMacKey<P>>>,
         tag_config: MacTagConfig,
@@ -877,6 +903,8 @@ where
         let epk = Arc::new(ExpandedPublicKey::<P>::from_compact(cpk)?);
         let persisted = store.load().ok()?;
         let quorum = participants.quorum::<M>();
+        let max_f = M::max_faults(n as u32) as usize;
+        let default_poly_threshold = ((n + max_f) / 2 + 1).min(n);
         let mut initial = SlotState::<P, Slot> {
             min_slot: persisted.min_slot,
             ..Default::default()
@@ -894,6 +922,7 @@ where
             role: Role::Signer {
                 participants,
                 quorum,
+                default_poly_threshold,
                 index,
                 epk,
                 mac_key: Arc::new(mac_key),
@@ -920,10 +949,13 @@ where
         }
         let epk = Arc::new(ExpandedPublicKey::<P>::from_compact(cpk)?);
         let quorum = participants.quorum::<M>();
+        let max_f = M::max_faults(n as u32) as usize;
+        let default_poly_threshold = ((n + max_f) / 2 + 1).min(n);
         Some(Self {
             role: Role::Verifier {
                 participants,
                 quorum,
+                default_poly_threshold,
                 epk,
                 mac_key: mac_key.map(Arc::new),
                 tag_config,
@@ -1222,9 +1254,21 @@ where
         {
             return false;
         }
-        let key = (slot, signer);
+        let key = (slot.clone(), signer);
         if state.received_tags.contains_key(&key) {
             return false;
+        }
+        // Bound unverified future-slot tags per signer so a Byzantine peer cannot exhaust RAM
+        // by spamming fabricated future view numbers.
+        if !state.verifier_slots.contains_key(&slot) {
+            let future_for_signer = state
+                .received_tags
+                .keys()
+                .filter(|(s, p)| *p == signer && !state.verifier_slots.contains_key(s))
+                .count();
+            if future_for_signer >= MAX_FUTURE_TAGS_PER_SIGNER {
+                return false;
+            }
         }
         state.received_tags.insert(key, tag);
         true
@@ -1237,20 +1281,37 @@ where
         state.checked.get(&(slot.clone(), signer)).map(|r| r.valid)
     }
 
+    /// Registers a callback invoked when `can_sign` or `sign` encounters a missing slot.
+    pub fn set_missing_slot_hook(&self, hook: Arc<dyn Fn(Slot) + Send + Sync>) {
+        if let Some(state_lock) = self.state() {
+            state_lock.lock().on_missing_slot = Some(hook);
+        }
+    }
+
     /// Returns whether this signer can currently sign `subject`.
     pub fn can_sign(&self, subject: &impl SlottedSubject<Namespace = N, Slot = Slot>) -> bool {
         let Role::Signer { state, .. } = &self.role else {
             return false;
         };
         let slot = subject.slot();
-        let state = state.lock();
-        if state.signer_shares.contains_key(&slot) {
-            return true;
-        }
-        if let Some(rec) = state.signed.get(&slot) {
-            let payload = union_unique(subject.namespace(self.namespace()), &subject.message());
-            let payload_digest = digest_bytes(SLOT_SUBJECT_DIGEST_DOMAIN, &payload);
-            return rec.payload_digest == payload_digest;
+        let missing_hook = {
+            let state = state.lock();
+            if state.signer_shares.contains_key(&slot) {
+                return true;
+            }
+            if let Some(rec) = state.signed.get(&slot) {
+                let payload = union_unique(subject.namespace(self.namespace()), &subject.message());
+                let payload_digest = digest_bytes(SLOT_SUBJECT_DIGEST_DOMAIN, &payload);
+                return rec.payload_digest == payload_digest;
+            }
+            if state.min_slot.as_ref().is_some_and(|min| &slot < min) {
+                None
+            } else {
+                state.on_missing_slot.clone()
+            }
+        };
+        if let Some(hook) = missing_hook {
+            hook(slot);
         }
         false
     }
@@ -1293,7 +1354,21 @@ where
                 }
                 return None;
             }
-            guard.signer_shares.remove(&slot)?
+            match guard.signer_shares.remove(&slot) {
+                Some(share) => share,
+                None => {
+                    let hook = if guard.min_slot.as_ref().is_some_and(|min| &slot < min) {
+                        None
+                    } else {
+                        guard.on_missing_slot.clone()
+                    };
+                    drop(guard);
+                    if let Some(hook) = hook {
+                        hook(slot);
+                    }
+                    return None;
+                }
+            }
         };
 
         let (s_share, tags) = partial_sign_shamir_raw::<P>(&share, &payload, *tag_config);
@@ -1310,6 +1385,11 @@ where
         };
 
         let mut guard = state.lock();
+        if let Some(min_slot) = &guard.min_slot
+            && &slot < min_slot
+        {
+            return None;
+        }
         if let Some(rec) = guard.signed.get(&slot) {
             if rec.payload_digest == payload_digest {
                 return Some(Attestation {
@@ -1451,11 +1531,27 @@ where
         Verification::new(verified, invalid.into_iter().collect())
     }
 
+    fn default_poly_threshold(&self) -> usize {
+        match &self.role {
+            Role::Signer {
+                default_poly_threshold,
+                ..
+            }
+            | Role::Verifier {
+                default_poly_threshold,
+                ..
+            } => *default_poly_threshold,
+            Role::CertificateVerifier { .. } => {
+                panic!("can only be called for signer and verifier")
+            }
+        }
+    }
+
     fn poly_threshold_for_slot(&self, slot: &Slot) -> usize {
-        let q = self.quorum() as usize;
+        let default_t = self.default_poly_threshold();
         self.state()
             .and_then(|s| s.lock().verifier_slots.get(slot).map(|v| v.poly_threshold))
-            .unwrap_or(q)
+            .unwrap_or(default_t)
     }
 
     fn assemble_with_poly_threshold<S, I>(
@@ -1598,7 +1694,10 @@ where
         }
 
         // Inspect slot metadata once: expected salt enables instant wrong-salt rejection,
-        // and `has_verifier_macs` distinguishes PerVerifier MAC slots from OptimisticNoMac slots.
+        // and `has_verifier_macs` is true ONLY when the slot is locally installed AND carries
+        // per-verifier MAC pads. When the slot is missing locally (e.g., syncing/lagging node
+        // or lazy Nullify), NEVER fall through to MAC verification (which would falsely blame
+        // honest pending voters).
         let (expected_salt, has_verifier_macs) = self
             .state()
             .and_then(|s| {
@@ -1607,7 +1706,7 @@ where
                     .get(&slot)
                     .map(|v| (Some(v.salt.clone()), !v.pad_seeds.is_empty()))
             })
-            .unwrap_or((None, true));
+            .unwrap_or((None, false));
 
         // 2. N5f1 / redundant-quorum Reed-Solomon Berlekamp-Welch fallback: with safe
         //    `poly_t = (n + f) / 2 + 1` (`3f + 1` for `n = 5f + 1`), once `>= poly_t + 2b`
@@ -2072,6 +2171,13 @@ macro_rules! impl_certificate_vinaigrette {
             fn prune_slots(&self, min_slot: &Self::Slot) -> usize {
                 self.generic.prune_slots(min_slot)
             }
+
+            fn set_missing_slot_hook(
+                &self,
+                hook: std::sync::Arc<dyn Fn(Self::Slot) + Send + Sync>,
+            ) {
+                self.generic.set_missing_slot_hook(hook);
+            }
         }
 
         impl<Pk: $crate::PublicKey, P: $crate::vinaigrette::Params> $crate::certificate::MacScheme
@@ -2265,7 +2371,7 @@ mod tests {
         assert!(!fixture.schemes[0].can_sign(&conflict));
         assert!(fixture.schemes[0].sign::<Sha256Digest>(conflict).is_none());
 
-        // Any 4-of-5 subset assembles the exact valid standard UOV-2 certificate (186 B).
+        // Any 4-of-5 subset assembles the exact valid standard UOV-Ip certificate (128 B).
         let subset_a = vec![
             atts[0].clone(),
             atts[2].clone(),
@@ -2954,6 +3060,232 @@ mod tests {
 
     fn participants_quorum_n5f1(n: u32) -> usize {
         <N5f1 as commonware_utils::Faults>::quorum(n) as usize
+    }
+
+    #[test]
+    fn missing_slot_optimistic_assemble_never_blames_honest_voters() {
+        let mut rng = test_rng();
+        // N3f1 lagging node (n = 4, t = 3) with NO local presignature installed for slot 55:
+        // 1 Byzantine voter corrupts its share -> optimistic_assemble MUST defer with ZERO
+        // false blames on honest voters rather than falling through to verify_attestations!
+        {
+            let associated = ed25519::certificate::mocks::participants(&mut rng, 4);
+            let participants = associated.keys().clone();
+            let (cpk, key_shares) = deal::<UovIp, _>(&mut rng, 4, 3).unwrap();
+            let mac_keys: Vec<_> = (0..4)
+                .map(|_| VerifierMacKey::<UovIp>::random(&mut rng))
+                .collect();
+            let session = CommitteeSession::<UovIp>::new_with_mac_size(
+                &cpk,
+                &key_shares[..3],
+                mac_keys.clone(),
+                MacTagConfig::Compact64.key_size(),
+            )
+            .unwrap();
+            let schemes: Vec<_> = mac_keys
+                .into_iter()
+                .enumerate()
+                .map(|(i, mk)| {
+                    n3f1::Scheme::<ed25519::PublicKey, UovIp>::signer(
+                        b"missing-slot-n3f1",
+                        participants.clone(),
+                        &cpk,
+                        Participant::new(i as u32),
+                        mk,
+                        MacTagConfig::Compact64,
+                    )
+                    .unwrap()
+                })
+                .collect();
+            let shares = session.preprocess_one(&mut rng, &Sequential).unwrap();
+            // Peers 1..4 have slot 55 installed; lagging peer 0 does NOT!
+            for i in 1..4 {
+                assert!(schemes[i].install_presignature(55, shares[i].clone()));
+            }
+            let subject = TestSubject::<Sha256Digest> {
+                slot: 55,
+                msg: b"lagging-view",
+                _marker: PhantomData,
+            };
+            let mut atts: Vec<_> = (1..4)
+                .map(|i| schemes[i].sign::<Sha256Digest>(subject.clone()).unwrap())
+                .collect();
+            // Peer 3 sends a corrupted share.
+            let orig = atts[2].signature.get().unwrap();
+            let mut bad_s = orig.s_share().to_vec();
+            bad_s[0] ^= 0xff;
+            atts[2].signature = PartialSignature::<UovIp>::from_parts(&bad_s, orig.salt())
+                .unwrap()
+                .into();
+            let err = schemes[0]
+                .optimistic_assemble::<_, Sha256Digest, _, _>(
+                    &mut rng,
+                    subject,
+                    atts,
+                    core::iter::empty(),
+                    &Sequential,
+                )
+                .expect_err("corrupted N3f1 quorum without local slot must defer");
+            assert!(
+                err.invalid.is_empty(),
+                "lagging node without local slot must NEVER falsely blame honest voters"
+            );
+            assert!(err.verified.is_empty());
+        }
+
+        // N5f1 lagging node (n = 6, f = 1, t_poly = 4) with NO local presignature installed:
+        // default_poly_threshold = 4 lets it STILL recover and pinpoint the 1 cheater via RS!
+        {
+            let associated = ed25519::certificate::mocks::participants(&mut rng, 6);
+            let participants = associated.keys().clone();
+            let (cpk, key_shares) = deal::<UovIp, _>(&mut rng, 6, 4).unwrap();
+            let mac_keys: Vec<_> = (0..6)
+                .map(|_| VerifierMacKey::<UovIp>::random(&mut rng))
+                .collect();
+            let session = CommitteeSession::<UovIp>::new_with_mac_size(
+                &cpk,
+                &key_shares[..4],
+                mac_keys.clone(),
+                MacTagConfig::Compact64.key_size(),
+            )
+            .unwrap();
+            let schemes: Vec<_> = mac_keys
+                .into_iter()
+                .enumerate()
+                .map(|(i, mk)| {
+                    n5f1::Scheme::<ed25519::PublicKey, UovIp>::signer(
+                        b"missing-slot-n5f1",
+                        participants.clone(),
+                        &cpk,
+                        Participant::new(i as u32),
+                        mk,
+                        MacTagConfig::Compact64,
+                    )
+                    .unwrap()
+                })
+                .collect();
+            let lagging_verifier = n5f1::Scheme::<ed25519::PublicKey, UovIp>::verifier(
+                b"missing-slot-n5f1",
+                participants,
+                &cpk,
+                None,
+                MacTagConfig::Compact64,
+            )
+            .unwrap();
+            let shares = session.preprocess_one_no_mac(&mut rng, 4).unwrap();
+            for (s, sh) in schemes.iter().zip(shares) {
+                assert!(s.install_presignature(56, sh));
+            }
+            let subject = TestSubject::<Sha256Digest> {
+                slot: 56,
+                msg: b"lagging-n5f1",
+                _marker: PhantomData,
+            };
+            let mut atts: Vec<_> = schemes
+                .iter()
+                .map(|s| s.sign::<Sha256Digest>(subject.clone()).unwrap())
+                .collect();
+            let orig = atts[2].signature.get().unwrap();
+            let mut bad_s = orig.s_share().to_vec();
+            bad_s[0] ^= 0xff;
+            atts[2].signature = PartialSignature::<UovIp>::from_parts(&bad_s, orig.salt())
+                .unwrap()
+                .into();
+            let err = lagging_verifier
+                .optimistic_assemble::<_, Sha256Digest, _, _>(
+                    &mut rng,
+                    subject,
+                    atts,
+                    core::iter::empty(),
+                    &Sequential,
+                )
+                .expect_err(
+                    "lagging N5f1 verifier should pinpoint cheater via default_poly_threshold",
+                );
+            assert_eq!(err.invalid, vec![Participant::new(2)]);
+            assert_eq!(err.verified.len(), 5);
+        }
+    }
+
+    #[test]
+    fn install_mac_tag_caps_fabricated_future_slots() {
+        let mut rng = test_rng();
+        let associated = ed25519::certificate::mocks::participants(&mut rng, 4);
+        let participants = associated.keys().clone();
+        let (cpk, _) = deal::<UovIp, _>(&mut rng, 4, 3).unwrap();
+        let mk = VerifierMacKey::<UovIp>::random(&mut rng);
+        let scheme = n3f1::Scheme::<ed25519::PublicKey, UovIp>::signer(
+            b"cap-future-tags",
+            participants,
+            &cpk,
+            Participant::new(0),
+            mk,
+            MacTagConfig::Compact64,
+        )
+        .unwrap();
+        let tag = MacTag::from_slice(&[0xAB; 8]).unwrap();
+        let mut accepted = 0usize;
+        for v in 1..=(MAX_FUTURE_TAGS_PER_SIGNER as u64 + 200) {
+            if scheme.install_mac_tag(v, Participant::new(1), tag) {
+                accepted += 1;
+            }
+        }
+        assert_eq!(accepted, MAX_FUTURE_TAGS_PER_SIGNER);
+    }
+
+    #[test]
+    fn file_slot_store_mid_file_corruption_fails_closed() {
+        let mut rng = test_rng();
+        let associated = ed25519::certificate::mocks::participants(&mut rng, 4);
+        let participants = associated.keys().clone();
+        let (cpk, key_shares) = deal::<UovIp, _>(&mut rng, 4, 3).unwrap();
+        let mac_keys: Vec<_> = (0..4)
+            .map(|_| VerifierMacKey::<UovIp>::random(&mut rng))
+            .collect();
+        let session = CommitteeSession::<UovIp>::new_with_mac_size(
+            &cpk,
+            &key_shares[..3],
+            mac_keys.clone(),
+            MacTagConfig::Compact64.key_size(),
+        )
+        .unwrap();
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("vinaigrette_wal_midcorrupt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let wal_path = tmp_dir.join("slots.wal");
+        let store = FileSlotStore::<UovIp, u64>::open(&wal_path).unwrap();
+        let signer = n3f1::Scheme::<ed25519::PublicKey, UovIp>::signer_with_store(
+            b"wal-mid-corrupt",
+            participants,
+            &cpk,
+            Participant::new(0),
+            mac_keys[0].clone(),
+            MacTagConfig::Compact64,
+            store,
+        )
+        .unwrap();
+
+        for slot in [1u64, 2u64] {
+            let shares = session.preprocess_one(&mut rng, &Sequential).unwrap();
+            assert!(signer.install_presignature(slot, shares[0].clone()));
+            let sub = TestSubject::<Sha256Digest> {
+                slot,
+                msg: b"wal-slot-msg",
+                _marker: PhantomData,
+            };
+            assert!(signer.sign::<Sha256Digest>(sub).is_some());
+        }
+        drop(signer);
+
+        // Corrupt 1 bit inside record #1 (leaving record #2 intact after it):
+        // FileSlotStore::open MUST fail closed with InvalidData rather than truncating record #2!
+        let mut raw = std::fs::read(&wal_path).unwrap();
+        raw[10] ^= 0x01;
+        std::fs::write(&wal_path, &raw).unwrap();
+        let err = FileSlotStore::<UovIp, u64>::open(&wal_path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
 

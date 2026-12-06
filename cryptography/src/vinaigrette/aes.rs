@@ -1,6 +1,6 @@
-//! Pure-Rust AES-128-CTR stream expansion for MAYO public key matrices.
+//! Pure-Rust AES-128-CTR stream expansion for Classic UOV public key matrices.
 //!
-//! In MAYO, AES-128-CTR operates solely on the public seed `seed_pk` to expand
+//! AES-128-CTR operates solely on the public seed `seed_pk` to expand
 //! the public quadratic map matrices `P1` and `P2`. T-table rounds are safe
 //! here because key, counter, and output are all public.
 

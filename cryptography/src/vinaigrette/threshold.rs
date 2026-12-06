@@ -105,8 +105,8 @@ impl MacTagConfig {
         }
     }
 
-    /// Recommends a short tag length achieving at least security_bits collective security
-    /// across f + 1 honest verifiers (clamped to 1..=16 bytes).
+    /// Recommends a short tag length achieving at least `security_bits` collective security
+    /// across `f.max(1)` honest verifiers (conservative lower bound for `f + 1`, clamped to 1..=16 B).
     pub const fn recommended_short(f: usize, security_bits: usize) -> Self {
         let honest_verifiers = if f == 0 { 1 } else { f };
         let bits_per_verifier = security_bits.div_ceil(honest_verifiers);

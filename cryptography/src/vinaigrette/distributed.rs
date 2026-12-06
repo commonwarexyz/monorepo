@@ -631,7 +631,7 @@ pub fn rlc_gf256_128(chal: &[u8; 32], data: &[u8]) -> [u8; 16] {
         return [0u8; 16];
     }
     let mut h = blake3::Hasher::new();
-    h.update(b"_COMMONWARE_VINAIGRETTE_RLC128");
+    h.update(b"_COMMONWARE_CRYPTOGRAPHY_VINAIGRETTE_RLC128");
     h.update(chal);
     let mut chi_bytes = vec![0u8; data.len() * 16];
     h.finalize_xof().fill(&mut chi_bytes);
@@ -667,7 +667,7 @@ pub fn eval_bdoz_mac_gf32<P: Params>(mat_cm: &[u8], cols: usize, alpha_pows: &[u
 /// 16-byte seed.
 pub fn expand_verifier_pad<P: Params>(seed: &[u8; 16], width: usize) -> Vec<u8> {
     prg_expand(
-        b"_COMMONWARE_VINAIGRETTE_VERIFIER_PAD",
+        b"_COMMONWARE_CRYPTOGRAPHY_VINAIGRETTE_VERIFIER_PAD",
         seed,
         width as u64,
         (P::M + 1) * width,
@@ -785,7 +785,7 @@ mod key_store {
     };
     use zeroize::Zeroize;
 
-    const KEY_STORE_DOMAIN: &[u8] = b"_COMMONWARE_VINAIGRETTE_KEY_STORE_V1";
+    const KEY_STORE_DOMAIN: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_VINAIGRETTE_KEY_STORE_V1";
     const KEY_STORE_VERSION: u8 = 1;
 
     /// Durable epoch state persisted by a validator across restarts so it rejoins background
@@ -874,11 +874,14 @@ mod key_store {
             let mut tmp_name = self.path.as_os_str().to_os_string();
             tmp_name.push(".tmp");
             let tmp_path = PathBuf::from(tmp_name);
-            let mut file = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&tmp_path)?;
+            let mut opts = OpenOptions::new();
+            opts.create(true).write(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp_path)?;
             file.write_all(&body)?;
             file.write_all(sum.as_bytes())?;
             file.flush()?;
@@ -887,6 +890,13 @@ mod key_store {
             body.zeroize();
 
             fs::rename(&tmp_path, &self.path)?;
+            #[cfg(unix)]
+            if let Some(parent) = self.path.parent()
+                && !parent.as_os_str().is_empty()
+                && let Ok(dir) = File::open(parent)
+            {
+                let _ = dir.sync_all();
+            }
             Ok(())
         }
 

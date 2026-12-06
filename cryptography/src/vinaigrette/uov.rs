@@ -86,8 +86,10 @@ pub fn compute_f2_from_o<P: Params>(p1: &[u8], p2: &[u8], o_mat: &[u8]) -> Vec<u
             }
         }
         let p1_slice = &p1[p1_idx * P::M..(p1_idx + row_len) * P::M];
-        let prod = gf256_matmul(&o_sub_t, P::O, row_len, p1_slice, P::M);
+        let mut prod = gf256_matmul(&o_sub_t, P::O, row_len, p1_slice, P::M);
         xor_bytes_in_place(&mut f2[i * stride..(i + 1) * stride], &prod);
+        o_sub_t.zeroize();
+        prod.zeroize();
         p1_idx += row_len;
     }
     f2
@@ -124,9 +126,11 @@ pub fn compute_l_from_o<P: Params>(p1: &[u8], p2: &[u8], o_mat: &[u8]) -> Vec<u8
                 dst.copy_from_slice(&p1[idx * P::M..(idx + 1) * P::M]);
             }
         }
-        let prod = gf256_matmul(&o_t, P::O, P::V, &s1_row, P::M);
+        let mut prod = gf256_matmul(&o_t, P::O, P::V, &s1_row, P::M);
         xor_bytes_in_place(&mut l_mat[i * stride..(i + 1) * stride], &prod);
+        prod.zeroize();
     }
+    o_t.zeroize();
     l_mat
 }
 
@@ -140,8 +144,11 @@ pub fn compute_p3_from_f2<P: Params>(o_mat: &[u8], f2: &[u8]) -> Vec<u8> {
             o_t[c * P::V + r] = o_mat[r * P::O + c];
         }
     }
-    let q_mat = gf256_matmul(&o_t, P::O, P::V, f2, P::O * P::M);
-    pack_p3_from_q::<P>(&q_mat)
+    let mut q_mat = gf256_matmul(&o_t, P::O, P::V, f2, P::O * P::M);
+    o_t.zeroize();
+    let p3 = pack_p3_from_q::<P>(&q_mat);
+    q_mat.zeroize();
+    p3
 }
 
 /// Packs upper-triangular P3 (P::P3_BYTES) from Q = O^T (P1 O + P2) (O x O x M).
@@ -450,18 +457,24 @@ impl<P: Params> ExpandedSecretKey<P> {
             let mut v = Zeroizing::new(vec![0u8; P::V]);
             h.finalize_xof().fill(&mut v);
 
-            let y = uov_vinegar_quad_eval(&self.p1, P::V, P::M, &v);
-            let a_mat = uov_vinegar_times_l(&v, &self.l_mat, P::V, P::O, P::M);
+            let mut y = uov_vinegar_quad_eval(&self.p1, P::V, P::M, &v);
+            let mut a_mat = uov_vinegar_times_l(&v, &self.l_mat, P::V, P::O, P::M);
             let mut rhs = target.clone();
             xor_bytes_in_place(&mut rhs, &y);
-            if let Some(x) = gf256_solve_square(&a_mat, &rhs, P::O) {
-                let ox = gf256_matmul(&self.o_mat, P::V, P::O, &x, 1);
+            y.zeroize();
+            let solved = gf256_solve_square(&a_mat, &rhs, P::O);
+            a_mat.zeroize();
+            rhs.zeroize();
+            if let Some(mut x) = solved {
+                let mut ox = gf256_matmul(&self.o_mat, P::V, P::O, &x, 1);
                 let mut sig = Vec::with_capacity(P::SIG_BYTES);
                 for i in 0..P::V {
                     sig.push(v[i] ^ ox[i]);
                 }
                 sig.extend_from_slice(&x);
                 sig.extend_from_slice(&salt);
+                ox.zeroize();
+                x.zeroize();
                 return sig;
             }
         }

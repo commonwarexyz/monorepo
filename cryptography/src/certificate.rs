@@ -554,6 +554,11 @@ pub trait PresignedScheme: Scheme {
     ///
     /// Returns the number of presignature entries pruned.
     fn prune_slots(&self, min_slot: &Self::Slot) -> usize;
+
+    /// Registers an optional callback invoked when `can_sign` or `sign` finds that a slot
+    /// has no presignature installed yet (for example, to trigger on-demand presigning of a
+    /// `Nullify` slot in happy-path-only mode).
+    fn set_missing_slot_hook(&self, _hook: Arc<dyn Fn(Self::Slot) + Send + Sync>) {}
 }
 
 /// Extension to [`PresignedScheme`] for schemes using per-verifier symmetric MAC tags

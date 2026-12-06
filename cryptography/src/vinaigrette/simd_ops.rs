@@ -188,12 +188,66 @@ impl<S: Simd> Operation<S> for Gf256MatmulOp<'_> {
     type Output = ();
     #[inline(always)]
     fn portable(self, simd: S) {
+        #[inline(always)]
+        const fn xtime(x: u8) -> u8 {
+            let hi = (x >> 7).wrapping_neg();
+            (x << 1) ^ (0x1b & hi)
+        }
+        #[inline(always)]
+        const fn nibble_tables(a: u8) -> ([u8; 16], [u8; 16]) {
+            let a1 = a;
+            let a2 = xtime(a1);
+            let a4 = xtime(a2);
+            let a8 = xtime(a4);
+            let a16 = xtime(a8);
+            let a32 = xtime(a16);
+            let a64 = xtime(a32);
+            let a128 = xtime(a64);
+            let lo = [
+                0,
+                a1,
+                a2,
+                a1 ^ a2,
+                a4,
+                a4 ^ a1,
+                a4 ^ a2,
+                a4 ^ a1 ^ a2,
+                a8,
+                a8 ^ a1,
+                a8 ^ a2,
+                a8 ^ a1 ^ a2,
+                a8 ^ a4,
+                a8 ^ a4 ^ a1,
+                a8 ^ a4 ^ a2,
+                a8 ^ a4 ^ a1 ^ a2,
+            ];
+            let hi = [
+                0,
+                a16,
+                a32,
+                a16 ^ a32,
+                a64,
+                a64 ^ a16,
+                a64 ^ a32,
+                a64 ^ a16 ^ a32,
+                a128,
+                a128 ^ a16,
+                a128 ^ a32,
+                a128 ^ a16 ^ a32,
+                a128 ^ a64,
+                a128 ^ a64 ^ a16,
+                a128 ^ a64 ^ a32,
+                a128 ^ a64 ^ a16 ^ a32,
+            ];
+            (lo, hi)
+        }
+
         let lanes = S::U8_LANES;
         let mask_0f = simd.u8_splat(0x0f);
         let zero = simd.u8_splat(0);
 
-        // Register-pinned column-strip matmul: for each strip of up to 4*lanes columns of B,
-        // keep 1..4 SIMD accumulators resident in registers across the entire inner `k` loop.
+        // Register-pinned, branch-free, cache-timing-free column-strip matmul: synthesizes the
+        // 16-byte nibble tables in registers (no secret branches, no secret-indexed cache tables).
         let mut col = 0usize;
         while col + 4 * lanes <= self.b_cols {
             for i in 0..self.a_rows {
@@ -203,27 +257,18 @@ impl<S: Simd> Operation<S> for Gf256MatmulOp<'_> {
                 let mut acc2 = zero;
                 let mut acc3 = zero;
                 for (k, &aik) in a_row.iter().enumerate() {
-                    if aik == 0 {
-                        continue;
-                    }
+                    let (lo_arr, hi_arr) = nibble_tables(aik);
+                    let lo_tab = simd.u8_table_load(&lo_arr);
+                    let hi_tab = simd.u8_table_load(&hi_arr);
                     let b_off = k * self.b_cols + col;
                     let b0 = simd.u8_load(&self.b[b_off..]);
                     let b1 = simd.u8_load(&self.b[b_off + lanes..]);
                     let b2 = simd.u8_load(&self.b[b_off + 2 * lanes..]);
                     let b3 = simd.u8_load(&self.b[b_off + 3 * lanes..]);
-                    if aik == 1 {
-                        acc0 = simd.u8_xor(acc0, b0);
-                        acc1 = simd.u8_xor(acc1, b1);
-                        acc2 = simd.u8_xor(acc2, b2);
-                        acc3 = simd.u8_xor(acc3, b3);
-                    } else {
-                        let lo_tab = simd.u8_table_load(&GF256_LO_TABLE[aik as usize]);
-                        let hi_tab = simd.u8_table_load(&GF256_HI_TABLE[aik as usize]);
-                        acc0 = gf256_madd_vec(simd, acc0, b0, mask_0f, lo_tab, hi_tab);
-                        acc1 = gf256_madd_vec(simd, acc1, b1, mask_0f, lo_tab, hi_tab);
-                        acc2 = gf256_madd_vec(simd, acc2, b2, mask_0f, lo_tab, hi_tab);
-                        acc3 = gf256_madd_vec(simd, acc3, b3, mask_0f, lo_tab, hi_tab);
-                    }
+                    acc0 = gf256_madd_vec(simd, acc0, b0, mask_0f, lo_tab, hi_tab);
+                    acc1 = gf256_madd_vec(simd, acc1, b1, mask_0f, lo_tab, hi_tab);
+                    acc2 = gf256_madd_vec(simd, acc2, b2, mask_0f, lo_tab, hi_tab);
+                    acc3 = gf256_madd_vec(simd, acc3, b3, mask_0f, lo_tab, hi_tab);
                 }
                 let out_off = i * self.b_cols + col;
                 simd.u8_store(acc0, &mut self.out[out_off..]);
@@ -238,17 +283,11 @@ impl<S: Simd> Operation<S> for Gf256MatmulOp<'_> {
                 let a_row = &self.a[i * self.a_cols..(i + 1) * self.a_cols];
                 let mut acc = zero;
                 for (k, &aik) in a_row.iter().enumerate() {
-                    if aik == 0 {
-                        continue;
-                    }
+                    let (lo_arr, hi_arr) = nibble_tables(aik);
+                    let lo_tab = simd.u8_table_load(&lo_arr);
+                    let hi_tab = simd.u8_table_load(&hi_arr);
                     let b0 = simd.u8_load(&self.b[k * self.b_cols + col..]);
-                    if aik == 1 {
-                        acc = simd.u8_xor(acc, b0);
-                    } else {
-                        let lo_tab = simd.u8_table_load(&GF256_LO_TABLE[aik as usize]);
-                        let hi_tab = simd.u8_table_load(&GF256_HI_TABLE[aik as usize]);
-                        acc = gf256_madd_vec(simd, acc, b0, mask_0f, lo_tab, hi_tab);
-                    }
+                    acc = gf256_madd_vec(simd, acc, b0, mask_0f, lo_tab, hi_tab);
                 }
                 simd.u8_store(acc, &mut self.out[i * self.b_cols + col..]);
             }
@@ -260,18 +299,12 @@ impl<S: Simd> Operation<S> for Gf256MatmulOp<'_> {
                 let a_row = &self.a[i * self.a_cols..(i + 1) * self.a_cols];
                 let mut acc = zero;
                 for (k, &aik) in a_row.iter().enumerate() {
-                    if aik == 0 {
-                        continue;
-                    }
+                    let (lo_arr, hi_arr) = nibble_tables(aik);
+                    let lo_tab = simd.u8_table_load(&lo_arr);
+                    let hi_tab = simd.u8_table_load(&hi_arr);
                     let b_slice = &self.b[k * self.b_cols + col..k * self.b_cols + col + tail];
                     let b0 = simd.u8_load_partial(b_slice);
-                    if aik == 1 {
-                        acc = simd.u8_xor(acc, b0);
-                    } else {
-                        let lo_tab = simd.u8_table_load(&GF256_LO_TABLE[aik as usize]);
-                        let hi_tab = simd.u8_table_load(&GF256_HI_TABLE[aik as usize]);
-                        acc = gf256_madd_vec(simd, acc, b0, mask_0f, lo_tab, hi_tab);
-                    }
+                    acc = gf256_madd_vec(simd, acc, b0, mask_0f, lo_tab, hi_tab);
                 }
                 let out_slice = &mut self.out[i * self.b_cols + col..i * self.b_cols + col + tail];
                 simd.u8_store_partial(acc, out_slice);
