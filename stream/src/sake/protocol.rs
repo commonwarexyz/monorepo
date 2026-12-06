@@ -387,7 +387,7 @@ where
     T: Stream,
 {
     let mut frame = recv_frame(stream, claim_bound::<N>()).await?;
-    if frame.remaining() < N::SIZE {
+    if !matches!(frame.remaining().checked_sub(N::SIZE), Some(0 | 1)) {
         return Err(Error::UnableToDecode(CodecError::Invalid(
             "Claim",
             "length must be a name and at most one scheme byte",
@@ -399,9 +399,6 @@ where
     } else {
         None
     };
-    if frame.has_remaining() {
-        return Err(CodecError::ExtraData(frame.remaining()).into());
-    }
     Ok((name, scheme))
 }
 
@@ -946,24 +943,34 @@ mod test {
     /// receivers.
     #[test]
     fn test_versions() {
+        // Each SAKE version with a record version, and the scheme byte its dialer claims.
         let versions = [
-            (sake::Version::V0, cups::Version::V0),
-            (sake::Version::V0, cups::Version::V1),
-            (sake::Version::V1, cups::Version::V0),
-            (sake::Version::V1, cups::Version::V1),
-            (sake::Version::V2(0), cups::Version::V0),
-            (sake::Version::V2(0), cups::Version::V1),
-            (sake::Version::V2(1), cups::Version::V1),
+            ((sake::Version::V0, cups::Version::V0), None),
+            ((sake::Version::V0, cups::Version::V1), None),
+            ((sake::Version::V1, cups::Version::V0), None),
+            ((sake::Version::V1, cups::Version::V1), None),
+            ((sake::Version::V2(0), cups::Version::V0), Some(0)),
+            ((sake::Version::V2(0), cups::Version::V1), Some(0)),
+            ((sake::Version::V2(1), cups::Version::V1), Some(1)),
         ];
-        for dialer in versions {
-            for listener in versions {
+        for (dialer, claimed) in versions {
+            for (listener, accepted) in versions {
                 let result = connect_with(dialer, listener);
-                let claimed = scheme(dialer.0);
+
+                // The claim the listener refused, if it refused one.
+                let refused = match &result {
+                    Err(Error::UnacceptedScheme(claim)) => Some(*claim),
+                    _ => None,
+                };
+
+                // Equal versions connect. A claim the listener does not run is refused by
+                // name, and a version it runs under the same claim fails its signature.
                 if dialer.0 == listener.0 {
                     result.unwrap();
-                } else if claimed != scheme(listener.0) {
-                    assert!(
-                        matches!(result, Err(Error::UnacceptedScheme(s)) if s == claimed),
+                } else if claimed != accepted {
+                    assert_eq!(
+                        refused,
+                        Some(claimed),
                         "{dialer:?} -> {listener:?}: {result:?}"
                     );
                 } else {
@@ -1344,20 +1351,26 @@ mod test {
     /// any other length fails without a panic.
     #[test]
     fn test_recv_claim_checks_the_length() {
+        // One byte more than the frame bound.
+        const LONG: usize = PublicKey::SIZE + 2;
+
         deterministic::Runner::default().start(|_| async move {
             let key = PrivateKey::from_seed(0).public_key();
-            for len in 0..=PublicKey::SIZE + 2 {
+            for len in 0..=LONG {
+                // Send a name cut or padded to `len` bytes.
                 let (mut sink, mut stream) = mocks::Channel::init();
                 let mut prelude = key.encode().to_vec();
                 prelude.resize(len, 9);
                 send_frame(&mut sink, prelude, u32::MAX).await.unwrap();
+
+                // Only a name, or a name and one more byte, decodes.
                 let result = recv_claim::<PublicKey, _>(&mut stream).await;
                 match len.checked_sub(PublicKey::SIZE) {
                     Some(0) => assert_eq!(result.unwrap(), (key.clone(), None)),
                     Some(1) => assert_eq!(result.unwrap(), (key.clone(), Some(9))),
                     Some(_) => assert!(matches!(
                         result,
-                        Err(Error::Frame(FrameError::RecvTooLarge(n))) if n == len
+                        Err(Error::Frame(FrameError::RecvTooLarge(LONG)))
                     )),
                     None => assert!(matches!(result, Err(Error::UnableToDecode(_)))),
                 }

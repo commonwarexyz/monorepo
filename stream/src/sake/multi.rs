@@ -745,7 +745,7 @@ mod tests {
     use commonware_runtime::{Runner as _, deterministic, mocks};
     use commonware_utils::{non_empty_vec, sequence::U64};
     use rstest::rstest;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     const SYNCHRONY_BOUND: Duration = Duration::from_secs(1);
     const MAX_HANDSHAKE_AGE: Duration = Duration::from_secs(1);
@@ -1095,36 +1095,69 @@ mod tests {
         assert_eq!(read, 1 + Name::SIZE);
     }
 
-    /// Checks that [Multi::listen] rejects preludes shorter than `Name::SIZE` or longer than
-    /// `Name::SIZE + 1` with an error and no panic.
-    #[test]
-    fn test_listen_checks_the_prelude_length() {
-        for len in [0, Name::SIZE - 1, Name::SIZE + 2] {
-            deterministic::Runner::timed(Duration::from_secs(5)).start(move |context| async move {
-                let (mut dialer_sink, mut listener_stream) = mocks::Channel::init();
-                let (mut listener_sink, _dialer_stream) = mocks::Channel::init();
-                send_frame(&mut dialer_sink, vec![0u8; len], u32::MAX)
-                    .await
-                    .unwrap();
-                let result = multi(key(1), 1, &[Kind::Ed25519])
-                    .listen(
-                        context,
-                        b"sake",
-                        |_| async move { Some(non_empty_vec![(keyed(None), ())]) },
-                        &mut listener_stream,
-                        &mut listener_sink,
-                    )
-                    .await;
-                if len < Name::SIZE {
-                    assert!(matches!(result, Err(Error::UnableToDecode(_))), "len={len}");
-                } else {
-                    assert!(
-                        matches!(result, Err(Error::Frame(FrameError::RecvTooLarge(n))) if n == len),
-                        "len={len}"
-                    );
-                }
-            });
-        }
+    /// Checks that [Multi::listen] takes a prelude of a name alone or of a name and a scheme
+    /// byte to the bouncer, and rejects one of any other length before it, with an error and no
+    /// panic.
+    #[rstest]
+    // No bytes.
+    #[case::empty(0)]
+    // One byte short of a name.
+    #[case::short(Name::SIZE - 1)]
+    // A name. The listener then waits for a `Syn`, and the stream is closed.
+    #[case::name(Name::SIZE)]
+    // A name and a scheme byte that no accepted suite runs.
+    #[case::name_and_scheme(Name::SIZE + 1)]
+    // One byte more than a name and a scheme byte.
+    #[case::long(Name::SIZE + 2)]
+    fn test_listen_checks_the_prelude_length(#[case] len: usize) {
+        // One byte more than the frame bound.
+        const LONG: usize = Name::SIZE + 2;
+
+        deterministic::Runner::timed(Duration::from_secs(5)).start(move |context| async move {
+            // Send a name cut or padded to `len` bytes, then close the stream.
+            let (mut dialer_sink, mut listener_stream) = mocks::Channel::init();
+            let (mut listener_sink, _dialer_stream) = mocks::Channel::init();
+            let mut prelude = key(0).encode().to_vec();
+            prelude.resize(len, 9);
+            send_frame(&mut dialer_sink, prelude, u32::MAX)
+                .await
+                .unwrap();
+            drop(dialer_sink);
+
+            // Listen, and record whether the bouncer is asked about that name.
+            let asked = AtomicBool::new(false);
+            let result = multi(key(1), 1, &[Kind::Ed25519])
+                .listen(
+                    context,
+                    b"sake",
+                    |name| {
+                        assert_eq!(name, key(0));
+                        asked.store(true, Ordering::Relaxed);
+                        async move { Some(non_empty_vec![(keyed(None), ())]) }
+                    },
+                    &mut listener_stream,
+                    &mut listener_sink,
+                )
+                .await;
+
+            // Only a prelude of a valid length reaches the bouncer.
+            match len.checked_sub(Name::SIZE) {
+                None => assert!(matches!(result, Err(Error::UnableToDecode(_)))),
+                Some(0) => assert!(matches!(
+                    result,
+                    Err(Error::Frame(FrameError::RecvFailed(_)))
+                )),
+                Some(1) => assert!(matches!(result, Err(Error::UnacceptedScheme(Some(9))))),
+                Some(_) => assert!(matches!(
+                    result,
+                    Err(Error::Frame(FrameError::RecvTooLarge(LONG)))
+                )),
+            }
+            assert_eq!(
+                asked.load(Ordering::Relaxed),
+                (Name::SIZE..LONG).contains(&len)
+            );
+        });
     }
 
     /// Checks that once a suite runs the claimed scheme, the listener reports the error of checking
@@ -1255,6 +1288,41 @@ mod tests {
         assert_connected(outcome, &label(0), &accepted[1]);
         assert_eq!(ed25519_checks.load(Ordering::Relaxed), 0);
         assert_eq!(secp256r1_checks.load(Ordering::Relaxed), 1);
+    }
+
+    /// Checks that a listener that accepts a peer named by its key at V1 and at V2 checks the
+    /// `Syn` once, under the version the first frame claims, although it prefers the other. Both
+    /// peers run through [Counting], and the dialer checks no `Syn`.
+    #[rstest]
+    // The dialer claims a scheme byte and the listener prefers V1.
+    #[case::v2(Version::V2(7), Version::V1)]
+    // The dialer claims no scheme byte and the listener prefers V2.
+    #[case::v1(Version::V1, Version::V2(7))]
+    fn test_listener_checks_only_the_claimed_version(
+        #[case] dialed: Version,
+        #[case] preferred: Version,
+    ) {
+        // Count the `Syn`s each peer checks.
+        let kinds = [Kind::Ed25519];
+        let mut dialer = multi(key(0), 0, &kinds);
+        let dialer_checks = counting::<ed25519::PublicKey, X25519>(&mut dialer);
+        let mut listener = multi(key(1), 1, &kinds);
+        let listener_checks = counting::<ed25519::PublicKey, X25519>(&mut listener);
+
+        // Dial under the version the listener prefers less.
+        let accepted = vec![keyed(Some(preferred)), keyed(Some(dialed))];
+        let outcome = handshake(
+            dialer,
+            key(1),
+            keyed(Some(dialed)),
+            listener,
+            accepted.clone(),
+        );
+
+        // The listener ran the dialed suite after one check.
+        assert_connected(outcome, &key(0), &accepted[1]);
+        assert_eq!(dialer_checks.load(Ordering::Relaxed), 0);
+        assert_eq!(listener_checks.load(Ordering::Relaxed), 1);
     }
 
     /// Returns a [Sake] handshake of `peer` under `name` over Ed25519 and X25519, defaulting
@@ -1729,6 +1797,37 @@ mod tests {
 
         // Labeled suites that differ in the scheme alone are different suites.
         assert_ne!(ed25519, Suite::labeled(key(0), &X25519, 1));
+    }
+
+    /// Checks that `Debug` tells apart, as a log must, suites that differ in the key type or
+    /// version of a keyed suite, in the key or scheme of a labeled one, or in the KEM.
+    #[test]
+    fn test_suite_debug() {
+        let shown = |suite: &Suite| format!("{suite:?}");
+
+        // A keyed suite shows its version, and differs by key type, version and KEM.
+        let version = Some(Version::V2(7));
+        let suite = shown(&keyed(version));
+        assert!(suite.starts_with("Keyed {"), "{suite}");
+        assert!(suite.contains("version: Some(V2(7))"), "{suite}");
+        assert_ne!(suite, shown(&keyed(Some(Version::V2(8)))));
+        assert_ne!(
+            suite,
+            shown(&Suite::keyed::<secp256r1::PublicKey, _>(&X25519, version))
+        );
+        assert_ne!(
+            suite,
+            shown(&Suite::keyed::<ed25519::PublicKey, _>(&MlKem768, version))
+        );
+
+        // A labeled suite shows its key and scheme, and differs by key, scheme and KEM.
+        let suite = shown(&Suite::labeled(key(0), &X25519, 7));
+        assert!(suite.starts_with("Labeled {"), "{suite}");
+        assert!(suite.contains(&hex(&key(0).encode())), "{suite}");
+        assert!(suite.contains("scheme: 7"), "{suite}");
+        assert_ne!(suite, shown(&Suite::labeled(key(1), &X25519, 7)));
+        assert_ne!(suite, shown(&Suite::labeled(key(0), &X25519, 8)));
+        assert_ne!(suite, shown(&Suite::labeled(key(0), &MlKem768, 7)));
     }
 
     /// Checks that a configuration cannot be added twice.
