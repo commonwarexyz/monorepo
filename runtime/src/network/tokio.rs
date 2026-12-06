@@ -1,18 +1,98 @@
 use crate::{Error, IoBufMut, IoBufs};
-use std::{net::SocketAddr, time::Duration};
+use std::{
+    future::{Future, poll_fn},
+    net::SocketAddr,
+    pin::Pin,
+    task::Poll,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _, BufReader},
     net::{
         TcpListener, TcpStream,
         tcp::{OwnedReadHalf, OwnedWriteHalf},
     },
-    time::timeout,
+    time::{Instant, Sleep, sleep_until, timeout},
 };
 use tracing::warn;
 
+/// Reusable timeout bound to one connection half.
+///
+/// Arming and dropping a fresh timer on every read or write contends on the
+/// Tokio timer wheel lock under high concurrency. Keeping one timer per half
+/// avoids wheel traffic on every call that finishes before the armed deadline.
+///
+/// Invariant: when `sleep` is present, it is armed at some deadline `d` that is
+/// never later than the active call's `deadline`. An early wake at `d` advances
+/// `sleep` once to `deadline` and keeps polling. Only a wake with
+/// `sleep.deadline() >= deadline` fails the call with [`Error::Timeout`].
+///
+/// ```text
+/// t0        t1       d = t0 + T              deadline = t1 + T
+/// |=========|========|=======================|
+///  call 1    call 2   early wake from call 1  exact timeout for call 2
+///  arms d    reuses d resets sleep to deadline
+/// ```
+struct ReusableTimer {
+    timeout: Duration,
+    sleep: Option<Pin<Box<Sleep>>>,
+}
+
+impl ReusableTimer {
+    const fn new(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            sleep: None,
+        }
+    }
+
+    async fn run<T, F: Future<Output = Result<T, Error>>>(&mut self, fut: F) -> Result<T, Error> {
+        let Some(deadline) = Instant::now().checked_add(self.timeout) else {
+            // Match Tokio timeout on unrepresentable deadlines.
+            return timeout(self.timeout, fut)
+                .await
+                .map_err(|_| Error::Timeout)?;
+        };
+        let mut fut = std::pin::pin!(fut);
+
+        poll_fn(|cx| {
+            // Fast path: complete ready I/O without touching the timer wheel.
+            if let Poll::Ready(res) = fut.as_mut().poll(cx) {
+                return Poll::Ready(res);
+            }
+
+            let sleep = match self.sleep.as_mut() {
+                Some(sleep) => {
+                    if sleep.deadline() > deadline {
+                        sleep.as_mut().reset(deadline);
+                    }
+                    sleep
+                }
+                None => self.sleep.insert(Box::pin(sleep_until(deadline))),
+            };
+
+            loop {
+                // Poll the timer unconstrained by Tokio's cooperative budget so
+                // continuous partial I/O cannot defer an elapsed deadline.
+                let mut unconstrained = tokio::task::unconstrained(sleep.as_mut());
+                match Pin::new(&mut unconstrained).poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(()) => {
+                        if sleep.deadline() >= deadline {
+                            return Poll::Ready(Err(Error::Timeout));
+                        }
+                        sleep.as_mut().reset(deadline);
+                    }
+                }
+            }
+        })
+        .await
+    }
+}
+
 /// Implementation of [crate::Sink] for the [tokio] runtime.
 pub struct Sink {
-    write_timeout: Duration,
+    write_timer: ReusableTimer,
     sink: OwnedWriteHalf,
     state: SinkState,
 }
@@ -35,20 +115,6 @@ impl Sink {
         let _ = self.sink.shutdown().await;
         self.state = SinkState::Closed;
     }
-
-    async fn send_single(&mut self, buf: &[u8]) -> Result<(), Error> {
-        self.sink
-            .write_all(buf)
-            .await
-            .map_err(|_| Error::SendFailed)
-    }
-
-    async fn send_vectored(&mut self, bufs: &mut IoBufs) -> Result<(), Error> {
-        self.sink
-            .write_all_buf(bufs)
-            .await
-            .map_err(|_| Error::SendFailed)
-    }
 }
 
 impl crate::Sink for Sink {
@@ -66,19 +132,25 @@ impl crate::Sink for Sink {
         // detected by the next send.
         self.state = SinkState::Sending;
 
-        let write_timeout = self.write_timeout;
         let bufs = bufs.into();
+        let Self {
+            write_timer, sink, ..
+        } = self;
         let send = async {
             match bufs.try_into_single() {
-                Ok(buf) => self.send_single(buf.as_ref()).await,
-                Err(mut bufs) => self.send_vectored(&mut bufs).await,
+                Ok(buf) => sink
+                    .write_all(buf.as_ref())
+                    .await
+                    .map_err(|_| Error::SendFailed),
+                Err(mut bufs) => sink
+                    .write_all_buf(&mut bufs)
+                    .await
+                    .map_err(|_| Error::SendFailed),
             }
         };
 
         // Time out if we take too long to write
-        let result = timeout(write_timeout, send)
-            .await
-            .unwrap_or(Err(Error::Timeout));
+        let result = write_timer.run(send).await;
 
         // A failed send leaves the write-half unusable.
         if result.is_err() {
@@ -97,7 +169,7 @@ impl crate::Sink for Sink {
 /// Uses a [`BufReader`] to reduce syscall overhead. Multiple small reads
 /// can be satisfied from the buffer without additional network operations.
 pub struct Stream {
-    read_timeout: Duration,
+    read_timer: ReusableTimer,
     stream: BufReader<OwnedReadHalf>,
     poisoned: bool,
 }
@@ -112,11 +184,14 @@ impl crate::Stream for Stream {
         // rather than silently corrupted.
         self.poisoned = true;
 
+        let Self {
+            read_timer, stream, ..
+        } = self;
         let recv = async {
             let mut buf = IoBufMut::with_capacity(len);
             // SAFETY: `len` bytes are written by read_exact below.
             unsafe { buf.set_len(len) };
-            self.stream
+            stream
                 .read_exact(buf.as_mut())
                 .await
                 .map_err(|_| Error::RecvFailed)?;
@@ -124,9 +199,7 @@ impl crate::Stream for Stream {
         };
 
         // Time out if we take too long to read
-        let result = timeout(self.read_timeout, recv)
-            .await
-            .unwrap_or(Err(Error::Timeout));
+        let result = read_timer.run(recv).await;
 
         // Unpoison on success.
         if result.is_ok() {
@@ -176,12 +249,12 @@ impl crate::Listener for Listener {
         Ok((
             addr,
             Sink {
-                write_timeout: self.cfg.write_timeout,
+                write_timer: ReusableTimer::new(self.cfg.write_timeout),
                 sink,
                 state: SinkState::Open,
             },
             Stream {
-                read_timeout: self.cfg.read_timeout,
+                read_timer: ReusableTimer::new(self.cfg.read_timeout),
                 stream: BufReader::with_capacity(self.cfg.read_buffer_size, stream),
                 poisoned: false,
             },
@@ -362,12 +435,12 @@ impl crate::Network for Network {
         let (stream, sink) = stream.into_split();
         Ok((
             Sink {
-                write_timeout: self.cfg.write_timeout,
+                write_timer: ReusableTimer::new(self.cfg.write_timeout),
                 sink,
                 state: SinkState::Open,
             },
             Stream {
-                read_timeout: self.cfg.read_timeout,
+                read_timer: ReusableTimer::new(self.cfg.read_timeout),
                 stream: BufReader::with_capacity(self.cfg.read_buffer_size, stream),
                 poisoned: false,
             },
@@ -600,5 +673,276 @@ mod tests {
         sink.send(b"hello world").await.unwrap();
 
         reader.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_stalled_read_timeout_and_poison() {
+        let read_timeout = Duration::from_millis(100);
+        let network = TokioNetwork::Network::new(
+            TokioNetwork::Config::default()
+                .with_read_timeout(read_timeout)
+                .with_write_timeout(Duration::from_secs(5)),
+        );
+        let mut listener = network.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let reader = tokio::spawn(async move {
+            let (_addr, _sink, mut stream) = listener.accept().await.unwrap();
+            let start = Instant::now();
+            let err = stream.recv(1).await.unwrap_err();
+            let elapsed = start.elapsed();
+            assert!(matches!(err, crate::Error::Timeout));
+            assert!(elapsed >= read_timeout, "timed out early: {elapsed:?}");
+            assert!(elapsed < read_timeout * 3, "timed out late: {elapsed:?}");
+
+            // Timeout leaves the stream poisoned and closed.
+            assert!(matches!(stream.recv(1).await, Err(crate::Error::Closed)));
+        });
+
+        let (_sink, _stream) = network.dial(addr).await.unwrap();
+        reader.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_stalled_write_timeout_and_close() {
+        let write_timeout = Duration::from_millis(100);
+        let network = TokioNetwork::Network::new(
+            TokioNetwork::Config::default()
+                .with_read_timeout(Duration::from_secs(5))
+                .with_write_timeout(write_timeout),
+        );
+        let mut listener = network.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Keep the accepted stream open without reading so TCP backpressure stalls writes.
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let peer = tokio::spawn(async move {
+            let (_addr, _sink, _stream) = listener.accept().await.unwrap();
+            let _ = done_rx.await;
+        });
+
+        let (mut sink, _stream) = network.dial(addr).await.unwrap();
+        let chunk = vec![0xABu8; 256 * 1024];
+        let mut timed_out_elapsed = None;
+        for _ in 0..512 {
+            let start = Instant::now();
+            match sink.send(chunk.clone()).await {
+                Ok(()) => continue,
+                Err(crate::Error::Timeout) => {
+                    timed_out_elapsed = Some(start.elapsed());
+                    break;
+                }
+                Err(other) => panic!("expected Timeout, got {other:?}"),
+            }
+        }
+
+        let elapsed = timed_out_elapsed.expect("write should time out once buffers fill");
+        assert!(elapsed >= write_timeout, "timed out early: {elapsed:?}");
+        assert!(elapsed < write_timeout * 4, "timed out late: {elapsed:?}");
+
+        // Timeout closes the sink so further writes fail with Closed.
+        assert!(matches!(
+            sink.send([1u8].as_slice()).await,
+            Err(crate::Error::Closed)
+        ));
+
+        let _ = done_tx.send(());
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_fast_then_slow_read_uses_second_call_deadline() {
+        let read_timeout = Duration::from_millis(120);
+        let network = TokioNetwork::Network::new(
+            TokioNetwork::Config::default()
+                .with_read_timeout(read_timeout)
+                .with_write_timeout(Duration::from_secs(5)),
+        );
+        let mut listener = network.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let reader = tokio::spawn(async move {
+            let (_addr, _sink, mut stream) = listener.accept().await.unwrap();
+            // First call arms the timer and finishes shortly before its deadline.
+            let got = stream.recv(1).await.unwrap();
+            assert_eq!(got.coalesce().as_ref(), &[42]);
+
+            // Second call starts with the earlier timer nearly expired and must still
+            // receive its full read_timeout before failing.
+            let start = Instant::now();
+            let err = stream.recv(1).await.unwrap_err();
+            let elapsed = start.elapsed();
+            assert!(matches!(err, crate::Error::Timeout));
+            assert!(elapsed >= read_timeout, "timed out early: {elapsed:?}");
+            assert!(elapsed < read_timeout * 3, "timed out late: {elapsed:?}");
+            assert!(matches!(stream.recv(1).await, Err(crate::Error::Closed)));
+        });
+
+        let (mut sink, _stream) = network.dial(addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        sink.send([42u8].as_slice()).await.unwrap();
+        reader.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_read_timeout_after_idle_period() {
+        let read_timeout = Duration::from_millis(80);
+        let network = TokioNetwork::Network::new(
+            TokioNetwork::Config::default()
+                .with_read_timeout(read_timeout)
+                .with_write_timeout(Duration::from_secs(5)),
+        );
+        let mut listener = network.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let reader = tokio::spawn(async move {
+            let (_addr, _sink, mut stream) = listener.accept().await.unwrap();
+            let got = stream.recv(1).await.unwrap();
+            assert_eq!(got.coalesce().as_ref(), &[7]);
+
+            // Wait past the armed deadline so the cached timer has already elapsed.
+            tokio::time::sleep(Duration::from_millis(140)).await;
+
+            let start = Instant::now();
+            let err = stream.recv(1).await.unwrap_err();
+            let elapsed = start.elapsed();
+            assert!(matches!(err, crate::Error::Timeout));
+            assert!(elapsed >= read_timeout, "timed out early: {elapsed:?}");
+            assert!(elapsed < read_timeout * 3, "timed out late: {elapsed:?}");
+            assert!(matches!(stream.recv(1).await, Err(crate::Error::Closed)));
+        });
+
+        let (mut sink, _stream) = network.dial(addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        sink.send([7u8].as_slice()).await.unwrap();
+        reader.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_many_fast_calls_exceeding_timeout_never_time_out() {
+        let timeout_dur = Duration::from_millis(80);
+        let network = TokioNetwork::Network::new(
+            TokioNetwork::Config::default()
+                .with_read_timeout(timeout_dur)
+                .with_write_timeout(timeout_dur),
+        );
+        let mut listener = network.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let reader = tokio::spawn(async move {
+            let (_addr, mut sink, mut stream) = listener.accept().await.unwrap();
+            // Six spaced exchanges span about 180ms without stalling.
+            for i in 0u8..6 {
+                let got = stream.recv(1).await.unwrap();
+                assert_eq!(got.coalesce().as_ref(), &[i]);
+                sink.send(vec![i]).await.unwrap();
+            }
+            // Immediate buffered reads also succeed without touching the timer.
+            for i in 0u8..20 {
+                let got = stream.recv(1).await.unwrap();
+                assert_eq!(got.coalesce().as_ref(), &[i]);
+            }
+        });
+
+        let (mut sink, mut stream) = network.dial(addr).await.unwrap();
+        for i in 0u8..6 {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            sink.send(vec![i]).await.unwrap();
+            let echo = stream.recv(1).await.unwrap();
+            assert_eq!(echo.coalesce().as_ref(), &[i]);
+        }
+        let burst: Vec<u8> = (0u8..20).collect();
+        sink.send(burst).await.unwrap();
+        reader.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_zero_and_max_timeouts() {
+        // Zero timeout returns Timeout on pending I/O and succeeds on immediately ready I/O.
+        let zero_net = TokioNetwork::Network::new(
+            TokioNetwork::Config::default()
+                .with_read_timeout(Duration::ZERO)
+                .with_write_timeout(Duration::from_secs(5)),
+        );
+        let mut listener = zero_net.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reader = tokio::spawn(async move {
+            let (_addr, _sink, mut stream) = listener.accept().await.unwrap();
+            let empty = stream.recv(0).await.unwrap();
+            assert!(empty.is_empty());
+            assert!(matches!(stream.recv(1).await, Err(crate::Error::Timeout)));
+            assert!(matches!(stream.recv(1).await, Err(crate::Error::Closed)));
+        });
+        let (_sink, _stream) = zero_net.dial(addr).await.unwrap();
+        reader.await.unwrap();
+
+        // Duration::MAX overflows Instant::checked_add and falls back cleanly.
+        let max_net = TokioNetwork::Network::new(
+            TokioNetwork::Config::default()
+                .with_read_timeout(Duration::MAX)
+                .with_write_timeout(Duration::MAX),
+        );
+        let mut listener = max_net.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reader = tokio::spawn(async move {
+            let (_addr, _sink, mut stream) = listener.accept().await.unwrap();
+            let got = stream.recv(4).await.unwrap();
+            assert_eq!(got.coalesce().as_ref(), b"ping");
+        });
+        let (mut sink, _stream) = max_net.dial(addr).await.unwrap();
+        sink.send(b"ping".as_slice()).await.unwrap();
+        reader.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_reusable_timer_deadline_from_call_start_and_coop_budget() {
+        use super::ReusableTimer;
+
+        // Deadline is anchored at call start, not after the first poll returns Pending.
+        let timeout_dur = Duration::from_millis(100);
+        let mut timer = ReusableTimer::new(timeout_dur);
+        let start = Instant::now();
+        let mut first = true;
+        let err = timer
+            .run(std::future::poll_fn(|_| {
+                if first {
+                    first = false;
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+                std::task::Poll::<Result<(), crate::Error>>::Pending
+            }))
+            .await
+            .unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(matches!(err, crate::Error::Timeout));
+        assert!(elapsed >= timeout_dur, "timed out early: {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_millis(145),
+            "deadline shifted past call start: {elapsed:?}"
+        );
+
+        // Continuous cooperative budget exhaustion cannot defer timeout expiry.
+        let mut coop_timer = ReusableTimer::new(Duration::from_millis(50));
+        let start = Instant::now();
+        let err = coop_timer
+            .run(async {
+                loop {
+                    tokio::task::consume_budget().await;
+                }
+                #[allow(unreachable_code)]
+                Ok::<(), crate::Error>(())
+            })
+            .await
+            .unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(matches!(err, crate::Error::Timeout));
+        assert!(
+            elapsed >= Duration::from_millis(45),
+            "timed out early: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "coop budget deferred timeout: {elapsed:?}"
+        );
     }
 }
