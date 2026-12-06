@@ -522,8 +522,7 @@ impl<C: PublicKey, S: Clone + PartialEq, G: Clone> Record<C, S, G> {
     /// considered sharable if it is known and we are connected to the peer, or if it is the local
     /// node's.
     ///
-    /// A record is shared only under the suite it was verified under. Two different suites never
-    /// share a record, even if they give the peer the same key.
+    /// A record is shared for a suite only if it is held under that suite.
     pub fn sharable(&self, suite: &S) -> Option<Info<C, G>> {
         let info = match &self.address {
             Address::Unknown | Address::Bootstrapper(_) => None,

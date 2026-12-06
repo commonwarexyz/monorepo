@@ -341,7 +341,7 @@ mod tests {
     use commonware_cryptography::{ChaCha20Poly1305, Signer, ed25519::PrivateKey};
     use commonware_runtime::{Runner, Supervisor as _, deterministic};
     use commonware_stream::{SakeCupsSuite, cups, cups::Cups, sake, sake::Sake};
-    use commonware_utils::{NZUsize, ordered::Map};
+    use commonware_utils::NZUsize;
     use std::{net::SocketAddr, num::NonZeroUsize, time::Duration};
 
     #[test]
@@ -386,11 +386,10 @@ mod tests {
                 public_key: peer.clone(),
                 signature: peer_signer.sign(namespace, &message),
             };
-            let asked = Map::try_from([(peer.clone(), SakeCupsSuite::keyed())]).unwrap();
             assert!(
                 network
                     .info_verifier
-                    .validate(&context, vec![peer_info], &asked)
+                    .validate_peers(&context, &[peer_info])
                     .is_ok()
             );
 

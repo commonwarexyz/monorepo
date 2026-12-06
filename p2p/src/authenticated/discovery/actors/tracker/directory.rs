@@ -13,12 +13,10 @@ use crate::{
     },
     utils::PeerSetsAtIndex as PeerSetsAtIndexBase,
 };
+use commonware_codec::Encode;
 use commonware_cryptography::PublicKey;
 use commonware_runtime::{Clock, Metrics as RuntimeMetrics, Spawner, telemetry::metrics::GaugeExt};
-use commonware_utils::{
-    PrioritySet, SystemTimeExt,
-    ordered::{Map, Set as OrderedSet},
-};
+use commonware_utils::{PrioritySet, SystemTimeExt, ordered::Set as OrderedSet};
 use rand::{Rng, seq::IteratorRandom};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -91,9 +89,10 @@ pub struct Directory<E: Rng + Clock + RuntimeMetrics, C: PublicKey, S, G> {
 
     /// Primary peers of each set in [Self::peer_sets], with the suite the set registers for each.
     ///
-    /// A connection that sends a bit vector for a set holds that set's map to check the peers it
-    /// gets in reply.
-    suites: BTreeMap<u64, Arc<Map<C, S>>>,
+    /// A connection that sends a bit vector holds these sets as they are then, to read the
+    /// [types::PeersAt] it gets in reply against the set each names. Tracking a set replaces the
+    /// map and leaves the ones connections hold as they are.
+    suites: Arc<types::Sets<C, S>>,
 
     /// Tracks blocked peers and their unblock time. This is the source of truth for
     /// whether a peer is blocked, persisting even if the peer record is deleted.
@@ -149,7 +148,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Suite, G: Clone
             peer_connection_cooldown: cfg.peer_connection_cooldown,
             peers,
             peer_sets: BTreeMap::new(),
-            suites: BTreeMap::new(),
+            suites: Arc::default(),
             blocked: PrioritySet::new(),
             releaser,
             reservations: 0,
@@ -261,6 +260,48 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Suite, G: Clone
         }
     }
 
+    /// Using a list of peer information, each verified under the key its name is, update the
+    /// records.
+    ///
+    /// A record is kept under every suite its peer is accepted under that gives the peer the key
+    /// its name is ([types::Keys::keyed]). A record of a peer with no such suite is dropped.
+    pub fn update_named(&mut self, infos: Vec<types::Info<C>>) {
+        for info in infos {
+            let peer = info.public_key.clone();
+            let Some(record) = self.peers.get_mut(&peer) else {
+                continue;
+            };
+
+            // The suites give the peer one key, so the one signature is a record under each.
+            let keys = &self.myself.keys;
+            let signature = info.signature.encode();
+            let mut updated = false;
+            for suite in record.suites() {
+                if !keys.keyed(&peer, &suite) {
+                    continue;
+                }
+                let Some(signature) = keys.read(&suite, &signature) else {
+                    continue;
+                };
+                let info = types::Info {
+                    ingress: info.ingress.clone(),
+                    timestamp: info.timestamp,
+                    public_key: peer.clone(),
+                    signature,
+                };
+                updated |= record.update(suite, info);
+            }
+            if !updated {
+                continue;
+            }
+            self.metrics.updates.get_or_create_by(&peer).inc();
+
+            // We may have to update the primary sets.
+            self.update_knowledge(&peer);
+            debug!(?peer, "updated peer record");
+        }
+    }
+
     /// Track new primary and secondary peer sets for the given index, with the suite each
     /// registers for its peers.
     ///
@@ -337,12 +378,12 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Suite, G: Clone
                 secondary: secondary_deduped,
             },
         );
-        self.suites.insert(index, Arc::new(peers.primary));
+        Arc::make_mut(&mut self.suites).insert(index, Arc::new(peers.primary));
 
         // Remove oldest tracked peer sets if necessary.
         while self.peer_sets.len() > self.max_sets.get() {
             let (index, sets) = self.peer_sets.pop_first().unwrap();
-            self.suites.remove(&index);
+            Arc::make_mut(&mut self.suites).remove(&index);
             debug!(index, "removed oldest tracked peer sets");
             sets.primary.into_iter().for_each(|primary| {
                 let record = self.peers.get_mut(primary).unwrap();
@@ -451,15 +492,15 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Suite, G: Clone
         self.reserve(Metadata::Listener(peer.clone()), suite)
     }
 
-    /// Returns a [types::BitVec] for a random peer set, with the primary peers of that set and
-    /// the suite it registers for each.
-    pub fn get_random_bit_vec(&mut self) -> Option<(types::BitVec, Arc<Map<C, S>>)> {
+    /// Returns a [types::BitVec] for a random peer set, with the primary peers of every tracked
+    /// set and the suite each set registers for them.
+    pub fn get_random_bit_vec(&mut self) -> Option<(types::BitVec, Arc<types::Sets<C, S>>)> {
         let (&index, entry) = self.peer_sets.iter().choose(&mut self.context)?;
         let bit_vec = types::BitVec {
             index,
             bits: entry.primary.knowledge(),
         };
-        Some((bit_vec, self.suites[&index].clone()))
+        Some((bit_vec, self.suites.clone()))
     }
 
     /// Returns `true` if the peer is actively blocked (entry exists and has not expired).
@@ -534,8 +575,9 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Suite, G: Clone
     /// Returns all available peer information for a given bit vector.
     ///
     /// Each record shared is one verified under the suite the bit vector's set registers for its
-    /// peer. Returns `None` if the bit vector is malformed.
-    pub fn infos(&mut self, bit_vec: &types::BitVec) -> Option<Vec<types::Info<C, G>>> {
+    /// peer, and comes with whether that suite gives the peer the key its name is
+    /// ([types::Keys::keyed]). Returns `None` if the bit vector is malformed.
+    pub fn infos(&mut self, bit_vec: &types::BitVec) -> Option<Vec<(types::Info<C, G>, bool)>> {
         let Some(suites) = self.suites.get(&bit_vec.index).cloned() else {
             // Don't consider unknown indices as errors, just ignore them.
             debug!(index = bit_vec.index, "requested peer set not found");
@@ -561,8 +603,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Suite, G: Clone
             if known {
                 continue;
             }
-            // Share only a record verified under the suite this set registers for the peer. Two
-            // different suites never share a record, even if they give the peer the same key.
+            // Share only a record held under the suite this set registers for the peer.
             let info = if *peer == self.myself.public_key {
                 self.attested(suite)
             } else {
@@ -573,7 +614,11 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Suite, G: Clone
             // but within our synchrony bound. Avoid sharing this information as it could get us
             // blocked by other peers due to clock skew. Consider timestamps earlier than the
             // current time to be safe enough to share.
-            peers.extend(info.filter(|i| i.timestamp <= now));
+            let keyed = self.myself.keys.keyed(peer, suite);
+            peers.extend(
+                info.filter(|i| i.timestamp <= now)
+                    .map(|info| (info, keyed)),
+            );
         }
 
         Some(peers)
@@ -2114,7 +2159,7 @@ mod tests {
                 "Should only have info for unblocked connected peer"
             );
             assert_eq!(
-                infos[0].public_key, peer_pk_2,
+                infos[0].0.public_key, peer_pk_2,
                 "Returned info should be for peer 2"
             );
         });
@@ -2662,7 +2707,7 @@ mod tests {
     ) -> Vec<u64> {
         let bit_vec = wanting(directory, index, wanted);
         let infos = directory.infos(&bit_vec).unwrap();
-        infos.iter().map(|info| info.timestamp).collect()
+        infos.iter().map(|(info, _)| info.timestamp).collect()
     }
 
     /// Checks that records are held per suite and shared for a set only under the suite that set
@@ -2704,6 +2749,110 @@ mod tests {
             let record = directory.peers.get(&peer).unwrap();
             assert!(record.sharable(&1).is_none());
             assert_eq!(record.discovered().unwrap().timestamp, 20);
+        });
+    }
+
+    /// Returns the records `directory` shares for set `index` with a peer that wants `wanted`,
+    /// as their timestamps and whether each verifies under its name.
+    fn shared_as(
+        directory: &mut Directory<deterministic::Context, PublicKey, u8, Signature>,
+        index: u64,
+        wanted: &PublicKey,
+    ) -> Vec<(u64, bool)> {
+        let bit_vec = wanting(directory, index, wanted);
+        let infos = directory.infos(&bit_vec).unwrap();
+        infos
+            .iter()
+            .map(|(info, keyed)| (info.timestamp, *keyed))
+            .collect()
+    }
+
+    /// Checks that a record verified under the key its name is counts under every suite that
+    /// names its peer by that key. Two sets register a peer under two such suites. One record
+    /// makes the peer known to both, and each set shares it as a record that verifies under its
+    /// name. A record of a peer the node does not track is dropped.
+    #[test]
+    fn test_named_record_is_held_under_every_keyed_suite() {
+        deterministic::Runner::default().start(|context| async move {
+            let signer = PrivateKey::from_seed(0);
+            let local = signer.public_key();
+            let peer_signer = PrivateKey::from_seed(1);
+            let peer = peer_signer.public_key();
+            let myself = Myself::keyed(signer, NAMESPACE, test_socket(), 0);
+            let mut directory = suited_directory(context.child("suited"), myself, 2);
+            directory.track(0, suited_set(&[&local, &peer], 1)).unwrap();
+            directory.track(1, suited_set(&[&local, &peer], 2)).unwrap();
+
+            // Records are shared only once their timestamp has passed.
+            context.sleep(Duration::from_secs(1)).await;
+
+            // One record makes the peer known to both sets.
+            let stranger = PrivateKey::from_seed(2);
+            directory.update_named(vec![
+                create_info(&stranger, test_socket(), 10),
+                create_info(&peer_signer, test_socket(), 10),
+            ]);
+            assert!(!directory.peers.contains_key(&stranger.public_key()));
+            assert!(knows(&directory, 0, &peer));
+            assert!(knows(&directory, 1, &peer));
+
+            // Once connected, both sets share it as a record that verifies under its name.
+            let _reservation = directory.listen(&peer, 2).expect("peer must reserve");
+            assert_eq!(directory.connect(&peer, false), ConnectResult::Session);
+            assert_eq!(shared_as(&mut directory, 0, &peer), [(10, true)]);
+            assert_eq!(shared_as(&mut directory, 1, &peer), [(10, true)]);
+
+            // An older record changes neither.
+            directory.update_named(vec![create_info(&peer_signer, test_socket(), 5)]);
+            assert_eq!(shared_as(&mut directory, 0, &peer), [(10, true)]);
+            assert_eq!(shared_as(&mut directory, 1, &peer), [(10, true)]);
+        });
+    }
+
+    /// Checks that a record verified under the key its name is does not count under a suite that
+    /// gives its peer another key. A set that registers such a suite keeps asking for the peer,
+    /// and shares the record it then gets as one that does not verify under its name.
+    #[test]
+    fn test_named_record_is_not_held_under_a_label() {
+        deterministic::Runner::default().start(|context| async move {
+            // Suite 1 gives the peer the key its name is. Suite 2 gives it the key of seed 2.
+            let local = PrivateKey::from_seed(9).public_key();
+            let peer_signer = PrivateKey::from_seed(1);
+            let peer = peer_signer.public_key();
+            let myself = Myself {
+                public_key: local.clone(),
+                ingress: test_socket().into(),
+                timestamp: 0,
+                namespace: NAMESPACE.to_vec(),
+                keys: Arc::new(Seeded(Arc::default())),
+            };
+            let mut directory = suited_directory(context.child("suited"), myself, 2);
+            directory.track(1, suited_set(&[&local, &peer], 1)).unwrap();
+            directory.track(2, suited_set(&[&local, &peer], 2)).unwrap();
+            context.sleep(Duration::from_secs(1)).await;
+
+            // Connect the peer, so that each record held for it is shared.
+            let _reservation = directory.listen(&peer, 1).expect("peer must reserve");
+            assert_eq!(directory.connect(&peer, false), ConnectResult::Session);
+
+            // The record counts for the set of suite 1 alone.
+            directory.update_named(vec![create_info(&peer_signer, test_socket(), 10)]);
+            assert!(knows(&directory, 1, &peer));
+            assert!(!knows(&directory, 2, &peer));
+            assert_eq!(shared_as(&mut directory, 1, &peer), [(10, true)]);
+            assert!(shared_as(&mut directory, 2, &peer).is_empty());
+
+            // A record under the key of suite 2 answers its set. It is shared as a record that
+            // does not verify under its name.
+            let label = create_info(&PrivateKey::from_seed(2), test_socket(), 10);
+            let label = types::Info {
+                public_key: peer.clone(),
+                ..label
+            };
+            directory.update_peers(vec![(label, 2)]);
+            assert!(knows(&directory, 2, &peer));
+            assert_eq!(shared_as(&mut directory, 1, &peer), [(10, true)]);
+            assert_eq!(shared_as(&mut directory, 2, &peer), [(10, false)]);
         });
     }
 
@@ -2939,6 +3088,17 @@ mod tests {
         fn supports(&self, suite: &u8) -> bool {
             *suite != 3
         }
+
+        fn keyed(&self, name: &PublicKey, suite: &u8) -> bool {
+            self.supports(suite) && PrivateKey::from_seed(u64::from(*suite)).public_key() == *name
+        }
+
+        fn read(&self, suite: &u8, signature: &[u8]) -> Option<Signature> {
+            use commonware_codec::{Copying, DecodeExt as _};
+            self.supports(suite)
+                .then(|| Signature::decode(Copying(signature)).ok())
+                .flatten()
+        }
     }
 
     /// Checks that a set asks for a peer whose suite the handshake can read and holds no record
@@ -2995,7 +3155,7 @@ mod tests {
                 let bit_vec = wanting(directory, index, &local);
                 let mut infos = directory.infos(&bit_vec).unwrap();
                 assert!(infos.len() <= 1);
-                infos.pop()
+                infos.pop().map(|(info, _)| info)
             };
             let first = record(&mut directory, 1).unwrap();
             assert!(first.verify(keys.as_ref(), &1, NAMESPACE));

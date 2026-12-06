@@ -45,17 +45,21 @@
 //! A peer's name is a label, and an address record (`Info`) is valid relative to a suite: its
 //! signature must verify under the key that suite gives the peer, as the handshake would
 //! authenticate it. A node signs its own record with its key of the configuration a suite
-//! selects. The record is never verified under the name itself, unless a keyed suite makes the
-//! name the key. The signature covers the address and the time but not the name, so two names
-//! must never be registered with the same key: a record one of them signed would also verify
-//! for the other.
+//! selects. A record made under a suite that gives the peer the key its name is
+//! ([`Upgrader::keyed`]) also verifies under the name alone, as every record does on a network of
+//! peers named by their keys. Such a network must keep the type of its names while nodes on older
+//! software remain, as that type is what reads and verifies their records. The signature covers
+//! the address and the time but not the name, so two names must never be registered with the same
+//! key: a record one of them signed would also verify for the other.
 //!
-//! A node reads and verifies every record under the suite it registers itself for the name the
-//! record carries, whichever node relays it. So nodes that share a set index may register suites
-//! for a third peer that differ only in what leaves its key and the width of its signature
+//! A record that does not verify under its name alone is relayed for one peer set. A node reads
+//! and verifies it under the suite it registers itself in that set for the name the record
+//! carries, whichever node relays it. So nodes that share a set index may register suites for a
+//! third peer that differ only in what leaves its key and the encoding of its signature
 //! unchanged, such as SAKE and CUPS versions, and a network changes those peer by peer inside one
-//! set. What two nodes register for each other must still let them connect, with the same versions
-//! and KEM at both ends, as the [lookup](crate::authenticated::lookup) documentation describes.
+//! set. What two nodes register for each other must still let them connect, with the same
+//! versions and KEM at both ends, as the [lookup](crate::authenticated::lookup) documentation
+//! describes.
 //! Nodes that share a set index must agree on the key of each primary peer, so a network changes
 //! keys at a peer set that every node registers alike. Registering the set that names the next
 //! keys early, at a lower index than the set that keeps the current ones, lets a node that is one
@@ -81,9 +85,11 @@
 //!   registers for the peer (or needs none, for itself). A peer whose `Info` is held only under
 //!   another suite is marked '0', so each tracked set gathers `Info` under its own suite. So is a
 //!   peer whose `Info` under that suite is older than another held for it: a node signs all its
-//!   `Info` with the one timestamp it takes when it starts, so the peer attested again since. A
-//!   peer under a suite the sender's handshake cannot read is marked '1', as no `Info` under it
-//!   would be of use.
+//!   `Info` with the one timestamp it takes when it starts, so the peer attested again since.
+//!   One node at a time holds a name, with every key of that name. If the peer no longer signs
+//!   under that suite, the bit stays '0' while the newer `Info` is held, and peers answer it with
+//!   the `Info` already held. A peer under a suite the sender's handshake cannot read is marked
+//!   '1', as no `Info` under it would be of use.
 //!
 //! Even if a peer has some knowledge of the address of a peer in the set, if they fail to dial that
 //! peer a (configurable) number of times, they will assume that information is stale and mark it as
@@ -111,40 +117,48 @@
 //! Upon receiving a `BitVec` message, a peer compares it against its own knowledge for the same
 //! index. If the receiving peer knows addresses that the sender marked as '0' (unknown), it
 //! selects a random subset of these known `Info` structures (up to `peer_gossip_max_count`)
-//! and sends them back in a `Payload::Peers` message. To save bandwidth, peers will only gossip
-//! `Info` for peers that they currently have a connection with. This prevents them from
-//! repeatedly sending `Info` that they cannot verify is still valid. A peer shares its own
-//! `Info` without that condition, signed for the suite the set registers for it. Each `Info`
-//! contains:
+//! and sends them back in a `Payload::Peers` or `Payload::PeersAt` message. To save bandwidth,
+//! peers will only gossip `Info` for peers that they currently have a connection with. This
+//! prevents them from repeatedly sending `Info` that they cannot verify is still valid. A peer
+//! shares its own `Info` without that condition, signed for the suite the set registers for it.
+//! Each `Info` contains:
 //! - `ingress`: The [`Ingress`](crate::Ingress) of the peer, a socket address or a DNS name.
 //! - `timestamp`: A `u64` timestamp indicating when the address was attested.
 //! - `public_key`: The peer's name.
 //! - `signature`: The peer's cryptographic signature over the `ingress` and `timestamp`. It
-//!   carries no length: a reader takes it from the suite the `Info` is checked under.
+//!   carries no length: a reader takes it from the suite the `Info` is checked under, or from
+//!   the type of the name in `Payload::Peers`.
 //!
-//! If the receiver doesn't know any addresses the sender is unaware of, it sends no
-//! `Payload::Peers` response; the received `BitVec` implicitly acts as a "pong".
+//! If the receiver doesn't know any addresses the sender is unaware of, it sends no response. The
+//! received `BitVec` implicitly acts as a "pong".
 //!
-//! Each `Info` is checked under the suite a peer set registers for its peer, or for a
-//! bootstrapper that no tracked set names the suite that follows from its name, and kept together
-//! with that suite while it is still accepted. A `Payload::Peers` message carries no index, so it
-//! is read and checked against the last `BitVec` this node encoded for sending on the connection:
+//! A peer shares an `Info` for set `i` only if it holds it under the suite set `i` registers for
+//! its peer. The reply comes in one of two messages:
 //!
 //! ```text
-//!   node                                   peer
-//!     |-- BitVec { index: i } ---------------->|
-//!     |<------------------------------- Peers --|
-//!     each Info names a primary peer of set i and verifies under the suite set i
-//!     registers for it, or the connection is closed
+//!   node                                      peer
+//!     |-- BitVec { index: i } ------------------->|
+//!     |<---------------------------------- Peers --|   each Info verifies under its name alone
+//!     |<--------------------- PeersAt { index: i } |   an Info does not
 //! ```
 //!
-//! `Payload::Peers` received before any `BitVec` was encoded also closes the connection. A peer
-//! shares an `Info` for set `i` only if it was verified under the suite set `i` registers for
-//! its peer. A `Payload::Peers` message is checked against a later set than the one it answers
-//! when the reply is delayed by about one `gossip_bit_vec_frequency`, or when this node encodes
-//! two `BitVec`s close together because its own sends or its tracker were held up for a period.
-//! An `Info` in it for a peer whose suite differs between the two sets, or that only the first
-//! set names, can then fail the check and close the connection.
+//! - `Payload::Peers` holds only `Info` made under suites that give each peer the key its name
+//!   is. It is the message a network of peers named by their keys exchanges. Each `Info` is
+//!   verified under its name, and one that fails closes the connection, whichever peer it names.
+//!   A valid `Info` is kept under every suite its peer is accepted under that gives the peer that
+//!   key, and dropped if there is none.
+//! - `Payload::PeersAt` names the peer set of the `BitVec` it answers. Each `Info` must name a
+//!   primary peer of the receiver's set at that index and verify under the suite that set
+//!   registers for it, or the connection is closed. The `Info` is kept under that suite while it
+//!   is still accepted. A peer set never changes, so a reply reads the same however late it
+//!   arrives. A connection reads it against the sets the node tracked when it built the last
+//!   `BitVec` it sent on that connection, and ignores one for a set not among them, such as a set
+//!   evicted before then.
+//!
+//! A node answers with `Payload::Peers` whenever every `Info` of the reply allows it, so a network
+//! that registers no suite exchanges the bytes it always has. Nodes that share a set index agree
+//! on the key of each primary peer, so a node that registers every peer by its key is never sent
+//! `Payload::PeersAt`.
 //!
 //! If a peer receives a `Info` message (either directly or through gossip) whose timestamp is
 //! strictly newer than that of the `Info` it holds for the peer under the same suite, it updates
@@ -341,13 +355,13 @@
 //! });
 //! ```
 
-use commonware_codec::{EncodeSize, FixedSize, Read, Write};
+use commonware_codec::{Encode, EncodeSize, FixedSize, Read, Write};
 use commonware_cryptography::{Cipher, Kem, PublicKey, Signer, Verifier};
 use commonware_stream::{
     cups::{self, Cups},
     sake::{self, Sake},
 };
-use std::fmt::Debug;
+use std::{any::TypeId, fmt::Debug};
 
 mod actors;
 mod config;
@@ -405,6 +419,16 @@ pub trait Handshake: commonware_stream::Handshake<Name: PublicKey> {
     /// [Network] reaches a bootstrapper that no tracked peer set names under this suite, and
     /// not at all while there is none.
     fn named(&self, name: &Self::Name) -> Option<Self::Suite>;
+
+    /// Returns whether the key `suite` gives the peer named `name` is `name` itself, as a key of
+    /// the name's own type.
+    ///
+    /// What the peer signs under such a suite must be a signature of the name's own type: it
+    /// encodes as one and verifies under the name alone. An address record made under the suite
+    /// is then the record a network of peers named by their keys exchanges.
+    ///
+    /// Returns `false` if the handshake has no configuration for the suite.
+    fn keyed(&self, name: &Self::Name, suite: &Self::Suite) -> bool;
 }
 
 /// Signs with the one signer whatever the suite, and verifies under the key [sake::Suite::key]
@@ -448,6 +472,16 @@ impl<S: Signer, K: Kem, N: PublicKey> Handshake for Sake<S, K, N> {
         let keyed = sake::Suite::Keyed { version: None };
         keyed.key(&name.encode()).is_ok().then_some(keyed)
     }
+
+    /// Returns whether names have the type of the signer's keys and the suite is a keyed one or a
+    /// label for the key the name is.
+    fn keyed(&self, name: &N, suite: &sake::Suite<S::PublicKey>) -> bool {
+        TypeId::of::<S::PublicKey>() == TypeId::of::<N>()
+            && match suite {
+                sake::Suite::Keyed { .. } => true,
+                sake::Suite::Labeled { key, .. } => key.encode() == name.encode(),
+            }
+    }
 }
 
 /// Signs with the signer of the configuration a suite selects, and verifies under that
@@ -488,6 +522,10 @@ impl<N: PublicKey> Handshake for sake::Multi<N> {
     /// Returns `None`: a name alone selects no configuration.
     fn named(&self, _: &N) -> Option<sake::multi::Suite> {
         None
+    }
+
+    fn keyed(&self, name: &N, suite: &sake::multi::Suite) -> bool {
+        Self::keyed(self, name, suite)
     }
 }
 
@@ -532,6 +570,16 @@ pub trait Upgrader: commonware_stream::Upgrader<Name: PublicKey> {
     /// [Network] reaches a bootstrapper that no tracked peer set names under this suite, and
     /// not at all while there is none.
     fn named(&self, name: &Self::Name) -> Option<Self::Suite>;
+
+    /// Returns whether the key `suite` gives the peer named `name` is `name` itself, as a key of
+    /// the name's own type.
+    ///
+    /// What the peer signs under such a suite must be a signature of the name's own type: it
+    /// encodes as one and verifies under the name alone. An address record made under the suite
+    /// is then the record a network of peers named by their keys exchanges.
+    ///
+    /// Returns `false` if the upgrader has no configuration for the suite.
+    fn keyed(&self, name: &Self::Name, suite: &Self::Suite) -> bool;
 }
 
 /// Signs and verifies with the handshake, under the handshake's part of each suite.
@@ -578,6 +626,10 @@ where
             version: None,
         })
     }
+
+    fn keyed(&self, name: &H::Name, suite: &cups::Suite<H::Suite>) -> bool {
+        self.handshake.keyed(name, &suite.handshake)
+    }
 }
 
 #[cfg(test)]
@@ -593,7 +645,7 @@ mod tests {
         },
     };
     use commonware_actor::{Feedback, Unreliable};
-    use commonware_codec::{Decode as _, DecodeExt as _, Encode as _};
+    use commonware_codec::{Decode as _, DecodeExt as _};
     use commonware_cryptography::{ChaCha20Poly1305, ed25519};
     use commonware_macros::{select, select_loop, test_group, test_traced};
     use commonware_runtime::{
@@ -3098,6 +3150,73 @@ mod tests {
             Handshake::named(&multi.handshake, &signer.public_key()),
             None
         );
+    }
+
+    /// Checks which suites give a peer the key its name is. Under [Sake] a keyed suite does at
+    /// any version, and so does a label for the name's own key. A label for another key does not,
+    /// and no suite does when names are not of the type of the signer's keys, although the two
+    /// types encode alike. [Cups] answers as its handshake does, also over [sake::Multi].
+    #[test]
+    fn test_keyed_suites_give_the_name_as_the_key() {
+        let signer = ed25519::PrivateKey::from_seed(0);
+        let name = ed25519::PrivateKey::from_seed(1).public_key();
+        let other = ed25519::PrivateKey::from_seed(2).public_key();
+        let labeled = |key: &ed25519::PublicKey| sake::Suite::Labeled {
+            key: key.clone(),
+            scheme: 0,
+        };
+
+        // Names are keys of the signer's type.
+        let stock = Config::test(signer.clone(), local_address(0), Vec::new(), 0).handshake;
+        for version in [None, Some(sake::Version::V0), Some(sake::Version::V1)] {
+            let keyed = sake::Suite::Keyed { version };
+            assert!(Handshake::keyed(&stock.handshake, &name, &keyed));
+        }
+        assert!(Handshake::keyed(&stock.handshake, &name, &labeled(&name)));
+        assert!(!Handshake::keyed(&stock.handshake, &name, &labeled(&other)));
+        let suite = |handshake| cups::Suite {
+            handshake,
+            version: Some(cups::Version::V0),
+        };
+        let keyed = sake::Suite::Keyed { version: None };
+        assert!(Upgrader::keyed(&stock, &name, &suite(keyed)));
+        assert!(!Upgrader::keyed(&stock, &name, &suite(labeled(&other))));
+
+        // Names are of another type than the signer's keys. The name gives a suite, but the key
+        // that suite gives is not the name.
+        use commonware_cryptography::secp256r1::{recoverable, standard};
+        let key = recoverable::PrivateKey::from_seed(0);
+        let wide = standard::PublicKey::decode(key.public_key().encode()).unwrap();
+        let typed = Sake {
+            name: wide.clone(),
+            signer: key,
+            kem: sake::X25519,
+            synchrony_bound: Duration::from_secs(5),
+            max_handshake_age: Duration::from_secs(10),
+            version: sake::Version::V1,
+        };
+        let keyed = sake::Suite::Keyed { version: None };
+        assert_eq!(Handshake::named(&typed, &wide), Some(keyed.clone()));
+        assert!(!Handshake::keyed(&typed, &wide, &keyed));
+
+        // A handshake of several configurations, under Cups.
+        let multi = Cups::<_, ChaCha20Poly1305>::new(
+            sake::Multi::new(
+                signer.public_key(),
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            )
+            .with(signer, sake::X25519, sake::Version::V1),
+            cups::Version::V1,
+        );
+        let suite = |handshake| cups::Suite {
+            handshake,
+            version: None,
+        };
+        let keyed = sake::multi::Suite::keyed::<ed25519::PublicKey, _>(&sake::X25519, None);
+        let label = sake::multi::Suite::labeled(other, &sake::X25519, 0);
+        assert!(Upgrader::keyed(&multi, &name, &suite(keyed)));
+        assert!(!Upgrader::keyed(&multi, &name, &suite(label)));
     }
 
     /// Applies the timing of [Config::test] to `config`.

@@ -204,6 +204,9 @@ trait Mode: Send + Sync {
     /// configuration.
     fn named(&self, name: &[u8]) -> Result<Arc<dyn Any + Send + Sync>, Error>;
 
+    /// Returns the public key type of this configuration.
+    fn key_type(&self) -> TypeId;
+
     /// Encoded size of the `Syn` of this configuration.
     fn syn_size(&self) -> usize;
 
@@ -299,6 +302,10 @@ impl<S: Signer, K: Kem> Mode for Pair<S, K> {
 
     fn named(&self, name: &[u8]) -> Result<Arc<dyn Any + Send + Sync>, Error> {
         Ok(Arc::new(named::<S::PublicKey>(name)?))
+    }
+
+    fn key_type(&self) -> TypeId {
+        TypeId::of::<S::PublicKey>()
     }
 
     fn syn_size(&self) -> usize {
@@ -543,6 +550,19 @@ impl<N: Array> Multi<N> {
         suite
             .peer_key(mode.as_ref(), &name.encode())
             .is_ok_and(|key| mode.verify(key.as_ref(), namespace, message, signature.0.as_ref()))
+    }
+
+    /// Returns whether the key `suite` gives the peer named `name` is `name` itself: a
+    /// configuration was added for the suite, its public keys have the type of the name, and the
+    /// key encodes as the name does.
+    ///
+    /// What the peer signs under such a suite verifies under its name alone, whichever KEM and
+    /// version the suite runs. A keyed suite of a configuration whose keys have another type
+    /// gives the peer another key, even where the two types encode alike.
+    pub fn keyed(&self, name: &N, suite: &Suite) -> bool {
+        let name = name.encode();
+        self.mode(&suite.id)
+            .is_some_and(|mode| mode.key_type() == TypeId::of::<N>() && suite.key(&name) == name)
     }
 }
 
@@ -1196,6 +1216,10 @@ mod tests {
 
         fn named(&self, name: &[u8]) -> Result<Arc<dyn Any + Send + Sync>, Error> {
             self.inner.named(name)
+        }
+
+        fn key_type(&self) -> TypeId {
+            self.inner.key_type()
         }
 
         fn syn_size(&self) -> usize {
@@ -1887,6 +1911,43 @@ mod tests {
         let secp = Suite::keyed::<secp256r1::PublicKey, _>(&X25519, None);
         let signature = signer.sign(&secp, NAMESPACE, MESSAGE).unwrap();
         assert!(!verifier.verify(&key(0), &secp, NAMESPACE, MESSAGE, &signature));
+    }
+
+    /// Checks which suites give a peer the key its name is. A keyed suite does at any version,
+    /// and so does a label for the name's own key. A label for another key does not, nor a suite
+    /// without a configuration, nor a keyed suite of a configuration whose keys have another type
+    /// although they encode as the name does.
+    #[test]
+    fn test_keyed_suites_give_the_name_as_the_key() {
+        let handshake = multi(key(0), 0, &[Kind::Ed25519]);
+
+        // The key is the name under a keyed suite and under a label for the name's own key.
+        assert!(handshake.keyed(&key(1), &keyed(None)));
+        assert!(handshake.keyed(&key(1), &keyed(Some(Version::V0))));
+        assert!(handshake.keyed(&key(1), &labeled(1, Kind::Ed25519)));
+
+        // A label for another key gives that key.
+        assert!(!handshake.keyed(&key(1), &labeled(2, Kind::Ed25519)));
+        assert!(!handshake.keyed(&label(1), &labeled(1, Kind::Ed25519)));
+
+        // A suite without a configuration gives no key.
+        let unconfigured = Suite::keyed::<ed25519::PublicKey, _>(&MlKem768, None);
+        assert!(!handshake.keyed(&key(1), &unconfigured));
+
+        // Two secp256r1 schemes encode keys alike. Only the configuration whose keys have the
+        // type of the name gives the name as the key.
+        type Wide = secp256r1::PublicKey;
+        let standard = secp256r1::PrivateKey::from_seed(0);
+        let handshake: Multi<Wide> =
+            Multi::new(standard.public_key(), SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE)
+                .with(standard, X25519, Version::V1)
+                .with(recoverable::PrivateKey::from_seed(0), X25519, Version::V1);
+        let name = secp256r1::PrivateKey::from_seed(1).public_key();
+        assert!(handshake.keyed(&name, &Suite::keyed::<Wide, _>(&X25519, None)));
+        assert!(!handshake.keyed(
+            &name,
+            &Suite::keyed::<recoverable::PublicKey, _>(&X25519, None)
+        ));
     }
 
     /// Checks that a handshake without the configuration a suite selects neither signs nor

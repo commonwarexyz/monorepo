@@ -108,8 +108,14 @@ pub enum Message<C: PublicKey, S, G = <C as Verifier>::Signature> {
         bit_vec: types::BitVec,
     },
 
-    /// Notify the tracker that a [types::Payload::Peers] message or a greeting has been received
-    /// from a peer.
+    /// Notify the tracker that a [types::Payload::Peers] message has been received from a peer.
+    Named {
+        /// The list of peers received, each verified under the key its name is.
+        peers: Vec<types::Info<C>>,
+    },
+
+    /// Notify the tracker that a [types::Payload::PeersAt] message or a greeting has been
+    /// received from a peer.
     Peers {
         /// The list of peers received, each with the suite it was verified under.
         peers: Vec<(types::Info<C, G>, S)>,
@@ -231,6 +237,12 @@ impl<C: PublicKey, S: Suite, G> Mailbox<C, S, G> {
             id,
             bit_vec,
         })
+    }
+
+    /// Send a `Named` message to the tracker, with entries verified under the keys their names
+    /// are.
+    pub(crate) fn named(&self, peers: Vec<types::Info<C>>) -> Feedback {
+        self.0.enqueue(Message::Named { peers })
     }
 
     /// Send a `Peers` message to the tracker, with the suite each entry was verified under.

@@ -8,10 +8,14 @@ use crate::{
     authenticated::{
         Suite,
         dialing::{ConnectResult, Slot},
-        discovery::actors::{peer, tracker::ingress::Releaser},
+        discovery::{
+            actors::{peer, tracker::ingress::Releaser},
+            types,
+        },
     },
 };
 use commonware_actor::mailbox;
+use commonware_codec::Encode;
 use commonware_cryptography::PublicKey;
 use commonware_macros::select_loop;
 use commonware_runtime::{
@@ -60,7 +64,7 @@ where
     E: Spawner + Rng + Clock + RuntimeMetrics,
     C: PublicKey,
     S: Suite,
-    G: Clone + Send + Sync + 'static,
+    G: Clone + Encode + Send + Sync + 'static,
 {
     /// Create a new tracker [Actor] from the given `context` and `cfg`.
     pub fn new(context: E, cfg: Config<C, S, G>) -> (Self, Mailbox<C, S, G>, Oracle<C, S, G>) {
@@ -226,8 +230,8 @@ where
                 let Some(peer) = self.mailbox(&public_key, id) else {
                     return;
                 };
-                if let Some((bit_vec, suites)) = self.directory.get_random_bit_vec() {
-                    peer.bit_vec(bit_vec, suites);
+                if let Some((bit_vec, sets)) = self.directory.get_random_bit_vec() {
+                    peer.bit_vec(bit_vec, sets);
                 } else {
                     debug!("no peer sets available");
                 };
@@ -257,10 +261,25 @@ where
                     infos.truncate(max);
                 }
 
-                // Send the info
-                if !infos.is_empty() {
-                    peer.peers(infos);
+                // Send the info. If every record verifies under its name alone, the reply is the
+                // one a peer that knows no suites sends and reads. Any other names its peer set.
+                if infos.is_empty() {
+                    return;
                 }
+                let named: Option<Vec<_>> = infos
+                    .iter()
+                    .map(|(info, keyed)| keyed.then(|| info.named()).flatten())
+                    .collect();
+                match named {
+                    Some(peers) => peer.peers(peers),
+                    None => peer.peers_at(types::PeersAt {
+                        index: bit_vec.index,
+                        peers: infos.into_iter().map(|(info, _)| info).collect(),
+                    }),
+                }
+            }
+            Message::Named { peers } => {
+                self.directory.update_named(peers);
             }
             Message::Peers { peers } => {
                 self.directory.update_peers(peers);
@@ -381,6 +400,7 @@ mod tests {
     use std::{
         collections::HashSet,
         net::{IpAddr, Ipv4Addr, SocketAddr},
+        sync::Arc,
         time::Duration,
     };
     use types::{Info, Myself};
@@ -1975,6 +1995,87 @@ mod tests {
                 new_receiver.recv().await,
                 Some(peer::Message::BitVec(_, _))
             ));
+        });
+    }
+
+    /// Checks the form of the reply to a bit vector. If the suite of every record in it names its
+    /// peer by its key (here an even suite), the reply is the records alone. If the suite of one
+    /// does not, whichever it is, the reply names the peer set of the bit vector. A record received
+    /// as verified under its name is held under the suites that name the peer by its key and under
+    /// no other.
+    #[rstest]
+    #[case::peer_by_a_label(2, 1)]
+    #[case::local_by_a_label(1, 2)]
+    fn test_reply_names_its_set_unless_every_record_verifies_under_its_name(
+        #[case] local_suite: u8,
+        #[case] peer_suite: u8,
+    ) {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let (signer, local) = new_signer_and_pk(0);
+            let mut cfg = default_test_config(&context, signer.clone(), Vec::new());
+            cfg.myself.keys = Arc::new(types::Parity(types::Keyed(signer)));
+            let (mailbox, mut oracle) = setup_suites(context.child("actor"), cfg);
+            let (mut peer_signer, pk) = new_signer_and_pk(1);
+
+            // Set 0 names both peers by their keys. Set 1 names one of them by a label.
+            let mixed = [(local.clone(), local_suite), (pk.clone(), peer_suite)];
+            oracle.track_suites(0, suited(&local, &pk, 2));
+            oracle.track_suites(1, Map::try_from(mixed).unwrap());
+            context.sleep(Duration::from_millis(10)).await;
+
+            // Connect the peer and receive its record as one verified under its name.
+            let reservation = mailbox.listen(pk.clone(), 2).await.unwrap();
+            let (peer_mailbox, mut receiver) =
+                peer::Mailbox::new(context.child("peer_mailbox"), NZUsize!(8));
+            assert!(
+                mailbox
+                    .connect(pk.clone(), 2, peer_mailbox, false)
+                    .await
+                    .is_some()
+            );
+            let info = new_peer_info(
+                &mut peer_signer,
+                IP_NAMESPACE,
+                SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 2001),
+                context.current().epoch_millis(),
+                None,
+                false,
+            );
+            mailbox.named(vec![info.clone()]);
+            context.sleep(Duration::from_millis(10)).await;
+
+            // Each set is asked for the local record and the peer's. Set 0 answers with both
+            // records alone.
+            let ask = |index| types::BitVec {
+                index,
+                bits: BitMap::zeroes(2),
+            };
+            mailbox.bit_vec(pk.clone(), reservation.id(), ask(0));
+            let Some(peer::Message::Peers(peers)) = receiver.recv().await else {
+                panic!("expected records alone for the set that names peers by their keys");
+            };
+            assert_eq!(peers.len(), 2);
+
+            // The record is not held under a label. Until one is, set 1 answers with the local
+            // record alone, which is named by its key there.
+            if peer_suite == 1 {
+                mailbox.bit_vec(pk.clone(), reservation.id(), ask(1));
+                let Some(peer::Message::Peers(peers)) = receiver.recv().await else {
+                    panic!("expected the local record alone");
+                };
+                assert_eq!(peers.len(), 1);
+                assert_eq!(peers[0].public_key, local);
+                mailbox.peers(vec![(info, 1)]);
+            }
+
+            // Set 1 answers with both records under its index, as one of them is not named by
+            // its key.
+            mailbox.bit_vec(pk, reservation.id(), ask(1));
+            let Some(peer::Message::PeersAt(peers)) = receiver.recv().await else {
+                panic!("expected records for a named peer set");
+            };
+            assert_eq!((peers.index, peers.peers.len()), (1, 2));
         });
     }
 

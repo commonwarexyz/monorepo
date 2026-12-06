@@ -2,15 +2,16 @@
 //! [Multi], then to ML-DSA-65 keys, through the public API alone.
 //!
 //! Discovery registers no addresses. A node learns them from address records that other nodes
-//! relay, and it reads and verifies a record under the suite it registers itself for the name the
-//! record carries. So two nodes that gossip about a peer set must give each of its peers the same
-//! key, while they may run different versions with it:
+//! relay. A record signed by the key its name is verifies under the name alone. Any other is
+//! relayed for one peer set, and a node reads and verifies it under the suite it registers itself
+//! in that set for the name the record carries. So two nodes that gossip about a peer set must
+//! give each of its peers the same key, while they may run different versions with it:
 //!
 //! ```text
-//!   A registers for C       B registers for C       B reads the record of C that A relays
+//!   A registers for C       B registers for C       A reads the record of C that B relays
 //!   ---------------------   ---------------------   --------------------------------------
-//!   Ed25519 key, SAKE V0    Ed25519 key, SAKE V1    same key and width: verified
-//!   Ed25519 key             ML-DSA-65 key           read as ML-DSA-65: fails, A and B part
+//!   Ed25519 key, SAKE V0    Ed25519 key, SAKE V1    same key and encoding: verified
+//!   Ed25519 key             ML-DSA-65 key           read as Ed25519: fails, A and B part
 //! ```
 //!
 //! In [lookup](commonware_p2p::authenticated::lookup) no record is relayed, so two nodes may
@@ -224,6 +225,10 @@ where
 
     fn named(&self, name: &U::Name) -> Option<U::Suite> {
         self.recorded.inner.named(name)
+    }
+
+    fn keyed(&self, name: &U::Name, suite: &U::Suite) -> bool {
+        self.recorded.inner.keyed(name, suite)
     }
 }
 

@@ -2,7 +2,6 @@ use crate::authenticated::discovery::types;
 use commonware_actor::mailbox::{self, UnreliablePolicy};
 use commonware_cryptography::{PublicKey, Verifier};
 use commonware_runtime::Metrics;
-use commonware_utils::ordered::Map;
 use std::{collections::VecDeque, fmt, num::NonZeroUsize, sync::Arc};
 
 /// Messages that can be sent to the peer [super::Actor].
@@ -10,12 +9,16 @@ use std::{collections::VecDeque, fmt, num::NonZeroUsize, sync::Arc};
 /// `S` is the suite a peer set registers for a peer, and `G` the signature of an address record.
 #[derive(Clone, Debug)]
 pub enum Message<C: PublicKey, S, G = <C as Verifier>::Signature> {
-    /// Send a bit vector to the peer, with the primary peers of its set and the suite the set
-    /// registers for each. Peers the connection receives from then on are checked against them.
-    BitVec(types::BitVec, Arc<Map<C, S>>),
+    /// Send a bit vector to the peer, with the primary peers of every tracked peer set and the
+    /// suite each set registers for them. A [types::PeersAt] the connection receives from then on
+    /// is read against the set it names among them.
+    BitVec(types::BitVec, Arc<types::Sets<C, S>>),
 
-    /// Send a list of [types::Info] to the peer.
-    Peers(Vec<types::Info<C, G>>),
+    /// Send a list of [types::Info] to the peer, each signed by the key its name is.
+    Peers(Vec<types::Info<C>>),
+
+    /// Send a list of [types::Info] for one peer set to the peer.
+    PeersAt(types::PeersAt<C, G>),
 
     /// Kill the peer actor.
     Kill,
@@ -48,12 +51,16 @@ impl<C: PublicKey, S: Send + Sync + 'static, G: Send + 'static> Mailbox<C, S, G>
         (Self(sender), receiver)
     }
 
-    pub fn bit_vec(&self, bit_vec: types::BitVec, suites: Arc<Map<C, S>>) {
-        let _ = self.0.enqueue(Message::BitVec(bit_vec, suites));
+    pub fn bit_vec(&self, bit_vec: types::BitVec, sets: Arc<types::Sets<C, S>>) {
+        let _ = self.0.enqueue(Message::BitVec(bit_vec, sets));
     }
 
-    pub fn peers(&self, peers: Vec<types::Info<C, G>>) {
+    pub fn peers(&self, peers: Vec<types::Info<C>>) {
         let _ = self.0.enqueue(Message::Peers(peers));
+    }
+
+    pub fn peers_at(&self, peers: types::PeersAt<C, G>) {
+        let _ = self.0.enqueue(Message::PeersAt(peers));
     }
 
     pub fn kill(&self) {

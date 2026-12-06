@@ -23,34 +23,34 @@ use commonware_runtime::{
     telemetry::metrics::{CounterFamily, raw::Counter},
 };
 use commonware_stream::{Receiver, Sender};
-use commonware_utils::{Widen, ordered::Map, sync::Mutex, time::SYSTEM_TIME_PRECISION};
+use commonware_utils::{Widen, sync::Mutex, time::SYSTEM_TIME_PRECISION};
 use rand_core::CryptoRng;
 use std::{future::Future, sync::Arc, time::Duration};
 use tracing::debug;
 
-/// Primary peers of the set of the last bit vector encoded for sending on a connection, with the
-/// suite that set registers for each, or `None` before the first.
+/// Peer sets this node tracked when it built the last bit vector the connection encoded for
+/// sending, or `None` before the first.
 ///
-/// The sender sets it as it encodes a bit vector, before the bytes leave. The receiver reads it
-/// when a `Peers` message arrives and reads and checks the message against that set:
+/// The sender sets it as it encodes a bit vector. The receiver reads a `PeersAt` message against
+/// the set the message names:
 ///
 /// ```text
-///   sender task                          peer                 receiver task
-///     encode BitVec(i): asked = set i
-///     send ---------------------------->  reply Peers ------>  read asked, check against it
+///   sender task                           peer                     receiver task
+///     encode BitVec(i): held = sets
+///     send ----------------------------->  reply PeersAt(i) ---->  read and check under held[i]
 /// ```
 ///
-/// A reply is checked against a later set than the one it answers if the next bit vector is
-/// encoded before it arrives: when the reply is delayed by about one gossip period, or when this
-/// end encodes two bit vectors close together because its sends or its tracker were held up.
-type Asked<C, S> = Arc<Mutex<Option<Arc<Map<C, S>>>>>;
+/// A peer set never changes, so a reply reads the same however late it arrives and whichever bit
+/// vectors were encoded before it. A reply to a set evicted before that bit vector was built
+/// finds no set and is ignored.
+type Held<C, S> = Arc<Mutex<Option<Arc<types::Sets<C, S>>>>>;
 
 /// Gossip channel and its send counters for one connection.
 struct Gossip<C: PublicKey, S, G> {
     receiver: mailbox::UnreliableReceiver<Message<C, S, G>>,
     bit_vec: Counter,
     peers: Counter,
-    asked: Asked<C, S>,
+    held: Held<C, S>,
 }
 
 impl<C: PublicKey, S: Send + Sync + 'static, G: Write + EncodeSize + Send + 'static>
@@ -68,11 +68,12 @@ impl<C: PublicKey, S: Send + Sync + 'static, G: Write + EncodeSize + Send + 'sta
 
     fn encode(&self, msg: Message<C, S, G>) -> Option<IoBufs> {
         let (counter, payload) = match msg {
-            Message::BitVec(bit_vec, suites) => {
-                *self.asked.lock() = Some(suites);
+            Message::BitVec(bit_vec, sets) => {
+                *self.held.lock() = Some(sets);
                 (&self.bit_vec, types::Payload::BitVec(bit_vec))
             }
             Message::Peers(peers) => (&self.peers, types::Payload::Peers(peers)),
+            Message::PeersAt(peers) => (&self.peers, types::Payload::PeersAt(peers)),
             Message::Kill => return None,
         };
         counter.inc();
@@ -153,12 +154,12 @@ where
         let (received, rate_limited) = (&self.received_messages, &self.rate_limited);
         let sent_greeting =
             sent_messages.get_or_create_owned(&metrics::Message::new_greeting(&peer));
-        let asked = Asked::default();
+        let held = Held::default();
         let gossip = Gossip {
             receiver: self.control,
             bit_vec: sent_messages.get_or_create_owned(&metrics::Message::new_bit_vec(&peer)),
             peers: sent_messages.get_or_create_owned(&metrics::Message::new_peers(&peer)),
-            asked: asked.clone(),
+            held: held.clone(),
         };
         let inbox = Inbox::new(
             &self.context,
@@ -248,36 +249,38 @@ where
                     // Receive a message from the peer
                     let msg = conn_receiver.recv().await.map_err(Error::ReceiveFailed)?;
 
-                    // A Peers message is read and checked against the set of the last bit vector
-                    // encoded when it arrives, even if another is encoded while the message waits
-                    // for the rate limiter.
-                    let requested = if types::is_peers(&msg) {
-                        asked.lock().clone()
-                    } else {
-                        None
-                    };
+                    // A PeersAt message is read against the peer set it names, among the sets
+                    // held since the connection last encoded a bit vector.
+                    let index = types::peers_at(&msg);
+                    let set = index.and_then(|index| held.lock().as_ref()?.get(&index).cloned());
 
                     // Parse the message, holding application data to the configured payload limit.
-                    let cfg = types::PayloadConfig {
-                        max_bit_vec: self.max_bit_vec,
-                        max_peers: self.max_peers,
-                        max_data_length: self.max_message_size,
-                        greeting: greeting_cfg.clone(),
-                        peers: requested
-                            .clone()
-                            .map(|requested| self.info_verifier.signatures(requested)),
-                    };
-                    let msg = match types::Payload::decode_cfg(msg, &cfg) {
-                        Ok(msg) => msg,
-                        Err(err) => {
-                            debug!(?err, ?peer, "failed to decode message");
-                            inbox.invalid();
-                            return Err(Error::DecodeFailed(err));
+                    // A PeersAt message for a set that is not among them, such as one evicted
+                    // before that bit vector was built, cannot be read and is not parsed.
+                    let msg = if index.is_some() && set.is_none() {
+                        None
+                    } else {
+                        let cfg = types::PayloadConfig {
+                            max_bit_vec: self.max_bit_vec,
+                            max_peers: self.max_peers,
+                            max_data_length: self.max_message_size,
+                            greeting: greeting_cfg.clone(),
+                            peers_at: index
+                                .zip(set.clone())
+                                .map(|(index, set)| (index, self.info_verifier.signatures(set))),
+                        };
+                        match types::Payload::decode_cfg(msg, &cfg) {
+                            Ok(msg) => Some(msg),
+                            Err(err) => {
+                                debug!(?err, ?peer, "failed to decode message");
+                                inbox.invalid();
+                                return Err(Error::DecodeFailed(err));
+                            }
                         }
                     };
 
                     // Handle greeting messages first (they `continue` the loop).
-                    if let types::Payload::Greeting(info) = msg {
+                    if let Some(types::Payload::Greeting(info)) = msg {
                         received_greeting.inc();
                         if greeting_received {
                             debug!(?peer, "received duplicate greeting");
@@ -305,13 +308,13 @@ where
                         return Err(Error::MissingGreeting);
                     }
 
-                    // We skip rate limiting for the first BitVec and first Peers message
-                    // because they are expected immediately after the greeting exchange
+                    // We skip rate limiting for the first BitVec and first Peers or PeersAt
+                    // message because they are expected immediately after the greeting exchange
                     // (we send BitVec right after our greeting, and they respond with Peers).
                     match msg {
-                        types::Payload::Data(data) => inbox.deliver(data).await?,
-                        types::Payload::Greeting(_) => unreachable!(),
-                        types::Payload::BitVec(bit_vec) => {
+                        Some(types::Payload::Data(data)) => inbox.deliver(data).await?,
+                        Some(types::Payload::Greeting(_)) => unreachable!(),
+                        Some(types::Payload::BitVec(bit_vec)) => {
                             // Rate limit every BitVec message after the first
                             bit_vec_throttle.receive(first_bit_vec_received).await;
                             first_bit_vec_received = true;
@@ -319,21 +322,41 @@ where
                             // Gather useful peers
                             tracker.bit_vec(peer.clone(), id, bit_vec);
                         }
-                        types::Payload::Peers(peers) => {
-                            // Rate limit every Peers message after the first
+                        Some(types::Payload::Peers(peers)) => {
+                            // Rate limit every Peers or PeersAt message after the first
                             peers_throttle.receive(first_peers_received).await;
                             first_peers_received = true;
 
-                            // Verify all info is valid for the set the message was read against
-                            let requested =
-                                requested.expect("peers are only read against a requested set");
+                            // Verify each info under the key its name is
+                            self.info_verifier
+                                .validate_peers(&context, &peers)
+                                .map_err(Error::Types)?;
+
+                            // Send peers to tracker
+                            tracker.named(peers);
+                        }
+                        Some(types::Payload::PeersAt(peers)) => {
+                            // Rate limit every Peers or PeersAt message after the first
+                            peers_throttle.receive(first_peers_received).await;
+                            first_peers_received = true;
+
+                            // Verify each info under the suite its peer set registers for the
+                            // peer it names
+                            let set = set.expect("a PeersAt message is only read against its set");
                             let peers = self
                                 .info_verifier
-                                .validate(&context, peers, &requested)
+                                .validate_peers_at(&context, peers.peers, &set)
                                 .map_err(Error::Types)?;
 
                             // Send peers to tracker
                             tracker.peers(peers);
+                        }
+                        None => {
+                            // A PeersAt message that was not read takes its turn at the rate
+                            // limit like one that was
+                            peers_throttle.receive(first_peers_received).await;
+                            first_peers_received = true;
+                            debug!(?peer, ?index, "ignored peers of a peer set that is not held");
                         }
                     }
                 }
@@ -353,11 +376,12 @@ mod tests {
         Receiver as _,
         authenticated::{data::Data, discovery::actors::tracker, router},
     };
-    use commonware_codec::{Encode, Error as CodecError};
+    use commonware_codec::{Encode, Error as CodecError, varint::UInt};
     use commonware_cryptography::{
         ChaCha20Poly1305, Signer,
         ed25519::{PrivateKey, PublicKey},
     };
+    use commonware_macros::select;
     use commonware_runtime::{
         Handle, IoBuf, Runner, Spawner, Supervisor as _, deterministic, mocks,
         telemetry::metrics::MetricsExt as _,
@@ -368,7 +392,9 @@ mod tests {
         sake::{self, Sake},
         utils::Timeout,
     };
-    use commonware_utils::{NZU32, NZUsize, SystemTimeExt, bitmap::BitMap, non_empty_vec};
+    use commonware_utils::{
+        NZU32, NZUsize, SystemTimeExt, bitmap::BitMap, non_empty_vec, ordered::Map,
+    };
     use rstest::rstest;
     use std::{
         net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -1326,7 +1352,7 @@ mod tests {
             max_peers: 10,
             max_data_length: MAX_MESSAGE_SIZE as usize,
             greeting: Some(()),
-            peers: None,
+            peers_at: None,
         };
         let mut received = 0;
         while received < count {
@@ -1339,27 +1365,56 @@ mod tests {
         }
     }
 
-    /// Returns the next records the actor hands the tracker, each with the suite it verified
-    /// under.
-    async fn tracked(
-        tracker: &mut mailbox::Receiver<tracker::Message<PublicKey, Suite>>,
-    ) -> Vec<(types::Info<PublicKey>, Suite)> {
+    /// Records the actor hands the tracker: verified under the keys their names are, or each with
+    /// the suite it verified under.
+    #[derive(Debug)]
+    enum Filed {
+        Named(Vec<types::Info<PublicKey>>),
+        Suited(Vec<(types::Info<PublicKey>, Suite)>),
+    }
+
+    /// Returns the next records the actor hands the tracker.
+    async fn filed(tracker: &mut mailbox::Receiver<tracker::Message<PublicKey, Suite>>) -> Filed {
         loop {
-            if let tracker::Message::Peers { peers } = tracker.recv().await.unwrap() {
-                return peers;
+            match tracker.recv().await.unwrap() {
+                tracker::Message::Named { peers } => return Filed::Named(peers),
+                tracker::Message::Peers { peers } => return Filed::Suited(peers),
+                _ => {}
             }
         }
     }
 
-    /// Returns whether `result` ended the connection on a `Peers` message the receiver refused to
-    /// read for the reason `reason` accepts.
+    /// Returns the next records the actor hands the tracker, which must each come with the suite
+    /// it verified under.
+    async fn tracked(
+        tracker: &mut mailbox::Receiver<tracker::Message<PublicKey, Suite>>,
+    ) -> Vec<(types::Info<PublicKey>, Suite)> {
+        match filed(tracker).await {
+            Filed::Suited(peers) => peers,
+            filed => panic!("expected records with their suites, got {filed:?}"),
+        }
+    }
+
+    /// Returns the next records the actor hands the tracker, which must be verified under the
+    /// keys their names are.
+    async fn named(
+        tracker: &mut mailbox::Receiver<tracker::Message<PublicKey, Suite>>,
+    ) -> Vec<types::Info<PublicKey>> {
+        match filed(tracker).await {
+            Filed::Named(peers) => peers,
+            filed => panic!("expected records verified under their names, got {filed:?}"),
+        }
+    }
+
+    /// Returns whether `result` ended the connection on a `PeersAt` message the receiver refused
+    /// to read for the reason `reason` accepts.
     fn refused(
         result: &Result<(), Error<cups::Error, cups::Error>>,
         reason: impl Fn(&types::Error) -> bool,
     ) -> bool {
         matches!(
             result,
-            Err(Error::DecodeFailed(CodecError::Wrapped("Peers", err)))
+            Err(Error::DecodeFailed(CodecError::Wrapped("PeersAt", err)))
                 if err.downcast_ref::<types::Error>().is_some_and(&reason)
         )
     }
@@ -1377,6 +1432,66 @@ mod tests {
         assert_eq!(tracked.timestamp, info.timestamp);
         assert_eq!(tracked.signature, info.signature);
         assert_eq!(tracked_suite, suite);
+    }
+
+    /// Checks that `named` holds `info` alone.
+    fn assert_named(named: &[types::Info<PublicKey>], info: &types::Info<PublicKey>) {
+        let [named] = named else {
+            panic!("expected one record, got {}", named.len());
+        };
+        assert_eq!(named.public_key, info.public_key);
+        assert_eq!(named.timestamp, info.timestamp);
+        assert_eq!(named.signature, info.signature);
+    }
+
+    /// Connects a remote peer named by its key to a peer actor and greets it. Returns the
+    /// remote's halves of the connection and the running actor.
+    async fn greeted(context: &deterministic::Context) -> (Connection, Running) {
+        let remote_signer = PrivateKey::from_seed(1);
+        let local = PrivateKey::from_seed(2);
+        let remote_pk = remote_signer.public_key();
+        let (mut remote, connection) = connect(
+            context,
+            remote_pk.clone(),
+            remote_signer.clone(),
+            local.clone(),
+            SakeCupsSuite::keyed(),
+        )
+        .await;
+        let mut running = start(
+            context,
+            local,
+            remote_pk.clone(),
+            SakeCupsSuite::keyed(),
+            connection,
+        );
+        let greeting = record(context, remote_pk, &remote_signer);
+        send(&mut remote, types::Payload::Greeting(greeting.clone())).await;
+        assert_tracked(
+            &tracked(&mut running.1).await,
+            &greeting,
+            &SakeCupsSuite::keyed(),
+        );
+        (remote, running)
+    }
+
+    /// Returns a bit vector for the peer set at `index`, which names one peer.
+    fn bit_vec(index: u64) -> types::BitVec {
+        types::BitVec {
+            index,
+            bits: BitMap::zeroes(1),
+        }
+    }
+
+    /// Returns peer sets that each name one peer, from (index, name, suite).
+    fn sets<const N: usize>(
+        sets: [(u64, PublicKey, Suite); N],
+    ) -> Arc<types::Sets<PublicKey, Suite>> {
+        let sets = sets.into_iter().map(|(index, name, suite)| {
+            let set = Map::try_from([(name, suite)]).unwrap();
+            (index, Arc::new(set))
+        });
+        Arc::new(sets.collect())
     }
 
     /// Checks that a greeting verifies under the key the connection's suite gives the peer and
@@ -1419,110 +1534,79 @@ mod tests {
         });
     }
 
-    /// Checks that peers sent before any bit vector end the connection.
-    #[test]
-    fn test_peers_before_any_bit_vec_is_an_error() {
+    /// Checks that a `Peers` message is verified under the key each record names, before any bit
+    /// vector is sent and for a peer that no peer set names. A valid record reaches the tracker.
+    /// An invalid one ends the connection.
+    #[rstest]
+    #[case::valid(true)]
+    #[case::invalid(false)]
+    fn test_peers_are_verified_under_their_names(#[case] valid: bool) {
         deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
-            let remote_signer = PrivateKey::from_seed(1);
-            let local = PrivateKey::from_seed(2);
-            let remote_pk = remote_signer.public_key();
-            let (mut remote, connection) = connect(
-                &context,
-                remote_pk.clone(),
-                remote_signer.clone(),
-                local.clone(),
-                SakeCupsSuite::keyed(),
-            )
-            .await;
-            let (_actor, _tracker, handle) = start(
-                &context,
-                local,
-                remote_pk.clone(),
-                SakeCupsSuite::keyed(),
-                connection,
-            );
+            let (mut remote, (_actor, mut tracker, handle)) = greeted(&context).await;
 
-            // A valid greeting, then a valid record of a third peer that no bit vector asked for.
-            send(
-                &mut remote,
-                types::Payload::Greeting(record(&context, remote_pk, &remote_signer)),
-            )
-            .await;
+            // A record of a third peer, signed by its key or by another.
             let third = PrivateKey::from_seed(3);
-            let peers = vec![record(&context, third.public_key(), &third)];
-            send(&mut remote, types::Payload::Peers(peers)).await;
+            let signer = if valid {
+                third.clone()
+            } else {
+                PrivateKey::from_seed(4)
+            };
+            let info = record(&context, third.public_key(), &signer);
+            send(&mut remote, types::Payload::Peers(vec![info.clone()])).await;
+            if valid {
+                assert_named(&named(&mut tracker).await, &info);
+                return;
+            }
             let result = handle.await.unwrap();
             assert!(
-                refused(&result, |err| matches!(err, types::Error::Unrequested)),
-                "Expected Unrequested error, got: {result:?}"
+                matches!(result, Err(Error::Types(types::Error::InvalidSignature))),
+                "Expected InvalidSignature error, got: {result:?}"
             );
         });
     }
 
-    /// Checks peers against the set of the last bit vector sent. Two sets register one name under
-    /// different keys. A record signed by the key of set A passes with the suite of A if the last
-    /// bit vector was for A, and fails if it was for B. A record of a peer outside the set fails.
+    /// Checks a `PeersAt` message against the peer set it names, whichever bit vector was sent
+    /// last. Two sets register one name under different keys. A record signed by the key of the
+    /// first set passes in a message that names the first set and fails in one that names the
+    /// second. A record of a peer outside the named set fails.
     #[rstest]
-    #[case::last_a(false, false)]
-    #[case::last_b(true, false)]
-    #[case::outside(false, true)]
-    fn test_peers_are_checked_against_the_last_bit_vec(
-        #[case] last_b: bool,
+    #[case::named_set(0, false)]
+    #[case::other_set(1, false)]
+    #[case::outside(0, true)]
+    fn test_peers_at_is_checked_against_the_set_it_names(
+        #[case] index: u64,
         #[case] outside: bool,
     ) {
         deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
-            let remote_signer = PrivateKey::from_seed(1);
-            let local = PrivateKey::from_seed(2);
-            let remote_pk = remote_signer.public_key();
-            let (mut remote, connection) = connect(
-                &context,
-                remote_pk.clone(),
-                remote_signer.clone(),
-                local.clone(),
-                SakeCupsSuite::keyed(),
-            )
-            .await;
-            let ((mailbox, _relay), mut tracker, handle) = start(
-                &context,
-                local,
-                remote_pk.clone(),
-                SakeCupsSuite::keyed(),
-                connection,
-            );
-            let greeting = record(&context, remote_pk, &remote_signer);
-            send(&mut remote, types::Payload::Greeting(greeting.clone())).await;
-            assert_tracked(
-                &tracked(&mut tracker).await,
-                &greeting,
-                &SakeCupsSuite::keyed(),
-            );
+            let (mut remote, ((mailbox, _relay), mut tracker, handle)) = greeted(&context).await;
 
-            // Two sets register a label under different keys. Ask for A, then for B if `last_b`.
+            // Two sets register a label under different keys. Ask for the first, then the second.
             let name = PrivateKey::from_seed(100).public_key();
             let (key_a, key_b) = (PrivateKey::from_seed(10), PrivateKey::from_seed(11));
             let suite_a = SakeCupsSuite::labeled(key_a.public_key(), 0);
             let suite_b = SakeCupsSuite::labeled(key_b.public_key(), 0);
-            let set =
-                |suite: &Suite| Arc::new(Map::try_from([(name.clone(), suite.clone())]).unwrap());
-            let bit_vec = |index| types::BitVec {
-                index,
-                bits: BitMap::zeroes(1),
-            };
-            mailbox.bit_vec(bit_vec(0), set(&suite_a));
-            if last_b {
-                mailbox.bit_vec(bit_vec(1), set(&suite_b));
-            }
-            bit_vecs(&mut remote, if last_b { 2 } else { 1 }).await;
+            let held = sets([
+                (0, name.clone(), suite_a.clone()),
+                (1, name.clone(), suite_b),
+            ]);
+            mailbox.bit_vec(bit_vec(0), held.clone());
+            mailbox.bit_vec(bit_vec(1), held);
+            bit_vecs(&mut remote, 2).await;
 
-            // Reply with a record signed by the key of set A, or with one of a peer outside it.
+            // Reply with a record signed by the key of the first set, or with one of a peer
+            // outside it.
             let info = if outside {
                 let other = PrivateKey::from_seed(3);
                 record(&context, other.public_key(), &other)
             } else {
                 record(&context, name, &key_a)
             };
-            send(&mut remote, types::Payload::Peers(vec![info.clone()])).await;
-            if !last_b && !outside {
+            let peers = types::PeersAt {
+                index,
+                peers: vec![info.clone()],
+            };
+            send(&mut remote, types::Payload::PeersAt(peers)).await;
+            if index == 0 && !outside {
                 assert_tracked(&tracked(&mut tracker).await, &info, &suite_a);
                 return;
             }
@@ -1541,67 +1625,69 @@ mod tests {
         });
     }
 
-    /// Checks that a `Peers` message is checked against the set of the last bit vector encoded
-    /// when it arrives, even if another bit vector is encoded while it waits for the rate limiter.
-    #[test]
-    fn test_peers_are_checked_against_the_set_when_received() {
+    /// Checks that a `PeersAt` message for a peer set the connection does not hold is not read and
+    /// is not held against the peer, and that the connection then takes a message for a set it
+    /// holds. The set is one never held, or one evicted before the last bit vector was built.
+    #[rstest]
+    #[case::never_held(9)]
+    #[case::evicted(0)]
+    fn test_peers_at_for_a_set_not_held_is_ignored(#[case] index: u64) {
         deterministic::Runner::timed(Duration::from_secs(120)).start(|context| async move {
-            let remote_signer = PrivateKey::from_seed(1);
-            let local = PrivateKey::from_seed(2);
-            let remote_pk = remote_signer.public_key();
-            let (mut remote, connection) = connect(
-                &context,
-                remote_pk.clone(),
-                remote_signer.clone(),
-                local.clone(),
-                SakeCupsSuite::keyed(),
-            )
-            .await;
-            let ((mailbox, _relay), mut tracker, _handle) = start(
-                &context,
-                local,
-                remote_pk.clone(),
-                SakeCupsSuite::keyed(),
-                connection,
-            );
-            let greeting = record(&context, remote_pk, &remote_signer);
-            send(&mut remote, types::Payload::Greeting(greeting.clone())).await;
-            assert_tracked(
-                &tracked(&mut tracker).await,
-                &greeting,
-                &SakeCupsSuite::keyed(),
-            );
+            let (mut remote, ((mailbox, _relay), mut tracker, _handle)) = greeted(&context).await;
 
-            // Ask for a set that registers a label under the key of A.
+            // Ask for set 0, then for set 1 with set 0 evicted.
             let name = PrivateKey::from_seed(100).public_key();
-            let (key_a, key_b) = (PrivateKey::from_seed(10), PrivateKey::from_seed(11));
-            let suite_a = SakeCupsSuite::labeled(key_a.public_key(), 0);
-            let suite_b = SakeCupsSuite::labeled(key_b.public_key(), 0);
-            let set =
-                |suite: &Suite| Arc::new(Map::try_from([(name.clone(), suite.clone())]).unwrap());
-            let bit_vec = |index| types::BitVec {
-                index,
-                bits: BitMap::zeroes(1),
+            let key = PrivateKey::from_seed(10);
+            let suite = SakeCupsSuite::labeled(key.public_key(), 0);
+            mailbox.bit_vec(bit_vec(0), sets([(0, name.clone(), suite.clone())]));
+            mailbox.bit_vec(bit_vec(1), sets([(1, name.clone(), suite.clone())]));
+            bit_vecs(&mut remote, 2).await;
+
+            // A message for the set not held follows its index with bytes that are no list of
+            // records, so reading them would end the connection.
+            let mut ignored = vec![4];
+            UInt(index).write(&mut ignored);
+            ignored.extend_from_slice(&[0xff; 16]);
+            remote.0.send(ignored).await.expect("send failed");
+
+            // A message for the set held follows, and its record is the next one filed.
+            let info = record(&context, name, &key);
+            let peers = types::PeersAt {
+                index: 1,
+                peers: vec![info.clone()],
             };
-            mailbox.bit_vec(bit_vec(0), set(&suite_a));
-            bit_vecs(&mut remote, 1).await;
+            send(&mut remote, types::Payload::PeersAt(peers)).await;
+            assert_tracked(&tracked(&mut tracker).await, &info, &suite);
+        });
+    }
 
-            // The first two replies pass the rate limiter at once.
-            let info = record(&context, name.clone(), &key_a);
-            for _ in 0..2 {
-                send(&mut remote, types::Payload::Peers(vec![info.clone()])).await;
-                assert_tracked(&tracked(&mut tracker).await, &info, &suite_a);
-            }
+    /// Checks that a reply is accepted although the bit vector of another set was encoded before
+    /// it arrived. The second set does not name the peer of the record, as when one validator
+    /// replaces another between two peer sets.
+    #[test]
+    fn test_reply_after_the_next_bit_vec_is_accepted() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+            let (mut remote, ((mailbox, _relay), mut tracker, handle)) = greeted(&context).await;
 
-            // The third waits for the rate limiter while a bit vector for a set that registers
-            // the label under the key of B is encoded.
+            // Two sets name different peers by their keys. Ask for the first, then the second.
+            let (leaving, joining) = (PrivateKey::from_seed(10), PrivateKey::from_seed(11));
+            let first = (0, leaving.public_key(), SakeCupsSuite::keyed());
+            let second = (1, joining.public_key(), SakeCupsSuite::keyed());
+            mailbox.bit_vec(bit_vec(0), sets([first.clone()]));
+            mailbox.bit_vec(bit_vec(1), sets([first, second]));
+            bit_vecs(&mut remote, 2).await;
+
+            // The remote answers the first with a valid record of the peer only that set names.
+            let info = record(&context, leaving.public_key(), &leaving);
             send(&mut remote, types::Payload::Peers(vec![info.clone()])).await;
-            context.sleep(Duration::from_secs(1)).await;
-            mailbox.bit_vec(bit_vec(1), set(&suite_b));
-            bit_vecs(&mut remote, 1).await;
-
-            // It is checked against the set of A, the last asked for when it arrived.
-            assert_tracked(&tracked(&mut tracker).await, &info, &suite_a);
+            select! {
+                peers = named(&mut tracker) => {
+                    assert_named(&peers, &info);
+                },
+                result = handle => {
+                    panic!("the connection closed on an honest reply: {result:?}");
+                },
+            }
         });
     }
 }
