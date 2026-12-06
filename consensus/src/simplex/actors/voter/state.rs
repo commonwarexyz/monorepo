@@ -556,6 +556,14 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
                 .scheme
                 .can_sign::<D>(&Subject::Nullify { round: round_id })
         {
+            let now = self.context.current();
+            let retry_at = now + self.timeout_retry;
+            self.create_round(view).defer_nullify_retry(now, retry_at);
+            if matches!(reason, TimeoutReason::StallTimeout)
+                && let Some(anchor) = self.views.get_mut(&self.stall_anchor)
+            {
+                anchor.defer_stall_deadline(now, retry_at);
+            }
             return None;
         }
         let (is_retry, leader) = {

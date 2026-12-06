@@ -21,9 +21,11 @@
 //!   `optimistic_assemble` interpolates `t` shares and checks the single standard UOV
 //!   certificate directly (~20-50 us). On failure, fallback checks per-verifier MACs locally
 //!   (<1 us each) so `simplex` immediately blocks the exact Byzantine peer(s).
-//! - **Lookahead presignature pipeline (`p2p::Actor` + `PresigningReporter`)**: Asynchronously
-//!   provisions upcoming `(Epoch, View, VoteKind)` slots over a single multiplexed P2P channel
-//!   ahead of consensus and prunes old slots below finalized watermarks.
+//! - **Modular MPC presigning & lookahead actor ([`mpc`], [`presigner`], [`PresigningReporter`])**:
+//!   Asynchronously provisions single-epoch `(Epoch, View, VoteKind)` slots over a single
+//!   multiplexed P2P channel ahead of consensus and prunes old slots below finalized watermarks.
+//!   Epoch DKG and proactive constant-`cpk` resharing live outside `consensus` in
+//!   `commonware-glue`.
 
 use crate::{
     simplex::{scheme::Namespace, types::Subject},
@@ -174,7 +176,12 @@ pub fn decode_vote_slot(bytes: &[u8]) -> Option<SimplexSlot> {
 impl_certificate_vinaigrette!(Subject<'a, D>, Namespace, SimplexSlot, N3f1);
 
 /// Vinaigrette threshold scheme parameterized for `N5f1` committees (`n >= 5f + 1`),
-/// suited for short truncated Return-of-the-MAC per-verifier tags.
+/// suited for short truncated Return-of-the-MAC per-verifier tags or zero-MAC Reed-Solomon blame.
+///
+/// Note: Simplex's `Engine` currently constrains `CertificateVerifier::Faults = N3f1`. To run
+/// zero-MAC `N5f1` presignatures directly inside Simplex `Engine`, instantiate the top-level
+/// `vinaigrette::Scheme` (whose `N3f1` quorum is always `>= (n + f_5) / 2 + 1`) and provision it
+/// with `commonware_utils::N5f1` presignatures whose embedded polynomial threshold is `t_poly = 3f + 1`.
 pub mod n5f1 {
     use super::{Namespace, SimplexSlot, Subject};
     use commonware_cryptography::impl_certificate_vinaigrette;
@@ -226,651 +233,22 @@ mod mocks {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-mod runtime_support {
-    use super::{SimplexSlot, decode_vote_slot};
-    #[cfg(any(test, feature = "mocks"))]
-    use crate::types::Epoch;
-    use crate::{
-        Reporter, Viewable,
-        simplex::types::Activity,
-        types::{View, ViewDelta},
-    };
-    use commonware_actor::{Feedback, Unreliable};
-    use commonware_cryptography::{
-        Digest,
-        certificate::{MacScheme, Scheme as CertificateScheme},
-        vinaigrette::MacTag,
-    };
-    #[cfg(any(test, feature = "mocks"))]
-    use commonware_cryptography::{
-        certificate::PresignedScheme,
-        vinaigrette::{CommitteeSession, Params, ShamirPresignatureShare},
-    };
-    #[cfg(any(test, feature = "mocks"))]
-    use commonware_macros::select_loop;
-    use commonware_p2p::{CheckedSender, LimitedSender, Message, Receiver, Recipients, Sender};
-    #[cfg(any(test, feature = "mocks"))]
-    use commonware_parallel::Strategy;
-    #[cfg(any(test, feature = "mocks"))]
-    use commonware_runtime::{
-        Clock, ContextCell, Handle, Metrics, Spawner, spawn_cell,
-        telemetry::metrics::{Counter, Gauge, MetricsExt as _},
-    };
-    use commonware_runtime::{IoBuf, IoBufs};
-    #[cfg(any(test, feature = "mocks"))]
-    use commonware_utils::channel::mpsc;
-    use commonware_utils::{ordered::Quorum, sync::Mutex};
-    #[cfg(any(test, feature = "mocks"))]
-    use rand::{RngExt as _, SeedableRng as _, rngs::StdRng};
-    #[cfg(any(test, feature = "mocks"))]
-    use std::collections::BTreeSet;
-    use std::{
-        fmt::{self, Debug},
-        num::NonZeroUsize,
-        sync::Arc,
-        time::SystemTime,
-    };
-
-    /// Wraps a Simplex vote channel `(sender, receiver)` with Return-of-the-MAC column-sliced
-    /// per-verifier MAC tag delivery.
-    ///
-    /// Outbound votes have their cached per-verifier MAC tag row sliced by column so each
-    /// recipient receives only its own `tag_len`-byte tag (`16 B` full, or `2..=8 B` short).
-    /// Inbound votes have their trailing tag stripped and installed write-once under the
-    /// authenticated P2P sender identity.
-    pub fn wrap_vote_network<M, S, R>(
-        scheme: M,
-        sender: S,
-        receiver: R,
-    ) -> (MacVoteSender<S, M>, MacVoteReceiver<R, M>)
-    where
-        M: MacScheme<Slot = SimplexSlot, MacTag = MacTag>,
-        S: LimitedSender<PublicKey = M::PublicKey>,
-        R: Receiver<PublicKey = M::PublicKey>,
-    {
-        (
-            MacVoteSender::new(scheme.clone(), sender),
-            MacVoteReceiver::new(scheme, receiver),
-        )
-    }
-
-    /// Column-slicing MAC sender adapter for Simplex's `vote_network`.
-    #[derive(Clone)]
-    pub struct MacVoteSender<S, M> {
-        scheme: M,
-        inner: S,
-    }
-
-    impl<S, M> MacVoteSender<S, M> {
-        /// Creates a new column-slicing MAC sender wrapping `inner`.
-        pub const fn new(scheme: M, inner: S) -> Self {
-            Self { scheme, inner }
-        }
-    }
-
-    impl<S: Debug, M: Debug> Debug for MacVoteSender<S, M> {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.debug_struct("MacVoteSender")
-                .field("scheme", &self.scheme)
-                .field("inner", &self.inner)
-                .finish()
-        }
-    }
-
-    /// Checked sender returned by [`MacVoteSender::check`].
-    pub struct MacCheckedSender<'a, S, M>
-    where
-        S: LimitedSender,
-    {
-        inner: &'a mut S,
-        scheme: &'a M,
-        recipients: Vec<S::PublicKey>,
-    }
-
-    impl<S, M> LimitedSender for MacVoteSender<S, M>
-    where
-        M: MacScheme<Slot = SimplexSlot, MacTag = MacTag>,
-        S: LimitedSender<PublicKey = M::PublicKey>,
-    {
-        type PublicKey = S::PublicKey;
-        type Checked<'a>
-            = MacCheckedSender<'a, S, M>
-        where
-            Self: 'a;
-
-        fn check(
-            &mut self,
-            recipients: Recipients<Self::PublicKey>,
-        ) -> Result<Self::Checked<'_>, SystemTime> {
-            let my_idx = self.scheme.me().map(|m| m.index());
-            let resolved: Vec<Self::PublicKey> = match recipients {
-                Recipients::All => self
-                    .scheme
-                    .participants()
-                    .iter()
-                    .enumerate()
-                    .filter(|(idx, _)| my_idx.map(usize::from) != Some(*idx))
-                    .map(|(_, pk)| pk.clone())
-                    .collect(),
-                Recipients::Some(peers) => peers,
-                Recipients::One(peer) => vec![peer],
-            };
-            Ok(MacCheckedSender {
-                inner: &mut self.inner,
-                scheme: &self.scheme,
-                recipients: resolved,
-            })
-        }
-    }
-
-    impl<'a, S, M> CheckedSender for MacCheckedSender<'a, S, M>
-    where
-        M: MacScheme<Slot = SimplexSlot, MacTag = MacTag>,
-        S: LimitedSender<PublicKey = M::PublicKey>,
-    {
-        type PublicKey = S::PublicKey;
-
-        fn recipients(&self) -> Vec<Self::PublicKey> {
-            self.recipients.clone()
-        }
-
-        fn send(self, message: impl Into<IoBufs> + Send, priority: bool) -> Unreliable<Feedback> {
-            let vote_buf: IoBuf = message.into().coalesce();
-            let tag_row =
-                decode_vote_slot(vote_buf.as_ref()).and_then(|slot| self.scheme.tag_row(&slot));
-
-            let Some(tags) = tag_row else {
-                // No tag row available (e.g., non-signer or non-vote message): forward as-is.
-                let sent = self
-                    .inner
-                    .send(Recipients::Some(self.recipients), vote_buf, priority);
-                return if sent.is_empty() {
-                    Unreliable::new(Feedback::Backoff)
-                } else {
-                    Unreliable::new(Feedback::Ok)
-                };
-            };
-
-            let participants = self.scheme.participants();
-            let mut any_sent = false;
-            for peer in self.recipients {
-                let Some(peer_idx) = participants.index(&peer) else {
-                    continue;
-                };
-                let Some(tag) = tags.get(usize::from(peer_idx)) else {
-                    continue;
-                };
-                // Column-slice: attach ONLY this peer's MAC tag without copying vote_buf.
-                let mut framed = IoBufs::from(vote_buf.clone());
-                framed.append(IoBuf::copy_from_slice(tag.as_bytes()));
-                if !self
-                    .inner
-                    .send(Recipients::One(peer), framed, priority)
-                    .is_empty()
-                {
-                    any_sent = true;
-                }
-            }
-            if any_sent {
-                Unreliable::new(Feedback::Ok)
-            } else {
-                Unreliable::new(Feedback::Backoff)
-            }
-        }
-    }
-
-    /// Column-slicing MAC receiver adapter for Simplex's `vote_network`.
-    ///
-    /// Strips each incoming peer's trailing per-verifier MAC tag and installs it write-once
-    /// under the authenticated P2P `sender_pk`, preventing any Byzantine peer from spoofing
-    /// or poisoning another validator's tag slot.
-    pub struct MacVoteReceiver<R, M> {
-        scheme: M,
-        inner: R,
-    }
-
-    impl<R, M> MacVoteReceiver<R, M> {
-        /// Creates a new column-slicing MAC receiver wrapping `inner`.
-        pub const fn new(scheme: M, inner: R) -> Self {
-            Self { scheme, inner }
-        }
-    }
-
-    impl<R: Debug, M: Debug> Debug for MacVoteReceiver<R, M> {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.debug_struct("MacVoteReceiver")
-                .field("scheme", &self.scheme)
-                .field("inner", &self.inner)
-                .finish()
-        }
-    }
-
-    impl<R, M> Receiver for MacVoteReceiver<R, M>
-    where
-        M: MacScheme<Slot = SimplexSlot, MacTag = MacTag>,
-        R: Receiver<PublicKey = M::PublicKey>,
-    {
-        type Error = R::Error;
-        type PublicKey = R::PublicKey;
-
-        async fn recv(&mut self) -> Result<Message<Self::PublicKey>, Self::Error> {
-            let (sender_pk, payload) = self.inner.recv().await?;
-            let tag_len = self.scheme.mac_tag_len();
-            if payload.len() >= tag_len
-                && let Some(sender_idx) = self.scheme.participants().index(&sender_pk)
-            {
-                let split_at = payload.len() - tag_len;
-                let vote_buf = payload.slice(..split_at);
-                if let Some(slot) = decode_vote_slot(vote_buf.as_ref())
-                    && let Some(tag) = MacTag::from_slice(&payload.as_ref()[split_at..])
-                {
-                    // Strictly bound to authenticated P2P sender_idx (write-once).
-                    self.scheme.install_mac_tag(slot, sender_idx, tag);
-                    return Ok((sender_pk, vote_buf));
-                }
-            }
-            Ok((sender_pk, payload))
-        }
-
-        fn capacity(&self) -> NonZeroUsize {
-            self.inner.capacity()
-        }
-    }
-
-    /// Handle notified by [`PresigningReporter`] whenever consensus advances views or finalizes.
-    pub trait PresignerHandle: Clone + Send + Sync + 'static {
-        /// Notifies the background presigner of the latest observed `tip` view and finalized
-        /// pruning `floor` view.
-        fn advance(&self, tip: View, floor: View);
-    }
-
-    /// Source of single-use presignatures for a committee of [`PresignedScheme`] participants.
-    #[cfg(any(test, feature = "mocks"))]
-    ///
-    /// Implementations may run local MPC simulation, distributed P2P preprocessing, or
-    /// hardware-assisted offline batching.
-    pub trait PresignatureSource<S: PresignedScheme>: Send + Sync + 'static {
-        /// Generates per-participant presignature shares for each slot in `slots`.
-        ///
-        /// Returns `(slot, shares)` where `shares.len() == n` (one share per participant).
-        fn generate_batch(
-            &self,
-            slots: &[S::Slot],
-            strategy: &impl Strategy,
-        ) -> Vec<(S::Slot, Vec<S::Presignature>)>;
-    }
-
-    /// Built-in mock [`PresignatureSource`] backed by a local Vinaigrette [`CommitteeSession`].
-    #[cfg(any(test, feature = "mocks"))]
-    pub struct CommitteePresignatureSource<P: Params> {
-        session: Arc<CommitteeSession<P>>,
-        rng: Mutex<StdRng>,
-    }
-
-    #[cfg(any(test, feature = "mocks"))]
-    impl<P: Params> CommitteePresignatureSource<P> {
-        /// Creates a new committee presignature source seeded from `seed`.
-        pub fn new(session: CommitteeSession<P>, seed: [u8; 32]) -> Self {
-            Self {
-                session: Arc::new(session),
-                rng: Mutex::new(StdRng::from_seed(seed)),
-            }
-        }
-    }
-
-    #[cfg(any(test, feature = "mocks"))]
-    impl<S, P> PresignatureSource<S> for CommitteePresignatureSource<P>
-    where
-        P: Params,
-        S: PresignedScheme<Presignature = ShamirPresignatureShare<P>>,
-    {
-        fn generate_batch(
-            &self,
-            slots: &[S::Slot],
-            strategy: &impl Strategy,
-        ) -> Vec<(S::Slot, Vec<ShamirPresignatureShare<P>>)> {
-            // Derive independent deterministic RNG seeds per slot so slots generate in parallel.
-            let slot_seeds: Vec<(S::Slot, [u8; 32])> = {
-                let mut rng = self.rng.lock();
-                slots
-                    .iter()
-                    .map(|slot| {
-                        let seed: [u8; 32] = rng.random();
-                        (slot.clone(), seed)
-                    })
-                    .collect()
-            };
-            strategy.map_collect_vec(&slot_seeds, |(slot, seed)| {
-                let mut local_rng = StdRng::from_seed(*seed);
-                let shares = self
-                    .session
-                    .preprocess_one(&mut local_rng, strategy)
-                    .expect("committee Shamir presignature preprocessing should succeed");
-                (slot.clone(), shares)
-            })
-        }
-    }
-
-    /// Control messages accepted by the local mock [`Presigner`].
-    #[cfg(any(test, feature = "mocks"))]
-    #[derive(Clone, Copy, Debug)]
-    enum PresignerMessage {
-        /// Consensus observed progress up to `tip` and finalized watermark `floor`.
-        Advance { tip: View, floor: View },
-    }
-
-    /// Handle for notifying a running local mock [`Presigner`] of Simplex view progress.
-    #[cfg(any(test, feature = "mocks"))]
-    #[derive(Clone)]
-    pub struct PresignerMailbox {
-        sender: mpsc::UnboundedSender<PresignerMessage>,
-    }
-
-    #[cfg(any(test, feature = "mocks"))]
-    impl PresignerMailbox {
-        /// Notifies the presigner of the latest observed consensus view and finalized floor.
-        pub fn advance(&self, tip: View, floor: View) {
-            let _ = self.sender.send(PresignerMessage::Advance { tip, floor });
-        }
-    }
-
-    #[cfg(any(test, feature = "mocks"))]
-    impl PresignerHandle for PresignerMailbox {
-        fn advance(&self, tip: View, floor: View) {
-            Self::advance(self, tip, floor);
-        }
-    }
-
-    /// Configuration for the local mock lookahead [`Presigner`] actor.
-    #[cfg(any(test, feature = "mocks"))]
-    pub struct PresignerConfig<S: PresignedScheme<Slot = SimplexSlot>, Src, T: Strategy> {
-        /// Consensus epoch.
-        pub epoch: Epoch,
-        /// Number of future views to keep pre-populated ahead of the latest observed view.
-        pub lookahead: ViewDelta,
-        /// Participating schemes to populate (indexed by committee participant index).
-        pub schemes: Vec<S>,
-        /// Source generating single-use presignature batches.
-        pub source: Arc<Src>,
-        /// Parallelism strategy for CPU-intensive preprocessing.
-        pub strategy: T,
-    }
-
-    /// Local mock lookahead actor that maintains a sliding window of ready
-    /// `(Epoch, View, VoteKind)` presignatures in tests.
-    ///
-    /// Production deployments should use [`super::p2p::Actor`] instead.
-    #[cfg(any(test, feature = "mocks"))]
-    pub struct Presigner<E, S, Src, T>
-    where
-        E: Clock + Spawner + Metrics,
-        S: PresignedScheme<Slot = SimplexSlot>,
-        Src: PresignatureSource<S>,
-        T: Strategy,
-    {
-        context: ContextCell<E>,
-        epoch: Epoch,
-        lookahead: ViewDelta,
-        schemes: Vec<S>,
-        source: Arc<Src>,
-        strategy: T,
-        mailbox: mpsc::UnboundedReceiver<PresignerMessage>,
-        provisioned_views: BTreeSet<View>,
-        pruned_floor: View,
-        installed_counter: Counter,
-        pruned_counter: Counter,
-        buffered_gauge: Gauge,
-    }
-
-    #[cfg(any(test, feature = "mocks"))]
-    impl<E, S, Src, T> Presigner<E, S, Src, T>
-    where
-        E: Clock + Spawner + Metrics,
-        S: PresignedScheme<Slot = SimplexSlot>,
-        Src: PresignatureSource<S>,
-        T: Strategy,
-    {
-        /// Creates a new [`Presigner`] actor and its [`PresignerMailbox`].
-        pub fn new(context: E, cfg: PresignerConfig<S, Src, T>) -> (Self, PresignerMailbox) {
-            let installed_counter =
-                context.counter("presignatures_installed", "presignature slots installed");
-            let pruned_counter =
-                context.counter("presignatures_pruned", "presignature slots pruned");
-            let buffered_gauge =
-                context.gauge("presignatures_buffered", "presignature slots buffered");
-            let (sender, mailbox) = mpsc::unbounded_channel();
-            (
-                Self {
-                    context: ContextCell::new(context),
-                    epoch: cfg.epoch,
-                    lookahead: cfg.lookahead,
-                    schemes: cfg.schemes,
-                    source: cfg.source,
-                    strategy: cfg.strategy,
-                    mailbox,
-                    provisioned_views: BTreeSet::new(),
-                    pruned_floor: View::zero(),
-                    installed_counter,
-                    pruned_counter,
-                    buffered_gauge,
-                },
-                PresignerMailbox { sender },
-            )
-        }
-
-        /// Synchronously pre-populates views `start..=end` before starting consensus so
-        /// initial rounds sign immediately with zero cold-start delay.
-        pub fn prime(&mut self, start: View, end: View) {
-            let slots = self.missing_slots_in_range(start, end);
-            if slots.is_empty() {
-                return;
-            }
-            let batch = self.source.generate_batch(&slots, &self.strategy);
-            self.install_batch(batch);
-        }
-
-        /// Starts the background lookahead actor.
-        pub fn start(mut self) -> Handle<()> {
-            spawn_cell!(self.context, self.run())
-        }
-
-        fn missing_slots_in_range(&self, start: View, end: View) -> Vec<SimplexSlot> {
-            let mut slots = Vec::new();
-            let mut v = start;
-            while v <= end {
-                if !self.provisioned_views.contains(&v) {
-                    slots.extend(SimplexSlot::for_view(self.epoch, v));
-                }
-                v = v.next();
-            }
-            slots
-        }
-
-        fn install_batch(&mut self, batch: Vec<(SimplexSlot, Vec<S::Presignature>)>) {
-            for (slot, shares) in batch {
-                self.provisioned_views.insert(slot.round.view());
-                for (scheme, share) in self.schemes.iter().zip(shares) {
-                    if scheme.install_presignature(slot, share) {
-                        self.installed_counter.inc();
-                    }
-                }
-            }
-            if let Some(first) = self.schemes.first() {
-                self.buffered_gauge.set(first.buffered_slots() as i64);
-            }
-        }
-
-        fn prune_below(&mut self, floor: View) {
-            if floor <= self.pruned_floor {
-                return;
-            }
-            self.pruned_floor = floor;
-            self.provisioned_views.retain(|&v| v >= floor);
-            let watermark = SimplexSlot::view_floor(self.epoch, floor);
-            let mut pruned = 0usize;
-            for scheme in &self.schemes {
-                pruned += scheme.prune_slots(&watermark);
-            }
-            self.pruned_counter.inc_by(pruned as u64);
-            if let Some(first) = self.schemes.first() {
-                self.buffered_gauge.set(first.buffered_slots() as i64);
-            }
-        }
-
-        async fn run(mut self) {
-            let initial_end = View::new(1).saturating_add(self.lookahead);
-            self.fill_async(View::new(1), initial_end).await;
-
-            select_loop! {
-                self.context,
-                on_stopped => {},
-                msg = self.mailbox.recv() => {
-                    let Some(PresignerMessage::Advance { mut tip, mut floor }) = msg else {
-                        break;
-                    };
-                    // Coalesce bursty view updates before spawning one preprocessing batch.
-                    while let Ok(PresignerMessage::Advance { tip: t2, floor: f2 }) = self.mailbox.try_recv() {
-                        if t2 > tip {
-                            tip = t2;
-                        }
-                        if f2 > floor {
-                            floor = f2;
-                        }
-                    }
-                    self.prune_below(floor);
-                    let start = floor.max(View::new(1));
-                    let end = tip.saturating_add(self.lookahead);
-                    self.fill_async(start, end).await;
-                },
-            }
-        }
-
-        async fn fill_async(&mut self, start: View, end: View) {
-            let slots = self.missing_slots_in_range(start, end);
-            if slots.is_empty() {
-                return;
-            }
-            let source = Arc::clone(&self.source);
-            let strategy = self.strategy.clone();
-            let batch = self
-                .context
-                .child("preprocess")
-                .shared(true)
-                .spawn(move |_| async move { source.generate_batch(&slots, &strategy) })
-                .await;
-            if let Ok(batch) = batch {
-                self.install_batch(batch);
-            }
-        }
-    }
-
-    /// [`Reporter`] wrapper that forwards every Simplex [`Activity`] unchanged while
-    /// driving a [`PresignerHandle`] (by default [`super::p2p::Mailbox`]) as views advance
-    /// and finalize.
-    #[derive(Clone)]
-    pub struct PresigningReporter<R, M = super::p2p::Mailbox> {
-        inner: R,
-        presigner: M,
-        prune_lag: ViewDelta,
-        highest_tip: Arc<Mutex<View>>,
-        highest_finalized: Arc<Mutex<View>>,
-    }
-
-    impl<R, M: PresignerHandle> PresigningReporter<R, M> {
-        /// Wraps `inner` and notifies `presigner` on every notarization, nullification,
-        /// or finalization, retaining `prune_lag` finalized views before pruning.
-        pub fn new(inner: R, presigner: M, prune_lag: ViewDelta) -> Self {
-            Self {
-                inner,
-                presigner,
-                prune_lag,
-                highest_tip: Arc::new(Mutex::new(View::zero())),
-                highest_finalized: Arc::new(Mutex::new(View::zero())),
-            }
-        }
-
-        /// Returns a reference to the wrapped reporter.
-        pub const fn inner(&self) -> &R {
-            &self.inner
-        }
-    }
-
-    impl<R, M, S, D> Reporter for PresigningReporter<R, M>
-    where
-        M: PresignerHandle,
-        S: CertificateScheme,
-        D: Digest,
-        R: Reporter<Activity = Activity<S, D>>,
-    {
-        type Activity = Activity<S, D>;
-
-        fn report(&mut self, activity: Self::Activity) -> Feedback {
-            let mut notify = false;
-            let mut tip_val = View::zero();
-            let mut floor_val = View::zero();
-            match &activity {
-                Activity::Notarization(n) => {
-                    let next = n.view().next();
-                    let mut guard = self.highest_tip.lock();
-                    if next > *guard {
-                        *guard = next;
-                        notify = true;
-                    }
-                    tip_val = *guard;
-                    floor_val = self.highest_finalized.lock().saturating_sub(self.prune_lag);
-                }
-                Activity::Nullification(n) => {
-                    let next = n.view().next();
-                    let mut guard = self.highest_tip.lock();
-                    if next > *guard {
-                        *guard = next;
-                        notify = true;
-                    }
-                    tip_val = *guard;
-                    floor_val = self.highest_finalized.lock().saturating_sub(self.prune_lag);
-                }
-                Activity::Finalization(f) => {
-                    let v = f.view();
-                    let next = v.next();
-                    {
-                        let mut tguard = self.highest_tip.lock();
-                        if next > *tguard {
-                            *tguard = next;
-                            notify = true;
-                        }
-                        tip_val = *tguard;
-                    }
-                    {
-                        let mut fguard = self.highest_finalized.lock();
-                        if v > *fguard {
-                            *fguard = v;
-                            notify = true;
-                        }
-                        floor_val = fguard.saturating_sub(self.prune_lag);
-                    }
-                }
-                _ => {}
-            }
-            if notify {
-                self.presigner.advance(tip_val, floor_val);
-            }
-            self.inner.report(activity)
-        }
-    }
-}
+pub mod mpc;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod network;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod presigner;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod reporter;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub mod p2p;
-
+pub use network::{MacCheckedSender, MacVoteReceiver, MacVoteSender, wrap_vote_network};
 #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "mocks")))]
-pub use runtime_support::{
+pub use reporter::{
     CommitteePresignatureSource, PresignatureSource, Presigner, PresignerConfig, PresignerMailbox,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use runtime_support::{
-    MacCheckedSender, MacVoteReceiver, MacVoteSender, PresignerHandle, PresigningReporter,
-    wrap_vote_network,
-};
+pub use reporter::{PresignerHandle, PresigningReporter};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
@@ -1177,7 +555,7 @@ mod tests {
             }
             join_all(waiters).await;
 
-            // Verify constant-size recovered MAYO certificates (both finalizations and
+            // Verify constant-size recovered UOV certificates (both finalizations and
             // nullifications) on an external certificate_verifier!
             let honest_idx = if byzantine_corrupt_idx == Some(0) {
                 1
@@ -1658,6 +1036,209 @@ mod tests {
                 1
             );
             assert!(!schemes[0].has_presignature(&slot));
+        });
+    }
+
+    #[test_traced]
+    fn simplex_vinaigrette_happy_path_only_offline_leader_recovers_without_spin() {
+        // End-to-end regression test for Critical #6: runs full Simplex Engine with real P2P
+        // presigner Actors in PreCookPolicy::HappyPathOnly (so Nullify slots are NOT pre-cooked!)
+        // and 1 of 4 validators offline. When Simplex hits a leader timeout on the offline
+        // validator's view, voter/state.rs defers the retry cleanly (zero 100% CPU spin!),
+        // scheme.can_sign fires on_missing_slot -> p2p::Actor cooks Nullify on demand ->
+        // Simplex nullifies the offline leader's view and finalizes subsequent views!
+        let epoch = Epoch::new(4);
+        let namespace = b"simplex_happy_path_only_test".to_vec();
+        let executor = deterministic::Runner::timed(Duration::from_secs(120));
+        executor.start(|mut context| async move {
+            let n = 4usize;
+            let associated = ed25519::certificate::mocks::participants(&mut context, n as u32);
+            let participants_set = associated.keys().clone();
+            let participants: Vec<_> = participants_set.clone().into();
+
+            let (network, mut oracle) = Network::new(
+                context.child("network"),
+                simulated::Config {
+                    max_size: 4 * 1024 * 1024,
+                    disconnect_on_block: true,
+                    tracked_peer_sets: NZUsize!(1),
+                    max_peers_per_set: NZUsize!(16),
+                },
+            );
+            network.start();
+
+            // Register Consensus channels (0, 1, 2) + P2P Presigner (11).
+            let mut registrations = register_validators(&mut oracle, &participants).await;
+            let mut pre_chans = Vec::with_capacity(n);
+            for pk in &participants {
+                let ctrl = oracle.control(pk.clone());
+                pre_chans.push(
+                    ctrl.register(11, Quota::per_second(NZU32!(1000)))
+                        .await
+                        .unwrap(),
+                );
+            }
+            let link = Link {
+                latency: Duration::from_millis(5),
+                jitter: Duration::from_millis(0),
+                success_rate: probability!(1.0),
+            };
+            link_all(&mut oracle, &participants, link.clone()).await;
+
+            // Deal a single-epoch committee via sans-I/O cryptography::vinaigrette::dkg.
+            let keys = commonware_cryptography::vinaigrette::dkg::deal_distributed_committee::<
+                UovIp,
+                N3f1,
+                _,
+            >(
+                &mut context,
+                n,
+                commonware_cryptography::vinaigrette::MacKeySize::Bits64,
+            )
+            .unwrap();
+
+            // Take validator 3 offline before consensus starts (its leader view MUST timeout
+            // and trigger on-demand Nullify cooking in HappyPathOnly mode!).
+            let active_count = 3usize;
+            for pk in &participants[..active_count] {
+                let _ = oracle
+                    .remove_link(pk.clone(), participants[3].clone())
+                    .await;
+                let _ = oracle
+                    .remove_link(participants[3].clone(), pk.clone())
+                    .await;
+            }
+
+            let relay = Arc::new(mocks::relay::Relay::<Sha256Digest, _>::new());
+            let elector = RoundRobin::<Sha256>::default();
+            let mut reporters = Vec::new();
+            let mut actor_handles = Vec::new();
+            let mut engine_handles = Vec::new();
+
+            for idx in 0..active_count {
+                let validator = &participants[idx];
+                let vctx = context
+                    .child("validator")
+                    .with_attribute("public_key", validator);
+                let scheme = Scheme::<ed25519::PublicKey, UovIp>::signer(
+                    &namespace,
+                    participants_set.clone(),
+                    &keys[idx].cpk,
+                    Participant::new(idx as u32),
+                    keys[idx].verifier_mac_key.clone(),
+                    MacTagConfig::Compact64,
+                )
+                .unwrap();
+                let (ptx, prx) = pre_chans.remove(0);
+                let (p2p_actor, p2p_mb) = presigner::Actor::new(
+                    vctx.child("p2p_presigner"),
+                    presigner::Config {
+                        epoch,
+                        participants: participants_set.clone(),
+                        key_share: keys[idx].clone(),
+                        scheme: scheme.clone(),
+                        mac_mode: mpc::MacMode::OptimisticNoMac,
+                        pre_cook_policy: presigner::PreCookPolicy::HappyPathOnly,
+                        lookahead: ViewDelta::new(6),
+                        batch_size: 4,
+                        num_workers: 2,
+                        base_session_id: 9000,
+                        key_store: None,
+                    },
+                    (ptx, prx),
+                    oracle.control(validator.clone()),
+                );
+                p2p_mb.advance(View::new(1), View::zero());
+                actor_handles.push(p2p_actor.start());
+
+                let reporter = mocks::reporter::Reporter::new(
+                    vctx.child("reporter"),
+                    mocks::reporter::Config {
+                        participants: participants_set.clone(),
+                        scheme: scheme.clone(),
+                        elector: elector.clone(),
+                    },
+                );
+                reporters.push(reporter.clone());
+                let presigning_reporter =
+                    PresigningReporter::new(reporter, p2p_mb, ViewDelta::new(2));
+                let (app_actor, app) = mocks::application::Application::new(
+                    vctx.child("application"),
+                    mocks::application::Config::<Sha256, _> {
+                        relay: relay.clone(),
+                        me: validator.clone(),
+                        propose_latency: (2.0, 1.0),
+                        verify_latency: (2.0, 1.0),
+                        certify_latency: (2.0, 1.0),
+                        should_certify: mocks::application::Certifier::Always,
+                    },
+                );
+                app_actor.start();
+                let cfg = config::Config {
+                    scheme,
+                    elector: elector.clone(),
+                    blocker: oracle.control(validator.clone()),
+                    automaton: app.clone(),
+                    relay: app,
+                    reporter: presigning_reporter,
+                    strategy: Sequential,
+                    partition: validator.to_string(),
+                    mailbox_size: NZUsize!(1024),
+                    epoch,
+                    floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(epoch)),
+                    leader_timeout: Duration::from_millis(500),
+                    certification_timeout: Duration::from_secs(1),
+                    timeout_retry: Duration::from_millis(250),
+                    fetch_timeout: NZDuration!(Duration::from_secs(1)),
+                    fetch_retry_delay: Duration::from_millis(100),
+                    view_retention: ViewDelta::new(5),
+                    skip: SkipPolicy::Enabled {
+                        timeout: Duration::from_secs(5),
+                        budget: SkipBudget::Participants,
+                    },
+                    replay_buffer: NZUsize!(1024 * 1024),
+                    write_buffer: NZUsize!(1024 * 1024),
+                    page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
+                    forward: ForwardPolicy::Disabled,
+                    track_historical_votes: false,
+                };
+                let engine = Engine::new(vctx.child("engine"), cfg);
+                let (pending, recovered, resolver) = registrations.remove(validator).unwrap();
+                // OptimisticNoMac sends raw votes with zero MAC tags (no MacVoteSender wrapper).
+                engine_handles.push(engine.start(pending, recovered, resolver));
+            }
+
+            // Advance past at least 6 views so offline validator 3's leader view is guaranteed
+            // to hit leader_timeout, trigger on-demand Nullify cooking, nullify, and keep finalizing!
+            let target = View::new(6);
+            let mut waiters = Vec::new();
+            for reporter in &mut reporters {
+                let (mut latest, mut monitor) = reporter.subscribe().await;
+                waiters.push(context.child("waiter").spawn(move |_| async move {
+                    while latest < target {
+                        latest = monitor.recv().await.expect("monitor event missing");
+                    }
+                }));
+            }
+            join_all(waiters).await;
+
+            // Confirm at least one Nullification AND multiple Finalizations succeeded!
+            let fins = reporters[0].finalizations.lock().len();
+            let nulls = reporters[0].nullifications.lock().len();
+            assert!(
+                nulls >= 1,
+                "expected at least 1 on-demand Nullification for offline leader in HappyPathOnly"
+            );
+            assert!(fins >= 3, "expected >= 3 finalizations, got {fins}");
+            for reporter in &reporters {
+                reporter.assert_no_faults();
+            }
+            for h in actor_handles {
+                h.abort();
+            }
+            for h in engine_handles {
+                h.abort();
+            }
         });
     }
 }
