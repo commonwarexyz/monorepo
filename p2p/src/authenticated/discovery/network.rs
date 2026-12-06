@@ -10,7 +10,7 @@ use crate::{
     authenticated::{
         MAX_PAYLOAD_OVERHEAD, Named,
         channels::{self, Channels},
-        discovery::types::{Info, InfoVerifier},
+        discovery::types::{InfoVerifier, Myself},
         max_size, router,
         stream::Config as StreamConfig,
     },
@@ -43,9 +43,9 @@ pub struct Network<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metric
     max_peer_set_size: u64,
 
     channels: Channels<U::Name>,
-    tracker: tracker::Actor<E, U::Name, U::Suite>,
-    tracker_mailbox: tracker::Mailbox<U::Name, U::Suite>,
-    info_verifier: InfoVerifier<U::Name>,
+    tracker: tracker::Actor<E, U::Name, U::Suite, U::Signature>,
+    tracker_mailbox: tracker::Mailbox<U::Name, U::Suite, U::Signature>,
+    info_verifier: InfoVerifier<U>,
 }
 
 impl<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics, U: Upgrader> Network<E, U>
@@ -66,9 +66,12 @@ where
     /// # Panics
     ///
     /// Panics if the configured payload limit or the peer discovery message bound exceeds the
-    /// stream limit, or if capacity arithmetic overflows. Panics if the handshake's signatures do
-    /// not verify under its name.
-    pub fn new(context: E, cfg: Config<U>) -> (Self, tracker::Oracle<U::Name, U::Suite>) {
+    /// stream limit, or if capacity arithmetic overflows.
+    #[allow(clippy::type_complexity)]
+    pub fn new(
+        context: E,
+        cfg: Config<U>,
+    ) -> (Self, tracker::Oracle<U::Name, U::Suite, U::Signature>) {
         // `max_size` subtracts framing overhead from `U::MAX_SIZE`, so this bound guarantees
         // that adding the overhead back cannot overflow.
         assert!(
@@ -108,22 +111,15 @@ where
             persistent_peers,
         );
         let ip_namespace = union(&union(&cfg.namespace, TRACKER_SUFFIX), IP_SUFFIX);
-        let myself = Info::sign(
-            local.clone(),
-            &ip_namespace,
-            cfg.dialable.clone(),
-            context.current().epoch_millis(),
-            |namespace, message| cfg.handshake.sign(namespace, message),
-        );
-
-        // Peers verify this record under the local name, so a handshake that signs with another
-        // key would have every record it sends rejected.
-        assert!(
-            myself.verify(&ip_namespace),
-            "handshake must sign with the key it is named by"
-        );
-        let info_verifier = Info::verifier(
-            local,
+        let myself = Myself {
+            public_key: local,
+            ingress: cfg.dialable.clone(),
+            timestamp: context.current().epoch_millis(),
+            namespace: ip_namespace.clone(),
+            keys: Arc::new(cfg.handshake.clone()),
+        };
+        let info_verifier = InfoVerifier::new(
+            cfg.handshake.clone(),
             cfg.peer_gossip_max_count,
             cfg.synchrony_bound,
             ip_namespace,
@@ -329,12 +325,15 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Ingress, Manager, authenticated::discovery::actors::peer};
+    use crate::{
+        Ingress, Manager,
+        authenticated::discovery::{actors::peer, types::Info},
+    };
     use commonware_codec::Encode;
     use commonware_cryptography::{ChaCha20Poly1305, Signer, ed25519::PrivateKey};
     use commonware_runtime::{Runner, Supervisor as _, deterministic};
     use commonware_stream::{SakeCupsSuite, cups, cups::Cups, sake, sake::Sake};
-    use commonware_utils::NZUsize;
+    use commonware_utils::{NZUsize, ordered::Map};
     use std::{net::SocketAddr, num::NonZeroUsize, time::Duration};
 
     #[test]
@@ -379,10 +378,11 @@ mod tests {
                 public_key: peer.clone(),
                 signature: peer_signer.sign(namespace, &message),
             };
+            let asked = Map::try_from([(peer.clone(), SakeCupsSuite::keyed())]).unwrap();
             assert!(
                 network
                     .info_verifier
-                    .validate(&context, &[peer_info])
+                    .validate(&context, vec![peer_info], &asked)
                     .is_ok()
             );
 
@@ -397,7 +397,7 @@ mod tests {
             let (mailbox, _receiver) = peer::Mailbox::new(context.child("peer"), NZUsize!(1));
             let greeting = network
                 .tracker_mailbox
-                .connect(peer, mailbox, false)
+                .connect(peer, SakeCupsSuite::keyed(), mailbox, false)
                 .await
                 .unwrap();
             assert_eq!(greeting.public_key, local);

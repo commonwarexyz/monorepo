@@ -8,19 +8,23 @@ use crate::{
         },
         discovery::{
             actors::tracker::ingress::Releaser,
-            types::{self, Info},
+            types::{self, Info, Myself},
         },
     },
     utils::PeerSetsAtIndex as PeerSetsAtIndexBase,
 };
 use commonware_cryptography::PublicKey;
 use commonware_runtime::{Clock, Metrics as RuntimeMetrics, Spawner, telemetry::metrics::GaugeExt};
-use commonware_utils::{PrioritySet, SystemTimeExt, ordered::Set as OrderedSet};
+use commonware_utils::{
+    PrioritySet, SystemTimeExt,
+    ordered::{Map, Set as OrderedSet},
+};
 use rand::{Rng, seq::IteratorRandom};
 use std::{
     collections::{BTreeMap, HashMap},
     num::NonZeroUsize,
     ops::Deref,
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 use tracing::{debug, warn};
@@ -51,8 +55,11 @@ pub struct Config {
 }
 
 /// Represents a collection of records for all peers.
-pub struct Directory<E: Rng + Clock + RuntimeMetrics, C: PublicKey, S> {
+pub struct Directory<E: Rng + Clock + RuntimeMetrics, C: PublicKey, S, G> {
     context: E,
+
+    /// The local node's address, signed for a suite on demand.
+    myself: Myself<C, S, G>,
 
     /// Whether private IPs are connectable.
     allow_private_ips: bool,
@@ -74,13 +81,19 @@ pub struct Directory<E: Rng + Clock + RuntimeMetrics, C: PublicKey, S> {
     peer_connection_cooldown: Duration,
 
     /// The records of all peers.
-    peers: HashMap<C, Record<C, S>>,
+    peers: HashMap<C, Record<C, S, G>>,
 
     /// Primary and secondary peer sets indexed by peer set ID.
     ///
     /// Secondaries do not participate in BitVec knowledge gossip; they are stored as plain
     /// ordered sets (same type as [`TrackedPeers::secondary`]).
     peer_sets: BTreeMap<u64, PeerSetsAtIndex<C>>,
+
+    /// Primary peers of each set in [Self::peer_sets], with the suite the set registers for each.
+    ///
+    /// A connection that sends a bit vector for a set holds that set's map to check the peers it
+    /// gets in reply.
+    suites: BTreeMap<u64, Arc<Map<C, S>>>,
 
     /// Tracks blocked peers and their unblock time. This is the source of truth for
     /// whether a peer is blocked, persisting even if the peer record is deleted.
@@ -96,7 +109,9 @@ pub struct Directory<E: Rng + Clock + RuntimeMetrics, C: PublicKey, S> {
     metrics: Metrics<C>,
 }
 
-impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Named<C>> Directory<E, C, S> {
+impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Named<C>, G: Clone + 'static>
+    Directory<E, C, S, G>
+{
     /// Create a new set of records using the given bootstrappers and local node information.
     ///
     /// A bootstrapper is reached under the suite that follows from its name while no tracked
@@ -104,7 +119,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Named<C>> Direc
     pub fn init(
         context: E,
         bootstrappers: Vec<(C, Ingress)>,
-        myself: Info<C>,
+        myself: Myself<C, S, G>,
         cfg: Config,
         releaser: Releaser<C>,
     ) -> Self {
@@ -117,7 +132,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Named<C>> Direc
 
         // Add myself to the list of peers.
         // Overwrites the entry if myself is also a bootstrapper.
-        peers.insert(myself.public_key.clone(), Record::myself(myself));
+        peers.insert(myself.public_key.clone(), Record::myself());
 
         // Other initialization.
         let metrics = Metrics::init(&context);
@@ -125,6 +140,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Named<C>> Direc
 
         Self {
             context,
+            myself,
             allow_private_ips: cfg.allow_private_ips,
             allow_dns: cfg.allow_dns,
             max_sets: cfg.max_sets,
@@ -133,6 +149,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Named<C>> Direc
             peer_connection_cooldown: cfg.peer_connection_cooldown,
             peers,
             peer_sets: BTreeMap::new(),
+            suites: BTreeMap::new(),
             blocked: PrioritySet::new(),
             releaser,
             reservations: 0,
@@ -167,10 +184,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Named<C>> Direc
         }
 
         // We may have to update the primary sets.
-        let want = record.want(self.dial_fail_limit);
-        for entry in self.peer_sets.values_mut() {
-            entry.primary.update(peer, !want);
-        }
+        self.update_knowledge(peer);
         self.delete_if_needed(peer);
         true
     }
@@ -217,16 +231,16 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Named<C>> Direc
         }
 
         // We may have to update the primary sets.
-        let want = record.want(self.dial_fail_limit);
-        for entry in self.peer_sets.values_mut() {
-            entry.primary.update(peer, !want);
-        }
+        self.update_knowledge(peer);
         result
     }
 
-    /// Using a list of (already-validated) peer information, update the records.
-    pub fn update_peers(&mut self, infos: Vec<types::Info<C>>) {
-        for info in infos {
+    /// Using a list of peer information, each with the suite it was verified under, update the
+    /// records.
+    ///
+    /// A record whose suite the peer is no longer accepted under is dropped.
+    pub fn update_peers(&mut self, infos: Vec<(types::Info<C, G>, S)>) {
+        for (info, suite) in infos {
             // Update peer address
             //
             // It is not safe to rate limit how many times this can happen
@@ -236,16 +250,13 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Named<C>> Direc
             let Some(record) = self.peers.get_mut(&peer) else {
                 continue;
             };
-            if !record.update(info) {
+            if !record.update(suite, info) {
                 continue;
             }
             self.metrics.updates.get_or_create_by(&peer).inc();
 
             // We may have to update the primary sets.
-            let want = record.want(self.dial_fail_limit);
-            for entry in self.peer_sets.values_mut() {
-                entry.primary.update(&peer, !want);
-            }
+            self.update_knowledge(&peer);
             debug!(?peer, "updated peer record");
         }
     }
@@ -286,25 +297,18 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Named<C>> Direc
                 .cloned(),
         );
 
-        // Track each primary in `self.peers`, then set the BitVec knowledge slot by index.
+        // Track each primary in `self.peers`.
         let mut kill_peers = Vec::new();
-        let mut primary_set = BitSet::new(peers.primary.keys().clone());
-        for i in 0..primary_set.len() {
-            let primary = primary_set[i].clone();
-            let suite = peers.primary.get_value(&primary).unwrap().clone();
+        for (primary, suite) in peers.primary.iter_pairs() {
             let record = self.peers.entry(primary.clone()).or_insert_with(|| {
                 self.metrics.tracked.inc();
                 Record::unknown()
             });
-            record.register(index, suite);
+            record.register(index, suite.clone());
             if record.needs_teardown() {
-                kill_peers.push(primary);
+                kill_peers.push(primary.clone());
             }
             record.increment_primary();
-            assert!(
-                primary_set.update_at(i, !record.want(self.dial_fail_limit)),
-                "index in 0..primary_set.len() must map to a knowledge bit"
-            );
         }
 
         // Create and store new secondary peer set.
@@ -320,33 +324,74 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Named<C>> Direc
             }
             record.increment_secondary();
         }
+        let registered: Vec<C> = peers
+            .primary
+            .iter()
+            .chain(secondary_deduped.iter())
+            .cloned()
+            .collect();
         self.peer_sets.insert(
             index,
             PeerSetsAtIndex {
-                primary: primary_set,
+                primary: BitSet::new(peers.primary.keys().clone()),
                 secondary: secondary_deduped,
             },
         );
+        self.suites.insert(index, Arc::new(peers.primary));
 
         // Remove oldest tracked peer sets if necessary.
         while self.peer_sets.len() > self.max_sets.get() {
             let (index, sets) = self.peer_sets.pop_first().unwrap();
+            self.suites.remove(&index);
             debug!(index, "removed oldest tracked peer sets");
             sets.primary.into_iter().for_each(|primary| {
                 let record = self.peers.get_mut(primary).unwrap();
                 record.decrement_primary();
                 record.unregister(index);
+                self.update_knowledge(primary);
                 self.queue_if_ineligible(primary, &mut kill_peers);
             });
             sets.secondary.iter().for_each(|secondary| {
                 let record = self.peers.get_mut(secondary).unwrap();
                 record.decrement_secondary();
                 record.unregister(index);
+                self.update_knowledge(secondary);
                 self.queue_if_ineligible(secondary, &mut kill_peers);
             });
         }
 
+        // Set the knowledge bits of the peers the new set registers, in every tracked set.
+        for peer in &registered {
+            self.update_knowledge(peer);
+        }
+
         Some(OrderedSet::from_iter_dedup(kill_peers))
+    }
+
+    /// Sets the knowledge bit of `peer` in every tracked set that has it as a primary: whether
+    /// this node holds a record of the peer verified under the suite that set registers for it,
+    /// needs none ([Record::want]), or cannot read one under that suite.
+    ///
+    /// Called whenever an input of [Record::want] changes: a record is stored or dropped, the
+    /// connection or the count of failed dials changes, or a set is tracked or evicted.
+    fn update_knowledge(&mut self, peer: &C) {
+        let Some(record) = self.peers.get(peer) else {
+            return;
+        };
+        for (index, entry) in &mut self.peer_sets {
+            let Some(suite) = self.suites[index].get_value(peer) else {
+                continue;
+            };
+
+            // A record under a suite the handshake cannot read is of no use, so it is never asked
+            // for.
+            let known =
+                !self.myself.keys.supports(suite) || !record.want(suite, self.dial_fail_limit);
+            assert!(
+                entry.primary.update(peer, known),
+                "a primary peer of a set must have a knowledge bit"
+            );
+        }
     }
 
     /// Gets the peer set (primary and secondary) at the given index.
@@ -406,13 +451,15 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Named<C>> Direc
         self.reserve(Metadata::Listener(peer.clone()), suite)
     }
 
-    /// Returns a [types::BitVec] for a random peer set.
-    pub fn get_random_bit_vec(&mut self) -> Option<types::BitVec> {
+    /// Returns a [types::BitVec] for a random peer set, with the primary peers of that set and
+    /// the suite it registers for each.
+    pub fn get_random_bit_vec(&mut self) -> Option<(types::BitVec, Arc<Map<C, S>>)> {
         let (&index, entry) = self.peer_sets.iter().choose(&mut self.context)?;
-        Some(types::BitVec {
+        let bit_vec = types::BitVec {
             index,
             bits: entry.primary.knowledge(),
-        })
+        };
+        Some((bit_vec, self.suites[&index].clone()))
     }
 
     /// Returns `true` if the peer is actively blocked (entry exists and has not expired).
@@ -475,49 +522,75 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey, S: Named<C>> Direc
         )
     }
 
-    /// Returns the sharable information for a given peer.
-    pub fn info(&self, peer: &C) -> Option<Info<C>> {
-        self.peers.get(peer).and_then(|r| r.sharable())
+    /// Returns the local record signed for a connection under `suite`, the suite the connection
+    /// was authenticated under, or `None` if the handshake holds no key for it.
+    ///
+    /// The connection ran the configuration `suite` selects, so the peer verifies the record under
+    /// the key it registers for the local node with that configuration.
+    pub fn greeting(&self, suite: &S) -> Option<Info<C, G>> {
+        self.myself.sign(suite)
     }
 
     /// Returns all available peer information for a given bit vector.
     ///
-    /// Returns `None` if the bit vector is malformed.
-    pub fn infos(&self, bit_vec: &types::BitVec) -> Option<Vec<types::Info<C>>> {
-        let Some(entry) = self.peer_sets.get(&bit_vec.index) else {
+    /// Each record shared is one verified under the suite the bit vector's set registers for its
+    /// peer. Returns `None` if the bit vector is malformed.
+    pub fn infos(&mut self, bit_vec: &types::BitVec) -> Option<Vec<types::Info<C, G>>> {
+        let Some(suites) = self.suites.get(&bit_vec.index).cloned() else {
             // Don't consider unknown indices as errors, just ignore them.
             debug!(index = bit_vec.index, "requested peer set not found");
             return Some(vec![]);
         };
 
         // Ensure that the bit vector is the same size as the peer set
-        if bit_vec.bits.len() != entry.primary.len() as u64 {
+        if bit_vec.bits.len() != suites.len() as u64 {
             debug!(
                 index = bit_vec.index,
-                expected = entry.primary.len(),
+                expected = suites.len(),
                 actual = bit_vec.bits.len(),
                 "bit vector length mismatch"
             );
             return None;
         }
 
-        // Compile peers to send
-        let peers: Vec<_> = bit_vec
-            .bits
-            .iter()
-            .enumerate()
-            .filter_map(|(i, b)| {
-                let peer = (!b).then_some(&entry.primary[i])?; // Only consider peers that the requester wants
-                let info = self.peers.get(peer).and_then(|r| r.sharable());
-                // We may have information signed over a timestamp greater than the current time,
-                // but within our synchrony bound. Avoid sharing this information as it could get us
-                // blocked by other peers due to clock skew. Consider timestamps earlier than the
-                // current time to be safe enough to share.
-                info.filter(|i| i.timestamp <= self.context.current().epoch_millis())
-            })
-            .collect();
+        // Compile peers to send. The suites are ordered like the bits.
+        let now = self.context.current().epoch_millis();
+        let mut peers = Vec::new();
+        for ((peer, suite), known) in suites.iter_pairs().zip(bit_vec.bits.iter()) {
+            // Only consider peers that the requester wants
+            if known {
+                continue;
+            }
+            // Share only a record verified under the suite this set registers for the peer. Two
+            // different suites never share a record, even if they give the peer the same key.
+            let info = if *peer == self.myself.public_key {
+                self.attested(suite)
+            } else {
+                self.peers.get(peer).and_then(|r| r.sharable(suite))
+            };
+
+            // We may have information signed over a timestamp greater than the current time,
+            // but within our synchrony bound. Avoid sharing this information as it could get us
+            // blocked by other peers due to clock skew. Consider timestamps earlier than the
+            // current time to be safe enough to share.
+            peers.extend(info.filter(|i| i.timestamp <= now));
+        }
 
         Some(peers)
+    }
+
+    /// Returns the local record for `suite`, signed and checked under `suite` the first time it is
+    /// asked for, or `None` if the handshake gives no record that verifies under it.
+    fn attested(&mut self, suite: &S) -> Option<Info<C, G>> {
+        let myself = &self.myself;
+        let record = self.peers.get_mut(&myself.public_key)?;
+        record.attested(suite, || {
+            let info = myself.attest(suite);
+            if info.is_none() {
+                debug!(?suite, "no local record verifies under the local suite");
+            }
+            info
+        })
     }
 
     /// Returns true if the peer is eligible for connection.
@@ -683,7 +756,10 @@ mod tests {
     use super::*;
     use crate::authenticated::discovery::{actors::tracker::ingress, types};
     use commonware_actor::mailbox;
-    use commonware_cryptography::{Signer, secp256r1::standard::PrivateKey};
+    use commonware_cryptography::{
+        Signer, Verifier as _,
+        secp256r1::standard::{PrivateKey, PublicKey, Signature},
+    };
     use commonware_runtime::{Clock, Runner, Supervisor as _, deterministic};
     use commonware_utils::{
         NZUsize, SystemTimeExt, TryCollect,
@@ -731,7 +807,7 @@ mod tests {
     fn test_track_kills_connected_peer_removed_from_sets() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_info(&signer, test_socket(), 100);
+        let my_info = Myself::keyed(signer, NAMESPACE, test_socket(), 100);
         let config = Config {
             allow_private_ips: true,
             allow_dns: true,
@@ -746,7 +822,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, ()>::init(
+            let mut directory = Directory::<_, _, (), _>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -781,7 +857,7 @@ mod tests {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
         let my_pk = signer.public_key();
-        let my_info = create_info(&signer, test_socket(), 100);
+        let my_info = Myself::keyed(signer, NAMESPACE, test_socket(), 100);
         let block_duration = Duration::from_secs(100);
         let config = Config {
             allow_private_ips: false,
@@ -794,7 +870,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, ()>::init(
+            let mut directory = Directory::<_, _, (), _>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -826,7 +902,7 @@ mod tests {
     fn test_secondary_sets_remain_until_eviction() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_info(&signer, test_socket(), 100);
+        let my_info = Myself::keyed(signer, NAMESPACE, test_socket(), 100);
         let config = Config {
             allow_private_ips: false,
             allow_dns: true,
@@ -844,7 +920,7 @@ mod tests {
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
             let mut directory =
-                Directory::<_, _, ()>::init(context, vec![], my_info, config, releaser);
+                Directory::<_, _, (), _>::init(context, vec![], my_info, config, releaser);
 
             assert!(
                 directory
@@ -892,7 +968,7 @@ mod tests {
     fn test_track_primary_secondary_overlap_deduplicates() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_info(&signer, test_socket(), 100);
+        let my_info = Myself::keyed(signer, NAMESPACE, test_socket(), 100);
         let config = Config {
             allow_private_ips: false,
             allow_dns: true,
@@ -909,7 +985,7 @@ mod tests {
             // pk_b in both roles; pk_c secondary-only. pk_b is deduplicated as primary only.
             let releaser = new_releaser(context.child("releaser"));
             let mut directory =
-                Directory::<_, _, ()>::init(context, vec![], my_info, config, releaser);
+                Directory::<_, _, (), _>::init(context, vec![], my_info, config, releaser);
 
             assert!(
                 directory
@@ -947,7 +1023,7 @@ mod tests {
     fn test_demotion_from_primary_to_secondary() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_info(&signer, test_socket(), 100);
+        let my_info = Myself::keyed(signer, NAMESPACE, test_socket(), 100);
         let config = Config {
             allow_private_ips: false,
             allow_dns: true,
@@ -962,7 +1038,7 @@ mod tests {
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
             let mut directory =
-                Directory::<_, _, ()>::init(context, vec![], my_info, config, releaser);
+                Directory::<_, _, (), _>::init(context, vec![], my_info, config, releaser);
 
             // Index 0: X is primary, Y is secondary.
             assert!(
@@ -1041,7 +1117,7 @@ mod tests {
     fn test_all_cross_index_primary_wins_for_overlap_peer() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_info(&signer, test_socket(), 100);
+        let my_info = Myself::keyed(signer, NAMESPACE, test_socket(), 100);
         let config = Config {
             allow_private_ips: false,
             allow_dns: true,
@@ -1059,7 +1135,7 @@ mod tests {
             // pk_overlap is a primary member in set 0 and listed again as secondary in set 1.
             let releaser = new_releaser(context.child("releaser"));
             let mut directory =
-                Directory::<_, _, ()>::init(context, vec![], my_info, config, releaser);
+                Directory::<_, _, (), _>::init(context, vec![], my_info, config, releaser);
 
             assert!(
                 directory
@@ -1105,7 +1181,7 @@ mod tests {
     fn test_block_nonexistent_peer_then_add_to_set() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_info(&signer, test_socket(), 100);
+        let my_info = Myself::keyed(signer, NAMESPACE, test_socket(), 100);
         let unknown_pk = PrivateKey::from_seed(99).public_key();
         let block_duration = Duration::from_secs(100);
         let config = Config {
@@ -1119,7 +1195,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, ()>::init(
+            let mut directory = Directory::<_, _, (), _>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -1191,7 +1267,7 @@ mod tests {
     fn test_connected_metric_tracks_active_peers() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_info(&signer, test_socket(), 100);
+        let my_info = Myself::keyed(signer, NAMESPACE, test_socket(), 100);
         let config = Config {
             allow_private_ips: false,
             allow_dns: true,
@@ -1205,7 +1281,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, ()>::init(
+            let mut directory = Directory::<_, _, (), _>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -1243,7 +1319,7 @@ mod tests {
     fn test_block_peer_multiple_times() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_info(&signer, test_socket(), 100);
+        let my_info = Myself::keyed(signer, NAMESPACE, test_socket(), 100);
         let unknown_pk = PrivateKey::from_seed(99).public_key();
         let registered_pk = PrivateKey::from_seed(50).public_key();
         let block_duration = Duration::from_secs(100);
@@ -1258,7 +1334,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, ()>::init(
+            let mut directory = Directory::<_, _, (), _>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -1321,7 +1397,7 @@ mod tests {
     fn test_blocked_peer_remains_blocked_on_update() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_info(&signer, test_socket(), 100);
+        let my_info = Myself::keyed(signer, NAMESPACE, test_socket(), 100);
         let peer_signer = PrivateKey::from_seed(1);
         let peer_pk = peer_signer.public_key();
         let block_duration = Duration::from_secs(100);
@@ -1336,7 +1412,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, ()>::init(
+            let mut directory = Directory::<_, _, (), _>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -1359,7 +1435,7 @@ mod tests {
 
             // Update with peer info while blocked
             let peer_info = create_info(&peer_signer, test_socket(), 200);
-            directory.update_peers(vec![peer_info.clone()]);
+            directory.update_peers(vec![(peer_info.clone(), ())]);
 
             // Peer should still be blocked
             assert!(
@@ -1395,7 +1471,7 @@ mod tests {
     fn test_unblock_expired() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_info(&signer, test_socket(), 100);
+        let my_info = Myself::keyed(signer, NAMESPACE, test_socket(), 100);
         let peer_pk = PrivateKey::from_seed(1).public_key();
         let block_duration = Duration::from_secs(100);
         let config = Config {
@@ -1409,7 +1485,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, ()>::init(
+            let mut directory = Directory::<_, _, (), _>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -1476,7 +1552,7 @@ mod tests {
     fn test_unblock_expired_peer_removed_and_readded() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_info(&signer, test_socket(), 100);
+        let my_info = Myself::keyed(signer, NAMESPACE, test_socket(), 100);
         let pk_1 = PrivateKey::from_seed(1).public_key();
         let pk_2 = PrivateKey::from_seed(2).public_key();
         let block_duration = Duration::from_secs(100);
@@ -1491,7 +1567,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, ()>::init(
+            let mut directory = Directory::<_, _, (), _>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -1566,7 +1642,7 @@ mod tests {
     fn test_blocked_metric_multiple_peers() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_info(&signer, test_socket(), 100);
+        let my_info = Myself::keyed(signer, NAMESPACE, test_socket(), 100);
         let pk_1 = PrivateKey::from_seed(1).public_key();
         let pk_2 = PrivateKey::from_seed(2).public_key();
         let pk_3 = PrivateKey::from_seed(3).public_key();
@@ -1582,7 +1658,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, ()>::init(
+            let mut directory = Directory::<_, _, (), _>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -1627,7 +1703,7 @@ mod tests {
     fn test_blocked_peer_not_dialable() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_info(&signer, test_socket(), 100);
+        let my_info = Myself::keyed(signer, NAMESPACE, test_socket(), 100);
         let peer_signer = PrivateKey::from_seed(1);
         let peer_pk = peer_signer.public_key();
         let block_duration = Duration::from_secs(100);
@@ -1642,7 +1718,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, ()>::init(
+            let mut directory = Directory::<_, _, (), _>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -1658,7 +1734,7 @@ mod tests {
 
             // Update with peer info so it has a dialable address
             let peer_info = create_info(&peer_signer, test_socket(), 200);
-            directory.update_peers(vec![peer_info]);
+            directory.update_peers(vec![(peer_info, ())]);
 
             // Peer should be dialable before blocking
             assert!(
@@ -1691,7 +1767,7 @@ mod tests {
     fn test_blocked_peer_not_acceptable() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_info(&signer, test_socket(), 100);
+        let my_info = Myself::keyed(signer, NAMESPACE, test_socket(), 100);
         let peer_signer = PrivateKey::from_seed(1);
         let peer_pk = peer_signer.public_key();
         let block_duration = Duration::from_secs(100);
@@ -1706,7 +1782,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, ()>::init(
+            let mut directory = Directory::<_, _, (), _>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -1722,7 +1798,7 @@ mod tests {
 
             // Update with peer info
             let peer_info = create_info(&peer_signer, test_socket(), 200);
-            directory.update_peers(vec![peer_info]);
+            directory.update_peers(vec![(peer_info, ())]);
 
             // Peer should be acceptable before blocking
             assert!(
@@ -1755,7 +1831,7 @@ mod tests {
     fn test_blocked_peer_not_eligible() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_info(&signer, test_socket(), 100);
+        let my_info = Myself::keyed(signer, NAMESPACE, test_socket(), 100);
         let peer_pk = PrivateKey::from_seed(1).public_key();
         let block_duration = Duration::from_secs(100);
         let config = Config {
@@ -1769,7 +1845,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, ()>::init(
+            let mut directory = Directory::<_, _, (), _>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -1814,7 +1890,7 @@ mod tests {
     fn test_blocked_peer_info_not_sharable() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_info(&signer, test_socket(), 100);
+        let my_info = Myself::keyed(signer, NAMESPACE, test_socket(), 100);
         let peer_signer = PrivateKey::from_seed(1);
         let peer_pk = peer_signer.public_key();
         let block_duration = Duration::from_secs(100);
@@ -1829,7 +1905,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, ()>::init(
+            let mut directory = Directory::<_, _, (), _>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -1845,7 +1921,7 @@ mod tests {
 
             // Update with peer info
             let peer_info = create_info(&peer_signer, test_socket(), 200);
-            directory.update_peers(vec![peer_info]);
+            directory.update_peers(vec![(peer_info, ())]);
 
             // Reserve and connect to make peer Active (so info would be sharable)
             let reservation = directory.dial(&peer_pk);
@@ -1854,7 +1930,11 @@ mod tests {
 
             // Verify info is sharable when connected
             assert!(
-                directory.info(&peer_pk).is_some(),
+                directory
+                    .peers
+                    .get(&peer_pk)
+                    .and_then(|record| record.sharable(&()))
+                    .is_some(),
                 "Connected peer's info should be sharable"
             );
 
@@ -1869,7 +1949,11 @@ mod tests {
 
             // Now info should NOT be sharable (peer is Inert after block/disconnect)
             assert!(
-                directory.info(&peer_pk).is_none(),
+                directory
+                    .peers
+                    .get(&peer_pk)
+                    .and_then(|record| record.sharable(&()))
+                    .is_none(),
                 "Blocked peer's info should not be sharable after disconnect"
             );
 
@@ -1879,7 +1963,11 @@ mod tests {
 
             // Info still not sharable because peer is not connected
             assert!(
-                directory.info(&peer_pk).is_none(),
+                directory
+                    .peers
+                    .get(&peer_pk)
+                    .and_then(|record| record.sharable(&()))
+                    .is_none(),
                 "Unblocked but disconnected peer's info should not be sharable"
             );
         });
@@ -1889,7 +1977,7 @@ mod tests {
     fn test_bootstrapper_remains_persistent_after_blocking() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_info(&signer, test_socket(), 100);
+        let my_info = Myself::keyed(signer, NAMESPACE, test_socket(), 100);
         let bootstrapper_pk = PrivateKey::from_seed(1).public_key();
         let bootstrapper_ingress = Ingress::Socket(SocketAddr::from(([1, 2, 3, 4], 8080)));
         let block_duration = Duration::from_secs(100);
@@ -1905,7 +1993,7 @@ mod tests {
         runtime.start(|context| async move {
             // Initialize with a bootstrapper
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, ()>::init(
+            let mut directory = Directory::<_, _, (), _>::init(
                 context.child("directory"),
                 vec![(bootstrapper_pk.clone(), bootstrapper_ingress)],
                 my_info,
@@ -1952,7 +2040,7 @@ mod tests {
     fn test_infos_excludes_blocked_peers() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_info(&signer, test_socket(), 100);
+        let my_info = Myself::keyed(signer, NAMESPACE, test_socket(), 100);
         let peer_signer_1 = PrivateKey::from_seed(1);
         let peer_pk_1 = peer_signer_1.public_key();
         let peer_signer_2 = PrivateKey::from_seed(2);
@@ -1969,7 +2057,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, ()>::init(
+            let mut directory = Directory::<_, _, (), _>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -1990,7 +2078,7 @@ mod tests {
             let peer_info_1 = create_info(&peer_signer_1, test_socket(), 0);
             let peer_info_2 =
                 create_info(&peer_signer_2, SocketAddr::from(([9, 9, 9, 9], 9090)), 0);
-            directory.update_peers(vec![peer_info_1, peer_info_2]);
+            directory.update_peers(vec![(peer_info_1, ()), (peer_info_2, ())]);
 
             // Connect both peers to make them Active (sharable)
             let reservation_1 = directory.dial(&peer_pk_1);
@@ -2036,7 +2124,7 @@ mod tests {
     fn test_reservation_rate_limits_redial() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_info(&signer, test_socket(), 100);
+        let my_info = Myself::keyed(signer, NAMESPACE, test_socket(), 100);
         let peer_signer = PrivateKey::from_seed(1);
         let peer_pk = peer_signer.public_key();
         let cooldown = Duration::from_secs(1);
@@ -2051,7 +2139,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, ()>::init(
+            let mut directory = Directory::<_, _, (), _>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -2064,7 +2152,7 @@ mod tests {
                 .track(0, TrackedPeers::from(peer_set).into())
                 .unwrap();
             let peer_info = create_info(&peer_signer, test_socket(), 200);
-            directory.update_peers(vec![peer_info]);
+            directory.update_peers(vec![(peer_info, ())]);
 
             let reservation = directory.dial(&peer_pk).expect("first dial should succeed");
             let id = reservation.0.id();
@@ -2098,7 +2186,7 @@ mod tests {
     fn test_replaced_connection_is_not_a_dial_failure() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_info(&signer, test_socket(), 100);
+        let my_info = Myself::keyed(signer, NAMESPACE, test_socket(), 100);
         let peer_signer = PrivateKey::from_seed(1);
         let peer = peer_signer.public_key();
         let cooldown = Duration::from_millis(100);
@@ -2113,7 +2201,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, u8>::init(
+            let mut directory = Directory::<_, _, u8, _>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -2124,7 +2212,7 @@ mod tests {
 
             // Dial the peer under suite 1 and connect.
             directory.track(0, suited(1)).unwrap();
-            directory.update_peers(vec![create_info(&peer_signer, test_socket(), 200)]);
+            directory.update_peers(vec![(create_info(&peer_signer, test_socket(), 200), 1)]);
             let (old, _) = directory.dial(&peer).expect("peer must reserve");
             assert_eq!(directory.connect(&peer, true), ConnectResult::Session);
 
@@ -2140,8 +2228,8 @@ mod tests {
             // Losing the replacement is the peer's first failed dial.
             assert!(directory.release(new.metadata().clone(), new.id()));
             let record = directory.peers.get(&peer).unwrap();
-            assert!(record.want(1));
-            assert!(!record.want(2));
+            assert!(record.want(&1, 1));
+            assert!(!record.want(&1, 2));
         });
     }
 
@@ -2149,7 +2237,7 @@ mod tests {
     fn test_dialable_next_query_at_reflects_rate_limit() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_info(&signer, test_socket(), 100);
+        let my_info = Myself::keyed(signer, NAMESPACE, test_socket(), 100);
         let peer_signer = PrivateKey::from_seed(1);
         let peer_pk = peer_signer.public_key();
         let cooldown = Duration::from_secs(1);
@@ -2164,7 +2252,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, ()>::init(
+            let mut directory = Directory::<_, _, (), _>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -2177,7 +2265,7 @@ mod tests {
                 .track(0, TrackedPeers::from(peer_set).into())
                 .unwrap();
             let peer_info = create_info(&peer_signer, test_socket(), 200);
-            directory.update_peers(vec![peer_info]);
+            directory.update_peers(vec![(peer_info, ())]);
 
             let reservation = directory.dial(&peer_pk).expect("first dial should succeed");
             let reserved_at = context.current();
@@ -2201,7 +2289,7 @@ mod tests {
     fn test_dialable_empty() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_info(&signer, test_socket(), 100);
+        let my_info = Myself::keyed(signer, NAMESPACE, test_socket(), 100);
         let config = Config {
             allow_private_ips: true,
             allow_dns: true,
@@ -2213,7 +2301,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let directory = Directory::<_, _, ()>::init(
+            let directory = Directory::<_, _, (), _>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -2231,7 +2319,7 @@ mod tests {
     fn test_dialable_next_query_at_includes_blocked() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_info(&signer, test_socket(), 100);
+        let my_info = Myself::keyed(signer, NAMESPACE, test_socket(), 100);
         let peer_signer = PrivateKey::from_seed(1);
         let peer_pk = peer_signer.public_key();
         let block_duration = Duration::from_secs(3600);
@@ -2246,7 +2334,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, ()>::init(
+            let mut directory = Directory::<_, _, (), _>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -2259,7 +2347,7 @@ mod tests {
                 .track(0, TrackedPeers::from(peer_set).into())
                 .unwrap();
             let peer_info = create_info(&peer_signer, test_socket(), 200);
-            directory.update_peers(vec![peer_info]);
+            directory.update_peers(vec![(peer_info, ())]);
 
             directory.block(&peer_pk);
             let dialable = directory.dialable();
@@ -2275,7 +2363,7 @@ mod tests {
     fn test_dialable_expired_block_without_unblock() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_info(&signer, test_socket(), 100);
+        let my_info = Myself::keyed(signer, NAMESPACE, test_socket(), 100);
         let peer_signer = PrivateKey::from_seed(1);
         let peer_pk = peer_signer.public_key();
         let block_duration = Duration::from_secs(1);
@@ -2290,7 +2378,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, ()>::init(
+            let mut directory = Directory::<_, _, (), _>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -2303,7 +2391,7 @@ mod tests {
                 .track(0, TrackedPeers::from(peer_set).into())
                 .unwrap();
             let peer_info = create_info(&peer_signer, test_socket(), 200);
-            directory.update_peers(vec![peer_info]);
+            directory.update_peers(vec![(peer_info, ())]);
 
             directory.block(&peer_pk);
             assert!(directory.dialable().peers.is_empty());
@@ -2333,7 +2421,7 @@ mod tests {
     fn test_reblock_after_expired_block_without_unblock() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_info(&signer, test_socket(), 100);
+        let my_info = Myself::keyed(signer, NAMESPACE, test_socket(), 100);
         let peer_signer = PrivateKey::from_seed(1);
         let peer_pk = peer_signer.public_key();
         let block_duration = Duration::from_secs(1);
@@ -2348,7 +2436,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, ()>::init(
+            let mut directory = Directory::<_, _, (), _>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -2361,7 +2449,7 @@ mod tests {
                 .track(0, TrackedPeers::from(peer_set).into())
                 .unwrap();
             let peer_info = create_info(&peer_signer, test_socket(), 200);
-            directory.update_peers(vec![peer_info]);
+            directory.update_peers(vec![(peer_info, ())]);
 
             directory.block(&peer_pk);
             assert!(directory.dialable().peers.is_empty());
@@ -2386,7 +2474,7 @@ mod tests {
     fn test_dial_rejects_peer_demoted_to_secondary() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_info(&signer, test_socket(), 100);
+        let my_info = Myself::keyed(signer, NAMESPACE, test_socket(), 100);
         let peer_signer = PrivateKey::from_seed(1);
         let peer_pk = peer_signer.public_key();
         let other_pk = PrivateKey::from_seed(2).public_key();
@@ -2401,7 +2489,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, ()>::init(
+            let mut directory = Directory::<_, _, (), _>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -2414,7 +2502,7 @@ mod tests {
             directory
                 .track(0, TrackedPeers::from(primary).into())
                 .unwrap();
-            directory.update_peers(vec![create_info(&peer_signer, test_socket(), 0)]);
+            directory.update_peers(vec![(create_info(&peer_signer, test_socket(), 0), ())]);
             assert_eq!(directory.dialable().peers, vec![peer_pk.clone()]);
 
             // The next set keeps the peer only as secondary and evicts the old set.
@@ -2444,7 +2532,7 @@ mod tests {
     fn test_dial_rejects_ingress_disallowed_after_update() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_info(&signer, test_socket(), 100);
+        let my_info = Myself::keyed(signer, NAMESPACE, test_socket(), 100);
         let peer_signer = PrivateKey::from_seed(1);
         let peer_pk = peer_signer.public_key();
         let config = Config {
@@ -2458,7 +2546,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, ()>::init(
+            let mut directory = Directory::<_, _, (), _>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -2471,7 +2559,7 @@ mod tests {
             directory
                 .track(0, TrackedPeers::from(primary).into())
                 .unwrap();
-            directory.update_peers(vec![create_info(&peer_signer, test_socket(), 0)]);
+            directory.update_peers(vec![(create_info(&peer_signer, test_socket(), 0), ())]);
             assert_eq!(directory.dialable().peers, vec![peer_pk.clone()]);
 
             // The peer then advertises a DNS ingress, which this node does not allow.
@@ -2485,7 +2573,7 @@ mod tests {
                 1,
                 |namespace, message| peer_signer.sign(namespace, message),
             );
-            directory.update_peers(vec![dns]);
+            directory.update_peers(vec![(dns, ())]);
             assert!(directory.dialable().peers.is_empty());
 
             // A dial request from the stale snapshot must not hand out the disallowed ingress.
@@ -2497,7 +2585,7 @@ mod tests {
     fn test_block_with_unbounded_duration_does_not_panic() {
         let runtime = deterministic::Runner::default();
         let signer = PrivateKey::from_seed(0);
-        let my_info = create_info(&signer, test_socket(), 100);
+        let my_info = Myself::keyed(signer, NAMESPACE, test_socket(), 100);
         let peer_pk = PrivateKey::from_seed(1).public_key();
         let config = Config {
             allow_private_ips: true,
@@ -2510,7 +2598,7 @@ mod tests {
 
         runtime.start(|context| async move {
             let releaser = new_releaser(context.child("releaser"));
-            let mut directory = Directory::<_, _, ()>::init(
+            let mut directory = Directory::<_, _, (), _>::init(
                 context.child("directory"),
                 vec![],
                 my_info,
@@ -2525,6 +2613,344 @@ mod tests {
             // A block that never expires must not overflow the expiry computation.
             assert!(directory.block(&peer_pk));
             assert!(!directory.eligible(&peer_pk));
+        });
+    }
+
+    /// Returns a directory whose suites are `u8` values, tracking up to `max_sets` sets, for the
+    /// local node `myself`.
+    fn suited_directory(
+        context: deterministic::Context,
+        myself: Myself<PublicKey, u8, Signature>,
+        max_sets: usize,
+    ) -> Directory<deterministic::Context, PublicKey, u8, Signature> {
+        let config = Config {
+            allow_private_ips: true,
+            allow_dns: true,
+            max_sets: NonZeroUsize::new(max_sets).unwrap(),
+            dial_fail_limit: 1,
+            peer_connection_cooldown: Duration::from_millis(100),
+            block_duration: Duration::from_secs(100),
+        };
+        let releaser = new_releaser(context.child("releaser"));
+        Directory::init(context.child("directory"), vec![], myself, config, releaser)
+    }
+
+    /// Returns a peer set that registers each of `peers` under `suite`.
+    fn suited_set(peers: &[&PublicKey], suite: u8) -> AddressableTrackedPeers<PublicKey, u8> {
+        Map::from_iter_dedup(peers.iter().map(|peer| ((*peer).clone(), suite))).into()
+    }
+
+    /// Returns the bit vector for set `index` that knows every peer but `wanted`.
+    fn wanting(
+        directory: &Directory<deterministic::Context, PublicKey, u8, Signature>,
+        index: u64,
+        wanted: &PublicKey,
+    ) -> types::BitVec {
+        let mut bits = BitMap::zeroes(directory.suites[&index].len() as u64);
+        for (i, peer) in directory.suites[&index].iter().enumerate() {
+            bits.set(i as u64, peer != wanted);
+        }
+        types::BitVec { index, bits }
+    }
+
+    /// Returns the timestamps of the records `directory` shares for set `index` with a peer
+    /// that wants `wanted`.
+    fn shared(
+        directory: &mut Directory<deterministic::Context, PublicKey, u8, Signature>,
+        index: u64,
+        wanted: &PublicKey,
+    ) -> Vec<u64> {
+        let bit_vec = wanting(directory, index, wanted);
+        let infos = directory.infos(&bit_vec).unwrap();
+        infos.iter().map(|info| info.timestamp).collect()
+    }
+
+    /// Checks that records are held per suite and shared for a set only under the suite that set
+    /// registers for the peer, and that evicting the last set that registers a suite drops the
+    /// record held under it.
+    #[test]
+    fn test_records_are_held_and_shared_per_suite() {
+        deterministic::Runner::default().start(|context| async move {
+            let signer = PrivateKey::from_seed(0);
+            let local = signer.public_key();
+            let peer_signer = PrivateKey::from_seed(1);
+            let peer = peer_signer.public_key();
+            let myself = Myself::keyed(signer, NAMESPACE, test_socket(), 0);
+            let mut directory = suited_directory(context.child("suited"), myself, 2);
+            directory.track(0, suited_set(&[&local, &peer], 1)).unwrap();
+            directory.track(1, suited_set(&[&local, &peer], 2)).unwrap();
+
+            // Records are shared only once their timestamp has passed.
+            context.sleep(Duration::from_secs(1)).await;
+
+            // A record verified under suite 1 is held and, once connected, shared for set 0 alone.
+            directory.update_peers(vec![(create_info(&peer_signer, test_socket(), 10), 1)]);
+            let _reservation = directory.listen(&peer, 2).expect("peer must reserve");
+            assert_eq!(directory.connect(&peer, false), ConnectResult::Session);
+            assert_eq!(shared(&mut directory, 0, &peer), [10]);
+            assert!(shared(&mut directory, 1, &peer).is_empty());
+
+            // A newer record under suite 2 is shared for set 1, and set 0 keeps its own.
+            directory.update_peers(vec![(create_info(&peer_signer, test_socket(), 20), 2)]);
+            assert_eq!(shared(&mut directory, 0, &peer), [10]);
+            assert_eq!(shared(&mut directory, 1, &peer), [20]);
+
+            // Evicting set 0 drops the record held under suite 1 and refuses new ones under it.
+            directory.track(2, suited_set(&[&local, &peer], 2)).unwrap();
+            let record = directory.peers.get(&peer).unwrap();
+            assert!(record.sharable(&1).is_none());
+            assert_eq!(record.sharable(&2).unwrap().timestamp, 20);
+            directory.update_peers(vec![(create_info(&peer_signer, test_socket(), 30), 1)]);
+            let record = directory.peers.get(&peer).unwrap();
+            assert!(record.sharable(&1).is_none());
+            assert_eq!(record.discovered().unwrap().timestamp, 20);
+        });
+    }
+
+    /// Returns whether `directory` knows `peer` in the bit vector of set `index`.
+    fn knows(
+        directory: &Directory<deterministic::Context, PublicKey, u8, Signature>,
+        index: u64,
+        peer: &PublicKey,
+    ) -> bool {
+        let position = directory.suites[&index].position(peer).unwrap();
+        directory.peer_sets[&index]
+            .primary
+            .knowledge()
+            .get(position as u64)
+    }
+
+    /// Checks that each set knows a peer only through a record verified under the suite it
+    /// registers for it. A record under an older suite does not stop a later set from asking for
+    /// the peer, before or after the older suite is evicted, and a record under the later suite
+    /// makes the peer known and dialable.
+    #[test]
+    fn test_knowledge_follows_the_suite_of_each_set() {
+        deterministic::Runner::default().start(|context| async move {
+            let signer = PrivateKey::from_seed(0);
+            let local = signer.public_key();
+            let peer_signer = PrivateKey::from_seed(1);
+            let peer = peer_signer.public_key();
+            let myself = Myself::keyed(signer, NAMESPACE, test_socket(), 0);
+            let mut directory = suited_directory(context.child("suited"), myself, 2);
+
+            // A record under suite 1 makes the peer known to the set that registers suite 1.
+            directory.track(0, suited_set(&[&local, &peer], 1)).unwrap();
+            directory.update_peers(vec![(create_info(&peer_signer, test_socket(), 10), 1)]);
+            assert!(knows(&directory, 0, &peer));
+            assert!(knows(&directory, 0, &local));
+
+            // A set that registers suite 2 asks for the peer, and still does once suite 1 is
+            // evicted.
+            directory.track(1, suited_set(&[&local, &peer], 2)).unwrap();
+            assert!(knows(&directory, 0, &peer));
+            assert!(!knows(&directory, 1, &peer));
+            directory.track(2, suited_set(&[&local, &peer], 2)).unwrap();
+            assert!(!knows(&directory, 1, &peer));
+            assert!(!knows(&directory, 2, &peer));
+            assert!(directory.dialable().peers.is_empty());
+
+            // A record under suite 2 answers both sets and makes the peer dialable.
+            directory.update_peers(vec![(create_info(&peer_signer, test_socket(), 20), 2)]);
+            assert!(knows(&directory, 1, &peer));
+            assert!(knows(&directory, 2, &peer));
+            assert_eq!(directory.dialable().peers, vec![peer]);
+        });
+    }
+
+    /// Checks that a peer that attested again is asked for under every suite it is held under.
+    /// Records of a peer are held under two suites at its old address. A newer record under one
+    /// suite, at a new address, makes the set of the other suite ask for the peer. Once a newer
+    /// record under that suite arrives and the first suite is evicted, the peer is dialed at the
+    /// new address.
+    #[test]
+    fn test_newer_record_asks_under_the_other_suites() {
+        deterministic::Runner::default().start(|context| async move {
+            let signer = PrivateKey::from_seed(0);
+            let local = signer.public_key();
+            let peer_signer = PrivateKey::from_seed(1);
+            let peer = peer_signer.public_key();
+            let myself = Myself::keyed(signer, NAMESPACE, test_socket(), 0);
+            let mut directory = suited_directory(context.child("suited"), myself, 2);
+            directory.track(1, suited_set(&[&local, &peer], 1)).unwrap();
+            directory.track(2, suited_set(&[&local, &peer], 2)).unwrap();
+
+            // Both suites hold a record at the old address.
+            let old = SocketAddr::from(([8, 8, 8, 8], 1000));
+            let new = SocketAddr::from(([8, 8, 4, 4], 2000));
+            let record = create_info(&peer_signer, old, 10);
+            directory.update_peers(vec![(record.clone(), 1), (record, 2)]);
+            assert!(knows(&directory, 1, &peer));
+            assert!(knows(&directory, 2, &peer));
+
+            // The peer restarts at a new address and greets under suite 2. The set of suite 1
+            // now asks for it.
+            directory.update_peers(vec![(create_info(&peer_signer, new, 20), 2)]);
+            assert!(knows(&directory, 2, &peer));
+            assert!(!knows(&directory, 1, &peer));
+
+            // A newer record under suite 1 answers it.
+            directory.update_peers(vec![(create_info(&peer_signer, new, 20), 1)]);
+            assert!(knows(&directory, 1, &peer));
+
+            // Once suite 2 is evicted, the peer is dialed at the new address.
+            directory.track(3, suited_set(&[&local, &peer], 1)).unwrap();
+            directory.track(4, suited_set(&[&local, &peer], 1)).unwrap();
+            let ingress = directory.peers.get(&peer).unwrap().ingress().cloned();
+            assert_eq!(ingress, Some(Ingress::Socket(new)));
+        });
+    }
+
+    /// Checks that a peer is dialed at the record held under the suite of its latest set, even if
+    /// a record under an older suite is newer, and at the newest record otherwise.
+    #[test]
+    fn test_dial_address_prefers_the_latest_suite() {
+        deterministic::Runner::default().start(|context| async move {
+            let signer = PrivateKey::from_seed(0);
+            let peer_signer = PrivateKey::from_seed(1);
+            let peer = peer_signer.public_key();
+            let myself = Myself::keyed(signer, NAMESPACE, test_socket(), 0);
+            let mut directory = suited_directory(context.child("suited"), myself, 2);
+            directory.track(0, suited_set(&[&peer], 1)).unwrap();
+            directory.track(1, suited_set(&[&peer], 2)).unwrap();
+
+            // Only an older suite holds a record.
+            let old = SocketAddr::from(([8, 8, 8, 8], 1000));
+            let latest = SocketAddr::from(([8, 8, 4, 4], 2000));
+            directory.update_peers(vec![(create_info(&peer_signer, old, 30), 1)]);
+            let ingress = |directory: &Directory<_, _, u8, _>| {
+                directory.peers.get(&peer).unwrap().ingress().cloned()
+            };
+            assert_eq!(ingress(&directory), Some(Ingress::Socket(old)));
+
+            // An older record under the latest suite takes over.
+            directory.update_peers(vec![(create_info(&peer_signer, latest, 20), 2)]);
+            assert_eq!(ingress(&directory), Some(Ingress::Socket(latest)));
+            let (reservation, suite) = directory.dial(&peer).expect("peer must reserve");
+            assert_eq!(suite, 2);
+            let Metadata::Dialer(_, ingress) = reservation.metadata() else {
+                panic!("dial must reserve as the dialer");
+            };
+            assert_eq!(ingress, &Ingress::Socket(latest));
+        });
+    }
+
+    /// Keys of a node whose suite `s` gives every peer the key of seed `s`. The node holds the
+    /// keys of seeds 1 and 2, signs for suite 4 with the key of seed 1, and has no configuration
+    /// for suite 3, so it can neither sign nor read under it. Counts the signatures it makes.
+    struct Seeded(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl types::Keys<PublicKey, u8, Signature> for Seeded {
+        fn sign(&self, suite: &u8, namespace: &[u8], message: &[u8]) -> Option<Signature> {
+            let seed = match suite {
+                1 | 2 => u64::from(*suite),
+                4 => 1,
+                _ => return None,
+            };
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(PrivateKey::from_seed(seed).sign(namespace, message))
+        }
+
+        fn verify(
+            &self,
+            _: &PublicKey,
+            suite: &u8,
+            namespace: &[u8],
+            message: &[u8],
+            signature: &Signature,
+        ) -> bool {
+            let key = PrivateKey::from_seed(u64::from(*suite)).public_key();
+            key.verify(namespace, message, signature)
+        }
+
+        fn supports(&self, suite: &u8) -> bool {
+            *suite != 3
+        }
+    }
+
+    /// Checks that a set asks for a peer whose suite the handshake can read and holds no record
+    /// under, and never for a peer whose suite it cannot read.
+    #[test]
+    fn test_unreadable_suite_is_never_asked_for() {
+        deterministic::Runner::default().start(|context| async move {
+            let local = PrivateKey::from_seed(0).public_key();
+            let readable = PrivateKey::from_seed(1).public_key();
+            let unreadable = PrivateKey::from_seed(2).public_key();
+            let myself = Myself {
+                public_key: local.clone(),
+                ingress: test_socket().into(),
+                timestamp: 0,
+                namespace: NAMESPACE.to_vec(),
+                keys: Arc::new(Seeded(Arc::default())),
+            };
+            let mut directory = suited_directory(context.child("suited"), myself, 1);
+            let set = Map::try_from([(local, 1), (readable.clone(), 1), (unreadable.clone(), 3)])
+                .unwrap();
+            directory.track(0, set.into()).unwrap();
+            assert!(!knows(&directory, 0, &readable));
+            assert!(knows(&directory, 0, &unreadable));
+        });
+    }
+
+    /// Checks that the local record is signed for each suite a set registers for the local node,
+    /// once, and shared only where it verifies under that suite, and that a greeting is signed
+    /// for the suite of its connection.
+    #[test]
+    fn test_local_record_is_signed_per_suite() {
+        deterministic::Runner::default().start(|context| async move {
+            let local = PrivateKey::from_seed(0).public_key();
+            let peer = PrivateKey::from_seed(9).public_key();
+            let signs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let keys = Arc::new(Seeded(signs.clone()));
+            let myself = Myself {
+                public_key: local.clone(),
+                ingress: test_socket().into(),
+                timestamp: 0,
+                namespace: NAMESPACE.to_vec(),
+                keys: keys.clone(),
+            };
+            let mut directory = suited_directory(context.child("suited"), myself, 4);
+            for suite in 1..=4 {
+                let index = u64::from(suite);
+                directory
+                    .track(index, suited_set(&[&local, &peer], suite))
+                    .unwrap();
+            }
+
+            // Each set shares the local record signed for its own suite.
+            let record = |directory: &mut Directory<_, _, u8, _>, index| {
+                let bit_vec = wanting(directory, index, &local);
+                let mut infos = directory.infos(&bit_vec).unwrap();
+                assert!(infos.len() <= 1);
+                infos.pop()
+            };
+            let first = record(&mut directory, 1).unwrap();
+            assert!(first.verify(keys.as_ref(), &1, NAMESPACE));
+            assert!(!first.verify(keys.as_ref(), &2, NAMESPACE));
+            let second = record(&mut directory, 2).unwrap();
+            assert!(second.verify(keys.as_ref(), &2, NAMESPACE));
+
+            // Nothing is shared for a suite without a key or whose record does not verify.
+            assert!(record(&mut directory, 3).is_none());
+            assert!(record(&mut directory, 4).is_none());
+
+            // Each suite was signed for once.
+            let signed = signs.load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(signed, 3);
+            assert!(record(&mut directory, 1).is_some());
+            assert!(record(&mut directory, 4).is_none());
+            assert_eq!(signs.load(std::sync::atomic::Ordering::Relaxed), signed);
+
+            // A greeting is signed for the suite of its connection.
+            let greeting = directory.greeting(&2).unwrap();
+            assert!(greeting.verify(keys.as_ref(), &2, NAMESPACE));
+            assert!(directory.greeting(&3).is_none());
+
+            // Evicting the set of a suite drops the record held for it.
+            directory.track(5, suited_set(&[&local, &peer], 2)).unwrap();
+            let record = directory.peers.get(&local).unwrap();
+            assert!(record.sharable(&1).is_none());
+            assert!(record.sharable(&2).is_some());
         });
     }
 }

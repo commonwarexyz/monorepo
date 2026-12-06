@@ -5,6 +5,7 @@ use crate::authenticated::{
     connection::{self, Inbox, Outbox},
     data::EncodedData,
     discovery::{
+        Upgrader,
         actors::tracker,
         metrics,
         types::{self, InfoVerifier},
@@ -13,7 +14,7 @@ use crate::authenticated::{
     throttle::Throttle,
 };
 use commonware_actor::mailbox;
-use commonware_codec::Decode;
+use commonware_codec::{Decode, EncodeSize, Write};
 use commonware_cryptography::PublicKey;
 use commonware_macros::select_loop;
 use commonware_runtime::{
@@ -22,32 +23,55 @@ use commonware_runtime::{
     telemetry::metrics::{CounterFamily, raw::Counter},
 };
 use commonware_stream::{Receiver, Sender};
-use commonware_utils::{Widen, time::SYSTEM_TIME_PRECISION};
+use commonware_utils::{Widen, ordered::Map, sync::Mutex, time::SYSTEM_TIME_PRECISION};
 use rand_core::CryptoRng;
-use std::{future::Future, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 use tracing::debug;
 
+/// Primary peers of the set of the last bit vector encoded for sending on a connection, with the
+/// suite that set registers for each, or `None` before the first.
+///
+/// The sender sets it as it encodes a bit vector, before the bytes leave. The receiver reads it
+/// when a `Peers` message arrives and reads and checks the message against that set:
+///
+/// ```text
+///   sender task                          peer                 receiver task
+///     encode BitVec(i): asked = set i
+///     send ---------------------------->  reply Peers ------>  read asked, check against it
+/// ```
+///
+/// A reply is checked against a later set than the one it answers if the next bit vector is
+/// encoded before it arrives: when the reply is delayed by about one gossip period, or when this
+/// end encodes two bit vectors close together because its sends or its tracker were held up.
+type Asked<C, S> = Arc<Mutex<Option<Arc<Map<C, S>>>>>;
+
 /// Gossip channel and its send counters for one connection.
-struct Gossip<C: PublicKey> {
-    receiver: mailbox::UnreliableReceiver<Message<C>>,
+struct Gossip<C: PublicKey, S, G> {
+    receiver: mailbox::UnreliableReceiver<Message<C, S, G>>,
     bit_vec: Counter,
     peers: Counter,
+    asked: Asked<C, S>,
 }
 
-impl<C: PublicKey> connection::Control for Gossip<C> {
-    type Message = Message<C>;
+impl<C: PublicKey, S: Send + Sync + 'static, G: Write + EncodeSize + Send + 'static>
+    connection::Control for Gossip<C, S, G>
+{
+    type Message = Message<C, S, G>;
 
-    fn recv(&mut self) -> impl Future<Output = Option<Message<C>>> + Send {
+    fn recv(&mut self) -> impl Future<Output = Option<Message<C, S, G>>> + Send {
         self.receiver.recv()
     }
 
-    fn try_recv(&mut self) -> Option<Message<C>> {
+    fn try_recv(&mut self) -> Option<Message<C, S, G>> {
         self.receiver.try_recv().ok()
     }
 
-    fn encode(&self, msg: Message<C>) -> Option<IoBufs> {
+    fn encode(&self, msg: Message<C, S, G>) -> Option<IoBufs> {
         let (counter, payload) = match msg {
-            Message::BitVec(bit_vec) => (&self.bit_vec, types::Payload::BitVec(bit_vec)),
+            Message::BitVec(bit_vec, suites) => {
+                *self.asked.lock() = Some(suites);
+                (&self.bit_vec, types::Payload::BitVec(bit_vec))
+            }
             Message::Peers(peers) => (&self.peers, types::Payload::Peers(peers)),
             Message::Kill => return None,
         };
@@ -56,27 +80,38 @@ impl<C: PublicKey> connection::Control for Gossip<C> {
     }
 }
 
-pub struct Actor<E: Spawner + Clock + Metrics, C: PublicKey> {
+pub struct Actor<E: Spawner + Clock + Metrics, U: Upgrader> {
     context: E,
 
     gossip_bit_vec_frequency: Duration,
     send_batch_size: usize,
-    info_verifier: InfoVerifier<C>,
+    info_verifier: InfoVerifier<U>,
 
     max_message_size: usize,
     max_bit_vec: u64,
     max_peers: usize,
 
-    control: mailbox::UnreliableReceiver<Message<C>>,
+    control: mailbox::UnreliableReceiver<Message<U::Name, U::Suite, U::Signature>>,
     receivers: Receivers<EncodedData>,
 
-    sent_messages: CounterFamily<metrics::Message<C>>,
-    received_messages: CounterFamily<metrics::Message<C>>,
-    rate_limited: CounterFamily<metrics::Message<C>>,
+    sent_messages: CounterFamily<metrics::Message<U::Name>>,
+    received_messages: CounterFamily<metrics::Message<U::Name>>,
+    rate_limited: CounterFamily<metrics::Message<U::Name>>,
 }
 
-impl<E: Spawner + Clock + CryptoRng + Metrics, C: PublicKey> Actor<E, C> {
-    pub fn new(context: E, cfg: Config<C>) -> (Self, Mailbox<C>, Relay<EncodedData>) {
+impl<E: Spawner + Clock + CryptoRng + Metrics, U: Upgrader> Actor<E, U>
+where
+    U::Suite: Suite,
+{
+    #[allow(clippy::type_complexity)]
+    pub fn new(
+        context: E,
+        cfg: Config<U>,
+    ) -> (
+        Self,
+        Mailbox<U::Name, U::Suite, U::Signature>,
+        Relay<EncodedData>,
+    ) {
         let (control_sender, control_receiver) =
             Mailbox::new(context.child("mailbox"), cfg.mailbox_size);
         let (relay, receivers) = Relay::new(context.child("relay"), cfg.mailbox_size);
@@ -100,26 +135,30 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, C: PublicKey> Actor<E, C> {
         )
     }
 
-    /// Runs the connection with `peer` that reservation `id` holds. Gossip requests carry `id`
-    /// so the tracker answers on this connection.
-    pub async fn run<S: Sender, R: Receiver, T: Suite>(
+    /// Runs the connection with `peer` that reservation `id` holds, authenticated under `suite`.
+    /// Gossip requests carry `id` so the tracker answers on this connection.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run<S: Sender, R: Receiver>(
         self,
-        peer: C,
+        peer: U::Name,
+        suite: U::Suite,
         id: u64,
-        greeting: types::Info<C>,
+        greeting: types::Info<U::Name, U::Signature>,
         (mut conn_sender, mut conn_receiver): (S, R),
-        tracker: tracker::Mailbox<C, T>,
-        channels: Channels<C>,
+        tracker: tracker::Mailbox<U::Name, U::Suite, U::Signature>,
+        channels: Channels<U::Name>,
     ) -> Result<(), Error<S::Error, R::Error>> {
         // Create per-connection counters and rate limiters
         let sent_messages = &self.sent_messages;
         let (received, rate_limited) = (&self.received_messages, &self.rate_limited);
         let sent_greeting =
             sent_messages.get_or_create_owned(&metrics::Message::new_greeting(&peer));
+        let asked = Asked::default();
         let gossip = Gossip {
             receiver: self.control,
             bit_vec: sent_messages.get_or_create_owned(&metrics::Message::new_bit_vec(&peer)),
             peers: sent_messages.get_or_create_owned(&metrics::Message::new_peers(&peer)),
+            asked: asked.clone(),
         };
         let inbox = Inbox::new(
             &self.context,
@@ -151,6 +190,10 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, C: PublicKey> Actor<E, C> {
             RateLimiter::direct_with_clock(rate, self.context.child("peers_rate_limiter"));
         let label = metrics::Message::new_peers(&peer);
         let peers_throttle = Throttle::new(limiter, received, rate_limited, &label);
+
+        // A greeting is read at the signature configuration of the suite the connection was
+        // authenticated under.
+        let greeting_cfg = self.info_verifier.signature_cfg(&suite);
 
         // Send/Receive messages from the peer
         let send_handler = self.context.child("sender").spawn({
@@ -205,11 +248,24 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, C: PublicKey> Actor<E, C> {
                     // Receive a message from the peer
                     let msg = conn_receiver.recv().await.map_err(Error::ReceiveFailed)?;
 
+                    // A Peers message is read and checked against the set of the last bit vector
+                    // encoded when it arrives, even if another is encoded while the message waits
+                    // for the rate limiter.
+                    let requested = if types::is_peers(&msg) {
+                        asked.lock().clone()
+                    } else {
+                        None
+                    };
+
                     // Parse the message, holding application data to the configured payload limit.
                     let cfg = types::PayloadConfig {
                         max_bit_vec: self.max_bit_vec,
                         max_peers: self.max_peers,
                         max_data_length: self.max_message_size,
+                        greeting: greeting_cfg.clone(),
+                        peers: requested
+                            .clone()
+                            .map(|requested| self.info_verifier.signatures(requested)),
                     };
                     let msg = match types::Payload::decode_cfg(msg, &cfg) {
                         Ok(msg) => msg,
@@ -235,11 +291,14 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, C: PublicKey> Actor<E, C> {
                             return Err(Error::GreetingMismatch);
                         }
 
-                        // Verify the greeting info is valid
-                        self.info_verifier.validate_info(&context, &info).map_err(Error::Types)?;
+                        // Verify the greeting info is valid under the suite the connection was
+                        // authenticated under
+                        self.info_verifier
+                            .validate_info(&context, &info, &suite)
+                            .map_err(Error::Types)?;
 
                         // Send greeting info to tracker
-                        tracker.peers(vec![info]);
+                        tracker.peers(vec![(info, suite.clone())]);
                         continue;
                     } else if !greeting_received {
                         debug!(?peer, "expected greeting as first message");
@@ -265,8 +324,13 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, C: PublicKey> Actor<E, C> {
                             peers_throttle.receive(first_peers_received).await;
                             first_peers_received = true;
 
-                            // Verify all info is valid
-                            self.info_verifier.validate(&context, &peers).map_err(Error::Types)?;
+                            // Verify all info is valid for the set the message was read against
+                            let requested =
+                                requested.expect("peers are only read against a requested set");
+                            let peers = self
+                                .info_verifier
+                                .validate(&context, peers, &requested)
+                                .map_err(Error::Types)?;
 
                             // Send peers to tracker
                             tracker.peers(peers);
@@ -289,13 +353,13 @@ mod tests {
         Receiver as _,
         authenticated::{data::Data, discovery::actors::tracker, router},
     };
-    use commonware_codec::Encode;
+    use commonware_codec::{Encode, Error as CodecError};
     use commonware_cryptography::{
         ChaCha20Poly1305, Signer,
         ed25519::{PrivateKey, PublicKey},
     };
     use commonware_runtime::{
-        IoBuf, Runner, Spawner, Supervisor as _, deterministic, mocks,
+        Handle, IoBuf, Runner, Spawner, Supervisor as _, deterministic, mocks,
         telemetry::metrics::MetricsExt as _,
     };
     use commonware_stream::{
@@ -315,11 +379,17 @@ mod tests {
     const IP_NAMESPACE: &[u8] = b"test_peer_actor_IP";
     const MAX_MESSAGE_SIZE: u32 = 64 * 1024;
 
+    /// Handshake of a peer named by its key.
+    type TestUpgrader = SakeCups<PrivateKey, ChaCha20Poly1305>;
+
+    /// Suite of [TestUpgrader].
+    type Suite = SakeCupsSuite<PublicKey>;
+
     fn default_peer_config(
         context: impl Metrics,
-        me: PublicKey,
+        me: PrivateKey,
         peer_gossip_max_count: usize,
-    ) -> Config<PublicKey> {
+    ) -> Config<TestUpgrader> {
         Config {
             mailbox_size: NZUsize!(10),
             send_batch_size: NZUsize!(8),
@@ -327,8 +397,8 @@ mod tests {
             max_message_size: MAX_MESSAGE_SIZE,
             max_peer_set_size: 128,
             peer_gossip_max_count,
-            info_verifier: types::Info::verifier(
-                me,
+            info_verifier: InfoVerifier::new(
+                upgrader(me),
                 peer_gossip_max_count,
                 Duration::from_secs(60),
                 IP_NAMESPACE.to_vec(),
@@ -339,8 +409,8 @@ mod tests {
         }
     }
 
-    fn handshake<S: Signer>(signer: S) -> Timeout<SakeCups<S, ChaCha20Poly1305>> {
-        let handshake = Cups::<_, ChaCha20Poly1305>::new(
+    fn upgrader<S: Signer>(signer: S) -> SakeCups<S, ChaCha20Poly1305> {
+        Cups::<_, ChaCha20Poly1305>::new(
             Sake {
                 name: signer.public_key(),
                 signer,
@@ -350,8 +420,11 @@ mod tests {
                 version: sake::Version::V1,
             },
             cups::Version::V1,
-        );
-        Timeout::new(handshake, Duration::from_secs(10))
+        )
+    }
+
+    fn handshake<S: Signer>(signer: S) -> Timeout<SakeCups<S, ChaCha20Poly1305>> {
+        Timeout::new(upgrader(signer), Duration::from_secs(10))
     }
 
     fn create_channels(context: impl Metrics) -> Channels<PublicKey> {
@@ -405,7 +478,7 @@ mod tests {
             // Queue application data before startup so greeting ordering is exercised too.
             let messages: [&[u8]; 2] = [b"from dialer", b"from listener"];
             let (tracker_mailbox, _tracker_receiver) =
-                mailbox::new::<tracker::Message<PublicKey, ()>>(
+                mailbox::new::<tracker::Message<PublicKey, Suite>>(
                     context.child("tracker_mailbox"),
                     NZUsize!(10),
                 );
@@ -420,17 +493,20 @@ mod tests {
                 .enumerate()
             {
                 let context = context.child(["dial_peer", "listen_peer"][index]);
-                let cfg = default_peer_config(context.child("config"), signer.public_key(), 10);
+                let cfg = default_peer_config(context.child("config"), signer.clone(), 10);
                 families.push((cfg.sent_messages.clone(), cfg.received_messages.clone()));
                 let (actor, mailbox, relay) = Actor::new(context.child("actor"), cfg);
 
                 // Queue gossip ahead of the data so every message type crosses the
                 // connection. BitVec is sent twice so its count differs from Peers.
                 for _ in 0..2 {
-                    mailbox.bit_vec(types::BitVec {
-                        index: 0,
-                        bits: BitMap::ones(10),
-                    });
+                    mailbox.bit_vec(
+                        types::BitVec {
+                            index: 0,
+                            bits: BitMap::ones(10),
+                        },
+                        Arc::default(),
+                    );
                 }
                 mailbox.peers(Vec::new());
                 let greeting = types::Info::sign(
@@ -449,11 +525,17 @@ mod tests {
                 receivers.push(receiver);
                 let peer = public_keys[1 - index].clone();
                 let tracker = tracker.clone();
-                tasks.push(
-                    context.spawn(move |_| {
-                        actor.run(peer, 0, greeting, connection, tracker, channels)
-                    }),
-                );
+                tasks.push(context.spawn(move |_| {
+                    actor.run(
+                        peer,
+                        SakeCupsSuite::keyed(),
+                        0,
+                        greeting,
+                        connection,
+                        tracker,
+                        channels,
+                    )
+                }));
             }
 
             // Each receiver accepts data only after validating its peer's greeting.
@@ -546,9 +628,9 @@ mod tests {
 
             // Create peer actor (from remote's perspective, local is the peer)
             let (peer_actor, _mailbox, _messenger) =
-                Actor::<deterministic::Context, PublicKey>::new(
+                Actor::<deterministic::Context, TestUpgrader>::new(
                     context.child("peer"),
-                    default_peer_config(context.child("config"), remote_pk, 10),
+                    default_peer_config(context.child("config"), remote_signer.clone(), 10),
                 );
 
             // Create greeting info for the peer actor to send
@@ -562,7 +644,7 @@ mod tests {
 
             // Create tracker mailbox
             let (tracker_mailbox, _tracker_receiver) =
-                mailbox::new::<tracker::Message<PublicKey, ()>>(
+                mailbox::new::<tracker::Message<PublicKey, Suite>>(
                     context.child("tracker_mailbox"),
                     NZUsize!(1024),
                 );
@@ -584,6 +666,7 @@ mod tests {
             let result = peer_actor
                 .run(
                     local_pk,
+                    SakeCupsSuite::keyed(),
                     0,
                     greeting,
                     (remote_sender, remote_receiver),
@@ -657,9 +740,9 @@ mod tests {
             // Create peer actor (from remote's perspective, local is the peer). A gossip limit
             // of zero must still admit the greeting, so only the second one is rejected.
             let (peer_actor, _mailbox, _messenger) =
-                Actor::<deterministic::Context, PublicKey>::new(
+                Actor::<deterministic::Context, TestUpgrader>::new(
                     context.child("peer"),
-                    default_peer_config(context.child("config"), remote_pk, 0),
+                    default_peer_config(context.child("config"), remote_signer.clone(), 0),
                 );
 
             // Create greeting info for the peer actor to send
@@ -673,7 +756,7 @@ mod tests {
 
             // Create tracker mailbox
             let (tracker_mailbox, _tracker_receiver) =
-                mailbox::new::<tracker::Message<PublicKey, ()>>(
+                mailbox::new::<tracker::Message<PublicKey, Suite>>(
                     context.child("tracker_mailbox"),
                     NZUsize!(1024),
                 );
@@ -699,6 +782,7 @@ mod tests {
             let result = peer_actor
                 .run(
                     local_pk,
+                    SakeCupsSuite::keyed(),
                     0,
                     greeting,
                     (remote_sender, remote_receiver),
@@ -777,9 +861,9 @@ mod tests {
 
             // Create peer actor (from remote's perspective, local is the peer)
             let (peer_actor, _mailbox, _messenger) =
-                Actor::<deterministic::Context, PublicKey>::new(
+                Actor::<deterministic::Context, TestUpgrader>::new(
                     context.child("peer"),
-                    default_peer_config(context.child("config"), remote_pk, 10),
+                    default_peer_config(context.child("config"), remote_signer.clone(), 10),
                 );
 
             // Create greeting info for the peer actor to send
@@ -793,7 +877,7 @@ mod tests {
 
             // Create tracker mailbox
             let (tracker_mailbox, _tracker_receiver) =
-                mailbox::new::<tracker::Message<PublicKey, ()>>(
+                mailbox::new::<tracker::Message<PublicKey, Suite>>(
                     context.child("tracker_mailbox"),
                     NZUsize!(1024),
                 );
@@ -825,6 +909,7 @@ mod tests {
             let result = peer_actor
                 .run(
                     local_pk,
+                    SakeCupsSuite::keyed(),
                     0,
                     greeting,
                     (remote_sender, remote_receiver),
@@ -904,11 +989,11 @@ mod tests {
 
             // Clone the metric families so we can inspect them after the
             // actor finishes.
-            let cfg = default_peer_config(context.child("config"), remote_pk, 10);
+            let cfg = default_peer_config(context.child("config"), remote_signer.clone(), 10);
             let (received_messages, rate_limited) =
                 (cfg.received_messages.clone(), cfg.rate_limited.clone());
             let (peer_actor, _mailbox, _messenger) =
-                Actor::<deterministic::Context, PublicKey>::new(context.child("actor"), cfg);
+                Actor::<deterministic::Context, TestUpgrader>::new(context.child("actor"), cfg);
 
             // Greeting the actor will send upon connecting to the peer.
             let greeting = types::Info::sign(
@@ -920,7 +1005,7 @@ mod tests {
             );
 
             let (tracker_mailbox, _tracker_receiver) =
-                mailbox::new::<tracker::Message<PublicKey, ()>>(
+                mailbox::new::<tracker::Message<PublicKey, Suite>>(
                     context.child("tracker_mailbox"),
                     NZUsize!(1024),
                 );
@@ -964,6 +1049,7 @@ mod tests {
             let result = peer_actor
                 .run(
                     local_pk_clone.clone(),
+                    SakeCupsSuite::keyed(),
                     0,
                     greeting,
                     (remote_sender, remote_receiver),
@@ -1048,10 +1134,10 @@ mod tests {
                 .expect("listen result failed");
 
             let max_message_size = 1024;
-            let mut cfg = default_peer_config(context.child("config"), remote_pk, 10);
+            let mut cfg = default_peer_config(context.child("config"), remote_signer.clone(), 10);
             cfg.max_message_size = max_message_size;
             let (peer_actor, _mailbox, _messenger) =
-                Actor::<deterministic::Context, PublicKey>::new(context.child("actor"), cfg);
+                Actor::<deterministic::Context, TestUpgrader>::new(context.child("actor"), cfg);
             let greeting = types::Info::sign(
                 signer.public_key(),
                 IP_NAMESPACE,
@@ -1060,7 +1146,7 @@ mod tests {
                 |namespace, message| signer.sign(namespace, message),
             );
             let (tracker_mailbox, _tracker_receiver) =
-                mailbox::new::<tracker::Message<PublicKey, ()>>(
+                mailbox::new::<tracker::Message<PublicKey, Suite>>(
                     context.child("tracker_mailbox"),
                     NZUsize!(1024),
                 );
@@ -1092,6 +1178,7 @@ mod tests {
             let result = peer_actor
                 .run(
                     local_pk,
+                    SakeCupsSuite::keyed(),
                     0,
                     greeting,
                     (remote_sender, remote_receiver),
@@ -1103,6 +1190,418 @@ mod tests {
                 matches!(result, Err(Error::DecodeFailed(_))),
                 "Expected DecodeFailed error, got: {result:?}"
             );
+        });
+    }
+
+    /// Halves of a connection of [TestUpgrader] over mock channels.
+    type Connection = (
+        <TestUpgrader as commonware_stream::Upgrader>::Sender<mocks::Stream, mocks::Sink>,
+        <TestUpgrader as commonware_stream::Upgrader>::Receiver<mocks::Stream, mocks::Sink>,
+    );
+
+    /// A running peer actor: its control mailbox and data relay, the tracker's end of its
+    /// tracker mailbox, and the task that runs its connection.
+    type Running = (
+        (Mailbox<PublicKey, Suite>, Relay<EncodedData>),
+        mailbox::Receiver<tracker::Message<PublicKey, Suite>>,
+        Handle<Result<(), Error<cups::Error, cups::Error>>>,
+    );
+
+    /// Connects a remote peer named `name` that holds `signer` to the local holder of `local`,
+    /// named by its key, which accepts the remote under `suite`. Returns the remote's halves of
+    /// the connection and the local ones.
+    async fn connect(
+        context: &deterministic::Context,
+        name: PublicKey,
+        signer: PrivateKey,
+        local: PrivateKey,
+        suite: Suite,
+    ) -> (Connection, Connection) {
+        let (remote_sink, local_stream) = mocks::Channel::init();
+        let (local_sink, remote_stream) = mocks::Channel::init();
+        let local_pk = local.public_key();
+        let listener = context.child("listener").spawn(move |context| async move {
+            Box::pin(handshake(local).listen(
+                context,
+                STREAM_NAMESPACE,
+                MAX_MESSAGE_SIZE,
+                |_| async move { Some(non_empty_vec![suite]) },
+                local_stream,
+                local_sink,
+            ))
+            .await
+            .map(|(_, _, sender, receiver)| (sender, receiver))
+        });
+        let remote = Sake {
+            name,
+            signer,
+            kem: sake::X25519,
+            synchrony_bound: Duration::from_secs(10),
+            max_handshake_age: Duration::from_secs(10),
+            version: sake::Version::V1,
+        };
+        let remote = Timeout::new(
+            Cups::<_, ChaCha20Poly1305>::new(remote, cups::Version::V1),
+            Duration::from_secs(10),
+        );
+        let remote = Box::pin(remote.dial(
+            context.child("dialer"),
+            STREAM_NAMESPACE,
+            MAX_MESSAGE_SIZE,
+            local_pk,
+            SakeCupsSuite::keyed(),
+            remote_stream,
+            remote_sink,
+        ))
+        .await
+        .expect("dial failed");
+        let local = listener
+            .await
+            .expect("listener task failed")
+            .expect("listen failed");
+        (remote, local)
+    }
+
+    /// Runs the peer actor of the holder of `local` on `connection` with the peer `peer`,
+    /// authenticated under `suite`.
+    fn start(
+        context: &deterministic::Context,
+        local: PrivateKey,
+        peer: PublicKey,
+        suite: Suite,
+        connection: Connection,
+    ) -> Running {
+        let greeting = types::Info::sign(
+            local.public_key(),
+            IP_NAMESPACE,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080),
+            context.current().epoch_millis(),
+            |namespace, message| local.sign(namespace, message),
+        );
+        let (actor, mailbox, relay) = Actor::<deterministic::Context, TestUpgrader>::new(
+            context.child("peer"),
+            default_peer_config(context.child("config"), local, 10),
+        );
+        let (tracker_mailbox, tracker_receiver) =
+            mailbox::new(context.child("tracker_mailbox"), NZUsize!(1024));
+        let channels = create_channels(context.child("channels"));
+        let handle = context.child("run").spawn(move |_| {
+            actor.run(
+                peer,
+                suite,
+                0,
+                greeting,
+                connection,
+                tracker::Mailbox::new(tracker_mailbox),
+                channels,
+            )
+        });
+        ((mailbox, relay), tracker_receiver, handle)
+    }
+
+    /// Returns the record of the holder of `signer` under the name `name`, signed now.
+    fn record(
+        context: &deterministic::Context,
+        name: PublicKey,
+        signer: &PrivateKey,
+    ) -> types::Info<PublicKey> {
+        types::Info::sign(
+            name,
+            IP_NAMESPACE,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9090),
+            context.current().epoch_millis(),
+            |namespace, message| signer.sign(namespace, message),
+        )
+    }
+
+    /// Sends `payload` on the remote's half of a connection.
+    async fn send(remote: &mut Connection, payload: types::Payload<PublicKey>) {
+        remote.0.send(payload.encode()).await.expect("send failed");
+    }
+
+    /// Receives on the remote's half of a connection until `count` bit vectors have arrived.
+    async fn bit_vecs(remote: &mut Connection, count: usize) {
+        let cfg = types::PayloadConfig {
+            max_bit_vec: 128,
+            max_peers: 10,
+            max_data_length: MAX_MESSAGE_SIZE as usize,
+            greeting: Some(()),
+            peers: None,
+        };
+        let mut received = 0;
+        while received < count {
+            let message = remote.1.recv().await.expect("receive failed");
+            if let types::Payload::<PublicKey>::BitVec(_) =
+                types::Payload::decode_cfg(message, &cfg).unwrap()
+            {
+                received += 1;
+            }
+        }
+    }
+
+    /// Returns the next records the actor hands the tracker, each with the suite it verified
+    /// under.
+    async fn tracked(
+        tracker: &mut mailbox::Receiver<tracker::Message<PublicKey, Suite>>,
+    ) -> Vec<(types::Info<PublicKey>, Suite)> {
+        loop {
+            if let tracker::Message::Peers { peers } = tracker.recv().await.unwrap() {
+                return peers;
+            }
+        }
+    }
+
+    /// Returns whether `result` ended the connection on a `Peers` message the receiver refused to
+    /// read for the reason `reason` accepts.
+    fn refused(
+        result: &Result<(), Error<cups::Error, cups::Error>>,
+        reason: impl Fn(&types::Error) -> bool,
+    ) -> bool {
+        matches!(
+            result,
+            Err(Error::DecodeFailed(CodecError::Wrapped("Peers", err)))
+                if err.downcast_ref::<types::Error>().is_some_and(&reason)
+        )
+    }
+
+    /// Checks that `tracked` holds `info` alone, under `suite`.
+    fn assert_tracked(
+        tracked: &[(types::Info<PublicKey>, Suite)],
+        info: &types::Info<PublicKey>,
+        suite: &Suite,
+    ) {
+        let [(tracked, tracked_suite)] = tracked else {
+            panic!("expected one record, got {}", tracked.len());
+        };
+        assert_eq!(tracked.public_key, info.public_key);
+        assert_eq!(tracked.timestamp, info.timestamp);
+        assert_eq!(tracked.signature, info.signature);
+        assert_eq!(tracked_suite, suite);
+    }
+
+    /// Checks that a greeting verifies under the key the connection's suite gives the peer and
+    /// not under the key its name encodes.
+    #[rstest]
+    #[case::name_key(false)]
+    #[case::suite_key(true)]
+    fn test_greeting_is_verified_under_the_connection_suite(#[case] suite_key: bool) {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+            // The remote peer is named by a key it does not authenticate with.
+            let name_signer = PrivateKey::from_seed(100);
+            let key = PrivateKey::from_seed(1);
+            let local = PrivateKey::from_seed(2);
+            let name = name_signer.public_key();
+            let suite = SakeCupsSuite::labeled(key.public_key(), 0);
+            let (mut remote, connection) = connect(
+                &context,
+                name.clone(),
+                key.clone(),
+                local.clone(),
+                suite.clone(),
+            )
+            .await;
+            let (_actor, mut tracker, handle) =
+                start(&context, local, name.clone(), suite.clone(), connection);
+
+            // Greet with a record signed by the key the name encodes, or by the suite's key.
+            let signer = if suite_key { key } else { name_signer };
+            let greeting = record(&context, name, &signer);
+            send(&mut remote, types::Payload::Greeting(greeting.clone())).await;
+            if suite_key {
+                assert_tracked(&tracked(&mut tracker).await, &greeting, &suite);
+            } else {
+                let result = handle.await.unwrap();
+                assert!(
+                    matches!(result, Err(Error::Types(types::Error::InvalidSignature))),
+                    "Expected InvalidSignature error, got: {result:?}"
+                );
+            }
+        });
+    }
+
+    /// Checks that peers sent before any bit vector end the connection.
+    #[test]
+    fn test_peers_before_any_bit_vec_is_an_error() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+            let remote_signer = PrivateKey::from_seed(1);
+            let local = PrivateKey::from_seed(2);
+            let remote_pk = remote_signer.public_key();
+            let (mut remote, connection) = connect(
+                &context,
+                remote_pk.clone(),
+                remote_signer.clone(),
+                local.clone(),
+                SakeCupsSuite::keyed(),
+            )
+            .await;
+            let (_actor, _tracker, handle) = start(
+                &context,
+                local,
+                remote_pk.clone(),
+                SakeCupsSuite::keyed(),
+                connection,
+            );
+
+            // A valid greeting, then a valid record of a third peer that no bit vector asked for.
+            send(
+                &mut remote,
+                types::Payload::Greeting(record(&context, remote_pk, &remote_signer)),
+            )
+            .await;
+            let third = PrivateKey::from_seed(3);
+            let peers = vec![record(&context, third.public_key(), &third)];
+            send(&mut remote, types::Payload::Peers(peers)).await;
+            let result = handle.await.unwrap();
+            assert!(
+                refused(&result, |err| matches!(err, types::Error::Unrequested)),
+                "Expected Unrequested error, got: {result:?}"
+            );
+        });
+    }
+
+    /// Checks peers against the set of the last bit vector sent. Two sets register one name under
+    /// different keys. A record signed by the key of set A passes with the suite of A if the last
+    /// bit vector was for A, and fails if it was for B. A record of a peer outside the set fails.
+    #[rstest]
+    #[case::last_a(false, false)]
+    #[case::last_b(true, false)]
+    #[case::outside(false, true)]
+    fn test_peers_are_checked_against_the_last_bit_vec(
+        #[case] last_b: bool,
+        #[case] outside: bool,
+    ) {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+            let remote_signer = PrivateKey::from_seed(1);
+            let local = PrivateKey::from_seed(2);
+            let remote_pk = remote_signer.public_key();
+            let (mut remote, connection) = connect(
+                &context,
+                remote_pk.clone(),
+                remote_signer.clone(),
+                local.clone(),
+                SakeCupsSuite::keyed(),
+            )
+            .await;
+            let ((mailbox, _relay), mut tracker, handle) = start(
+                &context,
+                local,
+                remote_pk.clone(),
+                SakeCupsSuite::keyed(),
+                connection,
+            );
+            let greeting = record(&context, remote_pk, &remote_signer);
+            send(&mut remote, types::Payload::Greeting(greeting.clone())).await;
+            assert_tracked(
+                &tracked(&mut tracker).await,
+                &greeting,
+                &SakeCupsSuite::keyed(),
+            );
+
+            // Two sets register a label under different keys. Ask for A, then for B if `last_b`.
+            let name = PrivateKey::from_seed(100).public_key();
+            let (key_a, key_b) = (PrivateKey::from_seed(10), PrivateKey::from_seed(11));
+            let suite_a = SakeCupsSuite::labeled(key_a.public_key(), 0);
+            let suite_b = SakeCupsSuite::labeled(key_b.public_key(), 0);
+            let set =
+                |suite: &Suite| Arc::new(Map::try_from([(name.clone(), suite.clone())]).unwrap());
+            let bit_vec = |index| types::BitVec {
+                index,
+                bits: BitMap::zeroes(1),
+            };
+            mailbox.bit_vec(bit_vec(0), set(&suite_a));
+            if last_b {
+                mailbox.bit_vec(bit_vec(1), set(&suite_b));
+            }
+            bit_vecs(&mut remote, if last_b { 2 } else { 1 }).await;
+
+            // Reply with a record signed by the key of set A, or with one of a peer outside it.
+            let info = if outside {
+                let other = PrivateKey::from_seed(3);
+                record(&context, other.public_key(), &other)
+            } else {
+                record(&context, name, &key_a)
+            };
+            send(&mut remote, types::Payload::Peers(vec![info.clone()])).await;
+            if !last_b && !outside {
+                assert_tracked(&tracked(&mut tracker).await, &info, &suite_a);
+                return;
+            }
+            let result = handle.await.unwrap();
+            if outside {
+                assert!(
+                    refused(&result, |err| matches!(err, types::Error::NotRequested)),
+                    "Expected NotRequested error, got: {result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(Error::Types(types::Error::InvalidSignature))),
+                    "Expected InvalidSignature error, got: {result:?}"
+                );
+            }
+        });
+    }
+
+    /// Checks that a `Peers` message is checked against the set of the last bit vector encoded
+    /// when it arrives, even if another bit vector is encoded while it waits for the rate limiter.
+    #[test]
+    fn test_peers_are_checked_against_the_set_when_received() {
+        deterministic::Runner::timed(Duration::from_secs(120)).start(|context| async move {
+            let remote_signer = PrivateKey::from_seed(1);
+            let local = PrivateKey::from_seed(2);
+            let remote_pk = remote_signer.public_key();
+            let (mut remote, connection) = connect(
+                &context,
+                remote_pk.clone(),
+                remote_signer.clone(),
+                local.clone(),
+                SakeCupsSuite::keyed(),
+            )
+            .await;
+            let ((mailbox, _relay), mut tracker, _handle) = start(
+                &context,
+                local,
+                remote_pk.clone(),
+                SakeCupsSuite::keyed(),
+                connection,
+            );
+            let greeting = record(&context, remote_pk, &remote_signer);
+            send(&mut remote, types::Payload::Greeting(greeting.clone())).await;
+            assert_tracked(
+                &tracked(&mut tracker).await,
+                &greeting,
+                &SakeCupsSuite::keyed(),
+            );
+
+            // Ask for a set that registers a label under the key of A.
+            let name = PrivateKey::from_seed(100).public_key();
+            let (key_a, key_b) = (PrivateKey::from_seed(10), PrivateKey::from_seed(11));
+            let suite_a = SakeCupsSuite::labeled(key_a.public_key(), 0);
+            let suite_b = SakeCupsSuite::labeled(key_b.public_key(), 0);
+            let set =
+                |suite: &Suite| Arc::new(Map::try_from([(name.clone(), suite.clone())]).unwrap());
+            let bit_vec = |index| types::BitVec {
+                index,
+                bits: BitMap::zeroes(1),
+            };
+            mailbox.bit_vec(bit_vec(0), set(&suite_a));
+            bit_vecs(&mut remote, 1).await;
+
+            // The first two replies pass the rate limiter at once.
+            let info = record(&context, name.clone(), &key_a);
+            for _ in 0..2 {
+                send(&mut remote, types::Payload::Peers(vec![info.clone()])).await;
+                assert_tracked(&tracked(&mut tracker).await, &info, &suite_a);
+            }
+
+            // The third waits for the rate limiter while a bit vector for a set that registers
+            // the label under the key of B is encoded.
+            send(&mut remote, types::Payload::Peers(vec![info.clone()])).await;
+            context.sleep(Duration::from_secs(1)).await;
+            mailbox.bit_vec(bit_vec(1), set(&suite_b));
+            bit_vecs(&mut remote, 1).await;
+
+            // It is checked against the set of A, the last asked for when it arrived.
+            assert_tracked(&tracked(&mut tracker).await, &info, &suite_a);
         });
     }
 }

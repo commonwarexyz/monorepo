@@ -5,11 +5,13 @@ use commonware_stream::{Receiver, Sender};
 use std::collections::VecDeque;
 
 /// Messages that can be processed by the spawner actor.
-pub enum Message<O: Sender, I: Receiver, P: PublicKey> {
+pub enum Message<O: Sender, I: Receiver, P: PublicKey, S> {
     /// Notify the spawner to create a new task for the given peer.
     Spawn {
         /// The peer's public key.
         peer: P,
+        /// The suite the connection was authenticated under.
+        suite: S,
         /// The connection to the peer.
         connection: (O, I),
         /// The reservation for the peer.
@@ -17,7 +19,7 @@ pub enum Message<O: Sender, I: Receiver, P: PublicKey> {
     },
 }
 
-impl<P: PublicKey, O: Sender, I: Receiver> UnreliablePolicy for Message<O, I, P> {
+impl<P: PublicKey, S, O: Sender, I: Receiver> UnreliablePolicy for Message<O, I, P, S> {
     type Overflow = VecDeque<Self>;
 
     fn handle(_overflow: &mut Self::Overflow, _message: Self) -> bool {
@@ -28,8 +30,9 @@ impl<P: PublicKey, O: Sender, I: Receiver> UnreliablePolicy for Message<O, I, P>
     }
 }
 
-impl<P: PublicKey, O: Sender, I: Receiver> Mailbox<Message<O, I, P>> {
-    /// Send a message to the actor to spawn a new task for the given peer.
+impl<P: PublicKey, S: Send + 'static, O: Sender, I: Receiver> Mailbox<Message<O, I, P, S>> {
+    /// Send a message to the actor to spawn a new task for the given peer, whose connection was
+    /// authenticated under `suite`.
     ///
     /// This may be rejected when the spawner is backlogged, or return closed after shutdown, which
     /// is harmless since stale connections do not need to be spawned.
@@ -37,9 +40,11 @@ impl<P: PublicKey, O: Sender, I: Receiver> Mailbox<Message<O, I, P>> {
         &mut self,
         connection: (O, I),
         reservation: Reservation<P>,
+        suite: S,
     ) -> Unreliable<Feedback> {
         self.0.enqueue(Message::Spawn {
             peer: reservation.metadata().public_key().clone(),
+            suite,
             connection,
             reservation,
         })
@@ -150,10 +155,11 @@ mod tests {
             let peer_1 = PrivateKey::from_seed(1).public_key();
             let peer_2 = PrivateKey::from_seed(2).public_key();
 
-            let (mut spawner, mut receiver) = Mailbox::<Message<Sender, Receiver, PublicKey>>::new(
-                context.child("spawner_mailbox"),
-                NZUsize!(1),
-            );
+            let (mut spawner, mut receiver) =
+                Mailbox::<Message<Sender, Receiver, PublicKey, ()>>::new(
+                    context.child("spawner_mailbox"),
+                    NZUsize!(1),
+                );
             let (tracker_sender, mut tracker_receiver) =
                 mailbox::new::<tracker::Message<PublicKey, ()>>(
                     context.child("tracker_mailbox"),
@@ -166,11 +172,11 @@ mod tests {
             let reservation_2 = Reservation::new(Metadata::Listener(peer_2.clone()), 0, releaser);
 
             assert_eq!(
-                spawner.spawn(connection_1, reservation_1),
+                spawner.spawn(connection_1, reservation_1, ()),
                 Unreliable::new(Feedback::Ok)
             );
             assert_eq!(
-                spawner.spawn(connection_2, reservation_2),
+                spawner.spawn(connection_2, reservation_2, ()),
                 Unreliable::Rejected
             );
 

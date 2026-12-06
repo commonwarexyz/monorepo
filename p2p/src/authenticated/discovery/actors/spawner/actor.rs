@@ -2,6 +2,7 @@ use super::{Config, ingress::Message};
 use crate::authenticated::{
     Mailbox, Suite,
     discovery::{
+        Upgrader,
         actors::{
             peer,
             tracker::{self, Metadata},
@@ -12,7 +13,6 @@ use crate::authenticated::{
     router,
 };
 use commonware_actor::mailbox;
-use commonware_cryptography::PublicKey;
 use commonware_macros::select_loop;
 use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics, Spawner, spawn_cell,
@@ -23,7 +23,7 @@ use rand_core::CryptoRng;
 use std::{num::NonZeroUsize, time::Duration};
 use tracing::debug;
 
-pub struct Actor<E: Spawner + Clock + CryptoRng + Metrics, O: Sender, I: Receiver, C: PublicKey> {
+pub struct Actor<E: Spawner + Clock + CryptoRng + Metrics, O: Sender, I: Receiver, U: Upgrader> {
     context: ContextCell<E>,
 
     mailbox_size: NonZeroUsize,
@@ -32,19 +32,22 @@ pub struct Actor<E: Spawner + Clock + CryptoRng + Metrics, O: Sender, I: Receive
     max_message_size: u32,
     max_peer_set_size: u64,
     peer_gossip_max_count: usize,
-    info_verifier: InfoVerifier<C>,
+    info_verifier: InfoVerifier<U>,
 
-    receiver: mailbox::UnreliableReceiver<Message<O, I, C>>,
+    receiver: mailbox::UnreliableReceiver<Message<O, I, U::Name, U::Suite>>,
 
-    sent_messages: CounterFamily<metrics::Message<C>>,
-    received_messages: CounterFamily<metrics::Message<C>>,
-    rate_limited: CounterFamily<metrics::Message<C>>,
+    sent_messages: CounterFamily<metrics::Message<U::Name>>,
+    received_messages: CounterFamily<metrics::Message<U::Name>>,
+    rate_limited: CounterFamily<metrics::Message<U::Name>>,
 }
 
-impl<E: Spawner + Clock + CryptoRng + Metrics, O: Sender, I: Receiver, C: PublicKey>
-    Actor<E, O, I, C>
+impl<E: Spawner + Clock + CryptoRng + Metrics, O: Sender, I: Receiver, U: Upgrader>
+    Actor<E, O, I, U>
+where
+    U::Suite: Suite,
 {
-    pub fn new(context: E, cfg: Config<C>) -> (Self, Mailbox<Message<O, I, C>>) {
+    #[allow(clippy::type_complexity)]
+    pub fn new(context: E, cfg: Config<U>) -> (Self, Mailbox<Message<O, I, U::Name, U::Suite>>) {
         let sent_messages = context.family("messages_sent", "messages sent");
         let received_messages = context.family("messages_received", "messages received");
         let rate_limited = context.family("messages_rate_limited", "messages rate limited");
@@ -69,15 +72,19 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, O: Sender, I: Receiver, C: Public
         )
     }
 
-    pub fn start<T: Suite>(
+    pub fn start(
         mut self,
-        tracker: tracker::Mailbox<C, T>,
-        router: router::Mailbox<C>,
+        tracker: tracker::Mailbox<U::Name, U::Suite, U::Signature>,
+        router: router::Mailbox<U::Name>,
     ) -> Handle<()> {
         spawn_cell!(self.context, self.run(tracker, router))
     }
 
-    async fn run<T: Suite>(mut self, tracker: tracker::Mailbox<C, T>, router: router::Mailbox<C>) {
+    async fn run(
+        mut self,
+        tracker: tracker::Mailbox<U::Name, U::Suite, U::Signature>,
+        router: router::Mailbox<U::Name>,
+    ) {
         select_loop! {
             self.context,
             on_stopped => {
@@ -90,6 +97,7 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, O: Sender, I: Receiver, C: Public
                 match msg {
                     Message::Spawn {
                         peer,
+                        suite,
                         connection,
                         reservation,
                     } => {
@@ -122,8 +130,9 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, O: Sender, I: Receiver, C: Public
                                 );
 
                                 // Get greeting from tracker (returns None if not eligible)
-                                let Some(greeting) =
-                                    tracker.connect(peer.clone(), peer_mailbox, is_dialer).await
+                                let Some(greeting) = tracker
+                                    .connect(peer.clone(), suite.clone(), peer_mailbox, is_dialer)
+                                    .await
                                 else {
                                     debug!(?peer, "tracker refused connection");
                                     drop(reservation);
@@ -145,6 +154,7 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, O: Sender, I: Receiver, C: Public
                                 let result = peer_actor
                                     .run(
                                         peer.clone(),
+                                        suite,
                                         connection_id,
                                         greeting,
                                         connection,
@@ -197,14 +207,14 @@ mod tests {
     const IP_NAMESPACE: &[u8] = b"test_discovery_spawner_actor_IP";
     const MAX_MESSAGE_SIZE: u32 = 64 * 1024;
 
-    type Sender =
-        <SakeCups<PrivateKey, ChaCha20Poly1305> as Upgrader>::Sender<mocks::Stream, mocks::Sink>;
-    type Receiver =
-        <SakeCups<PrivateKey, ChaCha20Poly1305> as Upgrader>::Receiver<mocks::Stream, mocks::Sink>;
+    type TestUpgrader = SakeCups<PrivateKey, ChaCha20Poly1305>;
+    type Suite = SakeCupsSuite<PublicKey>;
+    type Sender = <TestUpgrader as Upgrader>::Sender<mocks::Stream, mocks::Sink>;
+    type Receiver = <TestUpgrader as Upgrader>::Receiver<mocks::Stream, mocks::Sink>;
     type Connection = (Sender, Receiver);
 
-    fn handshake(signer: PrivateKey) -> Timeout<SakeCups<PrivateKey, ChaCha20Poly1305>> {
-        let handshake = Cups::<_, ChaCha20Poly1305>::new(
+    fn upgrader(signer: PrivateKey) -> TestUpgrader {
+        Cups::<_, ChaCha20Poly1305>::new(
             Sake {
                 name: signer.public_key(),
                 signer,
@@ -214,11 +224,14 @@ mod tests {
                 version: sake::Version::V1,
             },
             cups::Version::V1,
-        );
-        Timeout::new(handshake, Duration::from_secs(10))
+        )
     }
 
-    fn spawner_config(me: PublicKey) -> Config<PublicKey> {
+    fn handshake(signer: PrivateKey) -> Timeout<TestUpgrader> {
+        Timeout::new(upgrader(signer), Duration::from_secs(10))
+    }
+
+    fn spawner_config(me: PrivateKey) -> Config<TestUpgrader> {
         Config {
             mailbox_size: NZUsize!(10),
             send_batch_size: NZUsize!(8),
@@ -226,8 +239,8 @@ mod tests {
             max_message_size: MAX_MESSAGE_SIZE,
             max_peer_set_size: 128,
             peer_gossip_max_count: 10,
-            info_verifier: types::Info::verifier(
-                me,
+            info_verifier: InfoVerifier::new(
+                upgrader(me),
                 10,
                 Duration::from_secs(60),
                 IP_NAMESPACE.to_vec(),
@@ -289,15 +302,15 @@ mod tests {
     #[allow(clippy::type_complexity)]
     fn setup(
         context: deterministic::Context,
-        local: PublicKey,
+        local: PrivateKey,
     ) -> (
-        Mailbox<Message<Sender, Receiver, PublicKey>>,
-        mailbox::Receiver<tracker::Message<PublicKey, ()>>,
+        Mailbox<Message<Sender, Receiver, PublicKey, Suite>>,
+        mailbox::Receiver<tracker::Message<PublicKey, Suite>>,
         mailbox::UnreliableReceiver<router::Message<PublicKey>>,
         tracker::ingress::Releaser<PublicKey>,
         Handle<()>,
     ) {
-        let (tracker_sender, tracker_receiver) = mailbox::new::<tracker::Message<PublicKey, ()>>(
+        let (tracker_sender, tracker_receiver) = mailbox::new::<tracker::Message<PublicKey, Suite>>(
             context.child("tracker_mailbox"),
             NZUsize!(10),
         );
@@ -311,7 +324,7 @@ mod tests {
         let router_mailbox = router::Mailbox::new(router_sender);
 
         let (spawner, spawner_mailbox) =
-            Actor::<deterministic::Context, Sender, Receiver, PublicKey>::new(
+            Actor::<deterministic::Context, Sender, Receiver, TestUpgrader>::new(
                 context.child("spawner"),
                 spawner_config(local),
             );
@@ -332,16 +345,15 @@ mod tests {
             let peer_signer = PrivateKey::from_seed(1);
             let signer = PrivateKey::from_seed(2);
             let peer = peer_signer.public_key();
-            let local = signer.public_key();
             let ((_, mut peer_receiver), spawner_connection) =
-                Box::pin(connections(&context, peer_signer, signer)).await;
+                Box::pin(connections(&context, peer_signer, signer.clone())).await;
             let (mut spawner, mut tracker_receiver, _router_receiver, releaser, _handle) =
-                setup(context.child("setup"), local);
+                setup(context.child("setup"), signer);
             let reservation =
                 tracker::Reservation::new(Metadata::Listener(peer.clone()), 0, releaser);
 
             assert_eq!(
-                spawner.spawn(spawner_connection, reservation),
+                spawner.spawn(spawner_connection, reservation, SakeCupsSuite::keyed()),
                 Unreliable::new(Feedback::Ok)
             );
 
@@ -376,16 +388,15 @@ mod tests {
             let peer_signer = PrivateKey::from_seed(1);
             let signer = PrivateKey::from_seed(2);
             let peer = peer_signer.public_key();
-            let local = signer.public_key();
             let ((_, mut peer_receiver), spawner_connection) =
                 Box::pin(connections(&context, peer_signer, signer.clone())).await;
             let (mut spawner, mut tracker_receiver, mut router_receiver, releaser, _handle) =
-                setup(context.child("setup"), local);
+                setup(context.child("setup"), signer.clone());
             let reservation =
                 tracker::Reservation::new(Metadata::Listener(peer.clone()), 0, releaser);
 
             assert_eq!(
-                spawner.spawn(spawner_connection, reservation),
+                spawner.spawn(spawner_connection, reservation, SakeCupsSuite::keyed()),
                 Unreliable::new(Feedback::Ok)
             );
 
