@@ -160,7 +160,7 @@ pub(crate) struct Chunks<'a> {
     bitmap: *const AtomicU64,
     /// Which bitmap words are committed. A word that is not has no chunk in use and is never
     /// read.
-    frontier: Frontier<'a>,
+    pub(crate) frontier: Frontier<'a>,
     /// One bit per bitmap word, set while the word may hold a dirty chunk that is free. See the
     /// [module documentation](self).
     summary: &'a [AtomicU64],
@@ -1010,13 +1010,11 @@ impl<'a> Chunks<'a> {
             let mask = run_mask(take, offset);
             let purged = self.word(PURGED, word);
             if purged.load(Ordering::Relaxed) & mask != 0 {
-                let mut rest = purged.fetch_and(!mask, Ordering::Relaxed) & mask;
-                while rest != 0 {
-                    let start = rest.trailing_zeros() as usize;
-                    let run = (rest >> start).trailing_ones() as usize;
-                    visit(word * WORD + start..word * WORD + start + run);
-                    rest &= !run_mask(run, start);
-                }
+                let taken = purged.fetch_and(!mask, Ordering::Relaxed) & mask;
+                Self::visit_runs(word, taken, &mut |run| {
+                    visit(run);
+                    true
+                });
             }
             chunk += take;
         }

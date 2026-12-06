@@ -53,7 +53,8 @@
 )]
 
 use commonware_allocator_bcmalloc_bench_data::{
-    self as data, Data, Run, docs, machine, markdown, model::round,
+    self as data, Data, Run, docs, machine, markdown,
+    model::{LATENCY, round},
 };
 use std::{
     collections::BTreeMap,
@@ -70,9 +71,6 @@ const PROFILE: &str = "bcmalloc";
 
 /// The metrics that can stand for a workload, in order of preference.
 const PRIMARY: [&str; 3] = ["warm", "value", "p99"];
-
-/// The metrics of a latency workload.
-const LATENCY: [&str; 3] = ["p50", "p99", "p999"];
 
 const TSV_HEADER: &str = "allocator\tworkload\tmetric\trun\tvalue\tunit\tpeak_mib";
 
@@ -248,13 +246,23 @@ fn main() {
     print!("{}", markdown::report(&run));
 
     // A run of every workload under every allocator is the record of this machine. A partial or
-    // quick run is not, and nor is a replay of a saved file.
+    // quick run is not, nor is a replay of a saved file, and nor is a run without the binary of
+    // every known allocator, such as one where a benchmark failed to build.
     let complete = loaded.is_none()
         && filter.is_none()
         && only.is_none()
         && !driver.quick
         && !has("--no-record");
-    if complete {
+    let missing: Vec<&str> = ALLOCATORS
+        .into_iter()
+        .filter(|name| !binaries.contains_key(*name))
+        .collect();
+    if complete && !missing.is_empty() {
+        eprintln!(
+            "not recorded in benchmarks.json, because {} did not build",
+            missing.join(", ")
+        );
+    } else if complete {
         let manifest = value_of("--manifest");
         let suite = if manifest.is_some_and(|m| m.contains("bench-apps")) {
             "apps"
@@ -445,17 +453,22 @@ fn build(manifest: Option<&str>) -> BTreeMap<String, String> {
         .expect("cargo runs");
     let mut binaries = BTreeMap::new();
     for line in String::from_utf8_lossy(&output.stdout).lines() {
-        if !line.contains("\"kind\":[\"bench\"]") {
+        let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let target = &message["target"];
+        let bench = target["kind"]
+            .as_array()
+            .is_some_and(|kinds| kinds.iter().any(|kind| kind == "bench"));
+        if message["reason"] != "compiler-artifact" || !bench {
             continue;
         }
-        let (Some(name), Some(path)) = (
-            field_after(line, "\"name\":\""),
-            field_after(line, "\"executable\":\""),
-        ) else {
+        let (Some(name), Some(path)) = (target["name"].as_str(), message["executable"].as_str())
+        else {
             continue;
         };
         if name != "report" {
-            binaries.insert(name, path);
+            binaries.insert(name.to_string(), path.to_string());
         }
     }
     binaries
@@ -485,12 +498,6 @@ fn ordered(binaries: &BTreeMap<String, String>) -> Vec<String> {
         .map(|name| name.to_string())
         .chain(others.cloned())
         .collect()
-}
-
-/// The text between the first occurrence of `key` and the next quote.
-fn field_after(line: &str, key: &str) -> Option<String> {
-    let rest = &line[line.find(key)? + key.len()..];
-    Some(rest[..rest.find('"')?].to_string())
 }
 
 fn list(binary: &str, filter: Option<&str>) -> Vec<Workload> {

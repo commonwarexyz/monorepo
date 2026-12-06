@@ -191,7 +191,7 @@ pub struct Bcmalloc {
     /// [`NOBODY`], [`REFUSED`], or two more than the id of the process whose thread is creating
     /// a region before it publishes it. See [`Bcmalloc::create`].
     creating: AtomicUsize,
-    /// How many times a thread marked as creating a region got a reservation to back.
+    /// How many times a thread marked as creating a region made one.
     #[cfg(test)]
     creations: AtomicUsize,
     /// How many times a region was asked for.
@@ -594,13 +594,11 @@ impl Bcmalloc {
             }
         }
         tls::set_creating_region(true);
-        let created = self.reserve().and_then(|mapping| {
-            #[cfg(test)]
-            if tls::creating_region() {
-                self.creations.fetch_add(1, Ordering::Relaxed);
-            }
-            mapping.back(&self.config).map(|()| mapping)
-        });
+        let created = self.reserve();
+        #[cfg(test)]
+        if created.is_ok() && tls::creating_region() {
+            self.creations.fetch_add(1, Ordering::Relaxed);
+        }
         let region = self.publish(created);
         // The thread that was creating lets go before clearing the mark, so a signal handler
         // that allocates or forks in between never waits on its own turn or publishes over us.
@@ -644,14 +642,14 @@ impl Bcmalloc {
         }
     }
 
-    /// Reserves a region for this allocator's configuration, with spare heaps for the threads
-    /// that find none of their own.
+    /// Reserves and backs a region for this allocator's configuration, with spare heaps for the
+    /// threads that find none of their own.
     fn reserve(&self) -> Result<Mapping, Error> {
         #[cfg(test)]
         self.reserves.fetch_add(1, Ordering::Relaxed);
         let spares =
             (SPARE_HEAPS_PER_CPU * sys::online_cpus()).clamp(MIN_SPARE_HEAPS, MAX_SPARE_HEAPS);
-        Mapping::reserve(&self.config, spares)
+        Mapping::with_spares(&self.config, spares)
     }
 
     /// This thread's heap, or `None` if it has not bound one or the fast lookup cannot tell.

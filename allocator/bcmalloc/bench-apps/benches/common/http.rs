@@ -32,28 +32,28 @@ const WORKERS: usize = 4;
 const CONNECTIONS: usize = 8;
 
 #[derive(Serialize, Deserialize)]
-struct Line {
-    name: String,
-    quantity: u32,
-    cents: u32,
+pub(super) struct Line {
+    pub(super) name: String,
+    pub(super) quantity: u32,
+    pub(super) cents: u32,
 }
 
 #[derive(Serialize, Deserialize)]
-struct Order {
-    id: u64,
-    customer: String,
-    lines: Vec<Line>,
+pub(super) struct Order {
+    pub(super) id: u64,
+    pub(super) customer: String,
+    pub(super) lines: Vec<Line>,
 }
 
 #[derive(Serialize, Deserialize)]
-struct Receipt {
-    id: u64,
-    total: u64,
+pub(super) struct Receipt {
+    pub(super) id: u64,
+    pub(super) total: u64,
     names: Vec<String>,
     note: String,
 }
 
-fn total(order: &Order) -> u64 {
+pub(super) fn total(order: &Order) -> u64 {
     order
         .lines
         .iter()
@@ -61,7 +61,9 @@ fn total(order: &Order) -> u64 {
         .sum()
 }
 
-async fn handle(request: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
+pub(super) async fn handle(
+    request: Request<Incoming>,
+) -> Result<Response<Full<Bytes>>, Infallible> {
     let body = request
         .into_body()
         .collect()

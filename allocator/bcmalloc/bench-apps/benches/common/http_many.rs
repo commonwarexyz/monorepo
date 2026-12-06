@@ -1,23 +1,20 @@
 //! Many keep-alive connections exercise a server across all available workers.
 //! Connection setup stays outside the clock; latency covers JSON construction through decoding.
+//! The server runs the handler and payload types of `http`, with larger orders.
 
 use super::{
     Pass, Scale,
+    http::{Line, Order, Receipt, handle, total},
     text::{Rng, WORDS},
     twice,
 };
 use http_body_util::{BodyExt, Full};
 use hyper::{
-    Request, Response,
-    body::{Bytes, Incoming},
-    client::conn::http1 as client,
-    server::conn::http1 as server,
+    Request, body::Bytes, client::conn::http1 as client, server::conn::http1 as server,
     service::service_fn,
 };
 use hyper_util::rt::TokioIo;
-use serde::{Deserialize, Serialize};
 use std::{
-    convert::Infallible,
     net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
@@ -34,62 +31,6 @@ const CONNECTIONS: usize = 256;
 /// How long a pass may take before it counts as hung. A client that fails before the rendezvous
 /// would otherwise leave every other task waiting at the barrier for good.
 const PASS_LIMIT: Duration = Duration::from_secs(300);
-
-#[derive(Serialize, Deserialize)]
-struct Line {
-    name: String,
-    quantity: u32,
-    cents: u32,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Order {
-    id: u64,
-    customer: String,
-    lines: Vec<Line>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Receipt {
-    id: u64,
-    total: u64,
-    names: Vec<String>,
-    note: String,
-}
-
-fn total(order: &Order) -> u64 {
-    order
-        .lines
-        .iter()
-        .map(|line| u64::from(line.quantity) * u64::from(line.cents))
-        .sum()
-}
-
-async fn handle(request: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
-    let body = request
-        .into_body()
-        .collect()
-        .await
-        .expect("a complete body")
-        .to_bytes();
-    let order: Order = serde_json::from_slice(&body).expect("a valid order");
-    let receipt = Receipt {
-        id: order.id,
-        total: total(&order),
-        names: order
-            .lines
-            .iter()
-            .map(|line| line.name.to_uppercase())
-            .collect(),
-        note: format!("order {} for {}", order.id, order.customer),
-    };
-    let bytes = serde_json::to_vec(&receipt).expect("serializable");
-    let response = Response::builder()
-        .header("content-type", "application/json")
-        .body(Full::new(Bytes::from(bytes)))
-        .expect("a valid response");
-    Ok(response)
-}
 
 /// Serves connections until told to stop, then waits for them to finish. They finish when their
 /// clients hang up.
