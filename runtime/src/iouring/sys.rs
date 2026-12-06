@@ -70,11 +70,11 @@
 //! 3. Reap through [`IoUring::completion`], a [`CompletionQueue`] view that
 //!    yields each posted [`CqueueEntry`] by value and returns the yielded
 //!    slots to the kernel when it drops.
-//! 4. Check [`IoUring::overflow`] after every enter. A nonzero count means the
-//!    kernel dropped a completion it could not even queue in the backlog, so
-//!    its request will never complete. An enter reports a drop with `EBADR`
-//!    only when it submits nothing and then has to wait, and only once, so the
-//!    counter is the only dependable signal of a lost completion.
+//! 4. Check [`IoUring::has_dropped_completions`] after every enter. A dropped
+//!    completion is one the kernel could not even queue in the backlog, so its
+//!    request will never complete. An enter reports a drop with `EBADR` only
+//!    when it submits nothing and then has to wait, and only once, so the
+//!    kernel's mapped count of drops is the only dependable signal.
 //!
 //! [`IoUring::register_sync_cancel`] cancels one request by `user_data`
 //! through a register call instead of an SQE. The driver's drop uses it to
@@ -833,7 +833,7 @@ impl SubmissionQueueInner {
 
     /// Whether the kernel holds completions that did not fit in the CQ.
     #[inline]
-    fn cq_overflow(&self) -> bool {
+    fn has_overflowed_completions(&self) -> bool {
         // The flag only decides whether a submit also asks for events, and no
         // data is read through it, so a relaxed load suffices, as in liburing.
         self.kflags.load(Ordering::Relaxed) & IORING_SQ_CQ_OVERFLOW != 0
@@ -926,7 +926,7 @@ struct CompletionQueueInner {
     /// The CQ tail the kernel writes.
     ktail: Word,
     /// The count of completions the kernel dropped.
-    koverflow: Word,
+    kdropped: Word,
     /// Number of slots minus one.
     mask: u32,
     /// Count of CQEs consumed.
@@ -982,7 +982,7 @@ impl CompletionQueueInner {
             cqes,
             khead: word(off.head)?,
             ktail: word(off.tail)?,
-            koverflow: word(off.overflow)?,
+            kdropped: word(off.overflow)?,
             mask: entries - 1,
             head: 0,
             published: 0,
@@ -998,13 +998,12 @@ impl CompletionQueueInner {
         CompletionQueue { tail, cq: self }
     }
 
-    /// Number of completions the kernel dropped because it could not hold
-    /// them, as a 32-bit count.
+    /// Whether the kernel dropped a completion because it could not hold it.
     #[inline]
-    fn overflow(&self) -> u32 {
+    fn has_dropped(&self) -> bool {
         // A count checked after an enter, which no data is read through, so a
         // relaxed load suffices.
-        self.koverflow.load(Ordering::Relaxed)
+        self.kdropped.load(Ordering::Relaxed) != 0
     }
 }
 
@@ -1187,11 +1186,18 @@ impl IoUring {
         self.cq.completion()
     }
 
-    /// Number of completions the kernel dropped because it could not hold
-    /// them, as a 32-bit count.
+    /// Whether the kernel dropped a completion because it could not hold it.
+    /// A dropped completion is lost for good.
     #[inline]
-    pub fn overflow(&self) -> u32 {
-        self.cq.overflow()
+    pub fn has_dropped_completions(&self) -> bool {
+        self.cq.has_dropped()
+    }
+
+    /// Whether the kernel holds completions that did not fit the CQ, which
+    /// a GETEVENTS enter moves into the space that reaping frees.
+    #[inline]
+    pub fn has_overflowed_completions(&self) -> bool {
+        self.sq.has_overflowed_completions()
     }
 
     /// Submit every staged SQE.
@@ -1202,12 +1208,12 @@ impl IoUring {
     /// the kernel consumed.
     #[inline]
     pub fn submit(&mut self) -> io::Result<u32> {
-        let flags = if self.sq.cq_overflow() {
+        let flags = if self.sq.has_overflowed_completions() {
             EnterFlags::GETEVENTS
         } else {
             EnterFlags::empty()
         };
-        self.enter(0, flags, None)
+        self.enter(self.sq.staged, 0, flags, None)
     }
 
     /// Submit every staged SQE, then run a batch of deferred task work, which
@@ -1218,7 +1224,7 @@ impl IoUring {
     /// batch and leaves the rest of the task work for a later enter.
     #[inline]
     pub fn submit_and_get_events(&mut self) -> io::Result<u32> {
-        self.enter(0, EnterFlags::GETEVENTS, None)
+        self.enter(self.sq.staged, 0, EnterFlags::GETEVENTS, None)
     }
 
     /// Submit every staged SQE, then wait until the CQ holds at least one
@@ -1227,7 +1233,7 @@ impl IoUring {
     ///
     /// The wait counts as iowait only when `iowait` is set. Returns the
     /// number of SQEs the kernel consumed. If that falls short of the staged
-    /// count, the kernel returns without waiting. A wait that ends with the CQ
+    /// count, the call returns without waiting. A wait that ends with the CQ
     /// still empty fails the call (`ETIME` on a timeout, `EINTR` on a signal,
     /// `EBADR` after a dropped completion) only when the enter submitted no
     /// SQE. Otherwise the enter returns the count, so `Ok` does not mean a
@@ -1240,25 +1246,23 @@ impl IoUring {
             flags |= EnterFlags::NO_IOWAIT;
         }
 
-        self.enter(1, flags, timeout)
+        self.enter(self.sq.staged, 1, flags, timeout)
     }
 
-    /// Submit every staged SQE and then do what `flags` ask.
+    /// Submit the first `to_submit` staged SQEs, which is all of them or
+    /// none, and then do what `flags` ask.
     ///
     /// `timeout`, when present, bounds a wait for `min_complete` completions
     /// through EXT_ARG. Returns the number of SQEs the kernel consumed, which
-    /// falls short of the staged count when the kernel stopped early, and
-    /// then GETEVENTS was skipped.
-    #[inline]
+    /// falls short of the staged count when the kernel stopped early.
     fn enter(
         &mut self,
+        to_submit: u32,
         min_complete: u32,
         mut flags: EnterFlags,
         timeout: Option<Duration>,
     ) -> io::Result<u32> {
-        // Ask the kernel to submit exactly the staged SQEs, which it reads
-        // from the first slot.
-        let to_submit = self.sq.staged;
+        let get_events = flags.0 & EnterFlags::GETEVENTS.0 != 0;
 
         // A timeout travels in an `io_uring_getevents_arg` with no signal
         // mask, which EXT_ARG tells the kernel to expect. It bounds the wait
@@ -1308,18 +1312,37 @@ impl IoUring {
                 arg_size,
             )
         };
-        if result < 0 {
+
+        let result = if result < 0 {
             // A negative result consumed no SQE.
-            return Err(io::Error::last_os_error());
+            Err(io::Error::last_os_error())
+        } else {
+            // A positive result counts the SQEs the kernel consumed, even when
+            // a wait after the submission failed. Drop them from the queue and
+            // move the rest to the front for the next enter.
+            let consumed = u32::try_from(result).unwrap_or(u32::MAX);
+            self.sq.consume(consumed);
+            Ok(consumed)
+        };
+
+        // The kernel skips GETEVENTS when it submits fewer SQEs than asked,
+        // as when it cannot allocate requests at its memory cgroup's limit
+        // (`EAGAIN`). The deferred task work it skipped posts completions
+        // that return requests to its caches, so without it every later enter
+        // could fall short the same way. Run that task work now, without
+        // submitting or waiting. That enter submits nothing, so it never
+        // repeats this, and its own result adds nothing, since a failure it
+        // meets recurs at the next enter.
+        let short = match &result {
+            Ok(consumed) => *consumed < to_submit,
+            Err(err) => err.raw_os_error() == Some(libc::EAGAIN),
+        };
+
+        if short && to_submit != 0 && get_events {
+            let _ = self.enter(0, 0, EnterFlags::GETEVENTS, None);
         }
 
-        // A positive result counts the SQEs the kernel consumed, even when a
-        // wait after the submission failed. Drop them from the queue and move
-        // the rest to the front for the next enter.
-        let consumed = u32::try_from(result).unwrap_or(u32::MAX);
-        self.sq.consume(consumed);
-
-        Ok(consumed)
+        result
     }
 
     /// Register the ring descriptor `fd` with the calling thread and return
@@ -1577,10 +1600,12 @@ pub mod tests {
         ring.cq.mask + 1
     }
 
-    /// Store `count` in `ring`'s mapped dropped-completion counter, as a
-    /// kernel that dropped that many completions does.
-    pub fn set_overflow(ring: &mut IoUring, count: u32) {
-        ring.cq.koverflow.store(count, Ordering::Relaxed);
+    /// Mark `ring` as having `dropped` completions, as a kernel that dropped
+    /// one does through its mapped counter.
+    pub fn set_dropped_completions(ring: &mut IoUring, dropped: bool) {
+        ring.cq
+            .kdropped
+            .store(u32::from(dropped), Ordering::Relaxed);
     }
 
     /// The shared SQ head and tail of `ring`.
@@ -1941,12 +1966,12 @@ pub mod tests {
         drop(cq.completion());
         assert_eq!(ring.cq_head(), 6);
 
-        // The overflow counter reports what the kernel dropped, read from the
-        // word the layout names.
-        assert_eq!(cq.overflow(), 0);
+        // A dropped completion is reported through the counter word the
+        // layout names.
+        assert!(!cq.has_dropped());
         ring.word(fake_params().cq_off.overflow)
             .store(1, Ordering::Release);
-        assert_eq!(cq.overflow(), 1);
+        assert!(cq.has_dropped());
     }
 
     /// Ring memory whose layout does not fit its mapping is rejected.
@@ -2166,6 +2191,50 @@ pub mod tests {
             completed.sort_unstable();
             assert_eq!(completed, (u64::from(consumed) + 1..=5).collect::<Vec<_>>());
         }
+    }
+
+    /// A submission the kernel cuts short skips GETEVENTS, so the ring runs
+    /// the skipped task work itself, and a completion that waited for it is
+    /// posted.
+    #[test]
+    fn test_short_submission_still_runs_task_work() {
+        let mut ring = IoUring::new(4).unwrap();
+
+        // A receive arms its poll on a socket without data.
+        let (socket, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut buf = [0u8; 1];
+        let recv = SqueueEntry::recv(socket.as_raw_fd(), buf.as_mut_ptr(), 1);
+        // SAFETY: The socket and the buffer outlive the receive's completion
+        // below.
+        unsafe { ring.submission().push(&recv.with_user_data(1)) };
+        assert_eq!(ring.submit().unwrap(), 1);
+
+        // Data arrives, which queues the receive's completion as deferred task
+        // work.
+        std::io::Write::write_all(&mut peer, b"x").unwrap();
+        assert!(ring.completion().is_empty());
+
+        // A rejected wait ends the next submission before a NOP behind it.
+        let word = AtomicU32::new(0);
+        let invalid = SqueueEntry::futex_wait(word.as_ptr(), 0, u64::MAX, u32::MAX);
+        // SAFETY: The kernel rejects the wait before it reads the word, and a
+        // NOP refers to no resources.
+        unsafe {
+            let mut sq = ring.submission();
+            sq.push(&invalid.with_user_data(2));
+            sq.push(&nop(3));
+        }
+        assert_eq!(ring.submit_and_get_events().unwrap(), 1);
+
+        // The receive completed anyway, beside the rejected wait, and the NOP
+        // stays staged.
+        let mut completed: Vec<_> = ring
+            .completion()
+            .map(|cqe| (cqe.user_data(), cqe.result()))
+            .collect();
+        completed.sort_unstable();
+        assert_eq!(completed, [(1, 1), (2, -libc::EINVAL)]);
+        assert_eq!(ring.submission().len(), 1);
     }
 
     /// A vectored send to a socket whose peer has closed fails with `EPIPE`
