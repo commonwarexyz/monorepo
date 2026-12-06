@@ -1065,6 +1065,13 @@ where
     let items = journal.read_many(&[1, 4, 12]).await.unwrap();
     assert_eq!(items, vec![100, 400, 1200]);
 
+    let borrowed = [&1u64, &4, &12];
+    assert_eq!(journal.read_many(&borrowed).await.unwrap(), items);
+    assert_eq!(
+        journal.try_read_many_sync(&borrowed),
+        journal.try_read_many_sync(&[1, 4, 12])
+    );
+
     journal.destroy().await.unwrap();
 }
 
