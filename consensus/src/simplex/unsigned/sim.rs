@@ -3880,6 +3880,11 @@ fn sim_n4_slow_certify_floor_finalize_liveness() {
     run_sim_n4_slow_certify_floor_finalize_liveness::<Unsigned>(5);
 }
 
+#[test]
+fn sim_signed_n4_slow_certify_floor_finalize_liveness() {
+    run_sim_n4_slow_certify_floor_finalize_liveness::<SignedEd>(5);
+}
+
 /// Exercises n = 7 (Q = 5, W = 3) over FIFO links with cyclic leaders Z1, A, B, C, Z2, D, E
 /// (Z1, Z2 faulty). Honest node A receives selective faulty Finalize votes at each faulty
 /// checkpoint (Z2, Z1), deciding and pruning the segment's honest views before honest node B's

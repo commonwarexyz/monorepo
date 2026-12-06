@@ -10175,5 +10175,203 @@ mod tests {
                 );
             }
         }
+
+        #[test]
+        fn test_signed_floor_view_r7_finalize_and_certificate_upgrade_and_restart() {
+            let epoch = Epoch::new(1);
+            let (mut states, schemes, verifier, genesis) = make_signed_cluster(4, epoch); // Q = 3, W = 2
+            let round1 = Round::new(epoch, View::new(1));
+            let c1 = Candidate::new(round1, View::zero(), genesis.id(), digest(81));
+            let mut journal = Vec::new();
+
+            // Adopt statement floor c1 from W = 2 Finalized statements (no certificate yet).
+            for peer in [1u32, 2] {
+                for o in
+                    states[0].statement(Participant::new(peer), Statement::Finalized(c1.clone()))
+                {
+                    if let Output::Record(r) = o {
+                        journal.push(r);
+                    }
+                }
+            }
+            assert_eq!(states[0].highest_finalized(), &c1);
+
+            // Receive Q - 1 = 2 peer signed Finalize(c1, sig) votes: R4 casts own Notarized(c1),
+            // but no floor certificate is assembled yet (only 2 of Q = 3 Finalize signatures).
+            for peer in [1usize, 2] {
+                let sig = sign_finalize(&schemes[peer], &c1);
+                let out = states[0].vote(
+                    Participant::from_usize(peer),
+                    Vote::Finalize(c1.clone(), sig),
+                );
+                assert!(
+                    !out.iter()
+                        .any(|o| matches!(o, Output::Report(Activity::Finalization(_)))),
+                    "2 peer Finalize signatures cannot assemble a Q = 3 floor certificate"
+                );
+                for o in out {
+                    if let Output::Record(r) = o {
+                        journal.push(r);
+                    }
+                }
+            }
+
+            // Local certify(c1, true) arrives at the floor view: R7 signs and broadcasts own
+            // Finalize(c1, sig0), completing Q = 3 and upgrading the floor to a verified
+            // transferable Finalization certificate.
+            let out_cert = states[0].certified(round1, c1.payload, true);
+            let own_fin = out_cert
+                .iter()
+                .find_map(|o| match o {
+                    Output::Broadcast(v @ Vote::Finalize(c, _)) if *c == c1 => Some(v.clone()),
+                    _ => None,
+                })
+                .expect("floor R7 must broadcast signed own Finalize(c1)");
+            let rec_pos = out_cert
+                .iter()
+                .position(|o| matches!(o, Output::Record(Record::Vote(v)) if *v == own_fin))
+                .expect("floor R7 must journal signed Finalize");
+            let bcast_pos = out_cert
+                .iter()
+                .position(|o| matches!(o, Output::Broadcast(v) if *v == own_fin))
+                .expect("floor R7 must broadcast signed Finalize");
+            assert!(
+                rec_pos < bcast_pos,
+                "floor R7 must journal before Broadcast"
+            );
+            let fin = out_cert
+                .iter()
+                .find_map(|o| match o {
+                    Output::Report(Activity::Finalization(f)) => Some(f.clone()),
+                    _ => None,
+                })
+                .expect("own signed Finalize at the floor must complete Q = 3 certificate upgrade");
+            let mut rng = test_rng();
+            assert!(fin.verify(&mut rng, &verifier, &Sequential));
+            for o in out_cert {
+                if let Output::Record(r) = o {
+                    journal.push(r);
+                }
+            }
+
+            // Summaries restate own signed Finalize(c1) at the floor view.
+            assert!(
+                states[0]
+                    .build_summary()
+                    .iter()
+                    .flat_map(|b| b.statements())
+                    .any(|s| matches!(s, Statement::Finalize(c, _) if *c == c1))
+            );
+
+            // Restart preserves own signed Finalize(c1) and the upgraded floor certificate without
+            // broadcasting a second Finalize vote.
+            let elector = RoundRobin::<Sha256>::default().build(schemes[0].participants());
+            let mut restarted = State::with_floor(
+                epoch,
+                schemes[0].clone(),
+                elector,
+                Floor::Genesis(genesis.payload),
+            );
+            for rec in journal {
+                restarted.replay(rec).unwrap();
+            }
+            let end_out = restarted.end_replay();
+            assert!(
+                !end_out
+                    .iter()
+                    .any(|o| matches!(o, Output::Broadcast(v) if *v == own_fin))
+            );
+            assert!(
+                end_out
+                    .iter()
+                    .any(|o| matches!(o, Output::Report(Activity::Finalization(f)) if *f == fin))
+            );
+            assert!(restarted.own_votes(View::new(1)).contains(&own_fin));
+            assert!(restarted.certified(round1, c1.payload, true).is_empty());
+
+            // Also verify future-Q1 + statement-floor ordering under Signed (both
+            // certify-before-adoption and certify-after-adoption): own Notarized(c2) is journaled
+            // and broadcast strictly before signed own Finalize(c2, sig), and replay sends neither.
+            let round2 = Round::new(epoch, View::new(2));
+            let c2 = Candidate::new(round2, View::new(1), c1.id(), digest(82));
+            for cert_before_adopt in [true, false] {
+                let (mut s, sc, _v, g) = make_signed_cluster(4, epoch);
+                let mut j = Vec::new();
+                for peer in [1u32, 2, 3] {
+                    for o in s[0].vote(Participant::new(peer), Vote::Notarize(c2.clone())) {
+                        if let Output::Record(r) = o {
+                            j.push(r);
+                        }
+                    }
+                }
+                assert_eq!(s[0].current_view(), View::new(1));
+                assert!(s[0].own_votes(View::new(2)).is_empty());
+                let trigger_out = if cert_before_adopt {
+                    for o in s[0].certified(round2, c2.payload, true) {
+                        if let Output::Record(r) = o {
+                            j.push(r);
+                        }
+                    }
+                    for o in s[0].statement(Participant::new(1), Statement::Finalized(c2.clone())) {
+                        if let Output::Record(r) = o {
+                            j.push(r);
+                        }
+                    }
+                    s[0].statement(Participant::new(2), Statement::Finalized(c2.clone()))
+                } else {
+                    for peer in [1u32, 2] {
+                        for o in
+                            s[0].statement(Participant::new(peer), Statement::Finalized(c2.clone()))
+                        {
+                            if let Output::Record(r) = o {
+                                j.push(r);
+                            }
+                        }
+                    }
+                    s[0].certified(round2, c2.payload, true)
+                };
+                let rec_not = trigger_out
+                    .iter()
+                    .position(|o| matches!(o, Output::Record(Record::Vote(Vote::Notarized(c))) if *c == c2))
+                    .expect("signed floor R7 must journal own Notarized(c2) first");
+                let bcast_not = trigger_out
+                    .iter()
+                    .position(|o| matches!(o, Output::Broadcast(Vote::Notarized(c)) if *c == c2))
+                    .expect("signed floor R7 must broadcast own Notarized(c2) first");
+                let rec_fin = trigger_out
+                    .iter()
+                    .position(|o| matches!(o, Output::Record(Record::Vote(Vote::Finalize(c, _))) if *c == c2))
+                    .expect("signed floor R7 must journal signed Finalize(c2)");
+                let bcast_fin = trigger_out
+                    .iter()
+                    .position(|o| matches!(o, Output::Broadcast(Vote::Finalize(c, _)) if *c == c2))
+                    .expect("signed floor R7 must broadcast signed Finalize(c2)");
+                assert!(rec_not < bcast_not);
+                assert!(rec_fin < bcast_fin);
+                assert!(rec_not < rec_fin);
+                assert!(bcast_not < bcast_fin);
+                for o in trigger_out {
+                    if let Output::Record(r) = o {
+                        j.push(r);
+                    }
+                }
+                let el = RoundRobin::<Sha256>::default().build(sc[0].participants());
+                let mut re = State::with_floor(epoch, sc[0].clone(), el, Floor::Genesis(g.payload));
+                for rec in j {
+                    re.replay(rec).unwrap();
+                }
+                let re_out = re.end_replay();
+                assert!(
+                    !re_out
+                        .iter()
+                        .any(|o| matches!(o, Output::Broadcast(Vote::Notarized(c)) if *c == c2))
+                );
+                assert!(
+                    !re_out
+                        .iter()
+                        .any(|o| matches!(o, Output::Broadcast(Vote::Finalize(c, _)) if *c == c2))
+                );
+            }
+        }
     }
 }
