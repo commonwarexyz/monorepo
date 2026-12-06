@@ -24,6 +24,7 @@ pub mod distributed;
 pub mod dkg;
 pub mod field;
 pub mod params;
+pub mod presign;
 pub mod simd_ops;
 pub mod threshold;
 pub mod uov;
