@@ -5,8 +5,8 @@
 use super::super::TestFaultConfig;
 use super::super::{
     AUDIT_CHAL_DOMAIN, MacMode, PRG_DBL_HI_DOMAIN, PRG_DBL_LO_DOMAIN, PRG_RAND_DOMAIN,
-    PRG_SIG_ZERO_DOMAIN, PRG_ZERO_DOMAIN, ROUND_TIMEOUT, RoundFault, SALT_COMMIT_DOMAIN, hash32,
-    transport::P2pTransport, wipe_bytes, wipe_vecs,
+    PRG_SIG_ZERO_DOMAIN, PRG_ZERO_DOMAIN, ROUND_TIMEOUT, RoundFault, SALT_COMMIT_DOMAIN,
+    audit::audit_seed_commit, hash32, transport::P2pTransport, wipe_bytes, wipe_vecs,
 };
 use commonware_cryptography::{
     PublicKey,
@@ -93,13 +93,13 @@ impl BatchLayout {
 
     pub(crate) const fn r1_header_for(&self, pos: usize) -> usize {
         if pos < self.degree {
-            32
+            64
         } else if pos < self.deg_hi {
-            32 + 16
+            64 + 16
         } else if pos < self.d_sign {
-            32 + 32
+            64 + 32
         } else {
-            32 + 32 + self.zsig_blind_bytes()
+            64 + 32 + self.zsig_blind_bytes()
         }
     }
 
@@ -156,6 +156,8 @@ impl ConflictGraph {
 pub(crate) struct Round1Output {
     pub my_salt_seed: [u8; 16],
     pub salt_commits: Vec<[u8; 32]>,
+    pub my_audit_seed: [u8; 16],
+    pub audit_commits: Vec<[u8; 32]>,
     pub audit_blind_16: Vec<u8>,
     pub z2f_blind_16: Vec<u8>,
     pub zsig_blind_16: Vec<u8>,
@@ -177,6 +179,7 @@ pub(crate) struct Round1Output {
 impl Drop for Round1Output {
     fn drop(&mut self) {
         wipe_bytes(&mut self.my_salt_seed);
+        wipe_bytes(&mut self.my_audit_seed);
         wipe_bytes(&mut self.audit_blind_16);
         wipe_bytes(&mut self.z2f_blind_16);
         wipe_bytes(&mut self.zsig_blind_16);
@@ -225,11 +228,17 @@ where
         SALT_COMMIT_DOMAIN,
         &[&(my_idx as u32).to_le_bytes(), &my_salt_seed],
     );
+    // Separate audit-seed commitment revealed ONLY after Step 3 so Kings 1-3 cannot predict
+    // the 128-bit RLC challenge vectors when choosing their broadcasts.
+    let mut my_audit_seed = [0u8; 16];
+    context.fill_bytes(&mut my_audit_seed);
+    let my_audit_commit = audit_seed_commit(my_idx, &my_audit_seed);
 
     let mut send_r1: Vec<Vec<u8>> = (0..layout.m)
         .map(|p_pos| {
             let mut buf = Vec::with_capacity(layout.r1_len_for(p_pos));
             buf.extend_from_slice(&my_salt_commit);
+            buf.extend_from_slice(&my_audit_commit);
             buf
         })
         .collect();
@@ -289,6 +298,10 @@ where
         .iter()
         .map(|msg| msg[..32].try_into().expect("32 bytes"))
         .collect();
+    let audit_commits: Vec<[u8; 32]> = recv_r1
+        .iter()
+        .map(|msg| msg[32..64].try_into().expect("32 bytes"))
+        .collect();
 
     let (
         audit_dealers,
@@ -321,6 +334,8 @@ where
     Ok(Round1Output {
         my_salt_seed,
         salt_commits,
+        my_audit_seed,
+        audit_commits,
         audit_blind_16,
         z2f_blind_16,
         zsig_blind_16,
@@ -534,7 +549,7 @@ fn extract_round1_blinds<P: Params>(
                 16,
             ));
         } else {
-            audit_dealers.push(recv_r1[d_pos][32..48].to_vec());
+            audit_dealers.push(recv_r1[d_pos][64..80].to_vec());
         }
         if layout.my_pos < layout.deg_hi {
             z2f_blind_dealers.push(prg_expand(
@@ -544,7 +559,7 @@ fn extract_round1_blinds<P: Params>(
                 16,
             ));
         } else {
-            z2f_blind_dealers.push(recv_r1[d_pos][48..64].to_vec());
+            z2f_blind_dealers.push(recv_r1[d_pos][80..96].to_vec());
         }
         if layout.sig_zero_len > 0 {
             if layout.my_pos < layout.d_sign {
@@ -555,7 +570,7 @@ fn extract_round1_blinds<P: Params>(
                     16,
                 ));
             } else {
-                zsig_blind_dealers.push(recv_r1[d_pos][64..80].to_vec());
+                zsig_blind_dealers.push(recv_r1[d_pos][96..112].to_vec());
             }
         }
     }
@@ -908,19 +923,22 @@ where
                 proven_cheaters.insert(d_id);
             }
             Err(_) => {
-                if layout.m > 4 * layout.degree
-                    && let Ok(dec) = code_2f.decode_with_blame(&dz2f_refs, layout.degree)
-                {
-                    if dec.secret.as_slice() != [0u8; 16] {
-                        proven_cheaters.insert(d_id);
-                    } else {
-                        for p in dec.cheaters {
-                            conflicts.record_conflict(d_id, p);
-                            round_disputed_dealers.insert(d_id);
+                // Only decode/blame degree-2f errors when m > 4*degree (N5f1); in N3f1
+                // (m <= 4*degree), never blindly mark all dealers as disputed, or 1 Byzantine
+                // receiver lying on all dealers would evict the entire honest committee.
+                if layout.m > 4 * layout.degree {
+                    if let Ok(dec) = code_2f.decode_with_blame(&dz2f_refs, layout.degree) {
+                        if dec.secret.as_slice() != [0u8; 16] {
+                            proven_cheaters.insert(d_id);
+                        } else {
+                            for p in dec.cheaters {
+                                conflicts.record_conflict(d_id, p);
+                                round_disputed_dealers.insert(d_id);
+                            }
                         }
+                    } else {
+                        proven_cheaters.insert(d_id);
                     }
-                } else {
-                    round_disputed_dealers.insert(d_id);
                 }
             }
         }
@@ -946,7 +964,12 @@ where
     conflicts.collect_proven_cheaters(layout.degree, &mut proven_cheaters);
     if !proven_cheaters.is_empty() {
         RoundFault::Blamed(proven_cheaters.into_iter().collect())
-    } else if !round_disputed_dealers.is_empty() {
+    } else if !round_disputed_dealers.is_empty()
+        && round_disputed_dealers.len() <= layout.degree
+        && !round_disputed_dealers.contains(&key_share.index)
+        && active_ids.len().saturating_sub(round_disputed_dealers.len())
+            >= key_share.signing_threshold
+    {
         for &d in &round_disputed_dealers {
             conflicts.temp_excluded_dealers.insert(d);
         }
@@ -973,9 +996,28 @@ fn attribute_zsig_dealer(
             proven_cheaters.insert(d_id);
         }
         Err(_) => {
-            let mut outlier_found = false;
-            if layout.m > layout.d_sign + 1 {
-                for skip in layout.d_sign..layout.m {
+            let max_e = code_sign.max_correctable_errors();
+            if max_e >= layout.degree {
+                // N5f1: code_sign has >= 2*f parity symbols so Berlekamp-Welch uniquely
+                // decodes up to f simultaneous Byzantine receivers at ANY position 0..m.
+                match code_sign.decode_with_blame(dzs_refs, max_e) {
+                    Ok(dec) => {
+                        if dec.secret.as_slice() != [0u8; 16] {
+                            proven_cheaters.insert(d_id);
+                        } else {
+                            for p in dec.cheaters {
+                                conflicts.record_conflict(d_id, p);
+                                round_disputed_dealers.insert(d_id);
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        proven_cheaters.insert(d_id);
+                    }
+                }
+            } else if layout.m > layout.d_sign + 1 {
+                // Single-outlier fallback across ALL positions 0..m (including pos < d_sign).
+                for skip in 0..layout.m {
                     let sub_ids: Vec<usize> = active_ids
                         .iter()
                         .enumerate()
@@ -997,13 +1039,9 @@ fn attribute_zsig_dealer(
                             conflicts.record_conflict(d_id, active_ids[skip]);
                             round_disputed_dealers.insert(d_id);
                         }
-                        outlier_found = true;
                         break;
                     }
                 }
-            }
-            if !outlier_found {
-                round_disputed_dealers.insert(d_id);
             }
         }
     }

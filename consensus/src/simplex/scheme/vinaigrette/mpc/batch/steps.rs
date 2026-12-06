@@ -6,13 +6,17 @@ use super::super::TestFaultConfig;
 use super::{
     super::{
         RoundFault, SALT_COMMIT_DOMAIN,
-        audit::{p2p_active_audit, run_king_zero_leakage_dispute, run_step1_zero_leakage_dispute},
+        audit::{
+            p2p_active_audit, p2p_reveal_committed_seed, run_king_zero_leakage_dispute_checked,
+            run_step1_zero_leakage_dispute,
+        },
         hash32,
         transport::P2pTransport,
         wipe_bytes, wipe_vecs,
     },
     round1::{BatchLayout, ConflictGraph, Round1Output, attribute_round1_dealers},
 };
+use std::collections::BTreeSet;
 use commonware_cryptography::{
     PublicKey,
     vinaigrette::{
@@ -27,7 +31,6 @@ use commonware_runtime::Clock;
 
 /// Output of Steps 1-3 + active audit. Secret matrices are automatically zeroized on drop.
 pub(crate) struct Steps123Output {
-    pub batch_salt_seed: [u8; 16],
     pub valid_slots: Vec<usize>,
     pub m_sig_local_cm: Vec<Vec<u8>>,
     pub slot_salts: Vec<[u8; 16]>,
@@ -149,7 +152,8 @@ where
         Ok(v) => v,
         Err(RoundFault::KingDispute { king_id }) => {
             wipe_bytes(&mut s1_deg_f);
-            return Err(run_king_zero_leakage_dispute(
+            let prev = [(king1, s1_opened.as_slice())];
+            let (fault_res, edges) = run_king_zero_leakage_dispute_checked(
                 clock,
                 chan,
                 rbase + 10,
@@ -159,8 +163,15 @@ where
                 code_2f,
                 king_id,
                 &s2_local_2f,
+                &prev,
             )
-            .await);
+            .await;
+            return Err(resolve_dispute_with_conflicts(
+                fault_res,
+                edges,
+                layout.degree,
+                conflicts,
+            ));
         }
         Err(e) => {
             wipe_bytes(&mut s1_deg_f);
@@ -196,7 +207,8 @@ where
             wipe_bytes(&mut s1_deg_f);
             wipe_bytes(&mut s2_deg_f);
             wipe_vecs(&mut h_shares);
-            return Err(run_king_zero_leakage_dispute(
+            let prev = [(king1, s1_opened.as_slice()), (king2, s2_opened.as_slice())];
+            let (fault_res, edges) = run_king_zero_leakage_dispute_checked(
                 clock,
                 chan,
                 rbase + 14,
@@ -206,9 +218,38 @@ where
                 code_2f,
                 king_id,
                 &s3_local_2f,
+                &prev,
             )
-            .await);
+            .await;
+            return Err(resolve_dispute_with_conflicts(
+                fault_res,
+                edges,
+                layout.degree,
+                conflicts,
+            ));
         }
+        Err(e) => {
+            wipe_bytes(&mut s1_deg_f);
+            wipe_bytes(&mut s2_deg_f);
+            wipe_vecs(&mut h_shares);
+            return Err(e);
+        }
+    };
+
+    // Reveal the Round-1 committed audit_seed ONLY AFTER Kings 1-3 have broadcast so no King
+    // can predict the 128-bit RLC challenge vectors.
+    let audit_seed = match p2p_reveal_committed_seed(
+        clock,
+        chan,
+        rbase + 16,
+        35,
+        &r1.my_audit_seed,
+        &r1.audit_commits,
+        active_ids,
+    )
+    .await
+    {
+        Ok(s) => s,
         Err(e) => {
             wipe_bytes(&mut s1_deg_f);
             wipe_bytes(&mut s2_deg_f);
@@ -223,8 +264,8 @@ where
     let audit_res = run_batch_active_audit(
         clock,
         chan,
-        rbase + 16,
-        &batch_salt_seed,
+        rbase + 17,
+        &audit_seed,
         layout,
         active_ids,
         code_f,
@@ -251,9 +292,9 @@ where
                 attribute_round1_dealers(
                     clock,
                     chan,
-                    rbase + 18,
+                    rbase + 20,
                     attempt,
-                    &batch_salt_seed,
+                    &audit_seed,
                     layout,
                     active_ids,
                     code_f,
@@ -308,7 +349,6 @@ where
         .collect();
 
     Ok(Steps123Output {
-        batch_salt_seed,
         valid_slots,
         m_sig_local_cm,
         slot_salts,
@@ -404,4 +444,23 @@ where
     wipe_bytes(&mut zero_2f_concat);
     wipe_bytes(&mut zeros_sig_concat);
     res
+}
+
+fn resolve_dispute_with_conflicts(
+    fault: RoundFault,
+    edges: Vec<(usize, usize)>,
+    degree: usize,
+    conflicts: &mut ConflictGraph,
+) -> RoundFault {
+    for (prev_king, minor_peer) in edges {
+        conflicts.record_conflict(prev_king, minor_peer);
+    }
+    if matches!(fault, RoundFault::Retry) {
+        let mut proven = BTreeSet::new();
+        conflicts.collect_proven_cheaters(degree, &mut proven);
+        if !proven.is_empty() {
+            return RoundFault::Blamed(proven.into_iter().collect());
+        }
+    }
+    fault
 }

@@ -1,9 +1,9 @@
 //! DoS-hardened framed P2P transport and Direct King-DN star opening primitives.
 
 use super::{
-    KING_DISPUTE, KING_OK, KING_TIMEOUT, MAX_COMPLETED_PER_SENDER, MAX_P2P_CHUNKS,
-    MAX_PARTIALS_PER_SENDER, P2P_CHUNK_BYTES, P2P_HEADER_BYTES, P2pError, P2pProtocolReport,
-    ROUND_TIMEOUT, RoundFault, SALT_COMMIT_DOMAIN, hash32,
+    KING_DISPUTE, KING_OK, KING_TIMEOUT, MAX_BUFFERED_BYTES_PER_SENDER, MAX_COMPLETED_PER_SENDER,
+    MAX_P2P_CHUNKS, MAX_PARTIALS_PER_SENDER, P2P_CHUNK_BYTES, P2P_HEADER_BYTES, P2pError,
+    P2pProtocolReport, ROUND_TIMEOUT, RoundFault, SALT_COMMIT_DOMAIN, hash32,
 };
 use commonware_cryptography::{PublicKey, vinaigrette::distributed::RsCode};
 use commonware_macros::select;
@@ -35,6 +35,8 @@ where
     blocker: B,
     partials: BTreeMap<MsgKey, PartialChunks>,
     completed: BTreeMap<MsgKey, Vec<u8>>,
+    sender_bytes: BTreeMap<usize, usize>,
+    min_active_round: u32,
     blamed: BTreeSet<usize>,
     rounds: usize,
     bytes_sent: usize,
@@ -66,6 +68,8 @@ where
             blocker,
             partials: BTreeMap::new(),
             completed: BTreeMap::new(),
+            sender_bytes: BTreeMap::new(),
+            min_active_round: 0,
             blamed: BTreeSet::new(),
             rounds: 0,
             bytes_sent: 0,
@@ -210,8 +214,53 @@ where
         Ok(())
     }
 
-    /// Ingests an untrusted wire frame, enforcing session filtering, chunk bounds, and
-    /// per-sender reassembly caps to prevent remote OOM DoS.
+    fn dec_sender_bytes(&mut self, sender_id: usize, bytes: usize) {
+        if let Some(used) = self.sender_bytes.get_mut(&sender_id) {
+            *used = used.saturating_sub(bytes);
+            if *used == 0 {
+                self.sender_bytes.remove(&sender_id);
+            }
+        }
+    }
+
+    fn take_completed(&mut self, key: &MsgKey) -> Option<Vec<u8>> {
+        let msg = self.completed.remove(key)?;
+        self.dec_sender_bytes(key.3, msg.len());
+        Some(msg)
+    }
+
+    /// Evicts stale frames from rounds far behind `current_round` to bound in-session memory.
+    fn prune_stale_rounds(&mut self, current_round: u32) {
+        let floor = current_round.saturating_sub(16);
+        if floor <= self.min_active_round {
+            return;
+        }
+        self.min_active_round = floor;
+        let stale_p: Vec<MsgKey> = self
+            .partials
+            .keys()
+            .copied()
+            .filter(|k| k.1 < floor)
+            .collect();
+        for k in stale_p {
+            if let Some((_, chunks)) = self.partials.remove(&k) {
+                let bytes: usize = chunks.iter().filter_map(|c| c.as_ref().map(Vec::len)).sum();
+                self.dec_sender_bytes(k.3, bytes);
+            }
+        }
+        let stale_c: Vec<MsgKey> = self
+            .completed
+            .keys()
+            .copied()
+            .filter(|k| k.1 < floor)
+            .collect();
+        for k in stale_c {
+            let _ = self.take_completed(&k);
+        }
+    }
+
+    /// Ingests an untrusted wire frame, enforcing session filtering, stale-round eviction,
+    /// chunk bounds, per-sender reassembly counts, and per-sender total byte caps.
     pub(crate) fn ingest_raw(&mut self, sender_pk: &Pk, data: &[u8]) {
         if data.len() < P2P_HEADER_BYTES {
             return;
@@ -232,7 +281,8 @@ where
         let chunk_idx = u16::from_le_bytes(data[13..15].try_into().unwrap());
         let total_chunks = u16::from_le_bytes(data[15..17].try_into().unwrap());
         let body = &data[P2P_HEADER_BYTES..];
-        if total_chunks == 0
+        if round < self.min_active_round
+            || total_chunks == 0
             || total_chunks > MAX_P2P_CHUNKS
             || chunk_idx >= total_chunks
             || body.len() > P2P_CHUNK_BYTES
@@ -244,6 +294,10 @@ where
             return;
         }
         let is_remote = self.my_idx != Some(sender_id);
+        let used = self.sender_bytes.get(&sender_id).copied().unwrap_or(0);
+        if is_remote && used.saturating_add(body.len()) > MAX_BUFFERED_BYTES_PER_SENDER {
+            return;
+        }
         if total_chunks == 1 {
             if is_remote
                 && self.completed.keys().filter(|k| k.3 == sender_id).count()
@@ -251,6 +305,7 @@ where
             {
                 return;
             }
+            *self.sender_bytes.entry(sender_id).or_insert(0) += body.len();
             self.completed.insert(key, body.to_vec());
             return;
         }
@@ -269,6 +324,7 @@ where
         }
         if entry.1[chunk_idx as usize].is_none() {
             entry.1[chunk_idx as usize] = Some(body.to_vec());
+            *self.sender_bytes.entry(sender_id).or_insert(0) += body.len();
         }
         if entry.1.iter().all(Option::is_some) {
             let (_, chunks) = self.partials.remove(&key).unwrap();
@@ -281,6 +337,7 @@ where
                 && self.completed.keys().filter(|k| k.3 == sender_id).count()
                     >= MAX_COMPLETED_PER_SENDER
             {
+                self.dec_sender_bytes(sender_id, total_len);
                 return;
             }
             self.completed.insert(key, assembled);
@@ -301,9 +358,10 @@ where
         expected_ids: &[usize],
         timeout: Duration,
     ) -> Result<Result<Vec<Vec<u8>>, Vec<usize>>, P2pError> {
+        self.prune_stale_rounds(round);
         let mut out: Vec<Option<Vec<u8>>> = expected_ids
             .iter()
-            .map(|&id| self.completed.remove(&(self.session_id, round, tag, id)))
+            .map(|&id| self.take_completed(&(self.session_id, round, tag, id)))
             .collect();
         let mut remaining = out.iter().filter(|x| x.is_none()).count();
         if remaining == 0 {
@@ -326,7 +384,7 @@ where
                     self.ingest_raw(&pk, buf.as_ref());
                     for (pos, &id) in expected_ids.iter().enumerate() {
                         if out[pos].is_none()
-                            && let Some(msg) = self.completed.remove(&(self.session_id, round, tag, id))
+                            && let Some(msg) = self.take_completed(&(self.session_id, round, tag, id))
                         {
                             out[pos] = Some(msg);
                             remaining -= 1;
@@ -348,9 +406,10 @@ where
         expected_ids: &[usize],
         timeout: Duration,
     ) -> Result<Vec<Option<Vec<u8>>>, P2pError> {
+        self.prune_stale_rounds(round);
         let mut out: Vec<Option<Vec<u8>>> = expected_ids
             .iter()
-            .map(|&id| self.completed.remove(&(self.session_id, round, tag, id)))
+            .map(|&id| self.take_completed(&(self.session_id, round, tag, id)))
             .collect();
         let mut remaining = out.iter().filter(|x| x.is_none()).count();
         if remaining == 0 {
@@ -368,7 +427,7 @@ where
                     self.ingest_raw(&pk, buf.as_ref());
                     for (pos, &id) in expected_ids.iter().enumerate() {
                         if out[pos].is_none()
-                            && let Some(msg) = self.completed.remove(&(self.session_id, round, tag, id))
+                            && let Some(msg) = self.take_completed(&(self.session_id, round, tag, id))
                         {
                             out[pos] = Some(msg);
                             remaining -= 1;
@@ -380,6 +439,60 @@ where
         Ok(out)
     }
 
+    /// Receives the first payload from any helper in `helpers` satisfying `is_valid`,
+    /// returning immediately without waiting for withholding Byzantine helpers.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn p2p_repair_exchange_timed<E, F>(
+        &mut self,
+        clock: &E,
+        round: u32,
+        tag: u8,
+        send_to: &[(usize, Vec<u8>)],
+        helpers: &[usize],
+        timeout: Duration,
+        is_valid: F,
+    ) -> Result<Option<Vec<u8>>, P2pError>
+    where
+        E: Clock,
+        F: Fn(&[u8]) -> bool,
+    {
+        self.rounds += 1;
+        for (dst, payload) in send_to {
+            self.send_framed(*dst, round, tag, payload)?;
+        }
+        if helpers.is_empty() {
+            return Ok(None);
+        }
+        self.prune_stale_rounds(round);
+        for &id in helpers {
+            if let Some(msg) = self.take_completed(&(self.session_id, round, tag, id))
+                && is_valid(&msg)
+            {
+                return Ok(Some(msg));
+            }
+        }
+        let sleep = clock.sleep(timeout);
+        futures::pin_mut!(sleep);
+        loop {
+            select! {
+                _ = &mut sleep => {
+                    return Ok(None);
+                },
+                res = self.receiver.recv() => {
+                    let (pk, buf) = res.map_err(|_| P2pError::TransportClosed)?;
+                    self.ingest_raw(&pk, buf.as_ref());
+                    for &id in helpers {
+                        if let Some(msg) = self.take_completed(&(self.session_id, round, tag, id))
+                            && is_valid(&msg)
+                        {
+                            return Ok(Some(msg));
+                        }
+                    }
+                },
+            }
+        }
+    }
+
     /// Receives a single message from `sender_id` up to `timeout`.
     pub async fn recv_one_timed<E: Clock>(
         &mut self,
@@ -389,8 +502,9 @@ where
         sender_id: usize,
         timeout: Duration,
     ) -> Result<Option<Vec<u8>>, P2pError> {
+        self.prune_stale_rounds(round);
         let key = (self.session_id, round, tag, sender_id);
-        if let Some(msg) = self.completed.remove(&key) {
+        if let Some(msg) = self.take_completed(&key) {
             return Ok(Some(msg));
         }
         let sleep = clock.sleep(timeout);
@@ -403,7 +517,7 @@ where
                 res = self.receiver.recv() => {
                     let (pk, buf) = res.map_err(|_| P2pError::TransportClosed)?;
                     self.ingest_raw(&pk, buf.as_ref());
-                    if let Some(msg) = self.completed.remove(&key) {
+                    if let Some(msg) = self.take_completed(&key) {
                         return Ok(Some(msg));
                     }
                 },

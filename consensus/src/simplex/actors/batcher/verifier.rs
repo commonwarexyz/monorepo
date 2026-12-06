@@ -256,10 +256,21 @@ impl<C, S: CertificateScheme> Certification<C, S> {
             // them with their context so proposal changes can filter them.
             let certificate = if verified.len() + result.verified.len() >= quorum {
                 let prior = verified.drain(..).map(|(_, attestation)| attestation);
-                let certificate = scheme
+                let assembled = scheme
                     .assemble(non_empty![@prior.chain(result.verified)], &strategy)
                     .expect("verified quorum must assemble");
-                Some(wrap(context, certificate))
+                if !fallback
+                    || scheme.verify_certificate::<_, D>(
+                        &mut rng,
+                        subject(&context),
+                        &assembled,
+                        &strategy,
+                    )
+                {
+                    Some(wrap(context, assembled))
+                } else {
+                    None
+                }
             } else {
                 verified.extend(
                     result

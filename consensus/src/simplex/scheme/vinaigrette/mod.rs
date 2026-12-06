@@ -1148,7 +1148,7 @@ mod tests {
                     (ptx, prx),
                     oracle.control(validator.clone()),
                 );
-                p2p_mb.advance(View::new(1), View::zero());
+                p2p_mb.advance(epoch, View::new(1), View::zero());
                 actor_handles.push(p2p_actor.start());
 
                 let reporter = mocks::reporter::Reporter::new(

@@ -208,7 +208,9 @@ where
             }
             Err(RoundFault::TimedOut(missing)) => {
                 for id in missing {
-                    active_ids.retain(|&x| x != id);
+                    if id != my_idx {
+                        active_ids.retain(|&x| x != id);
+                    }
                 }
             }
             Err(
