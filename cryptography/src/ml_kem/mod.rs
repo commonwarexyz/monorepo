@@ -539,6 +539,24 @@ mod tests {
         assert!(V::encapsulate(test_rng(), &ek).is_none());
     }
 
+    /// Checks that decapsulation rejects a key whose stored hash of the encapsulation key is wrong,
+    /// as the FIPS 203 hash check requires. The hash is the 32 bytes before the final 32.
+    #[rstest]
+    // NIST security category 1
+    #[case::ml_kem_512(MlKem512)]
+    // NIST security category 3
+    #[case::ml_kem_768(MlKem768)]
+    // NIST security category 5
+    #[case::ml_kem_1024(MlKem1024)]
+    fn rejects_corrupt_decapsulation_key<V: Variant>(#[case] _kem: V) {
+        let mut rng = test_rng();
+        let (dk, ek) = V::generate(&mut rng);
+        let (ct, _) = V::encapsulate(&mut rng, &ek).unwrap();
+        let mut bytes = dk.0.to_vec();
+        bytes[V::DECAPSULATION_KEY_LENGTH - 64] ^= 1;
+        assert!(V::decapsulate(decapsulation_key(bytes), &ct).is_none());
+    }
+
     /// Checks that aws-lc's randomized ML-KEM interoperates with this module in both directions.
     /// Each case names the aws-lc algorithm of its parameter set.
     #[rstest]
