@@ -16,10 +16,11 @@ use commonware_mac::{
 };
 use commonware_runtime::{
     Clock as _, Runner as _, Supervisor as _,
+    buffer::paged::CacheRef,
     tokio::{self, telemetry::Logs},
 };
 use commonware_utils::{
-    Participant,
+    NZU16, NZUsize, Participant,
     ordered::{Map, Set},
 };
 use std::{
@@ -366,7 +367,7 @@ fn run_validator(log_level: Level, worker_threads: usize, args: ValidatorArgs) {
 
     let p2p_listen = port_addr(args.p2p_base_port, args.index);
     let session_addr = port_addr(args.session_base_port, args.index);
-    let val_cfg = ValidatorConfig::default_with(
+    let mut val_cfg = ValidatorConfig::default_with(
         signer,
         participants,
         format!("mac-{}", args.index),
@@ -377,6 +378,11 @@ fn run_validator(log_level: Level, worker_threads: usize, args: ValidatorArgs) {
         args.key_epoch_length,
         genesis_balances,
     );
+    val_cfg.parallel_threads = std::num::NonZeroUsize::new(worker_threads);
+    // Size real-node I/O buffers and page cache above test defaults to reduce disk syscalls.
+    val_cfg.page_cache = CacheRef::new(NZU16!(4096), NZUsize!(256));
+    val_cfg.write_buffer = NZUsize!(64 * 1024);
+    val_cfg.replay_buffer = NZUsize!(64 * 1024);
 
     let rt_cfg = tokio::Config::new()
         .with_worker_threads(worker_threads)
@@ -518,8 +524,7 @@ fn run_user(log_level: Level, worker_threads: usize, args: UserArgs) {
                         .await
                 }
             };
-            match result
-            {
+            match result {
                 Ok(tx) => {
                     info!(
                         nonce = tx.nonce,
@@ -529,6 +534,7 @@ fn run_user(log_level: Level, worker_threads: usize, args: UserArgs) {
                         "transfer applied"
                     );
                     nonce = nonce.saturating_add(1);
+                    sent = sent.saturating_add(1);
                 }
                 Err(ClientError::NotConfirmed {
                     transaction,
@@ -550,7 +556,6 @@ fn run_user(log_level: Level, worker_threads: usize, args: UserArgs) {
                     break;
                 }
             }
-            sent = sent.saturating_add(1);
             if args.count == 0 || sent < args.count {
                 context.sleep(interval).await;
             }

@@ -13,11 +13,12 @@ use crate::{
     session::{
         DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_MAX_HANDSHAKE_AGE, DEFAULT_SYNCHRONY_BOUND,
         SessionUpgrader, build_upgrader, session_suite,
-        wire::{Rejection, Request, Response},
+        wire::{MAX_SUBMIT_BATCH, Rejection, Request, Response},
     },
     tag::{Binding, MAX_TAG_BITS, Tag, TagKey, Tags},
     types::{Account, AccountState, ConsensusScheme, Submission, Transaction, ValidatorKey},
 };
+use bytes::Bytes;
 use commonware_codec::{Copying, DecodeExt as _, Encode, MaxEncodeSize};
 use commonware_consensus::{
     simplex::elector::{Config as ElectorConfig, Elector as _, RoundRobin, RoundRobinElector},
@@ -43,7 +44,10 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     future::Future,
     net::SocketAddr,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 use thiserror::Error;
@@ -221,8 +225,13 @@ impl Config {
 }
 enum ConnCmd {
     Submit {
-        submission: Submission,
+        digest: Sha256Digest,
+        encoded: Bytes,
         reply: oneshot::Sender<Result<Result<(), Rejection>, ClientError>>,
+    },
+    SubmitBatch {
+        items: Vec<(Sha256Digest, SubmitReply)>,
+        encoded: Bytes,
     },
     Account {
         reply: oneshot::Sender<Option<AccountState>>,
@@ -243,6 +252,8 @@ struct ClientState {
     reported_views: HashMap<Participant, View>,
     account_states: HashMap<Participant, AccountState>,
     keys: BTreeMap<Epoch, HashMap<Participant, TagKey>>,
+    cached_epoch_keys: Option<(Epoch, Arc<Vec<Option<TagKey>>>)>,
+    cached_chosen_epoch: Arc<AtomicU64>,
     active_conns: BTreeMap<Participant, mpsc::UnboundedSender<ConnCmd>>,
     tracked_order: VecDeque<Transaction>,
     tracked_txs: HashMap<Transaction, TrackedOutcome>,
@@ -251,15 +262,29 @@ struct ClientState {
     stopped: bool,
 }
 
+const CHOSEN_EPOCH_NONE: u64 = 0;
+const CHOSEN_EPOCH_FALLBACK: u64 = u64::MAX;
+
+const fn encode_chosen_epoch(chosen: Option<Epoch>) -> u64 {
+    let Some(ep) = chosen else {
+        return CHOSEN_EPOCH_NONE;
+    };
+    match ep.get().checked_add(1) {
+        Some(v) if v != CHOSEN_EPOCH_FALLBACK => v,
+        _ => CHOSEN_EPOCH_FALLBACK,
+    }
+}
+
 impl ClientState {
-    fn new(validators: &[Validator]) -> Self {
-        let addresses = validators.iter().map(|v| (v.index, v.address)).collect();
+    fn new(cached_chosen_epoch: Arc<AtomicU64>) -> Self {
         Self {
-            addresses,
+            addresses: HashMap::new(),
             reported_epochs: HashMap::new(),
             reported_views: HashMap::new(),
             account_states: HashMap::new(),
             keys: BTreeMap::new(),
+            cached_epoch_keys: None,
+            cached_chosen_epoch,
             active_conns: BTreeMap::new(),
             tracked_order: VecDeque::new(),
             tracked_txs: HashMap::new(),
@@ -304,10 +329,39 @@ impl ClientState {
                 !map.is_empty()
             });
         }
-        if let Some(chosen) = self.choose_epoch(participants) {
+        let chosen = self.choose_epoch(participants);
+        if let Some(chosen) = chosen {
             let keep_floor = chosen.saturating_sub(EpochDelta::new(1));
             self.keys.retain(|&epoch, _| epoch >= keep_floor);
         }
+        self.cached_epoch_keys = None;
+        self.cached_chosen_epoch
+            .store(encode_chosen_epoch(chosen), Ordering::Release);
+    }
+
+    fn epoch_keys_arc(
+        &mut self,
+        epoch: Epoch,
+        validators: &[Validator],
+        min_keys: usize,
+    ) -> Option<Arc<Vec<Option<TagKey>>>> {
+        if let Some((cached_ep, ref keys)) = self.cached_epoch_keys
+            && cached_ep == epoch
+        {
+            return Some(Arc::clone(keys));
+        }
+        let epoch_keys = self.keys.get(&epoch)?;
+        if epoch_keys.len() < min_keys {
+            return None;
+        }
+        let ordered = Arc::new(
+            validators
+                .iter()
+                .map(|v| epoch_keys.get(&v.index).cloned())
+                .collect::<Vec<_>>(),
+        );
+        self.cached_epoch_keys = Some((epoch, Arc::clone(&ordered)));
+        Some(ordered)
     }
 
     // Registers a submitted transaction up to MAX_TRACKED_TXS, evicting the oldest if full.
@@ -417,6 +471,7 @@ pub struct Client<E: Clock> {
     tag_bits: u32,
     fanout: usize,
     request_timeout: Duration,
+    cached_chosen_epoch: Arc<AtomicU64>,
     state: Arc<Mutex<ClientState>>,
 }
 
@@ -431,6 +486,7 @@ impl<E: Clock> Clone for Client<E> {
             tag_bits: self.tag_bits,
             fanout: self.fanout,
             request_timeout: self.request_timeout,
+            cached_chosen_epoch: Arc::clone(&self.cached_chosen_epoch),
             state: Arc::clone(&self.state),
         }
     }
@@ -440,6 +496,7 @@ impl<E: Clock> Clone for Client<E> {
 pub struct Runner<E: Spawner + Clock + Network + CryptoRng, S: Store = ExowareStore> {
     context: ContextCell<E>,
     config: Config,
+    validators: Arc<Vec<Validator>>,
     store: Option<S>,
     state: Arc<Mutex<ClientState>>,
 }
@@ -476,9 +533,19 @@ impl<E: Spawner + Clock + Network + CryptoRng, S: Store> Runner<E, S> {
     ///
     /// Panics if `config.validators` violates committee invariants or `tag_bits` is outside
     /// `1..=256`.
-    pub fn with_store(context: E, config: Config, store: Option<S>) -> (Client<E>, Self) {
+    pub fn with_store(context: E, mut config: Config, store: Option<S>) -> (Client<E>, Self) {
+        let validators = Arc::new(std::mem::take(&mut config.validators));
+        Self::build(context, config, validators, store)
+    }
+
+    fn build(
+        context: E,
+        config: Config,
+        validators: Arc<Vec<Validator>>,
+        store: Option<S>,
+    ) -> (Client<E>, Self) {
         assert!(
-            config.validators.len() >= 6,
+            validators.len() >= 6,
             "N5f1 committee requires at least 6 validators"
         );
         assert!(
@@ -486,8 +553,8 @@ impl<E: Spawner + Clock + Network + CryptoRng, S: Store> Runner<E, S> {
             "tag_bits must be in 1..={MAX_TAG_BITS}"
         );
         assert!(config.fanout >= 1, "fanout must be at least 1");
-        let mut seen_keys = HashSet::with_capacity(config.validators.len());
-        for (i, v) in config.validators.iter().enumerate() {
+        let mut seen_keys = HashSet::with_capacity(validators.len());
+        for (i, v) in validators.iter().enumerate() {
             let expected = Participant::new(u32::try_from(i).expect("validator count fits u32"));
             assert_eq!(
                 v.index, expected,
@@ -500,12 +567,11 @@ impl<E: Spawner + Clock + Network + CryptoRng, S: Store> Runner<E, S> {
         }
         if store.is_some() {
             assert!(
-                config.validators.windows(2).all(|w| w[0].key < w[1].key),
+                validators.windows(2).all(|w| w[0].key < w[1].key),
                 "validators must be sorted by public key when a store is configured"
             );
         }
-        let participant_keys: Set<ValidatorKey> = config
-            .validators
+        let participant_keys: Set<ValidatorKey> = validators
             .iter()
             .map(|v| v.key.clone())
             .collect::<Vec<_>>()
@@ -513,21 +579,26 @@ impl<E: Spawner + Clock + Network + CryptoRng, S: Store> Runner<E, S> {
             .expect("unique validator keys");
         let elector = Arc::new(committee_elector(&participant_keys));
         let account = Account::from_public_key(&config.signer.public_key());
-        let state = Arc::new(Mutex::new(ClientState::new(&config.validators)));
+        let cached_chosen_epoch = Arc::new(AtomicU64::new(CHOSEN_EPOCH_NONE));
+        let state = Arc::new(Mutex::new(ClientState::new(Arc::clone(
+            &cached_chosen_epoch,
+        ))));
         let client = Client {
             clock: Arc::new(context.child("client_clock")),
             account,
-            validators: Arc::new(config.validators.clone()),
+            validators: Arc::clone(&validators),
             elector,
             binding: config.binding,
             tag_bits: config.tag_bits,
             fanout: config.fanout,
             request_timeout: config.request_timeout,
+            cached_chosen_epoch,
             state: Arc::clone(&state),
         };
         let runner = Self {
             context: ContextCell::new(context),
             config,
+            validators,
             store,
             state,
         };
@@ -541,31 +612,23 @@ impl<E: Spawner + Clock + Network + CryptoRng, S: Store> Runner<E, S> {
     }
 
     async fn run(self) {
-        let upgrader = build_upgrader(
+        let upgrader = Arc::new(build_upgrader(
             self.config.signer,
             self.config.synchrony_bound,
             self.config.max_handshake_age,
             self.config.handshake_timeout,
-        );
-        let max_msg_size =
-            Request::max_encode_size(self.config.validators.len(), self.config.tag_bits)
-                .max(Response::MAX_ENCODE_SIZE) as u32;
-        let participants = self.config.validators.len();
-        let participant_keys: Set<ValidatorKey> = self
-            .config
-            .validators
-            .iter()
-            .map(|v| v.key.clone())
-            .collect::<Vec<_>>()
-            .try_into()
-            .expect("unique validator keys");
+        ));
+        let participants = self.validators.len();
+        let max_msg_size = Request::max_encode_size(participants, self.config.tag_bits)
+            .max(Response::MAX_ENCODE_SIZE) as u32;
         let max_transactions = self.config.max_transactions;
 
         let mut handles = Vec::with_capacity(participants + 1);
         let subscribe_views = self.config.subscribe_views;
         let keepalive_interval = self.config.keepalive_interval.filter(|d| !d.is_zero());
-        for validator in self.config.validators {
-            let upgrader = upgrader.clone();
+        for val_pos in 0..participants {
+            let validators = Arc::clone(&self.validators);
+            let upgrader = Arc::clone(&upgrader);
             let state = Arc::clone(&self.state);
             let handshake_timeout = self.config.handshake_timeout;
             let write_timeout = self.config.request_timeout;
@@ -577,8 +640,8 @@ impl<E: Spawner + Clock + Network + CryptoRng, S: Store> Runner<E, S> {
                 .spawn(move |ctx| async move {
                     run_validator_connection(
                         ctx,
-                        validator,
-                        participants,
+                        validators,
+                        val_pos,
                         upgrader,
                         max_msg_size,
                         handshake_timeout,
@@ -595,6 +658,13 @@ impl<E: Spawner + Clock + Network + CryptoRng, S: Store> Runner<E, S> {
         }
 
         if let Some(store) = self.store {
+            let participant_keys: Set<ValidatorKey> = self
+                .validators
+                .iter()
+                .map(|v| v.key.clone())
+                .collect::<Vec<_>>()
+                .try_into()
+                .expect("unique validator keys");
             let state = Arc::clone(&self.state);
             let h = self
                 .context
@@ -626,7 +696,11 @@ impl<E: Clock> Client<E> {
     /// Returns the largest epoch reported as current or later by at least `f + 1` validators
     /// for which this client holds keys from at least `4f + 1` validators.
     pub fn choose_epoch(&self) -> Option<Epoch> {
-        self.state.lock().choose_epoch(self.validators.len())
+        match self.cached_chosen_epoch.load(Ordering::Acquire) {
+            CHOSEN_EPOCH_NONE => None,
+            CHOSEN_EPOCH_FALLBACK => self.state.lock().choose_epoch(self.validators.len()),
+            encoded => Some(Epoch::new(encoded - 1)),
+        }
     }
 
     /// Returns the stored MAC key for `(validator, epoch)`, if obtained.
@@ -818,6 +892,25 @@ impl<E: Clock> Client<E> {
         self.snapshot_submitted_wait(submitted).1
     }
 
+    fn build_tags_with_digest(
+        &self,
+        epoch_keys: &[Option<TagKey>],
+        epoch: Epoch,
+        proposer: Participant,
+        digest: &Sha256Digest,
+    ) -> Tags {
+        let binding = self.binding;
+        let tag_bits = self.tag_bits;
+        Tags::from_tags(
+            tag_bits,
+            epoch_keys.iter().map(|maybe_key| {
+                maybe_key.as_ref().map_or_else(Tag::zero, |key| {
+                    key.tag(binding, epoch, proposer, digest, tag_bits)
+                })
+            }),
+        )
+    }
+
     /// Builds a [`Submission`] for `transaction` targeted at `proposer`.
     ///
     /// Returns `None` unless the client holds keys for `transaction.epoch` from at least
@@ -828,25 +921,12 @@ impl<E: Clock> Client<E> {
         proposer: Participant,
     ) -> Option<Submission> {
         let min_keys = four_f_plus_one(self.validators.len());
-        let st = self.state.lock();
-        let epoch_keys = st.keys.get(&transaction.epoch)?;
-        if epoch_keys.len() < min_keys {
-            return None;
-        }
+        let epoch_keys =
+            self.state
+                .lock()
+                .epoch_keys_arc(transaction.epoch, &self.validators, min_keys)?;
         let digest = transaction.digest();
-        let mut tags = Tags::new(self.tag_bits);
-        for v in self.validators.iter() {
-            let tag = epoch_keys.get(&v.index).map_or_else(Tag::zero, |key| {
-                key.tag(
-                    self.binding,
-                    transaction.epoch,
-                    proposer,
-                    &digest,
-                    self.tag_bits,
-                )
-            });
-            tags.push(&tag);
-        }
+        let tags = self.build_tags_with_digest(&epoch_keys, transaction.epoch, proposer, &digest);
         Some(Submission { transaction, tags })
     }
 
@@ -860,24 +940,26 @@ impl<E: Clock> Client<E> {
         proposer: Participant,
         submission: Submission,
     ) -> Result<SubmitReplyReceiver, ClientError> {
-        if !self.validators.iter().any(|v| v.index == proposer) {
-            return Err(ClientError::UnknownValidator(proposer));
-        }
         let tx = submission.transaction;
+        let digest = tx.digest();
+        let encoded: Bytes = Request::Submit(submission).encode();
         let conn = {
             let mut st = self.state.lock();
-            let conn = st
-                .active_conns
-                .get(&proposer)
-                .cloned()
-                .ok_or(ClientError::Disconnected(proposer))?;
+            let conn = st.active_conns.get(&proposer).cloned().ok_or_else(|| {
+                if self.validators.iter().any(|v| v.index == proposer) {
+                    ClientError::Disconnected(proposer)
+                } else {
+                    ClientError::UnknownValidator(proposer)
+                }
+            })?;
             st.track_submission(tx);
             conn
         };
         let (reply_tx, reply_rx) = oneshot::channel();
         if conn
             .send(ConnCmd::Submit {
-                submission,
+                digest,
+                encoded,
                 reply: reply_tx,
             })
             .is_err()
@@ -898,6 +980,87 @@ impl<E: Clock> Client<E> {
             res = reply_rx => res.unwrap_or(Err(ClientError::Disconnected(proposer))),
             _ = self.clock.sleep(self.request_timeout) => Err(ClientError::Timeout(proposer)),
         }
+    }
+
+    /// Enqueues `1..=MAX_SUBMIT_BATCH` submissions onto `proposer`'s active session in one
+    /// wire frame (`Request::Submit` for a single item, `Request::SubmitBatch` for multiple).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `submissions` is empty or exceeds [`MAX_SUBMIT_BATCH`].
+    pub fn enqueue_submit_batch(
+        &self,
+        proposer: Participant,
+        mut submissions: Vec<Submission>,
+    ) -> Result<Vec<SubmitReplyReceiver>, ClientError> {
+        assert!(
+            (1..=MAX_SUBMIT_BATCH).contains(&submissions.len()),
+            "submit batch length must be in 1..={MAX_SUBMIT_BATCH}"
+        );
+        if submissions.len() == 1 {
+            return Ok(vec![self.enqueue_submit(proposer, submissions.remove(0))?]);
+        }
+        let txs: Vec<Transaction> = submissions.iter().map(|s| s.transaction).collect();
+        let digests: Vec<Sha256Digest> = txs.iter().map(|tx| tx.digest()).collect();
+        let encoded: Bytes = Request::SubmitBatch(submissions).encode();
+        let conn = {
+            let mut st = self.state.lock();
+            let conn = st.active_conns.get(&proposer).cloned().ok_or_else(|| {
+                if self.validators.iter().any(|v| v.index == proposer) {
+                    ClientError::Disconnected(proposer)
+                } else {
+                    ClientError::UnknownValidator(proposer)
+                }
+            })?;
+            for tx in txs {
+                st.track_submission(tx);
+            }
+            conn
+        };
+        let mut cmd_items = Vec::with_capacity(digests.len());
+        let mut receivers = Vec::with_capacity(digests.len());
+        for digest in digests {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            cmd_items.push((digest, reply_tx));
+            receivers.push(reply_rx);
+        }
+        if conn
+            .send(ConnCmd::SubmitBatch {
+                items: cmd_items,
+                encoded,
+            })
+            .is_err()
+        {
+            return Err(ClientError::Disconnected(proposer));
+        }
+        Ok(receivers)
+    }
+
+    /// One-shot batch submission of `1..=MAX_SUBMIT_BATCH` submissions to `proposer` in one frame.
+    ///
+    /// Returns `proposer`'s per-submission admission results in request order under
+    /// `request_timeout` and confirms nothing on chain. Callers confirm execution separately
+    /// through the block stream or [`Self::query_account`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `submissions` is empty or exceeds [`MAX_SUBMIT_BATCH`].
+    pub async fn submit_batch(
+        &self,
+        proposer: Participant,
+        submissions: Vec<Submission>,
+    ) -> Result<Vec<Result<(), Rejection>>, ClientError> {
+        let receivers = self.enqueue_submit_batch(proposer, submissions)?;
+        let deadline = add_deadline_saturating(self.clock.current(), self.request_timeout);
+        let mut results = Vec::with_capacity(receivers.len());
+        for rx in receivers {
+            let res = select! {
+                res = rx => res.unwrap_or(Err(ClientError::Disconnected(proposer))),
+                _ = self.clock.sleep_until(deadline) => Err(ClientError::Timeout(proposer)),
+            }?;
+            results.push(res);
+        }
+        Ok(results)
     }
 
     /// Returns `true` once the client's chosen epoch is at least two epochs past `epoch`.
@@ -1501,11 +1664,14 @@ fn jittered_keepalive(rng: &mut impl Rng, interval: Duration) -> Duration {
     half.saturating_add(Duration::from_nanos(offset))
 }
 
-async fn sleep_until_opt<C: Clock>(clock: &C, deadline: Option<SystemTime>) {
-    match deadline {
-        Some(deadline) => clock.sleep_until(deadline).await,
-        None => std::future::pending::<()>().await,
-    }
+fn sleep_until_opt<C: Clock>(
+    clock: &C,
+    deadline: Option<SystemTime>,
+) -> impl Future<Output = ()> + Send + 'static {
+    deadline.map_or_else(
+        || futures::future::Either::Right(std::future::pending()),
+        |deadline| futures::future::Either::Left(clock.sleep_until(deadline)),
+    )
 }
 
 type SubmitReply = oneshot::Sender<Result<Result<(), Rejection>, ClientError>>;
@@ -1523,6 +1689,20 @@ impl PendingSubmits {
         }
         self.queues.entry(digest).or_default().push_back(reply);
         self.total += 1;
+        Ok(())
+    }
+
+    fn try_push_batch(
+        &mut self,
+        items: Vec<(Sha256Digest, SubmitReply)>,
+    ) -> Result<(), Vec<(Sha256Digest, SubmitReply)>> {
+        if self.total.saturating_add(items.len()) > MAX_INFLIGHT_SUBMIT {
+            return Err(items);
+        }
+        for (digest, reply) in items {
+            self.queues.entry(digest).or_default().push_back(reply);
+            self.total += 1;
+        }
         Ok(())
     }
 
@@ -1546,12 +1726,35 @@ impl PendingSubmits {
     }
 }
 
+/// Sends a frame with `write_timeout`, polling `sender.send` once before registering a timer
+/// so non-blocking writes avoid touching the runtime timer wheel.
+async fn send_with_timeout<C: Clock, S: commonware_stream::Sender>(
+    clock: &C,
+    sender: &mut S,
+    buf: impl Into<commonware_runtime::IoBuf>,
+    write_timeout: Duration,
+) -> bool {
+    let mut send_fut = std::pin::pin!(sender.send(buf.into()));
+    if let Some(res) = std::future::poll_fn(|cx| match send_fut.as_mut().poll(cx) {
+        std::task::Poll::Ready(res) => std::task::Poll::Ready(Some(res)),
+        std::task::Poll::Pending => std::task::Poll::Ready(None),
+    })
+    .await
+    {
+        return res.is_ok();
+    }
+    select! {
+        res = &mut send_fut => res.is_ok(),
+        _ = clock.sleep(write_timeout) => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_validator_connection<E: Spawner + Clock + Network + CryptoRng>(
     context: E,
-    validator: Validator,
-    participants: usize,
-    upgrader: SessionUpgrader,
+    validators: Arc<Vec<Validator>>,
+    val_pos: usize,
+    upgrader: Arc<SessionUpgrader>,
     max_msg_size: u32,
     handshake_timeout: Duration,
     write_timeout: Duration,
@@ -1561,38 +1764,44 @@ async fn run_validator_connection<E: Spawner + Clock + Network + CryptoRng>(
     keepalive_interval: Option<Duration>,
     state: Arc<Mutex<ClientState>>,
 ) {
+    let participants = validators.len();
+    let val_idx = validators[val_pos].index;
+    let default_address = validators[val_pos].address;
     let mut backoff = reconnect_initial;
     loop {
         let address = state
             .lock()
             .addresses
-            .get(&validator.index)
+            .get(&val_idx)
             .copied()
-            .unwrap_or(validator.address);
+            .unwrap_or(default_address);
 
         // Bound dial plus SAKE/CUPS handshake under a single handshake_timeout deadline.
+        // Box the handshake future so steady-state connection tasks do not retain ML-DSA/ML-KEM
+        // handshake state in their generator frames.
         let hs_deadline = add_deadline_saturating(context.current(), handshake_timeout);
+        let dial_fut = Box::pin(async {
+            let (sink, stream) = context.dial(address).await.ok()?;
+            (*upgrader)
+                .clone()
+                .dial(
+                    context.child("handshake"),
+                    SESSION_NAMESPACE,
+                    max_msg_size,
+                    validators[val_pos].key.clone(),
+                    session_suite(),
+                    stream,
+                    sink,
+                )
+                .await
+                .ok()
+        });
         let upgraded = select! {
             _ = context.sleep_until(hs_deadline) => None,
-            res = async {
-                let (sink, stream) = context.dial(address).await.ok()?;
-                upgrader
-                    .clone()
-                    .dial(
-                        context.child("handshake"),
-                        SESSION_NAMESPACE,
-                        max_msg_size,
-                        validator.key.clone(),
-                        session_suite(),
-                        stream,
-                        sink,
-                    )
-                    .await
-                    .ok()
-            } => res,
+            res = dial_fut => res,
         };
         let Some((mut sender, mut receiver)) = upgraded else {
-            debug!(index = %validator.index, "client dial or handshake failed");
+            debug!(index = %val_idx, "client dial or handshake failed");
             context.sleep(backoff).await;
             backoff = backoff.saturating_mul(2).min(reconnect_max);
             continue;
@@ -1602,7 +1811,7 @@ async fn run_validator_connection<E: Spawner + Clock + Network + CryptoRng>(
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
         {
             let mut st = state.lock();
-            st.active_conns.insert(validator.index, cmd_tx);
+            st.active_conns.insert(val_idx, cmd_tx);
             st.notify_state();
         }
 
@@ -1613,27 +1822,27 @@ async fn run_validator_connection<E: Spawner + Clock + Network + CryptoRng>(
         let pending_account: Arc<Mutex<VecDeque<oneshot::Sender<Option<AccountState>>>>> =
             Arc::new(Mutex::new(VecDeque::new()));
         let online_queue: Arc<Mutex<VecDeque<Epoch>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let online_pending = Arc::new(AtomicBool::new(false));
         let (online_wake_tx, mut online_wake_rx) = mpsc::channel::<()>(1);
         let online_wake_w = online_wake_tx.clone();
         let (writer_done_tx, mut writer_done_rx) = oneshot::channel::<()>();
         let pending_w = Arc::clone(&pending);
         let pending_acct_w = Arc::clone(&pending_account);
         let online_w = Arc::clone(&online_queue);
-        let val_idx = validator.index;
+        let online_pending_w = Arc::clone(&online_pending);
         let writer = context.child("writer").spawn(move |mut wctx| async move {
-            if subscribe_views {
-                let sent = select! {
-                    res = sender.send(Request::Views.encode()) => res.is_ok(),
-                    _ = wctx.sleep(write_timeout) => false,
-                };
-                if !sent {
-                    writer_done_tx.send_lossy(());
-                    return;
-                }
+            if subscribe_views
+                && !send_with_timeout(&wctx, &mut sender, Request::Views.encode(), write_timeout)
+                    .await
+            {
+                writer_done_tx.send_lossy(());
+                return;
             }
-            let mut keepalive_at = keepalive_interval.map(|iv| {
+            let mut keepalive_deadline = keepalive_interval.map(|iv| {
                 add_deadline_saturating(wctx.current(), jittered_keepalive(&mut wctx, iv))
             });
+            let mut keepalive_sleep = Box::pin(sleep_until_opt(&wctx, keepalive_deadline));
+            let mut last_activity = wctx.current();
             loop {
                 let encoded = select! {
                     // Poll user commands first so inbound Epoch floods never starve them.
@@ -1641,8 +1850,11 @@ async fn run_validator_connection<E: Spawner + Clock + Network + CryptoRng>(
                         let Some(cmd) = cmd else { break; };
                         match cmd {
                             ConnCmd::Reconnect => break,
-                            ConnCmd::Submit { submission, reply } => {
-                                let digest = submission.transaction.digest();
+                            ConnCmd::Submit {
+                                digest,
+                                encoded,
+                                reply,
+                            } => {
                                 // Keep strict 1-to-1 FIFO correspondence between written
                                 // Request::Submit frames and received Response::Submitted replies
                                 // even when a waiter is closed so stale replies are discarded
@@ -1652,7 +1864,17 @@ async fn run_validator_connection<E: Spawner + Clock + Network + CryptoRng>(
                                     reply.send_lossy(Err(ClientError::Timeout(val_idx)));
                                     continue;
                                 }
-                                Request::Submit(submission).encode()
+                                encoded
+                            }
+                            ConnCmd::SubmitBatch { items, encoded } => {
+                                let mut map = pending_w.lock();
+                                if let Err(items) = map.try_push_batch(items) {
+                                    for (_, reply) in items {
+                                        reply.send_lossy(Err(ClientError::Timeout(val_idx)));
+                                    }
+                                    continue;
+                                }
+                                encoded
                             }
                             ConnCmd::Account { reply } => {
                                 // Keep strict 1-to-1 FIFO correspondence between sent
@@ -1671,12 +1893,39 @@ async fn run_validator_connection<E: Spawner + Clock + Network + CryptoRng>(
                     },
                     wake = online_wake_rx.recv() => {
                         let Some(()) = wake else { break; };
-                        let Some(epoch) = online_w.lock().pop_front() else {
+                        let epoch = {
+                            let mut q = online_w.lock();
+                            let ep = q.pop_front();
+                            if q.is_empty() {
+                                online_pending_w.store(false, Ordering::Release);
+                            }
+                            ep
+                        };
+                        let Some(epoch) = epoch else {
                             continue;
                         };
                         Request::Online { epoch }.encode()
                     },
-                    _ = sleep_until_opt(&wctx, keepalive_at) => {
+                    _ = &mut keepalive_sleep => {
+                        // Re-arm lazily when sends happened since the timer was armed.
+                        if let Some(iv) = keepalive_interval {
+                            let now = wctx.current();
+                            let next_due = add_deadline_saturating(
+                                last_activity,
+                                jittered_keepalive(&mut wctx, iv),
+                            );
+                            if now < next_due {
+                                keepalive_deadline = Some(next_due);
+                                keepalive_sleep =
+                                    Box::pin(sleep_until_opt(&wctx, keepalive_deadline));
+                                continue;
+                            }
+                            keepalive_deadline = Some(add_deadline_saturating(
+                                now,
+                                jittered_keepalive(&mut wctx, iv),
+                            ));
+                            keepalive_sleep = Box::pin(sleep_until_opt(&wctx, keepalive_deadline));
+                        }
                         // Use Request::Views on view-subscribed sessions (O(1) in-memory
                         // server handling) and an out-of-window Online probe on unsubscribed
                         // sessions so keepalives never subscribe them to view pushes.
@@ -1690,17 +1939,13 @@ async fn run_validator_connection<E: Spawner + Clock + Network + CryptoRng>(
                         }
                     },
                 };
-                let sent = select! {
-                    res = sender.send(encoded) => res.is_ok(),
-                    _ = wctx.sleep(write_timeout) => false,
-                };
-                if !sent {
+                if !send_with_timeout(&wctx, &mut sender, encoded, write_timeout).await {
                     break;
                 }
-                keepalive_at = keepalive_interval.map(|iv| {
-                    add_deadline_saturating(wctx.current(), jittered_keepalive(&mut wctx, iv))
-                });
-                if !online_w.lock().is_empty() {
+                if keepalive_interval.is_some() {
+                    last_activity = wctx.current();
+                }
+                if online_pending_w.load(Ordering::Acquire) {
                     let _ = online_wake_w.try_send(());
                 }
             }
@@ -1752,6 +1997,7 @@ async fn run_validator_connection<E: Spawner + Clock + Network + CryptoRng>(
                         if next != current {
                             q.push_back(next);
                         }
+                        online_pending.store(true, Ordering::Release);
                     }
                     let _ = online_wake_tx.try_send(());
                 }
@@ -1766,6 +2012,7 @@ async fn run_validator_connection<E: Spawner + Clock + Network + CryptoRng>(
                         .or_default()
                         .entry(val_idx)
                         .or_insert(key);
+                    st.cached_epoch_keys = None;
                     st.prune_keys(participants, val_idx, last_epoch);
                     st.notify_state();
                 }
@@ -1773,6 +2020,14 @@ async fn run_validator_connection<E: Spawner + Clock + Network + CryptoRng>(
                 Response::Submitted { digest, result } => {
                     if let Some(waiter) = pending.lock().pop(&digest) {
                         waiter.send_lossy(Ok(result));
+                    }
+                }
+                Response::SubmittedBatch(results) => {
+                    let mut map = pending.lock();
+                    for (digest, result) in results {
+                        if let Some(waiter) = map.pop(&digest) {
+                            waiter.send_lossy(Ok(result));
+                        }
                     }
                 }
                 Response::Account(maybe_acct) => {
@@ -2513,6 +2768,7 @@ mod tests {
                             .await
                             .unwrap();
                         }
+                        Request::SubmitBatch(_) => {}
                     }
                 }
             });
@@ -3320,6 +3576,7 @@ mod tests {
                                 .await
                                 .unwrap();
                         }
+                        Request::SubmitBatch(_) => {}
                     }
                 }
             });
@@ -4321,6 +4578,7 @@ mod tests {
                                     rx_log.lock().push(sub.transaction.digest());
                                     // Intentionally never reply.
                                 }
+                                Request::SubmitBatch(_) => {}
                                 Request::Account => {
                                     let _ = tx.send(Response::Account(None).encode()).await;
                                 }
@@ -5215,6 +5473,7 @@ mod tests {
                         Request::Account => {
                             tx.send(Response::Account(None).encode()).await.unwrap();
                         }
+                        Request::SubmitBatch(_) => {}
                     }
                 }
             });
@@ -5539,6 +5798,7 @@ mod tests {
                             .await
                             .unwrap();
                         }
+                        Request::SubmitBatch(_) => {}
                     }
                 }
             });
@@ -5872,6 +6132,151 @@ mod tests {
             assert_eq!(got6, tx6);
             assert!(stream_client.is_dropped_observed(&tx6));
             assert_eq!(stream_client.established_nonce(), Some(0));
+        });
+    }
+
+    #[test]
+    fn client_submit_batch_roundtrip_and_account_confirm() {
+        let mut rng = test_rng();
+        let n = 6usize;
+        let tag_bits = 64u32;
+        let mut val_sks: Vec<MlDsaPrivateKey<MlDsa65>> =
+            (0..n).map(|_| MlDsaPrivateKey::random(&mut rng)).collect();
+        val_sks.sort_by_key(|sk| sk.public_key());
+        let user_sk = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+        let user_acct = Account::from_public_key(&user_sk.public_key());
+        let to = Account::from_bytes([77u8; 32]);
+
+        deterministic::Runner::seeded(777).start(move |context| async move {
+            struct MapReader(Arc<Mutex<AccountState>>);
+            impl crate::session::server::AccountReader for MapReader {
+                fn read_account(
+                    &self,
+                    _account: Account,
+                ) -> std::pin::Pin<Box<dyn Future<Output = AccountState> + Send + '_>>
+                {
+                    let st = *self.0.lock();
+                    Box::pin(async move { st })
+                }
+            }
+
+            let mut validators = Vec::new();
+            let mut states = Vec::new();
+            let mut _nodes = Vec::new();
+            for (i, sk) in val_sks.iter().enumerate() {
+                let (checker, checker_mb) = Checker::init(
+                    context.child("chk").with_attribute("i", i),
+                    checker_cfg(&format!("cbatch_{i}"), Binding::None, tag_bits),
+                )
+                .await;
+                let ch = checker.start();
+                let pool = SharedPool::new(16, 64);
+                let a = addr(29_500 + i as u16);
+                let (srv, mb) = Server::init(
+                    context.child("srv").with_attribute("i", i),
+                    crate::session::server::Config::default_with(
+                        a,
+                        Participant::new(i as u32),
+                        n,
+                        tag_bits,
+                        sk.clone(),
+                    ),
+                    checker_mb.clone(),
+                    pool.clone(),
+                )
+                .await
+                .unwrap();
+                let st = Arc::new(Mutex::new(AccountState {
+                    balance: 1000,
+                    nonce: 0,
+                    bitmap: 0,
+                }));
+                mb.set_account_reader(Arc::new(MapReader(Arc::clone(&st))));
+                let sh = srv.start();
+                validators.push(Validator {
+                    index: Participant::new(i as u32),
+                    key: sk.public_key(),
+                    address: a,
+                });
+                states.push(st);
+                _nodes.push((ch, sh, pool));
+            }
+
+            let mut cfg = Config::default_with(user_sk, validators, Binding::None, tag_bits);
+            cfg.subscribe_views = false;
+            cfg.reconnect_initial = Duration::from_millis(20);
+            let (client, runner) = Runner::new(context.child("client"), cfg);
+            let _rh = runner.start();
+            while client.connected_count() < n || client.choose_epoch() != Some(Epoch::zero()) {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+
+            // Send a mixed batch (valid, malformed tag count, valid) to validators 0 and 1.
+            let tx0 = Transaction {
+                account: user_acct,
+                epoch: Epoch::zero(),
+                nonce: 0,
+                to,
+                amount: 10,
+            };
+            let tx1_bad = Transaction {
+                account: user_acct,
+                epoch: Epoch::zero(),
+                nonce: 1,
+                to,
+                amount: 20,
+            };
+            let tx2 = Transaction {
+                account: user_acct,
+                epoch: Epoch::zero(),
+                nonce: 1,
+                to,
+                amount: 25,
+            };
+            let sub0 = client.build_submission(tx0, Participant::new(0)).unwrap();
+            let mut sub1_bad = client
+                .build_submission(tx1_bad, Participant::new(0))
+                .unwrap();
+            sub1_bad.tags = Tags::new(tag_bits);
+            let sub2 = client.build_submission(tx2, Participant::new(0)).unwrap();
+            for target in [0usize, 1usize] {
+                let batch_res = client
+                    .submit_batch(
+                        Participant::new(target as u32),
+                        vec![sub0.clone(), sub1_bad.clone(), sub2.clone()],
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(batch_res, vec![Ok(()), Err(Rejection::BadTagCount), Ok(())]);
+                // Verify the valid transfers landed in the targeted validator's pool and the
+                // refused one did not.
+                let empty = HashSet::new();
+                let selected = _nodes[target]
+                    .2
+                    .select(16, Epoch::zero()..=Epoch::zero(), &empty);
+                let txs: Vec<Transaction> = selected.into_iter().map(|s| s.transaction).collect();
+                assert_eq!(txs, vec![tx0, tx2]);
+            }
+            // Untargeted validator's pool remains empty.
+            assert!(
+                _nodes[2]
+                    .2
+                    .select(16, Epoch::zero()..=Epoch::zero(), &HashSet::new())
+                    .is_empty()
+            );
+
+            // submit_batch confirms nothing on its own. Confirmation happens through account state
+            // (f + 1 = 2 agreeing validators) or the block stream.
+            assert_eq!(client.query_account().await, Some(0));
+            assert!(!client.is_applied(&tx0));
+            assert!(!client.is_applied(&tx2));
+            states[1].lock().nonce = 2;
+            assert_eq!(client.query_account().await, Some(0));
+            assert!(!client.is_applied(&tx0));
+            states[2].lock().nonce = 2;
+            assert_eq!(client.query_account().await, Some(2));
+            assert!(client.is_applied(&tx0));
+            assert!(client.is_applied(&tx2));
         });
     }
 }

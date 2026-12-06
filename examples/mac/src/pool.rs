@@ -6,11 +6,13 @@
 //! removing them from the pool.
 
 use crate::types::{Account, Submission};
+use ahash::RandomState;
 use commonware_consensus::types::{Epoch, Height};
 use commonware_cryptography::{Digestible as _, sha256::Digest as Sha256Digest};
 use commonware_utils::sync::Mutex;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    hash::BuildHasher,
     ops::RangeInclusive,
     sync::Arc,
 };
@@ -26,13 +28,15 @@ pub enum InsertResult {
     Full,
 }
 
+type AccountQueue = VecDeque<(Sha256Digest, Arc<Submission>)>;
+
 /// Bounded, local submission pool for one validator.
 #[derive(Debug)]
 pub struct Pool {
     max_per_account: usize,
     max_total: usize,
-    entries: HashMap<Sha256Digest, Submission>,
-    by_account: HashMap<Account, VecDeque<Sha256Digest>>,
+    entries: HashMap<Sha256Digest, Arc<Submission>, RandomState>,
+    by_account: HashMap<Account, AccountQueue, RandomState>,
     account_order: VecDeque<Account>,
     processed_height: Height,
 }
@@ -44,8 +48,8 @@ impl Pool {
         Self {
             max_per_account,
             max_total,
-            entries: HashMap::new(),
-            by_account: HashMap::new(),
+            entries: HashMap::with_hasher(RandomState::new()),
+            by_account: HashMap::with_hasher(RandomState::new()),
             account_order: VecDeque::new(),
             processed_height: Height::zero(),
         }
@@ -56,6 +60,20 @@ impl Pool {
     /// Never overwrites an existing entry.
     pub fn insert(&mut self, submission: Submission) -> InsertResult {
         let digest = submission.transaction.digest();
+        self.insert_with_digest(digest, submission)
+    }
+
+    /// Inserts `submission` using its caller-computed transaction `digest`.
+    pub(crate) fn insert_with_digest(
+        &mut self,
+        digest: Sha256Digest,
+        submission: Submission,
+    ) -> InsertResult {
+        debug_assert_eq!(
+            digest,
+            submission.transaction.digest(),
+            "caller-supplied digest must match transaction"
+        );
         if self.entries.contains_key(&digest) {
             return InsertResult::Duplicate;
         }
@@ -68,12 +86,13 @@ impl Pool {
             return InsertResult::Full;
         }
 
-        self.entries.insert(digest, submission);
+        let sub = Arc::new(submission);
+        self.entries.insert(digest, Arc::clone(&sub));
         let queue = self.by_account.entry(account).or_insert_with(|| {
             self.account_order.push_back(account);
             VecDeque::new()
         });
-        queue.push_back(digest);
+        queue.push_back((digest, sub));
         InsertResult::Inserted
     }
 
@@ -90,48 +109,63 @@ impl Pool {
         allowed_epochs: RangeInclusive<Epoch>,
         exclude: &HashSet<Sha256Digest>,
     ) -> Vec<Submission> {
+        self.select_with_digests(max, allowed_epochs, exclude)
+            .into_iter()
+            .map(|(_, sub)| (*sub).clone())
+            .collect()
+    }
+
+    /// Like [`Self::select`], returning each submission as a shared `Arc` alongside its cached
+    /// transaction digest.
+    pub fn select_with_digests<S: BuildHasher>(
+        &self,
+        max: usize,
+        allowed_epochs: RangeInclusive<Epoch>,
+        exclude: &HashSet<Sha256Digest, S>,
+    ) -> Vec<(Sha256Digest, Arc<Submission>)> {
         if max == 0 || self.entries.is_empty() {
             return Vec::new();
         }
 
         let mut selected = Vec::with_capacity(max.min(self.entries.len()));
-        // Visit accounts with no in-flight entries in exclude ahead of accounts that already
-        // have an unprocessed proposal in exclude.
-        let mut waiting = Vec::new();
-        let mut pipelined = Vec::new();
-        for account in &self.account_order {
-            let has_excluded = self
-                .by_account
-                .get(account)
-                .is_some_and(|q| q.iter().any(|d| exclude.contains(d)));
-            if has_excluded {
-                pipelined.push((account, 0usize));
-            } else {
-                waiting.push((account, 0usize));
+        let mut cursors: Vec<(&AccountQueue, usize)> = Vec::with_capacity(self.account_order.len());
+        if exclude.is_empty() {
+            for account in &self.account_order {
+                if let Some(queue) = self.by_account.get(account) {
+                    cursors.push((queue, 0));
+                }
             }
-        }
-        waiting.extend(pipelined);
-        let mut cursors = waiting;
-
-        loop {
-            let mut progressed = false;
-            for (account, cursor) in &mut cursors {
-                let Some(queue) = self.by_account.get(*account) else {
+        } else {
+            // Visit accounts with no in-flight entries in exclude ahead of accounts that already
+            // have an unprocessed proposal in exclude.
+            let mut pipelined = Vec::new();
+            for account in &self.account_order {
+                let Some(queue) = self.by_account.get(account) else {
                     continue;
                 };
+                if queue.iter().any(|(d, _)| exclude.contains(d)) {
+                    pipelined.push((queue, 0usize));
+                } else {
+                    cursors.push((queue, 0usize));
+                }
+            }
+            cursors.extend(pipelined);
+        }
+
+        let check_exclude = !exclude.is_empty();
+        loop {
+            let mut progressed = false;
+            for (queue, cursor) in &mut cursors {
                 while *cursor < queue.len() {
-                    let digest = queue[*cursor];
+                    let (digest, sub) = &queue[*cursor];
                     *cursor += 1;
-                    if exclude.contains(&digest) {
+                    if check_exclude && exclude.contains(digest) {
                         continue;
                     }
-                    let Some(sub) = self.entries.get(&digest) else {
-                        continue;
-                    };
                     if !allowed_epochs.contains(&sub.transaction.epoch) {
                         continue;
                     }
-                    selected.push(sub.clone());
+                    selected.push((*digest, Arc::clone(sub)));
                     progressed = true;
                     break;
                 }
@@ -156,7 +190,7 @@ impl Pool {
         if height > self.processed_height {
             self.processed_height = height;
         }
-        let mut served_set = HashSet::new();
+        let mut served_set = HashSet::with_hasher(RandomState::new());
         let mut served_order = Vec::new();
         for digest in executed_digests {
             if let Some(sub) = self.entries.remove(&digest) {
@@ -173,7 +207,9 @@ impl Pool {
                 .filter(|account| self.by_account.contains_key(account))
                 .collect();
             if !still_queued.is_empty() {
-                let rotate_set: HashSet<Account> = still_queued.iter().copied().collect();
+                let mut rotate_set =
+                    HashSet::with_capacity_and_hasher(still_queued.len(), RandomState::new());
+                rotate_set.extend(still_queued.iter().copied());
                 self.account_order.retain(|a| !rotate_set.contains(a));
                 for account in still_queued {
                     self.account_order.push_back(account);
@@ -186,7 +222,7 @@ impl Pool {
     /// removed.
     pub fn prune_below(&mut self, floor: Epoch) -> usize {
         let mut removed = 0usize;
-        let mut touched_accounts: HashSet<Account> = HashSet::new();
+        let mut touched_accounts = HashSet::with_hasher(RandomState::new());
         self.entries.retain(|_, sub| {
             if sub.transaction.epoch < floor {
                 removed += 1;
@@ -233,14 +269,14 @@ impl Pool {
         self.entries.contains_key(digest)
     }
 
-    fn compact_accounts(&mut self, touched_accounts: &HashSet<Account>) {
+    fn compact_accounts(&mut self, touched_accounts: &HashSet<Account, RandomState>) {
         if touched_accounts.is_empty() {
             return;
         }
         let mut emptied = false;
         for account in touched_accounts {
             if let Some(queue) = self.by_account.get_mut(account) {
-                queue.retain(|d| self.entries.contains_key(d));
+                queue.retain(|(d, _)| self.entries.contains_key(d));
                 if queue.is_empty() {
                     self.by_account.remove(account);
                     emptied = true;
@@ -269,6 +305,27 @@ impl SharedPool {
         self.0.lock().insert(submission)
     }
 
+    /// Inserts `submission` with a precomputed transaction `digest` under the pool's caps.
+    pub(crate) fn insert_with_digest(
+        &self,
+        digest: Sha256Digest,
+        submission: Submission,
+    ) -> InsertResult {
+        self.0.lock().insert_with_digest(digest, submission)
+    }
+
+    /// Inserts a batch of `(digest, submission)` pairs under one pool lock acquisition.
+    pub(crate) fn insert_batch_with_digests(
+        &self,
+        items: impl IntoIterator<Item = (Sha256Digest, Submission)>,
+    ) -> Vec<InsertResult> {
+        let mut pool = self.0.lock();
+        items
+            .into_iter()
+            .map(|(digest, sub)| pool.insert_with_digest(digest, sub))
+            .collect()
+    }
+
     /// Selects up to `max` eligible submissions in round-robin order without removing them.
     pub fn select(
         &self,
@@ -277,6 +334,18 @@ impl SharedPool {
         exclude: &HashSet<Sha256Digest>,
     ) -> Vec<Submission> {
         self.0.lock().select(max, allowed_epochs, exclude)
+    }
+
+    /// Selects up to `max` eligible submissions as shared `Arc`s with cached transaction digests.
+    pub fn select_with_digests<S: BuildHasher>(
+        &self,
+        max: usize,
+        allowed_epochs: RangeInclusive<Epoch>,
+        exclude: &HashSet<Sha256Digest, S>,
+    ) -> Vec<(Sha256Digest, Arc<Submission>)> {
+        self.0
+            .lock()
+            .select_with_digests(max, allowed_epochs, exclude)
     }
 
     /// Records executed `height` and removes `executed_digests`.

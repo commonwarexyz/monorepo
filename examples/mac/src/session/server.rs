@@ -391,7 +391,8 @@ struct SharedConfig<P: AdmissionPolicy> {
     notice_queue_size: NonZeroUsize,
 }
 
-/// Actor listening for authenticated user sessions and serving `Online`, `Submit`, `Account`, and `Views`.
+/// Actor listening for authenticated user sessions and serving `Online`, `Submit`,
+/// `SubmitBatch`, `Account`, and `Views`.
 pub struct Server<E: Spawner + Clock + Network + CryptoRng, P: AdmissionPolicy = AdmitAll> {
     context: ContextCell<E>,
     listener: E::Listener,
@@ -532,11 +533,11 @@ async fn handle_connection<E: Spawner + Clock + Network + CryptoRng, P: Admissio
     stream: StreamOf<E>,
 ) {
     // Authenticate peer under SAKE V1 + CUPS V1 with the configured deadline and policy.
+    // Box the handshake future so steady-state session tasks do not retain ML-DSA/ML-KEM
+    // handshake state in their generator frames.
     let policy = shared.policy.clone();
-    let upgraded = shared
-        .upgrader
-        .clone()
-        .listen(
+    let upgraded = Box::pin(
+        shared.upgrader.clone().listen(
             context.child("handshake"),
             SESSION_NAMESPACE,
             shared
@@ -551,8 +552,9 @@ async fn handle_connection<E: Spawner + Clock + Network + CryptoRng, P: Admissio
             },
             stream,
             sink,
-        )
-        .await;
+        ),
+    )
+    .await;
     let Ok((peer_key, _suite, mut sender, mut receiver)) = upgraded else {
         debug!("session handshake failed or timed out");
         return;
@@ -602,38 +604,54 @@ async fn handle_connection<E: Spawner + Clock + Network + CryptoRng, P: Admissio
         .await;
     });
 
-    // Reader loop owns receiver exclusively. recv() is only dropped when closing the session.
+    // Reader loop owns receiver exclusively. Keep recv() pinned across lazy idle timer
+    // re-arms so it is only dropped when closing the session.
     let mut idle_deadline = context.current() + shared.idle_timeout;
+    let mut idle_sleep = Box::pin(context.sleep_until(idle_deadline));
     loop {
-        let frame = select! {
-            _ = context.stopped() => break,
-            _ = &mut close_rx => break,
-            _ = context.sleep_until(idle_deadline) => {
-                debug!(%account, "session idle timeout");
-                break;
-            },
-            frame = receiver.recv() => frame,
+        let frame = {
+            let mut recv_fut = std::pin::pin!(receiver.recv());
+            loop {
+                select! {
+                    _ = context.stopped() => break None,
+                    _ = &mut close_rx => break None,
+                    _ = &mut idle_sleep => {
+                        if context.current() < idle_deadline {
+                            idle_sleep = Box::pin(context.sleep_until(idle_deadline));
+                            continue;
+                        }
+                        debug!(%account, "session idle timeout");
+                        break None;
+                    },
+                    frame = &mut recv_fut => break Some(frame),
+                }
+            }
         };
-        let Ok(bufs) = frame else {
+        let Some(Ok(bufs)) = frame else {
             break;
         };
-        if request_limiter.check().is_err() {
-            debug!(%account, "session request rate exceeded");
-            break;
-        }
-        idle_deadline = context.current() + shared.idle_timeout;
         let raw = bufs.coalesce();
         if raw.len() > shared.max_request_size as usize {
             debug!(%account, len = raw.len(), "session request exceeded max_request_size");
             break;
         }
-        let Ok(req) = Request::decode_cfg(
-            Copying(raw.as_ref()),
-            &(shared.participants, shared.tag_bits),
-        ) else {
-            debug!(%account, "malformed session request");
-            break;
+        let (req, quota_cost) = match charge_and_decode_request(
+            raw.as_ref(),
+            &request_limiter,
+            shared.participants,
+            shared.tag_bits,
+        ) {
+            FrameCheck::Ok(req, quota_cost) => (req, quota_cost),
+            FrameCheck::Malformed => {
+                debug!(%account, "malformed session request");
+                break;
+            }
+            FrameCheck::RateExceeded(quota_cost) => {
+                debug!(%account, quota_cost, "session request rate exceeded");
+                break;
+            }
         };
+        idle_deadline = context.current() + shared.idle_timeout;
         let (resp, close_after) = match req {
             Request::Online { epoch } => match checker.key(epoch, account).await {
                 Ok(Some(key)) => (Response::Online { epoch, key }, false),
@@ -649,6 +667,10 @@ async fn handle_connection<E: Spawner + Clock + Network + CryptoRng, P: Admissio
                         || (Response::Unavailable { epoch }, true),
                         |result| (Response::Submitted { digest, result }, false),
                     )
+            }
+            Request::SubmitBatch(submissions) => {
+                debug_assert_eq!(submissions.len(), quota_cost);
+                handle_submit_batch(account, submissions, &shared, &checker, &pool).await
             }
             Request::Account => {
                 let reader = sessions.lock().account_reader.clone();
@@ -717,10 +739,78 @@ async fn handle_submit<P: AdmissionPolicy>(
         Ok(Some(false)) => return Some(Err(Rejection::BadOwnTag)),
         Ok(Some(true)) => {}
     }
-    Some(match pool.insert(submission) {
+    Some(match pool.insert_with_digest(digest, submission) {
         InsertResult::Inserted | InsertResult::Duplicate => Ok(()),
         InsertResult::Full => Err(Rejection::PoolFull),
     })
+}
+
+async fn handle_submit_batch<P: AdmissionPolicy>(
+    session_account: Account,
+    submissions: Vec<crate::types::Submission>,
+    shared: &SharedConfig<P>,
+    checker: &CheckerMailbox,
+    pool: &SharedPool,
+) -> (Response, bool) {
+    let mut results: Vec<(Sha256Digest, Option<Result<(), Rejection>>)> =
+        Vec::with_capacity(submissions.len());
+    let mut ready_indices: Vec<usize> = Vec::with_capacity(submissions.len());
+    let mut ready_items: Vec<(Sha256Digest, crate::types::Submission)> =
+        Vec::with_capacity(submissions.len());
+
+    for submission in submissions {
+        let digest = submission.transaction.digest();
+        if submission.transaction.account != session_account {
+            results.push((digest, Some(Err(Rejection::AccountMismatch))));
+            continue;
+        }
+        if submission.tags.len() != shared.participants || submission.tags.bits() != shared.tag_bits
+        {
+            results.push((digest, Some(Err(Rejection::BadTagCount))));
+            continue;
+        }
+        let Some(own_tag) = submission.tags.get(shared.validator_index.get() as usize) else {
+            results.push((digest, Some(Err(Rejection::BadTagCount))));
+            continue;
+        };
+        let epoch = submission.transaction.epoch;
+        match checker
+            .own_tag(
+                epoch,
+                session_account,
+                digest,
+                shared.validator_index,
+                own_tag,
+            )
+            .await
+        {
+            Err(_) => return (Response::Unavailable { epoch }, true),
+            Ok(None) => results.push((digest, Some(Err(Rejection::EpochNotOpen)))),
+            Ok(Some(false)) => results.push((digest, Some(Err(Rejection::BadOwnTag)))),
+            Ok(Some(true)) => {
+                ready_indices.push(results.len());
+                results.push((digest, None));
+                ready_items.push((digest, submission));
+            }
+        }
+    }
+
+    if !ready_items.is_empty() {
+        let inserted = pool.insert_batch_with_digests(ready_items);
+        for (slot_idx, res) in ready_indices.into_iter().zip(inserted) {
+            let outcome = match res {
+                InsertResult::Inserted | InsertResult::Duplicate => Ok(()),
+                InsertResult::Full => Err(Rejection::PoolFull),
+            };
+            results[slot_idx].1 = Some(outcome);
+        }
+    }
+
+    let final_results = results
+        .into_iter()
+        .map(|(digest, res)| (digest, res.expect("every batch entry must resolve")))
+        .collect();
+    (Response::SubmittedBatch(final_results), false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -764,19 +854,70 @@ async fn send_response<C: Clock, S: commonware_stream::Sender>(
     response: &Response,
     write_timeout: Duration,
 ) -> bool {
+    send_response_inner(clock, sender, response, write_timeout)
+        .await
+        .0
+}
+
+enum FrameCheck {
+    Ok(Request, usize),
+    Malformed,
+    RateExceeded(usize),
+}
+
+/// Peeks quota cost, charges `limiter` once per request or batched submission before decoding,
+/// and decodes `raw` only when the full cost fits the remaining quota.
+fn charge_and_decode_request<C: Clock>(
+    raw: &[u8],
+    limiter: &RateLimiter<C>,
+    participants: usize,
+    tag_bits: u32,
+) -> FrameCheck {
+    let Some(quota_cost) = Request::peek_quota_cost(raw) else {
+        return FrameCheck::Malformed;
+    };
+    for _ in 0..quota_cost {
+        if limiter.check().is_err() {
+            return FrameCheck::RateExceeded(quota_cost);
+        }
+    }
+    Request::decode_cfg(Copying(raw), &(participants, tag_bits))
+        .map_or(FrameCheck::Malformed, |req| FrameCheck::Ok(req, quota_cost))
+}
+
+async fn send_response_inner<C: Clock, S: commonware_stream::Sender>(
+    clock: &C,
+    sender: &mut S,
+    response: &Response,
+    write_timeout: Duration,
+) -> (bool, bool) {
     // Encode into an owned IoBuf and zeroize it after send so Response::Online key bytes do not
-    // linger in heap memory.
+    // linger in heap memory. Scope the pinned send future so its clone of `shared` drops before
+    // `try_into_mut`, including when `write_timeout` fires.
     let mut buf = IoBufMut::with_capacity(response.encode_size());
     response.write(&mut buf);
     let shared = buf.freeze();
-    let ok = select! {
-        res = sender.send(shared.clone()) => res.is_ok(),
-        _ = clock.sleep(write_timeout) => false,
+    let ok = {
+        let mut send_fut = std::pin::pin!(sender.send(shared.clone()));
+        if let Some(res) = std::future::poll_fn(|cx| match send_fut.as_mut().poll(cx) {
+            std::task::Poll::Ready(res) => std::task::Poll::Ready(Some(res)),
+            std::task::Poll::Pending => std::task::Poll::Ready(None),
+        })
+        .await
+        {
+            res.is_ok()
+        } else {
+            select! {
+                res = &mut send_fut => res.is_ok(),
+                _ = clock.sleep(write_timeout) => false,
+            }
+        }
     };
-    if let Ok(mut owned) = shared.try_into_mut() {
+    let zeroized = shared.try_into_mut().is_ok_and(|mut owned| {
         owned.as_mut().zeroize();
-    }
-    ok
+        true
+    });
+    (ok, zeroized)
 }
 #[cfg(test)]
 #[allow(clippy::large_futures)]
@@ -1569,6 +1710,237 @@ mod tests {
                 epochs,
                 vec![1, 2],
                 "view updates must never consume or drop epoch notice queue slots"
+            );
+        });
+    }
+
+    #[test]
+    fn submit_batch_mixed_outcomes_and_pre_decode_rate_limit() {
+        let mut rng = test_rng();
+        let val_sk = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+        let val_pk = val_sk.public_key();
+        let user_sk = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+        let user_acct = Account::from_public_key(&user_sk.public_key());
+        let other_acct = Account::from_bytes([0xee; 32]);
+        let to = Account::from_bytes([0x99; 32]);
+        let p0 = Participant::new(0);
+
+        deterministic::Runner::seeded(404).start(move |context| async move {
+            let (checker, checker_mb) =
+                Checker::init(context.child("chk"), checker_cfg("batch_srv", 64)).await;
+            let _chk_h = checker.start();
+            let pool = SharedPool::new(1, 4);
+            let mut cfg = Config::default_with(addr(10_301), p0, 6, 64, val_sk);
+            cfg.request_rate = Quota::per_second(NZU32!(6));
+            let max_msg = cfg.max_request_size.max(Response::MAX_ENCODE_SIZE as u32);
+            let (srv, _mb) =
+                Server::init(context.child("srv"), cfg, checker_mb.clone(), pool.clone())
+                    .await
+                    .unwrap();
+            let _srv_h = srv.start();
+
+            let (mut tx, mut rx) = raw_dial(
+                &context,
+                user_sk.clone(),
+                val_pk.clone(),
+                addr(10_301),
+                max_msg,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                recv_resp(&mut rx).await,
+                Some(Response::Epoch { .. })
+            ));
+            let key = checker_mb
+                .key(Epoch::zero(), user_acct)
+                .await
+                .unwrap()
+                .unwrap();
+
+            let make_good = |nonce: u64| {
+                let txn = Transaction {
+                    account: user_acct,
+                    epoch: Epoch::zero(),
+                    nonce,
+                    to,
+                    amount: 5,
+                };
+                let tag = key.tag(Binding::Proposer, Epoch::zero(), p0, &txn.digest(), 64);
+                let mut tags = Tags::new(64);
+                for _ in 0..6 {
+                    tags.push(&tag);
+                }
+                Submission {
+                    transaction: txn,
+                    tags,
+                }
+            };
+            let s_ok = make_good(0);
+            let s_pool_full = make_good(1);
+            let mut s_bad_acct = make_good(2);
+            s_bad_acct.transaction.account = other_acct;
+            let mut s_bad_tag = make_good(3);
+            s_bad_tag.tags = Tags::from_tags(64, std::iter::repeat_n(Tag::zero(), 6));
+            let mut s_closed_epoch = make_good(4);
+            s_closed_epoch.transaction.epoch = Epoch::new(9);
+            let mut s_bad_count = make_good(5);
+            s_bad_count.tags = Tags::new(64);
+
+            let batch = vec![
+                s_ok.clone(),
+                s_pool_full.clone(),
+                s_bad_acct.clone(),
+                s_bad_tag.clone(),
+                s_closed_epoch.clone(),
+                s_bad_count.clone(),
+            ];
+            let expected_digests: Vec<Sha256Digest> =
+                batch.iter().map(|s| s.transaction.digest()).collect();
+            tx.send(Request::SubmitBatch(batch).encode()).await.unwrap();
+            match recv_resp(&mut rx).await {
+                Some(Response::SubmittedBatch(res)) => {
+                    assert_eq!(
+                        res,
+                        vec![
+                            (expected_digests[0], Ok(())),
+                            (expected_digests[1], Err(Rejection::PoolFull)),
+                            (expected_digests[2], Err(Rejection::AccountMismatch)),
+                            (expected_digests[3], Err(Rejection::BadOwnTag)),
+                            (expected_digests[4], Err(Rejection::EpochNotOpen)),
+                            (expected_digests[5], Err(Rejection::BadTagCount)),
+                        ]
+                    );
+                }
+                other => panic!("expected SubmittedBatch, got {other:?}"),
+            }
+            assert_eq!(pool.len(), 1);
+
+            // All 6 tokens were charged by the 6-item batch, so a subsequent valid request must
+            // be refused for quota (closes the session without a reply).
+            tx.send(Request::Account.encode()).await.unwrap();
+            assert!(recv_resp(&mut rx).await.is_none());
+        });
+    }
+
+    #[test]
+    fn submit_batch_over_remaining_quota_refused_before_decode() {
+        let mut rng = test_rng();
+        let val_sk = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+        let val_pk = val_sk.public_key();
+        let user_sk = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+        let user_acct = Account::from_public_key(&user_sk.public_key());
+        let to = Account::from_bytes([0x99; 32]);
+        let p0 = Participant::new(0);
+
+        deterministic::Runner::seeded(405).start(move |context| async move {
+            // Direct check: 2-item batch prefix with truncated body against 1 remaining token must
+            // fail with RateExceeded before Request::decode_cfg runs (not Malformed).
+            let limiter =
+                RateLimiter::direct_with_clock(Quota::per_second(NZU32!(2)), context.child("lim"));
+            assert!(matches!(
+                charge_and_decode_request(Request::Account.encode().as_ref(), &limiter, 6, 64),
+                FrameCheck::Ok(Request::Account, 1)
+            ));
+            assert!(matches!(
+                charge_and_decode_request(&[4u8, 2u8], &limiter, 6, 64),
+                FrameCheck::RateExceeded(2)
+            ));
+
+            // End-to-end server check: after consuming 1 of 2 tokens with a valid Account query,
+            // a valid 2-item batch is refused for quota and leaves the pool empty.
+            let (checker, checker_mb) =
+                Checker::init(context.child("chk"), checker_cfg("batch_quota2", 64)).await;
+            let _chk_h = checker.start();
+            let pool = SharedPool::new(4, 16);
+            let mut cfg = Config::default_with(addr(10_302), p0, 6, 64, val_sk);
+            cfg.request_rate = Quota::per_second(NZU32!(2));
+            let max_msg = cfg.max_request_size.max(Response::MAX_ENCODE_SIZE as u32);
+            let (srv, _mb) =
+                Server::init(context.child("srv"), cfg, checker_mb.clone(), pool.clone())
+                    .await
+                    .unwrap();
+            let _srv_h = srv.start();
+
+            let (mut tx, mut rx) = raw_dial(
+                &context,
+                user_sk.clone(),
+                val_pk.clone(),
+                addr(10_302),
+                max_msg,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                recv_resp(&mut rx).await,
+                Some(Response::Epoch { .. })
+            ));
+            let key = checker_mb
+                .key(Epoch::zero(), user_acct)
+                .await
+                .unwrap()
+                .unwrap();
+
+            // Consume 1 of 2 tokens with a valid Account request.
+            tx.send(Request::Account.encode()).await.unwrap();
+            assert!(matches!(
+                recv_resp(&mut rx).await,
+                Some(Response::Account(None))
+            ));
+
+            // Only 1 token remains. A valid 2-item batch must be refused and leave pool empty.
+            let make_good = |nonce: u64| {
+                let txn = Transaction {
+                    account: user_acct,
+                    epoch: Epoch::zero(),
+                    nonce,
+                    to,
+                    amount: 5,
+                };
+                let tag = key.tag(Binding::Proposer, Epoch::zero(), p0, &txn.digest(), 64);
+                let mut tags = Tags::new(64);
+                for _ in 0..6 {
+                    tags.push(&tag);
+                }
+                Submission {
+                    transaction: txn,
+                    tags,
+                }
+            };
+            let batch = vec![make_good(0), make_good(1)];
+            tx.send(Request::SubmitBatch(batch).encode()).await.unwrap();
+            assert!(recv_resp(&mut rx).await.is_none());
+            assert!(pool.is_empty());
+        });
+    }
+
+    #[test]
+    fn send_response_zeroizes_buffer_on_write_timeout() {
+        struct PendingSender;
+        impl commonware_stream::Sender for PendingSender {
+            type Error = std::io::Error;
+            async fn send(
+                &mut self,
+                msg: impl Into<commonware_runtime::IoBufs> + Send,
+            ) -> Result<(), Self::Error> {
+                let _held = msg.into();
+                std::future::pending::<()>().await;
+                Ok(())
+            }
+        }
+
+        deterministic::Runner::seeded(505).start(|context| async move {
+            let mut sender = PendingSender;
+            let resp = Response::Online {
+                epoch: Epoch::zero(),
+                key: crate::tag::TagKey::new([0x42; 32]),
+            };
+            let (ok, zeroized) =
+                send_response_inner(&context, &mut sender, &resp, Duration::from_millis(10)).await;
+            assert!(!ok, "stalled send must time out");
+            assert!(
+                zeroized,
+                "Response::Online buffer must be zeroized even when send times out"
             );
         });
     }

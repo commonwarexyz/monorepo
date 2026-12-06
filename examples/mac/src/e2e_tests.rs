@@ -6,7 +6,6 @@
 use crate::{
     application::TagChecker,
     checker::{CheckEntry, Stopped},
-    ledger::read_account,
     pool::InsertResult,
     publish::{
         BlockStream, SignedBlock, Store as _, StreamConfig, decode_key, encode_key,
@@ -175,7 +174,7 @@ async fn spawn_node(
         marshal_broadcast: control.register(4, quota).await.unwrap(),
         columns: control.register(5, quota).await.unwrap(),
     };
-    let cfg = ValidatorConfig::default_with(
+    let mut cfg = ValidatorConfig::default_with(
         keys.signers[idx].clone(),
         keys.participants.clone(),
         format!("{prefix}-v{idx}"),
@@ -186,6 +185,9 @@ async fn spawn_node(
         key_epoch_length,
         genesis_balances.to_vec(),
     );
+    if prefix == "e2e1" && idx == 0 {
+        cfg.parallel_threads = Some(NZUsize!(2));
+    }
     let cfg = cfg.with_store(store);
     let vctx = context
         .child("validator")
@@ -448,7 +450,7 @@ async fn assert_honest_convergence(
     }
     for node in nodes {
         for &(account, expected) in expected_accounts {
-            let got = read_account(&node.databases, &account).await;
+            let got = node.databases.read_account(account).await;
             assert_eq!(
                 got, expected,
                 "account state mismatch across honest validators"
@@ -474,6 +476,13 @@ fn e2e_honest_4f1_and_transfers() {
         let genesis = vec![(alice, 1000), (bob, 100)];
 
         deterministic::Runner::timed(Duration::from_secs(120)).start(move |context| async move {
+            // Keep deterministic runtime ticking while validator 0's Rayon pool runs async tasks.
+            let _rayon_tick = context.child("rayon_tick").spawn(|c| async move {
+                loop {
+                    std::thread::yield_now();
+                    c.sleep(Duration::from_millis(1)).await;
+                }
+            });
             let store = MemoryStore::new();
             let (_net, oracle) = setup_p2p(&context, &keys.participants, None, TAG_BITS).await;
             let mut nodes = Vec::new();
@@ -813,6 +822,13 @@ fn e2e_tightness_4f_partial_tags_and_lying_validators() {
         let bob_sk1 = bob_sk;
         let genesis1 = genesis.clone();
         deterministic::Runner::timed(Duration::from_secs(120)).start(move |context| async move {
+            // Keep deterministic runtime ticking while validator 0's Rayon pool runs async tasks.
+            let _rayon_tick = context.child("rayon_tick").spawn(|c| async move {
+                loop {
+                    std::thread::yield_now();
+                    c.sleep(Duration::from_millis(1)).await;
+                }
+            });
             let store = MemoryStore::new();
             let (_net, oracle) =
                 setup_p2p(&context, &keys_no.participants, Some(2), TAG_BITS).await;
@@ -1012,6 +1028,13 @@ fn e2e_tightness_4f_partial_tags_and_lying_validators() {
 
         // v5 lies all-yes. The forged tx is still Rejected and the honest one still Applied.
         deterministic::Runner::timed(Duration::from_secs(120)).start(move |context| async move {
+            // Keep deterministic runtime ticking while validator 0's Rayon pool runs async tasks.
+            let _rayon_tick = context.child("rayon_tick").spawn(|c| async move {
+                loop {
+                    std::thread::yield_now();
+                    c.sleep(Duration::from_millis(1)).await;
+                }
+            });
             let store = MemoryStore::new();
             let (_net, oracle) = setup_p2p(&context, &keys_yes.participants, None, TAG_BITS).await;
             let mut nodes = Vec::new();
@@ -1927,6 +1950,13 @@ fn e2e_lookup_network_six_validators_and_user() {
         let genesis = vec![(alice, 500)];
 
         deterministic::Runner::timed(Duration::from_secs(120)).start(move |context| async move {
+            // Keep deterministic runtime ticking while validator 0's Rayon pool runs async tasks.
+            let _rayon_tick = context.child("rayon_tick").spawn(|c| async move {
+                loop {
+                    std::thread::yield_now();
+                    c.sleep(Duration::from_millis(1)).await;
+                }
+            });
             let store = MemoryStore::new();
             let peers = Map::try_from(
                 keys.participants
@@ -2053,6 +2083,13 @@ fn e2e_store_down_confirms_by_nonce_then_catches_up_store() {
         let genesis = vec![(alice, 1000), (bob, 0)];
 
         deterministic::Runner::timed(Duration::from_secs(120)).start(move |context| async move {
+            // Keep deterministic runtime ticking while validator 0's Rayon pool runs async tasks.
+            let _rayon_tick = context.child("rayon_tick").spawn(|c| async move {
+                loop {
+                    std::thread::yield_now();
+                    c.sleep(Duration::from_millis(1)).await;
+                }
+            });
             let store = MemoryStore::new();
 
             let (_net, oracle) = setup_p2p(&context, &keys.participants, None, TAG_BITS).await;
@@ -2884,6 +2921,133 @@ fn e2e_windowed_nonce_out_of_order_beyond_window_and_replay() {
             .await;
             assert_eq!(alice_c.query_account().await, Some(2));
             assert!(alice_c.is_applied(&tx4));
+        });
+    });
+}
+
+// End-to-end test: submitting a batch of consecutive-nonce transfers from one account in a single
+// Request::SubmitBatch frame admits all transfers and settles every one Applied across all
+// validators.
+#[test]
+fn e2e_submit_batch_consecutive_nonces_all_apply() {
+    run_with_stack(|| {
+        let mut rng = test_rng();
+        let keys = CommitteeKeys::generate(6, &mut rng);
+        let alice_sk = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+        let bob_sk = MlDsaPrivateKey::<MlDsa65>::random(&mut rng);
+        let alice = Account::from_public_key(&alice_sk.public_key());
+        let bob = Account::from_public_key(&bob_sk.public_key());
+        let genesis = vec![(alice, 1000), (bob, 0)];
+
+        let runner = deterministic::Runner::new(
+            deterministic::Config::new()
+                .with_seed(141)
+                .with_timeout(Some(Duration::from_secs(90))),
+        );
+        runner.start(move |context| async move {
+            let store = MemoryStore::new();
+            let (_net, oracle) = setup_p2p(&context, &keys.participants, None, TAG_BITS).await;
+            let mut nodes = Vec::new();
+            for i in 0..6usize {
+                nodes.push(
+                    spawn_node(
+                        &context,
+                        &oracle,
+                        &keys,
+                        i,
+                        "e2e_batch",
+                        "r1",
+                        27_000 + i as u16,
+                        Binding::None,
+                        TAG_BITS,
+                        NZU64!(100),
+                        &genesis,
+                        None,
+                        Some(store.clone()),
+                    )
+                    .await,
+                );
+            }
+            let vals = client_validators(&keys, &nodes, &HashMap::new());
+            let (alice_c, _ah) = spawn_client(
+                &context,
+                "alice",
+                alice_sk,
+                vals,
+                Binding::None,
+                TAG_BITS,
+                Some(store.clone()),
+            );
+            while alice_c.connected_count() < 6 || alice_c.choose_epoch() != Some(Epoch::zero()) {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+
+            let txs: Vec<Transaction> = (0u64..4)
+                .map(|nonce| Transaction {
+                    account: alice,
+                    epoch: Epoch::zero(),
+                    nonce,
+                    to: bob,
+                    amount: (nonce + 1) * 10,
+                })
+                .collect();
+            let subs: Vec<Submission> = txs
+                .iter()
+                .map(|&tx| alice_c.build_submission(tx, Participant::new(0)).unwrap())
+                .collect();
+            let target = Participant::new(0);
+            let res = alice_c.submit_batch(target, subs).await.unwrap();
+            assert_eq!(res, vec![Ok(()), Ok(()), Ok(()), Ok(())]);
+
+            let mut max_h = 1u64;
+            for tx in &txs {
+                let (h, out) =
+                    wait_block_tx_outcome(&context, &nodes[0].chain, 1, tx.digest()).await;
+                assert_eq!(
+                    out,
+                    Outcome::Applied,
+                    "batched transfer nonce {} must settle Applied",
+                    tx.nonce
+                );
+                max_h = max_h.max(h);
+            }
+
+            let refs: Vec<&Validator<deterministic::Context>> = nodes.iter().collect();
+            let h_final = highest_common_height(&refs).await.max(max_h) + 1;
+            wait_executed_height(&context, &refs, h_final).await;
+            let mut allowed: HashMap<Account, HashSet<Sha256Digest>> =
+                HashMap::from([(alice, HashSet::new()), (bob, HashSet::new())]);
+            for tx in &txs {
+                allowed.entry(alice).or_default().insert(tx.digest());
+            }
+            assert_honest_convergence(
+                &refs,
+                h_final,
+                &[
+                    (
+                        alice,
+                        AccountState {
+                            balance: 900,
+                            nonce: 4,
+                            bitmap: 0,
+                        },
+                    ),
+                    (
+                        bob,
+                        AccountState {
+                            balance: 100,
+                            nonce: 0,
+                            bitmap: 0,
+                        },
+                    ),
+                ],
+                &allowed,
+            )
+            .await;
+            assert_eq!(alice_c.query_account().await, Some(4));
+            for tx in &txs {
+                assert!(alice_c.is_applied(tx));
+            }
         });
     });
 }

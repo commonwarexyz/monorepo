@@ -4,14 +4,14 @@
 //! proposal. The receiver accepts columns only from committee participants (dropping messages
 //! from non-participants before decoding), keeps the first column per `(sender, round)`,
 //! retains at most the 4 highest rounds per sender, blocks participants that send malformed
-//! encodings, and serves exact-digest subscriptions to [`crate::application`].
+//! encodings, and serves exact-digest subscriptions to [`crate::gate`].
 
 use crate::{
     report::Report,
     tag::Tags,
     types::{Column, ValidatorKey},
 };
-use commonware_codec::{Decode, Encode};
+use commonware_codec::Decode;
 use commonware_consensus::types::Round;
 use commonware_cryptography::sha256::Digest as Sha256Digest;
 use commonware_macros::select_loop;
@@ -31,10 +31,17 @@ use tracing::debug;
 /// Maximum number of rounds retained per sender.
 pub const RETAINED_ROUNDS_PER_SENDER: usize = 4;
 
-/// Sends per-validator tag columns to target peers without blocking the consensus relay.
+/// Sends pre-encoded per-validator tag columns to target peers without blocking the consensus
+/// relay.
 pub trait ColumnSender: Clone + Send + Sync + 'static {
-    /// Sends each `(recipient, column)` pair.
-    fn send_columns(&self, items: Vec<(ValidatorKey, Column)>);
+    /// Sends pre-encoded `(recipient, encoded_column)` frames to every non-self recipient matched
+    /// by `filter` (all non-self recipients when `filter` is `None`).
+    fn send_encoded_columns(
+        &self,
+        items: &[(ValidatorKey, commonware_runtime::IoBuf)],
+        me: &ValidatorKey,
+        filter: Option<&Recipients<ValidatorKey>>,
+    );
 }
 
 /// Column sender backed directly by a p2p channel [`P2pSender`].
@@ -60,17 +67,33 @@ impl<S: P2pSender<PublicKey = ValidatorKey>> NetworkSender<S> {
 }
 
 impl<S: P2pSender<PublicKey = ValidatorKey>> ColumnSender for NetworkSender<S> {
-    fn send_columns(&self, items: Vec<(ValidatorKey, Column)>) {
+    fn send_encoded_columns(
+        &self,
+        items: &[(ValidatorKey, commonware_runtime::IoBuf)],
+        me: &ValidatorKey,
+        filter: Option<&Recipients<ValidatorKey>>,
+    ) {
         if items.is_empty() {
             return;
         }
         let mut sender = self.sender.lock();
-        for (recipient, column) in items {
-            let round = column.round;
-            let encoded = column.encode();
-            let sent = sender.send(Recipients::One(recipient.clone()), encoded, false);
+        for (recipient, encoded) in items {
+            if recipient == me {
+                continue;
+            }
+            if let Some(recipients) = filter {
+                let keep = match recipients {
+                    Recipients::All => true,
+                    Recipients::One(target) => recipient == target,
+                    Recipients::Some(list) => list.contains(recipient),
+                };
+                if !keep {
+                    continue;
+                }
+            }
+            let sent = sender.send(Recipients::One(recipient.clone()), encoded.clone(), false);
             if sent.is_empty() {
-                debug!(?round, %recipient, "dropped column send (peer offline or rate limited)");
+                debug!(%recipient, "dropped encoded column send (peer offline or rate limited)");
             }
         }
     }
@@ -174,8 +197,16 @@ impl Columns {
     }
 
     #[cfg(test)]
-    pub(crate) fn insert_for_test(&self, sender: ValidatorKey, column: Column) {
-        self.store.lock().insert(sender, column);
+    pub(crate) fn deliver(
+        &self,
+        sender: ValidatorKey,
+        round: Round,
+        block: Sha256Digest,
+        tags: Tags,
+    ) {
+        self.store
+            .lock()
+            .insert(sender, Column { round, block, tags });
     }
 }
 
@@ -266,6 +297,7 @@ mod tests {
         scheme::fixture,
         tag::{Binding, TagKey},
     };
+    use commonware_codec::Encode;
     use commonware_consensus::types::{Epoch, View};
     use commonware_cryptography::{
         Signer as _,
@@ -418,6 +450,119 @@ mod tests {
             context.sleep(Duration::from_millis(30)).await;
             let blocked = oracle.blocked().await.unwrap();
             assert!(blocked.contains(&(fix.participants[0].clone(), fix.participants[1].clone())));
+        });
+    }
+
+    #[test]
+    fn network_sender_send_encoded_columns_filters_recipients() {
+        use commonware_runtime::IoBuf;
+        use std::time::Duration;
+
+        let mut rng = test_rng();
+        let fix = fixture(&mut rng, b"_COMMONWARE_MAC_COL_FILTER", 6);
+        let me = fix.participants[0].clone();
+
+        deterministic::Runner::seeded(42).start(move |context| async move {
+            let (net, oracle) = Network::new_with_peers(
+                context.child("net"),
+                NetConfig {
+                    max_size: 4096,
+                    disconnect_on_block: true,
+                    tracked_peer_sets: NZUsize!(1),
+                    max_peers_per_set: NZUsize!(6),
+                },
+                fix.participants.clone(),
+            )
+            .await;
+            let _nh = net.start();
+            let link = Link {
+                latency: Duration::from_millis(5),
+                jitter: Duration::from_millis(0),
+                success_rate: probability!(1.0),
+            };
+            for peer in &fix.participants[1..] {
+                oracle
+                    .add_link(me.clone(), peer.clone(), link.clone())
+                    .await
+                    .unwrap();
+            }
+
+            let quota = Quota::per_second(NZU32!(64));
+            let (tx0, _rx0) = oracle.control(me.clone()).register(0, quota).await.unwrap();
+            let net_sender = NetworkSender::new(tx0);
+            let mut rxs = Vec::new();
+            for peer in &fix.participants[1..] {
+                let (_tx, rx) = oracle
+                    .control(peer.clone())
+                    .register(0, quota)
+                    .await
+                    .unwrap();
+                rxs.push(rx);
+            }
+            type ReceivedFrames = Arc<Mutex<Vec<(usize, Vec<u8>)>>>;
+            let received: ReceivedFrames = Arc::new(Mutex::new(Vec::new()));
+            for (idx, mut rx) in rxs.into_iter().enumerate() {
+                let rec = Arc::clone(&received);
+                context
+                    .child("rx")
+                    .with_attribute("i", idx + 1)
+                    .spawn(move |_| async move {
+                        while let Ok((_from, msg)) = rx.recv().await {
+                            rec.lock().push((idx + 1, msg.as_ref().to_vec()));
+                        }
+                    });
+            }
+
+            let items: Vec<(ValidatorKey, IoBuf)> = fix
+                .participants
+                .iter()
+                .enumerate()
+                .map(|(i, pk)| (pk.clone(), IoBuf::from(vec![i as u8; 4])))
+                .collect();
+
+            // filter = None sends to all 5 non-self peers with their respective payloads.
+            net_sender.send_encoded_columns(&items, &me, None);
+            context.sleep(Duration::from_millis(20)).await;
+            {
+                let mut got = received.lock();
+                got.sort_by_key(|(i, _)| *i);
+                assert_eq!(
+                    *got,
+                    (1..6).map(|i| (i, vec![i as u8; 4])).collect::<Vec<_>>()
+                );
+                got.clear();
+            }
+
+            // filter = Some(Recipients::Some([me, p2, p4])) sends only to p2 and p4.
+            let some = Recipients::Some(vec![
+                me.clone(),
+                fix.participants[2].clone(),
+                fix.participants[4].clone(),
+            ]);
+            net_sender.send_encoded_columns(&items, &me, Some(&some));
+            context.sleep(Duration::from_millis(20)).await;
+            {
+                let mut got = received.lock();
+                got.sort_by_key(|(i, _)| *i);
+                assert_eq!(*got, vec![(2, vec![2u8; 4]), (4, vec![4u8; 4])]);
+                got.clear();
+            }
+
+            // filter = Some(Recipients::One(p3)) sends only to p3.
+            let one = Recipients::One(fix.participants[3].clone());
+            net_sender.send_encoded_columns(&items, &me, Some(&one));
+            context.sleep(Duration::from_millis(20)).await;
+            {
+                let mut got = received.lock();
+                assert_eq!(*got, vec![(3, vec![3u8; 4])]);
+                got.clear();
+            }
+
+            // filter = Some(Recipients::One(me)) sends nothing.
+            let self_only = Recipients::One(me.clone());
+            net_sender.send_encoded_columns(&items, &me, Some(&self_only));
+            context.sleep(Duration::from_millis(20)).await;
+            assert!(received.lock().is_empty());
         });
     }
 }

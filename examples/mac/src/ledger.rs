@@ -45,7 +45,7 @@ use commonware_glue::{
     },
     transfers::Selection,
 };
-use commonware_parallel::Sequential;
+use commonware_parallel::{Sequential, Strategy};
 use commonware_runtime::{Spawner, buffer::paged::CacheRef};
 use commonware_storage::{
     Context as StorageContext,
@@ -64,7 +64,7 @@ use std::{
     collections::BTreeMap,
     future::{self, Future},
     marker::PhantomData,
-    num::NonZeroUsize,
+    num::{NonZeroU64, NonZeroUsize},
     pin::Pin,
 };
 use tracing::info;
@@ -76,11 +76,11 @@ use tracing::info;
 pub type AccountTranslator = Hashed<EightCap>;
 
 /// Single fixed-value unordered QMDB mapping [`Account`] to [`AccountState`].
-pub type AccountDb<E> =
-    fixed::Db<mmr::Family, E, Account, AccountState, Sha256, AccountTranslator, Sequential>;
+pub type AccountDb<E, Par = Sequential> =
+    fixed::Db<mmr::Family, E, Account, AccountState, Sha256, AccountTranslator, Par>;
 
 /// Single-database [`DatabaseSet`] managed by `ordered::Stateful`.
-pub type Databases<E> = Shared<AccountDb<E>>;
+pub type Databases<E, Par = Sequential> = Shared<AccountDb<E, Par>>;
 
 /// Builds the QMDB configuration under `partition_prefix` with an index translator seeded by
 /// `translator_seed`.
@@ -91,16 +91,37 @@ pub fn account_db_config(
     write_buffer: NonZeroUsize,
     replay_buffer: NonZeroUsize,
 ) -> fixed::Config<AccountTranslator, Sequential> {
+    account_db_config_with_strategy(
+        partition_prefix,
+        translator_seed,
+        page_cache,
+        write_buffer,
+        replay_buffer,
+        NZU64!(64),
+        Sequential,
+    )
+}
+
+/// Builds the QMDB configuration with caller-chosen `items_per_blob` and parallel `strategy`.
+pub fn account_db_config_with_strategy<Par: Strategy>(
+    partition_prefix: &str,
+    translator_seed: u64,
+    page_cache: CacheRef,
+    write_buffer: NonZeroUsize,
+    replay_buffer: NonZeroUsize,
+    items_per_blob: NonZeroU64,
+    strategy: Par,
+) -> fixed::Config<AccountTranslator, Par> {
     fixed::Config {
         merkle: MerkleConfig {
             partition: format!("{partition_prefix}-qmdb-mmr"),
             replay_buffer,
-            strategy: Sequential,
+            strategy,
             resident_height: Default::default(),
         },
         log: FixedLogConfig {
             partition: format!("{partition_prefix}-qmdb-log"),
-            items_per_blob: NZU64!(64),
+            items_per_blob,
             page_cache,
             write_buffer,
             replay_buffer,
@@ -117,16 +138,16 @@ pub fn account_db_config(
 /// If the database is already past its initial empty state (for example on restart), seeding is
 /// skipped and the current database target is returned unchanged. The executor calls
 /// `Ledger::genesis` only when no applied cursor exists yet, so on restart this target is unused.
-pub async fn seed_genesis<E: StorageContext + Spawner>(
+pub async fn seed_genesis<E: StorageContext + Spawner, Par: Strategy>(
     context: E,
-    config: fixed::Config<AccountTranslator, Sequential>,
+    config: fixed::Config<AccountTranslator, Par>,
     balances: &[(Account, u64)],
 ) -> StateTarget {
-    let db = <AccountDb<E> as sync::Database>::init(context, config, None)
+    let db = <AccountDb<E, Par> as sync::Database>::init(context, config, None)
         .await
         .expect("account database must open for genesis seeding");
     let current = sync::Database::target(&db);
-    if current != <Databases<E> as DatabaseSet<E>>::initial_sync_targets() {
+    if current != <Databases<E, Par> as DatabaseSet<E>>::initial_sync_targets() {
         return current;
     }
 
@@ -175,25 +196,27 @@ pub async fn seed_genesis<E: StorageContext + Spawner>(
 }
 
 /// No-op state-sync resolver for configurations that always replay from genesis.
-pub struct NoopResolver<E: StorageContext + Spawner>(PhantomData<fn() -> E>);
+pub struct NoopResolver<E: StorageContext + Spawner, Par: Strategy = Sequential>(
+    PhantomData<fn() -> (E, Par)>,
+);
 
-impl<E: StorageContext + Spawner> Default for NoopResolver<E> {
+impl<E: StorageContext + Spawner, Par: Strategy> Default for NoopResolver<E, Par> {
     fn default() -> Self {
         Self(PhantomData)
     }
 }
 
-impl<E: StorageContext + Spawner> Clone for NoopResolver<E> {
+impl<E: StorageContext + Spawner, Par: Strategy> Clone for NoopResolver<E, Par> {
     fn clone(&self) -> Self {
         Self(PhantomData)
     }
 }
 
-impl<E: StorageContext + Spawner> Source for NoopResolver<E> {
-    type Family = <Databases<E> as Source>::Family;
-    type Digest = <Databases<E> as Source>::Digest;
-    type Op = <Databases<E> as Source>::Op;
-    type Error = <Databases<E> as Source>::Error;
+impl<E: StorageContext + Spawner, Par: Strategy> Source for NoopResolver<E, Par> {
+    type Family = <Databases<E, Par> as Source>::Family;
+    type Digest = <Databases<E, Par> as Source>::Digest;
+    type Op = <Databases<E, Par> as Source>::Op;
+    type Error = <Databases<E, Par> as Source>::Error;
 
     fn serve(
         &self,
@@ -203,12 +226,14 @@ impl<E: StorageContext + Spawner> Source for NoopResolver<E> {
     }
 }
 
-impl<E: StorageContext + Spawner> AttachableResolver<AccountDb<E>> for NoopResolver<E> {
-    async fn attach_database(&self, _database: Shared<AccountDb<E>>) {}
+impl<E: StorageContext + Spawner, Par: Strategy> AttachableResolver<AccountDb<E, Par>>
+    for NoopResolver<E, Par>
+{
+    async fn attach_database(&self, _database: Shared<AccountDb<E, Par>>) {}
 }
 
 /// Deterministic ordered-mode stateful application executing finalized MAC blocks.
-pub struct Ledger<E: StorageContext + Rng + Spawner> {
+pub struct Ledger<E: StorageContext + Rng + Spawner, Par: Strategy = Sequential> {
     participants: Set<ValidatorKey>,
     genesis_target: StateTarget,
     my_index: Participant,
@@ -217,10 +242,11 @@ pub struct Ledger<E: StorageContext + Rng + Spawner> {
     checker: CheckerMailbox,
     sessions: SessionMailbox,
     publisher_wake: Option<WakeSender>,
+    strategy: Par,
     _marker: PhantomData<fn() -> E>,
 }
 
-impl<E: StorageContext + Rng + Spawner> Clone for Ledger<E> {
+impl<E: StorageContext + Rng + Spawner, Par: Strategy> Clone for Ledger<E, Par> {
     fn clone(&self) -> Self {
         Self {
             participants: self.participants.clone(),
@@ -231,12 +257,13 @@ impl<E: StorageContext + Rng + Spawner> Clone for Ledger<E> {
             checker: self.checker.clone(),
             sessions: self.sessions.clone(),
             publisher_wake: self.publisher_wake.clone(),
+            strategy: self.strategy.clone(),
             _marker: PhantomData,
         }
     }
 }
 
-impl<E: StorageContext + Rng + Spawner> Ledger<E> {
+impl<E: StorageContext + Rng + Spawner> Ledger<E, Sequential> {
     /// Creates a new ledger application committing genesis to `genesis_target`.
     #[allow(clippy::too_many_arguments)]
     pub const fn new(
@@ -249,6 +276,34 @@ impl<E: StorageContext + Rng + Spawner> Ledger<E> {
         sessions: SessionMailbox,
         publisher_wake: Option<WakeSender>,
     ) -> Self {
+        Self::new_with_strategy(
+            participants,
+            genesis_target,
+            my_index,
+            key_epocher,
+            pool,
+            checker,
+            sessions,
+            publisher_wake,
+            Sequential,
+        )
+    }
+}
+
+impl<E: StorageContext + Rng + Spawner, Par: Strategy> Ledger<E, Par> {
+    /// Creates a new ledger application using `strategy` for parallel settlement and QMDB.
+    #[allow(clippy::too_many_arguments)]
+    pub const fn new_with_strategy(
+        participants: Set<ValidatorKey>,
+        genesis_target: StateTarget,
+        my_index: Participant,
+        key_epocher: FixedEpocher,
+        pool: SharedPool,
+        checker: CheckerMailbox,
+        sessions: SessionMailbox,
+        publisher_wake: Option<WakeSender>,
+        strategy: Par,
+    ) -> Self {
         Self {
             participants,
             genesis_target,
@@ -258,18 +313,20 @@ impl<E: StorageContext + Rng + Spawner> Ledger<E> {
             checker,
             sessions,
             publisher_wake,
+            strategy,
             _marker: PhantomData,
         }
     }
 }
 
-impl<E> OrderedApplication<E> for Ledger<E>
+impl<E, Par> OrderedApplication<E> for Ledger<E, Par>
 where
     E: StorageContext + Rng + Spawner,
+    Par: Strategy,
 {
     type Input = Block;
     type Block = Executed;
-    type Databases = Databases<E>;
+    type Databases = Databases<E, Par>;
     type Captured = ();
 
     fn sync_targets(block: &Self::Block) -> <Self::Databases as DatabaseSet<E>>::SyncTargets {
@@ -319,7 +376,8 @@ where
                 .input
                 .expect("parent with pending transactions must name an input digest");
             assert_eq!(
-                r.proposal.payload, parent_input,
+                r.proposal.payload.block(),
+                parent_input,
                 "notarization R payload must match parent executed block input digest"
             );
             assert_eq!(
@@ -356,7 +414,7 @@ where
                     .expect("staging account reads must succeed");
                 selection.register(reads);
                 let accepted = selection.apply(&yes_txs);
-                let slots = selection.settle(&Sequential);
+                let slots = selection.settle(&self.strategy);
                 let merkleized = staged
                     .merkleize(slots, Vec::new())
                     .await
@@ -364,9 +422,12 @@ where
                 (accepted, merkleized)
             };
 
+            let digests = self
+                .strategy
+                .map_collect_vec(&parent_block.pending, |tx| tx.digest());
             let mut accepted_iter = accepted.into_iter();
             let mut settled = Vec::with_capacity(parent_block.pending.len());
-            for (&tx, ok) in parent_block.pending.iter().zip(statuses) {
+            for ((&tx, digest), ok) in parent_block.pending.iter().zip(digests).zip(statuses) {
                 let outcome = if !ok {
                     Outcome::Rejected
                 } else if accepted_iter.next().expect("one accepted flag per yes tx") {
@@ -374,7 +435,7 @@ where
                 } else {
                     Outcome::Dropped
                 };
-                settled.push((tx.account, tx.digest(), outcome));
+                settled.push((tx.account, digest, outcome));
             }
             (settled, merkleized)
         };
@@ -429,8 +490,11 @@ where
             .iter()
             .filter_map(|&(_, digest, outcome)| (outcome != Outcome::Rejected).then_some(digest))
             .collect();
-        if block.leader == Some(self.my_index) {
-            prune_digests.extend(block.pending.iter().map(|tx| tx.digest()));
+        if block.leader == Some(self.my_index) && !block.pending.is_empty() {
+            prune_digests.extend(
+                self.strategy
+                    .map_collect_vec(&block.pending, |tx| tx.digest()),
+            );
         }
         self.pool.on_executed(block.height, prune_digests);
 
@@ -451,8 +515,8 @@ where
 }
 
 /// Reads an account's applied state from `databases`, returning default zeros if absent.
-pub async fn read_account<E: StorageContext>(
-    databases: &Databases<E>,
+pub async fn read_account<E: StorageContext, Par: Strategy>(
+    databases: &Databases<E, Par>,
     account: &Account,
 ) -> AccountState {
     databases
@@ -464,7 +528,7 @@ pub async fn read_account<E: StorageContext>(
         .unwrap_or_default()
 }
 
-impl<E: StorageContext> AccountReader for Databases<E> {
+impl<E: StorageContext, Par: Strategy> AccountReader for Databases<E, Par> {
     fn read_account(
         &self,
         account: Account,
@@ -482,10 +546,11 @@ mod tests {
         scheme::fixture,
         session::server::{Config as ServerConfig, Server},
         tag::Binding,
-        types::{Block, ConsensusScheme},
+        types::{Block, BlockCommitment, ConsensusScheme},
     };
     use commonware_consensus::{
         ancestry::from_iter,
+        marshal::coding::types::coding_config_for_participants,
         simplex::types::Context as SimplexContext,
         types::{Epoch, Height, Round, View},
     };
@@ -656,7 +721,7 @@ mod tests {
                     context: SimplexContext {
                         round: Round::new(Epoch::zero(), View::new(2)),
                         leader: fix.participants[1].clone(),
-                        parent: (View::new(1), Sha256Digest::from([1u8; 32])),
+                        parent: (View::new(1), test_commitment(Sha256Digest::from([1u8; 32]))),
                     },
                     height: Height::new(2),
                     notarization: None,
@@ -681,12 +746,17 @@ mod tests {
         });
     }
 
+    fn test_commitment(block: Sha256Digest) -> BlockCommitment {
+        let cfg = coding_config_for_participants(6);
+        BlockCommitment::from((block, Sha256Digest::EMPTY, Sha256Digest::EMPTY, cfg))
+    }
+
     fn build_notarization(
         fix: &crate::scheme::Fixture,
         view: u64,
-        payload: Sha256Digest,
+        payload: BlockCommitment,
         report: &crate::report::Report,
-    ) -> commonware_consensus::simplex::types::Notarization<ConsensusScheme, Sha256Digest> {
+    ) -> commonware_consensus::simplex::types::Notarization<ConsensusScheme, BlockCommitment> {
         use commonware_consensus::simplex::types::{Notarization, Proposal, Subject};
         use commonware_cryptography::certificate::Scheme as _;
         use commonware_utils::non_empty;
@@ -804,7 +874,8 @@ mod tests {
             ];
             let report = Report::new(&[false, true, true, true, true, true]);
             let parent_input = Sha256Digest::from([7u8; 32]);
-            let r = build_notarization(&fix, 1, parent_input, &report);
+            let parent_commitment = test_commitment(parent_input);
+            let r = build_notarization(&fix, 1, parent_commitment, &report);
 
             let parent = Digested::compute(
                 Executed {
@@ -824,7 +895,7 @@ mod tests {
                     context: SimplexContext {
                         round: Round::new(Epoch::zero(), View::new(2)),
                         leader: fix.participants[1].clone(),
-                        parent: (View::new(1), parent_input),
+                        parent: (View::new(1), parent_commitment),
                     },
                     height: Height::new(2),
                     notarization: Some(r),
@@ -941,7 +1012,12 @@ mod tests {
                 to: bob,
                 amount: 1,
             };
-            let r = build_notarization(&fix, 1, Sha256Digest::from([99u8; 32]), &Report::empty());
+            let r = build_notarization(
+                &fix,
+                1,
+                test_commitment(Sha256Digest::from([99u8; 32])),
+                &Report::empty(),
+            );
             let parent = Digested::compute(
                 Executed {
                     height: Height::new(1),
@@ -960,7 +1036,7 @@ mod tests {
                     context: SimplexContext {
                         round: Round::new(Epoch::zero(), View::new(2)),
                         leader: fix.participants[1].clone(),
-                        parent: (View::new(1), Sha256Digest::from([1u8; 32])),
+                        parent: (View::new(1), test_commitment(Sha256Digest::from([1u8; 32]))),
                     },
                     height: Height::new(2),
                     notarization: Some(r),
@@ -1024,7 +1100,7 @@ mod tests {
                 amount: 1,
             };
             let pin = Sha256Digest::from([1u8; 32]);
-            let r = build_notarization(&fix, 7, pin, &Report::empty());
+            let r = build_notarization(&fix, 7, test_commitment(pin), &Report::empty());
             let parent = Digested::compute(
                 Executed {
                     height: Height::new(1),
@@ -1043,7 +1119,7 @@ mod tests {
                     context: SimplexContext {
                         round: Round::new(Epoch::zero(), View::new(8)),
                         leader: fix.participants[1].clone(),
-                        parent: (View::new(1), pin),
+                        parent: (View::new(1), test_commitment(pin)),
                     },
                     height: Height::new(2),
                     notarization: Some(r),
@@ -1460,6 +1536,403 @@ mod tests {
                 assert_eq!(
                     db_one.get(&acct).await.unwrap(),
                     db_eight.get(&acct).await.unwrap()
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn execute_rayon_strategy_matches_sequential_over_multiple_blocks() {
+        use crate::report::Report;
+        use commonware_parallel::{Rayon, rayon::ThreadPoolBuilder};
+        use commonware_runtime::Clock as _;
+
+        let mut rng = test_rng();
+        let fix = fixture(&mut rng, b"_COMMONWARE_MAC_LEDGER_RAYON", 6);
+        let participants: Set<ValidatorKey> = fix.participants.clone().try_into().unwrap();
+        let accounts: Vec<Account> = (0u8..8).map(|i| Account::from_bytes([i + 1; 32])).collect();
+        let genesis: Vec<(Account, u64)> = vec![
+            (accounts[0], 500),
+            (accounts[1], 300),
+            (accounts[2], 100),
+            (accounts[3], 50),
+        ];
+
+        // Three consecutive pending blocks with conflicting spends, self-transfers, insufficient
+        // balances, zero-amount transfers, and valid fan-out transfers.
+        let blocks_txs: Vec<(Vec<Transaction>, Vec<bool>)> = vec![
+            (
+                vec![
+                    // Valid transfer a0 -> a1 (120, nonce 0).
+                    Transaction {
+                        account: accounts[0],
+                        epoch: Epoch::zero(),
+                        nonce: 0,
+                        to: accounts[1],
+                        amount: 120,
+                    },
+                    // Conflicting same-nonce spend a0 -> a2 (50, nonce 0) -> Dropped.
+                    Transaction {
+                        account: accounts[0],
+                        epoch: Epoch::zero(),
+                        nonce: 0,
+                        to: accounts[2],
+                        amount: 50,
+                    },
+                    // Self-transfer a1 -> a1 (40, nonce 0) -> Applied.
+                    Transaction {
+                        account: accounts[1],
+                        epoch: Epoch::zero(),
+                        nonce: 0,
+                        to: accounts[1],
+                        amount: 40,
+                    },
+                    // Insufficient balance a3 -> a4 (500, nonce 0) -> Dropped.
+                    Transaction {
+                        account: accounts[3],
+                        epoch: Epoch::zero(),
+                        nonce: 0,
+                        to: accounts[4],
+                        amount: 500,
+                    },
+                    // Forged tag (status false) a2 -> a5 (10, nonce 0) -> Rejected.
+                    Transaction {
+                        account: accounts[2],
+                        epoch: Epoch::zero(),
+                        nonce: 0,
+                        to: accounts[5],
+                        amount: 10,
+                    },
+                    // Valid transfer a2 -> a5 (25, nonce 0) -> Applied.
+                    Transaction {
+                        account: accounts[2],
+                        epoch: Epoch::zero(),
+                        nonce: 0,
+                        to: accounts[5],
+                        amount: 25,
+                    },
+                ],
+                vec![true, true, true, true, false, true],
+            ),
+            (
+                vec![
+                    // Spend newly credited a5 -> a6 (20, nonce 0) -> Applied.
+                    Transaction {
+                        account: accounts[5],
+                        epoch: Epoch::zero(),
+                        nonce: 0,
+                        to: accounts[6],
+                        amount: 20,
+                    },
+                    // Zero-amount self-transfer a3 -> a3 (0, nonce 0) -> Applied.
+                    Transaction {
+                        account: accounts[3],
+                        epoch: Epoch::zero(),
+                        nonce: 0,
+                        to: accounts[3],
+                        amount: 0,
+                    },
+                    // Valid sequential nonces a0 -> a4 (100, nonce 1) and (200, nonce 2) -> Applied.
+                    Transaction {
+                        account: accounts[0],
+                        epoch: Epoch::zero(),
+                        nonce: 1,
+                        to: accounts[4],
+                        amount: 100,
+                    },
+                    Transaction {
+                        account: accounts[0],
+                        epoch: Epoch::zero(),
+                        nonce: 2,
+                        to: accounts[4],
+                        amount: 200,
+                    },
+                    // Overdraw on remaining balance a0 (80 left) -> Dropped.
+                    Transaction {
+                        account: accounts[0],
+                        epoch: Epoch::zero(),
+                        nonce: 3,
+                        to: accounts[7],
+                        amount: 90,
+                    },
+                ],
+                vec![true, true, true, true, true],
+            ),
+            (
+                vec![
+                    // Self-transfer exceeding balance a3 -> a3 (51, nonce 1) -> Dropped.
+                    Transaction {
+                        account: accounts[3],
+                        epoch: Epoch::zero(),
+                        nonce: 1,
+                        to: accounts[3],
+                        amount: 51,
+                    },
+                    // Valid transfer a4 -> a7 (150, nonce 0) -> Applied.
+                    Transaction {
+                        account: accounts[4],
+                        epoch: Epoch::zero(),
+                        nonce: 0,
+                        to: accounts[7],
+                        amount: 150,
+                    },
+                    // Duplicate nonce in same block a1 -> a2 (10, nonce 1) twice -> first Applied, second Dropped.
+                    Transaction {
+                        account: accounts[1],
+                        epoch: Epoch::zero(),
+                        nonce: 1,
+                        to: accounts[2],
+                        amount: 10,
+                    },
+                    Transaction {
+                        account: accounts[1],
+                        epoch: Epoch::zero(),
+                        nonce: 1,
+                        to: accounts[6],
+                        amount: 10,
+                    },
+                ],
+                vec![true, true, true, true],
+            ),
+        ];
+
+        deterministic::Runner::seeded(31).start(move |context| async move {
+            // Keep deterministic runtime ticking while Rayon OS threads complete async merkleize.
+            let _rayon_tick = context.child("rayon_tick").spawn(|c| async move {
+                loop {
+                    std::thread::yield_now();
+                    c.sleep(std::time::Duration::from_millis(1)).await;
+                }
+            });
+            let rayon = Rayon::new(ThreadPoolBuilder::new(NZUsize!(2))).unwrap();
+            let cache_seq = CacheRef::new(NZU16!(1024), NZUsize!(16));
+            let cache_par = CacheRef::new(NZU16!(1024), NZUsize!(16));
+            let cfg_seq = account_db_config_with_strategy(
+                "par_cmp_seq",
+                77,
+                cache_seq,
+                NZUsize!(4096),
+                NZUsize!(4096),
+                NZU64!(64),
+                Sequential,
+            );
+            let cfg_par = account_db_config_with_strategy(
+                "par_cmp_par",
+                77,
+                cache_par,
+                NZUsize!(4096),
+                NZUsize!(4096),
+                NZU64!(64),
+                rayon.clone(),
+            );
+            let target_seq = seed_genesis(context.child("seed_seq"), cfg_seq.clone(), &genesis).await;
+            let target_par = seed_genesis(context.child("seed_par"), cfg_par.clone(), &genesis).await;
+            assert_eq!(target_seq, target_par);
+
+            let db_seq = <AccountDb<deterministic::Context, Sequential> as commonware_glue::stateful::db::ManagedDb<_>>::init(
+                context.child("db_seq"),
+                cfg_seq,
+                Some(target_seq.clone()),
+            )
+            .await
+            .unwrap();
+            let db_par = <AccountDb<deterministic::Context, Rayon> as commonware_glue::stateful::db::ManagedDb<_>>::init(
+                context.child("db_par"),
+                cfg_par,
+                Some(target_par.clone()),
+            )
+            .await
+            .unwrap();
+            let shared_seq = Shared::new("seq_db", db_seq);
+            let shared_par = Shared::new("par_db", db_par);
+
+            let make_ledger_pair = || async {
+                let (chk_s, chk_mb_s) = Checker::init(
+                    context.child("chk_s"),
+                    CheckerConfig {
+                        partition_prefix: "par_cmp_chk_s".into(),
+                        binding: Binding::Proposer,
+                        tag_bits: 64,
+                        page_cache: CacheRef::new(NZU16!(1024), NZUsize!(16)),
+                        write_buffer: NZUsize!(4096),
+                        replay_buffer: NZUsize!(4096),
+                        mailbox_size: NZUsize!(64),
+                    },
+                )
+                .await;
+                let h_s = chk_s.start();
+                let (chk_p, chk_mb_p) = Checker::init(
+                    context.child("chk_p"),
+                    CheckerConfig {
+                        partition_prefix: "par_cmp_chk_p".into(),
+                        binding: Binding::Proposer,
+                        tag_bits: 64,
+                        page_cache: CacheRef::new(NZU16!(1024), NZUsize!(16)),
+                        write_buffer: NZUsize!(4096),
+                        replay_buffer: NZUsize!(4096),
+                        mailbox_size: NZUsize!(64),
+                    },
+                )
+                .await;
+                let h_p = chk_p.start();
+                let mut sk_rng = test_rng();
+                let sk = MlDsaPrivateKey::<MlDsa65>::random(&mut sk_rng);
+                let pool_s = SharedPool::new(16, 64);
+                let pool_p = SharedPool::new(16, 64);
+                let (srv_s, smb_s) = Server::init(
+                    context.child("srv_s"),
+                    ServerConfig::default_with(
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 19_450),
+                        Participant::new(0),
+                        6,
+                        64,
+                        sk.clone(),
+                    ),
+                    chk_mb_s.clone(),
+                    pool_s.clone(),
+                )
+                .await
+                .unwrap();
+                let sh_s = srv_s.start();
+                let (srv_p, smb_p) = Server::init(
+                    context.child("srv_p"),
+                    ServerConfig::default_with(
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 19_451),
+                        Participant::new(0),
+                        6,
+                        64,
+                        sk,
+                    ),
+                    chk_mb_p.clone(),
+                    pool_p.clone(),
+                )
+                .await
+                .unwrap();
+                let sh_p = srv_p.start();
+                let l_seq = Ledger::new_with_strategy(
+                    participants.clone(),
+                    target_seq.clone(),
+                    Participant::new(0),
+                    FixedEpocher::new(NZU64!(100)),
+                    pool_s,
+                    chk_mb_s,
+                    smb_s,
+                    None,
+                    Sequential,
+                );
+                let l_par = Ledger::new_with_strategy(
+                    participants.clone(),
+                    target_par.clone(),
+                    Participant::new(0),
+                    FixedEpocher::new(NZU64!(100)),
+                    pool_p,
+                    chk_mb_p,
+                    smb_p,
+                    None,
+                    rayon.clone(),
+                );
+                (l_seq, l_par, (h_s, h_p, sh_s, sh_p))
+            };
+            let (mut l_seq, mut l_par, _handles) = make_ledger_pair().await;
+
+            let mut parent_seq = Digested::compute(
+                Executed {
+                    height: Height::zero(),
+                    parent: Sha256Digest::EMPTY,
+                    input: None,
+                    leader: None,
+                    state: target_seq.clone(),
+                    settled: Vec::new(),
+                    pending: Vec::new(),
+                },
+                &Sequential,
+            )
+            .await;
+            let mut parent_par = parent_seq.clone();
+            let mut prev_input = Sha256Digest::EMPTY;
+            let mut prev_verdicts: Option<Vec<bool>> = None;
+
+            // Execute 4 heights: heights 1..=3 order blocks_txs[0..3] (each settling the prior),
+            // and height 4 settles blocks_txs[2].
+            for step in 0..=blocks_txs.len() {
+                let h = (step + 1) as u64;
+                let txs = if step < blocks_txs.len() {
+                    blocks_txs[step].0.clone()
+                } else {
+                    Vec::new()
+                };
+                let notarization = prev_verdicts.take().map(|verdicts| {
+                    let report = Report::new(&verdicts);
+                    build_notarization(&fix, h - 1, test_commitment(prev_input), &report)
+                });
+                let input = Digested::compute(
+                    Block {
+                        context: SimplexContext {
+                            round: Round::new(Epoch::zero(), View::new(h)),
+                            leader: fix.participants[step % 6].clone(),
+                            parent: (View::new(h - 1), test_commitment(prev_input)),
+                        },
+                        height: Height::new(h),
+                        notarization,
+                        transactions: txs,
+                    },
+                    &Sequential,
+                )
+                .await;
+                let exec_ctx = ExecutorContext {
+                    height: Height::new(h),
+                    input: input.digest(),
+                };
+                let b_seq = shared_seq.new_batches().await;
+                let b_par = shared_par.new_batches().await;
+                let Execution::Changed {
+                    block: exec_seq,
+                    merkleized: m_seq,
+                } = l_seq
+                    .execute(
+                        (context.child("ex_s").with_attribute("h", h), exec_ctx),
+                        from_iter([parent_seq.clone()]),
+                        input.clone(),
+                        b_seq,
+                    )
+                    .await
+                else {
+                    panic!("expected Changed for sequential at height {h}");
+                };
+                let Execution::Changed {
+                    block: exec_par,
+                    merkleized: m_par,
+                } = l_par
+                    .execute(
+                        (context.child("ex_p").with_attribute("h", h), exec_ctx),
+                        from_iter([parent_par.clone()]),
+                        input.clone(),
+                        b_par,
+                    )
+                    .await
+                else {
+                    panic!("expected Changed for rayon at height {h}");
+                };
+                shared_seq.apply(m_seq).await;
+                shared_par.apply(m_par).await;
+
+                assert_eq!(exec_seq.digest(), exec_par.digest(), "height {h} digest mismatch");
+                assert_eq!(exec_seq.state, exec_par.state, "height {h} state root mismatch");
+                assert_eq!(exec_seq.settled, exec_par.settled, "height {h} settled mismatch");
+                assert_eq!(exec_seq.pending, exec_par.pending, "height {h} pending mismatch");
+
+                parent_seq = Digested::compute(exec_seq, &Sequential).await;
+                parent_par = Digested::compute(exec_par, &Sequential).await;
+                prev_input = input.digest();
+                if step < blocks_txs.len() {
+                    prev_verdicts = Some(blocks_txs[step].1.clone());
+                }
+            }
+
+            for &acct in &accounts {
+                assert_eq!(
+                    read_account(&shared_seq, &acct).await,
+                    read_account(&shared_par, &acct).await
                 );
             }
         });

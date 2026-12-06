@@ -1,15 +1,19 @@
 //! Core protocol types: accounts, transfers, submissions, blocks, columns, and executed log entries.
 
 use crate::{report::Report, scheme::Scheme, tag::Tags};
+use ahash::RandomState;
 use bytes::BufMut;
 use commonware_codec::{
     Buf, Copying, DecodeExt as _, Encode, EncodeSize, Error, FixedSize, MaxEncodeSize, RangeCfg,
-    Read, ReadExt as _, Write, varint::MAX_U32_VARINT_SIZE,
+    Read, ReadExt as _, Write,
+    varint::{MAX_U32_VARINT_SIZE, MAX_U64_VARINT_SIZE, UInt},
 };
+use commonware_coding::{Config as CodingConfig, ReedSolomon};
 use commonware_consensus::{
-    Block as ConsensusBlock, BoundedBlock, Heightable,
+    Block as ConsensusBlock, BoundedBlock, CertifiableBlock, Heightable,
+    marshal::coding::{Coding, types as coding_types},
     simplex::types::{Context as SimplexContext, Notarization},
-    types::{Epoch, Height, Round, View},
+    types::{Epoch, Height, Round, View, coding::Commitment},
 };
 use commonware_cryptography::{
     Digest as _, Digestible, Hasher as _, Sha256,
@@ -25,13 +29,33 @@ use commonware_utils::{
     Participant,
     sequence::{Array, Span},
 };
-use std::{fmt, ops::Deref};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+    ops::Deref,
+};
 
 /// Validator and user identity public key (ML-DSA-65).
 pub type ValidatorKey = MlDsaPublicKey<MlDsa65>;
 
 /// Report-carrying Simplex certificate scheme keyed by ML-DSA-65 identities.
 pub type ConsensusScheme = Scheme<ValidatorKey>;
+
+/// Erasure coding scheme used by marshal to disperse and reconstruct blocks.
+pub type CodingScheme = ReedSolomon<Sha256>;
+
+/// Consensus payload commitment binding a [`Block`]'s digest, coding root, context digest,
+/// and coding configuration.
+pub type BlockCommitment = Commitment<Block, CodingScheme, Sha256>;
+
+/// Erasure-coded marshal variant for [`Block`].
+pub type MarshalVariant = Coding<Block, CodingScheme, Sha256, ValidatorKey>;
+
+/// Erasure-coded block managed by marshal and the shard engine.
+pub type CodedBlock = coding_types::CodedBlock<Block, CodingScheme, Sha256>;
+
+/// Persisted archive representation of a finalized [`CodedBlock`].
+pub type StoredCodedBlock = coding_types::StoredCodedBlock<Block, CodingScheme, Sha256>;
 
 /// State target committed to by an executed block for the single QMDB store.
 pub type StateTarget = Target<mmr::Family, Sha256Digest>;
@@ -333,30 +357,35 @@ pub struct BlockCfg {
 /// and genesis), and the ordered transaction list `Tr`. Its digest commits to every field.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Block {
-    /// Simplex consensus context (round, leader, parent view and digest).
-    pub context: SimplexContext<Sha256Digest, ValidatorKey>,
+    /// Simplex consensus context (round, leader, parent view and commitment).
+    pub context: SimplexContext<BlockCommitment, ValidatorKey>,
     /// Chain height (0 for genesis).
     pub height: Height,
     /// Parent notarization carrying validator reports (`None` for genesis and height 1).
-    pub notarization: Option<Notarization<ConsensusScheme, Sha256Digest>>,
+    pub notarization: Option<Notarization<ConsensusScheme, BlockCommitment>>,
     /// Transactions ordered in this block (duplicates are legal).
     pub transactions: Vec<Transaction>,
 }
 
 impl Block {
-    /// Constructs the deterministic genesis block at height zero with no notarization and no
-    /// transactions.
+    /// Constructs the deterministic genesis block at height zero for `coding_config`.
     ///
-    /// Uses the all-zero ML-DSA-65 public key encoding as the genesis leader so every validator
-    /// derives the same genesis digest without coordination.
-    pub fn genesis() -> Self {
+    /// Uses the all-zero ML-DSA-65 public key encoding as the genesis leader and zero digests
+    /// in the parent commitment so every validator derives the same genesis block.
+    pub fn genesis(coding_config: CodingConfig) -> Self {
         let leader = ValidatorKey::decode(Copying(&[0u8; ValidatorKey::SIZE]))
             .expect("all-zero bytes decode as ML-DSA-65 public key");
+        let parent_commitment = BlockCommitment::from((
+            Sha256Digest::EMPTY,
+            Sha256Digest::EMPTY,
+            Sha256Digest::EMPTY,
+            coding_config,
+        ));
         Self {
             context: SimplexContext {
                 round: Round::new(Epoch::zero(), View::zero()),
                 leader,
-                parent: (View::zero(), Sha256Digest::EMPTY),
+                parent: (View::zero(), parent_commitment),
             },
             height: Height::zero(),
             notarization: None,
@@ -365,21 +394,82 @@ impl Block {
     }
 }
 
+/// Worst-case encoded bytes per transaction inside a compact [`Block`] (unique sender table
+/// entry plus varint sender index, epoch, nonce, 32-byte recipient, and varint amount).
+const MAX_COMPACT_BLOCK_TX_SIZE: usize = Account::SIZE
+    + MAX_U32_VARINT_SIZE
+    + MAX_U64_VARINT_SIZE
+    + MAX_U64_VARINT_SIZE
+    + Account::SIZE
+    + MAX_U64_VARINT_SIZE;
+
+/// Minimum encoded bytes per transaction entry (four 1-byte varints plus 32-byte recipient).
+const MIN_COMPACT_BLOCK_ENTRY_SIZE: usize = 4 + Account::SIZE;
+
+/// Builds the canonical first-appearance unique-sender table and per-transaction sender indices.
+fn build_sender_table(transactions: &[Transaction]) -> (Vec<Account>, Vec<u32>) {
+    let cap = transactions.len().min(16_384);
+    let mut index_by_sender =
+        HashMap::<Account, u32, RandomState>::with_capacity_and_hasher(cap, RandomState::new());
+    let mut senders = Vec::with_capacity(cap);
+    let mut indices = Vec::with_capacity(transactions.len());
+    for tx in transactions {
+        let idx = match index_by_sender.entry(tx.account) {
+            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let next = u32::try_from(senders.len()).expect("sender table fits u32");
+                senders.push(tx.account);
+                e.insert(next);
+                next
+            }
+        };
+        indices.push(idx);
+    }
+    (senders, indices)
+}
+
 impl Write for Block {
     fn write(&self, buf: &mut impl BufMut) {
         self.context.write(buf);
         self.height.write(buf);
         self.notarization.write(buf);
-        self.transactions.write(buf);
+        let tx_count = u32::try_from(self.transactions.len()).expect("tx count fits u32");
+        let (senders, indices) = build_sender_table(&self.transactions);
+        let sender_count = u32::try_from(senders.len()).expect("sender count fits u32");
+        UInt(tx_count).write(buf);
+        UInt(sender_count).write(buf);
+        for sender in &senders {
+            sender.write(buf);
+        }
+        for (tx, idx) in self.transactions.iter().zip(indices) {
+            UInt(idx).write(buf);
+            UInt(tx.epoch.get()).write(buf);
+            UInt(tx.nonce).write(buf);
+            tx.to.write(buf);
+            UInt(tx.amount).write(buf);
+        }
     }
 }
 
 impl EncodeSize for Block {
     fn encode_size(&self) -> usize {
+        let tx_count = u32::try_from(self.transactions.len()).expect("tx count fits u32");
+        let (senders, indices) = build_sender_table(&self.transactions);
+        let sender_count = u32::try_from(senders.len()).expect("sender count fits u32");
+        let mut tx_bytes = UInt(tx_count).encode_size()
+            + UInt(sender_count).encode_size()
+            + senders.len() * Account::SIZE;
+        for (tx, idx) in self.transactions.iter().zip(indices) {
+            tx_bytes += UInt(idx).encode_size()
+                + UInt(tx.epoch.get()).encode_size()
+                + UInt(tx.nonce).encode_size()
+                + Account::SIZE
+                + UInt(tx.amount).encode_size();
+        }
         self.context.encode_size()
             + self.height.encode_size()
             + self.notarization.encode_size()
-            + self.transactions.encode_size()
+            + tx_bytes
     }
 }
 
@@ -389,12 +479,59 @@ impl Read for Block {
     fn read_cfg(buf: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, Error> {
         let context = SimplexContext::read(buf)?;
         let height = Height::read(buf)?;
-        let notarization = Option::<Notarization<ConsensusScheme, Sha256Digest>>::read_cfg(
+        let notarization = Option::<Notarization<ConsensusScheme, BlockCommitment>>::read_cfg(
             buf,
             &cfg.participants,
         )?;
         let max_txs = Report::clamp_entries(cfg.max_transactions);
-        let transactions = Vec::<Transaction>::read_cfg(buf, &(RangeCfg::from(..=max_txs), ()))?;
+        let tx_count = UInt::<u32>::read(buf)?.0 as usize;
+        if tx_count > max_txs {
+            return Err(Error::InvalidLength(tx_count));
+        }
+        let sender_count = UInt::<u32>::read(buf)?.0 as usize;
+        if sender_count > tx_count || (tx_count > 0 && sender_count == 0) {
+            return Err(Error::Invalid("Block", "invalid sender table length"));
+        }
+        let min_bytes = sender_count
+            .saturating_mul(Account::SIZE)
+            .saturating_add(tx_count.saturating_mul(MIN_COMPACT_BLOCK_ENTRY_SIZE));
+        if buf.remaining() < min_bytes {
+            return Err(Error::EndOfBuffer);
+        }
+        let mut senders = Vec::with_capacity(sender_count);
+        let mut seen = HashSet::with_capacity_and_hasher(sender_count, RandomState::new());
+        for _ in 0..sender_count {
+            let acct = Account::read(buf)?;
+            if !seen.insert(acct) {
+                return Err(Error::Invalid("Block", "duplicate sender in table"));
+            }
+            senders.push(acct);
+        }
+        let mut transactions = Vec::with_capacity(tx_count);
+        let mut next_new = 0usize;
+        for _ in 0..tx_count {
+            let sender_idx = UInt::<u32>::read(buf)?.0 as usize;
+            if sender_idx > next_new || sender_idx >= sender_count {
+                return Err(Error::Invalid("Block", "non-canonical sender index"));
+            }
+            if sender_idx == next_new {
+                next_new += 1;
+            }
+            let epoch = Epoch::new(UInt::<u64>::read(buf)?.0);
+            let nonce = UInt::<u64>::read(buf)?.0;
+            let to = Account::read(buf)?;
+            let amount = UInt::<u64>::read(buf)?.0;
+            transactions.push(Transaction {
+                account: senders[sender_idx],
+                epoch,
+                nonce,
+                to,
+                amount,
+            });
+        }
+        if next_new != sender_count {
+            return Err(Error::Invalid("Block", "unreferenced sender in table"));
+        }
         Ok(Self {
             context,
             height,
@@ -414,13 +551,55 @@ impl Digestible for Block {
     type Digest = Sha256Digest;
 
     fn digest(&self) -> Sha256Digest {
-        Sha256::hash(&[&self.encode()])
+        let mut hasher = Sha256::default();
+        let tx_count = u32::try_from(self.transactions.len()).expect("tx count fits u32");
+        let (senders, indices) = build_sender_table(&self.transactions);
+        let sender_count = u32::try_from(senders.len()).expect("sender count fits u32");
+        let header_size = self.context.encode_size()
+            + self.height.encode_size()
+            + self.notarization.encode_size()
+            + UInt(tx_count).encode_size()
+            + UInt(sender_count).encode_size();
+        let mut buf = Vec::with_capacity(header_size.max(64 * MAX_COMPACT_BLOCK_TX_SIZE));
+        self.context.write(&mut buf);
+        self.height.write(&mut buf);
+        self.notarization.write(&mut buf);
+        UInt(tx_count).write(&mut buf);
+        UInt(sender_count).write(&mut buf);
+        hasher.update(&buf);
+        for chunk in senders.chunks(64) {
+            buf.clear();
+            for sender in chunk {
+                sender.write(&mut buf);
+            }
+            hasher.update(&buf);
+        }
+        for (tx_chunk, idx_chunk) in self.transactions.chunks(64).zip(indices.chunks(64)) {
+            buf.clear();
+            for (tx, &idx) in tx_chunk.iter().zip(idx_chunk) {
+                UInt(idx).write(&mut buf);
+                UInt(tx.epoch.get()).write(&mut buf);
+                UInt(tx.nonce).write(&mut buf);
+                tx.to.write(&mut buf);
+                UInt(tx.amount).write(&mut buf);
+            }
+            hasher.update(&buf);
+        }
+        hasher.finalize().1
     }
 }
 
 impl ConsensusBlock for Block {
     fn parent(&self) -> Sha256Digest {
-        self.context.parent.1
+        self.context.parent.1.block()
+    }
+}
+
+impl CertifiableBlock for Block {
+    type Context = SimplexContext<BlockCommitment, ValidatorKey>;
+
+    fn context(&self) -> Self::Context {
+        self.context.clone()
     }
 }
 
@@ -434,12 +613,13 @@ impl BoundedBlock for Block {
         let participants =
             u32::try_from(cfg.participants).expect("participant count exceeds u32::MAX");
         let max_txs = Report::clamp_entries(cfg.max_transactions);
-        SimplexContext::<Sha256Digest, ValidatorKey>::MAX_ENCODE_SIZE
+        SimplexContext::<BlockCommitment, ValidatorKey>::MAX_ENCODE_SIZE
             + Height::MAX_ENCODE_SIZE
             + bool::SIZE
-            + Notarization::<ConsensusScheme, Sha256Digest>::max_encode_size(participants)
+            + Notarization::<ConsensusScheme, BlockCommitment>::max_encode_size(participants)
             + MAX_U32_VARINT_SIZE
-            + max_txs * Transaction::SIZE
+            + MAX_U32_VARINT_SIZE
+            + max_txs * MAX_COMPACT_BLOCK_TX_SIZE
     }
 }
 
@@ -681,12 +861,17 @@ mod tests {
         }
     }
 
+    fn test_commitment(block: Sha256Digest, n: u32) -> BlockCommitment {
+        let cfg = coding_types::coding_config_for_participants(n as u16);
+        BlockCommitment::from((block, Sha256Digest::EMPTY, Sha256Digest::EMPTY, cfg))
+    }
+
     fn build_notarization(
         rng: &mut impl rand_core::CryptoRng,
         n: u32,
         report: &Report,
-        proposal: Proposal<Sha256Digest>,
-    ) -> (ValidatorKey, Notarization<ConsensusScheme, Sha256Digest>) {
+        proposal: Proposal<BlockCommitment>,
+    ) -> (ValidatorKey, Notarization<ConsensusScheme, BlockCommitment>) {
         let fix = fixture(rng, b"_COMMONWARE_MAC_TEST", n);
         let subject = Subject::Notarize {
             proposal: &proposal,
@@ -1177,7 +1362,7 @@ mod tests {
             let proposal = Proposal {
                 round: Round::new(Epoch::new(u64::MAX), View::new(u64::MAX)),
                 parent: View::new(u64::MAX - 1),
-                payload: Sha256Digest::from([0xaa; 32]),
+                payload: test_commitment(Sha256Digest::from([0xaa; 32]), n),
             };
             let (leader, notarization) = build_notarization(&mut rng, n, &max_report, proposal);
             let txs: Vec<Transaction> = (0..max_txs).map(|i| sample_tx(i as u8)).collect();
@@ -1185,7 +1370,10 @@ mod tests {
                 context: SimplexContext {
                     round: Round::new(Epoch::new(u64::MAX), View::new(u64::MAX)),
                     leader,
-                    parent: (View::new(u64::MAX - 1), Sha256Digest::from([0xbb; 32])),
+                    parent: (
+                        View::new(u64::MAX - 1),
+                        test_commitment(Sha256Digest::from([0xbb; 32]), n),
+                    ),
                 },
                 height: Height::new(u64::MAX),
                 notarization: Some(notarization),
@@ -1201,7 +1389,9 @@ mod tests {
             let decoded = Block::decode_cfg(encoded.clone(), &cfg).unwrap();
             assert_eq!(decoded, block);
             assert_eq!(decoded.encode(), encoded);
-            assert_eq!(decoded.parent(), block.context.parent.1);
+            assert_eq!(block.digest(), Sha256::hash(&[&encoded]));
+            assert_eq!(decoded.parent(), block.context.parent.1.block());
+            assert_eq!(decoded.context(), block.context);
             assert_eq!(decoded.height(), block.height);
 
             // One over max_transactions fails.
@@ -1228,17 +1418,19 @@ mod tests {
             participants: 6,
             max_transactions: 16,
         };
-        let expected_bound = SimplexContext::<Sha256Digest, ValidatorKey>::MAX_ENCODE_SIZE
+        let expected_bound = SimplexContext::<BlockCommitment, ValidatorKey>::MAX_ENCODE_SIZE
             + Height::MAX_ENCODE_SIZE
             + bool::SIZE
-            + Notarization::<ConsensusScheme, Sha256Digest>::max_encode_size(6)
+            + Notarization::<ConsensusScheme, BlockCommitment>::max_encode_size(6)
             + MAX_U32_VARINT_SIZE
-            + 16 * Transaction::SIZE;
+            + MAX_U32_VARINT_SIZE
+            + 16 * MAX_COMPACT_BLOCK_TX_SIZE;
         assert_eq!(Block::max_encode_size(&exact_cfg), expected_bound);
 
         // Genesis block is deterministic across independent constructions.
-        let genesis = Block::genesis();
-        let genesis_again = Block::genesis();
+        let genesis_cfg = coding_types::coding_config_for_participants(6);
+        let genesis = Block::genesis(genesis_cfg);
+        let genesis_again = Block::genesis(genesis_cfg);
         assert_eq!(genesis, genesis_again);
         assert_eq!(genesis.digest(), genesis_again.digest());
         assert_eq!(genesis.height(), Height::zero());
@@ -1254,7 +1446,7 @@ mod tests {
         // Height-2 block with parent notarization, duplicate transactions, and digest checks.
         let fix = fixture(&mut rng, b"_COMMONWARE_MAC_TEST", 6);
         let dup = sample_tx(9);
-        let parent_digest = Sha256::hash(&[b"height-1-block"]);
+        let parent_commitment = test_commitment(Sha256::hash(&[b"height-1-block"]), 6);
         let (_, r) = build_notarization(
             &mut rng,
             6,
@@ -1262,14 +1454,14 @@ mod tests {
             Proposal {
                 round: Round::new(Epoch::zero(), View::new(1)),
                 parent: View::zero(),
-                payload: parent_digest,
+                payload: parent_commitment,
             },
         );
         let block = Block {
             context: SimplexContext {
                 round: Round::new(Epoch::zero(), View::new(2)),
                 leader: fix.participants[0].clone(),
-                parent: (View::new(1), parent_digest),
+                parent: (View::new(1), parent_commitment),
             },
             height: Height::new(2),
             notarization: Some(r),
@@ -1285,7 +1477,10 @@ mod tests {
         b.context.leader = fix.participants[1].clone();
         assert_ne!(base, b.digest());
         let mut b = block.clone();
-        b.context.parent = (View::new(1), Sha256Digest::from([1u8; 32]));
+        b.context.parent = (
+            View::new(1),
+            test_commitment(Sha256Digest::from([1u8; 32]), 6),
+        );
         assert_ne!(base, b.digest());
         let mut b = block.clone();
         b.height = Height::new(3);
@@ -1296,6 +1491,70 @@ mod tests {
         let mut b = block;
         b.transactions.pop();
         assert_ne!(base, b.digest());
+
+        // Compact encoding rejects invalid sender table lengths, duplicate senders, non-canonical
+        // first-appearance indices, and unreferenced senders.
+        let mut header = Vec::new();
+        genesis.context.write(&mut header);
+        genesis.height.write(&mut header);
+        genesis.notarization.write(&mut header);
+        let a1 = Account::from_bytes([1u8; 32]);
+        let a2 = Account::from_bytes([2u8; 32]);
+        let to = Account::from_bytes([9u8; 32]);
+        // Non-empty tx list with empty sender table.
+        let mut zero_senders = header.clone();
+        UInt(1u32).write(&mut zero_senders);
+        UInt(0u32).write(&mut zero_senders);
+        assert!(Block::decode_cfg(Copying(&zero_senders), &cfg).is_err());
+        // More senders than transactions.
+        let mut excess_senders = header.clone();
+        UInt(1u32).write(&mut excess_senders);
+        UInt(2u32).write(&mut excess_senders);
+        a1.write(&mut excess_senders);
+        a2.write(&mut excess_senders);
+        assert!(Block::decode_cfg(Copying(&excess_senders), &cfg).is_err());
+        // Duplicate sender in table (tx_count=2, sender_count=2, senders=[a1, a1]).
+        let mut dup_sender = header.clone();
+        UInt(2u32).write(&mut dup_sender);
+        UInt(2u32).write(&mut dup_sender);
+        a1.write(&mut dup_sender);
+        a1.write(&mut dup_sender);
+        for idx in [0u32, 1u32] {
+            UInt(idx).write(&mut dup_sender);
+            UInt(0u64).write(&mut dup_sender);
+            UInt(0u64).write(&mut dup_sender);
+            to.write(&mut dup_sender);
+            UInt(1u64).write(&mut dup_sender);
+        }
+        assert!(Block::decode_cfg(Copying(&dup_sender), &cfg).is_err());
+        // Non-canonical first-appearance index (references sender 1 before sender 0).
+        let mut bad_order = header.clone();
+        UInt(2u32).write(&mut bad_order);
+        UInt(2u32).write(&mut bad_order);
+        a1.write(&mut bad_order);
+        a2.write(&mut bad_order);
+        for idx in [1u32, 0u32] {
+            UInt(idx).write(&mut bad_order);
+            UInt(0u64).write(&mut bad_order);
+            UInt(0u64).write(&mut bad_order);
+            to.write(&mut bad_order);
+            UInt(1u64).write(&mut bad_order);
+        }
+        assert!(Block::decode_cfg(Copying(&bad_order), &cfg).is_err());
+        // Unreferenced sender in table (both txs reference sender 0, sender 1 unused).
+        let mut unused_sender = header;
+        UInt(2u32).write(&mut unused_sender);
+        UInt(2u32).write(&mut unused_sender);
+        a1.write(&mut unused_sender);
+        a2.write(&mut unused_sender);
+        for _ in 0..2 {
+            UInt(0u32).write(&mut unused_sender);
+            UInt(0u64).write(&mut unused_sender);
+            UInt(0u64).write(&mut unused_sender);
+            to.write(&mut unused_sender);
+            UInt(1u64).write(&mut unused_sender);
+        }
+        assert!(Block::decode_cfg(Copying(&unused_sender), &cfg).is_err());
     }
 
     #[test]
