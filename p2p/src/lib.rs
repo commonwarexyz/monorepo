@@ -130,9 +130,13 @@ stability_scope!(BETA {
         /// Recipients that exceed their rate limit will be filtered out. The
         /// returned [`CheckedSender`] will only send to non-limited recipients.
         ///
+        /// Checking consumes no quota. Quota is consumed when
+        /// [`CheckedSender::send`] submits a message to that recipient and the
+        /// submission is accepted.
+        ///
         /// # Returns
         ///
-        /// A [`CheckedSender`] containing only the recipients that are not
+        /// A [`CheckedSender`] for the recipients that are not
         /// currently rate-limited, or an error with the earliest instant at which
         /// all recipients will be available if all are rate-limited.
         fn check(
@@ -141,15 +145,63 @@ stability_scope!(BETA {
         ) -> Result<Self::Checked<'_>, SystemTime>;
     }
 
+    /// Outcome of a message submitted through a [`CheckedSender`].
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct SendReceipt<P> {
+        feedback: Unreliable<Feedback>,
+        recipients: Vec<P>,
+    }
+
+    impl<P> SendReceipt<P> {
+        /// Creates a receipt for a submission to `recipients` that produced `feedback`.
+        ///
+        /// `recipients` is discarded unless `feedback` is accepted, so a rejected or closed
+        /// submission never reports recipients.
+        pub fn new(feedback: Unreliable<Feedback>, mut recipients: Vec<P>) -> Self {
+            if !feedback.accepted() {
+                recipients.clear();
+            }
+            Self {
+                feedback,
+                recipients,
+            }
+        }
+
+        /// Returns the feedback from submitting the message.
+        pub const fn feedback(&self) -> Unreliable<Feedback> {
+            self.feedback
+        }
+
+        /// Returns the recipients of the accepted submission.
+        ///
+        /// Empty if the submission was not accepted.
+        pub fn recipients(&self) -> &[P] {
+            &self.recipients
+        }
+
+        /// Consumes the receipt and returns the recipients of the accepted submission.
+        ///
+        /// Empty if the submission was not accepted.
+        pub fn into_recipients(self) -> Vec<P> {
+            self.recipients
+        }
+    }
+
     /// Interface for sending messages to [`Recipients`] that are not currently rate-limited.
     pub trait CheckedSender: Send {
         /// Public key type used to identify [`Recipients`].
         type PublicKey: PublicKey;
 
-        /// Returns the recipients retained by the check.
-        fn recipients(&self) -> Vec<Self::PublicKey>;
-
-        /// Sends a message to the pre-checked recipients.
+        /// Submits a message and returns the feedback and the recipients of the submission.
+        ///
+        /// # Rate Limiting
+        ///
+        /// The submission can include fewer or different recipients than those that passed the
+        /// check. The receipt lists the recipients of the accepted submission.
+        ///
+        /// A payload destructor that runs during submission, including one from an earlier
+        /// submission, must not call into the sender or its clones. An implementation can hold a
+        /// lock while it submits.
         ///
         /// # Offline Recipients
         ///
@@ -159,14 +211,29 @@ stability_scope!(BETA {
         ///
         /// # Panics
         ///
-        /// Panics if `message` exceeds the sender's configured maximum application payload size.
+        /// Panics if `message` reaches the transport and exceeds its configured maximum
+        /// application payload size.
         ///
         /// # Returns
         ///
-        /// Feedback from submitting the message for delivery.
+        /// A [`SendReceipt`] with the feedback from submitting the message for delivery and,
+        /// if the submission was accepted, the recipients it was submitted to.
         /// [`Unreliable`] indicates that local submission may be rejected under backpressure.
         /// [`Feedback::accepted`] does not guarantee that the recipient will receive the message.
-        fn send(self, message: impl Into<IoBufs> + Send, priority: bool) -> Unreliable<Feedback>;
+        fn send_with_receipt(
+            self,
+            message: impl Into<IoBufs> + Send,
+            priority: bool,
+        ) -> SendReceipt<Self::PublicKey>;
+
+        /// Submits a message like [`CheckedSender::send_with_receipt`] and returns only the
+        /// feedback.
+        fn send(self, message: impl Into<IoBufs> + Send, priority: bool) -> Unreliable<Feedback>
+        where
+            Self: Sized,
+        {
+            self.send_with_receipt(message, priority).feedback()
+        }
     }
 
     /// Interface for sending messages to a set of recipients.
@@ -181,18 +248,20 @@ stability_scope!(BETA {
         ///
         /// # Rate Limiting
         ///
-        /// Recipients that exceed their rate limit will be skipped. The message is
-        /// still sent to non-limited recipients.
+        /// Skips rate-limited recipients. The sender still attempts the remaining recipients. If
+        /// all are skipped, the returned list is empty. The destructor rule of
+        /// [`CheckedSender::send_with_receipt`] applies.
         ///
         /// # Panics
         ///
-        /// Panics if `message` exceeds the sender's configured maximum application payload size.
+        /// Panics if `message` reaches the transport and exceeds its configured maximum
+        /// application payload size.
         ///
         /// # Returns
         ///
-        /// The recipients we will attempt to send to. Returns an
-        /// empty list if all recipients are rate-limited, the sender has closed, or the send is
-        /// not accepted.
+        /// The recipients of the accepted submission, which may differ from those that passed
+        /// the rate-limit check. Returns an empty list if all recipients are rate-limited, the
+        /// sender has closed, or the send is not accepted.
         fn send(
             &mut self,
             recipients: Recipients<Self::PublicKey>,
@@ -201,15 +270,7 @@ stability_scope!(BETA {
         ) -> Vec<Self::PublicKey> {
             self.check(recipients).map_or_else(
                 |_| Vec::new(),
-                |checked_sender| {
-                    let recipients = checked_sender.recipients();
-                    let feedback = checked_sender.send(message, priority);
-                    if feedback.accepted() {
-                        recipients
-                    } else {
-                        Vec::new()
-                    }
-                },
+                |checked| checked.send_with_receipt(message, priority).into_recipients(),
             )
         }
     }
