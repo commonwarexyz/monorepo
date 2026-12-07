@@ -813,6 +813,11 @@ stability_scope!(BETA {
         ///
         /// Mutating a removed blob (e.g. via [`Blob::write_at`], [`Blob::resize`], or
         /// [`Blob::sync`]) is unspecified: implementations may succeed or return an error.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`Error::PartitionMissing`] if `name` is `None` and the partition does not
+        /// exist.
         fn remove(
             &self,
             partition: &str,
@@ -820,6 +825,10 @@ stability_scope!(BETA {
         ) -> impl Future<Output = Result<(), Error>> + Send;
 
         /// Return all blobs in a given partition.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`Error::PartitionMissing`] if the partition does not exist.
         fn scan(&self, partition: &str)
         -> impl Future<Output = Result<Vec<Vec<u8>>, Error>> + Send;
     }

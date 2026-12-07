@@ -1028,7 +1028,9 @@ impl IoBufsMut {
     ///
     /// # Safety
     ///
-    /// Caller must initialize all `len` bytes before the buffer is read.
+    /// Caller must initialize all `len` bytes before the buffer is read. As
+    /// for [`IoBufMut::set_len`], making a slice over them counts as a read.
+    /// [`Self::copy_from_slice`] makes none.
     ///
     /// # Panics
     ///
@@ -1063,8 +1065,11 @@ impl IoBufsMut {
         );
         let mut offset = 0;
         self.for_each_chunk_mut(|buf| {
+            // Write without making a slice over `0..len`, which may hold
+            // bytes that `set_len` exposed and nothing has written yet.
             let len = buf.len();
-            buf.as_mut().copy_from_slice(&src[offset..offset + len]);
+            buf.clear();
+            buf.put_slice(&src[offset..offset + len]);
             offset += len;
         });
     }
