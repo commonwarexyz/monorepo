@@ -293,6 +293,11 @@ impl Bucket {
         Self { client, name }
     }
 
+    /// Returns the bucket's name.
+    pub const fn name(&self) -> &str {
+        self.name.as_str()
+    }
+
     /// Ensures the S3 bucket exists, creating it if necessary
     pub async fn ensure(&self, region: &str) -> Result<(), Error> {
         // Check if bucket exists by trying to get its location

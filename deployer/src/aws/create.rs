@@ -307,12 +307,11 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
     }
 
     // Setup S3 bucket and cache tools
-    let bucket_name = get_bucket_name();
-    info!(bucket = bucket_name.as_str(), "setting up S3 bucket");
     let bucket = Bucket::new(
         s3::create_client(Region::new(MONITORING_REGION)).await,
-        bucket_name,
+        get_bucket_name(),
     );
+    info!(bucket = bucket.name(), "setting up S3 bucket");
     bucket.ensure(MONITORING_REGION).await?;
     let downloads = Downloads::new(bucket, access);
     downloads.check().await?;

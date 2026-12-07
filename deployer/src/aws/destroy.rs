@@ -63,20 +63,17 @@ pub async fn destroy(config: Option<&PathBuf>, tag: Option<&str>) -> Result<(), 
     // Clean up S3 deployment data (preserves cached tools). Use the persisted bucket name only:
     // minting a fresh one here would target a non-existent bucket and leave the real deployment
     // data behind, so skip S3 cleanup (and warn) when the config is missing.
-    if let Some(bucket_name) = get_bucket_name_if_exists() {
-        info!(
-            bucket = bucket_name.as_str(),
-            "cleaning up S3 deployment data"
-        );
+    if let Some(name) = get_bucket_name_if_exists() {
         let bucket = Bucket::new(
             s3::create_client(Region::new(MONITORING_REGION)).await,
-            bucket_name.clone(),
+            name,
         );
+        info!(bucket = bucket.name(), "cleaning up S3 deployment data");
         let deployment_prefix = format!("{}/{}/", DEPLOYMENTS_PREFIX, &tag);
         match bucket.delete_prefix(&deployment_prefix).await {
             Ok(()) => {
                 info!(
-                    bucket = bucket_name.as_str(),
+                    bucket = bucket.name(),
                     prefix = deployment_prefix.as_str(),
                     "deleted S3 deployment data"
                 );
@@ -84,11 +81,11 @@ pub async fn destroy(config: Option<&PathBuf>, tag: Option<&str>) -> Result<(), 
             Err(e) => {
                 if is_no_such_bucket_error(&e) {
                     info!(
-                        bucket = bucket_name.as_str(),
+                        bucket = bucket.name(),
                         "bucket does not exist, skipping S3 cleanup"
                     );
                 } else {
-                    warn!(bucket = bucket_name.as_str(), %e, "failed to delete S3 deployment data, continuing with destroy");
+                    warn!(bucket = bucket.name(), %e, "failed to delete S3 deployment data, continuing with destroy");
                 }
             }
         }

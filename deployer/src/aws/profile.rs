@@ -105,10 +105,9 @@ pub async fn profile(
     info!(architecture = %arch, "detected architecture");
 
     // Cache samply binary in S3 if needed and get its download URL
-    let bucket_name = get_bucket_name();
     let bucket = Bucket::new(
         s3::create_client(Region::new(MONITORING_REGION)).await,
-        bucket_name,
+        get_bucket_name(),
     );
     bucket.ensure(MONITORING_REGION).await?;
     let downloads = Downloads::new(bucket, access);
