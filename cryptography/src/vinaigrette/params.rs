@@ -1,14 +1,15 @@
 //! Classic Unbalanced Oil and Vinegar (UOV) parameter sets over `GF(256)` for Vinaigrette.
 //!
-//! Uses official NIST Additional Signatures Round 2 UOV parameters over `GF(256)` (`x^8 + x^4 + x^3 + x + 1`):
+//! Uses official NIST Additional Signatures Round 3 UOV parameters (Version 3.0, August 30, 2026)
+//! over `GF(256)` (`x^8 + x^4 + x^3 + x + 1`):
 //!
-//! - [`UovIII`]: NIST Security Level 3 (`n = 184, m = 72, v = 112, o = 72`, 200 B signature,
+//! - [`UovIII`]: NIST Security Level 3 (`n = 193, m = 72, v = 121, o = 72`, 209 B signature,
 //!   189,232 B compact public key). Recommended default for Simplex consensus.
-//! - [`UovIp`]: NIST Security Level 1 (`n = 112, m = 44, v = 68, o = 44`, 128 B signature,
-//!   43,576 B compact public key). Compact/fast L1 option.
+//! - [`UovIp`]: NIST Security Level 1 (`n = 119, m = 45, v = 74, o = 45`, 135 B signature,
+//!   46,591 B compact public key). Compact/fast L1 option.
 //!
 //! Operating natively over `GF(256)` without MAYO whipping (`k = 1`) avoids subfield lifting,
-//! eliminates the kernel dimension (`o == m`), shrinks certificates to 128-200 bytes, and
+//! eliminates the kernel dimension (`o == m`), shrinks certificates to 135-209 bytes, and
 //! reduces offline threshold MPC matrix work by 8x-33x compared to whipped MAYO parameter sets.
 
 use core::fmt::Debug;
@@ -55,19 +56,19 @@ pub trait Params: Copy + Debug + Default + Eq + Send + Sync + 'static {
     const SIG_BYTES: usize = Self::S_BYTES + Self::SALT_BYTES;
 }
 
-/// UOV-Ip (NIST Level 1 over `GF(256)`: 43,576 B compact public key, 128 B signature).
+/// UOV-Ip (NIST Round 3 Level 1 over `GF(256)`: 46,591 B compact public key, 135 B signature).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UovIp;
 
 impl Params for UovIp {
     const NAME: &'static str = "UOV_Ip";
     const SECURITY_LEVEL: u8 = 1;
-    const N: usize = 112;
-    const M: usize = 44;
-    const O: usize = 44;
+    const N: usize = 119;
+    const M: usize = 45;
+    const O: usize = 45;
 }
 
-/// UOV-III (NIST Level 3 over `GF(256)`: 189,232 B compact public key, 200 B signature).
+/// UOV-III (NIST Round 3 Level 3 over `GF(256)`: 189,232 B compact public key, 209 B signature).
 ///
 /// Recommended conservative default for Vinaigrette threshold signing on Simplex.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -76,7 +77,7 @@ pub struct UovIII;
 impl Params for UovIII {
     const NAME: &'static str = "UOV_III";
     const SECURITY_LEVEL: u8 = 3;
-    const N: usize = 184;
+    const N: usize = 193;
     const M: usize = 72;
     const O: usize = 72;
 }
@@ -87,20 +88,20 @@ mod tests {
 
     #[test]
     fn parameter_sizes_match_uov_specification() {
-        assert_eq!(UovIp::V, 68);
-        assert_eq!(UovIp::P1_BYTES, 103_224);
-        assert_eq!(UovIp::P2_BYTES, 131_648);
-        assert_eq!(UovIp::P3_BYTES, 43_560);
-        assert_eq!(UovIp::CPK_BYTES, 43_576);
-        assert_eq!(UovIp::EPK_BYTES, 278_432);
-        assert_eq!(UovIp::SIG_BYTES, 128);
+        assert_eq!(UovIp::V, 74);
+        assert_eq!(UovIp::P1_BYTES, 124_875);
+        assert_eq!(UovIp::P2_BYTES, 149_850);
+        assert_eq!(UovIp::P3_BYTES, 46_575);
+        assert_eq!(UovIp::CPK_BYTES, 46_591);
+        assert_eq!(UovIp::EPK_BYTES, 321_300);
+        assert_eq!(UovIp::SIG_BYTES, 135);
 
-        assert_eq!(UovIII::V, 112);
-        assert_eq!(UovIII::P1_BYTES, 455_616);
-        assert_eq!(UovIII::P2_BYTES, 580_608);
+        assert_eq!(UovIII::V, 121);
+        assert_eq!(UovIII::P1_BYTES, 531_432);
+        assert_eq!(UovIII::P2_BYTES, 627_264);
         assert_eq!(UovIII::P3_BYTES, 189_216);
         assert_eq!(UovIII::CPK_BYTES, 189_232);
-        assert_eq!(UovIII::EPK_BYTES, 1_225_440);
-        assert_eq!(UovIII::SIG_BYTES, 200);
+        assert_eq!(UovIII::EPK_BYTES, 1_347_912);
+        assert_eq!(UovIII::SIG_BYTES, 209);
     }
 }

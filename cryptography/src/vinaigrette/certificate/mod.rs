@@ -6,7 +6,7 @@
 //! [`MacScheme`](crate::certificate::MacScheme) traits on top of Vinaigrette over UOV:
 //!
 //! - **Constant-size post-quantum certificates**: Recovered certificates are standard Classic UOV
-//!   signatures (`200 B` for the default `UovIII` NIST Level 3, `128 B` for `UovIp` NIST Level 1),
+//!   signatures (`209 B` for the default `UovIII` NIST Level 3, `135 B` for `UovIp` NIST Level 1),
 //!   independent of committee size.
 //! - **Arbitrary `t`-of-`n` online quorums**: Offline preprocessing produces `(t, n)`
 //!   Shamir-shared presignatures over `GF(256)`, so any `t` online validators can assemble
@@ -69,7 +69,7 @@ use zeroize::Zeroize;
 /// for a Vinaigrette presignature slot.
 ///
 /// Layout: `s_share_gf256[0..P::N] || salt[0..P::SALT_BYTES]`.
-/// Size is constant for a given UOV parameter set (`128 B` for UOV-Ip, `200 B` for UOV-III),
+/// Size is constant for a given UOV parameter set (`135 B` for UOV-Ip, `209 B` for UOV-III),
 /// independent of committee size `n`.
 #[derive(Clone)]
 pub struct PartialSignature<P: Params> {
@@ -173,7 +173,7 @@ impl<P: Params> arbitrary::Arbitrary<'_> for PartialSignature<P> {
 
 /// Recovered constant-size Vinaigrette threshold certificate (a standard UOV signature).
 ///
-/// Size is `P::SIG_BYTES` (`128 B` for UOV-Ip, `200 B` for UOV-III), independent of
+/// Size is `P::SIG_BYTES` (`135 B` for UOV-Ip, `209 B` for UOV-III), independent of
 /// committee size `n`, and verifiable using standard single-party UOV verification.
 #[derive(Clone)]
 pub struct Certificate<P: Params> {
@@ -1781,7 +1781,60 @@ where
         }
 
         // 3. N3f1 per-verifier Carter-Wegman MAC fallback (<1 us per vote).
-        Err(self.verify_attestations::<S, _>(subject, pending_vec, strategy))
+        //    Verify the assembled UOV certificate whenever the MAC-verified set reaches
+        //    quorum so a lucky short-tag forgery (e.g. 2^-32 under MacTagConfig::Short)
+        //    cannot sneak an invalid certificate past fallback assembly.
+        let mut mac_res = self.verify_attestations::<S, _>(subject.clone(), pending_vec, strategy);
+        if verified_vec.len() + mac_res.verified.len() >= poly_t {
+            let valid_cert = NonEmpty::try_new(
+                verified_vec
+                    .iter()
+                    .cloned()
+                    .chain(mac_res.verified.iter().cloned()),
+            )
+            .and_then(|all| {
+                self.assemble_with_poly_threshold::<S, _>(all, poly_t)
+                    .ok()
+                    .filter(|cert| self.verify_certificate(subject.clone(), cert))
+            })
+            .is_some();
+            if !valid_cert {
+                // If we have at least one redundant MAC-verified pending share, try leave-one-out
+                // to pinpoint and blame a single lucky short-tag forger immediately.
+                let mut blamed_idx = None;
+                if verified_vec.len() + mac_res.verified.len() > poly_t {
+                    for skip in 0..mac_res.verified.len() {
+                        let subset = verified_vec.iter().cloned().chain(
+                            mac_res
+                                .verified
+                                .iter()
+                                .enumerate()
+                                .filter(|(i, _)| *i != skip)
+                                .map(|(_, att)| att.clone()),
+                        );
+                        if let Some(ne) = NonEmpty::try_new(subset)
+                            && let Ok(cert) = self.assemble_with_poly_threshold::<S, _>(ne, poly_t)
+                            && self.verify_certificate(subject.clone(), &cert)
+                        {
+                            blamed_idx = Some(skip);
+                            break;
+                        }
+                    }
+                }
+                if let Some(skip) = blamed_idx {
+                    let bad = mac_res.verified.remove(skip);
+                    if !mac_res.invalid.contains(&bad.signer) {
+                        mac_res.invalid.push(bad.signer);
+                    }
+                } else {
+                    // Exact quorum failed UOV verification despite passing MACs; leave pending
+                    // votes undecided until another honest vote arrives rather than assembling
+                    // an invalid UOV certificate.
+                    mac_res.verified.clear();
+                }
+            }
+        }
+        Err(mac_res)
     }
 
     /// Verifies a recovered constant-size UOV certificate.
@@ -1862,8 +1915,8 @@ macro_rules! impl_certificate_vinaigrette {
     ($subject:ty, $namespace:ty, $slot:ty, $faults:ty) => {
         /// Vinaigrette threshold signature scheme wrapper.
         ///
-        /// Defaults to [`UovIII`]($crate::vinaigrette::UovIII) (NIST Level 3, 189,232 B compact pk,
-        /// 200 B cert).
+        /// Defaults to [`UovIII`]($crate::vinaigrette::UovIII) (NIST Round 3 Level 3, 189,232 B
+        /// compact pk, 209 B cert).
         #[derive(Clone, Debug)]
         pub struct Scheme<
             Pk: $crate::PublicKey,
@@ -2379,7 +2432,7 @@ mod tests {
         assert!(!fixture.schemes[0].can_sign(&conflict));
         assert!(fixture.schemes[0].sign::<Sha256Digest>(conflict).is_none());
 
-        // Any 4-of-5 subset assembles the exact valid standard UOV-Ip certificate (128 B).
+        // Any 4-of-5 subset assembles the exact valid standard UOV-Ip certificate (135 B).
         let subset_a = vec![
             atts[0].clone(),
             atts[2].clone(),

@@ -228,11 +228,11 @@ hash = "8b67a5feb9019c290bb51a632a042cf302a66eb16f69a91c45f599602ce27fcf"
 
 ["commonware_cryptography::vinaigrette::certificate::conformance::CodecConformance<Certificate<UovIII>>"]
 n_cases = 65536
-hash = "14aa763db0095385389e5086471f81da22ba7c5b645a4d260cb9df110d35483e"
+hash = "ee8b76ee0d442e6d535ae7fe35002809761d2a75ab7b0d4b59638e6d0a0647dd"
 
 ["commonware_cryptography::vinaigrette::certificate::conformance::CodecConformance<Certificate<UovIp>>"]
 n_cases = 65536
-hash = "7dac2e439ae13e47a8c2f11be99c36a30b7e1315d77254ed34580a6aa78ff423"
+hash = "5aa3e09424a8d4f24cee83eb3a419a833bdfea5fe7aa97a17a0daba2f4080b75"
 
 ["commonware_cryptography::vinaigrette::certificate::conformance::CodecConformance<MacTag>"]
 n_cases = 65536
@@ -240,11 +240,11 @@ hash = "2c072b941ef9753bc2e339274564e05850aae99243f468e3e7b5b1f0ce464f4b"
 
 ["commonware_cryptography::vinaigrette::certificate::conformance::CodecConformance<PartialSignature<UovIII>>"]
 n_cases = 65536
-hash = "14aa763db0095385389e5086471f81da22ba7c5b645a4d260cb9df110d35483e"
+hash = "ee8b76ee0d442e6d535ae7fe35002809761d2a75ab7b0d4b59638e6d0a0647dd"
 
 ["commonware_cryptography::vinaigrette::certificate::conformance::CodecConformance<PartialSignature<UovIp>>"]
 n_cases = 65536
-hash = "7dac2e439ae13e47a8c2f11be99c36a30b7e1315d77254ed34580a6aa78ff423"
+hash = "5aa3e09424a8d4f24cee83eb3a419a833bdfea5fe7aa97a17a0daba2f4080b75"
 
 ["commonware_cryptography::vinaigrette::uov::tests::conformance::CodecConformance<uov_iii::PublicKey>"]
 n_cases = 65536
@@ -252,15 +252,15 @@ hash = "2429d2e12491825d5240a1b341db27ff20510b2d10281be2f84e50774382e2aa"
 
 ["commonware_cryptography::vinaigrette::uov::tests::conformance::CodecConformance<uov_iii::Signature>"]
 n_cases = 65536
-hash = "14aa763db0095385389e5086471f81da22ba7c5b645a4d260cb9df110d35483e"
+hash = "ee8b76ee0d442e6d535ae7fe35002809761d2a75ab7b0d4b59638e6d0a0647dd"
 
 ["commonware_cryptography::vinaigrette::uov::tests::conformance::CodecConformance<uov_ip::PublicKey>"]
 n_cases = 65536
-hash = "b3e074b44986b58bc5544acaf479605186e4fb1fed8e9ffcddf10ca4d44db624"
+hash = "483910d79070e04b6b7978e43ac115bc6942a8815882fb6dcfe4a19a0d39e2df"
 
 ["commonware_cryptography::vinaigrette::uov::tests::conformance::CodecConformance<uov_ip::Signature>"]
 n_cases = 65536
-hash = "7dac2e439ae13e47a8c2f11be99c36a30b7e1315d77254ed34580a6aa78ff423"
+hash = "5aa3e09424a8d4f24cee83eb3a419a833bdfea5fe7aa97a17a0daba2f4080b75"
 
 ["commonware_cryptography::zk::bulletproofs::ipa::conformance::CodecConformance<Claim<TestF,TestG>>"]
 n_cases = 65536

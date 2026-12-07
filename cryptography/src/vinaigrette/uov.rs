@@ -1,7 +1,7 @@
 //! Pure-Rust Classic Unbalanced Oil and Vinegar (UOV) signatures over GF(256).
 //!
-//! Implements NIST Round 2/3 UOV parameter sets [uov_ip] (Level 1, 128 B signature) and
-//! [uov_iii] (Level 3, 200 B signature) with Commonware Signer, PrivateKey, Verifier,
+//! Implements NIST Round 3 UOV parameter sets [uov_ip] (Level 1, 135 B signature) and
+//! [uov_iii] (Level 3, 209 B signature) with Commonware Signer, PrivateKey, Verifier,
 //! PublicKey, Signature, and BatchVerifier traits.
 //!
 //! Public keys use cheap Bytes storage (avoiding large stack copies) and expand via pure-Rust

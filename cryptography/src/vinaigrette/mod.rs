@@ -1,7 +1,8 @@
 //! Vinaigrette post-quantum threshold signature scheme over Classic UOV (GF(256)).
 //!
-//! Implements pure-Rust Unbalanced Oil and Vinegar (UOV) signatures ([uov_ip] NIST Level 1,
-//! 128 B signature; [uov_iii] NIST Level 3, 200 B signature) and Vinaigrette two-phase
+//! Implements pure-Rust Unbalanced Oil and Vinegar (UOV) signatures ([uov_ip] NIST Round 3
+//! Level 1, 135 B signature; [uov_iii] NIST Round 3 Level 3, 209 B signature) and Vinaigrette
+//! two-phase
 //! (offline/online) threshold signing using commonware-simd and commonware-parallel:
 //!
 //! - Pure-Rust UOV (uov_ip, uov_iii): Native GF(256) with Commonware Signer, PrivateKey,
@@ -13,7 +14,7 @@
 //! - Certificate Scheme & Durable Slot-Burn (certificate): PresignedScheme + MacScheme
 //!   integration with crash-safe BLAKE3-checksummed FileSlotStore WAL.
 //!
-//! Recovered threshold certificates are standard single-party UOV signatures (128 B or 200 B).
+//! Recovered threshold certificates are standard single-party UOV signatures (135 B or 209 B).
 
 use thiserror::Error;
 

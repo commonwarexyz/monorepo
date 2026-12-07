@@ -924,9 +924,9 @@ mod tests {
         for (r, k, c) in [
             (1, 1, 1),
             (5, 7, 19),
-            (16, 44, 44),
-            (32, 68, 73),
-            (12, 112, 184),
+            (16, 45, 45),
+            (32, 74, 119),
+            (12, 121, 193),
         ] {
             let a: Vec<u8> = (0..r * k).map(|_| rng.random()).collect();
             let b: Vec<u8> = (0..k * c).map(|_| rng.random()).collect();
@@ -973,7 +973,7 @@ mod tests {
     #[test]
     fn gf256_invert_and_solve_square_exact() {
         let mut rng = test_rng();
-        let n = 44usize;
+        let n = 45usize;
         loop {
             let a: Vec<u8> = (0..n * n).map(|_| rng.random()).collect();
             let rhs: Vec<u8> = (0..n).map(|_| rng.random()).collect();
