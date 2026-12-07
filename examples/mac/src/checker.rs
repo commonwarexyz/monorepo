@@ -288,6 +288,11 @@ enum Message {
     Stats {
         response: oneshot::Sender<(Vec<Epoch>, Vec<Epoch>)>,
     },
+    /// Snapshot the full in-memory rejection map (tests only).
+    #[cfg(test)]
+    RejectionSnapshot {
+        response: oneshot::Sender<BTreeMap<Epoch, BTreeSet<(Participant, Sha256Digest)>>>,
+    },
 }
 
 /// Overflow policy that drops canceled read-only requests while retaining state-mutating calls.
@@ -299,6 +304,8 @@ impl Policy for Message {
             Self::Tip { response } if response.is_closed() => return,
             #[cfg(test)]
             Self::Stats { response } if response.is_closed() => return,
+            #[cfg(test)]
+            Self::RejectionSnapshot { response } if response.is_closed() => return,
             _ => {}
         }
         overflow.push_back(message);
@@ -389,6 +396,16 @@ impl Mailbox {
     pub(crate) async fn stats(&self) -> Result<(Vec<Epoch>, Vec<Epoch>), Stopped> {
         let (response, receiver) = oneshot::channel();
         let _ = self.sender.enqueue(Message::Stats { response });
+        receiver.await.map_err(|_| Stopped)
+    }
+
+    /// Returns a full snapshot of the in-memory rejection sets by epoch.
+    #[cfg(test)]
+    pub(crate) async fn rejection_snapshot(
+        &self,
+    ) -> Result<BTreeMap<Epoch, BTreeSet<(Participant, Sha256Digest)>>, Stopped> {
+        let (response, receiver) = oneshot::channel();
+        let _ = self.sender.enqueue(Message::RejectionSnapshot { response });
         receiver.await.map_err(|_| Stopped)
     }
 }
@@ -602,6 +619,15 @@ impl<E: StorageContext + Spawner + CryptoRng, Par: Strategy> Checker<E, Par> {
                 let rejection_epochs = self.rejections.keys().copied().collect();
                 response.send_lossy((seed_epochs, rejection_epochs));
             }
+            #[cfg(test)]
+            Message::RejectionSnapshot { response } => {
+                let snap = self
+                    .rejections
+                    .iter()
+                    .map(|(&epoch, set)| (epoch, set.iter().copied().collect()))
+                    .collect();
+                response.send_lossy(snap);
+            }
         }
     }
 
@@ -610,21 +636,41 @@ impl<E: StorageContext + Spawner + CryptoRng, Par: Strategy> Checker<E, Par> {
         proposer: Participant,
         entries: Vec<CheckEntry>,
     ) -> Vec<bool> {
-        let (floor, ceiling) = open_window(self.tip);
-        let mut seen: HashMap<(Epoch, Sha256Digest), bool, ahash::RandomState> =
-            HashMap::with_capacity_and_hasher(entries.len(), ahash::RandomState::new());
-        let mut verdicts = Vec::with_capacity(entries.len());
-        let mut new_rejections: Vec<(Epoch, RejectionRecord)> = Vec::new();
-        let mut dirty_sections: BTreeSet<u64> = BTreeSet::new();
-
-        // Evaluate MAC comparisons in parallel across open epochs, then apply exact sequential
-        // dedup, prior-rejection checks, and durable rejection recording in block order.
+        // Evaluate MAC comparisons in parallel across open epochs.
         let snap = Arc::clone(&self.open_seeds.read());
         let tag_matches: Vec<bool> =
             self.strategy
                 .map_collect_vec(&entries, |(epoch, account, digest, tag)| {
                     snap.compare_tag(*epoch, account, digest, proposer, tag) == Some(true)
                 });
+
+        // Fast path: compare_tag returns Some(true) only for epochs inside the open window, so
+        // when every entry matched and no stored rejection hits (epoch, proposer, digest), every
+        // entry (including duplicates) evaluates to true with no durable state changes.
+        if tag_matches.iter().all(|&ok| ok) {
+            let rejections = &self.rejections;
+            let any_prior_rejection = !rejections.is_empty()
+                && self.strategy.fold(
+                    &entries,
+                    || false,
+                    |hit, (epoch, _, digest, _)| {
+                        hit || rejections
+                            .get(epoch)
+                            .is_some_and(|set| set.contains(&(proposer, *digest)))
+                    },
+                    |a, b| a || b,
+                );
+            if !any_prior_rejection {
+                return tag_matches;
+            }
+        }
+
+        let (floor, ceiling) = open_window(self.tip);
+        let mut seen: HashMap<(Epoch, Sha256Digest), bool, ahash::RandomState> =
+            HashMap::with_capacity_and_hasher(entries.len(), ahash::RandomState::new());
+        let mut verdicts = Vec::with_capacity(entries.len());
+        let mut new_rejections: Vec<(Epoch, RejectionRecord)> = Vec::new();
+        let mut dirty_sections: BTreeSet<u64> = BTreeSet::new();
 
         for ((epoch, _account, digest, _tag), tag_ok) in entries.into_iter().zip(tag_matches) {
             if epoch < floor || epoch > ceiling {
@@ -1952,5 +1998,416 @@ mod tests {
                 Err(Stopped)
             );
         });
+    }
+
+    #[test]
+    fn fast_path_matches_slow_path_with_duplicates_prior_rejections_and_out_of_window_epochs() {
+        use commonware_parallel::{Rayon, rayon::ThreadPoolBuilder};
+
+        let alice = Account::from_bytes([11u8; 32]);
+        let bob = Account::from_bytes([12u8; 32]);
+        let p0 = Participant::new(0);
+        let p1 = Participant::new(1);
+
+        deterministic::Runner::seeded(77).start(move |context| async move {
+            let strategy = Rayon::new(ThreadPoolBuilder::new(NZUsize!(2)))
+                .expect("rayon pool must initialize");
+            let (checker, mailbox) = Checker::init_with_strategy(
+                context.child("checker_fast"),
+                checker_config("fast_path_equiv", Binding::Proposer, 64),
+                strategy,
+            )
+            .await;
+            let handle = checker.start();
+
+            // Advance tip to epoch 2 so the open window is [1, 3], leaving epoch 0 below floor
+            // and epoch 4 above ceiling.
+            assert!(mailbox.raise(Epoch::new(2)).await.unwrap());
+            let e0 = Epoch::zero();
+            let e1 = Epoch::new(1);
+            let e2 = Epoch::new(2);
+            let e3 = Epoch::new(3);
+            let e4 = Epoch::new(4);
+
+            let k_a1 = mailbox.key(e1, alice).await.unwrap().unwrap();
+            let k_a2 = mailbox.key(e2, alice).await.unwrap().unwrap();
+            let k_b3 = mailbox.key(e3, bob).await.unwrap().unwrap();
+
+            let d1 = sample_digest(b"fp-1");
+            let d2 = sample_digest(b"fp-2");
+            let d3 = sample_digest(b"fp-3");
+            let d_rej = sample_digest(b"fp-rej");
+
+            let t1 = k_a1.tag(Binding::Proposer, e1, p0, &d1, 64);
+            let t2 = k_a2.tag(Binding::Proposer, e2, p0, &d2, 64);
+            let t3 = k_b3.tag(Binding::Proposer, e3, p0, &d3, 64);
+
+            // Empty rejections + all valid tags + duplicate entries take the fast path.
+            let v_all_pass_dups = mailbox
+                .check_block(
+                    p0,
+                    vec![
+                        (e1, alice, d1, t1),
+                        (e2, alice, d2, t2),
+                        (e1, alice, d1, t1),
+                        (e3, bob, d3, t3),
+                        (e2, alice, d2, t2),
+                    ],
+                )
+                .await
+                .unwrap();
+            assert_eq!(v_all_pass_dups, vec![true, true, true, true, true]);
+            let (_, rej_epochs) = mailbox.stats().await.unwrap();
+            assert!(rej_epochs.is_empty());
+
+            // Record one prior rejection for (e2, p0, d_rej).
+            let t_rej_good = k_a2.tag(Binding::Proposer, e2, p0, &d_rej, 64);
+            let t_rej_bad = wrong_tag(t_rej_good, 64);
+            let v_seed_rej = mailbox
+                .check_block(p0, vec![(e2, alice, d_rej, t_rej_bad)])
+                .await
+                .unwrap();
+            assert_eq!(v_seed_rej, vec![false]);
+
+            // Non-empty rejections that do NOT match any entry in this block (different digest,
+            // and also different proposer p1 with the same digest) still return all-true.
+            let t_rej_p1 = k_a2.tag(Binding::Proposer, e2, p1, &d_rej, 64);
+            let v_other_proposer = mailbox
+                .check_block(
+                    p1,
+                    vec![(e2, alice, d_rej, t_rej_p1), (e2, alice, d_rej, t_rej_p1)],
+                )
+                .await
+                .unwrap();
+            assert_eq!(v_other_proposer, vec![true, true]);
+
+            let v_unrelated_p0 = mailbox
+                .check_block(
+                    p0,
+                    vec![
+                        (e1, alice, d1, t1),
+                        (e2, alice, d2, t2),
+                        (e1, alice, d1, t1),
+                    ],
+                )
+                .await
+                .unwrap();
+            assert_eq!(v_unrelated_p0, vec![true, true, true]);
+
+            // Block where every tag cryptographically matches, but one entry (duplicated) hits the
+            // stored rejection for (e2, p0, d_rej) must drop to the slow path and return false for
+            // every occurrence of d_rej without disturbing valid entries.
+            let v_hit_prior = mailbox
+                .check_block(
+                    p0,
+                    vec![
+                        (e1, alice, d1, t1),
+                        (e2, alice, d_rej, t_rej_good),
+                        (e2, alice, d2, t2),
+                        (e2, alice, d_rej, t_rej_good),
+                    ],
+                )
+                .await
+                .unwrap();
+            assert_eq!(v_hit_prior, vec![true, false, true, false]);
+
+            // Out-of-window epochs (below floor e0 and above ceiling e4) mixed with valid entries
+            // must return false for the out-of-window entries and never record rejections for them.
+            let v_window = mailbox
+                .check_block(
+                    p0,
+                    vec![
+                        (e0, alice, d1, t1),
+                        (e1, alice, d1, t1),
+                        (e4, bob, d3, t3),
+                        (e3, bob, d3, t3),
+                    ],
+                )
+                .await
+                .unwrap();
+            assert_eq!(v_window, vec![false, true, false, true]);
+            let (_, rej_epochs_after) = mailbox.stats().await.unwrap();
+            assert_eq!(rej_epochs_after, vec![e2]);
+
+            // Duplicate entry with first valid and second bad vs first bad and second valid must
+            // follow first-occurrence block order.
+            let d_gf = sample_digest(b"fp-gf");
+            let d_bf = sample_digest(b"fp-bf");
+            let t_gf_good = k_a2.tag(Binding::Proposer, e2, p0, &d_gf, 64);
+            let t_gf_bad = wrong_tag(t_gf_good, 64);
+            let t_bf_good = k_a2.tag(Binding::Proposer, e2, p0, &d_bf, 64);
+            let t_bf_bad = wrong_tag(t_bf_good, 64);
+            let v_dups = mailbox
+                .check_block(
+                    p0,
+                    vec![
+                        (e2, alice, d_gf, t_gf_good),
+                        (e2, alice, d_gf, t_gf_bad),
+                        (e2, alice, d_bf, t_bf_bad),
+                        (e2, alice, d_bf, t_bf_good),
+                    ],
+                )
+                .await
+                .unwrap();
+            assert_eq!(v_dups, vec![true, true, false, false]);
+
+            drop(mailbox);
+            handle.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn checker_fast_path_differential_against_sequential_reference() {
+        use commonware_parallel::{Rayon, rayon::ThreadPoolBuilder};
+        use commonware_utils::test_rng;
+        use rand::RngExt as _;
+
+        fn reference_check_block(
+            tip: Epoch,
+            binding: Binding,
+            tag_bits: u32,
+            keys: &HashMap<(Epoch, Account), TagKey>,
+            rejections: &mut BTreeMap<Epoch, BTreeSet<(Participant, Sha256Digest)>>,
+            proposer: Participant,
+            entries: &[CheckEntry],
+        ) -> Vec<bool> {
+            let (floor, ceiling) = open_window(tip);
+            let mut seen: HashMap<(Epoch, Sha256Digest), bool> = HashMap::new();
+            let mut verdicts = Vec::with_capacity(entries.len());
+            for &(epoch, account, digest, tag) in entries {
+                if epoch < floor || epoch > ceiling {
+                    verdicts.push(false);
+                    continue;
+                }
+                if let Some(&v) = seen.get(&(epoch, digest)) {
+                    verdicts.push(v);
+                    continue;
+                }
+                if rejections
+                    .get(&epoch)
+                    .is_some_and(|set| set.contains(&(proposer, digest)))
+                {
+                    seen.insert((epoch, digest), false);
+                    verdicts.push(false);
+                    continue;
+                }
+                let expected = keys
+                    .get(&(epoch, account))
+                    .expect("open window key must exist")
+                    .tag(binding, epoch, proposer, &digest, tag_bits);
+                if tag == expected {
+                    seen.insert((epoch, digest), true);
+                    verdicts.push(true);
+                } else {
+                    seen.insert((epoch, digest), false);
+                    rejections
+                        .entry(epoch)
+                        .or_default()
+                        .insert((proposer, digest));
+                    verdicts.push(false);
+                }
+            }
+            verdicts
+        }
+
+        for (binding_idx, binding) in [Binding::None, Binding::Proposer].into_iter().enumerate() {
+            deterministic::Runner::seeded(900 + binding_idx as u64).start(
+                move |context| async move {
+                    let mut rng = test_rng();
+                    let strategy = Rayon::new(ThreadPoolBuilder::new(NZUsize!(2)))
+                        .expect("rayon pool must initialize");
+                    let (checker, mailbox) = Checker::init_with_strategy(
+                        context.child("checker_diff"),
+                        checker_config(&format!("diff_{binding_idx}"), binding, 64),
+                        strategy,
+                    )
+                    .await;
+                    let handle = checker.start();
+
+                    let accounts: Vec<Account> =
+                        (1..=8u8).map(|b| Account::from_bytes([b; 32])).collect();
+                    let proposers = [
+                        Participant::new(0),
+                        Participant::new(1),
+                        Participant::new(2),
+                    ];
+                    let digests: Vec<Sha256Digest> = (0..64u32)
+                        .map(|i| sample_digest(&i.to_be_bytes()))
+                        .collect();
+
+                    let mut tip = Epoch::new(2);
+                    assert!(mailbox.raise(tip).await.unwrap());
+                    let mut ref_rejections: BTreeMap<Epoch, BTreeSet<(Participant, Sha256Digest)>> =
+                        BTreeMap::new();
+                    let mut keys: HashMap<(Epoch, Account), TagKey> = HashMap::new();
+                    for e in 1..=3u64 {
+                        let epoch = Epoch::new(e);
+                        for &acct in &accounts {
+                            keys.insert(
+                                (epoch, acct),
+                                mailbox.key(epoch, acct).await.unwrap().unwrap(),
+                            );
+                        }
+                    }
+
+                    // 1. Empty block.
+                    let empty_v = mailbox.check_block(proposers[0], Vec::new()).await.unwrap();
+                    assert!(empty_v.is_empty());
+                    assert_eq!(mailbox.rejection_snapshot().await.unwrap(), ref_rejections);
+
+                    // 2. Stored rejection in the LAST position of a 2,048-entry all-valid-tag block
+                    //    (catches any fast-path scan that stops early or drops the tail chunk).
+                    let tail_digest = sample_digest(b"tail-stored-rej");
+                    let tail_epoch = Epoch::new(2);
+                    let tail_acct = accounts[0];
+                    let tail_good = keys[&(tail_epoch, tail_acct)].tag(
+                        binding,
+                        tail_epoch,
+                        proposers[0],
+                        &tail_digest,
+                        64,
+                    );
+                    let tail_bad = wrong_tag(tail_good, 64);
+                    let seed_entry = vec![(tail_epoch, tail_acct, tail_digest, tail_bad)];
+                    let got_seed = mailbox
+                        .check_block(proposers[0], seed_entry.clone())
+                        .await
+                        .unwrap();
+                    let exp_seed = reference_check_block(
+                        tip,
+                        binding,
+                        64,
+                        &keys,
+                        &mut ref_rejections,
+                        proposers[0],
+                        &seed_entry,
+                    );
+                    assert_eq!(got_seed, exp_seed);
+
+                    let mut large_entries = Vec::with_capacity(2048);
+                    for i in 0..2047usize {
+                        let e = Epoch::new(1 + (i % 3) as u64);
+                        let acct = accounts[i % accounts.len()];
+                        let d = digests[i % digests.len()];
+                        let tag = keys[&(e, acct)].tag(binding, e, proposers[0], &d, 64);
+                        large_entries.push((e, acct, d, tag));
+                    }
+                    large_entries.push((tail_epoch, tail_acct, tail_digest, tail_good));
+                    let got_large = mailbox
+                        .check_block(proposers[0], large_entries.clone())
+                        .await
+                        .unwrap();
+                    let exp_large = reference_check_block(
+                        tip,
+                        binding,
+                        64,
+                        &keys,
+                        &mut ref_rejections,
+                        proposers[0],
+                        &large_entries,
+                    );
+                    assert_eq!(got_large, exp_large);
+                    assert!(!got_large[2047]);
+                    assert!(got_large[..2047].iter().all(|&ok| ok));
+                    assert_eq!(mailbox.rejection_snapshot().await.unwrap(), ref_rejections);
+
+                    // 3. Same (proposer, digest) in a DIFFERENT epoch (e1 vs stored rejection in e2)
+                    //    must pass through the fast path cleanly.
+                    let other_epoch = Epoch::new(1);
+                    let other_tag = keys[&(other_epoch, tail_acct)].tag(
+                        binding,
+                        other_epoch,
+                        proposers[0],
+                        &tail_digest,
+                        64,
+                    );
+                    let other_entries = vec![(other_epoch, tail_acct, tail_digest, other_tag)];
+                    let got_other = mailbox
+                        .check_block(proposers[0], other_entries.clone())
+                        .await
+                        .unwrap();
+                    let exp_other = reference_check_block(
+                        tip,
+                        binding,
+                        64,
+                        &keys,
+                        &mut ref_rejections,
+                        proposers[0],
+                        &other_entries,
+                    );
+                    assert_eq!(got_other, exp_other);
+                    assert_eq!(got_other, vec![true]);
+
+                    // 4. Randomized multi-block differential workload covering all-valid fast-path
+                    //    blocks, mixed valid/bad blocks, duplicates, out-of-window epochs, and raises.
+                    for step in 0..40usize {
+                        if step == 20 {
+                            tip = Epoch::new(3);
+                            assert!(mailbox.raise(tip).await.unwrap());
+                            let (floor, ceiling) = open_window(tip);
+                            ref_rejections.retain(|&e, _| e >= floor);
+                            for &acct in &accounts {
+                                keys.insert(
+                                    (ceiling, acct),
+                                    mailbox.key(ceiling, acct).await.unwrap().unwrap(),
+                                );
+                            }
+                        }
+
+                        let (floor, ceiling) = open_window(tip);
+                        let proposer = proposers[rng.random_range(0..proposers.len())];
+                        let all_valid_mode = step % 3 == 0;
+                        let n_entries = rng.random_range(1usize..=96);
+                        let mut entries = Vec::with_capacity(n_entries);
+                        for _ in 0..n_entries {
+                            let epoch = if all_valid_mode || rng.random_range(0..10u8) != 0 {
+                                Epoch::new(rng.random_range(floor.get()..=ceiling.get()))
+                            } else if rng.random::<bool>() {
+                                Epoch::new(floor.get().saturating_sub(1))
+                            } else {
+                                Epoch::new(ceiling.get() + 1)
+                            };
+                            let acct = accounts[rng.random_range(0..accounts.len())];
+                            let digest = digests[rng.random_range(0..24)];
+                            let tag = keys.get(&(epoch, acct)).map_or_else(Tag::zero, |k| {
+                                let good = k.tag(binding, epoch, proposer, &digest, 64);
+                                if all_valid_mode || rng.random_range(0..8u8) != 0 {
+                                    good
+                                } else {
+                                    wrong_tag(good, 64)
+                                }
+                            });
+                            entries.push((epoch, acct, digest, tag));
+                        }
+
+                        let got = mailbox
+                            .check_block(proposer, entries.clone())
+                            .await
+                            .unwrap();
+                        let expected = reference_check_block(
+                            tip,
+                            binding,
+                            64,
+                            &keys,
+                            &mut ref_rejections,
+                            proposer,
+                            &entries,
+                        );
+                        assert_eq!(
+                            got, expected,
+                            "verdict mismatch at step {step} ({binding:?})"
+                        );
+                        assert_eq!(
+                            mailbox.rejection_snapshot().await.unwrap(),
+                            ref_rejections,
+                            "rejection set mismatch at step {step} ({binding:?})"
+                        );
+                    }
+
+                    drop(mailbox);
+                    handle.await.unwrap();
+                },
+            );
+        }
     }
 }

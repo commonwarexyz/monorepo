@@ -447,7 +447,7 @@ impl ParentPending<'_> {
     fn as_slice(&self) -> &[Transaction] {
         match self {
             Self::Borrowed(txs) => txs,
-            Self::Block(block) => block.inner().transactions.as_slice(),
+            Self::Block(block) => block.inner().transactions(),
         }
     }
 }
@@ -490,7 +490,7 @@ where
 
         let leader_pos = self
             .participants
-            .position(&input_block.context.leader)
+            .position(&input_block.consensus_context().leader)
             .expect("finalized block leader must be a committee participant");
         let leader =
             Participant::new(u32::try_from(leader_pos).expect("participant index fits u32"));
@@ -564,7 +564,7 @@ where
                 .expect("empty batch must merkleize");
             (Vec::new(), Vec::new(), merkleized)
         } else {
-            let r = input_block.notarization.as_ref().expect(
+            let r = input_block.notarization().expect(
                 "finalized block with non-empty parent pending must carry parent notarization R",
             );
             let parent_input = parent_block
@@ -577,7 +577,7 @@ where
             );
             assert_eq!(
                 r.proposal.round.view(),
-                input_block.context.parent.0,
+                input_block.consensus_context().parent.0,
                 "notarization R view must match input parent view"
             );
 
@@ -647,14 +647,14 @@ where
         let transfers = match &self.storage {
             StorageMode::Full { .. } => Some(ExecutedTransfers {
                 settled,
-                pending: input_block.transactions.clone(),
+                pending: input_block.transactions().to_vec(),
             }),
             StorageMode::Compact(compact) => {
                 let mut prune_digests = compact_prune;
-                if leader == self.my_index && !input_block.transactions.is_empty() {
+                if leader == self.my_index && !input_block.transactions().is_empty() {
                     prune_digests.extend(
                         self.strategy
-                            .map_collect_vec(&input_block.transactions, |tx| tx.digest()),
+                            .map_collect_vec(input_block.transactions(), |tx| tx.digest()),
                     );
                 }
                 *compact.last_input.lock() = Some(input.clone());
@@ -663,7 +663,7 @@ where
                     context.height,
                     FinalizedSummary {
                         settled_len: parent_pending.len(),
-                        pending_len: input_block.transactions.len(),
+                        pending_len: input_block.transactions().len(),
                         prune_digests,
                     },
                 );
@@ -983,16 +983,16 @@ mod tests {
             )
             .await;
             let input = Digested::compute(
-                Block {
-                    context: SimplexContext {
+                Block::new(
+                    SimplexContext {
                         round: Round::new(Epoch::zero(), View::new(2)),
                         leader: fix.participants[1].clone(),
                         parent: (View::new(1), test_commitment(Sha256Digest::from([1u8; 32]))),
                     },
-                    height: Height::new(2),
-                    notarization: None,
-                    transactions: Vec::new(),
-                },
+                    Height::new(2),
+                    None,
+                    Vec::new(),
+                ),
                 &Sequential,
             )
             .await;
@@ -1159,16 +1159,16 @@ mod tests {
             )
             .await;
             let input = Digested::compute(
-                Block {
-                    context: SimplexContext {
+                Block::new(
+                    SimplexContext {
                         round: Round::new(Epoch::zero(), View::new(2)),
                         leader: fix.participants[1].clone(),
                         parent: (View::new(1), parent_commitment),
                     },
-                    height: Height::new(2),
-                    notarization: Some(r),
-                    transactions: Vec::new(),
-                },
+                    Height::new(2),
+                    Some(r),
+                    Vec::new(),
+                ),
                 &Sequential,
             )
             .await;
@@ -1302,16 +1302,16 @@ mod tests {
             )
             .await;
             let input = Digested::compute(
-                Block {
-                    context: SimplexContext {
+                Block::new(
+                    SimplexContext {
                         round: Round::new(Epoch::zero(), View::new(2)),
                         leader: fix.participants[1].clone(),
                         parent: (View::new(1), test_commitment(Sha256Digest::from([1u8; 32]))),
                     },
-                    height: Height::new(2),
-                    notarization: Some(r),
-                    transactions: Vec::new(),
-                },
+                    Height::new(2),
+                    Some(r),
+                    Vec::new(),
+                ),
                 &Sequential,
             )
             .await;
@@ -1387,16 +1387,16 @@ mod tests {
             )
             .await;
             let input = Digested::compute(
-                Block {
-                    context: SimplexContext {
+                Block::new(
+                    SimplexContext {
                         round: Round::new(Epoch::zero(), View::new(8)),
                         leader: fix.participants[1].clone(),
                         parent: (View::new(1), test_commitment(pin)),
                     },
-                    height: Height::new(2),
-                    notarization: Some(r),
-                    transactions: Vec::new(),
-                },
+                    Height::new(2),
+                    Some(r),
+                    Vec::new(),
+                ),
                 &Sequential,
             )
             .await;
@@ -2132,16 +2132,11 @@ mod tests {
                     build_notarization(&fix, h - 1, test_commitment(prev_input), &report)
                 });
                 let input = Digested::compute(
-                    Block {
-                        context: SimplexContext {
+                    Block::new(SimplexContext {
                             round: Round::new(Epoch::zero(), View::new(h)),
                             leader: fix.participants[step % 6].clone(),
                             parent: (View::new(h - 1), test_commitment(prev_input)),
-                        },
-                        height: Height::new(h),
-                        notarization,
-                        transactions: txs,
-                    },
+                        }, Height::new(h), notarization, txs),
                     &Sequential,
                 )
                 .await;
@@ -2211,7 +2206,10 @@ mod tests {
 
     impl MockInputSource {
         fn insert(&self, block: Digested<Block>) {
-            self.blocks.lock().insert(block.inner().height, block);
+            self.blocks.lock().insert(
+                commonware_consensus::Heightable::height(block.inner()),
+                block,
+            );
         }
 
         fn lookups(&self) -> Vec<Height> {
@@ -2430,16 +2428,16 @@ mod tests {
                     build_notarization(&fix, h - 1, test_commitment(prev_input), &report)
                 });
                 let input = Digested::compute(
-                    Block {
-                        context: SimplexContext {
+                    Block::new(
+                        SimplexContext {
                             round: Round::new(Epoch::zero(), View::new(h)),
                             leader: fix.participants[*leader_idx].clone(),
                             parent: (View::new(h - 1), test_commitment(prev_input)),
                         },
-                        height: Height::new(h),
+                        Height::new(h),
                         notarization,
-                        transactions: txs.clone(),
-                    },
+                        txs.clone(),
+                    ),
                     &Sequential,
                 )
                 .await;
@@ -2535,16 +2533,16 @@ mod tests {
                     build_notarization(&fix, h - 1, test_commitment(prev_input), &report)
                 });
                 let input = Digested::compute(
-                    Block {
-                        context: SimplexContext {
+                    Block::new(
+                        SimplexContext {
                             round: Round::new(Epoch::zero(), View::new(h)),
                             leader: fix.participants[*leader_idx].clone(),
                             parent: (View::new(h - 1), test_commitment(prev_input)),
                         },
-                        height: Height::new(h),
+                        Height::new(h),
                         notarization,
-                        transactions: txs.clone(),
-                    },
+                        txs.clone(),
+                    ),
                     &Sequential,
                 )
                 .await;
@@ -2720,16 +2718,16 @@ mod tests {
             let genesis_exec =
                 Digested::compute(Executed::genesis(target_w.clone()), &Sequential).await;
             let input1 = Digested::compute(
-                Block {
-                    context: SimplexContext {
+                Block::new(
+                    SimplexContext {
                         round: Round::new(Epoch::zero(), View::new(1)),
                         leader: fix.participants[0].clone(),
                         parent: (View::zero(), test_commitment(Sha256Digest::EMPTY)),
                     },
-                    height: Height::new(1),
-                    notarization: None,
-                    transactions: vec![tx_a0],
-                },
+                    Height::new(1),
+                    None,
+                    vec![tx_a0],
+                ),
                 &Sequential,
             )
             .await;
@@ -2765,16 +2763,16 @@ mod tests {
             let notarization =
                 build_notarization(&fix, 1, test_commitment(input1.digest()), &report);
             let input2 = Digested::compute(
-                Block {
-                    context: SimplexContext {
+                Block::new(
+                    SimplexContext {
                         round: Round::new(Epoch::zero(), View::new(2)),
                         leader: fix.participants[1].clone(),
                         parent: (View::new(1), test_commitment(input1.digest())),
                     },
-                    height: Height::new(2),
-                    notarization: Some(notarization),
-                    transactions: vec![tx_b0],
-                },
+                    Height::new(2),
+                    Some(notarization),
+                    vec![tx_b0],
+                ),
                 &Sequential,
             )
             .await;
@@ -2890,16 +2888,16 @@ mod tests {
             // settles tx_h1 and proposes tx_h2) before finalized runs on either height.
             let genesis_exec = Digested::compute(Executed::genesis(target), &Sequential).await;
             let input1 = Digested::compute(
-                Block {
-                    context: SimplexContext {
+                Block::new(
+                    SimplexContext {
                         round: Round::new(Epoch::zero(), View::new(1)),
                         leader: fix.participants[0].clone(),
                         parent: (View::zero(), test_commitment(Sha256Digest::EMPTY)),
                     },
-                    height: Height::new(1),
-                    notarization: None,
-                    transactions: vec![tx_h1],
-                },
+                    Height::new(1),
+                    None,
+                    vec![tx_h1],
+                ),
                 &Sequential,
             )
             .await;
@@ -2929,16 +2927,16 @@ mod tests {
             let report1 = Report::new(&[true]);
             let r1 = build_notarization(&fix, 1, test_commitment(input1.digest()), &report1);
             let input2 = Digested::compute(
-                Block {
-                    context: SimplexContext {
+                Block::new(
+                    SimplexContext {
                         round: Round::new(Epoch::zero(), View::new(2)),
                         leader: fix.participants[0].clone(),
                         parent: (View::new(1), test_commitment(input1.digest())),
                     },
-                    height: Height::new(2),
-                    notarization: Some(r1),
-                    transactions: vec![tx_h2],
-                },
+                    Height::new(2),
+                    Some(r1),
+                    vec![tx_h2],
+                ),
                 &Sequential,
             )
             .await;
@@ -3022,16 +3020,16 @@ mod tests {
             let shared = Shared::new("mismatch_db", db);
             let source = MockInputSource::default();
             let wrong_parent_input = Digested::compute(
-                Block {
-                    context: SimplexContext {
+                Block::new(
+                    SimplexContext {
                         round: Round::new(Epoch::zero(), View::new(1)),
                         leader: fix.participants[0].clone(),
                         parent: (View::zero(), test_commitment(Sha256Digest::EMPTY)),
                     },
-                    height: Height::new(1),
-                    notarization: None,
-                    transactions: Vec::new(),
-                },
+                    Height::new(1),
+                    None,
+                    Vec::new(),
+                ),
                 &Sequential,
             )
             .await;
@@ -3063,16 +3061,16 @@ mod tests {
             )
             .await;
             let input = Digested::compute(
-                Block {
-                    context: SimplexContext {
+                Block::new(
+                    SimplexContext {
                         round: Round::new(Epoch::zero(), View::new(2)),
                         leader: fix.participants[1].clone(),
                         parent: (View::new(1), test_commitment(expected_digest)),
                     },
-                    height: Height::new(2),
-                    notarization: None,
-                    transactions: Vec::new(),
-                },
+                    Height::new(2),
+                    None,
+                    Vec::new(),
+                ),
                 &Sequential,
             )
             .await;
@@ -3137,16 +3135,16 @@ mod tests {
             )
             .await;
             let input = Digested::compute(
-                Block {
-                    context: SimplexContext {
+                Block::new(
+                    SimplexContext {
                         round: Round::new(Epoch::zero(), View::new(2)),
                         leader: fix.participants[1].clone(),
                         parent: (View::new(1), test_commitment(Sha256Digest::from([7u8; 32]))),
                     },
-                    height: Height::new(2),
-                    notarization: None,
-                    transactions: Vec::new(),
-                },
+                    Height::new(2),
+                    None,
+                    Vec::new(),
+                ),
                 &Sequential,
             )
             .await;
@@ -3217,16 +3215,16 @@ mod tests {
             )
             .await;
             let input = Digested::compute(
-                Block {
-                    context: SimplexContext {
+                Block::new(
+                    SimplexContext {
                         round: Round::new(Epoch::zero(), View::new(2)),
                         leader: fix.participants[1].clone(),
                         parent: (View::new(1), test_commitment(Sha256Digest::from([8u8; 32]))),
                     },
-                    height: Height::new(2),
-                    notarization: None,
-                    transactions: Vec::new(),
-                },
+                    Height::new(2),
+                    None,
+                    Vec::new(),
+                ),
                 &Sequential,
             )
             .await;
@@ -3277,16 +3275,16 @@ mod tests {
             )
             .await;
             let input = Digested::compute(
-                Block {
-                    context: SimplexContext {
+                Block::new(
+                    SimplexContext {
                         round: Round::new(Epoch::zero(), View::new(2)),
                         leader: fix.participants[1].clone(),
                         parent: (View::new(1), test_commitment(Sha256Digest::from([9u8; 32]))),
                     },
-                    height: Height::new(2),
-                    notarization: None,
-                    transactions: Vec::new(),
-                },
+                    Height::new(2),
+                    None,
+                    Vec::new(),
+                ),
                 &Sequential,
             )
             .await;
@@ -3383,16 +3381,16 @@ mod tests {
 
             let genesis = Digested::compute(Executed::genesis(target), &Sequential).await;
             let input1 = Digested::compute(
-                Block {
-                    context: SimplexContext {
+                Block::new(
+                    SimplexContext {
                         round: Round::new(Epoch::zero(), View::new(1)),
                         leader: fix.participants[0].clone(),
                         parent: (View::zero(), test_commitment(Sha256Digest::EMPTY)),
                     },
-                    height: Height::new(1),
-                    notarization: None,
-                    transactions: Vec::new(),
-                },
+                    Height::new(1),
+                    None,
+                    Vec::new(),
+                ),
                 &Sequential,
             )
             .await;
@@ -3421,16 +3419,16 @@ mod tests {
 
             // Second unobserved execute exceeds max_in_flight = 1 and panics.
             let input2 = Digested::compute(
-                Block {
-                    context: SimplexContext {
+                Block::new(
+                    SimplexContext {
                         round: Round::new(Epoch::zero(), View::new(2)),
                         leader: fix.participants[1].clone(),
                         parent: (View::new(1), test_commitment(input1.digest())),
                     },
-                    height: Height::new(2),
-                    notarization: None,
-                    transactions: Vec::new(),
-                },
+                    Height::new(2),
+                    None,
+                    Vec::new(),
+                ),
                 &Sequential,
             )
             .await;

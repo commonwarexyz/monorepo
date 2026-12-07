@@ -280,7 +280,8 @@ where
         _round: Round,
         inner: oneshot::Receiver<Handoff<BlockCommitment>>,
     ) -> oneshot::Receiver<Handoff<BlockCommitment>> {
-        // Application never prepares and epochs are unbounded, so Reuse never occurs.
+        // Application::prepare pre-builds a local prefix and answers Wait, and consensus epochs
+        // are unbounded so marshal never re-proposes a boundary block with Handoff::Stage.
         inner
     }
 
@@ -1218,12 +1219,12 @@ mod tests {
                 leader: fix.participants[0].clone(),
                 parent: (View::zero(), genesis.commitment()),
             };
-            let b1 = encode_test_block(Block {
-                context: ctx1.clone(),
-                height: Height::new(1),
-                notarization: None,
-                transactions: vec![tx0, tx1],
-            })
+            let b1 = encode_test_block(Block::new(
+                ctx1.clone(),
+                Height::new(1),
+                None,
+                vec![tx0, tx1],
+            ))
             .await;
             let c1 = b1.commitment();
             let (inner_tx, inner_rx) = oneshot::channel();
@@ -1404,13 +1405,8 @@ mod tests {
                 leader: fix.participants[0].clone(),
                 parent: (View::zero(), genesis.commitment()),
             };
-            let good_b1 = encode_test_block(Block {
-                context: ctx1.clone(),
-                height: Height::new(1),
-                notarization: None,
-                transactions: Vec::new(),
-            })
-            .await;
+            let good_b1 =
+                encode_test_block(Block::new(ctx1.clone(), Height::new(1), None, Vec::new())).await;
 
             // 1. inner returns false -> gate returns false immediately.
             let (gate, _m, _c) = make_gate("inner_false", 16);
@@ -1420,13 +1416,8 @@ mod tests {
             assert!(!vrx.await.unwrap());
 
             // 2. Wrong height (parent.height + 2) -> gate returns false.
-            let bad_height = encode_test_block(Block {
-                context: ctx1.clone(),
-                height: Height::new(2),
-                notarization: None,
-                transactions: Vec::new(),
-            })
-            .await;
+            let bad_height =
+                encode_test_block(Block::new(ctx1.clone(), Height::new(2), None, Vec::new())).await;
             let (gate, marshal, columns) = make_gate("bad_height", 16);
             let (itx, irx) = oneshot::channel();
             let vrx = gate.gate_verify(ctx1.clone(), bad_height.commitment(), irx);
@@ -1448,13 +1439,8 @@ mod tests {
                 leader: fix.participants[1].clone(),
                 parent: (View::new(1), good_b1.commitment()),
             };
-            let missing_r = encode_test_block(Block {
-                context: ctx2.clone(),
-                height: Height::new(2),
-                notarization: None,
-                transactions: Vec::new(),
-            })
-            .await;
+            let missing_r =
+                encode_test_block(Block::new(ctx2.clone(), Height::new(2), None, Vec::new())).await;
             let (gate, marshal, columns) = make_gate("missing_r", 16);
             let (itx, irx) = oneshot::channel();
             let vrx = gate.gate_verify(ctx2, missing_r.commitment(), irx);
@@ -1486,13 +1472,8 @@ mod tests {
                     amount: 2,
                 },
             ];
-            let over_limit = encode_test_block(Block {
-                context: ctx1.clone(),
-                height: Height::new(1),
-                notarization: None,
-                transactions: txs,
-            })
-            .await;
+            let over_limit =
+                encode_test_block(Block::new(ctx1.clone(), Height::new(1), None, txs)).await;
             let (gate, marshal, columns) = make_gate("over_limit", 1);
             let (itx, irx) = oneshot::channel();
             let vrx = gate.gate_verify(ctx1, over_limit.commitment(), irx);
@@ -1535,18 +1516,18 @@ mod tests {
                 leader: fix.participants[0].clone(),
                 parent: (View::zero(), genesis.commitment()),
             };
-            let b1 = encode_test_block(Block {
-                context: ctx1.clone(),
-                height: Height::new(1),
-                notarization: None,
-                transactions: vec![Transaction {
+            let b1 = encode_test_block(Block::new(
+                ctx1.clone(),
+                Height::new(1),
+                None,
+                vec![Transaction {
                     account: alice,
                     epoch: Epoch::zero(),
                     nonce: 0,
                     to: bob,
                     amount: 5,
                 }],
-            })
+            ))
             .await;
             let c1 = b1.commitment();
 

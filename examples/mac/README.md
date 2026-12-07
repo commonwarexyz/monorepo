@@ -51,12 +51,17 @@ fields. Consensus votes carry the coding `Commitment` (block digest, shard Merkl
 digest, and coding config) plus the validator's MAC `Report`.
 
 ```text
-Leader propose:
-  pool.select_with_digests --> join3(Block digest, Checker, column transpose)
-                           --> stage Report in LeaderReports
-                           --> Marshaled RS-encodes block -> Commitment
-                           --> MacVoteGate promotes Report under (round, Commitment)
-                           --> Gated::broadcast requests shard broadcast and sends columns
+Leader prepare (after own vote for parent, or on parent notarization):
+  pool.select_excluding_snapshot -> Checker + body parts + column transpose -> PreparedPrefix
+  -> Handoff::Wait (block ready at max(certification, vote + build))
+
+Leader propose (once prepare answered Wait and parent is certified):
+  reuse PreparedPrefix (dropped if (round, parent) differs or a step-bounded walk saw a removal)
+  -> top up up to (cap - prefix.len) from post-prefix inserts and foreign-parent R rejections
+  -> Checker + incremental body append + in-place column extend/encode -> Block digest
+  -> stage Report in LeaderReports -> Marshaled RS-encodes block -> Commitment
+  -> MacVoteGate promotes Report under (round, Commitment)
+  -> Gated::broadcast requests shard broadcast and sends columns
 
 Follower verify (before signing Notarize):
   shards arrive --> Marshaled::verify checks assigned shard Merkle proof
@@ -220,8 +225,11 @@ process.
   rounds per sender, 256 report rounds, notarizations at or above the last finalized view, durable
   rejections for at most 3 key epochs `[T - 1, T + 1]`, 16 commitment records and 16 buffered
   shards per peer (~0.40 MiB max shard data at `n = 50, k = 17`, ~6.34 MiB per peer) in
-  `shards::Engine`, and 8 blocks of pre-encoded columns in `BuiltColumns` (~71.9 MiB at 23-bit
-  tags, ~78.1 MiB at 25-bit tags). Active traffic is bounded by pool caps and session connection
+  `shards::Engine`, 8 blocks of pre-encoded columns in `BuiltColumns` (~71.9 MiB at 23-bit
+  tags, ~78.1 MiB at 25-bit tags), and one speculatively prepared prefix in `Application` (at
+  most one block's transactions, incremental encoded body, packed columns, and the parent's
+  plus up to ten ancestors' excluded digest sets). Active traffic is bounded by pool caps and
+  session connection
   and rate limits. The in-memory QMDB account index uses seeded
   `Hashed<EightCap>` (64-bit bucket keys, keeping lookups constant-time beyond hundreds of
   thousands of accounts). Executed blocks, marshal archives, and QMDB history are not pruned in

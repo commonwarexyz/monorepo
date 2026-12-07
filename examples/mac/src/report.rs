@@ -219,6 +219,69 @@ impl Read for Report {
     }
 }
 
+enum StatusAccum {
+    AllYes,
+    Uniform(bool),
+    PerEntry {
+        base_yes: i128,
+        threshold: i128,
+        adjustments: Vec<i64>,
+    },
+}
+
+fn accumulate_status<'a>(
+    reports: impl IntoIterator<Item = &'a Report>,
+    n: u32,
+    entries: usize,
+) -> StatusAccum {
+    let threshold = 2 * u64::from(N5f1::max_faults(n)) + 1;
+    let mut base_yes = 0u64;
+    let mut empty_yes = 0u64;
+    let mut adjustments: Option<Vec<i64>> = None;
+
+    for report in reports {
+        match &report.0 {
+            Form::Rejected(rejected) if rejected.is_empty() => {
+                base_yes += 1;
+                empty_yes += 1;
+                if empty_yes >= threshold {
+                    return StatusAccum::AllYes;
+                }
+            }
+            Form::Rejected(rejected) => {
+                if rejected
+                    .last()
+                    .is_some_and(|last| *last as usize >= entries)
+                {
+                    continue;
+                }
+                base_yes += 1;
+                let adj = adjustments.get_or_insert_with(|| vec![0i64; entries]);
+                for &position in rejected {
+                    adj[position as usize] -= 1;
+                }
+            }
+            Form::Bitmap { len, bits } => {
+                if *len != entries {
+                    continue;
+                }
+                let adj = adjustments.get_or_insert_with(|| vec![0i64; entries]);
+                for (position, slot) in adj.iter_mut().enumerate() {
+                    *slot += i64::from(bits[position / 8] & (0x80 >> (position % 8)) != 0);
+                }
+            }
+        }
+    }
+
+    adjustments.map_or(StatusAccum::Uniform(base_yes >= threshold), |adjustments| {
+        StatusAccum::PerEntry {
+            base_yes: i128::from(base_yes),
+            threshold: i128::from(threshold),
+            adjustments,
+        }
+    })
+}
+
 /// Computes the settlement status of each entry from a block's notarization reports.
 ///
 /// Entry `j` is `true` iff at least `2f + 1` reports say yes, where `f = N5f1::max_faults(n)`.
@@ -232,20 +295,40 @@ pub fn status<'a>(
     n: u32,
     entries: usize,
 ) -> Vec<bool> {
-    let threshold = 2 * N5f1::max_faults(n) + 1;
-    let mut approvals = vec![0u32; entries];
-    for report in reports {
-        let Some(verdicts) = report.verdicts(entries) else {
-            continue;
-        };
-        for (count, approved) in approvals.iter_mut().zip(verdicts) {
-            *count += u32::from(approved);
-        }
+    match accumulate_status(reports, n, entries) {
+        StatusAccum::AllYes => vec![true; entries],
+        StatusAccum::Uniform(ok) => vec![ok; entries],
+        StatusAccum::PerEntry {
+            base_yes,
+            threshold,
+            adjustments,
+        } => adjustments
+            .into_iter()
+            .map(|delta| base_yes + i128::from(delta) >= threshold)
+            .collect(),
     }
-    approvals
-        .into_iter()
-        .map(|count| count >= threshold)
-        .collect()
+}
+
+/// Returns `true` iff every entry in `0..entries` reaches `2f + 1` yes under [`status`].
+pub(crate) fn all_yes<'a>(
+    reports: impl IntoIterator<Item = &'a Report>,
+    n: u32,
+    entries: usize,
+) -> bool {
+    if entries == 0 {
+        return true;
+    }
+    match accumulate_status(reports, n, entries) {
+        StatusAccum::AllYes => true,
+        StatusAccum::Uniform(ok) => ok,
+        StatusAccum::PerEntry {
+            base_yes,
+            threshold,
+            adjustments,
+        } => adjustments
+            .into_iter()
+            .all(|delta| base_yes + i128::from(delta) >= threshold),
+    }
 }
 
 /// Computes the fast-path decision from reports of distinct signers for a block.
@@ -602,5 +685,80 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn status_fast_path_matches_verdicts_expansion_on_random_inputs() {
+        fn reference_status<'a>(
+            reports: impl IntoIterator<Item = &'a Report>,
+            n: u32,
+            entries: usize,
+        ) -> Vec<bool> {
+            let threshold = 2 * N5f1::max_faults(n) + 1;
+            let mut approvals = vec![0u32; entries];
+            for report in reports {
+                let Some(verdicts) = report.verdicts(entries) else {
+                    continue;
+                };
+                for (count, approved) in approvals.iter_mut().zip(verdicts) {
+                    *count += u32::from(approved);
+                }
+            }
+            approvals
+                .into_iter()
+                .map(|count| count >= threshold)
+                .collect()
+        }
+
+        let mut rng = test_rng();
+        for n in [6u32, 11, 50] {
+            for entries in [0usize, 1, 7, 64, 257] {
+                for _ in 0..25 {
+                    let count = rng.random_range(0..=n as usize);
+                    let mut reps = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        let kind = rng.random_range(0..5u8);
+                        let rep = match kind {
+                            0 | 1 => Report::empty(),
+                            2 => {
+                                let v: Vec<bool> = (0..entries)
+                                    .map(|_| rng.random_range(0..10u8) != 0)
+                                    .collect();
+                                Report::new(&v)
+                            }
+                            3 => {
+                                let v: Vec<bool> = (0..entries).map(|_| rng.random()).collect();
+                                Report::new(&v)
+                            }
+                            _ => {
+                                // Mismatched length / out-of-range report.
+                                let wrong_len = entries + rng.random_range(1..=4);
+                                let mut v = vec![true; wrong_len];
+                                v[wrong_len - 1] = false;
+                                Report::new(&v)
+                            }
+                        };
+                        reps.push(rep);
+                    }
+                    let expected = reference_status(reps.iter(), n, entries);
+                    assert_eq!(
+                        status(reps.iter(), n, entries),
+                        expected,
+                        "status mismatch for n={n}, entries={entries}"
+                    );
+                    assert_eq!(
+                        all_yes(reps.iter(), n, entries),
+                        expected.iter().all(|&ok| ok),
+                        "all_yes mismatch for n={n}, entries={entries}"
+                    );
+                }
+            }
+        }
+
+        // Large committee sizes near u32::MAX compute thresholds without u32 or i32 overflow.
+        let empty = Report::empty();
+        assert_eq!(status([&empty], u32::MAX, 4), vec![false; 4]);
+        assert!(!all_yes([&empty], u32::MAX, 4));
+        assert!(all_yes([&empty], u32::MAX, 0));
     }
 }

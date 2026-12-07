@@ -330,6 +330,42 @@ impl Tags {
         Self { bits, len, data }
     }
 
+    /// Appends every tag from `other` in order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `other.bits() != self.bits()`.
+    pub(crate) fn extend_from_tags(&mut self, other: &Self) {
+        assert_eq!(self.bits, other.bits, "tag bit widths must match");
+        if other.is_empty() {
+            return;
+        }
+        if self.is_empty() {
+            self.len = other.len;
+            self.data.extend_from_slice(&other.data);
+            return;
+        }
+        let old_bits = self.len * self.bits as usize;
+        let new_len = self.len + other.len;
+        let new_bytes = packed_bytes(self.bits, new_len);
+        let shift = old_bits % 8;
+        if shift == 0 {
+            self.data.extend_from_slice(&other.data);
+            debug_assert_eq!(self.data.len(), new_bytes);
+        } else {
+            let start_byte = old_bits / 8;
+            self.data.resize(new_bytes, 0);
+            for (i, &byte) in other.data.iter().enumerate() {
+                let dst = start_byte + i;
+                self.data[dst] |= byte >> shift;
+                if dst + 1 < new_bytes {
+                    self.data[dst + 1] |= byte << (8 - shift);
+                }
+            }
+        }
+        self.len = new_len;
+    }
+
     /// Appends `tag`, keeping its first `self.bits()` bits.
     pub fn push(&mut self, tag: &Tag) {
         let tag = Tag::truncate(tag.0, self.bits);
@@ -898,6 +934,45 @@ mod tests {
             assert_eq!(tags.get(0), Some(Tag::truncate([0xa5; 32], bits)));
             assert_eq!(tags.get(1), Some(Tag::truncate([0xa5; 32], bits)));
             assert_eq!(tags.get(2), None);
+        }
+    }
+
+    #[test]
+    fn tags_extend_from_tags_matches_concatenation() {
+        let mut rng = test_rng();
+        for bits in [1u32, 4, 5, 7, 8, 13, 23, 25, 32, 64, 129, 256] {
+            for len_a in [0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 17] {
+                for len_b in [0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 17] {
+                    let mut raw_a = Vec::with_capacity(len_a);
+                    for _ in 0..len_a {
+                        let mut raw = [0u8; TAG_BYTES];
+                        rng.fill(&mut raw);
+                        raw_a.push(Tag::truncate(raw, bits));
+                    }
+                    let mut raw_b = Vec::with_capacity(len_b);
+                    for _ in 0..len_b {
+                        let mut raw = [0u8; TAG_BYTES];
+                        rng.fill(&mut raw);
+                        raw_b.push(Tag::truncate(raw, bits));
+                    }
+
+                    let mut combined = Tags::from_tags(bits, raw_a.iter().copied());
+                    let suffix = Tags::from_tags(bits, raw_b.iter().copied());
+                    combined.extend_from_tags(&suffix);
+
+                    let expected_vec: Vec<Tag> = raw_a.into_iter().chain(raw_b).collect();
+                    let expected = Tags::from_tags(bits, expected_vec.into_iter());
+                    assert_eq!(
+                        combined, expected,
+                        "mismatch for bits={bits}, len_a={len_a}, len_b={len_b}"
+                    );
+                    let encoded = combined.encode();
+                    let decoded =
+                        Tags::decode_cfg(encoded, &(bits, RangeCfg::from(..=(len_a + len_b))))
+                            .expect("extended tags must have zero trailing padding");
+                    assert_eq!(decoded, expected);
+                }
+            }
         }
     }
 }

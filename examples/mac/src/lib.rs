@@ -52,12 +52,17 @@
 //! validator's MAC [`report::Report`] keyed by `(round, commitment)`.
 //!
 //! ```text
-//! Leader propose:
-//!   pool.select_with_digests -> join3(Block digest, Checker, column transpose)
-//!                            -> stage Report in LeaderReports
-//!                            -> Marshaled RS-encodes block -> Commitment
-//!                            -> MacVoteGate promotes Report under (round, Commitment)
-//!                            -> Gated::broadcast requests shard broadcast and sends columns
+//! Leader prepare (after own vote for parent, or on parent notarization):
+//!   pool.select_excluding_snapshot -> Checker + body parts + column transpose -> PreparedPrefix
+//!   -> Handoff::Wait (block ready at max(certification, vote + build))
+//!
+//! Leader propose (once prepare answered Wait and parent is certified):
+//!   reuse PreparedPrefix (dropped if (round, parent) differs or a step-bounded walk saw a removal)
+//!   -> top up up to (cap - prefix.len) from post-prefix inserts and foreign-parent R rejections
+//!   -> Checker + incremental body append + in-place column extend/encode -> Block digest
+//!   -> stage Report in LeaderReports -> Marshaled RS-encodes block -> Commitment
+//!   -> MacVoteGate promotes Report under (round, Commitment)
+//!   -> Gated::broadcast requests shard broadcast and sends columns
 //!
 //! Follower verify (before signing Notarize):
 //!   assigned shard passes Merkle check (Marshaled::verify)
@@ -101,8 +106,11 @@
 //! submission. Retention windows bound ephemeral and coded-path memory: 4 column rounds per
 //! sender, 256 report rounds, notarizations at or above the last finalized view, durable
 //! rejections for at most 3 key epochs `[T - 1, T + 1]`, 16 commitment records and 16 buffered
-//! shards per peer in `shards::Engine`, and 8 blocks of pre-encoded columns in
-//! [`application::BuiltColumns`]. Pool caps and session connection and rate limits bound active
+//! shards per peer in `shards::Engine`, 8 blocks of pre-encoded columns in
+//! [`application::BuiltColumns`], and one speculatively prepared prefix in
+//! [`application::Application`] (at most one block's transactions, incremental encoded body,
+//! packed columns, and the parent's plus up to ten ancestors' excluded digest sets). Pool caps
+//! and session connection and rate limits bound active
 //! traffic. Age bounds do not cap rejections recorded within an active key epoch. Executed
 //! blocks, marshal archives, and QMDB history are not pruned in this example.
 //!
@@ -111,7 +119,8 @@
 //! 1. **Commonware Simplex** uses nullify votes, certification, on-demand certificate fetches,
 //!    leader timeouts, inactive-leader skipping (`SkipPolicy::Enabled`), and silent-voter
 //!    forwarding (`ForwardPolicy::SilentVoters`). It runs with round-robin leaders, one view per
-//!    term, `prepare` left at `Handoff::Wait`, and `Floor::Genesis`.
+//!    term, `Application::prepare` pre-building a local prefix while returning `Handoff::Wait`,
+//!    and `Floor::Genesis`.
 //! 2. **No column fetch** means a validator missing a column abstains and lets the view time out.
 //!    When advancing views, `Plan::Forward` resends this validator's columns for blocks it
 //!    proposed to peers whose votes were not observed locally. The coded marshal sends nothing on

@@ -2,7 +2,7 @@
 
 use crate::{report::Report, scheme::Scheme, tag::Tags};
 use ahash::RandomState;
-use bytes::BufMut;
+use bytes::{Buf as _, BufMut, Bytes};
 use commonware_codec::{
     Buf, Copying, DecodeExt as _, Encode, EncodeSize, Error, FixedSize, MaxEncodeSize, RangeCfg,
     Read, ReadExt as _, Write,
@@ -33,6 +33,7 @@ use std::{
     collections::{HashMap, HashSet},
     fmt,
     ops::Deref,
+    sync::OnceLock,
 };
 
 /// Validator and user identity public key (ML-DSA-65).
@@ -284,7 +285,10 @@ impl Digestible for Transaction {
     type Digest = Sha256Digest;
 
     fn digest(&self) -> Sha256Digest {
-        Sha256::hash(&[&self.encode()])
+        let mut buf = [0u8; Self::SIZE];
+        let mut dst = buf.as_mut_slice();
+        self.write(&mut dst);
+        Sha256::hash(&[&buf])
     }
 }
 
@@ -351,23 +355,95 @@ pub struct BlockCfg {
     pub max_transactions: usize,
 }
 
+/// Bodies at or below this byte length are copied on decode instead of slicing the input buffer
+/// so a small block never pins a larger frame.
+const INLINE_BODY_COPY_THRESHOLD: usize = 4096;
+
 /// Consensus block proposed in Simplex and delivered as input to the executor.
 ///
 /// Carries its consensus context, height, the notarization `R` of its parent (absent at height 1
-/// and genesis), and the ordered transaction list `Tr`. Its digest commits to every field.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// and genesis), and the ordered transaction list `Tr`. Fields are immutable after construction
+/// so the cached compact transaction encoding and digest stay valid across `encode_size`,
+/// `write`, and `digest`.
+#[derive(Clone)]
 pub struct Block {
     /// Simplex consensus context (round, leader, parent view and commitment).
-    pub context: SimplexContext<BlockCommitment, ValidatorKey>,
+    context: SimplexContext<BlockCommitment, ValidatorKey>,
     /// Chain height (0 for genesis).
-    pub height: Height,
+    height: Height,
     /// Parent notarization carrying validator reports (`None` for genesis and height 1).
-    pub notarization: Option<Notarization<ConsensusScheme, BlockCommitment>>,
+    notarization: Option<Notarization<ConsensusScheme, BlockCommitment>>,
     /// Transactions ordered in this block (duplicates are legal).
-    pub transactions: Vec<Transaction>,
+    transactions: Vec<Transaction>,
+    /// Cached canonical compact encoding of `transactions` (counts, sender table, and entries).
+    encoded_body: OnceLock<Bytes>,
+    /// Cached SHA-256 digest of the canonical block encoding.
+    cached_digest: OnceLock<Sha256Digest>,
 }
 
+impl fmt::Debug for Block {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Block")
+            .field("context", &self.context)
+            .field("height", &self.height)
+            .field("notarization", &self.notarization)
+            .field("transactions", &self.transactions)
+            .finish()
+    }
+}
+
+impl PartialEq for Block {
+    fn eq(&self, other: &Self) -> bool {
+        self.context == other.context
+            && self.height == other.height
+            && self.notarization == other.notarization
+            && self.transactions == other.transactions
+    }
+}
+
+impl Eq for Block {}
+
 impl Block {
+    /// Constructs an immutable block from its header fields and transaction list.
+    pub const fn new(
+        context: SimplexContext<BlockCommitment, ValidatorKey>,
+        height: Height,
+        notarization: Option<Notarization<ConsensusScheme, BlockCommitment>>,
+        transactions: Vec<Transaction>,
+    ) -> Self {
+        Self {
+            context,
+            height,
+            notarization,
+            transactions,
+            encoded_body: OnceLock::new(),
+            cached_digest: OnceLock::new(),
+        }
+    }
+
+    /// Constructs an immutable block reusing a precomputed canonical compact transaction body.
+    pub(crate) fn with_encoded_body(
+        context: SimplexContext<BlockCommitment, ValidatorKey>,
+        height: Height,
+        notarization: Option<Notarization<ConsensusScheme, BlockCommitment>>,
+        transactions: Vec<Transaction>,
+        encoded_body: Bytes,
+    ) -> Self {
+        debug_assert_eq!(
+            encoded_body.as_ref(),
+            encode_transactions(&transactions).as_ref(),
+            "precomputed encoded body must match canonical transaction encoding"
+        );
+        Self {
+            context,
+            height,
+            notarization,
+            transactions,
+            encoded_body: OnceLock::from(encoded_body),
+            cached_digest: OnceLock::new(),
+        }
+    }
+
     /// Constructs the deterministic genesis block at height zero for `coding_config`.
     ///
     /// Uses the all-zero ML-DSA-65 public key encoding as the genesis leader and zero digests
@@ -381,16 +457,128 @@ impl Block {
             Sha256Digest::EMPTY,
             coding_config,
         ));
-        Self {
-            context: SimplexContext {
+        Self::new(
+            SimplexContext {
                 round: Round::new(Epoch::zero(), View::zero()),
                 leader,
                 parent: (View::zero(), parent_commitment),
             },
-            height: Height::zero(),
-            notarization: None,
-            transactions: Vec::new(),
+            Height::zero(),
+            None,
+            Vec::new(),
+        )
+    }
+
+    /// Returns a reference to the Simplex consensus context.
+    pub const fn consensus_context(&self) -> &SimplexContext<BlockCommitment, ValidatorKey> {
+        &self.context
+    }
+
+    /// Returns a reference to the embedded parent notarization, if present.
+    pub const fn notarization(&self) -> Option<&Notarization<ConsensusScheme, BlockCommitment>> {
+        self.notarization.as_ref()
+    }
+
+    /// Returns the ordered transactions carried in this block.
+    pub fn transactions(&self) -> &[Transaction] {
+        &self.transactions
+    }
+
+    /// Returns the lazily computed canonical compact encoding of `transactions`.
+    fn encoded_body(&self) -> &Bytes {
+        self.encoded_body
+            .get_or_init(|| encode_transactions(&self.transactions))
+    }
+
+    /// Decodes a block bounded to `max_txs` transactions.
+    ///
+    /// Every field enforces canonical encoding (minimal varints, zero-padded bitmaps, and
+    /// first-appearance sender tables). On a contiguous buffer, the digest is hashed directly
+    /// from the consumed slice so `digest` never re-encodes the header, and the canonical body
+    /// bytes are cached. Large bodies that make up at least half of the remaining buffer use
+    /// `copy_to_bytes` (zero-copy for `Bytes` and `Viewing`, copied for `Copying`). Because
+    /// `total` counts remaining bytes from the block start, a shared slice can also pin a
+    /// leading certificate in a backfill frame, bounding retained memory to at most twice the
+    /// body plus one leading certificate. Empty, small, and sparse bodies use static bytes or
+    /// a right-sized copy. Fragmented buffers take the ordinary decode path with a lazily
+    /// computed body and digest.
+    fn decode_with_max_txs(
+        buf: &mut impl Buf,
+        participants: usize,
+        max_txs: usize,
+    ) -> Result<Self, Error> {
+        if buf.chunk().len() == buf.remaining() {
+            let (
+                context,
+                height,
+                notarization,
+                transactions,
+                header_len,
+                body_len,
+                digest,
+                copied_body,
+            ) = {
+                let chunk = buf.chunk();
+                let total = chunk.len();
+                let mut cur = Copying(chunk);
+                let context = SimplexContext::read(&mut cur)?;
+                let height = Height::read(&mut cur)?;
+                let notarization =
+                    Option::<Notarization<ConsensusScheme, BlockCommitment>>::read_cfg(
+                        &mut cur,
+                        &participants,
+                    )?;
+                let header_len = total - cur.remaining();
+                let transactions = decode_transactions(&mut cur, max_txs)?;
+                let consumed = total - cur.remaining();
+                let body_len = consumed - header_len;
+                let digest = Sha256::hash(&[&chunk[..consumed]]);
+                let copied_body = if transactions.is_empty() {
+                    Some(Bytes::from_static(&[0, 0]))
+                } else if body_len <= INLINE_BODY_COPY_THRESHOLD
+                    || body_len.saturating_mul(2) < total
+                {
+                    Some(Bytes::copy_from_slice(&chunk[header_len..consumed]))
+                } else {
+                    None
+                };
+                (
+                    context,
+                    height,
+                    notarization,
+                    transactions,
+                    header_len,
+                    body_len,
+                    digest,
+                    copied_body,
+                )
+            };
+            let encoded_body = match copied_body {
+                Some(body) => {
+                    buf.advance(header_len + body_len);
+                    body
+                }
+                None => {
+                    buf.advance(header_len);
+                    buf.copy_to_bytes(body_len)
+                }
+            };
+            return Ok(Self {
+                context,
+                height,
+                notarization,
+                transactions,
+                encoded_body: OnceLock::from(encoded_body),
+                cached_digest: OnceLock::from(digest),
+            });
         }
+
+        let context = SimplexContext::read(buf)?;
+        let height = Height::read(buf)?;
+        let notarization =
+            Option::<Notarization<ConsensusScheme, BlockCommitment>>::read_cfg(buf, &participants)?;
+        let transactions = decode_transactions(buf, max_txs)?;
+        Ok(Self::new(context, height, notarization, transactions))
     }
 }
 
@@ -406,26 +594,100 @@ const MAX_COMPACT_BLOCK_TX_SIZE: usize = Account::SIZE
 /// Minimum encoded bytes per transaction entry (four 1-byte varints plus 32-byte recipient).
 const MIN_COMPACT_BLOCK_ENTRY_SIZE: usize = 4 + Account::SIZE;
 
-/// Builds the canonical first-appearance unique-sender table and per-transaction sender indices.
-fn build_sender_table(transactions: &[Transaction]) -> (Vec<Account>, Vec<u32>) {
-    let cap = transactions.len().min(16_384);
-    let mut index_by_sender =
-        HashMap::<Account, u32, RandomState>::with_capacity_and_hasher(cap, RandomState::new());
-    let mut senders = Vec::with_capacity(cap);
-    let mut indices = Vec::with_capacity(transactions.len());
-    for tx in transactions {
-        let idx = match index_by_sender.entry(tx.account) {
-            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
-            std::collections::hash_map::Entry::Vacant(e) => {
-                let next = u32::try_from(senders.len()).expect("sender table fits u32");
-                senders.push(tx.account);
-                e.insert(next);
-                next
-            }
-        };
-        indices.push(idx);
+/// Incremental builder for the canonical compact block body:
+/// `tx_count || sender_count || senders || entries`.
+///
+/// Senders are assigned indices in first-appearance order, so appending suffix transactions
+/// leaves earlier entry bytes unchanged and requires one assembly copy on [`Self::encode`].
+pub(crate) struct CompactTxBody {
+    tx_count: usize,
+    index_by_sender: HashMap<Account, u32, RandomState>,
+    senders: Vec<Account>,
+    entries: Vec<u8>,
+}
+
+impl CompactTxBody {
+    /// Creates an empty compact body builder.
+    pub(crate) fn new() -> Self {
+        Self {
+            tx_count: 0,
+            index_by_sender: HashMap::with_hasher(RandomState::new()),
+            senders: Vec::new(),
+            entries: Vec::new(),
+        }
     }
-    (senders, indices)
+
+    /// Builds a compact body from `transactions` in first-appearance sender order.
+    pub(crate) fn from_transactions(transactions: &[Transaction]) -> Self {
+        if transactions.is_empty() {
+            return Self::new();
+        }
+        let sender_cap = transactions.len().min(16_384);
+        let mut body = Self {
+            tx_count: 0,
+            index_by_sender: HashMap::with_capacity_and_hasher(sender_cap, RandomState::new()),
+            senders: Vec::with_capacity(sender_cap),
+            entries: Vec::with_capacity(transactions.len().saturating_mul(38)),
+        };
+        body.append(transactions);
+        body
+    }
+
+    /// Appends `transactions` without re-encoding previously encoded entries.
+    pub(crate) fn append(&mut self, transactions: &[Transaction]) {
+        if transactions.is_empty() {
+            return;
+        }
+        self.entries.reserve(transactions.len().saturating_mul(38));
+        for tx in transactions {
+            let idx = match self.index_by_sender.entry(tx.account) {
+                std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let next = u32::try_from(self.senders.len()).expect("sender table fits u32");
+                    self.senders.push(tx.account);
+                    e.insert(next);
+                    next
+                }
+            };
+            UInt(idx).write(&mut self.entries);
+            UInt(tx.epoch.get()).write(&mut self.entries);
+            UInt(tx.nonce).write(&mut self.entries);
+            tx.to.write(&mut self.entries);
+            UInt(tx.amount).write(&mut self.entries);
+        }
+        self.tx_count += transactions.len();
+    }
+
+    /// Assembles the canonical `tx_count || sender_count || senders || entries` bytes with one
+    /// copy.
+    pub(crate) fn encode(&self) -> Bytes {
+        if self.tx_count == 0 {
+            return Bytes::from_static(&[0, 0]);
+        }
+        let tx_count = u32::try_from(self.tx_count).expect("tx count fits u32");
+        let sender_count = u32::try_from(self.senders.len()).expect("sender count fits u32");
+        let total = UInt(tx_count).encode_size()
+            + UInt(sender_count).encode_size()
+            + self.senders.len() * Account::SIZE
+            + self.entries.len();
+        let mut out = Vec::with_capacity(total);
+        UInt(tx_count).write(&mut out);
+        UInt(sender_count).write(&mut out);
+        for sender in &self.senders {
+            sender.write(&mut out);
+        }
+        out.extend_from_slice(&self.entries);
+        Bytes::from(out)
+    }
+}
+
+/// Encodes `transactions` into the canonical compact block body:
+/// `tx_count || sender_count || senders || entries`.
+pub(crate) fn encode_transactions(transactions: &[Transaction]) -> Bytes {
+    if transactions.is_empty() {
+        return Bytes::from_static(&[0, 0]);
+    }
+    CompactTxBody::from_transactions(transactions).encode()
 }
 
 impl Write for Block {
@@ -433,111 +695,80 @@ impl Write for Block {
         self.context.write(buf);
         self.height.write(buf);
         self.notarization.write(buf);
-        let tx_count = u32::try_from(self.transactions.len()).expect("tx count fits u32");
-        let (senders, indices) = build_sender_table(&self.transactions);
-        let sender_count = u32::try_from(senders.len()).expect("sender count fits u32");
-        UInt(tx_count).write(buf);
-        UInt(sender_count).write(buf);
-        for sender in &senders {
-            sender.write(buf);
-        }
-        for (tx, idx) in self.transactions.iter().zip(indices) {
-            UInt(idx).write(buf);
-            UInt(tx.epoch.get()).write(buf);
-            UInt(tx.nonce).write(buf);
-            tx.to.write(buf);
-            UInt(tx.amount).write(buf);
-        }
+        buf.put_slice(self.encoded_body());
     }
 }
 
 impl EncodeSize for Block {
     fn encode_size(&self) -> usize {
-        let tx_count = u32::try_from(self.transactions.len()).expect("tx count fits u32");
-        let (senders, indices) = build_sender_table(&self.transactions);
-        let sender_count = u32::try_from(senders.len()).expect("sender count fits u32");
-        let mut tx_bytes = UInt(tx_count).encode_size()
-            + UInt(sender_count).encode_size()
-            + senders.len() * Account::SIZE;
-        for (tx, idx) in self.transactions.iter().zip(indices) {
-            tx_bytes += UInt(idx).encode_size()
-                + UInt(tx.epoch.get()).encode_size()
-                + UInt(tx.nonce).encode_size()
-                + Account::SIZE
-                + UInt(tx.amount).encode_size();
-        }
         self.context.encode_size()
             + self.height.encode_size()
             + self.notarization.encode_size()
-            + tx_bytes
+            + self.encoded_body().len()
     }
+}
+
+fn decode_transactions(buf: &mut impl Buf, max_txs: usize) -> Result<Vec<Transaction>, Error> {
+    let tx_count = UInt::<u32>::read(buf)?.0 as usize;
+    if tx_count > max_txs {
+        return Err(Error::InvalidLength(tx_count));
+    }
+    let sender_count = UInt::<u32>::read(buf)?.0 as usize;
+    if sender_count > tx_count || (tx_count > 0 && sender_count == 0) {
+        return Err(Error::Invalid("Block", "invalid sender table length"));
+    }
+    let min_bytes = sender_count
+        .saturating_mul(Account::SIZE)
+        .saturating_add(tx_count.saturating_mul(MIN_COMPACT_BLOCK_ENTRY_SIZE));
+    if buf.remaining() < min_bytes {
+        return Err(Error::EndOfBuffer);
+    }
+    let mut senders = Vec::with_capacity(sender_count);
+    let mut seen = HashSet::with_capacity_and_hasher(sender_count, RandomState::new());
+    for _ in 0..sender_count {
+        let acct = Account::read(buf)?;
+        if !seen.insert(acct) {
+            return Err(Error::Invalid("Block", "duplicate sender in table"));
+        }
+        senders.push(acct);
+    }
+    let mut transactions = Vec::with_capacity(tx_count);
+    let mut next_new = 0usize;
+    for _ in 0..tx_count {
+        let sender_idx = UInt::<u32>::read(buf)?.0 as usize;
+        if sender_idx > next_new || sender_idx >= sender_count {
+            return Err(Error::Invalid("Block", "non-canonical sender index"));
+        }
+        if sender_idx == next_new {
+            next_new += 1;
+        }
+        let epoch = Epoch::new(UInt::<u64>::read(buf)?.0);
+        let nonce = UInt::<u64>::read(buf)?.0;
+        let to = Account::read(buf)?;
+        let amount = UInt::<u64>::read(buf)?.0;
+        transactions.push(Transaction {
+            account: senders[sender_idx],
+            epoch,
+            nonce,
+            to,
+            amount,
+        });
+    }
+    if next_new != sender_count {
+        return Err(Error::Invalid("Block", "unreferenced sender in table"));
+    }
+    Ok(transactions)
 }
 
 impl Read for Block {
     type Cfg = BlockCfg;
 
     fn read_cfg(buf: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, Error> {
-        let context = SimplexContext::read(buf)?;
-        let height = Height::read(buf)?;
-        let notarization = Option::<Notarization<ConsensusScheme, BlockCommitment>>::read_cfg(
+        Self::decode_with_max_txs(
             buf,
-            &cfg.participants,
-        )?;
-        let max_txs = Report::clamp_entries(cfg.max_transactions);
-        let tx_count = UInt::<u32>::read(buf)?.0 as usize;
-        if tx_count > max_txs {
-            return Err(Error::InvalidLength(tx_count));
-        }
-        let sender_count = UInt::<u32>::read(buf)?.0 as usize;
-        if sender_count > tx_count || (tx_count > 0 && sender_count == 0) {
-            return Err(Error::Invalid("Block", "invalid sender table length"));
-        }
-        let min_bytes = sender_count
-            .saturating_mul(Account::SIZE)
-            .saturating_add(tx_count.saturating_mul(MIN_COMPACT_BLOCK_ENTRY_SIZE));
-        if buf.remaining() < min_bytes {
-            return Err(Error::EndOfBuffer);
-        }
-        let mut senders = Vec::with_capacity(sender_count);
-        let mut seen = HashSet::with_capacity_and_hasher(sender_count, RandomState::new());
-        for _ in 0..sender_count {
-            let acct = Account::read(buf)?;
-            if !seen.insert(acct) {
-                return Err(Error::Invalid("Block", "duplicate sender in table"));
-            }
-            senders.push(acct);
-        }
-        let mut transactions = Vec::with_capacity(tx_count);
-        let mut next_new = 0usize;
-        for _ in 0..tx_count {
-            let sender_idx = UInt::<u32>::read(buf)?.0 as usize;
-            if sender_idx > next_new || sender_idx >= sender_count {
-                return Err(Error::Invalid("Block", "non-canonical sender index"));
-            }
-            if sender_idx == next_new {
-                next_new += 1;
-            }
-            let epoch = Epoch::new(UInt::<u64>::read(buf)?.0);
-            let nonce = UInt::<u64>::read(buf)?.0;
-            let to = Account::read(buf)?;
-            let amount = UInt::<u64>::read(buf)?.0;
-            transactions.push(Transaction {
-                account: senders[sender_idx],
-                epoch,
-                nonce,
-                to,
-                amount,
-            });
-        }
-        if next_new != sender_count {
-            return Err(Error::Invalid("Block", "unreferenced sender in table"));
-        }
-        Ok(Self {
-            context,
-            height,
-            notarization,
-            transactions,
-        })
+            cfg.participants,
+            Report::clamp_entries(cfg.max_transactions),
+        )
     }
 }
 
@@ -551,41 +782,19 @@ impl Digestible for Block {
     type Digest = Sha256Digest;
 
     fn digest(&self) -> Sha256Digest {
-        let mut hasher = Sha256::default();
-        let tx_count = u32::try_from(self.transactions.len()).expect("tx count fits u32");
-        let (senders, indices) = build_sender_table(&self.transactions);
-        let sender_count = u32::try_from(senders.len()).expect("sender count fits u32");
-        let header_size = self.context.encode_size()
-            + self.height.encode_size()
-            + self.notarization.encode_size()
-            + UInt(tx_count).encode_size()
-            + UInt(sender_count).encode_size();
-        let mut buf = Vec::with_capacity(header_size.max(64 * MAX_COMPACT_BLOCK_TX_SIZE));
-        self.context.write(&mut buf);
-        self.height.write(&mut buf);
-        self.notarization.write(&mut buf);
-        UInt(tx_count).write(&mut buf);
-        UInt(sender_count).write(&mut buf);
-        hasher.update(&buf);
-        for chunk in senders.chunks(64) {
-            buf.clear();
-            for sender in chunk {
-                sender.write(&mut buf);
-            }
-            hasher.update(&buf);
-        }
-        for (tx_chunk, idx_chunk) in self.transactions.chunks(64).zip(indices.chunks(64)) {
-            buf.clear();
-            for (tx, &idx) in tx_chunk.iter().zip(idx_chunk) {
-                UInt(idx).write(&mut buf);
-                UInt(tx.epoch.get()).write(&mut buf);
-                UInt(tx.nonce).write(&mut buf);
-                tx.to.write(&mut buf);
-                UInt(tx.amount).write(&mut buf);
-            }
-            hasher.update(&buf);
-        }
-        hasher.finalize().1
+        *self.cached_digest.get_or_init(|| {
+            let mut hasher = Sha256::default();
+            let header_size = self.context.encode_size()
+                + self.height.encode_size()
+                + self.notarization.encode_size();
+            let mut header = Vec::with_capacity(header_size);
+            self.context.write(&mut header);
+            self.height.write(&mut header);
+            self.notarization.write(&mut header);
+            hasher.update(&header);
+            hasher.update(self.encoded_body());
+            hasher.finalize().1
+        })
     }
 }
 
@@ -1429,8 +1638,8 @@ mod tests {
             };
             let (leader, notarization) = build_notarization(&mut rng, n, &max_report, proposal);
             let txs: Vec<Transaction> = (0..max_txs).map(|i| sample_tx(i as u8)).collect();
-            let block = Block {
-                context: SimplexContext {
+            let block = Block::new(
+                SimplexContext {
                     round: Round::new(Epoch::new(u64::MAX), View::new(u64::MAX)),
                     leader,
                     parent: (
@@ -1438,10 +1647,10 @@ mod tests {
                         test_commitment(Sha256Digest::from([0xbb; 32]), n),
                     ),
                 },
-                height: Height::new(u64::MAX),
-                notarization: Some(notarization),
-                transactions: txs,
-            };
+                Height::new(u64::MAX),
+                Some(notarization),
+                txs,
+            );
             let cfg = BlockCfg {
                 participants: n as usize,
                 max_transactions: max_txs,
@@ -1520,40 +1729,90 @@ mod tests {
                 payload: parent_commitment,
             },
         );
-        let block = Block {
-            context: SimplexContext {
+        let block = Block::new(
+            SimplexContext {
                 round: Round::new(Epoch::zero(), View::new(2)),
                 leader: fix.participants[0].clone(),
                 parent: (View::new(1), parent_commitment),
             },
-            height: Height::new(2),
-            notarization: Some(r),
-            transactions: vec![dup, dup],
-        };
+            Height::new(2),
+            Some(r),
+            vec![dup, dup],
+        );
         assert_eq!(Block::decode_cfg(block.encode(), &cfg).unwrap(), block);
 
         let base = block.digest();
-        let mut b = block.clone();
-        b.context.round = Round::new(Epoch::zero(), View::new(3));
-        assert_ne!(base, b.digest());
-        let mut b = block.clone();
-        b.context.leader = fix.participants[1].clone();
-        assert_ne!(base, b.digest());
-        let mut b = block.clone();
-        b.context.parent = (
+        let mut ctx_round = block.consensus_context().clone();
+        ctx_round.round = Round::new(Epoch::zero(), View::new(3));
+        assert_ne!(
+            base,
+            Block::new(
+                ctx_round,
+                block.height(),
+                block.notarization().cloned(),
+                block.transactions().to_vec(),
+            )
+            .digest()
+        );
+        let mut ctx_leader = block.consensus_context().clone();
+        ctx_leader.leader = fix.participants[1].clone();
+        assert_ne!(
+            base,
+            Block::new(
+                ctx_leader,
+                block.height(),
+                block.notarization().cloned(),
+                block.transactions().to_vec(),
+            )
+            .digest()
+        );
+        let mut ctx_parent = block.consensus_context().clone();
+        ctx_parent.parent = (
             View::new(1),
             test_commitment(Sha256Digest::from([1u8; 32]), 6),
         );
-        assert_ne!(base, b.digest());
-        let mut b = block.clone();
-        b.height = Height::new(3);
-        assert_ne!(base, b.digest());
-        let mut b = block.clone();
-        b.notarization = None;
-        assert_ne!(base, b.digest());
-        let mut b = block;
-        b.transactions.pop();
-        assert_ne!(base, b.digest());
+        assert_ne!(
+            base,
+            Block::new(
+                ctx_parent,
+                block.height(),
+                block.notarization().cloned(),
+                block.transactions().to_vec(),
+            )
+            .digest()
+        );
+        assert_ne!(
+            base,
+            Block::new(
+                block.consensus_context().clone(),
+                Height::new(3),
+                block.notarization().cloned(),
+                block.transactions().to_vec(),
+            )
+            .digest()
+        );
+        assert_ne!(
+            base,
+            Block::new(
+                block.consensus_context().clone(),
+                block.height(),
+                None,
+                block.transactions().to_vec(),
+            )
+            .digest()
+        );
+        let mut popped = block.transactions().to_vec();
+        popped.pop();
+        assert_ne!(
+            base,
+            Block::new(
+                block.consensus_context().clone(),
+                block.height(),
+                block.notarization().cloned(),
+                popped,
+            )
+            .digest()
+        );
 
         // Compact encoding rejects invalid sender table lengths, duplicate senders, non-canonical
         // first-appearance indices, and unreferenced senders.
@@ -1618,6 +1877,334 @@ mod tests {
             UInt(1u64).write(&mut unused_sender);
         }
         assert!(Block::decode_cfg(Copying(&unused_sender), &cfg).is_err());
+    }
+
+    #[test]
+    fn block_cached_encoding_matches_reference_over_random_blocks() {
+        use rand::RngExt as _;
+
+        // Independent uncached reference encoder for the compact block wire format.
+        fn reference_encode(block: &Block) -> Vec<u8> {
+            let mut out = Vec::new();
+            block.consensus_context().write(&mut out);
+            block.height().write(&mut out);
+            block.notarization().cloned().write(&mut out);
+            let txs = block.transactions();
+            let mut by_sender: HashMap<Account, u32> = HashMap::new();
+            let mut senders: Vec<Account> = Vec::new();
+            let mut indices: Vec<u32> = Vec::with_capacity(txs.len());
+            for tx in txs {
+                let idx = *by_sender.entry(tx.account).or_insert_with(|| {
+                    let next = senders.len() as u32;
+                    senders.push(tx.account);
+                    next
+                });
+                indices.push(idx);
+            }
+            UInt(txs.len() as u32).write(&mut out);
+            UInt(senders.len() as u32).write(&mut out);
+            for s in &senders {
+                s.write(&mut out);
+            }
+            for (tx, idx) in txs.iter().zip(indices) {
+                UInt(idx).write(&mut out);
+                UInt(tx.epoch.get()).write(&mut out);
+                UInt(tx.nonce).write(&mut out);
+                tx.to.write(&mut out);
+                UInt(tx.amount).write(&mut out);
+            }
+            out
+        }
+
+        let mut rng = test_rng();
+        let fix = fixture(&mut rng, b"_COMMONWARE_MAC_A3_TEST", 6);
+        let parent_commit = test_commitment(Sha256::hash(&[b"a3-parent"]), 6);
+        let (_, r) = build_notarization(
+            &mut rng,
+            6,
+            &Report::empty(),
+            Proposal {
+                round: Round::new(Epoch::zero(), View::new(1)),
+                parent: View::zero(),
+                payload: parent_commit,
+            },
+        );
+        let cfg = BlockCfg {
+            participants: 6,
+            max_transactions: 2048,
+        };
+
+        for case in 0..32usize {
+            let n_txs = match case {
+                0 => 0,
+                1 => 1,
+                2 => 2,
+                _ => rng.random_range(1..=512),
+            };
+            let n_senders = rng.random_range(1..=n_txs.clamp(1, 64));
+            let senders: Vec<Account> = (0..n_senders)
+                .map(|_| {
+                    let mut raw = [0u8; 32];
+                    rng.fill(&mut raw);
+                    Account::from_bytes(raw)
+                })
+                .collect();
+            let mut txs = Vec::with_capacity(n_txs);
+            for _ in 0..n_txs {
+                let mut to = [0u8; 32];
+                rng.fill(&mut to);
+                txs.push(Transaction {
+                    account: senders[rng.random_range(0..n_senders)],
+                    epoch: Epoch::new(rng.random_range(0..=1_000_000)),
+                    nonce: rng.random(),
+                    to: Account::from_bytes(to),
+                    amount: rng.random(),
+                });
+            }
+            let notarization = (case % 2 == 0).then(|| r.clone());
+            let block = Block::new(
+                SimplexContext {
+                    round: Round::new(Epoch::zero(), View::new(case as u64 + 2)),
+                    leader: fix.participants[case % 6].clone(),
+                    parent: (View::new(case as u64 + 1), parent_commit),
+                },
+                Height::new(case as u64 + 2),
+                notarization,
+                txs,
+            );
+
+            let ref_bytes = reference_encode(&block);
+            let ref_digest = Sha256::hash(&[&ref_bytes]);
+
+            // Exercise digest -> encode_size -> write -> clone -> decode in varied orders.
+            if case % 3 == 0 {
+                assert_eq!(block.digest(), ref_digest);
+                assert_eq!(block.encode_size(), ref_bytes.len());
+                assert_eq!(block.encode().as_ref(), ref_bytes.as_slice());
+            } else if case % 3 == 1 {
+                assert_eq!(block.encode_size(), ref_bytes.len());
+                assert_eq!(block.encode().as_ref(), ref_bytes.as_slice());
+                assert_eq!(block.digest(), ref_digest);
+            } else {
+                assert_eq!(block.encode().as_ref(), ref_bytes.as_slice());
+                assert_eq!(block.digest(), ref_digest);
+                assert_eq!(block.encode_size(), ref_bytes.len());
+            }
+
+            let cloned = block.clone();
+            assert_eq!(cloned, block);
+            assert_eq!(cloned.encode().as_ref(), ref_bytes.as_slice());
+            assert_eq!(cloned.digest(), ref_digest);
+
+            let decoded = Block::decode_cfg(Copying(&ref_bytes), &cfg).unwrap();
+            assert_eq!(decoded, block);
+            assert_eq!(decoded.encode().as_ref(), ref_bytes.as_slice());
+            assert_eq!(decoded.digest(), ref_digest);
+        }
+    }
+
+    #[test]
+    fn block_decode_rejects_non_minimal_varints_and_matches_digest_across_buffer_shapes() {
+        use commonware_codec::Viewing;
+        use rand::RngExt as _;
+
+        let mut rng = test_rng();
+        let fix = fixture(&mut rng, b"_COMMONWARE_MAC_TYPES_A5", 6);
+        let parent_commit = test_commitment(Sha256::hash(&[b"a5-parent"]), 6);
+        let make_ctx = |view: u64| SimplexContext {
+            round: Round::new(Epoch::zero(), View::new(view)),
+            leader: fix.participants[(view as usize) % fix.participants.len()].clone(),
+            parent: (View::new(view.saturating_sub(1)), parent_commit),
+        };
+        let cfg = BlockCfg {
+            participants: 6,
+            max_transactions: 128,
+        };
+
+        // Non-minimal varint encodings of 0 (0x80 0x00) and 1 (0x81 0x00) must be rejected at
+        // every varint position in the block header and body.
+        let ctx = make_ctx(1);
+        let sender = Account::from_bytes([7u8; 32]);
+        let recipient = Account::from_bytes([8u8; 32]);
+        let build_raw = |height_bytes: &[u8],
+                         tx_count_bytes: &[u8],
+                         sender_count_bytes: &[u8],
+                         sender_idx_bytes: &[u8],
+                         epoch_bytes: &[u8],
+                         nonce_bytes: &[u8],
+                         amount_bytes: &[u8]|
+         -> Vec<u8> {
+            let mut out = Vec::new();
+            ctx.write(&mut out);
+            out.extend_from_slice(height_bytes);
+            out.push(0); // notarization = None
+            out.extend_from_slice(tx_count_bytes);
+            out.extend_from_slice(sender_count_bytes);
+            sender.write(&mut out);
+            out.extend_from_slice(sender_idx_bytes);
+            out.extend_from_slice(epoch_bytes);
+            out.extend_from_slice(nonce_bytes);
+            recipient.write(&mut out);
+            out.extend_from_slice(amount_bytes);
+            out
+        };
+
+        // Canonical baseline succeeds.
+        let good = build_raw(&[1], &[1], &[1], &[0], &[0], &[1], &[1]);
+        assert!(Block::decode_cfg(Copying(&good), &cfg).is_ok());
+
+        // Each varint replaced with a non-minimal 2-byte encoding must fail.
+        for bad in [
+            build_raw(&[0x81, 0x00], &[1], &[1], &[0], &[0], &[1], &[1]),
+            build_raw(&[1], &[0x81, 0x00], &[1], &[0], &[0], &[1], &[1]),
+            build_raw(&[1], &[1], &[0x81, 0x00], &[0], &[0], &[1], &[1]),
+            build_raw(&[1], &[1], &[1], &[0x80, 0x00], &[0], &[1], &[1]),
+            build_raw(&[1], &[1], &[1], &[0], &[0x80, 0x00], &[1], &[1]),
+            build_raw(&[1], &[1], &[1], &[0], &[0], &[0x81, 0x00], &[1]),
+            build_raw(&[1], &[1], &[1], &[0], &[0], &[1], &[0x81, 0x00]),
+        ] {
+            assert!(
+                Block::decode_cfg(Copying(&bad), &cfg).is_err(),
+                "non-minimal varint must be rejected"
+            );
+        }
+
+        // Decoded blocks from Viewing(&Bytes), owned Bytes, Copying(&[u8]), and fragmented
+        // Chain buffers (split across header, sender table, and entries) must all produce the
+        // exact same digest and canonical encoding as freshly constructed blocks.
+        for case in 0..16u64 {
+            let tx_count = rng.random_range(0usize..=64);
+            let distinct = if tx_count == 0 {
+                0
+            } else {
+                rng.random_range(1usize..=tx_count.min(12))
+            };
+            let senders: Vec<Account> = (0..distinct)
+                .map(|i| {
+                    Account::from_bytes([(i as u8).wrapping_mul(17).wrapping_add(case as u8); 32])
+                })
+                .collect();
+            let txs: Vec<Transaction> = (0..tx_count)
+                .map(|j| Transaction {
+                    account: senders[rng.random_range(0..distinct)],
+                    epoch: Epoch::new(rng.random_range(0..4)),
+                    nonce: rng.random_range(0..100_000),
+                    to: Account::from_bytes([(j as u8).wrapping_add(3); 32]),
+                    amount: rng.random_range(1..10_000),
+                })
+                .collect();
+            let notarization = (case % 2 == 1).then(|| {
+                let report = if tx_count == 0 {
+                    Report::empty()
+                } else {
+                    Report::new(&vec![true; tx_count])
+                };
+                build_notarization(
+                    &mut rng,
+                    6,
+                    &report,
+                    Proposal {
+                        round: Round::new(Epoch::zero(), View::new(case + 1)),
+                        parent: View::new(case),
+                        payload: parent_commit,
+                    },
+                )
+                .1
+            });
+            let block = Block::new(make_ctx(case + 2), Height::new(case + 1), notarization, txs);
+            let encoded = block.encode();
+            let expected_digest = block.digest();
+
+            // 1. Viewing(&Bytes)
+            let mut view = Viewing::new(&encoded);
+            let from_view = Block::read_cfg(&mut view, &cfg).unwrap();
+            assert_eq!(view.remaining(), 0);
+            assert_eq!(from_view.digest(), expected_digest);
+            assert_eq!(from_view.encode(), encoded);
+
+            // 2. Owned Bytes
+            let from_bytes = Block::decode_cfg(encoded.clone(), &cfg).unwrap();
+            assert_eq!(from_bytes.digest(), expected_digest);
+            assert_eq!(from_bytes.encode(), encoded);
+
+            // 3. Fragmented Chain buffer (exercises lazy decode path with trailing bytes)
+            let split1 = encoded.len() / 3;
+            let split2 = (encoded.len() * 2) / 3;
+            let mut tail = encoded.slice(split2..).to_vec();
+            tail.extend_from_slice(&[0xaa, 0xbb]);
+            let mut chained = encoded
+                .slice(..split1)
+                .chain(encoded.slice(split1..split2))
+                .chain(Bytes::from(tail));
+            let from_chain = Block::read_cfg(&mut chained, &cfg).unwrap();
+            assert_eq!(chained.remaining(), 2);
+            let cloned_chain = from_chain.clone();
+            assert_eq!(from_chain.digest(), expected_digest);
+            assert_eq!(from_chain.encode(), encoded);
+            assert_eq!(cloned_chain.digest(), expected_digest);
+        }
+
+        // Large standalone block decoded from Viewing shares the body slice zero-copy,
+        // while a block whose body is small or a minority of a larger frame copies instead
+        // of pinning the outer allocation.
+        let large_cfg = BlockCfg {
+            participants: 6,
+            max_transactions: 512,
+        };
+        let large_txs: Vec<Transaction> = (0..256u64)
+            .map(|j| Transaction {
+                account: Account::from_bytes([(j % 32) as u8; 32]),
+                epoch: Epoch::zero(),
+                nonce: j,
+                to: Account::from_bytes([0xee; 32]),
+                amount: 10 + j,
+            })
+            .collect();
+        let large_block = Block::new(make_ctx(50), Height::new(50), None, large_txs);
+        let large_encoded = large_block.encode();
+        let outer_start = large_encoded.as_ptr() as usize;
+        let outer_end = outer_start + large_encoded.len();
+
+        let mut large_view = Viewing::new(&large_encoded);
+        let decoded_large = Block::read_cfg(&mut large_view, &large_cfg).unwrap();
+        let body_ptr = decoded_large.encoded_body().as_ptr() as usize;
+        assert!(
+            (outer_start..outer_end).contains(&body_ptr),
+            "large standalone body should share the Viewing buffer zero-copy"
+        );
+        assert!(decoded_large.cached_digest.get().is_some());
+        assert_eq!(decoded_large.digest(), large_block.digest());
+
+        // Embedding the same large block inside a frame more than 2x its body copies the body
+        // instead of pinning the oversized outer buffer.
+        let mut oversized = large_encoded.to_vec();
+        oversized.resize(large_encoded.len() * 3, 0xaa);
+        let oversized = Bytes::from(oversized);
+        let frame_start = oversized.as_ptr() as usize;
+        let frame_end = frame_start + oversized.len();
+        let mut sparse_view = Viewing::new(&oversized);
+        let decoded_sparse = Block::read_cfg(&mut sparse_view, &large_cfg).unwrap();
+        let sparse_ptr = decoded_sparse.encoded_body().as_ptr() as usize;
+        assert!(
+            !(frame_start..frame_end).contains(&sparse_ptr),
+            "body occupying less than half the outer frame must not pin the outer buffer"
+        );
+        assert_eq!(decoded_sparse.digest(), large_block.digest());
+        assert_eq!(decoded_sparse.encode(), large_encoded);
+
+        // Empty block decoded from a large buffer uses static bytes and does not pin the frame.
+        let empty_block = Block::new(make_ctx(51), Height::new(51), None, Vec::new());
+        let empty_encoded = empty_block.encode();
+        let empty_start = empty_encoded.as_ptr() as usize;
+        let empty_end = empty_start + empty_encoded.len();
+        let mut empty_view = Viewing::new(&empty_encoded);
+        let decoded_empty = Block::read_cfg(&mut empty_view, &large_cfg).unwrap();
+        let empty_ptr = decoded_empty.encoded_body().as_ptr() as usize;
+        assert!(
+            !(empty_start..empty_end).contains(&empty_ptr),
+            "empty body must not pin the input buffer"
+        );
+        assert_eq!(decoded_empty.digest(), empty_block.digest());
     }
 
     #[test]
@@ -1734,5 +2321,80 @@ mod tests {
         let mut e = exec;
         e.transfers = None;
         assert_ne!(base, e.digest());
+    }
+
+    #[test]
+    fn compact_tx_body_append_matches_full_encode() {
+        use rand::RngExt as _;
+
+        let sender_account = |id: u16| -> Account {
+            let mut bytes = [0u8; 32];
+            bytes[..2].copy_from_slice(&id.to_le_bytes());
+            Account::from_bytes(bytes)
+        };
+
+        // Deterministic boundary case: 127 distinct senders in prefix (1-byte UInt count and
+        // indices) plus 25 new distinct senders and repeats in suffix (crossing 127 -> 152,
+        // 1-byte to 2-byte UInt varints during append).
+        let prefix_127: Vec<Transaction> = (0..127u16)
+            .map(|i| Transaction {
+                account: sender_account(i),
+                epoch: Epoch::new(1),
+                nonce: u64::from(i),
+                to: sender_account(500 + i),
+                amount: u64::from(i) + 1,
+            })
+            .collect();
+        let suffix_cross: Vec<Transaction> = (127..152u16)
+            .chain([0u16, 63, 126, 127, 128, 151])
+            .enumerate()
+            .map(|(n, id)| Transaction {
+                account: sender_account(id),
+                epoch: Epoch::new(2),
+                nonce: 1000 + n as u64,
+                to: sender_account(700 + id),
+                amount: 10 + n as u64,
+            })
+            .collect();
+        let mut combined_cross = prefix_127.clone();
+        combined_cross.extend_from_slice(&suffix_cross);
+        let mut builder_cross = CompactTxBody::from_transactions(&prefix_127);
+        assert_eq!(builder_cross.senders.len(), 127);
+        assert_eq!(builder_cross.encode(), encode_transactions(&prefix_127));
+        builder_cross.append(&suffix_cross);
+        assert_eq!(builder_cross.senders.len(), 152);
+        let encoded_cross = builder_cross.encode();
+        assert_eq!(encoded_cross, encode_transactions(&combined_cross));
+        let decoded_cross = decode_transactions(&mut Copying(encoded_cross.as_ref()), 256).unwrap();
+        assert_eq!(decoded_cross, combined_cross);
+
+        let mut rng = test_rng();
+        for (prefix_len, suffix_len) in [
+            (0usize, 0usize),
+            (0, 1),
+            (1, 0),
+            (5, 5),
+            (64, 64),
+            (127, 20),
+            (127, 64),
+            (256, 256),
+        ] {
+            let mut make_tx = || Transaction {
+                account: sender_account(rng.random_range(0..200u16)),
+                epoch: Epoch::new(rng.random_range(0..=3)),
+                nonce: rng.random_range(0..10_000),
+                to: Account::from_bytes([rng.random_range(1..=200u8); 32]),
+                amount: rng.random_range(1..1_000_000),
+            };
+            let prefix: Vec<Transaction> = (0..prefix_len).map(|_| make_tx()).collect();
+            let suffix: Vec<Transaction> = (0..suffix_len).map(|_| make_tx()).collect();
+            let mut combined = prefix.clone();
+            combined.extend_from_slice(&suffix);
+
+            let mut builder = CompactTxBody::from_transactions(&prefix);
+            assert_eq!(builder.encode(), encode_transactions(&prefix));
+            builder.append(&suffix);
+            assert_eq!(builder.encode(), encode_transactions(&combined));
+        }
     }
 }

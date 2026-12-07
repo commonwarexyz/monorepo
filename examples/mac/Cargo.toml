@@ -42,9 +42,12 @@ tracing.workspace = true
 zeroize = { workspace = true, features = ["zeroize_derive"] }
 
 [dev-dependencies]
+commonware-allocator = { workspace = true, features = ["mimalloc"] }
+commonware-bench.workspace = true
 commonware-consensus = { workspace = true, features = ["mocks"] }
 commonware-math.workspace = true
 commonware-runtime = { workspace = true, features = ["test-utils"] }
+criterion.workspace = true
 rand = { workspace = true, features = ["alloc", "std_rng"] }
 
 [lib]
@@ -53,3 +56,8 @@ bench = false
 [[bin]]
 name = "commonware-mac"
 bench = false
+
+[[bench]]
+name = "hotpath"
+harness = false
+path = "src/benches/bench.rs"

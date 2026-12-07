@@ -191,22 +191,22 @@ impl Reporter for TestLedger {
         };
         let height = block.height();
         let mut prune_digests = Vec::new();
-        if let (Some(prev_h), Some(r)) = (height.previous(), block.inner().notarization.as_ref())
+        if let (Some(prev_h), Some(r)) = (height.previous(), block.inner().notarization())
             && let Some(parent) = self.blocks.lock().get(&prev_h).cloned()
         {
             let statuses = report::status(
                 r.certificate.reports(),
                 N,
-                parent.inner().transactions.len(),
+                parent.inner().transactions().len(),
             );
-            for (tx, ok) in parent.inner().transactions.iter().zip(statuses) {
+            for (tx, ok) in parent.inner().transactions().iter().zip(statuses) {
                 if ok {
                     prune_digests.push(tx.digest());
                 }
             }
         }
-        if block.inner().context.leader == self.me {
-            prune_digests.extend(block.inner().transactions.iter().map(|t| t.digest()));
+        if block.inner().consensus_context().leader == self.me {
+            prune_digests.extend(block.inner().transactions().iter().map(|t| t.digest()));
         }
         self.pool.on_executed(height, prune_digests);
         self.blocks.lock().insert(height, block);
@@ -217,6 +217,7 @@ impl Reporter for TestLedger {
 #[derive(Default)]
 struct NodeEvents {
     inner_verified: Vec<(Round, BlockCommitment, SystemTime)>,
+    prepares: Vec<SimplexContext<BlockCommitment, ValidatorKey>>,
     notarizes: Vec<(Round, BlockCommitment, SystemTime, Report)>,
     finalizes: Vec<(Round, BlockCommitment)>,
     nullifications: Vec<Round>,
@@ -405,6 +406,7 @@ where
         &mut self,
         context: Self::Context,
     ) -> impl Future<Output = oneshot::Receiver<Handoff<Self::Digest>>> + Send {
+        self.events.lock().prepares.push(context.clone());
         self.inner.prepare(context)
     }
 
@@ -542,6 +544,7 @@ where
         &mut self,
         context: Self::Context,
     ) -> impl Future<Output = oneshot::Receiver<Handoff<Self::Digest>>> + Send {
+        // ObservedInner records each prepare once after Gated forwards it to Marshaled.
         self.inner.prepare(context)
     }
 
@@ -626,6 +629,7 @@ where
 struct NodeHandle {
     checker: CheckerMailbox,
     marshal: MarshalMailbox<ConsensusScheme, MarshalVariant>,
+    app: Application<TestChecker>,
     pool: SharedPool,
     ledger: TestLedger,
     columns: Columns,
@@ -921,7 +925,7 @@ async fn start_validator_with_fault(
     let marshaled = Marshaled::new(
         vctx.child("marshaled"),
         MarshaledConfig {
-            application: app,
+            application: app.clone(),
             marshal: marshal.clone(),
             shards: buffer,
             scheme_provider: provider,
@@ -999,6 +1003,7 @@ async fn start_validator_with_fault(
     NodeHandle {
         checker: checker_mb,
         marshal,
+        app,
         pool,
         ledger,
         columns,
@@ -1097,8 +1102,7 @@ async fn assert_same_chain(nodes: &[&NodeHandle], up_to: u64) -> BTreeMap<Height
 
 fn parent_status(next_block: &Block, parent_tx_count: usize) -> Vec<bool> {
     let r = next_block
-        .notarization
-        .as_ref()
+        .notarization()
         .expect("height >= 2 carries parent R");
     let reports: Vec<&Report> = r.certificate.votes.iter().map(|v| &v.report).collect();
     report::status(reports, N, parent_tx_count)
@@ -1187,26 +1191,26 @@ fn honest_run_forged_resubmission_and_partial_tags() {
                     .get(&Height::new(1))
                     .unwrap()
                     .inner()
-                    .notarization
+                    .notarization()
                     .is_none()
             );
             let mut seen_honest = HashMap::<Sha256Digest, usize>::new();
             for h in 1..=6u64 {
                 let b = chain.get(&Height::new(h)).unwrap().inner();
                 let next = chain.get(&Height::new(h + 1)).unwrap().inner();
-                let r = next.notarization.as_ref().unwrap();
+                let r = next.notarization().unwrap();
                 assert_eq!(
                     r.proposal.payload.block(),
                     chain.get(&Height::new(h)).unwrap().digest()
                 );
                 for v in &r.certificate.votes {
                     assert_eq!(
-                        v.report.verdicts(b.transactions.len()),
-                        Some(vec![true; b.transactions.len()])
+                        v.report.verdicts(b.transactions().len()),
+                        Some(vec![true; b.transactions().len()])
                     );
                 }
-                let st = parent_status(next, b.transactions.len());
-                for (tx, ok) in b.transactions.iter().zip(st) {
+                let st = parent_status(next, b.transactions().len());
+                for (tx, ok) in b.transactions().iter().zip(st) {
                     assert!(ok);
                     *seen_honest.entry(tx.digest()).or_default() += 1;
                 }
@@ -1234,7 +1238,7 @@ fn honest_run_forged_resubmission_and_partial_tags() {
                 for (h, b) in snap {
                     if h.get() > h_before
                         && b.inner()
-                            .transactions
+                            .transactions()
                             .iter()
                             .any(|t| t.digest() == forged_tx.digest())
                     {
@@ -1248,11 +1252,11 @@ fn honest_run_forged_resubmission_and_partial_tags() {
             let fb = chain.get(&Height::new(fh)).unwrap().inner();
             let fnext = chain.get(&Height::new(fh + 1)).unwrap().inner();
             let fidx = fb
-                .transactions
+                .transactions()
                 .iter()
                 .position(|t| t.digest() == forged_tx.digest())
                 .unwrap();
-            assert!(!parent_status(fnext, fb.transactions.len())[fidx]);
+            assert!(!parent_status(fnext, fb.transactions().len())[fidx]);
 
             // Re-submit same tx to proposer 0 with valid tags: honest Checkers still refuse it.
             let good_retry =
@@ -1264,7 +1268,7 @@ fn honest_run_forged_resubmission_and_partial_tags() {
                 for (h, b) in nodes[0].ledger.snapshot() {
                     if h.get() > fh
                         && b.inner()
-                            .transactions
+                            .transactions()
                             .iter()
                             .any(|t| t.digest() == forged_tx.digest())
                     {
@@ -1278,11 +1282,11 @@ fn honest_run_forged_resubmission_and_partial_tags() {
             let rb = chain.get(&Height::new(rh)).unwrap().inner();
             let rnext = chain.get(&Height::new(rh + 1)).unwrap().inner();
             let ridx = rb
-                .transactions
+                .transactions()
                 .iter()
                 .position(|t| t.digest() == forged_tx.digest())
                 .unwrap();
-            assert!(!parent_status(rnext, rb.transactions.len())[ridx]);
+            assert!(!parent_status(rnext, rb.transactions().len())[ridx]);
 
             // Partially right tags (right for 3 of 6 validators): finalizes and all validators agree on status.
             let partial_tx = Transaction {
@@ -1306,7 +1310,7 @@ fn honest_run_forged_resubmission_and_partial_tags() {
                 for (h, b) in nodes[0].ledger.snapshot() {
                     if h.get() > rh
                         && b.inner()
-                            .transactions
+                            .transactions()
                             .iter()
                             .any(|t| t.digest() == partial_tx.digest())
                     {
@@ -1320,17 +1324,17 @@ fn honest_run_forged_resubmission_and_partial_tags() {
             let pb = chain.get(&Height::new(ph)).unwrap().inner();
             let pnext = chain.get(&Height::new(ph + 1)).unwrap().inner();
             let pidx = pb
-                .transactions
+                .transactions()
                 .iter()
                 .position(|t| t.digest() == partial_tx.digest())
                 .unwrap();
-            let expected_status = parent_status(pnext, pb.transactions.len())[pidx];
+            let expected_status = parent_status(pnext, pb.transactions().len())[pidx];
             for node in &nodes {
                 let snap = node.ledger.snapshot();
                 assert_eq!(
                     parent_status(
                         snap.get(&Height::new(ph + 1)).unwrap().inner(),
-                        pb.transactions.len()
+                        pb.transactions().len()
                     )[pidx],
                     expected_status
                 );
@@ -1400,7 +1404,7 @@ fn lying_validator_all_yes_and_all_no_reports() {
                         context.sleep(Duration::from_millis(20)).await;
                         for (h, b) in nodes[0].ledger.snapshot() {
                             if b.inner()
-                                .transactions
+                                .transactions()
                                 .iter()
                                 .any(|t| t.digest() == good_tx.digest())
                             {
@@ -1413,19 +1417,19 @@ fn lying_validator_all_yes_and_all_no_reports() {
                     let chain = assert_same_chain(&honest, oh + 1).await;
                     let ob = chain.get(&Height::new(oh)).unwrap().inner();
                     let onext = chain.get(&Height::new(oh + 1)).unwrap().inner();
-                    let st = parent_status(onext, ob.transactions.len());
+                    let st = parent_status(onext, ob.transactions().len());
                     let gidx = ob
-                        .transactions
+                        .transactions()
                         .iter()
                         .position(|t| t.digest() == good_tx.digest())
                         .unwrap();
                     let bidx = ob
-                        .transactions
+                        .transactions()
                         .iter()
                         .position(|t| t.digest() == bad_tx.digest())
                         .unwrap();
                     // Confirm the lying validator (v5) actually entered R with its lying report.
-                    let r = onext.notarization.as_ref().unwrap();
+                    let r = onext.notarization().unwrap();
                     let v5_pos = r
                         .certificate
                         .signers
@@ -1435,8 +1439,8 @@ fn lying_validator_all_yes_and_all_no_reports() {
                     assert_eq!(
                         r.certificate.votes[v5_pos]
                             .report
-                            .verdicts(ob.transactions.len()),
-                        Some(vec![lie; ob.transactions.len()]),
+                            .verdicts(ob.transactions().len()),
+                        Some(vec![lie; ob.transactions().len()]),
                     );
                     assert!(
                         st[gidx],
@@ -1499,7 +1503,7 @@ fn withholding_columns_from_f_and_f_plus_one_validators() {
             // Validator 1's blocks (withholding from f = 1) still finalize.
             let v1_blocks = chain
                 .values()
-                .filter(|b| b.inner().context.leader == fix.participants[1])
+                .filter(|b| b.inner().consensus_context().leader == fix.participants[1])
                 .count();
             assert!(
                 v1_blocks >= 1,
@@ -1509,7 +1513,7 @@ fn withholding_columns_from_f_and_f_plus_one_validators() {
             // Validator 2's views (withholding from f + 1 = 2) are nullified and never finalize.
             let v2_blocks = chain
                 .values()
-                .filter(|b| b.inner().context.leader == fix.participants[2])
+                .filter(|b| b.inner().consensus_context().leader == fix.participants[2])
                 .count();
             assert_eq!(
                 v2_blocks, 0,
@@ -1578,7 +1582,7 @@ fn byzantine_leader_steals_pending_txs_and_epoch_window() {
                 .await
                 .unwrap()
                 .inner()
-                .context
+                .consensus_context()
                 .round
                 .view()
                 .get();
@@ -1619,9 +1623,9 @@ fn byzantine_leader_steals_pending_txs_and_epoch_window() {
             while h_byz.is_none() {
                 context.sleep(Duration::from_millis(10)).await;
                 for (h, b) in nodes[0].ledger.snapshot() {
-                    if b.inner().context.leader == fix.participants[byz_idx]
+                    if b.inner().consensus_context().leader == fix.participants[byz_idx]
                         && b.inner()
-                            .transactions
+                            .transactions()
                             .iter()
                             .any(|t| t.digest() == honest_tx.digest())
                     {
@@ -1644,14 +1648,14 @@ fn byzantine_leader_steals_pending_txs_and_epoch_window() {
             for h in 1..check_h {
                 let b = chain.get(&Height::new(h)).unwrap().inner();
                 let next = chain.get(&Height::new(h + 1)).unwrap().inner();
-                let st = parent_status(next, b.transactions.len());
-                for (tx, ok) in b.transactions.iter().zip(st) {
+                let st = parent_status(next, b.transactions().len());
+                for (tx, ok) in b.transactions().iter().zip(st) {
                     if tx.digest() != honest_tx.digest() {
                         continue;
                     }
-                    if b.context.leader == fix.participants[byz_idx] {
+                    if b.consensus_context().leader == fix.participants[byz_idx] {
                         assert!(!ok, "stolen copy by Byzantine leader must be status no");
-                    } else if b.context.leader == fix.participants[honest_idx] {
+                    } else if b.consensus_context().leader == fix.participants[honest_idx] {
                         assert!(ok, "honest leader's copy must still be status yes");
                         h_honest = Some(h);
                     }
@@ -1705,7 +1709,7 @@ fn byzantine_leader_steals_pending_txs_and_epoch_window() {
             let mut saw_prev = false;
             for h in (start_h + 1)..=23 {
                 let b = chain2.get(&Height::new(h)).unwrap().inner();
-                for tx in &b.transactions {
+                for tx in b.transactions() {
                     assert_ne!(
                         tx.digest(),
                         stale_epoch_tx.digest(),
@@ -1824,7 +1828,7 @@ fn restart_one_validator_and_restart_all_validators() {
             for h in (h_before_all_restart + 1)..=target {
                 let b = chain.get(&Height::new(h)).unwrap().inner();
                 assert!(
-                    b.notarization.is_some(),
+                    b.notarization().is_some(),
                     "post-restart block {h} must carry parent R"
                 );
             }
@@ -1912,10 +1916,10 @@ fn no_notarize_vote_signed_before_report_recorded() {
             let mut checked_v0_views = 0usize;
             let mut saw_v1_forged_report = false;
             for blk in chain.values() {
-                if blk.inner().context.leader != fix.participants[0] {
+                if blk.inner().consensus_context().leader != fix.participants[0] {
                     continue;
                 }
-                let round = blk.inner().context.round;
+                let round = blk.inner().consensus_context().round;
                 let inner_t = v1_ev
                     .inner_verified
                     .iter()
@@ -1933,12 +1937,12 @@ fn no_notarize_vote_signed_before_report_recorded() {
                     checked_v0_views += 1;
                     if let Some(pos) = blk
                         .inner()
-                        .transactions
+                        .transactions()
                         .iter()
                         .position(|t| *t == tx_forged_v1)
                     {
                         let verdicts = signed_report
-                            .verdicts(blk.inner().transactions.len())
+                            .verdicts(blk.inner().transactions().len())
                             .expect("signed report must fit block tx count");
                         assert!(
                             !verdicts[pos],
@@ -2016,12 +2020,12 @@ fn validator_without_column_certifies_and_chain_proceeds() {
             // reports.
             let (tx_height, tx_blk) = chain
                 .iter()
-                .find(|(_, b)| b.inner().transactions.contains(&tx))
+                .find(|(_, b)| b.inner().transactions().contains(&tx))
                 .expect("tx must be included in a finalized block");
-            assert_eq!(tx_blk.inner().context.leader, fix.participants[0]);
+            assert_eq!(tx_blk.inner().consensus_context().leader, fix.participants[0]);
             let tx_pos = tx_blk
                 .inner()
-                .transactions
+                .transactions()
                 .iter()
                 .position(|t| *t == tx)
                 .unwrap();
@@ -2030,11 +2034,10 @@ fn validator_without_column_certifies_and_chain_proceeds() {
                 .expect("child block settling tx must be finalized");
             let r = child
                 .inner()
-                .notarization
-                .as_ref()
+                .notarization()
                 .expect("child block must carry parent notarization");
             let statuses =
-                report::status(r.certificate.reports(), N, tx_blk.inner().transactions.len());
+                report::status(r.certificate.reports(), N, tx_blk.inner().transactions().len());
             assert!(
                 statuses[tx_pos],
                 "tx in block with column withheld from v5 must settle accepted from others' reports"
@@ -2043,8 +2046,8 @@ fn validator_without_column_certifies_and_chain_proceeds() {
             let v5_ev = nodes[5].events.lock();
             let mut v5_certified_without_col = 0usize;
             for blk in chain.values() {
-                let round = blk.inner().context.round;
-                if blk.inner().context.leader == fix.participants[5] {
+                let round = blk.inner().consensus_context().round;
+                if blk.inner().consensus_context().leader == fix.participants[5] {
                     continue;
                 }
                 assert!(
@@ -2118,7 +2121,7 @@ fn faulty_leader_partial_and_inconsistent_shards_nullified_and_chain_continues()
                     // Faulty leader v2's views never finalize.
                     let v2_blocks = chain
                         .values()
-                        .filter(|b| b.inner().context.leader == fix.participants[2])
+                        .filter(|b| b.inner().consensus_context().leader == fix.participants[2])
                         .count();
                     assert_eq!(
                         v2_blocks, 0,
@@ -2178,5 +2181,163 @@ fn faulty_leader_partial_and_inconsistent_shards_nullified_and_chain_continues()
                 },
             );
         }
+    });
+}
+
+#[test]
+fn prepare_hook_fires_in_simplex_and_hits_in_propose() {
+    run_with_stack(|| {
+        let mut rng = test_rng();
+        let fix = fixture(&mut rng, CONSENSUS_NAMESPACE, N);
+
+        deterministic::Runner::timed(Duration::from_secs(120)).start(move |context| async move {
+            let (_nh, oracle) = setup_network(&context, &fix.participants, None).await;
+            let mut nodes = Vec::new();
+            for i in 0..N as usize {
+                nodes.push(
+                    start_validator(
+                        &context,
+                        &oracle,
+                        &fix,
+                        i,
+                        "prep_e2e",
+                        "init",
+                        NZU64!(100),
+                        None,
+                        HashSet::new(),
+                        HashSet::new(),
+                    )
+                    .await,
+                );
+            }
+
+            // Seed every validator's pool with distinct valid submissions so prepared blocks
+            // carry real transfers and exercise ancestor exclusion and leader report staging.
+            for (i, node) in nodes.iter().enumerate() {
+                let proposer = Participant::new(i as u32);
+                for nonce in 0..8u64 {
+                    let tx = Transaction {
+                        account: Account::from_bytes([(i as u8) + 1; 32]),
+                        epoch: Epoch::zero(),
+                        nonce,
+                        to: Account::from_bytes([90u8; 32]),
+                        amount: 5 + nonce,
+                    };
+                    let sub = make_submission(&nodes, tx, proposer, &[true; N as usize]).await;
+                    assert_eq!(node.pool.insert(sub), InsertResult::Inserted);
+                }
+            }
+
+            let refs: Vec<&NodeHandle> = nodes.iter().collect();
+            wait_height(&context, &refs, 12).await;
+            let chain = assert_same_chain(&refs, 12).await;
+
+            // Observe that Simplex invoked Application::prepare under RoundRobin, that only the
+            // upcoming view's leader prepared, and that Application::propose consumed prepared
+            // bodies on subsequent views.
+            let mut total_prepare_calls = 0usize;
+            let mut total_prepare_completed = 0usize;
+            let mut total_prepare_hits = 0usize;
+            let mut hit_records: Vec<(usize, Round, Sha256Digest, usize)> = Vec::new();
+            for (i, node) in nodes.iter().enumerate() {
+                let ev = node.events.lock();
+                for ctx in &ev.prepares {
+                    assert_eq!(
+                        ctx.leader, fix.participants[i],
+                        "non-leader validator {i} must never be asked to prepare"
+                    );
+                }
+                total_prepare_calls += ev.prepares.len();
+                let (completed, hits) = node.app.prepare_stats();
+                total_prepare_completed += completed;
+                total_prepare_hits += hits;
+                for (round, digest, tx_count) in node.app.prepare_hit_records() {
+                    hit_records.push((i, round, digest, tx_count));
+                }
+            }
+            assert!(
+                total_prepare_calls >= 1,
+                "expected Simplex to invoke prepare (got {total_prepare_calls})"
+            );
+            assert!(
+                total_prepare_completed >= total_prepare_hits,
+                "completed prepares ({total_prepare_completed}) must cover hits ({total_prepare_hits})"
+            );
+
+            // Bind non-empty prepared hits to their finalized block digests and verify each
+            // leader's own all-yes report appears in the next finalized block's R. View 1
+            // proposes cold on certified genesis and each of the remaining N - 1 leaders
+            // proposes from its disjoint local pool on subsequent views (including after
+            // height 1 settles at height 2).
+            let mut bound_non_empty = 0usize;
+            let mut bound_post_exec = 0usize;
+            for (leader_idx, hit_round, hit_digest, tx_count) in &hit_records {
+                if *tx_count == 0 {
+                    continue;
+                }
+                let Some((&h, blk)) = chain.iter().find(|(_, b)| {
+                    b.inner().consensus_context().round == *hit_round && b.digest() == *hit_digest
+                }) else {
+                    continue;
+                };
+                assert_eq!(blk.inner().transactions().len(), *tx_count);
+                let Some(next_blk) = chain.get(&h.next()) else {
+                    continue;
+                };
+                let r = next_blk
+                    .inner()
+                    .notarization()
+                    .expect("next finalized block carries parent notarization R");
+                assert_eq!(r.proposal.round, *hit_round);
+                assert_eq!(r.proposal.payload.block(), *hit_digest);
+                assert!(
+                    report::all_yes(r.certificate.reports(), N, *tx_count),
+                    "prepared non-empty block at height {} must settle all-yes in next block R",
+                    h.get()
+                );
+                let leader_ev = nodes[*leader_idx].events.lock();
+                let leader_notarize = leader_ev
+                    .notarizes
+                    .iter()
+                    .find(|(round, commit, _, _)| {
+                        *round == *hit_round && commit.block() == *hit_digest
+                    })
+                    .expect("leader must have signed Notarize for its prepared block");
+                assert_eq!(
+                    leader_notarize.3,
+                    Report::empty(),
+                    "leader's own report for its valid prepared block must be all-yes"
+                );
+                bound_non_empty += 1;
+                if h >= Height::new(3) {
+                    bound_post_exec += 1;
+                }
+            }
+            assert!(
+                bound_non_empty >= (N as usize) - 1,
+                "expected at least {} bound non-empty prepared blocks (got {bound_non_empty})",
+                (N as usize) - 1
+            );
+            assert!(
+                bound_post_exec >= 1,
+                "expected prepared non-empty hits to continue after first execution (got {bound_post_exec})"
+            );
+
+            // Verify every finalized transfer appears at most once and all 48 settle.
+            let mut seen_digests = HashSet::new();
+            for blk in chain.values() {
+                for tx in blk.inner().transactions() {
+                    assert!(
+                        seen_digests.insert(tx.digest()),
+                        "duplicate transfer included across finalized blocks"
+                    );
+                }
+            }
+            assert_eq!(
+                seen_digests.len(),
+                (N as usize) * 8,
+                "all 48 valid transfers must finalize across the chain"
+            );
+        });
     });
 }

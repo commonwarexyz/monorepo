@@ -1292,8 +1292,14 @@ fn e2e_restart_one_and_restart_all() {
                     .await
                     .unwrap();
                 assert_stream_confirmed(&alice_c, &tx0);
+                // Wait until node 0's block carrying forged settles as Rejected at v5 before
+                // stopping v5 so the post-restart assertion below observes the durable rejection
+                // regardless of scheduling order.
+                let (forged_h, forged_out) =
+                    wait_block_tx_outcome(&context, &nodes[5].chain, 1, forged.digest()).await;
+                assert_eq!(forged_out, Outcome::Rejected);
                 let refs: Vec<&Validator<deterministic::Context>> = nodes.iter().collect();
-                let h0 = highest_common_height(&refs).await + 1;
+                let h0 = highest_common_height(&refs).await.max(forged_h) + 1;
                 wait_executed_height(&context, &refs, h0).await;
 
                 // Stop v5, let v0..v4 advance 3 heights, then restart v5 on a fresh session port.
@@ -2375,7 +2381,7 @@ fn e2e_unbound_fanout_faults_dedup_and_view_latency() {
                                     .expect("finalized consensus block archived");
                                 break (
                                     blk.inner().leader.expect("ordering block has a leader"),
-                                    consensus_blk.inner().context.round.view(),
+                                    consensus_blk.inner().consensus_context().round.view(),
                                 );
                             }
                             h += 1;
@@ -3609,7 +3615,7 @@ fn e2e_compact_validator_unclean_recovery_matches_peers() {
                             .get_block(Height::new(scan_h))
                             .await
                             .expect("executed height must exist in marshal");
-                        if !mblk.inner().transactions.is_empty() {
+                        if !mblk.inner().transactions().is_empty() {
                             streak += 1;
                             if streak >= 2 {
                                 break;
@@ -3663,7 +3669,7 @@ fn e2e_compact_validator_unclean_recovery_matches_peers() {
                     .await
                     .expect("restarted v5 marshal must retain tip input block");
                 assert!(
-                    !v5_parent.inner().transactions.is_empty(),
+                    !v5_parent.inner().transactions().is_empty(),
                     "v5 resumed at height {v5_resumed} with empty parent; expected non-empty marshal recovery"
                 );
                 nodes.push(v5_re);
@@ -3753,7 +3759,7 @@ fn e2e_compact_validator_unclean_recovery_matches_peers() {
                             .get_block(Height::new(scan_h4))
                             .await
                             .expect("executed height must exist in marshal");
-                        if !mblk.inner().transactions.is_empty() {
+                        if !mblk.inner().transactions().is_empty() {
                             streak4 += 1;
                             if streak4 >= 2 {
                                 break;
@@ -3796,7 +3802,7 @@ fn e2e_compact_validator_unclean_recovery_matches_peers() {
                     .await
                     .expect("restarted v4 marshal must retain tip input block");
                 assert!(
-                    !v4_parent.inner().transactions.is_empty(),
+                    !v4_parent.inner().transactions().is_empty(),
                     "v4 resumed at height {v4_resumed} with empty parent; expected non-empty marshal recovery"
                 );
                 nodes.insert(4, v4_re);
@@ -3866,7 +3872,7 @@ fn e2e_compact_validator_unclean_recovery_matches_peers() {
                             .get_block(Height::new(scan_crash))
                             .await
                             .expect("executed height must exist in marshal");
-                        if !mblk.inner().transactions.is_empty() {
+                        if !mblk.inner().transactions().is_empty() {
                             streak_crash += 1;
                             if streak_crash >= 2 {
                                 break;
@@ -3922,7 +3928,7 @@ fn e2e_compact_validator_unclean_recovery_matches_peers() {
                         .get_block(resumed)
                         .await
                         .expect("restarted compact validator marshal must retain resumed tip");
-                    if !mblk.inner().transactions.is_empty() {
+                    if !mblk.inner().transactions().is_empty() {
                         compact_recovered_non_empty = true;
                     }
                 }
