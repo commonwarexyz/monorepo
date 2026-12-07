@@ -19,10 +19,10 @@ use commonware_cryptography::Digest;
 use commonware_storage::Context;
 
 /// Version byte leading every encoded [`State`].
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 
-/// A cut marshal acknowledged: the newest incorporated record with its tips, and the exact last
-/// emitted block of every chain.
+/// A cut marshal acknowledged: the newest incorporated record with its tips, the exact last
+/// emitted block of every chain, and whether the record's boundary was acknowledged.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Ack<D: Digest> {
     /// Commitment of the newest incorporated record.
@@ -31,6 +31,11 @@ pub(crate) struct Ack<D: Digest> {
     pub(crate) ordered: Vec<BlockRef<D>>,
     /// The last emitted block of every chain, in chain order.
     pub(crate) emitted: Vec<BlockRef<D>>,
+    /// Whether the application acknowledged the boundary of the newest incorporated record.
+    ///
+    /// The boundary follows the position that completes the record's opening, so it is still
+    /// owed only while that position is the last acknowledged one.
+    pub(crate) closed: bool,
 }
 
 impl<D: Digest> Ack<D> {
@@ -72,6 +77,7 @@ impl<D: Digest> Write for State<D> {
         self.ack.history.write(buf);
         self.ack.ordered.write(buf);
         self.ack.emitted.write(buf);
+        self.ack.closed.write(buf);
         self.floor.write(buf);
         self.base.write(buf);
         self.retained.write(buf);
@@ -85,6 +91,7 @@ impl<D: Digest> EncodeSize for State<D> {
             + self.ack.history.encode_size()
             + self.ack.ordered.encode_size()
             + self.ack.emitted.encode_size()
+            + self.ack.closed.encode_size()
             + self.floor.encode_size()
             + self.base.encode_size()
             + self.retained.encode_size()
@@ -105,6 +112,7 @@ impl<D: Digest> Read for State<D> {
         let history = D::read(buf)?;
         let ordered = Vec::<BlockRef<D>>::read_cfg(buf, &(chains, ()))?;
         let emitted = Vec::<BlockRef<D>>::read_cfg(buf, &(chains, ()))?;
+        let closed = bool::read(buf)?;
         let floor = Option::<CertificateId<D>>::read(buf)?;
         let base = D::read(buf)?;
         let retained = Vec::<Height>::read_cfg(buf, &(chains, ()))?;
@@ -114,6 +122,7 @@ impl<D: Digest> Read for State<D> {
                 history,
                 ordered,
                 emitted,
+                closed,
             },
             floor,
             base,
@@ -230,6 +239,7 @@ mod tests {
                 history: Sha256::hash(&[b"history"]),
                 ordered: vec![block(0, 1), block(1, 1)],
                 emitted: vec![block(0, height), block(1, 1)],
+                closed: height.is_multiple_of(2),
             },
             floor: Some(CertificateId::new(Sha256::hash(&[b"floor"]))),
             base: Sha256::hash(&[b"base"]),
@@ -302,6 +312,7 @@ mod tests {
                         history: u.arbitrary()?,
                         ordered,
                         emitted,
+                        closed: u.arbitrary()?,
                     },
                     floor: u.arbitrary()?,
                     base: u.arbitrary()?,
