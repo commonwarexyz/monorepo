@@ -5,8 +5,7 @@ use crate::aws::{
     METADATA_FILE_NAME, MONITORING_NAME, MONITORING_REGION, Metadata, PROFILES_PORT, TRACES_PORT,
     deployer_directory,
     ec2::{self, *},
-    images,
-    instance_profile::InstanceProfile,
+    images, instance_profile,
     s3::{self, *},
     services::*,
     utils::*,
@@ -181,9 +180,9 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
     // Validate the configuration before allocating any AWS resources.
     validate_names(&config)?;
     validate_storage_config(&config)?;
-    let instance_profile = InstanceProfile::for_create(config.instance_profile.as_deref())?;
-    InstanceProfile::log(instance_profile.as_ref());
-    let access = ObjectAccess::for_instance_profile(instance_profile.as_ref());
+    let instance_profile = instance_profile::from_env()?;
+    instance_profile::log(instance_profile.as_deref());
+    let access = ObjectAccess::for_instance_profile(instance_profile.as_deref());
 
     // Determine unique regions
     let mut regions: BTreeSet<String> = config.instances.iter().map(|i| i.region.clone()).collect();
@@ -244,9 +243,7 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
             .as_secs(),
         regions: regions.iter().cloned().collect(),
         instance_count: config.instances.len(),
-        instance_profile: instance_profile
-            .as_ref()
-            .map(|profile| profile.name.clone()),
+        instance_profile: instance_profile.clone(),
     };
     let metadata_file = File::create(tag_directory.join(METADATA_FILE_NAME))?;
     serde_yaml::to_writer(metadata_file, &metadata)?;
@@ -740,9 +737,7 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
     }
 
     // Launch monitoring instance (uses start_idx=0 since there's only one)
-    let instance_profile = instance_profile
-        .as_ref()
-        .map(|profile| profile.name.as_str());
+    let instance_profile = instance_profile.as_deref();
     let monitoring_launch_future = {
         let key_name = key_name.clone();
         let tag = tag.clone();
@@ -1599,7 +1594,6 @@ mod tests {
             monitoring,
             instances,
             ports: Vec::new(),
-            instance_profile: None,
         }
     }
 

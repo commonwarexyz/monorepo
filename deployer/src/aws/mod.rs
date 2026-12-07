@@ -278,12 +278,13 @@
 //! URLs, and each instance signs its downloads with its role's temporary credentials, which it
 //! reads from the instance metadata service (IMDSv2, so it works when IMDSv1 is disabled).
 //!
-//! `aws create` takes the profile from the configuration's `instance_profile` or, when that is
-//! unset, from the `COMMONWARE_DEPLOYER_INSTANCE_PROFILE` environment variable, so machines that
-//! need this mode can announce a profile once for every deployment. Dale machines set the
-//! variable. An empty variable counts as unset, and a name that is not a valid IAM instance
-//! profile name (`[A-Za-z0-9+=,.@_-]{1,128}`) fails `aws create`. It logs which profile it uses
-//! and where the name came from, or that instances download through pre-signed URLs.
+//! `aws create` takes the profile from the `COMMONWARE_DEPLOYER_INSTANCE_PROFILE` environment
+//! variable. Whether pre-signed URLs work depends on the machine running the deployer, not on the
+//! deployment, so a machine whose requests an egress proxy signs sets the variable once for every
+//! deployment and the same configuration works on any machine. An empty variable counts as unset,
+//! and a name that is not a valid IAM instance profile name (`[A-Za-z0-9+=,.@_-]{1,128}`) fails
+//! `aws create`. It logs which profile it uses, or that instances download through pre-signed
+//! URLs.
 //!
 //! This mode needs:
 //!
@@ -304,8 +305,7 @@
 //!
 //! `aws create` records the profile it used (or that it used none) in the deployment's
 //! `metadata.yaml`, and `aws update` and `aws profile` use that record, so a deployment keeps the
-//! download mode its instances were launched for whatever the configuration or environment say
-//! later. When they name a different profile, those commands warn and use the recorded one.
+//! download mode its instances were launched for whatever the environment says later.
 //! Deployments created by a deployer that predates the record (or without `metadata.yaml`) use
 //! pre-signed URLs.
 //!
@@ -347,7 +347,6 @@
 //!   - protocol: tcp
 //!     port: 4545
 //!     cidr: 0.0.0.0/0
-//! # instance_profile: deployer-instance  # Optional: see Instance Downloads.
 //! ```
 
 use serde::{Deserialize, Serialize};
@@ -392,7 +391,7 @@ cfg_if::cfg_if! {
             pub regions: Vec<String>,
             pub instance_count: usize,
             /// Instance profile every instance was launched with, which `update` and `profile`
-            /// use instead of the configuration and environment.
+            /// use instead of the environment.
             ///
             /// `None` means instances download through pre-signed URLs, including for metadata
             /// written by deployers that predate the field.
@@ -419,7 +418,6 @@ cfg_if::cfg_if! {
         pub mod ec2;
         mod images;
         mod instance_profile;
-        pub use instance_profile::InstanceProfileSource;
         pub mod services;
         pub use create::create;
         mod update;
@@ -454,8 +452,8 @@ cfg_if::cfg_if! {
         /// File name for deployment metadata
         const METADATA_FILE_NAME: &str = "metadata.yaml";
 
-        /// Environment variable naming the instance profile `create` uses when the
-        /// configuration sets no `instance_profile` (see Instance Downloads)
+        /// Environment variable naming the instance profile `create` launches instances with
+        /// (see Instance Downloads)
         pub const INSTANCE_PROFILE_ENV: &str = "COMMONWARE_DEPLOYER_INSTANCE_PROFILE";
 
         /// Port on instance where system metrics are exposed
@@ -592,11 +590,8 @@ cfg_if::cfg_if! {
             InvalidTag(String),
             #[error("invalid instance name (must match [A-Za-z0-9_-]+ and not be `monitoring`): {0}")]
             InvalidInstanceName(String),
-            #[error("invalid instance profile name from {origin} (must match [A-Za-z0-9+=,.@_-]{{1,128}}): {name:?}")]
-            InvalidInstanceProfile {
-                name: String,
-                origin: InstanceProfileSource,
-            },
+            #[error("invalid instance profile name in {INSTANCE_PROFILE_ENV} (must match [A-Za-z0-9+=,.@_-]{{1,128}}): {0:?}")]
+            InvalidInstanceProfile(String),
             #[error("invalid storage class for {target}: {storage_class}")]
             InvalidStorageClass {
                 target: String,
@@ -874,27 +869,11 @@ pub struct Config {
 
     /// Ports open on all instances
     pub ports: Vec<PortConfig>,
-
-    /// Name of an existing IAM instance profile to launch every instance with.
-    ///
-    /// When set, instances download artifacts from the deployer's S3 bucket with the credentials
-    /// of the profile's role (read from IMDSv2) and the deployer pre-signs no URLs. When unset,
-    /// `create` uses the `COMMONWARE_DEPLOYER_INSTANCE_PROFILE` environment variable if it is set
-    /// and non-empty (Dale machines set it), and otherwise launches instances without an IAM role
-    /// that download through URLs pre-signed by the deployer. The name must match
-    /// `[A-Za-z0-9+=,.@_-]{1,128}`.
-    ///
-    /// Only `create` reads this field: it records the profile it used in the deployment's
-    /// metadata, which `update` and `profile` follow instead (warning when this field names a
-    /// different profile). See the module documentation's Instance Downloads section for the IAM
-    /// permissions this mode requires.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instance_profile: Option<String>,
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{BandwidthWeighting, Config};
+    use super::BandwidthWeighting;
 
     #[test]
     fn bandwidth_weighting_uses_aws_names_and_defaults_when_absent() {
@@ -920,36 +899,5 @@ mod tests {
             bandwidth_weighting: BandwidthWeighting::Default,
         };
         assert_eq!(serde_yaml::to_string(&holder).unwrap().trim(), "{}");
-    }
-
-    #[test]
-    fn instance_profile_is_optional() {
-        const CONFIG: &str = r#"
-tag: tag
-monitoring:
-  instance_type: t4g.small
-  storage_size: 10
-  storage_class: gp3
-  dashboard: dashboard.json
-instances: []
-ports: []
-"#;
-
-        // Existing configs omit the field, and writing them back does not add it.
-        let config: Config = serde_yaml::from_str(CONFIG).unwrap();
-        assert_eq!(config.instance_profile, None);
-        assert!(
-            !serde_yaml::to_string(&config)
-                .unwrap()
-                .contains("instance_profile")
-        );
-
-        let config: Config =
-            serde_yaml::from_str(&format!("{CONFIG}instance_profile: deployer-instance\n"))
-                .unwrap();
-        assert_eq!(
-            config.instance_profile.as_deref(),
-            Some("deployer-instance")
-        );
     }
 }

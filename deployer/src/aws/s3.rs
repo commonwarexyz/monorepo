@@ -2,7 +2,6 @@
 
 use crate::aws::{
     Error, InstanceConfig, deployer_directory,
-    instance_profile::InstanceProfile,
     utils::{MAX_SDK_ATTEMPTS, SDK_INITIAL_BACKOFF, SDK_MAX_BACKOFF},
 };
 use aws_config::BehaviorVersion;
@@ -209,14 +208,14 @@ pub enum ObjectAccess {
     /// instances fetch it with [WGET].
     Presigned,
     /// The deployer hands out plain object URLs, and each instance signs its requests with the
-    /// credentials of its instance profile's role (see [super::Config::instance_profile]).
+    /// credentials of its instance profile's role (see [super::INSTANCE_PROFILE_ENV]).
     InstanceProfile,
 }
 
 impl ObjectAccess {
     /// Returns the access mode of a deployment whose instances were launched with
     /// `instance_profile`, or without one.
-    pub(crate) const fn for_instance_profile(instance_profile: Option<&InstanceProfile>) -> Self {
+    pub(crate) const fn for_instance_profile(instance_profile: Option<&str>) -> Self {
         if instance_profile.is_some() {
             Self::InstanceProfile
         } else {

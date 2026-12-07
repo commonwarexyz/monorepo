@@ -4,7 +4,7 @@ use crate::aws::{
     CREATED_FILE_NAME, Config, DESTROYED_FILE_NAME, Error, InstanceConfig, MONITORING_NAME,
     MONITORING_REGION, deployer_directory,
     ec2::{self, *},
-    instance_profile::InstanceProfile,
+    instance_profile,
     s3::{self, *},
     utils::*,
 };
@@ -43,11 +43,10 @@ pub async fn update(config_path: &PathBuf, concurrency: usize) -> Result<(), Err
         return Err(Error::PrivateKeyNotFound);
     }
 
-    // Download the way the instances were launched for, whatever the config says now
-    let instance_profile =
-        InstanceProfile::for_deployment(&tag_directory, tag, config.instance_profile.as_deref())?;
-    InstanceProfile::log(instance_profile.as_ref());
-    let access = ObjectAccess::for_instance_profile(instance_profile.as_ref());
+    // Download the way the instances were launched for, whatever the environment says now
+    let instance_profile = instance_profile::deployed(&tag_directory, tag)?;
+    instance_profile::log(instance_profile.as_deref());
+    let access = ObjectAccess::for_instance_profile(instance_profile.as_deref());
 
     // Create a map from instance name to InstanceConfig for lookup
     let instance_map: HashMap<String, InstanceConfig> = config
