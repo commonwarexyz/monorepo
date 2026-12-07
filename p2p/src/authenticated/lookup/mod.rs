@@ -139,8 +139,11 @@
 //!   of the new one, which can differ in size. Once the old suite is evicted, the peers stay
 //!   apart while it drops them.
 //! - A peer that is behind dials the old suite, which the peers ahead of it refuse once they
-//!   evict the old sets. They reach it only if it already accepts the suite they dial under. So
-//!   register the next suite before the change, in a set older than the one that carries the
+//!   evict the old sets. They reach it only if it already accepts the suite they dial under.
+//!   They do not reach a peer they never dial, which stays cut off until it tracks the newer
+//!   sets: a secondary peer, a peer whose address cannot be reached, or in
+//!   [discovery](crate::authenticated::discovery) a peer whose current address they do not hold.
+//!   So register the next suite before the change, in a set older than the one that carries the
 //!   current suite, and track enough sets to keep both. After a restart, register a set that
 //!   gives the peer the next suite again.
 //!
