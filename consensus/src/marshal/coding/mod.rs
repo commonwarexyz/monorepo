@@ -81,6 +81,7 @@ mod tests {
         Reporter,
         ancestry::BlockProvider,
         marshal::{
+            Identifier,
             coding::{
                 Coding, Marshaled, MarshaledConfig, shards,
                 types::{
@@ -137,7 +138,7 @@ mod tests {
         },
         utils::reschedule,
     };
-    use commonware_storage::archive::immutable;
+    use commonware_storage::archive::{Archive as _, Identifier as ArchiveID, immutable};
     use commonware_utils::{
         NZU16, NZU64, NZUsize,
         channel::oneshot::{self, error::TryRecvError},
@@ -145,6 +146,7 @@ mod tests {
         vec::NonEmptyVec,
     };
     use futures::StreamExt as _;
+    use rstest::rstest;
     use std::{sync::Arc, time::Duration};
 
     type TestCodingVariant = Coding<CodingB, ReedSolomon<Sha256>, Sha256, K>;
@@ -1394,6 +1396,202 @@ mod tests {
     #[test_traced("WARN")]
     fn test_coding_ack_pipeline_backlog_persists_on_restart() {
         harness::ack_pipeline_backlog_persists_on_restart::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_restart_surfaces_block_without_finalization() {
+        harness::restart_surfaces_block_without_finalization::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_restart_reads_cached_finalization() {
+        harness::restart_reads_cached_finalization::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_restart_restores_reported_finalization_after_interrupted_sync() {
+        harness::restart_restores_reported_finalization_after_interrupted_sync::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_restart_holds_block_until_delivered_finalization_is_stored() {
+        harness::restart_holds_block_until_delivered_finalization_is_stored::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_restart_dispatches_through_highest_cached_finalization() {
+        harness::restart_dispatches_through_highest_cached_finalization::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_restart_delivers_cached_block_below_uncached_block() {
+        harness::restart_delivers_cached_block_below_uncached_block::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_restart_holds_block_below_lost_finalized_block() {
+        harness::restart_holds_block_below_lost_finalized_block::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_restart_holds_block_while_restored_finalization_syncs() {
+        harness::restart_holds_block_while_restored_finalization_syncs::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_restart_keeps_processed_height_above_archived_tip() {
+        harness::restart_keeps_processed_height_above_archived_tip::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_restart_delivers_covered_block_below_gap() {
+        harness::restart_delivers_covered_block_below_gap::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_restart_restores_cached_finalization_above_gap() {
+        harness::restart_restores_cached_finalization_above_gap::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_restart_skips_empty_heights_above_tip() {
+        harness::restart_skips_empty_heights_above_tip::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_restart_restores_finalization_below_gap_before_floor() {
+        harness::restart_restores_finalization_below_gap_before_floor::<CodingHarness>();
+    }
+
+    #[rstest]
+    // The archived tip is the finalization of block three, above the repaired block.
+    #[case::below_tip(false)]
+    // The archived tip is the finalization of the repaired block.
+    #[case::at_tip(true)]
+    #[test_traced("WARN")]
+    fn test_coding_repaired_block_waits_for_durability_at_or_below_tip(
+        #[case] repair_at_tip: bool,
+    ) {
+        harness::repaired_block_waits_for_durability_at_or_below_tip::<CodingHarness>(
+            repair_at_tip,
+        );
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_block_waits_for_durable_finalization_above_it() {
+        harness::block_waits_for_durable_finalization_above_it::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_reported_finalization_sync_precedes_block_write() {
+        harness::reported_finalization_sync_precedes_block_write::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_delivered_finalization_skips_cache() {
+        harness::delivered_finalization_skips_cache::<CodingHarness>();
+    }
+
+    /// The cache finds a finalization by block digest, and one digest can have several coding
+    /// commitments. Restart does not restore a cached finalization that names another commitment
+    /// than the stored block has, so the block stays held.
+    #[test_traced("WARN")]
+    fn test_coding_restart_ignores_cached_finalization_of_other_commitment() {
+        const PREFIX: &str = "coding-restore-other-commitment";
+        deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+            // Encode one block under two coding configurations. The digests match and the
+            // commitments differ.
+            let Fixture { schemes, .. } =
+                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let genesis = genesis_block();
+            let round = Round::new(Epoch::zero(), View::new(1));
+            let ctx = CodingCtx {
+                round,
+                leader: default_leader(),
+                parent: (View::zero(), genesis_coding_commitment(&genesis)),
+            };
+            let block = make_coding_block(ctx, genesis.digest(), Height::new(1), 100);
+            let coding = coding_config_for_participants(NUM_VALIDATORS as u16);
+            let other = CodingConfig {
+                minimum_shards: coding.minimum_shards.checked_add(1).unwrap(),
+                extra_shards: NZU16!(coding.extra_shards.get() - 1),
+            };
+            let stored: TestCodedBlock = encode_block(block.clone(), coding);
+            let cached: TestCodedBlock = encode_block(block.clone(), other);
+            assert_eq!(stored.digest(), cached.digest());
+            assert_ne!(stored.commitment(), cached.commitment());
+
+            // Store the block under the first commitment with no finalization by height, and cache
+            // a finalization that names the second commitment.
+            let config = test_config(PREFIX, ConstantProvider::new(schemes[0].clone()));
+            let (certificates, blocks) =
+                immutable_finalized_stores(&context, PREFIX, &config).await;
+            let blocks = blocks
+                .put(
+                    block.height().get(),
+                    block.digest(),
+                    &StoredCodedBlock::from(stored),
+                )
+                .await
+                .expect("seeded block must be stored")
+                .sync()
+                .await
+                .expect("seeded block must sync");
+            let finalization = CodingHarness::make_finalization(
+                Proposal::new(round, View::zero(), cached.commitment()),
+                &schemes,
+                QUORUM,
+            );
+            let cache = core::cache::Manager::<_, TestCodingVariant, S>::init(
+                context.child("seed_cache"),
+                core::cache::Config {
+                    partition_prefix: format!("{PREFIX}-cache"),
+                    prunable_items_per_section: config.prunable_items_per_section,
+                    replay_buffer: config.replay_buffer,
+                    key_write_buffer: config.key_write_buffer,
+                    value_write_buffer: config.value_write_buffer,
+                    key_page_cache: config.page_cache.clone(),
+                },
+                (),
+                (),
+            )
+            .await;
+            drop(
+                cache
+                    .put_finalization(round, block.digest(), &finalization)
+                    .await,
+            );
+            assert!(
+                blocks
+                    .has(ArchiveID::Index(block.height().get()))
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(certificates.last_index(), None);
+
+            // Start marshal on those stores.
+            let (actor, mailbox, _) = core::Actor::<_, TestCodingVariant, _, _, _, _, _>::init(
+                context.child("actor"),
+                certificates,
+                blocks,
+                config,
+            )
+            .await;
+            let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
+            let application = Application::<CodingB>::manual_ack();
+            let _handle = actor.start_unbuffered(application.clone(), (resolver_rx, resolver));
+            assert_eq!(application.acknowledged().await, Height::zero());
+
+            // The cached finalization does not name the stored block, so startup restores nothing.
+            // The block is held and has no finalization.
+            context.sleep(Duration::from_secs(1)).await;
+            assert!(
+                application.pending_ack_heights().is_empty(),
+                "block must not be delivered under a finalization of another commitment"
+            );
+            assert_eq!(mailbox.get_info(Identifier::Latest).await, None);
+            assert_eq!(mailbox.get_finalization(block.height()).await, None);
+        });
     }
 
     /// Dispatch uses the finalized coded block without rereading the finalized archive.

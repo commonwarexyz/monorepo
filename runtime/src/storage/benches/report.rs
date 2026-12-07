@@ -156,6 +156,9 @@ impl Report {
         if let Some(ring_size) = cfg.effective_ring_size() {
             println!("ring_size={ring_size}");
         }
+        if let Some(depth) = cfg.storage_queue_depth {
+            println!("storage_queue_depth={depth}");
+        }
         if let Some(file_size) = cfg.file_size {
             println!("file_size={file_size}");
         }
@@ -191,6 +194,7 @@ impl Report {
             "inflight": cfg.inflight,
             "worker_threads": cfg.worker_threads(),
             "ring_size": cfg.effective_ring_size(),
+            "storage_queue_depth": cfg.storage_queue_depth,
             "global_queue_interval": cfg.global_queue_interval,
             "file_size": cfg.file_size,
             "root": cfg.root,
