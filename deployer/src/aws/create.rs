@@ -5,7 +5,7 @@ use crate::aws::{
     METADATA_FILE_NAME, MONITORING_NAME, MONITORING_REGION, Metadata, PROFILES_PORT, TRACES_PORT,
     deployer_directory,
     ec2::{self, *},
-    images, instance_profile,
+    images,
     s3::*,
     services::*,
     utils::*,
@@ -180,9 +180,8 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
     // Validate the configuration before allocating any AWS resources.
     validate_names(&config)?;
     validate_storage_config(&config)?;
-    let instance_profile = instance_profile::from_env()?;
-    info!(?instance_profile, "read instance profile from environment");
-    let access = ObjectAccess::for_instance_profile(instance_profile.as_deref());
+    let access = Access::from_env()?;
+    info!(?access, "read download access from environment");
 
     // Determine unique regions
     let mut regions: BTreeSet<String> = config.instances.iter().map(|i| i.region.clone()).collect();
@@ -243,7 +242,7 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
             .as_secs(),
         regions: regions.iter().cloned().collect(),
         instance_count: config.instances.len(),
-        instance_profile: instance_profile.clone(),
+        instance_profile: access.instance_profile().map(str::to_string),
     };
     let metadata_file = File::create(tag_directory.join(METADATA_FILE_NAME))?;
     serde_yaml::to_writer(metadata_file, &metadata)?;
@@ -307,10 +306,7 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
     }
 
     // Setup S3 bucket and cache tools
-    let name = get_bucket_name();
-    info!(bucket = %name, "setting up S3 bucket");
-    let bucket = Bucket::create(name).await?;
-    let downloads = Downloads::new(bucket, access).await?;
+    let downloads = Downloads::create(access).await?;
 
     // Cache tools for each architecture needed
     info!("uploading tools to S3");
@@ -722,7 +718,7 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
     }
 
     // Launch monitoring instance (uses start_idx=0 since there's only one)
-    let instance_profile = instance_profile.as_deref();
+    let instance_profile = downloads.access().instance_profile();
     let monitoring_launch_future = {
         let key_name = key_name.clone();
         let tag = tag.clone();
@@ -1158,6 +1154,7 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
             (instance, deployment_id, ec2_client, ip, urls, nvme)
         })
         .collect();
+    let access = downloads.access();
     let binary_futures = binary_configs.into_iter().map(
         |(instance, deployment_id, ec2_client, ip, urls, nvme)| async move {
             let start = Instant::now();

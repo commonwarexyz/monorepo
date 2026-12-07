@@ -1,7 +1,7 @@
 //! AWS S3 SDK function wrappers for caching deployer artifacts
 
 use crate::aws::{
-    Error, InstanceConfig, MONITORING_REGION, deployer_directory,
+    Error, INSTANCE_PROFILE_ENV, InstanceConfig, MONITORING_REGION, Metadata, deployer_directory,
     utils::{MAX_SDK_ATTEMPTS, SDK_INITIAL_BACKOFF, SDK_MAX_BACKOFF},
 };
 use aws_config::BehaviorVersion;
@@ -21,6 +21,7 @@ use commonware_utils::futures::try_join_all;
 use futures::stream::{self, StreamExt, TryStreamExt};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    ffi::OsStr,
     fmt::{self, Write as _},
     io::Read,
     path::Path,
@@ -201,41 +202,96 @@ s3_download() {
 }
 "#;
 
+/// Maximum length of an IAM instance profile name
+const MAX_PROFILE_NAME_LENGTH: usize = 128;
+
 /// How instances authenticate their downloads from the deployer's bucket
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ObjectAccess {
+///
+/// `create` reads the instance profile from [INSTANCE_PROFILE_ENV] and records it in the
+/// deployment's [Metadata]. `update` and `profile` read it back from there, so every command of a
+/// deployment uses the download mode its instances were launched for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Access {
     /// The deployer pre-signs each URL with its own credentials for [PRESIGN_DURATION], and
     /// instances fetch it with [WGET].
     Presigned,
     /// The deployer hands out plain object URLs, and each instance signs its requests with the
-    /// credentials of its instance profile's role (see [super::INSTANCE_PROFILE_ENV]).
-    InstanceProfile,
+    /// credentials of its instance profile's role (see [super::INSTANCE_PROFILE_ENV]). Holds the
+    /// profile's name.
+    InstanceProfile(String),
 }
 
-impl ObjectAccess {
-    /// Returns the access mode of a deployment whose instances were launched with
-    /// `instance_profile`, or without one.
-    pub(crate) const fn for_instance_profile(instance_profile: Option<&str>) -> Self {
-        if instance_profile.is_some() {
-            Self::InstanceProfile
-        } else {
-            Self::Presigned
+impl Access {
+    /// Returns the access of the instances `create` launches, read from [INSTANCE_PROFILE_ENV]
+    /// (see [Self::parse]).
+    pub(crate) fn from_env() -> Result<Self, Error> {
+        Self::parse(std::env::var_os(INSTANCE_PROFILE_ENV).as_deref())
+    }
+
+    /// Parses `value`, the value of [INSTANCE_PROFILE_ENV].
+    ///
+    /// An unset or empty variable names no profile, so instances download through pre-signed URLs.
+    /// Any other value must be a valid IAM instance profile name (`[A-Za-z0-9+=,.@_-]{1,128}`).
+    fn parse(value: Option<&OsStr>) -> Result<Self, Error> {
+        let Some(value) = value.filter(|value| !value.is_empty()) else {
+            return Ok(Self::Presigned);
+        };
+        value
+            .to_str()
+            .filter(|name| {
+                name.len() <= MAX_PROFILE_NAME_LENGTH
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"+=,.@_-".contains(&b))
+            })
+            .map(|name| Self::InstanceProfile(name.to_string()))
+            .ok_or_else(|| Error::InvalidInstanceProfile(value.to_string_lossy().into_owned()))
+    }
+
+    /// Returns the access of a created deployment's instances, from the instance profile they were
+    /// launched with as recorded in `tag_directory/metadata.yaml`.
+    ///
+    /// If `metadata.yaml` is missing (for example, a deployment created before metadata was
+    /// persisted), logs a warning and defaults to [Self::Presigned]. I/O and parse errors on an
+    /// existing file are still returned.
+    pub(crate) fn deployed(tag_directory: &Path, tag: &str) -> Result<Self, Error> {
+        match Metadata::load(tag_directory, tag) {
+            Ok(metadata) => Ok(metadata
+                .instance_profile
+                .map_or(Self::Presigned, Self::InstanceProfile)),
+            Err(Error::MetadataNotFound(_)) => {
+                warn!(
+                    tag,
+                    "deployment metadata not found, defaulting to pre-signed URLs"
+                );
+                Ok(Self::Presigned)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Returns the name of the instance profile the instances launch with, or `None` when they
+    /// download through pre-signed URLs.
+    pub(crate) fn instance_profile(&self) -> Option<&str> {
+        match self {
+            Self::Presigned => None,
+            Self::InstanceProfile(name) => Some(name),
         }
     }
 
     /// Returns the shell command that, followed by `<path> '<url>'`, downloads the URL to the path.
-    pub(crate) fn download_command(self) -> String {
+    pub(crate) fn download_command(&self) -> String {
         match self {
             Self::Presigned => format!("{WGET} -O"),
-            Self::InstanceProfile => "s3_download".to_string(),
+            Self::InstanceProfile(_) => "s3_download".to_string(),
         }
     }
 
     /// Returns the shell definitions a script needs before its first [Self::download_command].
-    pub(crate) const fn download_setup(self) -> &'static str {
+    pub(crate) const fn download_setup(&self) -> &'static str {
         match self {
             Self::Presigned => "",
-            Self::InstanceProfile => S3_DOWNLOAD_FUNCTION,
+            Self::InstanceProfile(_) => S3_DOWNLOAD_FUNCTION,
         }
     }
 }
@@ -303,13 +359,6 @@ impl Bucket {
             client: create_client(Region::new(MONITORING_REGION)).await,
             name,
         }
-    }
-
-    /// Returns the bucket `name`, creating it in the monitoring region if it does not exist.
-    pub async fn create(name: String) -> Result<Self, Error> {
-        let bucket = Self::open(name).await;
-        bucket.ensure().await?;
-        Ok(bucket)
     }
 
     /// Ensures the S3 bucket exists, creating it in the client's region if necessary
@@ -736,20 +785,39 @@ pub struct InstanceFileUrls {
 #[derive(Clone, Debug)]
 pub struct Downloads {
     bucket: Bucket,
-    access: ObjectAccess,
+    access: Access,
 }
 
 impl Downloads {
-    /// Returns the downloads of instances that fetch from `bucket` with `access`.
+    /// Returns the downloads of instances that fetch from the deployer's bucket with `access`,
+    /// creating the bucket in the monitoring region if it does not exist.
     ///
     /// Fails if the instances could not use the URLs it hands out. In
-    /// [ObjectAccess::InstanceProfile] mode, instances sign each request for the region in its
+    /// [Access::InstanceProfile] mode, instances sign each request for the region in its
     /// URL, which is the bucket client's region, so the bucket must be in that region. Pre-signed
-    /// URLs carry their own signature, so [ObjectAccess::Presigned] mode checks nothing.
-    pub async fn new(bucket: Bucket, access: ObjectAccess) -> Result<Self, Error> {
+    /// URLs carry their own signature, so [Access::Presigned] mode checks nothing.
+    pub async fn create(access: Access) -> Result<Self, Error> {
+        let bucket = Bucket::open(get_bucket_name()).await;
+        info!(%bucket, "setting up S3 bucket");
+        bucket.ensure().await?;
+        Self::new(bucket, access).await
+    }
+
+    /// Like [Self::create], for a bucket that already exists. The bucket is not created.
+    pub async fn open(access: Access) -> Result<Self, Error> {
+        Self::new(Bucket::open(get_bucket_name()).await, access).await
+    }
+
+    /// Pairs `bucket` with `access` once the bucket's region is checked.
+    async fn new(bucket: Bucket, access: Access) -> Result<Self, Error> {
         let downloads = Self { bucket, access };
         downloads.check_region().await?;
         Ok(downloads)
+    }
+
+    /// Returns how the instances authenticate their downloads.
+    pub const fn access(&self) -> &Access {
+        &self.access
     }
 
     /// Checks if an object exists in the bucket
@@ -759,7 +827,7 @@ impl Downloads {
 
     /// Checks the bucket's region against the region instances sign their downloads for.
     async fn check_region(&self) -> Result<(), Error> {
-        if self.access == ObjectAccess::Presigned {
+        if self.access == Access::Presigned {
             return Ok(());
         }
         let Bucket { client, name } = &self.bucket;
@@ -809,8 +877,8 @@ impl Downloads {
     /// Returns the URL an instance downloads `key` from.
     pub async fn url(&self, key: &str) -> Result<String, Error> {
         match self.access {
-            ObjectAccess::Presigned => self.bucket.presign(key, PRESIGN_DURATION).await,
-            ObjectAccess::InstanceProfile => Ok(object_url(
+            Access::Presigned => self.bucket.presign(key, PRESIGN_DURATION).await,
+            Access::InstanceProfile(_) => Ok(object_url(
                 &self.bucket.name,
                 client_region(&self.bucket.client),
                 key,
@@ -853,7 +921,7 @@ impl Downloads {
     /// 1. Collects unique binary and config paths across all instances
     /// 2. Computes SHA256 digests for deduplication
     /// 3. Uploads unique files to S3 concurrently
-    /// 4. Returns download URLs (see [ObjectAccess]) mapped by instance name
+    /// 4. Returns download URLs (see [Access]) mapped by instance name
     ///
     /// Files with identical content are uploaded only once, reducing bandwidth and storage.
     pub async fn upload_instance_files(
@@ -1044,10 +1112,13 @@ curl() {
 #[cfg(test)]
 mod tests {
     use super::{
-        Bucket, ByteStream, Downloads, ObjectAccess, S3_DOWNLOAD_FUNCTION, S3Client,
+        Access, Bucket, ByteStream, Downloads, S3_DOWNLOAD_FUNCTION, S3Client,
         describe_upload_error, object_url,
     };
-    use crate::aws::{BucketForbiddenReason, Error, S3Operation};
+    use crate::aws::{
+        BucketForbiddenReason, Error, INSTANCE_PROFILE_ENV, METADATA_FILE_NAME, Metadata,
+        S3Operation,
+    };
     use aws_config::{BehaviorVersion, Region, retry::RetryConfig};
     use aws_sdk_s3::{
         config::{AsyncSleep, Credentials, Sleep},
@@ -1064,6 +1135,7 @@ mod tests {
     use commonware_utils::sync::{Mutex, Once};
     use std::{
         cell::RefCell,
+        ffi::OsStr,
         fs, io,
         path::PathBuf,
         process::Command,
@@ -1092,6 +1164,10 @@ mod tests {
 
     fn client() -> S3Client {
         S3Client::from_conf(config().build())
+    }
+
+    fn instance_profile() -> Access {
+        Access::InstanceProfile("instance-profile".to_string())
     }
 
     fn bucket(client: S3Client) -> Bucket {
@@ -1142,11 +1218,7 @@ mod tests {
         bucket(client)
     }
 
-    async fn check(
-        access: ObjectAccess,
-        status: u16,
-        region: Option<&'static str>,
-    ) -> Result<(), Error> {
+    async fn check(access: Access, status: u16, region: Option<&'static str>) -> Result<(), Error> {
         Downloads::new(bucket_with_region(status, region), access)
             .await
             .map(|_| ())
@@ -1364,13 +1436,13 @@ mod tests {
 
     #[tokio::test]
     async fn instance_profile_requires_the_bucket_in_the_signing_region() {
-        check(ObjectAccess::InstanceProfile, 200, Some("us-east-1"))
+        check(instance_profile(), 200, Some("us-east-1"))
             .await
             .unwrap();
 
         // HeadBucket reports the bucket's region on success and on a wrong-region redirect.
         for status in [200, 301] {
-            let error = check(ObjectAccess::InstanceProfile, status, Some("eu-west-1"))
+            let error = check(instance_profile(), status, Some("eu-west-1"))
                 .await
                 .unwrap_err();
             assert!(
@@ -1385,9 +1457,7 @@ mod tests {
 
         // 403 Forbidden is always AccessDenied, even when x-amz-bucket-region matches or differs.
         for region in [Some("us-east-1"), Some("eu-west-1"), None] {
-            let error = check(ObjectAccess::InstanceProfile, 403, region)
-                .await
-                .unwrap_err();
+            let error = check(instance_profile(), 403, region).await.unwrap_err();
             assert!(
                 matches!(
                     &error,
@@ -1401,10 +1471,10 @@ mod tests {
         }
 
         // Pre-signed downloads are left as they were.
-        check(ObjectAccess::Presigned, 301, Some("eu-west-1"))
+        check(Access::Presigned, 301, Some("eu-west-1"))
             .await
             .unwrap();
-        check(ObjectAccess::Presigned, 403, Some("us-east-1"))
+        check(Access::Presigned, 403, Some("us-east-1"))
             .await
             .unwrap();
     }
@@ -1504,7 +1574,7 @@ mod tests {
     async fn instance_profile_urls_are_not_presigned() {
         let downloads = Downloads {
             bucket: bucket(client()),
-            access: ObjectAccess::InstanceProfile,
+            access: instance_profile(),
         };
         let url = downloads.url(KEY).await.unwrap();
         assert_eq!(
@@ -1514,7 +1584,7 @@ mod tests {
 
         let downloads = Downloads {
             bucket: bucket(client()),
-            access: ObjectAccess::Presigned,
+            access: Access::Presigned,
         };
         let url = downloads.url(KEY).await.unwrap();
         assert!(url.contains("X-Amz-Signature="), "{url}");
@@ -1674,5 +1744,126 @@ x-amz-security-token:session-token
             download.stderr
         );
         assert!(!download.stderr.contains("ASIAKEY"), "{}", download.stderr);
+    }
+
+    #[test]
+    fn parse_validates_the_variable() {
+        // An unset or empty variable names no profile.
+        assert_eq!(Access::parse(None).unwrap(), Access::Presigned);
+        assert_eq!(
+            Access::parse(Some(OsStr::new(""))).unwrap(),
+            Access::Presigned
+        );
+
+        let longest = "a".repeat(128);
+        for name in ["A-z0+=,.@_9", &longest] {
+            assert_eq!(
+                Access::parse(Some(OsStr::new(name))).unwrap(),
+                Access::InstanceProfile(name.to_string())
+            );
+        }
+
+        let too_long = "a".repeat(129);
+        for name in [
+            "has space",
+            "slash/name",
+            "colon:name",
+            "na\u{ef}ve",
+            "a\n",
+            &too_long,
+        ] {
+            let error = Access::parse(Some(OsStr::new(name))).unwrap_err();
+            assert!(
+                matches!(&error, Error::InvalidInstanceProfile(invalid) if invalid == name),
+                "{name:?}: {error}"
+            );
+            assert!(error.to_string().contains(INSTANCE_PROFILE_ENV), "{error}");
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+
+            let value = OsStr::from_bytes(b"profile\xff");
+            assert!(matches!(
+                Access::parse(Some(value)),
+                Err(Error::InvalidInstanceProfile(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn metadata_round_trips_the_instance_profile() {
+        // Metadata written by deployers that predate the field reads as pre-signed, and writing
+        // it back does not add the field.
+        const OLD: &str = "tag: tag\ncreated_at: 1\nregions:\n- us-east-1\ninstance_count: 1\n";
+        let old: Metadata = serde_yaml::from_str(OLD).unwrap();
+        assert_eq!(old.instance_profile, None);
+        assert_eq!(serde_yaml::to_string(&old).unwrap(), OLD);
+
+        let created = Metadata {
+            instance_profile: Some("created".to_string()),
+            ..old
+        };
+        let yaml = serde_yaml::to_string(&created).unwrap();
+        assert_eq!(yaml, format!("{OLD}instance_profile: created\n"));
+        let parsed: Metadata = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(parsed.instance_profile.as_deref(), Some("created"));
+    }
+
+    #[test]
+    fn deployments_read_the_profile_from_their_metadata_file() {
+        let directory = std::env::temp_dir().join(format!(
+            "commonware-deployer-metadata-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(METADATA_FILE_NAME);
+
+        // A deployment created with a role keeps it.
+        std::fs::write(
+            &path,
+            "tag: tag\ncreated_at: 1\nregions: []\ninstance_count: 0\ninstance_profile: created\n",
+        )
+        .unwrap();
+        assert_eq!(
+            Access::deployed(&directory, "tag").unwrap(),
+            Access::InstanceProfile("created".to_string())
+        );
+
+        // A deployment created without a role, or by an older deployer, stays on pre-signed URLs.
+        std::fs::write(
+            &path,
+            "tag: tag\ncreated_at: 1\nregions: []\ninstance_count: 0\n",
+        )
+        .unwrap();
+        assert_eq!(
+            Access::deployed(&directory, "tag").unwrap(),
+            Access::Presigned
+        );
+
+        // Corrupt metadata still fails instead of silently falling back to pre-signed URLs.
+        std::fs::write(&path, "not: [valid: yaml").unwrap();
+        assert!(matches!(
+            Access::deployed(&directory, "tag"),
+            Err(Error::Yaml(_))
+        ));
+
+        // A missing metadata.yaml falls back to pre-signed URLs for backward compatibility.
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            Metadata::load(&directory, "tag"),
+            Err(Error::MetadataNotFound(tag)) if tag == "tag"
+        ));
+        assert_eq!(
+            Access::deployed(&directory, "tag").unwrap(),
+            Access::Presigned
+        );
+
+        // A non-file at metadata.yaml returns an error rather than being treated as missing.
+        std::fs::create_dir(&path).unwrap();
+        assert!(Access::deployed(&directory, "tag").is_err());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::remove_dir(&directory).unwrap();
     }
 }
