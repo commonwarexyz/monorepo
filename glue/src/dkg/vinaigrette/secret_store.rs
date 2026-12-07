@@ -136,8 +136,12 @@ impl<P: Params> SecretStore for InMemorySecretStore<P> {
     }
 }
 
-/// Filesystem-backed crash-safe [`SecretStore`] using per-epoch [`FileKeyStore`] files
+/// Native-OS filesystem-backed crash-safe [`SecretStore`] using per-epoch [`FileKeyStore`] files
 /// (BLAKE3-checksummed atomic write + rename + parent-dir fsync + `0o600` permissions).
+///
+/// Performs synchronous OS filesystem I/O (only invoked at low-frequency epoch boundaries and
+/// reshare completions). For deterministic runtime simulations and storage-fault testing, use
+/// [`InMemorySecretStore`] or a custom `commonware_runtime::Storage`-backed implementation.
 #[derive(Clone, Debug)]
 pub struct FileSecretStore<P: Params> {
     dir: PathBuf,

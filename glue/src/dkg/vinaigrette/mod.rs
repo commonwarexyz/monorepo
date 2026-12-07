@@ -44,7 +44,9 @@ mod tests;
 
 pub use ceremony::{ReshareOutput, encode_dealer_mask, run_p2p_dkg, run_p2p_reshare};
 pub use secret_store::{FileSecretStore, InMemorySecretStore, SecretStore};
-pub use types::{EpochInfo, Payload, ReshareCertificate, SchemeInfo, cpk_hash};
+pub use types::{
+    EpochInfo, Payload, ReshareCertificate, SchemeInfo, cpk_hash, max_ack_payload_size,
+};
 
 /// A [`Block`] that may carry a Vinaigrette reshare [`Payload`] on epoch final blocks.
 pub trait ReshareBlock: Block {

@@ -22,13 +22,28 @@ use commonware_cryptography::{
         FileKeyStore, Params, ShamirPresignatureShare, distributed::DistributedKeyShare,
     },
 };
-use commonware_macros::select_loop;
+use commonware_macros::{select, select_loop};
 use commonware_p2p::{Blocker, Receiver, Sender, utils::mux::Muxer};
 use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics as RuntimeMetrics, Spawner, spawn_cell,
 };
 use commonware_utils::{channel::mpsc, ordered::Set};
 use rand_core::CryptoRng;
+use std::time::Duration;
+
+const PRESIGNER_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+
+async fn stop_presigner<E: Clock>(clock: &E, prev: ActiveEpoch) {
+    drop(prev.mailbox);
+    let mut handle = prev.handle;
+    select! {
+        _ = &mut handle => {},
+        _ = clock.sleep(PRESIGNER_DRAIN_TIMEOUT) => {
+            handle.abort();
+            let _ = handle.await;
+        },
+    }
+}
 
 /// Epoch-specific key share, committee, and scheme installed when entering a new epoch.
 pub struct EpochSpec<Pk: PublicKey, P: Params, Sch> {
@@ -144,11 +159,9 @@ where
                             self.metrics.stale_epochs_ignored_total.inc();
                             continue;
                         }
-                        // Retire prior epoch presigner cleanly before starting the new epoch.
+                        // Retire prior epoch presigner gracefully before starting the new epoch.
                         if let Some(prev) = active.take() {
-                            drop(prev.mailbox);
-                            prev.handle.abort();
-                            let _ = prev.handle.await;
+                            stop_presigner(self.context.as_present(), prev).await;
                         }
                         let epoch_u64 = spec.epoch.get();
                         let Ok((sub_tx, sub_rx)) = mux_handle.register(epoch_u64).await else {
@@ -205,9 +218,7 @@ where
         }
 
         if let Some(prev) = active.take() {
-            drop(prev.mailbox);
-            prev.handle.abort();
-            let _ = prev.handle.await;
+            stop_presigner(self.context.as_present(), prev).await;
         }
     }
 }

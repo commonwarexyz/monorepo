@@ -4,6 +4,11 @@
 //! [`StateSync`] floor material and per-epoch [`Checkpoint`]s in dedicated metadata partitions
 //! so marshal can prune finalized blocks freely while restarts and state-syncing nodes recover
 //! every active epoch boundary cleanly.
+//!
+//! Callers coordinating [`super::reshare::Actor`] and [`super::orchestrator::EngineActor`]
+//! should pass `plan.startup_info(genesis_info).await` as `reshare::Config::initial_info` so
+//! both actors start from the same state-synced epoch. Serving persisted [`Checkpoint`]s over
+//! a Vinaigrette P2P probe protocol is planned as follow-up work.
 
 use crate::dkg::{
     network::Directory,
@@ -362,6 +367,35 @@ where
     }
 }
 
+enum MaterialState<S, MV>
+where
+    S: Scheme<MV::Commitment>,
+    MV: MarshalVariant,
+    MV::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+{
+    Pending(Option<StoredRecord<S, MV>>),
+    Resolved(Option<StoredRecord<S, MV>>),
+}
+
+impl<S, MV> MaterialState<S, MV>
+where
+    S: Scheme<MV::Commitment>,
+    MV: MarshalVariant,
+    MV::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+{
+    const fn record(&self) -> Option<&StoredRecord<S, MV>> {
+        match self {
+            Self::Pending(r) | Self::Resolved(r) => r.as_ref(),
+        }
+    }
+
+    const fn record_mut(&mut self) -> Option<&mut StoredRecord<S, MV>> {
+        match self {
+            Self::Pending(r) | Self::Resolved(r) => r.as_mut(),
+        }
+    }
+}
+
 struct Inner<S, MV>
 where
     S: Scheme<MV::Commitment>,
@@ -370,7 +404,7 @@ where
 {
     state_sync_partition: String,
     checkpoint_partition: String,
-    record: Option<StoredRecord<S, MV>>,
+    material: MaterialState<S, MV>,
     checkpoints: BTreeMap<Epoch, Checkpoint<S, MV>>,
 }
 
@@ -488,7 +522,7 @@ where
             inner: Some(Arc::new(AsyncMutex::new(Inner {
                 state_sync_partition,
                 checkpoint_partition,
-                record,
+                material: MaterialState::Pending(record),
                 checkpoints,
             }))),
         }
@@ -499,25 +533,67 @@ where
         let inner = self.inner.as_ref()?;
         let guard = inner.lock().await;
         guard
-            .record
-            .as_ref()
+            .material
+            .record()
             .map(|r| (r.material.clone(), r.floor_height))
+    }
+
+    /// Returns the state-synced [`EpochInfo`] if present and newer than `fallback`, or
+    /// `fallback` otherwise. Pass this into `reshare::Config::initial_info` so
+    /// [`super::reshare::Actor`] and [`super::orchestrator::EngineActor`] coordinate on the
+    /// same state-synced startup epoch.
+    pub async fn startup_info(&self, fallback: InfoOf<S, MV>) -> InfoOf<S, MV> {
+        match self.state_sync().await {
+            Some((mat, _)) if mat.info.epoch > fallback.epoch => mat.info,
+            _ => fallback,
+        }
     }
 
     /// Resolves persisted state-sync material for `recovered_epoch`.
     ///
-    /// Clears and returns `None` once `recovered_epoch` has advanced past the synced epoch.
+    /// The first call latches the resolution for every clone of this plan, matching
+    /// [`crate::dkg::state_sync::Plan`]. Clears and returns `None` once `recovered_epoch`
+    /// has advanced past the synced epoch.
     pub async fn resolve<E: Context>(
         &self,
         context: E,
         recovered_epoch: Option<Epoch>,
     ) -> Option<Material<S, MV>> {
-        let (mat, _) = self.state_sync().await?;
-        if recovered_epoch.is_some_and(|e| e > mat.info.epoch) {
-            self.clear_state_sync(context).await;
+        let inner = self.inner.as_ref()?;
+        let mut guard = inner.lock().await;
+        let candidate = match &guard.material {
+            MaterialState::Resolved(resolved) => {
+                return resolved.as_ref().map(|r| r.material.clone());
+            }
+            MaterialState::Pending(candidate) => candidate.clone(),
+        };
+        let Some(candidate) = candidate else {
+            guard.material = MaterialState::Resolved(None);
             return None;
+        };
+        if recovered_epoch.is_none_or(|e| e <= candidate.material.info.epoch) {
+            let material = candidate.material.clone();
+            guard.material = MaterialState::Resolved(Some(candidate));
+            return Some(material);
         }
-        Some(mat)
+
+        let partition = guard.state_sync_partition.clone();
+        let mut ss_meta: Metadata<E, FixedBytes<1>, Vec<u8>> = Metadata::init(
+            context.child("vinaigrette_state_sync_meta"),
+            metadata::Config {
+                partition,
+                codec_config: ((..).into(), ()),
+            },
+        )
+        .await
+        .expect("failed to open vinaigrette state-sync metadata");
+        ss_meta.remove(&STATE_SYNC_KEY);
+        ss_meta
+            .sync()
+            .await
+            .expect("failed to clear stale vinaigrette state-sync metadata");
+        guard.material = MaterialState::Resolved(None);
+        None
     }
 
     /// Records the floor block height once marshal delivers it.
@@ -526,7 +602,7 @@ where
             return;
         };
         let mut guard = inner.lock().await;
-        let Some(rec) = guard.record.as_mut() else {
+        let Some(rec) = guard.material.record_mut() else {
             return;
         };
         if rec.floor_height == Some(height) {
@@ -557,10 +633,10 @@ where
             return;
         };
         let mut guard = inner.lock().await;
-        if guard.record.is_none() {
+        if guard.material.record().is_none() {
             return;
         }
-        guard.record = None;
+        guard.material = MaterialState::Resolved(None);
         let partition = guard.state_sync_partition.clone();
         let mut ss_meta: Metadata<E, FixedBytes<1>, Vec<u8>> = Metadata::init(
             context.child("vinaigrette_state_sync_meta"),
@@ -587,17 +663,26 @@ where
 
     /// Persists `checkpoint` for `epoch` and prunes checkpoints strictly older than
     /// `retain_from`.
+    ///
+    /// Redelivery of the same boundary without a finalization preserves any previously
+    /// recorded finalization for the same commitment.
     pub async fn record_checkpoint<E: Context>(
         &self,
         context: E,
         epoch: Epoch,
-        checkpoint: Checkpoint<S, MV>,
+        mut checkpoint: Checkpoint<S, MV>,
         retain_from: Epoch,
     ) {
         let Some(inner) = self.inner.as_ref() else {
             return;
         };
         let mut guard = inner.lock().await;
+        if checkpoint.finalization.is_none()
+            && let Some(previous) = guard.checkpoints.get(&epoch)
+            && previous.commitment == checkpoint.commitment
+        {
+            checkpoint.finalization.clone_from(&previous.finalization);
+        }
         let encoded = checkpoint.encode().to_vec();
         let partition = guard.checkpoint_partition.clone();
         let mut cp_meta: Metadata<E, U64, Vec<u8>> = Metadata::init(

@@ -62,6 +62,26 @@ hash = "bf578ec5eef98628bccee30a763d3d4da47c0d8e2a4f1f29ac13b0ec8dd75706"
 n_cases = 8192
 hash = "89d51bef0703a3cc6ac96ae71daa453113fd55e70febcd765d0791cc7d8c612c"
 
+["commonware_glue::dkg::vinaigrette::types::conformance::CodecConformance<EpochInfo<ed25519::PublicKey,ed25519::Signature,\nAddresses<ed25519::PublicKey>>>"]
+n_cases = 8192
+hash = "96586b71058d389da81b0eaddc1f21741dafc2c94a197a40a3649f01bfcacb55"
+
+["commonware_glue::dkg::vinaigrette::types::conformance::CodecConformance<EpochInfo<ed25519::PublicKey>>"]
+n_cases = 8192
+hash = "f5256835f289873814d75262366ce40c177115b69a41a622cc67a9dc7429dc45"
+
+["commonware_glue::dkg::vinaigrette::types::conformance::CodecConformance<Payload<ed25519::PublicKey,ed25519::Signature,\nAddresses<ed25519::PublicKey>>>"]
+n_cases = 8192
+hash = "d97451dd179ee19adfa3339e92785c0ccf7724e2f03afdfe6fe21f17ddb9aa12"
+
+["commonware_glue::dkg::vinaigrette::types::conformance::CodecConformance<Payload<ed25519::PublicKey>>"]
+n_cases = 8192
+hash = "32a4a3086fe99ed6eb3a7a83193903285eae986fe66ded444eacf246b345fb31"
+
+["commonware_glue::dkg::vinaigrette::types::conformance::CodecConformance<ReshareCertificate<ed25519::Signature>>"]
+n_cases = 8192
+hash = "129cee99748634e0128d878920f1326adc0c59abe0ef7a4ec73002a2f0c4c9c3"
+
 ["commonware_glue::stateful::actor::syncer::tests::conformance::CodecConformance<SyncState<TestScheme,Sha256Digest>>"]
 n_cases = 65536
 hash = "334bc977cfa11a849de1b135da67dd6b2103608838a8a5fa2093b401ea161a78"

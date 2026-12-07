@@ -19,3 +19,8 @@ mod mailbox;
 pub use actor::{Actor, Config};
 pub use application::{Application, Input};
 pub use mailbox::{EpochInfoResponse, Mailbox, Message, VerifyResponse};
+
+#[cfg(test)]
+pub(crate) mod actor_test_exports {
+    pub(crate) use super::actor::{AckWire, SUBCHANNELS_PER_EPOCH};
+}

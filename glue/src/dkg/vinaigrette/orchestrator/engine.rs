@@ -2,7 +2,9 @@
 //!
 //! Mirrors [`crate::dkg::orchestrator::Actor`] for Classic UOV Vinaigrette:
 //! runs one [`simplex::Engine`] per epoch over epoch-multiplexed `(vote, certificate, resolver)`
-//! channels, gates each epoch transition on [`Gate`], activates
+//! channels (wrapping the vote channel with
+//! [`wrap_vote_network`] in [`MacMode::PerVerifier`] so column-sliced per-verifier Carter-Wegman
+//! MAC tags are attached and verified), gates each epoch transition on [`Gate`], activates
 //! epoch peer sets via [`Manager`], records durable boundary
 //! checkpoints in [`StateSyncPlan`](crate::dkg::vinaigrette::state_sync::Plan), and uses
 //! future-epoch backup messages to hint missing boundary finalizations to marshal.
@@ -30,14 +32,18 @@ use commonware_consensus::{
     simplex::{
         self, Floor, Plan,
         elector::Config as Elector,
-        scheme,
+        scheme::{
+            self,
+            vinaigrette::{SimplexSlot, mpc::MacMode, wrap_vote_network},
+        },
         types::{Activity, Context},
     },
     types::{Epoch, Epocher as _, FixedEpocher, Height},
 };
 use commonware_cryptography::{
     Digest, Digested,
-    certificate::{Provider, Verifier},
+    certificate::{MacScheme, Provider, Verifier},
+    vinaigrette::MacTag,
 };
 use commonware_macros::{select, select_loop};
 use commonware_p2p::{
@@ -148,7 +154,7 @@ where
 pub struct EngineConfig<B, M, P, MV, A, L, T>
 where
     P: Provider<Scope = Epoch>,
-    P::Scheme: scheme::Scheme<MV::Commitment>,
+    P::Scheme: scheme::Scheme<MV::Commitment> + MacScheme<Slot = SimplexSlot, MacTag = MacTag>,
     MV: MarshalVariant,
     MV::ApplicationBlock: ReshareBlock<PublicKey = <P::Scheme as Verifier>::PublicKey>,
 {
@@ -166,6 +172,10 @@ where
     pub strategy: T,
     /// Simplex settings applied to every epoch engine.
     pub simplex: SimplexConfig<L>,
+    /// Per-verifier MAC delivery mode. In [`MacMode::PerVerifier`], each epoch's vote
+    /// channel is wrapped with [`wrap_vote_network`] so column-sliced MAC tags are attached
+    /// outbound and installed write-once inbound.
+    pub mac_mode: MacMode,
     /// The actor enters an epoch only after this gate reaches it.
     pub gate: Gate,
     /// Durable state-sync and epoch-checkpoint plan.
@@ -188,7 +198,7 @@ where
             Directory = <MV::ApplicationBlock as ReshareBlock>::Directory,
         >,
     P: Provider<Scope = Epoch>,
-    P::Scheme: scheme::Scheme<MV::Commitment>,
+    P::Scheme: scheme::Scheme<MV::Commitment> + MacScheme<Slot = SimplexSlot, MacTag = MacTag>,
     MV: MarshalVariant,
     MV::ApplicationBlock: ReshareBlock<PublicKey = <P::Scheme as Verifier>::PublicKey>,
     A: CertifiableAutomaton<
@@ -212,6 +222,7 @@ where
     application: A,
     strategy: T,
     simplex: SimplexConfig<L>,
+    mac_mode: MacMode,
     gate: Gate,
     state_sync: StateSyncPlan<P::Scheme, MV>,
     blocks_per_epoch: NonZeroU64,
@@ -228,7 +239,7 @@ where
             Directory = <MV::ApplicationBlock as ReshareBlock>::Directory,
         >,
     P: Provider<Scope = Epoch>,
-    P::Scheme: scheme::Scheme<MV::Commitment>,
+    P::Scheme: scheme::Scheme<MV::Commitment> + MacScheme<Slot = SimplexSlot, MacTag = MacTag>,
     MV: MarshalVariant,
     MV::ApplicationBlock: ReshareBlock<PublicKey = <P::Scheme as Verifier>::PublicKey>,
     A: CertifiableAutomaton<
@@ -261,6 +272,7 @@ where
                 application: config.application,
                 strategy: config.strategy,
                 simplex: config.simplex,
+                mac_mode: config.mac_mode,
                 gate: config.gate,
                 state_sync: config.state_sync,
                 blocks_per_epoch: config.blocks_per_epoch,
@@ -625,7 +637,7 @@ where
             },
         );
 
-        let Ok(vote) = channels.vote.register(epoch.get()).await else {
+        let Ok((vote_tx, vote_rx)) = channels.vote.register(epoch.get()).await else {
             return Err(EnterEpochError::MuxClosed);
         };
         let Ok(certificate) = channels.certificate.register(epoch.get()).await else {
@@ -634,7 +646,13 @@ where
         let Ok(resolver) = channels.resolver.register(epoch.get()).await else {
             return Err(EnterEpochError::MuxClosed);
         };
-        let handle = engine.start(vote, certificate, resolver);
+        let handle = match self.mac_mode {
+            MacMode::PerVerifier(_) => {
+                let vote = wrap_vote_network(scheme.as_ref().clone(), vote_tx, vote_rx);
+                engine.start(vote, certificate, resolver)
+            }
+            MacMode::OptimisticNoMac => engine.start((vote_tx, vote_rx), certificate, resolver),
+        };
         let _ = self.latest_epoch.try_set(epoch.get());
 
         info!(%epoch, "entered Vinaigrette consensus epoch");

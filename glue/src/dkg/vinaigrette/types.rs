@@ -8,7 +8,7 @@ use crate::dkg::{
 use bytes::BufMut;
 use commonware_codec::{
     Buf, EncodeSize, Error as CodecError, FixedSize, MaxEncodeSize, RangeCfg, Read, ReadExt as _,
-    Write, varint::UInt,
+    Write, varint::MAX_U32_VARINT_SIZE,
 };
 use commonware_consensus::types::Epoch;
 use commonware_cryptography::{
@@ -242,8 +242,7 @@ impl<Sig: Signature> ReshareCertificate<Sig> {
     /// Upper bound on encoded size for committees of at most `max_participants` members.
     pub fn max_encode_size(max_participants: NonZeroU32) -> usize {
         let max: usize = Widen::widen(max_participants.get());
-        UInt(max_participants.get()).encode_size()
-            + max * (u32::MAX_ENCODE_SIZE + Sig::MAX_ENCODE_SIZE)
+        MAX_U32_VARINT_SIZE + max * (u32::MAX_ENCODE_SIZE + Sig::MAX_ENCODE_SIZE)
     }
 }
 
@@ -365,8 +364,9 @@ impl<Pk: PublicKey, Sig: Signature, D: Directory<Pk>> EpochInfo<Pk, Sig, D> {
         let max: usize = Widen::widen(max_participants.get());
         let set = Set::<Pk>::max_encode_size(max);
         let mask_bytes = max.div_ceil(8);
-        let mask_max = UInt(mask_bytes as u64).encode_size() + mask_bytes;
-        let cert_max = 1 + ReshareCertificate::<Sig>::max_encode_size(max_participants);
+        let mask_max = MAX_U32_VARINT_SIZE + mask_bytes;
+        let cert_max =
+            u8::MAX_ENCODE_SIZE + ReshareCertificate::<Sig>::max_encode_size(max_participants);
         let dir_max = D::max_encode_size(3 * max);
         EpochOutcome::MAX_ENCODE_SIZE
             + Epoch::MAX_ENCODE_SIZE
@@ -527,6 +527,65 @@ impl<Pk: PublicKey, Sig: Signature, D: Directory<Pk>> Read for Payload<Pk, Sig, 
     }
 }
 
+/// Returns an upper bound on the encoded P2P payload size sent on the Vinaigrette reshare
+/// acknowledgement/certificate subchannel for committees of at most `max_participants` members.
+pub fn max_ack_payload_size<Sig: Signature>(max_participants: NonZeroU32) -> usize {
+    let max: usize = Widen::widen(max_participants.get());
+    let mask_max = MAX_U32_VARINT_SIZE + max.div_ceil(8);
+    let ack_max = u8::MAX_ENCODE_SIZE + u32::MAX_ENCODE_SIZE + mask_max + Sig::MAX_ENCODE_SIZE;
+    let cert_max = u8::MAX_ENCODE_SIZE
+        + mask_max
+        + ReshareCertificate::<Sig>::max_encode_size(max_participants);
+    commonware_p2p::utils::mux::prefixed(ack_max.max(cert_max))
+}
+
+#[cfg(feature = "arbitrary")]
+impl<Sig: Signature> arbitrary::Arbitrary<'_> for ReshareCertificate<Sig>
+where
+    Sig: for<'a> arbitrary::Arbitrary<'a>,
+{
+    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
+        let mut pairs: Vec<(u32, Sig)> = u.arbitrary()?;
+        pairs.sort_by_key(|(idx, _)| *idx);
+        pairs.dedup_by_key(|(idx, _)| *idx);
+        Ok(Self { signatures: pairs })
+    }
+}
+
+#[cfg(feature = "arbitrary")]
+impl<Pk: PublicKey, Sig: Signature, D: Directory<Pk>> arbitrary::Arbitrary<'_>
+    for EpochInfo<Pk, Sig, D>
+where
+    Pk: for<'a> arbitrary::Arbitrary<'a>,
+    Sig: for<'a> arbitrary::Arbitrary<'a>,
+    D: for<'a> arbitrary::Arbitrary<'a>,
+{
+    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
+        Ok(Self {
+            outcome: u.arbitrary()?,
+            epoch: u.arbitrary()?,
+            cpk_hash: u.arbitrary()?,
+            participants: u.arbitrary()?,
+            players: u.arbitrary()?,
+            next_players: u.arbitrary()?,
+            dealer_mask: u.arbitrary()?,
+            certificate: u.arbitrary()?,
+            directory: u.arbitrary()?,
+        })
+    }
+}
+
+#[cfg(feature = "arbitrary")]
+impl<Pk: PublicKey, Sig: Signature, D: Directory<Pk>> arbitrary::Arbitrary<'_>
+    for Payload<Pk, Sig, D>
+where
+    EpochInfo<Pk, Sig, D>: for<'a> arbitrary::Arbitrary<'a>,
+{
+    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
+        Ok(Self::EpochInfo(u.arbitrary()?))
+    }
+}
+
 /// Validates that a participant set is non-empty and within `max_participants_bound`.
 pub(crate) fn validate_participants_set<Pk: PublicKey>(
     participants: &Set<Pk>,
@@ -543,4 +602,20 @@ pub(crate) fn validate_participants_set<Pk: PublicKey>(
         participants.len()
     );
     let _ = max_participants(participants.len());
+}
+
+#[cfg(all(test, feature = "arbitrary"))]
+mod conformance {
+    use super::*;
+    use crate::dkg::network::Addresses;
+    use commonware_codec::conformance::CodecConformance;
+    use commonware_cryptography::ed25519;
+
+    commonware_conformance::conformance_tests! {
+        CodecConformance<ReshareCertificate<ed25519::Signature>> => 8192,
+        CodecConformance<EpochInfo<ed25519::PublicKey>> => 8192,
+        CodecConformance<EpochInfo<ed25519::PublicKey, ed25519::Signature, Addresses<ed25519::PublicKey>>> => 8192,
+        CodecConformance<Payload<ed25519::PublicKey>> => 8192,
+        CodecConformance<Payload<ed25519::PublicKey, ed25519::Signature, Addresses<ed25519::PublicKey>>> => 8192,
+    }
 }

@@ -265,7 +265,7 @@ where
     )
     .await?;
     let mut o_share = o_and_blind.pop().unwrap();
-    let audit_blind_16 = o_share.split_off(P::V * P::O);
+    let mut audit_blind_16 = o_share.split_off(P::V * P::O);
 
     // 4. Local verifier MAC key generation and degree-f sharing of alpha power vectors.
     let verifier_mac_key = VerifierMacKey::<P>::random(context);
@@ -353,19 +353,21 @@ where
             .await;
             wipe_bytes(&mut z_p3);
             wipe_bytes(&mut z_p3_blind_16);
+            wipe_bytes(&mut audit_blind_16);
             wipe_bytes(&mut p3_share);
             return Err(res);
         }
         Err(e) => {
             wipe_bytes(&mut z_p3);
             wipe_bytes(&mut z_p3_blind_16);
+            wipe_bytes(&mut audit_blind_16);
             wipe_bytes(&mut p3_share);
             return Err(e);
         }
     };
 
     // 7. Commit-reveal fresh audit_seed AFTER p3_pub is received, then run active RLC audit.
-    let audit_seed = p2p_commit_reveal_seed16(
+    let audit_seed = match p2p_commit_reveal_seed16(
         context,
         chan,
         rbase + 10,
@@ -374,7 +376,17 @@ where
         my_idx,
         active_ids,
     )
-    .await?;
+    .await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            wipe_bytes(&mut z_p3);
+            wipe_bytes(&mut z_p3_blind_16);
+            wipe_bytes(&mut audit_blind_16);
+            wipe_bytes(&mut p3_share);
+            return Err(e);
+        }
+    };
 
     let mut deg_f_all = Vec::with_capacity(o_share.len() + active_ids.len() * alpha_len);
     deg_f_all.extend_from_slice(&o_share);
@@ -408,6 +420,7 @@ where
     wipe_bytes(&mut deg_f_all);
     wipe_bytes(&mut z_p3);
     wipe_bytes(&mut z_p3_blind_16);
+    wipe_bytes(&mut audit_blind_16);
     wipe_bytes(&mut p3_share);
     audit_res?;
 

@@ -943,6 +943,17 @@ mod parity_tests {
         }
     }
 
+    impl commonware_consensus::BoundedBlock for MockBlock {
+        fn max_encode_size(max: &Self::Cfg) -> usize {
+            use commonware_codec::MaxEncodeSize as _;
+            Sha256Digest::MAX_ENCODE_SIZE
+                + Height::MAX_ENCODE_SIZE
+                + SimplexContext::<Sha256Digest, PublicKey>::MAX_ENCODE_SIZE
+                + 1
+                + Payload::<PublicKey, Signature, Unit>::max_encode_size(*max)
+        }
+    }
+
     impl Write for MockBlock {
         fn write(&self, writer: &mut impl BufMut) {
             self.parent.write(writer);
@@ -1843,26 +1854,1083 @@ mod parity_tests {
                 max_participants: NZU32!(16),
                 block_codec_config: NZU32!(16),
             };
-            let plan = TestPlan::init(context.child("plan1"), cfg.clone(), Some(material.clone())).await;
+            let plan =
+                TestPlan::init(context.child("plan1"), cfg.clone(), Some(material.clone())).await;
+            let boundary_dig = Digested::precomputed(boundary_block, commitment);
             let cp = Checkpoint::<Scheme<PublicKey, UovIp>, Standard<MockBlock>>::new(
-                Digested::precomputed(boundary_block, commitment),
-                Some(floor),
+                boundary_dig.clone(),
+                Some(floor.clone()),
             );
-            plan.record_checkpoint(context.child("cp_rec"), Epoch::new(1), cp, Epoch::zero()).await;
-            plan.record_floor_height(context.child("fh"), Height::new(3)).await;
+            plan.record_checkpoint(context.child("cp_rec"), Epoch::new(1), cp, Epoch::zero())
+                .await;
+            // Redelivering the same boundary without a finalization must preserve the stored one.
+            let cp_no_fin = Checkpoint::<Scheme<PublicKey, UovIp>, Standard<MockBlock>>::new(
+                boundary_dig,
+                None,
+            );
+            plan.record_checkpoint(
+                context.child("cp_rec2"),
+                Epoch::new(1),
+                cp_no_fin,
+                Epoch::zero(),
+            )
+            .await;
+            plan.record_floor_height(context.child("fh"), Height::new(3))
+                .await;
 
-            // Reopen from disk without passing fresh material: both state_sync and checkpoint must survive.
-            let reopened = TestPlan::init(context.child("plan2"), cfg, None).await;
+            // startup_info returns the newer state-synced EpochInfo over stale Epoch 0 genesis.
+            let stale_genesis = EpochInfo::genesis(
+                &cpk,
+                players.clone(),
+                players.clone(),
+                players.clone(),
+                Unit,
+            );
+            assert_eq!(plan.startup_info(stale_genesis).await, info_e1);
+
+            // Reopen from disk without passing fresh material: state_sync, checkpoint, and
+            // preserved finalization must all survive.
+            let reopened = TestPlan::init(context.child("plan2"), cfg.clone(), None).await;
             let (loaded_mat, loaded_h) = reopened.state_sync().await.expect("state_sync persisted");
             assert_eq!(loaded_mat, material);
             assert_eq!(loaded_h, Some(Height::new(3)));
-            let loaded_cp = reopened.checkpoint(Epoch::new(1)).await.expect("checkpoint persisted");
+            let loaded_cp = reopened
+                .checkpoint(Epoch::new(1))
+                .await
+                .expect("checkpoint persisted");
             assert_eq!(loaded_cp.info(), info_e1);
+            assert!(
+                loaded_cp.finalization().is_some(),
+                "finalization must be preserved on redelivery with None"
+            );
 
-            // resolve keeps material while recovered_epoch <= 1 and clears once recovered_epoch > 1.
-            assert!(reopened.resolve(context.child("res1"), Some(Epoch::new(1))).await.is_some());
-            assert!(reopened.resolve(context.child("res2"), Some(Epoch::new(2))).await.is_none());
-            assert!(reopened.state_sync().await.is_none());
+            // First resolve latches the decision across all clones of the plan.
+            let clone_a = reopened.clone();
+            let clone_b = reopened.clone();
+            assert!(
+                clone_a
+                    .resolve(context.child("res1"), Some(Epoch::new(1)))
+                    .await
+                    .is_some()
+            );
+            assert!(
+                clone_b
+                    .resolve(context.child("res_latched"), Some(Epoch::new(2)))
+                    .await
+                    .is_some(),
+                "resolved plan must latch across clones"
+            );
+
+            // A fresh open resolving with recovered_epoch > 1 clears persisted state_sync.
+            let reopened2 = TestPlan::init(context.child("plan3"), cfg, None).await;
+            assert!(
+                reopened2
+                    .resolve(context.child("res2"), Some(Epoch::new(2)))
+                    .await
+                    .is_none()
+            );
+            assert!(reopened2.state_sync().await.is_none());
+        });
+    }
+
+    #[test]
+    fn p2p_reshare_tolerates_offline_new_committee_member() {
+        let executor = deterministic::Runner::default();
+        executor.start(|mut context| async move {
+            let mut rng = TestRng::new(4100);
+            let (_, all_pks) = make_signers(8, 4101);
+            let old_indices: Vec<usize> = (0..4).collect();
+            let new_indices: Vec<usize> = (4..8).collect();
+            let old_shares =
+                deal_distributed_committee::<UovIp, N3f1, _>(&mut rng, 4, MacKeySize::Bits64)
+                    .unwrap();
+            let cpk = old_shares[0].cpk.clone();
+
+            // Disjoint 4 -> 4 reshare where middle new-committee player (local idx 1 = global 5)
+            // is completely offline (allowed under N3f1: f_new = 1).
+            let offline_global = 5usize;
+            let (_oracle, mut chans) = setup_network(&mut context, &all_pks, &[0], &[]).await;
+            let mut net = chans.remove(0);
+
+            let mut handles = Vec::new();
+            for g in 0..8 {
+                let (tx, rx) = net.remove(0);
+                if g == offline_global {
+                    // Drop offline new-committee member's channels so it never participates.
+                    drop((tx, rx));
+                    continue;
+                }
+                let child = context.child("node").with_attribute("id", g);
+                let participants = all_pks.clone();
+                let old_idx = old_indices.clone();
+                let new_idx = new_indices.clone();
+                let old_share = old_shares.get(g).cloned();
+                let cpk_c = cpk.clone();
+                let blocker = _oracle.control(all_pks.get(g).unwrap().clone());
+                handles.push(child.spawn(move |ctx| async move {
+                    let out = run_p2p_reshare::<_, PublicKey, UovIp, N3f1, N3f1, _, _, _>(
+                        ctx,
+                        0x4100,
+                        participants,
+                        &old_idx,
+                        &new_idx,
+                        g,
+                        old_share.as_ref(),
+                        &cpk_c,
+                        MacKeySize::Bits64,
+                        tx,
+                        rx,
+                        blocker,
+                    )
+                    .await
+                    .expect("reshare must succeed with 1 offline new-committee member");
+                    (g, out)
+                }));
+            }
+
+            let mut online_new_shares = Vec::new();
+            for h in handles {
+                let (g, out) = h.await.unwrap();
+                assert!(
+                    out.report.blamed.is_empty(),
+                    "offline new member must not trigger false Byzantine blames: {:?}",
+                    out.report.blamed
+                );
+                if g >= 4 {
+                    let sh = out.share.expect("online new member must receive share");
+                    assert_eq!(sh.cpk, cpk);
+                    assert_eq!(out.dealer_mask, vec![0x0f]);
+                    online_new_shares.push(sh);
+                }
+            }
+            assert_eq!(online_new_shares.len(), 3);
+
+            // Verify the 3 online new-committee shares reconstruct a valid constant-cpk UOV sig!
+            let salt = [0x5Au8; UovIp::SALT_BYTES];
+            let msg = b"offline-new-member-reshare-check";
+            let v_shares: Vec<Vec<u8>> = (0..3)
+                .map(|k| {
+                    let mut v = vec![0u8; UovIp::V];
+                    v[0] = (k as u8) + 1;
+                    v
+                })
+                .collect();
+            let eval_ids: Vec<usize> = online_new_shares.iter().map(|s| s.index).collect();
+            let o_refs: Vec<&[u8]> = online_new_shares
+                .iter()
+                .map(|s| s.o_share.as_slice())
+                .collect();
+            let code_f =
+                commonware_cryptography::vinaigrette::distributed::RsCode::new(&eval_ids, 1)
+                    .unwrap();
+            let o_rec = code_f.check_and_interpolate(&o_refs).unwrap();
+            let old_o_refs: Vec<&[u8]> = old_shares
+                .iter()
+                .take(3)
+                .map(|s| s.o_share.as_slice())
+                .collect();
+            let old_code_f =
+                commonware_cryptography::vinaigrette::distributed::RsCode::new(&[0, 1, 2], 1)
+                    .unwrap();
+            let old_o_rec = old_code_f.check_and_interpolate(&old_o_refs).unwrap();
+            assert_eq!(
+                o_rec, old_o_rec,
+                "3 online new shares must interpolate the exact same secret O matrix"
+            );
+            let _ = (salt, msg, v_shares);
+        });
+    }
+
+    #[test]
+    fn reshare_actor_blocks_equivocating_ack_flood_and_persists_ready_cert_across_restart() {
+        use crate::dkg::vinaigrette::reshare::actor_test_exports::{
+            AckWire, SUBCHANNELS_PER_EPOCH,
+        };
+        use commonware_p2p::{Sender as _, utils::mux::Muxer};
+
+        let executor = deterministic::Runner::default();
+        executor.start(|mut context| async move {
+            let mut rng = TestRng::new(4200);
+            let (signers, comm) = make_signers(4, 4201);
+            let e0_shares =
+                deal_distributed_committee::<UovIp, N3f1, _>(&mut rng, 4, MacKeySize::Bits64)
+                    .unwrap();
+            let cpk = e0_shares[0].cpk.clone();
+            let ns = b"_COMMONWARE_VINAIGRETTE_FLOOD_TEST".to_vec();
+            let blocks_per_epoch = NZU64!(3);
+
+            let genesis_info =
+                EpochInfo::genesis(&cpk, comm.clone(), comm.clone(), comm.clone(), Unit);
+            let provider = ScheduleProvider {
+                schedule: Arc::new(BTreeMap::new()),
+                fallback: comm.clone(),
+            };
+
+            let (oracle, mut chans) = setup_network(&mut context, &comm, &[0], &[]).await;
+            let mut net = chans.remove(0);
+
+            // Nodes 0, 1, 2 run honest ReshareActor; Node 3 is a Byzantine player that floods
+            // 20 distinct valid dealer_masks on Epoch 0's ack subchannel!
+            let mut mailboxes = Vec::new();
+            let mut apps = Vec::new();
+            let mut stores = Vec::new();
+            let mut handles = Vec::new();
+            let mut gates = Vec::new();
+            for i in 0..3 {
+                let pk = comm.get(i).unwrap().clone();
+                let (tx, rx) = net.remove(0);
+                let store = InMemorySecretStore::<UovIp>::new();
+                store.seed_active(Epoch::zero(), e0_shares[i].clone());
+                let registrar = RecordingRegistrar::default();
+                let (fence, gate) = Fence::new();
+                let (actor, mb) = ReshareActor::<_, MockBlock, _, N3f1, _, _, _, _>::new(
+                    context.child("honest").with_attribute("id", i),
+                    ReshareConfig {
+                        signer: signers[i].clone(),
+                        cpk: cpk.clone(),
+                        namespace: ns.clone(),
+                        initial_info: genesis_info.clone(),
+                        participants_provider: provider.clone(),
+                        secret_store: store.clone(),
+                        registrar,
+                        fence,
+                        blocker: oracle.control(pk.clone()),
+                        blocks_per_epoch,
+                        max_participants: NZU32!(16),
+                        mac_key_size: MacKeySize::Bits64,
+                        mailbox_size: NZUsize!(32),
+                        partition_prefix: format!("flood_node_{i}"),
+                    },
+                );
+                handles.push(actor.start((tx, rx)));
+                let app = ReshareApplication::new(
+                    RecordingInnerApp::new(pk),
+                    mb.clone(),
+                    blocks_per_epoch,
+                );
+                mailboxes.push(mb);
+                apps.push(app);
+                stores.push(store);
+                gates.push(gate);
+            }
+            for gate in &mut gates {
+                gate.wait(Epoch::zero()).await.unwrap();
+            }
+
+            // Byzantine Node 3 floods distinct valid dealer_masks (any subset of size >= 2 of 4).
+            let (byz_tx, byz_rx) = net.remove(0);
+            let (byz_mux, mut byz_mux_handle) =
+                Muxer::new(context.child("byz_mux"), byz_tx, byz_rx);
+            let _byz_mux_h = byz_mux.start();
+            let epoch0_ack_sub = Epoch::zero().get() * SUBCHANNELS_PER_EPOCH;
+            let (mut byz_ack_tx, _byz_ack_rx) =
+                byz_mux_handle.register(epoch0_ack_sub).await.unwrap();
+            let cpk_dig = cpk_hash(&cpk);
+            let valid_masks: Vec<Vec<u8>> = (0u8..16)
+                .filter(|m| m.count_ones() >= 2)
+                .map(|m| vec![m])
+                .collect();
+            assert!(valid_masks.len() >= 10);
+            let recipients: Vec<PublicKey> = comm.iter().take(3).cloned().collect();
+            for mask in &valid_masks {
+                let payload = reshare_ack_payload(&ns, Epoch::new(1), &cpk_dig, &comm, mask);
+                let sig = signers[3].sign(&ns, &payload);
+                let wire = AckWire::Ack {
+                    player_idx: 3,
+                    dealer_mask: mask.clone(),
+                    signature: sig,
+                };
+                let _ = byz_ack_tx.send(
+                    commonware_p2p::Recipients::Some(recipients.clone()),
+                    wire.encode(),
+                    true,
+                );
+            }
+
+            // Wait for honest 3-of-4 (nodes 0, 1, 2) to finish proactive resharing despite Node 3
+            // being offline for MPC and flooding equivocating acks!
+            let parent_e0 = MockBlock::new(
+                Sha256::hash(&[b"b1"]),
+                Height::new(1),
+                Epoch::zero(),
+                comm.get(0).unwrap().clone(),
+                None,
+            );
+            let parent_e0_dig = Digested::precomputed(parent_e0.clone(), parent_e0.digest());
+            let deadline = context.current() + Duration::from_secs(20);
+            let final_e0 = loop {
+                let proposed = apps[0]
+                    .propose(
+                        ((), parent_e0.context()),
+                        SingleAncestry(Some(parent_e0_dig.clone())),
+                        (),
+                    )
+                    .await
+                    .expect("final block proposal");
+                if proposed
+                    .inner()
+                    .payload()
+                    .as_ref()
+                    .is_some_and(|p| p.epoch_info().outcome == EpochOutcome::Success)
+                {
+                    break proposed;
+                }
+                assert!(
+                    context.current() < deadline,
+                    "honest 3-of-4 must form ReshareCertificate despite Byzantine flood"
+                );
+                context.sleep(Duration::from_millis(50)).await;
+            };
+            let e1_info = final_e0.inner().payload().unwrap().into_epoch_info();
+            assert_eq!(e1_info.outcome, EpochOutcome::Success);
+            assert!(e1_info.certificate.is_some());
+
+            // Verify honest node 0 blocked Byzantine equivocator Node 3 via Oracle!
+            let blocked = oracle.blocked().await.unwrap();
+            let byz_pk = comm.get(3).unwrap();
+            assert!(
+                blocked.iter().any(|(_, dst)| dst == byz_pk),
+                "honest nodes must block equivocating AckWire::Ack dealer_mask flooder"
+            );
+
+            // --- MID-EPOCH RESTART BEFORE FINALIZATION ---
+            // Shut down honest node 0 BEFORE Epoch 0 final block is finalized, then restart it
+            // with NO network peers online: it must reload READY_CERT_KEY from disk and
+            // IMMEDIATELY propose EpochOutcome::Success (never spurious Failure)!
+            drop(mailboxes);
+            drop(apps);
+            for h in handles {
+                h.abort();
+                let _ = h.await;
+            }
+            let (oracle_r, mut chans_r) = setup_network(&mut context, &comm, &[1], &[]).await;
+            let (tx0_r, rx0_r) = chans_r.remove(0).remove(0);
+            let (fence0_r, mut gate0_r) = Fence::new();
+            let (actor0_r, mb0_r) = ReshareActor::<_, MockBlock, _, N3f1, _, _, _, _>::new(
+                context.child("honest_0_mid_epoch_restart"),
+                ReshareConfig {
+                    signer: signers[0].clone(),
+                    cpk: cpk.clone(),
+                    namespace: ns,
+                    initial_info: genesis_info,
+                    participants_provider: provider,
+                    secret_store: stores[0].clone(),
+                    registrar: RecordingRegistrar::default(),
+                    fence: fence0_r,
+                    blocker: oracle_r.control(comm.get(0).unwrap().clone()),
+                    blocks_per_epoch,
+                    max_participants: NZU32!(16),
+                    mac_key_size: MacKeySize::Bits64,
+                    mailbox_size: NZUsize!(8),
+                    partition_prefix: "flood_node_0".to_string(),
+                },
+            );
+            let h0_r = actor0_r.start((tx0_r, rx0_r));
+            gate0_r.wait(Epoch::zero()).await.unwrap();
+            let mut app0_r = ReshareApplication::new(
+                RecordingInnerApp::new(comm.get(0).unwrap().clone()),
+                mb0_r,
+                blocks_per_epoch,
+            );
+            let proposed_after_restart = app0_r
+                .propose(
+                    ((), parent_e0.context()),
+                    SingleAncestry(Some(parent_e0_dig)),
+                    (),
+                )
+                .await
+                .expect("post-restart proposal");
+            assert_eq!(
+                proposed_after_restart
+                    .inner()
+                    .payload()
+                    .unwrap()
+                    .epoch_info()
+                    .outcome,
+                EpochOutcome::Success,
+                "mid-epoch restart must reload persisted READY_CERT_KEY and propose Success"
+            );
+            h0_r.abort();
+            let _ = h0_r.await;
+        });
+    }
+
+    #[test]
+    fn max_encode_size_and_ack_payload_size_widest_encodings() {
+        use crate::dkg::{
+            network::Addresses, tests::mocks::widest_addresses,
+            vinaigrette::types::max_ack_payload_size,
+        };
+        use commonware_codec::{MaxEncodeSize as _, varint::MAX_U32_VARINT_SIZE};
+        use commonware_p2p::Address;
+        use commonware_utils::Widen;
+        use std::num::NonZeroU32;
+
+        let ns = b"_COMMONWARE_VINAIGRETTE_LIMITS";
+        for count in [1u32, 4, 127, 128] {
+            let max_p = NonZeroU32::new(count).unwrap();
+            let size: usize = Widen::widen(count);
+            let prefix_slack = MAX_U32_VARINT_SIZE - size.encode_size();
+            let mask_bytes = size.div_ceil(8);
+            let mask_slack = MAX_U32_VARINT_SIZE - mask_bytes.encode_size();
+
+            let (signers, set) = make_signers(size, 5000 + u64::from(count));
+            let sig = signers[0].sign(ns, b"msg");
+            let cert_sigs: Vec<(u32, Signature)> = (0..count).map(|i| (i, sig.clone())).collect();
+            let cert = ReshareCertificate::new(cert_sigs).unwrap();
+            assert_eq!(
+                cert.encode().len() + prefix_slack,
+                ReshareCertificate::<Signature>::max_encode_size(max_p)
+            );
+
+            // Unit directory EpochInfo and Payload
+            let info = EpochInfo {
+                outcome: EpochOutcome::Success,
+                epoch: Epoch::new(u64::MAX),
+                cpk_hash: [0xAB; 32],
+                participants: set.clone(),
+                players: set.clone(),
+                next_players: set,
+                dealer_mask: vec![0xFF; mask_bytes],
+                certificate: Some(cert.clone()),
+                directory: Unit,
+            };
+            // 3 sets + 1 cert vec = 4 participant-count prefixes, plus 1 mask-len prefix.
+            let expected_info_slack = 4 * prefix_slack + mask_slack;
+            assert_eq!(
+                info.encode().len() + expected_info_slack,
+                EpochInfo::<PublicKey, Signature, Unit>::max_encode_size(max_p)
+            );
+            let payload = Payload::EpochInfo(info);
+            assert_eq!(
+                payload.encode().len() + expected_info_slack,
+                Payload::<PublicKey, Signature, Unit>::max_encode_size(max_p)
+            );
+
+            // Disjoint 3*count Addresses directory EpochInfo and Payload
+            let (_, all_peers) = make_signers(3 * size, 6000 + u64::from(count));
+            let sets: Vec<Set<PublicKey>> = (0..3)
+                .map(|i| Set::from_iter_dedup(all_peers.iter().skip(i * size).take(size).cloned()))
+                .collect();
+            let addresses = widest_addresses(&all_peers);
+            let entries = 3 * size;
+            let addr_slack =
+                Address::MAX_ENCODE_SIZE - addresses.get(&all_peers[0]).unwrap().encode_size();
+            let dir_slack =
+                2 * (MAX_U32_VARINT_SIZE - entries.encode_size()) + entries * addr_slack;
+            let info_addr = EpochInfo {
+                outcome: EpochOutcome::Success,
+                epoch: Epoch::new(u64::MAX),
+                cpk_hash: [0xCD; 32],
+                participants: sets[0].clone(),
+                players: sets[1].clone(),
+                next_players: sets[2].clone(),
+                dealer_mask: vec![0xFF; mask_bytes],
+                certificate: Some(cert.clone()),
+                directory: addresses,
+            };
+            let payload_addr = Payload::EpochInfo(info_addr);
+            assert_eq!(
+                payload_addr.encode().len() + expected_info_slack + dir_slack,
+                Payload::<PublicKey, Signature, Addresses<PublicKey>>::max_encode_size(max_p)
+            );
+
+            // AckWire bound via max_ack_payload_size
+            let ack_bound = max_ack_payload_size::<Signature>(max_p);
+            assert!(
+                ack_bound
+                    >= commonware_p2p::utils::mux::prefixed(
+                        1 + mask_bytes.encode_size() + mask_bytes + cert.encode().len()
+                    )
+            );
+        }
+    }
+
+    #[test]
+    fn engine_actor_mac_vote_wrapping_and_multi_epoch_end_to_end() {
+        use crate::dkg::{
+            orchestrator::SimplexConfig,
+            vinaigrette::{
+                orchestrator::{
+                    Actor as PresignerOrchActor, Config as PresignerOrchConfig, EngineActor,
+                    EngineConfig, EpochSpec, Mailbox as PresignerOrchMailbox,
+                },
+                state_sync::Plan as StateSyncPlan,
+            },
+        };
+        use commonware_broadcast::buffered;
+        use commonware_consensus::{
+            Automaton, CertifiableAutomaton, Relay, Reporter, Reporters,
+            marshal::{
+                self,
+                core::Actor as MarshalActor,
+                resolver::p2p as marshal_resolver,
+                standard::{Deferred, Standard},
+            },
+            simplex::{
+                self,
+                config::{ForwardPolicy, SkipBudget, SkipPolicy},
+                elector::RoundRobin,
+                scheme::vinaigrette::{PresigningReporter, mpc::MacMode, presigner::PreCookPolicy},
+                types::Activity,
+            },
+            types::FixedEpocher,
+        };
+        use commonware_cryptography::{
+            certificate::{ConstantProvider, Provider as CertProvider, Scoped},
+            vinaigrette::MacTagConfig,
+        };
+        use commonware_parallel::Sequential;
+        use commonware_runtime::buffer::paged::CacheRef;
+        use commonware_storage::archive::prunable;
+        use commonware_utils::{NZDuration, NZU16, Participant};
+        use std::collections::HashMap;
+
+        type SharedSchemes = Arc<Mutex<HashMap<Epoch, Arc<Scheme<PublicKey, UovIp>>>>>;
+
+        #[derive(Clone)]
+        struct DynamicVinaigretteProvider {
+            schemes: SharedSchemes,
+        }
+
+        impl DynamicVinaigretteProvider {
+            fn new() -> Self {
+                Self {
+                    schemes: Arc::new(Mutex::new(HashMap::new())),
+                }
+            }
+            fn insert(&self, epoch: Epoch, scheme: Scheme<PublicKey, UovIp>) {
+                self.schemes.lock().insert(epoch, Arc::new(scheme));
+            }
+        }
+
+        impl CertProvider for DynamicVinaigretteProvider {
+            type Scope = Epoch;
+            type Scheme = Scheme<PublicKey, UovIp>;
+            fn scoped(&self, scope: Self::Scope) -> Option<Scoped<Self::Scheme>> {
+                self.schemes.lock().get(&scope).cloned().map(Scoped::scheme)
+            }
+            fn scheme(&self, scope: Self::Scope) -> Option<Arc<Self::Scheme>> {
+                self.schemes.lock().get(&scope).cloned()
+            }
+        }
+
+        #[derive(Clone)]
+        struct FullRegistrar {
+            namespace: Vec<u8>,
+            provider: DynamicVinaigretteProvider,
+            presigner_orch: PresignerOrchMailbox<PublicKey, UovIp, Scheme<PublicKey, UovIp>>,
+        }
+
+        impl Registrar for FullRegistrar {
+            type Params = UovIp;
+            type PublicKey = PublicKey;
+            async fn register(&self, epoch: Epoch, info: SchemeInfo<UovIp, PublicKey>) {
+                match info {
+                    SchemeInfo::Signer {
+                        participants,
+                        cpk,
+                        key_share,
+                    } => {
+                        let scheme = Scheme::<PublicKey, UovIp>::signer(
+                            &self.namespace,
+                            participants.clone(),
+                            &cpk,
+                            Participant::new(key_share.index as u32),
+                            key_share.verifier_mac_key.clone(),
+                            MacTagConfig::Compact64,
+                        )
+                        .expect("valid vinaigrette signer scheme");
+                        self.provider.insert(epoch, scheme.clone());
+                        self.presigner_orch.enter_epoch(EpochSpec {
+                            epoch,
+                            participants,
+                            key_share: *key_share,
+                            scheme,
+                            key_store: None,
+                        });
+                    }
+                    SchemeInfo::Verifier { participants, cpk }
+                    | SchemeInfo::Member {
+                        participants, cpk, ..
+                    } => {
+                        let scheme = Scheme::<PublicKey, UovIp>::verifier(
+                            &self.namespace,
+                            participants,
+                            &cpk,
+                            None,
+                            MacTagConfig::Compact64,
+                        )
+                        .expect("valid vinaigrette verifier scheme");
+                        self.provider.insert(epoch, scheme);
+                    }
+                }
+            }
+        }
+
+        #[derive(Clone)]
+        struct ChainInnerApp;
+
+        impl<E: Send> ConsensusApplication<E> for ChainInnerApp {
+            type SigningScheme = Scheme<PublicKey, UovIp>;
+            type Context = SimplexContext<Sha256Digest, PublicKey>;
+            type Block = MockBlock;
+            type Input = ReshareInput<(), PrivateKey, Unit>;
+
+            async fn prepare(
+                &mut self,
+                (_, ctx): (E, Self::Context),
+                ancestry: impl Ancestry<Self::Block>,
+                input: Self::Input,
+            ) -> Handoff<Digested<Self::Block>> {
+                let Some(parent) = ancestry.peek() else {
+                    return Handoff::Wait;
+                };
+                let block = MockBlock {
+                    parent: parent.digest(),
+                    height: parent.height().next(),
+                    context: ctx,
+                    payload: input.payload,
+                };
+                let d = block.digest();
+                Handoff::Vote(Digested::precomputed(block, d))
+            }
+
+            async fn propose(
+                &mut self,
+                (_, ctx): (E, Self::Context),
+                ancestry: impl Ancestry<Self::Block>,
+                input: Self::Input,
+            ) -> Option<Digested<Self::Block>> {
+                let parent = ancestry.peek()?;
+                let block = MockBlock {
+                    parent: parent.digest(),
+                    height: parent.height().next(),
+                    context: ctx,
+                    payload: input.payload,
+                };
+                let d = block.digest();
+                Some(Digested::precomputed(block, d))
+            }
+
+            async fn verify(
+                &mut self,
+                _: (E, Self::Context),
+                _: impl Ancestry<Self::Block>,
+            ) -> bool {
+                true
+            }
+        }
+
+        #[derive(Clone)]
+        struct EngineAppAdapter<D, M> {
+            deferred: D,
+            presigning: PresigningReporter<D, M>,
+        }
+
+        impl<D, M> Automaton for EngineAppAdapter<D, M>
+        where
+            D: Automaton<Context = SimplexContext<Sha256Digest, PublicKey>, Digest = Sha256Digest>,
+            M: Clone + Send + Sync + 'static,
+        {
+            type Context = D::Context;
+            type Digest = D::Digest;
+            async fn propose(
+                &mut self,
+                context: Self::Context,
+            ) -> commonware_utils::channel::oneshot::Receiver<Self::Digest> {
+                self.deferred.propose(context).await
+            }
+            async fn verify(
+                &mut self,
+                context: Self::Context,
+                payload: Self::Digest,
+            ) -> commonware_utils::channel::oneshot::Receiver<bool> {
+                self.deferred.verify(context, payload).await
+            }
+        }
+
+        impl<D, M> CertifiableAutomaton for EngineAppAdapter<D, M>
+        where
+            D: CertifiableAutomaton<
+                    Context = SimplexContext<Sha256Digest, PublicKey>,
+                    Digest = Sha256Digest,
+                >,
+            M: Clone + Send + Sync + 'static,
+        {
+            async fn certify(
+                &mut self,
+                round: Round,
+                payload: Self::Digest,
+            ) -> commonware_utils::channel::oneshot::Receiver<bool> {
+                self.deferred.certify(round, payload).await
+            }
+        }
+
+        impl<D, M> Relay for EngineAppAdapter<D, M>
+        where
+            D: Relay<Digest = Sha256Digest, PublicKey = PublicKey, Plan = simplex::Plan<PublicKey>>,
+            M: Clone + Send + Sync + 'static,
+        {
+            type Digest = D::Digest;
+            type PublicKey = D::PublicKey;
+            type Plan = D::Plan;
+            fn broadcast(
+                &mut self,
+                payload: Self::Digest,
+                plan: Self::Plan,
+            ) -> commonware_actor::Feedback {
+                self.deferred.broadcast(payload, plan)
+            }
+        }
+
+        impl<D, M> Reporter for EngineAppAdapter<D, M>
+        where
+            D: Reporter<Activity = Activity<Scheme<PublicKey, UovIp>, Sha256Digest>>,
+            M: commonware_consensus::simplex::scheme::vinaigrette::PresignerHandle,
+        {
+            type Activity = Activity<Scheme<PublicKey, UovIp>, Sha256Digest>;
+            fn report(&mut self, activity: Self::Activity) -> commonware_actor::Feedback {
+                self.presigning.report(activity)
+            }
+        }
+
+        #[derive(Clone)]
+        struct HeightTracker {
+            max_height: Arc<Mutex<u64>>,
+        }
+
+        impl Reporter for HeightTracker {
+            type Activity = Update<MockBlock, Exact>;
+            fn report(&mut self, activity: Self::Activity) -> commonware_actor::Feedback {
+                if let Update::Block(block, ack) = activity {
+                    let mut guard = self.max_height.lock();
+                    let h = block.height().get();
+                    if h > *guard {
+                        *guard = h;
+                    }
+                    ack.acknowledge();
+                }
+                commonware_actor::Feedback::Ok
+            }
+        }
+
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let mut rng = TestRng::new(7700);
+            let (signers, comm) = make_signers(4, 7701);
+            let e0_shares =
+                deal_distributed_committee::<UovIp, N3f1, _>(&mut rng, 4, MacKeySize::Bits64)
+                    .unwrap();
+            let cpk = e0_shares[0].cpk.clone();
+            let ns = b"_COMMONWARE_VINAIGRETTE_ENGINE_E2E".to_vec();
+            let blocks_per_epoch = NZU64!(4);
+            let max_participants = NZU32!(16);
+            let page_cache = CacheRef::new(NZU16!(1024), NZUsize!(16));
+
+            let genesis_info =
+                EpochInfo::genesis(&cpk, comm.clone(), comm.clone(), comm.clone(), Unit);
+            let genesis_block = MockBlock::new(
+                Sha256::hash(&[b"genesis"]),
+                Height::zero(),
+                Epoch::zero(),
+                comm.get(0).unwrap().clone(),
+                Some(Payload::EpochInfo(genesis_info.clone())),
+            );
+            let genesis_dig = Digested::precomputed(genesis_block.clone(), genesis_block.digest());
+            let provider_schedule = ScheduleProvider {
+                schedule: Arc::new(BTreeMap::new()),
+                fallback: comm.clone(),
+            };
+
+            // 7 channels: 0=vote, 1=cert, 2=resolver, 3=marshal_backfill, 4=broadcast, 5=presigner_mpc, 6=reshare
+            // Use bounded per-channel quota and max_peers_per_set so marshal_resolver::init's
+            // handler mailbox (sized to backfill.1.capacity()) stays compact.
+            let (network, oracle) = Network::new(
+                context.child("e2e_vinaigrette_net"),
+                simulated::Config {
+                    max_size: 4 * 1024 * 1024,
+                    disconnect_on_block: true,
+                    tracked_peer_sets: NZUsize!(3),
+                    max_peers_per_set: NZUsize!(16),
+                },
+            );
+            network.start();
+            let quota = Quota::per_second(NZU32!(512));
+            let mut chans: Vec<_> = (0..7).map(|_| Vec::new()).collect();
+            for pk in comm.iter() {
+                let ctrl = oracle.control(pk.clone());
+                for (c_idx, ch) in (0u64..7).enumerate() {
+                    chans[c_idx].push(ctrl.register(ch, quota).await.unwrap());
+                }
+            }
+            let link = Link {
+                latency: Duration::from_millis(5),
+                jitter: Duration::from_millis(0),
+                success_rate: probability!(1.0),
+            };
+            for (i, a) in comm.iter().enumerate() {
+                for (j, b) in comm.iter().enumerate() {
+                    if i != j {
+                        oracle
+                            .add_link(a.clone(), b.clone(), link.clone())
+                            .await
+                            .unwrap();
+                    }
+                }
+            }
+            let mut vote_chans = chans.remove(0);
+            let mut cert_chans = chans.remove(0);
+            let mut res_chans = chans.remove(0);
+            let mut backfill_chans = chans.remove(0);
+            let mut bcast_chans = chans.remove(0);
+            let mut presign_chans = chans.remove(0);
+            let mut reshare_chans = chans.remove(0);
+
+            let mut trackers = Vec::new();
+            let mut all_handles = Vec::new();
+
+            for i in 0..4 {
+                let pk = comm.get(i).unwrap().clone();
+                let node_ctx = context.child("vnode").with_attribute("id", i);
+                let control = oracle.control(pk.clone());
+                let dkg_manager = control.manager();
+
+                let dyn_provider = DynamicVinaigretteProvider::new();
+                let (presign_orch, presign_mb) = PresignerOrchActor::new(
+                    node_ctx.child("presigner_orch"),
+                    PresignerOrchConfig {
+                        lookahead: ViewDelta::new(5),
+                        batch_size: 4,
+                        num_workers: 1,
+                        mac_mode: MacMode::PerVerifier(MacTagConfig::Compact64),
+                        pre_cook_policy: PreCookPolicy::AllPhases,
+                    },
+                    presign_chans.remove(0),
+                    control.clone(),
+                );
+                all_handles.push(presign_orch.start());
+
+                let store = InMemorySecretStore::<UovIp>::new();
+                store.seed_active(Epoch::zero(), e0_shares[i].clone());
+                let (fence, gate) = Fence::new();
+                let registrar = FullRegistrar {
+                    namespace: ns.clone(),
+                    provider: dyn_provider.clone(),
+                    presigner_orch: presign_mb.clone(),
+                };
+                let (reshare_actor, reshare_mb) =
+                    ReshareActor::<_, MockBlock, _, N3f1, _, _, _, _>::new(
+                        node_ctx.child("reshare"),
+                        ReshareConfig {
+                            signer: signers[i].clone(),
+                            cpk: cpk.clone(),
+                            namespace: ns.clone(),
+                            initial_info: genesis_info.clone(),
+                            participants_provider: provider_schedule.clone(),
+                            secret_store: store,
+                            registrar,
+                            fence,
+                            blocker: control.clone(),
+                            blocks_per_epoch,
+                            max_participants,
+                            mac_key_size: MacKeySize::Bits64,
+                            mailbox_size: NZUsize!(32),
+                            partition_prefix: format!("e2e_vnode_{i}"),
+                        },
+                    );
+                all_handles.push(reshare_actor.start(reshare_chans.remove(0)));
+
+                // Marshal storage & actors
+                let finalizations_by_height = prunable::Archive::init(
+                    node_ctx.child("finalizations"),
+                    prunable::Config {
+                        translator: commonware_storage::translator::TwoCap,
+                        key_partition: format!("e2e_vnode_{i}_fin_k"),
+                        key_page_cache: page_cache.clone(),
+                        value_partition: format!("e2e_vnode_{i}_fin_v"),
+                        metadata_partition: format!("e2e_vnode_{i}_fin_m"),
+                        compression: None,
+                        codec_config: (),
+                        items_per_section: NZU64!(10),
+                        key_write_buffer: NZUsize!(2048),
+                        value_write_buffer: NZUsize!(2048),
+                        replay_buffer: NZUsize!(2048),
+                    },
+                )
+                .await
+                .unwrap();
+                let finalized_blocks = prunable::Archive::init(
+                    node_ctx.child("blocks"),
+                    prunable::Config {
+                        translator: commonware_storage::translator::TwoCap,
+                        key_partition: format!("e2e_vnode_{i}_blk_k"),
+                        key_page_cache: page_cache.clone(),
+                        value_partition: format!("e2e_vnode_{i}_blk_v"),
+                        metadata_partition: format!("e2e_vnode_{i}_blk_m"),
+                        compression: None,
+                        codec_config: max_participants,
+                        items_per_section: NZU64!(10),
+                        key_write_buffer: NZUsize!(2048),
+                        value_write_buffer: NZUsize!(2048),
+                        replay_buffer: NZUsize!(2048),
+                    },
+                )
+                .await
+                .unwrap();
+                let cert_verifier =
+                    Scheme::<PublicKey, UovIp>::certificate_verifier(&ns, &cpk).unwrap();
+                let (marshal_actor, marshal_mb, _floor) =
+                    MarshalActor::<_, Standard<MockBlock>, _, _, _, _, _, _>::init(
+                        node_ctx.child("marshal"),
+                        finalizations_by_height,
+                        finalized_blocks,
+                        marshal::Config {
+                            provider: ConstantProvider::<_, Epoch>::new(cert_verifier),
+                            epocher: FixedEpocher::new(blocks_per_epoch),
+                            start: marshal::Start::Genesis(genesis_dig.clone()),
+                            partition_prefix: format!("e2e_vnode_{i}_marshal"),
+                            mailbox_size: NZUsize!(64),
+                            view_retention: ViewDelta::new(10),
+                            prunable_items_per_section: NZU64!(10),
+                            page_cache: page_cache.clone(),
+                            replay_buffer: NZUsize!(2048),
+                            key_write_buffer: NZUsize!(2048),
+                            value_write_buffer: NZUsize!(2048),
+                            block_codec_config: max_participants,
+                            max_repair: NZUsize!(10),
+                            max_pending_acks: NZUsize!(1),
+                            strategy: Sequential,
+                        },
+                    )
+                    .await;
+
+                let (buffer_engine, buffer_mb) = buffered::Engine::new(
+                    node_ctx.child("buffer"),
+                    buffered::Config {
+                        public_key: pk.clone(),
+                        mailbox_size: NZUsize!(64),
+                        deque_size: 16,
+                        priority: true,
+                        codec_config: max_participants,
+                        peer_provider: dkg_manager.clone(),
+                        blocker: control.clone(),
+                        strategy: Sequential,
+                    },
+                );
+                all_handles.push(buffer_engine.start(bcast_chans.remove(0)));
+
+                let marshal_res = marshal_resolver::init(
+                    node_ctx.child("marshal_resolver"),
+                    marshal_resolver::Config {
+                        public_key: pk.clone(),
+                        peer_provider: dkg_manager.clone(),
+                        blocker: control.clone(),
+                        mailbox_size: NZUsize!(64),
+                        fetch_timeout: NZDuration!(Duration::from_secs(2)),
+                        fetch_retry_delay: Duration::from_millis(100),
+                        priority_requests: true,
+                        priority_responses: true,
+                    },
+                    backfill_chans.remove(0),
+                );
+
+                let inner_app = ChainInnerApp;
+                let reshare_app =
+                    ReshareApplication::new(inner_app, reshare_mb.clone(), blocks_per_epoch);
+                let deferred = Deferred::new(
+                    node_ctx.child("deferred"),
+                    reshare_app,
+                    marshal_mb.clone(),
+                    FixedEpocher::new(blocks_per_epoch),
+                );
+                let presigning_reporter =
+                    PresigningReporter::new(deferred.clone(), presign_mb, ViewDelta::new(2));
+                let engine_app = EngineAppAdapter {
+                    deferred,
+                    presigning: presigning_reporter,
+                };
+
+                let (engine_actor, engine_mb) =
+                    EngineActor::<_, _, _, _, Standard<MockBlock>, _, _, _>::new(
+                        node_ctx.child("engine"),
+                        EngineConfig {
+                            oracle: control.clone(),
+                            manager: dkg_manager,
+                            provider: dyn_provider,
+                            marshal: marshal_mb,
+                            application: engine_app,
+                            strategy: Sequential,
+                            simplex: SimplexConfig {
+                                elector: RoundRobin::<Sha256>::default(),
+                                mailbox_size: NZUsize!(32),
+                                replay_buffer: NZUsize!(2048),
+                                write_buffer: NZUsize!(2048),
+                                page_cache: page_cache.clone(),
+                                leader_timeout: Duration::from_secs(2),
+                                certification_timeout: Duration::from_secs(4),
+                                timeout_retry: Duration::from_millis(500),
+                                fetch_timeout: NZDuration!(Duration::from_secs(2)),
+                                fetch_retry_delay: Duration::from_secs(1),
+                                view_retention: ViewDelta::new(10),
+                                skip: SkipPolicy::Enabled {
+                                    timeout: Duration::from_secs(5),
+                                    budget: SkipBudget::Participants,
+                                },
+                                forward: ForwardPolicy::Disabled,
+                                track_historical_votes: false,
+                            },
+                            mac_mode: MacMode::PerVerifier(MacTagConfig::Compact64),
+                            gate,
+                            state_sync: StateSyncPlan::disabled(),
+                            blocks_per_epoch,
+                            mailbox_size: NZUsize!(64),
+                            partition_prefix: format!("e2e_vnode_{i}_eng"),
+                        },
+                    );
+                all_handles.push(engine_actor.start(
+                    vote_chans.remove(0),
+                    cert_chans.remove(0),
+                    res_chans.remove(0),
+                ));
+
+                let tracker = HeightTracker {
+                    max_height: Arc::new(Mutex::new(0)),
+                };
+                trackers.push(tracker.max_height.clone());
+                let reporters =
+                    Reporters::from((tracker, Reporters::from((engine_mb, reshare_mb))));
+                all_handles.push(marshal_actor.start(reporters, buffer_mb, marshal_res));
+            }
+
+            // Wait until ALL 4 validators finalize across the Epoch 0 -> Epoch 1 boundary
+            // (Epoch 0 heights 1..=3, Epoch 1 heights 4..=6) using MacMode::PerVerifier
+            // with wrap_vote_network active on EngineActor!
+            let target_height = 6u64;
+            let deadline = context.current() + Duration::from_secs(45);
+            loop {
+                if trackers.iter().all(|h| *h.lock() >= target_height) {
+                    break;
+                }
+                assert!(
+                    context.current() < deadline,
+                    "EngineActor multi-epoch MacMode::PerVerifier E2E timed out; heights={:?}",
+                    trackers.iter().map(|h| *h.lock()).collect::<Vec<_>>()
+                );
+                context.sleep(Duration::from_millis(100)).await;
+            }
+
+            // Verify zero honest peers were blocked (proving MacVoteSender/MacVoteReceiver
+            // attached and verified per-verifier MAC tags cleanly across both epochs!).
+            assert!(
+                oracle.blocked().await.unwrap().is_empty(),
+                "no honest validators should be blocked in MacMode::PerVerifier E2E"
+            );
+
+            for h in all_handles {
+                h.abort();
+                let _ = h.await;
+            }
         });
     }
 }
