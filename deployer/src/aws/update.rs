@@ -56,7 +56,7 @@ pub async fn update(config_path: &PathBuf, concurrency: usize) -> Result<(), Err
     // Upload updated binaries and configs to S3 and get their download URLs
     // Uses digest-based deduplication to avoid re-uploading identical files
     let bucket = Bucket::open(get_bucket_name()).await;
-    let downloads = Downloads::new(bucket, access.clone()).await?;
+    let downloads = Downloads::new(bucket, access).await?;
 
     // Upload unique binaries and configs (deduplicated by digest)
     info!("uploading unique binaries and configs to S3");
@@ -121,7 +121,7 @@ pub async fn update(config_path: &PathBuf, concurrency: usize) -> Result<(), Err
 
     // Update each binary instance with limited concurrency to avoid SSH overload
     let private_key = private_key_path.to_str().unwrap();
-    let access = &access;
+    let access = downloads.access();
     stream::iter(binary_instances.into_iter().filter_map(|(name, ip)| {
         if instance_map.contains_key(&name) {
             let binary_url = instance_binary_urls[&name].clone();

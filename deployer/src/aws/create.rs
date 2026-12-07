@@ -309,7 +309,7 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
     let name = get_bucket_name();
     info!(bucket = %name, "setting up S3 bucket");
     let bucket = Bucket::create(name).await?;
-    let downloads = Downloads::new(bucket, access.clone()).await?;
+    let downloads = Downloads::new(bucket, access).await?;
 
     // Cache tools for each architecture needed
     info!("uploading tools to S3");
@@ -721,7 +721,7 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
     }
 
     // Launch monitoring instance (uses start_idx=0 since there's only one)
-    let instance_profile = access.instance_profile();
+    let instance_profile = downloads.access().instance_profile();
     let monitoring_launch_future = {
         let key_name = key_name.clone();
         let tag = tag.clone();
@@ -1157,7 +1157,7 @@ pub async fn create(config: &PathBuf, concurrency: usize) -> Result<(), Error> {
             (instance, deployment_id, ec2_client, ip, urls, nvme)
         })
         .collect();
-    let access = &access;
+    let access = downloads.access();
     let binary_futures = binary_configs.into_iter().map(
         |(instance, deployment_id, ec2_client, ip, urls, nvme)| async move {
             let start = Instant::now();

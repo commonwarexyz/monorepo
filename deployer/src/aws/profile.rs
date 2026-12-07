@@ -104,7 +104,7 @@ pub async fn profile(
 
     // Cache samply binary in S3 if needed and get its download URL
     let bucket = Bucket::create(get_bucket_name()).await?;
-    let downloads = Downloads::new(bucket, access.clone()).await?;
+    let downloads = Downloads::new(bucket, access).await?;
 
     // Cache samply archive in S3 and extract it on the instance
     let samply_s3_key = samply_bin_s3_key(SAMPLY_VERSION, arch);
@@ -142,7 +142,7 @@ pub async fn profile(
     ssh_execute(
         private_key,
         &instance_ip,
-        &profile_script(&samply_url, duration, &access),
+        &profile_script(&samply_url, duration, downloads.access()),
     )
     .await?;
     info!("profile capture complete");

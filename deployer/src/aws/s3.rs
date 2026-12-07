@@ -808,6 +808,11 @@ impl Downloads {
         Ok(downloads)
     }
 
+    /// Returns how the instances authenticate their downloads.
+    pub const fn access(&self) -> &ObjectAccess {
+        &self.access
+    }
+
     /// Checks if an object exists in the bucket
     pub async fn exists(&self, key: &str) -> Result<bool, Error> {
         self.bucket.exists(key).await
