@@ -800,6 +800,7 @@ fn randomized_schedules_deliver_the_reference_stream() {
                 .collect::<Vec<_>>();
 
             let mut seen = Vec::new();
+            let mut runs = Vec::new();
             let mut newest = None;
             for step in steps {
                 let follower = harness.mailbox(1);
@@ -817,7 +818,9 @@ fn randomized_schedules_deliver_the_reference_stream() {
                     }
                     Step::Settle(ms) => harness.settle(Duration::from_millis(ms)).await,
                     Step::Restart => {
-                        seen.extend(harness.applications[1].delivered());
+                        let delivered = harness.applications[1].delivered();
+                        seen.extend(delivered.clone());
+                        runs.push((delivered, harness.applications[1].boundaries()));
                         harness.applications[1].clear();
                         harness.crash(1).await;
                         harness.start(1).await;
@@ -839,7 +842,48 @@ fn randomized_schedules_deliver_the_reference_stream() {
             harness
                 .wait_progress(1, |progress| progress.acknowledged.get() == total)
                 .await;
-            seen.extend(harness.applications[1].delivered());
+            harness.settle(Duration::from_millis(50)).await;
+            let delivered = harness.applications[1].delivered();
+            seen.extend(delivered.clone());
+            runs.push((delivered, harness.applications[1].boundaries()));
+
+            // Every boundary ever delivered is one of the holder's, right after the block at its
+            // index, and every one of the holder's is delivered at least once.
+            let reference = closes(&harness, 0..VIEWS);
+            assert_eq!(
+                harness.applications[0].boundaries(),
+                reference,
+                "seed {seed}"
+            );
+            let mut closed = Vec::new();
+            for (delivered, boundaries) in &runs {
+                for boundary in boundaries {
+                    assert!(
+                        reference.iter().any(|expected| {
+                            (expected.through, expected.record)
+                                == (boundary.through, boundary.record)
+                        }),
+                        "seed {seed}: {boundary:?}"
+                    );
+                    if boundary.after > 0 {
+                        assert_eq!(
+                            delivered[boundary.after - 1].index,
+                            boundary.through,
+                            "seed {seed}: {boundary:?}"
+                        );
+                    }
+                    if let Some(next) = delivered.get(boundary.after) {
+                        assert!(next.index > boundary.through, "seed {seed}: {boundary:?}");
+                    }
+                    closed.push(boundary.record);
+                }
+            }
+            for expected in &reference {
+                assert!(
+                    closed.contains(&expected.record),
+                    "seed {seed}: {expected:?}"
+                );
+            }
 
             // Every update ever delivered names the canonical block at its index, and every index
             // is delivered at least once.
@@ -1138,5 +1182,165 @@ fn a_floor_after_a_payment_pass_installs_only_where_payments_are_ordered_first()
             coordinates(&delivered),
             vec![(0, 2), (0, 3), (1, 4), (0, 4)]
         );
+    });
+}
+
+/// Returns the boundary each of the script's first `views` views' records closes at.
+fn closes(harness: &Harness, views: std::ops::Range<usize>) -> Vec<Closed> {
+    views
+        .map(|view| {
+            let through = harness.script.tips[view]
+                .iter()
+                .map(|tip| tip.height().get())
+                .sum::<u64>();
+            Closed {
+                through: OutputIndex::new(through),
+                record: harness.script.views[view]
+                    .history
+                    .commitment::<commonware_cryptography::Sha256>(),
+                after: through as usize,
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn every_record_closes_at_its_tips_even_when_it_places_nothing() {
+    runner(31).start(|context| async move {
+        let mut harness = Harness::new(context, 31, 1).await;
+        harness.start(0).await;
+        for counts in [[2, 1], [0, 0], [1, 2], [0, 0]] {
+            harness.script.certify(counts);
+        }
+        let mailbox = harness.mailbox(0);
+        for view in 0..4 {
+            harness.script.stage(&mailbox, view).await;
+            harness.script.prove(&mailbox, view);
+        }
+        let expected = harness.script.ordered();
+        let delivered = harness.wait_delivered(0, expected.len()).await;
+        assert_eq!(stream(&delivered), numbered(1, &expected));
+        harness
+            .wait_progress(0, |progress| {
+                progress.acknowledged.get() == expected.len() as u64
+            })
+            .await;
+        harness.settle(Duration::from_millis(50)).await;
+
+        // Every view's record closes once, in order, where its tips end. The empty views'
+        // records share the index of the record before them.
+        let boundaries = harness.applications[0].boundaries();
+        assert_eq!(boundaries, closes(&harness, 0..4));
+        assert_eq!(boundaries[1].through, boundaries[2].through);
+        assert_eq!(boundaries[3].through, OutputIndex::new(6));
+    });
+}
+
+#[test]
+fn a_boundary_owed_at_a_crash_is_delivered_again() {
+    runner(32).start(|context| async move {
+        let mut harness = Harness::new(context, 32, 1).await;
+        harness.applications[0].hold_boundaries(true);
+        harness.start(0).await;
+        harness.script.certify([1, 0]);
+        harness.script.certify([1, 0]);
+        let mailbox = harness.mailbox(0);
+        harness.script.stage(&mailbox, 0).await;
+        harness.script.stage(&mailbox, 1).await;
+        // Only the second view is proven, so its record's opening places the first view's
+        // block before the record closes.
+        let histories = harness
+            .script
+            .views
+            .iter()
+            .map(|view| Arc::clone(&view.history))
+            .collect();
+        let mut reporter = mailbox.clone();
+        let proven = harness.script.views[1].proven(harness.script.codec(), histories);
+        assert_eq!(
+            crate::Reporter::report(&mut reporter, proven),
+            commonware_actor::Feedback::Ok
+        );
+        harness.wait_delivered(0, 2).await;
+        for _ in 0..400 {
+            if harness.applications[0].boundaries().len() == 2 {
+                break;
+            }
+            harness.settle(Duration::from_millis(5)).await;
+        }
+        assert_eq!(harness.applications[0].boundaries(), closes(&harness, 0..2));
+
+        // Acknowledge the first boundary and the block after it, but not the second boundary.
+        assert!(harness.applications[0].release_boundary());
+        harness
+            .wait_progress(0, |progress| progress.acknowledged == OutputIndex::new(1))
+            .await;
+        harness.settle(Duration::from_millis(50)).await;
+        harness.crash(0).await;
+        harness.applications[0].clear();
+        harness.applications[0].hold_boundaries(false);
+
+        // The owed boundary comes first, then the rest of the stream.
+        harness.start(0).await;
+        let delivered = harness.wait_delivered(0, 1).await;
+        assert_eq!(
+            stream(&delivered),
+            numbered(2, &harness.script.ordered()[1..])
+        );
+        let mut owed = closes(&harness, 1..2);
+        owed[0].after = 0;
+        assert_eq!(harness.applications[0].boundaries(), owed);
+    });
+}
+
+#[test]
+fn a_floor_resumes_boundaries_after_the_records_it_covers() {
+    runner(33).start(|context| async move {
+        let mut harness = Harness::new(context, 33, 2).await;
+        harness.start(0).await;
+        for counts in [[2, 1], [0, 0], [1, 2]] {
+            harness.script.certify(counts);
+        }
+        let holder = harness.mailbox(0);
+        for view in 0..3 {
+            harness.script.stage(&holder, view).await;
+            harness.script.prove(&holder, view);
+        }
+        let expected = harness.script.ordered();
+        harness.wait_delivered(0, expected.len()).await;
+        harness
+            .wait_progress(0, |progress| {
+                progress.acknowledged.get() == expected.len() as u64
+            })
+            .await;
+        let first = harness.script.views[0].ordered().len() as u64;
+        let (index, floor) = loop {
+            if let Some(found) = holder.floor_at(OutputIndex::new(first)).await.unwrap() {
+                break found;
+            }
+            harness.settle(Duration::from_millis(10)).await;
+        };
+        assert_eq!(index.get(), first);
+
+        // The floor covers the first view's record. The follower reports every later record's
+        // boundary at the same index as the holder.
+        harness.start(1).await;
+        let follower = harness.mailbox(1);
+        follower.install_floor(floor).await.unwrap();
+        for view in 1..3 {
+            harness.script.prove(&follower, view);
+        }
+        harness
+            .wait_delivered(1, expected.len() - first as usize)
+            .await;
+        harness.settle(Duration::from_millis(50)).await;
+        let held = harness.applications[0].boundaries();
+        assert_eq!(held, closes(&harness, 0..3));
+        let resumed = harness.applications[1].boundaries();
+        let mut later = held[1..].to_vec();
+        for closed in &mut later {
+            closed.after -= first as usize;
+        }
+        assert_eq!(resumed, later);
     });
 }

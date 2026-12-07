@@ -55,7 +55,7 @@ use crate::{
     types::Height,
 };
 use commonware_broadcast::buffered;
-use commonware_cryptography::{Hasher, PublicKey};
+use commonware_cryptography::{Digest, Hasher, PublicKey};
 use commonware_macros::select;
 use commonware_resolver::{Outcome, Resolver};
 use commonware_runtime::Spawner;
@@ -70,7 +70,7 @@ use futures::{
     future::{BoxFuture, pending},
     stream::FuturesOrdered,
 };
-use order::{Order, Slot, Target};
+use order::{Boundary, Order, Slot, Target};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -160,7 +160,7 @@ pub(super) enum Event<E: Context, H: Hasher, S: Scheme, B: Body<H>> {
 /// One input the owner handles.
 enum Input<E: Context, H: Hasher, S: Scheme, B: Body<H>> {
     Event(Event<E, H, S, B>),
-    Ack(Box<Slot<H::Digest>>, Result<(), Canceled>),
+    Ack(Owed<H::Digest>, Result<(), Canceled>),
     Message(Option<Message<H, S, B>>),
     Feed,
     Delivered(Option<Delivered<H, S, B>>),
@@ -168,8 +168,16 @@ enum Input<E: Context, H: Hasher, S: Scheme, B: Body<H>> {
     Tick,
 }
 
-/// An acknowledgement the application owes, with the position it acknowledges.
-type AckFuture<D> = BoxFuture<'static, (Box<Slot<D>>, Result<(), Canceled>)>;
+/// A delivered item whose acknowledgement the application owes.
+pub(super) enum Owed<D: Digest> {
+    /// A position.
+    Slot(Box<Slot<D>>),
+    /// A record's boundary.
+    Boundary(Box<Boundary<D>>),
+}
+
+/// An acknowledgement the application owes, with the item it acknowledges.
+type AckFuture<D> = BoxFuture<'static, (Owed<D>, Result<(), Canceled>)>;
 
 /// The stores marshal opened.
 pub(crate) struct Stores<E: Context, H: Hasher, S: Scheme, B: Body<H>> {
@@ -342,6 +350,27 @@ where
             .ordinal(&state.ack.history)
             .ok_or_else(|| failed(Cause::Safety("the acknowledged history is not stored")))?;
         let capacity = 4 * codec.chains() * codec.pipeline_depth().max(1);
+        let mut order = Order::new(cut, ordinal, capacity, lanes);
+        if !state.ack.closed {
+            // The acknowledged position completed its record's opening, and the application has
+            // not acknowledged the boundary that follows it.
+            let through = state
+                .ack
+                .ordered
+                .iter()
+                .map(|tip| tip.height().get())
+                .sum::<u64>();
+            if through != state.ack.index() {
+                return Err(failed(Cause::Safety(
+                    "an open boundary does not close at the acknowledged position",
+                )));
+            }
+            order.push_start_boundary(Boundary {
+                record: state.ack.history,
+                tips: state.ack.ordered.clone().into(),
+                through,
+            });
+        }
         let metrics = Metrics::new(&context);
         metrics.delivered.set(state.ack.index() as i64);
         metrics.acknowledged.set(state.ack.index() as i64);
@@ -373,7 +402,7 @@ where
             cuts: HashMap::new(),
             facts: HashMap::new(),
             extracting: HashSet::new(),
-            order: Order::new(cut, ordinal, capacity, lanes),
+            order,
             target: None,
             ends: ends::Ends::new(ordinal),
             delivered: state.ack.emitted.clone(),
@@ -419,7 +448,7 @@ where
                 };
                 select! {
                     event = self.jobs.next_completed() => Input::Event(event),
-                    (slot, result) = next_ack => Input::Ack(slot, result),
+                    (owed, result) = next_ack => Input::Ack(owed, result),
                     message = self.mailbox.recv() => Input::Message(message),
                     _ = self.signal.recv() => Input::Feed,
                     delivered = self.deliveries.recv() => Input::Delivered(delivered),
@@ -430,7 +459,7 @@ where
             let mut taken = 1;
             match input {
                 Input::Event(event) => self.on_event(event)?,
-                Input::Ack(slot, result) => self.on_ack(*slot, result)?,
+                Input::Ack(owed, result) => self.on_ack(owed, result)?,
                 Input::Message(Some(message)) => self.on_message(message)?,
                 Input::Message(None) => return Ok(()),
                 Input::Feed => self.on_feed()?,
@@ -458,10 +487,10 @@ where
             taken += 1;
         }
         for _ in 0..TURN {
-            let Some(Some((slot, result))) = self.acks.next().now_or_never() else {
+            let Some(Some((owed, result))) = self.acks.next().now_or_never() else {
                 break;
             };
-            self.on_ack(*slot, result)?;
+            self.on_ack(owed, result)?;
             taken += 1;
         }
         for _ in 0..TURN {
