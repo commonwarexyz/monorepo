@@ -264,7 +264,7 @@ fn object_url(bucket: &str, region: &str, key: &str) -> String {
 }
 
 /// Creates an S3 client for the specified AWS region
-pub async fn create_client(region: Region) -> S3Client {
+async fn create_client(region: Region) -> S3Client {
     let retry = aws_config::retry::RetryConfig::adaptive()
         .with_max_attempts(MAX_SDK_ATTEMPTS)
         .with_initial_backoff(SDK_INITIAL_BACKOFF)
@@ -282,7 +282,7 @@ pub async fn create_client(region: Region) -> S3Client {
 ///
 /// Every deployment launched from this machine shares the bucket named by [get_bucket_name].
 /// A bucket displays as its name.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Bucket {
     client: S3Client,
     name: String,
@@ -733,7 +733,7 @@ pub struct InstanceFileUrls {
 }
 
 /// A [Bucket] and how one deployment's instances download from it
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Downloads {
     bucket: Bucket,
     access: ObjectAccess,
