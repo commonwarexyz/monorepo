@@ -2,7 +2,7 @@
 
 use crate::aws::{
     CREATED_FILE_NAME, Config, DESTROYED_FILE_NAME, Error, InstanceConfig, MONITORING_NAME,
-    MONITORING_REGION, Metadata, deployer_directory,
+    MONITORING_REGION, deployer_directory,
     ec2::{self, *},
     instance_profile::InstanceProfile,
     s3::{self, *},
@@ -44,9 +44,8 @@ pub async fn update(config_path: &PathBuf, concurrency: usize) -> Result<(), Err
     }
 
     // Download the way the instances were launched for, whatever the config says now
-    let metadata = Metadata::load(&tag_directory, tag)?;
     let instance_profile =
-        InstanceProfile::for_deployment(&metadata, config.instance_profile.as_deref());
+        InstanceProfile::for_deployment(&tag_directory, tag, config.instance_profile.as_deref())?;
     InstanceProfile::log(instance_profile.as_ref());
     let access = ObjectAccess::for_instance_profile(instance_profile.as_ref());
 

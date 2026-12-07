@@ -1,8 +1,7 @@
 //! `profile` subcommand for `ec2`
 
 use crate::aws::{
-    CREATED_FILE_NAME, Config, DESTROYED_FILE_NAME, Error, MONITORING_REGION, Metadata,
-    deployer_directory,
+    CREATED_FILE_NAME, Config, DESTROYED_FILE_NAME, Error, MONITORING_REGION, deployer_directory,
     ec2::{self, *},
     instance_profile::InstanceProfile,
     s3::{self, *},
@@ -63,9 +62,8 @@ pub async fn profile(
     let private_key = private_key_path.to_str().unwrap();
 
     // Download the way the instances were launched for, whatever the config says now
-    let metadata = Metadata::load(&tag_directory, tag)?;
     let instance_profile =
-        InstanceProfile::for_deployment(&metadata, config.instance_profile.as_deref());
+        InstanceProfile::for_deployment(&tag_directory, tag, config.instance_profile.as_deref())?;
     InstanceProfile::log(instance_profile.as_ref());
     let access = ObjectAccess::for_instance_profile(instance_profile.as_ref());
 

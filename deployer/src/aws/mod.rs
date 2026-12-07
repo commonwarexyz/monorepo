@@ -306,7 +306,8 @@
 //! `metadata.yaml`, and `aws update` and `aws profile` use that record, so a deployment keeps the
 //! download mode its instances were launched for whatever the configuration or environment say
 //! later. When they name a different profile, those commands warn and use the recorded one.
-//! Deployments created by a deployer that predates the record use pre-signed URLs.
+//! Deployments created by a deployer that predates the record (or without `metadata.yaml`) use
+//! pre-signed URLs.
 //!
 //! # Example Configuration
 //!
@@ -403,10 +404,13 @@ cfg_if::cfg_if! {
             /// Reads the metadata `create` wrote to a deployment's directory.
             fn load(tag_directory: &Path, tag: &str) -> Result<Self, Error> {
                 let path = tag_directory.join(METADATA_FILE_NAME);
-                if !path.exists() {
-                    return Err(Error::MetadataNotFound(tag.to_string()));
-                }
-                let file = File::open(path)?;
+                let file = match File::open(&path) {
+                    Ok(file) => file,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(Error::MetadataNotFound(tag.to_string()));
+                    }
+                    Err(err) => return Err(err.into()),
+                };
                 Ok(serde_yaml::from_reader(file)?)
             }
         }
@@ -627,7 +631,9 @@ cfg_if::cfg_if! {
             },
             #[error("reqwest error: {0}")]
             Reqwest(#[from] reqwest::Error),
-            #[error("SSH failed")]
+            #[error(
+                "SSH failed (if your public IP changed, e.g. after pausing/resuming a cloud machine, run `aws authorize` to update the security group)"
+            )]
             SshFailed,
             #[error("keygen failed")]
             KeygenFailed,

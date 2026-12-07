@@ -9,6 +9,7 @@ use aws_config::BehaviorVersion;
 pub use aws_config::Region;
 use aws_sdk_s3::{
     Client as S3Client,
+    client::Waiters as _,
     config::retry::ReconnectMode,
     error::{ProvideErrorMetadata as _, SdkError},
     operation::{RequestId as _, head_object::HeadObjectError, put_object::PutObjectError},
@@ -92,6 +93,9 @@ pub const MAX_CONCURRENT_HASHES: usize = 8;
 
 /// Duration for pre-signed URLs (6 hours)
 pub const PRESIGN_DURATION: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Maximum time to wait for a newly created bucket to become visible to HeadBucket
+const BUCKET_EXISTS_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Common wget prefix with retry settings for S3 downloads
 ///
@@ -237,34 +241,46 @@ impl ObjectAccess {
         if self == Self::Presigned {
             return Ok(());
         }
-        let bucket_region = match client.head_bucket().bucket(bucket).send().await {
-            Ok(output) => output.bucket_region().map(str::to_string),
+        let client_region = client_region(client);
+        match client.head_bucket().bucket(bucket).send().await {
+            Ok(output) => match output.bucket_region() {
+                Some(bucket_region) if bucket_region != client_region => {
+                    Err(Error::BucketRegionMismatch {
+                        bucket: bucket.to_string(),
+                        bucket_region: bucket_region.to_string(),
+                        client_region: client_region.to_string(),
+                    })
+                }
+                _ => Ok(()),
+            },
             Err(e) => {
-                // S3 names the bucket's region even when it rejects a request sent to another.
-                let region = e
+                let status = e.raw_response().map(|response| response.status().as_u16());
+                if status == Some(403) {
+                    return Err(Error::S3BucketForbidden {
+                        bucket: bucket.to_string(),
+                        reason: super::BucketForbiddenReason::AccessDenied,
+                    });
+                }
+                // S3 names the bucket's region on wrong-region redirects (e.g. 301).
+                let bucket_region = e
                     .raw_response()
                     .and_then(|response| response.headers().get("x-amz-bucket-region"))
                     .map(str::to_string);
-                let Some(region) = region else {
-                    return Err(Error::AwsS3 {
+                match bucket_region {
+                    Some(bucket_region) if bucket_region != client_region => {
+                        Err(Error::BucketRegionMismatch {
+                            bucket: bucket.to_string(),
+                            bucket_region,
+                            client_region: client_region.to_string(),
+                        })
+                    }
+                    _ => Err(Error::AwsS3 {
                         bucket: bucket.to_string(),
                         operation: super::S3Operation::HeadBucket,
                         source: Box::new(aws_sdk_s3::Error::from(e.into_service_error())),
-                    });
-                };
-                Some(region)
+                    }),
+                }
             }
-        };
-        let client_region = client_region(client);
-        match bucket_region {
-            Some(bucket_region) if bucket_region != client_region => {
-                Err(Error::BucketRegionMismatch {
-                    bucket: bucket.to_string(),
-                    bucket_region,
-                    client_region: client_region.to_string(),
-                })
-            }
-            _ => Ok(()),
         }
     }
 
@@ -336,7 +352,8 @@ pub async fn ensure_bucket_exists(
             return Ok(());
         }
         Err(e) => {
-            // Check for region header before consuming the error
+            // Check HTTP status and region header before consuming the error
+            let status = e.raw_response().map(|r| r.status().as_u16());
             let bucket_region = e
                 .raw_response()
                 .and_then(|r| r.headers().get("x-amz-bucket-region"))
@@ -346,8 +363,15 @@ pub async fn ensure_bucket_exists(
             if service_err.is_not_found() {
                 // 404: bucket doesn't exist, we need to create it
                 debug!(bucket = bucket_name, "bucket not found, will create");
-            } else if let Some(bucket_region) = bucket_region {
-                // Bucket exists in a different region, so proceed with cross-region access
+            } else if status == Some(403) {
+                // 403 Forbidden (even when x-amz-bucket-region is present): access denied
+                return Err(Error::S3BucketForbidden {
+                    bucket: bucket_name.to_string(),
+                    reason: super::BucketForbiddenReason::AccessDenied,
+                });
+            } else if let Some(bucket_region) = bucket_region.filter(|r| r != region) {
+                // Non-403 redirect (e.g. 301) naming another region: bucket exists in a different
+                // region, so proceed with cross-region access
                 info!(
                     bucket = bucket_name,
                     bucket_region = bucket_region.as_str(),
@@ -356,7 +380,7 @@ pub async fn ensure_bucket_exists(
                 );
                 return Ok(());
             } else {
-                // 403 or other error without region header: access denied
+                // Other error without a cross-region redirect: access denied
                 return Err(Error::S3BucketForbidden {
                     bucket: bucket_name.to_string(),
                     reason: super::BucketForbiddenReason::AccessDenied,
@@ -378,6 +402,16 @@ pub async fn ensure_bucket_exists(
     match request.send().await {
         Ok(_) => {
             info!(bucket = bucket_name, region = region, "created bucket");
+            client
+                .wait_until_bucket_exists()
+                .bucket(bucket_name)
+                .wait(BUCKET_EXISTS_WAIT_TIMEOUT)
+                .await
+                .map_err(|e| Error::AwsS3 {
+                    bucket: bucket_name.to_string(),
+                    operation: super::S3Operation::HeadBucket,
+                    source: Box::new(aws_sdk_s3::Error::from(e)),
+                })?;
         }
         Err(e) => {
             let service_err = e.into_service_error();
@@ -517,7 +551,13 @@ fn is_retryable_upload_error(error: &SdkError<PutObjectError>) -> bool {
 fn describe_upload_error(error: &SdkError<PutObjectError>) -> String {
     match error {
         SdkError::ConstructionFailure(_) => "request construction failed".to_string(),
-        SdkError::DispatchFailure(_) => "request dispatch failed".to_string(),
+        SdkError::DispatchFailure(failure) => match failure.as_connector_error() {
+            Some(err) if err.is_timeout() => "request dispatch failed (timeout)".to_string(),
+            Some(err) if err.is_io() => "request dispatch failed (io)".to_string(),
+            Some(err) if err.is_user() => "request dispatch failed (user)".to_string(),
+            Some(err) if err.is_other() => "request dispatch failed (other)".to_string(),
+            _ => "request dispatch failed".to_string(),
+        },
         SdkError::TimeoutError(_) => "request timed out".to_string(),
         SdkError::ResponseError(context) => {
             format!(
@@ -964,11 +1004,16 @@ curl() {
 #[cfg(test)]
 mod tests {
     use super::{
-        ByteStream, ObjectAccess, S3_DOWNLOAD_FUNCTION, S3Client, object_url, upload_with_retry,
+        ByteStream, ObjectAccess, S3_DOWNLOAD_FUNCTION, S3Client, describe_upload_error,
+        ensure_bucket_exists, object_url, upload_with_retry,
     };
-    use crate::aws::{Error, S3Operation};
+    use crate::aws::{BucketForbiddenReason, Error, S3Operation};
     use aws_config::{BehaviorVersion, Region, retry::RetryConfig};
-    use aws_sdk_s3::{config::Credentials, error::DisplayErrorContext};
+    use aws_sdk_s3::{
+        config::{AsyncSleep, Credentials, Sleep},
+        error::{ConnectorError, DisplayErrorContext, SdkError},
+        operation::put_object::PutObjectError,
+    };
     use aws_smithy_runtime_api::{
         client::{
             http::{HttpConnector, HttpConnectorFuture, SharedHttpConnector, http_client_fn},
@@ -976,16 +1021,17 @@ mod tests {
         },
         http::StatusCode,
     };
-    use commonware_utils::sync::Mutex;
+    use commonware_utils::sync::{Mutex, Once};
     use std::{
         cell::RefCell,
         fs, io,
         path::PathBuf,
         process::Command,
         sync::{
-            Arc, Once,
+            Arc,
             atomic::{AtomicUsize, Ordering},
         },
+        time::Duration,
     };
 
     const BUCKET: &str = "commonware-deployer-0123456789abcdef";
@@ -1008,33 +1054,52 @@ mod tests {
         S3Client::from_conf(config().build())
     }
 
-    /// Answers every request with `status` and an `x-amz-bucket-region` header, as S3 answers
-    /// HeadBucket.
+    #[derive(Clone, Debug)]
+    struct InstantSleep;
+
+    impl AsyncSleep for InstantSleep {
+        fn sleep(&self, _duration: Duration) -> Sleep {
+            Sleep::new(std::future::ready(()))
+        }
+    }
+
+    /// Answers every request with `status` and an optional `x-amz-bucket-region` header, as S3
+    /// answers HeadBucket.
     #[derive(Clone, Debug)]
     struct BucketRegion {
         status: u16,
-        region: &'static str,
+        region: Option<&'static str>,
     }
 
     impl HttpConnector for BucketRegion {
         fn call(&self, _request: HttpRequest) -> HttpConnectorFuture {
             let mut response =
                 HttpResponse::new(StatusCode::try_from(self.status).unwrap(), "".into());
-            response
-                .headers_mut()
-                .insert("x-amz-bucket-region", self.region);
+            if let Some(region) = self.region {
+                response.headers_mut().insert("x-amz-bucket-region", region);
+            }
             HttpConnectorFuture::new(async move { Ok(response) })
         }
+    }
+
+    fn client_with_bucket_region(status: u16, region: Option<&'static str>) -> S3Client {
+        let connector = BucketRegion { status, region };
+        let http_client = http_client_fn(move |_, _| SharedHttpConnector::new(connector.clone()));
+        S3Client::from_conf(
+            config()
+                .http_client(http_client)
+                .retry_config(RetryConfig::disabled())
+                .sleep_impl(InstantSleep)
+                .build(),
+        )
     }
 
     async fn check_bucket(
         access: ObjectAccess,
         status: u16,
-        region: &'static str,
+        region: Option<&'static str>,
     ) -> Result<(), Error> {
-        let connector = BucketRegion { status, region };
-        let http_client = http_client_fn(move |_, _| SharedHttpConnector::new(connector.clone()));
-        let client = S3Client::from_conf(config().http_client(http_client).build());
+        let client = client_with_bucket_region(status, region);
         access.check_bucket(&client, BUCKET).await
     }
 
@@ -1221,15 +1286,41 @@ mod tests {
         );
     }
 
+    #[test]
+    fn describe_upload_error_reports_dispatch_failure_kind() {
+        let secret = || io::Error::other(BODY_MARKER).into();
+        let cases = [
+            (
+                ConnectorError::timeout(secret()),
+                "request dispatch failed (timeout)",
+            ),
+            (ConnectorError::io(secret()), "request dispatch failed (io)"),
+            (
+                ConnectorError::user(secret()),
+                "request dispatch failed (user)",
+            ),
+            (
+                ConnectorError::other(secret(), None),
+                "request dispatch failed (other)",
+            ),
+        ];
+        for (connector_err, expected) in cases {
+            let sdk_err: SdkError<PutObjectError> = SdkError::dispatch_failure(connector_err);
+            let description = describe_upload_error(&sdk_err);
+            assert_eq!(description, expected);
+            assert!(!description.contains(BODY_MARKER), "{description}");
+        }
+    }
+
     #[tokio::test]
     async fn instance_profile_requires_the_bucket_in_the_signing_region() {
-        check_bucket(ObjectAccess::InstanceProfile, 200, "us-east-1")
+        check_bucket(ObjectAccess::InstanceProfile, 200, Some("us-east-1"))
             .await
             .unwrap();
 
         // HeadBucket reports the bucket's region on success and on a wrong-region redirect.
         for status in [200, 301] {
-            let error = check_bucket(ObjectAccess::InstanceProfile, status, "eu-west-1")
+            let error = check_bucket(ObjectAccess::InstanceProfile, status, Some("eu-west-1"))
                 .await
                 .unwrap_err();
             assert!(
@@ -1242,10 +1333,116 @@ mod tests {
             );
         }
 
+        // 403 Forbidden is always AccessDenied, even when x-amz-bucket-region matches or differs.
+        for region in [Some("us-east-1"), Some("eu-west-1"), None] {
+            let error = check_bucket(ObjectAccess::InstanceProfile, 403, region)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    Error::S3BucketForbidden {
+                        bucket,
+                        reason: BucketForbiddenReason::AccessDenied,
+                    } if bucket == BUCKET
+                ),
+                "region={region:?}: {error}"
+            );
+        }
+
         // Pre-signed downloads are left as they were.
-        check_bucket(ObjectAccess::Presigned, 301, "eu-west-1")
+        check_bucket(ObjectAccess::Presigned, 301, Some("eu-west-1"))
             .await
             .unwrap();
+        check_bucket(ObjectAccess::Presigned, 403, Some("us-east-1"))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ensure_bucket_exists_distinguishes_forbidden_from_cross_region_redirect() {
+        // 403 Forbidden must fail even when S3 includes x-amz-bucket-region.
+        for region in [Some("us-east-1"), Some("eu-west-1"), None] {
+            let client = client_with_bucket_region(403, region);
+            let error = ensure_bucket_exists(&client, BUCKET, "us-east-1")
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    Error::S3BucketForbidden {
+                        bucket,
+                        reason: BucketForbiddenReason::AccessDenied,
+                    } if bucket == BUCKET
+                ),
+                "region={region:?}: {error}"
+            );
+        }
+
+        // A 301 redirect naming another region succeeds for cross-region access.
+        let client = client_with_bucket_region(301, Some("eu-west-1"));
+        ensure_bucket_exists(&client, BUCKET, "us-east-1")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ensure_bucket_exists_waits_after_creating_bucket() {
+        // 1: initial HeadBucket -> 404 (not found)
+        // 2: CreateBucket -> 200
+        // 3: waiter HeadBucket -> 404 (eventual consistency)
+        // 4: waiter HeadBucket -> 200 (bucket visible)
+        let connector = Replay {
+            statuses: Arc::new(vec![(404, ""), (200, ""), (404, ""), (200, "")]),
+            requests: Arc::new(AtomicUsize::new(0)),
+        };
+        let http_client = http_client_fn({
+            let connector = connector.clone();
+            move |_, _| SharedHttpConnector::new(connector.clone())
+        });
+        let client = S3Client::from_conf(
+            config()
+                .http_client(http_client)
+                .retry_config(RetryConfig::disabled())
+                .sleep_impl(InstantSleep)
+                .build(),
+        );
+        ensure_bucket_exists(&client, BUCKET, "us-east-1")
+            .await
+            .unwrap();
+        assert_eq!(connector.requests.load(Ordering::Relaxed), 4);
+
+        // If the waiter fails (e.g. 403), ensure_bucket_exists returns Error::AwsS3.
+        let connector = Replay {
+            statuses: Arc::new(vec![(404, ""), (200, ""), (403, "")]),
+            requests: Arc::new(AtomicUsize::new(0)),
+        };
+        let http_client = http_client_fn({
+            let connector = connector.clone();
+            move |_, _| SharedHttpConnector::new(connector.clone())
+        });
+        let client = S3Client::from_conf(
+            config()
+                .http_client(http_client)
+                .retry_config(RetryConfig::disabled())
+                .sleep_impl(InstantSleep)
+                .build(),
+        );
+        let error = ensure_bucket_exists(&client, BUCKET, "us-east-1")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                Error::AwsS3 {
+                    bucket,
+                    operation: S3Operation::HeadBucket,
+                    ..
+                } if bucket == BUCKET
+            ),
+            "{error}"
+        );
+        assert_eq!(connector.requests.load(Ordering::Relaxed), 3);
     }
 
     #[test]

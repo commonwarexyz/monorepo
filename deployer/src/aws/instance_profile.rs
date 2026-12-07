@@ -5,7 +5,7 @@
 //! command of a deployment uses the download mode its instances were launched for.
 
 use crate::aws::{Error, INSTANCE_PROFILE_ENV, Metadata};
-use std::{ffi::OsStr, fmt};
+use std::{ffi::OsStr, fmt, path::Path};
 use tracing::{info, warn};
 
 /// Maximum length of an IAM instance profile name
@@ -70,14 +70,15 @@ impl InstanceProfile {
     /// Returns the instance profile a created deployment's instances were launched with, which
     /// later commands must use whatever their configuration and environment say.
     ///
-    /// Warns when `config` or `env` (resolved as by [Self::resolve]) names a different profile
-    /// than `metadata`, or is invalid.
+    /// `metadata` is `None` when the deployment has no `metadata.yaml`, which defaults to
+    /// pre-signed URLs. Warns when `config` or `env` (resolved as by [Self::resolve]) names a
+    /// different profile than the deployment's, or is invalid.
     pub fn deployed(
-        metadata: &Metadata,
+        metadata: Option<&Metadata>,
         config: Option<&str>,
         env: Option<&OsStr>,
     ) -> Option<Self> {
-        let deployed = metadata.instance_profile.as_deref();
+        let deployed = metadata.and_then(|m| m.instance_profile.as_deref());
         match Self::resolve(config, env) {
             Ok(Some(requested)) if Some(requested.name.as_str()) != deployed => warn!(
                 requested = requested.name.as_str(),
@@ -97,14 +98,43 @@ impl InstanceProfile {
         })
     }
 
-    /// Returns the instance profile a created deployment's instances were launched with, reading
-    /// [INSTANCE_PROFILE_ENV] from the process environment (see [Self::deployed]).
-    pub fn for_deployment(metadata: &Metadata, config: Option<&str>) -> Option<Self> {
-        Self::deployed(
-            metadata,
+    /// Loads the instance profile a created deployment's instances were launched with from
+    /// `tag_directory/metadata.yaml`, reading [INSTANCE_PROFILE_ENV] from the process environment.
+    ///
+    /// If `metadata.yaml` is missing (for example, a deployment created before metadata was
+    /// persisted), logs a warning and defaults to `None` (pre-signed URLs). I/O and parse errors
+    /// on an existing file are still returned.
+    pub fn for_deployment(
+        tag_directory: &Path,
+        tag: &str,
+        config: Option<&str>,
+    ) -> Result<Option<Self>, Error> {
+        Self::load_deployed(
+            tag_directory,
+            tag,
             config,
             std::env::var_os(INSTANCE_PROFILE_ENV).as_deref(),
         )
+    }
+
+    fn load_deployed(
+        tag_directory: &Path,
+        tag: &str,
+        config: Option<&str>,
+        env: Option<&OsStr>,
+    ) -> Result<Option<Self>, Error> {
+        let metadata = match Metadata::load(tag_directory, tag) {
+            Ok(metadata) => Some(metadata),
+            Err(Error::MetadataNotFound(_)) => {
+                warn!(
+                    tag,
+                    "deployment metadata not found, defaulting to pre-signed URLs"
+                );
+                None
+            }
+            Err(err) => return Err(err),
+        };
+        Ok(Self::deployed(metadata.as_ref(), config, env))
     }
 
     /// Logs how the instances of a deployment using `profile` download their files.
@@ -281,9 +311,8 @@ mod tests {
             serde_yaml::to_string(&metadata(Some("created"))).unwrap(),
         )
         .unwrap();
-        let loaded = Metadata::load(&directory, "tag").unwrap();
         assert_eq!(
-            InstanceProfile::deployed(&loaded, None, None),
+            InstanceProfile::load_deployed(&directory, "tag", None, None).unwrap(),
             profile("created", InstanceProfileSource::Metadata)
         );
 
@@ -293,17 +322,45 @@ mod tests {
             "tag: tag\ncreated_at: 1\nregions: []\ninstance_count: 0\n",
         )
         .unwrap();
-        let loaded = Metadata::load(&directory, "tag").unwrap();
         assert_eq!(
-            InstanceProfile::deployed(&loaded, Some("other"), Some(OsStr::new("other"))),
+            InstanceProfile::load_deployed(
+                &directory,
+                "tag",
+                Some("other"),
+                Some(OsStr::new("other")),
+            )
+            .unwrap(),
             None
         );
 
+        // Corrupt metadata still fails instead of silently falling back to pre-signed URLs.
+        std::fs::write(&path, "not: [valid: yaml").unwrap();
+        assert!(matches!(
+            InstanceProfile::load_deployed(&directory, "tag", None, None),
+            Err(Error::Yaml(_))
+        ));
+
+        // A missing metadata.yaml falls back to pre-signed URLs for backward compatibility.
         std::fs::remove_file(&path).unwrap();
         assert!(matches!(
             Metadata::load(&directory, "tag"),
             Err(Error::MetadataNotFound(tag)) if tag == "tag"
         ));
+        assert_eq!(
+            InstanceProfile::load_deployed(
+                &directory,
+                "tag",
+                Some("other"),
+                Some(OsStr::new("other")),
+            )
+            .unwrap(),
+            None
+        );
+
+        // A non-file at metadata.yaml returns an error rather than being treated as missing.
+        std::fs::create_dir(&path).unwrap();
+        assert!(InstanceProfile::load_deployed(&directory, "tag", None, None).is_err());
+        std::fs::remove_dir(&path).unwrap();
         std::fs::remove_dir(&directory).unwrap();
     }
 
@@ -325,13 +382,14 @@ mod tests {
             (Some("other"), env("another")),
         ] {
             assert_eq!(
-                InstanceProfile::deployed(&created_with_role, config, env),
+                InstanceProfile::deployed(Some(&created_with_role), config, env),
                 profile("created", InstanceProfileSource::Metadata)
             );
             assert_eq!(
-                InstanceProfile::deployed(&created_presigned, config, env),
+                InstanceProfile::deployed(Some(&created_presigned), config, env),
                 None
             );
+            assert_eq!(InstanceProfile::deployed(None, config, env), None);
         }
     }
 }

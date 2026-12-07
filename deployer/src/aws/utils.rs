@@ -277,6 +277,7 @@ async fn download_file_once(url: &str, dest: &Path) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::{scp_target, ssh_attach_code_ok, ssh_target};
+    use crate::aws::Error;
 
     #[test]
     fn test_ssh_target_ipv4() {
@@ -303,5 +304,12 @@ mod tests {
         assert!(!ssh_attach_code_ok(Some(1)));
         assert!(!ssh_attach_code_ok(Some(255)));
         assert!(!ssh_attach_code_ok(None));
+    }
+
+    #[test]
+    fn ssh_failed_message_hints_aws_authorize() {
+        let message = Error::SshFailed.to_string();
+        assert!(message.contains("SSH failed"), "{message}");
+        assert!(message.contains("aws authorize"), "{message}");
     }
 }
