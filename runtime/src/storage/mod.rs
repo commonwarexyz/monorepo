@@ -599,8 +599,6 @@ pub(crate) mod tests {
         assert_eq!(read.coalesce().as_ref(), &data[data.len() - 1..]);
     }
 
-    /// Shared owners keep reading after removal regardless of other owners' lifetimes,
-    /// and out-of-bounds reads still fail.
     /// A handle opened before the removal still takes writes and resizes, whether the blob was
     /// removed by name or with its partition. A request for durability succeeds or reports the
     /// blob missing, and its bytes are visible either way.
@@ -656,6 +654,8 @@ pub(crate) mod tests {
         }
     }
 
+    /// Shared owners keep reading after removal regardless of other owners' lifetimes,
+    /// and out-of-bounds reads still fail.
     async fn test_read_after_remove_shared_owners<S>(storage: &S)
     where
         S: Storage,
