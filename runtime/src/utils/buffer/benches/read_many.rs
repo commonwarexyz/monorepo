@@ -1,14 +1,18 @@
 //! Benchmark batched reads of cached pages when several blobs share one page cache.
 //!
-//! Every page is resident, so a read costs a page lookup and a copy. With one blob every lookup
-//! resolves through the page's slot hint. With more blobs, pages whose hints collide resolve
-//! through the fallback lookup, so a layout that is slower than `shape=equal blobs=1` at the same
-//! capacity has lost hints.
+//! Every page is resident, so an item costs a page lookup and a copy on top of the fixed cost of
+//! its call. A page resolves through its slot hint unless a page of another blob has taken its
+//! hint entry. It then resolves through the fallback lookup.
+//!
+//! Every blob takes the same share of the reads whatever its size, so a small blob's lost hints
+//! weigh as much as a large blob's. Layouts also differ in how close together their reads fall, so
+//! a layout's time is comparable across revisions of the cache and not with another layout's.
+//! Pages are cached in the order they were appended, which is the best case for a sorted batch.
 
 use super::{PAGE_SIZE, PAGE_SIZE_USIZE, create_append};
 use commonware_bench::Inputs;
 use commonware_runtime::{
-    Runner as _, Storage,
+    Runner as _,
     buffer::paged::{CacheRef, Writer},
     deterministic,
 };
@@ -36,12 +40,10 @@ const BATCHES: usize = PASSES * BATCHES_PER_PASS;
 /// Pages appended per write while populating a blob.
 const POPULATE_PAGES: usize = 256;
 
-type Blob = <deterministic::Context as Storage>::Blob;
-
 /// Blobs that share one page cache with every page resident, and the batches to read from them.
 struct Layout {
     /// The blobs, in the order they were populated.
-    blobs: Vec<Writer<Blob>>,
+    blobs: Vec<Writer<deterministic::Blob>>,
 
     /// [BATCHES] batches of [BATCH] item offsets. Batch `i` reads blob `i % blobs.len()`. Its
     /// offsets are sorted and fall in distinct pages.
@@ -54,7 +56,7 @@ impl Layout {
     fn new(capacity: usize, pages: &[usize]) -> Self {
         assert!(pages.iter().sum::<usize>() <= capacity, "pages must fit");
         assert!(
-            pages.iter().all(|&pages| pages >= BATCH),
+            pages.iter().all(|&blob_pages| blob_pages >= BATCH),
             "each blob must hold a batch of pages"
         );
         assert!(
@@ -62,17 +64,17 @@ impl Layout {
             "batches must rotate evenly"
         );
 
-        // The blobs outlive the runner: the measured reads are synchronous and served from the
-        // cache.
+        // The blobs outlive the runner because the measured reads are synchronous and served from
+        // the cache.
         let blobs = deterministic::Runner::default().start(|ctx| async move {
             // Populate each blob in turn. Appending caches every complete page.
             let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(capacity));
             let chunk = vec![0xABu8; POPULATE_PAGES * PAGE_SIZE_USIZE];
             let mut appends = Vec::with_capacity(pages.len());
-            for (blob, &pages) in pages.iter().enumerate() {
+            for (blob, &blob_pages) in pages.iter().enumerate() {
                 let name = format!("read_many_{blob}").into_bytes();
                 let mut append = create_append(&ctx, &name, cache_ref.clone()).await;
-                let mut remaining = pages;
+                let mut remaining = blob_pages;
                 while remaining > 0 {
                     let count = remaining.min(POPULATE_PAGES);
                     (append, _) = append
@@ -89,10 +91,10 @@ impl Layout {
         let mut rng = TestRng::new(42);
         let mut offsets = Vec::with_capacity(BATCHES * BATCH);
         for batch in 0..BATCHES {
-            let pages = pages[batch % pages.len()];
-            let mut batch = index::sample(&mut rng, pages, BATCH).into_vec();
-            batch.sort_unstable();
-            offsets.extend(batch.into_iter().map(|page| {
+            let blob_pages = pages[batch % pages.len()];
+            let mut sampled = index::sample(&mut rng, blob_pages, BATCH).into_vec();
+            sampled.sort_unstable();
+            offsets.extend(sampled.into_iter().map(|page| {
                 let within = rng.random_range(0..=PAGE_SIZE_USIZE - ITEM_SIZE);
                 (page * PAGE_SIZE_USIZE + within) as u64
             }));
@@ -159,7 +161,8 @@ impl Shape {
     }
 }
 
-/// The cache capacities (in pages) to measure, and the shape and blob count of each layout.
+/// The cache capacities (in pages) to measure, and the shape and blob count of each layout. The
+/// largest [Inputs::Full] capacity needs about 16 GiB of memory.
 fn layouts() -> (&'static [usize], &'static [(Shape, usize)]) {
     match Inputs::current() {
         Inputs::Smoke => (&[1 << 12], &[(Shape::Equal, 1), (Shape::Mixed, 4)]),
@@ -199,7 +202,7 @@ pub fn bench(c: &mut Criterion) {
         for &(shape, blobs) in shapes {
             // A layout whose smallest blob cannot fill a batch is not measured.
             let pages = shape.pages(capacity, blobs);
-            if pages.iter().any(|&pages| pages < BATCH) {
+            if pages.iter().any(|&blob_pages| blob_pages < BATCH) {
                 continue;
             }
 
@@ -218,9 +221,9 @@ pub fn bench(c: &mut Criterion) {
                     b.iter(|| {
                         for _ in 0..BATCHES_PER_PASS {
                             layout.read(next, &mut buf);
+                            black_box(&mut buf);
                             next = (next + 1) % BATCHES;
                         }
-                        black_box(&mut buf);
                     });
                 },
             );
